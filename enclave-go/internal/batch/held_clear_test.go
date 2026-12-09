@@ -11,11 +11,13 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 )
 
-// duringGetStore runs a function inside every read of the store, after the
-// read was asked for and before it is answered.
+// duringGetStore runs a function inside every read of the store: during
+// after the read was asked for and before the store looks, and after once
+// the store has its answer and before the caller has it.
 type duringGetStore struct {
 	*fakeTimedStore
 	during func(name string) error
+	after  func(name string)
 }
 
 func (s *duringGetStore) Get(ctx context.Context, name string) (StoredObject, error) {
@@ -24,7 +26,11 @@ func (s *duringGetStore) Get(ctx context.Context, name string) (StoredObject, er
 			return StoredObject{}, err
 		}
 	}
-	return s.fakeTimedStore.Get(ctx, name)
+	object, err := s.fakeTimedStore.Get(ctx, name)
+	if s.after != nil {
+		s.after(name)
+	}
+	return object, err
 }
 
 // looksFixture is an instance's looks for markers, over a store whose reads
@@ -69,8 +75,13 @@ func (f *looksFixture) reads(id string) int {
 }
 
 func TestTheNumbersOfTheLooks(t *testing.T) {
-	if heldReadLookFor != 5*time.Minute || heldClearFor != 90*time.Second || heldLooksKept != 10000 {
-		t.Errorf("a read's look %v, clear for %v, %d looks kept", heldReadLookFor, heldClearFor, heldLooksKept)
+	if heldReadLookFor != 5*time.Minute || heldClearFor != 90*time.Second || heldLooksKept != 10000 || heldMarkersSeenKept != 100000 {
+		t.Errorf("a read's look %v, clear for %v, %d looks kept, %d seen markers remembered", heldReadLookFor, heldClearFor, heldLooksKept, heldMarkersSeenKept)
+	}
+	// The two memories of an instance's looks are made with these sizes.
+	looks := newLooksFixture().looks
+	if looks.kept.limit != heldLooksKept || looks.seen.limit != heldMarkersSeenKept {
+		t.Errorf("the looks kept have room for %d and the markers seen for %d", looks.kept.limit, looks.seen.limit)
 	}
 }
 
@@ -197,12 +208,12 @@ func TestAMarkerThatWasSeenStaysSeen(t *testing.T) {
 	// is the one kept.
 	g := newLooksFixture()
 	g.mark(t, markerPoolID, format3.PhaseMarked)
-	if look, _, err := g.looks.look(ctx, markerPoolID); err != nil || look.state != markerMarked {
-		t.Fatalf("the look that sees the marker at marked: %+v, %v", look, err)
+	if counts, err := g.looks.look(ctx, markerPoolID); err != nil || counts.look.state != markerMarked {
+		t.Fatalf("the look that sees the marker at marked: %+v, %v", counts, err)
 	}
 	g.mark(t, markerPoolID, format3.PhaseClosed)
-	if look, _, err := g.looks.look(ctx, markerPoolID); err != nil || look.state != markerClosed {
-		t.Fatalf("the look that sees it closed: %+v, %v", look, err)
+	if counts, err := g.looks.look(ctx, markerPoolID); err != nil || counts.look.state != markerClosed {
+		t.Fatalf("the look that sees it closed: %+v, %v", counts, err)
 	}
 	if look, err := g.looks.forRead(ctx, markerPoolID); err != nil || look.state != markerClosed {
 		t.Errorf("a read after both looks: %+v, %v", look, err)
@@ -549,5 +560,250 @@ func TestAKeptLookIsJudgedByTheTimeItIsRead(t *testing.T) {
 	}
 	if f.reads(heldTestID) != 2 {
 		t.Errorf("a read that waited past the kept look's end started on it: %d looks, want a new one", f.reads(heldTestID))
+	}
+}
+
+// remove takes whatever is at the job's marker name out of the store.
+func (f *looksFixture) remove(t *testing.T, id string) {
+	t.Helper()
+	object, _ := f.store.object(lostMarkerName(id))
+	if err := f.store.Delete(context.Background(), lostMarkerName(id), object.generation); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAReadsLookThatWasLongInComingIsNoLook(t *testing.T) {
+	// A look is as old as its beginning also for the read that made it. One
+	// that took five minutes to be answered is used; one that took a second
+	// longer is no look, and the read does not start, although the store
+	// reported nothing wrong.
+	ctx := context.Background()
+	f := newLooksFixture()
+	f.store.during = func(string) error { f.clocks.advanceRunning(heldReadLookFor); return nil }
+	if look, err := f.looks.forRead(ctx, heldTestID); err != nil || look.state != markerAbsent {
+		t.Fatalf("a look that took exactly five minutes: %+v, %v", look, err)
+	}
+
+	g := newLooksFixture()
+	g.store.during = func(string) error { g.clocks.advanceRunning(heldReadLookFor + time.Second); return nil }
+	if _, err := g.looks.forRead(ctx, heldTestID); !errors.Is(err, errHeldLookTooOld) {
+		t.Fatalf("a look that took five minutes and a second: %v, want errHeldLookTooOld", err)
+	}
+	// The next read looks again.
+	g.store.during = nil
+	if look, err := g.looks.forRead(ctx, heldTestID); err != nil || look.state != markerAbsent || g.reads(heldTestID) != 2 {
+		t.Errorf("the read after it: %+v, %v, %d looks", look, err, g.reads(heldTestID))
+	}
+
+	// A look that saw the job's marker is what it is at any age.
+	h := newLooksFixture()
+	h.mark(t, heldTestID, format3.PhaseMarked)
+	h.store.during = func(string) error { h.clocks.advanceRunning(10 * heldReadLookFor); return nil }
+	if look, err := h.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked {
+		t.Errorf("a look that saw the marker and took long: %+v, %v", look, err)
+	}
+}
+
+func TestAMarkerSeenByAnyLookOfTheInstanceEndsAJobsClearance(t *testing.T) {
+	ctx := context.Background()
+	// Two workers of this instance on one job. The first is clear. The
+	// marker is written, and the second one's look sees it: the first is not
+	// clear from that moment, inside its own 90 seconds and without a look
+	// of its own.
+	f := newLooksFixture()
+	first, second := f.looks.clearance(heldTestID), f.looks.clearance(heldTestID)
+	if err := first.look(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.mark(t, heldTestID, format3.PhaseMarked)
+	if err := first.maySend(); err != nil {
+		t.Fatalf("before any look of the instance saw the marker: %v", err)
+	}
+	if err := second.look(ctx); !errors.Is(err, errHeldNotClear) {
+		t.Fatalf("the look that sees the marker: %v", err)
+	}
+	if err := first.maySend(); !errors.Is(err, errHeldNotClear) {
+		t.Errorf("a job that was clear, after another look of the instance saw its marker: %v", err)
+	}
+	// It stays so when the marker is gone and the first one looks again.
+	f.remove(t, heldTestID)
+	if err := first.look(ctx); !errors.Is(err, errHeldNotClear) {
+		t.Errorf("its own look after the marker was removed: %v", err)
+	}
+
+	// The same when it is a read that sees the marker. Looks for other jobs
+	// push the job's own look out first, so that the read looks again.
+	g := newLooksFixture()
+	working := g.looks.clearance(markerPoolID)
+	if err := working.look(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.mark(t, markerPoolID, format3.PhaseClosed)
+	for i := range heldLooksKept {
+		if _, err := g.looks.forRead(ctx, managedID(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if look, err := g.looks.forRead(ctx, markerPoolID); err != nil || look.state != markerClosed {
+		t.Fatalf("the read that sees the marker: %+v, %v", look, err)
+	}
+	if err := working.maySend(); !errors.Is(err, errHeldNotClear) {
+		t.Errorf("a job that was clear, after a read of the instance saw its marker: %v", err)
+	}
+}
+
+func TestAMarkerThatWasSeenIsNotPushedOutByLooksForOtherJobs(t *testing.T) {
+	ctx := context.Background()
+	// The marker is seen, the instance looks for more other jobs than it
+	// keeps looks of, and the marker is removed from the store. The job's
+	// reads are refused all the same, without asking the store.
+	f := newLooksFixture()
+	f.mark(t, heldTestID, format3.PhaseMarked)
+	if look, err := f.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked {
+		t.Fatalf("the look that sees the marker: %+v, %v", look, err)
+	}
+	for i := range heldLooksKept + 1 {
+		if _, err := f.looks.forRead(ctx, managedID(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.remove(t, heldTestID)
+	if look, err := f.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked || f.reads(heldTestID) != 1 {
+		t.Errorf("a read after 10,001 other looks and the marker's removal: %+v, %v, %d looks", look, err, f.reads(heldTestID))
+	}
+
+	// A look whose answer, nothing, the store has given is still on its way
+	// back when the marker is written, another look sees it and the
+	// instance looks for 10,001 other jobs. Then the answer arrives. It does
+	// not count: the read that made that look is given the marker.
+	g := newLooksFixture()
+	inner := false
+	g.store.after = func(name string) {
+		if inner || name != lostMarkerName(heldTestID) {
+			return
+		}
+		inner = true
+		g.mark(t, heldTestID, format3.PhaseMarked)
+		if look, err := g.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked {
+			t.Errorf("the look that sees the marker: %+v, %v", look, err)
+		}
+		for i := range heldLooksKept + 1 {
+			if _, err := g.looks.forRead(ctx, managedID(i)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if look, err := g.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked {
+		t.Errorf("the look that was answered nothing before the marker and came back after it was seen: %+v, %v", look, err)
+	}
+	g.store.after = nil
+	if look, err := g.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked {
+		t.Errorf("the read after that: %+v, %v", look, err)
+	}
+
+	// A marker seen closed is not seen marked again by an answer that was on
+	// its way from before.
+	h := newLooksFixture()
+	h.mark(t, markerPoolID, format3.PhaseMarked)
+	inner = false
+	h.store.after = func(name string) {
+		if inner || name != lostMarkerName(markerPoolID) {
+			return
+		}
+		inner = true
+		h.mark(t, markerPoolID, format3.PhaseClosed)
+		if look, err := h.looks.forRead(ctx, markerPoolID); err != nil || look.state != markerClosed {
+			t.Errorf("the look that sees the marker closed: %+v, %v", look, err)
+		}
+	}
+	if look, err := h.looks.forRead(ctx, markerPoolID); err != nil || look.state != markerClosed {
+		t.Errorf("the look that was answered marked before and came back after closed was seen: %+v, %v", look, err)
+	}
+}
+
+func TestTheMarkersSeenMostRecentlyAreRemembered(t *testing.T) {
+	// The memory of seen markers has a size (its number is pinned with the
+	// other numbers). Here it is three. Four markers are seen and then all
+	// removed from the store: the three seen last are refused all the same,
+	// and the one seen first is looked for again and found gone.
+	ctx := context.Background()
+	f := newLooksFixture()
+	f.looks.seen = newHeldRemembered[heldMarkerLook](3)
+	for i := range 4 {
+		f.mark(t, managedID(i), format3.PhaseMarked)
+		if look, err := f.looks.forRead(ctx, managedID(i)); err != nil || look.state != markerMarked {
+			t.Fatalf("job %d: %+v, %v", i, look, err)
+		}
+	}
+	for i := range 4 {
+		f.remove(t, managedID(i))
+	}
+	for i := 1; i < 4; i++ {
+		if look, err := f.looks.forRead(ctx, managedID(i)); err != nil || look.state != markerMarked || f.reads(managedID(i)) != 1 {
+			t.Errorf("job %d, one of the three seen last: %+v, %v, %d looks", i, look, err, f.reads(managedID(i)))
+		}
+	}
+	if look, err := f.looks.forRead(ctx, managedID(0)); err != nil || look.state != markerAbsent || f.reads(managedID(0)) != 2 {
+		t.Errorf("the job whose marker was seen first of four: %+v, %v, %d looks", look, err, f.reads(managedID(0)))
+	}
+}
+
+func TestOfTwoLooksTheOneThatBeganLaterCountsWhateverTheyFound(t *testing.T) {
+	// Two looks for one job are on their way at once, and what is at the
+	// marker's name changes between them. The one that began first is
+	// answered last. The later one counts, for the job's clearance and for
+	// the look that reads start on, in both orders of nothing and something
+	// that does not read, and also when both began at one reading of the
+	// clock.
+	ctx := context.Background()
+	for _, tick := range []time.Duration{time.Second, 0} {
+		for _, first := range []heldMarkerState{markerAbsent, markerUnreadable} {
+			f := newLooksFixture()
+			working := f.looks.clearance(heldTestID)
+			if first == markerUnreadable {
+				putObject(t, f.store.fakeTimedStore, lostMarkerName(heldTestID), []byte("x"))
+			}
+			inner := false
+			f.store.after = func(name string) {
+				if inner || name != lostMarkerName(heldTestID) {
+					return
+				}
+				inner = true
+				// The store has given the first look its answer. Before that
+				// answer is back, what is there changes and a second look
+				// begins and is answered.
+				f.clocks.advanceRunning(tick)
+				if first == markerAbsent {
+					putObject(t, f.store.fakeTimedStore, lostMarkerName(heldTestID), []byte("x"))
+				} else {
+					f.remove(t, heldTestID)
+				}
+				err := working.look(ctx)
+				if first == markerAbsent && !errors.Is(err, errHeldNotClear) {
+					t.Errorf("tick %v: the later look, which found something that does not read: %v", tick, err)
+				}
+				if first == markerUnreadable && err != nil {
+					t.Errorf("tick %v: the later look, which found nothing: %v", tick, err)
+				}
+			}
+			err := working.look(ctx)
+			f.store.after = nil
+			looks := f.reads(heldTestID)
+			read, readErr := f.looks.forRead(ctx, heldTestID)
+			if readErr != nil || f.reads(heldTestID) != looks {
+				t.Fatalf("tick %v, first %v: a read after both looks: %v, %d looks more", tick, first, readErr, f.reads(heldTestID)-looks)
+			}
+			if first == markerAbsent {
+				// The later look found something that does not read.
+				if !errors.Is(err, errHeldNotClear) || !errors.Is(working.maySend(), errHeldNotClear) || read.state != markerUnreadable {
+					t.Errorf("tick %v: nothing, then something that does not read: the first look's call %v, may send %v, a read starts on state %v", tick, err, working.maySend(), read.state)
+				}
+				continue
+			}
+			// The later look found nothing.
+			if err != nil || working.maySend() != nil || read.state != markerAbsent {
+				t.Errorf("tick %v: something that does not read, then nothing: the first look's call %v, may send %v, a read starts on state %v", tick, err, working.maySend(), read.state)
+			}
+		}
 	}
 }

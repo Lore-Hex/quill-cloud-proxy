@@ -1905,9 +1905,23 @@ job is given up for good, whatever happens afterwards:
   most five minutes old. So reads can still start for up to five minutes
   after a marker is written, and a read that has started runs to its end:
   the answers are real. From the first look that sees the marker, reads
-  are refused;
+  are refused. A look counts by the moment it began: one that is more
+  than five minutes old when its answer is there is no look, and the read
+  does not start;
 - the records and artifacts are left where they are, for the bucket's
   deletion age.
+
+An instance remembers the markers it has seen, apart from the looks it
+keeps for other jobs: for as long as it runs, and for the 100,000 jobs
+whose marker it saw most recently. For a job in that memory the instance
+refuses reads and is not clear, for every worker of the instance and from
+the moment any of its looks saw the marker, whatever a later look finds
+and whatever answer of an earlier look arrives afterwards. Of two looks
+that saw no marker, the one that began later counts, whichever is
+answered first. This memory is more than the store gives. A marker that
+is taken out of the store, which only someone who can write the bucket
+can do, is unknown to an instance that never saw it or no longer
+remembers it.
 
 That includes a holder that comes back. If an instance that holds the
 epoch returns after the judgement began and before the marker, it can
@@ -2150,7 +2164,8 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | Judgements | kept 5 minutes, 1024 remembered, 16 new ones per run of the task that looks for jobs |
 | Looking for jobs, taking up markers | each run at most 4 minutes, in name order from where the last one stopped; 10,000 records and 10,000 closed markers remembered |
 | A running job is clear to send | for 90 seconds from the start of a look that found no marker; looks at each claim and each lease renewal |
-| A read looks for the marker | a look at most 5 minutes old, before it starts; reads can start for up to 5 minutes after a marker |
+| A read looks for the marker | a look at most 5 minutes old, before it starts; reads can start for up to 5 minutes after a marker; the looks of 10,000 jobs are kept |
+| Markers an instance has seen | remembered while it runs, for the 100,000 jobs whose marker it saw most recently |
 | Releases for one marker | tried for 24 hours |
 
 | Case | Answer |
