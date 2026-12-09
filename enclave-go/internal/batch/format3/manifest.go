@@ -70,8 +70,9 @@ type Manifest struct {
 	DeadlineBound int64
 	// Epoch is the job's epoch.
 	Epoch EpochID
-	// Pool holds the order's terms as the customer asked for them. It is
-	// present exactly for a Pool job.
+	// Pool holds the order's terms in the form the job's record keeps them,
+	// so that the two compare field by field. It is present exactly for a
+	// Pool job.
 	Pool *PoolTerms
 }
 
@@ -87,6 +88,8 @@ type PoolTerms struct {
 	MaxPrice        string
 	FinishWithin    string
 	// Instant says that the customer asked for the finish time "instant".
+	// Such an order is stored, here as in its record, with FinishWithin
+	// "60s" and LifetimeSeconds 60: the word itself is not a stored value.
 	Instant bool
 }
 

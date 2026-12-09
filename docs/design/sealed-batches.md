@@ -1168,12 +1168,16 @@ record:
   batch. `mac` is always present.
 - The envelope as stored is bounded as today's record is, by the store's
   limit for one object, 256 MiB. The record inside is carried in base64, so
-  it can be about three quarters of that: at most 201,326,433 bytes beside
-  a one-digit `schema`. That is less than today's 256 MiB and still far
-  beyond any record: a Pool record grows with the runs it has kept and
-  stays in the kilobytes. No smaller limit is introduced. A record that
-  would not fit is not written (the writer refuses it before it builds
-  anything).
+  it can be about three quarters of that. How much exactly follows from
+  that limit and from the number of digits of `schema`: at most
+  201,326,433 bytes beside a `schema` of up to four digits, and 3 bytes
+  fewer for each further group of up to four digits, down to 201,326,424
+  beside one of sixteen. That is less than today's 256 MiB. A Pool record
+  grows with the runs it has kept: for a batch of today's largest size,
+  50,000 requests, with a result kept from a different run for every
+  request, it is about 2.4 MB. No other upper limit on a record's size is
+  introduced. A record that would not fit is not written: the writer
+  refuses it before it builds the envelope.
 
 **A schema this image does not know stops everything.** An image passes
 such a job over: it does not work on it, rewrite it, finish it or give it
@@ -1790,7 +1794,7 @@ opens the manifest under the epoch before anything else. Step 3 therefore:
 | Thing | Limit |
 | --- | --- |
 | Manifest plaintext | 16 KiB; `model` 1024 bytes, `endpoint` 256, each text among a Pool order's terms 128 |
-| Record envelope as stored | 256 MiB, the store's limit for one object; the record inside at most 201,326,433 bytes beside a one-digit `schema` |
+| Record envelope as stored | 256 MiB, the store's limit for one object; the record inside at most 201,326,433 bytes beside a `schema` of up to four digits, 3 bytes fewer for each further group of up to four digits |
 | Marker of a job given up | 4 KiB |
 | Opened manifests kept in memory | 4096 |
 | Holder marks | every 5 minutes |
