@@ -222,17 +222,34 @@ func loopByName(m *Manager, name string) func(context.Context) {
 	}
 }
 
+// TestLoopWaitFloor measures the wait itself, in virtual time: there the time
+// that passes is exactly the timer's. On the real clock a host that paused
+// the test before or after the wait would make a shorter timer look long
+// enough.
 func TestLoopWaitFloor(t *testing.T) {
-	for _, delay := range []time.Duration{-time.Hour, 0, time.Nanosecond} {
+	for _, delay := range []time.Duration{-time.Hour, 0, time.Nanosecond, loopWaitFloor - 1} {
+		synctest.Test(t, func(t *testing.T) {
+			m := &Manager{}
+			start := time.Now()
+			if !m.waitLoop(context.Background(), "test", delay) {
+				t.Fatal("wait canceled")
+			}
+			if got := time.Since(start); got != loopWaitFloor {
+				t.Fatalf("a wait of %v took %v, want the floor of %v", delay, got, loopWaitFloor)
+			}
+		})
+	}
+	// A wait longer than the floor is not cut down to it.
+	synctest.Test(t, func(t *testing.T) {
 		m := &Manager{}
 		start := time.Now()
-		if !m.waitLoop(context.Background(), "test", delay) {
+		if !m.waitLoop(context.Background(), "test", 3*loopWaitFloor) {
 			t.Fatal("wait canceled")
 		}
-		if time.Since(start) < loopWaitFloor {
-			t.Fatalf("delay %v did not wait for floor", delay)
+		if got := time.Since(start); got != 3*loopWaitFloor {
+			t.Fatalf("a wait of %v took %v", 3*loopWaitFloor, got)
 		}
-	}
+	})
 }
 
 // TestSchedulingJudgesEpochsAsTheKeyringDoes: the outgoing loop judges from
