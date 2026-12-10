@@ -71,7 +71,7 @@ func startSealedCustodyWithMode(
 	if hooks != nil && hooks.newTokenSource != nil {
 		identity, err = hooks.newTokenSource(config.WIFProvider)
 	} else {
-		identity, err = byokcache.NewConfidentialSpaceTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
+		identity, err = byokcache.NewCustodyTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
 	}
 	if err != nil {
 		sealedCustodyStartError = "token_source"
@@ -111,6 +111,9 @@ func startSealedCustodyWithMode(
 		logf("custody.error op=new_manager")
 		return nil
 	}
+	// Enable accounting before any manager mint. Startup finishes before the
+	// listener is created and its result is stored for the sealing-key route.
+	attestation.EnableCustodyMints()
 	if hooks != nil && hooks.runManager != nil {
 		hooks.runManager(mgr, ctx)
 	} else {

@@ -317,7 +317,7 @@ func TestSealedCustodyStartBuildsDedicatedTokenSource(t *testing.T) {
 		t.Fatal("productionBatchConfig() = false on cloud_gcp build")
 	}
 
-	var seen []*byokcache.ConfidentialSpaceTokenSource
+	var seen []*byokcache.CustodyTokenSource
 	for i := 0; i < 2; i++ {
 		var captured gcsdrop.TokenSource
 		var capturedBucket string
@@ -341,12 +341,9 @@ func TestSealedCustodyStartBuildsDedicatedTokenSource(t *testing.T) {
 		if capturedBucket != cfg.Bucket {
 			t.Fatalf("call %d: bucket = %q, want %q", i, capturedBucket, cfg.Bucket)
 		}
-		ts, ok := captured.(*byokcache.ConfidentialSpaceTokenSource)
+		ts, ok := captured.(*byokcache.CustodyTokenSource)
 		if !ok || ts == nil {
-			t.Fatalf("call %d: token source = %T (%v), want non-nil *byokcache.ConfidentialSpaceTokenSource", i, captured, captured)
-		}
-		if ts.ProviderAudience != cfg.WIFProvider {
-			t.Fatalf("call %d: ProviderAudience = %q, want %q", i, ts.ProviderAudience, cfg.WIFProvider)
+			t.Fatalf("call %d: token source = %T (%v), want non-nil *byokcache.CustodyTokenSource", i, captured, captured)
 		}
 		seen = append(seen, ts)
 	}

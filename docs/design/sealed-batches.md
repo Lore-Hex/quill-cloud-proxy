@@ -870,24 +870,55 @@ most one refetch a minute. RSA keys under 2048 bits are refused.
 The launcher mints one token at a time. Today four callers may wait, each
 up to 15 seconds, and the anonymous `/attestation` route shares that queue.
 
+- Custody accounting is enabled once, before starting the manager and before
+  serving requests. With custody off, public calls use the original queue
+  steps without a fairness lock, registry entry, or notification allocation.
+  A custody mint before activation is a programming error and is refused.
 - Custody mints use a lane of their own. They do not take one of the four
-  waiting places, and a waiting custody mint gets the slot next, after the
-  mint in progress: public callers already waiting wait one mint longer. So
-  a custody mint waits for at most one mint and then runs its own, and the
-  limit of 90 seconds for one attempt covers that. An attempt can still
-  fail; it is then tried again.
+  waiting places. A custody mint waits until every public caller that has
+  already waited through a custody mint has started or left the queue.
+  There is no service-time guarantee for custody under public load; failed
+  attempts back off, and a document that cannot be refreshed is withdrawn.
 - At most one custody mint is waiting or running at a time per instance.
   When both tokens are due, the peer token goes first, and a public caller
   that is waiting goes before the second of them.
 - Budget: the peer token and the document token every 30 minutes each, and
   the document token again when the document changes, at most once in five
-  minutes. Failed mints back off from 5 seconds to a minute, each token on
-  its own.
-- What this costs public callers: one more mint to wait for, typically
-  about a second. A public caller's own limits do not change, so when the
-  launcher is slow that extra wait can turn into the same retryable 503 a
-  slow launcher gives today, and a full public queue still refuses at once
-  as today. That is the guarantee; it is not "never".
+  minutes. Failed mints and drop credential exchanges back off from 5
+  seconds to a minute, each token on its own.
+- Asking begins at the custody epoch reading under the queue mutex, in the
+  same critical section as nonblocking admission. A caller paused before
+  reaching that step is not yet visible to the queue. From asking until its
+  own mint starts, an admitted public caller waits through at
+  most one custody mint, including one already running: the peer token,
+  document token, or drop credential. A public caller's own limits do not
+  change, so when the launcher is slow that extra wait can turn into the
+  same retryable 503 a slow launcher gives today. Before taking the mutex,
+  an enabled arrival tries one of five reservations without waiting. If none
+  is available it refuses at once, with the same queue-full log and error.
+  A reservation holder may wait for the mutex, then tries admission without
+  waiting and returns its reservation, after the mutex is released, on success
+  or refusal. An arrival can therefore be refused while a public place is free:
+  while holders of reservations are on their way to the free places, and also
+  while reservations of earlier arrivals that were themselves refused have not
+  been returned yet. A burst that starts with no reservation outstanding and
+  sees no departure admits as many as it would have without reservations; only
+  which of the simultaneous arrivals get a place can differ. How long a paused
+  holder keeps its reservation is not bounded. Refused calls never
+  register. Only the five admitted callers can enter the registry; a custody
+  sequence number and a check for pending registrations cover the gap between
+  admission and registration. An eligibility check cannot pass between an
+  arrival's reading and admission.
+  After eligibility, the single custody permit prevents another mint from
+  charging a later arrival before this mint marks it. Custody need not wait
+  again while holding the active slot that a public caller needs to drain.
+  At most five reservation holders, five admitted public callers and the one
+  custody caller can hold or wait for the mutex, at every critical section;
+  a caller transitioning from reserved to admitted counts only once. This
+  bounds contenders, not elapsed mutex wait or end-to-end response time.
+  Registry operations hold a lock only for bounded state updates (at most five
+  entries), with no logging or issuer work inside; departures send a coalesced
+  wakeup without allocating a channel. That is the guarantee; it is not "never".
 
 ## Hand-off
 
