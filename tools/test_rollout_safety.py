@@ -284,7 +284,8 @@ class RolloutSafetyTests(unittest.TestCase):
             docker.chmod(0o755)
             record = tmp / "release.json"
             for commit, accepted in ((head[:7], True), (head[:8], True), (head[:12], True),
-                                     (head, True), (other[:8], False), (other, False)):
+                                     (head, True), (other[:8], False), (other, False),
+                                     ("", False), (head[:6], False), ("*" * 7, False)):
                 with self.subTest(commit=commit):
                     record.write_text(json.dumps({"source_commit": commit,
                                                   "image_reference": "registry.invalid/image:tag",
