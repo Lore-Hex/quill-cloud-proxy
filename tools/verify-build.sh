@@ -57,7 +57,7 @@ say "published commit:  $COMMIT"
 say "published image:   $IMAGE_REF"
 say "published digest:  $IMAGE_DIGEST"
 
-HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
+HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)" # full hash: the published prefix length varies
 case "$HEAD_COMMIT" in
   "$COMMIT"*) ;;
   *)
