@@ -214,7 +214,7 @@ func (m *Manager) stepAgePassList(ctx context.Context, s *cleanupLoopState, now 
 		return
 	}
 	if err != nil {
-		m.counts.addOpError("cleanup_list")
+		m.counts.countOpError("cleanup_list")
 		s.advanceAgePrefix()
 		return
 	}
@@ -303,7 +303,14 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 				return
 			}
 			if delErr != nil {
-				m.counts.addOpError(item.op)
+				switch item.op {
+				case "delete_request":
+					m.counts.countOpError("delete_request")
+				case "delete_response":
+					m.counts.countOpError("delete_response")
+				default:
+					m.counts.countOpError("cleanup_delete")
+				}
 			}
 			continue
 
@@ -326,7 +333,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 				return
 			}
 			if delErr != nil {
-				m.counts.addOpError("cleanup_delete")
+				m.counts.countOpError("cleanup_delete")
 			}
 			continue
 		}

@@ -86,15 +86,22 @@ type Manager struct {
 
 	// Request-path state: SealingKey does one atomic pointer load; AskPeers
 	// sets an atomic flag and sends a non-blocking wake.
+	// tokensLoop publishes and withdraws; Run also clears on exit.
 	published  atomic.Pointer[publishedAnswer]
 	askPeers   atomic.Bool
 	askPeersCh chan struct{}
+
+	// requestsOutLoop remembers a successful request write.
+	requestWritten atomic.Bool
+	// tokensLoop records whether its latest document snapshot holds an epoch.
+	hasEpoch atomic.Bool
 
 	// Draining state remembered before startup and applied once keyring exists.
 	drainMu    sync.Mutex
 	draining   bool
 	keyringRef *custody.Keyring
-	keyring    atomic.Pointer[custody.Keyring]
+	// Run publishes the keyring only after startup completes.
+	keyring atomic.Pointer[custody.Keyring]
 
 	// Core objects created during Run startup.
 	now           func() time.Time
@@ -134,6 +141,12 @@ type Manager struct {
 
 	// Aggregated rate-limited logging counters.
 	counts *summaryCounters
+
+	frozenStartError atomic.Value // string, installed once with CompareAndSwap(nil, ...).
+
+	// Constructor seams let package tests exercise otherwise unreachable failures.
+	newKeyring func(custody.KeyringOptions) (*custody.Keyring, error)
+	newHandoff func(custody.HandoffOptions) (*custody.Handoff, error)
 
 	// Per-loop persistent state (retained across panic restarts; each owned by
 	// its single loop goroutine).
@@ -192,6 +205,8 @@ func New(options Options) (*Manager, error) {
 		ownReqs:        map[string]time.Time{},
 		counts:         newSummaryCounters(),
 		reqInState:     newRequestsInState(),
+		newKeyring:     custody.NewKeyring,
+		newHandoff:     custody.NewHandoff,
 	}, nil
 }
 
@@ -207,6 +222,45 @@ func (m *Manager) SealingKey() (string, bool) {
 		return "", false
 	}
 	return p.body, true
+}
+
+// Status returns only atomic snapshots and compiled names. List and request
+// progress survive loop restarts. The token loop clears publication on exit,
+// but retains its last epoch observation during restart and shutdown: a held
+// epoch then reports no_document. After Run stops these observations stay
+// frozen, rather than claiming to track expiry without a running token loop.
+func (m *Manager) Status() (state, lastError string) {
+	if frozen, ok := m.frozenStartError.Load().(string); ok {
+		lastError = frozen
+	} else {
+		lastError, _ = m.counts.lastOpError.Load().(string)
+		// Load live history BEFORE rechecking the snapshot: a post-freeze live
+		// write cannot escape, because the later load must see the snapshot.
+		// A nil snapshot linearizes this observation before the freeze.
+		if frozen, ok := m.frozenStartError.Load().(string); ok {
+			lastError = frozen
+		}
+	}
+	switch {
+	case m.published.Load() != nil:
+		state = "ready"
+	case m.keyring.Load() == nil:
+		state = "starting"
+	case m.hasEpoch.Load():
+		state = "no_document"
+	case !m.lists.HasAccepted():
+		state = "no_list"
+	case !m.requestWritten.Load():
+		state = "no_request"
+	default:
+		state = "no_epoch"
+	}
+	return
+}
+
+func (m *Manager) freezeStartError() {
+	lastError, _ := m.counts.lastOpError.Load().(string)
+	m.frozenStartError.CompareAndSwap(nil, lastError)
 }
 
 // AskPeers requests an out-of-band peer hand-off request soon (subject to the
@@ -250,6 +304,7 @@ func (m *Manager) Run(ctx context.Context) {
 	defer func() {
 		if recover() != nil {
 			m.published.Store(nil)
+			m.counts.countOpError("run_panic")
 			m.logf("custody.error op=run_panic")
 		}
 	}()
@@ -270,6 +325,7 @@ func (m *Manager) Run(ctx context.Context) {
 			return
 		case startPanicked:
 			m.published.Store(nil)
+			m.counts.recordStartError("start_panic")
 			m.logf("custody.error op=start_panic")
 			backoff = nextBackoff(backoff)
 			if !m.waitLoop(ctx, "startup", backoff) {
@@ -284,6 +340,7 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 
 started:
+	m.freezeStartError()
 	if ctx.Err() != nil {
 		return
 	}
@@ -327,6 +384,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	// 1. Instance identity.
 	identity, err := custody.NewIdentity(randReader)
 	if err != nil {
+		m.counts.recordStartError("new_identity")
 		m.logf("custody.error op=new_identity")
 		return startRetry
 	}
@@ -345,6 +403,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		return startCanceled
 	}
 	if err != nil {
+		m.counts.recordStartError("mint_peer")
 		m.logf("custody.error op=mint_peer")
 		return startRetry
 	}
@@ -355,6 +414,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		return startCanceled
 	}
 	if err != nil {
+		m.counts.recordStartError("self_claims")
 		m.logf("custody.error op=self_claims")
 		return startRetry
 	}
@@ -362,11 +422,12 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	// 4 & 5. Construct ListState, Keyring and Handoff with one non-decreasing clock.
 	lists, err := custody.NewListState(digest, wrappedLists, now)
 	if err != nil {
+		m.counts.recordStartError("new_list_state")
 		m.logf("custody.error op=new_list_state")
 		return startRetry
 	}
 
-	keyring, err := custody.NewKeyring(custody.KeyringOptions{
+	keyring, err := m.newKeyring(custody.KeyringOptions{
 		Now:        now,
 		Rand:       randReader,
 		SelfDigest: digest,
@@ -374,11 +435,12 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		Lists:      lists,
 	})
 	if err != nil {
+		m.counts.recordStartError("new_keyring")
 		m.logf("custody.error op=new_keyring")
 		return startRetry
 	}
 
-	handoff, err := custody.NewHandoff(custody.HandoffOptions{
+	handoff, err := m.newHandoff(custody.HandoffOptions{
 		Identity:    identity,
 		Keyring:     keyring,
 		Lists:       lists,
@@ -388,6 +450,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		RefreshList: m.refreshListOnDemand,
 	})
 	if err != nil {
+		m.counts.recordStartError("new_handoff")
 		m.logf("custody.error op=new_handoff")
 		return startRetry
 	}
@@ -398,6 +461,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		if ctx.Err() != nil {
 			return startCanceled
 		}
+		m.counts.recordStartError("verify_self_token")
 		m.logf("custody.error op=verify_self_token")
 	}
 	if ctx.Err() != nil {
@@ -448,6 +512,7 @@ func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Cont
 		if !panicked || ctx.Err() != nil {
 			return
 		}
+		m.counts.countOpError("loop_panic")
 		m.logf("custody.error op=loop_panic loop=%s", name)
 		if !m.waitLoop(ctx, "supervisor", panicRestartDelay) {
 			return

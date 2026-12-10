@@ -1106,6 +1106,39 @@ serves a document only together with the token minted for those exact
 bytes, so a key is never advertised before it is attested. Until then, and
 while it holds no epoch, the route answers 503.
 
+### When the key is not ready
+
+A 503 keeps the same body and retry delay. Its two diagnostic headers carry
+short compiled names, never identifiers, counts, times, digests, object names or error text:
+`X-TR-Sealing-Key-State` is the one deliberate, coarse disclosure of progress;
+`X-TR-Sealing-Key-Error` is the last start error, retained as history after start.
+
+| State | Meaning; if it lasts, look at next |
+|---|---|
+| `no_manager` | Construction failed; waiting cannot repair it. Check the start error and compiled configuration. |
+| `starting` | Startup has not published a keyring. Investigate after three minutes (90-second mint + 30-second self-verification + up to 60-second retry backoff); retries can take longer. Check the start error, identity, launcher and self-token verification. |
+| `no_list` | No list has ever been accepted. Investigate after eight minutes: two work-and-delay cycles allow 2 × (45-second fetch + 2 × 30-second verification + 120-second delay) = 7½ minutes for the two trust hosts. Use the outside reference check below, then investigate the instance's fetch and verifier. |
+| `no_request` | A list was accepted, but no own request was written and no epoch was observed. Beyond 75 seconds after acceptance, the request is late or incomplete: ordinary peer-list adoption can leave a 45-second retry + 20-second successful write = 65 seconds. Check current list validity, peer token and drop write access. |
+| `no_epoch` | A request was written, but no unexpired epoch was observed. Five minutes from the first write and three written requests permit creation, not completion: polling/store work and 45-second creation retries can extend this. Check peers, creation eligibility and the create lock; a fresh lock delays creation until ten minutes old, and replacement can extend that wait. |
+| `no_document` | An unexpired epoch was observed, but no document is published. Investigate after ten minutes (five-minute budget after a successful mint, 90-second attempts, retries capped at a minute); ongoing content changes can extend this. Check the launcher/document token and peer-token renewal that shares its lane. |
+
+For `no_list`, the list and its signature are public: use the reference check
+(`tools/sealing_key_check.py`) from outside to verify the signature and validity
+and check that the list names the image. What remains inside is the instance's
+own fetch from the trust hosts and its verifier.
+The error header is recorded only during construction (`config`, `token_source`,
+`drop_store`, `new_manager`, `start_panic`) and pre-loop manager start (`new_identity`,
+`mint_peer`, `self_claims`, `new_list_state`, `new_keyring`, `new_handoff`,
+`verify_self_token`, `start_panic`). No drop object is processed in that phase.
+The states themselves show progress that an object written by another party can cause (a first list, a first key), and this is intended.
+At successful start, a set-once atomic copy freezes the error header before any loop runs, so later history writes cannot change it; runtime tests enforce this boundary and the absence of pre-freeze drop access. All loop errors and list failures/refusals
+still count in minute summaries. These are separate atomic observations, which can
+straddle transitions; list/request progress survives restarts, epoch observation survives
+token-loop exit, and shutdown freezes observations. Success/summary draining does not
+clear start history. A published document answers 200 without these headers. CORS
+exposure is unchanged; the monitor keeps `unavailable` for 503 and includes valid
+headers in text and JSON reports.
+
 **What a client checks:**
 
 1. The token: signature, issuer, the sealing-key audience, the time window,

@@ -247,6 +247,7 @@ class Result:
 class FetchResponse:
     status: int
     body: bytes = b""
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,8 @@ class InstanceReport:
     ip: str
     outcome: str
     detail: str = ""
+    custody_state: str = ""
+    custody_error: str = ""
     image_digest: str | None = None
     zone: str | None = None
     instance_id: str | None = None
@@ -2304,6 +2307,11 @@ def fetch_sealing_key(
             raise TimeoutError("HTTP response timed out")
         if 300 <= resp.status < 400:
             return FetchResponse(status=resp.status, body=b"")
+        if resp.status == 503:
+            return FetchResponse(
+                status=resp.status,
+                headers={name: resp.getheader(name, "") for name in CUSTODY_HEADERS},
+            )
         if resp.status != 200:
             return FetchResponse(status=resp.status, body=b"")
         body = _read_bounded_response(
@@ -2317,6 +2325,22 @@ def fetch_sealing_key(
         if resp is not None:
             resp.close()
         conn.close()
+
+
+CUSTODY_HEADERS = {
+    "X-TR-Sealing-Key-State": "custody_state",
+    "X-TR-Sealing-Key-Error": "custody_error",
+}
+
+
+def custody_status_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Keep only bounded status names; never copy arbitrary header text."""
+    names = {name.lower(): field_name for name, field_name in CUSTODY_HEADERS.items()}
+    return {
+        names[name.lower()]: value
+        for name, value in headers.items()
+        if name.lower() in names and re.fullmatch(r"[a-z_]{1,48}", value)
+    }
 
 
 def monitor_instances(
@@ -2355,7 +2379,9 @@ def monitor_instances(
             continue
 
         if resp.status == 503:
-            reports.append(InstanceReport(ip=ip, outcome="unavailable"))
+            reports.append(InstanceReport(
+                ip=ip, outcome="unavailable", **custody_status_headers(resp.headers)
+            ))
             continue
         if resp.status == 404:
             reports.append(InstanceReport(ip=ip, outcome="absent"))
@@ -2502,7 +2528,12 @@ def format_monitor_text(report: MonitorReport) -> str:
                 f" open_only={_format_epoch_list(item.open_only)}"
             )
         else:
-            lines.append(f"{ip_text} {outcome_text}")
+            status = "".join(
+                f" {name}={value}"
+                for name in CUSTODY_HEADERS.values()
+                if (value := getattr(item, name))
+            )
+            lines.append(f"{ip_text} {outcome_text}{status}")
 
     answering_count = sum(
         1 for item in report.instances if item.outcome in verified_outcomes
@@ -2536,6 +2567,10 @@ def format_monitor_json(report: MonitorReport) -> str:
             {
                 "ip": item.ip,
                 "outcome": item.outcome,
+                **{
+                    name: value for name in CUSTODY_HEADERS.values()
+                    if (value := getattr(item, name))
+                },
                 "image_digest": item.image_digest,
                 "zone": item.zone,
                 "instance_id": item.instance_id,

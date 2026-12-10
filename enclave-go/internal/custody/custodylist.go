@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -125,6 +126,8 @@ type ListVerifier interface {
 // not call back into this package; the randomness source, the verifiers,
 // RefreshList, HPKE sealing or opening, and signing never run under it.
 type ListState struct {
+	accepted atomic.Bool // historical progress, readable without the custody lock
+
 	self     string
 	verifier ListVerifier
 	// clock is the one clock of this instance's custody state. The keyring
@@ -136,6 +139,11 @@ type ListState struct {
 	list   *CustodyList
 	bundle []byte
 }
+
+// HasAccepted reports whether any list has ever been accepted, including one
+// carried by a peer. It is only a progress observation, not authorization, and
+// performs one atomic load without a lock or clock reading.
+func (s *ListState) HasAccepted() bool { return s.accepted.Load() }
 
 // lockCustody takes the custody lock. Callers that also take Keyring.mu must
 // take the custody lock first.
@@ -273,6 +281,7 @@ func (s *ListState) commitListLocked(verified verifiedList, now int64) (listVerd
 		// A first list that names this instance, or a newer list.
 		s.list = verified.list
 		s.bundle = bytes.Clone(verified.bundle)
+		s.accepted.Store(true)
 		verdict.adopted = true
 	}
 	return verdict, err
