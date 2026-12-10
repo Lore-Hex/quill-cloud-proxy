@@ -13,8 +13,8 @@ func TestSpecsAreValidAndImmutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := All()
-	if len(all) != 54 {
-		t.Fatalf("provider specs = %d, want 54", len(all))
+	if len(all) != 55 {
+		t.Fatalf("provider specs = %d, want 55", len(all))
 	}
 	original := all[0]
 	all[0].Provider = "mutated"

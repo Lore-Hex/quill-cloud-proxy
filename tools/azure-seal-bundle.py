@@ -203,6 +203,7 @@ BINDINGS: tuple[Binding, ...] = (
     Binding(("QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET",), "spend lease issuer config", False),
     Binding(("QUILL_ACME_FALLBACK_EAB_SECRET",), "acme fallback eab", False),
     Binding(("QUILL_ELEVENLABS_SECRET",), "ElevenLabs key", True),
+    Binding(("QUILL_FISH_AUDIO_SECRET",), "Fish Audio key", True),
     Binding(("QUILL_META_SECRET",), "Meta key", True),
     Binding(("QUILL_SYSTEM1MODELS_GLOBAL_SECRET",), "System1 Global key", True),
     Binding(("QUILL_SYSTEM1MODELS_EU_SECRET",), "System1 EU key", True),

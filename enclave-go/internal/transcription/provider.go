@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -62,6 +63,9 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	bounded.Timeout = 3 * time.Minute
 	bounded.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if spec.TokenBilled() {
+		if spec.Provider == "google-ai-studio" {
+			return transcribeGemini(ctx, &bounded, c.keys[spec.Provider], req, spec)
+		}
 		return transcribeTokenBilled(ctx, &bounded, c.keys[spec.Provider], req, spec)
 	}
 	var body bytes.Buffer
@@ -76,12 +80,29 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 		if req.Format != "json" || req.Prompt != "" || req.Language != "" || req.Temperature != nil || req.Diarize || len(req.Keyterms) != 0 || len(req.Timestamps) != 0 {
 			return nil, errors.New("unsupported native transcription options")
 		}
+	} else if spec.Provider == "meta" {
+		if req.AudioFormat != "wav" {
+			return nil, errors.New("Meta requires normalized WAV")
+		}
+		fileField = "audio"
+		settings, err := w.CreatePart(textproto.MIMEHeader{
+			"Content-Disposition": {`form-data; name="request"`}, "Content-Type": {"application/json"},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := json.NewEncoder(settings).Encode(map[string]string{"model": spec.Upstream, "audioEncoding": "WAV", "mode": "PUSH_TO_TALK"}); err != nil {
+			return nil, err
+		}
+	} else if spec.Provider == "fish-audio" {
+		fileField = "audio"
+		_ = w.WriteField("diarize", "false")
 	} else if spec.Provider == "elevenlabs" {
 		_ = w.WriteField("model_id", spec.Upstream)
 	} else {
 		_ = w.WriteField("model", spec.Upstream)
 	}
-	if spec.Provider != "mistral" && spec.Provider != "deepinfra" && spec.Provider != "elevenlabs" {
+	if spec.Provider != "mistral" && spec.Provider != "deepinfra" && spec.Provider != "elevenlabs" && !spec.reportsDuration() {
 		_ = w.WriteField("response_format", req.Format)
 	}
 	if req.Language != "" {
@@ -114,7 +135,7 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 			return nil, errors.New("unsupported transcription file type")
 		}
 		file, err = w.CreatePart(textproto.MIMEHeader{
-			"Content-Disposition": {`form-data; name="file"; filename="audio.` + req.AudioFormat + `"`},
+			"Content-Disposition": {`form-data; name="` + fileField + `"; filename="audio.` + req.AudioFormat + `"`},
 			"Content-Type":        {mimeType},
 		})
 	} else {
@@ -135,6 +156,10 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 		request.Header.Set("Authorization", "Bearer "+c.keys[spec.Provider])
 	}
 	request.Header.Set("Content-Type", w.FormDataContentType())
+	request.Header.Set("Accept", "application/json")
+	if spec.Provider == "fish-audio" {
+		request.Header.Set("model", spec.Upstream)
+	}
 	response, err := bounded.Do(request)
 	if err != nil {
 		return nil, errors.New("transcription transport failed")
@@ -153,6 +178,25 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 		return nil, errors.New("invalid transcription JSON")
 	}
 	var text string
+	if spec.reportsDuration() {
+		var seconds float64
+		var returnedModel string
+		if spec.Provider == "meta" {
+			var ms int
+			if json.Unmarshal(upstream["audioDurationMs"], &ms) != nil {
+				return nil, errors.New("missing transcription duration")
+			}
+			seconds = float64(ms) / 1000
+			upstream["text"] = upstream["transcript"]
+		} else if json.Unmarshal(upstream["duration"], &seconds) != nil {
+			return nil, errors.New("missing transcription duration")
+		}
+		if decide.CheckNoDuplicateKeys(data) != nil || req.DurationMS < 1 || req.DurationMS > MaxDurationMS || seconds <= 0 ||
+			math.Ceil(seconds) != float64(req.WholeSeconds()) ||
+			(upstream["model"] != nil && (json.Unmarshal(upstream["model"], &returnedModel) != nil || returnedModel != spec.Upstream)) {
+			return nil, errors.New("transcription provider duration or identity mismatch")
+		}
+	}
 	if spec.UsesProviderSeconds() {
 		// The control plane quotes whole seconds. Never settle the quoted
 		// amount when the provider reports a different or missing meter.
