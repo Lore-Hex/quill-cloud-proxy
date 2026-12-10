@@ -102,12 +102,12 @@ func TestMintLaunchClockPanicDoesNotStrandRun(t *testing.T) {
 		m.fetchAndOfferLists(context.Background())
 		m.tokensState.peerNextDue = time.Now()
 
-		// Find the launch-time clock read: 1st read is tokensLoop's top-of-loop now,
-		// 2nd read is startMint's mintStart := m.now().
+		// The pass's single scheduling reading is also the mint start time.
+		// A panic there must happen before any worker is launched.
 		var calls int
 		m.now = func() time.Time {
 			calls++
-			if calls == 2 {
+			if calls == 1 {
 				panic("launch clock failure")
 			}
 			return time.Now()

@@ -97,8 +97,7 @@ func (m *Manager) pruneDeleteTimesLocked(now time.Time) {
 
 // hasDeleteBudget reports whether at least one slot remains in the rolling
 // manager-wide 100/minute deletion budget.
-func (m *Manager) hasDeleteBudget() bool {
-	now := m.now()
+func (m *Manager) hasDeleteBudget(now time.Time) bool {
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
 	m.pruneDeleteTimesLocked(now)
@@ -107,7 +106,10 @@ func (m *Manager) hasDeleteBudget() bool {
 
 // allowDelete consumes one slot of the manager-wide 100/minute deletion budget.
 func (m *Manager) allowDelete() bool {
-	now := m.now()
+	return m.allowDeleteAt(m.now())
+}
+
+func (m *Manager) allowDeleteAt(now time.Time) bool {
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
 	m.pruneDeleteTimesLocked(now)
@@ -120,8 +122,7 @@ func (m *Manager) allowDelete() bool {
 
 // popPendingDeleteIfAllowed pops the oldest queued deletion and consumes one
 // slot of the manager-wide deletion budget atomically.
-func (m *Manager) popPendingDeleteIfAllowed() (pendingDelete, bool) {
-	now := m.now()
+func (m *Manager) popPendingDeleteIfAllowed(now time.Time) (pendingDelete, bool) {
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
 	if len(m.pendingDeletes) == 0 {
@@ -206,7 +207,7 @@ func (m *Manager) runKeyringSweep() {
 	}
 }
 
-func (m *Manager) stepAgePassList(ctx context.Context, s *cleanupLoopState) {
+func (m *Manager) stepAgePassList(ctx context.Context, s *cleanupLoopState, now time.Time) {
 	target := s.currentAgeTarget()
 	objects, err := m.store.List(ctx, target.prefix, "", cleanupListLimit)
 	if ctx.Err() != nil {
@@ -217,7 +218,6 @@ func (m *Manager) stepAgePassList(ctx context.Context, s *cleanupLoopState) {
 		s.advanceAgePrefix()
 		return
 	}
-	now := m.now()
 	var eligible []ObjectInfo
 	for _, obj := range objects {
 		tooOld := now.Sub(obj.Created) > cleanupMaxAge
@@ -251,6 +251,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 		}
 
 		// Before every store call, check whether the sweep's time has come.
+		m.loopPass("cleanup")
 		now := m.now()
 		if !now.Before(nextSweepAt) {
 			m.runKeyringSweep()
@@ -268,7 +269,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 
 		retireHasWork := m.hasPendingDeletes()
 		ageStep := s.nextAgeStep()
-		hasBudget := m.hasDeleteBudget()
+		hasBudget := m.hasDeleteBudget(now)
 
 		retireReady := retireHasWork && hasBudget
 		ageReady := ageStep == ageStepList || (ageStep == ageStepDelete && hasBudget)
@@ -289,8 +290,11 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 
 		switch chosen {
 		case cleanupRetire:
-			item, ok := m.popPendingDeleteIfAllowed()
+			item, ok := m.popPendingDeleteIfAllowed(now)
 			if !ok {
+				if !m.waitLoop(ctx, "cleanup", loopWaitFloor) {
+					return
+				}
 				continue
 			}
 			s.lastRan = cleanupRetire
@@ -306,10 +310,13 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 		case cleanupAge:
 			if ageStep == ageStepList {
 				s.lastRan = cleanupAge
-				m.stepAgePassList(ctx, s)
+				m.stepAgePassList(ctx, s, now)
 				continue
 			}
-			if !m.allowDelete() {
+			if !m.allowDeleteAt(now) {
+				if !m.waitLoop(ctx, "cleanup", loopWaitFloor) {
+					return
+				}
 				continue
 			}
 			s.lastRan = cleanupAge
@@ -326,18 +333,13 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 
 		// Neither duty can run a store call right now: sleep until the next
 		// sweep time or the next available delete budget slot, whichever is first.
-		now = m.now()
 		nextWake := nextSweepAt
 		if retireHasWork || ageStep == ageStepDelete {
 			if availAt := m.nextDeleteSlotAt(now); availAt.Before(nextWake) {
 				nextWake = availAt
 			}
 		}
-		delay := nextWake.Sub(now)
-		if delay <= 0 {
-			continue
-		}
-		timer := time.NewTimer(delay)
+		timer := m.loopTimer("cleanup", nextWake.Sub(now))
 		select {
 		case <-ctx.Done():
 			timer.Stop()

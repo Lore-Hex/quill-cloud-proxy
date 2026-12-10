@@ -69,6 +69,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		m.loopPass("requests_out")
 		now := m.now()
 		m.pruneOwnRequests(now.Add(-ownRequestMemory))
 
@@ -79,7 +80,6 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				now = m.now()
 				if !now.Before(req.expiresAt) {
 					m.retireOutRequest(ctx, req)
 					if ctx.Err() != nil {
@@ -88,21 +88,18 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 					if req.forRotation && s.rotPhase == rotPolling && s.rotReqID == req.id {
 						s.rotPhase = rotIdle
 						s.rotReqID = custody.RequestID{}
-						if m.keyringRef.NeedsRotation() {
+						if !m.nextRotationWakeAt().After(now) {
 							m.tryCreateEpoch(ctx, s)
 						}
 					}
 					continue
 				}
 				if !now.Before(req.nextPollAt) {
-					watchLeft := req.expiresAt.Sub(now)
-					watchCtx, watchCancel := context.WithTimeout(ctx, watchLeft)
-					m.pollResponses(watchCtx, req)
-					watchCancel()
+					m.pollResponses(ctx, req)
 					if ctx.Err() != nil {
 						return
 					}
-					nextPoll := m.now().Add(responsePollInterval)
+					nextPoll := now.Add(responsePollInterval)
 					if nextPoll.After(req.expiresAt) {
 						nextPoll = req.expiresAt
 					}
@@ -117,9 +114,8 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 		}
 
 		// 2. Cold start and rotation epoch creation.
-		now = m.now()
-		needsEpoch := m.keyringRef.NeedsEpoch()
-		needsRotation := m.keyringRef.NeedsRotation()
+		needsEpoch := m.needsEpochAt(now)
+		needsRotation := !m.nextRotationWakeAt().After(now)
 		if needsEpoch {
 			s.rotPhase = rotIdle
 			s.rotReqID = custody.RequestID{}
@@ -131,7 +127,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 					} else if ctx.Err() != nil {
 						return
 					} else {
-						s.nextColdCreateAt = m.now().Add(requestIntervalNeedsEpoch)
+						s.nextColdCreateAt = now.Add(requestIntervalNeedsEpoch)
 					}
 				}
 			}
@@ -155,7 +151,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 							s.rotPhase = rotPolling
 							s.rotReqID = reqID
 						} else {
-							s.rotAskAt = m.now().Add(requestIntervalNeedsEpoch)
+							s.rotAskAt = now.Add(requestIntervalNeedsEpoch)
 						}
 					}
 				}
@@ -167,8 +163,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 
 		// 3. Publish outgoing requests within the max-3-active budget.
 		if len(s.active) < maxOwnRequestsOut {
-			now = m.now()
-			needsEpoch = m.keyringRef.NeedsEpoch()
+			needsEpoch = m.needsEpochAt(now)
 			published := false
 
 			if s.wantPostCreateRequest && m.canAttemptPublish(s, now) {
@@ -185,7 +180,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 				if cooldownOK && m.canAttemptPublish(s, now) {
 					m.askPeers.Store(false)
 					if ok, _ := m.publishRequest(ctx, s, false); ok {
-						s.lastAskPeersPublish = m.now()
+						s.lastAskPeersPublish = s.lastPublishedAt
 						published = true
 					} else if ctx.Err() != nil {
 						return
@@ -194,7 +189,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 			}
 
 			if !published && len(s.active) < maxOwnRequestsOut && m.canAttemptPublish(s, now) {
-				nextSched := m.nextScheduledPublishAt(s, needsEpoch)
+				nextSched := m.nextScheduledPublishAt(s, needsEpoch, now)
 				if !now.Before(nextSched) {
 					_, _ = m.publishRequest(ctx, s, false)
 					if ctx.Err() != nil {
@@ -205,8 +200,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 		}
 
 		// 4. Compute earliest next wakeup and sleep.
-		now = m.now()
-		needsEpoch = m.keyringRef.NeedsEpoch()
+		needsEpoch = m.needsEpochAt(now)
 		var nextWake time.Time
 		addWake := func(t time.Time) {
 			if t.IsZero() {
@@ -234,7 +228,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 				return t
 			}
 
-			addWake(clampFloor(m.nextScheduledPublishAt(s, needsEpoch)))
+			addWake(clampFloor(m.nextScheduledPublishAt(s, needsEpoch, now)))
 			if s.wantPostCreateRequest {
 				addWake(clampFloor(now))
 			}
@@ -266,11 +260,7 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 		if nextWake.IsZero() {
 			nextWake = now.Add(requestIntervalNeedsEpoch)
 		}
-		delay := nextWake.Sub(now)
-		if delay <= 0 {
-			continue
-		}
-		timer := time.NewTimer(delay)
+		timer := m.loopTimer("requests_out", nextWake.Sub(now))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -287,9 +277,9 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 
 func (m *Manager) nextRotationWakeAt() time.Time {
 	var maxSeal int64
-	for _, epoch := range m.keyringRef.Public() {
-		if epoch.Record.SealNotAfter > maxSeal {
-			maxSeal = epoch.Record.SealNotAfter
+	for _, record := range m.keyringRef.Records() {
+		if record.SealNotAfter > maxSeal {
+			maxSeal = record.SealNotAfter
 		}
 	}
 	if maxSeal == 0 {
@@ -305,9 +295,9 @@ func (m *Manager) canAttemptPublish(s *requestsOutState, now time.Time) bool {
 	return !now.Before(s.lastPublishFailedAt.Add(requestIntervalNeedsEpoch))
 }
 
-func (m *Manager) nextScheduledPublishAt(s *requestsOutState, needsEpoch bool) time.Time {
+func (m *Manager) nextScheduledPublishAt(s *requestsOutState, needsEpoch bool, now time.Time) time.Time {
 	if s.lastPublishedAt.IsZero() {
-		return m.now()
+		return now
 	}
 	if needsEpoch {
 		return s.lastPublishedAt.Add(requestIntervalNeedsEpoch)
@@ -387,10 +377,16 @@ func (m *Manager) publishRequest(ctx context.Context, s *requestsOutState, forRo
 	return true, id
 }
 
-func (m *Manager) pollResponses(watchCtx context.Context, req *outRequest) {
-	if watchCtx.Err() != nil || !m.now().Before(req.expiresAt) {
+func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
+	// The watch is an operation deadline, not a scheduling decision. Earlier
+	// polls in this pass may have blocked, so bound this poll from a fresh
+	// reading rather than extending the watch by time already spent on I/O.
+	now := m.now()
+	if ctx.Err() != nil || !now.Before(req.expiresAt) {
 		return
 	}
+	watchCtx, cancel := context.WithTimeout(ctx, req.expiresAt.Sub(now))
+	defer cancel()
 	prefix := prefixResponses + req.id.String() + "/"
 	objects, err := m.store.List(watchCtx, prefix, req.cursor, responsePollListLimit)
 	if watchCtx.Err() != nil || !m.now().Before(req.expiresAt) {
@@ -672,4 +668,13 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 		m.counts.addOpError("create_lock")
 	}
 	return false
+}
+
+func (m *Manager) needsEpochAt(now time.Time) bool {
+	for _, record := range m.keyringRef.Records() {
+		if now.Unix() < record.SealNotAfter {
+			return false
+		}
+	}
+	return true
 }

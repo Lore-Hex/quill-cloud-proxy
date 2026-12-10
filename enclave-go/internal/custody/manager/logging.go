@@ -195,10 +195,19 @@ func (m *Manager) flushSummary() {
 }
 
 func (m *Manager) summaryLoop(ctx context.Context) {
+	nextSummaryAt := m.now().Add(summaryLogInterval)
 	for {
-		if !waitTimer(ctx, summaryLogInterval) {
+		if ctx.Err() != nil {
 			return
 		}
-		m.flushSummary()
+		m.loopPass("summary")
+		now := m.now()
+		if !now.Before(nextSummaryAt) {
+			m.flushSummary()
+			nextSummaryAt = now.Add(summaryLogInterval)
+		}
+		if !m.waitLoop(ctx, "summary", nextSummaryAt.Sub(now)) {
+			return
+		}
 	}
 }

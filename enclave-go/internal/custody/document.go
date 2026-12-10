@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrNothingToPublish is returned by BuildDocument while the keyring holds no
@@ -90,6 +91,17 @@ type documentSignerWire struct {
 // There is nothing to publish while no unexpired epoch is held
 // (ErrNothingToPublish); an instance that has accepted no list holds none.
 func BuildDocument(keyring *Keyring, lists *ListState) ([]byte, error) {
+	return buildDocument(keyring, lists, nil)
+}
+
+// BuildDocumentAt builds a public snapshot at the manager's scheduling time.
+// This avoids taking a second clock reading in the same scheduling pass. A
+// minted answer must still be checked with BuildDocument before installation.
+func BuildDocumentAt(keyring *Keyring, lists *ListState, now time.Time) ([]byte, error) {
+	return buildDocument(keyring, lists, &now)
+}
+
+func buildDocument(keyring *Keyring, lists *ListState, now *time.Time) ([]byte, error) {
 	if keyring == nil || lists == nil {
 		return nil, errors.New("custody: the document needs a keyring and a list state")
 	}
@@ -107,7 +119,11 @@ func BuildDocument(keyring *Keyring, lists *ListState) ([]byte, error) {
 	func() {
 		lists.lockCustody()
 		defer lists.unlockCustody()
-		at = keyring.now().Unix()
+		if now == nil {
+			at = keyring.now().Unix()
+		} else {
+			at = now.Unix()
+		}
 		list = lists.latestLocked()
 		if list != nil {
 			held = keyring.publicAt(at)

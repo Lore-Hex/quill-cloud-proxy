@@ -87,12 +87,15 @@ func newRequestsInState() requestsInState {
 }
 
 func (m *Manager) requestsInLoop(ctx context.Context) {
-	m.pollIncomingRequests(ctx)
 	for {
-		if !waitTimer(ctx, requestPollInterval) {
+		if ctx.Err() != nil {
 			return
 		}
+		m.loopPass("requests_in")
 		m.pollIncomingRequests(ctx)
+		if !m.waitLoop(ctx, "requests_in", requestPollInterval) {
+			return
+		}
 	}
 }
 
@@ -105,6 +108,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 		return
 	}
 
+	now := m.now()
 	s := &m.reqInState
 	objects, err := m.store.List(ctx, prefixRequests, s.cursor, requestPollListLimit)
 	if ctx.Err() != nil {
@@ -132,7 +136,6 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 			continue
 		}
 		key := seenKey{name: obj.Name, generation: obj.Generation}
-		now := m.now()
 		if s.seen.has(key, now) {
 			continue
 		}
@@ -150,7 +153,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 			m.counts.addOpError("read_request")
 			continue
 		}
-		s.seen.add(key, m.now())
+		s.seen.add(key, now)
 
 		// Re-read the freshest peer token before answering.
 		peerToken = m.getPeerToken()

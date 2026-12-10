@@ -145,6 +145,11 @@ type Manager struct {
 	// testMintExitGate, when non-nil in package tests, holds the mint worker
 	// between sending its result and closing its done channel.
 	testMintExitGate chan struct{}
+
+	// Test observers are installed before Run and never changed while it runs.
+	// They follow the same package-private convention as testMintExitGate.
+	testLoopPass func(string)
+	testLoopWait func(string, time.Duration)
 }
 
 // New validates options and returns a new Manager without starting any

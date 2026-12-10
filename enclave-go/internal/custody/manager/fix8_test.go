@@ -11,19 +11,11 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 )
 
-// =============================================================================
-// Round 8: Turning the chosen wake time into a sleep timer uses a fresh clock
-// reading taken after all pass work, repeating immediately when delay <= 0.
-// =============================================================================
-
-// TestPeriodicExpiryFourteenSeconds reproduces the 14-second expiry crossing
-// across every post-top reading of a periodic pass (read 2 BuildDocument,
-// read 3 Public, read 4 fresh sleep). When the pass starts at expiry-14s and
-// the shared clock crosses expiry during the pass, the fresh sleep reading
-// sees delay <= 0, repeats the pass at once, and clears the expired answer
-// before parking — never sleeping out the stale 14-second remainder.
+// A periodic pass now has one clock reading, shared with its snapshot and
+// wait. These boundary tests keep the 14-second expiry and four readiness
+// cases, injecting the crossing at that one reading.
 func TestPeriodicExpiryFourteenSeconds(t *testing.T) {
-	for _, jumpRead := range []int32{2, 3, 4} {
+	for _, jumpRead := range []int32{1} {
 		t.Run(fmt.Sprintf("read_%d", jumpRead), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				v := &virtualClock{}
@@ -94,16 +86,13 @@ func TestPeriodicExpiryFourteenSeconds(t *testing.T) {
 	}
 }
 
-// TestReadinessCrossing verifies that when a due refresh (document or peer),
-// the five-minute document budget, or failed-mint backoff runs out during a
-// periodic pass (at BuildDocument, Public, or the fresh sleep reading), the
-// loop repeats at once and starts the due mint without waiting out the old
-// remaining delay.
+// TestReadinessCrossing checks document budget, retry and refresh boundaries
+// at the pass's single reading, without waiting out a stale remainder.
 func TestReadinessCrossing(t *testing.T) {
 	const remainder = 4 * time.Second
 
 	for _, kind := range []string{"budget", "backoff", "refresh", "peer_refresh"} {
-		for _, jumpRead := range []int32{2, 3, 4} {
+		for _, jumpRead := range []int32{1} {
 			t.Run(fmt.Sprintf("%s/read_%d", kind, jumpRead), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					v := &virtualClock{}
