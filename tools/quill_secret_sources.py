@@ -127,6 +127,7 @@ PROVIDER_KEY_ALIASES: dict[str, str] = {
     "LYCEUM_API_KEY": "trustedrouter-lyceum-api-key",
     "BEDROCK_API_KEY": "trustedrouter-bedrock-api-key",
     "ELEVEN_LABS_API_KEY": "trustedrouter-elevenlabs-api-key",
+    "FISH_AUDIO_API_KEY": "trustedrouter-fish-audio-api-key",
     "GREENFERENCE_API_KEY": "trustedrouter-greenference-api-key",
     "HIXTUBE_API_KEY": "trustedrouter-hixtube-api-key",
     "MUNA_API_KEY": "trustedrouter-muna-api-key",

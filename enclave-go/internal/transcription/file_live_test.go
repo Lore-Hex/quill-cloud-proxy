@@ -1,0 +1,46 @@
+//go:build transcription_qualification
+
+package transcription
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+)
+
+// Run explicitly with the synthetic "blue bicycle ... red mailbox" PCM WAV.
+// No transcript, audio or credential is written to test output.
+func TestQualifiedFileProvidersLive(t *testing.T) {
+	wav, err := os.ReadFile(os.Getenv("TR_SYNTHETIC_ASR_WAV"))
+	if err != nil {
+		t.Fatal("synthetic qualification recording unavailable")
+	}
+	keys := map[string]string{"fish-audio": os.Getenv("FISH_AUDIO_API_KEY"), "meta": os.Getenv("META_API_KEY"), "grok": os.Getenv("GROK_API_KEY"), "google-ai-studio": os.Getenv("GEMINI_API_KEY")}
+	c := New(http.DefaultClient, keys, nil)
+	for _, mid := range []string{"fish-audio/transcribe-1-pro", "fish-audio/transcribe-2-pro", "meta/muse-voice-transcribe-1.0", "x-ai/grok-stt-2.0", "google/gemini-3.5-transcribe"} {
+		t.Run(mid, func(t *testing.T) {
+			req := &Request{Model: mid, Audio: wav, AudioFormat: "wav", Format: "json"}
+			if err := Measure(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.Transcribe(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, _ := out["text"].(string)
+			for _, word := range []string{"bicycle", "mailbox"} {
+				if !strings.Contains(strings.ToLower(text), word) {
+					t.Fatal("synthetic transcript mismatch")
+				}
+			}
+			if Models[mid].TokenBilled() {
+				usage, err := TakeTokenUsage(out)
+				if err != nil || usage.Input <= 0 || usage.Output <= 0 {
+					t.Fatal("missing exact billed tokens")
+				}
+			}
+		})
+	}
+}

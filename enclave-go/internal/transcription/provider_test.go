@@ -60,6 +60,14 @@ func TestProviderContracts(t *testing.T) {
 					if spec.URL != "https://api.elevenlabs.io/v1/speech-to-text" || fields["model_id"] != spec.Upstream || len(fields) != 2 || fields["file"] != "audio-bytes" {
 						t.Fatal("wrong Scribe model, destination or paid add-on")
 					}
+				} else if spec.Provider == "meta" {
+					if !strings.Contains(fields["request"], spec.Upstream) || fields["audio"] != "audio-bytes" || len(fields) != 2 {
+						t.Fatal("wrong Meta request or audio")
+					}
+				} else if spec.Provider == "fish-audio" {
+					if r.Header.Get("model") != spec.Upstream || fields["diarize"] != "false" || fields["audio"] != "audio-bytes" || len(fields) != 2 {
+						t.Fatal("wrong Fish Audio model, audio field or options")
+					}
 				} else if fields["model"] != spec.Upstream || fields["file"] != "audio-bytes" {
 					t.Fatal("lost audio or native model")
 				}
@@ -70,6 +78,10 @@ func TestProviderContracts(t *testing.T) {
 					if fields["timestamp_granularities"] != "segment" || fields["response_format"] != "" {
 						t.Fatal(fields)
 					}
+				} else if spec.reportsDuration() {
+					if len(fields) != 2 || fields["response_format"] != "" {
+						t.Fatal("unexpected upstream option")
+					}
 				} else if spec.Provider == "deepinfra" || spec.Provider == "elevenlabs" {
 					// The exact one-field native request was checked above.
 				} else if spec.JSONOnly() {
@@ -79,7 +91,7 @@ func TestProviderContracts(t *testing.T) {
 				} else if fields["timestamp_granularities[]"] != "segment" || fields["response_format"] != "verbose_json" {
 					t.Fatal(fields)
 				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"text":"Paris","segments":[],"private_echo":"secret","usage":{"type":"duration","seconds":1}}`)), Header: http.Header{}}, nil
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"text":"Paris","duration":1,"transcript":"Paris","audioDurationMs":1000,"segments":[],"private_echo":"secret","usage":{"type":"duration","seconds":1}}`)), Header: http.Header{}}, nil
 			})}
 			verified := func() (*http.Client, error) { attestations++; return client, nil }
 			c := New(client, map[string]string{spec.Provider: "private-key"}, verified).WithPrivatemodeAttestation(verified)

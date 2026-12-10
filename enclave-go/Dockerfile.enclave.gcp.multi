@@ -157,6 +157,7 @@ ENV QUILL_DEEPSEEK_SECRET=trustedrouter-deepseek-api-key
 ENV QUILL_DEVICE_KEYS_SECRET=quill-device-keys
 ENV QUILL_DIGITALOCEAN_SECRET=trustedrouter-digitalocean-api-key
 ENV QUILL_ELEVENLABS_SECRET=trustedrouter-elevenlabs-api-key
+ENV QUILL_FISH_AUDIO_SECRET=trustedrouter-fish-audio-api-key
 ENV QUILL_ENGY_SECRET=trustedrouter-engy-api-key
 ENV QUILL_EXA_SECRET=trustedrouter-exa-api-key
 ENV QUILL_FAL_SECRET=trustedrouter-fal-api-key

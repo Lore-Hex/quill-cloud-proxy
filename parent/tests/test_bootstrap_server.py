@@ -363,6 +363,7 @@ def test_build_payload_iterates_all_known_providers() -> None:
         "lyceum",
         "amazon-bedrock",
         "elevenlabs",
+        "fish-audio",
         "greenference",
         "hixtube",
         "muna",

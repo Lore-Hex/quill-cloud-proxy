@@ -216,8 +216,8 @@ func TestSecretBindingsAssignDistinctFields(t *testing.T) {
 // TestSealerBindingTableMatchesSecretBindings enforce the other two corners of
 // that triangle.
 func TestSecretBindingsTableIsWellFormed(t *testing.T) {
-	if len(secretBindings) != 127 {
-		t.Errorf("secretBindings has %d entries, want 127", len(secretBindings))
+	if len(secretBindings) != 128 {
+		t.Errorf("secretBindings has %d entries, want 128", len(secretBindings))
 	}
 	providers := 0
 	envs := map[string]string{}
@@ -235,8 +235,8 @@ func TestSecretBindingsTableIsWellFormed(t *testing.T) {
 			envs[env] = binding.label
 		}
 	}
-	if providers != 115 {
-		t.Errorf("%d provider bindings, want 115 — the 'at least one provider' guard counts these", providers)
+	if providers != 116 {
+		t.Errorf("%d provider bindings, want 116 — the 'at least one provider' guard counts these", providers)
 	}
 	if envs["QUILL_NIMBLEWAY_SECRET"] != "nimbleway key" {
 		t.Error("Nimbleway secret binding is missing or mislabeled")

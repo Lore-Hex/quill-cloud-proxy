@@ -23,6 +23,11 @@ const MaxOutputTokens = 4096
 type Spec struct{ Provider, Upstream, URL string }
 
 var Models = map[string]Spec{
+	"google/gemini-3.5-transcribe":                        {"google-ai-studio", "gemini-3.5-transcribe", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent"},
+	"meta/muse-voice-transcribe-1.0":                      {"meta", "muse-voice-transcribe-1.0", "https://api.meta.ai/v1/asr/transcribe"},
+	"fish-audio/transcribe-1-pro":                         {"fish-audio", "transcribe-1-pro", "https://api.fish.audio/v1/asr"},
+	"fish-audio/transcribe-2-pro":                         {"fish-audio", "transcribe-2-pro", "https://api.fish.audio/v1/asr"},
+	"x-ai/grok-stt-2.0":                                   {"grok", "grok-voice-transcribe-2.0", "https://api.x.ai/v1/stt"},
 	"elevenlabs/scribe-v2":                                {"elevenlabs", "scribe_v2", "https://api.elevenlabs.io/v1/speech-to-text"},
 	"elevenlabs/scribe-v2-medical":                        {"elevenlabs", "scribe_v2_medical", "https://api.elevenlabs.io/v1/speech-to-text"},
 	"nvidia/parakeet-tdt-0.6b-v3":                         {"together", "nvidia/parakeet-tdt-0.6b-v3", "https://api.together.xyz/v1/audio/transcriptions"},
@@ -43,7 +48,9 @@ var Models = map[string]Spec{
 
 func (s Spec) Confidential() bool { return s.Provider == "tinfoil" || s.Provider == "privatemode" }
 
-func (s Spec) TokenBilled() bool { return s.Provider == "tinfoil" && s.Upstream == "voxtral-small-24b" }
+func (s Spec) TokenBilled() bool {
+	return s.Provider == "google-ai-studio" || (s.Provider == "tinfoil" && s.Upstream == "voxtral-small-24b")
+}
 
 func (s Spec) JSONOnly() bool {
 	return s.Provider == "deepinfra" || s.basicBatch() || s.TokenBilled() || (s.Provider == "privatemode" && s.Upstream == "voxtral-mini-3b")
@@ -54,7 +61,11 @@ func (s Spec) UsesProviderSeconds() bool {
 }
 
 func (s Spec) basicBatch() bool {
-	return s.Provider == "elevenlabs" || s.Provider == "together" || s.UsesProviderSeconds()
+	return s.Provider == "elevenlabs" || s.Provider == "together" || s.Provider == "google-ai-studio" || s.UsesProviderSeconds() || s.reportsDuration()
+}
+
+func (s Spec) reportsDuration() bool {
+	return s.Provider == "fish-audio" || s.Provider == "grok" || s.Provider == "meta"
 }
 
 func (r *Request) WholeSeconds() int { return (r.DurationMS + 999) / 1000 }

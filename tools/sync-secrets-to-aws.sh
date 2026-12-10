@@ -188,6 +188,7 @@ SECRETS=(
   trustedrouter-lyceum-api-key
   trustedrouter-bedrock-api-key
   trustedrouter-elevenlabs-api-key
+  trustedrouter-fish-audio-api-key
   trustedrouter-greenference-api-key
   trustedrouter-hixtube-api-key
   trustedrouter-muna-api-key

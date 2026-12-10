@@ -120,6 +120,7 @@ REGOLO_SECRET="${REGOLO_SECRET:-trustedrouter-regolo-api-key}"
 LYCEUM_SECRET="${LYCEUM_SECRET:-trustedrouter-lyceum-api-key}"
 BEDROCK_SECRET="${BEDROCK_SECRET:-trustedrouter-bedrock-api-key}"
 ELEVENLABS_SECRET="${ELEVENLABS_SECRET:-trustedrouter-elevenlabs-api-key}"
+FISH_AUDIO_SECRET="${FISH_AUDIO_SECRET:-trustedrouter-fish-audio-api-key}"
 GREENFERENCE_SECRET="${GREENFERENCE_SECRET:-trustedrouter-greenference-api-key}"
 HIXTUBE_SECRET="${HIXTUBE_SECRET:-trustedrouter-hixtube-api-key}"
 MUNA_SECRET="${MUNA_SECRET:-trustedrouter-muna-api-key}"
@@ -309,6 +310,7 @@ for secret in \
   "$LYCEUM_SECRET" \
   "$BEDROCK_SECRET" \
   "$ELEVENLABS_SECRET" \
+  "$FISH_AUDIO_SECRET" \
   "$GREENFERENCE_SECRET" \
   "$HIXTUBE_SECRET" \
   "$MUNA_SECRET" \

@@ -311,6 +311,8 @@ func main() {
 	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient)
 	transcriptionProviderGateway = transcription.New(llm.NewProviderHTTPClient(), map[string]string{
 		"together": boot.TogetherAPIKey, "elevenlabs": boot.ProviderAPIKeys["elevenlabs"],
+		"fish-audio": boot.ProviderAPIKeys["fish-audio"], "grok": boot.GrokAPIKey,
+		"google-ai-studio": boot.GeminiAPIKey, "meta": boot.ProviderAPIKeys["meta"],
 		"deepinfra": boot.DeepInfraAPIKey,
 		"openai":    boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
 		"privatemode": boot.ProviderAPIKeys["privatemode"],
