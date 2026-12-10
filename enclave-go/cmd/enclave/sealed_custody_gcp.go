@@ -47,6 +47,7 @@ func startSealedCustodyWithMode(
 	if mode != "dark" {
 		return nil
 	}
+	sealedCustodyStartError = ""
 	if logf == nil {
 		logf = func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -54,12 +55,14 @@ func startSealedCustodyWithMode(
 	}
 	defer func() {
 		if recover() != nil {
+			sealedCustodyStartError = "start_panic"
 			logf("custody.error op=start_panic")
 			mgr = nil
 		}
 	}()
 	config, ok := productionBatchConfig()
 	if !ok || config.Bucket == "" || config.WIFProvider == "" {
+		sealedCustodyStartError = "config"
 		logf("custody.error op=config")
 		return nil
 	}
@@ -71,6 +74,7 @@ func startSealedCustodyWithMode(
 		identity, err = byokcache.NewConfidentialSpaceTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
 	}
 	if err != nil {
+		sealedCustodyStartError = "token_source"
 		logf("custody.error op=token_source")
 		return nil
 	}
@@ -81,6 +85,7 @@ func startSealedCustodyWithMode(
 		store, err = gcsdrop.New(config.Bucket, identity, nil)
 	}
 	if err != nil {
+		sealedCustodyStartError = "drop_store"
 		logf("custody.error op=drop_store")
 		return nil
 	}
@@ -102,6 +107,7 @@ func startSealedCustodyWithMode(
 		Logf:       logf,
 	})
 	if err != nil {
+		sealedCustodyStartError = "new_manager"
 		logf("custody.error op=new_manager")
 		return nil
 	}

@@ -246,6 +246,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if res.panicked {
 				if !pending.logged {
 					pending.logged = true
+					m.counts.countOpError("mint_panic")
 					m.logf("custody.error op=mint_panic")
 					s.peerBackoff = nextBackoff(s.peerBackoff)
 					s.peerNextDue = mintEnd.Add(s.peerBackoff)
@@ -256,7 +257,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if res.err != nil {
 				if !pending.logged {
 					pending.logged = true
-					m.counts.addOpError("mint_peer")
+					m.counts.countOpError("mint_peer")
 					s.peerBackoff = nextBackoff(s.peerBackoff)
 					s.peerNextDue = mintEnd.Add(s.peerBackoff)
 				}
@@ -272,6 +273,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if res.panicked {
 				if !pending.logged {
 					pending.logged = true
+					m.counts.countOpError("mint_panic")
 					m.logf("custody.error op=mint_panic")
 					s.docBackoff = nextBackoff(s.docBackoff)
 					s.docRetryAfter = mintEnd.Add(s.docBackoff)
@@ -282,7 +284,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if res.err != nil {
 				if !pending.logged {
 					pending.logged = true
-					m.counts.addOpError("mint_document")
+					m.counts.countOpError("mint_document")
 					s.docBackoff = nextBackoff(s.docBackoff)
 					s.docRetryAfter = mintEnd.Add(s.docBackoff)
 				}
@@ -301,6 +303,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			// content may change afterwards and is then replaced within the
 			// launcher budget.
 			freshDocBytes, freshErr := custody.BuildDocument(m.keyringRef, m.lists)
+			m.observeDocument(freshErr)
 			if errors.Is(freshErr, custody.ErrNothingToPublish) {
 				m.published.Store(nil)
 				s.docWithdrawAt = time.Time{}
@@ -311,7 +314,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if freshErr != nil {
 				if !pending.logged {
 					pending.logged = true
-					m.counts.addOpError("build_document")
+					m.counts.countOpError("build_document")
 				}
 				s.pendingResult = nil
 				return
@@ -320,7 +323,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if keyErr != nil {
 				if !pending.logged {
 					pending.logged = true
-					m.counts.addOpError("document_content")
+					m.counts.countOpError("document_content")
 				}
 				s.pendingResult = nil
 				return
@@ -339,7 +342,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if deadlineErr != nil {
 				if !pending.logged {
 					pending.logged = true
-					m.counts.addOpError("document_content")
+					m.counts.countOpError("document_content")
 				}
 				m.published.Store(nil)
 				s.docWithdrawAt = time.Time{}
@@ -370,7 +373,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			if envErr != nil {
 				if !pending.logged {
 					pending.logged = true
-					m.counts.addOpError("sealing_key_envelope")
+					m.counts.countOpError("sealing_key_envelope")
 				}
 				s.pendingResult = nil
 				return
@@ -428,6 +431,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		// flight. An empty keyring preserves failed-mint backoff and its retry
 		// deadline; only a completed non-error Mint resets them.
 		documentBytes, docErr := custody.BuildDocumentAt(m.keyringRef, m.lists, now)
+		m.observeDocument(docErr)
 		if errors.Is(docErr, custody.ErrNothingToPublish) {
 			m.published.Store(nil)
 			s.docWithdrawAt = time.Time{}
@@ -458,14 +462,14 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 					addWake(s.docCheckDue)
 
 				case docErr != nil:
-					m.counts.addOpError("build_document")
+					m.counts.countOpError("build_document")
 					s.docCheckDue = now.Add(docCheckInterval)
 					addWake(s.docCheckDue)
 
 				default:
 					contentKey, keyErr := documentContentKey(documentBytes)
 					if keyErr != nil {
-						m.counts.addOpError("document_content")
+						m.counts.countOpError("document_content")
 						s.docCheckDue = now.Add(docCheckInterval)
 						addWake(s.docCheckDue)
 						break
@@ -486,7 +490,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 					if wantMint && budgetReady && backoffReady {
 						binding, bindErr := custody.DocumentBinding(documentBytes)
 						if bindErr != nil {
-							m.counts.addOpError("document_binding")
+							m.counts.countOpError("document_binding")
 							s.docBackoff = nextBackoff(s.docBackoff)
 							s.docRetryAfter = now.Add(s.docBackoff)
 							s.docCheckDue = now.Add(docCheckInterval)
@@ -561,5 +565,15 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			case <-timer.C:
 			}
 		}
+	}
+}
+
+// observeDocument uses only the result of the snapshot already built by the
+// token loop. Other errors leave the last known epoch fact unchanged.
+func (m *Manager) observeDocument(err error) {
+	if err == nil {
+		m.hasEpoch.Store(true)
+	} else if errors.Is(err, custody.ErrNothingToPublish) {
+		m.hasEpoch.Store(false)
 	}
 }

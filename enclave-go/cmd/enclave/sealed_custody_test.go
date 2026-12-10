@@ -415,7 +415,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		}
 	})
 
-	t.Run("plain manager pointer assigned once in main before listener and one atomic load on route", func(t *testing.T) {
+	t.Run("plain manager pointer assigned once in main before listener and atomic snapshots on route", func(t *testing.T) {
 		// Pin every non-test reference to sealedCustodyManager across the module.
 		requireAuctionGrantReferences(t, []auctionGrantReference{
 			{name: "sealedCustodyManager", file: "cmd/enclave/main.go", function: "main"},
@@ -564,8 +564,8 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 				return true
 			})
 		}
-		if !slices.Equal(managerCalls, []string{"serveSealingKey:SealingKey"}) {
-			t.Fatalf("manager method calls in sealed_custody.go = %v, want [serveSealingKey:SealingKey]", managerCalls)
+		if !slices.Equal(managerCalls, []string{"serveSealingKey:SealingKey", "serveSealingKey:Status", "serveSealingKey:SealingKey"}) {
+			t.Fatalf("manager method calls in sealed_custody.go = %v, want [serveSealingKey:SealingKey serveSealingKey:Status serveSealingKey:SealingKey]", managerCalls)
 		}
 	})
 
@@ -917,8 +917,8 @@ var defaultCustodyPkgNames = map[string]bool{
 
 // checkSealedCustodyWiringFiles verifies two rules across the non-test
 // cmd/enclave/sealed_custody*.go files:
-//  1. The only package-level variable is sealedCustodyManager, declared without
-//     an initializer, and there is no func init.
+//  1. Only sealedCustodyManager and the string sealedCustodyStartError may be
+//     package variables, both without initializers, and there is no func init.
 //  2. No identifier of custody, cstoken, manager, gcsdrop, or trustfetch (or
 //     any alias importing them) is used outside a function body, except in type
 //     positions of declarations (a variable's or field's type, a type
@@ -1004,10 +1004,15 @@ func checkSealedCustodyWiringFiles(fset *token.FileSet, files []*ast.File) []cus
 							continue
 						}
 						for _, id := range vs.Names {
-							if id.Name != "sealedCustodyManager" {
+							if id.Name == "sealedCustodyStartError" {
+								typ, ok := vs.Type.(*ast.Ident)
+								if !ok || typ.Name != "string" {
+									violations = append(violations, custodyInitViolation{pos: fset.Position(id.Pos()), desc: "sealedCustodyStartError must be a plain string"})
+								}
+							} else if id.Name != "sealedCustodyManager" {
 								violations = append(violations, custodyInitViolation{
 									pos:  fset.Position(id.Pos()),
-									desc: fmt.Sprintf("disallowed package-level var %q (only sealedCustodyManager is allowed)", id.Name),
+									desc: fmt.Sprintf("disallowed package-level var %q (only sealedCustodyManager and sealedCustodyStartError are allowed)", id.Name),
 								})
 							}
 						}
@@ -1553,6 +1558,11 @@ func TestSealedCustodyDarkBehaviour(t *testing.T) {
 			afterResp, afterBody := readRawHTTPResponse(t, afterBuf.Bytes())
 			if afterResp.StatusCode != http.StatusOK {
 				t.Fatalf("status = %d, want 200", afterResp.StatusCode)
+			}
+			for _, header := range []string{sealingKeyStateHeader, sealingKeyErrorHeader} {
+				if afterResp.Header.Get(header) != "" {
+					t.Errorf("200 must not send %s", header)
+				}
 			}
 			if got := afterResp.Header.Get("Content-Type"); got != "application/json" {
 				t.Fatalf("Content-Type = %q, want application/json", got)

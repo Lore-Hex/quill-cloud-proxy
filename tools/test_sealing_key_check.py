@@ -5473,6 +5473,94 @@ class MonitorTests(unittest.TestCase):
             code = skc.main(argv, **kwargs)
         return code, out.getvalue(), err.getvalue()
 
+    def test_monitor_only_two_custody_headers(self) -> None:
+        self.assertEqual(skc.CUSTODY_HEADERS, {
+            "X-TR-Sealing-Key-State": "custody_state",
+            "X-TR-Sealing-Key-Error": "custody_error",
+        })
+        report = skc.monitor_instances(
+            host="example.test", ips=["203.0.113.1"],
+            custody_list=self.custody_list,
+            custody_list_integrated_time=self.integrated_time,
+            keys=self.keys, clock=FIXED_CLOCK,
+            fetcher=lambda ip, host: skc.FetchResponse(503, headers={
+                "X-TR-Sealing-Key-State": "no_list",
+                "X-TR-Sealing-Key-Error": "mint_peer",
+                "X-TR-Sealing-Key-List": "fetch_failed",
+                "X-TR-Sealing-Key-List-Refusal": "malformed",
+            }),
+        )
+        item = json.loads(skc.format_monitor_json(report))["instances"][0]
+        self.assertEqual(item["outcome"], "unavailable")
+        self.assertEqual(item["custody_state"], "no_list")
+        self.assertEqual(item["custody_error"], "mint_peer")
+        self.assertNotIn("custody_list", item)
+        self.assertEqual(skc.format_monitor_text(report).splitlines()[0],
+                         "203.0.113.1 unavailable custody_state=no_list custody_error=mint_peer")
+
+    def test_monitor_custody_status_headers(self) -> None:
+        for value in ("no_epoch", "mint_peer", "", "Bad", "a1", "bad-name", "bad\r\nextra", "é", "a" * 49, "a" * 48):
+            with self.subTest(value=value):
+                headers = {name.lower(): value for name in skc.CUSTODY_HEADERS}
+                report = skc.monitor_instances(
+                    host="example.test", ips=["203.0.113.1"],
+                    custody_list=self.custody_list,
+                    custody_list_integrated_time=self.integrated_time,
+                    keys=self.keys, clock=FIXED_CLOCK,
+                    fetcher=lambda ip, host: skc.FetchResponse(503, headers=headers),
+                )
+                self.assertEqual(report.instances[0].outcome, "unavailable")
+                text = skc.format_monitor_text(report)
+                item = json.loads(skc.format_monitor_json(report))["instances"][0]
+                valid = value in ("no_epoch", "mint_peer", "a" * 48)
+                for name in skc.CUSTODY_HEADERS.values():
+                    if valid:
+                        self.assertEqual(item[name], value)
+                        self.assertIn(f" {name}={value}", text)
+                    else:
+                        self.assertNotIn(name, item)
+                        self.assertNotIn(f" {name}=", text)
+
+    def test_monitor_custody_headers_only_on_503(self) -> None:
+        for status in (404, 302, 500, 200):
+            report = skc.monitor_instances(
+                host="example.test", ips=["203.0.113.1"],
+                custody_list=self.custody_list,
+                custody_list_integrated_time=self.integrated_time,
+                keys=self.keys, clock=FIXED_CLOCK,
+                fetcher=lambda ip, host: skc.FetchResponse(
+                    status, headers={name: "no_epoch" for name in skc.CUSTODY_HEADERS}
+                ),
+            )
+            item = json.loads(skc.format_monitor_json(report))["instances"][0]
+            for name in skc.CUSTODY_HEADERS.values():
+                self.assertNotIn(name, item)
+
+    def test_fetch_custody_status_headers(self) -> None:
+        class Response:
+            status = 503
+            def getheader(self, name, default=""):
+                return {"X-TR-Sealing-Key-State": "no_epoch"}.get(name, default)
+            def close(self):
+                pass
+
+        class Connection:
+            sock = None
+            def __init__(self, *args, **kwargs):
+                pass
+            def request(self, *args, **kwargs):
+                pass
+            def getresponse(self):
+                return Response()
+            def close(self):
+                pass
+
+        with patch.object(skc, "_PinnedHTTPSConnection", Connection):
+            response = skc.fetch_sealing_key("203.0.113.1", "example.test")
+        self.assertEqual(response.status, 503)
+        self.assertEqual(response.body, b"")
+        self.assertEqual(skc.custody_status_headers(response.headers), {"custody_state": "no_epoch"})
+
     def test_instances_that_agree_text_json_and_strict(self) -> None:
         doc = _make_document_bytes(
             custody_list_bytes=self.custody_list,

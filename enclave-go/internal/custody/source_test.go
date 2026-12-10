@@ -307,7 +307,7 @@ func TestSourceImports(t *testing.T) {
 		"crypto/aes", "crypto/cipher", "crypto/ecdh", "crypto/ed25519", "crypto/hkdf", "crypto/hmac",
 		"crypto/hpke", "crypto/sha256", "crypto/subtle",
 		"encoding/base64", "encoding/binary", "encoding/hex", "encoding/json",
-		"errors", "fmt", "io", "math", "reflect", "slices", "strconv", "strings", "sync", "time", "unicode/utf8",
+		"errors", "fmt", "io", "math", "reflect", "slices", "strconv", "strings", "sync", "sync/atomic", "time", "unicode/utf8",
 	}
 	seen := map[string]bool{}
 	for fileName, file := range packageSource(t) {
