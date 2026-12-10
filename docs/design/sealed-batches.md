@@ -1104,7 +1104,7 @@ The error header is recorded only during construction (`config`, `token_source`,
 `mint_peer`, `self_claims`, `new_list_state`, `new_keyring`, `new_handoff`,
 `verify_self_token`, `start_panic`). No drop object is processed in that phase.
 The states themselves show progress that an object written by another party can cause (a first list, a first key), and this is intended.
-After start no new error name is reported. All loop errors and list failures/refusals
+At successful start, a set-once atomic copy freezes the error header before any loop runs, so later history writes cannot change it; runtime tests enforce this boundary and the absence of pre-freeze drop access. All loop errors and list failures/refusals
 still count in minute summaries. These are separate atomic observations, which can
 straddle transitions; list/request progress survives restarts, epoch observation survives
 token-loop exit, and shutdown freezes observations. Success/summary draining does not

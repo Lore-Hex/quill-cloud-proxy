@@ -398,7 +398,7 @@ func TestSourceHistoryWriters(t *testing.T) {
 								writer = "recordStartError"
 							}
 							if writer != "" {
-								if method.Sel.Name == "Load" && fn.Name.Name == "Status" {
+								if method.Sel.Name == "Load" && (fn.Name.Name == "Status" || fn.Name.Name == "freezeStartError") {
 									allowed[field] = true
 								}
 								if method.Sel.Name == "Store" && fn.Name.Name == writer {
@@ -451,7 +451,7 @@ func TestSourceStatusOnlyLoadsAtomics(t *testing.T) {
 					return true
 				}
 				switch selectorPath(call.Fun) {
-				case "m.counts.lastOpError.Load",
+				case "m.counts.lastOpError.Load", "m.frozenStartError.Load",
 					"m.published.Load", "m.keyring.Load", "m.hasEpoch.Load",
 					"m.requestWritten.Load", "m.lists.HasAccepted":
 					if len(call.Args) != 0 {

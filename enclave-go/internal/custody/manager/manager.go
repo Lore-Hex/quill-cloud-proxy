@@ -142,6 +142,12 @@ type Manager struct {
 	// Aggregated rate-limited logging counters.
 	counts *summaryCounters
 
+	frozenStartError atomic.Value // string, installed once with CompareAndSwap(nil, ...).
+
+	// Constructor seams let package tests exercise otherwise unreachable failures.
+	newKeyring func(custody.KeyringOptions) (*custody.Keyring, error)
+	newHandoff func(custody.HandoffOptions) (*custody.Handoff, error)
+
 	// Per-loop persistent state (retained across panic restarts; each owned by
 	// its single loop goroutine).
 	tokensState  tokensLoopState
@@ -199,6 +205,8 @@ func New(options Options) (*Manager, error) {
 		ownReqs:        map[string]time.Time{},
 		counts:         newSummaryCounters(),
 		reqInState:     newRequestsInState(),
+		newKeyring:     custody.NewKeyring,
+		newHandoff:     custody.NewHandoff,
 	}, nil
 }
 
@@ -222,7 +230,17 @@ func (m *Manager) SealingKey() (string, bool) {
 // epoch then reports no_document. After Run stops these observations stay
 // frozen, rather than claiming to track expiry without a running token loop.
 func (m *Manager) Status() (state, lastError string) {
-	lastError, _ = m.counts.lastOpError.Load().(string)
+	if frozen, ok := m.frozenStartError.Load().(string); ok {
+		lastError = frozen
+	} else {
+		lastError, _ = m.counts.lastOpError.Load().(string)
+		// Load live history BEFORE rechecking the snapshot: a post-freeze live
+		// write cannot escape, because the later load must see the snapshot.
+		// A nil snapshot linearizes this observation before the freeze.
+		if frozen, ok := m.frozenStartError.Load().(string); ok {
+			lastError = frozen
+		}
+	}
 	switch {
 	case m.published.Load() != nil:
 		state = "ready"
@@ -238,6 +256,11 @@ func (m *Manager) Status() (state, lastError string) {
 		state = "no_epoch"
 	}
 	return
+}
+
+func (m *Manager) freezeStartError() {
+	lastError, _ := m.counts.lastOpError.Load().(string)
+	m.frozenStartError.CompareAndSwap(nil, lastError)
 }
 
 // AskPeers requests an out-of-band peer hand-off request soon (subject to the
@@ -317,6 +340,7 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 
 started:
+	m.freezeStartError()
 	if ctx.Err() != nil {
 		return
 	}
@@ -403,7 +427,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		return startRetry
 	}
 
-	keyring, err := custody.NewKeyring(custody.KeyringOptions{
+	keyring, err := m.newKeyring(custody.KeyringOptions{
 		Now:        now,
 		Rand:       randReader,
 		SelfDigest: digest,
@@ -416,7 +440,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		return startRetry
 	}
 
-	handoff, err := custody.NewHandoff(custody.HandoffOptions{
+	handoff, err := m.newHandoff(custody.HandoffOptions{
 		Identity:    identity,
 		Keyring:     keyring,
 		Lists:       lists,
