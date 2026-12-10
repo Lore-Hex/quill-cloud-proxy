@@ -168,7 +168,7 @@ def stage(template, digest, apply=False):
     if "autoscaler" not in group(NEW):
         gc("compute", "instance-groups", "managed", "set-autoscaling", NEW, "--region=" + REGION,
            "--min-num-replicas=2", "--max-num-replicas=8", "--target-cpu-utilization=0.6",
-           "--cool-down-period=480", "--scale-in-control=max-scaled-in-replicas=1,time-window=600s", "--mode=off")
+           "--cool-down-period=480", "--scale-in-control=max-scaled-in-replicas=1,time-window=600", "--mode=off")
     require(policy_matches(group(NEW), {"OFF"}), "candidate autoscaler must be suspended with the production policy")
     check_no_backend()
 
