@@ -73,7 +73,7 @@ func NewVertexVeoClient(projectID, location string, httpc *http.Client) *VertexV
 	if location == "" {
 		location = "us-central1"
 	}
-	return NewVertexVeoClientAt(projectID, location, "https://"+vertexHost(location), newMetadataTokenSource(httpc), httpc)
+	return NewVertexVeoClientAt(projectID, location, "https://"+vertexHost(location), NewMetadataTokenSource(httpc), httpc)
 }
 
 func NewVertexVeoClientAt(projectID, location, baseURL string, token TokenSource, httpc *http.Client) *VertexVeoClient {
@@ -98,7 +98,8 @@ func vertexHost(location string) string {
 	}
 }
 
-func newMetadataTokenSource(httpc *http.Client) TokenSource {
+// NewMetadataTokenSource obtains short-lived GCP workload credentials from the fixed metadata endpoint.
+func NewMetadataTokenSource(httpc *http.Client) TokenSource {
 	var (
 		mu     sync.Mutex
 		token  string

@@ -23,6 +23,7 @@ const MaxOutputTokens = 4096
 type Spec struct{ Provider, Upstream, URL string }
 
 var Models = map[string]Spec{
+	"google/chirp-3":                                      {"google-cloud-speech", "chirp_3", "https://us-speech.googleapis.com/v2/projects/quill-cloud-proxy/locations/us/recognizers/_:recognize"},
 	"google/gemini-3.5-transcribe":                        {"google-ai-studio", "gemini-3.5-transcribe", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent"},
 	"meta/muse-voice-transcribe-1.0":                      {"meta", "muse-voice-transcribe-1.0", "https://api.meta.ai/v1/asr/transcribe"},
 	"fish-audio/transcribe-1-pro":                         {"fish-audio", "transcribe-1-pro", "https://api.fish.audio/v1/asr"},
@@ -61,7 +62,7 @@ func (s Spec) UsesProviderSeconds() bool {
 }
 
 func (s Spec) basicBatch() bool {
-	return s.Provider == "elevenlabs" || s.Provider == "together" || s.Provider == "google-ai-studio" || s.UsesProviderSeconds() || s.reportsDuration()
+	return s.Provider == "elevenlabs" || s.Provider == "together" || s.Provider == "google-ai-studio" || s.Provider == "google-cloud-speech" || s.UsesProviderSeconds() || s.reportsDuration()
 }
 
 func (s Spec) reportsDuration() bool {

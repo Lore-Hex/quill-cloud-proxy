@@ -54,6 +54,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/transcription"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/video"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/webfetch"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -309,7 +310,7 @@ func main() {
 		"azure":            boot.AzureAPIKey, "elevenlabs": boot.ProviderAPIKeys["elevenlabs"],
 		"tinfoil": boot.TinfoilAPIKey,
 	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient)
-	transcriptionProviderGateway = transcription.New(llm.NewProviderHTTPClient(), map[string]string{
+	fileTranscriber := transcription.New(llm.NewProviderHTTPClient(), map[string]string{
 		"together": boot.TogetherAPIKey, "elevenlabs": boot.ProviderAPIKeys["elevenlabs"],
 		"fish-audio": boot.ProviderAPIKeys["fish-audio"], "grok": boot.GrokAPIKey,
 		"google-ai-studio": boot.GeminiAPIKey, "meta": boot.ProviderAPIKeys["meta"],
@@ -317,6 +318,12 @@ func main() {
 		"openai":    boot.OpenAIAPIKey, "mistral": boot.MistralAPIKey, "tinfoil": boot.TinfoilAPIKey,
 		"privatemode": boot.ProviderAPIKeys["privatemode"],
 	}, llm.TinfoilAttestedHTTPClient).WithPrivatemodeAttestation(llm.PrivatemodeAttestedHTTPClient)
+	if vertexVideoProject() == "quill-cloud-proxy" {
+		fileTranscriber.WithChirpToken(video.NewMetadataTokenSource(&http.Client{
+			Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}))
+	}
+	transcriptionProviderGateway = fileTranscriber
 	trGateway := trustedrouter.NewFromBootstrap(boot)
 	trGateway.EnableOpenAISafetyIdentifiers()
 	trGateway.ConfigureAuctionGrants(auctionGrantsEnabled)
