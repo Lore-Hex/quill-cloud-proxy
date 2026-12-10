@@ -44,3 +44,32 @@ func TestQualifiedFileProvidersLive(t *testing.T) {
 		})
 	}
 }
+
+func TestQualifiedChirpLive(t *testing.T) {
+	wav, err := os.ReadFile(os.Getenv("TR_SYNTHETIC_ASR_WAV"))
+	if err != nil {
+		t.Fatal("synthetic qualification recording unavailable")
+	}
+	ctx := context.Background()
+	req := &Request{Model: "google/chirp-3", Audio: wav, Format: "json", AudioFormat: "wav"}
+	if err := Measure(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "us-speech.googleapis.com" {
+			t.Fatal("unexpected recognition host")
+		}
+		// A user OAuth token needs an explicit quota project; production uses its workload identity.
+		r.Header.Set("x-goog-user-project", "quill-cloud-proxy")
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	c := New(client, nil, nil).WithChirpToken(func(context.Context) (string, error) { return os.Getenv("TR_TEST_SPEECH_OAUTH_TOKEN"), nil })
+	out, err := c.Transcribe(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transcript, _ := out["text"].(string)
+	if !strings.Contains(strings.ToLower(transcript), "bicycle") || !strings.Contains(strings.ToLower(transcript), "mailbox") || req.WholeSeconds() != 3 {
+		t.Fatal("synthetic transcript or exact duration mismatch")
+	}
+}
