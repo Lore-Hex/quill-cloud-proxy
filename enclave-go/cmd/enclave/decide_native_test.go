@@ -631,6 +631,7 @@ func TestGooglePinnedDecision(t *testing.T) {
 
 func TestManagedDecisionPins(t *testing.T) {
 	for _, tc := range []struct{ model, host, native string }{
+		{"microsoft/microsoft-decision-1.1", "azure", "tr-decision-1-1"},
 		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max"},
 		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance"},
 		{"upstage/solar-decide", "upstage", "solar-decide"},
