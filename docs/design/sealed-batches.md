@@ -897,10 +897,14 @@ up to 15 seconds, and the anonymous `/attestation` route shares that queue.
   an enabled arrival tries one of five reservations without waiting. If none
   is available it refuses at once, with the same queue-full log and error.
   A reservation holder may wait for the mutex, then tries admission without
-  waiting and returns its reservation on success or refusal. An arrival can
-  therefore be refused while a public place is free: reservation holders fill
-  those places. For a burst with no departures, the admitted count is unchanged;
-  only which simultaneous arrivals get a place can differ. Refused calls never
+  waiting and returns its reservation, after the mutex is released, on success
+  or refusal. An arrival can therefore be refused while a public place is free:
+  while holders of reservations are on their way to the free places, and also
+  while reservations of earlier arrivals that were themselves refused have not
+  been returned yet. A burst that starts with no reservation outstanding and
+  sees no departure admits as many as it would have without reservations; only
+  which of the simultaneous arrivals get a place can differ. How long a paused
+  holder keeps its reservation is not bounded. Refused calls never
   register. Only the five admitted callers can enter the registry; a custody
   sequence number and a check for pending registrations cover the gap between
   admission and registration. An eligibility check cannot pass between an

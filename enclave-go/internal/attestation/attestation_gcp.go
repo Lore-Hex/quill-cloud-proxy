@@ -116,10 +116,14 @@ const launcherQueueWait = 15 * time.Second
 // one, custody waits until all public callers charged for an earlier custody
 // mint have started or left. Before taking mu, an enabled arrival tries one
 // of five reservations without waiting; if none is available it refuses at once
-// with the queue-full result. This can refuse an arrival while a place is free:
-// the reservation holders fill the free places. For a burst with no departures,
-// the admitted count is unchanged; only which simultaneous arrivals get places
-// can differ. Reservations are returned after reading/admission, on either result.
+// with the queue-full result. A reservation is returned after the mutex is
+// released, on either result. This can refuse an arrival while a place is free:
+// while holders of reservations are on their way to the free places, and also
+// while reservations of earlier arrivals that were themselves refused have not
+// been returned yet. A burst that starts with no reservation outstanding and
+// sees no departure admits as many as it would have without reservations; only
+// which of the simultaneous arrivals get the places can differ. How long a
+// holder that the scheduler pauses keeps its reservation is not bounded.
 // The five admission places and time limits stay unchanged. With custody off,
 // mint bypasses all fairness bookkeeping. There is no custody service-time
 // guarantee under continuing public traffic: its context can expire. The manager
