@@ -296,6 +296,10 @@ class RolloutSafetyTests(unittest.TestCase):
                              "TRUST_URL": record.as_uri()}, check=False)
                     self.assertEqual(completed.returncode, 97 if accepted else 1, completed.stderr)
                     self.assertEqual("reached-docker" in completed.stderr, accepted)
+                    if not accepted:
+                        valid = len(commit) >= 7 and "*" not in commit
+                        self.assertIn("but the release was built from" if valid
+                                      else "not a 7-40 character commit hash", completed.stderr)
 
     def test_shared_deploy_lock_queues_without_evicting_pending_releases(self) -> None:
         import yaml
