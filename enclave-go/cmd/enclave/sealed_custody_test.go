@@ -34,96 +34,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-// The requests that the off test and the dark test put on the wire: three
-// hostname tiers, and three credential states.
-var (
-	sealedCustodyWireHosts = []struct {
-		name string
-		host string
-	}{
-		{"api", "api.trustedrouter.com"},
-		{"confidential", "api.confidential.trustedrouter.com"},
-		{"trusted", "api.trusted.trustedrouter.com"},
-	}
-	sealedCustodyWireBearers = []struct {
-		name   string
-		header string
-	}{
-		{"no_bearer", ""},
-		{"valid_bearer", "Authorization: Bearer test-valid-bearer\r\n"},
-		{"invalid_bearer", "Authorization: Bearer wrong-bearer\r\n"},
-	}
-	sealedCustodyOffWireMethods = []string{"GET", "HEAD", "POST", "OPTIONS"}
-)
-
-// sealedCustodyOffIsOffSubtests is how many subtests TestSealedCustodyOffIsOff
-// has: one for each host, method and credential state, and the one about
-// startSealedCustody. TestSealedCustodyOffBuild requires that many to have
-// passed where the switch is "off".
-var sealedCustodyOffIsOffSubtests = len(sealedCustodyWireHosts)*len(sealedCustodyOffWireMethods)*len(sealedCustodyWireBearers) + 1
-
-// sealedCustodyWireRegistry is a registry that knows the one bearer the
-// "valid_bearer" state sends.
-func sealedCustodyWireRegistry() *auth.Registry {
-	validBearerSum := sha256.Sum256([]byte("test-valid-bearer"))
-	return auth.New([]types.DeviceConfig{{KeyHash: hex.EncodeToString(validBearerSum[:]), DeviceID: "dev-test"}})
-}
-
-// sealedCustodyWireBytes serves one request through serveOne, with a local
-// registry and no control-plane client, and returns every byte written to the
-// connection.
-func sealedCustodyWireBytes(t *testing.T, reg *auth.Registry, host, method, path, authHeader string) []byte {
-	t.Helper()
-	body := ""
-	headers := "Host: " + host + "\r\n" + authHeader
-	if method == "POST" {
-		body = "{}"
-		headers += fmt.Sprintf("Content-Length: %d\r\n", len(body))
-	}
-	raw := fmt.Sprintf("%s %s HTTP/1.1\r\n%s\r\n%s", method, path, headers, body)
-	conn := newScriptedConn(raw, nil)
-	serveOne(context.Background(), conn, reg, nil, nil, nil, nil, nil)
-	out := bytes.Clone(conn.writes.Bytes())
-	if len(out) == 0 {
-		t.Fatalf("empty response for %s %s %s", host, method, path)
-	}
-	return out
-}
-
-// sealedCustodyNormalizeWire replaces only the exact named header lines whose
-// values vary between any two identical requests (Date, Request-Id,
-// X-Request-Id), leaving the status line, all other headers, header order,
-// line endings, and body bytes untouched.
-func sealedCustodyNormalizeWire(raw []byte) []byte {
-	sep := []byte("\r\n\r\n")
-	head, body, found := bytes.Cut(raw, sep)
-	if !found {
-		return raw
-	}
-	lines := bytes.Split(head, []byte("\r\n"))
-	for i := 1; i < len(lines); i++ {
-		colon := bytes.IndexByte(lines[i], ':')
-		if colon <= 0 {
-			continue
-		}
-		name := strings.ToLower(string(lines[i][:colon]))
-		switch name {
-		case "date", "request-id", "x-request-id":
-			lines[i] = append(bytes.Clone(lines[i][:colon]), []byte(": <normalized>")...)
-		}
-	}
-	out := bytes.Join(lines, []byte("\r\n"))
-	out = append(out, sep...)
-	out = append(out, body...)
-	return out
-}
-
 // Test 1: Off is off.
-//
-// The compiled switch of this tree is "dark", so as this tree is built this
-// test has nothing to run on and skips. TestSealedCustodyOffBuild builds it
-// with the switch at "off" and runs it, and fails unless it ran then, with
-// every one of its subtests, and passed.
 //
 // What this test covers: with sealedCustodyMode == "off", across all three
 // hostname tiers (api, confidential, trusted), four methods (GET, HEAD, POST,
@@ -141,26 +52,81 @@ func sealedCustodyNormalizeWire(raw []byte) []byte {
 // tests below and the built-binary symbol test.
 func TestSealedCustodyOffIsOff(t *testing.T) {
 	if sealedCustodyMode != "off" {
-		t.Skipf("sealedCustodyMode = %q: the off state is tested in a build of this tree whose switch reads \"off\" (TestSealedCustodyOffBuild)", sealedCustodyMode)
+		t.Fatalf("sealedCustodyMode = %q, want \"off\"", sealedCustodyMode)
 	}
-
-	// TestSealedCustodyOffBuild reads this line: the off state is served
-	// under the race detector exactly when that test is run under it.
-	t.Log(sealedCustodyRaceLine(sealedCustodyRaceBuild))
 
 	prevMgr := sealedCustodyManager
 	sealedCustodyManager = nil
 	t.Cleanup(func() { sealedCustodyManager = prevMgr })
 
-	reg := sealedCustodyWireRegistry()
-	runRequestWireBytes := func(host, method, path, authHeader string) []byte {
-		return sealedCustodyWireBytes(t, reg, host, method, path, authHeader)
+	validBearerSum := sha256.Sum256([]byte("test-valid-bearer"))
+	reg := auth.New([]types.DeviceConfig{{KeyHash: hex.EncodeToString(validBearerSum[:]), DeviceID: "dev-test"}})
+	hosts := []struct {
+		name string
+		host string
+	}{
+		{"api", "api.trustedrouter.com"},
+		{"confidential", "api.confidential.trustedrouter.com"},
+		{"trusted", "api.trusted.trustedrouter.com"},
 	}
-	normalizePerRequestWireFields := sealedCustodyNormalizeWire
+	methods := []string{"GET", "HEAD", "POST", "OPTIONS"}
+	bearers := []struct {
+		name   string
+		header string
+	}{
+		{"no_bearer", ""},
+		{"valid_bearer", "Authorization: Bearer test-valid-bearer\r\n"},
+		{"invalid_bearer", "Authorization: Bearer wrong-bearer\r\n"},
+	}
 
-	for _, h := range sealedCustodyWireHosts {
-		for _, method := range sealedCustodyOffWireMethods {
-			for _, b := range sealedCustodyWireBearers {
+	runRequestWireBytes := func(host, method, path, authHeader string) []byte {
+		body := ""
+		headers := "Host: " + host + "\r\n" + authHeader
+		if method == "POST" {
+			body = "{}"
+			headers += fmt.Sprintf("Content-Length: %d\r\n", len(body))
+		}
+		raw := fmt.Sprintf("%s %s HTTP/1.1\r\n%s\r\n%s", method, path, headers, body)
+		conn := newScriptedConn(raw, nil)
+		serveOne(context.Background(), conn, reg, nil, nil, nil, nil, nil)
+		out := bytes.Clone(conn.writes.Bytes())
+		if len(out) == 0 {
+			t.Fatalf("empty response for %s %s %s", host, method, path)
+		}
+		return out
+	}
+
+	// normalizePerRequestWireFields replaces only the exact named header lines
+	// whose values vary between any two identical requests (Date, Request-Id,
+	// X-Request-Id), leaving the status line, all other headers, header order,
+	// line endings, and body bytes untouched.
+	normalizePerRequestWireFields := func(raw []byte) []byte {
+		sep := []byte("\r\n\r\n")
+		head, body, found := bytes.Cut(raw, sep)
+		if !found {
+			return raw
+		}
+		lines := bytes.Split(head, []byte("\r\n"))
+		for i := 1; i < len(lines); i++ {
+			colon := bytes.IndexByte(lines[i], ':')
+			if colon <= 0 {
+				continue
+			}
+			name := strings.ToLower(string(lines[i][:colon]))
+			switch name {
+			case "date", "request-id", "x-request-id":
+				lines[i] = append(bytes.Clone(lines[i][:colon]), []byte(": <normalized>")...)
+			}
+		}
+		out := bytes.Join(lines, []byte("\r\n"))
+		out = append(out, sep...)
+		out = append(out, body...)
+		return out
+	}
+
+	for _, h := range hosts {
+		for _, method := range methods {
+			for _, b := range bearers {
 				name := fmt.Sprintf("%s/%s/%s", h.name, method, b.name)
 				t.Run(name, func(t *testing.T) {
 					gotWire := normalizePerRequestWireFields(runRequestWireBytes(h.host, method, "/sealing-key", b.header))
@@ -192,111 +158,11 @@ func TestSealedCustodyOffIsOff(t *testing.T) {
 	})
 }
 
-// Test 1b: Dark on the wire.
-//
-// What this test covers: with sealedCustodyMode == "dark" and no manager,
-// which is the state of a GCP instance whose manager has no attested answer
-// yet and of every instance of a build without custody, across the three
-// hostname tiers and the three credential states: GET /sealing-key answers 503
-// "sealing key not ready" with Retry-After: 30 and the public CORS header, in
-// the same bytes whatever the credentials; OPTIONS /sealing-key is answered
-// exactly as OPTIONS /attestation is on that host; and HEAD and POST are
-// answered exactly as an unknown route is.
-//
-// What this test does not cover: the answer of a manager that holds an epoch
-// (TestSealedCustodyDarkBehaviour, through the route's own function), TLS, and
-// anything of the manager itself.
-func TestSealedCustodyDarkOnTheWire(t *testing.T) {
-	if sealedCustodyMode != "dark" {
-		t.Fatalf("sealedCustodyMode = %q, want \"dark\"", sealedCustodyMode)
-	}
-
-	prevMgr := sealedCustodyManager
-	sealedCustodyManager = nil
-	t.Cleanup(func() { sealedCustodyManager = prevMgr })
-
-	reg := sealedCustodyWireRegistry()
-	wire := func(host, method, path, authHeader string) []byte {
-		return sealedCustodyNormalizeWire(sealedCustodyWireBytes(t, reg, host, method, path, authHeader))
-	}
-
-	for _, h := range sealedCustodyWireHosts {
-		// The 503 writes its two extra headers from a map, so their order on
-		// the wire varies from one answer to the next: the answers of the
-		// three credential states are compared as status, header set and
-		// body, not byte for byte.
-		var first string
-		for _, b := range sealedCustodyWireBearers {
-			t.Run(h.name+"/GET/"+b.name, func(t *testing.T) {
-				raw := sealedCustodyWireBytes(t, reg, h.host, "GET", "/sealing-key", b.header)
-				resp, body := readRawHTTPResponse(t, raw)
-				if resp.StatusCode != http.StatusServiceUnavailable {
-					t.Fatalf("status = %d, want 503; response %q", resp.StatusCode, raw)
-				}
-				if got := resp.Header.Get("Retry-After"); got != "30" {
-					t.Errorf("Retry-After = %q, want 30", got)
-				}
-				if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
-					t.Errorf("Access-Control-Allow-Origin = %q, want *", got)
-				}
-				var answer struct {
-					Error struct {
-						Status  int    `json:"status"`
-						Message string `json:"message"`
-					} `json:"error"`
-				}
-				if err := json.Unmarshal(body, &answer); err != nil || answer.Error.Status != 503 || answer.Error.Message != "sealing key not ready" {
-					t.Errorf("body = %s (%v)", body, err)
-				}
-				// The route is anonymous: the credentials change nothing.
-				for _, perRequest := range []string{"Date", "Request-Id", "X-Request-Id"} {
-					resp.Header.Del(perRequest)
-				}
-				headers := make([]string, 0, len(resp.Header))
-				for name, values := range resp.Header {
-					headers = append(headers, name+": "+strings.Join(values, ","))
-				}
-				sort.Strings(headers)
-				answered := fmt.Sprintf("%d\n%s\n%s", resp.StatusCode, strings.Join(headers, "\n"), body)
-				if first == "" {
-					first = answered
-				} else if answered != first {
-					t.Errorf("the answer depends on the credentials:\n got %q\nwant %q", answered, first)
-				}
-			})
-			t.Run(h.name+"/OPTIONS/"+b.name, func(t *testing.T) {
-				got := wire(h.host, "OPTIONS", "/sealing-key", b.header)
-				want := wire(h.host, "OPTIONS", "/attestation", b.header)
-				if !bytes.Equal(got, want) {
-					t.Fatalf("OPTIONS /sealing-key is not answered as OPTIONS /attestation is:\n got %q\nwant %q", got, want)
-				}
-			})
-			for _, method := range []string{"HEAD", "POST"} {
-				t.Run(h.name+"/"+method+"/"+b.name, func(t *testing.T) {
-					got := wire(h.host, method, "/sealing-key", b.header)
-					want := wire(h.host, method, "/sealing-key-unknown-route", b.header)
-					if !bytes.Equal(got, want) {
-						t.Fatalf("%s /sealing-key is not answered as an unknown route is:\n got %q\nwant %q", method, got, want)
-					}
-				})
-			}
-		}
-	}
-
-	// On the public hostname the preflight is the public routes' own, not a
-	// refusal that happens to be the same for both paths.
-	resp, _ := readRawHTTPResponse(t, sealedCustodyWireBytes(t, reg, "api.trustedrouter.com", "OPTIONS", "/sealing-key", ""))
-	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("Access-Control-Allow-Origin") != "*" ||
-		resp.Header.Get("Access-Control-Allow-Methods") != "GET, OPTIONS" {
-		t.Errorf("OPTIONS /sealing-key on the public hostname: status %d, headers %v", resp.StatusCode, resp.Header)
-	}
-}
-
 // Test 2: Source tests pinning sealedCustodyMode, startSealedCustody call site,
 // absence of custody/sealing env vars, and single construction site of manager
 // and gcsdrop.
 func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
-	t.Run("sealedCustodyMode is one untyped string constant literal dark", func(t *testing.T) {
+	t.Run("sealedCustodyMode is one untyped string constant literal off", func(t *testing.T) {
 		fset := token.NewFileSet()
 		parsed, err := parser.ParseFile(fset, "sealed_custody_config.go", nil, parser.SkipObjectResolution)
 		if err != nil {
@@ -314,8 +180,8 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			t.Fatal("sealed_custody_config.go must declare untyped const sealedCustodyMode with one value")
 		}
 		lit, ok := spec.Values[0].(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING || lit.Value != `"dark"` {
-			t.Fatalf("sealedCustodyMode value = %v, want literal \"dark\"", spec.Values[0])
+		if !ok || lit.Kind != token.STRING || lit.Value != `"off"` {
+			t.Fatalf("sealedCustodyMode value = %v, want literal \"off\"", spec.Values[0])
 		}
 	})
 
