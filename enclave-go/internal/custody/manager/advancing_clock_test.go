@@ -8,6 +8,12 @@ import (
 	"time"
 )
 
+// firstWaitLimit is how long a test lets a loop run that it stops at the
+// loop's first wait. A loop reaches that wait in well under a millisecond;
+// the limit only ends a loop that never waits, and is long so that a host
+// that stalls for a moment does not end a healthy one before it gets there.
+const firstWaitLimit = 10 * time.Second
+
 // advancingClock moves even when no goroutine blocks, unlike synctest time.
 type advancingClock struct {
 	base  time.Time
@@ -65,12 +71,14 @@ func TestLoopsAdvancingClockFirstPass(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			clock := &advancingClock{base: time.Now()}
 			m, store, lists := schedulingManager(t, clock.Now)
-			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), firstWaitLimit)
 			defer cancel()
 			passes, waits := 0, 0
+			var waited time.Duration
 			m.testLoopPass = func(string) { passes++ }
 			m.testLoopWait = func(_ string, delay time.Duration) {
 				waits++
+				waited = delay
 				if delay < loopWaitFloor {
 					t.Errorf("wait = %v, below floor", delay)
 				}
@@ -105,6 +113,11 @@ func TestLoopsAdvancingClockFirstPass(t *testing.T) {
 				if len(minted) != 1 {
 					t.Error("due mint was not launched on first pass")
 				}
+				// A pass that starts a mint has no other wake of its own here.
+				// It still waits for its next document check, not the floor.
+				if waited != docCheckInterval {
+					t.Errorf("the pass that started a mint waited %v, want %v", waited, docCheckInterval)
+				}
 			case "cleanup":
 				gen := store.plant(prefixRequests+"retired.json", nil, time.Now(), 0)
 				m.enqueueDeletes([]pendingDelete{{name: prefixRequests + "retired.json", generation: gen}})
@@ -114,15 +127,23 @@ func TestLoopsAdvancingClockFirstPass(t *testing.T) {
 					t.Error("queued deletion did not run on first pass")
 				}
 			case "summary":
-				// The initial minute is elapsed at the first scheduling reading.
+				// Nothing is due before the first minute. The summary waits a
+				// whole interval whatever the clock says: here every reading
+				// is a minute later than the one before, and it still waits.
 				var reads int
 				m.now = func() time.Time { reads++; return clock.base.Add(time.Duration(reads) * summaryLogInterval) }
 				logs := &testLog{}
 				m.opts.Logf = logs.Logf
 				m.counts.addRequestPublished()
 				m.summaryLoop(ctx)
-				if logs.countPrefix("custody.request_published") != 1 {
-					t.Error("due summary did not run on first pass")
+				if logs.countPrefix("custody.request_published") != 0 {
+					t.Error("the summary ran before its first interval had passed")
+				}
+				if waited != summaryLogInterval {
+					t.Errorf("the summary waited %v, want %v", waited, summaryLogInterval)
+				}
+				if reads != 0 {
+					t.Errorf("the summary read the clock %d times, want none", reads)
 				}
 			}
 			wantPasses := 1
@@ -190,9 +211,70 @@ func TestLoopWaitFloor(t *testing.T) {
 		if time.Since(start) < loopWaitFloor {
 			t.Fatalf("delay %v did not wait for floor", delay)
 		}
+		// The start's retries and a loop's restart after a panic wait through
+		// waitTimer. Their delays are seconds and more today; the floor is
+		// there for the day one of them is computed and comes out at nothing.
+		start = time.Now()
+		if !waitTimer(context.Background(), delay) {
+			t.Fatal("wait canceled")
+		}
+		if time.Since(start) < loopWaitFloor {
+			t.Fatalf("waitTimer with delay %v did not wait for floor", delay)
+		}
 	}
 }
 
+// TestSchedulingJudgesEpochsAsTheKeyringDoes: the outgoing loop judges from
+// its pass's one reading whether an epoch is needed and whether rotation is
+// due. Those are the keyring's rules (NeedsEpoch, NeedsRotation), which read
+// the clock themselves, restated for a given time. At every boundary both
+// have to give the same answer.
+func TestSchedulingJudgesEpochsAsTheKeyringDoes(t *testing.T) {
+	var at atomic.Int64
+	at.Store(time.Now().UnixNano())
+	now := func() time.Time { return time.Unix(0, at.Load()) }
+	m, _, _ := schedulingManager(t, now)
+	if !m.needsEpochAt(now()) || !m.keyringRef.NeedsEpoch() {
+		t.Fatal("an empty keyring needs an epoch, by both")
+	}
+	rec, err := m.keyringRef.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := time.Unix(rec.SealNotAfter, 0)
+	for _, step := range []struct {
+		name                      string
+		at                        time.Time
+		needsEpoch, needsRotation bool
+	}{
+		{"just created", now(), false, false},
+		{"a second before the rotation margin", seal.Add(-rotationMargin - time.Second), false, false},
+		{"at the rotation margin", seal.Add(-rotationMargin), false, true},
+		{"a second before seal_not_after", seal.Add(-time.Second), false, true},
+		{"at seal_not_after", seal, true, true},
+		{"a second after seal_not_after", seal.Add(time.Second), true, true},
+	} {
+		at.Store(step.at.UnixNano())
+		if got := m.needsEpochAt(step.at); got != step.needsEpoch {
+			t.Errorf("%s: the loop says an epoch is needed: %t, want %t", step.name, got, step.needsEpoch)
+		}
+		if got := m.keyringRef.NeedsEpoch(); got != step.needsEpoch {
+			t.Errorf("%s: the keyring says an epoch is needed: %t, want %t", step.name, got, step.needsEpoch)
+		}
+		if got := !m.nextRotationWakeAt().After(step.at); got != step.needsRotation {
+			t.Errorf("%s: the loop says rotation is due: %t, want %t", step.name, got, step.needsRotation)
+		}
+		if got := m.keyringRef.NeedsRotation(); got != step.needsRotation {
+			t.Errorf("%s: the keyring says rotation is due: %t, want %t", step.name, got, step.needsRotation)
+		}
+	}
+}
+
+// TestManagerRealClock runs the whole manager on the real clock. The first
+// request has to be written (on a clock that advances with every reading, as
+// the clock of a Linux host does, the loop that this file was written for
+// never wrote one), and from then on no loop may come round more than a few
+// times in three seconds.
 func TestManagerRealClock(t *testing.T) {
 	store := newMemStore()
 	launcher := newTestLauncher()
@@ -200,29 +282,33 @@ func TestManagerRealClock(t *testing.T) {
 	digest := testDigest("real")
 	lists.publish(digest)
 	counts := newLoopCounts()
-	start := time.Now()
 	node := startNode(t, context.Background(), store, launcher, lists, "real", digest, "us-central1-a", func(m *Manager) { m.testLoopPass = counts.add })
 	defer node.stop()
-	deadline := time.NewTimer(2 * time.Second)
+	// The request is written in the first milliseconds. The limit is long
+	// only so that a host that stalls for a moment does not fail the test.
+	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	poll := time.NewTicker(10 * time.Millisecond)
 	defer poll.Stop()
 	for store.countPrefix(prefixRequests) == 0 {
 		select {
 		case <-deadline.C:
-			t.Fatal("first request was not written within two seconds")
+			t.Fatal("the first request was not written within ten seconds")
 		case <-poll.C:
 		}
 	}
-	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("first request took %v", elapsed)
-	}
-	// Keep every loop running for three seconds in total; CI stays under 10s.
-	time.Sleep(time.Until(start.Add(3 * time.Second)))
+	before := counts.snapshot()
+	time.Sleep(3 * time.Second)
 	node.stop()
-	for name, count := range counts.snapshot() {
-		if count < 1 || count > 8 {
-			t.Errorf("loop %s made %d passes in three seconds, want 1..8", name, count)
+	for name, total := range counts.snapshot() {
+		if total < 1 {
+			t.Errorf("loop %s never ran", name)
+		}
+		// In three seconds the outgoing loop polls its request once or twice
+		// and the others wake once at most. A loop that does not wait makes
+		// thousands of passes.
+		if made := total - before[name]; made > 8 {
+			t.Errorf("loop %s made %d passes in three seconds, want at most 8", name, made)
 		}
 	}
 }
@@ -253,15 +339,18 @@ func TestSchedulingReadsOnce(t *testing.T) {
 			m, _, _ := schedulingManager(t, clock.Now)
 			m.reqOutState.lastPublishedAt = clock.base
 			m.listFetchTimes = []time.Time{clock.base, clock.base}
-			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), firstWaitLimit)
 			defer cancel()
 			m.testLoopWait = func(string, time.Duration) { cancel() }
 			before := clock.reads.Load()
 			loopByName(m, name)(ctx)
 			want := int64(1)
-			if name == "cleanup" || name == "summary" {
-				want++
-			} // initial deadline, then first pass
+			switch name {
+			case "cleanup":
+				want = 2 // the first sweep's deadline, then the pass
+			case "summary":
+				want = 0 // a fixed wait, no clock
+			}
 			if got := clock.reads.Load() - before; got != want {
 				t.Fatalf("%s read the clock %d times, want %d", name, got, want)
 			}
@@ -275,7 +364,7 @@ func TestRequestsOutOverdueWait(t *testing.T) {
 	// A due publication cannot make progress without a token. Its next wake
 	// remains due; it must yield instead of immediately taking another pass.
 	m.setPeerToken(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), firstWaitLimit)
 	defer cancel()
 	passes := 0
 	m.testLoopPass = func(string) { passes++ }

@@ -1305,12 +1305,15 @@ func TestSuccessfulVerificationAtWatchDeadline(t *testing.T) {
 
 		time.Sleep(118 * time.Second)
 		v.armed.Store(true)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		m.pollResponses(ctx, req)
+		// pollResponses bounds the poll by the request's own watch, which ends
+		// two seconds from here; the verifier returns its success only then.
+		// The caller's context has no deadline of its own: one that ended at
+		// the same instant as the watch would make it a matter of chance
+		// which of the two the test saw end first.
+		m.pollResponses(context.Background(), req)
 
-		if ctx.Err() == nil {
-			t.Fatal("setup: watch context did not expire")
+		if m.now().Before(req.expiresAt) {
+			t.Fatal("setup: the request's watch did not end")
 		}
 		if m.Keyring().Has(rec.EpochID) {
 			t.Fatal("import committed at the expired request deadline after late successful verification")

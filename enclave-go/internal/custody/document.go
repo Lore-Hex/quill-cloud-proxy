@@ -94,9 +94,13 @@ func BuildDocument(keyring *Keyring, lists *ListState) ([]byte, error) {
 	return buildDocument(keyring, lists, nil)
 }
 
-// BuildDocumentAt builds a public snapshot at the manager's scheduling time.
-// This avoids taking a second clock reading in the same scheduling pass. A
-// minted answer must still be checked with BuildDocument before installation.
+// BuildDocumentAt builds the document as of now, for a caller that decides
+// its whole pass on one clock reading and must not take a second one. now
+// has to be an earlier reading of the clock this instance's custody state
+// was made with, never a later time: an epoch starts to be advertised at the
+// time given here. Such a document is a snapshot for deciding what to do
+// next. Before one is published it is compared with BuildDocument, which
+// reads the clock itself.
 func BuildDocumentAt(keyring *Keyring, lists *ListState, now time.Time) ([]byte, error) {
 	return buildDocument(keyring, lists, &now)
 }
