@@ -6,9 +6,11 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -423,6 +425,60 @@ func TestSourceHistoryWriters(t *testing.T) {
 		if stores[field] != 1 {
 			t.Errorf("%s has %d writers", field, stores[field])
 		}
+	}
+}
+
+// Method names alone do not exclude a wrapper whose Store schedules a later
+// rewrite. Check the compiled field types, including the frozen copy's type.
+func historyAtomicTypeError(owner reflect.Type, name string) error {
+	field, ok := owner.FieldByName(name)
+	if !ok {
+		return fmt.Errorf("%v has no field %s", owner, name)
+	}
+	if field.Type != reflect.TypeFor[atomic.Value]() {
+		return fmt.Errorf("%v.%s has type %v, want sync/atomic.Value", owner, name, field.Type)
+	}
+	return nil
+}
+
+func TestSourceHistoryAtomicTypes(t *testing.T) {
+	for _, tc := range []struct {
+		owner reflect.Type
+		field string
+	}{
+		{reflect.TypeFor[summaryCounters](), "lastOpError"},
+		{reflect.TypeFor[Manager](), "frozenStartError"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			if err := historyAtomicTypeError(tc.owner, tc.field); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestSourceHistoryAtomicTypeFixtures(t *testing.T) {
+	type wrappedValue struct{ atomic.Value }
+	type valueAlias = atomic.Value
+	for _, field := range []string{"lastOpError", "frozenStartError"} {
+		t.Run(field, func(t *testing.T) {
+			// An alias denotes the standard type; embedding it defines a new
+			// type, even when all the atomic methods are promoted unchanged.
+			good := reflect.TypeFor[struct {
+				lastOpError      valueAlias
+				frozenStartError valueAlias
+			}]()
+			bad := reflect.TypeFor[struct {
+				lastOpError      wrappedValue
+				frozenStartError wrappedValue
+			}]()
+			if err := historyAtomicTypeError(good, field); err != nil {
+				t.Fatalf("standard type alias rejected: %v", err)
+			}
+			if err := historyAtomicTypeError(bad, field); err == nil {
+				t.Fatal("atomic.Value wrapper accepted")
+			}
+		})
 	}
 }
 
