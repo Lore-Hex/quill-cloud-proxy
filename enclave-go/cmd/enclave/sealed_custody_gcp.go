@@ -68,7 +68,7 @@ func startSealedCustodyWithMode(
 	if hooks != nil && hooks.newTokenSource != nil {
 		identity, err = hooks.newTokenSource(config.WIFProvider)
 	} else {
-		identity, err = byokcache.NewConfidentialSpaceTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
+		identity, err = byokcache.NewCustodyTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
 	}
 	if err != nil {
 		logf("custody.error op=token_source")

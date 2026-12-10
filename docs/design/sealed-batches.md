@@ -871,23 +871,23 @@ The launcher mints one token at a time. Today four callers may wait, each
 up to 15 seconds, and the anonymous `/attestation` route shares that queue.
 
 - Custody mints use a lane of their own. They do not take one of the four
-  waiting places, and a waiting custody mint gets the slot next, after the
-  mint in progress: public callers already waiting wait one mint longer. So
-  a custody mint waits for at most one mint and then runs its own, and the
-  limit of 90 seconds for one attempt covers that. An attempt can still
-  fail; it is then tried again.
+  waiting places. A custody mint waits until every public caller that has
+  already waited through a custody mint has started or left the queue.
+  There is no service-time guarantee for custody under public load; failed
+  attempts back off, and a document that cannot be refreshed is withdrawn.
 - At most one custody mint is waiting or running at a time per instance.
   When both tokens are due, the peer token goes first, and a public caller
   that is waiting goes before the second of them.
 - Budget: the peer token and the document token every 30 minutes each, and
   the document token again when the document changes, at most once in five
-  minutes. Failed mints back off from 5 seconds to a minute, each token on
-  its own.
-- What this costs public callers: one more mint to wait for, typically
-  about a second. A public caller's own limits do not change, so when the
-  launcher is slow that extra wait can turn into the same retryable 503 a
-  slow launcher gives today, and a full public queue still refuses at once
-  as today. That is the guarantee; it is not "never".
+  minutes. Failed mints and drop credential exchanges back off from 5
+  seconds to a minute, each token on its own.
+- From asking until its own mint starts, a public caller waits through at
+  most one custody mint, including one already running: the peer token,
+  document token, or drop credential. A public caller's own limits do not
+  change, so when the launcher is slow that extra wait can turn into the
+  same retryable 503 a slow launcher gives today, and a full public queue
+  still refuses at once as today. That is the guarantee; it is not "never".
 
 ## Hand-off
 
