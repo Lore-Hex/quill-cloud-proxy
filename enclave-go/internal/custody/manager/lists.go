@@ -26,7 +26,7 @@ func (m *Manager) listsLoop(ctx context.Context) {
 // refreshListOnDemand is passed to custody.NewHandoff as RefreshList. It uses
 // the same two-per-minute rate limiter as scheduled fetches.
 func (m *Manager) refreshListOnDemand(ctx context.Context) {
-	m.fetchAndOfferLists(ctx)
+	m.fetchLists(ctx)
 }
 
 func (m *Manager) allowListFetch() bool {
@@ -47,7 +47,12 @@ func (m *Manager) allowListFetch() bool {
 	return true
 }
 
+// fetchAndOfferLists is the scheduled fetch, also used by loop-pass tests.
 func (m *Manager) fetchAndOfferLists(ctx context.Context) {
+	m.fetchLists(ctx)
+}
+
+func (m *Manager) fetchLists(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -61,7 +66,7 @@ func (m *Manager) fetchAndOfferLists(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		m.counts.addOpError("fetch_lists")
+		m.counts.countOpError("fetch_lists")
 		return
 	}
 	for _, pair := range pairs {
@@ -86,7 +91,7 @@ func (m *Manager) fetchAndOfferLists(ctx context.Context) {
 			if reason := custody.RefusalReason(offerErr); reason != "" {
 				m.counts.addListRefusal(reason)
 			} else {
-				m.counts.addOpError("offer_list")
+				m.counts.countOpError("offer_list")
 			}
 		}
 	}

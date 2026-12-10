@@ -722,6 +722,29 @@ var googleKeys = cs.NewGoogleKeys(&http.Client{Timeout: 10 * time.Second})
 			wantLine: 10,
 		},
 		{
+			name: "allow/uninitialized_start_error",
+			src: `package main
+var sealedCustodyStartError string
+`,
+			wantOK: true,
+		},
+		{
+			name: "refuse/initialized_start_error",
+			src: `package main
+var sealedCustodyStartError string = "config"
+`,
+			wantOK:   false,
+			wantLine: 2,
+		},
+		{
+			name: "refuse/non_string_start_error",
+			src: `package main
+var sealedCustodyStartError interface{}
+`,
+			wantOK:   false,
+			wantLine: 2,
+		},
+		{
 			name: "refuse/initialized_sealedCustodyManager",
 			src: `package main
 

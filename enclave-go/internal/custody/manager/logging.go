@@ -6,13 +6,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 )
 
 // summaryCounters accumulates rate-limited log counts that are emitted once a
-// minute by summaryLoop. All methods hold the mutex only while updating small
-// maps and never call Logf under the lock.
+// minute by summaryLoop. Counter methods hold the mutex only while updating
+// small maps and never call Logf under the lock.
 type summaryCounters struct {
+	// Only recordStartError writes start history; successful start freezes it.
+	lastOpError         atomic.Value // string; never cleared by a success or summary.
 	mu                  sync.Mutex
 	handoffRefusals     map[string]int
 	listRefusals        map[string]int
@@ -21,7 +23,6 @@ type summaryCounters struct {
 	mergeCapacityCount  int
 	epochConflictCount  int
 	epochConflictSample []string
-	createRefusalAt     map[string]time.Time
 }
 
 func newSummaryCounters() *summaryCounters {
@@ -29,7 +30,6 @@ func newSummaryCounters() *summaryCounters {
 		handoffRefusals: map[string]int{},
 		listRefusals:    map[string]int{},
 		opErrors:        map[string]int{},
-		createRefusalAt: map[string]time.Time{},
 	}
 }
 
@@ -51,10 +51,13 @@ func (c *summaryCounters) addListRefusal(reason string) {
 	c.mu.Unlock()
 }
 
-func (c *summaryCounters) addOpError(op string) {
-	if op == "" {
-		op = "unknown"
-	}
+// recordStartError is called only before startup completes and loops run.
+func (c *summaryCounters) recordStartError(op string) {
+	c.lastOpError.Store(op)
+	c.countOpError(op)
+}
+
+func (c *summaryCounters) countOpError(op string) {
 	c.mu.Lock()
 	c.opErrors[op]++
 	c.mu.Unlock()
@@ -91,18 +94,6 @@ func (c *summaryCounters) addEpochConflict(epochID string) {
 		}
 	}
 	c.mu.Unlock()
-}
-
-// shouldLogCreateRefusal reports whether a Keyring.Create refusal for reason
-// may be logged at now (at most once per reason per 10 minutes).
-func (c *summaryCounters) shouldLogCreateRefusal(reason string, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if last, ok := c.createRefusalAt[reason]; ok && now.Sub(last) < createRefusalLogInterval {
-		return false
-	}
-	c.createRefusalAt[reason] = now
-	return true
 }
 
 type summarySnapshot struct {

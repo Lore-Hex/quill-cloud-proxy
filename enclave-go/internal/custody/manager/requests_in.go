@@ -117,7 +117,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		m.counts.addOpError("list_requests")
+		m.counts.countOpError("list_requests")
 		return
 	}
 	if len(objects) == 0 {
@@ -152,7 +152,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 		examined++
 		stoppedIndex = i
 		if readErr != nil {
-			m.counts.addOpError("read_request")
+			m.counts.countOpError("read_request")
 			continue
 		}
 		s.seen.add(key, now)
@@ -173,7 +173,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 			if reason := custody.RefusalReason(ansErr); reason != "" {
 				m.counts.addHandoffRefusal(reason)
 			} else {
-				m.counts.addOpError("answer_request")
+				m.counts.countOpError("answer_request")
 			}
 			continue
 		}
@@ -182,7 +182,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 		// never from the object's name in storage.
 		reqID, decErr := decodeRequestID(requestBytes)
 		if decErr != nil {
-			m.counts.addOpError("decode_request_id")
+			m.counts.countOpError("decode_request_id")
 			continue
 		}
 		if ctx.Err() != nil {
@@ -197,7 +197,7 @@ func (m *Manager) pollIncomingRequests(ctx context.Context) {
 			if errors.Is(createErr, ErrExists) {
 				continue
 			}
-			m.counts.addOpError("create_response")
+			m.counts.countOpError("create_response")
 			continue
 		}
 		m.logf("custody.response_sent digest=%s zone=%s request_id=%s", to.ImageDigest, to.Zone, reqID.String())

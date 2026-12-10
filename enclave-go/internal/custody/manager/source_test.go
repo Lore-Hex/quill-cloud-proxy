@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -268,5 +269,188 @@ func TestSourceRequestPathAndLockRules(t *testing.T) {
 			t.Errorf("%s calls Store.%s directly instead of through timeoutStore", fileName, outer.Sel.Name)
 			return true
 		})
+	}
+}
+
+// diagnosticCallErrors pins every reference to the start history entry point
+// to its pre-loop call sites. Values, method expressions and package-level
+// aliases are rejected, even if a later call would use a permitted name.
+func diagnosticCallErrors(files map[string]*ast.File) []string {
+	var problems []string
+	for name, file := range files {
+		var stack []ast.Node
+		ast.Inspect(file, func(node ast.Node) bool {
+			if node == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			var parent ast.Node
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			stack = append(stack, node)
+			sel, ok := node.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "recordStartError" {
+				return true
+			}
+			fn := ""
+			for _, ancestor := range stack {
+				if decl, ok := ancestor.(*ast.FuncDecl); ok {
+					fn = decl.Name.Name
+				}
+			}
+			call, direct := parent.(*ast.CallExpr)
+			valid := false
+			if direct && call.Fun == sel {
+				if sel.Sel.Name == "recordStartError" && name == "manager.go" && len(call.Args) == 1 {
+					if arg, ok := call.Args[0].(*ast.BasicLit); ok && arg.Kind == token.STRING {
+						value, _ := strconv.Unquote(arg.Value)
+						valid = (fn == "Run" && value == "start_panic") || (fn == "runStartAttempt" && slices.Contains([]string{
+							"new_identity", "mint_peer", "self_claims", "new_list_state", "new_keyring", "new_handoff", "verify_self_token",
+						}, value))
+					}
+				}
+			}
+			if !valid {
+				problems = append(problems, fmt.Sprintf("%s: forbidden %s reference in %s", name, sel.Sel.Name, fn))
+			}
+			return true
+		})
+	}
+	return problems
+}
+
+func TestSourceDiagnosticCalls(t *testing.T) {
+	for _, problem := range diagnosticCallErrors(packageSource(t)) {
+		t.Error(problem)
+	}
+}
+
+func TestSourceDiagnosticCallFixtures(t *testing.T) {
+	for _, tc := range []struct{ file, fn, method, arg string }{
+		{"manager.go", "runStartAttempt", "recordStartError", `"mint_peer"`},
+		{"manager.go", "Run", "recordStartError", `"start_panic"`},
+	} {
+		for _, fixture := range []struct {
+			body  string
+			valid bool
+		}{
+			{`m.METHOD(ARG)`, true},
+			{`f := m.METHOD; f(ARG)`, false},
+			{`consume(m.METHOD)`, false},
+			{`f := (*Manager).METHOD; f(m, ARG)`, false},
+			{`m.METHOD("unknown")`, false},
+		} {
+			body := strings.ReplaceAll(strings.ReplaceAll(fixture.body, "METHOD", tc.method), "ARG", tc.arg)
+			for _, fn := range []string{tc.fn, "tokensLoop"} {
+				file, err := parser.ParseFile(token.NewFileSet(), tc.file, "package manager; func "+fn+"() {"+body+"}", 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				problems := diagnosticCallErrors(map[string]*ast.File{tc.file: file})
+				if (len(problems) == 0) != (fixture.valid && fn == tc.fn) {
+					t.Fatalf("%s %s: %v", fn, body, problems)
+				}
+			}
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), tc.file, "package manager; var alias = m."+tc.method, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diagnosticCallErrors(map[string]*ast.File{tc.file: file})) == 0 {
+			t.Fatal("package alias allowed")
+		}
+	}
+}
+
+// Only these functions may even reference the history atomics; each reference
+// must be the receiver of its direct Load/Store, preventing aliases too.
+func TestSourceHistoryWriters(t *testing.T) {
+	stores := map[string]int{}
+	for name, file := range packageSource(t) {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			allowed := map[*ast.SelectorExpr]bool{}
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if call, ok := node.(*ast.CallExpr); ok {
+					if method, ok := call.Fun.(*ast.SelectorExpr); ok {
+						if field, ok := method.X.(*ast.SelectorExpr); ok {
+							writer := ""
+							switch field.Sel.Name {
+							case "lastOpError":
+								writer = "recordStartError"
+							}
+							if writer != "" {
+								if method.Sel.Name == "Load" && fn.Name.Name == "Status" {
+									allowed[field] = true
+								}
+								if method.Sel.Name == "Store" && fn.Name.Name == writer {
+									allowed[field] = true
+									stores[field.Sel.Name]++
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if field, ok := node.(*ast.SelectorExpr); ok && field.Sel.Name == "lastOpError" && !allowed[field] {
+					t.Errorf("%s: unexpected history reference in %s", name, fn.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	for _, field := range []string{"lastOpError"} {
+		if stores[field] != 1 {
+			t.Errorf("%s has %d writers", field, stores[field])
+		}
+	}
+}
+
+func selectorPath(expr ast.Expr) string {
+	switch n := expr.(type) {
+	case *ast.Ident:
+		return n.Name
+	case *ast.SelectorExpr:
+		return selectorPath(n.X) + "." + n.Sel.Name
+	}
+	return ""
+}
+
+func TestSourceStatusOnlyLoadsAtomics(t *testing.T) {
+	found := false
+	for name, file := range packageSource(t) {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "Status" {
+				continue
+			}
+			found = true
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch selectorPath(call.Fun) {
+				case "m.counts.lastOpError.Load",
+					"m.published.Load", "m.keyring.Load", "m.hasEpoch.Load",
+					"m.requestWritten.Load", "m.lists.HasAccepted":
+					if len(call.Args) != 0 {
+						t.Errorf("%s: Status call has arguments", name)
+					}
+				default:
+					t.Errorf("%s: Status calls something other than an approved atomic accessor", name)
+				}
+				return true
+			})
+		}
+	}
+	if !found {
+		t.Fatal("Status not found")
 	}
 }

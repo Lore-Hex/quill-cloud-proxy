@@ -31,6 +31,7 @@ const (
 )
 
 type requestsOutState struct {
+	createRefusalAt       map[string]time.Time // immediate log throttle, owned by this loop
 	active                []*outRequest
 	firstRequestWrittenAt time.Time
 	requestsWrittenCount  int
@@ -347,11 +348,14 @@ func (m *Manager) publishRequest(ctx context.Context, s *requestsOutState, forRo
 	}()
 
 	gen, createErr := m.store.Create(ctx, name, requestBytes)
+	if createErr == nil {
+		m.requestWritten.Store(true)
+	}
 	if ctx.Err() != nil {
 		return false, custody.RequestID{}
 	}
 	if createErr != nil {
-		m.counts.addOpError("create_request")
+		m.counts.countOpError("create_request")
 		s.lastPublishFailedAt = m.now()
 		return false, custody.RequestID{}
 	}
@@ -399,7 +403,7 @@ func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
 		return
 	}
 	if err != nil {
-		m.counts.addOpError("list_responses")
+		m.counts.countOpError("list_responses")
 		return
 	}
 	if len(objects) == 0 {
@@ -439,7 +443,7 @@ func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
 		examined++
 		lastExaminedIndex = i
 		if readErr != nil {
-			m.counts.addOpError("read_response")
+			m.counts.countOpError("read_response")
 			continue
 		}
 		req.seenResponses[key] = struct{}{}
@@ -460,7 +464,7 @@ func (m *Manager) pollResponses(ctx context.Context, req *outRequest) {
 			if reason := custody.RefusalReason(acceptErr); reason != "" {
 				m.counts.addHandoffRefusal(reason)
 			} else {
-				m.counts.addOpError("accept_response")
+				m.counts.countOpError("accept_response")
 			}
 			continue
 		}
@@ -535,11 +539,28 @@ func (m *Manager) retireOutRequest(ctx context.Context, req *outRequest) {
 	m.pruneOwnRequests(cutoff)
 }
 
+// shouldLogCreateRefusal reports whether a Keyring.Create refusal for reason
+// may be logged at now (at most once per reason per 10 minutes).
+// Only requestsOutLoop accesses this state, including across its restarts.
+func (s *requestsOutState) shouldLogCreateRefusal(reason string, now time.Time) bool {
+	if s.createRefusalAt == nil {
+		s.createRefusalAt = map[string]time.Time{}
+	}
+	if last, ok := s.createRefusalAt[reason]; ok && now.Sub(last) < createRefusalLogInterval {
+		return false
+	}
+	s.createRefusalAt[reason] = now
+	return true
+}
+
 func (m *Manager) logCreateRefusal(reason string) {
 	if reason == "" {
 		reason = "failed"
 	}
-	if !m.counts.shouldLogCreateRefusal(reason, m.now()) {
+	if reason != custody.ReasonCapacity {
+		m.counts.countOpError("create_epoch")
+	}
+	if !m.reqOutState.shouldLogCreateRefusal(reason, m.now()) {
 		return
 	}
 	if reason == custody.ReasonCapacity {
@@ -604,7 +625,7 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 
 	lockBytes, err := makeLockBody()
 	if err != nil {
-		m.counts.addOpError("encode_lock")
+		m.counts.countOpError("encode_lock")
 		return false
 	}
 	_, err = m.store.Create(ctx, lockCreateObject, lockBytes)
@@ -615,7 +636,7 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 		return true
 	}
 	if !errors.Is(err, ErrExists) {
-		m.counts.addOpError("create_lock")
+		m.counts.countOpError("create_lock")
 		return false
 	}
 
@@ -625,7 +646,7 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 		return false
 	}
 	if listErr != nil {
-		m.counts.addOpError("list_locks")
+		m.counts.countOpError("list_locks")
 		return false
 	}
 
@@ -650,7 +671,7 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 			return false
 		}
 		if delErr != nil {
-			m.counts.addOpError("delete_lock")
+			m.counts.countOpError("delete_lock")
 			return false
 		}
 	}
@@ -660,7 +681,7 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 	}
 	lockBytes, err = makeLockBody()
 	if err != nil {
-		m.counts.addOpError("encode_lock")
+		m.counts.countOpError("encode_lock")
 		return false
 	}
 	_, err = m.store.Create(ctx, lockCreateObject, lockBytes)
@@ -671,7 +692,7 @@ func (m *Manager) acquireCreateLock(ctx context.Context) bool {
 		return true
 	}
 	if !errors.Is(err, ErrExists) {
-		m.counts.addOpError("create_lock")
+		m.counts.countOpError("create_lock")
 	}
 	return false
 }
