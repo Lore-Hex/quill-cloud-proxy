@@ -6,10 +6,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"go/ast"
 	"go/parser"
 	"go/token"
-	"strconv"
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/gcsdrop"
@@ -61,40 +59,12 @@ func TestSealingKeyStartupStatus(t *testing.T) {
 // calls before creating the listener. In particular, the compiled config
 // failure cannot be induced through the constructor hooks.
 func TestSealingKeyStartupErrorSource(t *testing.T) {
-	want := map[string]bool{"": false, "config": false, "token_source": false, "drop_store": false, "new_manager": false, "start_panic": false}
 	file, err := parser.ParseFile(token.NewFileSet(), "sealed_custody_gcp.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ast.Inspect(file, func(node ast.Node) bool {
-		assign, ok := node.(*ast.AssignStmt)
-		if !ok {
-			return true
-		}
-		for i, lhs := range assign.Lhs {
-			id, ok := lhs.(*ast.Ident)
-			if !ok || id.Name != "sealedCustodyStartError" {
-				continue
-			}
-			lit, ok := assign.Rhs[i].(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				t.Fatal("startup error must be a string literal")
-			}
-			value, err := strconv.Unquote(lit.Value)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, ok := want[value]; !ok {
-				t.Fatalf("unexpected startup error %q", value)
-			}
-			want[value] = true
-		}
-		return true
-	})
-	for name, found := range want {
-		if !found {
-			t.Errorf("startup assignment %q missing", name)
-		}
+	for _, problem := range sealingKeyConstructorHistoryErrors(file) {
+		t.Error(problem)
 	}
 	requireAuctionGrantReferences(t, []auctionGrantReference{
 		{name: "sealedCustodyStartError", file: "cmd/enclave/sealed_custody.go", function: "package level"},

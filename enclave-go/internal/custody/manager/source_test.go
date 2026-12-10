@@ -290,13 +290,15 @@ func diagnosticCallErrors(files map[string]*ast.File) []string {
 			}
 			stack = append(stack, node)
 			sel, ok := node.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "recordStartError" {
+			if !ok || (sel.Sel.Name != "recordStartError" && sel.Sel.Name != "runStartAttempt") {
 				return true
 			}
 			fn := ""
+			var enclosing *ast.FuncDecl
 			for _, ancestor := range stack {
 				if decl, ok := ancestor.(*ast.FuncDecl); ok {
 					fn = decl.Name.Name
+					enclosing = decl
 				}
 			}
 			call, direct := parent.(*ast.CallExpr)
@@ -311,6 +313,17 @@ func diagnosticCallErrors(files map[string]*ast.File) []string {
 					}
 				}
 			}
+			if sel.Sel.Name == "runStartAttempt" {
+				valid = name == "manager.go" && fn == "Run" && direct && call.Fun == sel &&
+					selectorPath(sel) == "m.runStartAttempt" && len(call.Args) == 1 && selectorPath(call.Args[0]) == "ctx"
+			}
+			// A literal is rejected even if immediately invoked: history sites
+			// must stay in the synchronous statement tree we audit here.
+			valid = valid && synchronousDiagnosticPath(stack)
+			if fn == "Run" {
+				boundary := startupBoundary(enclosing)
+				valid = valid && boundary.IsValid() && sel.Pos() < boundary
+			}
 			if !valid {
 				problems = append(problems, fmt.Sprintf("%s: forbidden %s reference in %s", name, sel.Sel.Name, fn))
 			}
@@ -321,7 +334,8 @@ func diagnosticCallErrors(files map[string]*ast.File) []string {
 }
 
 func TestSourceDiagnosticCalls(t *testing.T) {
-	for _, problem := range diagnosticCallErrors(packageSource(t)) {
+	files := packageSource(t)
+	for _, problem := range append(diagnosticCallErrors(files), diagnosticStartupShapeErrors(files)...) {
 		t.Error(problem)
 	}
 }
@@ -343,7 +357,7 @@ func TestSourceDiagnosticCallFixtures(t *testing.T) {
 		} {
 			body := strings.ReplaceAll(strings.ReplaceAll(fixture.body, "METHOD", tc.method), "ARG", tc.arg)
 			for _, fn := range []string{tc.fn, "tokensLoop"} {
-				file, err := parser.ParseFile(token.NewFileSet(), tc.file, "package manager; func "+fn+"() {"+body+"}", 0)
+				file, err := parser.ParseFile(token.NewFileSet(), tc.file, "package manager; func "+fn+"() {"+body+"; started: return}", 0)
 				if err != nil {
 					t.Fatal(err)
 				}

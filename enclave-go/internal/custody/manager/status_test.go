@@ -3,6 +3,8 @@ package manager
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -159,4 +161,77 @@ func TestStatusLoadsOnlyAndDoesNotAllocate(t *testing.T) {
 	if allocations := testing.AllocsPerRun(100, func() { m.Status() }); allocations != 0 {
 		t.Fatalf("Status allocated %v times", allocations)
 	}
+}
+
+// S24 exercises Run itself: the panic must be recorded before the retry, and
+// neither successful startup, loop activity, summary draining nor shutdown may
+// change it. No test-only call seeds history in this regression.
+func TestStatusStartupPanicRetryShutdownHistory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, launcher, lists := newMemStore(), newTestLauncher(), newTestListPublisher()
+		digest := testDigest("panic-history")
+		lists.publish(digest)
+		var attempts atomic.Int32
+		var passes sync.Map
+		loopGate := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseLoops := func() { releaseOnce.Do(func() { close(loopGate) }) }
+		node := startNode(t, context.Background(), store, launcher, lists, "panic-history", digest, "us-central1-a", func(m *Manager) {
+			requireStatus(t, m, "starting", "")
+			mint := m.opts.Mint
+			m.opts.Mint = func(ctx context.Context, audience string, binding [32]byte) ([]byte, error) {
+				if attempts.Add(1) == 1 {
+					panic("private startup panic")
+				}
+				return mint(ctx, audience, binding)
+			}
+			m.testLoopPass = func(name string) {
+				<-loopGate
+				passes.Store(name, true)
+			}
+		})
+		defer func() { releaseLoops(); node.stop() }()
+		synctest.Wait() // first panic recovered; startup is waiting for its retry
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts before retry = %d, want 1", got)
+		}
+		// Continue after a mismatch so the same run also checks the delayed writer
+		// after loop launch and after cancellation releases it.
+		check := func(point, wantState, wantHistory string) {
+			t.Helper()
+			state, history := node.mgr.Status()
+			if state != wantState || history != wantHistory {
+				t.Errorf("%s: Status = (%q, %q), want (%q, %q)", point, state, history, wantState, wantHistory)
+			}
+		}
+		check("after panic", "starting", "start_panic")
+		passes.Range(func(name, _ any) bool { t.Errorf("loop %s ran before retry", name); return true })
+		time.Sleep(mintBackoffInitial)
+		synctest.Wait()
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts after retry = %d, want 2", got)
+		}
+		check("successful retry before loop work", "no_list", "start_panic")
+		releaseLoops()
+		synctest.Wait()
+		check("loops ran", "no_epoch", "start_panic")
+		time.Sleep(summaryLogInterval)
+		synctest.Wait()
+		for _, name := range []string{"tokens", "lists", "requests_out", "requests_in", "cleanup", "summary"} {
+			if _, ok := passes.Load(name); !ok {
+				t.Errorf("loop %s never ran", name)
+			}
+		}
+		check("loops and summary ran", "no_epoch", "start_panic")
+		_, beforeShutdown := node.mgr.Status()
+		node.stop()
+		synctest.Wait() // also release/join any erroneous cancellation-delayed writer
+		check("shutdown", "no_epoch", "start_panic")
+		if _, afterShutdown := node.mgr.Status(); afterShutdown != beforeShutdown {
+			t.Errorf("shutdown changed history from %q to %q", beforeShutdown, afterShutdown)
+		}
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		check("after shutdown", "no_epoch", "start_panic")
+	})
 }

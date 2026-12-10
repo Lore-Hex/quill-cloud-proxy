@@ -1089,11 +1089,11 @@ short compiled names, never identifiers, counts, times, digests, object names or
 | State | Meaning; if it lasts, look at next |
 |---|---|
 | `no_manager` | Construction failed; waiting cannot repair it. Check the start error and compiled configuration. |
-| `starting` | Startup has not published a keyring. Beyond three minutes (90-second mint attempts, retry backoff capped at a minute), check the start error, identity, launcher and self-token verification. |
-| `no_list` | No list has ever been accepted. Beyond two scheduled two-minute fetch intervals, use the outside reference check described below, then investigate the instance's fetch and verifier. |
-| `no_request` | A list was accepted, but no own request was written and no epoch was observed. Beyond a minute (requests every 45 seconds), the instance cannot build or write its request: check current list validity, peer token and drop write access. |
-| `no_epoch` | A request was written, but no unexpired epoch was observed. Beyond five minutes and three written requests, check peers, creation eligibility and the create lock; a fresh lock delays creation until ten minutes old. |
-| `no_document` | An unexpired epoch was observed, but no document is published. Beyond ten minutes (five-minute mint budget, 90-second attempts, retries capped at a minute), check the launcher/document token and peer-token renewal that shares its lane. |
+| `starting` | Startup has not published a keyring. Investigate after three minutes (90-second mint + 30-second self-verification + up to 60-second retry backoff); retries can take longer. Check the start error, identity, launcher and self-token verification. |
+| `no_list` | No list has ever been accepted. Investigate after eight minutes: two work-and-delay cycles allow 2 × (45-second fetch + 2 × 30-second verification + 120-second delay) = 7½ minutes for the two trust hosts. Use the outside reference check below, then investigate the instance's fetch and verifier. |
+| `no_request` | A list was accepted, but no own request was written and no epoch was observed. Beyond 75 seconds after acceptance, the request is late or incomplete: ordinary peer-list adoption can leave a 45-second retry + 20-second successful write = 65 seconds. Check current list validity, peer token and drop write access. |
+| `no_epoch` | A request was written, but no unexpired epoch was observed. Five minutes from the first write and three written requests permit creation, not completion: polling/store work and 45-second creation retries can extend this. Check peers, creation eligibility and the create lock; a fresh lock delays creation until ten minutes old, and replacement can extend that wait. |
+| `no_document` | An unexpired epoch was observed, but no document is published. Investigate after ten minutes (five-minute budget after a successful mint, 90-second attempts, retries capped at a minute); ongoing content changes can extend this. Check the launcher/document token and peer-token renewal that shares its lane. |
 
 For `no_list`, the list and its signature are public: use the reference check
 (`tools/sealing_key_check.py`) from outside to verify the signature and validity
