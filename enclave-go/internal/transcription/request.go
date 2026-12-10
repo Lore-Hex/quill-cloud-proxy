@@ -58,11 +58,11 @@ func (s Spec) JSONOnly() bool {
 }
 
 func (s Spec) UsesProviderSeconds() bool {
-	return s.Provider == "openai" && s.Upstream == "gpt-transcribe"
+	return (s.Provider == "openai" && s.Upstream == "gpt-transcribe") || s.Provider == "google-cloud-speech"
 }
 
 func (s Spec) basicBatch() bool {
-	return s.Provider == "elevenlabs" || s.Provider == "together" || s.Provider == "google-ai-studio" || s.Provider == "google-cloud-speech" || s.UsesProviderSeconds() || s.reportsDuration()
+	return s.Provider == "elevenlabs" || s.Provider == "together" || s.Provider == "google-ai-studio" || s.UsesProviderSeconds() || s.reportsDuration()
 }
 
 func (s Spec) reportsDuration() bool {
