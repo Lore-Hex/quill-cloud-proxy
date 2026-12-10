@@ -1110,6 +1110,13 @@ serves a document only together with the token minted for those exact
 bytes, so a key is never advertised before it is attested. Until then, and
 while it holds no epoch, the route answers 503.
 
+A build for a plane without custody (every plane but GCP, for now) has the
+route as well while the switch is `dark`. Such a build never has a manager
+and so never an answer: it answers that 503 always, as its batch routes
+answer that batches are unavailable there, with the state `no_manager`
+("When the key is not ready", below). Of the custody packages it links only
+what that answer needs; a test pins the exact set.
+
 ### When the key is not ready
 
 A 503 keeps the same body and retry delay. Its two diagnostic headers carry
@@ -1119,7 +1126,7 @@ short compiled names, never identifiers, counts, times, digests, object names or
 
 | State | Meaning; if it lasts, look at next |
 |---|---|
-| `no_manager` | Construction failed; waiting cannot repair it. Check the start error and compiled configuration. |
+| `no_manager` | There is no manager: construction failed, or the build is for a plane without custody (every plane but GCP, for now), which answers this always. Waiting cannot repair it. On GCP, check the start error and compiled configuration. |
 | `starting` | Startup has not published a keyring. Investigate after three minutes (90-second mint + 30-second self-verification + up to 60-second retry backoff); retries can take longer. Check the start error, identity, launcher and self-token verification. |
 | `no_list` | No list has ever been accepted. Investigate after eight minutes: two work-and-delay cycles allow 2 × (45-second fetch + 2 × 30-second verification + 120-second delay) = 7½ minutes for the two trust hosts. Use the outside reference check below, then investigate the instance's fetch and verifier. |
 | `no_request` | A list was accepted, but no own request was written and no epoch was observed. Beyond 75 seconds after acceptance, the request is late or incomplete: ordinary peer-list adoption can leave a 45-second retry + 20-second successful write = 65 seconds. Check current list validity, peer token and drop write access. |

@@ -11,4 +11,4 @@ package main
 // "off" and any other value behave as off: nothing of key custody is
 // constructed or started and /sealing-key is an unknown route on every
 // hostname tier.
-const sealedCustodyMode = "off" // "off" or "dark" (only "dark" enables custody)
+const sealedCustodyMode = "dark" // "off" or "dark" (only "dark" enables custody)
