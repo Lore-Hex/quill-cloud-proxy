@@ -15,6 +15,8 @@ func (m *Manager) listsLoop(ctx context.Context) {
 		}
 		m.loopPass("lists")
 		m.fetchAndOfferLists(ctx)
+		// This is a fixed two-minute delay after the fetch (up to 45s), not
+		// an absolute deadline. The pass sample only gates the fetch budget.
 		if !m.waitLoop(ctx, "lists", listFetchInterval) {
 			return
 		}

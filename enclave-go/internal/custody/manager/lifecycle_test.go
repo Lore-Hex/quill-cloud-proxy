@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -342,6 +343,30 @@ func TestRollingReplacementPreservesSingleEpoch(t *testing.T) {
 	})
 }
 
+// pairedCreateLockStore holds the first lock attempt until both cold-start
+// creators have committed to attempting creation. A broken lock alone does
+// not force two creations: one node could otherwise import the other's epoch
+// before its same-time cold-start wake is serviced.
+type pairedCreateLockStore struct {
+	Store
+	arrivals atomic.Int32
+	ready    chan struct{}
+}
+
+func (s *pairedCreateLockStore) Create(ctx context.Context, name string, data []byte) (int64, error) {
+	if name == lockCreateObject {
+		if s.arrivals.Add(1) == 2 {
+			close(s.ready)
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-s.ready:
+		}
+	}
+	return s.Store.Create(ctx, name, data)
+}
+
 // Test 3: Cold start: two instances start together with an empty store; after
 // the five minutes exactly one epoch exists when the lock works; with a store
 // whose lock creation always succeeds for both, two epochs exist, both spread
@@ -383,14 +408,15 @@ func TestColdStartSingleEpochAndBrokenLockConvergence(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			store := newMemStore()
 			store.ignoreLockExist = true
+			paired := &pairedCreateLockStore{Store: store, ready: make(chan struct{})}
 			launcher := newTestLauncher()
 			lists := newTestListPublisher()
 			digest := testDigest("v1")
 			lists.publish(digest)
 
-			n1 := startNode(t, context.Background(), store, launcher, lists, "n1", digest, "us-central1-a", nil)
+			n1 := startNode(t, context.Background(), paired, launcher, lists, "n1", digest, "us-central1-a", nil)
 			defer n1.stop()
-			n2 := startNode(t, context.Background(), store, launcher, lists, "n2", digest, "us-east1-a", nil)
+			n2 := startNode(t, context.Background(), paired, launcher, lists, "n2", digest, "us-east1-a", nil)
 			defer n2.stop()
 
 			// Past 5m cold start + spread of both epochs + 30m advertise window + steady requests.

@@ -3,6 +3,7 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -30,6 +31,13 @@ var custodySoakDuration = flag.Duration("custodysoak.duration", 12*time.Minute, 
 func soakPassBounds() map[string]int {
 	return map[string]int{"requests_out": 104, "requests_in": 13, "lists": 2, "tokens": 12, "cleanup": 110, "summary": 2}
 }
+
+// After observing an epoch in a node, allow the 30m holding age, then a
+// full request/watch cycle for region evidence, a document budget, a periodic
+// check, and one minute of observation/scheduling slack. Observed holding time
+// is conservative: the actual import can only have happened earlier.
+const soakAdvertisementAge = 30 * time.Minute
+const soakPreferenceAllowance = requestIntervalSteady + requestIntervalSteady*requestJitterPercent/100 + ownRequestWatchDuration + docChangeMinInterval + docCheckInterval + time.Minute
 
 // With honest responsive storage, a different epoch can take the maximum
 // steady request interval (15m + 10%), its 2m answer watch, 30m advertisement
@@ -76,6 +84,9 @@ type soakNode struct {
 	started     time.Time
 	previous    map[string]int
 	stopped     bool
+	stoppedAt   time.Time
+	measuredAt  time.Time
+	heldSince   map[custody.EpochID]time.Time
 	becameReady bool
 }
 
@@ -107,7 +118,8 @@ func runCustodySoak(t *testing.T, rolling bool) {
 		id := len(all)
 		counts := newLoopCounts()
 		counted := &soakStore{Store: store, ops: map[string]int{"list": 0, "read": 0, "create": 0, "delete": 0}}
-		n := &soakNode{counts: counts, store: counted, started: time.Now(), previous: counts.snapshot()}
+		previous, measuredAt := counts.snapshotAt()
+		n := &soakNode{counts: counts, store: counted, started: measuredAt, previous: previous, measuredAt: measuredAt, heldSince: map[custody.EpochID]time.Time{}}
 		n.node = startNode(t, ctx, counted, launcher, lists, fmt.Sprintf("soak-%d", id), digest,
 			[]string{"us-central1-a", "us-east1-b", "europe-west1-b"}[id%3],
 			func(m *Manager) { m.testLoopPass = counts.add })
@@ -128,21 +140,34 @@ func runCustodySoak(t *testing.T, rolling bool) {
 	var original custody.EpochID
 	var haveOriginal bool
 	conflicts := map[string]time.Time{}
-	reported := time.Now()
+	preferenceChecked := false
 
 	inspect := func(now time.Time) (int, int, int) {
 		holders, ready := 0, 0
-		epochs := map[custody.EpochID]bool{}
+		epochs := map[custody.EpochID]custody.EpochRecord{}
 		preferred := map[string]string{}
 		originalHolders := 0
 		for _, n := range live {
 			if k := n.node.mgr.Keyring(); k != nil {
 				records := k.Records()
+				observedAt := time.Now()
+				held := map[custody.EpochID]bool{}
+				for _, rec := range records {
+					held[rec.EpochID] = true
+				}
+				for id := range n.heldSince {
+					if !held[id] {
+						delete(n.heldSince, id)
+					}
+				}
 				if len(records) > 0 {
 					holders++
 				}
 				for _, rec := range records {
-					epochs[rec.EpochID] = true
+					epochs[rec.EpochID] = rec
+					if _, seen := n.heldSince[rec.EpochID]; !seen {
+						n.heldSince[rec.EpochID] = observedAt
+					}
 					if !haveOriginal {
 						original = rec.EpochID
 						haveOriginal = true
@@ -171,10 +196,23 @@ func runCustodySoak(t *testing.T, rolling bool) {
 		if haveOriginal && originalHolders == 0 {
 			t.Fatal("the original epoch was lost during replacement")
 		}
+		// Require the expected preference, including when every document is
+		// empty/pending or every node agrees on the wrong ID. New replacements
+		// may still be within their own holding age; older nodes remain checked.
+		for _, n := range live {
+			want, due := soakExpectedPreference(now, epochs, live, n)
+			if !due {
+				continue
+			}
+			preferenceChecked = true
+			if err := soakCheckPreference(preferred[n.node.name], want); err != nil {
+				t.Fatalf("%s: %v", n.node.name, err)
+			}
+		}
 		current := map[string]bool{}
 		for a, pa := range preferred {
 			for b, pb := range preferred {
-				// Pending documents legitimately have no preferred epoch for 30m.
+				// Missing preferences have the age-bounded requirement above.
 				if a >= b || pa == pb || pa == "" || pb == "" {
 					continue
 				}
@@ -197,17 +235,16 @@ func runCustodySoak(t *testing.T, rolling bool) {
 		}
 		return holders, ready, len(epochs)
 	}
-	reportNow := func(now time.Time) {
+	reportNow := func() {
+		now := time.Now()
 		holders, ready, epochs := inspect(now)
 		t.Logf("elapsed=%s holders=%d ready_documents=%d epochs=%d live=%d", now.Sub(started).Round(time.Second), holders, ready, epochs, len(live))
-		// The ticker can be delivered late on a loaded host; scale by actual
-		// elapsed minutes while retaining a single-minute bound in normal runs.
-		windows := int(now.Sub(reported) / time.Minute)
-		if windows < 1 {
-			windows = 1
-		}
+
 		for _, n := range all {
-			current := n.counts.snapshot()
+			current, measuredAt := n.counts.snapshotAt()
+			// Round partial minutes up. The counters and timestamp are taken
+			// together, independently for each node (including replacements).
+			windows := soakWindows(measuredAt.Sub(n.measuredAt))
 			delta := map[string]int{}
 			for name, count := range current {
 				delta[name] = count - n.previous[name]
@@ -217,16 +254,17 @@ func runCustodySoak(t *testing.T, rolling bool) {
 			}
 			t.Logf("manager=%s stopped=%t passes=%v store=%v", n.node.name, n.stopped, delta, n.store.drain())
 			n.previous = current
+			n.measuredAt = measuredAt
 		}
-		reported = now
 	}
 	for {
 		select {
-		case now := <-check.C:
-			inspect(now)
-		case now := <-report.C:
-			reportNow(now)
-		case now := <-replace.C:
+		case <-check.C:
+			inspect(time.Now())
+		case <-report.C:
+			reportNow()
+		case <-replace.C:
+			now := time.Now()
 			if !rolling {
 				continue
 			}
@@ -242,14 +280,30 @@ func runCustodySoak(t *testing.T, rolling bool) {
 				}
 				old.node.stop()
 				old.stopped = true
+				old.stoppedAt = time.Now()
 				live = append(live, start())
 			}
 		case <-end.C:
-			reportNow(time.Now())
+			reportNow()
+			if !preferenceChecked {
+				everReady := false
+				for _, n := range all {
+					everReady = everReady || n.becameReady
+				}
+				if everReady {
+					t.Log("short run showed readiness with a pending epoch only; age-qualified preferred epoch was not exercised")
+				} else {
+					t.Log("short run showed startup only; pending-document readiness and age-qualified preference were not reached")
+				}
+			}
 			if *custodySoakDuration >= coldStartWait+2*time.Minute {
 				for _, n := range all {
-					// Nodes deliberately stopped before cold start cannot be ready.
-					if n.stopped && n.started.Before(started.Add(coldStartWait)) && !n.becameReady {
+					// Only nodes stopped before their readiness deadline are exempt.
+					readyBy := started.Add(coldStartWait + 2*time.Minute)
+					if deadline := n.started.Add(2 * time.Minute); deadline.After(readyBy) {
+						readyBy = deadline
+					}
+					if n.stopped && n.stoppedAt.Before(readyBy) && !n.becameReady {
 						continue
 					}
 					if !n.becameReady {
@@ -289,4 +343,43 @@ func soakPreferred(t *testing.T, body string) string {
 		}
 	}
 	return ""
+}
+
+// Use the newest sealable record, breaking same-second ties by the lowest ID.
+// Once every live node holds it, require it on each node whose observed holding
+// age has passed the advertisement age plus the healthy-store allowance. A
+// newer pending/importing epoch defers this exact-ID assertion until it matures;
+// the independent pair-disagreement bound remains active throughout.
+func soakExpectedPreference(now time.Time, records map[custody.EpochID]custody.EpochRecord, live []*soakNode, node *soakNode) (string, bool) {
+	var newest custody.EpochRecord
+	found := false
+	for _, rec := range records {
+		if now.Unix() >= rec.SealNotAfter {
+			continue
+		}
+		if !found || rec.CreatedAt > newest.CreatedAt || (rec.CreatedAt == newest.CreatedAt && bytes.Compare(rec.EpochID[:], newest.EpochID[:]) < 0) {
+			newest, found = rec, true
+		}
+	}
+	if !found {
+		return "", false
+	}
+	for _, n := range live {
+		if _, held := n.heldSince[newest.EpochID]; !held {
+			return "", false
+		}
+	}
+	since := node.heldSince[newest.EpochID]
+	return newest.EpochID.String(), !now.Before(since.Add(soakAdvertisementAge + soakPreferenceAllowance))
+}
+
+func soakWindows(elapsed time.Duration) int {
+	return max(1, int((elapsed+time.Minute-1)/time.Minute))
+}
+
+func soakCheckPreference(got, want string) error {
+	if got != want {
+		return fmt.Errorf("preferred=%q, want eligible epoch %s", got, want)
+	}
+	return nil
 }

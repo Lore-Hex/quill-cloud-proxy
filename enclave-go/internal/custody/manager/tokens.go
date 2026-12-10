@@ -529,7 +529,16 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 		// Every pass has a future check even while starting a mint or when
 		// binding fails. An overdue deadline still yields to a timer.
 		addWake(now.Add(docCheckInterval))
-		timer := m.loopTimer("tokens", nextWake.Sub(now))
+		// Decisions and mint metadata belong to the pass sample. Only withdrawal
+		// and conversion of the chosen wake use this fresh reading: local work
+		// or descheduling must not leave an expired answer installed or add an
+		// old remainder after a deadline has already passed.
+		waitNow := m.now()
+		if m.published.Load() != nil && (s.docWithdrawAt.IsZero() || !waitNow.Before(s.docWithdrawAt)) {
+			m.published.Store(nil)
+			s.docWithdrawAt = time.Time{}
+		}
+		timer := m.loopTimer("tokens", nextWake.Sub(waitNow))
 		if s.inFlight != nil {
 			select {
 			case <-ctx.Done():

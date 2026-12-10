@@ -93,6 +93,8 @@ func (m *Manager) requestsInLoop(ctx context.Context) {
 		}
 		m.loopPass("requests_in")
 		m.pollIncomingRequests(ctx)
+		// Wait five seconds after the entire poll, including slow I/O/verifications.
+		// The pass sample only ages the seen cache; core checks use fresh time.
 		if !m.waitLoop(ctx, "requests_in", requestPollInterval) {
 			return
 		}

@@ -260,6 +260,12 @@ func (m *Manager) requestsOutLoop(ctx context.Context) {
 		if nextWake.IsZero() {
 			nextWake = now.Add(requestIntervalNeedsEpoch)
 		}
+		// Keep the pass-relative wait as pacing after work. Store calls can add
+		// 20s each (a lock attempt up to four calls), even making the first
+		// response poll later than publication+2s. That delays discovery only:
+		// watches and authorization check fresh operation time, and publication
+		// failures/cooldowns use completion time. Unlike token withdrawal there
+		// is no expired public answer to remove here.
 		timer := m.loopTimer("requests_out", nextWake.Sub(now))
 		select {
 		case <-ctx.Done():

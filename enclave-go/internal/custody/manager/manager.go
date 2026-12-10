@@ -272,12 +272,12 @@ func (m *Manager) Run(ctx context.Context) {
 			m.published.Store(nil)
 			m.logf("custody.error op=start_panic")
 			backoff = nextBackoff(backoff)
-			if !waitTimer(ctx, backoff) {
+			if !m.waitLoop(ctx, "startup", backoff) {
 				return
 			}
 		case startRetry:
 			backoff = nextBackoff(backoff)
-			if !waitTimer(ctx, backoff) {
+			if !m.waitLoop(ctx, "startup", backoff) {
 				return
 			}
 		}
@@ -449,7 +449,7 @@ func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Cont
 			return
 		}
 		m.logf("custody.error op=loop_panic loop=%s", name)
-		if !waitTimer(ctx, panicRestartDelay) {
+		if !m.waitLoop(ctx, "supervisor", panicRestartDelay) {
 			return
 		}
 	}

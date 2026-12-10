@@ -11,11 +11,11 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 )
 
-// A periodic pass now has one clock reading, shared with its snapshot and
-// wait. These boundary tests keep the 14-second expiry and four readiness
-// cases, injecting the crossing at that one reading.
+// A periodic pass has a decision/snapshot reading and a pre-wait reading.
+// These tests keep the 14-second expiry and four readiness cases, injecting
+// the crossing at each reading.
 func TestPeriodicExpiryFourteenSeconds(t *testing.T) {
-	for _, jumpRead := range []int32{1} {
+	for _, jumpRead := range []int32{1, 2} {
 		t.Run(fmt.Sprintf("read_%d", jumpRead), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				v := &virtualClock{}
@@ -87,12 +87,12 @@ func TestPeriodicExpiryFourteenSeconds(t *testing.T) {
 }
 
 // TestReadinessCrossing checks document budget, retry and refresh boundaries
-// at the pass's single reading, without waiting out a stale remainder.
+// at both the pass sample and the pre-wait reading, without waiting out a stale remainder.
 func TestReadinessCrossing(t *testing.T) {
 	const remainder = 4 * time.Second
 
 	for _, kind := range []string{"budget", "backoff", "refresh", "peer_refresh"} {
-		for _, jumpRead := range []int32{1} {
+		for _, jumpRead := range []int32{1, 2} {
 			t.Run(fmt.Sprintf("%s/read_%d", kind, jumpRead), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					v := &virtualClock{}
@@ -252,6 +252,15 @@ func TestReadinessCrossing(t *testing.T) {
 					}
 					if elapsed := time.Since(t0); elapsed != 0 {
 						t.Fatalf("%s: elapsed virtual time = %v, want 0", kind, elapsed)
+					}
+					if jumpRead == 2 {
+						// The old sample must not start work early, and the next pass
+						// must wait the floor, rather than the old four-second remainder.
+						if docCalls.Load() == wantDoc && peerCalls.Load() == wantPeer {
+							t.Fatal("due mint started without the intervening wait")
+						}
+						time.Sleep(loopWaitFloor)
+						synctest.Wait()
 					}
 					if got := docCalls.Load(); got != wantDoc {
 						t.Fatalf("%s: parked with docCalls = %d, want %d without waiting %v", kind, got, wantDoc, remainder)

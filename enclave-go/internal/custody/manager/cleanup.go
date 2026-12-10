@@ -104,14 +104,13 @@ func (m *Manager) hasDeleteBudget(now time.Time) bool {
 	return len(m.deleteTimes) < cleanupMaxDeletes
 }
 
+// Reservations sample under deleteMu, after any sweep or lock wait, so a slot
+// cannot age out before a minute has passed since it was taken.
 // allowDelete consumes one slot of the manager-wide 100/minute deletion budget.
 func (m *Manager) allowDelete() bool {
-	return m.allowDeleteAt(m.now())
-}
-
-func (m *Manager) allowDeleteAt(now time.Time) bool {
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
+	now := m.now()
 	m.pruneDeleteTimesLocked(now)
 	if len(m.deleteTimes) >= cleanupMaxDeletes {
 		return false
@@ -122,12 +121,13 @@ func (m *Manager) allowDeleteAt(now time.Time) bool {
 
 // popPendingDeleteIfAllowed pops the oldest queued deletion and consumes one
 // slot of the manager-wide deletion budget atomically.
-func (m *Manager) popPendingDeleteIfAllowed(now time.Time) (pendingDelete, bool) {
+func (m *Manager) popPendingDeleteIfAllowed() (pendingDelete, bool) {
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
 	if len(m.pendingDeletes) == 0 {
 		return pendingDelete{}, false
 	}
+	now := m.now()
 	m.pruneDeleteTimesLocked(now)
 	if len(m.deleteTimes) >= cleanupMaxDeletes {
 		return pendingDelete{}, false
@@ -290,7 +290,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 
 		switch chosen {
 		case cleanupRetire:
-			item, ok := m.popPendingDeleteIfAllowed(now)
+			item, ok := m.popPendingDeleteIfAllowed()
 			if !ok {
 				if !m.waitLoop(ctx, "cleanup", loopWaitFloor) {
 					return
@@ -313,7 +313,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 				m.stepAgePassList(ctx, s, now)
 				continue
 			}
-			if !m.allowDeleteAt(now) {
+			if !m.allowDelete() {
 				if !m.waitLoop(ctx, "cleanup", loopWaitFloor) {
 					return
 				}
@@ -339,6 +339,10 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 				nextWake = availAt
 			}
 		}
+		// This idle path performs no store I/O; productive steps start another
+		// pass. Local sweep/lock time can delay reclamation, which is safe:
+		// core operations reject expired keys and ages are judged conservatively.
+		// Keep the pass sample for the sweep/budget wake, not reservation times.
 		timer := m.loopTimer("cleanup", nextWake.Sub(now))
 		select {
 		case <-ctx.Done():

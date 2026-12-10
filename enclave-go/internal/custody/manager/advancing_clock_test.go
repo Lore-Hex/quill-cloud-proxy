@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -52,15 +53,26 @@ func schedulingManager(t *testing.T, now func() time.Time) (*Manager, *memStore,
 func TestRequestsOutAdvancingClock(t *testing.T) {
 	clock := &advancingClock{base: time.Now()}
 	m, store, _ := schedulingManager(t, clock.Now)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), firstWaitLimit)
 	defer cancel()
+	waits := 0
+	m.testLoopWait = func(_ string, delay time.Duration) {
+		waits++
+		if delay < responsePollInterval {
+			t.Errorf("first response wait = %v, want at least %v", delay, responsePollInterval)
+		}
+		cancel()
+	}
 	before := clock.reads.Load()
 	m.requestsOutLoop(ctx)
+	if waits != 1 {
+		t.Fatalf("observed %d waits, want one", waits)
+	}
 	if got := store.countPrefix(prefixRequests); got != 1 {
 		t.Errorf("first pass wrote %d requests, want 1", got)
 	}
 	if got := clock.reads.Load() - before; got > 100 {
-		t.Errorf("idle loop did not wait: %d clock readings in 100ms", got)
+		t.Errorf("idle loop did not wait: %d clock readings before first wait", got)
 	}
 }
 
@@ -115,8 +127,8 @@ func TestLoopsAdvancingClockFirstPass(t *testing.T) {
 				}
 				// A pass that starts a mint has no other wake of its own here.
 				// It still waits for its next document check, not the floor.
-				if waited != docCheckInterval {
-					t.Errorf("the pass that started a mint waited %v, want %v", waited, docCheckInterval)
+				if waited != docCheckInterval-time.Nanosecond {
+					t.Errorf("the pass that started a mint waited %v, want %v", waited, docCheckInterval-time.Nanosecond)
 				}
 			case "cleanup":
 				gen := store.plant(prefixRequests+"retired.json", nil, time.Now(), 0)
@@ -166,17 +178,26 @@ func TestLoopsAdvancingClockIdleWait(t *testing.T) {
 			// are already at the fetch budget. Periodic polling itself remains due.
 			m.reqOutState.lastPublishedAt = clock.base
 			m.listFetchTimes = []time.Time{clock.base, clock.base}
-			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), firstWaitLimit)
 			defer cancel()
-			passes := 0
+			passes, waits := 0, 0
 			m.testLoopPass = func(string) { passes++ }
-			start := time.Now()
-			loopByName(m, name)(ctx)
-			if passes != 1 {
-				t.Fatalf("idle pass repeated %d times before cancellation", passes)
+			want := map[string]time.Duration{
+				"requests_out": requestIntervalNeedsEpoch,
+				"requests_in":  requestPollInterval, "lists": listFetchInterval,
+				"tokens":  docCheckInterval - time.Nanosecond,
+				"cleanup": sweepInterval - time.Nanosecond, "summary": summaryLogInterval,
+			}[name]
+			m.testLoopWait = func(_ string, delay time.Duration) {
+				waits++
+				if delay > want || want-delay > time.Microsecond {
+					t.Errorf("idle wait = %v, want %v", delay, want)
+				}
+				cancel()
 			}
-			if time.Since(start) < 40*time.Millisecond {
-				t.Fatal("idle loop did not block")
+			loopByName(m, name)(ctx)
+			if passes != 1 || waits != 1 {
+				t.Fatalf("idle passes=%d waits=%d, want one each", passes, waits)
 			}
 		})
 	}
@@ -210,16 +231,6 @@ func TestLoopWaitFloor(t *testing.T) {
 		}
 		if time.Since(start) < loopWaitFloor {
 			t.Fatalf("delay %v did not wait for floor", delay)
-		}
-		// The start's retries and a loop's restart after a panic wait through
-		// waitTimer. Their delays are seconds and more today; the floor is
-		// there for the day one of them is computed and comes out at nothing.
-		start = time.Now()
-		if !waitTimer(context.Background(), delay) {
-			t.Fatal("wait canceled")
-		}
-		if time.Since(start) < loopWaitFloor {
-			t.Fatalf("waitTimer with delay %v did not wait for floor", delay)
 		}
 	}
 }
@@ -282,7 +293,16 @@ func TestManagerRealClock(t *testing.T) {
 	digest := testDigest("real")
 	lists.publish(digest)
 	counts := newLoopCounts()
-	node := startNode(t, context.Background(), store, launcher, lists, "real", digest, "us-central1-a", func(m *Manager) { m.testLoopPass = counts.add })
+	waiting := make(chan string, 32)
+	node := startNode(t, context.Background(), store, launcher, lists, "real", digest, "us-central1-a", func(m *Manager) {
+		m.testLoopPass = counts.add
+		m.testLoopWait = func(name string, _ time.Duration) {
+			select {
+			case waiting <- name:
+			default:
+			}
+		}
+	})
 	defer node.stop()
 	// The request is written in the first milliseconds. The limit is long
 	// only so that a host that stalls for a moment does not fail the test.
@@ -290,25 +310,30 @@ func TestManagerRealClock(t *testing.T) {
 	defer deadline.Stop()
 	poll := time.NewTicker(10 * time.Millisecond)
 	defer poll.Stop()
-	for store.countPrefix(prefixRequests) == 0 {
+	observed := map[string]bool{}
+	for store.countPrefix(prefixRequests) == 0 || len(observed) < len(counts.snapshot()) {
 		select {
 		case <-deadline.C:
 			t.Fatal("the first request was not written within ten seconds")
+		case name := <-waiting:
+			observed[name] = true
 		case <-poll.C:
 		}
 	}
+	measuring := time.Now()
 	before := counts.snapshot()
 	time.Sleep(3 * time.Second)
 	node.stop()
+	elapsed := time.Since(measuring)
 	for name, total := range counts.snapshot() {
 		if total < 1 {
 			t.Errorf("loop %s never ran", name)
 		}
-		// In three seconds the outgoing loop polls its request once or twice
-		// and the others wake once at most. A loop that does not wait makes
-		// thousands of passes.
-		if made := total - before[name]; made > 8 {
-			t.Errorf("loop %s made %d passes in three seconds, want at most 8", name, made)
+		// Allow eight passes per started three-second window, including
+		// boundaries and notifications. Use actual elapsed time if the host pauses.
+		bound := 8 * int((elapsed+3*time.Second-1)/(3*time.Second))
+		if made := total - before[name]; made > bound {
+			t.Errorf("loop %s made %d passes in %v, bound %d", name, made, elapsed, bound)
 		}
 	}
 }
@@ -323,13 +348,20 @@ func newLoopCounts() *loopCounts {
 }
 func (c *loopCounts) add(name string) { c.mu.Lock(); c.counts[name]++; c.mu.Unlock() }
 func (c *loopCounts) snapshot() map[string]int {
+	counts, _ := c.snapshotAt()
+	return counts
+}
+
+// Counter values and their measurement time share the lock: neither ticker
+// delivery nor a pause before/after the snapshot changes the sampled interval.
+func (c *loopCounts) snapshotAt() (map[string]int, time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make(map[string]int, len(c.counts))
 	for name, count := range c.counts {
 		out[name] = count
 	}
-	return out
+	return out, time.Now()
 }
 
 func TestSchedulingReadsOnce(t *testing.T) {
@@ -346,6 +378,8 @@ func TestSchedulingReadsOnce(t *testing.T) {
 			loopByName(m, name)(ctx)
 			want := int64(1)
 			switch name {
+			case "tokens":
+				want = 2 // pass decisions/snapshot, then withdrawal and wait conversion
 			case "cleanup":
 				want = 2 // the first sweep's deadline, then the pass
 			case "summary":
@@ -403,9 +437,20 @@ func TestStartupAndSupervisorWait(t *testing.T) {
 		m, _, _ := schedulingManager(t, clock.Now)
 		calls := 0
 		m.opts.Mint = func(context.Context, string, [32]byte) ([]byte, error) { calls++; return nil, context.DeadlineExceeded }
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), firstWaitLimit)
 		defer cancel()
+		waits := 0
+		m.testLoopWait = func(name string, delay time.Duration) {
+			waits++
+			if name != "startup" || delay != mintBackoffInitial {
+				t.Errorf("startup wait %s %v", name, delay)
+			}
+			cancel()
+		}
 		m.Run(ctx)
+		if waits != 1 {
+			t.Fatalf("startup waits=%d, want one", waits)
+		}
 		if calls != 1 {
 			t.Fatalf("startup made %d attempts instead of waiting", calls)
 		}
@@ -413,12 +458,22 @@ func TestStartupAndSupervisorWait(t *testing.T) {
 	t.Run("supervisor", func(t *testing.T) {
 		clock := &advancingClock{base: time.Now()}
 		m, _, _ := schedulingManager(t, clock.Now)
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), firstWaitLimit)
 		defer cancel()
-		calls := 0
+		calls, waits := 0, 0
+		m.testLoopWait = func(name string, delay time.Duration) {
+			waits++
+			if name != "supervisor" || delay != panicRestartDelay {
+				t.Errorf("supervisor wait %s %v", name, delay)
+			}
+			cancel()
+		}
 		m.wg.Add(1)
 		m.runLoop(ctx, "test", func(context.Context) { calls++; panic("test") })
 		m.wg.Wait()
+		if waits != 1 {
+			t.Fatalf("supervisor waits=%d, want one", waits)
+		}
 		if calls != 1 {
 			t.Fatalf("supervisor made %d attempts instead of waiting", calls)
 		}
@@ -439,20 +494,22 @@ func (s *watchDeadlineStore) List(ctx context.Context, prefix, after string, lim
 }
 
 func TestResponseWatchUsesOperationTime(t *testing.T) {
-	clock := &advancingClock{base: time.Now()}
-	m, store, _ := schedulingManager(t, clock.Now)
-	// Earlier I/O in the scheduling pass consumed almost the entire watch.
-	// The poll's context must cover only the remaining second, not a duration
-	// computed from the old top-of-pass time.
-	base := time.Now()
-	var reads atomic.Int64
-	m.now = func() time.Time { return base.Add(118*time.Second + time.Duration(reads.Add(1))*time.Second) }
-	watched := &watchDeadlineStore{Store: store}
-	m.store = timeoutStore{inner: watched}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	m.pollResponses(ctx, &outRequest{expiresAt: base.Add(ownRequestWatchDuration)})
-	if watched.remaining <= 0 || watched.remaining > 1500*time.Millisecond {
-		t.Fatalf("poll context had %v left, want at most the remaining watch second", watched.remaining)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		clock := &advancingClock{base: time.Now()}
+		m, store, _ := schedulingManager(t, clock.Now)
+		// Earlier I/O in the scheduling pass consumed almost the entire watch.
+		// The poll's context must cover only the remaining second, not a duration
+		// computed from the old top-of-pass time.
+		base := time.Now()
+		var reads atomic.Int64
+		m.now = func() time.Time { return base.Add(118*time.Second + time.Duration(reads.Add(1))*time.Second) }
+		watched := &watchDeadlineStore{Store: store}
+		m.store = timeoutStore{inner: watched}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		m.pollResponses(ctx, &outRequest{expiresAt: base.Add(ownRequestWatchDuration)})
+		if watched.remaining <= 0 || watched.remaining > 1500*time.Millisecond {
+			t.Fatalf("poll context had %v left, want at most the remaining watch second", watched.remaining)
+		}
+	})
 }

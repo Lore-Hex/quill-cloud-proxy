@@ -16,15 +16,15 @@ import (
 // R10: The published answer carries its own fixed withdrawal time, pass
 // decisions use the single top-of-loop clock reading, the wake schedule always
 // includes that stored withdrawal time while an answer is published, and the
-// sleep uses that same reading, with a floor for overdue deadlines.
+// pre-wait reading rechecks withdrawal and computes the wait, with a floor.
 // =============================================================================
 
 // TestPeriodicExpiryBetweenReads covers the round-five periodic expiry probe
-// at the single clock reading of a periodic scheduling pass. Once any reading of the
+// at each clock reading of a periodic scheduling pass. Once any reading of the
 // pass crosses the last epoch's open_not_after, the answer must already be
 // withdrawn when the loop parks, without advancing the clock first.
 func TestPeriodicExpiryBetweenReads(t *testing.T) {
-	for _, jumpRead := range []int32{1} {
+	for _, jumpRead := range []int32{1, 2} {
 		t.Run(fmt.Sprintf("read_%d", jumpRead), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				v := &virtualClock{}
@@ -96,11 +96,11 @@ func TestPeriodicExpiryBetweenReads(t *testing.T) {
 }
 
 // TestPeriodicTokenAgeBetweenReads covers the round-five periodic token-age
-// probe at the single clock reading of a periodic scheduling pass. Once any reading of the
+// probe at each clock reading of a periodic scheduling pass. Once any reading of the
 // pass crosses the 55-minute withdrawal age, the answer must already be
 // withdrawn when the loop parks, without advancing the clock first.
 func TestPeriodicTokenAgeBetweenReads(t *testing.T) {
-	for _, jumpRead := range []int32{1} {
+	for _, jumpRead := range []int32{1, 2} {
 		t.Run(fmt.Sprintf("read_%d", jumpRead), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				v := &virtualClock{}
@@ -313,6 +313,7 @@ func TestPeriodicDeadlineReadSweep(t *testing.T) {
 				t.Fatalf("%s: measured 0 clock readings in one periodic pass", tc.name)
 			}
 
+			t.Logf("discovered %d periodic readings; sweeping k=0 through k=%d", measuredReads, measuredReads)
 			for k := 0; k <= measuredReads; k++ {
 				t.Run(fmt.Sprintf("k_%d_of_%d", k, measuredReads), func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
@@ -513,9 +514,9 @@ func TestWithdrawalUsesStoredDeadlineNotNewerEpoch(t *testing.T) {
 	})
 }
 
-// TestTokensPassOneManagerClockReading verifies that a periodic pass uses
-// one reading for its decisions and wait, then withdraws at its stored deadline.
-func TestTokensPassOneManagerClockReading(t *testing.T) {
+// TestTokensPassTwoManagerClockReadings verifies that a periodic pass uses
+// one reading for decisions/snapshot and one for withdrawal/wait conversion.
+func TestTokensPassTwoManagerClockReadings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := &virtualClock{}
 		l := newTestLauncher()
@@ -583,7 +584,8 @@ func TestTokensPassOneManagerClockReading(t *testing.T) {
 			t.Fatal("withdrawn early")
 		}
 
-		// One ordinary periodic pass makes exactly one manager reading.
+		// One ordinary periodic pass reads once for decisions and the snapshot,
+		// then once to recheck withdrawal and convert its wake into a wait.
 		docCallsBefore := docCalls.Load()
 		peerCallsBefore := peerCalls.Load()
 		armed.Store(true)
@@ -591,8 +593,8 @@ func TestTokensPassOneManagerClockReading(t *testing.T) {
 		synctest.Wait()
 		armed.Store(false)
 
-		if got := managerReads.Load(); got != 1 {
-			t.Fatalf("manager clock reads in one periodic pass = %d, want 1", got)
+		if got := managerReads.Load(); got != 2 {
+			t.Fatalf("manager clock reads in one periodic pass = %d, want 2", got)
 		}
 		if _, ok := m.SealingKey(); !ok {
 			t.Fatal("answer was withdrawn during a pass at deadline-1s")
@@ -602,9 +604,9 @@ func TestTokensPassOneManagerClockReading(t *testing.T) {
 				docCalls.Load(), docCallsBefore, peerCalls.Load(), peerCallsBefore)
 		}
 
-		// There is no second reading to create an immediate repeat.
+		// The second reading must not create an immediate repeat.
 		synctest.Wait()
-		if got := managerReads.Load(); got != 1 {
+		if got := managerReads.Load(); got != 2 {
 			t.Fatalf("idle pass repeated: %d reads", got)
 		}
 
