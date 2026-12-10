@@ -307,7 +307,7 @@ QUILL_REGOLO_SECRET="${QUILL_REGOLO_SECRET:-}"
 QUILL_LYCEUM_SECRET="${QUILL_LYCEUM_SECRET:-}"
 QUILL_BEDROCK_SECRET="${QUILL_BEDROCK_SECRET-trustedrouter-bedrock-api-key}"
 QUILL_ELEVENLABS_SECRET="${QUILL_ELEVENLABS_SECRET-trustedrouter-elevenlabs-api-key}"
-QUILL_FISH_AUDIO_SECRET="${QUILL_FISH_AUDIO_SECRET-trustedrouter-fish-audio-api-key}"
+QUILL_FISH_AUDIO_SECRET="${QUILL_FISH_AUDIO_SECRET:-}"
 # Opt in only after the cloud-local bundle has been sealed with this key. Once
 # it is sealed (tools/azure-bundle.manifest lists it), name it here by default:
 # azure-seal-bundle.py --check-deploy-manifest fails CI for any sealed name the
