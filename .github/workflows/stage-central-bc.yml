@@ -1,0 +1,97 @@
+name: Qualify US Central two-zone standby
+on:
+  workflow_dispatch:
+    inputs:
+      template:
+        description: Exact previously verified US Central instance template
+        required: true
+      digest:
+        description: Exact published digest of that template
+        required: true
+      apply:
+        description: Allocate and qualify the isolated standby; never publish traffic
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-enclave-gcp
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    env:
+      TEMPLATE: ${{ inputs.template }}
+      DIGEST: ${{ inputs.digest }}
+      TR_DEPLOY_MUTEX_OWNER: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TR_DEPLOY_MUTEX_CLOUD: gcp
+      TR_DEPLOY_MUTEX_TTL_SECONDS: "7200"
+      TR_DEPLOY_WAIT_SECONDS: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1
+        with:
+          install_components: beta
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1
+      - name: Read the live source and isolation boundaries
+        run: |
+          uv run --no-project --with PyYAML==6.0.3 python tools/stage_central_bc.py "$TEMPLATE" "$DIGEST"
+          python3 tools/check_gcp_tls_admission.py "$DIGEST"
+          python3 tools/check_gcp_balancer_proxy_header.py
+          python3 tools/check_gcp_outbox_monitor.py
+      - name: Reserve GCP
+        if: inputs.apply
+        id: lease
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+        run: |
+          fence="$(python3 tools/cloud-rollout.py acquire --cloud gcp)"
+          printf '%s\n' "$fence" >> "$GITHUB_ENV"
+      - name: Allow only this runner to qualify the standby over TLS
+        if: inputs.apply
+        id: firewall
+        run: |
+          ip="$(curl --fail --silent --show-error --max-time 10 https://checkip.amazonaws.com)"
+          addr="$(python3 -c 'import ipaddress,sys; a=ipaddress.IPv4Address(sys.argv[1].strip()); assert a.is_global; print(a)' "$ip")"
+          gcloud compute firewall-rules create "tr-central-bc-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --project=quill-cloud-proxy --network=default --direction=INGRESS --allow=tcp:443 \
+            --target-tags=tr-central-bc-qualification --source-ranges="${addr}/32"
+      - name: Stage the isolated group and check every member
+        if: inputs.apply
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+          STAGE_D_PROBE_API_KEY: ${{ secrets.STAGE_D_PROBE_API_KEY }}
+        timeout-minutes: 90
+        run: |
+          stage=(uv run --no-project --with PyYAML==6.0.3 python tools/stage_central_bc.py "$TEMPLATE" "$DIGEST")
+          "${stage[@]}" --apply
+          gcloud compute instance-groups managed wait-until tr-central-bc-standby --stable \
+            --timeout=1800 --region=us-central1 --project=quill-cloud-proxy
+          before="$("${stage[@]}" --verify-members)"
+          MIN_REGION_INSTANCES="$(jq -er 'length' <<<"$before")"
+          export MIN_REGION_INSTANCES
+          bash tools/verify-region-before-dns.sh us-central1 tr-central-bc-standby- "$DIGEST" --no-dns-changes
+          after="$("${stage[@]}" --verify-members)"
+          test "$before" = "$after" || { echo "Standby membership changed during qualification"; exit 1; }
+          echo "Qualified ${MIN_REGION_INSTANCES} isolated b/c VMs on ${DIGEST}. No DNS or backend changes." >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove this run's qualification firewall
+        if: always() && steps.firewall.outcome == 'success'
+        run: |
+          gcloud compute firewall-rules delete "tr-central-bc-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --project=quill-cloud-proxy --quiet
+      - name: Release the GCP reservation
+        if: always() && steps.lease.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+        run: python3 tools/cloud-rollout.py release --cloud gcp
