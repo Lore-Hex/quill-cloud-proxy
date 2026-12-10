@@ -18,6 +18,28 @@ SRC = {
 
 
 class Standby(unittest.TestCase):
+    def test_export_preserves_exact_metadata_and_native_config_types(self):
+        raw = """properties:
+  canIpForward: false
+  metadata:
+    items:
+      - {key: flag, value: on}
+      - {key: num, value: 001}
+      - {key: nil, value: null}
+"""
+        items = [{"key": k, "value": v} for k, v in (("flag", "on"), ("num", "001"), ("nil", "null"))]
+        api = {"properties": {"metadata": {"items": list(reversed(items))}}}
+        with mock.patch.object(s, "gc", return_value=raw), mock.patch.object(s, "record", return_value=api):
+            props = s.exported(TPL)["properties"]
+            self.assertIs(props["canIpForward"], False)
+            self.assertEqual(props["metadata"]["items"], items)
+            api["properties"]["metadata"]["items"][0] = {"key": "nil", "value": "changed"}
+            with self.assertRaisesRegex(ValueError, "differs"):
+                s.exported(TPL)
+            api["properties"]["metadata"]["items"].append(items[0])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                s.exported(TPL)
+
     def test_clone_changes_only_name_and_membership_tag(self):
         clone, ref = s.clone(SRC, {REF})
         self.assertEqual((clone["name"], ref), (s.NEW + "-669", REF))

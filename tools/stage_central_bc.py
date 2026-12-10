@@ -78,7 +78,22 @@ def group(name):
 
 
 def exported(name):
-    return yaml.safe_load(gc("compute", "instance-templates", "export", name, "--global"))
+    raw = gc("compute", "instance-templates", "export", name, "--global")
+    obj = yaml.safe_load(raw)
+    # GCE metadata is string-valued, even for unquoted YAML literals like
+    # "on". Keep YAML types elsewhere (e.g. shielded VM settings).
+    items = yaml.load(raw, Loader=yaml.BaseLoader)["properties"]["metadata"]["items"]
+    live = record("compute", "instance-templates", "describe", name, "--global")["properties"]["metadata"]["items"]
+    def values(rows):
+        require(all(set(row) == {"key", "value"} and isinstance(row["key"], str)
+                    and isinstance(row["value"], str) for row in rows), "invalid metadata shape")
+        result = {row["key"]: row["value"] for row in rows}
+        require(len(result) == len(rows), "duplicate metadata key")
+        return result
+
+    require(values(items) == values(live), "metadata export differs from the Compute API")
+    obj["properties"]["metadata"]["items"] = items
+    return obj
 
 
 def check_candidate(g, template, size):
