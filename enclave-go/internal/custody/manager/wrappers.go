@@ -162,25 +162,6 @@ func (r *lockedReader) Read(p []byte) (int, error) {
 	return r.inner.Read(p)
 }
 
-// waitTimer waits for duration d or until ctx ends. It returns true if the
-// timer fired while ctx was still active.
-func waitTimer(ctx context.Context, d time.Duration) bool {
-	if err := ctx.Err(); err != nil {
-		return false
-	}
-	if d <= 0 {
-		return true
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return ctx.Err() == nil
-	}
-}
-
 // nextBackoff advances a mint retry backoff: 5s doubling up to 1m.
 func nextBackoff(current time.Duration) time.Duration {
 	if current <= 0 {
@@ -304,4 +285,32 @@ func decodeResponseRequestID(responseBytes []byte) (custody.RequestID, error) {
 		return custody.RequestID{}, errResponseIDInvalid
 	}
 	return env.RequestID, nil
+}
+
+// loopPass and loopTimer expose scheduling to package tests without changing
+// the clock, the protocol intervals, or production options.
+func (m *Manager) loopPass(name string) {
+	if m.testLoopPass != nil {
+		m.testLoopPass(name)
+	}
+}
+
+func (m *Manager) loopTimer(name string, delay time.Duration) *time.Timer {
+	delay = max(delay, loopWaitFloor)
+	timer := time.NewTimer(delay)
+	if m.testLoopWait != nil {
+		m.testLoopWait(name, delay)
+	}
+	return timer
+}
+
+func (m *Manager) waitLoop(ctx context.Context, name string, delay time.Duration) bool {
+	timer := m.loopTimer(name, delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrNothingToPublish is returned by BuildDocument while the keyring holds no
@@ -90,6 +91,21 @@ type documentSignerWire struct {
 // There is nothing to publish while no unexpired epoch is held
 // (ErrNothingToPublish); an instance that has accepted no list holds none.
 func BuildDocument(keyring *Keyring, lists *ListState) ([]byte, error) {
+	return buildDocument(keyring, lists, nil)
+}
+
+// BuildDocumentAt builds the document as of now, for a caller that decides
+// its whole pass on one clock reading and must not take a second one. now
+// has to be an earlier reading of the clock this instance's custody state
+// was made with, never a later time: an epoch starts to be advertised at the
+// time given here. Such a document is a snapshot for deciding what to do
+// next. Before one is published it is compared with BuildDocument, which
+// reads the clock itself.
+func BuildDocumentAt(keyring *Keyring, lists *ListState, now time.Time) ([]byte, error) {
+	return buildDocument(keyring, lists, &now)
+}
+
+func buildDocument(keyring *Keyring, lists *ListState, now *time.Time) ([]byte, error) {
 	if keyring == nil || lists == nil {
 		return nil, errors.New("custody: the document needs a keyring and a list state")
 	}
@@ -107,7 +123,11 @@ func BuildDocument(keyring *Keyring, lists *ListState) ([]byte, error) {
 	func() {
 		lists.lockCustody()
 		defer lists.unlockCustody()
-		at = keyring.now().Unix()
+		if now == nil {
+			at = keyring.now().Unix()
+		} else {
+			at = now.Unix()
+		}
 		list = lists.latestLocked()
 		if list != nil {
 			held = keyring.publicAt(at)

@@ -941,3 +941,20 @@ func epochIDSet(kr *custody.Keyring) []string {
 	sort.Strings(out)
 	return out
 }
+
+// waitTimer waits for duration d or until ctx ends, for the stand-ins of
+// these tests. It returns true if the timer fired while ctx was still active.
+// The manager itself waits through waitLoop and loopTimer.
+func waitTimer(ctx context.Context, d time.Duration) bool {
+	if err := ctx.Err(); err != nil {
+		return false
+	}
+	timer := time.NewTimer(max(d, 0))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}

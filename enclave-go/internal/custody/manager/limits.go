@@ -5,6 +5,11 @@ import "time"
 // Every compiled constant of package manager. No environment variable, flag or
 // metadata value changes any of them.
 const (
+	// loopWaitFloor prevents an overdue deadline from turning a loop into a
+	// busy loop. Ten milliseconds is 1/200 of the shortest polling interval
+	// (2 seconds); it does not replace any protocol interval or retry budget.
+	loopWaitFloor = 10 * time.Millisecond
+
 	// prefixRequests is the drop prefix for hand-off request objects.
 	prefixRequests = "trustedrouter-custody/v1/requests/"
 	// prefixResponses is the drop prefix for hand-off response objects.

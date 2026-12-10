@@ -97,19 +97,20 @@ func (m *Manager) pruneDeleteTimesLocked(now time.Time) {
 
 // hasDeleteBudget reports whether at least one slot remains in the rolling
 // manager-wide 100/minute deletion budget.
-func (m *Manager) hasDeleteBudget() bool {
-	now := m.now()
+func (m *Manager) hasDeleteBudget(now time.Time) bool {
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
 	m.pruneDeleteTimesLocked(now)
 	return len(m.deleteTimes) < cleanupMaxDeletes
 }
 
+// Reservations sample under deleteMu, after any sweep or lock wait, so a slot
+// cannot age out before a minute has passed since it was taken.
 // allowDelete consumes one slot of the manager-wide 100/minute deletion budget.
 func (m *Manager) allowDelete() bool {
-	now := m.now()
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
+	now := m.now()
 	m.pruneDeleteTimesLocked(now)
 	if len(m.deleteTimes) >= cleanupMaxDeletes {
 		return false
@@ -121,12 +122,12 @@ func (m *Manager) allowDelete() bool {
 // popPendingDeleteIfAllowed pops the oldest queued deletion and consumes one
 // slot of the manager-wide deletion budget atomically.
 func (m *Manager) popPendingDeleteIfAllowed() (pendingDelete, bool) {
-	now := m.now()
 	m.deleteMu.Lock()
 	defer m.deleteMu.Unlock()
 	if len(m.pendingDeletes) == 0 {
 		return pendingDelete{}, false
 	}
+	now := m.now()
 	m.pruneDeleteTimesLocked(now)
 	if len(m.deleteTimes) >= cleanupMaxDeletes {
 		return pendingDelete{}, false
@@ -206,7 +207,7 @@ func (m *Manager) runKeyringSweep() {
 	}
 }
 
-func (m *Manager) stepAgePassList(ctx context.Context, s *cleanupLoopState) {
+func (m *Manager) stepAgePassList(ctx context.Context, s *cleanupLoopState, now time.Time) {
 	target := s.currentAgeTarget()
 	objects, err := m.store.List(ctx, target.prefix, "", cleanupListLimit)
 	if ctx.Err() != nil {
@@ -217,7 +218,6 @@ func (m *Manager) stepAgePassList(ctx context.Context, s *cleanupLoopState) {
 		s.advanceAgePrefix()
 		return
 	}
-	now := m.now()
 	var eligible []ObjectInfo
 	for _, obj := range objects {
 		tooOld := now.Sub(obj.Created) > cleanupMaxAge
@@ -251,6 +251,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 		}
 
 		// Before every store call, check whether the sweep's time has come.
+		m.loopPass("cleanup")
 		now := m.now()
 		if !now.Before(nextSweepAt) {
 			m.runKeyringSweep()
@@ -268,7 +269,7 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 
 		retireHasWork := m.hasPendingDeletes()
 		ageStep := s.nextAgeStep()
-		hasBudget := m.hasDeleteBudget()
+		hasBudget := m.hasDeleteBudget(now)
 
 		retireReady := retireHasWork && hasBudget
 		ageReady := ageStep == ageStepList || (ageStep == ageStepDelete && hasBudget)
@@ -291,6 +292,9 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 		case cleanupRetire:
 			item, ok := m.popPendingDeleteIfAllowed()
 			if !ok {
+				if !m.waitLoop(ctx, "cleanup", loopWaitFloor) {
+					return
+				}
 				continue
 			}
 			s.lastRan = cleanupRetire
@@ -306,10 +310,13 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 		case cleanupAge:
 			if ageStep == ageStepList {
 				s.lastRan = cleanupAge
-				m.stepAgePassList(ctx, s)
+				m.stepAgePassList(ctx, s, now)
 				continue
 			}
 			if !m.allowDelete() {
+				if !m.waitLoop(ctx, "cleanup", loopWaitFloor) {
+					return
+				}
 				continue
 			}
 			s.lastRan = cleanupAge
@@ -326,18 +333,17 @@ func (m *Manager) cleanupLoop(ctx context.Context) {
 
 		// Neither duty can run a store call right now: sleep until the next
 		// sweep time or the next available delete budget slot, whichever is first.
-		now = m.now()
 		nextWake := nextSweepAt
 		if retireHasWork || ageStep == ageStepDelete {
 			if availAt := m.nextDeleteSlotAt(now); availAt.Before(nextWake) {
 				nextWake = availAt
 			}
 		}
-		delay := nextWake.Sub(now)
-		if delay <= 0 {
-			continue
-		}
-		timer := time.NewTimer(delay)
+		// This idle path performs no store I/O; productive steps start another
+		// pass. Local sweep/lock time can delay reclamation, which is safe:
+		// core operations reject expired keys and ages are judged conservatively.
+		// Keep the pass sample for the sweep/budget wake, not reservation times.
+		timer := m.loopTimer("cleanup", nextWake.Sub(now))
 		select {
 		case <-ctx.Done():
 			timer.Stop()

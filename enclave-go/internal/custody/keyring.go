@@ -695,3 +695,16 @@ func (k *Keyring) merge(incoming []epochHandle, senderRegion string, now int64) 
 	outcome.total = len(k.epochs)
 	return outcome
 }
+
+// Records returns a copy of the held epoch records for scheduling. It reads
+// no clock and makes no authorization or advertisement decision; callers must
+// compare deadlines with their pass's time. Key operations still check expiry.
+func (k *Keyring) Records() []EpochRecord {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	records := make([]EpochRecord, 0, len(k.epochs))
+	for _, epoch := range k.epochs {
+		records = append(records, epoch.record)
+	}
+	return records
+}

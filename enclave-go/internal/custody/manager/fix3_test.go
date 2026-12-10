@@ -102,12 +102,12 @@ func TestMintLaunchClockPanicDoesNotStrandRun(t *testing.T) {
 		m.fetchAndOfferLists(context.Background())
 		m.tokensState.peerNextDue = time.Now()
 
-		// Find the launch-time clock read: 1st read is tokensLoop's top-of-loop now,
-		// 2nd read is startMint's mintStart := m.now().
+		// The pass's single scheduling reading is also the mint start time.
+		// A panic there must happen before any worker is launched.
 		var calls int
 		m.now = func() time.Time {
 			calls++
-			if calls == 2 {
+			if calls == 1 {
 				panic("launch clock failure")
 			}
 			return time.Now()
@@ -1305,12 +1305,15 @@ func TestSuccessfulVerificationAtWatchDeadline(t *testing.T) {
 
 		time.Sleep(118 * time.Second)
 		v.armed.Store(true)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		m.pollResponses(ctx, req)
+		// pollResponses bounds the poll by the request's own watch, which ends
+		// two seconds from here; the verifier returns its success only then.
+		// The caller's context has no deadline of its own: one that ended at
+		// the same instant as the watch would make it a matter of chance
+		// which of the two the test saw end first.
+		m.pollResponses(context.Background(), req)
 
-		if ctx.Err() == nil {
-			t.Fatal("setup: watch context did not expire")
+		if m.now().Before(req.expiresAt) {
+			t.Fatal("setup: the request's watch did not end")
 		}
 		if m.Keyring().Has(rec.EpochID) {
 			t.Fatal("import committed at the expired request deadline after late successful verification")

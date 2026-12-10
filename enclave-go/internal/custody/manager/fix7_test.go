@@ -16,17 +16,15 @@ import (
 // R10: The published answer carries its own fixed withdrawal time, pass
 // decisions use the single top-of-loop clock reading, the wake schedule always
 // includes that stored withdrawal time while an answer is published, and the
-// sleep timer duration is computed from a fresh reading taken after all pass
-// work (repeating at once when delay <= 0).
+// pre-wait reading rechecks withdrawal and computes the wait, with a floor.
 // =============================================================================
 
 // TestPeriodicExpiryBetweenReads covers the round-five periodic expiry probe
-// at every clock reading position of a periodic pass (read 1 top, read 2
-// BuildDocument, read 3 Public, read 4 fresh sleep). Once any reading of the
+// at each clock reading of a periodic scheduling pass. Once any reading of the
 // pass crosses the last epoch's open_not_after, the answer must already be
 // withdrawn when the loop parks, without advancing the clock first.
 func TestPeriodicExpiryBetweenReads(t *testing.T) {
-	for _, jumpRead := range []int32{1, 2, 3, 4} {
+	for _, jumpRead := range []int32{1, 2} {
 		t.Run(fmt.Sprintf("read_%d", jumpRead), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				v := &virtualClock{}
@@ -98,12 +96,11 @@ func TestPeriodicExpiryBetweenReads(t *testing.T) {
 }
 
 // TestPeriodicTokenAgeBetweenReads covers the round-five periodic token-age
-// probe at every clock reading position of a periodic pass (read 1 top, read 2
-// BuildDocument, read 3 Public, read 4 fresh sleep). Once any reading of the
+// probe at each clock reading of a periodic scheduling pass. Once any reading of the
 // pass crosses the 55-minute withdrawal age, the answer must already be
 // withdrawn when the loop parks, without advancing the clock first.
 func TestPeriodicTokenAgeBetweenReads(t *testing.T) {
-	for _, jumpRead := range []int32{1, 2, 3, 4} {
+	for _, jumpRead := range []int32{1, 2} {
 		t.Run(fmt.Sprintf("read_%d", jumpRead), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				v := &virtualClock{}
@@ -316,6 +313,7 @@ func TestPeriodicDeadlineReadSweep(t *testing.T) {
 				t.Fatalf("%s: measured 0 clock readings in one periodic pass", tc.name)
 			}
 
+			t.Logf("discovered %d periodic readings; sweeping k=0 through k=%d", measuredReads, measuredReads)
 			for k := 0; k <= measuredReads; k++ {
 				t.Run(fmt.Sprintf("k_%d_of_%d", k, measuredReads), func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
@@ -516,13 +514,8 @@ func TestWithdrawalUsesStoredDeadlineNotNewerEpoch(t *testing.T) {
 	})
 }
 
-// TestTokensPassTwoManagerClockReadings verifies that a periodic pass of
-// tokensLoop makes exactly two manager clock readings (m.now): the first at
-// the top of the pass for all decisions, and the second at the end solely to
-// turn the chosen wake time into a sleep delay. Returning a far-later time
-// only for that second reading changes no decision of the pass (neither
-// withdrawing the published answer nor starting a mint) and makes the next
-// pass start at once with zero sleep.
+// TestTokensPassTwoManagerClockReadings verifies that a periodic pass uses
+// one reading for decisions/snapshot and one for withdrawal/wait conversion.
 func TestTokensPassTwoManagerClockReadings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := &virtualClock{}
@@ -560,36 +553,12 @@ func TestTokensPassTwoManagerClockReadings(t *testing.T) {
 		}
 		v.Jump(31 * time.Minute)
 
-		var (
-			armed               atomic.Bool
-			farLaterSecondRead  atomic.Bool
-			managerReads        atomic.Int32
-			t0Nano              atomic.Int64
-			publishedAtPass2Top atomic.Bool
-			docCallsAtPass2Top  atomic.Int32
-			peerCallsAtPass2Top atomic.Int32
-			pass2ElapsedNano    atomic.Int64
-		)
+		var armed atomic.Bool
+		var managerReads atomic.Int32
 		baseNow := m.now
 		m.now = func() time.Time {
 			if armed.Load() {
-				n := managerReads.Add(1)
-				if farLaterSecondRead.Load() {
-					switch n {
-					case 2:
-						// Far past withdrawal, refresh, backoff, budget and
-						// peer refresh — only for this pass's sleep reading.
-						return baseNow().Add(24 * time.Hour)
-					case 3:
-						// Top of the immediately repeated next pass, before it
-						// makes any decisions of its own.
-						_, ok := m.SealingKey()
-						publishedAtPass2Top.Store(ok)
-						docCallsAtPass2Top.Store(docCalls.Load())
-						peerCallsAtPass2Top.Store(peerCalls.Load())
-						pass2ElapsedNano.Store(time.Now().UnixNano() - t0Nano.Load())
-					}
-				}
+				managerReads.Add(1)
 			}
 			return baseNow()
 		}
@@ -615,8 +584,8 @@ func TestTokensPassTwoManagerClockReadings(t *testing.T) {
 			t.Fatal("withdrawn early")
 		}
 
-		// Part 1: one ordinary periodic pass makes exactly two manager readings
-		// (top decision reading and end-of-pass sleep reading).
+		// One ordinary periodic pass reads once for decisions and the snapshot,
+		// then once to recheck withdrawal and convert its wake into a wait.
 		docCallsBefore := docCalls.Load()
 		peerCallsBefore := peerCalls.Load()
 		armed.Store(true)
@@ -635,33 +604,10 @@ func TestTokensPassTwoManagerClockReadings(t *testing.T) {
 				docCalls.Load(), docCallsBefore, peerCalls.Load(), peerCallsBefore)
 		}
 
-		// Part 2: returning a far-later time only on the pass's second manager
-		// reading changes no decision of pass 1 (answer stays published, no
-		// mint starts) and makes pass 2 start at once with zero sleep.
-		managerReads.Store(0)
-		t0Nano.Store(time.Now().UnixNano())
-		farLaterSecondRead.Store(true)
-		armed.Store(true)
-		m.wakeDoc()
+		// The second reading must not create an immediate repeat.
 		synctest.Wait()
-		armed.Store(false)
-		farLaterSecondRead.Store(false)
-
-		if got := managerReads.Load(); got != 4 {
-			t.Fatalf("manager clock reads across immediate repeat = %d, want 4 (2 in pass 1 + 2 in pass 2)", got)
-		}
-		if got := time.Duration(pass2ElapsedNano.Load()); got != 0 {
-			t.Fatalf("pass 2 started after %v, want 0 (immediate repeat)", got)
-		}
-		if !publishedAtPass2Top.Load() {
-			t.Fatal("pass 1 withdrew the published answer using its fresh sleep reading")
-		}
-		if docCallsAtPass2Top.Load() != docCallsBefore || peerCallsAtPass2Top.Load() != peerCallsBefore {
-			t.Fatalf("pass 1 started a mint using its fresh sleep reading: doc=%d (want %d) peer=%d (want %d)",
-				docCallsAtPass2Top.Load(), docCallsBefore, peerCallsAtPass2Top.Load(), peerCallsBefore)
-		}
-		if _, ok := m.SealingKey(); !ok {
-			t.Fatal("answer was withdrawn when only pass 1's sleep reading was far later")
+		if got := managerReads.Load(); got != 2 {
+			t.Fatalf("idle pass repeated: %d reads", got)
 		}
 
 		// Advancing 1s fires the stored withdrawal wake and withdraws cleanly.

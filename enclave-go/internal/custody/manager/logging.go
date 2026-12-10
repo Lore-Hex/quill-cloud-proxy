@@ -194,9 +194,16 @@ func (m *Manager) flushSummary() {
 	}
 }
 
+// summaryLoop flushes the counters once a minute. It waits a fixed interval
+// and reads no clock: a platform clock that stands still or steps back, which
+// holds every deadline of the other loops, does not change its pace.
 func (m *Manager) summaryLoop(ctx context.Context) {
 	for {
-		if !waitTimer(ctx, summaryLogInterval) {
+		if ctx.Err() != nil {
+			return
+		}
+		m.loopPass("summary")
+		if !m.waitLoop(ctx, "summary", summaryLogInterval) {
 			return
 		}
 		m.flushSummary()

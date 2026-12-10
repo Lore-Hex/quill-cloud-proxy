@@ -9,12 +9,17 @@ import (
 func (m *Manager) listsLoop(ctx context.Context) {
 	// Fetch immediately at start so the instance can accept its first list
 	// right away, then every two minutes.
-	m.fetchAndOfferLists(ctx)
 	for {
-		if !waitTimer(ctx, listFetchInterval) {
+		if ctx.Err() != nil {
 			return
 		}
+		m.loopPass("lists")
 		m.fetchAndOfferLists(ctx)
+		// This is a fixed two-minute delay after the fetch (up to 45s), not
+		// an absolute deadline. The pass sample only gates the fetch budget.
+		if !m.waitLoop(ctx, "lists", listFetchInterval) {
+			return
+		}
 	}
 }
 
