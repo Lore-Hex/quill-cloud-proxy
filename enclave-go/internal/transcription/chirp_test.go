@@ -60,16 +60,17 @@ func TestChirpSynchronousRecognition(t *testing.T) {
 
 func TestChirpChannelAndDurationAdmission(t *testing.T) {
 	for _, tc := range []struct {
-		frames, channels int
-		valid            bool
+		frames   uint32
+		channels uint16
+		valid    bool
 	}{{16000 * 59, 1, true}, {16000*59 + 1, 1, false}, {16000, 2, false}} {
-		size := tc.frames * tc.channels * 2
+		size := tc.frames * uint32(tc.channels) * 2
 		wav := append(append([]byte{}, wavFixture()[:44]...), make([]byte, size)...)
-		binary.LittleEndian.PutUint32(wav[4:8], uint32(size+36))
-		binary.LittleEndian.PutUint32(wav[40:44], uint32(size))
-		binary.LittleEndian.PutUint16(wav[22:24], uint16(tc.channels))
-		binary.LittleEndian.PutUint32(wav[28:32], uint32(32000*tc.channels))
-		binary.LittleEndian.PutUint16(wav[32:34], uint16(tc.channels*2))
+		binary.LittleEndian.PutUint32(wav[4:8], size+36)
+		binary.LittleEndian.PutUint32(wav[40:44], size)
+		binary.LittleEndian.PutUint16(wav[22:24], tc.channels)
+		binary.LittleEndian.PutUint32(wav[28:32], 32000*uint32(tc.channels))
+		binary.LittleEndian.PutUint16(wav[32:34], tc.channels*2)
 		err := Measure(context.Background(), &Request{Model: "google/chirp-3", Audio: wav})
 		if (err == nil) != tc.valid {
 			t.Fatalf("unexpected admission for frames=%d channels=%d: %v", tc.frames, tc.channels, err)
