@@ -104,9 +104,9 @@ const (
 	// The size limits fit inside each other. Limits of messages are on the
 	// encoded JSON bytes, limits of what a message carries on the decoded
 	// bytes. A request with a custody list and its bundle at their limits, a
-	// token at its limit and a full have list is 134 KiB, under the request
+	// token at its limit and a full have list is 182 KiB, under the request
 	// limit; a response whose bundle holds maxEpochs epochs and such a list
-	// is 281 KiB, under the response limit. A test measures both.
+	// is 329 KiB, under the response limit. A test measures both.
 
 	// maxRequestBytes: a hand-off request is at most 256 KiB encoded.
 	maxRequestBytes = 256 << 10
@@ -114,8 +114,14 @@ const (
 	// maxResponseBytes: a hand-off response is at most 1 MiB encoded.
 	maxResponseBytes = 1 << 20
 
-	// maxTokenBytes: an attestation token is at most 16 KiB of compact text.
-	maxTokenBytes = 16 << 10
+	// maxTokenBytes: an attestation token is at most 64 KiB of compact text.
+	// That is the limit of the token verifier (package cstoken) and of the
+	// client that asks the launcher for a token, so custody carries every
+	// token the instance can get and check. A token holds the image's whole
+	// environment and grows with it: the production image's is about 14 KiB.
+	// A smaller limit here would stop every hand-off of an image whose
+	// token had grown past it, and nothing else would say why.
+	maxTokenBytes = 64 << 10
 
 	// maxListDocumentBytes: a custody list is at most 16 KiB. An instance
 	// accepts no larger list, so it never accepts one that does not fit a

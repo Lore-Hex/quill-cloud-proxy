@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import socket
 import ssl
@@ -668,17 +669,46 @@ class TokenVerificationTests(unittest.TestCase):
         )
         self.assertEqual(claims.nonce, bytes.fromhex(nonce_hex))
 
-    def test_refuses_token_over_16kib(self) -> None:
+    def test_refuses_token_over_its_limit(self) -> None:
         payload = _make_claims_payload()
-        # Decoded payload stays under 16 KiB while the compact JWT exceeds 16 KiB.
-        payload["padding"] = "x" * 12500
+        # The decoded payload stays under the limit while the compact JWT is over it.
+        payload["padding"] = "x" * 49500
         token = _sign_jwt(payload)
         self.assertGreater(len(token), skc.MAX_TOKEN_BYTES)
+        self.assertLess(len(json.dumps(payload)), skc.MAX_TOKEN_BYTES)
         with self.assertRaises(skc.CheckError) as ctx:
             skc.verify_token(
                 token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
             )
         self.assertEqual(ctx.exception.reason, "token_too_large")
+
+    def test_takes_a_token_the_size_of_a_production_image_and_larger(self) -> None:
+        # A token holds the image's whole environment: about 14 KiB for the
+        # production image, and more with every variable the image gains.
+        for padding in (10500, 24000, 47000):
+            payload = _make_claims_payload()
+            payload["padding"] = "x" * padding
+            token = _sign_jwt(payload)
+            self.assertLess(len(token), skc.MAX_TOKEN_BYTES)
+            skc.verify_token(
+                token, audience=skc.SEALING_KEY_AUDIENCE, keys=self.keys, clock=FIXED_CLOCK
+            )
+        self.assertGreater(len(token), 60 * 1024)
+
+    def test_token_limit_is_the_gateways(self) -> None:
+        # The gateway bounds a token in three places: where it asks the
+        # launcher for one, where it verifies one, and in the custody
+        # messages. This check has to take exactly what they take.
+        root = Path(__file__).resolve().parent.parent / "enclave-go" / "internal"
+        for rel in (
+            "custody/limits.go",
+            "custody/cstoken/cstoken.go",
+            "attestation/attestation_gcp.go",
+        ):
+            source = (root / rel).read_text(encoding="utf-8")
+            found = re.findall(r"^\s*(?:const\s+)?maxTokenBytes\s*=\s*(\d+)\s*<<\s*10\s*$", source, re.M)
+            self.assertEqual(found, [str(skc.MAX_TOKEN_BYTES // 1024)], rel)
+        self.assertEqual(skc.MAX_TOKEN_BYTES % 1024, 0)
 
     def test_refuses_alg_none(self) -> None:
         token = _sign_jwt(
