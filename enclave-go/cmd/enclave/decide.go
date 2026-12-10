@@ -351,7 +351,7 @@ func serveDecide(
 		}
 	}
 	if decide.IsHostedModel(req.Model) {
-		if host, _ := decide.ManagedDecision(req.Model); host != "" && len(req.Images) > 0 {
+		if host, _ := prepaidHostedDecisionPin(req.Model); host != "" && len(req.Images) > 0 {
 			writeOpenAIError(conn, 400, "images are not supported for this model", "invalid_request_error", "bad_request", "images")
 			return
 		}
@@ -408,8 +408,17 @@ func exactGoogleDecisionRoute(options []llm.InvokeOptions) bool {
 		o.UsageType == "Credits" && o.ProviderAPIKey == ""
 }
 
+// These text-only models require exactly one authorized prepaid deployment,
+// including when the caller supplies no provider preferences.
+func prepaidHostedDecisionPin(model string) (host, upstream string) {
+	if model == "microsoft/microsoft-decision-1.1" {
+		return "azure", "tr-decision-1-1"
+	}
+	return decide.ManagedDecision(model)
+}
+
 func hostedDecisionPin(model string) (host, upstream string) {
-	if host, native := decide.ManagedDecision(model); host != "" {
+	if host, native := prepaidHostedDecisionPin(model); host != "" {
 		return host, native
 	}
 	if model == "google/gemini-decision-1" {
@@ -485,7 +494,7 @@ func serveHostedDecide(
 
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
-	managedHost, _ := decide.ManagedDecision(publicModel)
+	managedHost, _ := prepaidHostedDecisionPin(publicModel)
 	requiresExactAuth := req.Provider != nil || managedHost != ""
 	if requiresExactAuth && !trEnabled {
 		writeError(conn, 503, "pinned decisions require route authorization")
