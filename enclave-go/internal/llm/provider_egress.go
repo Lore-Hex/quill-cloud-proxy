@@ -29,7 +29,7 @@ var providerEgressHosts = func() map[string]struct{} {
 	for _, host := range []string{
 		"api.anthropic.com", "api.openai.com", "openrouter.ai",
 		"api.cerebras.ai", "api.deepseek.com", "api.mistral.ai", "api.moonshot.ai",
-		"generativelanguage.googleapis.com", "api.z.ai", "api.together.xyz",
+		"generativelanguage.googleapis.com", "us-speech.googleapis.com", "api.z.ai", "api.together.xyz",
 		"api.fireworks.ai", "api.voyageai.com", "api.xiaomimimo.com", "api.x.ai",
 		"api.novita.ai", "api.redpill.ai", "api.siliconflow.com", "inference.tinfoil.sh",
 		"api.venice.ai", "api.parasail.io", "lightning.ai", "api.gmi-serving.com",

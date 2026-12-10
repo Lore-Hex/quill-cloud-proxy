@@ -114,7 +114,8 @@ func TestProviderEgressIncludesNativeMediaAndSearchEndpoints(t *testing.T) {
 		"queue.fal.run", "design-api.sourceful.com", "api.ltx.io",
 		"api.dev.runwayml.com", "api-singapore.klingai.com", "api.exa.ai", "api.context.dev", "api.nimbleway.com",
 		"aiplatform.googleapis.com", "us-central1-aiplatform.googleapis.com",
-		"eastus2.tts.speech.microsoft.com", "api.elevenlabs.io",
+		"eastus2.tts.speech.microsoft.com", "api.elevenlabs.io", "us-speech.googleapis.com",
+		"api.fish.audio", "api.meta.ai", "api.x.ai", "generativelanguage.googleapis.com",
 	} {
 		if !approvedProviderHost(host) {
 			t.Errorf("missing native adapter host: %s", host)
@@ -124,6 +125,7 @@ func TestProviderEgressIncludesNativeMediaAndSearchEndpoints(t *testing.T) {
 
 func TestProviderEgressRejectsBeforeTransport(t *testing.T) {
 	for _, raw := range []string{
+		"https://eu-speech.googleapis.com/v2", "https://us-speech.googleapis.com.untrusted.example/v2",
 		"http://api.tryjuice.ai/v1", "https://api.tryjuice.ai:8443/v1",
 		"https://cdn.tryjuice.ai/v1", "https://api.tryjuice.ai.attacker.example/v1",
 		"https://attacker.example/v1?secret=do-not-log", "http://api.openai.com/v1",
