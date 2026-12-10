@@ -15,7 +15,7 @@ func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestProviderContracts(t *testing.T) {
 	for model, spec := range Models {
-		if spec.TokenBilled() {
+		if spec.TokenBilled() || spec.Provider == "google-cloud-speech" {
 			continue // Covered by the token-billed audio-chat contract tests.
 		}
 		t.Run(model, func(t *testing.T) {

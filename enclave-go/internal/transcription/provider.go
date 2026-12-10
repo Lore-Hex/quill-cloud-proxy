@@ -19,6 +19,7 @@ import (
 type Client struct {
 	http        *http.Client
 	keys        map[string]string
+	chirpToken  func(context.Context) (string, error)
 	tinfoil     func() (*http.Client, error)
 	privatemode func() (*http.Client, error)
 }
@@ -32,13 +33,18 @@ func (c *Client) WithPrivatemodeAttestation(get func() (*http.Client, error)) *C
 	return c
 }
 
+func (c *Client) WithChirpToken(get func(context.Context) (string, error)) *Client {
+	c.chirpToken = get
+	return c
+}
+
 type ProviderError struct{ Status int }
 
 func (e *ProviderError) Error() string { return "transcription provider failed" }
 
 func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, error) {
 	spec, ok := Models[req.Model]
-	if !ok || c.keys[spec.Provider] == "" {
+	if !ok || (spec.Provider == "google-cloud-speech" && c.chirpToken == nil) || (spec.Provider != "google-cloud-speech" && c.keys[spec.Provider] == "") {
 		return nil, errors.New("transcription credentials unavailable")
 	}
 	client := c.http
@@ -62,6 +68,9 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	bounded := *client
 	bounded.Timeout = 3 * time.Minute
 	bounded.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if spec.Provider == "google-cloud-speech" {
+		return transcribeChirp(ctx, &bounded, c.chirpToken, req, spec)
+	}
 	if spec.TokenBilled() {
 		if spec.Provider == "google-ai-studio" {
 			return transcribeGemini(ctx, &bounded, c.keys[spec.Provider], req, spec)

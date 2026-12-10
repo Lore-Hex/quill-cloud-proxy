@@ -24,7 +24,7 @@ func Measure(ctx context.Context, req *Request) error {
 			return invalid("input_audio.format", "Audio format does not match its contents")
 		}
 		req.AudioFormat = "wav"
-		ms, err := wavDuration(req.Audio)
+		ms, err := wavDurationForRoute(req.Audio, req.Model == "google/chirp-3")
 		if err != nil {
 			return err
 		}
@@ -63,6 +63,9 @@ func Measure(ctx context.Context, req *Request) error {
 	rate := uint32(sampleRate)
 	deadline := time.Now().Add(15 * time.Second)
 	limit := int64(sampleRate) * 4 * MaxDurationMS / 1000
+	if req.Model == "google/chirp-3" {
+		limit = int64(sampleRate) * 4 * 59
+	}
 	var total int64
 	var pcm bytes.Buffer
 	buffer := make([]byte, 16384)
@@ -76,6 +79,9 @@ func Measure(ctx context.Context, req *Request) error {
 		n, err := decoder.Read(buffer)
 		total += int64(n)
 		if total > limit {
+			if req.Model == "google/chirp-3" {
+				return invalid("file", "Chirp 3 accepts recordings up to 59 seconds")
+			}
 			return invalid("file", "Audio exceeds ten minutes")
 		}
 		// Canonical mono PCM makes the charged duration exactly match what the
@@ -135,6 +141,10 @@ func signedPCM16(data []byte) int32 {
 }
 
 func wavDuration(data []byte) (int, error) {
+	return wavDurationForRoute(data, false)
+}
+
+func wavDurationForRoute(data []byte, chirp bool) (int, error) {
 	bad := func() (int, error) { return 0, invalid("file", "Use a valid PCM WAV file of at most ten minutes") }
 	if len(data) < 44 || string(data[8:12]) != "WAVE" || uint64(binary.LittleEndian.Uint32(data[4:8]))+8 != uint64(len(data)) {
 		return bad()
@@ -159,6 +169,9 @@ func wavDuration(data []byte) (int, error) {
 			fmtSeen = true
 			p := data[start:end]
 			codec, channels, bits := binary.LittleEndian.Uint16(p[:2]), binary.LittleEndian.Uint16(p[2:4]), binary.LittleEndian.Uint16(p[14:16])
+			if chirp && channels != 1 {
+				return 0, invalid("file", "Chirp 3 requires mono PCM WAV or MP3")
+			}
 			rate, align = uint64(binary.LittleEndian.Uint32(p[4:8])), uint64(binary.LittleEndian.Uint16(p[12:14]))
 			if codec != 1 || channels < 1 || channels > 2 || bits != 16 || rate < 8000 || rate > 48000 || align != uint64(channels)*2 || uint64(binary.LittleEndian.Uint32(p[8:12])) != rate*align {
 				return bad()
@@ -178,6 +191,9 @@ func wavDuration(data []byte) (int, error) {
 		return bad()
 	}
 	ms := (size*1000 + rate*align - 1) / (rate * align)
+	if chirp && ms > 59000 {
+		return 0, invalid("file", "Chirp 3 accepts recordings up to 59 seconds")
+	}
 	if ms > MaxDurationMS {
 		return bad()
 	}
