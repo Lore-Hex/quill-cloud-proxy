@@ -46,6 +46,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -96,12 +97,14 @@ const launcherQueueWait = 15 * time.Second
 // The launcher serializes issuance and can finish after a caller times out.
 // Bound both waiting callers and queue time; never retry or share nonce-bound tokens.
 //
-// There are two ways in. mint is for the public /attestation route and for
-// workload identity. mintInternal is for the instance's own custody tokens
-// (MintBoundToken): it holds none of the admitted places, at most one such
-// mint waits or runs at a time, and a waiting one is served next, after the
-// mint that is in progress when it arrives. Both ways in share the one active
-// slot, so the launcher still mints one token at a time.
+// From a public caller's arrival until its own mint starts, it waits through
+// at most one custody mint (peer, document, or drop credential), including one
+// already running on arrival. Before either taking a free slot or borrowing
+// one, custody waits until all public callers charged for an earlier custody
+// mint have started or left. Public admission, slot order and time limits stay
+// unchanged. There is no custody service-time guarantee under continuing
+// public traffic: its context can expire. The manager retries with back-off
+// and withdraws a document it cannot refresh.
 type tokenQueue struct {
 	admitted    chan struct{}
 	active      chan struct{}
@@ -114,6 +117,54 @@ type tokenQueue struct {
 	// then waits to be given the slot back, together with its wait context's
 	// done channel so endInternal knows whether the lender is still waiting.
 	yield chan slotLoan
+
+	mu             sync.Mutex
+	public         map[*publicWait]bool // true if this caller has waited through custody
+	custodyRunning bool
+	changed        chan struct{}
+}
+
+type publicWait struct{ waiting bool }
+
+func (q *tokenQueue) arrivePublic() *publicWait {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	w := &publicWait{waiting: true}
+	q.public[w] = q.custodyRunning
+	return w
+}
+
+func (q *tokenQueue) leavePublic(w *publicWait) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if w.waiting {
+		w.waiting = false
+		delete(q.public, w)
+		close(q.changed)
+		q.changed = make(chan struct{})
+	}
+}
+
+// internal is held throughout this wait and acquisition, so no other custody
+// mint can charge a caller between this check and taking/borrowing the slot.
+func (q *tokenQueue) waitPublic(ctx context.Context) error {
+	for {
+		q.mu.Lock()
+		charged := false
+		for _, waited := range q.public {
+			charged = charged || waited
+		}
+		changed := q.changed
+		q.mu.Unlock()
+		if !charged {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return errors.Join(ErrIssuerUnavailable, ctx.Err())
+		}
+	}
 }
 
 // slotLoan is what a caller of mint sends on yield when it lends the active
@@ -135,6 +186,8 @@ func newTokenQueue(waiters int, waitTimeout, mintTimeout time.Duration) *tokenQu
 		mintTimeout: mintTimeout,
 		internal:    make(chan struct{}, 1),
 		yield:       make(chan slotLoan),
+		public:      make(map[*publicWait]bool),
+		changed:     make(chan struct{}),
 	}
 }
 
@@ -143,6 +196,8 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	waiter := q.arrivePublic()
+	defer q.leavePublic(waiter)
 	select {
 	case q.admitted <- struct{}{}:
 		defer func() { <-q.admitted }()
@@ -158,10 +213,10 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 		log.Printf("attestation.gcp_issuer outcome=queue_timeout queue_ms=%d", time.Since(started).Milliseconds())
 		return nil, errors.Join(ErrIssuerUnavailable, waitCtx.Err())
 	}
-	// A custody mint that is waiting when this caller obtains the slot goes
-	// first. The caller lends it the slot once and waits, inside the same wait
-	// limit, to be given the slot back; once returned, the slot is never lent
-	// again. If the limit runs out first it answers as it would behind any slow
+	// An eligible custody mint waiting when this caller obtains the slot goes
+	// first. waitPublic keeps an ineligible mint from receiving a loan. The
+	// caller lends it the slot once and waits, inside the same wait limit, to
+	// be given the slot back; once returned, the slot is never lent again. If the limit runs out first it answers as it would behind any slow
 	// mint, and endInternal sees waitCtx.Done() closed and releases active.
 	// With no custody mint waiting, the caller keeps the slot directly.
 	loan := slotLoan{back: make(chan struct{}), done: waitCtx.Done()}
@@ -194,6 +249,7 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	if err := mintCtx.Err(); err != nil {
 		return nil, errors.Join(ErrIssuerUnavailable, err)
 	}
+	q.leavePublic(waiter)
 	issuerStarted := time.Now()
 	token, err := requestToken(mintCtx, body)
 	if err == nil {
@@ -214,17 +270,10 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	return token, nil
 }
 
-// mintInternal is the way in for the instance's own custody tokens. Only
-// MintBoundToken calls it.
-//
-// It takes none of the admitted places, so a full public queue cannot refuse
-// it, and its wait for the active slot is bounded only by ctx. At most one
-// call waits or runs at a time; a second one is refused at once with
-// ErrBoundTokenBusy. That one waiting call is served next: it takes the slot
-// itself if the slot is free, and otherwise the next caller of mint to obtain
-// the slot hands it over. So it waits for the one mint in progress, never for
-// the callers queued behind that mint, and it adds at most one mint to what
-// those callers wait for.
+// mintInternal is the way in for all custody tokens. It takes no public
+// admission place. At most one custody call waits or runs; another is refused
+// with ErrBoundTokenBusy. Its wait is bounded by ctx and the fairness rule
+// above applies before both direct acquisition and a loan from a public caller.
 //
 // The mint itself has the same time limit as in mint. Its log lines have the
 // same shape, with lane=internal at the end; they carry no audience, nonce or
@@ -240,6 +289,9 @@ func (q *tokenQueue) mintInternal(ctx context.Context, body []byte) ([]byte, err
 	default:
 		log.Printf("attestation.gcp_issuer outcome=busy lane=internal")
 		return nil, ErrBoundTokenBusy
+	}
+	if err := q.waitPublic(ctx); err != nil {
+		return nil, err
 	}
 	var loan slotLoan // non-zero when a caller of mint gave up the slot for this mint
 	select {
@@ -260,6 +312,17 @@ func (q *tokenQueue) mintInternal(ctx context.Context, body []byte) ([]byte, err
 	if err := mintCtx.Err(); err != nil {
 		return nil, errors.Join(ErrIssuerUnavailable, err)
 	}
+	q.mu.Lock()
+	q.custodyRunning = true
+	for waiter := range q.public {
+		q.public[waiter] = true
+	}
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.custodyRunning = false
+		q.mu.Unlock()
+	}()
 	issuerStarted := time.Now()
 	token, err := requestToken(mintCtx, body)
 	if err == nil {
@@ -339,6 +402,22 @@ func MintOIDCToken(ctx context.Context, audience string) ([]byte, error) {
 	return launcherTokens.mint(ctx, body)
 }
 
+// MintCustodyOIDCToken mints the drop's workload-identity credential through
+// the same custody admission and fairness budget as peer and document tokens.
+func MintCustodyOIDCToken(ctx context.Context, audience string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(audience) == "" {
+		return nil, fmt.Errorf("attestation/gcp: audience is required")
+	}
+	body, err := json.Marshal(tokenRequest{Audience: audience, TokenType: "OIDC"})
+	if err != nil {
+		return nil, fmt.Errorf("attestation/gcp: marshal workload identity token: %w", err)
+	}
+	return launcherTokens.mintInternal(ctx, body)
+}
+
 // The audiences of the tokens that key custody mints for itself. Nothing an
 // outside caller sends ends up in a token with one of them: the public
 // /attestation route mints for "quill-cloud" only (buildTokenRequest), and
@@ -349,7 +428,7 @@ const (
 )
 
 // boundMintLimit bounds a MintBoundToken call whose context has no deadline:
-// one mint in progress of up to 30 s, its own of up to 30 s, and slack.
+// waiting for public callers may consume this entire budget.
 const boundMintLimit = 90 * time.Second
 
 // MintBoundToken asks the launcher for a token with one of the custody
@@ -359,8 +438,9 @@ const boundMintLimit = 90 * time.Second
 // the launcher is asked anything. The request goes through the launcher
 // queue's internal lane (see tokenQueue.mintInternal): one such mint at a
 // time, ErrBoundTokenBusy for a second concurrent call, and ahead of the
-// public callers that are waiting. A context without a deadline is given one
-// of 90 seconds; a caller that needs less sets its own.
+// public callers only when none has already waited through custody.
+// A context without a deadline is given one of 90 seconds; a caller that
+// needs less sets its own.
 func MintBoundToken(ctx context.Context, audience string, binding [32]byte) ([]byte, error) {
 	if audience != audienceSealing && audience != audiencePeer {
 		return nil, errors.New("attestation/gcp: not a custody audience")
