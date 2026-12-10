@@ -27,6 +27,9 @@ const (
 	// Existing holders ask at most 16m30s apart and watch answers for 2m.
 	nineSpreadGrace = requestIntervalSteady + requestIntervalSteady*requestJitterPercent/100 + ownRequestWatchDuration
 	// A replacement must itself hold an epoch for 30m before advertising it.
+	// The design permits pending/no sealable offer on one new instance;
+	// normal import is within seconds and opening is possible while pending.
+	// This is not a promise of sealing readiness in its first few minutes.
 	// Its first pending document can delay a changed document by another 5m.
 	nineSealGrace = nineJoinGrace + 30*time.Minute + docChangeMinInterval
 	// Twelve live and at most twelve retired boots within the one-hour cleanup
@@ -77,9 +80,11 @@ func (s *nineDrop) Delete(ctx context.Context, name string, gen int64) error {
 }
 
 type nineEpoch struct {
-	id     string
-	at     time.Time
-	record custody.EpochRecord
+	id              string
+	at              time.Time
+	record          custody.EpochRecord
+	node            string
+	rotationRequest time.Time
 }
 
 type nineNode struct {
@@ -122,17 +127,34 @@ type nineFleet struct {
 	longestHold, longestPublish  time.Duration
 	peakPass, totalPass, peakOps map[string]int
 	peakHeap                     uint64
+	regions                      int
+	configure                    func(*Manager)
+	wrapStore                    func(Store, int) Store
+	launcherFor                  func(int) *testLauncher
+	offsetFor                    func(int) time.Duration
+	zoneFor                      func(int, int) string
+	continuity                   bool
+	gapReported                  bool
+	faultWork                    bool
+	lastWork                     time.Time
 }
 
 func newNineFleet(t *testing.T) *nineFleet {
+	return newNineFleetConfigured(t, nineFleetSize, 3, nil)
+}
+
+func newNineFleetConfigured(t *testing.T, size, regions int, configure func(*nineFleet)) *nineFleet {
 	f := &nineFleet{
-		t: t, start: time.Now(), drop: &nineDrop{memStore: newMemStore()},
+		regions: regions, t: t, start: time.Now(), lastWork: time.Now(), drop: &nineDrop{memStore: newMemStore()},
 		launcher: newTestLauncher(), lists: newTestListPublisher(), added: map[string]time.Time{},
 		peakPass: map[string]int{}, totalPass: map[string]int{}, peakOps: map[string]int{},
 	}
+	if configure != nil {
+		configure(f)
+	}
 	f.issue(true)
-	for i := 0; i < nineFleetSize; i++ {
-		f.live = append(f.live, f.startNode(i%3))
+	for i := 0; i < size; i++ {
+		f.live = append(f.live, f.startNode(i%regions))
 	}
 	synctest.Wait()
 	return f
@@ -154,23 +176,61 @@ func (f *nineFleet) issue(addImage bool) {
 
 func (f *nineFleet) startNode(zone int) *nineNode {
 	counts := newLoopCounts()
-	store := &soakStore{Store: f.drop, ops: map[string]int{}}
+	var backend Store = f.drop
+	if f.wrapStore != nil {
+		backend = f.wrapStore(backend, len(f.all))
+	}
+	store := &soakStore{Store: backend, ops: map[string]int{}}
+	launcher := f.launcher
+	if f.launcherFor != nil {
+		launcher = f.launcherFor(len(f.all))
+	}
+	offset := time.Duration(0)
+	if f.offsetFor != nil {
+		offset = f.offsetFor(len(f.all))
+	}
+	var rotationRequest time.Time
+	name := fmt.Sprintf("nine-%d", len(f.all))
+	zoneName := []string{"us-central1-a", "us-east1-b", "europe-west1-b", "asia-southeast1-a"}[zone]
+	if f.zoneFor != nil {
+		zoneName = f.zoneFor(zone, len(f.all))
+	}
 	n := &nineNode{soakNode: &soakNode{counts: counts, store: store, started: time.Now(), previous: counts.snapshot()}}
-	n.node = startNode(f.t, context.Background(), store, f.launcher, f.lists,
+	n.node = startNodeWithClock(f.t, context.Background(), store, launcher, f.lists, func() time.Time { return time.Now().Add(offset) },
 		fmt.Sprintf("nine-%d", len(f.all)), f.digests[len(f.digests)-1],
-		[]string{"us-central1-a", "us-east1-b", "europe-west1-b"}[zone], func(m *Manager) {
-			m.testLoopPass = counts.add
+		zoneName, func(m *Manager) {
+			m.testLoopPass = func(loop string) {
+				counts.add(loop)
+				if loop == "requests_out" {
+					for _, req := range m.reqOutState.active {
+						if req.forRotation {
+							obj, ok := f.drop.get(req.name)
+							var wire struct {
+								ID      custody.RequestID `json:"request_id"`
+								Created int64             `json:"created_at"`
+							}
+							if !ok || json.Unmarshal(obj.data, &wire) != nil || wire.ID != req.id || wire.Created != req.writtenAt.Unix() {
+								f.t.Errorf("rotation request missing from drop or does not match watch on %s", name)
+							}
+							rotationRequest = req.writtenAt
+						}
+					}
+				}
+			}
 			// Keep only the lifetime facts; millions of routine log/operation
 			// records would measure the recorder rather than the manager.
 			m.opts.Logf = func(format string, args ...any) {
 				f.mu.Lock()
 				defer f.mu.Unlock()
 				if strings.HasPrefix(format, "custody.epoch_created ") {
-					f.epochs = append(f.epochs, &nineEpoch{id: fmt.Sprint(args[0]), at: time.Now()})
+					f.epochs = append(f.epochs, &nineEpoch{id: fmt.Sprint(args[0]), at: time.Now(), node: name, rotationRequest: rotationRequest})
 				}
 				if strings.HasPrefix(format, "custody.response_sent ") {
 					f.answers++
 				}
+			}
+			if f.configure != nil {
+				f.configure(m)
 			}
 		})
 	f.all = append(f.all, n)
@@ -195,7 +255,7 @@ func (f *nineFleet) replace(indices []int) {
 		f.live[i].stopped = true
 	}
 	for _, i := range indices {
-		f.live[i] = f.startNode(i % 3)
+		f.live[i] = f.startNode(i % f.regions)
 	}
 	synctest.Wait()
 }
@@ -219,20 +279,31 @@ func nineLimit(kind string, got, bound int) error {
 
 func (f *nineFleet) checkWork() {
 	f.t.Helper()
+	windows := 1
+	if !f.lastWork.IsZero() {
+		windows = max(1, int((time.Since(f.lastWork)+time.Minute-1)/time.Minute))
+	}
+	f.lastWork = time.Now()
+	bounds := soakPassBounds()
+	// Failed peer and document mints each back off at least 5s: allow
+	// 24 completion/retry wakes plus the 12 healthy passes in a minute.
+	if f.faultWork {
+		bounds["tokens"] += 24
+	}
 	for _, n := range f.all {
 		current := n.counts.snapshot()
 		for name, count := range current {
 			delta := count - n.previous[name]
 			f.peakPass[name] = max(f.peakPass[name], delta)
 			f.totalPass[name] += delta
-			if err := nineLimit(name, delta, soakPassBounds()[name]); err != nil {
+			if err := nineLimit(name, delta, bounds[name]*windows); err != nil {
 				f.t.Fatalf("%s at %s: %v", n.node.name, time.Since(f.start), err)
 			}
 		}
 		n.previous = current
 		for kind, count := range n.store.drain() {
 			f.peakOps[kind] = max(f.peakOps[kind], count)
-			if err := nineLimit(kind, count, nineStoreBounds()[kind]); err != nil {
+			if err := nineLimit(kind, count, nineStoreBounds()[kind]*windows); err != nil {
 				f.t.Fatalf("%s store at %s: %v", n.node.name, time.Since(f.start), err)
 			}
 		}
@@ -245,7 +316,7 @@ func (f *nineFleet) checkWork() {
 	for name, obj := range f.drop.objects {
 		// Strictly over one hour becomes eligible on the next minute sweep.
 		// A second minute accommodates sweep phases across a replacement.
-		if err := nineCheckAge(name, time.Since(obj.created)); err != nil {
+		if err := nineCheckAge(name, time.Since(obj.created)); err != nil && !f.faultWork {
 			f.t.Fatal(err)
 		}
 	}
@@ -375,6 +446,10 @@ func (f *nineFleet) inspect(allowLoss bool, coldBase time.Time) []nineView {
 		}
 		views = append(views, v)
 	}
+	if f.continuity && f.advertised && !slices.ContainsFunc(views, func(v nineView) bool { return v.sealable }) && !f.gapReported {
+		f.gapReported = true
+		f.t.Errorf("FINDING sealing continuity: at %s no reachable manager offers an epoch; possession and per-boot warm-up do not promise fleet availability", now.Sub(f.start))
+	}
 	var newest *nineEpoch
 	for _, e := range f.epochs {
 		if e.record.OpenNotAfter == 0 {
@@ -398,6 +473,19 @@ func (f *nineFleet) inspect(allowLoss bool, coldBase time.Time) []nineView {
 			}
 		}
 		n := f.live[i]
+		// A changed document gets its five-minute budget plus one check;
+		// replacements also get their complete import/publication allowance.
+		for _, e := range checked {
+			if ok := v.published && v.age >= nineJoinGrace+docChangeMinInterval+docCheckInterval && now.After(time.Unix(e.record.SealNotAfter, 0).Add(docChangeMinInterval+docCheckInterval)); ok {
+				if !slices.ContainsFunc(n.doc.OpenOnly, func(x struct {
+					ID string `json:"epoch_id"`
+				}) bool {
+					return x.ID == e.id
+				}) {
+					f.t.Fatalf("open_only: %s lacks %s at %s after seal expiry and document allowance", v.name, e.id, now.Sub(f.start))
+				}
+			}
+		}
 		complete := len(checked) > 0
 		for _, e := range checked {
 			if !v.held[e.id] {
@@ -425,6 +513,9 @@ func (f *nineFleet) summary() {
 	var made []string
 	for _, e := range f.epochs {
 		made = append(made, fmt.Sprintf("%s@%s", e.id, e.at.Sub(f.start)))
+		if !e.rotationRequest.IsZero() {
+			f.t.Logf("rotation_observed node=%s request=%s creation=%s watch=%s", e.node, e.rotationRequest.Sub(f.start), e.at.Sub(f.start), e.at.Sub(e.rotationRequest))
+		}
 	}
 	f.t.Logf("releases=%d epochs=%d made=%v handoffs_answered=%d longest_replacement_hold=%s longest_replacement_publish=%s peak_objects=%d/%d peak_passes=%v peak_store=%v total_passes=%v hourly_peak_heap_bytes=%d", f.releases, len(f.epochs), made, f.answers, f.longestHold, f.longestPublish, f.drop.peak, nineObjectBound, f.peakPass, f.peakOps, f.totalPass, f.peakHeap)
 }
@@ -454,6 +545,7 @@ func nineRun(t *testing.T, scenario func(*testing.T)) {
 func TestCustodyNineDays(t *testing.T) {
 	nineRun(t, func(t *testing.T) {
 		f := newNineFleet(t)
+		f.continuity = true
 		defer f.stop()
 		defer f.summary()
 		for minute := 1; minute <= 9*24*60; minute++ {
@@ -518,12 +610,40 @@ func TestCustodyReleaseThatIsTooFast(t *testing.T) {
 		}
 		old := slices.Clone(f.epochs)
 		f.issue(true)
+		// A real fresh request/answer, addressed to a boot which will die.
+		// The positive control imports the same bytes at the same virtual time:
+		// neither the request, token nor list is expired.
+		recipient := f.startNode(0)
+		synctest.Wait()
+		request, requestID, err := recipient.node.mgr.handoff.BuildRequest(recipient.node.mgr.getPeerToken())
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, _, err := f.live[0].node.mgr.handoff.Answer(context.Background(), request, f.live[0].node.mgr.getPeerToken())
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := prefixResponses + requestID.String() + "/" + f.live[0].node.mgr.identity.BootID().String() + ".json"
+		if _, err := f.drop.Create(context.Background(), name, response); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := recipient.node.mgr.handoff.Accept(context.Background(), response); err != nil || len(result.NewEpochs) == 0 {
+			t.Fatalf("fresh response positive control: %v, new=%d", err, len(result.NewEpochs))
+		}
+		if obj, ok := f.drop.get(name); !ok || len(obj.data) == 0 {
+			t.Fatal("no residual ciphertext before fleet stop")
+		}
+		recipient.node.stop()
+		recipient.stopped = true
 		f.replace([]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
 		f.releases++
 		coldBase := time.Now()
 		// Old request/response ciphertext remains in the same drop. New boots
 		// have different identity and hand-off keys and cannot recover it.
 		for _, n := range f.live {
+			if _, err := n.node.mgr.handoff.Accept(context.Background(), response); custody.RefusalReason(err) != custody.ReasonNotOurs {
+				t.Fatalf("fresh boot accepted dead boot's valid ciphertext or refused for wrong reason: %v", err)
+			}
 			if len(n.node.mgr.Keyring().Records()) != 0 {
 				t.Fatal("new boot inherited an old epoch")
 			}
@@ -683,6 +803,7 @@ func TestCustodyNineDaysSensitivity(t *testing.T) {
 			cold := *f.epochs[0]
 			rotation := cold
 			rotation.at = cold.at.Add(6*nineDay + ownRequestWatchDuration)
+			rotation.rotationRequest = rotation.at.Add(-ownRequestWatchDuration)
 			if err := nineCheckCreations([]*nineEpoch{&cold, &rotation}, f.start); err != nil {
 				t.Fatal(err)
 			}
@@ -694,6 +815,10 @@ func TestCustodyNineDaysSensitivity(t *testing.T) {
 			wantFailure(t, nineCheckCreations([]*nineEpoch{&early, &rotation}, f.start), "before cold-start")
 			wrong := rotation
 			wrong.at = f.start.Add(nineDay)
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "rotation request/watch")
+			wrong.at = rotation.rotationRequest
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "rotation request/watch")
+			wrong.at = rotation.rotationRequest.Add(rotationMaxDelay + ownRequestWatchDuration + loopWaitFloor + time.Nanosecond)
 			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "unexpected creation")
 			wrong.at = rotation.at.Add(time.Hour)
 			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "unexpected creation")
@@ -783,8 +908,11 @@ func nineCheckCreations(epochs []*nineEpoch, start time.Time) error {
 			continue
 		}
 		rotation++
-		if e.at.Before(due) || e.at.After(due.Add(rotationMaxDelay+ownRequestWatchDuration+time.Minute)) {
-			return fmt.Errorf("unexpected creation at %s: rotation due %s, allow 10m delay + 2m watch + 1m observation", e.at.Sub(start), due.Sub(start))
+		if e.rotationRequest.Before(due) || e.rotationRequest.After(due.Add(rotationMaxDelay+loopWaitFloor)) || e.at.Sub(e.rotationRequest) < ownRequestWatchDuration {
+			return fmt.Errorf("rotation request/watch missing or short: request=%s creation=%s due=%s", e.rotationRequest.Sub(start), e.at.Sub(start), due.Sub(start))
+		}
+		if e.at.Before(due.Add(ownRequestWatchDuration)) || e.at.After(due.Add(rotationMaxDelay+ownRequestWatchDuration+loopWaitFloor)) {
+			return fmt.Errorf("unexpected creation at %s: rotation due %s, allow 10m delay + 2m watch + 10ms loop floor", e.at.Sub(start), due.Sub(start))
 		}
 	}
 	if cold < 1 || cold > 2 || rotation < 1 || rotation > 2 {
