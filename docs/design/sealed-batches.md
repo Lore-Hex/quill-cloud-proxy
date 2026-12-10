@@ -2413,7 +2413,7 @@ Field names and order are as shown in the text. Types:
 | response | 1 MiB encoded | `v` 1, `request_id`, `created_at`, `card`, `enc` base64, `ciphertext` base64, `sig` base64 of 64 bytes |
 | bundle (plaintext) | inside the response | `v` 1, `epochs` [{`record` {the eight fields; `epoch_id` hex}, `seed` base64 of 32 bytes}], `list` {`document`, `bundle`} |
 | custody list | 16 KiB; its bundle 64 KiB (decoded bytes) | as under "The custody list" |
-| token | 16 KiB | compact JWT text |
+| token | 64 KiB | compact JWT text. The limit is the token verifier's own, so that custody carries every token an instance can get and check: a token holds the image's whole environment and grows with it (about 14 KiB for the production image) |
 | lock | 4 KiB | `v` 1, `boot_id` hex 32 |
 | key envelope | | `document` base64, `att` string, `att_kind` |
 | possession answer | | `v` 1, `nonce` hex 64, `time` integer, `draining` 0 or 1, `card`, `proofs` [{`epoch_id`, `sig`}] in ascending id order (empty when nothing is held), `sig` |
