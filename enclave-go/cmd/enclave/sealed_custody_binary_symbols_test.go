@@ -1,8 +1,17 @@
-// Guards for the compiled "off" state of sealed-batch key custody.
+// Guards for what of sealed-batch key custody is linked into the gateway.
 //
-// What these guards catch, for each of the five CI build tag sets
-// (cloud_aws,llm_bedrock; cloud_aws,llm_multi; cloud_azure,llm_multi;
-// cloud_gcp,llm_vertex; cloud_gcp,llm_multi):
+// The compiled switch of this tree is "dark". Two states are guarded, for each
+// of the five CI build tag sets (cloud_aws,llm_bedrock; cloud_aws,llm_multi;
+// cloud_azure,llm_multi; cloud_gcp,llm_vertex; cloud_gcp,llm_multi).
+//
+// The "off" state, in a build of this tree whose switch reads "off"
+// (TestSealedCustodyOffBuild). Turning the switch back to "off" is the way out
+// if custody misbehaves in production, so what an image with the switch at
+// "off" contains has to be known before that image is needed. The test makes
+// a copy of the switch's one file in which the literal reads "off", has the
+// go command build this tree with that copy in the file's place (its -overlay
+// flag; nothing in the tree is written), and checks the result as this tree
+// was checked while its own switch was "off":
 //   (a) Work in the initialization of any of the five custody packages.
 //   (b) Any custody code linked into the gateway while sealedCustodyMode is
 //       "off", including when the caller is a function of package main (caught
@@ -10,6 +19,18 @@
 //   (c) Any custody data symbol linked beyond the exact expected table set
 //       recorded in this file (missing expected symbols also fail so the list
 //       stays current).
+//   (f) /sealing-key answered in any way other than an unknown route is
+//       (TestSealedCustodyOffIsOff, built the same way and run).
+//
+// The "dark" state, in this tree (TestSealedCustodyBuiltBinarySymbols):
+//   (a) as above: custody still does no work at initialization.
+//   (g) On the two GCP tag sets, custody not being linked at all: the manager's
+//       loop and the function that starts it have to be there.
+//   (h) On the three other tag sets, where custody does not exist, any custody
+//       code or data linked beyond what the route's 503 answer needs: the
+//       exact sets recorded in this file.
+//
+// For both states, whatever the switch says:
 //   (d) Any package that enters the gateway's dependency graph only through a
 //       custody package.
 //   (e) Any import of a custody package in any non-test Go file of the main
@@ -27,8 +48,11 @@
 //   - The source import walk covers non-test Go files inside the main module
 //     without following directory symlinks; nested modules (subdirectories with
 //     their own go.mod) and external modules are outside that walk.
-//   - They inspect a gateway binary and package list built by the test in the
+//   - They inspect gateway binaries and a package list built by the test in the
 //     test's own Go environment, not the stripped image the release ships.
+//   - The "off" build differs from this tree in the one literal only. It says
+//     nothing about a tree in which more than the literal was changed to turn
+//     custody off.
 //   - A change to the custody wiring files is still reviewed as code like any
 //     other change.
 
@@ -82,61 +106,120 @@ var offForbiddenMainSymbols = []string{
 	"main.sealedCustodyManager",
 }
 
-// TestSealedCustodyBuiltBinarySymbols builds the gateway binary twice for the
-// CI build tag set this test binary was compiled with (never executing either):
-// once with normal compilation, and once with inlining switched off for
-// cmd/enclave only (-gcflags=<cmd/enclave>=-l) so calls from package main into
-// custody code remain visible in the symbol table. It inspects both binaries
-// with `go tool nm`.
+// sealedCustodyGatewayBuilds are the two builds of the gateway that the symbol
+// tests inspect: one with normal compilation, and one with inlining switched
+// off for cmd/enclave only (-gcflags=<cmd/enclave>=-l), so that calls from
+// package main into custody code remain visible in the symbol table.
+var sealedCustodyGatewayBuilds = []struct {
+	name      string
+	extraArgs []string
+	// mainCallsVisible: no call that package main makes was inlined, so a
+	// custody function that package main calls is in the symbol table.
+	mainCallsVisible bool
+}{
+	{name: "default"},
+	{name: "main_noinline", extraArgs: []string{"-gcflags=" + enclaveMainPkgImportPath + "=-l"}, mainCallsVisible: true},
+}
+
+// On a GCP build with the switch at "dark", these have to be linked: the
+// function of package main that builds and starts the manager, and the
+// manager's loop.
+var darkRequiredSymbolsOnGCP = []string{
+	"main.startSealedCustodyWithMode",
+	sealedCustodyModulePath + "/internal/custody/manager.(*Manager).Run",
+}
+
+// TestSealedCustodyBuiltBinarySymbols builds the gateway binary of this tree,
+// whose switch is "dark", twice for the CI build tag set this test binary was
+// compiled with (never executing either), and inspects both binaries with
+// `go tool nm`. See the head of this file for what it catches.
 func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
-	if sealedCustodyMode != "off" {
-		t.Fatalf("sealedCustodyMode = %q, want \"off\"; revisit this test when changing the compiled switch", sealedCustodyMode)
+	if sealedCustodyMode != "dark" {
+		t.Fatalf("sealedCustodyMode = %q, want \"dark\"; revisit this test when changing the compiled switch", sealedCustodyMode)
 	}
 
 	tagSet := requireCITagSet(t)
-	expectedDataSyms, err := expectedCustodyDataSymbolsForTagSet(tagSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	gcp := strings.HasPrefix(tagSet, "cloud_gcp,")
 	goBin := findGoToolBinary(t)
 	moduleRoot := resolveEnclaveModuleRoot(t)
 
-	builds := []struct {
-		name      string
-		extraArgs []string
-	}{
-		{
-			name:      "default",
-			extraArgs: nil,
-		},
-		{
-			name:      "main_noinline",
-			extraArgs: []string{"-gcflags=" + enclaveMainPkgImportPath + "=-l"},
-		},
-	}
-
-	for _, b := range builds {
+	for _, b := range sealedCustodyGatewayBuilds {
 		t.Run(b.name, func(t *testing.T) {
-			inspectBuiltGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, expectedDataSyms, b.extraArgs)
+			symbols := builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, b.extraArgs)
+			report := analyzeBuiltGatewaySymbols(symbols, darkCustodyDataSymbolsOutsideGCP)
+			if report.totalSymbols == 0 || !report.sawMainMain {
+				t.Fatalf("go tool nm output (%s) did not look like a gateway binary (parsed %d symbols, saw main.main=%v)",
+					b.name, report.totalSymbols, report.sawMainMain)
+			}
+			for _, sym := range report.custodyInits {
+				t.Errorf("built gateway (%s, tags=%s) contains custody initialization symbol %q", b.name, tagSet, sym)
+			}
+			if gcp {
+				present := make(map[string]bool, len(symbols))
+				for _, sym := range symbols {
+					if sym.typ == "T" || sym.typ == "t" {
+						present[sym.name] = true
+					}
+				}
+				for _, name := range darkRequiredSymbolsOnGCP {
+					if !present[name] {
+						t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q does not contain %q: custody is not linked",
+							b.name, tagSet, sealedCustodyMode, name)
+					}
+				}
+				return
+			}
+			// Outside GCP no custody exists. The route still answers, with a
+			// 503, and what of the custody packages that answer needs is all
+			// that may be linked.
+			// With inlining off for package main the method it calls is
+			// there under its own name. With inlining on the compiler may put
+			// the method's few instructions into its caller, and then no
+			// custody code symbol is left at all.
+			for _, sym := range report.custodyCodeSyms {
+				if !slices.Contains(darkCustodyCodeSymbolsOutsideGCP, sym) {
+					t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q links custody code symbol %q; only these may be linked:\n%s",
+						b.name, tagSet, sealedCustodyMode, sym, strings.Join(darkCustodyCodeSymbolsOutsideGCP, "\n"))
+				}
+			}
+			if b.mainCallsVisible && !slices.Equal(report.custodyCodeSyms, darkCustodyCodeSymbolsOutsideGCP) {
+				t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q links these custody code symbols:\n%s\nwant exactly (update darkCustodyCodeSymbolsOutsideGCP if intentional):\n%s",
+					b.name, tagSet, sealedCustodyMode, strings.Join(report.custodyCodeSyms, "\n"), strings.Join(darkCustodyCodeSymbolsOutsideGCP, "\n"))
+			}
+			for _, sym := range report.unexpectedDataSyms {
+				t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q contains unexpected custody data symbol %q",
+					b.name, tagSet, sealedCustodyMode, sym)
+			}
+			for _, sym := range report.missingDataSyms {
+				t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q is missing expected custody data symbol %q (update darkCustodyDataSymbolsOutsideGCP if intentional)",
+					b.name, tagSet, sealedCustodyMode, sym)
+			}
 		})
 	}
 }
 
-func inspectBuiltGatewaySymbols(
+// What a build without custody (any tag set that is not a GCP one) links of
+// the custody packages while the switch is "dark": the one method the route
+// calls to ask for the published answer. There is never a manager in such a
+// build, so the route's answer is always the 503.
+var (
+	darkCustodyCodeSymbolsOutsideGCP = []string{
+		"T " + sealedCustodyModulePath + "/internal/custody/manager.(*Manager).SealingKey",
+	}
+	darkCustodyDataSymbolsOutsideGCP []string
+)
+
+// builtGatewaySymbols builds the gateway of the module at moduleRoot for
+// tagSet, never executing it, and returns the symbols `go tool nm` lists.
+func builtGatewaySymbols(
 	t *testing.T,
 	goBin string,
 	moduleRoot string,
 	tagSet string,
 	buildName string,
-	expectedDataSyms []string,
 	extraBuildArgs []string,
-) {
+) []nmSymbol {
 	t.Helper()
-
-	if sealedCustodyMode != "off" {
-		t.Fatalf("sealedCustodyMode = %q, want \"off\"; revisit this test when changing the compiled switch", sealedCustodyMode)
-	}
 
 	outBin := filepath.Join(t.TempDir(), "enclave-symbol-check-"+buildName)
 
@@ -182,6 +265,15 @@ func inspectBuiltGatewaySymbols(
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("scan go tool nm output (%s): %v", buildName, err)
 	}
+	return symbols
+}
+
+// requireOffGatewaySymbols is the check of a gateway that was built with the
+// switch at "off": no custody initialization, no custody code, none of the
+// functions of package main that exist for custody, and exactly the expected
+// custody data symbols.
+func requireOffGatewaySymbols(t *testing.T, symbols []nmSymbol, tagSet, buildName string, expectedDataSyms []string) {
+	t.Helper()
 
 	report := analyzeBuiltGatewaySymbols(symbols, expectedDataSyms)
 	if report.totalSymbols == 0 || !report.sawMainMain {
@@ -194,8 +286,8 @@ func inspectBuiltGatewaySymbols(
 	}
 
 	for _, sym := range report.offMainFound {
-		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q contains symbol %q (linker should have dropped it)",
-			buildName, tagSet, sealedCustodyMode, sym)
+		t.Errorf("built gateway (%s, tags=%s) with the switch at \"off\" contains symbol %q (linker should have dropped it)",
+			buildName, tagSet, sym)
 	}
 
 	if len(report.custodyCodeSyms) > 0 {
@@ -204,18 +296,18 @@ func inspectBuiltGatewaySymbols(
 		if len(shown) > maxShown {
 			shown = shown[:maxShown]
 		}
-		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q contains %d custody code symbol(s) (showing %d):\n%s",
-			buildName, tagSet, sealedCustodyMode, len(report.custodyCodeSyms), len(shown), strings.Join(shown, "\n"))
+		t.Errorf("built gateway (%s, tags=%s) with the switch at \"off\" contains %d custody code symbol(s) (showing %d):\n%s",
+			buildName, tagSet, len(report.custodyCodeSyms), len(shown), strings.Join(shown, "\n"))
 	}
 
 	for _, sym := range report.unexpectedDataSyms {
-		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q contains unexpected custody data symbol %q",
-			buildName, tagSet, sealedCustodyMode, sym)
+		t.Errorf("built gateway (%s, tags=%s) with the switch at \"off\" contains unexpected custody data symbol %q",
+			buildName, tagSet, sym)
 	}
 
 	for _, sym := range report.missingDataSyms {
-		t.Errorf("built gateway (%s, tags=%s) with sealedCustodyMode=%q is missing expected custody data symbol %q (update expectedCustodyDataSymbolsForTagSet if intentional)",
-			buildName, tagSet, sealedCustodyMode, sym)
+		t.Errorf("built gateway (%s, tags=%s) with the switch at \"off\" is missing expected custody data symbol %q (update expectedCustodyDataSymbolsForTagSet if intentional)",
+			buildName, tagSet, sym)
 	}
 }
 
