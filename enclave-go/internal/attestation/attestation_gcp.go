@@ -89,6 +89,11 @@ var afterYieldForTest func()
 // registration, to exercise custody starts/finishes in that interval.
 var afterAdmissionForTest func()
 
+// publicStepForTest exposes scheduling boundaries without context callbacks.
+// It is nil in production. Only the "reading" hook runs under mu; tests use
+// that hook to hold the indivisible reading/admission step.
+var publicStepForTest func(string, []byte)
+
 // launcherQueueWait bounds how long a caller waits for the launcher while
 // another token is being minted. Google's issuer occasionally takes 8 to 15 s
 // in some regions; with a 5 s wait, every caller queued behind one such mint
@@ -102,9 +107,11 @@ const launcherQueueWait = 15 * time.Second
 // The launcher serializes issuance and can finish after a caller times out.
 // Bound both waiting callers and queue time; never retry or share nonce-bound tokens.
 //
-// From a public caller's arrival until its own mint starts, it waits through
+// Asking begins at the epoch reading under mu, atomically with admission;
+// a caller held up before that step has not been seen by the queue. From
+// asking until its own mint starts, an admitted public caller waits through
 // at most one custody mint (peer, document, or drop credential), including one
-// already running on arrival. Before either taking a free slot or borrowing
+// already running at that reading. Before either taking a free slot or borrowing
 // one, custody waits until all public callers charged for an earlier custody
 // mint have started or left. The five admission places, public slot order,
 // refusal and time limits stay unchanged. With custody off, mint bypasses
@@ -131,7 +138,7 @@ type tokenQueue struct {
 	// Even between custody mints, odd while one is running.
 	custodyEpoch atomic.Uint64
 
-	// Only admitted callers and the single custody caller take mu. Critical
+	// Enabled public arrivals and the single custody caller take mu. Critical
 	// sections touch at most cap(admitted) entries; no logging, issuer calls,
 	// context methods, hand-backs or other waits run under it.
 	mu             sync.Mutex
@@ -160,11 +167,10 @@ func (q *tokenQueue) arrivePublic(epoch uint64) *publicWait {
 	w := &publicWait{waiting: true}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	// The epoch is read BEFORE admission. A mint running then, or starting
+	// The epoch is read atomically with admission. A mint running then, or starting
 	// before registration (even if it finishes too), charges this caller.
 	// waitPublic also waits for admitted-but-unregistered callers, so a second
-	// custody mint cannot pass them in that gap. An epoch read just before
-	// admission can conservatively charge a mint that ended before admission.
+	// custody mint cannot pass them in that gap.
 	q.public[w] = epoch&1 != 0 || epoch != q.custodyEpoch.Load()
 	q.notifyPublic()
 	return w
@@ -206,6 +212,9 @@ func (q *tokenQueue) finishPublic(w *publicWait) {
 
 // internal is held throughout this wait and acquisition, so no other custody
 // mint can charge a caller between this check and taking/borrowing the slot.
+// A later arrival reads an even epoch until this mint's marking pass, and
+// can only be charged for this mint. No recheck while holding active is needed:
+// waiting there for pending registration could strand the caller needing it.
 func (q *tokenQueue) waitPublic(ctx context.Context) error {
 	for {
 		q.mu.Lock()
@@ -265,13 +274,23 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	custody := q.custodyEnabled.Load()
 	var epoch uint64
 	if custody {
+		q.mu.Lock()
 		epoch = q.custodyEpoch.Load()
+		if publicStepForTest != nil {
+			publicStepForTest("reading", body)
+		}
 	}
 	select {
 	case q.admitted <- struct{}{}:
 	default:
+		if custody {
+			q.mu.Unlock()
+		}
 		log.Printf("attestation.gcp_issuer outcome=queue_full")
 		return nil, fmt.Errorf("%w: queue full", ErrIssuerUnavailable)
+	}
+	if custody {
+		q.mu.Unlock()
 	}
 	if !custody {
 		defer func() {
@@ -292,12 +311,18 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 		}
 		waiter = q.arrivePublic(epoch)
 		defer q.finishPublic(waiter)
+		if publicStepForTest != nil {
+			publicStepForTest("registered", body)
+		}
 	}
 	select {
 	case q.active <- struct{}{}:
 	case <-waitCtx.Done():
 		log.Printf("attestation.gcp_issuer outcome=queue_timeout queue_ms=%d", time.Since(started).Milliseconds())
 		return nil, errors.Join(ErrIssuerUnavailable, waitCtx.Err())
+	}
+	if custody && publicStepForTest != nil {
+		publicStepForTest("acquired", body)
 	}
 	// An eligible custody mint waiting when this caller obtains the slot goes
 	// first. waitPublic keeps an ineligible mint from receiving a loan. The
@@ -338,6 +363,9 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	}
 	if custody {
 		q.leavePublic(waiter)
+		if publicStepForTest != nil {
+			publicStepForTest("left", body)
+		}
 	}
 	issuerStarted := time.Now()
 	token, err := requestToken(mintCtx, body)

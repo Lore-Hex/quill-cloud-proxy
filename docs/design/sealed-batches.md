@@ -886,14 +886,21 @@ up to 15 seconds, and the anonymous `/attestation` route shares that queue.
   the document token again when the document changes, at most once in five
   minutes. Failed mints and drop credential exchanges back off from 5
   seconds to a minute, each token on its own.
-- From asking until its own mint starts, a public caller waits through at
+- Asking begins at the custody epoch reading under the queue mutex, in the
+  same critical section as nonblocking admission. A caller paused before
+  reaching that step is not yet visible to the queue. From asking until its
+  own mint starts, an admitted public caller waits through at
   most one custody mint, including one already running: the peer token,
   document token, or drop credential. A public caller's own limits do not
   change, so when the launcher is slow that extra wait can turn into the
   same retryable 503 a slow launcher gives today, and a full public queue
   still refuses at once as today. Refused calls never register. Only the five
-  admitted callers can enter fairness accounting; a custody sequence number
-  and a check for pending registrations cover admission/registration races.
+  admitted callers can enter the registry; a custody sequence number and a
+  check for pending registrations cover admission/registration races. An
+  eligibility check cannot pass between an arrival's reading and admission.
+  After eligibility, the single custody permit prevents another mint from
+  charging a later arrival before this mint marks it. Custody need not wait
+  again while holding the active slot that a public caller needs to drain.
   Registry operations hold a lock only for bounded state updates (at most five
   entries), with no logging or issuer work inside; departures send a coalesced
   wakeup without allocating a channel. That is the guarantee; it is not "never".
