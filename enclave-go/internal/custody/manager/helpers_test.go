@@ -369,6 +369,7 @@ type mintRecord struct {
 type testLauncher struct {
 	mu              sync.Mutex
 	nowFn           func() time.Time
+	verifyNowFn     func() time.Time // issuer and verifier clocks may differ
 	secret          []byte
 	failVerify      bool
 	failPeerMint    bool
@@ -559,6 +560,9 @@ func (l *testLauncher) VerifyToken(ctx context.Context, token []byte, audience s
 		return custody.PeerEvidence{}, errors.New("bad claims")
 	}
 	now := l.now().Unix()
+	if l.verifyNowFn != nil {
+		now = l.verifyNowFn().Unix()
+	}
 	if claims.Audience != audience {
 		return custody.PeerEvidence{}, errors.New("wrong audience")
 	}
@@ -595,6 +599,9 @@ type testListPublisher struct {
 	verifyEnteredCh chan struct{}
 	verifyGate      chan struct{}
 
+	// Optional independent trust hosts; nil keeps the original one-pair fixture.
+	hostPairs           []ListPair
+	hostFailed          []bool
 	fetchCount          int
 	verifyCount         int
 	activeVerifies      int
@@ -673,8 +680,20 @@ func (p *testListPublisher) FetchLists(ctx context.Context) ([]ListPair, error) 
 	if p.failFetch {
 		return nil, errors.New("trust hosts unavailable")
 	}
-	out := make([]ListPair, len(p.pairs))
-	for i, pair := range p.pairs {
+	pairs := p.pairs
+	if p.hostPairs != nil {
+		pairs = nil
+		for i, pair := range p.hostPairs {
+			if i >= len(p.hostFailed) || !p.hostFailed[i] {
+				pairs = append(pairs, pair)
+			}
+		}
+		if len(pairs) == 0 {
+			return nil, errors.New("both trust hosts unavailable")
+		}
+	}
+	out := make([]ListPair, len(pairs))
+	for i, pair := range pairs {
 		out[i] = ListPair{Document: bytes.Clone(pair.Document), Bundle: bytes.Clone(pair.Bundle)}
 	}
 	return out, nil
@@ -957,4 +976,59 @@ func waitTimer(ctx context.Context, d time.Duration) bool {
 	case <-timer.C:
 		return ctx.Err() == nil
 	}
+}
+
+// scriptedStore adds only dependency boundaries: latency/errors before a call,
+// an ambiguous/blocked acknowledged create, a blocked read, and listing
+// observations. Hooks run outside memStore's mutex and must respect ctx. Tests
+// install hooks before Run; mutable scripts synchronize their own state.
+type scriptedStore struct {
+	Store
+	before      func(context.Context, string, string) error
+	afterCreate func(context.Context, string, []byte) error
+	afterRead   func(context.Context, string, []byte) error
+	afterList   func(string, string, int, []ObjectInfo)
+}
+
+func (s *scriptedStore) enter(ctx context.Context, op, name string) error {
+	if s.before != nil {
+		return s.before(ctx, op, name)
+	}
+	return ctx.Err()
+}
+func (s *scriptedStore) List(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, error) {
+	if err := s.enter(ctx, "list", prefix); err != nil {
+		return nil, err
+	}
+	objects, err := s.Store.List(ctx, prefix, after, limit)
+	if s.afterList != nil {
+		s.afterList(prefix, after, limit, objects)
+	}
+	return objects, err
+}
+func (s *scriptedStore) Read(ctx context.Context, name string, gen, limit int64) ([]byte, error) {
+	if err := s.enter(ctx, "read", name); err != nil {
+		return nil, err
+	}
+	b, err := s.Store.Read(ctx, name, gen, limit)
+	if err == nil && s.afterRead != nil {
+		err = s.afterRead(ctx, name, b)
+	}
+	return b, err
+}
+func (s *scriptedStore) Create(ctx context.Context, name string, b []byte) (int64, error) {
+	if err := s.enter(ctx, "create", name); err != nil {
+		return 0, err
+	}
+	gen, err := s.Store.Create(ctx, name, b)
+	if err == nil && s.afterCreate != nil {
+		err = s.afterCreate(ctx, name, b)
+	}
+	return gen, err
+}
+func (s *scriptedStore) Delete(ctx context.Context, name string, gen int64) error {
+	if err := s.enter(ctx, "delete", name); err != nil {
+		return err
+	}
+	return s.Store.Delete(ctx, name, gen)
 }
