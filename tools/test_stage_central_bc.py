@@ -83,6 +83,26 @@ class Standby(unittest.TestCase):
         g = {"autoscaler": {"autoscalingPolicy": {**s.POLICY, "mode": "OFF", "scalingSchedules": {"peak": {}}}}}
         self.assertFalse(s.policy_matches(g, {"OFF"}))
 
+    def test_resume_existing_standby_sets_exact_held_autoscaler(self):
+        template, _ = s.clone(SRC, {REF})
+        old = {"targetSize": 5, "instanceTemplate": "x/" + TPL,
+               "autoscaler": {"autoscalingPolicy": {**s.POLICY, "mode": "OFF"}}}
+        new = {"name": s.NEW, "baseInstanceName": s.NEW, "targetSize": 5,
+               "instanceTemplate": "x/" + template["name"],
+               "versions": [{"instanceTemplate": "x/" + template["name"]}],
+               "distributionPolicy": {"zones": [{"zone": z} for z in s.ZONES], "targetShape": "BALANCED"}}
+        with (mock.patch.object(s, "group", side_effect=[old, new, new, new, {**new, "autoscaler": old["autoscaler"]}]),
+              mock.patch.object(s, "exported", side_effect=[SRC, template, template]),
+              mock.patch.object(s, "accepted", side_effect=[{DIGEST}, {REF}]),
+              mock.patch.object(s, "record", return_value={"image_summary": {"digest": DIGEST}}),
+              mock.patch.object(s, "list_named", return_value=True), mock.patch.object(s, "check_no_backend"),
+              mock.patch.object(s, "gc") as write, mock.patch.object(s.subprocess, "run", return_value=mock.Mock(returncode=0))):
+            s.stage(TPL, DIGEST, apply=True)
+            write.assert_called_once_with("compute", "instance-groups", "managed", "set-autoscaling", s.NEW,
+                                         "--region=us-central1", "--min-num-replicas=2", "--max-num-replicas=8",
+                                         "--target-cpu-utilization=0.6", "--cool-down-period=480",
+                                         "--scale-in-control=max-scaled-in-replicas=1,time-window=600", "--mode=off")
+
     def test_no_shrunken_member_set_can_pass(self):
         with (mock.patch.object(s, "group", return_value={"status": {"isStable": True}, "targetSize": 5}),
               mock.patch.object(s, "record", return_value=[]), self.assertRaisesRegex(ValueError, "incomplete")):
