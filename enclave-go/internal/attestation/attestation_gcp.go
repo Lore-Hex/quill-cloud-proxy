@@ -47,6 +47,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -76,13 +77,17 @@ const Kind = "gcp-cs-jwt"
 const receiptKeyNoncePrefix = "rkv1"
 
 var requestToken = requestTokenFromLauncher
-var launcherTokens = newTokenQueue(4, launcherQueueWait, 30*time.Second)
+var launcherTokens = newPublicTokenQueue(4, launcherQueueWait, 30*time.Second)
 
 // afterYieldForTest, if non-nil, runs in mint right after lending the active
 // slot to a waiting custody mint and before waiting for its return. It is nil
 // in production and exists only so a test can hold the lender in that gap
 // deterministically.
 var afterYieldForTest func()
+
+// afterAdmissionForTest can pause a custody-enabled public caller before its
+// registration, to exercise custody starts/finishes in that interval.
+var afterAdmissionForTest func()
 
 // launcherQueueWait bounds how long a caller waits for the launcher while
 // another token is being minted. Google's issuer occasionally takes 8 to 15 s
@@ -101,8 +106,9 @@ const launcherQueueWait = 15 * time.Second
 // at most one custody mint (peer, document, or drop credential), including one
 // already running on arrival. Before either taking a free slot or borrowing
 // one, custody waits until all public callers charged for an earlier custody
-// mint have started or left. Public admission, slot order and time limits stay
-// unchanged. There is no custody service-time guarantee under continuing
+// mint have started or left. The five admission places, public slot order,
+// refusal and time limits stay unchanged. With custody off, mint bypasses
+// all fairness bookkeeping. There is no custody service-time guarantee under continuing
 // public traffic: its context can expire. The manager retries with back-off
 // and withdraws a document it cannot refresh.
 type tokenQueue struct {
@@ -118,20 +124,59 @@ type tokenQueue struct {
 	// done channel so endInternal knows whether the lender is still waiting.
 	yield chan slotLoan
 
+	// Enabled once at startup, before serving; never disabled. Publishing the
+	// flag after initialization makes concurrent reads safe.
+	custodyEnabled atomic.Bool
+	enableOnce     sync.Once
+	// Even between custody mints, odd while one is running.
+	custodyEpoch atomic.Uint64
+
+	// Only admitted callers and the single custody caller take mu. Critical
+	// sections touch at most cap(admitted) entries; no logging, issuer calls,
+	// context methods, hand-backs or other waits run under it.
 	mu             sync.Mutex
 	public         map[*publicWait]bool // true if this caller has waited through custody
+	publicMinting  int                  // admitted public callers that have left the waiting registry
 	custodyRunning bool
 	changed        chan struct{}
 }
 
 type publicWait struct{ waiting bool }
 
-func (q *tokenQueue) arrivePublic() *publicWait {
+// EnableCustodyMints is called by custody startup before starting its manager
+// and before the gateway serves requests. The flag is only ever set: disabling
+// it would let new public callers escape accounting for in-flight custody.
+func EnableCustodyMints() { launcherTokens.enableCustody() }
+
+func (q *tokenQueue) enableCustody() {
+	q.enableOnce.Do(func() {
+		q.public = make(map[*publicWait]bool, cap(q.admitted))
+		q.changed = make(chan struct{}, 1)
+		q.custodyEnabled.Store(true)
+	})
+}
+
+func (q *tokenQueue) arrivePublic(epoch uint64) *publicWait {
+	w := &publicWait{waiting: true}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	w := &publicWait{waiting: true}
-	q.public[w] = q.custodyRunning
+	// The epoch is read BEFORE admission. A mint running then, or starting
+	// before registration (even if it finishes too), charges this caller.
+	// waitPublic also waits for admitted-but-unregistered callers, so a second
+	// custody mint cannot pass them in that gap. An epoch read just before
+	// admission can conservatively charge a mint that ended before admission.
+	q.public[w] = epoch&1 != 0 || epoch != q.custodyEpoch.Load()
+	q.notifyPublic()
 	return w
+}
+
+// There is only one custody waiter. A buffered wakeup coalesces changes and
+// costs O(1), without closing/reallocating a channel for each public caller.
+func (q *tokenQueue) notifyPublic() {
+	select {
+	case q.changed <- struct{}{}:
+	default:
+	}
 }
 
 func (q *tokenQueue) leavePublic(w *publicWait) {
@@ -140,9 +185,23 @@ func (q *tokenQueue) leavePublic(w *publicWait) {
 	if w.waiting {
 		w.waiting = false
 		delete(q.public, w)
-		close(q.changed)
-		q.changed = make(chan struct{})
+		q.publicMinting++
+		q.notifyPublic()
 	}
+}
+
+func (q *tokenQueue) finishPublic(w *publicWait) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if w.waiting {
+		delete(q.public, w)
+	} else {
+		q.publicMinting--
+	}
+	// Release admission with removal, so the registry never exceeds the
+	// number of places and waitPublic can distinguish pending registration.
+	<-q.admitted
+	q.notifyPublic()
 }
 
 // internal is held throughout this wait and acquisition, so no other custody
@@ -150,17 +209,18 @@ func (q *tokenQueue) leavePublic(w *publicWait) {
 func (q *tokenQueue) waitPublic(ctx context.Context) error {
 	for {
 		q.mu.Lock()
-		charged := false
-		for _, waited := range q.public {
-			charged = charged || waited
+		// An admitted caller may not have registered yet. Already minting
+		// public callers need no charge, but still hold an admission place.
+		blocked := len(q.public)+q.publicMinting < len(q.admitted)
+		for _, waited := range q.public { // at most cap(admitted), normally five
+			blocked = blocked || waited
 		}
-		changed := q.changed
 		q.mu.Unlock()
-		if !charged {
+		if !blocked {
 			return nil
 		}
 		select {
-		case <-changed:
+		case <-q.changed:
 		case <-ctx.Done():
 			return errors.Join(ErrIssuerUnavailable, ctx.Err())
 		}
@@ -178,7 +238,15 @@ type slotLoan struct {
 	done <-chan struct{}
 }
 
+// newTokenQueue constructs a queue with both lanes enabled. The process-wide
+// queue starts public-only; startup explicitly enables its custody lane.
 func newTokenQueue(waiters int, waitTimeout, mintTimeout time.Duration) *tokenQueue {
+	q := newPublicTokenQueue(waiters, waitTimeout, mintTimeout)
+	q.enableCustody()
+	return q
+}
+
+func newPublicTokenQueue(waiters int, waitTimeout, mintTimeout time.Duration) *tokenQueue {
 	return &tokenQueue{
 		admitted:    make(chan struct{}, waiters+1),
 		active:      make(chan struct{}, 1),
@@ -186,8 +254,6 @@ func newTokenQueue(waiters int, waitTimeout, mintTimeout time.Duration) *tokenQu
 		mintTimeout: mintTimeout,
 		internal:    make(chan struct{}, 1),
 		yield:       make(chan slotLoan),
-		public:      make(map[*publicWait]bool),
-		changed:     make(chan struct{}),
 	}
 }
 
@@ -196,17 +262,37 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	waiter := q.arrivePublic()
-	defer q.leavePublic(waiter)
+	custody := q.custodyEnabled.Load()
+	var epoch uint64
+	if custody {
+		epoch = q.custodyEpoch.Load()
+	}
 	select {
 	case q.admitted <- struct{}{}:
-		defer func() { <-q.admitted }()
 	default:
 		log.Printf("attestation.gcp_issuer outcome=queue_full")
 		return nil, fmt.Errorf("%w: queue full", ErrIssuerUnavailable)
 	}
+	if !custody {
+		defer func() {
+			<-q.admitted
+			// A boot-time ordinary credential call may overlap activation.
+			// Custody treats it as pending until it leaves. Wake that waiter.
+			if q.custodyEnabled.Load() {
+				q.notifyPublic()
+			}
+		}()
+	}
 	waitCtx, cancelWait := context.WithTimeout(ctx, q.waitTimeout)
 	defer cancelWait()
+	var waiter *publicWait
+	if custody {
+		if afterAdmissionForTest != nil {
+			afterAdmissionForTest()
+		}
+		waiter = q.arrivePublic(epoch)
+		defer q.finishPublic(waiter)
+	}
 	select {
 	case q.active <- struct{}{}:
 	case <-waitCtx.Done():
@@ -216,7 +302,8 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	// An eligible custody mint waiting when this caller obtains the slot goes
 	// first. waitPublic keeps an ineligible mint from receiving a loan. The
 	// caller lends it the slot once and waits, inside the same wait limit, to
-	// be given the slot back; once returned, the slot is never lent again. If the limit runs out first it answers as it would behind any slow
+	// be given the slot back; once returned, the slot is never lent again. If the
+	// limit runs out first it answers as it would behind any slow
 	// mint, and endInternal sees waitCtx.Done() closed and releases active.
 	// With no custody mint waiting, the caller keeps the slot directly.
 	loan := slotLoan{back: make(chan struct{}), done: waitCtx.Done()}
@@ -249,7 +336,9 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	if err := mintCtx.Err(); err != nil {
 		return nil, errors.Join(ErrIssuerUnavailable, err)
 	}
-	q.leavePublic(waiter)
+	if custody {
+		q.leavePublic(waiter)
+	}
 	issuerStarted := time.Now()
 	token, err := requestToken(mintCtx, body)
 	if err == nil {
@@ -279,6 +368,9 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 // same shape, with lane=internal at the end; they carry no audience, nonce or
 // token either.
 func (q *tokenQueue) mintInternal(ctx context.Context, body []byte) ([]byte, error) {
+	if !q.custodyEnabled.Load() {
+		return nil, errors.New("attestation/gcp: custody mint before startup enabled it")
+	}
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -314,6 +406,7 @@ func (q *tokenQueue) mintInternal(ctx context.Context, body []byte) ([]byte, err
 	}
 	q.mu.Lock()
 	q.custodyRunning = true
+	q.custodyEpoch.Add(1)
 	for waiter := range q.public {
 		q.public[waiter] = true
 	}
@@ -321,6 +414,7 @@ func (q *tokenQueue) mintInternal(ctx context.Context, body []byte) ([]byte, err
 	defer func() {
 		q.mu.Lock()
 		q.custodyRunning = false
+		q.custodyEpoch.Add(1)
 		q.mu.Unlock()
 	}()
 	issuerStarted := time.Now()

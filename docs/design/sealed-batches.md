@@ -870,6 +870,10 @@ most one refetch a minute. RSA keys under 2048 bits are refused.
 The launcher mints one token at a time. Today four callers may wait, each
 up to 15 seconds, and the anonymous `/attestation` route shares that queue.
 
+- Custody accounting is enabled once, before starting the manager and before
+  serving requests. With custody off, public calls use the original queue
+  steps without a fairness lock, registry entry, or notification allocation.
+  A custody mint before activation is a programming error and is refused.
 - Custody mints use a lane of their own. They do not take one of the four
   waiting places. A custody mint waits until every public caller that has
   already waited through a custody mint has started or left the queue.
@@ -887,7 +891,12 @@ up to 15 seconds, and the anonymous `/attestation` route shares that queue.
   document token, or drop credential. A public caller's own limits do not
   change, so when the launcher is slow that extra wait can turn into the
   same retryable 503 a slow launcher gives today, and a full public queue
-  still refuses at once as today. That is the guarantee; it is not "never".
+  still refuses at once as today. Refused calls never register. Only the five
+  admitted callers can enter fairness accounting; a custody sequence number
+  and a check for pending registrations cover admission/registration races.
+  Registry operations hold a lock only for bounded state updates (at most five
+  entries), with no logging or issuer work inside; departures send a coalesced
+  wakeup without allocating a channel. That is the guarantee; it is not "never".
 
 ## Hand-off
 

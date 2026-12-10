@@ -105,6 +105,9 @@ func startSealedCustodyWithMode(
 		logf("custody.error op=new_manager")
 		return nil
 	}
+	// Enable accounting before any manager mint. Startup finishes before the
+	// listener is created and its result is stored for the sealing-key route.
+	attestation.EnableCustodyMints()
 	if hooks != nil && hooks.runManager != nil {
 		hooks.runManager(mgr, ctx)
 	} else {
