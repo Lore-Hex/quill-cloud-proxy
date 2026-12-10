@@ -893,14 +893,25 @@ up to 15 seconds, and the anonymous `/attestation` route shares that queue.
   most one custody mint, including one already running: the peer token,
   document token, or drop credential. A public caller's own limits do not
   change, so when the launcher is slow that extra wait can turn into the
-  same retryable 503 a slow launcher gives today, and a full public queue
-  still refuses at once as today. Refused calls never register. Only the five
-  admitted callers can enter the registry; a custody sequence number and a
-  check for pending registrations cover admission/registration races. An
-  eligibility check cannot pass between an arrival's reading and admission.
+  same retryable 503 a slow launcher gives today. Before taking the mutex,
+  an enabled arrival tries one of five reservations without waiting. If none
+  is available it refuses at once, with the same queue-full log and error.
+  A reservation holder may wait for the mutex, then tries admission without
+  waiting and returns its reservation on success or refusal. An arrival can
+  therefore be refused while a public place is free: reservation holders fill
+  those places. For a burst with no departures, the admitted count is unchanged;
+  only which simultaneous arrivals get a place can differ. Refused calls never
+  register. Only the five admitted callers can enter the registry; a custody
+  sequence number and a check for pending registrations cover the gap between
+  admission and registration. An eligibility check cannot pass between an
+  arrival's reading and admission.
   After eligibility, the single custody permit prevents another mint from
   charging a later arrival before this mint marks it. Custody need not wait
   again while holding the active slot that a public caller needs to drain.
+  At most five reservation holders, five admitted public callers and the one
+  custody caller can hold or wait for the mutex, at every critical section;
+  a caller transitioning from reserved to admitted counts only once. This
+  bounds contenders, not elapsed mutex wait or end-to-end response time.
   Registry operations hold a lock only for bounded state updates (at most five
   entries), with no logging or issuer work inside; departures send a coalesced
   wakeup without allocating a channel. That is the guarantee; it is not "never".

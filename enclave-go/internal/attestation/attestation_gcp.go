@@ -91,7 +91,8 @@ var afterAdmissionForTest func()
 
 // publicStepForTest exposes scheduling boundaries without context callbacks.
 // It is nil in production. Only the "reading" hook runs under mu; tests use
-// that hook to hold the indivisible reading/admission step.
+// that hook to hold the indivisible reading/admission step. "reserved" runs
+// before locking and "refused" runs on reservation exhaustion, without mu.
 var publicStepForTest func(string, []byte)
 
 // launcherQueueWait bounds how long a caller waits for the launcher while
@@ -113,11 +114,16 @@ const launcherQueueWait = 15 * time.Second
 // at most one custody mint (peer, document, or drop credential), including one
 // already running at that reading. Before either taking a free slot or borrowing
 // one, custody waits until all public callers charged for an earlier custody
-// mint have started or left. The five admission places, public slot order,
-// refusal and time limits stay unchanged. With custody off, mint bypasses
-// all fairness bookkeeping. There is no custody service-time guarantee under continuing
-// public traffic: its context can expire. The manager retries with back-off
-// and withdraws a document it cannot refresh.
+// mint have started or left. Before taking mu, an enabled arrival tries one
+// of five reservations without waiting; if none is available it refuses at once
+// with the queue-full result. This can refuse an arrival while a place is free:
+// the reservation holders fill the free places. For a burst with no departures,
+// the admitted count is unchanged; only which simultaneous arrivals get places
+// can differ. Reservations are returned after reading/admission, on either result.
+// The five admission places and time limits stay unchanged. With custody off,
+// mint bypasses all fairness bookkeeping. There is no custody service-time
+// guarantee under continuing public traffic: its context can expire. The manager
+// retries with back-off and withdraws a document it cannot refresh.
 type tokenQueue struct {
 	admitted    chan struct{}
 	active      chan struct{}
@@ -138,10 +144,13 @@ type tokenQueue struct {
 	// Even between custody mints, odd while one is running.
 	custodyEpoch atomic.Uint64
 
-	// Enabled public arrivals and the single custody caller take mu. Critical
+	// At most cap(admitted) reservation holders, cap(admitted) admitted public
+	// callers and the single custody caller can hold or wait for mu (11 total).
+	// A caller transitioning from reserved to admitted counts only once. Critical
 	// sections touch at most cap(admitted) entries; no logging, issuer calls,
 	// context methods, hand-backs or other waits run under it.
 	mu             sync.Mutex
+	reservations   chan struct{}        // bounds arrivals before reading/admission; enabled only
 	public         map[*publicWait]bool // true if this caller has waited through custody
 	publicMinting  int                  // admitted public callers that have left the waiting registry
 	custodyRunning bool
@@ -157,6 +166,7 @@ func EnableCustodyMints() { launcherTokens.enableCustody() }
 
 func (q *tokenQueue) enableCustody() {
 	q.enableOnce.Do(func() {
+		q.reservations = make(chan struct{}, cap(q.admitted))
 		q.public = make(map[*publicWait]bool, cap(q.admitted))
 		q.changed = make(chan struct{}, 1)
 		q.custodyEnabled.Store(true)
@@ -274,6 +284,18 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	custody := q.custodyEnabled.Load()
 	var epoch uint64
 	if custody {
+		select {
+		case q.reservations <- struct{}{}:
+		default:
+			if publicStepForTest != nil {
+				publicStepForTest("refused", body)
+			}
+			log.Printf("attestation.gcp_issuer outcome=queue_full")
+			return nil, fmt.Errorf("%w: queue full", ErrIssuerUnavailable)
+		}
+		if publicStepForTest != nil {
+			publicStepForTest("reserved", body)
+		}
 		q.mu.Lock()
 		epoch = q.custodyEpoch.Load()
 		if publicStepForTest != nil {
@@ -285,12 +307,14 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 	default:
 		if custody {
 			q.mu.Unlock()
+			<-q.reservations
 		}
 		log.Printf("attestation.gcp_issuer outcome=queue_full")
 		return nil, fmt.Errorf("%w: queue full", ErrIssuerUnavailable)
 	}
 	if custody {
 		q.mu.Unlock()
+		<-q.reservations
 	}
 	if !custody {
 		defer func() {
