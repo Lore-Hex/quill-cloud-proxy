@@ -29,6 +29,8 @@ source "${TOOLS_DIR}/stage-d-gate-lib.sh"
 REGION="${1:?usage: verify-region-before-dns.sh <region> <instance-name-filter> <image-digest>}"
 FILTER="${2:?missing instance-name-filter}"
 IMAGE_DIGEST="${3:?missing image-digest}"
+case "${4:-}" in ""|--no-dns-changes) ;; *) echo "unknown gate option" >&2; exit 2 ;; esac
+no_dns_changes="${4:-}"
 PROJECT="${QUILL_GCP_PROJECT_ID:-quill-cloud-proxy}"
 BOOTSTRAP_HOST="${QUILL_BOOTSTRAP_HOST:-api.quillrouter.com}"
 REGIONAL_HOST="api-${REGION}.quillrouter.com"
@@ -416,7 +418,10 @@ for ip in "${ips[@]}"; do
   verify_instance "${BOOTSTRAP_HOST}" "${ip}" 3 bootstrap
 done
 
-if replace_cold_alias_with_bootstrap_ip; then
+if [ "${no_dns_changes}" = "--no-dns-changes" ]; then
+  # A dark standby must pass both SNIs directly, without borrowing public DNS.
+  regional_attempts=3
+elif replace_cold_alias_with_bootstrap_ip; then
   cold_bootstrap=1
   # Do not trigger ACME while recursive resolvers may still follow the old
   # CNAME. A failed authorization is rate-limited; waiting once is cheaper and
