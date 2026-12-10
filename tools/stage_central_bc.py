@@ -44,6 +44,15 @@ def policy_matches(group, modes):
     return policy.pop("mode", None) in modes and policy == POLICY
 
 
+def needs_prediction_pin(group):
+    policy = copy.deepcopy(group.get("autoscaler", {}).get("autoscalingPolicy", {}))
+    cpu = policy.get("cpuUtilization", {})
+    if "predictiveMethod" in cpu:
+        return False
+    cpu["predictiveMethod"] = "NONE"
+    return policy == {**POLICY, "mode": "OFF"}
+
+
 def clone(source, image_refs):
     name = source["name"]
     require(re.fullmatch(r"quill-enclave-tpl-us-[0-9]+", name), "unexpected source template")
@@ -165,10 +174,15 @@ def stage(template, digest, apply=False):
            "--base-instance-name=" + NEW, "--template=" + name, "--zones=" + ",".join(sorted(ZONES)),
            "--target-distribution-shape=BALANCED", "--instance-redistribution-type=NONE", f"--size={size}")
     check_candidate(group(NEW), name, size)
-    if "autoscaler" not in group(NEW):
+    candidate_group = group(NEW)
+    if "autoscaler" not in candidate_group:
         gc("compute", "instance-groups", "managed", "set-autoscaling", NEW, "--region=" + REGION,
            "--min-num-replicas=2", "--max-num-replicas=8", "--target-cpu-utilization=0.6",
-           "--cool-down-period=480", "--scale-in-control=max-scaled-in-replicas=1,time-window=600", "--mode=off")
+           "--cpu-utilization-predictive-method=none", "--cool-down-period=480",
+           "--scale-in-control=max-scaled-in-replicas=1,time-window=600", "--mode=off")
+    elif needs_prediction_pin(candidate_group):
+        gc("compute", "instance-groups", "managed", "update-autoscaling", NEW, "--region=" + REGION,
+           "--cpu-utilization-predictive-method=none")
     require(policy_matches(group(NEW), {"OFF"}), "candidate autoscaler must be suspended with the production policy")
     check_no_backend()
 

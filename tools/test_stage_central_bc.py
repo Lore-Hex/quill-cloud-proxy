@@ -100,8 +100,21 @@ class Standby(unittest.TestCase):
             s.stage(TPL, DIGEST, apply=True)
             write.assert_called_once_with("compute", "instance-groups", "managed", "set-autoscaling", s.NEW,
                                          "--region=us-central1", "--min-num-replicas=2", "--max-num-replicas=8",
-                                         "--target-cpu-utilization=0.6", "--cool-down-period=480",
+                                         "--target-cpu-utilization=0.6", "--cpu-utilization-predictive-method=none",
+                                         "--cool-down-period=480",
                                          "--scale-in-control=max-scaled-in-replicas=1,time-window=600", "--mode=off")
+
+    def test_only_the_known_missing_predictive_default_is_repaired(self):
+        cfg = copy.deepcopy({**s.POLICY, "mode": "OFF"})
+        del cfg["cpuUtilization"]["predictiveMethod"]
+        group = {"autoscaler": {"autoscalingPolicy": cfg}}
+        self.assertTrue(s.needs_prediction_pin(group))
+        self.assertNotIn("predictiveMethod", cfg["cpuUtilization"])
+        for drift in ({"mode": "ON"}, {"maxNumReplicas": 9}, {"cpuUtilization": {"utilizationTarget": 0.7}},
+                      {"cpuUtilization": {"utilizationTarget": 0.6, "predictiveMethod": "OPTIMIZE_AVAILABILITY"}},
+                      {"unknown": True}):
+            with self.subTest(drift=drift):
+                self.assertFalse(s.needs_prediction_pin({"autoscaler": {"autoscalingPolicy": {**cfg, **drift}}}))
 
     def test_no_shrunken_member_set_can_pass(self):
         with (mock.patch.object(s, "group", return_value={"status": {"isStable": True}, "targetSize": 5}),
