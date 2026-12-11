@@ -406,16 +406,15 @@ func checkStoredAnswer(t *testing.T, a storedAnswerVector, batch Batch, result t
 	sig := must[[SignatureSize]byte](t)(SignFunc(epoch.sign).sign(message))
 	answer := Answer{Index: a.Index, Run: a.Run, Enc: enc, Ciphertext: ciphertext, Sig: sig}
 
-	// The name: under the job's artifact prefix. The design, and so the
-	// vector, write a managed job's name from trustedrouter-batches/v1/
-	// (artifacts/<id>/answers/..) and a Pool job's from the Pool artifact
-	// prefix (<id>/answers/../<run>.json).
-	name := must[string](t)(AnswerName(batch.ID, a.Index, a.Run))
-	if batch.Header.Pool == nil {
-		name = "artifacts/" + name
+	// The name, in full. The design, and so the vector, write a managed
+	// job's name from ObjectRoot (artifacts/<id>/answers/..) and a Pool job's
+	// from the Pool artifact prefix (<id>/answers/../<run>.json).
+	want := ObjectRoot + a.Name
+	if batch.Header.Pool != nil {
+		want = PoolArtifactPrefix + a.Name
 	}
-	if name != a.Name {
-		t.Errorf("answer name %s, want %s", name, a.Name)
+	if name := must[string](t)(AnswerName(batch.ID, a.Index, a.Run)); name != want {
+		t.Errorf("answer name %s, want %s", name, want)
 	}
 
 	// The stored answer, with the state beside it that the vector holds: a
@@ -471,8 +470,8 @@ func checkSummary(t *testing.T, c answersCase, batch Batch, runs []string, epoch
 	if err := VerifySummary(epoch.public, summary, batch.ID); err != nil {
 		t.Errorf("the summary does not verify: %v", err)
 	}
-	if name := must[string](t)(SummaryName(batch.ID)); name != c.Summary.Name {
-		t.Errorf("summary name %s, want %s", name, c.Summary.Name)
+	if name := must[string](t)(SummaryName(batch.ID)); name != ObjectRoot+c.Summary.Name {
+		t.Errorf("summary name %s, want %s under %s", name, c.Summary.Name, ObjectRoot)
 	}
 	return summary
 }

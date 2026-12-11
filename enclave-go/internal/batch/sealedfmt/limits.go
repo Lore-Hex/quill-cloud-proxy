@@ -163,6 +163,15 @@ var (
 	// code, or without the object it carries.
 	ErrAnswer = errors.New("sealedfmt: the answer is not the one expected")
 
+	// ErrNotSealed: an answer about a sealed batch does not say that sealed
+	// is true: a handed-on receipt, or a read of the finished job.
+	ErrNotSealed = errors.New("sealedfmt: the answer does not say the batch is sealed")
+
+	// ErrEncLength: an answer's or a detail's enc is not of the length of
+	// the result key's suite. It is refused before its signature is checked
+	// and before anything is opened.
+	ErrEncLength = errors.New("sealedfmt: an enc is not of the result key's suite's length")
+
 	// ErrBatchID: an object names another batch than the client's.
 	ErrBatchID = errors.New("sealedfmt: the object names another batch")
 

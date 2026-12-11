@@ -83,7 +83,7 @@ func ParseSealObject(raw []byte) (SealObject, error) {
 	return s, nil
 }
 
-// The stored receipt at accepted/<batch id>.json:
+// The stored receipt, at accepted/<batch id>.json under ObjectRoot:
 //
 //	{"v":1,"batch_id":"..","header_hash":"<64 hex>","epoch":"<32 hex>","receipt":"<base64 of 64 bytes>"}
 //

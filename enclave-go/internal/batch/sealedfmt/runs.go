@@ -133,39 +133,57 @@ func KeptRuns(kept []Kept, count int64) ([]string, error) {
 	return runs, nil
 }
 
-// Names of the objects of a sealed job. AnswerName is under the job's
-// artifact prefix (trustedrouter-batches/v1/artifacts/ for a managed job,
-// trustedrouter-batches/v1/auction/artifacts/ for a Pool job); the others are
-// under trustedrouter-batches/v1/, beside active/, jobs/ and lost/.
+// The names of a sealed job's objects, each in full, as the store has it. A
+// managed job's answers stand under the managed artifact prefix and a Pool
+// job's under the Pool artifact prefix, as every other artifact of a job of
+// that kind; the stored receipt, the final summary and the deletion marker
+// stand beside active/, jobs/ and lost/.
+const (
+	// ObjectRoot is the prefix of every name of a batch job's objects.
+	ObjectRoot = "trustedrouter-batches/v1/"
+	// ManagedArtifactPrefix and PoolArtifactPrefix are where the artifacts
+	// of managed and Pool jobs are stored.
+	ManagedArtifactPrefix = ObjectRoot + "artifacts/"
+	PoolArtifactPrefix    = ObjectRoot + "auction/artifacts/"
+	// StoredReceiptPrefix, SummaryPrefix and DeletionMarkerPrefix are where
+	// the stored receipts, the final summaries and the deletion markers are.
+	StoredReceiptPrefix  = ObjectRoot + "accepted/"
+	SummaryPrefix        = ObjectRoot + "final/"
+	DeletionMarkerPrefix = ObjectRoot + "deleted/"
+)
 
-// AnswerName names the stored answer of item index: <batch id>/answers/
-// <8 digits>.json for a managed job, and <batch id>/answers/<8 digits>/
-// <run>.json for a Pool job, whose every run writes under its own name.
+// AnswerName names the stored answer of item index, in full:
+// ManagedArtifactPrefix and <batch id>/answers/<8 digits>.json for a managed
+// job, and PoolArtifactPrefix and <batch id>/answers/<8 digits>/<run>.json for
+// a Pool job, whose every run writes under its own name.
 func AnswerName(batchID string, index int64, run string) (string, error) {
 	if index < 0 || index >= MaxRequests || !validRunFor(batchID, run) {
 		return "", ErrValue
 	}
 	digits := strconv.FormatInt(index, 10)
 	name := batchID + "/answers/" + strings.Repeat("0", 8-len(digits)) + digits
-	if run != "" {
-		name += "/" + run
+	if run == "" {
+		return ManagedArtifactPrefix + name + ".json", nil
 	}
-	return name + ".json", nil
+	return PoolArtifactPrefix + name + "/" + run + ".json", nil
 }
 
-// StoredReceiptName names the stored receipt: accepted/<batch id>.json.
+// StoredReceiptName names the stored receipt in full: StoredReceiptPrefix
+// and <batch id>.json.
 func StoredReceiptName(batchID string) (string, error) {
-	return besideName("accepted/", batchID)
+	return besideName(StoredReceiptPrefix, batchID)
 }
 
-// SummaryName names the final summary: final/<batch id>.json.
+// SummaryName names the final summary in full: SummaryPrefix and
+// <batch id>.json.
 func SummaryName(batchID string) (string, error) {
-	return besideName("final/", batchID)
+	return besideName(SummaryPrefix, batchID)
 }
 
-// DeletionMarkerName names the deletion marker: deleted/<batch id>.json.
+// DeletionMarkerName names the deletion marker in full:
+// DeletionMarkerPrefix and <batch id>.json.
 func DeletionMarkerName(batchID string) (string, error) {
-	return besideName("deleted/", batchID)
+	return besideName(DeletionMarkerPrefix, batchID)
 }
 
 func besideName(prefix, batchID string) (string, error) {

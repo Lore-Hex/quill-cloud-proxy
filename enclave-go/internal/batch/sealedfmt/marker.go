@@ -1,8 +1,6 @@
 package sealedfmt
 
-import "strings"
-
-// The deletion marker at deleted/<batch id>.json:
+// The deletion marker, at deleted/<batch id>.json under ObjectRoot:
 //
 //	{"v":1,"batch_id":"..","owner":"<64 hex>","by":"owner","at":<unix>}
 //
@@ -85,14 +83,11 @@ func ParseDeletionMarker(stored []byte) (DeletionMarker, error) {
 	return m, nil
 }
 
-// DeletionMarkerCounts reports whether the object stored under name (under
-// trustedrouter-batches/v1/) is a deletion marker that counts: it is read in
-// its one spelling, and name is deleted/<batch id>.json of its own batch_id.
-// A marker under another name names nothing.
+// DeletionMarkerCounts reports whether the object stored under name (a full
+// name, as the store has it) is a deletion marker that counts: it is read in
+// its one spelling, and name is DeletionMarkerName of its own batch_id. A
+// marker under another name names nothing.
 func DeletionMarkerCounts(name string, stored []byte) (DeletionMarker, bool) {
-	if !strings.HasPrefix(name, "deleted/") {
-		return DeletionMarker{}, false
-	}
 	m, err := ParseDeletionMarker(stored)
 	if err != nil {
 		return DeletionMarker{}, false

@@ -1,7 +1,6 @@
 package sealedfmt
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -37,10 +36,10 @@ func TestDeletionMarkerVectors(t *testing.T) {
 	for _, v := range file.Markers {
 		m := DeletionMarker{BatchID: v.BatchID, Owner: v.Owner, By: v.By, At: v.At}
 		mustEqual(t, "marker", must[[]byte](t)(m.Encode()), []byte(v.JSON))
-		if name := must[string](t)(DeletionMarkerName(v.BatchID)); name != v.Name {
-			t.Errorf("marker name %s, want %s", name, v.Name)
+		if name := must[string](t)(DeletionMarkerName(v.BatchID)); name != ObjectRoot+v.Name {
+			t.Errorf("marker name %s, want %s under %s", name, v.Name, ObjectRoot)
 		}
-		got, ok := DeletionMarkerCounts(v.Name, []byte(v.JSON))
+		got, ok := DeletionMarkerCounts(ObjectRoot+v.Name, []byte(v.JSON))
 		if !ok || got != m {
 			t.Errorf("the marker of %s does not count, or reads as %+v", v.BatchID, got)
 		}
@@ -53,15 +52,12 @@ func TestDeletionMarkerVectors(t *testing.T) {
 		if v.Expect != "does_not_count" {
 			t.Fatalf("%s: expect %q", v.Variant, v.Expect)
 		}
-		if _, ok := DeletionMarkerCounts(v.Name, []byte(v.JSON)); ok {
+		if _, ok := DeletionMarkerCounts(ObjectRoot+v.Name, []byte(v.JSON)); ok {
 			t.Errorf("%s: the marker counts", v.Variant)
 		}
 		// What refuses it: the name, or the marker itself.
-		_, err := ParseDeletionMarker([]byte(v.JSON))
-		named := err == nil && strings.HasPrefix(v.Name, "deleted/")
-		if named {
-			m := must[DeletionMarker](t)(ParseDeletionMarker([]byte(v.JSON)))
-			if want := must[string](t)(DeletionMarkerName(m.BatchID)); want == v.Name {
+		if m, err := ParseDeletionMarker([]byte(v.JSON)); err == nil {
+			if want := must[string](t)(DeletionMarkerName(m.BatchID)); want == ObjectRoot+v.Name {
 				t.Errorf("%s: a marker under its own name is refused", v.Variant)
 			}
 		}

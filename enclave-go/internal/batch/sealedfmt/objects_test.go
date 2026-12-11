@@ -131,8 +131,8 @@ func TestKeptAndRuns(t *testing.T) {
 		run   string
 		want  string
 	}{
-		"a managed answer":      {testManagedID, 7, "", testManagedID + "/answers/00000007.json"},
-		"a Pool answer":         {testPoolID, 49999, "12-3", testPoolID + "/answers/00049999/12-3.json"},
+		"a managed answer":      {testManagedID, 7, "", "trustedrouter-batches/v1/artifacts/" + testManagedID + "/answers/00000007.json"},
+		"a Pool answer":         {testPoolID, 49999, "12-3", "trustedrouter-batches/v1/auction/artifacts/" + testPoolID + "/answers/00049999/12-3.json"},
 		"a managed with a run":  {testManagedID, 0, "1-1", ""},
 		"a Pool without a run":  {testPoolID, 0, "", ""},
 		"an index of 50,000":    {testManagedID, MaxRequests, "", ""},
@@ -144,7 +144,14 @@ func TestKeptAndRuns(t *testing.T) {
 			t.Errorf("%s: %q, %v", name, got, err)
 		}
 	}
-	for _, name := range []func(string) (string, error){StoredReceiptName, SummaryName, DeletionMarkerName} {
+	for prefix, name := range map[string]func(string) (string, error){
+		"trustedrouter-batches/v1/accepted/": StoredReceiptName,
+		"trustedrouter-batches/v1/final/":    SummaryName,
+		"trustedrouter-batches/v1/deleted/":  DeletionMarkerName,
+	} {
+		if got := must[string](t)(name(testPoolID)); got != prefix+testPoolID+".json" {
+			t.Errorf("the name %s", got)
+		}
 		if _, err := name("batch_ABC"); !errors.Is(err, ErrValue) {
 			t.Errorf("a name for an id of no form: %v", err)
 		}
@@ -238,7 +245,7 @@ func TestManifestOfSchema2(t *testing.T) {
 func TestDeletionMarkerKeepsItsRules(t *testing.T) {
 	m := DeletionMarker{BatchID: testManagedID, Owner: ZeroOwner, By: ByAge, At: 1}
 	raw := must[[]byte](t)(m.Encode())
-	if got, ok := DeletionMarkerCounts("deleted/"+testManagedID+".json", raw); !ok || got != m {
+	if got, ok := DeletionMarkerCounts("trustedrouter-batches/v1/deleted/"+testManagedID+".json", raw); !ok || got != m {
 		t.Fatalf("the marker does not count: %+v", got)
 	}
 	for name, change := range map[string]func(*DeletionMarker){
@@ -253,7 +260,10 @@ func TestDeletionMarkerKeepsItsRules(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	for _, name := range []string{"", "deleted/" + testPoolID + ".json", "trustedrouter-batches/v1/deleted/" + testManagedID + ".json", "deleted/" + testManagedID} {
+	for _, name := range []string{
+		"", "deleted/" + testManagedID + ".json", "trustedrouter-batches/v1/deleted/" + testPoolID + ".json",
+		"trustedrouter-batches/v1/deleted/" + testManagedID, "trustedrouter-batches/v1/lost/" + testManagedID + ".json",
+	} {
 		if _, ok := DeletionMarkerCounts(name, raw); ok {
 			t.Errorf("the marker counts under %q", name)
 		}
@@ -309,6 +319,7 @@ func TestAnswersOfTheAPIAreReadAsOrdinaryJSON(t *testing.T) {
 		_, answers, err := ReadResponseParts([]byte(read))
 		if ok != (err == nil) {
 			t.Errorf("index %s: %v", form, err)
+			continue
 		}
 		if ok && string(answers[0]) != returned {
 			t.Errorf("index %s: written again as %q", form, answers[0])

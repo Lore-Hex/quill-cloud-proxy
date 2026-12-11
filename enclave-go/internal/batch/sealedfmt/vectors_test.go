@@ -351,6 +351,12 @@ var reasonErrors = map[string][]error{
 	"answer_run":          {ErrRun},
 	"answer_signature":    {ErrSignature},
 	"answer_open":         {ErrOpen},
+	// An enc of another length than the result suite's, refused before its
+	// signature is checked and before anything is opened.
+	"answer_enc_length": {ErrEncLength},
+	"detail_enc_length": {ErrEncLength},
+	// A handed-on receipt or a read that does not say sealed is true.
+	"not_sealed": {ErrNotSealed},
 }
 
 // checkReason fails the test unless err refuses for the vector's reason.

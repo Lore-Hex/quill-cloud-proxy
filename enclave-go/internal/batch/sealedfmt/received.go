@@ -235,8 +235,9 @@ func DetailFromAnswer(body []byte) ([]byte, error) {
 }
 
 // handedOnParts reads an answer that hands a stored receipt on, as a client
-// receives it: the id it names, whether sealed is true, and its seal object as
-// received.
+// receives it, its size checked before it is parsed: the id it names, whether
+// sealed is true, and its seal object as received. Other members are
+// ignored.
 func handedOnParts(body []byte) (id string, sealed bool, seal json.RawMessage, err error) {
 	document, err := readAnswer(body, MaxHandedOnBytes)
 	if err != nil {
@@ -253,17 +254,18 @@ func handedOnParts(body []byte) (id string, sealed bool, seal json.RawMessage, e
 // ReadResponseParts reads the answer of the finished-answers branch as a
 // client receives it, and returns the summary and the answers, each written
 // again in its one spelling and checked in its form: the stored bytes that
-// the signatures cover. The answers come in the order of results. The answer
-// may hold other members of a batch object; final and results are what is
-// read. What the summary's values say of each other, and whether it is this
-// batch's, is the client's check 1.
+// the signatures cover. The answer has to say sealed is true (ErrNotSealed),
+// and final has to be an object and results a list (ErrAnswer). The answers
+// come in the order of results. The answer may hold other members of a batch
+// object, which are ignored. What the summary's values say of each other,
+// and whether it is this batch's, is the client's check 1.
 func ReadResponseParts(body []byte) (summary []byte, answers [][]byte, err error) {
 	document, err := readAnswer(body, 0)
 	if err != nil {
 		return nil, nil, err
 	}
 	if string(document["sealed"]) != "true" {
-		return nil, nil, ErrAnswer
+		return nil, nil, ErrNotSealed
 	}
 	final, ok := document["final"]
 	if !ok || !startsWith(final, '{') {

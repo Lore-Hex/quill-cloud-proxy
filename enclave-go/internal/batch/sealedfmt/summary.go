@@ -6,7 +6,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 )
 
-// The final summary at final/<batch id>.json:
+// The final summary, at final/<batch id>.json under ObjectRoot:
 //
 //	{"v":1,"batch_id":"..","header_hash":"<64 hex>","epoch":"<32 hex>",
 //	 "status":"completed","count":<n>,"completed":<a>,"failed":<b>,

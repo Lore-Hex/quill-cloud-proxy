@@ -327,14 +327,16 @@ func checkReceipts(t *testing.T, c receiptCase, this Batch, epoch testEpoch, key
 	seal := SealObject{Epoch: epoch.id, HeaderHash: this.HeaderHash, Receipt: receipt}
 	sealBytes := must[[]byte](t)(seal.Encode())
 	mustEqual(t, "seal object", sealBytes, []byte(c.APISealJSON))
-	if got := must[SealObject](t)(CheckSealObject([]byte(c.APISealJSON), this, epoch.public)); got != seal {
+	if got := must[SealObject](t)(ParseSealObject(sealBytes)); got != seal {
 		t.Errorf("the seal object reads as %+v", got)
+	}
+	if got := must[[SignatureSize]byte](t)(CheckSealObject([]byte(c.APISealJSON), this, epoch.public)); got != receipt {
+		t.Errorf("the seal object's receipt is %x", got)
 	}
 
 	stored := StoredReceipt{BatchID: this.ID, HeaderHash: this.HeaderHash, Epoch: epoch.id, Receipt: receipt}
-	name := must[string](t)(StoredReceiptName(this.ID))
-	if name != c.StoredReceipt.Name {
-		t.Errorf("stored receipt's name %s, want %s", name, c.StoredReceipt.Name)
+	if name := must[string](t)(StoredReceiptName(this.ID)); name != ObjectRoot+c.StoredReceipt.Name {
+		t.Errorf("stored receipt's name %s, want %s under %s", name, c.StoredReceipt.Name, ObjectRoot)
 	}
 	mustEqual(t, "stored receipt", must[[]byte](t)(stored.Encode()), []byte(c.StoredReceipt.JSON))
 	if got := must[StoredReceipt](t)(ParseStoredReceipt([]byte(c.StoredReceipt.JSON))); got != stored {
@@ -342,8 +344,8 @@ func checkReceipts(t *testing.T, c receiptCase, this Batch, epoch testEpoch, key
 	}
 	mustEqual(t, "handed-on answer", must[[]byte](t)(HandedOnAnswer(stored)), []byte(c.StoredReceipt.HandedOnJSON))
 	for _, body := range []string{c.StoredReceipt.HandedOnJSON, c.StoredReceipt.HandedOnOutOfOrderJSON} {
-		if got, err := CheckHandedOn([]byte(body), this, epoch.public); err != nil || got != seal {
-			t.Errorf("a handed-on answer is refused (%v) or reads as %+v", err, got)
+		if got, err := CheckHandedOn([]byte(body), this, epoch.public); err != nil || got != receipt {
+			t.Errorf("a handed-on answer is refused (%v) or gives the receipt %x", err, got)
 		}
 	}
 	if c.StoredReceipt.HandedOnOutOfOrderJSON == c.StoredReceipt.HandedOnJSON {
