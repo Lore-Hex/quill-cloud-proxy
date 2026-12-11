@@ -559,7 +559,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east"])
         self.assertNotIn("Actions rollout job read", self.output.getvalue())
         final = jobs["custody-final-report"]
-        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud"})
+        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud", "custody-report"})
         step = next(s for s in final["steps"] if s.get("name") == "Report final rollout custody")
         self.assertEqual(step["env"], {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"})
         # Run the final job's actual CLI arguments once rollout has completed.
@@ -755,7 +755,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
         self.assertNotIn("secrets.", json.dumps(report))
         self.assertNotIn("secrets.", json.dumps(self.workflow.get("env", {})))
-        for job in jobs.values():
+        for key, job in jobs.items():
+            if key == "custody-final-report":
+                continue
             self.assertNotIn("custody-report", job.get("needs", []))
             self.assertNotIn("needs.custody-report", json.dumps(job))
         self.assertLessEqual(report["timeout-minutes"], 360)
@@ -770,7 +772,7 @@ class WorkflowTests(unittest.TestCase):
                                      "RELEASE_REPOSITORY": "${{ github.repository }}",
                                      "RELEASE_RUN_ID": "${{ github.run_id }}"})
         self.assertIn('--repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin', step["run"])
-        self.assertIn("printf '%s' \"$GH_TOKEN\" | timeout -s 9 20860s", step["run"])
+        self.assertIn("printf '%s' \"$GH_TOKEN\" | timeout -s 9 20680s", step["run"])
         self.assertIn("||", step["run"])
         for job in ("admit-cloud", "custody-report", "custody-final-report"):
             installer = next(s for s in jobs[job]["steps"] if s.get("name", "").startswith("Install custody list verifier"))
@@ -790,7 +792,7 @@ class WorkflowTests(unittest.TestCase):
     def test_final_report_dependencies_permissions_and_budget(self):
         jobs = self.workflow["jobs"]
         final = jobs["custody-final-report"]
-        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud"})
+        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud", "custody-report"})
         condition = "${{ always() && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.admit-cloud.result == 'success' }}"
         self.assertEqual(final["if"], condition)
         self.assertEqual(final["if"], jobs["finalize-cloud"]["if"])
@@ -798,21 +800,23 @@ class WorkflowTests(unittest.TestCase):
         for job in jobs.values():
             self.assertNotIn("custody-final-report", job.get("needs", []))
             self.assertNotIn("needs.custody-final-report", json.dumps(job))
-        self.assertEqual(final["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(final["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
         self.assertNotIn("secrets.", json.dumps(final))
         self.assertNotIn("CUSTODY_LIST_BLOCKING", json.dumps(final))
         self.assertNotIn("cloud-rollout.py", json.dumps(final))
         self.assertNotIn("env", final)
         self.assertIs(final["steps"][0]["with"]["persist-credentials"], False)
         self.assertEqual([s["env"] for s in final["steps"] if "env" in s], [
-            {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"}])
+            {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"},
+            {"GH_TOKEN": "${{ github.token }}", "RELEASE_REPOSITORY": "${{ github.repository }}",
+             "RELEASE_RUN_ID": "${{ github.run_id }}"}])
         pauses = [s for s in final["steps"] if s.get("run", "").startswith("sleep ")]
         self.assertEqual(len(pauses), 1)
         self.assertTrue(all("timeout-minutes" in s for s in final["steps"] if s not in pauses))
         budget = sum(s.get("timeout-minutes", 0) * 60 for s in final["steps"])
         budget += sum(int(s["run"].split()[1]) for s in pauses)
         self.assertLessEqual(budget + 30, final["timeout-minutes"] * 60)
-        self.assertLessEqual(final["timeout-minutes"], 8)
+        self.assertLessEqual(final["timeout-minutes"], 13)
         report = next(s for s in final["steps"] if s.get("name") == "Report final rollout custody")
         self.assertIn('--rollout-result "$ROLLOUT_RESULT"', report["run"])
         self.assertIn("tools/release_custody.py final-report", report["run"])
@@ -831,8 +835,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(release.OBSERVER_JOB_SECONDS, report["timeout-minutes"] * 60)
         upload_seconds = report["steps"][-1]["timeout-minutes"] * 60
         self.assertEqual(release.OBSERVER_UPLOAD_SECONDS, upload_seconds)
-        self.assertEqual(release.FOLLOW_SECONDS, report["timeout-minutes"] * 60 - setup_seconds - upload_seconds - 60)
-        outer = int(re.search(r"timeout -s 9 (\d+)s", follow["run"])[1])
+        self.assertEqual(release.FOLLOW_SECONDS, report["timeout-minutes"] * 60 - setup_seconds
+                         - release.OBSERVER_RUNTIME_SECONDS - upload_seconds - 60)
+        outer = int(re.findall(r"timeout -s 9 (\d+)s", follow["run"])[-1])
+        self.assertLessEqual(release.OBSERVER_RUNTIME_SECONDS + outer, follow["timeout-minutes"] * 60)
         self.assertLess(release.FOLLOW_SECONDS, outer)
         self.assertLess(outer, follow["timeout-minutes"] * 60)
         for name in ("admit-cloud", "custody-report", "custody-final-report"):

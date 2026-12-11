@@ -45,9 +45,11 @@ UNTOUCHED_FILES = (
 # comments and trigger paths. Exact counts also reject a duplicated allowance.
 RELEASE_CUSTODY_LINES = (
     '- "tools/release_custody.py"',
+    '- "tools/release_possession.py"',
+    '- "tools/test_release_possession.py"',
     '- "tools/test_release_custody.py"',
     '- name: Test release custody observations (offline)',
-    'python3 -m unittest tools.test_release_custody',
+    'python3 -m unittest tools.test_release_custody tools.test_release_possession',
     '# Eleven more minutes cover custody setup, reporting and evidence upload.',
     'CUSTODY_LIST_BLOCKING: "false"',
     '# Check custody before taking the reservation. The shared deploy',
@@ -63,9 +65,14 @@ RELEASE_CUSTODY_LINES = (
     'custody-report:',
     '- name: Install custody list verifier for regional reports',
     '- name: Follow rollout custody boundaries',
-    'python3 tools/release_custody.py follow \\',
+    '"${{ runner.temp }}/proof-verifier/bin/python" tools/release_custody.py follow \\',
+    'if timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${{ runner.temp }}/proof-verifier"; then',
+    '--possession --summary "$GITHUB_STEP_SUMMARY" \\',
     "echo '::warning::Custody boundary reporting did not complete.'",
     'custody-final-report:',
+    'needs: [rollout, admit-cloud, custody-report]',
+    "printf '%s' \"$GH_TOKEN\" | timeout -s 9 110s python3 tools/release_custody.py gate-audit \\",
+    'timeout -s 9 110s python3 tools/release_custody.py drain-cleanup \\',
     '- name: Install custody list verifier for final report',
     '- name: Report final rollout custody',
     'timeout -s 9 40s python3 tools/release_custody.py final-report \\',
@@ -74,7 +81,8 @@ RELEASE_CUSTODY_LINES = (
 
 
 def assert_release_custody_policy(case, raw):
-    actual = [line.strip() for line in raw.splitlines() if "custody" in line.lower()]
+    actual = [line.strip() for line in raw.splitlines()
+              if "custody" in line.lower() or "possession" in line.lower()]
     case.assertEqual(Counter(actual), Counter(RELEASE_CUSTODY_LINES))
     lowered = raw.lower()
     for forbidden in ("custody-list-step.sh", "custody-list-gcp", "custody-accepted.json",
@@ -319,7 +327,7 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         lines = [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
         self.assertEqual(
             lines,
-            [f"python3 {f}" for f in custody_files] + ["python3 -m unittest tools.test_release_custody"],
+            [f"python3 {f}" for f in custody_files] + ["python3 -m unittest tools.test_release_custody tools.test_release_possession"],
         )
 
     def test_no_workflow_sets_unexpected_custody_env_var(self) -> None:
