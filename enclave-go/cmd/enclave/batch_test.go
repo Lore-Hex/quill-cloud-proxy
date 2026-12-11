@@ -217,7 +217,11 @@ func TestCompletedBatchRouteStreamsValidOrderedJSON(t *testing.T) {
 	if apiErr != nil {
 		t.Fatalf("create: %#v", apiErr)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	// A managed job's record writes are paced a second apart
+	// (internal/batch managedJobWriteGap), so even two quick items take a few
+	// seconds to reach a completed record. This test checks the streamed
+	// results, not how fast the job finishes.
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		prepared, getErr := batchGateway.PrepareGet(t.Context(), "owner-key", created.ID)
 		if getErr != nil {

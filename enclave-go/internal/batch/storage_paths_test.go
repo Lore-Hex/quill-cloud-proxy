@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -746,5 +747,86 @@ func TestStorageRefusedSendStaysStoppedAfterPermissionReturns(t *testing.T) {
 	}
 	if _, err = f.load(t); err != nil {
 		t.Fatal("fresh operation did not recover")
+	}
+}
+
+// A format 3 job's record stays sealed through the paced progress writes:
+// every write of its active record while it is processed is a format 3
+// envelope, as saveProgress's writes are.
+func TestStorageManagedPacedWritesStaySealed(t *testing.T) {
+	f := newStorageFixture(t, false)
+	claimed, generation, ok, err := f.service.claim(t.Context(), f.name)
+	if err != nil || !ok {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	f.service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	var writes, plain atomic.Int32
+	f.store.afterPut = func(name string) error {
+		if name != f.name {
+			return nil
+		}
+		writes.Add(1)
+		if object, err := f.store.Get(t.Context(), name); err != nil {
+			plain.Add(1)
+		} else if _, ok := format3.ParseEnvelope(object.Data); !ok {
+			plain.Add(1)
+		}
+		return nil
+	}
+	if err := f.service.process(t.Context(), claimed, generation); err != nil {
+		t.Fatal(err)
+	}
+	if writes.Load() == 0 || plain.Load() != 0 {
+		t.Fatalf("record writes = %d, not sealed = %d", writes.Load(), plain.Load())
+	}
+	prepared, e := f.service.PrepareGet(t.Context(), "owner", f.id)
+	if e != nil || prepared.Batch.Status != StatusCompleted {
+		t.Fatalf("job did not finish: %v", e)
+	}
+}
+
+// The paced heartbeat renews a format 3 job's clearance, as the original
+// heartbeat does; without it the clearance lapses after heldClearFor and the
+// job's sends are refused mid-job.
+func TestStorageManagedHeartbeatRenewsClearance(t *testing.T) {
+	f := newStorageFixture(t, false)
+	claimed, generation, ok, err := f.service.claim(t.Context(), f.name)
+	if err != nil || !ok {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	if claimed.storage == nil {
+		t.Fatal("format 3 job loaded without an operation")
+	}
+	lease := &jobLease{service: f.service, job: claimed, generation: generation, managed: true, wroteAt: f.service.now()}
+	f.service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	ticks := 0
+	renewed := make(chan struct{})
+	f.service.managedRenewWait = func(ctx context.Context, _ time.Duration) error {
+		if ticks == 3 {
+			close(renewed)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		ticks++
+		// Each heartbeat comes after most of a clearance's life has passed.
+		f.clocks.advanceRunning(heldClearFor - 30*time.Second)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stop := lease.maintain(ctx, cancel)
+	select {
+	case <-renewed:
+	case <-ctx.Done():
+		// The heartbeat cancels the job when a renewal or a lease write fails.
+		stop()
+		t.Fatal("heartbeat ended the job: the clearance was not renewed")
+	}
+	stop()
+	if ctx.Err() != nil {
+		t.Fatal("heartbeat ended the job")
+	}
+	if err := claimed.storage.check(); err != nil {
+		t.Fatalf("clearance lapsed under the paced heartbeat: %v", err)
 	}
 }
