@@ -85,6 +85,7 @@ func TestSealedCustodyOffBuild(t *testing.T) {
 		t.Run("built gateway/"+b.name, func(t *testing.T) {
 			args := append([]string{"-overlay", overlay}, b.extraArgs...)
 			symbols := builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, args)
+			requireStorageOffGatewaySymbols(t, symbols)
 			requireOffGatewaySymbols(t, symbols, tagSet, b.name, expectedDataSyms)
 		})
 	}

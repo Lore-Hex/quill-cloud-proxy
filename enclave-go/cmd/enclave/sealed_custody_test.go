@@ -553,6 +553,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		// Pin every non-test reference to sealedCustodyManager across the module.
 		requireAuctionGrantReferences(t, []auctionGrantReference{
 			{name: "sealedCustodyManager", file: "cmd/enclave/main.go", function: "main"},
+			{name: "sealedCustodyManager", file: "cmd/enclave/main.go", function: "main"},
 			{name: "sealedCustodyManager", file: "cmd/enclave/sealed_custody.go", function: "package level"},
 			{name: "sealedCustodyManager", file: "cmd/enclave/sealed_custody.go", function: "serveSealingKey"},
 		}, "sealedCustodyManager")
