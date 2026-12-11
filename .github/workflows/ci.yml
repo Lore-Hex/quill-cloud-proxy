@@ -351,6 +351,16 @@ jobs:
           python3 tools/test_custody_list_step.py
           python3 tools/test_custody_list_workflows.py
           python3 -m unittest tools.test_release_custody tools.test_release_possession
+      - name: Test the sealed batches load harness
+        # Loopback only: the stub, a fake gateway, control plane and store.
+        timeout-minutes: 10
+        run: |
+          python3 tools/batch-load/test_batch_load_manifest.py
+          python3 tools/batch-load/test_batch_load_verifier.py
+          python3 tools/batch-load/test_batch_load_stub.py
+          python3 tools/batch-load/test_batch_load_driver.py
+          python3 tools/batch-load/test_batch_load_controller.py
+          python3 tools/batch-load/test_batch_load_helper.py
       - name: Verify the attestation dependency lock
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags
