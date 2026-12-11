@@ -38,6 +38,14 @@ func (g *stopGuard) ObserveShadow(ShadowObservation) {
 func newStopFixture(t *testing.T) (*shadowFixture, *shadowfacts.Facts, *stopGuard) {
 	t.Helper()
 	f := newShadowInstance(t, shadowUnconfigured, "shadow-worker-1", newFakeTimedStore(), &fakeKMS{}, nil, nil)
+	facts, guard := configureStopInstance(t, f)
+	return f, facts, guard
+}
+
+// configureStopInstance puts an instance whose storage was never configured
+// in shadow, as newStopFixture does.
+func configureStopInstance(t *testing.T, f *shadowFixture) (*shadowfacts.Facts, *stopGuard) {
+	t.Helper()
 	facts, guard := &shadowfacts.Facts{}, &stopGuard{}
 	if err := f.service.ConfigureHeldStorage(HeldRuntime{
 		Mode: StorageModeShadow, Keys: f.keys, Clocks: f.clocks.clocks(),
@@ -56,7 +64,7 @@ func newStopFixture(t *testing.T) (*shadowFixture, *shadowfacts.Facts, *stopGuar
 			return nil
 		}
 	}
-	return f, facts, guard
+	return facts, guard
 }
 
 // grantsFor answers the Pool worker's control plane for one job: its order is
@@ -462,6 +470,135 @@ func TestStopWaitsForAJudgementPass(t *testing.T) {
 		t.Fatalf("the judge made %d store calls after Stop", got-calls)
 	}
 	afterStop(t, f, facts, guard, created)
+}
+
+// heldTaskStop checks Stop against one held task whose store call is held:
+// once the exit's signal has ended the tasks' context, Stop cannot join while
+// the call is held, and joins once it is let go.
+func heldTaskStop(t *testing.T, f *shadowFixture, entered, release chan struct{}, task string) {
+	t.Helper()
+	startCtx, exit := context.WithCancel(t.Context())
+	defer exit()
+	f.service.Start(startCtx)
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the %s made no store call", task)
+	}
+	exit()
+	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if f.service.Stop(short) {
+		t.Fatalf("Stop joined while a store call of the %s was held", task)
+	}
+	close(release)
+	if !stopWithin(t, f.service) {
+		t.Fatalf("Stop did not join the %s", task)
+	}
+}
+
+// holdOnce returns a hook that holds the first call it is given until
+// release is closed, after closing entered.
+func holdOnce() (hold func(), entered, release chan struct{}) {
+	entered, release = make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}, entered, release
+}
+
+// The task that writes this instance's holder marks is joined: its write in
+// flight when Stop is called is waited for.
+func TestStopWaitsForTheMarksTask(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	hold, entered, release := holdOnce()
+	f.timed.mu.Lock()
+	f.timed.beforePut = func(name string) error {
+		if strings.HasPrefix(name, holdersPrefix) && !strings.HasPrefix(name, clockMarksPrefix) {
+			hold()
+		}
+		return nil
+	}
+	f.timed.mu.Unlock()
+	heldTaskStop(t, f, entered, release, "marks task")
+	afterStop(t, f, facts, guard, created)
+}
+
+// The task that looks for given-up markers is joined: its listing in flight
+// when Stop is called is waited for.
+func TestStopWaitsForTheMarkerSearch(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	hold, entered, release := holdOnce()
+	f.timed.mu.Lock()
+	f.timed.beforeList = func(_ context.Context, prefix string) error {
+		if prefix == lostPrefix {
+			hold()
+		}
+		return nil
+	}
+	f.timed.mu.Unlock()
+	heldTaskStop(t, f, entered, release, "marker search")
+	afterStop(t, f, facts, guard, created)
+}
+
+// heldJobSearchStore is the job search's store, whose read of one record is
+// held: no other task reads through it.
+type heldJobSearchStore struct {
+	TimedStore
+	name string
+	hold func()
+}
+
+func (s heldJobSearchStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if name == s.name {
+		s.hold()
+	}
+	return s.TimedStore.Get(ctx, name)
+}
+
+// The task that looks for jobs is joined: an instance without a shadow job's
+// epoch, which a kept judgement calls lost, reads the job's record when Stop
+// is called; the read is waited for, and would_give_up, which follows it, is
+// observed before Stop returns.
+func TestStopWaitsForTheJobSearch(t *testing.T) {
+	f := newShadowFixture(t, StorageModeShadow)
+	created := f.create(t, false)
+	g := newShadowInstance(t, shadowUnconfigured, "shadow-worker-2", f.timed, f.kms, newShadowKeyring(f.clock.Now(), heldOtherEpoch), nil)
+	facts, guard := configureStopInstance(t, g)
+	// The instance's own workers may take the job; they never finish it.
+	g.executeThrough(t, created, false, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	judge := g.service.storage.judge
+	judge.mu.Lock()
+	judge.keepLocked(heldTestEpoch, heldLost)
+	judge.mu.Unlock()
+	hold, entered, release := holdOnce()
+	g.service.storage.jobs.store = heldJobSearchStore{TimedStore: g.timed, name: activeName(created.ID), hold: hold}
+	heldTaskStop(t, g, entered, release, "job search")
+	if got := g.count(ShadowWouldGiveUp, ShadowSearch, ShadowManaged); got != 1 {
+		t.Fatalf("would_give_up %d before Stop returned", got)
+	}
+	afterStop(t, g, facts, guard, created)
+}
+
+// Work that has all returned is reported joined even when Stop's context
+// has ended too.
+func TestStopPrefersJoinedWork(t *testing.T) {
+	f, _, _ := newStopFixture(t)
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 200 {
+		if !f.service.Stop(ended) {
+			t.Fatal("Stop of an idle service with an ended context reported work unjoined")
+		}
+	}
 }
 
 // A service that does no work stops at once, and nothing it is asked to do

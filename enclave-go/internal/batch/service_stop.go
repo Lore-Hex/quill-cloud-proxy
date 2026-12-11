@@ -100,13 +100,20 @@ func (w *serviceWork) stop() <-chan struct{} {
 // task admitted before has returned. It reports whether they all returned
 // before ctx ended; calling it again waits again. It cancels nothing itself:
 // the tasks end when the context Start was given ends, so an orderly exit
-// ends that context first.
+// ends that context first. Work that has all returned is reported so even
+// when ctx has ended too.
 func (s *Service) Stop(ctx context.Context) bool {
+	idle := s.work.stop()
 	select {
-	case <-s.work.stop():
+	case <-idle:
 		return true
 	case <-ctx.Done():
-		return false
+		select {
+		case <-idle:
+			return true
+		default:
+			return false
+		}
 	}
 }
 
