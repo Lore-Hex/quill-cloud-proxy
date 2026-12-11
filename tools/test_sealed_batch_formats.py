@@ -16,6 +16,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import unittest
 from unittest import mock
 
@@ -1043,6 +1044,64 @@ class ClientCheckTests(unittest.TestCase):
                     return sbf.check_handed_on_receipt(answer, header=b64(this["header_b64"]), enc=b64(this["enc_b64"]),
                                                        signing_public_key=epoch_public("epoch"))
                 self.assertEqual(check(moved), check(raw))
+
+    def test_a_member_given_twice_in_an_answer_counts_its_last(self) -> None:
+        # As stock JSON parsers read it; what verifies is written again from the parsed
+        # members, so a member given twice cannot change it.
+        for case in vectors("receipt-refusal-detail.json")["cases"]:
+            this = case["this_batch"]
+            view = {"header": b64(this["header_b64"]), "enc": b64(this["enc_b64"]),
+                    "signing_public_key": epoch_public("epoch")}
+            entries = case["answers_with_a_member_given_twice"]
+            self.assertEqual(sorted((e["answer"], e["expect"]["accepted"]) for e in entries),
+                             [("409", False), ("409", True), ("handed_on", False), ("handed_on", True)])
+            for entry in entries:
+                with self.subTest(case=case["name"], variant=entry["variant"]):
+                    raw = entry["json"].encode()
+                    name = b'"reason":' if entry["answer"] == "409" else b'"receipt":'
+                    values = re.findall(re.escape(name) + rb'"([^"]*)"', raw)
+                    self.assertEqual(len(values), 2)
+                    self.assertNotEqual(values[0], values[1])
+                    try:
+                        if entry["answer"] == "409":
+                            refusal = sbf.refusal_from_answer(raw)
+                            self.assertEqual(refusal, sbf._encode_json(
+                                sbf._in_order(json.loads(raw)["error"]["refusal"], ["batch_id", "epoch", "reason",
+                                                                                    "sig"])).encode())
+                            sbf.check_refusal(refusal, **view)
+                            self.assertEqual(refusal, case["refusals"][0]["json"].encode())
+                        else:
+                            sbf.check_handed_on_receipt(raw, **view)
+                    except sbf.FormatError as exc:
+                        self.assertEqual({"accepted": False, "reason": exc.reason}, entry["expect"])
+                    else:
+                        self.assertEqual({"accepted": True}, entry["expect"])
+                    # The one that is accepted is the one whose last value is the right one.
+                    self.assertEqual(entry["expect"]["accepted"], entry["variant"].endswith("_last_right"))
+        for case in vectors("answers.json")["cases"]:
+            entries = case["reads_with_a_member_given_twice"]
+            self.assertEqual([e["expect"]["accepted"] for e in entries], [True, False])
+            for entry in entries:
+                with self.subTest(case=case["name"], variant=entry["variant"]):
+                    raw = entry["json"].encode()
+                    values = re.findall(rb'"created_at":([0-9]+)', raw)
+                    self.assertEqual(len(values), 2)
+                    self.assertNotEqual(values[0], values[1])
+                    summary, answers = sbf.read_response_parts(raw)
+                    self.assertEqual(json.loads(summary)["created_at"], int(values[-1]))
+                    try:
+                        self.check_answers(case, summary, answers)
+                    except sbf.CheckError as exc:
+                        self.assertEqual({"accepted": False, "check": exc.check, "reason": exc.reason},
+                                         entry["expect"])
+                    else:
+                        self.assertEqual({"accepted": True}, entry["expect"])
+        # Stored bytes keep their one spelling: there a member given twice is refused, by
+        # the rule against it (the comparison with the one spelling would refuse it too).
+        stored = vectors("receipt-refusal-detail.json")["cases"][0]["stored_receipt"]["json"].encode()
+        with self.assertRaises(sbf.FormatError) as caught:
+            sbf.parse_stored_receipt(stored[:-1] + b',"v":1}')
+        self.assertEqual(caught.exception.reason, "duplicate_field")
 
     def test_handed_on_answers_are_read_after_a_size_check(self) -> None:
         case = vectors("receipt-refusal-detail.json")["cases"][0]

@@ -2448,13 +2448,15 @@ def check_api_seal(raw: bytes, *, header: bytes, enc: bytes, signing_public_key:
 
 
 def _read_answer(raw: bytes, limit: int, what: str) -> Any:
-    """An answer of the API that holds an Appendix C object: its size first, then JSON."""
+    """An answer of the API that holds an Appendix C object: its size first, then ordinary
+    JSON, as a stock parser reads it: members in any order, white space as today's, and
+    of a member given twice the last. Only the objects that are checked are written
+    again in their one spelling, so a member given twice cannot change what verifies."""
     raw = _require_bytes(raw, what)
     if len(raw) > limit:
         raise FormatError("too_large", f"{what} exceeds {limit} bytes")
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs_without_duplicates,
-                          parse_constant=_refuse_constant)
+        return json.loads(raw.decode("utf-8"), parse_constant=_refuse_constant)
     except FormatError:
         raise
     except (ValueError, RecursionError):
@@ -2566,10 +2568,11 @@ def encode_read_response(*, batch_id: str, status: str, summary: bytes, answers:
 
 def read_response_parts(raw: bytes) -> tuple[bytes, list[bytes]]:
     """The summary and the answers of a read of a finished sealed job, each written back
-    in its one spelling: the stored bytes that the signatures cover."""
+    in its one spelling: the stored bytes that the signatures cover. The read itself is
+    ordinary JSON, as _read_answer reads an answer of the API."""
     try:
         document = json.loads(_require_bytes(raw, "read answer").decode("utf-8"),
-                              object_pairs_hook=_pairs_without_duplicates, parse_constant=_refuse_constant)
+                              parse_constant=_refuse_constant)
     except FormatError:
         raise
     except (ValueError, RecursionError):
@@ -3243,6 +3246,14 @@ def _out_of_order(raw: bytes) -> bytes:
     return out
 
 
+def _given_twice(raw: bytes, member: bytes, other: bytes, *, last_right: bool) -> bytes:
+    """`raw` with `member` (`"name":value`, once in it) given twice: `other` first and
+    `member` last, or `member` first and `other` last."""
+    if raw.count(member) != 1 or member == other or member.split(b":")[0] != other.split(b":")[0]:
+        raise AssertionError("member given twice")
+    return raw.replace(member, other + b"," + member if last_right else member + b"," + other)
+
+
 def _escape_of(*code_units: int) -> bytes:
     """JSON's escapes of UTF-16 code units, as they stand in a JSON string."""
     return b"".join(b"\x5cu%04x" % unit for unit in code_units)
@@ -3394,6 +3405,39 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                                 "expect": {"accepted": False, "reason": exc.reason}})
                 continue
             raise AssertionError(variant)
+        given_twice = []
+        for kind, raw, member, other in (
+            ("409", None, None, None),
+            ("handed_on", handed_on, b'"receipt":"' + _b64e(receipt).encode("ascii") + b'"',
+             b'"receipt":"' + _b64e(sign_receipt(material.other_epoch.result_signing_seed, bid, hh)).encode("ascii")
+             + b'"'),
+        ):
+            if kind == "409":
+                own_refusal = make_signed_refusal(seed, batch_id=bid, header_hash_=hh, epoch=epoch_id,
+                                                  reason=REFUSAL_REASONS[0])
+                raw = encode_refusal_answer(own_refusal)
+                member = b'"reason":"' + REFUSAL_REASONS[0].encode("ascii") + b'"'
+                other = b'"reason":"' + REFUSAL_REASONS[1].encode("ascii") + b'"'
+            for last_right in (True, False):
+                twice = _given_twice(raw, member, other, last_right=last_right)
+                name = member.split(b":")[0].strip(b'"').decode("ascii")
+                variant = f"{kind}_{name}_given_twice_last_{'right' if last_right else 'wrong'}"
+                try:
+                    if kind == "409":
+                        check_refusal(refusal_from_answer(twice), header=sealed.header, enc=sealed.enc,
+                                      signing_public_key=public)
+                    else:
+                        check_handed_on_receipt(twice, header=sealed.header, enc=sealed.enc,
+                                                signing_public_key=public)
+                except FormatError as exc:
+                    expect: dict[str, Any] = {"accepted": False, "reason": exc.reason}
+                else:
+                    expect = {"accepted": True}
+                if expect["accepted"] != last_right or expect.get("reason", "") not in (
+                        "", "refusal_signature", "receipt_signature"):
+                    raise AssertionError(f"{variant}: {expect}")
+                given_twice.append({"variant": variant, "answer": kind, "json": twice.decode("ascii"),
+                                    "expect": expect})
         refusals = []
         for reason in REFUSAL_REASONS:
             raw = make_signed_refusal(seed, batch_id=bid, header_hash_=hh, epoch=epoch_id, reason=reason)
@@ -3449,6 +3493,7 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                                "handed_on_json": handed_on.decode("ascii"),
                                "handed_on_out_of_order_json": handed_on_moved.decode("ascii")},
             "handed_on_that_must_not_be_accepted": planted,
+            "answers_with_a_member_given_twice": given_twice,
             "refusals": refusals,
             "refusal_signatures_that_must_not_verify": refusal_sig_not,
             "refusals_that_must_not_be_accepted": refusal_not,
@@ -3464,7 +3509,10 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                   "of the refusal object's bytes (job_file_refusal_b64). An answer of the API is ordinary "
                   "JSON: answer_409_out_of_order_json and handed_on_out_of_order_json are the same answers "
                   "with the members of every object in reverse order and white space, and a client reads "
-                  "the same refusal and the same seal object from them. A validation error's detail is one "
+                  "the same refusal and the same seal object from them. Of a member given twice the last "
+                  "counts, as stock JSON parsers read it: answers_with_a_member_given_twice has, for the "
+                  "409 body and the handed-on answer, a member given twice whose last value is the right "
+                  "one (accepted) and one whose last value is wrong (refused by the signature). A validation error's detail is one "
                   "single-shot HPKE message to the result key (answers.json gives the case's result key) with "
                   "the batch-create-error info and empty additional data, signed over the hashes of enc and "
                   "of the ciphertext; `checked_by` names the batch whose header and enc the client holds. "
@@ -3733,6 +3781,24 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
         for response in (read_response, read_response_moved):
             if read_response_parts(response) != (summary, [answer.returned() for answer in answers]):
                 raise AssertionError("read response")
+        created_at = parse_final_summary(summary)["created_at"]
+        reads_given_twice = []
+        for last_right in (True, False):
+            twice = _given_twice(read_response, b'"created_at":%d' % created_at,
+                                 b'"created_at":%d' % (created_at + 1), last_right=last_right)
+            variant = f"created_at_given_twice_last_{'right' if last_right else 'wrong'}"
+            try:
+                check_finished_answers(*read_response_parts(twice), header=sealed.header, enc=sealed.enc,
+                                       epoch=material.epoch_id, result_private_key=material.result_private,
+                                       signing_public_key=material.epoch.result_signing_public)
+            except CheckError as exc:
+                read_expect: dict[str, Any] = {"accepted": False, "check": exc.check, "reason": exc.reason}
+            else:
+                read_expect = {"accepted": True}
+            if read_expect != ({"accepted": True} if last_right else
+                               {"accepted": False, "check": 1, "reason": "summary_signature"}):
+                raise AssertionError(f"{variant}: {read_expect}")
+            reads_given_twice.append({"variant": variant, "json": twice.decode("ascii"), "expect": read_expect})
         cases.append({
             "name": case.name,
             "kind": parse_header(sealed.header).kind,
@@ -3748,6 +3814,7 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                         "signature_message_hex": summary_message(sealed.batch_id, summary).hex()},
             "read_response_json": read_response.decode("ascii"),
             "read_response_out_of_order_json": read_response_moved.decode("ascii"),
+            "reads_with_a_member_given_twice": reads_given_twice,
             "extra_summaries": {k: v.decode("ascii") for k, v in extra_summaries.items()},
             "extra_answers": {k: v.decode("ascii") for k, v in extra_answers.items()},
             "extra_answers_hpke": extra_hpke,
@@ -3762,7 +3829,10 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                   "read_response_json is a read of the finished job with the members Appendix C names (a "
                   "gateway's answer may hold other members of a batch object); "
                   "read_response_out_of_order_json is the same read with the members of every object in "
-                  "reverse order and white space, from which a client gets the same parts. client_checks runs \"What the "
+                  "reverse order and white space, from which a client gets the same parts; of a member "
+                  "given twice the last counts, and reads_with_a_member_given_twice has the summary's "
+                  "created_at given twice, last right (accepted) and last wrong (refused by check 1). "
+                  "client_checks runs \"What the "
                   "client checks\" with nothing but the case's header, enc, epoch, result key and signing key: "
                   "`summary` names \"summary\" (summary.json) or an entry of extra_summaries, and `answers` "
                   "lists, in the order returned, \"answer-<i>\" (answers[i].returned_json) or entries of "

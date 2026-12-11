@@ -1,6 +1,6 @@
 {
  "set": "receipt, refusal, detail",
- "about": "Ed25519 signatures by the result-signing key of epochs.json's \"epoch\" over the canonical inputs of Appendix C; `signing_key` names an epoch of epochs.json. Each case that must not verify or be accepted changes one thing; `this_batch` and `another_batch` are two batches of the same requests with two seal ids. A signed refusal comes in the body of `409 sealing_key_expired` (answer_409_json), and the sealed job file keeps the base64 of the refusal object's bytes (job_file_refusal_b64). An answer of the API is ordinary JSON: answer_409_out_of_order_json and handed_on_out_of_order_json are the same answers with the members of every object in reverse order and white space, and a client reads the same refusal and the same seal object from them. A validation error's detail is one single-shot HPKE message to the result key (answers.json gives the case's result key) with the batch-create-error info and empty additional data, signed over the hashes of enc and of the ciphertext; `checked_by` names the batch whose header and enc the client holds. detail_plaintexts are plaintexts of a detail as a JSON parser reads them.",
+ "about": "Ed25519 signatures by the result-signing key of epochs.json's \"epoch\" over the canonical inputs of Appendix C; `signing_key` names an epoch of epochs.json. Each case that must not verify or be accepted changes one thing; `this_batch` and `another_batch` are two batches of the same requests with two seal ids. A signed refusal comes in the body of `409 sealing_key_expired` (answer_409_json), and the sealed job file keeps the base64 of the refusal object's bytes (job_file_refusal_b64). An answer of the API is ordinary JSON: answer_409_out_of_order_json and handed_on_out_of_order_json are the same answers with the members of every object in reverse order and white space, and a client reads the same refusal and the same seal object from them. Of a member given twice the last counts, as stock JSON parsers read it: answers_with_a_member_given_twice has, for the 409 body and the handed-on answer, a member given twice whose last value is the right one (accepted) and one whose last value is wrong (refused by the signature). A validation error's detail is one single-shot HPKE message to the result key (answers.json gives the case's result key) with the batch-create-error info and empty additional data, signed over the hashes of enc and of the ciphertext; `checked_by` names the batch whose header and enc the client holds. detail_plaintexts are plaintexts of a detail as a JSON parser reads them.",
  "cases": [
   {
    "name": "managed-x25519",
@@ -97,6 +97,42 @@
      "expect": {
       "accepted": false,
       "reason": "invalid_fields"
+     }
+    }
+   ],
+   "answers_with_a_member_given_twice": [
+    {
+     "variant": "409_reason_given_twice_last_right",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"hard_end_beyond_epoch\",\"reason\":\"seal_window_closed\",\"sig\":\"8eH5ix7FsRKXXeBcqD7JCqN3ScDCRZuWVc5XUN1PW40JBGH92rBOALDWMjMoGMrhMrDjdX+NpFQbnwQ6yDHyAg==\"}}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "409_reason_given_twice_last_wrong",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"seal_window_closed\",\"reason\":\"hard_end_beyond_epoch\",\"sig\":\"8eH5ix7FsRKXXeBcqD7JCqN3ScDCRZuWVc5XUN1PW40JBGH92rBOALDWMjMoGMrhMrDjdX+NpFQbnwQ6yDHyAg==\"}}}",
+     "expect": {
+      "accepted": false,
+      "reason": "refusal_signature"
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_right",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"667033a2d461d44a8ca806f056cc65f63f054fa56f476c3dc1c710f606ec9359\",\"receipt\":\"TBpbtvg/xuey5lQainDe4ZTNnRssGnvsgNgWvBTkdxkHl5eM8vybyWX9BgIvQuqny7KqKiPCKONFNKWIOwQlAQ==\",\"receipt\":\"hK2ouu0HOpDqpCLR0Y1IQy4IewhZRiF9baXB5HE9/nGNw1hu988lyCI3+uA2vJaPJuljPlk+gWccsu038Ed0Ag==\"}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_wrong",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"667033a2d461d44a8ca806f056cc65f63f054fa56f476c3dc1c710f606ec9359\",\"receipt\":\"hK2ouu0HOpDqpCLR0Y1IQy4IewhZRiF9baXB5HE9/nGNw1hu988lyCI3+uA2vJaPJuljPlk+gWccsu038Ed0Ag==\",\"receipt\":\"TBpbtvg/xuey5lQainDe4ZTNnRssGnvsgNgWvBTkdxkHl5eM8vybyWX9BgIvQuqny7KqKiPCKONFNKWIOwQlAQ==\"}}",
+     "expect": {
+      "accepted": false,
+      "reason": "receipt_signature"
      }
     }
    ],
@@ -410,6 +446,42 @@
      }
     }
    ],
+   "answers_with_a_member_given_twice": [
+    {
+     "variant": "409_reason_given_twice_last_right",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_9c82802135b72618a0e933fa8a941617\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"hard_end_beyond_epoch\",\"reason\":\"seal_window_closed\",\"sig\":\"eGF3aGDeDf2+nD70Z+uLO4qQTpa4dNCGLtv1ePdkyIQ2lT41aBTeNraJU6mAXNXk5GrwjC/e1DcidaAuPym4Bw==\"}}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "409_reason_given_twice_last_wrong",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_9c82802135b72618a0e933fa8a941617\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"seal_window_closed\",\"reason\":\"hard_end_beyond_epoch\",\"sig\":\"eGF3aGDeDf2+nD70Z+uLO4qQTpa4dNCGLtv1ePdkyIQ2lT41aBTeNraJU6mAXNXk5GrwjC/e1DcidaAuPym4Bw==\"}}}",
+     "expect": {
+      "accepted": false,
+      "reason": "refusal_signature"
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_right",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_9c82802135b72618a0e933fa8a941617\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"c1de7bd276c8577a36014d8c39289af0cda62386966469f633d5713cd9775c49\",\"receipt\":\"rrKvB0rZpCVq3yBmgSSQIj8Nx2xbwfe2KzSZLahxMib705fopXS9tyqE2yZ032TO04vM3NEo9pklnrNaJWFQBQ==\",\"receipt\":\"cn4Obnei5ctZ1VvkGgz5Gc0UK5d9ziyDt5EVaCvDqrfmIbXk4oL4Rt7w7j74RXllt4WXg0IthsPP9gQWDMuBCw==\"}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_wrong",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_9c82802135b72618a0e933fa8a941617\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"c1de7bd276c8577a36014d8c39289af0cda62386966469f633d5713cd9775c49\",\"receipt\":\"cn4Obnei5ctZ1VvkGgz5Gc0UK5d9ziyDt5EVaCvDqrfmIbXk4oL4Rt7w7j74RXllt4WXg0IthsPP9gQWDMuBCw==\",\"receipt\":\"rrKvB0rZpCVq3yBmgSSQIj8Nx2xbwfe2KzSZLahxMib705fopXS9tyqE2yZ032TO04vM3NEo9pklnrNaJWFQBQ==\"}}",
+     "expect": {
+      "accepted": false,
+      "reason": "receipt_signature"
+     }
+    }
+   ],
    "refusals": [
     {
      "reason": "seal_window_closed",
@@ -717,6 +789,42 @@
      "expect": {
       "accepted": false,
       "reason": "invalid_fields"
+     }
+    }
+   ],
+   "answers_with_a_member_given_twice": [
+    {
+     "variant": "409_reason_given_twice_last_right",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_pool_6ecb7552e59fdcedc69dcd2c59860044\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"hard_end_beyond_epoch\",\"reason\":\"seal_window_closed\",\"sig\":\"6T1NF9wnzIAW9WlZgpWQv/ZuNQmTnJicVvI2kp8ouGhOSqmWAPd6eHwjte0TAiF3dArzahsdjTYIyIOdMVB0AA==\"}}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "409_reason_given_twice_last_wrong",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_pool_6ecb7552e59fdcedc69dcd2c59860044\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"seal_window_closed\",\"reason\":\"hard_end_beyond_epoch\",\"sig\":\"6T1NF9wnzIAW9WlZgpWQv/ZuNQmTnJicVvI2kp8ouGhOSqmWAPd6eHwjte0TAiF3dArzahsdjTYIyIOdMVB0AA==\"}}}",
+     "expect": {
+      "accepted": false,
+      "reason": "refusal_signature"
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_right",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_pool_6ecb7552e59fdcedc69dcd2c59860044\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"5585ab6df7c0f1444cd98350988a49d04be1af7af741d32ea3b964be079b5b9e\",\"receipt\":\"EcZoPhGtqY3x4NDemTCGHMx3xJv8crqMABXiPY855yV5arGkmRvlU+OhH7PyomYmGxIca8g6xW7i1FO+AurNDQ==\",\"receipt\":\"5eH8b8ISe46gNjpisc3gnaWhbPq1wG6Jz6H8x0x0duUfgNpJSRKNAZrTm2fn0zxjRTHa6NwEw7RBnosPay7bBA==\"}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_wrong",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_pool_6ecb7552e59fdcedc69dcd2c59860044\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"5585ab6df7c0f1444cd98350988a49d04be1af7af741d32ea3b964be079b5b9e\",\"receipt\":\"5eH8b8ISe46gNjpisc3gnaWhbPq1wG6Jz6H8x0x0duUfgNpJSRKNAZrTm2fn0zxjRTHa6NwEw7RBnosPay7bBA==\",\"receipt\":\"EcZoPhGtqY3x4NDemTCGHMx3xJv8crqMABXiPY855yV5arGkmRvlU+OhH7PyomYmGxIca8g6xW7i1FO+AurNDQ==\"}}",
+     "expect": {
+      "accepted": false,
+      "reason": "receipt_signature"
      }
     }
    ],
@@ -1030,6 +1138,42 @@
      }
     }
    ],
+   "answers_with_a_member_given_twice": [
+    {
+     "variant": "409_reason_given_twice_last_right",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_pool_7f22ec65b369ffc56701fda31e405ada\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"hard_end_beyond_epoch\",\"reason\":\"seal_window_closed\",\"sig\":\"nMgmd1GAo/3scB16xfRD2E35havReB0r28CNgQiqRgsFhsHttvDf6mu4rtEGaXE8JcqrbdiUjxQIUf9wVovGCw==\"}}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "409_reason_given_twice_last_wrong",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_pool_7f22ec65b369ffc56701fda31e405ada\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"seal_window_closed\",\"reason\":\"hard_end_beyond_epoch\",\"sig\":\"nMgmd1GAo/3scB16xfRD2E35havReB0r28CNgQiqRgsFhsHttvDf6mu4rtEGaXE8JcqrbdiUjxQIUf9wVovGCw==\"}}}",
+     "expect": {
+      "accepted": false,
+      "reason": "refusal_signature"
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_right",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_pool_7f22ec65b369ffc56701fda31e405ada\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"447a4ac85cab26abc315b1dd5f7bc2970ae9b734df0626aebd8106646eef41c4\",\"receipt\":\"s2/Tkz0ul/pzIf4F/SxWWmWj7cb4lNxK2PRObdUi1C4wkdnPfYNjubH5m429vXkS34VTmpq93e42JVVe/cKNAw==\",\"receipt\":\"+xAL62VFkRE/QYpiLgbru153GR1Zh+P/R/5VJ4Eq4omjGbS9tQCaPKqr1bgTj07NcFplG09ptZ4re/j2v1IZDQ==\"}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_wrong",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_pool_7f22ec65b369ffc56701fda31e405ada\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"447a4ac85cab26abc315b1dd5f7bc2970ae9b734df0626aebd8106646eef41c4\",\"receipt\":\"+xAL62VFkRE/QYpiLgbru153GR1Zh+P/R/5VJ4Eq4omjGbS9tQCaPKqr1bgTj07NcFplG09ptZ4re/j2v1IZDQ==\",\"receipt\":\"s2/Tkz0ul/pzIf4F/SxWWmWj7cb4lNxK2PRObdUi1C4wkdnPfYNjubH5m429vXkS34VTmpq93e42JVVe/cKNAw==\"}}",
+     "expect": {
+      "accepted": false,
+      "reason": "receipt_signature"
+     }
+    }
+   ],
    "refusals": [
     {
      "reason": "seal_window_closed",
@@ -1340,6 +1484,42 @@
      }
     }
    ],
+   "answers_with_a_member_given_twice": [
+    {
+     "variant": "409_reason_given_twice_last_right",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_b33e538a53bb7e9f28beb91d4599473c\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"hard_end_beyond_epoch\",\"reason\":\"seal_window_closed\",\"sig\":\"aaQRRHyYexY4k6QjPdm7lNnPKim/PqA8/xBvI2rOpwhvpkjo95uc0dYhm4LxuGEKkuoJI/w/+NqvhOTsF3pcBA==\"}}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "409_reason_given_twice_last_wrong",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_b33e538a53bb7e9f28beb91d4599473c\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"seal_window_closed\",\"reason\":\"hard_end_beyond_epoch\",\"sig\":\"aaQRRHyYexY4k6QjPdm7lNnPKim/PqA8/xBvI2rOpwhvpkjo95uc0dYhm4LxuGEKkuoJI/w/+NqvhOTsF3pcBA==\"}}}",
+     "expect": {
+      "accepted": false,
+      "reason": "refusal_signature"
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_right",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_b33e538a53bb7e9f28beb91d4599473c\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"6a5386bf6883ab2930c37f6d4c7a6832bb9f01674eb68384d520ad5a839da1a7\",\"receipt\":\"CPIGO6qrEdKnWT/mBpoHHJSAqYHCr/i0xhFjKFpv+Thuo1c6I8O5UFxWcETni7Vn2X+uZ2nN6pdygkHHLaeTDw==\",\"receipt\":\"NB1pBacPY10ebn9hHS0tHxRr1ftOBU3ZN3yJepFQqpuAef7EEOAxXTeeKaCkzErT+N1JQdlDZ1zrn/f0VcH0Bw==\"}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_wrong",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_b33e538a53bb7e9f28beb91d4599473c\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"6a5386bf6883ab2930c37f6d4c7a6832bb9f01674eb68384d520ad5a839da1a7\",\"receipt\":\"NB1pBacPY10ebn9hHS0tHxRr1ftOBU3ZN3yJepFQqpuAef7EEOAxXTeeKaCkzErT+N1JQdlDZ1zrn/f0VcH0Bw==\",\"receipt\":\"CPIGO6qrEdKnWT/mBpoHHJSAqYHCr/i0xhFjKFpv+Thuo1c6I8O5UFxWcETni7Vn2X+uZ2nN6pdygkHHLaeTDw==\"}}",
+     "expect": {
+      "accepted": false,
+      "reason": "receipt_signature"
+     }
+    }
+   ],
    "refusals": [
     {
      "reason": "seal_window_closed",
@@ -1647,6 +1827,42 @@
      "expect": {
       "accepted": false,
       "reason": "invalid_fields"
+     }
+    }
+   ],
+   "answers_with_a_member_given_twice": [
+    {
+     "variant": "409_reason_given_twice_last_right",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_pool_c56581ca4ca820e0537edeb1b5d42ffa\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"hard_end_beyond_epoch\",\"reason\":\"seal_window_closed\",\"sig\":\"u6USiACEEcZO1c03Z+bwWkhB931mGwMD/09ICJbQQE9fqR5amVjGuinVA5NpfdVnh8wSLVeRXMw0oxIMubb4Bg==\"}}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "409_reason_given_twice_last_wrong",
+     "answer": "409",
+     "json": "{\"error\":{\"code\":\"sealing_key_expired\",\"refusal\":{\"batch_id\":\"batch_pool_c56581ca4ca820e0537edeb1b5d42ffa\",\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"reason\":\"seal_window_closed\",\"reason\":\"hard_end_beyond_epoch\",\"sig\":\"u6USiACEEcZO1c03Z+bwWkhB931mGwMD/09ICJbQQE9fqR5amVjGuinVA5NpfdVnh8wSLVeRXMw0oxIMubb4Bg==\"}}}",
+     "expect": {
+      "accepted": false,
+      "reason": "refusal_signature"
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_right",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_pool_c56581ca4ca820e0537edeb1b5d42ffa\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"27547babca5fe3c23f248f0a1c5904f29ad3b33ff39b509ca2306bd17cf852f3\",\"receipt\":\"LuEpHhqhOU1kZRh86fqiITRkwHagAtB1xkKeUBI+gsBYqkX15F7rtj6wcfEJlil4jaRl+CpHg6fsfl2gMG0IAw==\",\"receipt\":\"HdcY6Gf2EHJSH2DA4HPuUS3FLV7lVjRTgDORjoevxaOzPgbAfVS4+FSH6T3zTU6SLaMzC+6NioNaZ5SJgb2uDg==\"}}",
+     "expect": {
+      "accepted": true
+     }
+    },
+    {
+     "variant": "handed_on_receipt_given_twice_last_wrong",
+     "answer": "handed_on",
+     "json": "{\"id\":\"batch_pool_c56581ca4ca820e0537edeb1b5d42ffa\",\"sealed\":true,\"seal\":{\"epoch\":\"6dd9e794a611b3d458e9cc1c0eac99d0\",\"header_hash\":\"27547babca5fe3c23f248f0a1c5904f29ad3b33ff39b509ca2306bd17cf852f3\",\"receipt\":\"HdcY6Gf2EHJSH2DA4HPuUS3FLV7lVjRTgDORjoevxaOzPgbAfVS4+FSH6T3zTU6SLaMzC+6NioNaZ5SJgb2uDg==\",\"receipt\":\"LuEpHhqhOU1kZRh86fqiITRkwHagAtB1xkKeUBI+gsBYqkX15F7rtj6wcfEJlil4jaRl+CpHg6fsfl2gMG0IAw==\"}}",
+     "expect": {
+      "accepted": false,
+      "reason": "receipt_signature"
      }
     }
    ],

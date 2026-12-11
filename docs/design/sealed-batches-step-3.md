@@ -1356,13 +1356,17 @@ is at most 4 KiB, and a client checks the size before it parses one. A
 read of a finished job is
 `{"id":..,"status":..,"sealed":true,"final":{..},"results":[..]}` and
 may hold other members of a batch object. Every answer of the API that a
-client receives, these among them, is read as ordinary JSON: its members
-in any order, and white space between its tokens as today's. Only an
-object that a client hashes or verifies is written again, from the
-parsed members, in its one spelling (one that lacks a field or has
-another cannot be, and is refused), and those are the bytes it checks:
-the `seal` object, the refusal (whose bytes the sealed job file keeps,
-step 4), the summary from `final` and each answer from `results`.
+client receives, these among them, is read as ordinary JSON, as stock
+JSON parsers read it: its members in any order, white space between its
+tokens as today's, and of a member given twice the last. Only an object
+that a client hashes or verifies is written again, from the parsed
+members, in its one spelling (one that lacks a field or has another
+cannot be, and is refused), and those are the bytes it checks: the
+`seal` object, the refusal (whose bytes the sealed job file keeps, step
+4), the summary from `final` and each answer from `results`. So a member
+given twice cannot change what verifies. Wherever stored bytes are read
+in their one spelling, its rules hold, and a member given twice is
+refused.
 
 **The plaintext of a validation error's detail** is JSON in UTF-8 as a
 JSON parser reads it, not in one spelling. Its bytes must be valid UTF-8,
