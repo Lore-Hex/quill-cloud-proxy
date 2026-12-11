@@ -113,6 +113,38 @@ func TestLiveNscaleImageModel(t *testing.T) {
 	}
 }
 
+func TestLiveBFLFlux3Image(t *testing.T) {
+	liveBFLSquarePNG(t, "black-forest-labs/flux-3-image", "tr-dec11-flux3-image-gateway-1k")
+}
+
+func TestLiveBFLFlux31Quality(t *testing.T) {
+	liveBFLSquarePNG(t, "black-forest-labs/flux-3-1-image", "tr-dec11-flux31-quality-gateway-1k")
+}
+
+func liveBFLSquarePNG(t *testing.T, model, keyID string) {
+	t.Helper()
+	key := os.Getenv("BFL_API_KEY")
+	if os.Getenv("TR_LIVE_PROVIDER_WAVE") != "1" || key == "" {
+		t.Skip("requires explicit paid smoke opt-in and BFL key")
+	}
+	request, err := Parse([]byte(`{"model":"` + model + `","prompt":"Draw a blue circle on white."}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := NewRegistry(ProviderKeys{BFL: key}, llm.NewProviderHTTPClient()).Generate(t.Context(), request, "", keyID)
+	if err != nil {
+		var u *url.Error
+		if errors.As(err, &u) {
+			host, _ := url.Parse(u.URL)
+			t.Fatalf("transport failure: %T host=%s denied=%t", u.Err, host.Hostname(), llm.IsProviderEgressDenied(err))
+		}
+		t.Fatal(err)
+	}
+	if len(result.Images) != 1 || result.Images[0].Width != 1024 || result.Images[0].Height != 1024 || result.Images[0].MediaType != "image/png" {
+		t.Fatal("unexpected dimensions or format")
+	}
+}
+
 func TestLiveTencentSquareImage(t *testing.T) {
 	key := os.Getenv("TENCENT_API_KEY")
 	if os.Getenv("TR_LIVE_TENCENT_IMAGE") != "1" || key == "" {
