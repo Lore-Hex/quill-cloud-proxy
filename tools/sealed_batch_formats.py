@@ -9,10 +9,12 @@ step 3 and the SDKs of step 4 are held to the vectors it writes.
 
 What it holds:
 
-- ML-KEM-768 (FIPS 203) in pure Python. The installed cryptography offers
-  ML-KEM-768 with its own randomness only; fixed vectors need encapsulation
-  with given randomness, so the algorithm is carried here and checked against
-  published vectors and against cryptography's implementation.
+- ML-KEM-768 (FIPS 203) in pure Python, for vectors and tests only: it is not
+  constant time and must not hold a key that matters. The installed
+  cryptography offers ML-KEM-768 with its own randomness only; fixed vectors
+  need encapsulation with given randomness, so the algorithm is carried here
+  and checked against published vectors and against cryptography's
+  implementation.
 - The two HPKE suites of Appendix A, DHKEM(X25519, HKDF-SHA256) and X-Wing
   (MLKEM768-X25519, KEM 0x647a, as Go 1.26 crypto/hpke implements it), with
   HKDF-SHA256 and AES-256-GCM, in RFC 9180's base mode.
@@ -24,7 +26,8 @@ What it holds:
 
 Sealing randomness can be fixed only through the private entry points (names
 that begin with an underscore), which the generator and the tests use. Every
-public function that seals draws fresh randomness.
+public function that seals draws fresh randomness, and an HPKE context is made
+only by the functions that set one up.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ import argparse
 import base64
 import binascii
 from dataclasses import dataclass
+import decimal
 import hashlib
 import hmac
 import json
@@ -43,31 +47,50 @@ import struct
 import sys
 from typing import Any, Callable, Mapping, Sequence
 
-from cryptography.exceptions import InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+import cryptography
+
+# The oldest cryptography this module is written for (the floor that
+# tools/verify-attestation.py declares); an older one is refused by name here
+# rather than failing later on a missing method.
+CRYPTOGRAPHY_FLOOR = (42, 0)
+
+
+def _require_cryptography(version: str) -> None:
+    match = re.match(r"(\d+)\.(\d+)", version)
+    found = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+    if found < CRYPTOGRAPHY_FLOOR:
+        raise ImportError(
+            f"tools/sealed_batch_formats.py needs cryptography {CRYPTOGRAPHY_FLOOR[0]}.{CRYPTOGRAPHY_FLOOR[1]} "
+            f"or later; this Python has {version}")
+
+
+_require_cryptography(cryptography.__version__)
+
+from cryptography.exceptions import InvalidSignature, InvalidTag  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-from cryptography.hazmat.primitives.asymmetric.x25519 import (
+from cryptography.hazmat.primitives.asymmetric.x25519 import (  # noqa: E402
     X25519PrivateKey,
     X25519PublicKey,
 )
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305  # noqa: E402
 
 
 __all__ = [
     # errors
     "FormatError", "CheckError",
     # constants
-    "SUITE_X25519", "SUITE_XWING", "SUITES", "Suite",
+    "SUITE_X25519", "SUITE_XWING", "SUITES", "Suite", "CRYPTOGRAPHY_FLOOR",
     "REFUSAL_REASONS", "SUMMARY_STATUSES", "DELETION_BY", "POOL_DEFAULTS",
     "MAX_HEADER_BYTES", "MAX_REQUESTS", "MAX_CREATE_BODY_BYTES",
     # ML-KEM-768 and X-Wing
     "mlkem768_encapsulate", "mlkem768_decapsulate", "mlkem768_check_encapsulation_key",
     "mlkem768_keygen",
     "xwing_public_key", "xwing_encapsulate", "xwing_decapsulate",
-    # HPKE
-    "HpkeContext", "derive_key_pair", "generate_key_pair", "public_key_from_private",
+    # HPKE (a context is made only by hpke_sender and hpke_recipient)
+    "derive_key_pair", "generate_key_pair", "public_key_from_private",
     "check_public_key", "hpke_sender", "hpke_recipient", "hpke_seal_single",
     "hpke_open_single",
     # Ed25519
@@ -97,13 +120,15 @@ __all__ = [
     "encode_final_summary", "parse_final_summary",
     "encode_deletion_marker", "parse_deletion_marker",
     "SealedCreateBody", "encode_create_body", "parse_sealed_create",
+    "encode_refusal_answer", "encode_read_response",
     # both sides
     "SealedCreate", "seal_create", "open_sealed_create", "sign_receipt",
     "make_signed_refusal", "SealedAnswer", "seal_answer", "seal_validation_detail",
     "make_final_summary", "make_deletion_marker",
     # the client's checks
     "OpenedAnswer", "check_receipt", "check_api_seal", "check_handed_on_receipt",
-    "check_refusal", "open_validation_detail", "check_finished_answers",
+    "check_refusal", "refusal_from_answer", "open_validation_detail",
+    "check_finished_answers", "read_response_parts",
     # vectors
     "VECTOR_DIR", "VECTOR_FILES", "build_vector_files", "write_vector_files",
     "check_vector_files", "main",
@@ -177,12 +202,15 @@ MAX_STORED_ANSWER_BYTES = 256 * 1024 * 1024
 MAX_ANSWER_PLAINTEXT_BYTES = 64 * 1024 * 1024
 MAX_SUMMARY_BYTES = 4 * 1024 * 1024
 MAX_DELETION_MARKER_BYTES = 4096
-# The table of Appendix C names no limit for these three objects. A reader has
-# to check a size before it looks at a byte (Appendix B), so these are this
-# module's reading (testdata/sealed-batches/README.md, "Readings").
+# The table of Appendix C names no limit for these three objects; a reader has
+# to check a size before it looks at a byte (Appendix B). Decided with the
+# design's owner (testdata/sealed-batches/README.md, "Decisions"), as are the
+# limits of the two answers that carry such objects.
 MAX_API_SEAL_BYTES = 4096
 MAX_SIGNED_REFUSAL_BYTES = 4096
 MAX_RETURNED_ANSWER_BYTES = MAX_STORED_ANSWER_BYTES
+MAX_HANDED_ON_BYTES = 4096
+MAX_REFUSAL_ANSWER_BYTES = 4096
 
 MIN_SEALED_CIPHERTEXT_BYTES = 17
 MIN_ARTIFACT_CIPHERTEXT_BYTES = 16
@@ -199,9 +227,9 @@ ZERO_OWNER = "0" * 64
 _HEX_RE = {n: re.compile(r"\A[0-9a-f]{%d}\Z" % n, re.ASCII) for n in (32, 64)}
 _BATCH_ID_RE = re.compile(r"\Abatch_(?:pool_)?[0-9a-f]{32}\Z", re.ASCII)
 _RULE_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z", re.ASCII)
-# A Pool run is "<generation of the write that took the job>-<number>"
-# (docs/design/batch-api.md); its exact grammar is this module's reading.
-_RUN_RE = re.compile(r"\A[1-9][0-9]{0,18}-(?:0|[1-9][0-9]{0,18})\Z", re.ASCII)
+# A Pool run is "<generation of the write that took the job>-<n>"
+# (docs/design/batch-api.md): digits only, no leading zeros, n at least 1.
+_RUN_RE = re.compile(r"\A(?:0|[1-9][0-9]*)-[1-9][0-9]*\Z", re.ASCII)
 _ITEMS_PART_RE = re.compile(r"\A(0|[1-9][0-9]{0,15})(?:-(0|[1-9][0-9]{0,15}))?\Z", re.ASCII)
 
 
@@ -472,6 +500,16 @@ def _x25519_shared(private: bytes, public: bytes) -> bytes:
         raise FormatError("x25519_small_order") from None
 
 
+# Any scalar serves: X25519 clamps it to a multiple of 8, which maps a point of
+# small order (and only such a point) to the all-zero result, so this one
+# exchange is the trial encapsulation of an X25519 public key.
+_X25519_TRIAL_SCALAR = bytes([0x01]) * 32
+
+
+def _x25519_check_point(public: bytes) -> None:
+    _x25519_shared(_X25519_TRIAL_SCALAR, public)
+
+
 # X-Wing's combiner label, the six ASCII characters backslash . / / ^ backslash.
 _XWING_LABEL = b"\\.//^\\"
 
@@ -623,11 +661,16 @@ def _kem_public(kem_id: int, private: bytes) -> bytes:
 
 
 def _kem_check_public(kem_id: int, public: Any) -> bytes:
+    """What an encapsulation to this key needs: its size; FIPS 203's checks of an
+    ML-KEM-768 part; an X25519 point (or X-Wing's X25519 half) not of small order."""
     public = _require_bytes(public, "public key", _KEM_SIZES[kem_id][1])
-    if kem_id == _KEM_MLKEM768:
+    if kem_id == _KEM_DHKEM_X25519:
+        _x25519_check_point(public)
+    elif kem_id == _KEM_MLKEM768:
         mlkem768_check_encapsulation_key(public)
     elif kem_id == _KEM_XWING:
         mlkem768_check_encapsulation_key(public[:1184])
+        _x25519_check_point(public[1184:])
     return public
 
 
@@ -698,12 +741,14 @@ def _key_schedule(kem_id: int, kdf_id: int, aead_id: int, shared_secret: bytes,
     )
 
 
-class HpkeContext:
+class _HpkeContext:
     """A sender's (seal) or a recipient's (open) base-mode HPKE context.
 
     The sequence number advances on every seal and on every open that
     succeeds, as RFC 9180 says; a message cannot be skipped, repeated or
-    moved without the next open failing.
+    moved without the next open failing. It is private: a context comes only
+    from hpke_sender, hpke_recipient and the single-shot functions, so no
+    public entry takes a key schedule.
     """
 
     def __init__(self, schedule: _Schedule, aead_id: int, role: str) -> None:
@@ -716,7 +761,7 @@ class HpkeContext:
         self._sequence = 0
 
     def __repr__(self) -> str:
-        return f"HpkeContext(role={self._role!r}, sequence={self._sequence})"
+        return f"_HpkeContext(role={self._role!r}, sequence={self._sequence})"
 
     @property
     def sequence(self) -> int:
@@ -752,18 +797,18 @@ class HpkeContext:
 
 
 def _hpke_sender(kem_id: int, kdf_id: int, aead_id: int, public: bytes, info: bytes,
-                 ikm_e: bytes) -> tuple[bytes, HpkeContext, _Schedule]:
+                 ikm_e: bytes) -> tuple[bytes, _HpkeContext, _Schedule]:
     """SetupBaseS with the given sender randomness (tests and vectors only)."""
     shared_secret, enc = _kem_encap(kem_id, public, ikm_e)
     schedule = _key_schedule(kem_id, kdf_id, aead_id, shared_secret, bytes(info))
-    return enc, HpkeContext(schedule, aead_id, "sender"), schedule
+    return enc, _HpkeContext(schedule, aead_id, "sender"), schedule
 
 
 def _hpke_recipient(kem_id: int, kdf_id: int, aead_id: int, private: bytes, enc: bytes,
-                    info: bytes) -> tuple[HpkeContext, _Schedule]:
+                    info: bytes) -> tuple[_HpkeContext, _Schedule]:
     shared_secret = _kem_decap(kem_id, private, enc)
     schedule = _key_schedule(kem_id, kdf_id, aead_id, shared_secret, bytes(info))
-    return HpkeContext(schedule, aead_id, "recipient"), schedule
+    return _HpkeContext(schedule, aead_id, "recipient"), schedule
 
 
 def derive_key_pair(suite: str, ikm: bytes) -> tuple[bytes, bytes]:
@@ -792,7 +837,7 @@ def check_public_key(suite: str, public: bytes) -> None:
     _kem_check_public(_suite(suite).kem_id, public)
 
 
-def hpke_sender(suite: str, public: bytes, info: bytes) -> tuple[bytes, HpkeContext]:
+def hpke_sender(suite: str, public: bytes, info: bytes) -> tuple[bytes, _HpkeContext]:
     """SetupBaseS with fresh randomness: (enc, sender context)."""
     s = _suite(suite)
     enc, context, _ = _hpke_sender(s.kem_id, s.kdf_id, s.aead_id, public, info,
@@ -800,7 +845,7 @@ def hpke_sender(suite: str, public: bytes, info: bytes) -> tuple[bytes, HpkeCont
     return enc, context
 
 
-def hpke_recipient(suite: str, private: bytes, enc: bytes, info: bytes) -> HpkeContext:
+def hpke_recipient(suite: str, private: bytes, enc: bytes, info: bytes) -> _HpkeContext:
     s = _suite(suite)
     return _hpke_recipient(s.kem_id, s.kdf_id, s.aead_id, private, enc, info)[0]
 
@@ -1028,7 +1073,9 @@ def _check_run(value: Any, what: str = "run", *, allow_empty: bool) -> str:
 
 
 def owner_hash(api_key: str) -> str:
-    """The owner: SHA-256 of the API key as the caller sends it, in lower-case hex."""
+    """The owner, step 2's: SHA-256 in lower-case hex of the API key as the gateway's
+    lookupHash takes it, the bearer value after `Bearer ` in Authorization or the trimmed
+    `x-api-key`. `api_key` is that value."""
     if not isinstance(api_key, str) or not api_key:
         raise FormatError("invalid_value", "API key")
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
@@ -1256,7 +1303,7 @@ def deletion_marker_name(batch_id: str) -> str:
 
 def parse_kept_items(items: str) -> list[tuple[int, int]]:
     """`items` of a kept entry: ascending, disjoint ranges `a` or `a-b` (a < b),
-    not adjacent, in decimal without leading zeros (this module's reading)."""
+    not adjacent, in decimal without leading zeros (README.md, "Decisions", 4)."""
     if not isinstance(items, str) or not items:
         raise FormatError("invalid_value", "kept items")
     ranges: list[tuple[int, int]] = []
@@ -1494,7 +1541,7 @@ _SEAL_BLOCK_FIELDS = (
 _API_SEAL_FIELDS = (
     _Field("epoch", _hex(32)),
     _Field("header_hash", _hex(64)),
-    _Field("receipt", _SIG_FIELD_CHECK, optional=True),
+    _Field("receipt", _SIG_FIELD_CHECK),
 )
 _STORED_RECEIPT_FIELDS = (
     _Field("v", _const(1)),
@@ -1663,10 +1710,10 @@ def parse_sealed_request(raw: bytes) -> bytes:
 # --- the `seal` object of the API's answers, and the stored receipt ---------
 
 
-def encode_api_seal(*, epoch: str, header_hash_: bytes, receipt: bytes | None) -> bytes:
-    value: dict[str, Any] = {"epoch": epoch, "header_hash": _require_bytes(header_hash_, "header hash", 32).hex()}
-    if receipt is not None:
-        value["receipt"] = _b64e(_require_bytes(receipt, "receipt", SIGNATURE_BYTES))
+def encode_api_seal(*, epoch: str, header_hash_: bytes, receipt: bytes) -> bytes:
+    """The `seal` object of the API's answers: `receipt` is in every one."""
+    value = {"epoch": epoch, "header_hash": _require_bytes(header_hash_, "header hash", 32).hex(),
+             "receipt": _b64e(_require_bytes(receipt, "receipt", SIGNATURE_BYTES))}
     return _write_one_spelling(value, limit=MAX_API_SEAL_BYTES, fields=_API_SEAL_FIELDS, what="seal")
 
 
@@ -1745,27 +1792,46 @@ def encode_detail_plaintext(index: int, rule: str, message: str) -> bytes:
         message = message[:-1]
 
 
+def _whole_number(value: Any) -> int | decimal.Decimal | None:
+    """A JSON number whose value is a whole number (an int, or a Decimal read from a
+    number with a fraction or an exponent); None for anything else. The value is the
+    number's exact decimal value: 1.0, 1e0 and 10e-1 are 1, 1.5 is not whole."""
+    if type(value) is int:
+        return value
+    if isinstance(value, decimal.Decimal) and value.is_finite() and value == value.to_integral_value():
+        return value
+    return None
+
+
 def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
-    """JSON in UTF-8 as any parser reads it; `index`, `rule` and `message` checked,
-    any other member ignored. A duplicate member is refused (this module's reading)."""
+    """The plaintext of a validation error's detail: JSON in UTF-8 as any JSON parser
+    reads it, not in one spelling.
+
+    Member names are compared exactly (after JSON's escapes are read); of a member
+    given twice, the last counts; any other member is ignored. `index` is a number
+    whose value is a whole number from 0 to count - 1; `rule` is 1 to 64 of the
+    characters a-z, 0-9 and _; `message` is a string of at most 4096 bytes in UTF-8.
+    A detail that lacks one of the three or has one of another type is refused.
+    """
     raw = _require_bytes(raw, "detail plaintext")
     if len(raw) > MAX_DETAIL_PLAINTEXT_BYTES:
         raise FormatError("too_large", "detail plaintext")
     try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs_without_duplicates,
-                           parse_constant=_refuse_constant)
+        value = json.loads(raw.decode("utf-8"), parse_float=decimal.Decimal, parse_constant=_refuse_constant)
     except FormatError:
         raise
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, decimal.DecimalException):
         raise FormatError("not_json", "detail plaintext") from None
     if not isinstance(value, dict):
         raise FormatError("invalid_value", "detail plaintext must be an object")
     for name in ("index", "rule", "message"):
         if name not in value:
             raise FormatError("invalid_fields", f"detail plaintext lacks {name}")
-    index, rule, message = value["index"], value["rule"], value["message"]
-    if type(index) is not int or not 0 <= index < count:
+    whole, rule, message = _whole_number(value["index"]), value["rule"], value["message"]
+    # The range first: a whole number with a large exponent is compared, never expanded.
+    if whole is None or not 0 <= whole < count:
         raise FormatError("invalid_value", "detail index")
+    index = int(whole)
     if not isinstance(rule, str) or _RULE_RE.fullmatch(rule) is None:
         raise FormatError("invalid_value", "detail rule")
     if not isinstance(message, str):
@@ -1795,6 +1861,11 @@ def parse_artifact_v3(raw: bytes) -> dict:
 
 
 def _check_manifest_v2(obj: dict) -> dict:
+    """The value rules of a manifest: those of step 2's reader (the id's form follows
+    the kind, `pool` is present exactly for a Pool job, `deadline_bound`) and those the
+    design states for schema 2 (`seal` present exactly when `sealed` is true, the
+    result key's length). What a Pool term says, and `end_bound`'s value, are not a
+    reader's rule."""
     pool_kind = obj["kind"] == "pool"
     if pool_kind != obj["batch_id"].startswith("batch_pool_"):
         raise FormatError("invalid_value", "manifest kind and batch id disagree")
@@ -1807,18 +1878,11 @@ def _check_manifest_v2(obj: dict) -> dict:
         if len(result_key) != SUITES[obj["seal"]["result_suite"]].public_bytes:
             raise FormatError("invalid_value", "manifest result key length")
     if pool_kind:
-        pool = obj["pool"]
-        deadline = obj["created_at"] + pool["lifetime_seconds"] + 3600
-        end = deadline + 86400
-        if pool["instant"] and (pool["finish_within"] != "60s" or pool["lifetime_seconds"] != 60):
-            raise FormatError("invalid_value", "manifest instant order")
+        deadline = obj["created_at"] + obj["pool"]["lifetime_seconds"] + 3600
     else:
         deadline = obj["created_at"] + 86400
-        end = deadline + 3600
     if obj["deadline_bound"] != deadline:
         raise FormatError("invalid_value", "manifest deadline_bound")
-    if obj["end_bound"] != end:
-        raise FormatError("invalid_value", "manifest end_bound")
     return obj
 
 
@@ -1890,6 +1954,10 @@ def _check_summary(obj: dict) -> dict:
         runs = [entry["run"] for entry in obj["kept"]]
         if len(set(runs)) != len(runs):
             raise FormatError("invalid_value", "kept names a run twice")
+        # The record's order: by the first index each entry names.
+        firsts = [parse_kept_items(entry["items"])[0][0] for entry in obj["kept"]]
+        if any(a >= b for a, b in zip(firsts, firsts[1:])):
+            raise FormatError("invalid_value", "kept is not in the order of each entry's first index")
     return obj
 
 
@@ -2049,6 +2117,17 @@ def encode_create_body(*, endpoint: str, model: str, seal_block: bytes,
     return body
 
 
+def _check_result_key(suite: str, public: bytes) -> None:
+    """A rule about the clear part of a create: the suite can seal to the result key (a
+    trial encapsulation succeeds). It refuses an X25519 point of small order, the
+    all-zero key among them; an X-Wing key whose ML-KEM-768 part fails FIPS 203's
+    modulus check; and an X-Wing key whose X25519 half is of small order."""
+    try:
+        check_public_key(suite, public)
+    except FormatError as exc:
+        raise FormatError("result_key_unusable", exc.reason) from None
+
+
 def parse_sealed_create(body: bytes) -> SealedCreateBody:
     """A create with a `seal` block: fields in their fixed order, the `seal` block in its
     one spelling, every request a string. White space between tokens is as today's."""
@@ -2071,6 +2150,7 @@ def parse_sealed_create(body: bytes) -> SealedCreateBody:
     endpoint = _check_text(document["endpoint"], "endpoint", MAX_ENDPOINT_BYTES)
     model = _check_text(document["model"], "model", MAX_MODEL_BYTES)
     seal = parse_seal_block(body[spans["seal"][0]:spans["seal"][1]])
+    _check_result_key(seal.result_suite, seal.result_public_key)
     pool = None
     pool_as_sent = None
     if "pool" in document:
@@ -2165,6 +2245,7 @@ def open_sealed_create(body: bytes, *, owner: str,
     `sealed_request_invalid`."""
     create = parse_sealed_create(body)
     seal = create.seal
+    _check_result_key(seal.result_suite, seal.result_public_key)
     if seal.key_id not in sealing_keys:
         raise FormatError("sealing_key_unknown")
     suite_name, private = sealing_keys[seal.key_id]
@@ -2220,21 +2301,34 @@ class SealedAnswer:
                                        ciphertext=self.ciphertext, sig=self.sig)
 
 
+def _seal_answer_and_schedule(*, batch_id: str, header_hash_: bytes, index: int, count: int, run: str,
+                              result_suite: str, result_public_key: bytes, plaintext: bytes,
+                              signing_seed: bytes, ikm_e: bytes) -> tuple[SealedAnswer, _Schedule]:
+    """An answer sealed with the given sender randomness and signed by the epoch, with
+    the KEM's output and the key schedule that sealed it (for the vectors)."""
+    if len(plaintext) > MAX_ANSWER_PLAINTEXT_BYTES:
+        raise FormatError("answer_too_large")
+    if _is_pool_batch(batch_id):
+        _check_run(run, allow_empty=False)
+    elif run != "":
+        raise FormatError("invalid_value", "a managed job's answer has no run")
+    suite = _suite(result_suite)
+    info = answer_info(batch_id, header_hash_, index, count, run)
+    enc, context, schedule = _hpke_sender(suite.kem_id, suite.kdf_id, suite.aead_id, result_public_key,
+                                          info, ikm_e)
+    ciphertext = context.seal(b"", plaintext)
+    sig = ed25519_sign(signing_seed, answer_message(batch_id, header_hash_, index, count, run, enc, ciphertext))
+    return SealedAnswer(index, run, enc, ciphertext, sig), schedule
+
+
 def _seal_answer(*, batch_id: str, header_hash_: bytes, index: int, count: int, run: str,
                  result_suite: str, result_public_key: bytes, plaintext: bytes, signing_seed: bytes,
                  ikm_e: bytes) -> SealedAnswer:
     """An answer sealed with the given sender randomness and signed by the epoch."""
-    if len(plaintext) > MAX_ANSWER_PLAINTEXT_BYTES:
-        raise FormatError("answer_too_large")
-    _check_run(run, allow_empty=not _is_pool_batch(batch_id))
-    if not _is_pool_batch(batch_id) and run:
-        raise FormatError("invalid_value", "a managed job's answer has no run")
-    suite = _suite(result_suite)
-    info = answer_info(batch_id, header_hash_, index, count, run)
-    enc, context, _ = _hpke_sender(suite.kem_id, suite.kdf_id, suite.aead_id, result_public_key, info, ikm_e)
-    ciphertext = context.seal(b"", plaintext)
-    sig = ed25519_sign(signing_seed, answer_message(batch_id, header_hash_, index, count, run, enc, ciphertext))
-    return SealedAnswer(index, run, enc, ciphertext, sig)
+    return _seal_answer_and_schedule(
+        batch_id=batch_id, header_hash_=header_hash_, index=index, count=count, run=run,
+        result_suite=result_suite, result_public_key=result_public_key, plaintext=plaintext,
+        signing_seed=signing_seed, ikm_e=ikm_e)[0]
 
 
 def seal_answer(*, batch_id: str, header_hash_: bytes, index: int, count: int, run: str,
@@ -2248,17 +2342,26 @@ def seal_answer(*, batch_id: str, header_hash_: bytes, index: int, count: int, r
                         ikm_e=os.urandom(_kem_randomness_bytes(_suite(result_suite).kem_id)))
 
 
-def _seal_validation_detail(*, batch_id: str, header_hash_: bytes, result_suite: str,
-                            result_public_key: bytes, plaintext: bytes, signing_seed: bytes,
-                            ikm_e: bytes) -> bytes:
+def _seal_validation_detail_and_schedule(*, batch_id: str, header_hash_: bytes, result_suite: str,
+                                         result_public_key: bytes, plaintext: bytes, signing_seed: bytes,
+                                         ikm_e: bytes) -> tuple[bytes, _Schedule]:
     if len(plaintext) > MAX_DETAIL_PLAINTEXT_BYTES:
         raise FormatError("too_large", "detail plaintext")
     suite = _suite(result_suite)
     info = create_error_info(batch_id, header_hash_)
-    enc, context, _ = _hpke_sender(suite.kem_id, suite.kdf_id, suite.aead_id, result_public_key, info, ikm_e)
+    enc, context, schedule = _hpke_sender(suite.kem_id, suite.kdf_id, suite.aead_id, result_public_key,
+                                          info, ikm_e)
     ciphertext = context.seal(b"", plaintext)
     sig = ed25519_sign(signing_seed, create_error_message(batch_id, header_hash_, enc, ciphertext))
-    return encode_sealed_detail(enc=enc, ciphertext=ciphertext, sig=sig)
+    return encode_sealed_detail(enc=enc, ciphertext=ciphertext, sig=sig), schedule
+
+
+def _seal_validation_detail(*, batch_id: str, header_hash_: bytes, result_suite: str,
+                            result_public_key: bytes, plaintext: bytes, signing_seed: bytes,
+                            ikm_e: bytes) -> bytes:
+    return _seal_validation_detail_and_schedule(
+        batch_id=batch_id, header_hash_=header_hash_, result_suite=result_suite,
+        result_public_key=result_public_key, plaintext=plaintext, signing_seed=signing_seed, ikm_e=ikm_e)[0]
 
 
 def seal_validation_detail(*, batch_id: str, header_hash_: bytes, result_suite: str,
@@ -2316,27 +2419,66 @@ def check_api_seal(raw: bytes, *, header: bytes, enc: bytes, signing_public_key:
     seal = parse_api_seal(raw)
     if seal["header_hash"] != hh.hex():
         raise FormatError("receipt_header_hash")
-    if "receipt" not in seal:
-        raise FormatError("receipt_missing")
     check_receipt(_b64d(seal["receipt"], "receipt"), batch_id=batch_id, header_hash_=hh,
                   signing_public_key=signing_public_key)
     return seal
 
 
-def check_handed_on_receipt(raw: bytes, *, header: bytes, enc: bytes, signing_public_key: bytes) -> dict:
-    """`{"id":..,"sealed":true,"seal":{..}}` from an instance without the epoch."""
-    _, batch_id, _ = _client_view(header, enc)
+def _read_answer(raw: bytes, limit: int, what: str) -> Any:
+    """An answer of the API that holds an Appendix C object: its size first, then JSON."""
+    raw = _require_bytes(raw, what)
+    if len(raw) > limit:
+        raise FormatError("too_large", f"{what} exceeds {limit} bytes")
     try:
-        document = json.loads(_require_bytes(raw, "answer").decode("utf-8"),
-                              object_pairs_hook=_pairs_without_duplicates, parse_constant=_refuse_constant)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs_without_duplicates,
+                          parse_constant=_refuse_constant)
     except FormatError:
         raise
     except (ValueError, RecursionError):
-        raise FormatError("not_json", "answer") from None
+        raise FormatError("not_json", what) from None
+
+
+def _in_order(value: Any, names: Sequence[str]) -> Any:
+    """An object's members in the order of its one spelling (unknown members kept, last)."""
+    if not isinstance(value, dict):
+        return value
+    ordered = {name: value[name] for name in names if name in value}
+    ordered.update({name: member for name, member in value.items() if name not in ordered})
+    return ordered
+
+
+def check_handed_on_receipt(raw: bytes, *, header: bytes, enc: bytes, signing_public_key: bytes) -> dict:
+    """`{"id":..,"sealed":true,"seal":{..}}` from an instance without the epoch."""
+    _, batch_id, _ = _client_view(header, enc)
+    document = _read_answer(raw, MAX_HANDED_ON_BYTES, "handed-on answer")
     if not isinstance(document, dict) or document.get("id") != batch_id or document.get("sealed") is not True:
         raise FormatError("receipt_batch_id")
     return check_api_seal(_encode_json(_check_object(document.get("seal"), _API_SEAL_FIELDS, "seal")).encode("ascii"),
                           header=header, enc=enc, signing_public_key=signing_public_key)
+
+
+REFUSAL_ANSWER_CODE = "sealing_key_expired"
+
+
+def encode_refusal_answer(refusal: bytes) -> bytes:
+    """The body of `409 sealing_key_expired`: {"error":{"code":..,"refusal":{..}}}, the
+    signed refusal in its one spelling."""
+    parse_signed_refusal(refusal)
+    return b'{"error":{"code":"' + REFUSAL_ANSWER_CODE.encode("ascii") + b'","refusal":' + bytes(refusal) + b"}}"
+
+
+def refusal_from_answer(raw: bytes) -> bytes:
+    """The signed refusal of a 409's body, written in its one spelling: the bytes a client
+    checks, and those whose base64 the sealed job file keeps as `refusal`."""
+    document = _read_answer(raw, MAX_REFUSAL_ANSWER_BYTES, "refusal answer")
+    error = document.get("error") if isinstance(document, dict) else None
+    if not isinstance(error, dict) or error.get("code") != REFUSAL_ANSWER_CODE or "refusal" not in error:
+        raise FormatError("refusal_answer")
+    names = [f.name for f in _SIGNED_REFUSAL_FIELDS]
+    refusal = _encode_json(_check_object(_in_order(error["refusal"], names), _SIGNED_REFUSAL_FIELDS,
+                                         "signed refusal")).encode("ascii")
+    parse_signed_refusal(refusal)
+    return refusal
 
 
 def check_refusal(raw: bytes, *, header: bytes, enc: bytes, signing_public_key: bytes) -> str:
@@ -2384,14 +2526,55 @@ class OpenedAnswer:
         return f"OpenedAnswer(index={self.index}, run={self.run!r}, bytes={len(self.plaintext)})"
 
 
+def encode_read_response(*, batch_id: str, status: str, summary: bytes, answers: Sequence[bytes]) -> bytes:
+    """The finished-answers branch's answer, with the members Appendix C names: the
+    summary as stored in `final`, the answers as returned in `results`. A gateway's
+    answer may hold other members of a batch object beside them."""
+    parse_final_summary(summary)
+    for answer in answers:
+        parse_returned_answer(answer)
+    return (b'{"id":"' + _check_batch_id(batch_id).encode("ascii") + b'","status":"' +
+            _check_text(status, "status", 64).encode("ascii") + b'","sealed":true,"final":' + bytes(summary) +
+            b',"results":[' + b",".join(bytes(a) for a in answers) + b"]}")
+
+
+def read_response_parts(raw: bytes) -> tuple[bytes, list[bytes]]:
+    """The summary and the answers of a read of a finished sealed job, each written back
+    in its one spelling: the stored bytes that the signatures cover."""
+    try:
+        document = json.loads(_require_bytes(raw, "read answer").decode("utf-8"),
+                              object_pairs_hook=_pairs_without_duplicates, parse_constant=_refuse_constant)
+    except FormatError:
+        raise
+    except (ValueError, RecursionError):
+        raise FormatError("not_json", "read answer") from None
+    if not isinstance(document, dict) or document.get("sealed") is not True:
+        raise FormatError("read_answer", "not a sealed batch")
+    final, results = document.get("final"), document.get("results")
+    if not isinstance(final, dict) or not isinstance(results, list):
+        raise FormatError("read_answer", "final and results")
+    final = _in_order(final, [f.name for f in _SUMMARY_FIELDS])
+    final["usage"] = _in_order(final.get("usage"), [f.name for f in _USAGE_FIELDS])
+    if isinstance(final.get("kept"), list):
+        final["kept"] = [_in_order(entry, [f.name for f in _KEPT_FIELDS]) for entry in final["kept"]]
+    summary = _encode_json(_check_object(final, _SUMMARY_FIELDS, "summary")).encode("ascii")
+    names = [f.name for f in _RETURNED_ANSWER_FIELDS]
+    answers = [_encode_json(_check_object(_in_order(r, names), _RETURNED_ANSWER_FIELDS, "answer")).encode("ascii")
+               for r in results]
+    return summary, answers
+
+
 def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: bytes, enc: bytes,
-                           result_private_key: bytes, signing_public_key: bytes) -> list[OpenedAnswer]:
-    """Step 3, "What the client checks", 1 to 4, with nothing but the sealed job file.
+                           epoch: str, result_private_key: bytes,
+                           signing_public_key: bytes) -> list[OpenedAnswer]:
+    """Step 3, "What the client checks", 1 to 4, with nothing but the sealed job file
+    (its header, enc, epoch id, result key and the epoch's result-signing key).
 
     Nothing is opened before the whole set has passed checks 1 to 3.
     """
     parsed, batch_id, hh = _client_view(header, enc)
-    # 1. The summary: its form, its batch id, header hash and count, its signature.
+    _check_hex(epoch, "epoch", 32)
+    # 1. The summary: its form, its batch id, header hash, epoch and count, its signature.
     try:
         obj = parse_final_summary(summary)
     except FormatError as exc:
@@ -2400,6 +2583,8 @@ def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: 
         raise CheckError(1, "summary_batch_id")
     if obj["header_hash"] != hh.hex():
         raise CheckError(1, "summary_header_hash")
+    if obj["epoch"] != epoch:
+        raise CheckError(1, "summary_epoch")
     if obj["count"] != parsed.count:
         raise CheckError(1, "summary_count")
     if not ed25519_verify(signing_public_key, _b64d(obj["sig"], "sig"), summary_message(batch_id, summary)):
@@ -2474,6 +2659,8 @@ def _vector_bytes(name: str, size: int) -> bytes:
 
 _EPOCH_SPECS = (("epoch", 1801000000), ("other-epoch", 1801086400))
 _CALLERS = ("vector-caller-one-0001", "vector-caller-two-0002")
+_RUN_A = "1801101300000001-1"
+_RUN_B = "1801101900000002-2"
 
 
 @dataclass(frozen=True)
@@ -2485,24 +2672,58 @@ class _Case:
     model: str
     count: int
     pool: dict | None
-    answers: bool
     created_at: int
+    runs: tuple[str, ...] = ()
 
 
 _CASES = (
     _Case("managed-x25519", SUITE_X25519, SUITE_X25519, "/v1/chat/completions",
-          "meta-llama/llama-3.3-70b-instruct", 3, None, True, 1801100000),
+          "meta-llama/llama-3.3-70b-instruct", 3, None, 1801100000),
     _Case("managed-xwing", SUITE_XWING, SUITE_XWING, "/v1/responses", "openai/gpt-oss-120b", 3,
-          None, True, 1801100600),
+          None, 1801100600),
     _Case("pool-x25519", SUITE_X25519, SUITE_X25519, "/v1/chat/completions",
-          "trustedrouter/professional", 4, {"max_price": "150%", "finish_within": "2d"}, True, 1801101200),
+          "trustedrouter/professional", 4, {"max_price": "150%", "finish_within": "2d"}, 1801101200,
+          (_RUN_A, _RUN_A, _RUN_B, _RUN_A)),
     _Case("pool-xwing", SUITE_XWING, SUITE_XWING, "/v1/messages", "efficient", 4,
           {"max_price": "50.25%", "finish_within": "instant", "on_deadline": "spot", "min_privacy": "open"},
-          True, 1801101800),
+          1801101800, (_RUN_A, _RUN_A, _RUN_B, _RUN_A)),
     _Case("managed-xwing-result-x25519", SUITE_XWING, SUITE_X25519, "/v1/chat/completions",
-          "qwen/qwen3-32b", 2, None, False, 1801102400),
+          "qwen/qwen3-32b", 3, None, 1801102400),
+    # Run 9-1 holds items 0-1 and run 10-1 item 2: the order of `kept` by first
+    # index differs from the order of the run names.
+    _Case("pool-x25519-kept-order", SUITE_X25519, SUITE_X25519, "/v1/chat/completions",
+          "trustedrouter/efficient", 3, {"max_price": "75%", "finish_within": "6h"}, 1801103000,
+          ("9-1", "9-1", "10-1")),
 )
-_POOL_RUNS = ("1801101300000001-1", "1801101900000002-2")
+
+# What the client's checks make of each variant of answers.json: the number of
+# the check that refuses it; only "valid" is accepted (step 3, "What the client
+# checks").
+_CLIENT_CHECK_OF_VARIANT = {
+    "valid": None,
+    "summary_signed_by_another_key": 1,
+    "summary_changed_after_signing": 1,
+    "summary_of_another_batch": 1,
+    "summary_of_another_epoch": 1,
+    "summary_with_another_count": 1,
+    "shortened_set": 2,
+    "answer_repeated": 2,
+    "answer_of_another_batch": 3,
+    "answer_of_another_index": 3,
+    "answer_of_another_run": 3,
+    "changed_byte": 3,
+    "answer_that_does_not_open": 4,
+}
+
+
+def _lifetime_seconds(finish_within: str) -> int:
+    """A Pool order's lifetime from its finish time as the create sends it (batch-api.md)."""
+    if finish_within == "instant":
+        return 60
+    match = re.fullmatch(r"([1-9][0-9]*)([smhd])", finish_within)
+    if match is None:
+        raise FormatError("invalid_value", "finish_within")
+    return int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
 
 
 def _epochs() -> dict[str, tuple[bytes, EpochRecord, EpochKeys]]:
@@ -2544,7 +2765,15 @@ def _answer_plaintext(case: _Case, index: int) -> tuple[bytes, bool, int, int]:
     return json.dumps(result, separators=(",", ":")).encode(), False, prompt, completion
 
 
-def _sealed_batch(case: _Case, tag: str, epoch: EpochKeys, owner: str, result_public: bytes):
+def _decoy_plaintext(tag: str) -> bytes:
+    """The plaintext of an answer that a client must refuse: never one of the real ones."""
+    result = {"custom_id": f"decoy-{tag}", "response": None,
+              "error": {"code": "decoy", "message": f"A decoy answer ({tag}) that a client refuses."}}
+    return json.dumps(result, separators=(",", ":")).encode()
+
+
+def _sealed_batch(case: _Case, tag: str, epoch: EpochKeys, owner: str,
+                  result_public: bytes) -> tuple[SealedCreate, _Schedule]:
     suite = _suite(case.suite)
     requests = [_request_plaintext(case, i) for i in range(case.count)]
     return _seal_create(
@@ -2581,6 +2810,13 @@ def _randomness_doc(suite: str, ikm_e: bytes) -> dict:
     return doc
 
 
+def _hpke_doc(enc: bytes, schedule: _Schedule) -> dict:
+    """The KEM's output and the key schedule of one sealed message."""
+    return {"enc_b64": _b64e(enc), "shared_secret_hex": schedule.shared_secret.hex(),
+            "key_hex": schedule.key.hex(), "base_nonce_hex": schedule.base_nonce.hex(),
+            "exporter_secret_hex": schedule.exporter_secret.hex()}
+
+
 def _replace_json_field(raw: bytes, field: str, value: str) -> bytes:
     obj = json.loads(raw)
     obj[field] = value
@@ -2593,6 +2829,13 @@ def _flip_b64_byte(value: str, position: int) -> str:
     return _b64e(bytes(data))
 
 
+def _changed(text: str, old: str, new: str) -> str:
+    """`text` with its one `old` replaced by `new`."""
+    if text.count(old) != 1:
+        raise AssertionError(f"not exactly one {old[:40]!r}")
+    return text.replace(old, new)
+
+
 class _Material:
     """Everything one case's vectors need, made once."""
 
@@ -2601,6 +2844,7 @@ class _Material:
         self.epoch_seed, self.epoch_record, self.epoch = epochs["epoch"]
         self.other_epoch = epochs["other-epoch"][2]
         self.epoch_id = self.epoch_record.epoch_id.hex()
+        self.other_epoch_id = epochs["other-epoch"][1].epoch_id.hex()
         self.api_key = _CALLERS[0]
         self.owner = owner_hash(self.api_key)
         self.other_owner = owner_hash(_CALLERS[1])
@@ -2618,21 +2862,31 @@ class _Material:
     def runs(self) -> list[str]:
         if not self.pool:
             return [""] * self.case.count
-        return [_POOL_RUNS[1] if index == 2 else _POOL_RUNS[0] for index in range(self.case.count)]
+        if len(self.case.runs) != self.case.count:
+            raise AssertionError(f"{self.case.name}: a run for every index")
+        return list(self.case.runs)
 
-    def answer(self, sealed: SealedCreate, index: int, run: str, *, tag: str = "answer",
-               result_public: bytes | None = None, info_run: str | None = None) -> SealedAnswer:
-        plaintext = _answer_plaintext(self.case, index)[0]
+    def unkept_run(self, index: int) -> str:
+        """A well-formed run whose answer for `index` does not count."""
+        others = [run for run in self.runs() if run and run != self.runs()[index]]
+        return others[0] if others else _RUN_A
+
+    def answer_and_schedule(self, sealed: SealedCreate, index: int, run: str, *, tag: str = "answer",
+                            result_public: bytes | None = None,
+                            plaintext: bytes | None = None) -> tuple[SealedAnswer, _Schedule]:
         name = f"{self.case.name}/{tag}/{sealed.batch_id}/{index}/{run}"
-        return _seal_answer(
+        return _seal_answer_and_schedule(
             batch_id=sealed.batch_id, header_hash_=sealed.header_hash, index=index, count=self.case.count,
             run=run, result_suite=self.case.result_suite,
             result_public_key=self.result_public if result_public is None else result_public,
-            plaintext=plaintext, signing_seed=self.signing_seed,
-            ikm_e=_randomness(f"{name}/ikm_e", self.case.result_suite))
+            plaintext=_answer_plaintext(self.case, index)[0] if plaintext is None else plaintext,
+            signing_seed=self.signing_seed, ikm_e=_randomness(f"{name}/ikm_e", self.case.result_suite))
 
-    def answers(self, sealed: SealedCreate) -> list[SealedAnswer]:
-        return [self.answer(sealed, index, run) for index, run in enumerate(self.runs())]
+    def answer(self, sealed: SealedCreate, index: int, run: str, **options: Any) -> SealedAnswer:
+        return self.answer_and_schedule(sealed, index, run, **options)[0]
+
+    def answers(self, sealed: SealedCreate) -> list[tuple[SealedAnswer, _Schedule]]:
+        return [self.answer_and_schedule(sealed, index, run) for index, run in enumerate(self.runs())]
 
     def summary_fields(self, sealed: SealedCreate) -> dict:
         case = self.case
@@ -2644,14 +2898,15 @@ class _Material:
             prompt += p
             completion += c
         if self.pool:
-            lifetime = 60 if case.pool["finish_within"] == "instant" else 2 * 86400
-            end_bound = case.created_at + lifetime + 3600 + 86400
+            end_bound = case.created_at + _lifetime_seconds(case.pool["finish_within"]) + 3600 + 86400
             finalized_at, ended_at = end_bound + 120, end_bound
             status = "expired" if case.pool["finish_within"] == "instant" else "completed"
             by_run: dict[str, list[int]] = {}
             for index, run in enumerate(self.runs()):
                 by_run.setdefault(run, []).append(index)
-            kept = [{"run": run, "items": _format_kept_items(by_run[run])} for run in sorted(by_run)]
+            # The record's order: by the first index each entry names.
+            kept = [{"run": run, "items": _format_kept_items(indexes)}
+                    for run, indexes in sorted(by_run.items(), key=lambda item: min(item[1]))]
         else:
             finalized_at = ended_at = case.created_at + 1800
             status, kept = "completed", None
@@ -2693,7 +2948,9 @@ def _epochs_set(epochs: dict) -> dict:
         "set": "epochs",
         "about": ("Test epochs, made from a seed and a record as step 1 says under \"Epochs\". "
                   "Every other set seals to and signs with \"epoch\"; \"other-epoch\" is the other key "
-                  "of the cases that must not verify."),
+                  "of the cases that must not verify. An X25519 private key is listed unclamped, as "
+                  "DeriveKeyPair gives it; Go's PrivateKey.Bytes() returns it clamped, and the public "
+                  "key is the same either way."),
         "epochs": out,
     }
 
@@ -2733,7 +2990,7 @@ def _header_set(materials: Sequence[_Material]) -> dict:
     for variant, changes in (
         ("model_with_quotation_mark", {"model": 'meta-llama/llama"3'}),
         ("model_with_backslash", {"model": "meta-llama\\llama"}),
-        ("model_not_ascii", {"model": "meta-llama/llam\u00e0"}),
+        ("model_not_ascii", {"model": "meta-llama/llamà"}),
         ("model_with_tab", {"model": "meta-llama/\tllama"}),
         ("model_empty", {"model": ""}),
         ("model_too_long", {"model": "m" * (MAX_MODEL_BYTES + 1)}),
@@ -2766,8 +3023,9 @@ def _header_set(materials: Sequence[_Material]) -> dict:
         "set": "header and id",
         "about": ("The header's canonical bytes (Appendix C), its SHA-256, and the batch id, which is "
                   "the first 16 bytes of SHA-256 over canonical(batch-id, header, enc) in hex after "
-                  "batch_ or batch_pool_. `owner` is SHA-256 of `api_key_preimage` in lower-case hex. "
-                  "`pool_as_sent` is the create's pool object; `pool_terms` has its defaults written out."),
+                  "batch_ or batch_pool_. `owner` is SHA-256 of `api_key_preimage` in lower-case hex: "
+                  "the API key as the gateway takes it (README.md). `pool_as_sent` is the create's pool "
+                  "object; `pool_terms` has its defaults written out."),
         "cases": cases,
         "refused_inputs": refused,
     }
@@ -2783,33 +3041,89 @@ def _open_expectation(body: bytes, owner: str, keys: Mapping[str, tuple[str, byt
     return {"opens": True}
 
 
+def _keys_of(material: _Material) -> dict[str, tuple[str, bytes]]:
+    suite = material.case.suite
+    return {material.epoch.key_id_for(suite): (suite, material.epoch.private_for(suite))}
+
+
+def _body_with(material: _Material, **changes: Any) -> bytes:
+    """The case's create body with some of its parts changed; the count is the number of
+    requests unless `count` is given."""
+    case, sealed = material.case, material.sealed
+    seal = parse_seal_block(sealed.seal_block)
+    values = dict(endpoint=case.endpoint, model=case.model, pool=case.pool, ciphertexts=list(sealed.ciphertexts),
+                  enc=sealed.enc, result_public=material.result_public, count=None)
+    values.update(changes)
+    count = len(values["ciphertexts"]) if values["count"] is None else values["count"]
+    block = encode_seal_block(SealBlock(
+        suite=case.suite, key_id=seal.key_id, enc=values["enc"], seal_id=seal.seal_id,
+        result_suite=case.result_suite, result_public_key=values["result_public"], count=count))
+    return _create_body_bytes(endpoint=values["endpoint"], model=values["model"], seal_block=block,
+                              pool=values["pool"], ciphertexts=values["ciphertexts"])
+
+
+# A point of order 8 on Curve25519, little-endian: X25519 maps it to the all-zero result.
+_X25519_ORDER_EIGHT = bytes.fromhex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+
+
+def _refused_bodies(materials: Sequence[_Material]) -> list[dict]:
+    """Creates that are refused before anything is opened: their structure, and result
+    keys that the suite cannot seal to."""
+    x25519, xwing = materials[0], materials[1]
+    if (x25519.case.result_suite, xwing.case.result_suite) != (SUITE_X25519, SUITE_XWING):
+        raise AssertionError("the bodies of the refused creates")
+    body = x25519.sealed.body.decode("ascii")
+    case = x25519.case
+    first = '"' + _b64e(x25519.sealed.ciphertexts[0]) + '"'
+    cts = list(x25519.sealed.ciphertexts)
+    unreduced = bytes([0x01, 0xFD]) + xwing.result_public[2:]  # first coefficient 0xD01 = 3329 = q
+    out = []
+    for variant, material, raw, reason in (
+        ("fields_out_of_order", x25519,
+         _changed(body, f'{{"endpoint":"{case.endpoint}","model":"{case.model}",',
+                  f'{{"model":"{case.model}","endpoint":"{case.endpoint}",'), "create_fields"),
+        ("a_field_name_in_another_case", x25519, _changed(body, '{"endpoint":', '{"Endpoint":'), "create_fields"),
+        ("an_unknown_field", x25519, body[:-1] + ',"extra":1}', "create_fields"),
+        ("a_duplicate_field", x25519, _changed(body, '"model":', '"model":"x","model":'), "duplicate_field"),
+        ("a_mix_of_kinds", x25519, _changed(body, first, '{"custom_id":"a","body":{}}'), "invalid_request"),
+        ("an_escape_in_a_request", x25519, _changed(body, first, first[:1] + "\\u0041" + first[2:]),
+         "invalid_request"),
+        ("white_space_in_the_seal_block", x25519, _changed(body, '"seal":{"v":1,', '"seal":{"v": 1,'),
+         "not_one_spelling"),
+        ("no_requests", x25519, body[:body.index('"requests":[')] + '"requests":[]}', "invalid_request"),
+        ("count_differs_from_the_requests", x25519,
+         _body_with(x25519, ciphertexts=cts[:1] + cts[2:], count=case.count).decode("ascii"), "count_mismatch"),
+        ("result_key_x25519_all_zero", x25519,
+         _body_with(x25519, result_public=bytes(32)).decode("ascii"), "result_key_unusable"),
+        ("result_key_x25519_of_small_order", x25519,
+         _body_with(x25519, result_public=_X25519_ORDER_EIGHT).decode("ascii"), "result_key_unusable"),
+        ("result_key_xwing_mlkem_not_reduced", xwing,
+         _body_with(xwing, result_public=unreduced).decode("ascii"), "result_key_unusable"),
+        ("result_key_xwing_x25519_half_of_small_order", xwing,
+         _body_with(xwing, result_public=xwing.result_public[:1184] + bytes(32)).decode("ascii"),
+         "result_key_unusable"),
+    ):
+        expect = _open_expectation(raw.encode("ascii"), material.owner, _keys_of(material))
+        if expect != {"opens": False, "refused": reason}:
+            raise AssertionError(f"{variant}: {expect}")
+        out.append({"variant": variant, "case": material.case.name, "owner": material.owner,
+                    "body_json": raw, "expect": {"refused": reason}})
+    return out
+
+
 def _sealing_set(materials: Sequence[_Material]) -> dict:
     cases = []
     for material in materials:
         case, sealed, epoch = material.case, material.sealed, material.epoch
         suite = case.suite
-        keys = {epoch.key_id_for(suite): (suite, epoch.private_for(suite))}
+        keys = _keys_of(material)
         requests = []
         for index, ciphertext in enumerate(sealed.ciphertexts):
             nonce = bytes(a ^ b for a, b in zip(material.schedule.base_nonce, index.to_bytes(12, "big")))
             requests.append({"index": index, "plaintext": _request_plaintext(case, index).decode("ascii"),
                              "aad_hex": item_aad(index).hex(), "nonce_hex": nonce.hex(),
                              "ciphertext_b64": _b64e(ciphertext)})
-        create = parse_sealed_create(sealed.body)
         variants = []
-
-        def body_with(**changes: Any) -> bytes:
-            values = dict(endpoint=case.endpoint, model=case.model, pool=case.pool,
-                          ciphertexts=list(sealed.ciphertexts), enc=sealed.enc,
-                          result_public=material.result_public, count=None)
-            values.update(changes)
-            count = len(values["ciphertexts"]) if values["count"] is None else values["count"]
-            block = encode_seal_block(SealBlock(
-                suite=suite, key_id=create.seal.key_id, enc=values["enc"], seal_id=create.seal.seal_id,
-                result_suite=case.result_suite, result_public_key=values["result_public"], count=count))
-            return _create_body_bytes(endpoint=values["endpoint"], model=values["model"], seal_block=block,
-                                      pool=values["pool"], ciphertexts=values["ciphertexts"])
-
         cts = list(sealed.ciphertexts)
         changed_byte = list(cts)
         changed_byte[1] = bytes([changed_byte[1][0] ^ 1]) + changed_byte[1][1:]
@@ -2817,28 +3131,28 @@ def _sealing_set(materials: Sequence[_Material]) -> dict:
         for variant, owner, body in (
             ("another_owner", material.other_owner, sealed.body),
             ("another_endpoint", material.owner,
-             body_with(endpoint="/v1/messages" if case.endpoint != "/v1/messages" else "/v1/chat/completions")),
-            ("another_model", material.owner, body_with(model=case.model + "-instruct")),
-            ("another_count", material.owner, body_with(ciphertexts=cts[:-1])),
-            ("another_result_key", material.owner, body_with(result_public=material.other_result_public)),
+             _body_with(material, endpoint="/v1/messages" if case.endpoint != "/v1/messages"
+                        else "/v1/chat/completions")),
+            ("another_model", material.owner, _body_with(material, model=case.model + "-instruct")),
+            ("another_count", material.owner, _body_with(material, ciphertexts=cts[:-1])),
+            ("another_result_key", material.owner, _body_with(material, result_public=material.other_result_public)),
             ("another_pool", material.owner,
-             body_with(pool=other_pool) if case.pool is not None
-             else body_with(pool={"max_price": "150%", "finish_within": "2d"})),
-            ("another_enc", material.owner, body_with(enc=material.sibling.enc)),
-            ("request_left_out", material.owner, body_with(ciphertexts=cts[:1] + cts[2:])),
-            ("request_left_out_count_kept", material.owner,
-             body_with(ciphertexts=cts[:1] + cts[2:], count=case.count)),
-            ("requests_moved", material.owner, body_with(ciphertexts=[cts[1], cts[0]] + cts[2:])),
-            ("request_repeated", material.owner, body_with(ciphertexts=[cts[0], cts[0]] + cts[2:])),
-            ("request_changed_byte", material.owner, body_with(ciphertexts=changed_byte)),
+             _body_with(material, pool=other_pool) if case.pool is not None
+             else _body_with(material, pool={"max_price": "150%", "finish_within": "2d"})),
+            ("another_enc", material.owner, _body_with(material, enc=material.sibling.enc)),
+            ("request_left_out_count_lowered", material.owner, _body_with(material, ciphertexts=cts[:1] + cts[2:])),
+            ("request_left_out_count_kept_by_a_repeat", material.owner,
+             _body_with(material, ciphertexts=cts[:1] + cts[2:] + cts[-1:])),
+            ("requests_moved", material.owner, _body_with(material, ciphertexts=[cts[1], cts[0]] + cts[2:])),
+            ("request_repeated", material.owner, _body_with(material, ciphertexts=[cts[0], cts[0]] + cts[2:])),
+            ("request_changed_byte", material.owner, _body_with(material, ciphertexts=changed_byte)),
         ):
             expect = _open_expectation(body, owner, keys)
-            if expect.get("opens", True):
-                raise AssertionError(f"{case.name}: {variant} opens")
+            if expect.get("opens", True) or "first_failing_index" not in expect:
+                raise AssertionError(f"{case.name}: {variant}: {expect}")
             variants.append({"variant": variant, "owner": owner, "body_json": body.decode("ascii"),
                              "expect": expect})
-        whole = _open_expectation(sealed.body, material.owner, keys)
-        if whole != {"opens": True}:
+        if _open_expectation(sealed.body, material.owner, keys) != {"opens": True}:
             raise AssertionError(f"{case.name}: the create does not open")
         cases.append({
             "name": case.name,
@@ -2867,14 +3181,73 @@ def _sealing_set(materials: Sequence[_Material]) -> dict:
                   "with canonical(batch-item, i) as additional data. Sender randomness: for X25519 the "
                   "ephemeral key pair is DeriveKeyPair(ikm_e); for X-Wing ikm_e is ML-KEM-768's m (32 bytes) "
                   "followed by the ephemeral X25519 private key (32 bytes). In bodies_that_must_not_open, "
-                  "`owner` is the caller's key hash that the opening instance computes."),
+                  "`owner` is the caller's key hash that the opening instance computes, and the body is read "
+                  "and its header built but a request does not open: `first_failing_index` is the index of "
+                  "`400 sealed_request_invalid`. bodies_that_are_refused are refused before anything is "
+                  "opened, with `400` (their `refused` word is this implementation's name for the rule)."),
         "cases": cases,
+        "bodies_that_are_refused": _refused_bodies(materials),
     }
 
 
 def _batch_doc(sealed: SealedCreate) -> dict:
     return {"batch_id": sealed.batch_id, "header_b64": _b64e(sealed.header), "enc_b64": _b64e(sealed.enc),
             "header_hash_hex": sealed.header_hash.hex()}
+
+
+def _detail_plaintext_cases() -> list[dict]:
+    """The plaintext of a validation error's detail as a JSON parser reads it (count 3)."""
+    count = 3
+    out = []
+    for variant, raw in (
+        ("valid", b'{"index":1,"rule":"duplicate_custom_id","message":"m"}'),
+        ("members_in_another_order", b'{"message":"m","rule":"duplicate_custom_id","index":1}'),
+        ("white_space", b'{ "index" : 1 ,\n "rule" : "duplicate_custom_id" , "message" : "m" }'),
+        ("message_not_ascii", '{"index":1,"rule":"x","message":"café \\"q\\" \\u00e9"}'.encode()),
+        ("index_with_a_fraction", b'{"index":1.0,"rule":"x","message":"m"}'),
+        ("index_with_an_exponent", b'{"index":1e0,"rule":"x","message":"m"}'),
+        ("index_with_a_fraction_and_an_exponent", b'{"index":10e-1,"rule":"x","message":"m"}'),
+        ("index_negative_zero", b'{"index":-0,"rule":"x","message":"m"}'),
+        ("index_not_whole", b'{"index":1.5,"rule":"x","message":"m"}'),
+        ("index_beyond_count", b'{"index":3,"rule":"x","message":"m"}'),
+        ("index_beyond_count_by_its_exponent", b'{"index":1e400,"rule":"x","message":"m"}'),
+        ("index_negative", b'{"index":-1,"rule":"x","message":"m"}'),
+        ("index_a_string", b'{"index":"1","rule":"x","message":"m"}'),
+        ("index_true", b'{"index":true,"rule":"x","message":"m"}'),
+        ("member_given_twice_the_last_counts", b'{"index":2,"rule":"x","message":"m","index":1}'),
+        ("member_given_twice_the_last_is_not_valid", b'{"index":1,"rule":"x","message":"m","index":"1"}'),
+        ("name_in_another_case", b'{"Index":1,"rule":"x","message":"m"}'),
+        ("name_with_an_escape", b'{"\\u0069ndex":1,"rule":"x","message":"m"}'),
+        ("other_members_ignored", b'{"index":1,"rule":"x","message":"m","position":[1,2.5],"extra":{"a":null}}'),
+        ("without_message", b'{"index":1,"rule":"x"}'),
+        ("rule_empty", b'{"index":1,"rule":"","message":"m"}'),
+        ("rule_upper_case", b'{"index":1,"rule":"Duplicate","message":"m"}'),
+        ("rule_with_a_dash", b'{"index":1,"rule":"a-b","message":"m"}'),
+        ("rule_of_64_characters", b'{"index":1,"rule":"' + b"r" * 64 + b'","message":"m"}'),
+        ("rule_of_65_characters", b'{"index":1,"rule":"' + b"r" * 65 + b'","message":"m"}'),
+        ("message_of_4096_bytes", '{"index":1,"rule":"x","message":"'.encode() + "é".encode() * 2048
+         + b'"}'),
+        ("message_of_4097_bytes", '{"index":1,"rule":"x","message":"'.encode() + "é".encode() * 2048
+         + b'm"}'),
+        ("message_null", b'{"index":1,"rule":"x","message":null}'),
+        ("not_an_object", b'[1,"x","m"]'),
+        ("not_utf8", b'{"index":1,"rule":"x","message":"\xff"}'),
+        ("larger_than_8_kib", b'{"index":1,"rule":"x","message":"m","pad":"' + b"p" * 8192 + b'"}'),
+    ):
+        try:
+            parsed = parse_detail_plaintext(raw, count=count)
+        except FormatError:
+            expect: dict[str, Any] = {"shown": False}
+        else:
+            expect = {"shown": True, "index": parsed.index, "rule": parsed.rule, "message": parsed.message}
+        out.append({"variant": variant, "count": count, "plaintext_b64": _b64e(raw), "expect": expect})
+    shown = {entry["variant"] for entry in out if entry["expect"]["shown"]}
+    if shown != {"valid", "members_in_another_order", "white_space", "message_not_ascii", "index_with_a_fraction",
+                 "index_with_an_exponent", "index_with_a_fraction_and_an_exponent", "index_negative_zero",
+                 "member_given_twice_the_last_counts", "name_with_an_escape", "other_members_ignored",
+                 "rule_of_64_characters", "message_of_4096_bytes"}:
+        raise AssertionError(f"detail plaintexts shown: {sorted(shown)}")
+    return out
 
 
 def _receipt_set(materials: Sequence[_Material]) -> dict:
@@ -2923,6 +3296,8 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                 receipt=sign_receipt(material.other_epoch.result_signing_seed, bid, hh))),
             ("handed_on_for_another_id", encode_handed_on_receipt(
                 batch_id=sibling.batch_id, epoch=epoch_id, header_hash_=hh, receipt=receipt)),
+            ("seal_object_without_its_receipt",
+             _changed(handed_on.decode("ascii"), ',"receipt":"' + _b64e(receipt) + '"', "").encode("ascii")),
         ):
             try:
                 check_handed_on_receipt(raw, header=sealed.header, enc=sealed.enc, signing_public_key=public)
@@ -2936,8 +3311,12 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
             raw = make_signed_refusal(seed, batch_id=bid, header_hash_=hh, epoch=epoch_id, reason=reason)
             if check_refusal(raw, header=sealed.header, enc=sealed.enc, signing_public_key=public) != reason:
                 raise AssertionError(reason)
+            answer = encode_refusal_answer(raw)
+            if refusal_from_answer(answer) != raw:
+                raise AssertionError("refusal answer")
             refusals.append({"reason": reason, "message_hex": refusal_message(bid, hh, reason).hex(),
-                             "json": raw.decode("ascii")})
+                             "json": raw.decode("ascii"), "answer_409_json": answer.decode("ascii"),
+                             "job_file_refusal_b64": _b64e(raw)})
         own = refusals[0]["json"].encode("ascii")
         own_sig = base64.b64decode(json.loads(own)["sig"])
         refusal_sig_not = []
@@ -2989,12 +3368,15 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
         "about": ("Ed25519 signatures by the result-signing key of epochs.json's \"epoch\" over the "
                   "canonical inputs of Appendix C; `signing_key` names an epoch of epochs.json. Each case "
                   "that must not verify or be accepted changes one thing; `this_batch` and `another_batch` "
-                  "are two batches of the same requests with two seal ids. A validation error's detail is "
-                  "one single-shot HPKE message to the result key (answers.json gives the case's result "
-                  "key) with the batch-create-error info and empty additional data, signed over the "
-                  "hashes of enc and of the ciphertext; `checked_by` names the batch whose header and enc "
-                  "the client holds."),
+                  "are two batches of the same requests with two seal ids. A signed refusal comes in the body "
+                  "of `409 sealing_key_expired` (answer_409_json), and the sealed job file keeps the base64 "
+                  "of the refusal object's bytes (job_file_refusal_b64). A validation error's detail is one "
+                  "single-shot HPKE message to the result key (answers.json gives the case's result key) with "
+                  "the batch-create-error info and empty additional data, signed over the hashes of enc and "
+                  "of the ciphertext; `checked_by` names the batch whose header and enc the client holds. "
+                  "detail_plaintexts are plaintexts of a detail as a JSON parser reads them."),
         "cases": cases,
+        "detail_plaintexts": _detail_plaintext_cases(),
     }
 
 
@@ -3006,13 +3388,14 @@ def _detail_vectors(material: _Material) -> dict:
     plaintext = encode_detail_plaintext(1, "duplicate_custom_id", message)
     name = f"{case.name}/detail"
 
-    def detail(raw_plaintext: bytes, tag: str, target: SealedCreate = sealed) -> bytes:
-        return _seal_validation_detail(
+    def detail(raw_plaintext: bytes, tag: str, target: SealedCreate = sealed) -> tuple[bytes, dict]:
+        raw, schedule = _seal_validation_detail_and_schedule(
             batch_id=target.batch_id, header_hash_=target.header_hash, result_suite=case.result_suite,
             result_public_key=material.result_public, plaintext=raw_plaintext,
             signing_seed=material.signing_seed, ikm_e=_randomness(f"{name}/{tag}/ikm_e", case.result_suite))
+        return raw, _hpke_doc(base64.b64decode(json.loads(raw)["enc"]), schedule)
 
-    raw = detail(plaintext, "valid")
+    raw, hpke_doc = detail(plaintext, "valid")
     opened = open_validation_detail(raw, header=sealed.header, enc=sealed.enc,
                                     result_private_key=material.result_private, signing_public_key=public)
     if (opened.index, opened.rule, opened.message) != (1, "duplicate_custom_id", message):
@@ -3021,8 +3404,8 @@ def _detail_vectors(material: _Material) -> dict:
     changed = _replace_json_field(raw, "ciphertext", _flip_b64_byte(obj["ciphertext"], 0))
     refused = []
     for variant, candidate, checked_by in (
-        ("same_detail_under_another_batch", raw, "another_batch"),
-        ("changed_byte", changed, "this_batch"),
+        ("same_detail_under_another_batch", (raw, None), "another_batch"),
+        ("changed_byte", (changed, None), "this_batch"),
         ("detail_of_another_batch", detail(plaintext, "sibling", sibling), "this_batch"),
         ("plaintext_without_message", detail(b'{"index":1,"rule":"duplicate_custom_id"}', "no-message"),
          "this_batch"),
@@ -3035,12 +3418,16 @@ def _detail_vectors(material: _Material) -> dict:
          detail(b'{"index":1,"rule":"Duplicate","message":"m"}', "upper-rule"), "this_batch"),
     ):
         target = batches[checked_by]
+        detail_json, detail_hpke = candidate
         try:
-            open_validation_detail(candidate, header=target.header, enc=target.enc,
+            open_validation_detail(detail_json, header=target.header, enc=target.enc,
                                    result_private_key=material.result_private, signing_public_key=public)
         except FormatError as exc:
-            refused.append({"variant": variant, "detail_json": candidate.decode("ascii"),
-                            "checked_by": checked_by, "expect": {"shown": False, "reason": exc.reason}})
+            entry: dict[str, Any] = {"variant": variant, "detail_json": detail_json.decode("ascii"),
+                                     "checked_by": checked_by, "expect": {"shown": False, "reason": exc.reason}}
+            if detail_hpke is not None:
+                entry["hpke"] = detail_hpke
+            refused.append(entry)
             continue
         raise AssertionError(variant)
     return {
@@ -3049,6 +3436,7 @@ def _detail_vectors(material: _Material) -> dict:
         "info_hex": create_error_info(sealed.batch_id, sealed.header_hash).hex(),
         "sender_randomness": _randomness_doc(case.result_suite,
                                              _randomness(f"{name}/valid/ikm_e", case.result_suite)),
+        "hpke": hpke_doc,
         "detail_json": raw.decode("ascii"),
         "signature_message_hex": create_error_message(
             sealed.batch_id, sealed.header_hash, base64.b64decode(obj["enc"]),
@@ -3059,19 +3447,24 @@ def _detail_vectors(material: _Material) -> dict:
 
 def _client_case(material: _Material, variant: str, summaries: Mapping[str, bytes],
                  answers: Mapping[str, bytes], summary_name: str, answer_names: Sequence[str]) -> dict:
+    """One set of answers.json's client_checks, with what the client's checks make of it. Only
+    the variant "valid" may be accepted, and each other is refused by the check it is made for."""
     sealed = material.sealed
+    want = _CLIENT_CHECK_OF_VARIANT[variant]
     try:
         opened = check_finished_answers(summaries[summary_name], [answers[n] for n in answer_names],
-                                        header=sealed.header, enc=sealed.enc,
+                                        header=sealed.header, enc=sealed.enc, epoch=material.epoch_id,
                                         result_private_key=material.result_private,
                                         signing_public_key=material.epoch.result_signing_public)
     except CheckError as exc:
+        if exc.check != want:
+            raise AssertionError(f"{material.case.name}: {variant} refused by check {exc.check}, not {want}")
         expect: dict[str, Any] = {"accepted": False, "check": exc.check, "reason": exc.reason}
         if exc.index is not None:
             expect["index"] = exc.index
     else:
         wanted = [_answer_plaintext(material.case, i)[0] for i in range(material.case.count)]
-        if [o.plaintext for o in opened] != wanted:
+        if want is not None or [o.plaintext for o in opened] != wanted:
             raise AssertionError(f"{material.case.name}: {variant} was accepted")
         expect = {"accepted": True}
     return {"variant": variant, "summary": summary_name, "answers": list(answer_names), "expect": expect}
@@ -3085,7 +3478,7 @@ def _signed_with_run(material: _Material, index: int, run: str) -> SealedAnswer:
     suite = _suite(case.result_suite)
     enc, context, _ = _hpke_sender(suite.kem_id, suite.kdf_id, suite.aead_id, material.result_public, info,
                                    _randomness(f"{case.name}/run-answer/{run}/ikm_e", case.result_suite))
-    ciphertext = context.seal(b"", _answer_plaintext(case, index)[0])
+    ciphertext = context.seal(b"", _decoy_plaintext("answer of another run"))
     message = canonical(LABEL_ANSWER_SIG, field_text(sealed.batch_id), sealed.header_hash, field_u64(index),
                         field_u64(case.count), field_text(run), _sha256(enc), _sha256(ciphertext))
     return SealedAnswer(index, run, enc, ciphertext, ed25519_sign(material.signing_seed, message))
@@ -3095,10 +3488,11 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
     cases = []
     for material in materials:
         case, sealed, sibling = material.case, material.sealed, material.sibling
-        answers = material.answers(sealed)
+        sealed_answers = material.answers(sealed)
+        answers = [answer for answer, _ in sealed_answers]
         runs = material.runs()
         stored = []
-        for answer in answers:
+        for answer, schedule in sealed_answers:
             plaintext = _answer_plaintext(case, answer.index)[0]
             state = _state_artifact(f"{case.name}/state/{answer.index}", material.epoch_id)
             name = f"{case.name}/answer/{sealed.batch_id}/{answer.index}/{answer.run}"
@@ -3111,6 +3505,7 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                                         answer.run).hex(),
                 "sender_randomness": _randomness_doc(case.result_suite,
                                                      _randomness(f"{name}/ikm_e", case.result_suite)),
+                "hpke": _hpke_doc(answer.enc, schedule),
                 "signature_message_hex": answer_message(sealed.batch_id, sealed.header_hash, answer.index,
                                                         case.count, answer.run, answer.enc,
                                                         answer.ciphertext).hex(),
@@ -3126,24 +3521,28 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
             "summary-signed-by-another-key": material.summary(sealed, material.other_epoch.result_signing_seed),
             "summary-changed-after-signing": forged,
             "summary-of-another-batch": material.summary(sibling),
+            "summary-of-another-epoch": material.summary(sealed, epoch=material.other_epoch_id),
             "summary-with-another-count": material.summary(sealed, count=case.count + 1),
         }
         moved = answers[1]
         changed = parse_returned_answer(answers[1].returned())
-        if material.pool:
-            other_run = material.answer(sealed, 2, _POOL_RUNS[0], tag="unkept")
-        else:
-            other_run = _signed_with_run(material, 2, _POOL_RUNS[0])
-        extra_answers = {
-            "answer-1-of-another-batch": material.answer(sibling, 1, runs[1]).returned(),
-            "answer-1-moved-to-index-0": SealedAnswer(0, runs[0], moved.enc, moved.ciphertext,
-                                                      moved.sig).returned(),
-            "answer-2-of-another-run": other_run.returned(),
-            "answer-1-with-a-changed-byte": _replace_json_field(
-                answers[1].returned(), "ciphertext", _flip_b64_byte(changed["ciphertext"], 0)),
-            "answer-1-sealed-to-another-key": material.answer(
-                sealed, 1, runs[1], tag="other-key", result_public=material.other_result_public).returned(),
+        decoys: dict[str, tuple[SealedAnswer, _Schedule | None]] = {
+            "answer-1-of-another-batch": material.answer_and_schedule(
+                sibling, 1, runs[1], tag="decoy", plaintext=_decoy_plaintext("answer of another batch")),
+            "answer-1-moved-to-index-0": (SealedAnswer(0, runs[0], moved.enc, moved.ciphertext, moved.sig), None),
+            "answer-2-of-another-run": (
+                material.answer_and_schedule(sealed, 2, material.unkept_run(2), tag="unkept",
+                                             plaintext=_decoy_plaintext("answer of another run"))
+                if material.pool else (_signed_with_run(material, 2, _RUN_A), None)),
+            "answer-1-sealed-to-another-key": material.answer_and_schedule(
+                sealed, 1, runs[1], tag="other-key", result_public=material.other_result_public,
+                plaintext=_decoy_plaintext("answer sealed to another key")),
         }
+        extra_answers = {name: answer.returned() for name, (answer, _) in decoys.items()}
+        extra_answers["answer-1-with-a-changed-byte"] = _replace_json_field(
+            answers[1].returned(), "ciphertext", _flip_b64_byte(changed["ciphertext"], 0))
+        extra_hpke = {name: _hpke_doc(answer.enc, schedule) for name, (answer, schedule) in decoys.items()
+                      if schedule is not None}
         summaries = dict(extra_summaries, summary=summary)
         table = dict(extra_answers)
         names = []
@@ -3162,6 +3561,7 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                       ("summary_signed_by_another_key", "summary-signed-by-another-key", names),
                       ("summary_changed_after_signing", "summary-changed-after-signing", names),
                       ("summary_of_another_batch", "summary-of-another-batch", names),
+                      ("summary_of_another_epoch", "summary-of-another-epoch", names),
                       ("summary_with_another_count", "summary-with-another-count", names),
                       ("shortened_set", "summary", names[:-1]),
                       ("answer_repeated", "summary", names + names[:1]),
@@ -3171,12 +3571,19 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                       ("changed_byte", "summary", replaced(1, "answer-1-with-a-changed-byte")),
                       ("answer_that_does_not_open", "summary", replaced(1, "answer-1-sealed-to-another-key")),
                   )]
+        if [check["variant"] for check in checks] != list(_CLIENT_CHECK_OF_VARIANT):
+            raise AssertionError("client checks")
+        status = parse_final_summary(summary)["status"]
+        read_response = encode_read_response(batch_id=sealed.batch_id, status=status, summary=summary,
+                                             answers=[answer.returned() for answer in answers])
+        if read_response_parts(read_response) != (summary, [answer.returned() for answer in answers]):
+            raise AssertionError("read response")
         cases.append({
             "name": case.name,
             "kind": parse_header(sealed.header).kind,
             "batch_id": sealed.batch_id, "header_b64": _b64e(sealed.header), "enc_b64": _b64e(sealed.enc),
             "header_hash_hex": sealed.header_hash.hex(), "count": case.count,
-            "signing_key": "epoch",
+            "epoch": material.epoch_id, "signing_key": "epoch",
             "result_key": {"suite": case.result_suite, "seed_hex": material.result_seed.hex(),
                            "private_hex": material.result_private.hex(),
                            "public_b64": _b64e(material.result_public)},
@@ -3184,20 +3591,25 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
             "summary": {"name": final_summary_name(sealed.batch_id), "json": summary.decode("ascii"),
                         "unsigned_json": summary_unsigned_bytes(summary).decode("ascii"),
                         "signature_message_hex": summary_message(sealed.batch_id, summary).hex()},
+            "read_response_json": read_response.decode("ascii"),
             "extra_summaries": {k: v.decode("ascii") for k, v in extra_summaries.items()},
             "extra_answers": {k: v.decode("ascii") for k, v in extra_answers.items()},
+            "extra_answers_hpke": extra_hpke,
             "client_checks": checks,
         })
     return {
         "set": "answers",
         "about": ("Each answer is one single-shot HPKE message to the result key (the suite's DeriveKeyPair "
                   "of seed_hex) with the batch-answer info and empty additional data, signed by epochs.json's "
-                  "\"epoch\". The `state` of a stored answer is a format 3 artifact in its form whose bytes are "
-                  "placeholders. client_checks runs \"What the client checks\" with nothing but the case's "
-                  "header, enc, result key and signing key: `summary` names \"summary\" (summary.json) or an "
-                  "entry of extra_summaries, and `answers` lists, in the order returned, \"answer-<i>\" "
-                  "(answers[i].returned_json) or entries of extra_answers. Each refused case breaks one rule; "
-                  "`check` is the rule's number (1 to 4)."),
+                  "\"epoch\"; `hpke` gives the KEM's output and the key schedule of each. The `state` of a "
+                  "stored answer is a format 3 artifact in its form whose bytes are placeholders. "
+                  "read_response_json is a read of the finished job with the members Appendix C names (a "
+                  "gateway's answer may hold other members of a batch object). client_checks runs \"What the "
+                  "client checks\" with nothing but the case's header, enc, epoch, result key and signing key: "
+                  "`summary` names \"summary\" (summary.json) or an entry of extra_summaries, and `answers` "
+                  "lists, in the order returned, \"answer-<i>\" (answers[i].returned_json) or entries of "
+                  "extra_answers, whose plaintexts are never those of the real answers. Only the variant "
+                  "\"valid\" is accepted; each other breaks one rule and `check` is the rule's number (1 to 4)."),
         "cases": cases,
     }
 
@@ -3240,6 +3652,9 @@ def _deletion_set(materials: Sequence[_Material]) -> dict:
     }
 
 
+_CONSTANT_FIELDS = ("v", "version")
+
+
 def _spelling_variants(raw: bytes, limit: int) -> list[dict]:
     """Each way the one spelling can be broken that applies to this object."""
     members = _member_spans(raw, 0)
@@ -3274,12 +3689,15 @@ def _spelling_variants(raw: bytes, limit: int) -> list[dict]:
             if padded != value[1:-1].decode():
                 variants.append(("base64_not_canonical", raw[:start] + b'"' + padded.encode() + b'"' + raw[end:]))
             break
+    # The first integer that is not a constant (`v`, `version`), so that each
+    # variant breaks the rule for integers and not the field's one value.
     for key, start, end in members:
         value = raw[start:end]
-        if re.fullmatch(rb"[0-9]+", value):
+        if key not in _CONSTANT_FIELDS and re.fullmatch(rb"[0-9]+", value):
+            magnitude = value if value != b"0" else b"1"
             for variant, replacement in (("integer_with_leading_zero", b"0" + value),
                                          ("integer_above_2_53", str(MAX_JSON_INT + 1).encode()),
-                                         ("negative_integer", b"-" + value),
+                                         ("negative_integer", b"-" + magnitude),
                                          ("integer_with_fraction", value + b".0"),
                                          ("integer_with_exponent", value + b"e0")):
                 variants.append((variant, raw[:start] + replacement + raw[end:]))
@@ -3299,15 +3717,16 @@ def _spelling_set(materials: Sequence[_Material]) -> dict:
     answers_doc = _answers_set([managed, pool])
     receipt_doc = _receipt_set([managed])["cases"][0]
     deletion = _deletion_set(materials)["markers"][0]["json"].encode("ascii")
+    lifetime = _lifetime_seconds(pool.case.pool["finish_within"])
     manifest = encode_manifest_v2({
         "v": 2, "batch_id": pool.sealed.batch_id, "kind": "pool", "sealed": True, "owner": pool.owner,
         "endpoint": pool.case.endpoint, "model": pool.case.model, "count": pool.case.count,
-        "created_at": pool.case.created_at, "deadline_bound": pool.case.created_at + 2 * 86400 + 3600,
-        "epoch": pool.epoch_id, "end_bound": pool.case.created_at + 2 * 86400 + 3600 + 86400,
+        "created_at": pool.case.created_at, "deadline_bound": pool.case.created_at + lifetime + 3600,
+        "epoch": pool.epoch_id, "end_bound": pool.case.created_at + lifetime + 3600 + 86400,
         "seal": {"header_hash": pool.sealed.header_hash.hex(), "result_suite": pool.case.result_suite,
                  "result_key": _b64e(pool.result_public)},
         "pool": {"order_id": "ord_" + pool.sealed.batch_id[11:27], "grade": "professional", "limit_bps": 15000,
-                 "lifetime_seconds": 2 * 86400, "on_deadline": "spot", "min_privacy": "confidential",
+                 "lifetime_seconds": lifetime, "on_deadline": "spot", "min_privacy": "confidential",
                  "max_price": "150%", "finish_within": "2d", "instant": False},
     })
     objects = [
@@ -3346,9 +3765,9 @@ def _spelling_set(materials: Sequence[_Material]) -> dict:
         "set": "spelling",
         "about": ("Appendix B's one spelling for every JSON object of Appendix C's table: the valid bytes, "
                   "and variants that a reader refuses. A variant is given in base64 (json_b64) because some "
-                  "are not ASCII or not JSON. A reader also refuses any object longer than its `limit`, "
-                  "before it looks at a byte; the objects without a limit in Appendix C have this module's "
-                  "reading of one (README.md)."),
+                  "are not ASCII or not JSON. The integer variants change the first integer that is not a "
+                  "constant. A reader also refuses any object longer than its `limit`, before it looks at a "
+                  "byte; README.md gives the limits that Appendix C's table leaves out."),
         "objects": out,
     }
 
@@ -3357,13 +3776,12 @@ def build_vector_files() -> dict[str, bytes]:
     """Every generated file of testdata/sealed-batches/, by name."""
     epochs = _epochs()
     materials = [_Material(case, epochs) for case in _CASES]
-    with_answers = [m for m in materials if m.case.answers]
     documents = {
         "epochs.json": _epochs_set(epochs),
         "header-and-id.json": _header_set(materials),
         "sealing.json": _sealing_set(materials),
-        "receipt-refusal-detail.json": _receipt_set(with_answers),
-        "answers.json": _answers_set(with_answers),
+        "receipt-refusal-detail.json": _receipt_set(materials),
+        "answers.json": _answers_set(materials),
         "deletion-marker.json": _deletion_set(materials),
         "spelling.json": _spelling_set(materials),
     }

@@ -1,6 +1,6 @@
 {
  "set": "epochs",
- "about": "Test epochs, made from a seed and a record as step 1 says under \"Epochs\". Every other set seals to and signs with \"epoch\"; \"other-epoch\" is the other key of the cases that must not verify.",
+ "about": "Test epochs, made from a seed and a record as step 1 says under \"Epochs\". Every other set seals to and signs with \"epoch\"; \"other-epoch\" is the other key of the cases that must not verify. An X25519 private key is listed unclamped, as DeriveKeyPair gives it; Go's PrivateKey.Bytes() returns it clamped, and the public key is the same either way.",
  "epochs": {
   "epoch": {
    "seed_hex": "657df28b08998c13f0582d408e4b6f976261b5bebef7207d34aa612b8cd8957a",

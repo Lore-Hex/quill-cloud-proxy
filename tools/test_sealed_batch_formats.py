@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from tools import sealed_batch_formats as sbf
 
@@ -152,8 +153,7 @@ def run_hpke_vector(test: unittest.TestCase, vector: dict) -> None:
     kem, kdf, aead = vector["kem_id"], vector["kdf_id"], vector["aead_id"]
     private, public = sbf._kem_derive_key_pair(kem, bytes.fromhex(vector["ikmR"]))
     test.assertEqual(public.hex(), vector["pkRm"])
-    if kem != 0x0020:  # X25519's private key is listed unclamped and used clamped
-        test.assertEqual(private.hex(), vector["skRm"])
+    test.assertEqual(private.hex(), vector["skRm"])
     info = bytes.fromhex(vector["info"])
     enc, sender, schedule = sbf._hpke_sender(kem, kdf, aead, public, info, bytes.fromhex(vector["ikmE"]))
     test.assertEqual(enc.hex(), vector["enc"])
@@ -251,12 +251,37 @@ class HpkeTests(unittest.TestCase):
         self.assertEqual(len(enc), 32)
 
     def test_public_keys_are_checked_before_use(self) -> None:
+        # A trial encapsulation to each of these keys fails, so each is refused before use.
         _, xwing_public = sbf.derive_key_pair(XWING, bytes(32))
+        _, x25519_public = sbf.derive_key_pair(X25519, bytes(32))
         sbf.check_public_key(XWING, xwing_public)
+        sbf.check_public_key(X25519, x25519_public)
+        p = 2 ** 255 - 19
+        small_order = [bytes(32), (1).to_bytes(32, "little"), (p - 1).to_bytes(32, "little"),
+                       p.to_bytes(32, "little"), (p + 1).to_bytes(32, "little"), sbf._X25519_ORDER_EIGHT,
+                       bytes(31) + b"\x80"]  # 0 with the bit that X25519 ignores
+        for point in small_order:
+            with self.subTest(x25519=point.hex()), self.assertRaises(sbf.FormatError):
+                sbf.check_public_key(X25519, point)
+            with self.subTest(xwing_x25519_half=point.hex()), self.assertRaises(sbf.FormatError):
+                sbf.check_public_key(XWING, xwing_public[:1184] + point)
         for suite, public in ((XWING, xwing_public[:-1]), (XWING, bytes([1, 0xFD]) + xwing_public[2:]),
                               (X25519, bytes(31)), ("unknown-suite", bytes(32))):
             with self.subTest(suite=suite, size=len(public)), self.assertRaises(sbf.FormatError):
                 sbf.check_public_key(suite, public)
+
+    def test_the_trial_matches_an_encapsulation(self) -> None:
+        # Whatever the ephemeral key, an encapsulation to a point of small order fails and
+        # one to any other point succeeds, as the single trial says.
+        for ikm_e in (bytes(32), bytes([7]) * 32, bytes(range(32))):
+            for point, usable in ((sbf._X25519_ORDER_EIGHT, False), (bytes(32), False),
+                                  (sbf.derive_key_pair(X25519, b"usable")[1], True)):
+                with self.subTest(ikm_e=ikm_e[:2].hex(), point=point[:4].hex()):
+                    if usable:
+                        sbf._kem_encap(0x0020, point, ikm_e)
+                    else:
+                        with self.assertRaises(sbf.FormatError):
+                            sbf._kem_encap(0x0020, point, ikm_e)
 
     def test_xwing_and_x25519_agree_with_cryptography(self) -> None:
         hpke = cryptography_hpke()
@@ -450,6 +475,20 @@ class JsonObjectTests(unittest.TestCase):
                         parser(b64(variant["json_b64"]))
             self.assertLessEqual({"white_space", "trailing_new_line", "unknown_field", "duplicate_field",
                                   "missing_field", "fields_reordered", "escaped_character"}, names)
+            # The integer variants change an integer that is not a constant, and the
+            # negative one is not zero: each breaks the rule for integers alone.
+            constants = [c for c in (b'"v":1,', b'"version":3,') if c in entry["valid_json"].encode()]
+            for variant in entry["invalid"]:
+                if variant["variant"].startswith("integer") or variant["variant"] == "negative_integer":
+                    raw = b64(variant["json_b64"])
+                    for constant in constants:
+                        self.assertIn(constant, raw, (entry["object"], variant["variant"]))
+                    if variant["variant"] == "negative_integer":
+                        self.assertRegex(raw, rb'":-[1-9]')
+        integer_objects = {entry["object"] for entry in objects
+                           if any(v["variant"] == "negative_integer" for v in entry["invalid"])}
+        self.assertEqual(integer_objects, {"seal block of a create", "manifest, v 2", "stored answer",
+                                           "answer as returned", "final summary", "deletion marker"})
 
     def test_size_is_checked_before_a_byte(self) -> None:
         limits = {entry["object"]: entry["limit"] for entry in vectors("spelling.json")["objects"]}
@@ -482,9 +521,28 @@ class JsonObjectTests(unittest.TestCase):
         for bad in (marker.replace(b'"v":1', b'"v":2'), marker.replace(b'"by":"owner"', b'"by":"admin"')):
             with self.assertRaises(sbf.FormatError):
                 sbf.parse_deletion_marker(bad)
+        # Every `seal` object of the API's answers holds its receipt.
         api_seal = vectors("receipt-refusal-detail.json")["cases"][0]["api_seal_json"].encode()
-        without = api_seal[:api_seal.index(b',"receipt"')] + b"}"
-        self.assertNotIn("receipt", sbf.parse_api_seal(without))
+        self.assertIn("receipt", sbf.parse_api_seal(api_seal))
+        with self.assertRaises(sbf.FormatError):
+            sbf.parse_api_seal(api_seal[:api_seal.index(b',"receipt"')] + b"}")
+
+    def test_kept_is_in_the_order_of_the_first_index(self) -> None:
+        # Run 9-1 holds 0-1 and run 10-1 holds 2: by name the order would be 10-1, 9-1.
+        [case] = [c for c in vectors("answers.json")["cases"] if c["name"] == "pool-x25519-kept-order"]
+        summary = case["summary"]["json"].encode()
+        kept = sbf.parse_final_summary(summary)["kept"]
+        self.assertEqual(kept, [{"run": "9-1", "items": "0-1"}, {"run": "10-1", "items": "2"}])
+        self.assertNotEqual([e["run"] for e in kept], sorted(e["run"] for e in kept))
+        swapped = summary.replace(b'"kept":[{"run":"9-1","items":"0-1"},{"run":"10-1","items":"2"}]',
+                                  b'"kept":[{"run":"10-1","items":"2"},{"run":"9-1","items":"0-1"}]')
+        self.assertNotEqual(swapped, summary)
+        with self.assertRaises(sbf.FormatError):
+            sbf.parse_final_summary(swapped)
+        for case in vectors("answers.json")["cases"]:
+            kept = sbf.parse_final_summary(case["summary"]["json"].encode()).get("kept", [])
+            firsts = [sbf.parse_kept_items(entry["items"])[0][0] for entry in kept]
+            self.assertEqual(firsts, sorted(firsts))
 
     def test_seal_block_lengths_follow_the_suites(self) -> None:
         raw = vectors("sealing.json")["cases"][0]["seal_block_json"].encode()
@@ -498,28 +556,34 @@ class JsonObjectTests(unittest.TestCase):
                 values.update(change)
                 sbf.encode_seal_block(sbf.SealBlock(**values))
 
-    def test_detail_plaintext(self) -> None:
-        parse = sbf.parse_detail_plaintext
-        self.assertEqual(parse(b'{"message":"m","index":0,"rule":"x","more":[1.5]}', count=1),
-                         sbf.DetailPlaintext(0, "x", "m"))
-        self.assertEqual(parse('{"index":0,"rule":"x","message":"café \\"q\\""}'.encode(), count=1).message,
-                         'café "q"')
-        for name, raw in (("duplicate member", b'{"index":0,"index":0,"rule":"x","message":"m"}'),
-                          ("index beyond count", b'{"index":1,"rule":"x","message":"m"}'),
-                          ("index with a fraction", b'{"index":0.0,"rule":"x","message":"m"}'),
-                          ("index true", b'{"index":true,"rule":"x","message":"m"}'),
-                          ("rule too long", b'{"index":0,"rule":"' + b"x" * 65 + b'","message":"m"}'),
-                          ("rule with a dash", b'{"index":0,"rule":"a-b","message":"m"}'),
-                          ("message not a string", b'{"index":0,"rule":"x","message":null}'),
-                          ("message too long", b'{"index":0,"rule":"x","message":"' + b"m" * 4097 + b'"}'),
-                          ("not an object", b"[]"), ("not UTF-8", b'{"index":0,"rule":"x","message":"\xff"}')):
-            with self.subTest(name=name), self.assertRaises(sbf.FormatError):
-                parse(raw, count=1)
-        long = sbf.encode_detail_plaintext(0, "x", "é" * 3000)
+    def test_detail_plaintexts(self) -> None:
+        cases = vectors("receipt-refusal-detail.json")["detail_plaintexts"]
+        self.assertGreaterEqual(len(cases), 25)
+        for case in cases:
+            with self.subTest(variant=case["variant"]):
+                raw, expect = b64(case["plaintext_b64"]), case["expect"]
+                if expect["shown"]:
+                    self.assertEqual(sbf.parse_detail_plaintext(raw, count=case["count"]),
+                                     sbf.DetailPlaintext(expect["index"], expect["rule"], expect["message"]))
+                else:
+                    with self.assertRaises(sbf.FormatError):
+                        sbf.parse_detail_plaintext(raw, count=case["count"])
+        by_name = {c["variant"]: c["expect"] for c in cases}
+        self.assertEqual(by_name["member_given_twice_the_last_counts"]["index"], 1)
+        self.assertFalse(by_name["name_in_another_case"]["shown"])
+        self.assertTrue(by_name["index_with_an_exponent"]["shown"])
+        self.assertFalse(by_name["index_not_whole"]["shown"])
+
+    def test_detail_plaintext_writer_cuts_to_fit(self) -> None:
+        # Where the cut falls is not fixed; that it falls at a character boundary, to at
+        # most 4096 bytes and an 8 KiB plaintext, is.
+        long = sbf.encode_detail_plaintext(0, "x", "\u00e9" * 3000)
         self.assertLessEqual(len(json.loads(long)["message"].encode()), 4096)
         escaped = sbf.encode_detail_plaintext(0, "x", "\x01" * 4096)
         self.assertLessEqual(len(escaped), 8 * 1024)
-        self.assertEqual(parse(escaped, count=1).rule, "x")
+        self.assertEqual(sbf.parse_detail_plaintext(escaped, count=1).rule, "x")
+        short = sbf.encode_detail_plaintext(2, "duplicate_custom_id", 'a "quoted" text')
+        self.assertEqual(sbf.parse_detail_plaintext(short, count=3).message, 'a "quoted" text')
 
     def test_manifest_v2(self) -> None:
         valid = [o for o in vectors("spelling.json")["objects"] if o["object"] == "manifest, v 2"][0]["valid_json"]
@@ -528,11 +592,16 @@ class JsonObjectTests(unittest.TestCase):
         self.assertEqual(sbf.encode_manifest_v2(manifest), valid.encode())
         value = json.loads(valid)
         for name, change in (("deadline_bound", {"deadline_bound": value["deadline_bound"] + 1}),
-                             ("end_bound", {"end_bound": value["end_bound"] - 1}),
                              ("seal without sealed", {"sealed": False}),
-                             ("kind", {"kind": "managed"})):
+                             ("kind", {"kind": "managed"}),
+                             ("lifetime zero", {"pool": dict(value["pool"], lifetime_seconds=0)})):
             with self.subTest(name=name), self.assertRaises(sbf.FormatError):
                 sbf.encode_manifest_v2(dict(value, **change))
+        # Neither step 2's reader nor the design makes these a reader's rule.
+        for name, change in (("end_bound", {"end_bound": value["end_bound"] - 1}),
+                             ("instant with another finish time", {"pool": dict(value["pool"], instant=True)})):
+            with self.subTest(name=name):
+                self.assertEqual(sbf.parse_manifest_v2(sbf.encode_manifest_v2(dict(value, **change)))["kind"], "pool")
         unsealed = {k: v for k, v in value.items() if k != "seal"}
         unsealed["sealed"] = False
         self.assertFalse(sbf.parse_manifest_v2(sbf.encode_manifest_v2(unsealed))["sealed"])
@@ -555,17 +624,24 @@ class JsonObjectTests(unittest.TestCase):
                 usage=obj["usage"], kept=obj.get("kept"), sig=b64(obj["sig"])), summary)
             self.assertEqual(sbf.summary_unsigned_bytes(summary), case["summary"]["unsigned_json"].encode())
 
-    def test_kept_items(self) -> None:
+    def test_kept_items_and_runs(self) -> None:
         self.assertEqual(sbf.parse_kept_items("0-41,43"), [(0, 41), (43, 43)])
         for bad in ("", "1-1", "2-1", "01", "0,0", "3,1", "0,1", "1-2,3", "-1", "1,", "a"):
             with self.subTest(items=bad), self.assertRaises(sbf.FormatError):
                 sbf.parse_kept_items(bad)
-        runs = sbf.kept_runs_by_index([{"run": "1-1", "items": "0,2"}, {"run": "2-0", "items": "1"}], 3)
-        self.assertEqual(runs, ["1-1", "2-0", "1-1"])
-        for kept in ([{"run": "1-1", "items": "0"}], [{"run": "1-1", "items": "0-2"}, {"run": "2-0", "items": "1"}],
+        runs = sbf.kept_runs_by_index([{"run": "1-1", "items": "0,2"}, {"run": "2-1", "items": "1"}], 3)
+        self.assertEqual(runs, ["1-1", "2-1", "1-1"])
+        for kept in ([{"run": "1-1", "items": "0"}], [{"run": "1-1", "items": "0-2"}, {"run": "2-1", "items": "1"}],
                      [{"run": "1-1", "items": "0-3"}]):
             with self.subTest(kept=kept), self.assertRaises(sbf.FormatError):
                 sbf.kept_runs_by_index(kept, 3)
+        # A run is <generation>-<n>: digits only, no leading zeros, n at least 1.
+        for run in ("0-1", "9-1", "10-1", "1801101300000001-12", "123456789012345678901234-1"):
+            self.assertEqual(sbf._check_run(run, allow_empty=False), run)
+        for run in ("1-0", "01-1", "1-01", "1", "-1", "1-", "1-1-1", "a-1", "1_1", " 1-1", ""):
+            with self.subTest(run=run), self.assertRaises(sbf.FormatError):
+                sbf._check_run(run, allow_empty=False)
+        self.assertEqual(sbf._check_run("", allow_empty=True), "")
 
     def test_object_names(self) -> None:
         managed, pool = "batch_" + "a" * 32, "batch_pool_" + "b" * 32
@@ -602,18 +678,44 @@ class CreateTests(unittest.TestCase):
     def test_bodies_that_must_not_open(self) -> None:
         for case in vectors("sealing.json")["cases"]:
             variants = case["bodies_that_must_not_open"]
-            self.assertGreaterEqual(len(variants), 12)
+            self.assertEqual({v["variant"] for v in variants}, {
+                "another_owner", "another_endpoint", "another_model", "another_count", "another_result_key",
+                "another_pool", "another_enc", "request_left_out_count_lowered",
+                "request_left_out_count_kept_by_a_repeat", "requests_moved", "request_repeated",
+                "request_changed_byte"})
             for variant in variants:
                 with self.subTest(case=case["name"], variant=variant["variant"]):
                     with self.assertRaises(sbf.FormatError) as caught:
                         sbf.open_sealed_create(variant["body_json"].encode(), owner=variant["owner"],
                                                sealing_keys=self.sealing_keys(case))
-                    expect = variant["expect"]
-                    if "first_failing_index" in expect:
-                        self.assertEqual(caught.exception.reason, "sealed_request_invalid")
-                        self.assertEqual(caught.exception.index, expect["first_failing_index"])
-                    else:
-                        self.assertEqual(caught.exception.reason, expect["refused"])
+                    self.assertEqual(caught.exception.reason, "sealed_request_invalid")
+                    self.assertEqual(caught.exception.index, variant["expect"]["first_failing_index"])
+            by_name = {v["variant"]: v["expect"]["first_failing_index"] for v in variants}
+            self.assertEqual(by_name["request_left_out_count_kept_by_a_repeat"], 1)
+            self.assertEqual(by_name["request_repeated"], 1)
+
+    def test_bodies_that_are_refused(self) -> None:
+        document = vectors("sealing.json")
+        cases = {case["name"]: case for case in document["cases"]}
+        refused = document["bodies_that_are_refused"]
+        self.assertEqual({entry["variant"] for entry in refused}, {
+            "fields_out_of_order", "a_field_name_in_another_case", "an_unknown_field", "a_duplicate_field",
+            "a_mix_of_kinds", "an_escape_in_a_request", "white_space_in_the_seal_block", "no_requests",
+            "count_differs_from_the_requests",
+            "result_key_x25519_all_zero",
+            "result_key_x25519_of_small_order",
+            "result_key_xwing_mlkem_not_reduced",
+            "result_key_xwing_x25519_half_of_small_order"})
+        for entry in refused:
+            with self.subTest(variant=entry["variant"]):
+                body = entry["body_json"].encode()
+                with self.assertRaises(sbf.FormatError) as caught:
+                    sbf.parse_sealed_create(body)
+                self.assertEqual(caught.exception.reason, entry["expect"]["refused"])
+                with self.assertRaises(sbf.FormatError) as caught:
+                    sbf.open_sealed_create(body, owner=entry["owner"],
+                                           sealing_keys=self.sealing_keys(cases[entry["case"]]))
+                self.assertEqual(caught.exception.reason, entry["expect"]["refused"])
 
     def test_public_sealing_round_trip(self) -> None:
         for sealing_suite, result_suite in ((X25519, X25519), (XWING, X25519), (X25519, XWING)):
@@ -637,36 +739,39 @@ class CreateTests(unittest.TestCase):
                     sbf.open_sealed_create(sealed.body, owner=owner, sealing_keys={})
                 self.assertEqual(caught.exception.reason, "sealing_key_unknown")
                 answer = sbf.seal_answer(batch_id=sealed.batch_id, header_hash_=sealed.header_hash, index=1,
-                                         count=2, run="7-0", result_suite=result_suite,
+                                         count=2, run="7-1", result_suite=result_suite,
                                          result_public_key=result_public, plaintext=b"answer",
                                          signing_seed=bytes(32))
-                info = sbf.answer_info(sealed.batch_id, sealed.header_hash, 1, 2, "7-0")
+                info = sbf.answer_info(sealed.batch_id, sealed.header_hash, 1, 2, "7-1")
                 self.assertEqual(sbf.hpke_open_single(result_suite, result_private, answer.enc, info,
                                                       answer.ciphertext), b"answer")
 
-    def test_body_refusals(self) -> None:
-        case = vectors("sealing.json")["cases"][0]
-        body = case["create_body_json"]
-        first_request = '"' + case["requests"][0]["ciphertext_b64"] + '"'
-        object_request = body.replace(first_request, '{"custom_id":"a","body":{}}', 1)
-        for name, bad, reason in (
-            ("a mix of kinds", object_request, "invalid_request"),
-            ("fields out of order", body.replace('{"endpoint":"/v1/chat/completions","model":"meta-llama/llama-3.3-70b-instruct",',
-                                                 '{"model":"meta-llama/llama-3.3-70b-instruct","endpoint":"/v1/chat/completions",', 1),
-             "create_fields"),
-            ("an unknown field", body[:-1] + ',"extra":1}', "create_fields"),
-            ("white space in the seal block", body.replace('"seal":{"v":1,', '"seal":{"v": 1,', 1), "not_one_spelling"),
-            ("an escape in a request", body.replace(first_request, first_request[:1] + "\\u0041" + first_request[2:], 1),
-             "invalid_request"),
-            ("a duplicate field", body.replace('"model":', '"model":"x","model":', 1), "duplicate_field"),
-            ("no requests", body[:body.index('"requests":[')] + '"requests":[]}', "invalid_request"),
-        ):
-            with self.subTest(name=name):
-                self.assertNotEqual(bad, body)
-                with self.assertRaises(sbf.FormatError) as caught:
-                    sbf.parse_sealed_create(bad.encode())
-                self.assertEqual(caught.exception.reason, reason)
+    def test_the_stand_in_enclave_checks_the_result_key_itself(self) -> None:
+        # Even with a reader that let an unusable result key through, the enclave's own
+        # check refuses the create before anything is opened.
+        document = vectors("sealing.json")
+        cases = {case["name"]: case for case in document["cases"]}
+        original = sbf.parse_sealed_create
+
+        def lenient(body: bytes):
+            with mock.patch.object(sbf, "_check_result_key", lambda suite, public: None):
+                return original(body)
+
+        unusable = [e for e in document["bodies_that_are_refused"] if e["expect"]["refused"] == "result_key_unusable"]
+        self.assertEqual(len(unusable), 4)
+        for entry in unusable:
+            with self.subTest(variant=entry["variant"]):
+                with mock.patch.object(sbf, "parse_sealed_create", lenient):
+                    lenient(entry["body_json"].encode())
+                    with self.assertRaises(sbf.FormatError) as caught:
+                        sbf.open_sealed_create(entry["body_json"].encode(), owner=entry["owner"],
+                                               sealing_keys=self.sealing_keys(cases[entry["case"]]))
+                self.assertEqual(caught.exception.reason, "result_key_unusable")
+
+    def test_white_space_between_the_create_s_tokens_is_as_today(self) -> None:
+        body = vectors("sealing.json")["cases"][0]["create_body_json"]
         spaced = body.replace('{"endpoint":', '{ "endpoint" : ', 1).replace('],"', '], "', 1)
+        self.assertNotEqual(spaced, body)
         self.assertEqual(sbf.parse_sealed_create(spaced.encode()).requests,
                          sbf.parse_sealed_create(body.encode()).requests)
 
@@ -676,38 +781,144 @@ class CreateTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+# What the client's checks make of each variant of answers.json, fixed here and not
+# read from the vectors or the module: the number of the check that refuses it.
+# Only "valid" is accepted (step 3, "What the client checks").
+EXPECTED_CHECK = {
+    "valid": None,
+    "summary_signed_by_another_key": 1,
+    "summary_changed_after_signing": 1,
+    "summary_of_another_batch": 1,
+    "summary_of_another_epoch": 1,
+    "summary_with_another_count": 1,
+    "shortened_set": 2,
+    "answer_repeated": 2,
+    "answer_of_another_batch": 3,
+    "answer_of_another_index": 3,
+    "answer_of_another_run": 3,
+    "changed_byte": 3,
+    "answer_that_does_not_open": 4,
+}
+
+
+def answer_tables(case: dict) -> tuple[dict, dict]:
+    summaries = dict(case["extra_summaries"], summary=case["summary"]["json"])
+    answers = dict(case["extra_answers"])
+    answers.update({f"answer-{a['index']}": a["returned_json"] for a in case["answers"]})
+    return summaries, answers
+
+
 class ClientCheckTests(unittest.TestCase):
-    def test_finished_answers(self) -> None:
-        public = epoch_public("epoch")
-        seen = set()
-        for case in vectors("answers.json")["cases"]:
-            header, enc = b64(case["header_b64"]), b64(case["enc_b64"])
-            private = bytes.fromhex(case["result_key"]["private_hex"])
+    def check_answers(self, case: dict, summary: bytes, answers: list[bytes]) -> list:
+        return sbf.check_finished_answers(
+            summary, answers, header=b64(case["header_b64"]), enc=b64(case["enc_b64"]), epoch=case["epoch"],
+            result_private_key=bytes.fromhex(case["result_key"]["private_hex"]),
+            signing_public_key=epoch_public(case["signing_key"]))
+
+    def test_finished_answers_against_the_fixed_table(self) -> None:
+        cases = vectors("answers.json")["cases"]
+        self.assertEqual({c["name"] for c in cases}, {
+            "managed-x25519", "managed-xwing", "pool-x25519", "pool-xwing", "managed-xwing-result-x25519",
+            "pool-x25519-kept-order"})
+        for case in cases:
             self.assertEqual(sbf.derive_key_pair(case["result_key"]["suite"],
-                                                 bytes.fromhex(case["result_key"]["seed_hex"]))[0], private)
-            summaries = dict(case["extra_summaries"], summary=case["summary"]["json"])
-            answers = dict(case["extra_answers"])
-            answers.update({f"answer-{a['index']}": a["returned_json"] for a in case["answers"]})
+                                                 bytes.fromhex(case["result_key"]["seed_hex"]))[0],
+                             bytes.fromhex(case["result_key"]["private_hex"]))
+            self.assertEqual([check["variant"] for check in case["client_checks"]], list(EXPECTED_CHECK))
+            summaries, answers = answer_tables(case)
             for check in case["client_checks"]:
-                seen.add(check["variant"])
                 with self.subTest(case=case["name"], variant=check["variant"]):
-                    run = lambda: sbf.check_finished_answers(
-                        summaries[check["summary"]].encode(), [answers[n].encode() for n in check["answers"]],
-                        header=header, enc=enc, result_private_key=private, signing_public_key=public)
-                    expect = check["expect"]
-                    if expect["accepted"]:
-                        opened = run()
+                    want = EXPECTED_CHECK[check["variant"]]
+                    self.assertEqual(check["expect"]["accepted"], want is None)
+                    summary = summaries[check["summary"]].encode()
+                    given = [answers[n].encode() for n in check["answers"]]
+                    if want is None:
+                        opened = self.check_answers(case, summary, given)
                         self.assertEqual([o.plaintext.decode() for o in opened],
                                          [a["plaintext"] for a in case["answers"]])
                         continue
+                    self.assertEqual(check["expect"]["check"], want)
                     with self.assertRaises(sbf.CheckError) as caught:
-                        run()
-                    self.assertEqual((caught.exception.check, caught.exception.reason),
-                                     (expect["check"], expect["reason"]))
-                    self.assertEqual(caught.exception.index, expect.get("index"))
-        self.assertLessEqual({"valid", "answer_of_another_batch", "answer_of_another_index",
-                              "answer_of_another_run", "changed_byte", "shortened_set",
-                              "summary_signed_by_another_key", "answer_that_does_not_open"}, seen)
+                        self.check_answers(case, summary, given)
+                    self.assertEqual(caught.exception.check, want)
+                    self.assertEqual(caught.exception.reason, check["expect"]["reason"])
+                    self.assertEqual(caught.exception.index, check["expect"].get("index"))
+
+    def test_decoys_never_carry_a_real_answer(self) -> None:
+        # A client that took a decoy for the answer it stands in for would open other
+        # bytes than the real ones, wherever the decoy opens.
+        siblings = {c["name"]: c["another_batch"] for c in vectors("receipt-refusal-detail.json")["cases"]}
+        opened_decoys = set()
+        for case in vectors("answers.json")["cases"]:
+            real = {a["index"]: a["plaintext"].encode() for a in case["answers"]}
+            private = bytes.fromhex(case["result_key"]["private_hex"])
+            sibling = siblings[case["name"]]
+            for name, raw in case["extra_answers"].items():
+                answer = sbf.parse_returned_answer(raw.encode())
+                for batch_id, hh in ((case["batch_id"], bytes.fromhex(case["header_hash_hex"])),
+                                     (sibling["batch_id"], bytes.fromhex(sibling["header_hash_hex"]))):
+                    for run in {answer["run"], ""} | {a["run"] for a in case["answers"]}:
+                        for index in range(case["count"]):
+                            info = sbf.answer_info(batch_id, hh, index, case["count"], run)
+                            try:
+                                opened = sbf.hpke_open_single(case["result_key"]["suite"], private,
+                                                              b64(answer["enc"]), info, b64(answer["ciphertext"]))
+                            except sbf.FormatError:
+                                continue
+                            opened_decoys.add((case["name"], name))
+                            with self.subTest(case=case["name"], decoy=name, index=index):
+                                self.assertNotEqual(opened, real[answer["index"]])
+                                if name != "answer-1-moved-to-index-0":
+                                    self.assertNotIn(opened, real.values())
+        # Every decoy that the result key opens was opened above.
+        for case in vectors("answers.json")["cases"]:
+            for name in ("answer-1-of-another-batch", "answer-1-moved-to-index-0", "answer-2-of-another-run"):
+                self.assertIn((case["name"], name), opened_decoys)
+
+    def test_a_read_response_gives_back_the_stored_bytes(self) -> None:
+        for case in vectors("answers.json")["cases"]:
+            with self.subTest(case=case["name"]):
+                response = case["read_response_json"].encode()
+                summary, answers = sbf.read_response_parts(response)
+                self.assertEqual(summary, case["summary"]["json"].encode())
+                self.assertEqual(answers, [a["returned_json"].encode() for a in case["answers"]])
+                opened = self.check_answers(case, summary, answers)
+                self.assertEqual([o.plaintext.decode() for o in opened], [a["plaintext"] for a in case["answers"]])
+                # Written again with white space and another order of members, and with
+                # another member of a batch object: the parts written back are the same.
+                document = json.loads(response)
+                document = {"object": "batch", **{k: document[k] for k in reversed(list(document))}}
+                document["final"] = {k: document["final"][k] for k in sorted(document["final"])}
+                again = json.dumps(document, indent=2).encode()
+                self.assertEqual(sbf.read_response_parts(again), (summary, answers))
+
+    def test_refusal_answers_and_the_job_file(self) -> None:
+        for case in vectors("receipt-refusal-detail.json")["cases"]:
+            this = case["this_batch"]
+            for refusal in case["refusals"]:
+                with self.subTest(case=case["name"], reason=refusal["reason"]):
+                    answer = json.loads(refusal["answer_409_json"])
+                    self.assertEqual(answer, {"error": {"code": "sealing_key_expired",
+                                                        "refusal": json.loads(refusal["json"])}})
+                    raw = sbf.refusal_from_answer(refusal["answer_409_json"].encode())
+                    self.assertEqual(raw, refusal["json"].encode())
+                    self.assertEqual(b64(refusal["job_file_refusal_b64"]), raw)
+                    self.assertEqual(sbf.check_refusal(raw, header=b64(this["header_b64"]), enc=b64(this["enc_b64"]),
+                                                       signing_public_key=epoch_public("epoch")), refusal["reason"])
+            bad = case["refusals"][0]["answer_409_json"].replace("sealing_key_expired", "sealing_key_unknown")
+            with self.assertRaises(sbf.FormatError):
+                sbf.refusal_from_answer(bad.encode())
+
+    def test_handed_on_answers_are_read_after_a_size_check(self) -> None:
+        case = vectors("receipt-refusal-detail.json")["cases"][0]
+        this = case["this_batch"]
+        raw = case["stored_receipt"]["handed_on_json"].encode()
+        padded = raw[:-1] + b"," + b'"x":"' + b"p" * (4096 - len(raw)) + b'"}'
+        self.assertGreater(len(padded), 4096)
+        with self.assertRaises(sbf.FormatError) as caught:
+            sbf.check_handed_on_receipt(padded, header=b64(this["header_b64"]), enc=b64(this["enc_b64"]),
+                                        signing_public_key=epoch_public("epoch"))
+        self.assertEqual(caught.exception.reason, "too_large")
 
     def test_receipts_refusals_and_details(self) -> None:
         keys = {name: epoch_public(name) for name in ("epoch", "other-epoch")}
@@ -813,22 +1024,101 @@ class VectorFileTests(unittest.TestCase):
             self.assertEqual([n for n in names if word in n.lower()], [], word)
 
 
-class RandomnessEntryTests(unittest.TestCase):
-    FIXING = {"ikm_e", "eseed", "seal_id", "m", "randomness"}
+class HpkeValueTests(unittest.TestCase):
+    """The KEM's output and the key schedule that the vectors carry for each sealed
+    message, recomputed from the recipient's side."""
 
-    def test_public_functions_take_no_randomness(self) -> None:
-        # Data classes such as Header carry a seal id because the header holds
-        # one; no public function lets a caller choose what it seals with.
+    def schedule(self, suite: str, private: bytes, enc: bytes, info: bytes):
+        s = sbf.SUITES[suite]
+        return sbf._hpke_recipient(s.kem_id, s.kdf_id, s.aead_id, private, enc, info)[1]
+
+    def assert_values(self, values: dict, schedule) -> None:
+        self.assertEqual(values["shared_secret_hex"], schedule.shared_secret.hex())
+        self.assertEqual(values["key_hex"], schedule.key.hex())
+        self.assertEqual(values["base_nonce_hex"], schedule.base_nonce.hex())
+        self.assertEqual(values["exporter_secret_hex"], schedule.exporter_secret.hex())
+
+    def test_creates(self) -> None:
+        for case in vectors("sealing.json")["cases"]:
+            with self.subTest(case=case["name"]):
+                recipient = case["recipient"]
+                schedule = self.schedule(recipient["suite"], bytes.fromhex(recipient["private_hex"]),
+                                         b64(case["enc_b64"]), bytes.fromhex(case["info_hex"]))
+                self.assert_values(case["key_schedule"], schedule)
+
+    def test_answers_and_details(self) -> None:
+        details = {c["name"]: c for c in vectors("receipt-refusal-detail.json")["cases"]}
+        count = 0
+        for case in vectors("answers.json")["cases"]:
+            suite = case["result_key"]["suite"]
+            private = bytes.fromhex(case["result_key"]["private_hex"])
+            hh = bytes.fromhex(case["header_hash_hex"])
+            for answer in case["answers"]:
+                with self.subTest(case=case["name"], answer=answer["index"]):
+                    stored = sbf.parse_stored_answer(answer["stored_json"].encode())
+                    self.assertEqual(answer["hpke"]["enc_b64"], stored["enc"])
+                    self.assert_values(answer["hpke"], self.schedule(
+                        suite, private, b64(stored["enc"]), bytes.fromhex(answer["info_hex"])))
+                    count += 1
+            for name, values in case["extra_answers_hpke"].items():
+                decoy = sbf.parse_returned_answer(case["extra_answers"][name].encode())
+                self.assertEqual(values["enc_b64"], decoy["enc"])
+                count += 1
+            detail = details[case["name"]]["validation_detail"]
+            obj = sbf.parse_sealed_detail(detail["detail_json"].encode())
+            self.assertEqual(detail["hpke"]["enc_b64"], obj["enc"])
+            self.assert_values(detail["hpke"], self.schedule(suite, private, b64(obj["enc"]),
+                                                             bytes.fromhex(detail["info_hex"])))
+            self.assertEqual(sbf.create_error_info(case["batch_id"], hh).hex(), detail["info_hex"])
+            count += 1
+            for entry in detail["details_that_must_not_be_shown"]:
+                if "hpke" in entry:
+                    self.assertEqual(entry["hpke"]["enc_b64"], json.loads(entry["detail_json"])["enc"])
+                    count += 1
+        self.assertGreater(count, 60)
+
+
+class RandomnessEntryTests(unittest.TestCase):
+    FIXING = {"ikm_e", "eseed", "m", "randomness", "schedule", "shared_secret", "key", "base_nonce"}
+
+    def test_public_functions_and_constructors_take_no_randomness(self) -> None:
+        # No public function or public class's constructor lets a caller choose what a
+        # message is sealed with. (Header and SealBlock carry a seal id because the
+        # header holds one; no public function seals with a given header.)
         functions = [name for name in sbf.__all__ if inspect.isfunction(getattr(sbf, name))]
+        classes = [name for name in sbf.__all__ if inspect.isclass(getattr(sbf, name))
+                   and not issubclass(getattr(sbf, name), BaseException)]
         for name in ("seal_create", "seal_answer", "seal_validation_detail", "hpke_sender",
                      "hpke_seal_single", "mlkem768_encapsulate", "xwing_encapsulate", "generate_key_pair"):
             self.assertIn(name, functions)
         for name in functions:
-            with self.subTest(name=name):
-                self.assertEqual(set(inspect.signature(getattr(sbf, name)).parameters) & self.FIXING, set())
+            with self.subTest(function=name):
+                parameters = set(inspect.signature(getattr(sbf, name)).parameters)
+                self.assertEqual(parameters & (self.FIXING | {"seal_id"}), set())
+        self.assertGreaterEqual(len(classes), 10)
+        for name in classes:
+            with self.subTest(constructor=name):
+                parameters = set(inspect.signature(getattr(sbf, name)).parameters)
+                self.assertEqual(parameters & self.FIXING, set())
         for method in ("seal", "open", "export"):
-            parameters = set(inspect.signature(getattr(sbf.HpkeContext, method)).parameters)
+            parameters = set(inspect.signature(getattr(sbf._HpkeContext, method)).parameters)
             self.assertEqual(parameters & self.FIXING, set())
+
+    def test_an_hpke_context_is_made_only_by_the_functions_that_set_one_up(self) -> None:
+        self.assertNotIn("HpkeContext", sbf.__all__)
+        self.assertFalse(hasattr(sbf, "HpkeContext"))
+        _, _, public = sbf.generate_key_pair(X25519)
+        _, context = sbf.hpke_sender(X25519, public, b"info")
+        self.assertIs(type(context), sbf._HpkeContext)
+
+    def test_the_cryptography_floor(self) -> None:
+        self.assertEqual(sbf.CRYPTOGRAPHY_FLOOR, (42, 0))
+        for version in ("42.0.0", "50.0.2", "100.1"):
+            sbf._require_cryptography(version)
+        for version in ("41.0.7", "3.4.8", "unknown"):
+            with self.subTest(version=version), self.assertRaises(ImportError) as caught:
+                sbf._require_cryptography(version)
+            self.assertIn("cryptography 42.0 or later", str(caught.exception))
 
     def test_the_entries_that_fix_randomness_are_private(self) -> None:
         for name in ("_seal_create", "_seal_answer", "_seal_validation_detail", "_hpke_sender",

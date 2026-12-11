@@ -7,9 +7,10 @@ reproduce them, and the SDKs of step 4 run them
 (`docs/design/sealed-batches-step-4.md`, "Test vectors").
 
 They were first written by a second implementation made from the design
-documents alone, `tools/sealed_batch_formats.py`, not from the gateway's
-code. Every JSON file at the top of this directory is generated from fixed
-seeds and fixed randomness:
+documents, `tools/sealed_batch_formats.py`, not from the gateway's code;
+where the documents left room, the section "Decisions" below says what was
+decided. Every JSON file at the top of this directory is generated from
+fixed seeds and fixed randomness:
 
     python3 tools/sealed_batch_formats.py generate   # rewrite the files
     python3 tools/sealed_batch_formats.py check      # exit 1 if one differs
@@ -17,13 +18,16 @@ seeds and fixed randomness:
 
 The test regenerates every file and fails on any difference, and on a JSON
 file here that the generator does not make. Do not edit a generated file by
-hand: change the generator and regenerate.
+hand: change the generator and regenerate. The test does not take what the
+client's checks should conclude from the files: it holds its own table of
+which check refuses each case of `answers.json`, and the generator refuses
+to write a case that its own client accepts when it should not.
 
-Beyond their own tests, the vectors were checked once, outside this
-repository's CI, with Go 1.26.12's standard library: `crypto/hpke` derived
-the same key pairs, opened every sealed request, answer and validation
-detail, and `crypto/ed25519` verified every signature (and refused the ones
-that must not verify).
+Beyond their own tests, the vectors were checked outside this repository's
+CI with Go 1.26.12's standard library: `crypto/hpke` derived the same key
+pairs, opened every sealed request, answer and validation detail, and
+`crypto/ed25519` verified every signature (and refused the ones that must
+not verify).
 
 ## Conventions
 
@@ -40,10 +44,12 @@ that must not verify).
   Their derivation agrees with step 1's own vectors
   (`enclave-go/internal/custody/testdata/vectors.json`), which the tests
   check.
-- Private keys: X25519's is the 32 bytes that `DeriveKeyPair` gives
-  (RFC 9180, 7.1.3), unclamped, as RFC 9180's vectors list them; X-Wing's is
-  its 32-byte private key, as Go 1.26's `crypto/hpke` takes it
-  (`NewPrivateKey`) and as draft-ietf-hpke-pq's vectors list it.
+- Private keys: X25519's is listed **unclamped**, the 32 bytes that
+  `DeriveKeyPair` gives (RFC 9180, 7.1.3), as RFC 9180's vectors list them.
+  Go's `PrivateKey.Bytes()` returns it clamped; the public key is the same
+  either way. X-Wing's is its 32-byte private key, as Go 1.26's
+  `crypto/hpke` takes it (`NewPrivateKey`) and as draft-ietf-hpke-pq's
+  vectors list it.
 - A result key is `DeriveKeyPair(seed_hex)` of its suite, the form of the
   sealed job file's `private_seed` (step 4).
 - Sender randomness (`sender_randomness`) is given in the convention of the
@@ -55,24 +61,37 @@ that must not verify).
   an internal entry point; in `tools/sealed_batch_formats.py` those entry
   points are the private functions `_seal_create`, `_seal_answer`,
   `_seal_validation_detail` and `_hpke_sender`.
+- Every sealed message carries the KEM's output and the key schedule that
+  sealed it, for an SDK that composes RFC 9180's key schedule itself: the
+  create's `key_schedule` (with `enc_b64` beside it), and an `hpke` object
+  (`enc_b64`, `shared_secret_hex`, `key_hex`, `base_nonce_hex`,
+  `exporter_secret_hex`) with each answer, each freshly sealed decoy answer
+  (`extra_answers_hpke`) and each validation detail. `info` is what
+  Appendix C makes it: the header for the create, the labelled structures
+  for answers and details. An SDK carries its own key schedule, so a
+  library's limit on the length of `info` does not apply.
 - Plaintexts of requests and answers are illustrative JSON. Appendix C fixes
   that a request's plaintext is the item of today's create and an answer's
-  is today's result object, not their content.
+  is today's result object, not their content. A decoy answer (one that a
+  client must refuse) never carries a real answer's plaintext.
 - The `state` of a stored answer is a format 3 artifact in its form
   (Appendix B) whose bytes are placeholders: it does not open, because the
   state's plaintext and its wrap are step 2's formats, not Appendix C's.
+- Where a vector names a reason for a refusal (`refused`, `reason`), the
+  word is this implementation's name for the rule that refused; another
+  implementation refuses at the same point under its own name.
 
 ## The sets
 
 | File | Set (step 4's table) | Holds |
 | --- | --- | --- |
 | `epochs.json` | | The two test epochs: seed, record, its canonical bytes, the derived key pairs and key ids, the result-signing key |
-| `header-and-id.json` | Header and id | For five cases (managed and Pool, both suites, and one with the sealing suite and the result suite different): the inputs, the `pool` block, the header bytes, header hash, `enc` and batch id; and header inputs that must be refused |
-| `sealing.json` | Sealing | The recipient key pair, the sender randomness, the key schedule, each request's plaintext, additional data, nonce and ciphertext, the `seal` block and the whole create body; and twelve bodies per case that must not open (another owner, endpoint, model, count, result key, `pool` block, `enc`; a request left out, moved, repeated or changed), each with the index that fails first or the reason the body is refused |
-| `receipt-refusal-detail.json` | Receipt, refusal, detail | The receipt and ones that must not verify (another id, another header, another key, a refusal's signature); the `seal` object of the reply; the stored receipt at `accepted/<id>.json` as an instance without the epoch hands it on, and handed-on answers that must not be accepted; a signed refusal for each reason, and refusals that must not verify or be accepted; a validation error's sealed detail with its plaintext, and details that must not be shown (the same detail under another batch, a changed byte, another batch's detail, plaintexts that break a rule of the plaintext) |
-| `answers.json` | Answers | The result key pair, the stored answers (with their names, infos, signature inputs and the answers as returned), the final summary, and `client_checks`: the valid set, and for each rule of "What the client checks" sets that break only that rule (a summary signed by another key, changed after signing, of another batch, with another count; a shortened set, a repeated answer; an answer of another batch, of another index, of another run, with a changed byte; an answer that does not open). `check` is the rule's number |
+| `header-and-id.json` | Header and id | For six cases (managed and Pool, both suites, one with the sealing suite and the result suite different, and a Pool case whose runs' names sort in another order than their first items): the inputs, the `pool` block, the header bytes, header hash, `enc` and batch id; and header inputs that must be refused |
+| `sealing.json` | Sealing | The recipient key pair, the sender randomness, the key schedule, each request's plaintext, additional data, nonce and ciphertext, the `seal` block and the whole create body; twelve bodies per case that are read but must not open (another owner, endpoint, model, count, result key, `pool` block, `enc`; a request left out with the count lowered, a request left out with the count kept by repeating another, requests moved, a request repeated, a byte changed), each with the index that fails first; and `bodies_that_are_refused`, creates refused before anything is opened (fields out of order, a field name in another case, an unknown or a duplicate field, a mix of kinds in `requests`, an escape in a request, white space in the `seal` block, no requests, a count that differs from the requests, and result keys that the suite cannot seal to) |
+| `receipt-refusal-detail.json` | Receipt, refusal, detail | The receipt and ones that must not verify (another id, another header, another key, a refusal's signature); the `seal` object of the reply; the stored receipt at `accepted/<id>.json` as an instance without the epoch hands it on, and handed-on answers that must not be accepted; a signed refusal for each reason, with the body of its `409` and the job file's `refusal`, and refusals that must not verify or be accepted; a validation error's sealed detail with its plaintext, and details that must not be shown (the same detail under another batch, a changed byte, another batch's detail, plaintexts that break a rule); and `detail_plaintexts`, plaintexts of a detail as a JSON parser reads them |
+| `answers.json` | Answers | The result key pair, the stored answers (with their names, infos, key schedules, signature inputs and the answers as returned), the final summary, a whole read of the finished job (`read_response_json`), and `client_checks`: the valid set, and for each rule of "What the client checks" sets that break only that rule (a summary signed by another key, changed after signing, of another batch, of another epoch, with another count; a shortened set, a repeated answer; an answer of another batch, of another index, of another run, with a changed byte; an answer that does not open). `check` is the rule's number |
 | `deletion-marker.json` | (step 3) | Markers by `owner` and by `age`, one with an owner of 64 zeros, and markers that do not count (under another name, a malformed id, another `by`, `at` 0) |
-| `spelling.json` | (Appendix B) | For each JSON object of Appendix C's table, its valid bytes and the variants a reader refuses: white space, a trailing new line, an unknown, duplicate or missing field, fields out of order, upper-case hex, base64 without its padding or not canonical, an integer with a leading zero, above 2^53, negative or with a fraction or exponent, an escape, a byte that is not ASCII |
+| `spelling.json` | (Appendix B) | For each JSON object of Appendix C's table, its valid bytes and the variants a reader refuses: white space, a trailing new line, an unknown, duplicate or missing field, fields out of order, upper-case hex, base64 without its padding or not canonical, an integer with a leading zero, above 2^53, negative or with a fraction or exponent (on the first integer that is not a constant), an escape, a byte that is not ASCII |
 | `primitives/hpke-rfc9180.json` | | Published: RFC 9180's vector for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, in the accumulated form of Go 1.26.12's `src/crypto/hpke/testdata/rfc9180.json`, with the accumulation written out |
 | `primitives/hpke-pq.json` | | Published: draft-ietf-hpke-pq's vectors for ML-KEM-768 (KEM 0x0041) and for MLKEM768-X25519, that is X-Wing (KEM 0x647a), with HKDF-SHA256, as Go 1.26.12 carries them in `src/crypto/hpke/testdata/hpke-pq.json` |
 | `primitives/mlkem768-accumulated.json` | | Published: C2SP CCTV's accumulated vectors for ML-KEM-768 (100 and 10,000 iterations), with the values Go 1.26.12 checks in `src/crypto/mlkem/mlkem_test.go` |
@@ -80,10 +99,12 @@ that must not verify).
 The files in `primitives/` are transcribed, not generated. The installed
 `cryptography` has ML-KEM-768, but only with its own randomness, so
 `tools/sealed_batch_formats.py` carries ML-KEM-768 (FIPS 203) in pure
-Python for sealing with given randomness. It passes these three files (the
-10,000 iterations were run once by hand; the tests run 100), and the tests
-also check it against `cryptography`'s ML-KEM-768 and X-Wing where the
-installed version has them.
+Python for sealing with given randomness, for vectors and tests only (it is
+not constant time). It passes these three files (the 10,000 iterations were
+run once by hand; the tests run 100), and the tests also check it against
+`cryptography`'s ML-KEM-768 and X-Wing where the installed version has
+them. The module needs `cryptography` 42.0 or later and says so by name
+when it finds an older one.
 
 ## Left for later
 
@@ -95,111 +116,94 @@ tool command prints) and **"Tool"** (input and output files for
 `create --dry-run`, `results` and `verify`) are not here yet. They belong to
 step 4 and will be added to this directory by the same generator.
 
-## Readings
+## Decisions
 
-Where Appendices A, B or C leave room, or seem to say two things, the
-vectors take the reading below. Each is the generator's choice, to be
-confirmed or corrected in the design.
+Where Appendices A, B or C left room, the design's owner decided as follows;
+the vectors follow these decisions, and the design documents are to state
+them.
 
-1. **Objects without a limit.** Appendix C's table gives no limit for the
-   `seal` object in the API's answers, for the signed refusal, and for an
-   answer as returned, while Appendix B says: "A reader accepts that
-   spelling and nothing else, and checks the size before it looks at a
-   byte." Reading: 4 KiB for the `seal` object and the signed refusal, and
-   the stored answer's 256 MiB for an answer as returned.
-2. **An empty `run`.** Appendix B: "A text is never empty." Appendix C, stored
-   answer: "`run` (empty for a managed job)". Reading: `run` is the one text
-   that may be empty, and it is empty exactly for a managed job (an id that
-   starts with `batch_`).
-3. **A well-formed run name.** Step 3, "Reading": "the run that the summary's
-   `kept` names for that index, which has to be a well-formed run name".
-   The form is not given in these documents; `batch-api.md` says "a run is
-   named `<generation of the write that took the job>-<number>`". Reading:
-   1 to 19 decimal digits without a leading zero, `-`, then 1 to 19 decimal
-   digits without a leading zero (or `0`).
-4. **The form of `kept`.** Step 3: "`kept` is present for a Pool job and
-   says, in the form the record keeps it, which run's answer counts for each
-   item", with the example `"items":"0-41,43"`. The record's form is not in
-   these documents. Reading: `items` is a comma-separated list of `a` or
-   `a-b` (a < b), in decimal without leading zeros, ascending, neither
-   overlapping nor adjacent (`0-1,3`, not `0,1,3`); a run is named once; a
-   client requires every index from 0 to `count` minus 1 to be named
-   exactly once; and `kept` is present exactly when the batch id starts
-   with `batch_pool_`.
-5. **The plaintext of a validation error's detail.** Appendix C: "not in one
-   spelling: JSON in UTF-8 as any JSON parser reads it. ... A client refuses
-   a detail that lacks one of the three or has one of another type, and
-   ignores any other member." Parsers differ on a duplicate member. Reading:
-   a duplicate member is refused; `index` is a JSON integer without a
-   fraction or an exponent; `message` is measured in the UTF-8 bytes of the
-   decoded string; a `rule` outside its characters is refused.
-6. **"Cut to fit".** Limits table: "Plaintext of a validation error's detail
-   | 8 KiB; its `message` at most 4096 bytes, cut to fit". JSON escapes can
-   make a 4096-byte message longer than 8 KiB once encoded. Reading: the
-   writer cuts `message` at a character boundary to 4096 UTF-8 bytes, and
-   further, a character at a time, until the encoded plaintext fits 8 KiB.
-7. **The spelling of a create.** Step 3: "`seal` has exactly the fields
-   shown, in that order", Appendix C's table lists the `seal` block with "one
-   spelling", and "The order of the top-level fields is fixed as today".
-   Reading: the `seal` block's own bytes are in its one spelling and at most
-   4 KiB wherever it sits in the body; each element of `requests` is a JSON
-   string without escapes; white space between the create's other tokens is
-   as today's. A text of the header (endpoint, model, Pool terms) is the
-   decoded JSON string ("A text in the header is as the create has it").
-8. **The Pool terms in the header.** Appendix C: "each exactly as the create
-   sends it, the defaults written out". Reading: the create's texts as sent
+1. **Limits that Appendix C's table leaves out.** The `seal` object in the
+   API's answers and the signed refusal: 4 KiB each. An answer as returned:
+   the stored answer's 256 MiB. A reader checks the size before it looks at
+   a byte. The answers that carry such an object are read the same way: a
+   handed-on receipt (`{"id":..,"sealed":true,"seal":{..}}`) and the body of
+   `409 sealing_key_expired`, 4 KiB each.
+2. **An empty `run`.** `run` is empty exactly when the batch id is
+   `batch_<32 hex>` (managed); it is the one text that may be empty.
+3. **A run's name.** `<generation>-<n>`: decimal digits only, no leading
+   zeros, `n` at least 1 (`9-1`, `1801101300000001-12`; not `1-0`, `01-1`).
+   No length is fixed beyond the size of the object that holds it.
+4. **`kept`.** Present exactly for a Pool batch id (`batch_pool_`). Its
+   entries are in the record's order: by the first index each entry names,
+   ascending; a reader refuses any other order. Each run is named once.
+   `items` is a comma-separated list of `a` or `a-b` (a < b), in decimal
+   without leading zeros, ascending, neither overlapping nor adjacent
+   (`0-1,3`, not `0,1,3`). A client requires every index from 0 to `count`
+   minus 1 to be named exactly once.
+5. **The plaintext of a validation error's detail.** JSON in UTF-8 as a
+   JSON parser reads it. Member names are compared exactly, after JSON's
+   escapes are read (`Index` is not `index`; `index` is). Of a member
+   given twice, the last counts. Any other member is ignored. `index` is
+   judged by its value: a JSON number whose exact value is a whole number
+   from 0 to `count` minus 1 (`1.0`, `1e0` and `10e-1` are 1; `1.5` is not
+   whole; `true` and `"1"` are not numbers). `rule` is 1 to 64 of `a`-`z`,
+   `0`-`9` and `_`. `message` is a string of at most 4096 bytes in UTF-8. A
+   plaintext over 8 KiB is refused. `detail_plaintexts` has a case for each
+   of these.
+6. **"Cut to fit".** The enclave cuts `message` at a character boundary to
+   at most 4096 bytes and to a plaintext of at most 8 KiB. Where the cut
+   falls is not fixed, and no vector depends on it.
+7. **The spelling of a create.** The `seal` block's own bytes are in its one
+   spelling and at most 4 KiB wherever it sits in the body; each element of
+   `requests` is a JSON string without escapes; the top-level fields are
+   `endpoint`, `model`, `seal`, `pool` if there is one, `requests`, in that
+   order, with exactly those names, no other field and no field twice;
+   white space between the create's tokens is as today's. A text of the
+   header (endpoint, model, Pool terms) is the decoded JSON string.
+8. **The Pool terms in the header.** The create's texts as sent
    (`finish_within` `instant` stays `instant`, although the manifest keeps
    `60s`), with `on_deadline` `spot` and `min_privacy` `confidential` when the
-   create leaves them out (`batch-api.md`'s defaults).
-9. **X-Wing's `DeriveKeyPair`.** Step 4: "the key pair is what the suite's
-   `DeriveKeyPair` makes of them (RFC 9180, section 7.1.3 for X25519; the
-   X-Wing suite's own derivation for X-Wing), the way step 1 derives an
-   epoch's key pairs." Reading: Go 1.26 `crypto/hpke`'s
-   `MLKEM768X25519().DeriveKeyPair`, which is draft-ietf-hpke-pq's: SHAKE256
-   `LabeledDerive` with the suite id `KEM` 0x647a and the label
+   create leaves them out.
+9. **X-Wing's `DeriveKeyPair`.** draft-ietf-hpke-pq's `DeriveKeyPair` as
+   Go 1.26 implements it (`crypto/hpke`'s `MLKEM768X25519().DeriveKeyPair`):
+   SHAKE256 `LabeledDerive` with the suite id `KEM` 0x647a and the label
    `DeriveKeyPair` to 32 bytes, then X-Wing's expansion of that private key.
    It is what step 1 uses (its vectors agree), and not the X-Wing draft's
-   own `SHAKE256(ikm, 32)`.
-10. **The owner.** Step 3: "the owner (the SHA-256 of the API key, in
-    lower-case hex, as the gateway computes it)". The computation is not
-    given. Reading: SHA-256 over the bytes of the API key exactly as the
-    caller sends it (`api_key_preimage`).
-11. **The `seal` object's receipt.** Appendix C: "`receipt` base64 of 64
-    bytes wherever the answering instance wrote or checked the job with the
-    epoch ... or hands a stored receipt on". Reading: the field is optional
-    in the object's one spelling; a client requires it where it relies on
-    it.
-12. **The summary's integers.** Appendix C: "`count`, `completed`, `failed`,
-    `created_at`, `finalized_at`, `ended_at` integers (`ended_at` not later
-    than `finalized_at`)". Reading: integers of Appendix B's range, and no
-    other relation is checked by a reader (not `completed` plus `failed`
-    equal to `count`); the client checks `count` against its header. The
-    summary's `epoch` is not among the client's checks ("its `batch_id` and
-    `header_hash` are the client's own; its `count` is the header's"), and
-    the reference client does not compare it: the signing key ties it.
-13. **The order of the answers.** "There is exactly one answer for every
-    index from 0 to `count` minus 1." Reading: the client checks the set,
-    not the order in which the answers come.
+   own `SHAKE256(ikm, 32)`. The draft's revision is the one whose vectors
+   Go 1.26.12 carries in `testdata/hpke-pq.json`; Go's tree does not record
+   its number.
+10. **The owner.** Step 2's owner: the SHA-256, in lower-case hex, of the
+    API key as the gateway's `lookupHash` takes it, that is the bearer value
+    after `Bearer ` in `Authorization`, or the trimmed `x-api-key`. The
+    vectors give that value as `api_key_preimage`.
+11. **The `seal` object's receipt.** `receipt` is required in every `seal`
+    object of the API's answers.
+12. **The summary in the client's check 1.** The client compares the
+    summary's `batch_id`, `header_hash`, `epoch` (the epoch id of its job
+    file) and `count` with its own, then verifies its signature. No other
+    relation between the summary's integers is a reader's rule beyond
+    `ended_at` not later than `finalized_at`.
+13. **The order of the answers.** The client checks the set of answers,
+    one for every index, not the order in which they come.
 14. **The summary inside a read.** The read answers
-    `"final":{<the summary, with its signature>}`, and the signature covers
-    "the SHA-256 of the summary's stored bytes without the `sig` field".
-    Reading: since the summary has one spelling, a client that parses
-    `final` gets the stored bytes back by writing the object in that
-    spelling, and hashes those.
-15. **The manifest's `end_bound`.** Step 3: "`end_bound` is the job's hard
-    end. It is in every schema 2 manifest." Reading: a reader refuses a
-    manifest whose `end_bound` is not the hard end's table (`created_at` +
-    86400 + 3600 for a managed job, `deadline_bound` + 86400 for a Pool
-    job), as Appendix B refuses another `deadline_bound`, and one whose
-    `instant` is true with another `finish_within` than `60s` or another
-    `lifetime_seconds` than 60.
-16. **The signed refusal on the wire.** Step 3 answers "`409
-    sealing_key_expired` with a **signed refusal**", but does not say where
-    in the body of the 409 the refusal object sits; step 4's job file keeps
-    `"refusal":"<base64>"` without saying of which bytes. The vectors hold
-    the refusal object alone.
-17. **A result key that cannot be sealed to.** No rule refuses a create
-    whose X25519 result key is a point of small order, or whose X-Wing result
-    key has an ML-KEM-768 part that is not reduced; HPKE refuses both when an
-    answer is sealed. The `seal` block's reader here checks lengths only;
-    `check_public_key` is there for a create that should refuse them.
+    `{"id":..,"status":..,"sealed":true,"final":{..},"results":[..]}`, which
+    may hold other members of a batch object. A client gets the stored
+    bytes of the summary and of each answer back by writing `final` and each
+    element of `results` in their one spelling (members in their order), and
+    checks those. `read_response_json` is such a read.
+15. **The manifest of schema 2.** A reader keeps step 2's rules (the id's
+    form follows `kind`, `pool` is present exactly for a Pool job,
+    `deadline_bound`, the texts' and integers' forms) and adds the design's
+    for schema 2 (`seal` present exactly when `sealed` is true, the result
+    key's length for its suite). It does not check what a Pool term says
+    (`instant` with `finish_within` `60s`), nor `end_bound`'s value.
+16. **The signed refusal on the wire.** The body of `409 sealing_key_expired`
+    is `{"error":{"code":"sealing_key_expired","refusal":{..}}}`, the
+    refusal object in its one spelling, and the sealed job file's `refusal`
+    is the base64 of that object's bytes.
+17. **A result key that cannot be sealed to.** A create whose result key
+    the suite cannot seal to is refused, as a rule about the clear part:
+    a trial encapsulation must succeed. That refuses an X25519 key of small
+    order (the all-zero key among them), an X-Wing key whose ML-KEM-768 part
+    fails FIPS 203's modulus check, and an X-Wing key whose X25519 half is
+    of small order. `bodies_that_are_refused` has a create for each.
