@@ -35,9 +35,10 @@ func (r *countingRand) Read(p []byte) (int, error) {
 }
 
 // At the storage switch this tree ships, configuring the batch service's
-// storage starts no reporting: the service keeps no facts, no identity is
-// made for a report, no closure is set for main to wait for, and no
-// goroutine is left behind.
+// storage starts no reporting: the service keeps no facts, nothing more is
+// drawn, no closure is set for main to wait for, and no goroutine is left
+// behind. The manager has pinned its identity first, as custody start does,
+// so a reporter started here would find a boot to report and go on.
 func TestSealedShadowReportsStartNothingAtOff(t *testing.T) {
 	if sealedStorageMode != "off" {
 		t.Fatal("revisit this test when moving the storage switch")
@@ -68,6 +69,9 @@ func TestSealedShadowReportsStartNothingAtOff(t *testing.T) {
 			t.Fatal(err)
 		}
 		withShadowClosing(t, nil)
+		if _, pinned := mgr.PinIdentity(); !pinned {
+			t.Fatal("the manager pinned no identity")
+		}
 		reads := random.reads.Load()
 		ctx, exit := context.WithCancel(context.Background())
 		defer exit()
