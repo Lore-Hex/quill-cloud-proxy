@@ -259,7 +259,9 @@ func TestShadowChecksCountWhatTheyFindAndChangeNothing(t *testing.T) {
 			other[0] ^= 0xff
 			f.put(t, activeName(id), swapBytes(t, stored, hex.EncodeToString(side.Manifest[:]), hex.EncodeToString(other[:])))
 		}, ShadowFailed, format3.NoteNoManifest},
-		{"a field of another schema", changeRecord(`"schema":1,`, `"schema":2,`), ShadowUnknownSchema, format3.NoteNotUsable},
+		// Not checked, and never turned into a disqualifying not_usable: the
+		// writes carry no_manifest while the epoch is usable.
+		{"a field of another schema", changeRecord(`"schema":1,`, `"schema":2,`), ShadowUnknownSchema, format3.NoteNoManifest},
 		{"an unreadable field", changeRecord(`"schema":1,`, `"schema":1,"x":1,`), ShadowFailed, ""},
 		{"a missing field", func(t *testing.T, f *shadowFixture, id string) {
 			without, _ := format3.CutSide(f.object(t, activeName(id)), true)
@@ -401,11 +403,34 @@ func TestShadowWithoutTheEpochOrItsPermission(t *testing.T) {
 				if g.total(ShadowNoneNotUsable) == 0 || g.total(ShadowFailed)+g.total(ShadowMissing) != 0 {
 					t.Fatalf("not_usable %d, failed %d, missing %d", g.total(ShadowNoneNotUsable), g.total(ShadowFailed), g.total(ShadowMissing))
 				}
-				// An instance that may use the epoch meets the notes, and
-				// writes real fields again: the manifest gives it the job.
+				// An instance that may use the epoch meets the notes.
 				f.read(t, id)
 				if f.count(ShadowNoneNotUsable, ShadowRead, kind) == 0 {
 					t.Fatal("the note of the finished record was not met")
+				}
+
+				// A second job, which the instance takes and then stops. A
+				// holder that takes it up meets the note, gets the job's
+				// context from its manifest, and writes real fields again:
+				// every artifact and the finished record check.
+				second := f.create(t, pool)
+				shadowTestClaim(t, g, second)
+				if got := note(t, f.object(t, activeName(second.ID)), true); got != format3.NoteNotUsable {
+					t.Fatalf("the claim wrote %q", got)
+				}
+				f.clock.Advance(3 * time.Minute)
+				h := f.another(t, StorageModeShadow, "shadow-worker-3")
+				h.run(t, second, pool)
+				if h.count(ShadowNoneNotUsable, ShadowRecovery, kind) == 0 {
+					t.Fatal("the holder did not meet the note")
+				}
+				_, hash := f.manifestOf(t, second.ID)
+				for _, artifact := range f.artifacts(second.ID) {
+					f.artifactField(t, second.ID, artifact, hash)
+				}
+				f.recordField(t, finishedName(second.ID))
+				if h.total(ShadowFailed)+h.total(ShadowMissing)+h.total(ShadowNoneNoManifest) != 0 || h.count(ShadowOK, ShadowFinishing, kind) == 0 {
+					t.Fatalf("failed %d, missing %d, no_manifest %d, finishing agreed %d", h.total(ShadowFailed), h.total(ShadowMissing), h.total(ShadowNoneNoManifest), h.count(ShadowOK, ShadowFinishing, kind))
 				}
 			})
 		}
@@ -499,47 +524,106 @@ func TestShadowReadByAnotherCallerLooksAtNothing(t *testing.T) {
 // hold, and counts each job whose epoch is lost once, as held would have
 // given it up. Nothing is given up: no marker, no change.
 func TestShadowWouldGiveUpOncePerJob(t *testing.T) {
-	for _, pool := range []bool{false, true} {
-		t.Run(shadowTestKindName(pool), func(t *testing.T) {
-			f := newShadowFixture(t, StorageModeShadow)
-			created := f.create(t, pool)
-			id, kind := created.ID, shadowTestKind(pool)
-			// The epoch's only marks are three hours old: no holder is left.
-			f.timed.plant(holderMarkName(heldTestEpoch, "batch_worker_gone"), 3*time.Hour)
-			_ = f.timed.Delete(t.Context(), holderMarkName(heldTestEpoch, "shadow-worker-1"), 0)
-			before := f.object(t, activeName(id))
-			for _, mode := range []string{StorageModeOff, StorageModeShadow} {
-				g := newShadowInstance(t, mode, "shadow-worker-"+mode, f.timed, f.kms, newShadowKeyring(f.clock.Now(), heldOtherEpoch), nil)
-				f.timed.mu.Lock()
-				listed := len(f.timed.lists)
-				f.timed.mu.Unlock()
-				for range 3 {
-					g.service.storage.jobs.run(t.Context())
-					g.clocks.advanceRunning(heldJudgementFor)
-				}
-				judged := false
-				f.timed.mu.Lock()
-				for _, prefix := range f.timed.lists[listed:] {
-					judged = judged || prefix == epochMarksPrefix(heldTestEpoch)
-				}
-				f.timed.mu.Unlock()
-				if mode == StorageModeOff {
-					if judged || g.service.shadow != nil {
-						t.Fatal("with the switch off a shadow job's epoch was judged")
+	// The record as its create wrote it names the epoch. Rewritten by an
+	// instance that could not use the epoch, which is what happens while an
+	// epoch is being lost, or by one that could not read the manifest, it
+	// carries a note that names none: the job's manifest does.
+	rewrites := []struct {
+		name string
+		note string
+		// rewrite is the claim of the job by another instance.
+		rewrite func(t *testing.T, f *shadowFixture, created *Batch)
+	}{
+		{"as created", "", func(*testing.T, *shadowFixture, *Batch) {}},
+		{"after a rewrite by an instance without the epoch", format3.NoteNotUsable, func(t *testing.T, f *shadowFixture, created *Batch) {
+			r := newShadowInstance(t, StorageModeShadow, "shadow-worker-nonholder", f.timed, f.kms, newShadowKeyring(f.clock.Now(), heldOtherEpoch), nil)
+			shadowTestClaim(t, r, created)
+		}},
+		{"after a rewrite by an instance that could not read the manifest", format3.NoteNoManifest, func(t *testing.T, f *shadowFixture, created *Batch) {
+			reads := &manifestReads{}
+			f.timed.mu.Lock()
+			f.timed.beforeGet = reads.read
+			f.timed.mu.Unlock()
+			shadowTestClaim(t, f.another(t, StorageModeShadow, "shadow-worker-noread"), created)
+			f.timed.mu.Lock()
+			f.timed.beforeGet = nil
+			f.timed.mu.Unlock()
+		}},
+	}
+	for _, rewrite := range rewrites {
+		for _, pool := range []bool{false, true} {
+			t.Run(rewrite.name+"/"+shadowTestKindName(pool), func(t *testing.T) {
+				f := newShadowFixture(t, StorageModeShadow)
+				created := f.create(t, pool)
+				id, kind := created.ID, shadowTestKind(pool)
+				rewrite.rewrite(t, f, created)
+				if rewrite.note != "" {
+					if got := note(t, f.object(t, activeName(id)), true); got != rewrite.note {
+						t.Fatalf("the rewrite wrote %q", got)
 					}
-					continue
 				}
-				if !judged || g.count(ShadowWouldGiveUp, ShadowSearch, kind) != 1 || g.total(ShadowWouldGiveUp) != 1 {
-					t.Fatalf("judged %v, would_give_up %d", judged, g.total(ShadowWouldGiveUp))
+				// The epoch's only marks are three hours old: no holder is
+				// left.
+				f.timed.plant(holderMarkName(heldTestEpoch, "batch_worker_gone"), 3*time.Hour)
+				for _, worker := range []string{"shadow-worker-1", "shadow-worker-noread"} {
+					_ = f.timed.Delete(t.Context(), holderMarkName(heldTestEpoch, worker), 0)
 				}
-			}
-			if _, err := f.timed.Get(t.Context(), lostMarkerName(id)); !errors.Is(err, ErrNotFound) {
-				t.Fatal("a shadow job was given up")
-			}
-			if !bytes.Equal(before, f.object(t, activeName(id))) {
-				t.Fatal("the record changed")
-			}
-		})
+				before := f.object(t, activeName(id))
+				for _, mode := range []string{StorageModeOff, StorageModeShadow} {
+					g := newShadowInstance(t, mode, "shadow-worker-"+mode, f.timed, f.kms, newShadowKeyring(f.clock.Now(), heldOtherEpoch), nil)
+					f.timed.mu.Lock()
+					listed := len(f.timed.lists)
+					f.timed.mu.Unlock()
+					for range 3 {
+						g.service.storage.jobs.run(t.Context())
+						g.clocks.advanceRunning(heldJudgementFor)
+					}
+					judged := false
+					f.timed.mu.Lock()
+					for _, prefix := range f.timed.lists[listed:] {
+						judged = judged || prefix == epochMarksPrefix(heldTestEpoch)
+					}
+					f.timed.mu.Unlock()
+					if mode == StorageModeOff {
+						if judged || g.service.shadow != nil {
+							t.Fatal("with the switch off a shadow job's epoch was judged")
+						}
+						continue
+					}
+					if !judged || g.count(ShadowWouldGiveUp, ShadowSearch, kind) != 1 || g.total(ShadowWouldGiveUp) != 1 {
+						t.Fatalf("judged %v, would_give_up %d", judged, g.total(ShadowWouldGiveUp))
+					}
+				}
+				if _, err := f.timed.Get(t.Context(), lostMarkerName(id)); !errors.Is(err, ErrNotFound) {
+					t.Fatal("a shadow job was given up")
+				}
+				if !bytes.Equal(before, f.object(t, activeName(id))) {
+					t.Fatal("the record changed")
+				}
+			})
+		}
+	}
+}
+
+// shadowTestClaim lets the instance take the job, and stop.
+func shadowTestClaim(t *testing.T, g *shadowFixture, created *Batch) {
+	t.Helper()
+	if !validAuctionBatchID(created.ID) {
+		if _, _, ok, err := g.service.claim(t.Context(), activeJobName(created.ID)); err != nil || !ok {
+			t.Fatalf("claim %v %v", ok, err)
+		}
+		return
+	}
+	stored, err := g.timed.Get(t.Context(), auctionActiveJobName(created.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aj, err := g.service.loadAuctionJob(t.Context(), stored, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := g.service.claimAuctionJob(t.Context(), stored, aj); err != nil || !ok {
+		t.Fatalf("claim %v %v", ok, err)
 	}
 }
 
@@ -701,40 +785,111 @@ func TestShadowArtifactChecks(t *testing.T) {
 // by an instance in shadow: shadow is only ever beside a job of today's
 // format, and the cloud protector is never reached.
 func TestShadowNeverTouchesAFormat3Job(t *testing.T) {
-	f := newStorageFixture(t, false)
-	f.service.shadow = newShadowRuntime(nil)
-	f.service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
-	claimed, generation, ok, err := f.service.claim(t.Context(), f.name)
+	for _, pool := range []bool{false, true} {
+		t.Run(shadowTestKindName(pool), func(t *testing.T) {
+			f := newStorageFixture(t, pool)
+			f.service.shadow = newShadowRuntime(nil)
+			f.service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+			if pool {
+				shadowFormat3Pool(t, f)
+			} else {
+				claimed, generation, ok, err := f.service.claim(t.Context(), f.name)
+				if err != nil || !ok {
+					t.Fatalf("claim %v %v", ok, err)
+				}
+				if claimed.side != nil {
+					t.Fatal("a format 3 job was given a side")
+				}
+				if err = f.service.process(t.Context(), claimed, generation); err != nil {
+					t.Fatal(err)
+				}
+				prepared, apiErr := f.service.PrepareGet(t.Context(), "owner", f.id)
+				if apiErr != nil || prepared.side != nil || prepared.storage == nil {
+					t.Fatalf("read %v", apiErr)
+				}
+				if _, ok, err := prepared.Next(t.Context()); err != nil || !ok {
+					t.Fatalf("result %v %v", ok, err)
+				}
+			}
+			f.store.mu.Lock()
+			for name, object := range f.store.objects {
+				if strings.Contains(name, f.id) && bytes.Contains(object.data, []byte(`"side"`)) {
+					t.Errorf("%s carries a side field", name)
+				}
+			}
+			f.store.mu.Unlock()
+			for outcome := range shadowOutcomes {
+				for op := range shadowOperations {
+					for kind := range shadowKinds {
+						if f.service.shadow.counts[outcome][op][kind].Load() != 0 {
+							t.Fatalf("a format 3 job was counted: %d %d %d", outcome, op, kind)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// shadowFormat3Pool claims a format 3 Pool job, rewrites its record, writes
+// and opens its artifacts, reads it, and finishes it by the scan's recovery,
+// all on a service in shadow.
+func shadowFormat3Pool(t *testing.T, f *storageFixture) {
+	t.Helper()
+	stored, err := f.store.Get(t.Context(), f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aj, err := f.service.loadAuctionJob(t.Context(), stored, "")
+	if err != nil || aj.side != nil || aj.storage == nil {
+		t.Fatalf("load: side %v, %v", aj.side, err)
+	}
+	lease, ok, err := f.service.claimAuctionJob(t.Context(), stored, aj)
 	if err != nil || !ok {
 		t.Fatalf("claim %v %v", ok, err)
 	}
-	if claimed.side != nil {
-		t.Fatal("a format 3 job was given a side")
+	ctx := storageContext(t.Context(), aj.storage)
+	if err = lease.update(ctx, nil); err != nil {
+		t.Fatal(err)
 	}
-	if err = f.service.process(t.Context(), claimed, generation); err != nil {
+	input, err := f.store.Get(t.Context(), auctionInputObjectName(f.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.service.openArtifact(ctx, f.id, "input", input.Name, input.Data); err != nil {
+		t.Fatal(err)
+	}
+	name := auctionItemResultName(f.id, 0, "run")
+	sealed, err := f.service.sealArtifact(ctx, f.id, itemResultKind(0), name, []byte("result"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain, err := f.service.openArtifact(ctx, f.id, itemResultKind(0), name, sealed); err != nil || string(plain) != "result" {
+		t.Fatalf("open %q %v", plain, err)
+	}
+	if err = lease.releaseAt(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
 	prepared, apiErr := f.service.PrepareGet(t.Context(), "owner", f.id)
-	if apiErr != nil || prepared.side != nil {
+	if apiErr != nil || prepared.side != nil || prepared.storage == nil {
 		t.Fatalf("read %v", apiErr)
 	}
-	if _, ok, err := prepared.Next(t.Context()); err != nil || !ok {
-		t.Fatalf("result %v %v", ok, err)
+	// A finished job found under its active name is moved by the scan.
+	f.pool.Status = StatusCompleted
+	f.pool.State = auctionStateRegistered
+	f.pool.WorkspaceID = "fixture"
+	record, _ := json.Marshal(f.pool)
+	f.writeRecord(t, record)
+	active, _ := f.store.Get(t.Context(), f.name)
+	if !f.service.scanAuctionObject(t.Context(), ObjectMeta{Name: f.name, Generation: active.Generation}) {
+		t.Fatal("scan stopped")
 	}
-	f.store.mu.Lock()
-	for name, object := range f.store.objects {
-		if strings.Contains(name, f.id) && bytes.Contains(object.data, []byte(`"side"`)) {
-			t.Errorf("%s carries a side field", name)
-		}
+	f.service.waitAuctionWorkerIdle()
+	finished, err := f.store.Get(t.Context(), auctionTerminalJobName(f.id))
+	if err != nil {
+		t.Fatal(err)
 	}
-	f.store.mu.Unlock()
-	for outcome := range shadowOutcomes {
-		for op := range shadowOperations {
-			for kind := range shadowKinds {
-				if f.service.shadow.counts[outcome][op][kind].Load() != 0 {
-					t.Fatalf("a format 3 job was counted: %d %d %d", outcome, op, kind)
-				}
-			}
-		}
+	if _, ok := format3.ParseEnvelope(finished.Data); !ok {
+		t.Fatal("the finished record is not a format 3 envelope")
 	}
 }

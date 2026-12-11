@@ -246,10 +246,13 @@ func (a *shadowAbsent) add(id string) {
 type shadowJob struct {
 	batchID string
 	kind    ShadowKind
-	// note, when set, is the note this instance writes in place of every
-	// field of the job: the job has no epoch (no_epoch), no manifest that
-	// this instance can use (no_manifest), or an epoch that this instance
-	// could not use when it made this context (not_usable).
+	// note is set exactly when this instance has no verified context of the
+	// job: no_epoch for a job created without an epoch, and no_manifest for
+	// every other one, whose manifest was not written, did not check, could
+	// not be read, or was not opened because the epoch was not usable then.
+	// It is the note a writer gives each object of the job, except while the
+	// job's epoch is not usable at the moment of the write: then the note is
+	// not_usable (shadowNote).
 	note string
 	// epoch is the job's epoch, when the record or the manifest names one.
 	epoch    format3.EpochID

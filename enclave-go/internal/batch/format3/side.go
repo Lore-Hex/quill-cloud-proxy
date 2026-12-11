@@ -167,30 +167,43 @@ func WithSide(object, field []byte) ([]byte, error) {
 }
 
 // CutSide finds the side field of a stored object, a record when record is
-// true and an artifact otherwise. The field is the object's last field: the
-// last `,"side":` of the bytes, followed by the field and the object's
-// closing brace. It returns what it found and the object's bytes without the
-// field, which are the bytes before `,"side":` followed by the closing brace.
-// When the object has no readable field (SideAbsent, SideUnreadable), the
-// bytes returned are the stored ones. The bytes returned never share memory
-// with stored when they differ from it.
+// true and an artifact otherwise, as SideOf does. It also returns the
+// object's bytes without the field, which are the bytes before `,"side":`
+// followed by the closing brace: a copy, which never shares memory with
+// stored. When the object has no readable field (SideAbsent, SideUnreadable),
+// the bytes returned are the stored ones.
 func CutSide(stored []byte, record bool) ([]byte, Side) {
-	at := bytes.LastIndex(stored, []byte(sideKey))
-	if at < 0 {
-		return stored, Side{Kind: SideAbsent}
-	}
-	n := len(stored)
-	if stored[n-1] != '}' || at+len(sideKey) > n-1 {
-		return stored, Side{Kind: SideUnreadable}
-	}
-	side := parseSide(stored[at+len(sideKey):n-1], record)
-	if side.Kind == SideUnreadable {
+	at, side := findSide(stored, record)
+	if side.Kind == SideAbsent || side.Kind == SideUnreadable {
 		return stored, side
 	}
 	without := make([]byte, 0, at+1)
 	without = append(without, stored[:at]...)
 	without = append(without, '}')
 	return without, side
+}
+
+// SideOf finds the side field of a stored object, a record when record is
+// true and an artifact otherwise, and copies nothing. The field is the
+// object's last field: the last `,"side":` of the bytes, followed by the
+// field and the object's closing brace.
+func SideOf(stored []byte, record bool) Side {
+	_, side := findSide(stored, record)
+	return side
+}
+
+// findSide returns where the last `,"side":` of the bytes begins and what
+// follows it.
+func findSide(stored []byte, record bool) (int, Side) {
+	at := bytes.LastIndex(stored, []byte(sideKey))
+	if at < 0 {
+		return at, Side{Kind: SideAbsent}
+	}
+	n := len(stored)
+	if stored[n-1] != '}' || at+len(sideKey) > n-1 {
+		return at, Side{Kind: SideUnreadable}
+	}
+	return at, parseSide(stored[at+len(sideKey):n-1], record)
 }
 
 // parseSide reads one side field: exactly the bytes its writer writes, but

@@ -70,6 +70,9 @@ func TestCutSideReadsEachKindAndGivesTheBytesWithoutIt(t *testing.T) {
 		if side != tc.want {
 			t.Errorf("%s: read %+v, want %+v", tc.name, side, tc.want)
 		}
+		if only := SideOf(stored, tc.record); only != side {
+			t.Errorf("%s: SideOf read %+v, CutSide %+v", tc.name, only, side)
+		}
 		if string(without) != testRecord {
 			t.Errorf("%s: without the field %q, want %q", tc.name, without, testRecord)
 		}
@@ -108,7 +111,7 @@ func TestCutSideRefusesWhatItsWritersDoNotWrite(t *testing.T) {
 	}
 	for name, tc := range cases {
 		without, side := CutSide([]byte(tc.stored), tc.record)
-		if side.Kind != SideUnreadable {
+		if side.Kind != SideUnreadable || SideOf([]byte(tc.stored), tc.record).Kind != SideUnreadable {
 			t.Errorf("%s: read as %+v", name, side)
 		}
 		if string(without) != tc.stored {

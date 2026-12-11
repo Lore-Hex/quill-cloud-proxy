@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -706,7 +708,11 @@ func TestShadowCreateWithoutItsManifestWritesNotes(t *testing.T) {
 // today's encodings, nothing is written beside a job, the held key is never
 // used for a job, and nothing is counted or observed.
 func TestShadowOffIsToday(t *testing.T) {
-	for _, mode := range []string{StorageModeOff, "", shadowUnconfigured} {
+	// The calls of an instance whose held storage was never configured, as
+	// in a build without custody, are today's; the others' are compared with
+	// them, kind by kind.
+	baseline := map[bool][]string{}
+	for _, mode := range []string{shadowUnconfigured, StorageModeOff, ""} {
 		for _, pool := range []bool{false, true} {
 			t.Run(mode+"/"+shadowTestKindName(pool), func(t *testing.T) {
 				f := newShadowFixture(t, mode)
@@ -764,9 +770,68 @@ func TestShadowOffIsToday(t *testing.T) {
 				if seen := f.seen.observations(); len(seen) != 0 {
 					t.Fatalf("observed %v", seen)
 				}
+				// The same storage calls, each as often, as today's, and none
+				// of them about a manifest.
+				calls := f.storeCalls(id)
+				for _, call := range calls {
+					if strings.HasSuffix(call, "/manifest.enc") {
+						t.Fatalf("with the switch off: %s", call)
+					}
+				}
+				if mode == shadowUnconfigured {
+					baseline[pool] = calls
+				} else if !slices.Equal(calls, baseline[pool]) {
+					t.Fatalf("storage calls differ from an instance without held storage:\n got %v\nwant %v", calls, baseline[pool])
+				}
 			})
 		}
 	}
+}
+
+// shadowRunName matches the run in a Pool item's name, whose first number
+// is the store generation of the job's claim.
+var shadowRunName = regexp.MustCompile(`\.[0-9]+-([0-9]+)\.enc$`)
+
+// storeCalls are the store's calls for the job (its id written as ID, a
+// Pool run's generation as G), and its listings, sorted, without the holder
+// and clock marks that held storage writes for itself. How many times the
+// worker writes the job's record depends on how its items' completions fall
+// together, so each record name's writes count once; every other call counts
+// as often as it is made.
+func (f *shadowFixture) storeCalls(id string) []string {
+	hexID := id[strings.LastIndex(id, "_")+1:]
+	f.timed.mu.Lock()
+	defer f.timed.mu.Unlock()
+	var calls []string
+	add := func(call, name string) {
+		if strings.HasPrefix(name, holdersPrefix) {
+			return
+		}
+		name = shadowRunName.ReplaceAllString(strings.ReplaceAll(name, hexID, "ID"), ".G-$1.enc")
+		calls = append(calls, call+" "+name)
+	}
+	written := map[string]bool{}
+	for _, name := range f.timed.puts {
+		if _, record := recordBatchID(name); record {
+			if written[name] {
+				continue
+			}
+			written[name] = true
+		}
+		add("put", name)
+	}
+	for _, name := range f.timed.gets {
+		add("get", name)
+	}
+	for _, prefix := range f.timed.lists {
+		add("list", prefix)
+	}
+	for _, deleted := range f.timed.deletes {
+		name, _, _ := strings.Cut(deleted, "@")
+		add("delete", name)
+	}
+	sort.Strings(calls)
+	return calls
 }
 
 func TestShadowConfigurationTakesOnlyTheBuiltModes(t *testing.T) {
@@ -839,5 +904,43 @@ func TestShadowCountsLine(t *testing.T) {
 	r.observe(ShadowRead, ShadowManaged, shadowOutcomes)
 	if len(recorder.observations()) != 0 || r.countsLine() != zero {
 		t.Fatal("an observation outside the enums was taken")
+	}
+}
+
+// A side field is encoded with the artifact, as its last field, and today's
+// reader opens the artifact; a field that is not JSON is left out, so that a
+// field can never make a seal fail.
+func TestShadowSealSideNeverFailsASeal(t *testing.T) {
+	protector := &EnvelopeProtector{KMS: &fakeKMS{}, KeyName: shadowTestKMSKey}
+	field := []byte(`{"none":"no_manifest"}`)
+	for _, tc := range []struct {
+		name string
+		side []byte
+		want bool
+	}{
+		{"a field", field, true},
+		{"no field", nil, false},
+		{"a field that is not JSON", []byte(`{"none":`), false},
+	} {
+		sealed, err := protector.sealSide(t.Context(), heldTestID, "input", []byte("payload"), func([]byte) []byte { return tc.side })
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if plain, err := protector.Open(t.Context(), heldTestID, "input", sealed); err != nil || string(plain) != "payload" {
+			t.Fatalf("%s: today's reader opens %q, %v", tc.name, plain, err)
+		}
+		var artifact encryptedArtifact
+		if err := json.Unmarshal(sealed, &artifact); err != nil {
+			t.Fatal(err)
+		}
+		artifact.Side = nil
+		today, _ := json.Marshal(artifact)
+		if tc.want {
+			if want := append(append(today[:len(today)-1:len(today)-1], `,"side":`...), append(field, '}')...); !bytes.Equal(sealed, want) {
+				t.Fatalf("%s: sealed %s", tc.name, sealed)
+			}
+		} else if !bytes.Equal(sealed, today) {
+			t.Fatalf("%s: sealed %s, want today's %s", tc.name, sealed, today)
+		}
 	}
 }

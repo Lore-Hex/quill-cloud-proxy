@@ -166,28 +166,33 @@ func shadowNoteOutcome(reason string) ShadowOutcome {
 	}
 }
 
-// shadowWriteNote returns a note for an object that this instance writes for
-// a job whose field it cannot make, and counts it. why, when it is
-// ShadowSelfStopped, is counted first: the keyring held the epoch and the
-// instance had no permission.
-func (s *Service) shadowWriteNote(job *shadowJob, op ShadowOperation, reason string, why ShadowOutcome) []byte {
-	if why == ShadowSelfStopped {
-		s.shadow.observe(op, job.kind, ShadowSelfStopped)
+// shadowNote returns the note that an object of the job gets from this
+// instance when the instance cannot make the object's field, and counts it
+// (side_none, by its reason). The reason is not_usable only when the job has
+// an epoch that the instance may not use at this moment: held would have
+// answered with a retry. When the keyring holds the epoch and the instance
+// has no permission for it, self_stopped is counted as well. Otherwise the
+// reason is the job's own: no_epoch for a job created without an epoch, and
+// no_manifest for every other one. That includes a job whose manifest could
+// not be read now, and a field that could not be made because the held key
+// failed for a reason of its own: held answers both with today's errors,
+// which are not what not_usable says.
+func (s *Service) shadowNote(job *shadowJob, op ShadowOperation) []byte {
+	reason := job.note
+	if reason == "" {
+		reason = format3.NoteNoManifest
+	}
+	if reason != format3.NoteNoEpoch && job.hasEpoch {
+		if why, ok := s.shadowUsable(job.epoch); !ok {
+			if why == ShadowSelfStopped {
+				s.shadow.observe(op, job.kind, ShadowSelfStopped)
+			}
+			reason = format3.NoteNotUsable
+		}
 	}
 	s.shadow.observe(op, job.kind, shadowNoteOutcome(reason))
 	field, _ := format3.NoteSideField(reason)
 	return field
-}
-
-// shadowJobNote returns the note of a job that has no verified context.
-func (s *Service) shadowJobNote(job *shadowJob, op ShadowOperation) []byte {
-	why := shadowNoOutcome
-	if job.note == format3.NoteNotUsable && job.hasEpoch {
-		if outcome, ok := s.shadowUsable(job.epoch); !ok {
-			why = outcome
-		}
-	}
-	return s.shadowWriteNote(job, op, job.note, why)
 }
 
 // shadowArtifactField returns the side field of an artifact of the job about
@@ -199,22 +204,21 @@ func (s *Service) shadowJobNote(job *shadowJob, op ShadowOperation) []byte {
 func (s *Service) shadowArtifactField(job *shadowJob, op ShadowOperation, dek []byte) []byte {
 	held := job.held
 	if held == nil {
-		return s.shadowJobNote(job, op)
+		return s.shadowNote(job, op)
 	}
-	if why, ok := s.shadowUsable(held.epoch); !ok {
-		return s.shadowWriteNote(job, op, format3.NoteNotUsable, why)
+	if _, ok := s.shadowUsable(held.epoch); !ok {
+		return s.shadowNote(job, op)
 	}
 	aad, err := format3.ContentKeyAAD(held.batchID, held.owner, held.manifestHash)
 	if err != nil {
-		return s.shadowWriteNote(job, op, format3.NoteNotUsable, shadowNoOutcome)
+		return s.shadowNote(job, op)
 	}
 	wrapped, err := s.storage.protector.wrap(held.epoch, dek, aad)
 	if err != nil {
-		why := shadowNoOutcome
-		if errors.Is(err, errHeldKeyUnavailable) {
-			why = s.shadowUnusable(held.epoch)
-		}
-		return s.shadowWriteNote(job, op, format3.NoteNotUsable, why)
+		// The epoch was not usable at the wrap's own moment, or the held
+		// key failed for a reason of its own: shadowNote asks again and
+		// tells the two apart.
+		return s.shadowNote(job, op)
 	}
 	s.shadow.observe(op, job.kind, ShadowEntered)
 	s.shadowCount(op, job.kind, s.shadowArtifactWrap(held, wrapped[:], dek))
@@ -256,7 +260,7 @@ func (s *Service) shadowArtifactWrap(held *heldJob, wrapped, dek []byte) ShadowO
 // cannot be checked, and no check is begun for it: its job's record check
 // counted why.
 func (s *Service) shadowCheckArtifact(job *shadowJob, op ShadowOperation, stored, dek []byte) {
-	_, side := format3.CutSide(stored, false)
+	side := format3.SideOf(stored, false)
 	if side.Kind == format3.SideUnreadable && !shadowTopLevelSide(stored) {
 		side.Kind = format3.SideAbsent
 	}
@@ -301,17 +305,7 @@ func (s *Service) shadowRecord(job *shadowJob, op ShadowOperation, name string, 
 	if made := s.shadowRecordReal(job, op, name, record); made != nil {
 		return made
 	}
-	var field []byte
-	if job.held == nil {
-		field = s.shadowJobNote(job, op)
-	} else {
-		why := shadowNoOutcome
-		if outcome, ok := s.shadowUsable(job.held.epoch); !ok {
-			why = outcome
-		}
-		field = s.shadowWriteNote(job, op, format3.NoteNotUsable, why)
-	}
-	stored, err := format3.WithSide(record, field)
+	stored, err := format3.WithSide(record, s.shadowNote(job, op))
 	if err != nil {
 		return data
 	}
@@ -457,8 +451,9 @@ func (s *Service) shadowLoad(ctx context.Context, op ShadowOperation, stored Sto
 	if side.Kind == format3.SideUnreadable && !shadowTopLevelSide(stored.Data) {
 		side.Kind = format3.SideAbsent
 	}
+	// A job whose manifest is not there or could not be read now has no
+	// context on this instance; its writes get no_manifest (shadowNote).
 	noManifest := &shadowJob{batchID: id, kind: kind, note: format3.NoteNoManifest}
-	notUsable := &shadowJob{batchID: id, kind: kind, note: format3.NoteNotUsable}
 	switch side.Kind {
 	case format3.SideAbsent:
 		manifest, state := s.shadowStoredManifest(ctx, id)
@@ -471,37 +466,33 @@ func (s *Service) shadowLoad(ctx context.Context, op ShadowOperation, stored Sto
 	case format3.SideUnreadable:
 		s.shadow.observe(op, kind, ShadowEntered)
 		s.shadow.observe(op, kind, ShadowFailed)
-		manifest, state := s.shadowStoredManifest(ctx, id)
-		switch state {
-		case shadowManifestFound:
+		if manifest, state := s.shadowStoredManifest(ctx, id); state == shadowManifestFound {
 			return s.shadowFromManifest(id, kind, manifest, caller, agrees)
-		case shadowManifestAbsent:
-			return noManifest
-		default:
-			return notUsable
 		}
+		return noManifest
 	case format3.SideNote:
 		s.shadow.observe(op, kind, ShadowEntered)
 		s.shadow.observe(op, kind, shadowNoteOutcome(side.Note))
-		if side.Note != format3.NoteNotUsable {
+		if side.Note == format3.NoteNoEpoch {
 			return &shadowJob{batchID: id, kind: kind, note: side.Note}
 		}
-		// The job has an epoch that an instance could not use when it wrote
-		// this record. The manifest names it; one that this instance can
-		// use again gives the job its context back.
-		manifest, state := s.shadowStoredManifest(ctx, id)
-		switch state {
-		case shadowManifestFound:
+		// The instance that wrote this record could not use the job's epoch,
+		// or had no manifest of the job that it could use (its read failed,
+		// say). The manifest names the epoch; one that this instance can
+		// open gives the job its context back. One that is not there is
+		// remembered as such, so a job whose manifest was never written
+		// costs one read.
+		if manifest, state := s.shadowStoredManifest(ctx, id); state == shadowManifestFound {
 			return s.shadowFromManifest(id, kind, manifest, caller, agrees)
-		case shadowManifestAbsent:
-			return noManifest
-		default:
-			return notUsable
 		}
+		return noManifest
 	case format3.SideOtherSchema:
+		// Not checked, and no field of that schema can be made here: the
+		// job's writes get no_manifest, or not_usable while its epoch is not
+		// usable, never a field of the schema this image knows.
 		s.shadow.observe(op, kind, ShadowEntered)
 		s.shadow.observe(op, kind, ShadowUnknownSchema)
-		return &shadowJob{batchID: id, kind: kind, note: format3.NoteNotUsable, epoch: side.Epoch, hasEpoch: true}
+		return &shadowJob{batchID: id, kind: kind, note: format3.NoteNoManifest, epoch: side.Epoch, hasEpoch: true}
 	default:
 		return s.shadowCheckRecord(ctx, op, id, kind, stored.Name, without, side, caller, agrees)
 	}
@@ -515,7 +506,9 @@ func (s *Service) shadowLoad(ctx context.Context, op ShadowOperation, stored Sto
 // the manifest, never from the record.
 func (s *Service) shadowCheckRecord(ctx context.Context, op ShadowOperation, id string, kind ShadowKind, name string, without []byte, side format3.Side, caller string, agrees func(format3.Manifest) bool) *shadowJob {
 	s.shadow.observe(op, kind, ShadowEntered)
-	unverified := &shadowJob{batchID: id, kind: kind, note: format3.NoteNotUsable, epoch: side.Epoch, hasEpoch: true}
+	// Without a verified manifest the job's writes get no_manifest, or
+	// not_usable while its epoch is not usable (shadowNote).
+	unverified := &shadowJob{batchID: id, kind: kind, note: format3.NoteNoManifest, epoch: side.Epoch, hasEpoch: true}
 	if why, ok := s.shadowUsable(side.Epoch); !ok {
 		s.shadow.observe(op, kind, why)
 		return unverified
@@ -540,10 +533,11 @@ func (s *Service) shadowCheckRecord(ctx context.Context, op ShadowOperation, id 
 		// The manifest the field names does not open under its epoch, does
 		// not have that hash or does not name this job, or is not there.
 		s.shadow.observe(op, kind, ShadowFailed)
-		return &shadowJob{batchID: id, kind: kind, note: format3.NoteNoManifest, epoch: side.Epoch, hasEpoch: true}
+		return unverified
 	default:
-		// A storage error, or a failure of the held key of its own: not a
-		// result of the check, which ends without one.
+		// A storage error, the read's own time limit, or a failure of the
+		// held key of its own: as in held, a storage error and not a result
+		// of the check, which ends without one.
 		return unverified
 	}
 	held := &heldJob{batchID: id, epoch: side.Epoch, manifest: manifest, manifestHash: side.Manifest, owner: manifest.Owner}
@@ -568,8 +562,10 @@ func (s *Service) shadowFromManifest(id string, kind ShadowKind, stored []byte, 
 		return &shadowJob{batchID: id, kind: kind, note: format3.NoteNoManifest}
 	}
 	epoch := artifact.Epoch
+	// Whatever keeps the manifest from opening here, the epoch not usable
+	// now included, the job's writes get no_manifest, or not_usable while
+	// its epoch is not usable (shadowNote).
 	noManifest := &shadowJob{batchID: id, kind: kind, note: format3.NoteNoManifest, epoch: epoch, hasEpoch: true}
-	unverified := &shadowJob{batchID: id, kind: kind, note: format3.NoteNotUsable, epoch: epoch, hasEpoch: true}
 	p := s.storage.protector
 	aad, err := format3.ManifestKeyAAD(id)
 	if err != nil {
@@ -577,19 +573,13 @@ func (s *Service) shadowFromManifest(id string, kind ShadowKind, stored []byte, 
 	}
 	dek, err := p.keys.UnwrapDEK(epoch, artifact.WrappedDEK[:], aad)
 	if err != nil {
-		if errors.Is(err, errHeldKeyUnavailable) {
-			return unverified
-		}
 		return noManifest
 	}
 	defer clear(dek)
 	if len(dek) != format3.DEKSize {
-		return unverified
+		return noManifest
 	}
 	plaintext, err := p.decrypt(epoch, dek, artifact, id, shadowManifestName(id))
-	if errors.Is(err, errHeldKeyUnavailable) {
-		return unverified
-	}
 	if err != nil {
 		return noManifest
 	}

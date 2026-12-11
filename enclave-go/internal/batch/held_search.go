@@ -2,6 +2,7 @@ package batch
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -260,9 +261,13 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 		facts := readRecordFacts(stored.Data)
 		seen = heldSeenRecord{schema: facts.schema, epoch: facts.epoch}
 		if !facts.envelope && s.shadowLost != nil {
-			if _, side := format3.CutSide(stored.Data, true); side.Kind == format3.SideRecord {
-				seen.shadow, seen.epoch = true, side.Epoch
+			epoch, shadow, known := s.shadowEpoch(ctx, prefix, id, stored.Data)
+			if !known {
+				// The job's manifest could not be read: nothing is kept of
+				// the record, which is read again on the next round.
+				return true
 			}
+			seen.shadow, seen.epoch = shadow, epoch
 		}
 		generation = stored.Generation
 		s.seen.put(object.Name, generation, seen)
@@ -296,6 +301,41 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 		s.seen.put(object.Name, generation, seen)
 	}
 	return true
+}
+
+// shadowEpoch returns the epoch of a job created in shadow, from its record
+// of today's format. A record's field names the epoch. A note that names none
+// was written by an instance that could not use the epoch, or had no manifest
+// of the job that it could use, which is what happens while an epoch is being
+// lost; the epoch is then the one the job's manifest names in its own
+// artifact, which is read without a key, one read per record generation. A
+// note of a job created without an epoch, a field of another schema or of
+// another spelling, and no field at all are not judged. known is false when
+// the manifest could not be read.
+func (s *heldJobSearch) shadowEpoch(ctx context.Context, prefix, id string, record []byte) (epoch format3.EpochID, shadow, known bool) {
+	side := format3.SideOf(record, true)
+	switch {
+	case side.Kind == format3.SideRecord:
+		return side.Epoch, true, true
+	case side.Kind != format3.SideNote || side.Note == format3.NoteNoEpoch:
+		return format3.EpochID{}, false, true
+	}
+	name := manifestObjectName(id)
+	if prefix == auctionActivePrefix {
+		name = auctionManifestObjectName(id)
+	}
+	stored, err := s.store.Get(ctx, name)
+	if errors.Is(err, ErrNotFound) {
+		return format3.EpochID{}, false, true
+	}
+	if err != nil {
+		return format3.EpochID{}, false, false
+	}
+	artifact, err := format3.ParseArtifact(stored.Data)
+	if err != nil {
+		return format3.EpochID{}, false, true
+	}
+	return artifact.Epoch, true, true
 }
 
 // visitShadow judges the epoch of a job created in shadow, which the keyring
