@@ -295,3 +295,19 @@ func possessionAnswerInput(nonce [possessionNonceSize]byte, boot BootID, at int6
 		list(elements).
 		encoded()
 }
+
+// shadowFactsInput is what the identity key signs in a shadow fact snapshot,
+// as is (Appendix B): v u64 (1), the card binding as a hash, the SHA-256 of
+// the card's exact token text as a hash, sample_minute u64, and the facts as
+// 4 raw bytes, the 32-bit word big-endian.
+func shadowFactsInput(binding [sha256.Size]byte, token []byte, minute int64, facts uint32) ([]byte, error) {
+	var word [4]byte
+	binary.BigEndian.PutUint32(word[:], facts)
+	return newCanonical(labelShadowFacts).
+		u64(shadowSnapshotVersion).
+		hash(binding).
+		hash(sha256.Sum256(token)).
+		u64(minute).
+		bytes(word[:]).
+		encoded()
+}

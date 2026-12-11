@@ -22,6 +22,9 @@ const (
 	// labelPossessionAnswer: the bytes of a possession answer that the
 	// identity key signs.
 	labelPossessionAnswer = "trustedrouter-sealed-v1/possession-answer"
+	// labelShadowFacts: the bytes of a shadow fact snapshot that the
+	// identity key signs (Appendix B).
+	labelShadowFacts = "trustedrouter-sealed-v1/shadow-facts"
 )
 
 // HKDF info labels, one for each key derived from an epoch.

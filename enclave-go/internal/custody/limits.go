@@ -159,4 +159,21 @@ const (
 	// the strict decoder uses before it has refused one. The deepest format,
 	// the bundle, nests four levels.
 	maxJSONDepth = 8
+
+	// maxShadowSnapshotBytes: a shadow fact snapshot is at most 96 KiB
+	// encoded (Appendix B). One whose token is at maxTokenBytes is about
+	// 68 KiB; a test measures it.
+	maxShadowSnapshotBytes = 96 << 10
+
+	// shadowHourMinutes: the periodic snapshot is taken on every UTC hour
+	// mark, whose first minute is a multiple of 60.
+	shadowHourMinutes int64 = 60
+
+	// shadowFreshBehindSeconds: an open snapshot is fresh while its minute
+	// starts at most 66 minutes before it is first received: one hourly
+	// cadence, the minute's rounding and the clock bound. It may start at
+	// most clockSkewSeconds after its receipt. clockSkewSeconds, step 1's
+	// five-minute bound, is also the margin a sample's interval has on each
+	// side.
+	shadowFreshBehindSeconds int64 = 66 * 60
 )
