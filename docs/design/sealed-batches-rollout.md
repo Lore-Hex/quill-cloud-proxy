@@ -110,7 +110,7 @@ this plan takes custody back to `off` once `held` has been on.
 | 1c | Proof of possession, the drain state, the deploy gate | 1b | the gate has passed and has refused, each in a real release or a rehearsal of one |
 | 2a | Format 3 code, storage switch off | any time; independent of 1a to 1c | every piece is merged and an image with all of it runs everywhere |
 | 2b | `shadow` | 1a has ended; 2a has ended; the store's acceptance test has passed; "What shadow reports" is built and reviewed, its owner decisions settled, and complete boot evidence can be collected | a load run of the exact digest that runs in production in `shadow` passes, its fresh boots supplying all twelve operation/kind cells and the zero conditions (below) |
-| 2c | `held` | 2b has ended; the batch and custody code that `held` ships is that of a digest whose load run passed, apart from the switch (2b, "Later releases"); every disqualifying production fact from `shadow` investigated, its cause found or recorded as unexplained; 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
+| 2c | `held` | 2b has ended; every disqualifying fact from `shadow`, in production or in a failed run, investigated and its cause found or recorded as unexplained; `held` ships the last passing run's batch and custody code, apart from the switch, and every boot of that run started after each fact that needs a run (2b, "The code `held` ships"); 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
 | 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
 | 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
 | 3b | Deleting: the delete route and the 7 days | 3a has ended | deletions by owners and by age have run in production, and one release has passed with them |
@@ -426,9 +426,10 @@ below until these proposals are accepted in both documents:
   stop's unreported tail. It does not remove the recovery case.
 
 A C1 or C2 failure fails the run it falls in, like the other zero
-conditions; a new run follows once its cause is fixed. If either is
-declined, the proposed bit format cannot establish that original
-condition and this stage waits for a revised, reviewed design. If abrupt
+conditions, and its cause takes the same route as a production fact's
+("Production facts" below). If either is declined, the proposed bit
+format cannot establish that original condition and this stage waits for
+a revised, reviewed design. If abrupt
 loss is required and C3 is declined, a run with an unreported tail cannot
 qualify. A missing fact is never treated as no.
 
@@ -490,7 +491,7 @@ for the qualifying load run:
 
 | Count | Has to be |
 | --- | --- |
-| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero on every participating boot of the qualifying load run; a run with a nonzero count fails, and a new run follows once the cause is fixed (below) |
+| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero on every participating boot of the qualifying load run; a run with a nonzero count fails, and its cause is found or recorded as unexplained (below) |
 | `side_ok` | counted by the run's fresh boots for each of the twelve combinations of operation (create, read, claim, rewrite, finishing, recovery after a stop) and job kind (managed, Pool), for the exact digest under test |
 | `no_epoch_at_create` and `no_manifest_at_create` together | under one in a thousand creates on the run's boots |
 | `side_none` with `not_usable` | only while an instance acquires the epoch, writes its mark and meets "Choosing the epoch" in the design. Opening can start at import; a sealing offer needs 30 minutes of local holding, the region condition and a document mint |
@@ -516,10 +517,12 @@ query is not a completeness certificate.
 
 Every boot that can run the run's synthetic work participates; the
 load-test design says which boots those are for each deployment. In the
-production fleet they are every gateway boot alive at or after the
-harness's first create request, accepted or not. The lifecycle ledger,
-allowing for its own uncertainty and the driver's clock margin, must show
-the last boot of any other digest deleted before that request. Require a
+production fleet they are every gateway boot in the production project
+alive at any time from the harness's first create request, accepted or
+not, to the run's end. A boot that starts after the end does not
+participate. The lifecycle ledger, allowing for its own uncertainty and
+the driver's clock margin, must show the last boot of any other digest
+deleted before that request. Require a
 final `closed` snapshot for every participating boot that ended in the
 run, and a snapshot whose full clock interval is after the end for every
 one that survived. The sample at the ending hour mark straddles the
@@ -620,9 +623,8 @@ a different test build does not qualify. Every participating boot that
 ends needs closed facts. The design explains how to stop mid-job without
 finishing the stored job, and why an abrupt unreported tail cannot pass.
 
-A count required to stay zero fails the run if it is nonzero. Once its
-cause is fixed and the fix runs in production in `shadow`, a new run of
-that digest is needed.
+A count required to stay zero fails the run if it is nonzero. The fact
+that failed it takes the same route as a production fact (below).
 
 **Production facts.** Production boots in `shadow` report their facts
 through the same channel, and the collector keeps them as it keeps a
@@ -634,29 +636,41 @@ dated only by its samples, with no logs, so a cause may not be knowable.
 A cause is found when a reviewed record, kept with the archive, names what
 set the bit from outside evidence: bucket objects and their generations,
 holder marks, lifecycle and release records, custody reports, or a test
-that reproduces it. If the cause is a defect, its fix runs in production
-in `shadow`. If no cause is found, the owner records the fact as
-unexplained. In both cases `held` also needs a passing run that starts
-after the fact; for a defect, its digest carries the fix.
+that reproduces it. If no cause is found, the owner records the fact as
+unexplained. A fact **needs a run** when its cause is a defect, whose fix
+then runs in production in `shadow`, or when it is recorded as
+unexplained. The disqualifying fact that fails a run takes the same
+route. The next paragraph says what answers such a fact.
 
-**Later releases.** `held` ships tested code: the batch and custody code
-of the release that turns `held` on must be that of a digest whose load
-run passed, apart from the storage switch's value. That code is every
-file other than a `_test.go` file under `enclave-go/internal/batch/`,
-`enclave-go/internal/custody/` and `enclave-go/internal/shadowfacts/`; in
-every other package of the module that these import (`go list -deps`, at
-both commits compared); in the `batch*.go`, `sealed_*.go` and `main.go`
-files of `enclave-go/cmd/enclave/`; and in
-`enclave-go/sidecar/custody_list.go`. It also covers the `go.mod` and
-`go.sum` files of the gateway and sidecar modules, and the Go toolchain
-that builds the image (the builder stage of
-`enclave-go/Dockerfile.enclave.gcp.multi`). The release record of every
-release in `shadow` keeps its comparison with the last passing run's
-release commit, and the result. A release in `shadow` that changes this
-code needs a passing run of a digest with the same batch and custody code
-before `held` can ship it; other releases need none. In the production
-fleet a run is possible only for the digest whose release opens it: that
-release, or a later one with the same code.
+**The code `held` ships.** `held` ships the batch and custody code of the
+last passing run, changed only in the storage switch's value. Every
+participating boot of that run started after the sample that first
+reported each fact that needs a run, and for a defect that run's digest
+carries the fix. So a run that predates such a fact, or a digest without
+its fix, cannot be the one `held` ships from. The batch and custody code
+is the gateway module's `go.mod` and `go.sum`, the Go toolchain that
+builds the image (the builder stage of
+`enclave-go/Dockerfile.enclave.gcp.multi`), and every file other than a
+`_test.go` file in these places:
+
+- `enclave-go/internal/batch/`, `enclave-go/internal/custody/` and
+  `enclave-go/internal/shadowfacts/`;
+- every other package of the module that these import, as
+  `go list -deps` lists them with the image's build tags (`cloud_gcp`,
+  `llm_multi`, and `pq_required` when the build sets it, as the same
+  Dockerfile does), at both commits compared;
+- in `enclave-go/cmd/enclave/`: every file that imports `internal/batch`
+  or `internal/custody`, every `batch*.go` and `sealed_*.go` file, and
+  `main.go`;
+- the whole sidecar module, `enclave-go/sidecar/`, and the local modules
+  its `go.mod` replaces in (today `enclave-go/third_party/tinfoil-verifier/`).
+
+The release record of every release in `shadow` keeps its comparison with
+the last passing run's release commit, and the result. A release in
+`shadow` that changes this code needs a new passing run before `held` can
+ship that code; other releases need none. In the production fleet a run
+is possible only for the digest whose release opens it: that release, or
+a later one with the same code.
 
 **The way back.** `off`. A job created in `shadow` is a job of today's
 format; an image without this code reads it and drops the fields beside
@@ -674,13 +688,14 @@ its data keys.
 **Before**, all of it (`sealed-batches.md`, "Shadow"):
 
 - 2b has ended, and no image older than image 1 runs anywhere.
-- The batch and custody code of this release, apart from the storage
-  switch's value, is that of a digest whose load run passed; the release
-  record shows the comparison (2b, "Later releases").
-- Every disqualifying fact that a production boot in `shadow` reported has
-  been investigated, and its cause found or recorded as unexplained. After
-  a defect or an unexplained fact, a passing run has started after it
-  (2b, "Production facts").
+- Every disqualifying fact that a production boot in `shadow` reported, or
+  that failed a run, has been investigated, and its cause found or
+  recorded as unexplained (2b, "Production facts").
+- This release ships the batch and custody code of the last passing run,
+  apart from the storage switch's value. Every participating boot of that
+  run started after the sample that first reported each fact that needs a
+  run, and for a defect its digest carries the fix. The release record
+  shows the comparison (2b, "The code `held` ships").
 - One real rotation of the epoch has happened in production: the monitor's
   per-instance epochs (`monitor --json`, full ids; an instance holds the
   union of its document's `epochs`, `pending` and `open_only`) from before
@@ -881,7 +896,7 @@ No dates follow from them; releases and clean observations are required.
 | --- | --- | --- |
 | The end of 1a | two real releases after `dark` rolls out, every instance holding the epochs that existed before each; the fleet tests stand in for the first rotation | a few days |
 | `shadow` rolls out | the end of 1a, image 1, the acceptance test, safe reporting for the internal checks | one release later, if that work is ready |
-| `held` may roll out | a passing load run of a digest in `shadow` with the batch and custody code that `held` ships, its internal conditions established, every disqualifying production fact investigated and its cause found or recorded as unexplained, the admission and possession gates blocking, and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of the passing run and the first real rotation |
+| `held` may roll out | every disqualifying fact from `shadow` investigated and its cause found or recorded as unexplained; a passing load run whose batch and custody code `held` ships, whose boots all started after each fact that needs a run, and whose internal conditions are established; the admission and possession gates blocking; and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of the passing run and the first real rotation |
 | Step 3's reader, deleting, then `accept` | one release each, and deletions seen in production between the second and the third; the code can be reviewed and merged during `shadow` | about a week |
 
 The earlier **four to five weeks** from `dark` to the first sealed batch
@@ -927,7 +942,7 @@ settled, the remaining code work is a reviewed change and a release.
 | The custody list expires | Holders keep their keys and hand out none. Issue a list (its workflow, by hand if the schedule failed) | The same | The same, and no new sealed batch can be submitted until a list is issued, because clients cannot verify a key |
 | An instance holds an epoch and cannot write its mark | Not applicable | It counts `self_stopped` | It stops itself after 30 minutes; if every holder is in that state for two hours, their jobs are given up. A failing storage prefix shows as jobs that stand still: look at the marks first |
 | A release has to be taken back | The image before it | The image before it | The current image with one switch moved; never below the floor of "How far back" |
-| A check beside a job fails | Not applicable | The internal `side_failed` condition, reported safely under 2b: a defect or a changed object. It fails a load run it falls in; in production, `held` waits until it is investigated and its cause found or recorded as unexplained (2b, "Production facts") | A read answers `500 batch_state_invalid`; workers pass the job over and never give it up for that. A person investigates; the internal log is unavailable |
+| A check beside a job fails | Not applicable | The internal `side_failed` condition, reported safely under 2b: a defect or a changed object. It fails a load run it falls in. In a run or in production, `held` waits until it is investigated and its cause found or recorded as unexplained (2b, "Production facts") | A read answers `500 batch_state_invalid`; workers pass the job over and never give it up for that. A person investigates; the internal log is unavailable |
 | Deleting removes or refuses what it should not (from 3b) | Not applicable | Not applicable | The current image with delete `off`. Markers that exist are still honoured; what was removed does not come back |
 | Format 3 storage misbehaves, and new jobs must not use it | Not applicable | Not applicable: no job is in format 3 | Before 2d: the current image with storage `shadow`, create `off` first. From 2d: storage `closed`, which stops every new batch until a fix is released |
 

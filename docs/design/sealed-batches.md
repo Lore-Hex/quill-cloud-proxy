@@ -2156,18 +2156,22 @@ it, in this order at create:
    it does for a finished Pool record, the field is made anew for that
    name.
 
-An instance that cannot make a side field writes a note in its place,
-`"side":{"none":".."}`, with `no_epoch`, `no_manifest` or `not_usable`.
-So where every image has this code, every record and artifact of a job
-created in `shadow` carries the field, real or a note. A field that is
-simply missing was dropped by an image without this code, or removed.
+An instance that cannot make a side field for a `shadow` job writes a note
+in its place, `"side":{"none":".."}`, with `no_epoch`, `no_manifest` or
+`not_usable`. So where every image has this code, every record and
+artifact of a job created in `shadow` carries the field, real or a note.
+A field that is simply missing was dropped by an image without this code,
+or removed.
 
 A job created before `shadow`, or by an image at `off`, has no field
 anywhere and no manifest. The checks tell a `shadow` job by its record's
 field, real or a note, or else by its `manifest.enc`. They pass a job with
 neither over before they begin: it changes no count and no fact. Looking
 for the manifest costs one storage read, and only for a job whose record
-has no field.
+has no field. A writer adds no field or note to a job that has neither:
+its rewrites, later artifacts and copies, a Pool job's copy to its
+finished name included, stay as today's, so the checks pass it over for
+its whole life.
 
 An instance that may use the epoch checks what it finds beside a job it
 reads or works on: the manifest opens and agrees with the record, the
@@ -2255,8 +2259,8 @@ or durations.
 If either is declined, this fact format cannot establish that condition;
 2b remains blocked pending a revised, reviewed design. No operator flag
 selects a weaker rule. Accepted C1 and C2 failures fail the qualifying
-run, just like the existing zero conditions; a new run follows once their
-cause is fixed.
+run, just like the existing zero conditions, and their cause takes the
+route in "Conditions for held".
 
 The reporting set has 25 facts before closure. Twelve cells are the
 ordered product of operations (create, read, claim, rewrite,
@@ -2431,8 +2435,9 @@ card, a restart interval with no card, an unknown image, or a VM that ran
 and left no facts is a gap. Conservatively count as participating a VM
 that may have run the image while the run's synthetic work could reach
 it, even if it never became healthy. A boot of an earlier digest that was
-deleted before the harness's first create request is recorded in the
-ledger but needs no closure; its facts are production facts.
+deleted before the harness's first create request, and a boot that starts
+after the run's end, are recorded in the ledger but need no closure for
+the run; their facts are production facts.
 
 Read lifecycle records through authenticated provider APIs, retaining the
 query scope and pagination evidence. Do not accept a supplied instance list
@@ -2453,13 +2458,14 @@ an audit feed is perfect merely because it is called an audit feed.
 A run's participating boots are those that can run its synthetic work;
 [the load-test design](sealed-batches-load-test.md) says which boots those
 are for each deployment. In the production fleet they are every gateway
-boot alive at or after the harness's first create request, accepted or
-not. The lifecycle ledger, allowing for its own uncertainty and the
-driver's clock margin, must show that the last boot of any other digest
-was deleted before that request. For a participating boot alive at the
-run's end, require a verified snapshot taken after that end. Its
-monotonic facts cover the whole preceding interval. For one that ends inside the run,
-require a verified `closed=yes` snapshot for that same boot. A last open
+boot in the production project alive at any time from the harness's
+first create request, accepted or not, to the run's end. The lifecycle
+ledger, allowing for its own uncertainty and the driver's clock margin,
+must show that the last boot of any other digest was deleted before that
+request. For a participating boot alive at the run's end, require a
+verified snapshot taken after that end. Its monotonic facts cover the
+whole preceding interval. For one that ends inside the run, require a
+verified `closed=yes` snapshot for that same boot. A last open
 sample followed by a cloud deletion event is insufficient: work could have
 happened between them. The same rule applies to autoscaler removals and
 failures. No final answer means a gap, even if an earlier sample was all
@@ -2520,10 +2526,11 @@ The offline decision is mechanical:
    run, only shadow-capable images anywhere during the run, and closure of
    every participating boot as above. Every participating boot must be a
    fresh boot of the run's exact digest. In the production fleet, take the
-   participating boots from the ledger as every gateway boot alive at or
-   after the harness's first create request, and require the ledger to
-   show the last boot of any other digest deleted before that request,
-   allowing for its own uncertainty and the driver's clock margin. Verify
+   participating boots from the ledger as every gateway boot in the
+   production project alive at any time from the harness's first create
+   request to the run's end, and require the ledger to show the last boot
+   of any other digest deleted before that request, allowing for its own
+   uncertainty and the driver's clock margin. Verify
    step 2 tests and store acceptance from their separate records. Never
    infer these from facts.
 2. OR `disqualified` over all required samples of the participating
@@ -2702,7 +2709,8 @@ signing closure. Do not emit closed merely on receiving the signal.
   recovery boots, samples straddling its boundaries and successes first
   witnessed after its end. Archive a dated witness for each of the twelve
   cells. In the production fleet, test that a boot of another digest alive
-  at or after the first create request fails the run.
+  between the first create request and the run's end fails the run, and
+  that a boot that starts after the run's end does not participate.
 - Stall signing, token refresh, the collector and storage. Batch serving
   and custody transfer must proceed. Prove shutdown cannot sign closed
   while any worker can still observe, and cannot resume work after closed.
@@ -2721,36 +2729,43 @@ Missing evidence never satisfies a condition.
   boots of an exact image digest running in production in `shadow`, on
   its batch paths, with a stand-in provider, at the sizing target, over
   the operations named for `side_ok` above, for managed and for Pool jobs.
-  A run in which a count required to stay zero is not zero fails; a new
-  run follows once its cause is fixed;
+  The qualifying run below is the last one that passed. A run in which a
+  count required to stay zero is not zero fails, and the fact that failed
+  it takes the route of a production fact (below);
 - in the qualifying run `side_failed`, `side_missing`, `self_stopped` and
   `would_give_up` are zero on every participating boot;
 - the run's fresh boots counted `side_ok` for each combination of
   operation and job kind, all twelve, each with a dated in-run witness;
 - every disqualifying fact that a production boot in `shadow` reported
-  outside a run has been investigated, and its cause found or recorded by
-  the owner as unexplained. The evidence is one bit per boot, dated only
-  by its samples, with no logs, so a cause may not be knowable. A cause is
-  found when a reviewed record, kept with the archive, names what set the
-  bit from outside evidence: bucket objects and their generations, holder
-  marks, lifecycle and release records, custody reports, or a test that
-  reproduces it. If the cause is a defect, or none was found, `held` also
-  needs a passing run that starts after the fact; for a defect, its digest
-  carries the fix. Production facts do not otherwise gate `held`;
-- the batch and custody code of the release that turns `held` on, apart
-  from the storage switch's value, is that of a digest whose load run
-  passed. That code is every file other than a `_test.go` file under
+  outside a run, or that failed a run, has been investigated, and its
+  cause found or recorded by the owner as unexplained. The evidence is one
+  bit per boot, dated only by its samples, with no logs, so a cause may
+  not be knowable. A cause is found when a reviewed record, kept with the
+  archive, names what set the bit from outside evidence: bucket objects
+  and their generations, holder marks, lifecycle and release records,
+  custody reports, or a test that reproduces it. A fact needs a run when
+  its cause is a defect or when it is recorded as unexplained. Production
+  facts do not otherwise gate `held`;
+- the release that turns `held` on ships the batch and custody code of
+  the qualifying run, changed only in the storage switch's value. Every
+  participating boot of that run started after the sample that first
+  reported each fact that needs a run, and for a defect its digest carries
+  the fix. That code is every file other than a `_test.go` file: under
   `enclave-go/internal/batch/`, `enclave-go/internal/custody/` and
-  `enclave-go/internal/shadowfacts/`; in
-  every other package of the module that these import (`go list -deps`, at
-  both commits compared); in the `batch*.go`, `sealed_*.go` and `main.go`
-  files of `enclave-go/cmd/enclave/`; and in
-  `enclave-go/sidecar/custody_list.go`. It also covers the `go.mod` and
-  `go.sum` files of the gateway and sidecar modules, and the Go toolchain
-  that builds the image (the builder stage of
-  `enclave-go/Dockerfile.enclave.gcp.multi`). The release record of every
-  release in `shadow` keeps its comparison with the last passing run's
-  release commit (`sealed-batches-rollout.md`, stage 2b, "Later releases");
+  `enclave-go/internal/shadowfacts/`; in every other package of the module
+  that these import, as `go list -deps` lists them with the image's build
+  tags (`cloud_gcp`, `llm_multi`, and `pq_required` when the build sets
+  it, as in `enclave-go/Dockerfile.enclave.gcp.multi`), at both commits
+  compared; in `enclave-go/cmd/enclave/`, every file that imports
+  `internal/batch` or `internal/custody`, every `batch*.go` and
+  `sealed_*.go` file, and `main.go`; and in the whole sidecar module,
+  `enclave-go/sidecar/`, with the local modules its `go.mod` replaces in
+  (today `enclave-go/third_party/tinfoil-verifier/`). It also covers the
+  gateway module's `go.mod` and `go.sum`, and the Go toolchain that builds
+  the image (the builder stage of the same Dockerfile). The release record
+  of every release in `shadow` keeps its comparison with the last passing
+  run's release commit (`sealed-batches-rollout.md`, stage 2b, "The code
+  `held` ships");
 - independently of `shadow`, one real rotation of the epoch has happened
   in production, and afterwards every instance holds every epoch of the
   verified pre-rotation inventory and the new one(s) (outside evidence: the
@@ -3012,9 +3027,11 @@ bounded create-only reporting client there.
   and with planted epoch ids in between, every job and every marker is
   reached in order; a restart starts again and still reaches them.
 - **Shadow counts**: every count is produced by the case it names, and a
-  missing field is told from a note. A job from before `shadow` changes no
-  count and no fact; a `shadow` job that has a manifest and whose record
-  lost its field counts as `side_missing`.
+  missing field is told from a note. A job from before `shadow` that a
+  `shadow` image claims, rewrites and finishes, a Pool job's copy to its
+  finished name included, keeps no field or note anywhere and changes no
+  count or fact. A `shadow` job that has a manifest and whose record lost
+  its field counts as `side_missing`.
 - **`internal/batch` imports no custody package**; step 1's guards pass
   unchanged with `sealedStorageMode` at each value.
 - Every refusing test is shown to fail when its check is removed.
