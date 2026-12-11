@@ -3,6 +3,8 @@
 package main
 
 import (
+	"context"
+
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
@@ -17,4 +19,4 @@ func sealedStorageKeys(string, *manager.Manager) batch.HeldKeyring {
 	return nil
 }
 
-func configureSealedStorage(*batch.Service, *manager.Manager) error { return nil }
+func configureSealedStorage(context.Context, *batch.Service, *manager.Manager) error { return nil }
