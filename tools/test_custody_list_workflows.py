@@ -38,7 +38,6 @@ UNTOUCHED_FILES = (
     ".github/workflows/verify-trust-freshness.yml",
     "tools/wait-stage-d-policy.sh",
     "tools/check-trust-signatures.py",
-    "tools/test_check_trust_signatures.py",
     "tools/check-trust-copies.py",
 )
 
@@ -49,14 +48,15 @@ RELEASE_CUSTODY_LINES = (
     '- "tools/test_release_custody.py"',
     '- name: Test release custody observations (offline)',
     'python3 -m unittest tools.test_release_custody',
-    '# Nine more minutes before the lease wait cover custody setup and reporting.',
+    '# Eleven more minutes cover custody setup, reporting and evidence upload.',
     'CUSTODY_LIST_BLOCKING: "false"',
     '# Check custody before taking the reservation. The shared deploy',
     '- name: Install custody list verifier before rollout',
+    "continue-on-error: ${{ env.CUSTODY_LIST_BLOCKING != 'true' }}",
     '- name: Report custody and wait for both custody lists before rollout',
     "continue-on-error: ${{ env.CUSTODY_LIST_BLOCKING != 'true' }}",
     'if timeout -s 9 310s python3 tools/release_custody.py wait \\',
-    '--incoming "$INCOMING_DIGEST" --blocking "$CUSTODY_LIST_BLOCKING" 2>/dev/null; then',
+    '--incoming "$INCOMING_DIGEST" --blocking "$CUSTODY_LIST_BLOCKING" \\',
     "echo '::warning::Custody list check did not complete; verified lists naming the incoming image and all attested donors are still required.'",
     '[ "$CUSTODY_LIST_BLOCKING" != true ]',
     'custody-report:',
@@ -1113,6 +1113,13 @@ class UntouchedAndDeletedFilesTests(unittest.TestCase):
         ):
             with self.subTest(line=line), self.assertRaises(AssertionError):
                 assert_release_custody_policy(self, raw + "\n" + line)
+
+    def test_installer_policy_has_only_reviewed_switch_mentions(self):
+        lines = (ROOT / "tools/test_check_trust_signatures.py").read_text().splitlines()
+        self.assertEqual([line for line in lines if "custody" in line.lower()], [
+            'SWITCH = "CUSTODY_LIST_BLOCKING"',
+            'REPORT_ONLY_RETRY = "${{ env.CUSTODY_LIST_BLOCKING != \'true\' }}"',
+        ])
 
     def test_deleted_files_are_absent(self) -> None:
         for rel in DELETED_FILES:

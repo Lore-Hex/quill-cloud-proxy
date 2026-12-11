@@ -80,9 +80,9 @@ class GcpDeployAdmissionTests(unittest.TestCase):
                   if "before reserving or draining GCP" in s.get("name", "")]
         custody = [i for i, s in enumerate(steps) if "custody" in json.dumps(s).lower()]
         self.assertEqual(len(checks), 2)
-        self.assertEqual(len(custody), 2)
+        self.assertEqual(len(custody), 3)
         self.assertTrue(all(max(checks) < i < reservation for i in custody))
-        self.assertEqual(reservation, len(steps) - 1)
+        self.assertEqual(reservation, len(steps) - 2)
 
 
     def test_the_admission_wait_is_the_pinned_coordinators_cap(self) -> None:
@@ -119,7 +119,7 @@ class GcpDeployAdmissionTests(unittest.TestCase):
         # list wait run before reservation. The pause step has no timeout of
         # its own (tools/test_check_trust_signatures.py pins its shape).
         custody_steps = sum(int(n) for n in re.findall(r"\n        timeout-minutes: (\d+)", job)) * 60
-        assert custody_steps == 8 * 60
+        assert custody_steps == 10 * 60
         pause = _setting(job, r"\n        run: sleep (\d+)\n")
         assert pause == 30
         before_the_wait += custody_steps + pause

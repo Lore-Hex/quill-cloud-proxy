@@ -686,8 +686,8 @@ jobs:
     # under 7. A job that ended inside the attempt could be killed with the
     # journal write in flight, leaving a lease that no job holds or releases.
     # parent/tests/test_gcp_deploy_admission.py recomputes the sum.
-    # Nine more minutes before the lease wait cover custody setup and reporting.
-    timeout-minutes: 269
+    # Eleven more minutes cover custody setup, reporting and evidence upload.
+    timeout-minutes: 271
     env:
       # Stage 1b reports only. Change this one literal before stage 2c.
       CUSTODY_LIST_BLOCKING: "false"
@@ -712,9 +712,8 @@ jobs:
       # Check custody before taking the reservation. The shared deploy
       # concurrency group keeps gateway releases from changing fleet images
       # while this run waits for the lease; list freshness can still change.
-      # Installed as the release's other cosign installs are: a failed first
-      # install is retried once after a pause, and a second failure fails the
-      # job (tools/test_check_trust_signatures.py checks this).
+      # Retry once; the explicit reporting switch controls a second failure.
+      # The installer policy permits this exception only with a job switch.
       - name: Install custody list verifier before rollout
         id: cosign-install
         timeout-minutes: 1
@@ -726,6 +725,7 @@ jobs:
         run: sleep 30
       - if: steps.cosign-install.outcome == 'failure'
         timeout-minutes: 1
+        continue-on-error: ${{ env.CUSTODY_LIST_BLOCKING != 'true' }}
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           cosign-release: v2.6.5
@@ -739,7 +739,8 @@ jobs:
           # a daily issuer delay must not consume the regional recovery budget.
           # The outer 310-second limit also covers interpreter/startup failures.
           if timeout -s 9 310s python3 tools/release_custody.py wait \
-              --incoming "$INCOMING_DIGEST" --blocking "$CUSTODY_LIST_BLOCKING" 2>/dev/null; then
+              --incoming "$INCOMING_DIGEST" --blocking "$CUSTODY_LIST_BLOCKING" \
+              --evidence-dir "${{ runner.temp }}/release-evidence" 2>/dev/null; then
             :
           else
             echo '::warning::Custody list check did not complete; verified lists naming the incoming image and all attested donors are still required.'
@@ -757,6 +758,16 @@ jobs:
           set -euo pipefail
           fence="$(python3 tools/cloud-rollout.py acquire --cloud gcp)"
           printf '%s\n' "$fence" >> "$GITHUB_OUTPUT"
+      - name: Save public observation evidence
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-evidence-admission-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 14
 
   rollout:
     needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, admit-cloud]
@@ -1404,16 +1415,27 @@ jobs:
         with:
           cosign-release: v2.6.5
       - name: Follow rollout custody boundaries
-        timeout-minutes: 346
+        timeout-minutes: 348
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_RUN_ID: ${{ github.run_id }}
         run: |
-          printf '%s' "$GH_TOKEN" | timeout -s 9 20710s \
+          printf '%s' "$GH_TOKEN" | timeout -s 9 20860s \
             python3 tools/release_custody.py follow \
-            --repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin 2>/dev/null ||
+            --repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin \
+            --evidence-dir "${{ runner.temp }}/release-evidence" 2>/dev/null ||
             echo '::warning::Custody boundary reporting did not complete.'
+      - name: Save public observation evidence
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-evidence-boundaries-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 14
 
   # A failed rollout may leave old and new measured workloads serving in
   # different regions, so its transition allowlist and transitional Stage D

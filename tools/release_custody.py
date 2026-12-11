@@ -29,7 +29,16 @@ TRUST_HOSTS = ("https://trust.trustedrouter.com", "https://trust.quill.lorehex.c
 REPORT_SECONDS = 30
 WAIT_SECONDS = 300
 POLL_SECONDS = 15
-FOLLOW_SECONDS = 345 * 60
+# Match custody-report's job budget, setup limits (including the retry pause),
+# upload limit and one minute of process/step overhead. A rollout using its full
+# recovery budget can outlast this observer: it warns and lacks a final boundary.
+OBSERVER_JOB_SECONDS = 360 * 60
+OBSERVER_SETUP_SECONDS = (2 + 2 + 3 + 1 + 1) * 60 + 30
+OBSERVER_UPLOAD_SECONDS = 2 * 60
+FOLLOW_SECONDS = OBSERVER_JOB_SECONDS - OBSERVER_SETUP_SECONDS - OBSERVER_UPLOAD_SECONDS - 60
+MAX_FAILED_READS = 3
+CENTRAL_STEP = "Roll the GCP MIG (us-central1)"
+CLEANUP_STEP = "Clear healthy rollout-created canonical drains"
 FOLLOW_POLL_SECONDS = 30
 API_SECONDS = 15
 API_BYTES = 2 * 1024 * 1024
@@ -46,6 +55,11 @@ STATES = frozenset(("ready", "starting", "no_manager", "no_document", "no_list",
 START_ERRORS = frozenset(("config", "token_source", "drop_store", "new_manager", "start_panic",
                           "new_identity", "mint_peer", "self_claims", "new_list_state",
                           "new_keyring", "new_handoff", "verify_self_token"))
+MAX_SNAPSHOTS = 32
+MAX_EVIDENCE_BYTES = 4 * 1024 * 1024
+MAX_EVIDENCE_INSTANCES = 256
+BOUNDARIES = frozenset(("report", "before_reservation", "start", "after_us_central1",
+                        "after_europe_us_east", "after_us_west", "rollout_finished"))
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
@@ -200,11 +214,71 @@ class SharedKeys:
             return self.source.get_key(kid, now=now)
 
 
+def public_document(doc) -> dict:
+    # Reconstruct comparison evidence from parsed, attested fields. Never copy
+    # the envelope, extension fields, free text or any key material.
+    return dict(v=doc.v, as_of=doc.as_of,
+                custody_list=dict(issued_at=doc.custody_list.issued_at,
+                                  sha256=doc.custody_list.sha256.hex()),
+                epochs=[dict(epoch_id=e.epoch_id, created_at=e.created_at,
+                             seal_not_after=e.seal_not_after, open_not_after=e.open_not_after,
+                             genesis_digest=e.genesis_digest,
+                             genesis_list_issued_at=e.genesis_list_issued_at,
+                             preferred=e.preferred) for e in doc.epochs],
+                pending=[dict(epoch_id=e.epoch_id, open_not_after=e.open_not_after) for e in doc.pending],
+                open_only=[dict(epoch_id=e.epoch_id, open_not_after=e.open_not_after) for e in doc.open_only])
+
+
+def public_monitor(report) -> dict:
+    # Keep the reference monitor JSON's per-instance results and full IDs.
+    # Headers are public but not free-form text in saved evidence.
+    result = json.loads(check.format_monitor_json(report))
+    for item in result["instances"]:
+        for field, allowed in (("custody_state", STATES), ("custody_error", START_ERRORS)):
+            if field in item and item[field] not in allowed:
+                item[field] = "unknown"
+        # Detail/exception strings are deliberately absent from monitor JSON.
+    return result
+
+
+class Evidence:
+    """Explicit destination; finite files, instances and bytes per invocation."""
+    def __init__(self, directory: str):
+        self.directory = Path(directory)
+        self.count = 0
+
+    def save(self, boundary, observed_at, rows, outcomes):
+        try:
+            if boundary not in BOUNDARIES or self.count >= MAX_SNAPSHOTS:
+                raise ValueError("evidence bound")
+            record = dict(boundary=boundary, observed_at=observed_at,
+                          outcomes={k: v if v in CONCLUSIONS else "unknown"
+                                    for k, v in outcomes.items() if k in ("conclusion", "step_conclusion")},
+                          instances=[], truncated=False)
+            for row in rows[:MAX_EVIDENCE_INSTANCES]:
+                record["instances"].append(row)
+                if len(json.dumps(record).encode()) > MAX_EVIDENCE_BYTES:
+                    record["instances"].pop()
+                    record["truncated"] = True
+                    break
+            record["truncated"] |= len(record["instances"]) != len(rows)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.count += 1
+            # Fixed filenames; no server-controlled path or raw response file.
+            with (self.directory / f"snapshot-{self.count:02d}.json").open("x") as output:
+                json.dump(record, output, sort_keys=True)
+            if record["truncated"]:
+                emit("warning", boundary=boundary, missing="complete evidence within size bound")
+        except Exception:
+            emit("warning", boundary=boundary if boundary in BOUNDARIES else "unknown",
+                 missing="saved public evidence")
+
+
 def observe(instance: Instance, lists: list[VerifiedList], keys) -> dict:
     row = dict(instance=instance.name, ip=instance.ip, inventory_status=instance.inventory_status, image_digest=None,
                state="unavailable", start_error=None, advertised=None,
                pending=None, open_only=None, list_issued_at=None,
-               verification="unavailable")
+               verification="unavailable", document=None, monitors=[])
     if instance.ip is None:
         row["verification"] = "no_public_ip"
         return row
@@ -235,7 +309,7 @@ def observe(instance: Instance, lists: list[VerifiedList], keys) -> dict:
                        pending=[e.epoch_id for e in doc.pending],
                        open_only=[e.epoch_id for e in doc.open_only],
                        list_issued_at=doc.custody_list.issued_at,
-                       verification="attested_document_only")
+                       verification="attested_document_only", document=public_document(doc))
         except Exception:
             row["verification"] = "document_unverified"
     # The same monitor implementation as the reference CLI checks list order,
@@ -247,13 +321,19 @@ def observe(instance: Instance, lists: list[VerifiedList], keys) -> dict:
             fetcher=lambda ip, host: response,
         )
         item = report.instances[0]
+        # Verified monitor identity must also match the discovered instance.
+        if item.outcome in ("ok", "seal_window_expired") and not row["image_digest"]:
+            continue
+        row["monitors"].append(public_monitor(report))
         if item.outcome in ("ok", "seal_window_expired") and row["image_digest"]:
             row["verification"] = item.outcome
             break
     return row
 
 
-def snapshot(seconds: float = REPORT_SECONDS, *, boundary: str = "report") -> tuple[set[str], list[str]]:
+def snapshot(seconds: float = REPORT_SECONDS, *, boundary: str = "report", evidence=None,
+             outcomes=None) -> tuple[set[str], list[str]]:
+    observed_at = int(time.time())
     deadline = time.monotonic() + seconds
     initial = parallel({"inventory": discover, **{h: lambda h=h: list_attempt(h) for h in TRUST_HOSTS}},
                        min(20, seconds))
@@ -265,11 +345,14 @@ def snapshot(seconds: float = REPORT_SECONDS, *, boundary: str = "report") -> tu
                  reason=initial[host].reason if isinstance(initial[host], ListFailure) else "deadline")
     if inventory is None:
         emit("warning", boundary=boundary, missing="complete gateway inventory")
+        if evidence:
+            evidence.save(boundary, observed_at, [], outcomes or {})
         return set(), ["complete gateway inventory"]
     keys = SharedKeys()
     results = parallel({i.name: lambda i=i: observe(i, lists, keys) for i in inventory},
                        max(0, deadline - time.monotonic()))
     donors, unknown = set(), []
+    evidence_rows = []
     for instance in inventory:
         row = results[instance.name]
         if row is None:
@@ -277,6 +360,9 @@ def snapshot(seconds: float = REPORT_SECONDS, *, boundary: str = "report") -> tu
                        image_digest=None, advertised=None, pending=None, open_only=None,
                        list_issued_at=None, start_error=None, verification="observation_failed_or_timed_out")
         row["inventory_status"] = instance.inventory_status
+        document = row.pop("document", None)
+        monitors = row.pop("monitors", [])
+        evidence_rows.append(dict(observation=dict(row), document=document, monitors=monitors))
         emit("instance", boundary=boundary, **row)
         if row["image_digest"]:
             donors.add(row["image_digest"])
@@ -285,6 +371,8 @@ def snapshot(seconds: float = REPORT_SECONDS, *, boundary: str = "report") -> tu
             emit("warning", boundary=boundary, instance=instance.name,
                  inventory_status=instance.inventory_status, missing="attested donor digest",
                  reason=row["verification"])
+    if evidence:
+        evidence.save(boundary, observed_at, evidence_rows, outcomes or {})
     return donors, unknown
 
 
@@ -311,17 +399,17 @@ def decision(lists: dict, incoming: str, donors: set[str], unknown: list[str]) -
     return missing
 
 
-def wait_for_list(incoming: str, seconds: float = WAIT_SECONDS) -> bool:
+def wait_for_list(incoming: str, seconds: float = WAIT_SECONDS, *, evidence=None) -> bool:
     if not DIGEST.fullmatch(incoming):
         emit("warning", missing="valid incoming image digest")
         return False
     deadline = time.monotonic() + seconds
-    donors, unknown = snapshot(min(REPORT_SECONDS, seconds), boundary="before_reservation")
+    donors, unknown = snapshot(min(REPORT_SECONDS, seconds), boundary="before_reservation", evidence=evidence)
     last = [dict(missing="verified lists from both hosts", incoming=[incoming], donors=sorted(donors))]
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
         if unknown and remaining > REPORT_SECONDS:
-            observed, unknown = snapshot(REPORT_SECONDS, boundary="before_reservation")
+            observed, unknown = snapshot(REPORT_SECONDS, boundary="before_reservation", evidence=evidence)
             donors |= observed
             remaining = max(0, deadline - time.monotonic())
         lists = parallel({h: lambda h=h: list_attempt(h) for h in TRUST_HOSTS}, min(30, remaining))
@@ -367,13 +455,14 @@ def rollout_job(repository: str, run_id: str, token: str) -> dict:
     raise ValueError("jobs page bound")
 
 
-def follow(repository: str, run_id: str, token: str) -> int:
+def follow(repository: str, run_id: str, token: str, *, evidence=None) -> int:
     if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
             or not re.fullmatch(r"[0-9]+", run_id) or not token or len(token) > 4096):
         emit("warning", missing="valid explicit Actions arguments")
         return 0
     deadline = time.monotonic() + FOLLOW_SECONDS
     seen = set()
+    failed_reads = 0
 
     def capture(boundary, **fields):
         if boundary in seen:
@@ -385,7 +474,7 @@ def follow(repository: str, run_id: str, token: str) -> int:
             emit("warning", boundary=boundary, missing="snapshot within report deadline")
             return
         try:
-            snapshot(min(REPORT_SECONDS, remaining), boundary=boundary)
+            snapshot(min(REPORT_SECONDS, remaining), boundary=boundary, evidence=evidence, outcomes=fields)
         except BaseException:
             emit("warning", boundary=boundary, missing="fleet snapshot completion")
 
@@ -400,19 +489,25 @@ def follow(repository: str, run_id: str, token: str) -> int:
     while time.monotonic() < deadline:
         result = parallel({"job": lambda: rollout_job(repository, run_id, token)},
                           min(API_SECONDS, deadline - time.monotonic()))["job"]
-        if result is None:
+        valid_read = False
+        if not result:
             emit("warning", missing="Actions rollout job read")
         else:
             try:
+                if result.get("status") not in ("queued", "waiting", "pending", "in_progress", "completed"):
+                    raise ValueError("job status")
                 steps = result.get("steps", [])
                 finished = result.get("status") == "completed"
                 marker = next((i for i, s in enumerate(steps) if s.get("name") == ROLLOUT_STEPS[0]), len(steps))
-                # Later steps count too, even if a poll missed the refresh.
-                central_done = finished or any(ran(s) for s in steps[marker:])
+                central = next((s for s in steps if s.get("name") == CENTRAL_STEP), {})
+                # Cleanup runs even after an early failure and proves no progress.
+                central_done = ran(central) and (finished or any(
+                    ran(s) and s.get("name") != CLEANUP_STEP for s in steps[marker + 1:]))
                 completed = {s.get("name"): s.get("conclusion") for s in steps
                              if s.get("status") == "completed" and ran(s)}
                 if central_done:
-                    capture("after_us_central1")
+                    conclusion = central.get("conclusion")
+                    capture("after_us_central1", step_conclusion=conclusion if conclusion in CONCLUSIONS else "unknown")
                 for boundary, name in (("after_europe_us_east", ROLLOUT_STEPS[1]),
                                        ("after_us_west", ROLLOUT_STEPS[2])):
                     if name in completed:
@@ -422,8 +517,13 @@ def follow(repository: str, run_id: str, token: str) -> int:
                     conclusion = result.get("conclusion")
                     capture("rollout_finished", conclusion=conclusion if conclusion in CONCLUSIONS else "unknown")
                     return 0
+                valid_read = True
             except Exception:
                 emit("warning", missing="Actions rollout job fields")
+        failed_reads = 0 if valid_read else failed_reads + 1
+        if failed_reads >= MAX_FAILED_READS:
+            emit("warning", missing="Actions rollout observation", consecutive_failed_reads=failed_reads)
+            return 0
         time.sleep(min(FOLLOW_POLL_SECONDS, max(0, deadline - time.monotonic())))
     emit("warning", missing="rollout completion within report deadline", bound_seconds=FOLLOW_SECONDS)
     return 0
@@ -441,14 +541,16 @@ def main(argv=None) -> int:
         parser.add_argument("--repository", default="")
         parser.add_argument("--run-id", default="")
         parser.add_argument("--token-stdin", action="store_true")
+        parser.add_argument("--evidence-dir")
         args = parser.parse_args(argv)
+        evidence = Evidence(args.evidence_dir) if args.evidence_dir else None
         blocking = args.command == "wait" and args.blocking == "true"
         if args.command == "follow":
-            return follow(args.repository, args.run_id, sys.stdin.read(4097) if args.token_stdin else "")
+            return follow(args.repository, args.run_id, sys.stdin.read(4097) if args.token_stdin else "", evidence=evidence)
         if args.command == "report":
-            snapshot()
+            snapshot(evidence=evidence)
             return 0
-        ready = wait_for_list(args.incoming)
+        ready = wait_for_list(args.incoming, evidence=evidence)
         return int(blocking and not ready)
     except BaseException:
         emit("warning", missing="custody check completion")
