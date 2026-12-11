@@ -894,15 +894,19 @@ EXPECTED_CHECK = {
     "summary_signed_by_another_key": 1,
     "summary_changed_after_signing": 1,
     "summary_of_another_batch": 1,
+    "summary_of_another_header": 1,
     "summary_of_another_epoch": 1,
     "summary_with_another_count": 1,
     "summary_with_kept_that_does_not_fit": 1,
     "shortened_set": 2,
     "answer_repeated": 2,
+    "answer_repeated_in_place_of_another": 2,
+    "answer_of_an_index_beyond_count": 2,
     "answer_of_another_batch": 3,
     "answer_of_another_index": 3,
     "answer_of_another_run": 3,
     "changed_byte": 3,
+    "answer_with_an_enc_of_another_length": 3,
     "answer_that_does_not_open": 4,
 }
 
@@ -1138,7 +1142,8 @@ class ClientCheckTests(unittest.TestCase):
                     self.assertEqual({"accepted": False, "reason": exc.reason}, entry["expect"])
                 else:
                     self.assertEqual({"accepted": True}, entry["expect"])
-                variant = entry["variant"].split("_", 1)[1]
+                self.assertTrue(entry["variant"].startswith(entry["answer"] + "_"))
+                variant = entry["variant"][len(entry["answer"]) + 1:]
                 if variant == "with_a_byte_that_is_not_utf8":
                     with self.assertRaises(UnicodeDecodeError):
                         raw.decode("utf-8")
@@ -1149,7 +1154,14 @@ class ClientCheckTests(unittest.TestCase):
                 elif variant == "with_an_escape_in_a_member_name":
                     self.assertIn(b"\x5cu00", raw)
                 elif variant.endswith("size_limit"):
-                    self.assertEqual(len(raw), sbf.MAX_REJECTED_ANSWER_BYTES + (variant.startswith("one_byte")))
+                    limit = {"409": sbf.MAX_REFUSAL_ANSWER_BYTES, "handed_on": sbf.MAX_HANDED_ON_BYTES,
+                             "400": sbf.MAX_REJECTED_ANSWER_BYTES}[entry["answer"]]
+                    self.assertEqual(len(raw), limit + (variant.startswith("one_byte")))
+                    # Only white space was added: the one byte over is valid JSON, refused for its size.
+                    self.assertEqual(json.loads(raw), json.loads(b64([e for e in entries if e["case"] == entry["case"]
+                                                                      and e["variant"] == entry["answer"]
+                                                                      + "_with_another_member"][0]["body_b64"])
+                                                     .replace(b'"note":"m",', b"", 1)))
         # A member other than those shown is ignored: the same member with a byte that is not
         # UTF-8 is refused for that byte alone.
         bodies = {(e["case"], e["variant"]): b64(e["body_b64"]) for e in entries}
@@ -1160,12 +1172,78 @@ class ClientCheckTests(unittest.TestCase):
                                  bodies[(case_name, kind + "_with_a_byte_that_is_not_utf8")])
         accepted = {e["variant"] for e in entries if e["expect"]["accepted"]}
         self.assertEqual(accepted, {"409_with_another_member", "handed_on_with_another_member",
-                                    "400_with_another_member",
+                                    "400_with_another_member", "409_at_its_size_limit", "handed_on_at_its_size_limit",
                                     "409_with_an_escape_in_a_member_name", "handed_on_with_an_escape_in_a_member_name",
                                     "400_with_an_escape_in_a_member_name", "400_in_its_one_spelling",
                                     "400_in_another_order", "400_sig_given_twice_last_right",
                                     "400_at_its_size_limit"})
         self.assertEqual(sbf.MAX_REJECTED_ANSWER_BYTES, 16 * 1024 + 54)
+
+    def test_each_new_case_breaks_only_its_rule(self) -> None:
+        # The cases that prove the checks of the review of the Go package: each is right in
+        # every way but the one its rule is about, signed by the epoch where the rule is not
+        # the signature.
+        public = epoch_public("epoch")
+        for case in vectors("answers.json")["cases"]:
+            with self.subTest(case=case["name"]):
+                summaries, answers = answer_tables(case)
+                header, count = b64(case["header_b64"]), case["count"]
+                hh = bytes.fromhex(case["header_hash_hex"])
+                runs = {a["index"]: a["run"] for a in case["answers"]}
+                checks = {c["variant"]: c for c in case["client_checks"]}
+                # Another header hash: this batch id, epoch and count, signed by the epoch.
+                other = json.loads(summaries["summary-of-another-header"])
+                plain = json.loads(case["summary"]["json"])
+                self.assertEqual({k: v for k, v in other.items() if k not in ("header_hash", "sig")},
+                                 {k: v for k, v in plain.items() if k not in ("header_hash", "sig")})
+                self.assertNotEqual(other["header_hash"], plain["header_hash"])
+                raw = summaries["summary-of-another-header"].encode()
+                self.assertTrue(sbf.ed25519_verify(public, b64(other["sig"]),
+                                                   sbf.summary_message(case["batch_id"], raw)))
+                # A repeated answer in place of another: the count kept, one index missing.
+                names = checks["answer_repeated_in_place_of_another"]["answers"]
+                self.assertEqual(len(names), count)
+                indexes = [json.loads(answers[n])["index"] for n in names]
+                self.assertEqual(len(set(indexes)), count - 1)
+                # An answer for index `count`, signed by the epoch for that index.
+                names = checks["answer_of_an_index_beyond_count"]["answers"]
+                self.assertEqual(len(names), count)
+                beyond = json.loads(answers["answer-of-index-count"])
+                self.assertEqual(beyond["index"], count)
+                message = sbf.answer_message(case["batch_id"], hh, count, count, beyond["run"], b64(beyond["enc"]),
+                                             b64(beyond["ciphertext"]))
+                self.assertTrue(sbf.ed25519_verify(public, b64(beyond["sig"]), message))
+                # Answer 1 with an enc of the other suite's length, signed by the epoch over it.
+                odd = json.loads(answers["answer-1-with-an-enc-of-another-length"])
+                suite_enc = sbf._suite(case["result_key"]["suite"]).enc_bytes
+                self.assertNotEqual(len(b64(odd["enc"])), suite_enc)
+                self.assertIn(len(b64(odd["enc"])), {32, 1120})
+                message = sbf.answer_message(case["batch_id"], hh, 1, count, runs[1], b64(odd["enc"]),
+                                             b64(odd["ciphertext"]))
+                self.assertTrue(sbf.ed25519_verify(public, b64(odd["sig"]), message))
+                self.assertEqual(sbf.parse_header(header).count, count)
+        for case in vectors("receipt-refusal-detail.json")["cases"]:
+            with self.subTest(case=case["name"]):
+                this = case["this_batch"]
+                odd = [d for d in case["validation_detail"]["details_that_must_not_be_shown"]
+                       if d["variant"] == "enc_of_another_length"][0]
+                self.assertEqual(odd["expect"], {"shown": False, "reason": "detail_enc_length"})
+                detail = json.loads(odd["detail_json"])
+                suite = sbf.parse_header(b64(this["header_b64"])).result_suite
+                self.assertNotEqual(len(b64(detail["enc"])), sbf._suite(suite).enc_bytes)
+                message = sbf.create_error_message(this["batch_id"], bytes.fromhex(this["header_hash_hex"]),
+                                                   b64(detail["enc"]), b64(detail["ciphertext"]))
+                self.assertTrue(sbf.ed25519_verify(public, b64(detail["sig"]), message))
+        # `sealed` false or missing: the rest of the answer is the plain one.
+        for document, key in ((vectors("receipt-refusal-detail.json"), "answers_as_received"),
+                              (vectors("answers.json"), "reads_as_received")):
+            entries = document[key]
+            for entry in entries:
+                if entry["variant"].endswith(("not_sealed", "without_sealed")):
+                    with self.subTest(variant=entry["variant"], case=entry["case"]):
+                        self.assertEqual(entry["expect"], {"accepted": False, "reason": "not_sealed"})
+                        value = json.loads(b64(entry["body_b64"]))
+                        self.assertNotEqual(value.get("sealed"), True)
 
     def test_rejected_answers_give_back_the_detail(self) -> None:
         for case in vectors("receipt-refusal-detail.json")["cases"]:
@@ -1270,11 +1348,12 @@ class ClientCheckTests(unittest.TestCase):
                                  (detail["index"], detail["rule"], detail["message"]))
                 for entry in detail["details_that_must_not_be_shown"]:
                     target = batches[entry["checked_by"]]
-                    with self.assertRaises(sbf.FormatError) as caught:
+                    with self.subTest(detail=entry["variant"]), self.assertRaises(sbf.FormatError) as caught:
                         sbf.open_validation_detail(entry["detail_json"].encode(), header=b64(target["header_b64"]),
                                                    enc=b64(target["enc_b64"]), result_private_key=private,
                                                    signing_public_key=keys["epoch"])
-                    self.assertEqual(caught.exception.reason, entry["expect"]["reason"])
+                    with self.subTest(detail=entry["variant"]):
+                        self.assertEqual(caught.exception.reason, entry["expect"]["reason"])
 
     def test_every_label_is_for_one_kind_of_message(self) -> None:
         labels = [value for name, value in vars(sbf).items()
