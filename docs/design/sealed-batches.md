@@ -2162,6 +2162,13 @@ So where every image has this code, every record and artifact of a job
 created in `shadow` carries the field, real or a note. A field that is
 simply missing was dropped by an image without this code, or removed.
 
+A job created before `shadow`, or by an image at `off`, has no field
+anywhere and no manifest. The checks tell a `shadow` job by its record's
+field, real or a note, or else by its `manifest.enc`. They pass a job with
+neither over before they begin: it changes no count and no fact. Looking
+for the manifest costs one storage read, and only for a job whose record
+has no field.
+
 An instance that may use the epoch checks what it finds beside a job it
 reads or works on: the manifest opens and agrees with the record, the
 epoch's wrap gives the same data key as the cloud's, the MAC verifies. No
@@ -2268,7 +2275,10 @@ and no `ok`, but adds no new zero requirement. Unknown schemas remain
 counted apart internally as today; they set `seen`, not `ok`, and do not
 silently become `side_failed`. `created` needs no separate fact: its
 existence is the OR of the two create `seen` bits. Separate bad-reason
-bits would aid diagnosis but would not change the decision, so omit them.
+bits would not change a run's decision. They would aid the diagnosis of a
+production fact, which now gates `held` ("Conditions for held"), but they
+are still omitted: the format stays at 26 facts, and a fact whose cause
+cannot be found has its own way forward there.
 The two bits per cell distinguish unexercised, exercised without success,
 and exercised with success. An absent success alone cannot tell a cell
 that was never exercised from a check that never succeeded; the
@@ -2416,9 +2426,13 @@ Before 2b, the infrastructure piece must demonstrate that its provider
 lifecycle evidence covers workload restarts as well as VM replacement, or
 prove from the measured launcher policy that a process cannot restart
 without a recorded VM lifecycle boundary. A Compute listing alone cannot
-prove this. An unexplained new card, a restart interval with no card, an
-unknown image, or a VM that ran and left no facts is a gap. Conservatively
-include a VM that may have run the image, even if it never became healthy.
+prove this. For a run's participating boots (below), an unexplained new
+card, a restart interval with no card, an unknown image, or a VM that ran
+and left no facts is a gap. Conservatively count as participating a VM
+that may have run the image while the run's synthetic work could reach
+it, even if it never became healthy. A boot of an earlier digest that was
+deleted before the harness's first create request is recorded in the
+ledger but needs no closure; its facts are production facts.
 
 Read lifecycle records through authenticated provider APIs, retaining the
 query scope and pagination evidence. Do not accept a supplied instance list
@@ -2438,9 +2452,13 @@ an audit feed is perfect merely because it is called an audit feed.
 
 A run's participating boots are those that can run its synthetic work;
 [the load-test design](sealed-batches-load-test.md) says which boots those
-are for each deployment. For a participating boot alive at the run's end,
-require a verified snapshot taken after that end. Its monotonic facts
-cover the whole preceding interval. For one that ends inside the run,
+are for each deployment. In the production fleet they are every gateway
+boot alive at or after the harness's first create request, accepted or
+not. The lifecycle ledger, allowing for its own uncertainty and the
+driver's clock margin, must show that the last boot of any other digest
+was deleted before that request. For a participating boot alive at the
+run's end, require a verified snapshot taken after that end. Its
+monotonic facts cover the whole preceding interval. For one that ends inside the run,
 require a verified `closed=yes` snapshot for that same boot. A last open
 sample followed by a cloud deletion event is insufficient: work could have
 happened between them. The same rule applies to autoscaler removals and
@@ -2501,8 +2519,13 @@ The offline decision is mechanical:
 1. Require the approved rules, a complete lifecycle ledger through the
    run, only shadow-capable images anywhere during the run, and closure of
    every participating boot as above. Every participating boot must be a
-   fresh boot of the run's exact digest. Verify step 2 tests and store
-   acceptance from their separate records. Never infer these from facts.
+   fresh boot of the run's exact digest. In the production fleet, take the
+   participating boots from the ledger as every gateway boot alive at or
+   after the harness's first create request, and require the ledger to
+   show the last boot of any other digest deleted before that request,
+   allowing for its own uncertainty and the driver's clock margin. Verify
+   step 2 tests and store acceptance from their separate records. Never
+   infer these from facts.
 2. OR `disqualified` over all required samples of the participating
    boots. Any yes fails. Use full-boot facts conservatively: a failure
    after the run's end but before the closing sample rejects it too.
@@ -2520,10 +2543,10 @@ The offline decision is mechanical:
    for the clock margin in Appendix B. A yes first sampled after the end
    earns no coverage. Evidence that cannot date a success earns no
    coverage, even if it may be real.
-4. Require the harness's record of the same run (below), and record the
-   source of each cell. Facts from production boots outside the run play no
-   part in this decision; a disqualifying one is investigated before
-   `held` ("Conditions for held").
+4. Require the harness's record of the same run (below), and record each
+   cell's boot and witness sample. Facts from production boots outside the
+   run play no part in this decision; a disqualifying one is investigated
+   before `held` ("Conditions for held").
 
 The deployment, provider, driver, forced procedures and implementation pieces
 are specified in [the stage 2b load-test design](sealed-batches-load-test.md).
@@ -2677,7 +2700,9 @@ signing closure. Do not emit closed merely on receiving the signal.
   or an earlier run, even if its final facts are yes and its outer operations
   succeed. Test fresh boots with facts dated inside the recorded run,
   recovery boots, samples straddling its boundaries and successes first
-  witnessed after its end. Archive a dated witness for each supplied cell.
+  witnessed after its end. Archive a dated witness for each of the twelve
+  cells. In the production fleet, test that a boot of another digest alive
+  at or after the first create request fails the run.
 - Stall signing, token refresh, the collector and storage. Batch serving
   and custody transfer must proceed. Prove shutdown cannot sign closed
   while any worker can still observe, and cannot resume work after closed.
@@ -2703,9 +2728,29 @@ Missing evidence never satisfies a condition.
 - the run's fresh boots counted `side_ok` for each combination of
   operation and job kind, all twelve, each with a dated in-run witness;
 - every disqualifying fact that a production boot in `shadow` reported
-  outside the run has been investigated and its cause found. Production
-  facts do not otherwise gate `held`. If the cause is a defect, its fix
-  runs in production in `shadow` and a new run of that digest passes;
+  outside a run has been investigated, and its cause found or recorded by
+  the owner as unexplained. The evidence is one bit per boot, dated only
+  by its samples, with no logs, so a cause may not be knowable. A cause is
+  found when a reviewed record, kept with the archive, names what set the
+  bit from outside evidence: bucket objects and their generations, holder
+  marks, lifecycle and release records, custody reports, or a test that
+  reproduces it. If the cause is a defect, or none was found, `held` also
+  needs a passing run that starts after the fact; for a defect, its digest
+  carries the fix. Production facts do not otherwise gate `held`;
+- the batch and custody code of the release that turns `held` on, apart
+  from the storage switch's value, is that of a digest whose load run
+  passed. That code is every file other than a `_test.go` file under
+  `enclave-go/internal/batch/`, `enclave-go/internal/custody/` and
+  `enclave-go/internal/shadowfacts/`; in
+  every other package of the module that these import (`go list -deps`, at
+  both commits compared); in the `batch*.go`, `sealed_*.go` and `main.go`
+  files of `enclave-go/cmd/enclave/`; and in
+  `enclave-go/sidecar/custody_list.go`. It also covers the `go.mod` and
+  `go.sum` files of the gateway and sidecar modules, and the Go toolchain
+  that builds the image (the builder stage of
+  `enclave-go/Dockerfile.enclave.gcp.multi`). The release record of every
+  release in `shadow` keeps its comparison with the last passing run's
+  release commit (`sealed-batches-rollout.md`, stage 2b, "Later releases");
 - independently of `shadow`, one real rotation of the epoch has happened
   in production, and afterwards every instance holds every epoch of the
   verified pre-rotation inventory and the new one(s) (outside evidence: the
@@ -2713,10 +2758,11 @@ Missing evidence never satisfies a condition.
 - in the qualifying run, `no_epoch_at_create` and `no_manifest_at_create`
   together are under one in a thousand creates, and `side_none` with
   `not_usable` happens only in the time it takes an instance to acquire
-  the epoch, write its mark and meet "Choosing the epoch". Opening can start at import; a create can
-  use a pending epoch with a fresh mark from another holder. Offering it
-  for sealing needs 30 minutes of local holding, the region condition and
-  a document mint, not just the first few minutes after boot;
+  the epoch, write its mark and meet "Choosing the epoch". Opening can
+  start at import; a create can use a pending epoch with a fresh mark from
+  another holder. Offering it for sealing needs 30 minutes of local
+  holding, the region condition and a document mint, not just the first
+  few minutes after boot;
 - the tests of this step pass. They, and not `shadow`, show what `shadow`
   cannot: the strict reading of the envelope and of a format 3 artifact;
   the manifest as a precondition; rewrites of the envelope and the
@@ -2966,7 +3012,9 @@ bounded create-only reporting client there.
   and with planted epoch ids in between, every job and every marker is
   reached in order; a restart starts again and still reaches them.
 - **Shadow counts**: every count is produced by the case it names, and a
-  missing field is told from a note.
+  missing field is told from a note. A job from before `shadow` changes no
+  count and no fact; a `shadow` job that has a manifest and whose record
+  lost its field counts as `side_missing`.
 - **`internal/batch` imports no custody package**; step 1's guards pass
   unchanged with `sealedStorageMode` at each value.
 - Every refusing test is shown to fail when its check is removed.
