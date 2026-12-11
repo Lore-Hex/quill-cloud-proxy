@@ -9,13 +9,14 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import loopback_fakes as fakes  # noqa: E402
 from batchload.controller import Controller  # noqa: E402
-from batchload.driver import Driver, read_stop  # noqa: E402
+from batchload.driver import Driver, read_stop, write_stop  # noqa: E402
 from batchload.journal import Journal  # noqa: E402
 from batchload.stub import PROVIDER_PATH  # noqa: E402
 
@@ -123,6 +124,37 @@ class DeadlineTests(ControllerCase):
                                                         "stub_expire"])
         self.assertTrue(controller.check())
         self.assertEqual(self.checks()[-1]["actions"], ["control_plane_stop"])
+
+    def test_a_stop_file_that_cannot_be_written_still_stops_the_control_plane(self):
+        self.harness.write_observations(serving_p99_ms=5000)
+        controller = self.controller()
+        with mock.patch("batchload.controller.write_stop", side_effect=PermissionError(13, "denied")):
+            controller.check()
+        self.assertEqual(self.checks()[-1]["actions"], ["stop_file_failed:PermissionError", "control_plane_stop"])
+        self.assertEqual(self.stops(), [{"run": "rehearsal-unit", "reason": "threshold:serving_p99_ms"}])
+        controller.check()  # the stop file is written on the next check
+        self.assertEqual(read_stop(self.stop_path), "controller:threshold:serving_p99_ms")
+
+    def test_a_restarted_controller_sends_a_failed_stop_again(self):
+        self.harness.write_observations(serving_p99_ms=5000)
+        self.harness.control.fail_stop = 1
+        first = self.controller()
+        first.check()
+        self.assertEqual(self.checks()[-1]["actions"], ["stop_file", "control_plane_stop_failed:AnswerError"])
+        self.assertFalse(self.harness.control.stopped)
+        first.close()
+        self.harness.write_observations()  # the threshold is no longer crossed
+        self.controller().check()
+        self.assertEqual(self.checks()[-1]["actions"], ["control_plane_stop"])
+        self.assertTrue(self.harness.control.stopped)
+        self.assertEqual(self.stops()[-1], {"run": "rehearsal-unit",
+                                            "reason": "stop_file:controller:threshold:serving_p99_ms"})
+
+    def test_the_cleanup_s_stop_file_does_not_stop_authorizations(self):
+        self.harness.write_observations()
+        self.assertTrue(write_stop(self.stop_path, "cleanup", "cleanup", 0.0))
+        self.controller().check()
+        self.assertEqual((self.checks()[-1]["reasons"], self.stops()), ([], []))
 
     def test_run_ends_once_the_work_is_ended(self):
         late = FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)

@@ -48,6 +48,11 @@ class SchemaTests(unittest.TestCase):
             target["surplus"] = 1
             self.refused(value, "unknown field 'surplus'")
 
+    def test_whether_the_run_qualifies_is_stated(self):
+        value = document()
+        del value["run"]["qualifying"]
+        self.refused(value, "missing field 'qualifying'")
+
     def test_every_limit_is_required(self):
         for name in document()["limits"]:
             value = document()
@@ -65,6 +70,9 @@ class SchemaTests(unittest.TestCase):
             (("limits", "max_accepted_items"), 64.0),
             (("limits", "max_accepted_items"), None),
             (("run", "seed"), -1),
+            (("run", "qualifying"), 0),
+            (("run", "qualifying"), "false"),
+            (("run", "qualifying"), None),
             (("run", "name"), 7),
             (("run", "work_deadline"), 1_800_000_000),
             (("run", "work_deadline"), "2026-13-40T00:00:00Z"),
@@ -258,6 +266,12 @@ class CommandLineTests(unittest.TestCase):
             result = self.run_command("--manifest", path, "check")
             self.assertEqual(result.returncode, 2)
             self.assertIn("refused: manifest.limits: unknown field 'surplus'", result.stderr)
+            with open(path, "wb") as target:
+                target.write(raw)
+            result = self.run_command("--manifest", path, "case", "--case", "stop", "--kind", "managed",
+                                      "--arm", "hold-stop")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--arm needs --pass-first, --max-hold and --max-held", result.stderr)
 
     def test_no_option_names_a_target_or_a_credential(self):
         commands = ["check", "stub", "submit", "drain", "resolve", "controller", "report", "cleanup", "case",

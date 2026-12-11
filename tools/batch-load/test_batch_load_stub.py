@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_fakes as fakes  # noqa: E402
 from batchload import fixtures  # noqa: E402
 from batchload.httpclient import CallError, Endpoint  # noqa: E402
+from batchload.ownerfiles import CredentialError  # noqa: E402
 from batchload.stub import PROVIDER_PATH, LedgerError, Stub  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -182,6 +183,19 @@ class RefusalTests(StubCase):
         self.assertEqual(connection.getresponse().status, 401)
         connection.close()
         self.assertEqual([r["reason"] for r in self.records("refuse")], ["credential"] * 3)
+
+    def test_no_offered_credential_reaches_the_ledger(self):
+        offered = [self.harness.provider_key, self.harness.admin_key, " " + self.harness.provider_key,
+                   self.harness.provider_key + "x", self.harness.admin_key[:-1]]
+        for credential in offered:
+            self.post(self.body(), credential=credential)
+            self.admin("GET", "/admin/status", credential=credential)
+        self.admin("GET", "/admin/status")
+        raw = read_bytes(self.harness.document["stub"]["ledger_file"])
+        for value in (self.harness.provider_key, self.harness.admin_key, self.harness.admin_key[:-1]):
+            self.assertNotIn(value.encode(), raw)
+        self.assertNotIn(b"Bearer", raw)
+        self.assertNotIn(b"Authorization", raw)
 
     def test_other_routes_and_methods_are_refused(self):
         self.assertEqual(self.post(self.body(), path="/v1/completions")[0], 404)
@@ -412,6 +426,67 @@ class LifecycleTests(StubCase):
         self.assertEqual([r["attempt"] for r in self.records("arrive")], [1, 2, 3])
         self.assertEqual(len(self.records("start")), 2)
 
+    def restart(self):
+        self.harness.stop_stub()
+        self.harness.start_stub()
+        self.port, self.admin_port = self.harness.ports
+
+    def status(self) -> dict:
+        return json.loads(self.admin("GET", "/admin/status")[1])
+
+    def test_an_expiry_survives_a_restart(self):
+        self.assertEqual(self.admin("POST", "/admin/expire", {"reason": "work_deadline"})[0], 200)
+        self.restart()
+        self.assertEqual(self.status()["expired"], "admin:work_deadline")
+        self.assertEqual(self.post(self.body())[0], 503)
+        self.assertEqual(self.records("start")[-1]["expired"], "admin:work_deadline")
+
+    def test_an_allowlist_survives_a_restart(self):
+        self.assertEqual(self.admin("POST", "/admin/allowlist", {"cidrs": ["192.0.2.0/24"]})[0], 200)
+        self.restart()
+        self.assertEqual(self.status()["allowlist"], ["192.0.2.0/24"])
+        self.assertEqual(self.post(self.body())[0], 403)
+
+    def test_an_armed_barrier_survives_a_restart_with_its_deadline_and_passed_items(self):
+        self.admin("POST", "/admin/barrier", {"name": "hold-s1", "job": "s1", "pass_first_items": 2,
+                                              "max_hold_seconds": 600, "max_held": 4})
+        self.admin("POST", "/admin/barrier", {"name": "done", "job": "s2", "pass_first_items": 0,
+                                              "max_hold_seconds": 600, "max_held": 4})
+        self.admin("POST", "/admin/release", {"name": "done"})
+        deadline = self.status()["barriers"][0]["deadline"]
+        self.assertEqual(self.post(self.body(item=0))[0], 200)
+        self.restart()
+        barriers = {b["name"]: b for b in self.status()["barriers"]}
+        self.assertEqual((barriers["hold-s1"]["state"], barriers["hold-s1"]["deadline"], barriers["hold-s1"]["passed"]),
+                         ("armed", deadline, 1))
+        self.assertEqual(barriers["done"]["state"], "released")
+        self.assertEqual(self.post(self.body(item=0))[0], 200)  # passed before the restart: passes again
+        self.assertEqual(self.post(self.body(item=1))[0], 200)  # the second of two let through
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(status=self.post(self.body(item=2))[0]))
+        thread.start()
+        self.wait_for(lambda: len(self.status()["held"]) == 1)
+        self.assertEqual(self.records("start")[-1]["armed_barriers"], ["hold-s1"])
+        self.admin("POST", "/admin/release", {"name": "hold-s1"})
+        thread.join(10)
+        self.assertEqual(result["status"], 200)
+
+    def test_the_request_count_and_refused_bodies_survive_a_restart(self):
+        self.harness.stop_stub()
+        self.harness.document["stub"]["max_requests"] = 3
+        self.harness.manifest = fakes.write_manifest(self.harness.manifest_path, self.harness.document)
+        os.unlink(self.harness.document["stub"]["ledger_file"])  # a ledger of this manifest only
+        self.harness.start_stub()
+        self.port, self.admin_port = self.harness.ports
+        self.assertEqual(self.post(self.body(item=0))[0], 200)
+        self.assertEqual(self.post(self.body(item=1))[0], 200)
+        self.assertEqual(self.post(self.body(model="not-ours"))[0], 400)
+        self.restart()
+        self.assertEqual((self.status()["requests"], self.status()["refused_bodies"]), (2, 1))
+        self.assertEqual(self.post(self.body(item=2))[0], 200)
+        self.assertEqual(self.post(self.body(item=3))[0], 503)
+        self.assertEqual(self.records("refuse")[-1]["reason"], "request_cap")
+
     def test_a_torn_last_line_is_cut_and_recorded(self):
         self.post(self.body())
         self.harness.stop_stub()
@@ -455,6 +530,8 @@ class TLSTests(unittest.TestCase):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                         "-nodes", "-keyout", key, "-out", self.cert, "-days", "2", "-subj", "/CN=localhost",
                         "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True, timeout=60)
+        os.chmod(key, 0o600)
+        self.key = key
 
         def change(document):
             document["stub"]["provider_listen"]["tls"] = {"cert_file": self.cert, "key_file": key}
@@ -488,6 +565,15 @@ class TLSTests(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertEqual(refusals[0]["reason"], "tls_handshake")
+
+    def test_a_private_key_file_others_can_read_is_refused(self):
+        self.harness.stop_stub()
+        os.chmod(self.key, 0o640)
+        with self.assertRaises(CredentialError) as caught:
+            self.harness.start_stub()
+        self.assertIn("group or others", str(caught.exception))
+        os.chmod(self.key, 0o600)
+        self.harness.start_stub()  # the ledger was released: the stub starts again
 
     def test_the_direct_path_keeps_the_tls_name(self):
         good = Endpoint(f"https://localhost:{self.port}", self.cert, 5)

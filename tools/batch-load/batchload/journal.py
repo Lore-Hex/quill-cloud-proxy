@@ -4,13 +4,16 @@ accounting lives.
 Each record is written and fsynced before the step it describes may have
 an effect: the intent of a create is durable before its request is sent, so
 a driver that stops at any point leaves either no intent (nothing was sent)
-or an intent whose outcome the next start records as ambiguous. The
-accounting is a fold over the records, the same at run time and after a
-restart, so counts after a timeout or a restart are exact: every scheduled
-create is in exactly one state and none is ever sent twice.
+or an intent without an outcome, which the next writer to open the journal
+records as ambiguous. The accounting is a fold over the records, the same at
+run time and after a restart, so counts after a timeout or a restart are
+exact: every scheduled create is in exactly one state and none is ever sent
+twice.
 
 One driver writes a journal at a time (an exclusive lock), and a journal
-belongs to one manifest: a different manifest hash is refused.
+belongs to one manifest: a different manifest hash is refused. Records are
+written in order under one lock and made durable by a shared fsync outside
+it, so one writer's fsync does not hold up another's next record.
 """
 from __future__ import annotations
 
@@ -45,6 +48,8 @@ class Job:
     order_id: str | None = None
     candidate: str | None = None
     resolution: str | None = None  # created, not_created or created_unidentified
+    anomaly: str | None = None  # what the journal said of a job that was made: refused, missed, not_created
+    absent_t: float | None = None  # when a read of the candidate first found nothing
     status: str | None = None
     completed: int = 0
     failed: int = 0
@@ -55,7 +60,7 @@ class Job:
     @property
     def exists(self) -> bool:
         """Known to be a job at the gateway, or possibly one."""
-        if self.outcome == "accepted" or self.outcome is None:
+        if self.outcome in (None, "accepted") or self.resolution == "created":
             return True
         return self.outcome == "ambiguous" and self.resolution != "not_created"
 
@@ -90,6 +95,8 @@ class State:
         self.stop: dict | None = None
         self.schedule_end = False
         self.foreign: list[str] = []
+        self.unattributed: dict[str, dict] = {}
+        self.anomalies: list[str] = []
         self.refusals: list[str] = []
         self.certificate_failures = 0
         self.cases = 0
@@ -144,9 +151,19 @@ class State:
             job.candidate = record.get("candidate")
         elif kind == "resolved":
             job.resolution = record["outcome"]
+            if record.get("anomaly"):
+                job.anomaly = record["anomaly"]
+                self.anomalies.append(job.job)
             if record.get("batch_id"):
                 job.batch_id, job.order_id = record["batch_id"], record.get("order_id")
                 self.by_batch[job.batch_id] = job.job
+                self.unattributed.pop(job.batch_id, None)
+        elif kind == "absent":
+            if job.absent_t is None:
+                job.absent_t = record["t"]
+        elif kind == "unattributed":
+            if record["batch_id"] not in self.by_batch:
+                self.unattributed[record["batch_id"]] = record
         elif kind == "observe":
             job.status, job.completed, job.failed = record["status"], record["completed"], record["failed"]
         elif kind == "terminal":
@@ -221,6 +238,8 @@ class Journal:
         self.path = path
         self.clock = clock
         self.lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self._written = self._synced = 0
         self._descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -242,17 +261,36 @@ class Journal:
             os.close(self._descriptor)
             raise
 
-    def append(self, record: dict) -> dict:
+    def append(self, record: dict, durable: bool = True) -> dict:
+        """Writes a record and folds it in. With durable, returns once an
+        fsync covers it; otherwise the caller calls flush(record) before
+        anything may act on it outside this process."""
         with self.lock:
             record = {"t": self.clock.now(), **record}
             line = json.dumps(record, separators=(",", ":"), sort_keys=True).encode() + b"\n"
             view = memoryview(line)
             while view:
                 view = view[os.write(self._descriptor, view):]
-            os.fsync(self._descriptor)
+            self._written += 1
+            number = self._written
             self.state.apply(record)
-            return record
+        if durable:
+            self._flush(number)
+        return {**record, "_number": number}
+
+    def flush(self, record: dict):
+        self._flush(record["_number"])
+
+    def _flush(self, number: int):
+        """One fsync covers every record written before it began."""
+        with self._sync_lock:
+            if self._synced >= number:
+                return
+            covered = self._written
+            os.fsync(self._descriptor)
+            self._synced = max(self._synced, covered)
 
     def close(self):
         with self.lock:
+            os.fsync(self._descriptor)
             os.close(self._descriptor)

@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -63,7 +64,7 @@ def manifest_document(directory: str, now: float, ports: dict, urls: dict) -> di
     shape = {"text_bytes": 96, "max_tokens": 8, "profile": "steady"}
     return {
         "schema": "tr-batch-load/manifest/v1",
-        "run": {"name": "rehearsal-unit", "seed": SEED, "start_not_before": utc(now - 30),
+        "run": {"name": "rehearsal-unit", "qualifying": False, "seed": SEED, "start_not_before": utc(now - 30),
                 "start_not_after": utc(now + 600), "submit_deadline": utc(now + 3600),
                 "work_deadline": utc(now + 7200)},
         "harness": {"state_dir": state},
@@ -137,9 +138,18 @@ class _Quiet(BaseHTTPRequestHandler):
         return self.rfile.read(int(self.headers.get("Content-Length", "0")))
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        """A client that left mid-answer (the driver closing a stream it
+        refused) is expected here; anything else is still printed."""
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
 def _serve(handler) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    server.daemon_threads = True
+    server = _Server(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     return server
 
@@ -216,7 +226,11 @@ class FakeGateway:
     "drop_before" (close, no job), "drop_after" (make the job, close),
     "refuse" (400), "unconfirmed" (make a Pool job, 503 naming it),
     "unconfirmed_absent" (503 naming a Pool batch that was never made),
-    "error_after" (make the job, 500). faults maps a job name to how its
+    "error_after" (make the job, 500), "answer_408" (make the job, 408, as a
+    proxy that gave up waiting answers),
+    "made_then_400" (make the job, then answer 400 as if refused). ends
+    maps a job name to a status the job takes at once, with no result run
+    ("expired", "failed"). faults maps a job name to how its
     finished results are served: "truncate", "truncate_once", "duplicate",
     "alter", "cost", "foreign_marker".
     """
@@ -228,6 +242,7 @@ class FakeGateway:
         self.jobs: dict[str, dict] = {}
         self.creates: list[str] = []
         self.plan: dict[str, str] = {}
+        self.ends: dict[str, str] = {}
         self.faults: dict[str, str] = {}
         self.hold_after = None
         self.release = threading.Event()
@@ -302,6 +317,12 @@ class FakeGateway:
                                                  "type": "server_error", "code": "pool_unavailable"}})
         if behavior == "error_after":
             return handler.reply(500, {"error": {"code": "internal_error"}})
+        if behavior == "answer_408":
+            return handler.reply(408, {"error": {"message": "request timeout", "type": "invalid_request_error",
+                                                 "code": "timeout"}})
+        if behavior == "made_then_400":
+            return handler.reply(400, {"error": {"message": "refused", "type": "invalid_request_error",
+                                                 "code": "bad_request"}})
         try:
             handler.reply(202, self.public(batch, results=False))
         except OSError:
@@ -323,6 +344,10 @@ class FakeGateway:
     def run(self, batch: dict):
         if self.control is not None:
             self.control.register(batch["id"])
+        if batch["job"] in self.ends:
+            with self.lock:
+                batch["status"], batch["finalized_at"] = self.ends[batch["job"]], int(time.time())
+            return
         for index, request in enumerate(batch["requests"]):
             batch["results"][index] = self.execute(batch, index, request)
         with self.lock:
@@ -388,7 +413,7 @@ class FakeGateway:
     def serve_batch(self, handler, batch: dict):
         with self.lock:
             status = batch["status"]
-        if status != "completed":
+        if status not in ("completed", "expired"):
             return handler.reply(200, self.public(batch, results=False))
         fault = self.faults.get(batch["job"])
         if fault == "truncate_once":
@@ -428,7 +453,7 @@ class FakeGateway:
 
     def finished(self) -> bool:
         with self.lock:
-            return all(batch["status"] == "completed" for batch in self.jobs.values())
+            return all(batch["status"] in ("completed", "expired", "failed") for batch in self.jobs.values())
 
     def close(self):
         self.release.set()

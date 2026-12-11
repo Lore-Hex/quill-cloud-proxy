@@ -19,8 +19,11 @@ attempts per item and concurrent work.
 
 The ledger is append-only JSON lines: arrivals with the attempt number (1
 is new work, more is a retry), ends with status, bytes and cancellation,
-barrier receipts, allowlist changes and refusals. A restarted stub reads it
-back and continues the attempt numbering.
+barrier receipts, allowlist changes, expiry and refusals. A restarted stub
+reads it back: it continues the attempt numbering and the request count,
+and keeps what administration set, so an expiry, an allowlist and an armed
+barrier (with its deadline and the items it let through) survive a
+restart.
 
 The stub never forwards a request: it opens no outbound connection.
 
@@ -49,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import VERSION, fixtures
-from .ownerfiles import read_secret
+from .ownerfiles import check_owner_only, read_secret
 from .manifest import Manifest, ManifestError
 
 PROVIDER_PATH = "/v1/chat/completions"
@@ -95,6 +98,9 @@ class Ledger:
         self.requests = 0
         self.refused_bodies = 0
         self.seq = 0
+        self.restored_expired: str | None = None
+        self.restored_allowlist: list[str] | None = None
+        self.restored_barriers: dict[str, Barrier] = {}
         self._closed = threading.Event()
         self._descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
         try:
@@ -114,6 +120,8 @@ class Ledger:
         """Reads the ledger back. A last line without its newline was torn by
         a crash mid-write; it is cut off and its size and hash recorded."""
         good, torn = 0, None
+        gated: dict[int, tuple[str, int]] = {}  # arrivals while a barrier was armed for their job
+        stopped: set[int] = set()  # of those, the ones a barrier held or turned away
         with open(self.path, "rb") as source:
             for number, line in enumerate(source, 1):
                 if not line.endswith(b"\n"):
@@ -121,22 +129,46 @@ class Ledger:
                     break
                 good += len(line)
                 try:
-                    record = json.loads(line)
-                    kind = record["k"]
-                    self.seq = max(self.seq, int(record["seq"]))
-                    if kind == "start" and record["manifest_sha256"] != manifest_sha256:
-                        raise LedgerError("the ledger was written under another manifest")
-                    if kind == "arrive":
-                        key = f"{record['marker']['job']}:{record['marker']['item']}"
-                        self.attempts[key] = max(self.attempts.get(key, 0), int(record["attempt"]))
-                        self.requests += 1
-                    elif kind == "refuse" and record.get("reason") in BODY_REFUSALS:
-                        self.refused_bodies += 1
+                    self._restore(json.loads(line), manifest_sha256, gated, stopped)
                 except (ValueError, KeyError, TypeError):
                     raise LedgerError(f"ledger line {number} is not a record") from None
+        for seq, (name, item) in gated.items():
+            if seq not in stopped:
+                self.restored_barriers[name].passed.add(item)
         if torn is not None:
             os.ftruncate(self._descriptor, good)
         return torn
+
+    def _restore(self, record: dict, manifest_sha256: str, gated: dict, stopped: set):
+        kind = record["k"]
+        self.seq = max(self.seq, int(record["seq"]))
+        if kind == "start" and record["manifest_sha256"] != manifest_sha256:
+            raise LedgerError("the ledger was written under another manifest")
+        if kind == "arrive":
+            marker = record["marker"]
+            key = f"{marker['job']}:{marker['item']}"
+            self.attempts[key] = max(self.attempts.get(key, 0), int(record["attempt"]))
+            self.requests += 1
+            for barrier in self.restored_barriers.values():
+                if barrier.state == "armed" and barrier.job == marker["job"]:
+                    gated[record["seq"]] = (barrier.name, int(marker["item"]))
+        elif kind == "refuse" and record.get("reason") in BODY_REFUSALS:
+            self.refused_bodies += 1
+        elif kind == "expire" and self.restored_expired is None:
+            self.restored_expired = str(record["reason"])
+        elif kind == "allowlist":
+            self.restored_allowlist = [str(cidr) for cidr in record["cidrs"]]
+        elif kind == "barrier":
+            self.restored_barriers[record["name"]] = Barrier(record["name"], record["job"],
+                                                             int(record["pass_first_items"]),
+                                                             float(record["deadline"]), int(record["max_held"]))
+        elif kind == "barrier_end" and record["name"] in self.restored_barriers:
+            self.restored_barriers[record["name"]].state = {"released": "released", "timeout": "timeout",
+                                                            "expired": "expired"}[record["why"]]
+        elif kind == "hold":
+            stopped.add(record["arrive"])
+        elif kind == "end" and record.get("barrier") is not None:
+            stopped.add(record["arrive"])
 
     def _flush(self, seconds: float):
         while not self._closed.wait(seconds):
@@ -235,16 +267,18 @@ class Stub:
         if self.provider_secret.same_as(self.admin_secret):
             raise ManifestError("stub: the admin credential must differ from the provider credential")
         self.models = frozenset(self.config["models"])
-        self.allowlist = list(self.config["allowed_clients"])
         self.cond = threading.Condition()
-        self.expired: str | None = None
-        self.barriers: dict[str, Barrier] = {}
         self.held: dict[int, dict] = {}
         self.active = 0
         self.slots = threading.BoundedSemaphore(self.config["max_concurrent"])
         self.connections = itertools.count(1)
         self.ledger = Ledger(self.config["ledger_file"], manifest.sha256, self.config["fsync_interval_ms"] / 1000,
                              self.clock.now)
+        self.expired: str | None = self.ledger.restored_expired
+        restored = self.ledger.restored_allowlist
+        self.allowlist = list(self.config["allowed_clients"]) if restored is None else \
+            [ipaddress.ip_network(cidr, strict=True) for cidr in restored]
+        self.barriers: dict[str, Barrier] = self.ledger.restored_barriers
         self._closing = threading.Event()
         self._servers: list[ThreadingHTTPServer] = []
 
@@ -262,8 +296,9 @@ class Stub:
         provider, admin = (server.server_address[1] for server in self._servers)
         self.ledger.write({"k": "start", "manifest_sha256": self.manifest.sha256, "version": VERSION,
                            "pid": os.getpid(), "provider_port": provider, "admin_port": admin,
-                           "expires_at": self.config["expires_at"],
-                           "allowlist": [str(network) for network in self.allowlist]})
+                           "expires_at": self.config["expires_at"], "expired": self.expired,
+                           "allowlist": [str(network) for network in self.allowlist],
+                           "armed_barriers": sorted(b.name for b in self.barriers.values() if b.state == "armed")})
         for server in self._servers:
             threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         threading.Thread(target=self._reap, daemon=True).start()
@@ -422,6 +457,7 @@ class _Server(ThreadingHTTPServer):
         self.address_family = socket.AF_INET6 if ":" in listen["host"] else socket.AF_INET
         self.tls = None
         if listen["tls"] is not None:
+            check_owner_only(listen["tls"]["key_file"])
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_cert_chain(listen["tls"]["cert_file"], listen["tls"]["key_file"])

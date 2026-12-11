@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 """The sealed batches stage 2b load harness (docs/design/sealed-batches-load-test.md,
 piece 4). Every command reads one manifest; nothing else names a target, a
 credential or an address. See batchload/__init__.py for the parts.
@@ -7,7 +11,8 @@ credential or an address. See batchload/__init__.py for the parts.
   stub        run the stand-in provider until interrupted
   submit      run the paced schedule, then poll until the work ends
   drain       poll outstanding jobs only
-  case        make the job of a forced case (stop, rewrite, finishing)
+  case        make the job of a forced case (stop, rewrite, finishing),
+              optionally arming its stub barrier first (--arm)
   fetch       read a finished job again, optionally via one address
   resolve     reconcile ambiguous creates from the run's own records
   admin       the stub's administration: status, barriers, allowlist, expiry,
@@ -25,16 +30,19 @@ import signal
 import sys
 import threading
 
-from batchload import VERSION
-from batchload.clients import AnswerError
-from batchload.controller import Controller
-from batchload.ownerfiles import CredentialError
-from batchload.driver import Driver, Refused
-from batchload.helper import Helper, HelperRefused
-from batchload.httpclient import CallError
-from batchload.journal import JournalError
-from batchload.manifest import CASES, KINDS, Manifest, ManifestError
-from batchload.stub import LedgerError, serve
+if sys.version_info < (3, 10):
+    sys.exit("batch_load.py needs Python 3.10 or later")
+
+from batchload import VERSION  # noqa: E402
+from batchload.clients import AnswerError  # noqa: E402
+from batchload.controller import Controller  # noqa: E402
+from batchload.ownerfiles import CredentialError  # noqa: E402
+from batchload.driver import Driver, Refused  # noqa: E402
+from batchload.helper import Helper, HelperRefused  # noqa: E402
+from batchload.httpclient import CallError  # noqa: E402
+from batchload.journal import JournalError  # noqa: E402
+from batchload.manifest import CASES, KINDS, Manifest, ManifestError  # noqa: E402
+from batchload.stub import LedgerError, serve  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -46,6 +54,10 @@ def _parser() -> argparse.ArgumentParser:
     case = commands.add_parser("case")
     case.add_argument("--case", choices=CASES, required=True)
     case.add_argument("--kind", choices=KINDS, action="append", required=True)
+    case.add_argument("--arm", metavar="NAME", help="arm a stub barrier of this name for the job first")
+    case.add_argument("--pass-first", type=int, help="with --arm: items let through before holding")
+    case.add_argument("--max-hold", type=int, help="with --arm: seconds the barrier may hold")
+    case.add_argument("--max-held", type=int, help="with --arm: requests it may hold at once")
     fetch = commands.add_parser("fetch")
     fetch.add_argument("--job", required=True)
     fetch.add_argument("--via", help="an instance address; the TLS name stays the target's")
@@ -134,7 +146,13 @@ def main(argv=None) -> int:
         if args.command == "resolve":
             return driver.resolve()
         if args.command == "case":
-            return driver.case(args.case, args.kind)
+            arm = None
+            if args.arm is not None:
+                if None in (args.pass_first, args.max_hold, args.max_held):
+                    raise Refused("--arm needs --pass-first, --max-hold and --max-held")
+                arm = {"name": args.arm, "pass_first": args.pass_first, "max_hold": args.max_hold,
+                       "max_held": args.max_held}
+            return driver.case(args.case, args.kind, arm)
         if args.command == "fetch":
             return driver.fetch(args.job, args.via)
         if args.command == "report":

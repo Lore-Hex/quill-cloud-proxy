@@ -30,10 +30,10 @@ def manifest() -> Manifest:
 MANIFEST = manifest()
 
 
-def expectation(kind="managed", batch_id=BATCH, items=3, order_id=None) -> Expectation:
+def expectation(kind="managed", batch_id=BATCH, items=3, order_id=None, run=None) -> Expectation:
     name, profile = MANIFEST.profile("plateau")
     return Expectation(batch_id=batch_id, kind=kind, job="s4", phase="plateau", items=items, order_id=order_id,
-                       run=MANIFEST.run, seed=MANIFEST.seed, version=MANIFEST.version, profile_name=name,
+                       run=run or MANIFEST.run, seed=MANIFEST.seed, version=MANIFEST.version, profile_name=name,
                        profile=profile, text_bytes=96, max_tokens=8)
 
 
@@ -183,6 +183,26 @@ class RefusalTests(unittest.TestCase):
         finish = copy.deepcopy(good)
         finish[0]["response"]["body"]["choices"][0]["finish_reason"] = "length"
         self.refused(stream(expect, finish), "finish_reason")
+        prompt = copy.deepcopy(good)
+        prompt[1]["response"]["body"]["usage"]["prompt_tokens"] += 1
+        self.refused(stream(expect, prompt), "usage")
+        total = copy.deepcopy(good)
+        total[1]["response"]["body"]["usage"]["total_tokens"] += 1
+        self.refused(stream(expect, total), "usage")
+        mine = good[0]["response"]["body"]["choices"][0]["message"]["content"]
+        theirs = fixtures.result_marker(expect.seed, "another-run", expect.job, 0)
+        self.assertEqual(mine.split()[1], fixtures.result_marker(expect.seed, expect.run, expect.job, 0))
+        self.assertNotEqual(theirs, mine.split()[1])  # the marker names the run
+        marked = copy.deepcopy(good)  # this run's text with another run's marker in it
+        marked[0]["response"]["body"]["choices"][0]["message"]["content"] = mine.replace(mine.split()[1], theirs)
+        self.refused(stream(expect, marked), "content")
+        other_run = expectation(run="another-run")  # the same job and item numbers in another run
+        borrowed = [item(other_run, n) for n in range(3)]
+        for entry, ours in zip(borrowed, good, strict=True):
+            entry["id"] = ours["id"]
+        self.assertNotEqual(borrowed[0]["response"]["body"]["choices"][0]["message"]["content"],
+                            good[0]["response"]["body"]["choices"][0]["message"]["content"])
+        self.refused(stream(expect, borrowed), "content")
         status = copy.deepcopy(good)
         status[0]["response"]["status_code"] = 500
         self.refused(stream(expect, status), "response_shape")
@@ -199,6 +219,15 @@ class RefusalTests(unittest.TestCase):
             with self.subTest(field=name):
                 self.refused(stream(expect, charged), "nonzero_cost")
         self.refused(stream(expect, head={"usage": {"cost": 0.25}}), "nonzero_cost")
+
+    def test_an_expired_batch_s_counts_must_match_its_results(self):
+        expect = expectation()
+        present = [item(expect, 0), failed(expect, 2)]
+        self.assertIsNone(run(stream(expect, present, status="expired"), expect)["refusal"])
+        for counts in ({"total": 3, "completed": 2, "failed": 1}, {"total": 3, "completed": 1, "failed": 0},
+                       {"total": 3, "completed": 0, "failed": 1}):
+            with self.subTest(counts=counts):
+                self.refused(stream(expect, present, status="expired", counts=counts), "counts")
 
     def test_the_batch_must_be_the_expected_one(self):
         expect = expectation()

@@ -231,6 +231,10 @@ TOP = _obj({
     "schema": _const(SCHEMA),
     "run": _obj({
         "name": _str(r"[a-z0-9][a-z0-9-]{0,39}"),
+        # A qualifying run needs a fleet-freshness gate before the first
+        # create and an attestation check on the direct path to one
+        # instance. This harness has neither, so it refuses to start one.
+        "qualifying": _bool,
         "seed": _int(0, 2 ** 63 - 1),
         "start_not_before": _utc,
         "start_not_after": _utc,
@@ -240,6 +244,8 @@ TOP = _obj({
     "harness": _obj({"state_dir": _path}),
     "target": _obj({
         "url": _url(False),
+        # The test key, which the secret service writes to an owner-only file
+        # on a memory-backed file system of the driver's host.
         "key_file": _path,
         "ca_file": _nullable(_path),
         "connect_timeout_seconds": _int(1, 120),

@@ -333,13 +333,16 @@ def verify(read: Callable[[int], bytes], limits: Limits, expect: Expectation | N
     check = _Check(expect, resolve)
     verdict: dict = {"refusal": None, "detail": "", "status": None, "batch_id": None, "total": None,
                      "completed": None, "failed": None, "results": None, "items_ok": 0, "items_failed": 0,
-                     "items_missing": None, "errors": {}, "result_sha256": None, "job": None}
+                     "items_missing": None, "errors": {}, "result_sha256": None, "job": None, "order_id": None}
     try:
         fields = read_batch(read, limits, check.item)
         _batch(fields, check)
         verdict.update(status=fields["status"], batch_id=fields["id"], total=fields["request_counts"]["total"],
                        completed=fields["request_counts"]["completed"], failed=fields["request_counts"]["failed"],
                        results=fields["results"])
+        pool = fields.get("pool")
+        if type(pool) is dict and type(pool.get("order_id")) is str and 0 < len(pool["order_id"]) <= 128:
+            verdict["order_id"] = pool["order_id"]
         if fields["results"] is not None:
             verdict.update(items_missing=check.expect.items - len(check.seen) if check.expect else 0,
                            result_sha256=check.digest.hexdigest())

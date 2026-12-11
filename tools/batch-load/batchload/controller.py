@@ -20,7 +20,10 @@ On any reason it writes the stop file, which the driver obeys before every
 create, and asks the control plane to stop the run's new authorizations and
 grants (settlement and cleanup continue). At the work deadline it also
 expires the stub, which ends the remaining responses. It retries what fails
-on the next check. It never stops a serving VM: it holds no cloud credential
+on the next check. A stop file it finds (its own from before a restart, or
+the driver's) is a reason too, so a control-plane stop that failed before a
+restart is sent again; only the cleanup's stop file, which stops creates
+and not authorizations, is not. It never stops a serving VM: it holds no cloud credential
 and calls nothing but the stub's administration and the control plane.
 
 The observations file is one JSON object, all fields required:
@@ -39,7 +42,7 @@ import sys
 
 from . import VERSION
 from .clients import AnswerError, ControlPlane, StubAdmin
-from .driver import Clock, state_paths, write_stop
+from .driver import Clock, read_stop, state_paths, write_stop
 from .httpclient import CallError, strict_loads
 from .journal import JournalError, fold, read_records
 from .manifest import THRESHOLDS, Manifest
@@ -112,13 +115,18 @@ class Controller:
         have succeeded."""
         now = self.clock.now()
         deadline = now >= self.m["run"]["work_deadline"]
+        found = read_stop(self.paths["stop"])
         reasons = (["work_deadline"] if deadline else []) + self._time_and_journal(now) + self._stub() \
-            + self._observations(now)
+            + self._observations(now) + ([f"stop_file:{found}"] if found and not found.startswith("cleanup:") else [])
         actions = []
         if reasons and self.stop_reason is None:
             self.stop_reason = reasons[0]
-            if write_stop(self.paths["stop"], self.stop_reason, "controller", now):
-                actions.append("stop_file")
+        if self.stop_reason is not None and found is None:
+            try:
+                if write_stop(self.paths["stop"], self.stop_reason, "controller", now):
+                    actions.append("stop_file")
+            except OSError as error:  # the control plane is still asked to stop
+                actions.append(f"stop_file_failed:{type(error).__name__}")
         if self.stop_reason is not None and not self.control_stopped:
             try:
                 self.control.stop(self.stop_reason)

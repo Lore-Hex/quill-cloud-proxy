@@ -45,19 +45,38 @@ class Secret:
         raise TypeError("a Secret is not serializable")
 
 
-def read_secret(path: str) -> Secret:
+def _owner_only(path: str, descriptor: int):
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode):
+        raise CredentialError(f"{path}: not a regular file")
+    if info.st_uid != os.getuid():
+        raise CredentialError(f"{path}: owned by another user")
+    if info.st_mode & 0o077:
+        raise CredentialError(f"{path}: readable or writable by group or others (want mode 0600 or 0400)")
+    return info
+
+
+def _open(path: str) -> int:
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        return os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     except OSError as error:
         raise CredentialError(f"{path}: cannot open ({error.strerror})") from None
+
+
+def check_owner_only(path: str):
+    """Refuses a file another user owns or that others may read, such as a
+    TLS private key, without reading it."""
+    descriptor = _open(path)
     try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise CredentialError(f"{path}: not a regular file")
-        if info.st_uid != os.getuid():
-            raise CredentialError(f"{path}: owned by another user")
-        if info.st_mode & 0o077:
-            raise CredentialError(f"{path}: readable or writable by group or others (want mode 0600 or 0400)")
+        _owner_only(path, descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def read_secret(path: str) -> Secret:
+    descriptor = _open(path)
+    try:
+        info = _owner_only(path, descriptor)
         if info.st_size > MAX_CREDENTIAL_BYTES:
             raise CredentialError(f"{path}: larger than {MAX_CREDENTIAL_BYTES} bytes")
         raw = os.read(descriptor, MAX_CREDENTIAL_BYTES + 1)

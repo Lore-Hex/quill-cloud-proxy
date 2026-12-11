@@ -3,35 +3,46 @@ cleanup" in the load-test design).
 
 It submits batch jobs through the gateway's public routes, POST and GET
 /api/beta/batches (enclave-go/cmd/enclave/batch.go), using only the test
-key, read from target.key_file into memory. It never sends DELETE: the batch
+key. The design has the key loaded from a secret service into memory: the
+secret service writes it to target.key_file, an owner-only file on a
+memory-backed file system of the driver's host, and the driver reads it
+from there into memory and never shows it. It never sends DELETE: the batch
 API has none.
 
 Creates follow the manifest's open arrival schedule. A create that a bound
 (outstanding jobs, outstanding bytes, calls in flight) would exceed is not
-queued: it is recorded as a missed arrival. Every create is journaled before
-it is sent. An answer that does not settle whether a job was made (a
-timeout, a dropped connection, a 5xx) is ambiguous: it is charged against
-the outstanding budget, never sent again, and reconciled only from the run's
-own records (a Pool answer that names the batch, the control plane's
-receipts for the run, the stub ledger's markers). A restart resumes polling
-and accounting from the journal and never replays a create.
+queued: it is recorded as a missed arrival. Every create is journaled, and
+the record made durable, before it is sent; how late each was sent is
+recorded too. An answer that does not settle whether a job was made (a
+timeout, a dropped connection, a 408 or 5xx) is ambiguous: it is charged
+against the outstanding budget, never sent again, and reconciled only from
+the run's own records: the control plane's receipts for the run, the stub
+ledger's markers, and a Pool answer that names its batch (see "Ambiguous
+creates" below). A batch that no record can attribute is recorded as
+unattributed, one made for a journal entry that said refused, missed or not
+created as an anomaly, and one no journal entry made as foreign. Opening
+the journal marks what an earlier process left in flight as ambiguous, so a
+restart resumes polling and accounting and never replays a create.
 
 Submission stops at the first limit reached: the submit deadline, the
 elapsed-time maximum, the accepted-item maximum, the cost ceiling less its
 cleanup reserve, the ambiguous or refused create maximum, a verifier
-refusal, a certificate failure, a batch of the run's key that no journal
-entry made, or the controller's stop file. Accepted work keeps being polled
-until it ends or the work deadline passes.
+refusal, a certificate failure, a foreign batch, an anomaly, or a stop file.
+Accepted work keeps being polled until it ends or the work deadline passes.
 
-The forced cases' jobs are made here too (case); their barriers and the
-binding of held requests to one VM are read from the stub (stub_admin and
-the report). The direct path to one instance (fetch --via) keeps the TLS
-name and certificate checks but does not check attestation: that must be
-added before a qualifying run relies on it.
+The forced cases' jobs are made here too (case, which can first arm the
+job's stub barrier); the binding of held requests to one VM is read from the
+stub ledger (the report). This harness cannot start a qualifying run
+(run.qualifying): it has no fleet-freshness gate before the first create,
+which the design requires ("No test work until the fleet is fresh"), and its
+direct path to one instance (fetch --via) keeps the TLS name and certificate
+checks but has no attestation check on the same connection. Both must exist
+before a qualifying run.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import heapq
 import json
@@ -56,8 +67,13 @@ MAX_ANSWER_BYTES = 1 << 20
 LEDGER_PAGE = 1 << 20
 _BATCH_ID = {"managed": re.compile(r"batch_[0-9a-f]{32}"), "pool": re.compile(r"batch_pool_[0-9a-f]{32}")}
 _POOL_ID = re.compile(r"batch_pool_[0-9a-f]{32}")
+LATE_MS = 1000
 NATIVE = {"jobs": 0, "items": 0, "reason": "provider-native batches are excluded from the first qualifying"
                                            " harness (L5)"}
+
+
+QUALIFYING = ("this harness cannot start a qualifying run: it has no fleet-freshness gate before the first"
+              " create and no attestation check on the direct path to one instance (fetch --via)")
 
 
 class Refused(Exception):
@@ -148,7 +164,7 @@ class Driver:
         self._queued: set[str] = set()
         self._queue: queue.Queue = queue.Queue()
         self._ledger_jobs: dict[str, set[int]] = {}
-        self._ledger_offset = None
+        self._ledger_noted = 0
         self._resolve_lock = threading.Lock()
 
     # Opening and closing.
@@ -160,6 +176,7 @@ class Driver:
     def open(self):
         self.key = read_secret(self.m["target"]["key_file"])
         self.journal = Journal(self.paths["journal"], self.m.sha256, self.clock)
+        self._mark_in_flight()
         return self.journal.state
 
     def _close(self, why: str):
@@ -203,6 +220,8 @@ class Driver:
             return "certificate"
         if state.foreign:
             return "foreign_batch"
+        if state.anomalies:
+            return "anomalous_create"
         return None
 
     def _stop(self, why: str):
@@ -212,8 +231,10 @@ class Driver:
                 self._say(f"stopped submitting: {why}")
 
     def preflight(self):
-        """Refuses to start when a limit is reached or the stub is not the
-        run's."""
+        """Refuses to start a qualifying run, or when a limit is reached or
+        the stub is not the run's."""
+        if self.m["run"]["qualifying"]:
+            raise Refused(QUALIFYING)
         reason = self.limit_reason(0)
         if reason is not None:
             raise Refused(f"a limit is reached: {reason}")
@@ -278,7 +299,6 @@ class Driver:
         self._finish.clear()
         poller = threading.Thread(target=self._poll_loop, daemon=True)
         poller.start()
-        self._mark_in_flight()
         for job in list(self.state.jobs.values()):
             if job.pollable:
                 self._enqueue(job.job, 0.0)
@@ -299,7 +319,8 @@ class Driver:
 
     def _mark_in_flight(self):
         """Intents an earlier process left without an outcome may have made a
-        job: they become ambiguous, and are never sent again."""
+        job: they become ambiguous, and are never sent again. The journal's
+        exclusive lock says that process has ended."""
         for job in list(self.state.jobs.values()):
             if job.outcome is None:
                 self.journal.append({"k": "ambiguous", "job": job.job, "why": "restart", "http": None,
@@ -356,8 +377,14 @@ class Driver:
                     raise Refused(f"a bound refuses the case job: {why}")
                 self.journal.append({"k": "missed", **record, "why": why})
                 return
-            self.journal.append({"k": "intent", **record, "case": case, "late": max(0.0, self.clock.now() - due),
-                                 "sha256": hashlib.sha256(body).hexdigest()})
+            intent = self.journal.append({"k": "intent", **record, "case": case,
+                                          "late": max(0.0, self.clock.now() - due),
+                                          "sha256": hashlib.sha256(body).hexdigest()}, durable=False)
+        try:
+            self.journal.flush(intent)  # outside the lock: the next record need not wait for this fsync
+        except BaseException:
+            self._create_slots.release()
+            raise
         self._creates.submit(self._create, job, kind, body)
 
     def _create(self, job: str, kind: str, body: bytes):
@@ -506,58 +533,105 @@ class Driver:
             return 200, verify(reader, self.limits, expect, resolve), None
 
     # Ambiguous creates.
+    #
+    # The design settles an ambiguous create only from the run's own records:
+    # the stub ledger's markers, the control plane's receipts and, with L2,
+    # the synthetic namespace. This harness reads one more such record: a Pool
+    # create answered 503 names the batch it may have made ("if it was
+    # registered, the batch is ..."), and a GET of that id with the test key
+    # reads only the test workspace's own batch (the gateway answers 404 for
+    # another owner's). No customer record is read. A single empty read is not
+    # taken as "not created", because a write the gateway could not confirm
+    # may still land: two reads at least a poll interval apart must both find
+    # nothing, and the control plane's receipts must not list the batch. The
+    # design's follow-up list should name this source.
 
     def resolve_once(self):
         """Reconciles ambiguous creates from the run's own records only."""
         with self._resolve_lock:
-            self._resolve_candidates()
-            self._resolve_receipts()
+            receipts = self._receipts()
+            self._resolve_candidates(receipts)
+            if receipts is not None:
+                self._resolve_receipts(receipts)
             self._resolve_markers()
 
-    def _resolve_candidates(self):
+    def _receipts(self):
+        try:
+            return self.control.receipts()
+        except (CallError, AnswerError) as error:
+            self.journal.append({"k": "poll_error", "job": None, "why": f"receipts:{error}", "http": None})
+            return None
+
+    def _resolve_candidates(self, receipts):
+        listed = None if receipts is None else {entry["batch_id"] for entry in receipts["batches"]}
         for job in self.state.unresolved():
             if job.candidate is None or job.batch_id is not None:
                 continue
             status, verdict, _ = self.read(job.candidate, self.expectation(job, job.candidate))
-            if status == 404:
-                self.journal.append({"k": "resolved", "job": job.job, "outcome": "not_created",
-                                     "batch_id": None, "evidence": "gateway_not_found"})
-            elif status == 200 and verdict is not None and verdict["refusal"] is None:
-                self.journal.append({"k": "resolved", "job": job.job, "outcome": "created",
-                                     "batch_id": job.candidate, "order_id": None, "evidence": "gateway_read"})
-                self._settle_read(job.job, verdict)
+            if status == 200 and verdict is not None and verdict["refusal"] != "incomplete_stream":
+                self._created(job, job.candidate, "gateway_read", verdict)
+            elif status == 404 and job.absent_t is None:
+                self.journal.append({"k": "absent", "job": job.job, "batch_id": job.candidate})
+            elif status == 404 and listed is not None and job.candidate not in listed \
+                    and self.clock.now() - job.absent_t >= self.m["polling"]["interval_seconds"]:
+                self.journal.append({"k": "resolved", "job": job.job, "outcome": "not_created", "batch_id": None,
+                                     "evidence": "gateway_not_found_twice_without_receipt"})
+            # A transport failure or any other answer settles nothing.
 
-    def _resolve_receipts(self):
-        try:
-            receipts = self.control.receipts()
-        except (CallError, AnswerError) as error:
-            self.journal.append({"k": "poll_error", "job": None, "why": f"receipts:{error}", "http": None})
-            return
-        known = set(self.state.by_batch) | set(self.state.foreign)
+    def _resolve_receipts(self, receipts):
+        state = self.state
+        known = set(state.by_batch) | set(state.foreign)
+        candidates = {job.candidate: job for job in state.unresolved() if job.candidate and job.batch_id is None}
         for entry in receipts["batches"]:
-            batch_id = entry["batch_id"]
+            batch_id, kind = entry["batch_id"], entry["kind"]
             if batch_id in known:
                 continue
-            kind = entry["kind"]
+            job = candidates.get(batch_id)
+            if job is not None:  # the create's own answer named this batch
+                status, verdict, _ = self.read(batch_id, self.expectation(job, batch_id))
+                if status == 200 and verdict is not None and verdict["refusal"] != "incomplete_stream":
+                    self._created(job, batch_id, "control_plane_receipt_and_answer", verdict)
+                continue
 
-            def resolve(name: str, batch_id=batch_id, kind=kind):
-                job = self.state.jobs.get(name)
-                return self.expectation(job, batch_id) if job is not None and job.kind == kind else None
-            status, verdict, _ = self.read(batch_id, None, resolve)
+            def expect(name: str, batch_id=batch_id, kind=kind):
+                named = state.jobs.get(name)
+                return self.expectation(named, batch_id) if named is not None and named.kind == kind else None
+            status, verdict, _ = self.read(batch_id, None, expect)
             if status != 200 or verdict is None or verdict["refusal"] == "incomplete_stream":
                 continue  # read again on a later pass
-            name = verdict["job"]
-            job = self.state.jobs.get(name) if name else None
-            if job is not None and job.unresolved and verdict["refusal"] is None:
-                self.journal.append({"k": "resolved", "job": name, "outcome": "created", "batch_id": batch_id,
-                                     "order_id": None, "evidence": "control_plane_receipt"})
-                self._settle_read(name, verdict)
-            elif name is None and verdict["refusal"] is None:
-                continue  # no result names its job yet: read again on a later pass
-            else:
-                self.journal.append({"k": "foreign", "batch_id": batch_id, "job": name,
-                                     "refusal": verdict["refusal"]})
-                self._stop("foreign_batch")
+            named = state.jobs.get(verdict["job"]) if verdict["job"] else None
+            if named is None:
+                if verdict["refusal"] is not None:
+                    self._foreign(batch_id, verdict["job"], verdict["refusal"])
+                elif verdict["status"] not in TERMINAL:
+                    continue  # unfinished: its results will name its job
+                elif any(other.kind == kind for other in state.unresolved()):
+                    if batch_id not in state.unattributed:  # ended with no result to name a job
+                        self.journal.append({"k": "unattributed", "batch_id": batch_id, "kind": kind,
+                                             "status": verdict["status"]})
+                else:
+                    self._foreign(batch_id, None, "no_ambiguous_create_of_its_kind")
+            elif named.batch_id is not None:
+                self._foreign(batch_id, named.job, "second_batch_for_one_job")
+            elif named.unresolved:
+                self._created(named, batch_id, "control_plane_receipt", verdict)
+            elif named.outcome is not None:  # a create this process has in flight settles itself
+                anomaly = named.outcome if named.outcome != "ambiguous" else named.resolution
+                self._created(named, batch_id, "control_plane_receipt", verdict, anomaly=anomaly)
+
+    def _created(self, job: Job, batch_id: str, evidence: str, verdict: dict, anomaly: str | None = None):
+        record = {"k": "resolved", "job": job.job, "outcome": "created", "batch_id": batch_id,
+                  "order_id": verdict.get("order_id"), "evidence": evidence}
+        if anomaly is not None:
+            record["anomaly"] = anomaly  # the journal said refused, missed or not created
+        self.journal.append(record)
+        if anomaly is not None:
+            self._stop("anomalous_create")
+        self._settle_read(job.job, verdict)
+
+    def _foreign(self, batch_id: str, job: str | None, why: str | None):
+        self.journal.append({"k": "foreign", "batch_id": batch_id, "job": job, "refusal": why})
+        self._stop("foreign_batch")
 
     def _settle_read(self, name: str, verdict: dict):
         if verdict["status"] in TERMINAL:
@@ -577,47 +651,71 @@ class Driver:
                 self.journal.append({"k": "resolved", "job": job.job, "outcome": "created_unidentified",
                                      "batch_id": None, "evidence": "stub_ledger"})
 
+    def unsettled(self) -> list[str]:
+        """What keeps the accounting from being settled, one line each."""
+        state = self.state
+        lines = [f"{job.job} unresolved ({job.resolution or 'no evidence'})" for job in state.unresolved()]
+        lines += [f"{job.job} in flight" for job in state.jobs.values() if job.outcome is None]
+        lines += [f"{batch_id} unattributed ({record['status']})" for batch_id, record in state.unattributed.items()]
+        lines += [f"{batch_id} foreign" for batch_id in state.foreign]
+        lines += [f"{name} made a job its journal said was {state.jobs[name].anomaly}" for name in state.anomalies]
+        return lines
+
     def resolve(self) -> int:
+        """Exits 0 only when nothing is in flight, unresolved, unattributed,
+        foreign or anomalous."""
         self.open()
         try:
             self.resolve_once()
-            unresolved = self.state.unresolved()
-            for job in unresolved:
-                self._say(f"{job.job} unresolved ({job.resolution or 'no evidence'})")
-            return 0 if not unresolved else 4
+            lines = self.unsettled()
+            for line in lines:
+                self._say(line)
+            return 0 if not lines else 4
         finally:
             self._close("resolve")
 
     # The stub ledger copy.
 
     def sync_ledger(self):
-        """Appends the stub ledger's new lines to the local copy."""
+        """Appends the stub ledger's new lines to the local copy. Several
+        processes may sync one copy (a drain, an operator's admin
+        sync-ledger): each holds an exclusive lock on the copy while it
+        syncs and starts from the copy's own length, never from one it
+        remembers, so the copy stays a byte copy of the stub's ledger."""
         path = self.paths["ledger"]
-        if self._ledger_offset is None:
-            records, good, torn = read_records(path)
-            if torn:
-                os.truncate(path, good)
-            self._ledger_offset = good
-            for record in records:
-                self._note_ledger(record)
-        with open(path, "ab") as copy:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            offset = _whole_lines(descriptor)
             while True:
-                data, after, size = self.admin.ledger_page(self._ledger_offset, LEDGER_PAGE)
+                data, after, size = self.admin.ledger_page(offset, LEDGER_PAGE)
                 for line in data.splitlines():
                     record = json.loads(line)
-                    if type(record) is not dict or "k" not in record:
+                    if type(record) is not dict or "k" not in record or "seq" not in record:
                         raise ValueError("ledger line is not a record")
-                    self._note_ledger(record)
-                copy.write(data)
-                copy.flush()
-                os.fsync(copy.fileno())
-                self._ledger_offset = after
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(descriptor, view):]
+                os.fsync(descriptor)
+                offset = after
                 if not data or after >= size:
-                    return
+                    break
+        finally:
+            os.close(descriptor)  # and with it the lock
+        self._note_copy()
 
-    def _note_ledger(self, record: dict):
-        if record["k"] == "arrive":
-            self._ledger_jobs.setdefault(record["marker"]["job"], set()).add(record["marker"]["item"])
+    def _note_copy(self):
+        """Notes the copy's arrivals that this process has not read yet."""
+        with open(self.paths["ledger"], "rb") as source:
+            source.seek(self._ledger_noted)
+            for line in source:
+                if not line.endswith(b"\n"):
+                    break
+                self._ledger_noted += len(line)
+                record = json.loads(line)
+                if record["k"] == "arrive":
+                    self._ledger_jobs.setdefault(record["marker"]["job"], set()).add(record["marker"]["item"])
 
     # Draining.
 
@@ -642,9 +740,14 @@ class Driver:
 
     # Forced cases.
 
-    def case(self, case: str, kinds: list[str]) -> int:
+    def case(self, case: str, kinds: list[str], arm: dict | None = None) -> int:
+        """Makes one forced-case job per kind. arm (name, pass_first,
+        max_hold, max_held) first arms a stub barrier for the one job about
+        to be made, so its name need not be guessed."""
         if case not in CASES or not kinds or any(kind not in KINDS for kind in kinds):
             raise Refused("unknown case or kind")
+        if arm is not None and len(kinds) != 1:
+            raise Refused("a barrier is armed for one job: give one kind")
         state = self.open()
         try:
             self.preflight()
@@ -664,6 +767,12 @@ class Driver:
                 body = self.m.body(case, kind, job, items)
                 if len(body) > self.m.body_limit():
                     raise Refused(f"{job}: the create body exceeds the gateway's limit")
+                if arm is not None:
+                    try:
+                        self.admin.arm(arm["name"], job, arm["pass_first"], arm["max_hold"], arm["max_held"])
+                    except (CallError, AnswerError) as error:
+                        raise Refused(f"the barrier for {job} was not armed ({error})") from None
+                    self._say(f"armed {arm['name']} for {job}")
                 self._dispatch_now(job, kind, case, items, body)
                 entry = state.jobs[job]
                 self._say(f"{job} {case} {kind} {entry.outcome} {entry.batch_id or ''}".rstrip())
@@ -688,6 +797,8 @@ class Driver:
         address, and compares them with the first read."""
         state = self.open()
         try:
+            if via is not None and self.m["run"]["qualifying"]:
+                raise Refused(QUALIFYING)
             job = state.jobs.get(name)
             if job is None or job.batch_id is None or not job.terminal:
                 raise Refused("fetch needs a finished job with a known batch")
@@ -755,13 +866,19 @@ class Driver:
         counters = {name: receipts.get(name) for name in ("charges_microdollars", "holds_microdollars",
                                                           "payouts_microdollars", "open_orders", "open_grants",
                                                           "real_provider_routes")}
-        complete = not unresolved and not unfinished and "error" not in receipts \
-            and all(value == 0 for value in counters.values()) and stub == "expired"
+        foreign = list(state.foreign)
+        unattributed = [{"batch_id": batch_id, "kind": record["kind"], "status": record["status"]}
+                        for batch_id, record in state.unattributed.items()]
+        anomalies = [{"job": name, "journal_said": state.jobs[name].anomaly, "batch_id": state.jobs[name].batch_id}
+                     for name in state.anomalies]
+        complete = not unresolved and not unfinished and not foreign and not unattributed and not anomalies \
+            and "error" not in receipts and all(value == 0 for value in counters.values()) and stub == "expired"
         return {"version": VERSION, "manifest_sha256": self.m.sha256, "run": self.m.run,
                 "generated_at": self.clock.now(), "complete": complete,
                 "retained_jobs": retained, "retention": "the shared bucket's lifecycle removes these jobs' objects;"
                                                         " no janitor runs without the synthetic namespace (L2)",
                 "unfinished_jobs": unfinished, "unresolved_creates": unresolved, "cancelled_orders": cancelled,
+                "foreign_batches": foreign, "unattributed_batches": unattributed, "anomalies": anomalies,
                 "control_plane": counters if "error" not in receipts else receipts, "stub": stub,
                 "owner_actions": ["revoke the run's test key and disable the synthetic route (control plane)",
                                   "stop and delete the stub service and its credential",
@@ -779,7 +896,7 @@ class Driver:
                 raise Refused("the journal belongs to another manifest")
         state = fold(records)
         ledger, _, _ = read_records(self.paths["ledger"])
-        report = build_report(self.m, state, records, ledger, self.clock.now())
+        report = build_report(self.m, state, records, _once_each(ledger), self.clock.now())
         _write_json(self.paths["report"], report)
         return report
 
@@ -811,6 +928,34 @@ def _error_code(raw: bytes) -> str | None:
     except (ValueError, KeyError, TypeError):
         return None
     return code if type(code) is str and len(code) <= 64 else None
+
+
+def _whole_lines(descriptor: int) -> int:
+    """Cuts a last line that a crash left without its newline; returns the
+    length of the whole lines."""
+    size = os.fstat(descriptor).st_size
+    if size == 0 or os.pread(descriptor, 1, size - 1) == b"\n":
+        return size
+    start = max(0, size - (1 << 20))
+    tail = os.pread(descriptor, size - start, start)
+    cut = tail.rfind(b"\n")
+    if cut < 0 and start > 0:
+        raise ValueError("the ledger copy has a line longer than 1 MiB")
+    length = start + cut + 1
+    os.ftruncate(descriptor, length)
+    return length
+
+
+def _once_each(ledger: list[dict]) -> list[dict]:
+    """The ledger copy's records, each sequence number once. A copy that was
+    synced by two processes before they shared a lock may repeat lines."""
+    seen: set[int] = set()
+    unique = []
+    for record in ledger:
+        if record["seq"] not in seen:
+            seen.add(record["seq"])
+            unique.append(record)
+    return unique
 
 
 def _write_json(path: str, document: dict):
@@ -859,12 +1004,22 @@ def build_report(m: Manifest, state, records: list[dict], ledger: list[dict], no
         why.append(f"{len(refused)} result streams refused")
     if state.foreign:
         why.append(f"{len(state.foreign)} batches no journal entry made")
+    if state.unattributed:
+        why.append(f"{len(state.unattributed)} batches ended with no result to name their create")
+    if state.anomalies:
+        why.append(f"{len(state.anomalies)} jobs made by creates the journal said were refused, missed or not made")
     return {
         "version": VERSION, "manifest_sha256": m.sha256, "run": m.run, "generated_at": now,
         "epoch": epoch, "stop": state.stop, "schedule_ended": state.schedule_end, "phases": m.phase_minutes(),
         "accounting": {"complete": not why, "why_incomplete": why, "kinds": kinds, "cases": cases,
-                       "foreign_batches": state.foreign},
+                       "foreign_batches": state.foreign, "unattributed_batches": sorted(state.unattributed),
+                       "anomalies": state.anomalies},
         "minutes": _minutes(m, state, records, ledger, epoch, stop_t),
+        "minutes_method": "scheduled, accepted, missed, refused, ambiguous and late columns are placed by the"
+                          " schedule; completed and failed by the driver's clock; first_arrivals, attempts and"
+                          " unique_successes by the stub's clock against the driver's epoch, so their minute"
+                          " boundaries carry the offset between the two hosts' clocks, which this report does not"
+                          f" measure. A create is late when journaled {LATE_MS} ms or more after its time.",
         "latency": _latency(state, records, ledger),
         "poll_errors": _poll_errors(records),
         "case_bindings": _bindings(state, ledger),
@@ -907,15 +1062,15 @@ def _tally(jobs: list[Job], slots: list, state, epoch) -> dict:
 def _minutes(m: Manifest, state, records, ledger, epoch, stop_t) -> list[dict]:
     if epoch is None:
         return []
-    fields = ("scheduled", "accepted", "missed", "refused", "ambiguous", "first_arrivals", "attempts",
-              "unique_successes", "completed", "failed")
+    fields = ("scheduled", "accepted", "missed", "refused", "ambiguous", "late_creates", "late_max_ms",
+              "first_arrivals", "attempts", "unique_successes", "completed", "failed")
     series: dict[int, dict] = {}
 
-    def add(minute: int, kind: str, name: str, amount: int):
+    def add(minute: int, kind: str, name: str, amount: int, most: bool = False):
         if minute < 0 or kind not in KINDS:
             return
         row = series.setdefault(minute, {k: {f: 0 for f in fields} for k in KINDS})
-        row[kind][name] += amount
+        row[kind][name] = max(row[kind][name], amount) if most else row[kind][name] + amount
     for slot in m.slots:
         if stop_t is None or epoch + slot.offset < stop_t:
             add(slot.minute, slot.kind, "scheduled", slot.items)
@@ -928,6 +1083,12 @@ def _minutes(m: Manifest, state, records, ledger, epoch, stop_t) -> list[dict]:
             add(minute, job.kind, "accepted", job.items)
         elif job.outcome in ("missed", "refused", "ambiguous"):
             add(minute, job.kind, job.outcome, job.items)
+    for record in records:
+        minute = slot_minutes.get(record.get("job")) if record["k"] == "intent" else None
+        if minute is not None:
+            late = int(record["late"] * 1000)
+            add(minute, record["kind"], "late_max_ms", late, most=True)
+            add(minute, record["kind"], "late_creates", int(late >= LATE_MS))
     progress: dict[str, tuple[int, int]] = {}
     for record in records:
         if record["k"] in ("observe", "terminal") and record.get("job") in state.jobs:
@@ -980,15 +1141,18 @@ def _latency(state, records, ledger) -> dict:
             marker = arrivals[record["arrive"]]["marker"]
             answered.setdefault(f"{marker['job']}:{marker['item']}", record["t"])
     items = [answered[key] - first[key] for key in answered]
+    late = [record["late"] for record in records if record["k"] == "intent" and record.get("case") is None]
     return {
         "create_ms": _percentiles(creates), "provider_response_ms": _percentiles(provider),
         "item_answer_ms": _percentiles(items), "job_completion_ms": _percentiles(jobs),
+        "dispatch_late_ms": _percentiles(late),
         "method": "create: send to answer on the driver's monotonic clock, every answered or failed create;"
-                  " provider response:"
-                  " stub arrival to end on the stub's clock, every answered attempt; item answer: an item's first"
-                  " arrival to its first full answer on the stub's clock, retries included, which is not durable"
-                  " completion; job completion: intent to the poll that saw the end, so late by up to one poll"
-                  " interval, which bounds durable item completion too. The two clocks are not compared.",
+                  " provider response: stub arrival to end on the stub's clock, every answered attempt; item"
+                  " answer: an item's first arrival to its first full answer on the stub's clock, retries"
+                  " included, which is not durable completion; job completion: intent to the poll that saw the"
+                  " end on the driver's clock, so late by up to one poll interval, which bounds durable item"
+                  " completion too; dispatch late: how long after its scheduled time each scheduled create was"
+                  " journaled, on the driver's clock. Each figure uses one clock.",
     }
 
 
