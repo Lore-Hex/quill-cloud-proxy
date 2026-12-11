@@ -52,6 +52,15 @@ paths = [
 ]
 
 [[allowlists]]
+description = """Sealed batches step 3 test vectors, regenerated wholesale by \
+tools/sealed_batch_formats.py from fixed seeds committed beside them, and the \
+published HPKE and ML-KEM vectors transcribed under primitives/. The \
+generic-api-key hits are key ids, HPKE key schedules and test key pairs of \
+test epochs and test result keys. Not credentials."""
+targetRules = ["generic-api-key"]
+paths = ['''^testdata/sealed-batches/''']
+
+[[allowlists]]
 description = """Sigstore signature bundles for the published trust artifacts. \
 The square-access-token hits are runs inside base64 certificates and Rekor \
 entries; the bundles are public by design."""
