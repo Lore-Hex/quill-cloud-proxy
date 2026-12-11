@@ -367,3 +367,47 @@ func TestSealedStorageConstructionGCP(t *testing.T) {
 		}
 	}
 }
+
+func TestHeldAdapterKeepsAdvertisementDecision(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newHeldAdapterFixture(t)
+		record := f.start(t)
+		ring := f.mgr.Keyring()
+		f.offset.Store(int64(31 * time.Minute))
+		want := batch.HeldEpoch{ID: format3.EpochID(record.EpochID), CreatedAt: record.CreatedAt, SealNotAfter: record.SealNotAfter, OpenNotAfter: record.OpenNotAfter}
+		for range 100 {
+			got := f.keys.Held()
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("pending inventory = %+v, want %+v", got, want)
+			}
+		}
+		ring.SetDraining(true)
+		if public := ring.Public(); len(public) != 1 || public[0].Advertised {
+			t.Fatal("Held changed custody's latch")
+		}
+		ring.SetDraining(false)
+		public := ring.Public()
+		if len(public) != 1 || !public[0].Advertised || !public[0].Preferred {
+			t.Fatal("custody did not advertise")
+		}
+		want.Advertised, want.Preferred = true, true
+		for _, at := range []int64{record.SealNotAfter - 1, record.SealNotAfter, record.SealNotAfter + 1, record.OpenNotAfter - 1, record.OpenNotAfter, record.OpenNotAfter + 1} {
+			f.offset.Store(int64(time.Duration(at-time.Now().Unix()) * time.Second))
+			got := f.keys.Held()
+			if at >= record.OpenNotAfter {
+				if len(got) != 0 || f.keys.Has(want.ID) {
+					t.Fatal("expired inventory")
+				}
+				continue
+			}
+			want.Preferred = at < record.SealNotAfter
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("time %d: inventory = %+v, want %+v", at, got, want)
+			}
+			public = ring.Public()
+			if len(public) != 1 || public[0].Preferred != want.Preferred {
+				t.Fatal("preferred differs from Public")
+			}
+		}
+	})
+}

@@ -40,9 +40,9 @@ func (k *sealedCustodyHeldKeyring) Held() []batch.HeldEpoch {
 	if ring == nil {
 		return nil
 	}
-	public := ring.Public()
-	held := make([]batch.HeldEpoch, len(public))
-	for i, epoch := range public {
+	snapshot := ring.HeldSnapshot()
+	held := make([]batch.HeldEpoch, len(snapshot))
+	for i, epoch := range snapshot {
 		held[i] = batch.HeldEpoch{
 			ID:           format3.EpochID(epoch.Record.EpochID),
 			CreatedAt:    epoch.Record.CreatedAt,
