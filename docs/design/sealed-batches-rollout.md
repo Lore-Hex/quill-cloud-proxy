@@ -293,8 +293,8 @@ made), not turned down.
 
 ### 2a. Format 3 code, storage switch off
 
-Merged piece by piece, each reviewed against step 2's design and each
-doing nothing in production: the byte formats, the held key's interface
+Merged piece by piece, each reviewed against step 2's design: the byte
+formats, the held key's interface
 and the format 3 protector, the store's times with the permission and the
 holder marks, the loss rule with the marker and the two tasks, the looks
 for a marker (reads and work), then the adapter to the keyring, the
@@ -303,7 +303,22 @@ and the switch.
 
 It ends with **image 1**: the first image that carries all of it. From
 image 1 on, every image handles a format 3 job that it finds, whatever its
-own switch says. No job gets the format yet.
+own switch says. New creates still get format 2.
+
+Storage off keeps new creates in format 2. Once held
+storage is configured, holder and clock marks, their cleanup, active-job
+search and marker search run with the switch off. These tasks share the
+serving store and credentials. Active-job search can read format 2
+records, but does not change them merely because custody or permission is
+unavailable. Existing format 3 jobs still follow the permission, clearance
+and loss rules.
+
+Public managed and Pool reads also look for a lost marker before opening
+the record, including for format 2. A fresh cached absence avoids that
+lookup; otherwise it adds a storage request, and a marker-read failure can
+make an otherwise readable job unavailable. Deployment review must account
+for these reads, writes, scans and shared-resource costs before image 1 is
+rolled out; storage off does not promise unchanged latency or availability.
 
 Before the next stage, once: **the store's acceptance test** against the
 real bucket (the time of a write, the times in a listing, a listing that

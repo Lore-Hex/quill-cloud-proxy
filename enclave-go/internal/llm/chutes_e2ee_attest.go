@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const (
@@ -86,7 +88,7 @@ func verifyChutesEvidenceWithSidecar(
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := chutesSidecarHTTPClient().Do(req)
+	resp, err := sendcheck.Do(chutesSidecarHTTPClient(), req)
 	if err != nil {
 		return nil, fmt.Errorf("chutes e2ee: attestation sidecar unavailable: %w", err)
 	}

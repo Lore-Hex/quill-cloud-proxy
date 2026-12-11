@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"io"
 	"net/http"
 	"os"
@@ -578,7 +579,7 @@ func (c *Client) fetchPublicCatalog(
 			return nil, err
 		}
 		req.Header.Set("Accept", "application/json")
-		resp, err := c.httpc.Do(req)
+		resp, err := sendcheck.Do(c.httpc, req)
 		if err != nil {
 			lastErr = fmt.Errorf("trustedrouter: get %s: %w", label, err)
 			continue
@@ -1747,7 +1748,7 @@ func (c *Client) postToControlPlaneWithBootAuth(
 			}
 			requesttiming.FromContext(ctx).AuthorizeAttempt(req.URL.String())
 		}
-		resp, err := c.httpc.Do(req)
+		resp, err := sendcheck.Do(c.httpc, req)
 		if err == nil {
 			if pinnedEndpoint < 0 && i > 0 {
 				// A silent fallback reads as health: the primary could be down

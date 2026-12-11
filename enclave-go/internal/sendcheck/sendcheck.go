@@ -1,0 +1,204 @@
+// Package sendcheck carries a local permission check to each outbound attempt.
+package sendcheck
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptrace"
+	"sync"
+)
+
+type key struct{}
+type check func() error
+
+// With attaches a memory-only check. It is asked again at every send.
+func With(ctx context.Context, fn func() error) context.Context {
+	return context.WithValue(ctx, key{}, check(fn))
+}
+
+// Check asks the operation's current permission, if any.
+func Check(ctx context.Context) error {
+	if fn, _ := ctx.Value(key{}).(check); fn != nil {
+		return fn()
+	}
+	return nil
+}
+
+// Accounting is for settlement or refund already queued for completed work.
+// It removes only this check, retaining cancellation and all other context.
+func Accounting(ctx context.Context) context.Context { return With(ctx, nil) }
+
+// ErrHelperUnavailable is retryable: separate processes cannot ask this check.
+var ErrHelperUnavailable = errors.New("sendcheck: format 3 helper route unavailable")
+
+type refusalKey struct{}
+
+// OnRefusal retains a route refusal in the operation, even if a caller replaces
+// the returned error while translating a provider response.
+func OnRefusal(ctx context.Context, fn func(error)) context.Context {
+	return context.WithValue(ctx, refusalKey{}, fn)
+}
+
+// RefuseHelper keeps checked operations off separate-process routes until a
+// reviewed cross-process permission and clearance protocol exists.
+func RefuseHelper(ctx context.Context) error {
+	if fn, _ := ctx.Value(key{}).(check); fn == nil {
+		return nil
+	}
+	if remember, _ := ctx.Value(refusalKey{}).(func(error)); remember != nil {
+		remember(ErrHelperUnavailable)
+	}
+	return ErrHelperUnavailable
+}
+
+// Transport isolates checked requests on an HTTP/1 connection owned by that
+// attempt. Custom transports must apply Transport to their underlying
+// *http.Transport after their own preparation (for example, signing or pinning).
+// Unchecked requests retain the original transport, pools and protocols.
+type Transport struct {
+	Base http.RoundTripper
+	pool *checkedPool
+}
+
+type checkedPool struct {
+	once      sync.Once
+	transport *http.Transport
+}
+
+// NewTransport retains a checked-only pool across attempts. HTTP/1 assigns a
+// connection exclusively to one request until its response has been consumed.
+func NewTransport(base *http.Transport) *Transport {
+	return &Transport{Base: base, pool: &checkedPool{}}
+}
+
+// HTTP1Only tells custom TLS dialers to offer only HTTP/1 for an isolated send.
+// The dialer still owns all certificate validation and address policy.
+func HTTP1Only(ctx context.Context) bool {
+	isolated, _ := ctx.Value(isolatedKey{}).(bool)
+	return isolated
+}
+
+type isolatedKey struct{}
+
+func cloneHTTP1(original *http.Transport) *http.Transport {
+	isolated := original.Clone()
+	isolated.ForceAttemptHTTP2 = false
+	isolated.Protocols = new(http.Protocols)
+	isolated.Protocols.SetHTTP1(true)
+	isolated.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if isolated.TLSClientConfig != nil {
+		isolated.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+	return isolated
+}
+
+func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.Base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if fn, _ := req.Context().Value(key{}).(check); fn == nil {
+		return base.RoundTrip(req)
+	}
+	if err := Check(req.Context()); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	original, ok := base.(*http.Transport)
+	if !ok {
+		// Policy wrappers perform their own preparation and reach this wrapper
+		// again at the underlying transport. Never close their shared connection.
+		return base.RoundTrip(req)
+	}
+
+	var isolated *http.Transport
+	if t.pool != nil {
+		t.pool.once.Do(func() { t.pool.transport = cloneHTTP1(original) })
+		isolated = t.pool.transport
+	} else {
+		isolated = cloneHTTP1(original)
+		// Short-lived wrappers must not leave idle connections behind.
+		isolated.DisableKeepAlives = true
+		defer isolated.CloseIdleConnections()
+	}
+
+	ctx, cancel := context.WithCancelCause(req.Context())
+
+	previous := httptrace.ContextClientTrace(ctx)
+	trace := &httptrace.ClientTrace{}
+	ctx = context.WithValue(httptrace.WithClientTrace(ctx, trace), isolatedKey{}, true)
+	// Install this hook after trace composition so attribution and caller hooks
+	// finish before the final check. Only this request owns the HTTP/1 connection.
+	trace.GotConn = func(info httptrace.GotConnInfo) {
+		if previous != nil && previous.GotConn != nil {
+			previous.GotConn(info)
+		}
+		err := Check(ctx)
+		if conn, ok := info.Conn.(*tls.Conn); err == nil && ok {
+			proto := conn.ConnectionState().NegotiatedProtocol
+			if proto != "" && proto != "http/1.1" {
+				err = errors.New("sendcheck: HTTP/1 required")
+			}
+		}
+		if err != nil {
+			cancel(err)
+			_ = info.Conn.Close()
+		}
+	}
+
+	response, err := isolated.RoundTrip(req.Clone(ctx))
+	if cause := context.Cause(ctx); cause != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+		cancel(cause)
+		return nil, cause
+	}
+	if err != nil {
+		cancel(err)
+		return response, err
+	}
+	if response.Body == nil {
+		cancel(nil)
+	} else {
+		response.Body = &cancelBody{ReadCloser: response.Body, cancel: cancel}
+	}
+	return response, nil
+}
+
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelCauseFunc
+}
+
+func (b *cancelBody) Close() error { defer b.cancel(nil); return b.ReadCloser.Close() }
+
+func (t Transport) CloseIdleConnections() {
+	if t.pool != nil {
+		t.pool.once.Do(func() { t.pool.transport = cloneHTTP1(t.Base.(*http.Transport)) })
+		t.pool.transport.CloseIdleConnections()
+	}
+	base := t.Base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if closer, ok := base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// Do preserves the client's redirect policy, timeout and jar.
+// Contexts without a check use the original client without any wrapping.
+func Do(client *http.Client, req *http.Request) (*http.Response, error) {
+	if fn, _ := req.Context().Value(key{}).(check); fn == nil {
+		return client.Do(req)
+	}
+	checked := *client
+	checked.Transport = Transport{Base: client.Transport}
+	return checked.Do(req)
+}

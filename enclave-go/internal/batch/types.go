@@ -3,6 +3,7 @@ package batch
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -127,6 +128,7 @@ type Batch struct {
 // consumed incrementally. Callers must read Next in order and must not reuse a
 // PreparedBatch concurrently.
 type PreparedBatch struct {
+	storage   *storageOperation
 	Batch     Batch
 	ResultSet bool
 
@@ -141,6 +143,12 @@ type PreparedBatch struct {
 
 // Next returns the next persisted result in request order.
 func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
+	if p != nil {
+		ctx = storageContext(ctx, p.storage)
+		if err := storageCheck(ctx); err != nil {
+			return Result{}, false, err
+		}
+	}
 	if p == nil || !p.ResultSet {
 		return Result{}, false, nil
 	}
@@ -150,6 +158,9 @@ func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
 		}
 		result := p.legacy[p.next]
 		p.next++
+		if err := storageCheck(ctx); err != nil {
+			return Result{}, false, err
+		}
 		return result, true, nil
 	}
 	if len(p.auctionRuns) > 0 {
@@ -164,8 +175,11 @@ func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
 			if err != nil {
 				return Result{}, false, err
 			}
-			result, err := p.service.openItemResult(ctx, p.batchID, index, stored.Data)
+			result, err := p.service.openItemResultAt(ctx, p.batchID, index, stored.Name, stored.Data)
 			if err != nil {
+				return Result{}, false, err
+			}
+			if err := storageCheck(ctx); err != nil {
 				return Result{}, false, err
 			}
 			return result, true, nil
@@ -186,8 +200,11 @@ func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
 		if err != nil {
 			return Result{}, false, err
 		}
-		result, err := p.service.openItemResult(ctx, p.batchID, index, stored.Data)
+		result, err := p.service.openItemResultAt(ctx, p.batchID, index, stored.Name, stored.Data)
 		if err != nil {
+			return Result{}, false, err
+		}
+		if err := storageCheck(ctx); err != nil {
 			return Result{}, false, err
 		}
 		return result, true, nil
@@ -201,6 +218,7 @@ type encryptedPayload struct {
 }
 
 type job struct {
+	storage *storageOperation
 	Batch
 	OwnerLookupHash string `json:"owner_lookup_hash"`
 	InputObject     string `json:"input_object"`
@@ -242,11 +260,42 @@ func newJob(id, ownerHash string, req CreateRequest, now time.Time) job {
 }
 
 type APIError struct {
-	Status  int
-	Message string
-	Type    string
-	Code    string
-	Param   string
+	RetryAfter int `json:"-"`
+	Status     int
+	Message    string
+	Type       string
+	Code       string
+	Param      string
 }
 
 func (e *APIError) Error() string { return e.Message }
+
+// CheckRead asks the permission at the moment a response is about to start.
+func (p *PreparedBatch) CheckRead() *APIError {
+	if p.storage != nil {
+		if err := p.storage.check(); err != nil {
+			return storageAPIError(err)
+		}
+	}
+	return nil
+}
+
+// Writer checks before every further part of a prepared response is sent.
+func (p *PreparedBatch) Writer(w io.Writer) io.Writer {
+	if p.storage == nil {
+		return w
+	}
+	return preparedWriter{w: w, operation: p.storage}
+}
+
+type preparedWriter struct {
+	w         io.Writer
+	operation *storageOperation
+}
+
+func (w preparedWriter) Write(data []byte) (int, error) {
+	if err := w.operation.check(); err != nil {
+		return 0, err
+	}
+	return w.w.Write(data)
+}
