@@ -9,24 +9,28 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 const (
-	activePrefix       = "trustedrouter-batches/v1/active/"
-	terminalPrefix     = "trustedrouter-batches/v1/jobs/"
-	artifactPrefix     = "trustedrouter-batches/v1/artifacts/"
-	defaultConcurrency = 8
-	defaultJobWorkers  = 2
-	maxActiveScan      = 1000
-	maxItemResultScan  = 1000
-	maxResponseBytes   = 64 * 1024 * 1024
+	activePrefix         = "trustedrouter-batches/v1/active/"
+	terminalPrefix       = "trustedrouter-batches/v1/jobs/"
+	artifactPrefix       = "trustedrouter-batches/v1/artifacts/"
+	defaultConcurrency   = 8
+	defaultJobWorkers    = 2
+	maxActiveScan        = 1000
+	maxItemResultScan    = 1000
+	maxResponseBytes     = 64 * 1024 * 1024
+	managedJobWriteGap   = time.Second
+	managedWriteAttempts = 4
 	// Envelope encryption base64-encodes ciphertext. Keep a full MiB of room
 	// for the wrapped DEK and JSON envelope below GCS's object limit.
 	maxBatchPlaintextBytes = (maxGCSObjectSize * 3 / 4) - (1024 * 1024)
@@ -64,6 +68,8 @@ type Options struct {
 
 type Service struct {
 	heldKeyring           HeldKeyring
+	managedWait           func(context.Context, time.Duration) error
+	managedRenewWait      func(context.Context, time.Duration) error
 	storage               *storageRuntime
 	looks                 *heldLooks
 	invalid               *heldRetryLines
@@ -107,18 +113,32 @@ type itemState struct {
 type jobLease struct {
 	service *Service
 
+	// storage is the job's format 3 operation (nil for format 2). It is fixed
+	// when the lease is made and read without mu, so a heartbeat's renewal
+	// never waits behind a paced write.
+	storage *storageOperation
+	// renewedAt is when the job's clearance was last renewed (UnixNano of the
+	// service clock): both heartbeats keep one schedule across the switch.
+	renewedAt atomic.Int64
+
 	mu         sync.Mutex
 	job        job
 	generation int64
+	managed    bool
+	wroteAt    time.Time
 }
 
 func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
-	ctx = storageContext(ctx, l.job.storage)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	ctx = storageContext(ctx, l.storage)
+	if l.managed {
+		return l.writeManaged(ctx, mutate, false)
+	}
 	if mutate != nil {
 		mutate(&l.job)
 	}
+	renewedUntil := l.service.now().Add(l.service.lease).Unix()
 	generation, err := l.service.saveProgress(ctx, l.job, l.generation)
 	if errors.Is(err, ErrPrecondition) {
 		return errLeaseLost
@@ -127,7 +147,89 @@ func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 		return err
 	}
 	l.generation = generation
+	l.job.LeaseUntil = renewedUntil
+	l.wroteAt = l.service.now()
 	return nil
+}
+
+// writeManaged holds mu across pacing and retries. Only an explicit throttling
+// answer is retried: storage has not applied that attempt, so its generation
+// condition remains valid. Mutations run after waiting to collect ready items.
+func (l *jobLease) writeManaged(ctx context.Context, mutate func(*job), release bool) error {
+	until := time.Unix(l.job.LeaseUntil, 0)
+	remaining := until.Sub(l.service.now())
+	if remaining <= 0 {
+		return errLeaseLost
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
+	for attempt := 0; attempt < managedWriteAttempts; attempt++ {
+		gap := managedJobWriteGap - l.service.now().Sub(l.wroteAt)
+		if gap > 0 {
+			if err := l.waitManaged(writeCtx, until, gap); err != nil {
+				return err
+			}
+		}
+		if err := writeCtx.Err(); err != nil {
+			return err
+		}
+		if !l.service.now().Before(until) {
+			return errLeaseLost
+		}
+		next := l.job
+		if mutate != nil {
+			mutate(&next)
+		}
+		if !release {
+			next.LeaseOwner = l.service.workerID
+			next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
+		}
+		next.Results = nil
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		// putObject, like saveProgress: a format 3 record is sealed under its
+		// job's operation, and its send permission is asked, on every attempt.
+		updated, err := l.service.putObject(writeCtx, activeJobName(next.ID), encoded, PutCondition{Generation: l.generation})
+		l.wroteAt = l.service.now()
+		if errors.Is(err, ErrPrecondition) {
+			return errLeaseLost
+		}
+		if !errors.Is(err, ErrThrottled) {
+			if err == nil {
+				l.job = next
+				l.generation = updated.Generation
+			}
+			return err
+		}
+		if attempt == managedWriteAttempts-1 {
+			return err
+		}
+		base := managedJobWriteGap << attempt
+		jitter, err := rand.Int(rand.Reader, big.NewInt(int64(base)))
+		if err != nil {
+			return err
+		}
+		if err := l.waitManaged(writeCtx, until, base+time.Duration(jitter.Int64())); err != nil {
+			return err
+		}
+	}
+	return ErrThrottled
+}
+
+func (l *jobLease) waitManaged(ctx context.Context, until time.Time, delay time.Duration) error {
+	remaining := until.Sub(l.service.now())
+	if remaining <= 0 {
+		return errLeaseLost
+	}
+	if err := l.service.managedWait(ctx, min(delay, remaining)); err != nil {
+		return err
+	}
+	if !l.service.now().Before(until) {
+		return errLeaseLost
+	}
+	return ctx.Err()
 }
 
 func (l *jobLease) snapshot() (job, int64) {
@@ -141,9 +243,16 @@ func (l *jobLease) release(ctx context.Context) error {
 }
 
 func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
-	ctx = storageContext(ctx, l.job.storage)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	ctx = storageContext(ctx, l.storage)
+	if l.managed {
+		return l.writeManaged(ctx, func(next *job) {
+			next.LeaseOwner = ""
+			next.LeaseUntil = 0
+			next.NextAttemptAt = max(nextAttemptAt, 0)
+		}, true)
+	}
 	l.job.LeaseOwner = ""
 	l.job.LeaseUntil = 0
 	l.job.NextAttemptAt = max(nextAttemptAt, 0)
@@ -169,6 +278,9 @@ func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
 }
 
 func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func() {
+	if l.managed {
+		return l.maintainManaged(ctx, cancel)
+	}
 	interval := l.service.lease / 3
 	if interval < time.Second {
 		interval = time.Second
@@ -186,12 +298,14 @@ func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func
 			case <-stop:
 				return
 			case <-ticker.C:
-				if err := l.job.storage.renew(ctx); err != nil {
+				if err := l.storage.renew(ctx); err != nil {
 					cancel()
 					return
 				}
+				l.renewedAt.Store(l.service.now().UnixNano())
 				if err := l.update(ctx, nil); err != nil {
-					l.service.logf("batch.lease_renewal_failed id=%q err=%q", l.job.ID, err.Error())
+					current, _ := l.snapshot()
+					l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
 					cancel()
 					return
 				}
@@ -203,6 +317,45 @@ func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func
 		once.Do(func() { close(stop) })
 		<-done
 	}
+}
+
+func (l *jobLease) maintainManaged(ctx context.Context, cancel context.CancelFunc) func() {
+	renewCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		interval := max(time.Second, l.service.lease/3)
+		for {
+			// One schedule with the original heartbeat: the next renewal is an
+			// interval after the last one, not a full interval after the switch.
+			// The stamp has no monotonic reading: cap the wait at one interval
+			// so a backward step of the wall clock cannot stretch it.
+			wait := interval - l.service.now().Sub(time.Unix(0, l.renewedAt.Load()))
+			if err := l.service.managedRenewWait(renewCtx, min(max(wait, 0), interval)); err != nil {
+				return
+			}
+			// As the original heartbeat does, a format 3 job's clearance and
+			// permission are renewed before its lease is, outside mu.
+			if err := l.storage.renew(renewCtx); err != nil {
+				if renewCtx.Err() == nil {
+					cancel()
+				}
+				return
+			}
+			l.renewedAt.Store(l.service.now().UnixNano())
+			if err := l.update(renewCtx, nil); err != nil {
+				if renewCtx.Err() == nil {
+					// Cancel first: the snapshot below waits for mu, which a paced
+					// write may hold for seconds.
+					cancel()
+					current, _ := l.snapshot()
+					l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
+				}
+				return
+			}
+		}
+	}()
+	return func() { stop(); <-done }
 }
 
 func New(options Options) (*Service, error) {
@@ -260,6 +413,8 @@ func New(options Options) (*Service, error) {
 	}
 	return &Service{
 		store:                 options.Store,
+		managedWait:           auctionSleepDefault,
+		managedRenewWait:      auctionSleepDefault,
 		looks:                 newHeldLooks(options.Store, runningClock),
 		invalid:               &heldRetryLines{running: runningClock, last: map[string]time.Duration{}},
 		protector:             options.Protector,
@@ -545,7 +700,9 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 		// another region cannot settle and refund the same item concurrently.
 		expireCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		lease := &jobLease{service: s, job: job, generation: updated.Generation}
+		managed := s.usesManagedLease(expireCtx, job)
+		lease := &jobLease{service: s, storage: job.storage, job: job, generation: updated.Generation, managed: managed, wroteAt: s.now()}
+		lease.renewedAt.Store(s.now().UnixNano())
 		stopHeartbeat := lease.maintain(expireCtx, cancel)
 		if err := s.expireNative(expireCtx, job); err != nil {
 			if errors.Is(err, errNativeStateNewerVersion) {
@@ -617,6 +774,17 @@ func (s *Service) finishTerminal(ctx context.Context, job job, activeGeneration 
 	return job, 0, false, nil
 }
 
+// usesManagedLease reports whether an expiring job's lease writes are paced.
+// A job with provider-native state, or whose state cannot be read, keeps the
+// original lease path.
+func (s *Service) usesManagedLease(ctx context.Context, meta job) bool {
+	if s.nativeAuthorizer == nil {
+		return true
+	}
+	_, _, found, err := s.loadNativeState(ctx, meta.ID)
+	return err == nil && !found
+}
+
 func (s *Service) process(ctx context.Context, job job, generation int64) error {
 	ctx = storageContext(ctx, job.storage)
 	remaining := time.Unix(job.ExpiresAt, 0).Sub(s.now())
@@ -625,10 +793,14 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	}
 	processCtx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
-	lease := &jobLease{service: s, job: job, generation: generation}
-	if err := lease.update(processCtx, nil); err != nil {
-		return err
-	}
+	// process runs only right after claim, which has just written the lease
+	// (runAvailable), so the pass writes nothing at its start. It begins on the
+	// original lease path, so provider-native submission and polling write as
+	// before; the active record's writes are paced from the moment managed item
+	// work starts (below), which is where one write per completed item came from.
+	lease := &jobLease{service: s, storage: job.storage, job: job, generation: generation, wroteAt: s.now()}
+	// The claim just looked at the job's markers, renewing its clearance.
+	lease.renewedAt.Store(s.now().UnixNano())
 	stopHeartbeat := lease.maintain(processCtx, cancel)
 	defer stopHeartbeat()
 	if nextAttemptAt, deferred, err := s.nativeDeferred(processCtx, job.ID); err != nil {
@@ -662,11 +834,12 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 		return err
 	}
 	job.RequestCounts = countsForStates(states)
-	if err := lease.update(processCtx, func(meta *jobMetadata) {
-		meta.RequestCounts = job.RequestCounts
-	}); err != nil {
-		return err
-	}
+	// The recovered counts go out with the lease's next write (a heartbeat, a
+	// provider-native update or managed progress) instead of a write of their
+	// own; item results and states remain the durable record.
+	lease.mu.Lock()
+	lease.job.RequestCounts = job.RequestCounts
+	lease.mu.Unlock()
 
 	_, _, hasNativeState, err := s.loadNativeState(processCtx, job.ID)
 	if err != nil {
@@ -718,6 +891,19 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 		}
 	}
 
+	// Managed item work starts here: from now on every write of the active
+	// record is paced and a throttling answer is retried. wroteAt already
+	// holds the last write, so the first paced write waits only what is left
+	// of the gap.
+	if !lease.managed {
+		stopHeartbeat()
+		lease.mu.Lock()
+		lease.managed = true
+		lease.mu.Unlock()
+		stopHeartbeat = lease.maintain(processCtx, cancel)
+		defer stopHeartbeat()
+	}
+
 	type completedItem struct {
 		index int
 		state itemState
@@ -726,7 +912,9 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	workerCtx, stopWorkers := context.WithCancel(processCtx)
 	defer stopWorkers()
 	workerCount := min(s.concurrency, len(pending))
-	completed := make(chan completedItem, workerCount)
+	// Room for completions that arrive while a paced write waits, so workers
+	// keep going; each one's result is already durable.
+	completed := make(chan completedItem, max(workerCount, min(len(pending), 1024)))
 	work := make(chan int)
 	var wg sync.WaitGroup
 	for range workerCount {
@@ -762,21 +950,36 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	}()
 
 	var processErr error
-	for item := range completed {
-		if item.err != nil {
-			if processErr == nil {
-				processErr = item.err
-				stopWorkers()
-			}
-			continue
+	collect := func(item completedItem) {
+		if item.err != nil && processErr == nil {
+			processErr = item.err
+			stopWorkers()
 		}
+		if processErr == nil {
+			states[item.index] = item.state
+		}
+	}
+	for item := range completed {
+		collect(item)
 		if processErr != nil {
 			continue
 		}
-		states[item.index] = item.state
-		counts := countsForStates(states)
 		if err := lease.update(processCtx, func(meta *jobMetadata) {
-			meta.RequestCounts = counts
+			// Workers keep checkpointing while the lease waits. Drain only
+			// ready completions, after pacing and again after any retry wait.
+			for {
+				select {
+				case ready, ok := <-completed:
+					if !ok {
+						meta.RequestCounts = countsForStates(states)
+						return
+					}
+					collect(ready)
+				default:
+					meta.RequestCounts = countsForStates(states)
+					return
+				}
+			}
 		}); err != nil {
 			processErr = err
 			stopWorkers()
@@ -787,6 +990,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	}
 
 	if err := lease.update(processCtx, func(meta *jobMetadata) {
+		meta.RequestCounts = countsForStates(states)
 		meta.Status = StatusFinalizing
 	}); err != nil {
 		return err
