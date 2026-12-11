@@ -426,6 +426,8 @@ class JobLogReadTests(unittest.TestCase):
             ("Authorization: Bearer short-value", "short-value"),
             ('{"Authorization": "Basic short-value"}', "short-value"),
             ("proxy-authorization: Basic short-value", "short-value"),
+            # A header line without a colon, as some verbose clients print it.
+            ("> Authorization Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
             ("Bearer short-value", "short-value"),
             ("token short-value", "short-value"),
             ('{"access_token": "short-value"}', "short-value"),

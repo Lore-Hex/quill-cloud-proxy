@@ -315,7 +315,7 @@ jobs:
   stage-admission:
     needs: [preflight, admit-cloud]
     runs-on: ubuntu-latest
-    # PR (75) + signer (25) + public (30) waits, plus setup.
+    # PR (75) + signer (35) + public (30) waits, plus setup.
     timeout-minutes: 150
     permissions:
       contents: read
@@ -680,7 +680,7 @@ jobs:
   narrow:
     needs: [preflight, admit-cloud, fleet]
     runs-on: ubuntu-latest
-    # Capture and repin (40) + PR (75) + signer (25) + public (30), plus setup.
+    # Capture and repin (40) + PR (75) + signer (35) + public (30), plus setup.
     timeout-minutes: 200
     permissions:
       contents: read
