@@ -300,7 +300,7 @@ func (c *gcsCounting) count() int {
 }
 
 func TestStoreAcceptanceChecksGoThroughTheAdapter(t *testing.T) {
-	raceNote := "rounds of two writes at the same moment were not turned away"
+	raceNote := "the conditions of a mark's rewrite: "
 	cases := []struct {
 		name  string
 		alter func(*gcsEmulator)

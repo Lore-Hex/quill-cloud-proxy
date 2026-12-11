@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -96,6 +97,11 @@ const (
 	// when the store turns a write away as too quick.
 	acceptanceRaceRounds = 8
 	acceptanceRaceTries  = 2 * acceptanceRaceRounds
+	// acceptanceOneGenerationRounds is how many times two new instances
+	// write the mark against one generation at the same moment;
+	// acceptanceOneGenerationTries bounds the rounds tried.
+	acceptanceOneGenerationRounds = 4
+	acceptanceOneGenerationTries  = 2 * acceptanceOneGenerationRounds
 	// acceptanceWalkRun is how many objects a run of a walk finishes before
 	// it stops in the walk check.
 	acceptanceWalkRun = 4
@@ -169,20 +175,25 @@ func (a *StoreAcceptance) Prefix() string { return a.prefix }
 
 // StoreAcceptanceFits reports whether a run fits before the test binary's
 // deadline, as testing.T's Deadline gives it (hasDeadline false: there is
-// none): StoreAcceptanceTimeout has to be left. A run that does not fit must
-// not begin: the binary would stop at its -timeout part of the way, without
-// clearing what the run wrote.
+// none): StoreAcceptanceTimeout has to be left, give or take the second that
+// may have passed between the binary's start and the test's. A run that does
+// not fit must not begin: the binary would stop at its -timeout part of the
+// way, without clearing what the run wrote. The refusal advises -timeout
+// 15m, which leaves room to spare.
 func StoreAcceptanceFits(now, deadline time.Time, hasDeadline bool) error {
 	if !hasDeadline {
 		return nil
 	}
-	if left := deadline.Sub(now); left < StoreAcceptanceTimeout {
-		return fmt.Errorf("the test binary's -timeout leaves %v and a run needs %v: run it alone with -timeout %v or more "+
+	if left := deadline.Sub(now); left+time.Second < StoreAcceptanceTimeout {
+		return fmt.Errorf("the test binary's -timeout leaves %v and a run needs %v: run it alone with -timeout %v "+
 			"(go test -run '^TestStoreAcceptance$' -timeout %v, or -test.timeout=%v for a built binary)",
-			left.Round(time.Second), StoreAcceptanceTimeout, StoreAcceptanceTimeout, StoreAcceptanceTimeout, StoreAcceptanceTimeout)
+			left.Round(time.Second), StoreAcceptanceTimeout, storeAcceptanceAdvisedTimeout, storeAcceptanceAdvisedTimeout, storeAcceptanceAdvisedTimeout)
 	}
 	return nil
 }
+
+// storeAcceptanceAdvisedTimeout is the -timeout the refusal advises.
+const storeAcceptanceAdvisedTimeout = 15 * time.Minute
 
 // StoreAcceptanceResult is what one run found.
 type StoreAcceptanceResult struct {
@@ -211,9 +222,13 @@ type StoreAcceptanceCheckResult struct {
 //
 // The run's prefix goes to log before anything is written, and so does each
 // note as it is made: log is meant to be the test binary's stderr, which
-// keeps them however the binary ends and whatever its flags. An interrupt or
-// a termination signal ends the checks, not the process; the signals stay
-// caught until the prefix is cleared.
+// keeps them however the binary ends and whatever its flags. An interrupt,
+// a termination or a hangup (SIGINT, SIGTERM, SIGHUP: Ctrl-C, a cancelled
+// job, a closed terminal or a dropped session) ends the checks, not the
+// process, and the three stay caught until the prefix is cleared. SIGQUIT is
+// left alone, so that Ctrl-\ still gives its stack dump: go test sends it
+// only when a binary outlives its -timeout by a minute, which
+// StoreAcceptanceFits rules out.
 func (a *StoreAcceptance) Run(ctx context.Context, log io.Writer) (result StoreAcceptanceResult) {
 	if log == nil {
 		log = io.Discard
@@ -225,7 +240,7 @@ func (a *StoreAcceptance) Run(ctx context.Context, log io.Writer) (result StoreA
 	a.notes.mu.Lock()
 	a.notes.log = log
 	a.notes.mu.Unlock()
-	signals, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	signals, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	defer func() {
 		clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StoreAcceptanceClearFor)
@@ -721,14 +736,161 @@ func (a *StoreAcceptance) checkPlainConditions(ctx context.Context, name string)
 	return nil
 }
 
-// raceMarks has both instances write the mark at the same moment, round
-// after round. Each write either is acknowledged or ends refused after its
-// one more write; it is conditioned on its instance's own last write and its
-// one more write on what its read found; no two acknowledged writes have the
-// same generation; and the mark is left at the generation of a write that
-// the latest round with an acknowledged write acknowledged, with that write's
-// time (before any such round: latest, the mark as the step before the rounds
+// acceptanceRace is what the rounds of two writes at once have seen: every
+// acknowledged generation, by whom, and the writes acknowledged by the latest
+// round that acknowledged any (before any: the mark as the step before the
+// rounds left it).
+type acceptanceRace struct {
+	acknowledged map[int64]string
+	last         []TimedObject
+}
+
+// acknowledge records the acknowledged writes of one round. No two writes
+// may be acknowledged as the same generation.
+func (r *acceptanceRace) acknowledge(round int, writers []*acceptanceWriter, results []acceptanceRaceWrite) error {
+	var won []TimedObject
+	for i, result := range results {
+		if result.err != nil {
+			continue
+		}
+		if other, ok := r.acknowledged[result.written.Generation]; ok {
+			return fmt.Errorf("round %d: %s's write and %s's were both acknowledged as generation %d",
+				round, writers[i].name, other, result.written.Generation)
+		}
+		r.acknowledged[result.written.Generation] = writers[i].name
+		won = append(won, result.written)
+	}
+	if len(won) > 0 {
+		r.last = won
+	}
+	return nil
+}
+
+// raceMarks has two instances write the mark at the same moment, round after
+// round, in two ways (raceTwoInstances, raceFromOneGeneration), and then
+// checks that the mark is left at the generation of a write that the latest
+// round with an acknowledged write acknowledged, with that write's time
+// (before any such round: latest, the mark as the step before the rounds
 // left it).
+func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, first, second *acceptanceWriter, latest TimedObject) error {
+	race := &acceptanceRace{acknowledged: map[int64]string{}, last: []TimedObject{latest}}
+	if err := a.raceTwoInstances(ctx, mark, first, second, race); err != nil {
+		return err
+	}
+	if err := a.raceFromOneGeneration(ctx, mark, race); err != nil {
+		return err
+	}
+	return a.raceLeft(ctx, markDir, mark, race)
+}
+
+// raceLeft checks the mark after the rounds.
+func (a *StoreAcceptance) raceLeft(ctx context.Context, markDir, mark string, race *acceptanceRace) error {
+	entries, err := a.listTimed(ctx, markDir, heldMarkListPageSize)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 1 && entries[0].Name == mark {
+		for _, written := range race.last {
+			if entries[0].Generation == written.Generation && entries[0].Stored.Equal(written.Stored) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("after the rounds the mark's prefix shows %s; the write acknowledged last was %s",
+		acceptanceDescribe(entries), acceptanceDescribe(race.last))
+}
+
+// writeTogether has the writers write the mark at the same moment, each from
+// a goroutine of its own, and waits for all of them. A writer whose read has
+// its answer pauses before its one more write (pause). With meet, it first
+// waits until every other writer has read too, or has finished without a
+// read: then no one more write is made before every read is answered.
+//
+// A panic in a writer's goroutine is caught there and, once every writer is
+// done, raised again in the caller's goroutine, so that the run's own
+// clearing still runs: a panic left in the writer's goroutine would end the
+// process at once.
+func (a *StoreAcceptance) writeTogether(ctx context.Context, mark string, writers []*acceptanceWriter, pause func(), meet bool) []acceptanceRaceWrite {
+	results := make([]acceptanceRaceWrite, len(writers))
+	panics := make([]any, len(writers))
+	meeting := newAcceptanceMeeting(len(writers))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, writer := range writers {
+		hook := pause
+		if meet {
+			hook = func() {
+				meeting.arrive(i)
+				meeting.wait(ctx)
+				pause()
+			}
+		}
+		writer.recorder.setBetween(hook)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// A writer that ends without a read holds no one up.
+			defer meeting.arrive(i)
+			defer func() {
+				if r := recover(); r != nil {
+					panics[i] = fmt.Sprintf("%s's write of the mark panicked: %v\n%s", writer.name, r, debug.Stack())
+				}
+			}()
+			<-start
+			written, steps, err := writer.write(ctx, mark)
+			results[i] = acceptanceRaceWrite{written: written, steps: steps, err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for _, writer := range writers {
+		writer.recorder.setBetween(nil)
+	}
+	for _, p := range panics {
+		if p != nil {
+			panic(p)
+		}
+	}
+	return results
+}
+
+// acceptanceMeeting is where the writers of a round wait for one another:
+// each arrives once, when its read is answered or when it is done.
+type acceptanceMeeting struct {
+	mu      sync.Mutex
+	arrived []bool
+	left    int
+	all     chan struct{}
+}
+
+func newAcceptanceMeeting(writers int) *acceptanceMeeting {
+	return &acceptanceMeeting{arrived: make([]bool, writers), left: writers, all: make(chan struct{})}
+}
+
+func (m *acceptanceMeeting) arrive(writer int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.arrived[writer] {
+		return
+	}
+	m.arrived[writer] = true
+	m.left--
+	if m.left == 0 {
+		close(m.all)
+	}
+}
+
+func (m *acceptanceMeeting) wait(ctx context.Context) {
+	select {
+	case <-m.all:
+	case <-ctx.Done():
+	}
+}
+
+// raceTwoInstances has both instances write the mark at the same moment,
+// round after round. Each write either is acknowledged or ends refused after
+// its one more write; it is conditioned on its instance's own last write and
+// its one more write on what its read found.
 //
 // A writer whose first write is refused pauses after its read, so that its
 // one more write does not follow the other's change within a second, which
@@ -738,9 +900,7 @@ func (a *StoreAcceptance) checkPlainConditions(ctx context.Context, name string)
 // acknowledges at least one of the two. If fewer than acceptanceRaceRounds
 // rounds can be counted in acceptanceRaceTries, that is noted and is no
 // failure: the steps before the rounds have checked each condition.
-func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, first, second *acceptanceWriter, latest TimedObject) error {
-	acknowledged := map[int64]string{}
-	last := []TimedObject{latest}
+func (a *StoreAcceptance) raceTwoInstances(ctx context.Context, mark string, first, second *acceptanceWriter, race *acceptanceRace) error {
 	rounds, tries := 0, 0
 	pause := func() { _ = a.clock.Sleep(ctx, acceptanceSameName) }
 	for ; rounds < acceptanceRaceRounds && tries < acceptanceRaceTries; tries++ {
@@ -749,26 +909,9 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 		}
 		writers := []*acceptanceWriter{first, second}
 		before := []int64{first.last, second.last}
-		results := make([]acceptanceRaceWrite, len(writers))
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		for i, writer := range writers {
-			writer.recorder.setBetween(pause)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				written, steps, err := writer.write(ctx, mark)
-				results[i] = acceptanceRaceWrite{written: written, steps: steps, err: err}
-			}()
-		}
-		close(start)
-		wg.Wait()
-		for _, writer := range writers {
-			writer.recorder.setBetween(nil)
-		}
+		results := a.writeTogether(ctx, mark, writers, pause, false)
 		throttled := false
-		var won []TimedObject
+		var checked []acceptanceRaceWrite
 		for i, result := range results {
 			if errors.Is(result.err, ErrThrottled) {
 				throttled = true
@@ -777,17 +920,10 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 			if err := raceWriteAsDesigned(writers[i].name, before[i], result); err != nil {
 				return fmt.Errorf("round %d: %w", tries+1, err)
 			}
-			if result.err == nil {
-				if other, ok := acknowledged[result.written.Generation]; ok {
-					return fmt.Errorf("round %d: %s's write and %s's were both acknowledged as generation %d",
-						tries+1, writers[i].name, other, result.written.Generation)
-				}
-				acknowledged[result.written.Generation] = writers[i].name
-				won = append(won, result.written)
-			}
+			checked = append(checked, result)
 		}
-		if len(won) > 0 {
-			last = won
+		if err := race.acknowledge(tries+1, writers, results); err != nil {
+			return err
 		}
 		if throttled {
 			if err := a.clock.Sleep(ctx, 2*acceptanceGap); err != nil {
@@ -795,28 +931,94 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 			}
 			continue
 		}
-		if len(won) == 0 {
+		won := 0
+		for _, result := range checked {
+			if result.err == nil {
+				won++
+			}
+		}
+		if won == 0 {
 			return fmt.Errorf("round %d: neither write was acknowledged: %s; %s", tries+1, results[0], results[1])
 		}
 		rounds++
 	}
 	if rounds < acceptanceRaceRounds {
-		a.note("the conditions of a mark's rewrite: %d of %d rounds of two writes at the same moment were not turned away "+
-			"as too quick in %d tries; the conditions of each step before them were checked all the same", rounds, acceptanceRaceRounds, tries)
+		a.note("the conditions of a mark's rewrite: %d of %d rounds of two writes at the same moment were counted in %d tries "+
+			"(the others had a write turned away as too quick); the conditions of each step before them were checked all the same",
+			rounds, acceptanceRaceRounds, tries)
 	}
-	entries, err := a.listTimed(ctx, markDir, heldMarkListPageSize)
-	if err != nil {
-		return err
-	}
-	if len(entries) == 1 && entries[0].Name == mark {
-		for _, written := range last {
-			if entries[0].Generation == written.Generation && entries[0].Stored.Equal(written.Stored) {
-				return nil
+	return nil
+}
+
+// raceFromOneGeneration has, in each round, two new instances that have not
+// written the mark write it at the same moment. Both first writes are
+// create-only and refused, both instances read the present generation, and,
+// once both reads are answered (and nothing has changed the mark between
+// them, so both have to have read the same generation), both write once more
+// against that one generation at the same moment: the store has to
+// acknowledge exactly one of the two writes and refuse the other, one change
+// in the round. A round in which a write is turned away as too quick says
+// nothing about that and is not counted; if fewer than
+// acceptanceOneGenerationRounds rounds can be counted in
+// acceptanceOneGenerationTries, that is noted.
+func (a *StoreAcceptance) raceFromOneGeneration(ctx context.Context, mark string, race *acceptanceRace) error {
+	rounds, tries := 0, 0
+	pause := func() { _ = a.clock.Sleep(ctx, acceptanceSameName) }
+	for ; rounds < acceptanceOneGenerationRounds && tries < acceptanceOneGenerationTries; tries++ {
+		if err := a.clock.Sleep(ctx, acceptanceSameName); err != nil {
+			return err
+		}
+		writers := []*acceptanceWriter{
+			a.writer(fmt.Sprintf("the first new instance of round %d", tries+1)),
+			a.writer(fmt.Sprintf("the second new instance of round %d", tries+1)),
+		}
+		results := a.writeTogether(ctx, mark, writers, pause, true)
+		throttled := false
+		for i, result := range results {
+			if errors.Is(result.err, ErrThrottled) {
+				throttled = true
+				continue
+			}
+			if err := raceWriteAsDesigned(writers[i].name, 0, result); err != nil {
+				return fmt.Errorf("round %d from one generation: %w", tries+1, err)
+			}
+			if len(result.steps) != 3 {
+				return fmt.Errorf("round %d from one generation: %s's create-only write was acknowledged: %s; the mark was there",
+					tries+1, writers[i].name, result)
 			}
 		}
+		if err := race.acknowledge(tries+1, writers, results); err != nil {
+			return err
+		}
+		if throttled {
+			if err := a.clock.Sleep(ctx, 2*acceptanceGap); err != nil {
+				return err
+			}
+			continue
+		}
+		if read := []int64{results[0].steps[1].generation, results[1].steps[1].generation}; read[0] != read[1] {
+			return fmt.Errorf("round %d from one generation: the two instances read generations %d and %d, and nothing "+
+				"changed the mark between the two reads: %s; %s", tries+1, read[0], read[1], results[0], results[1])
+		}
+		won := 0
+		for _, result := range results {
+			if result.err == nil {
+				won++
+			}
+		}
+		if won != 1 {
+			return fmt.Errorf("round %d from one generation: both instances wrote against generation %d at the same moment and "+
+				"%d of the two writes were acknowledged; the store has to acknowledge exactly one: %s; %s",
+				tries+1, results[0].steps[1].generation, won, results[0], results[1])
+		}
+		rounds++
 	}
-	return fmt.Errorf("after the rounds the mark's prefix shows %s; the write acknowledged last was %s",
-		acceptanceDescribe(entries), acceptanceDescribe(last))
+	if rounds < acceptanceOneGenerationRounds {
+		a.note("the conditions of a mark's rewrite: %d of %d rounds of two writes against one generation at the same moment were "+
+			"counted in %d tries (the others had a write turned away as too quick); the conditions of each step before them "+
+			"were checked all the same", rounds, acceptanceOneGenerationRounds, tries)
+	}
+	return nil
 }
 
 // raceWriteAsDesigned checks one write of a round against the design.

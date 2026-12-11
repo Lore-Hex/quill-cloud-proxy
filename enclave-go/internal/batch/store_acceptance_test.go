@@ -704,28 +704,30 @@ func TestStoreAcceptanceStaysInsideItsOwnPrefix(t *testing.T) {
 		}
 	}
 
-	// The fence: no call of a run reaches the store outside its prefix.
+	// The fence: no call of a run reaches the store outside its prefix,
+	// through the run's own adapter or through the other instance's.
 	ctx := t.Context()
 	outside := activePrefix + "batch_00000000000000000000000000000000.json"
 	fake.store.plant(outside, 0)
-	store := first.store
-	for name, call := range map[string]func(string) error{
-		"Get":       func(n string) error { _, err := store.Get(ctx, n); return err },
-		"Put":       func(n string) error { _, err := store.Put(ctx, n, nil, PutCondition{}); return err },
-		"PutTimed":  func(n string) error { _, err := store.PutTimed(ctx, n, nil, PutCondition{}); return err },
-		"Delete":    func(n string) error { return store.Delete(ctx, n, 0) },
-		"List":      func(n string) error { _, _, err := store.List(ctx, n, 10, ""); return err },
-		"ListTimed": func(n string) error { _, _, err := store.ListTimed(ctx, n, 10, ""); return err },
-		"ListAfter": func(n string) error { _, _, err := store.ListAfter(ctx, n, "", 10); return err },
-	} {
-		for _, target := range []string{outside, activePrefix, "", second.Prefix() + "x.json", StoreAcceptancePrefix} {
-			if err := call(target); err == nil || !strings.Contains(err.Error(), "outside the run's prefix") {
-				t.Errorf("%s(%q) through the fence: %v", name, target, err)
+	for which, store := range map[string]TimedStore{"the run's store": first.store, "the other instance's store": first.other} {
+		for name, call := range map[string]func(string) error{
+			"Get":       func(n string) error { _, err := store.Get(ctx, n); return err },
+			"Put":       func(n string) error { _, err := store.Put(ctx, n, nil, PutCondition{}); return err },
+			"PutTimed":  func(n string) error { _, err := store.PutTimed(ctx, n, nil, PutCondition{}); return err },
+			"Delete":    func(n string) error { return store.Delete(ctx, n, 0) },
+			"List":      func(n string) error { _, _, err := store.List(ctx, n, 10, ""); return err },
+			"ListTimed": func(n string) error { _, _, err := store.ListTimed(ctx, n, 10, ""); return err },
+			"ListAfter": func(n string) error { _, _, err := store.ListAfter(ctx, n, "", 10); return err },
+		} {
+			for _, target := range []string{outside, activePrefix, "", second.Prefix() + "x.json", StoreAcceptancePrefix} {
+				if err := call(target); err == nil || !strings.Contains(err.Error(), "outside the run's prefix") {
+					t.Errorf("%s: %s(%q) through the fence: %v", which, name, target, err)
+				}
 			}
-		}
-		// Inside it the call reaches the store, whatever the store answers.
-		if err := call(first.Prefix() + "inside.json"); err != nil && strings.Contains(err.Error(), "outside the run's prefix") {
-			t.Errorf("%s inside the run's prefix: %v", name, err)
+			// Inside it the call reaches the store, whatever the store answers.
+			if err := call(first.Prefix() + "inside.json"); err != nil && strings.Contains(err.Error(), "outside the run's prefix") {
+				t.Errorf("%s: %s inside the run's prefix: %v", which, name, err)
+			}
 		}
 	}
 	if object, ok := fake.store.object(outside); !ok || object.generation == 0 {
