@@ -11,6 +11,7 @@ Run: python3 tools/test_custody_list_workflows.py
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 import importlib.util
 import json
 import os
@@ -31,15 +32,55 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 TOOLS = ROOT / "tools"
 
+# Release observations have an exact line allowance below; other files remain unchanged.
 UNTOUCHED_FILES = (
-    ".github/workflows/deploy-enclave-gcp.yml",
     ".github/workflows/publish-trust-gcp.yml",
     ".github/workflows/verify-trust-freshness.yml",
     "tools/wait-stage-d-policy.sh",
     "tools/check-trust-signatures.py",
-    "tools/test_check_trust_signatures.py",
     "tools/check-trust-copies.py",
 )
+
+# Every custody mention in the release must be one reviewed line, including
+# comments and trigger paths. Exact counts also reject a duplicated allowance.
+RELEASE_CUSTODY_LINES = (
+    '- "tools/release_custody.py"',
+    '- "tools/test_release_custody.py"',
+    '- name: Test release custody observations (offline)',
+    'python3 -m unittest tools.test_release_custody',
+    '# Eleven more minutes cover custody setup, reporting and evidence upload.',
+    'CUSTODY_LIST_BLOCKING: "false"',
+    '# Check custody before taking the reservation. The shared deploy',
+    '- name: Install custody list verifier before rollout',
+    "continue-on-error: ${{ env.CUSTODY_LIST_BLOCKING != 'true' }}",
+    '- name: Retry custody list verifier before rollout',
+    '- name: Report custody and wait for both custody lists before rollout',
+    "continue-on-error: ${{ env.CUSTODY_LIST_BLOCKING != 'true' }}",
+    'if timeout -s 9 310s python3 tools/release_custody.py wait \\',
+    '--incoming "$INCOMING_DIGEST" --blocking "$CUSTODY_LIST_BLOCKING" \\',
+    "echo '::warning::Custody list check did not complete; verified lists naming the incoming image and all attested donors are still required.'",
+    '[ "$CUSTODY_LIST_BLOCKING" != true ]',
+    'custody-report:',
+    '- name: Install custody list verifier for regional reports',
+    '- name: Follow rollout custody boundaries',
+    'python3 tools/release_custody.py follow \\',
+    "echo '::warning::Custody boundary reporting did not complete.'",
+    'custody-final-report:',
+    '- name: Install custody list verifier for final report',
+    '- name: Report final rollout custody',
+    'timeout -s 9 40s python3 tools/release_custody.py final-report \\',
+    "echo '::warning::Custody final reporting did not complete.'",
+)
+
+
+def assert_release_custody_policy(case, raw):
+    actual = [line.strip() for line in raw.splitlines() if "custody" in line.lower()]
+    case.assertEqual(Counter(actual), Counter(RELEASE_CUSTODY_LINES))
+    lowered = raw.lower()
+    for forbidden in ("custody-list-step.sh", "custody-list-gcp", "custody-accepted.json",
+                      "actions/workflows/", "gh workflow run "):
+        case.assertNotIn(forbidden, lowered)
+
 
 DELETED_FILES = (
     ".github/workflows/reissue-custody-list.yml",
@@ -278,7 +319,7 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         lines = [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
         self.assertEqual(
             lines,
-            [f"python3 {f}" for f in custody_files],
+            [f"python3 {f}" for f in custody_files] + ["python3 -m unittest tools.test_release_custody"],
         )
 
     def test_no_workflow_sets_unexpected_custody_env_var(self) -> None:
@@ -311,7 +352,11 @@ class CustodyWorkflowContractTests(unittest.TestCase):
                 raw_vars = set(re.findall(r"\bCUSTODY_[A-Z0-9_]*\b", raw))
                 doc = _load_yaml(wf_path)
                 env_entries = collect_env_custody_keys(doc)
-                if wf_path.name != "custody-list-gcp.yml":
+                if wf_path.name == "deploy-enclave-gcp.yml":
+                    self.assertEqual(raw_vars, {"CUSTODY_LIST_BLOCKING"})
+                    self.assertEqual(env_entries, [("jobs.admit-cloud", "CUSTODY_LIST_BLOCKING")])
+                    self.assertEqual(doc["jobs"]["admit-cloud"]["env"]["CUSTODY_LIST_BLOCKING"], "false")
+                elif wf_path.name != "custody-list-gcp.yml":
                     self.assertEqual(raw_vars, set(), f"{wf_path.name} mentions unexpected CUSTODY_* vars: {sorted(raw_vars)}")
                     self.assertEqual(env_entries, [], f"{wf_path.name} sets unexpected CUSTODY_* env vars: {env_entries}")
                 else:
@@ -1054,6 +1099,33 @@ class UntouchedAndDeletedFilesTests(unittest.TestCase):
             with self.subTest(path=rel):
                 text = (ROOT / rel).read_text(encoding="utf-8")
                 self.assertNotIn("custody", text.lower(), f"{rel} must not mention custody")
+
+    def test_release_has_only_reviewed_custody_lines_and_no_issuer_or_writes(self):
+        raw = (WORKFLOWS / "deploy-enclave-gcp.yml").read_text()
+        assert_release_custody_policy(self, raw)
+
+    def test_release_line_guard_rejects_unreviewed_uses(self):
+        raw = (WORKFLOWS / "deploy-enclave-gcp.yml").read_text()
+        for line in (
+            "# Unreviewed CUSTODY behavior",
+            "run: bash tools/custody-list-step.sh",
+            "run: git checkout custody-list-gcp",
+            "run: gh workflow run custody-list-gcp.yml",
+            "run: gh api actions/workflows/$WORKFLOW/dispatches",
+            "run: cp list trust-page/gcp/custody-accepted.json",
+            "run: aws s3 cp list s3://trust.quill.lorehex.co/gcp/custody-accepted.json",
+            "run: gcloud storage cp list gs://trust.trustedrouter.com/gcp/custody-accepted.json",
+            'CUSTODY_LIST_BLOCKING: "false"',
+        ):
+            with self.subTest(line=line), self.assertRaises(AssertionError):
+                assert_release_custody_policy(self, raw + "\n" + line)
+
+    def test_installer_policy_has_only_reviewed_switch_mentions(self):
+        lines = (ROOT / "tools/test_check_trust_signatures.py").read_text().splitlines()
+        self.assertEqual([line for line in lines if "custody" in line.lower()], [
+            'SWITCH = "CUSTODY_LIST_BLOCKING"',
+            'REPORT_ONLY_RETRY = "${{ env.CUSTODY_LIST_BLOCKING != \'true\' }}"',
+        ])
 
     def test_deleted_files_are_absent(self) -> None:
         for rel in DELETED_FILES:

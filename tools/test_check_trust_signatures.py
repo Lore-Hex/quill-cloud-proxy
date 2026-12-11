@@ -713,8 +713,9 @@ class TheRepository(unittest.TestCase):
     def test_every_cosign_install_fails_closed(self) -> None:
         # A first install may carry continue-on-error only when a retry follows:
         # a pause and a second install, both run only after the first failed,
-        # asking for the same release, with no continue-on-error of their own.
-        # A failed retry then fails the job, as a failed single install does.
+        # asking for the same release. The pause cannot continue on error.
+        # A retry follows the explicit reporting switch only in a configured job;
+        # all other failed retries fail the job, as a failed single install does.
         workflows = REPO / ".github/workflows"
         checked = 0
         for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
@@ -744,7 +745,7 @@ class TheRepository(unittest.TestCase):
                         self.assertRegex(pause["run"], r"^sleep [1-9][0-9]*$")
                         self.assertTrue(_installs_cosign(retry))
                         self.assertEqual(retry.get("if"), retry_if)
-                        self.assertNotIn("continue-on-error", retry)
+                        assert_retry_policy(self, job, retry)
                         self.assertEqual(retry.get("with"), step.get("with"))
                         self.assertEqual(retry["uses"], step["uses"])
                         retries.add(index + 2)
@@ -797,6 +798,30 @@ COSIGN_INSTALLERS = (
     # Kept so a reintroduced upstream installer is still held to the patched pin.
     "sigstore/cosign-installer",
 )
+
+
+SWITCH = "CUSTODY_LIST_BLOCKING"
+REPORT_ONLY_RETRY = "${{ env.CUSTODY_LIST_BLOCKING != 'true' }}"
+
+
+def assert_retry_policy(case, job, retry):
+    # Only an explicitly configured reporting switch reclassifies this retry.
+    if "continue-on-error" in retry:
+        case.assertIn(job.get("env", {}).get(SWITCH), ("false", "true"))
+        case.assertEqual(retry["continue-on-error"], REPORT_ONLY_RETRY)
+
+
+class RetryPolicyTests(unittest.TestCase):
+    def test_exact_retry_exception_requires_job_switch(self):
+        for value in ("false", "true"):
+            assert_retry_policy(self, {"env": {SWITCH: value}}, {"continue-on-error": REPORT_ONLY_RETRY})
+        for job, value in (({}, REPORT_ONLY_RETRY), ({"env": {SWITCH: "false"}}, True),
+                           ({"env": {SWITCH: "false"}}, False),
+                           ({"env": {SWITCH: "true"}}, "${{ true }}"),
+                           ({"env": {SWITCH: "other"}}, REPORT_ONLY_RETRY)):
+            with self.subTest(job=job, value=value), self.assertRaises(AssertionError):
+                assert_retry_policy(self, job, {"continue-on-error": value})
+        assert_retry_policy(self, {}, {})
 
 
 def _installs_cosign(step: dict) -> bool:
