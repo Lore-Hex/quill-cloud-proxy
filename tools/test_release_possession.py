@@ -911,21 +911,24 @@ class GateTests(unittest.TestCase):
         with patch.object(gate, "metadata"):
             obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
         current = obs.gates[0]
-        reads = []
+        # A clock the test moves: wall time is 1000 s ahead of monotonic time.
+        clock, reads = [0.0], []
 
         def read(since, zones):
             reads.append(time.time())
             if len(reads) == 1:
-                # The 240 s deadline passes while this tick's read is out.
-                current.deadline = time.monotonic()
+                # The 240 s deadline passes half way through this tick's read.
+                current.deadline = clock[0] + 0.5
+                clock[0] += 1
             return {}
-        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", side_effect=read):
+        with patch.object(gate.time, "time", side_effect=lambda: 1000 + clock[0]), \
+                patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", side_effect=read):
             obs.tick(job(status="completed", conclusion="failure", complete=True))
         record = self.records[-1]
         self.assertEqual((record["verdict"], record["action_finished"]), ("fail", True))
-        self.assertLess(reads[0], record["refused_at"])
-        self.assertEqual(len(reads), 2)
-        self.assertGreater(record["deletion_history_read_at"], record["refused_at"])
+        # The tick's read began before the refusal; the fresh one after it.
+        self.assertEqual((reads, record["refused_at"], record["deletion_history_read_at"]), ([1000, 1001], 1000.5, 1001))
         # A pass whose closing tick's read fails: the fresh read decides.
         obs = self.observer()
         with patch.object(gate, "metadata"):
