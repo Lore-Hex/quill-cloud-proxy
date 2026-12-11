@@ -328,8 +328,8 @@ def main() -> None:
     signed = sub.add_parser("wait-signed")
     signed.add_argument("--plane", choices=sorted(PLANE_PATHS), required=True)
     signed.add_argument("--merge-sha", required=True)
-    # The slowest signer (AWS) may spend 23 minutes signing before it
-    # checks out, verifies and commits.
+    # The slowest signer (AWS) may spend 23 minutes signing, plus checkout,
+    # verification and commit.
     signed.add_argument("--timeout", type=int, default=2100)
     public = sub.add_parser("wait-public")
     public.add_argument("--plane", choices=sorted(PLANE_PATHS), required=True)
