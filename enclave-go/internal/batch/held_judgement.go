@@ -83,6 +83,12 @@ type heldJudge struct {
 	kept    map[format3.EpochID]heldJudgement
 	making  map[format3.EpochID]*heldJudgementInFlight
 	counter uint64
+
+	// admit, when set, admits each pass as work that the batch service's
+	// Stop waits for: a pass is not tied to the caller who started it, so
+	// it is joined there instead. It returns the function that ends the
+	// work, or false once the service has stopped; then no pass starts.
+	admit func() (leave func(), ok bool)
 }
 
 type heldJudgement struct {
@@ -163,6 +169,11 @@ func (j *heldJudge) verdictIf(ctx context.Context, epoch format3.EpochID, maySta
 			return heldNothing, false, false
 		}
 		flight = j.startLocked(ctx, epoch)
+		if flight == nil {
+			// The service has stopped: no pass starts any more.
+			j.mu.Unlock()
+			return heldNothing, false, false
+		}
 	}
 	j.mu.Unlock()
 	select {
@@ -175,11 +186,22 @@ func (j *heldJudge) verdictIf(ctx context.Context, epoch format3.EpochID, maySta
 
 // startLocked starts a pass for the epoch and enters it as the one that is
 // being made. There is at most one for an epoch at a time. It is not tied
-// to the caller who started it.
+// to the caller who started it. When admit refuses it, nothing starts and
+// startLocked returns nil.
 func (j *heldJudge) startLocked(ctx context.Context, epoch format3.EpochID) *heldJudgementInFlight {
+	leave := func() {}
+	if j.admit != nil {
+		var admitted bool
+		if leave, admitted = j.admit(); !admitted {
+			return nil
+		}
+	}
 	flight := &heldJudgementInFlight{done: make(chan struct{})}
 	j.making[epoch] = flight
-	go j.make(context.WithoutCancel(ctx), epoch, flight)
+	go func() {
+		defer leave()
+		j.make(context.WithoutCancel(ctx), epoch, flight)
+	}()
 	return flight
 }
 
@@ -236,6 +258,9 @@ func (j *heldJudge) again(ctx context.Context, epoch format3.EpochID) heldVerdic
 		if !busy {
 			flight := j.startLocked(ctx, epoch)
 			j.mu.Unlock()
+			if flight == nil {
+				return heldNothing
+			}
 			select {
 			case <-flight.done:
 				return flight.verdict

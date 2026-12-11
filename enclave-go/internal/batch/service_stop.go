@@ -10,13 +10,14 @@ import (
 
 // The end of a service's batch work (design, "What shadow reports": the
 // closed fact). Everything that reads or writes a job is admitted here: each
-// request (Create, PrepareGet, every PreparedBatch.Next) and each task that
+// request (Create, PrepareGet, every PreparedBatch.Next), each task that
 // Start runs (the workers of managed and Pool jobs, the three held tasks and
-// the counts line). Whatever those start in turn they wait for before they
-// return. Stop refuses new work and waits until every admitted piece has
-// returned. After that nothing of the service runs, and nothing can be
-// admitted again: no shadow observation can happen, so the boot's facts can
-// be closed.
+// the counts line) and each pass of a held judgement, which is not tied to
+// the caller who started it. Whatever those start in turn they wait for
+// before they return. Stop refuses new work and waits until every admitted
+// piece has returned. After that nothing of the service runs, and nothing
+// can be admitted again: no shadow observation can happen, so the boot's
+// facts can be closed.
 //
 // The tasks end when the context Start was given ends; an orderly exit ends
 // it (the signal) before it stops the service. A job being worked on then
@@ -54,6 +55,16 @@ func (w *serviceWork) enter() bool {
 			return true
 		}
 	}
+}
+
+// admit admits one piece of work for code that is handed it as a function:
+// it returns the function that ends the piece, or false once the service has
+// stopped.
+func (w *serviceWork) admit() (func(), bool) {
+	if !w.enter() {
+		return nil, false
+	}
+	return w.leave, true
 }
 
 // leave ends one admitted piece of work.

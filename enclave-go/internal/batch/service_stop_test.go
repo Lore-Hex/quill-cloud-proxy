@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowfacts"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -396,6 +397,69 @@ func TestStopWaitsForAReadAndRefusesItsRest(t *testing.T) {
 	}
 	if _, _, err := prepared.Next(t.Context()); err != errServiceStopped {
 		t.Fatalf("the next result after Stop: %v", err)
+	}
+	afterStop(t, f, facts, guard, created)
+}
+
+// A held judgement's pass is not tied to the caller who started it: a caller
+// that goes away at the exit leaves the pass going on, and Stop waits for it
+// as for any other work. Once the service has stopped no pass starts, and
+// the judge asks the store nothing more.
+func TestStopWaitsForAJudgementPass(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	judge := f.service.storage.judge
+	epoch := format3.EpochID{0x5a, 0x5a, 0x5a}
+	if f.keys.Has(epoch) {
+		t.Fatal("the keyring holds the epoch to judge")
+	}
+	writing, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.timed.mu.Lock()
+	f.timed.beforePut = func(name string) error {
+		if strings.HasPrefix(name, clockMarksPrefix) {
+			once.Do(func() {
+				close(writing)
+				<-release
+			})
+		}
+		return nil
+	}
+	f.timed.mu.Unlock()
+	caller, leave := context.WithCancel(t.Context())
+	answered := make(chan heldVerdict, 1)
+	go func() {
+		verdict, _ := judge.verdict(caller, epoch)
+		answered <- verdict
+	}()
+	<-writing
+	leave()
+	if verdict := <-answered; verdict != heldNothing {
+		t.Fatalf("the caller that went away got %s", verdict)
+	}
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if f.service.Stop(short) {
+		t.Fatal("Stop joined while a judgement's pass was writing its clock mark")
+	}
+	close(release)
+	if !stopWithin(t, f.service) {
+		t.Fatal("Stop did not join the pass")
+	}
+	// The joined pass ended and its judgement is kept; no new pass starts,
+	// for another epoch or for this one once more.
+	calls := f.storeCallCount()
+	if verdict, made := judge.verdict(t.Context(), epoch); verdict != heldUnknown || made {
+		t.Fatalf("the joined pass's judgement: %s, made %v", verdict, made)
+	}
+	if verdict, made := judge.verdict(t.Context(), format3.EpochID{0x6b, 0x6b, 0x6b}); verdict != heldNothing || made {
+		t.Fatalf("another epoch after Stop: %s, made %v", verdict, made)
+	}
+	if verdict := judge.again(t.Context(), epoch); verdict != heldNothing {
+		t.Fatalf("again after Stop: %s", verdict)
+	}
+	if got := f.storeCallCount(); got != calls {
+		t.Fatalf("the judge made %d store calls after Stop", got-calls)
 	}
 	afterStop(t, f, facts, guard, created)
 }
