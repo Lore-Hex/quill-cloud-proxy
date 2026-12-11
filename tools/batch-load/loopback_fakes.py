@@ -232,7 +232,8 @@ class FakeGateway:
     maps a job name to a status the job takes at once, with no result run
     ("expired", "failed"). faults maps a job name to how its
     finished results are served: "truncate", "truncate_once", "duplicate",
-    "alter", "cost", "foreign_marker".
+    "alter", "cost", "foreign_marker", and "renamed", which answers any read
+    of the job under another batch's id.
     """
 
     def __init__(self, key: str, stub_url: str, provider_key: str, wire_model: str,
@@ -413,13 +414,19 @@ class FakeGateway:
     def serve_batch(self, handler, batch: dict):
         with self.lock:
             status = batch["status"]
-        if status not in ("completed", "expired"):
-            return handler.reply(200, self.public(batch, results=False))
         fault = self.faults.get(batch["job"])
+        renamed = batch["id"][:-32] + ("f" * 32 if batch["id"][-32:] != "f" * 32 else "e" * 32)
+        if status not in ("completed", "expired"):
+            document = self.public(batch, results=False)
+            if fault == "renamed":
+                document["id"] = renamed
+            return handler.reply(200, document)
         if fault == "truncate_once":
             self.faults.pop(batch["job"])
             fault = "truncate"
         document = self.public(batch, results=True)
+        if fault == "renamed":
+            document["id"] = renamed
         if fault == "cost":
             document["usage"]["cost"] = 0.25
         items = [batch["results"][index] for index in sorted(batch["results"])]

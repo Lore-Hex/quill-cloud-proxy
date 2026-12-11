@@ -615,6 +615,45 @@ class CandidateTests(DriverCase):
 
 
 class AttributionTests(DriverCase):
+    def test_a_create_that_made_two_batches_is_settled_once_and_the_second_is_foreign(self):
+        """One ambiguous Pool create made two batches: X, which its answer
+        named, and Y. The first read of X fails, and the receipts list Y
+        before X: Y settles the create, so X is a second batch for it."""
+        gateway = self.harness.gateway
+        self.harness.control.register = lambda batch_id: None  # the receipts are set below
+        document = json.loads(self.harness.manifest.body("plateau", "pool", "s2", 2))
+        named, other = gateway.make(document, "s2", True), gateway.make(document, "s2", True)
+        self.wait_for(gateway.finished)
+        serve, failed = gateway.serve_batch, []
+
+        def serve_once_in_vain(handler, batch):
+            if batch["id"] == named["id"] and not failed:
+                failed.append(batch["id"])
+                return handler.reply(503, {"error": {"code": "unavailable"}})
+            return serve(handler, batch)
+        gateway.serve_batch = serve_once_in_vain
+        self.harness.control.batches[:] = [{"batch_id": other["id"], "kind": "pool"},
+                                           {"batch_id": named["id"], "kind": "pool"}]
+        driver = self.driver()
+        driver.open()
+        try:
+            driver.journal.append({"k": "start", "epoch": self.harness.clock.now()})
+            driver.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
+                                   "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+            driver.journal.append({"k": "ambiguous", "job": "s2", "why": "http_503", "http": 503,
+                                   "candidate": named["id"]})
+            driver.resolve_once()
+        finally:
+            driver.journal.close()
+        self.assertEqual(failed, [named["id"]])
+        (resolved,) = self.records("resolved")
+        self.assertEqual((resolved["job"], resolved["batch_id"], resolved["evidence"]),
+                         ("s2", other["id"], "control_plane_receipt"))
+        (foreign,) = self.records("foreign")
+        self.assertEqual((foreign["batch_id"], foreign["job"], foreign["refusal"]),
+                         (named["id"], "s2", "second_batch_for_one_job"))
+        self.assertEqual([r["why"] for r in self.records("stop")], ["foreign_batch"])
+
     def test_a_job_made_by_a_create_the_journal_says_was_refused_is_an_anomaly_not_foreign(self):
         self.harness.gateway.plan["s3"] = "made_then_400"
         self.harness.gateway.plan["s1"] = "hold"  # an ambiguous create, so the receipts are read
@@ -713,6 +752,17 @@ class UnattributedTests(DriverCase):
 
 class ForeignCandidateTests(DriverCase):
     change = staticmethod(short_deadlines)  # the create stays unresolved until the work deadline
+
+    def test_a_named_batch_that_answers_as_another_batch_is_foreign(self):
+        self.harness.gateway.plan["s2"] = "unconfirmed"
+        self.harness.gateway.faults["s2"] = "renamed"  # a read of it answers under another batch's id
+        self.assertEqual(self.driver().submit(), 3)
+        made = {batch["job"]: batch_id for batch_id, batch in self.harness.gateway.jobs.items()}
+        (foreign,) = self.records("foreign")
+        self.assertEqual((foreign["batch_id"], foreign["refusal"]), (made["s2"], "batch_id"))
+        self.assertEqual([r["outcome"] for r in self.records("resolved") if r["job"] == "s2"],
+                         ["created_unidentified"])  # the stub saw its items; the named batch is not its
+        self.assertEqual(self.records("stop")[0]["why"], "foreign_batch")
 
     def test_a_named_batch_whose_results_name_another_job_is_foreign(self):
         self.harness.gateway.plan["s2"] = "unconfirmed"
