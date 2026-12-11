@@ -12,18 +12,23 @@ import (
 // Fish's streaming writer starts both size fields at placeholders. Only
 // rewrite that exact pair, on a fully buffered 44.1 kHz mono PCM response.
 func finishFishWAV(b []byte) bool {
-	if len(b) <= 44 || len(b) > MaxAudioBytes || len(b)%2 != 0 || string(b[:4]) != "RIFF" ||
+	n := len(b)
+	if n <= 44 || n > MaxAudioBytes {
+		return false
+	}
+	length := uint32(n)
+	if n%2 != 0 || string(b[:4]) != "RIFF" ||
 		!bytes.Equal(b[8:40], []byte("WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data")) {
 		return false
 	}
 	le := binary.LittleEndian
 	size, data := le.Uint32(b[4:8]), le.Uint32(b[40:44])
 	if size == 0xffffff24 && data == 0xffffff00 {
-		le.PutUint32(b[4:8], uint32(len(b)-8))
-		le.PutUint32(b[40:44], uint32(len(b)-44))
+		le.PutUint32(b[4:8], length-8)
+		le.PutUint32(b[40:44], length-44)
 		return true
 	}
-	return int(size) == len(b)-8 && int(data) == len(b)-44
+	return size == length-8 && data == length-44
 }
 
 // generateContent reports modality breakdowns rather than Interactions steps.
