@@ -53,6 +53,9 @@ func (c *openAICompatibleClient) InvokeEmbedding(
 	if c.provider == "maple" || provider == "maple" {
 		return nil, fmt.Errorf("llm/maple: embeddings are unsupported")
 	}
+	if (provider == "fireworks" || c.provider == "fireworks") && (req == nil || req.Model != fireworksEmbed || c.provider != provider || c.baseURL != fireworksBase || !fireworksPrepaid(option, fireworksEmbed)) {
+		return nil, fmt.Errorf("llm/fireworks: managed embedding route required")
+	}
 	if c.provider == "privatemode" || provider == "privatemode" {
 		if c.provider != "privatemode" || provider != "privatemode" || option.ProviderAPIKey != "" {
 			return nil, fmt.Errorf("llm/privatemode: provider override or BYOK is unsupported")
@@ -128,6 +131,9 @@ func invokeOpenAICompatibleEmbeddings(
 	if httpc == nil {
 		httpc = defaultHTTPClient()
 	}
+	if provider == "fireworks" {
+		httpc = fireworksFixedClient(httpc)
+	}
 	resp, err := httpc.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("llm/%s: invoke: %w", provider, err)
@@ -151,7 +157,9 @@ func invokeOpenAICompatibleEmbeddings(
 			Index     int             `json:"index"`
 		} `json:"data"`
 		Usage struct {
-			PromptTokens int `json:"prompt_tokens"`
+			PromptTokens     int  `json:"prompt_tokens"`
+			CompletionTokens *int `json:"completion_tokens"`
+			TotalTokens      int  `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
@@ -160,6 +168,9 @@ func invokeOpenAICompatibleEmbeddings(
 	if provider == "doubleword" && (parsed.Model != upstreamModel || parsed.Usage.PromptTokens <= 0 ||
 		len(parsed.Data) != len(req.Inputs())) {
 		return nil, fmt.Errorf("llm/doubleword: invalid embedding identity, count or usage")
+	}
+	if provider == "fireworks" && (parsed.Model != upstreamModel || parsed.Usage.PromptTokens <= 0 || parsed.Usage.PromptTokens != parsed.Usage.TotalTokens || parsed.Usage.CompletionTokens == nil || *parsed.Usage.CompletionTokens != 0 || len(parsed.Data) != len(req.Inputs())) {
+		return nil, fmt.Errorf("llm/fireworks: invalid embedding identity, count or usage")
 	}
 	data := make([]qtypes.EmbeddingData, 0, len(parsed.Data))
 	for _, row := range parsed.Data {

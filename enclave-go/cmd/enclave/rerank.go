@@ -220,7 +220,8 @@ func rerankAuthorizedOption(a *trustedrouter.Authorization) (llm.InvokeOptions, 
 		return llm.InvokeOptions{}, invalid
 	}
 	if candidate.Provider != "voyage" && candidate.Provider != "cohere" &&
-		!(candidate.Provider == "deepinfra" && llm.DeepInfraRerankModel(candidate.Model, candidate.UpstreamModel)) {
+		!(candidate.Provider == "deepinfra" && llm.DeepInfraRerankModel(candidate.Model, candidate.UpstreamModel)) &&
+		!(candidate.Provider == "fireworks" && candidate.Model == "fireworks/qwen3-reranker-8b" && candidate.UpstreamModel == "accounts/fireworks/models/qwen3-reranker-8b" && candidate.EndpointID == candidate.Model+"@fireworks/prepaid") {
 		return llm.InvokeOptions{}, llm.ErrRerankUnsupported
 	}
 	if candidate.UpstreamModel == "" || candidate.EndpointID == "" || candidate.Model == "" {
