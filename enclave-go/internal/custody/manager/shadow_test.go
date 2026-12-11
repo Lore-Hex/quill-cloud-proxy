@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"regexp"
 	"strconv"
 	"sync"
@@ -169,6 +170,72 @@ func TestShadowPinIdentity(t *testing.T) {
 		defer n.stop()
 		if n.mgr.Keyring() == nil || n.mgr.identity.BootID() != pinned {
 			t.Fatalf("Run uses %s, pinned %s", n.mgr.identity.BootID(), pinned)
+		}
+	})
+}
+
+// countingReader counts reads of the manager's randomness.
+type countingReader struct {
+	io.Reader
+	reads atomic.Int32
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	r.reads.Add(1)
+	return r.Reader.Read(p)
+}
+
+// PinnedBootID reads the identity PinIdentity pinned and draws nothing: it is
+// false before PinIdentity, after a PinIdentity whose draw failed, and after a
+// start attempt has made the identity in its place; after PinIdentity it is
+// the boot id Run uses.
+func TestShadowPinnedBootID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var counter *countingReader
+		n := shadowNode(t, func(m *Manager) {
+			counter = &countingReader{Reader: &startErrorReader{Reader: m.opts.Rand}}
+			m.opts.Rand = counter
+			if _, ok := m.PinnedBootID(); ok || counter.reads.Load() != 0 {
+				t.Errorf("before PinIdentity: pinned %v, %d reads", ok, counter.reads.Load())
+			}
+			if _, ok := m.PinIdentity(); ok {
+				t.Error("an identity was pinned without randomness")
+			}
+			reads := counter.reads.Load()
+			if _, ok := m.PinnedBootID(); ok || counter.reads.Load() != reads {
+				t.Errorf("after a failed PinIdentity: pinned %v, %d reads", ok, counter.reads.Load()-reads)
+			}
+		})
+		defer n.stop()
+		if n.mgr.Keyring() == nil || n.mgr.bootIdentity.Load() == nil {
+			t.Fatal("Run made no identity")
+		}
+		reads := counter.reads.Load()
+		if _, ok := n.mgr.PinnedBootID(); ok || counter.reads.Load() != reads {
+			t.Fatalf("after Run made the identity: pinned %v, %d reads", ok, counter.reads.Load()-reads)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		var pinned custody.BootID
+		var counter *countingReader
+		n := shadowNode(t, func(m *Manager) {
+			counter = &countingReader{Reader: m.opts.Rand}
+			m.opts.Rand = counter
+			boot, ok := m.PinIdentity()
+			if !ok {
+				t.Error("PinIdentity failed")
+			}
+			pinned = boot
+		})
+		defer n.stop()
+		reads := counter.reads.Load()
+		for range 3 {
+			if boot, ok := n.mgr.PinnedBootID(); !ok || boot != pinned || boot != n.mgr.identity.BootID() {
+				t.Fatalf("PinnedBootID %s, %v; pinned %s; Run uses %s", boot, ok, pinned, n.mgr.identity.BootID())
+			}
+		}
+		if counter.reads.Load() != reads {
+			t.Fatalf("PinnedBootID drew %d times", counter.reads.Load()-reads)
 		}
 	})
 }

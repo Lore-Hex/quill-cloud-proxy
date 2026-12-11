@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -137,6 +140,103 @@ func TestSealedShadowCloseIsAwaitedWithinItsLimit(t *testing.T) {
 	})
 }
 
+// logLines records log lines for a test.
+type logLines struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logLines) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *logLines) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.lines)
+}
+
+// The closure's deadline is fixed by the signal itself, however late the
+// closure or main gets to it.
+func TestSealedShadowCloseDeadlineIsTheSignals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		signal, exit := context.WithCancel(context.Background())
+		closing := newShadowClosing(signal)
+		time.Sleep(time.Hour)
+		exit()
+		signaled := time.Now()
+		time.Sleep(30 * time.Second)
+		if deadline := closing.begin(); !deadline.Equal(signaled.Add(sealedShadowCloseLimit)) {
+			t.Fatalf("deadline %v, signal at %v", deadline, signaled)
+		}
+	})
+}
+
+// run closes the facts only once the signal has come, with a context that
+// ends at the closure's deadline, and then marks the closure done.
+func TestSealedShadowClosureRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		signal, exit := context.WithCancel(context.Background())
+		closing := newShadowClosing(signal)
+		var lines logLines
+		var closedAt, deadline time.Time
+		go closing.run(lines.logf, func(ctx context.Context) {
+			closedAt = time.Now()
+			deadline, _ = ctx.Deadline()
+			time.Sleep(time.Minute)
+		})
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if !closedAt.IsZero() {
+			t.Fatal("the facts were closed before the signal")
+		}
+		exit()
+		signaled := time.Now()
+		select {
+		case <-closing.done:
+		case <-time.After(sealedShadowCloseLimit):
+			t.Fatal("the closure did not end")
+		}
+		if !closedAt.Equal(signaled) || !deadline.Equal(signaled.Add(sealedShadowCloseLimit)) || !time.Now().Equal(signaled.Add(time.Minute)) {
+			t.Fatalf("closed at %v with deadline %v, done at %v; signal at %v", closedAt, deadline, time.Now(), signaled)
+		}
+		if got := lines.all(); len(got) != 0 {
+			t.Fatalf("log lines %q", got)
+		}
+	})
+}
+
+// A panic in reporting ends its goroutine with one fixed line, and the
+// enclave goes on: the closure is still done, so main does not wait for its
+// deadline.
+func TestSealedShadowReportPanicsAreRecovered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lines logLines
+		hourly := make(chan struct{})
+		go func() {
+			defer close(hourly)
+			defer recoverShadowReport(lines.logf, "hour")
+			panic("a defect in reporting")
+		}()
+		<-hourly
+		signal, exit := context.WithCancel(context.Background())
+		closing := newShadowClosing(signal)
+		go closing.run(lines.logf, func(context.Context) { panic("a defect in reporting") })
+		exit()
+		<-closing.done
+		want := []string{"custody.shadow_report kind=hour outcome=panic", "custody.shadow_report kind=closed outcome=panic"}
+		if got := lines.all(); !slices.Equal(got, want) {
+			t.Fatalf("log lines %q", got)
+		}
+		withShadowClosing(t, closing)
+		if waited := awaitedFor(); waited != 0 {
+			t.Fatalf("main waited %s after a closure that panicked", waited)
+		}
+	})
+}
+
 // The wiring of shadow reporting, by name across the module's source: what
 // starts it, what it starts, and where main waits for its closure.
 func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
@@ -166,10 +266,19 @@ func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
 		// Only the closure sets closed.
 		{name: "SetClosed", file: "internal/shadowfacts/shadowfacts.go", function: "SetClosed"},
 		{name: "SetClosed", file: reportsFile, function: "startSealedShadowReports"},
-		// The identity is pinned as custody starts, and read for reporting.
+		// The identity is pinned as custody starts, and only read, without a
+		// draw, for reporting.
 		{name: "PinIdentity", file: "internal/custody/manager/manager.go", function: "PinIdentity"},
 		{name: "PinIdentity", file: custodyFile, function: "startSealedCustodyWithMode"},
-		{name: "PinIdentity", file: reportsFile, function: "startSealedShadowReports"},
+		{name: "PinnedBootID", file: "internal/custody/manager/manager.go", function: "PinnedBootID"},
+		{name: "PinnedBootID", file: reportsFile, function: "startSealedShadowReports"},
+		// The closure is made and run there only; a panic in reporting is
+		// recovered in its two goroutines.
+		{name: "newShadowClosing", file: closeFile, function: "newShadowClosing"},
+		{name: "newShadowClosing", file: reportsFile, function: "startSealedShadowReports"},
+		{name: "recoverShadowReport", file: closeFile, function: "recoverShadowReport"},
+		{name: "recoverShadowReport", file: closeFile, function: "run"},
+		{name: "recoverShadowReport", file: reportsFile, function: "startSealedShadowReports"},
 		// The closure: set by reporting, awaited by main once.
 		{name: "sealedShadowClose", file: closeFile, function: "package level"},
 		{name: "sealedShadowClose", file: closeFile, function: "awaitSealedShadowClose"},
@@ -177,7 +286,8 @@ func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
 		{name: "awaitSealedShadowClose", file: closeFile, function: "awaitSealedShadowClose"},
 		{name: "awaitSealedShadowClose", file: mainFile, function: "main"},
 	}, "startSealedShadowReports", "ShadowFacts", "ReportShadowFacts", "PublishHourly", "NewReports",
-		"ReportBucket", "SetClosed", "PinIdentity", "sealedShadowClose", "awaitSealedShadowClose")
+		"ReportBucket", "SetClosed", "PinIdentity", "PinnedBootID", "newShadowClosing", "recoverShadowReport",
+		"sealedShadowClose", "awaitSealedShadowClose")
 
 	fset := token.NewFileSet()
 	source := func(node ast.Node) string {
@@ -218,13 +328,14 @@ func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
 		t.Fatalf("configureSealedStorage starts reporting in %d statements", starts)
 	}
 
-	// The closure: once the exit's signal comes, the batch service is stopped
-	// and only then are the facts closed, by the publisher's Close, within the
-	// closure's deadline.
+	// The hourly publisher, its panics recovered; then the closure: begun by
+	// the exit's signal, it stops the batch service and only then closes the
+	// facts, by the publisher's Close, within the closure's deadline.
 	want := map[string]int{
-		"go publisher.PublishHourly(ctx)": 0,
-		"sealedShadowClose = closing":     0,
-		"go func() {\n\tdefer close(closing.done)\n\t<-ctx.Done()\n\tcloseCtx, cancel := context.WithDeadline(context.Background(), closing.begin())\n\tdefer cancel()\n\tpublisher.Close(closeCtx, service.Stop, facts.SetClosed)\n}()": 0,
+		"go func() {\n\tdefer recoverShadowReport(logf, \"hour\")\n\tpublisher.PublishHourly(ctx)\n}()": 0,
+		"closing := newShadowClosing(ctx)": 0,
+		"sealedShadowClose = closing":      0,
+		"go closing.run(logf, func(closeCtx context.Context) {\n\tpublisher.Close(closeCtx, service.Stop, facts.SetClosed)\n})": 0,
 	}
 	var order []string
 	for _, statement := range body("sealed_custody_shadow_gcp.go", "startSealedShadowReports") {
@@ -244,8 +355,9 @@ func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
 			t.Errorf("%d statements %q", count, text)
 		}
 	}
-	if len(order) == 3 && !strings.HasPrefix(order[2], "go func()") {
-		t.Errorf("the closure starts before the closure handle is set: %q", order)
+	if len(order) == 4 && (!strings.HasPrefix(order[0], "go func()") || order[1] != "closing := newShadowClosing(ctx)" ||
+		order[2] != "sealedShadowClose = closing" || !strings.HasPrefix(order[3], "go closing.run(")) {
+		t.Errorf("the reporting goroutines start in the order %q", order)
 	}
 
 	// main waits for the closure once, at the top level, after serving ended

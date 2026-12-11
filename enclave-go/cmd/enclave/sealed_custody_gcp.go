@@ -114,6 +114,8 @@ func startSealedCustodyWithMode(
 	}
 	// The identity of this process: fixed before any batch work, and kept
 	// across retries of the manager's startup and refreshes of its token.
+	// When this draw fails, Run makes the identity at its first start
+	// attempt, and the boot reports no shadow facts.
 	if _, pinned := mgr.PinIdentity(); !pinned {
 		logf("custody.error op=pin_identity")
 	}

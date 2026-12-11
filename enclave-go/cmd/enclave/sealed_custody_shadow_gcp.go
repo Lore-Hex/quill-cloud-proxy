@@ -24,37 +24,41 @@ import (
 // or batch lock and nothing waits for it. When ctx ends, at the orderly exit,
 // the closure stops the batch service; only once all of its work has joined
 // does it set closed and write the closed snapshot, all within
-// sealedShadowCloseLimit of the exit's start. main waits for the closure no
-// longer than that.
+// sealedShadowCloseLimit of the signal. main waits for the closure no longer
+// than that. A panic in either goroutine ends that goroutine with a fixed log
+// line.
 //
-// Without the pinned identity, the configuration or a token source nothing is
-// reported, and the collector finds the boot unreported.
+// The boot is the one whose identity custody start pinned (PinIdentity). A
+// boot whose identity was not pinned then, or without the configuration or a
+// token source, reports nothing, and the collector finds it unreported.
 func startSealedShadowReports(ctx context.Context, service *batch.Service, mgr *manager.Manager, facts *shadowfacts.Facts) {
-	boot, pinned := mgr.PinIdentity()
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+	}
+	boot, pinned := mgr.PinnedBootID()
 	config, configured := productionBatchConfig()
 	if !pinned || !configured || config.WIFProvider == "" {
-		fmt.Fprintln(os.Stderr, "custody.error op=shadow_reports")
+		logf("custody.error op=shadow_reports")
 		return
 	}
 	tokens, err := byokcache.NewCustodyTokenSource(config.WIFProvider, byokcache.NewVsockKMSClient())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "custody.error op=shadow_reports")
+		logf("custody.error op=shadow_reports")
 		return
 	}
 	reports, err := gcsdrop.NewReports(boot, tokens)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "custody.error op=shadow_reports")
+		logf("custody.error op=shadow_reports")
 		return
 	}
 	publisher := mgr.ReportShadowFacts(facts.Snapshot, reports)
-	go publisher.PublishHourly(ctx)
-	closing := &shadowClosing{signal: ctx, done: make(chan struct{})}
-	sealedShadowClose = closing
 	go func() {
-		defer close(closing.done)
-		<-ctx.Done()
-		closeCtx, cancel := context.WithDeadline(context.Background(), closing.begin())
-		defer cancel()
-		publisher.Close(closeCtx, service.Stop, facts.SetClosed)
+		defer recoverShadowReport(logf, "hour")
+		publisher.PublishHourly(ctx)
 	}()
+	closing := newShadowClosing(ctx)
+	sealedShadowClose = closing
+	go closing.run(logf, func(closeCtx context.Context) {
+		publisher.Close(closeCtx, service.Stop, facts.SetClosed)
+	})
 }

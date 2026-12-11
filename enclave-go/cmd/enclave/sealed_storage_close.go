@@ -22,12 +22,43 @@ type shadowClosing struct {
 	done     chan struct{}
 }
 
+// newShadowClosing returns the closure that signal begins. Its deadline is
+// fixed when signal ends, sealedShadowCloseLimit later, however late the
+// closure or main gets to it.
+func newShadowClosing(signal context.Context) *shadowClosing {
+	c := &shadowClosing{signal: signal, done: make(chan struct{})}
+	context.AfterFunc(signal, func() { c.begin() })
+	return c
+}
+
 // begin returns the closure's deadline. The first call fixes it,
-// sealedShadowCloseLimit after the first of the closure and main to see that
-// the exit began; every later call returns the same deadline.
+// sealedShadowCloseLimit after the call; every later call returns the same
+// deadline.
 func (c *shadowClosing) begin() time.Time {
 	c.once.Do(func() { c.deadline = time.Now().Add(sealedShadowCloseLimit) })
 	return c.deadline
+}
+
+// run waits for the signal, then calls closeFacts with a context that ends at
+// the closure's deadline, and then marks the closure done. A panic in
+// closeFacts ends the closure with one fixed log line: the boot's closed
+// sample is lost, not the enclave.
+func (c *shadowClosing) run(logf func(string, ...any), closeFacts func(context.Context)) {
+	defer close(c.done)
+	defer recoverShadowReport(logf, "closed")
+	<-c.signal.Done()
+	ctx, cancel := context.WithDeadline(context.Background(), c.begin())
+	defer cancel()
+	closeFacts(ctx)
+}
+
+// recoverShadowReport ends a reporting goroutine that panicked with one fixed
+// log line, of the kind of report it made: a defect in reporting loses
+// samples, never the enclave. It is deferred by the goroutine itself.
+func recoverShadowReport(logf func(string, ...any), kind string) {
+	if recover() != nil {
+		logf("custody.shadow_report kind=%s outcome=panic", kind)
+	}
 }
 
 // sealedShadowClose is this process's closure when it reports shadow facts,

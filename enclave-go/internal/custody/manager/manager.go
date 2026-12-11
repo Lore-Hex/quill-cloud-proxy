@@ -119,6 +119,9 @@ type Manager struct {
 	// make one. A retried start and a refreshed peer token keep it, so the
 	// boot id and the card's keys never change while the process lives.
 	bootIdentity atomic.Pointer[custody.Identity]
+	// pinnedBeforeRun is that identity once PinIdentity has pinned it; a
+	// start attempt that makes the identity leaves it unset.
+	pinnedBeforeRun atomic.Pointer[custody.Identity]
 
 	// Current peer token, updated only by startup and tokensLoop.
 	peerTokenMu sync.RWMutex
@@ -533,6 +536,20 @@ func (m *Manager) pinnedIdentity(random io.Reader) (*custody.Identity, error) {
 func (m *Manager) PinIdentity() (custody.BootID, bool) {
 	identity, err := m.pinnedIdentity(&lockedReader{inner: m.opts.Rand})
 	if err != nil {
+		return custody.BootID{}, false
+	}
+	m.pinnedBeforeRun.Store(identity)
+	return identity.BootID(), true
+}
+
+// PinnedBootID returns the boot id of the identity PinIdentity pinned,
+// without drawing any randomness. It reports false when PinIdentity has not
+// pinned one, because it was not called or its draw failed, even if a start
+// attempt has made the identity since: a boot whose identity was not pinned
+// before Run reports no shadow facts.
+func (m *Manager) PinnedBootID() (custody.BootID, bool) {
+	identity := m.pinnedBeforeRun.Load()
+	if identity == nil {
 		return custody.BootID{}, false
 	}
 	return identity.BootID(), true
