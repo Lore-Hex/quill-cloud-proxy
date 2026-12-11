@@ -2136,8 +2136,8 @@ stored under that name, which they could have deleted.
 ## Shadow
 
 `shadow` answers a narrower question than `held` asks: for the operations
-it sees, did the epoch do what the cloud key did, on every instance and
-through real releases? A job created in `shadow` is a format 2 job. Beside
+it sees, did the epoch do what the cloud key did, on fresh boots of a
+released image under load? A job created in `shadow` is a format 2 job. Beside
 it, in this order at create:
 
 1. The instance picks a usable epoch as `held` would. Without one the job
@@ -2156,11 +2156,22 @@ it, in this order at create:
    it does for a finished Pool record, the field is made anew for that
    name.
 
-An instance that cannot make a side field writes a note in its place,
-`"side":{"none":".."}`, with `no_epoch`, `no_manifest` or `not_usable`.
-So where every image has this code, every record and artifact of a job
-created in `shadow` carries the field, real or a note. A field that is
-simply missing was dropped by an image without this code, or removed.
+An instance that cannot make a side field for a `shadow` job writes a note
+in its place, `"side":{"none":".."}`, with `no_epoch`, `no_manifest` or
+`not_usable`. So where every image has this code, every record and
+artifact of a job created in `shadow` carries the field, real or a note.
+A field that is simply missing was dropped by an image without this code,
+or removed.
+
+A job created before `shadow`, or by an image at `off`, has no field
+anywhere and no manifest. The checks tell a `shadow` job by its record's
+field, real or a note, or else by its `manifest.enc`. They pass a job with
+neither over before they begin: it changes no count and no fact. Looking
+for the manifest costs one storage read, and only for a job whose record
+has no field. A writer adds no field or note to a job that has neither:
+its rewrites, later artifacts and copies, a Pool job's copy to its
+finished name included, stay as today's, so the checks pass it over for
+its whole life.
 
 An instance that may use the epoch checks what it finds beside a job it
 reads or works on: the manifest opens and agrees with the record, the
@@ -2199,6 +2210,12 @@ no. Each can become yes once and stays yes until that boot ends. No count,
 per-job entry or event stream leaves the process. A restart makes a new
 boot; it cannot erase the old boot from the collector's record.
 
+Every boot in `shadow` reports, in production as in a load run. Stage 2b
+ends on one qualifying load run: the facts of its fresh boots decide it.
+There is no multi-day production window. Production facts outside a run
+are watched for diagnosis and do not gate 2b; a disqualifying one is
+investigated before `held` ("Conditions for held").
+
 **Owner decisions, required before this design can be used.** The end
 conditions below remain the requirements until these changes are accepted
 in both this document and stage 2b:
@@ -2209,13 +2226,13 @@ in both this document and stage 2b:
   remains an internal, non-gating storage failure: in `held`, the same
   create is answered with today's storage error. It is not exported. A
   ratio can improve with later creates; fixed monotonic facts cannot
-  recover it for arbitrary windows. This proposal gives up the ratio's bound on startup exceptions
+  recover it for arbitrary intervals. This proposal gives up the ratio's bound on startup exceptions
   and manifest-write failures. It also removes its small allowance for
   epoch failures after readiness. It applies in production and qualifying
   load runs. Systematic manifest-write failure cannot supply
-  `ok[create,kind]`: no create would succeed with side fields. The existing
-  coverage rule still requires that success for each exercised kind and
-  attested image, from production when production exercised the cell.
+  `ok[create,kind]`: no create would succeed with side fields. The
+  coverage rule still requires that success for each kind, from the
+  qualifying run's fresh boots.
 - **C2: replace "first minutes" with the same boot ordering.** A
   `side_none` observation with `not_usable`, whether met or written,
   disqualifies only after that boot was ready. Before readiness it is
@@ -2241,8 +2258,9 @@ These proposals change the old rules; they do not estimate their ratios
 or durations.
 If either is declined, this fact format cannot establish that condition;
 2b remains blocked pending a revised, reviewed design. No operator flag
-selects a weaker rule. Accepted C1 and C2 failures restart the three days
-once their cause is fixed, just like the existing zero conditions.
+selects a weaker rule. Accepted C1 and C2 failures fail the qualifying
+run, just like the existing zero conditions, and their cause takes the
+route in "Conditions for held".
 
 The reporting set has 25 facts before closure. Twelve cells are the
 ordered product of operations (create, read, claim, rewrite,
@@ -2261,10 +2279,14 @@ and no `ok`, but adds no new zero requirement. Unknown schemas remain
 counted apart internally as today; they set `seen`, not `ok`, and do not
 silently become `side_failed`. `created` needs no separate fact: its
 existence is the OR of the two create `seen` bits. Separate bad-reason
-bits would aid diagnosis but would not change the decision, so omit them.
+bits would not change a run's decision. They would aid the diagnosis of a
+production fact, which now gates `held` ("Conditions for held"), but they
+are still omitted: the format stays at 26 facts, and a fact whose cause
+cannot be found has its own way forward there.
 The two bits per cell distinguish unexercised, exercised without success,
-and exercised with success. An absent success alone cannot tell the
-collector whether a load test may supply that cell.
+and exercised with success. An absent success alone cannot tell a cell
+that was never exercised from a check that never succeeded; the
+difference guides diagnosis.
 
 One more monotonic fact, `closed`, proves completeness at orderly exit.
 Only the process lifecycle code sets it, after admission of batch work
@@ -2308,7 +2330,7 @@ witnesses and increases the wait for after-end samples. It does not remove
 the finer bounds from boot start, closure and lifecycle evidence.
 Interval-only facts require a new design to date coverage to fixed
 intervals without retaining transition history;
-they cannot supply this design's in-window baseline and first-yes proofs.
+they cannot supply this design's in-run first-yes proofs.
 Both still need evidence after the end for surviving boots and closed
 facts for ended boots. Neither closes an abrupt-exit tail. If the owner
 declines this P1 disclosure, stage 2b stays blocked until a revised
@@ -2327,10 +2349,10 @@ create-only. The compiled cadence is every hour on the hour in UTC,
 whether or not facts changed, plus a best-effort `closed` write at orderly
 exit. Hour marks bound timing between periodic samples, subject to clock
 margins. Boot start, closure and lifecycle evidence can give finer bounds
-under P1. Hourly samples provide regular coverage over three days, with
-less write traffic than a five-minute cadence. There is no startup,
-bit-change or catch-up write.
-Production windows and load-run boundaries begin and end on UTC hour
+under P1. Hourly samples write less than a five-minute cadence; a load
+run therefore lasts several hours, to collect dated samples inside it.
+There is no startup, bit-change or catch-up write.
+Load-run boundaries begin and end on UTC hour
 marks. A failed or missed tick waits for the next hour. The collector can
 still read every five minutes; reads do not trigger instance snapshots.
 
@@ -2386,16 +2408,16 @@ retry or overwrite it; the next fixed tick uses a new name. The collector
 may recover a valid object whose write response was lost. Shared creation
 can cause conflicts or fill collection bounds, but cannot make missing
 evidence pass. The gap rule is unchanged: any unreported required interval
-fails the whole window, even with retained earlier objects.
+fails the whole run, even with retained earlier objects.
 
 **Every boot, including ones no collection saw.** Start a restricted lifecycle
-ledger before the window. Take a full Compute instance and MIG inventory,
+ledger before the qualifying run. Take a full Compute instance and MIG inventory,
 then continuously retain the candidate source: Google Cloud Audit Logs
 Admin Activity and System Event records for Compute instances, covering
 creation, start, reset, stop, deletion, repair and automatic replacement.
 Include all gateway templates and service-account instances, in all
 regions, including pending regions and instances outside expected MIGs.
-Reconcile full inventories at each collection and at window close. Use
+Reconcile full inventories at each collection and at run close. Use
 numeric VM identity, not a reused name. `tools/gcp_enclave_inventory.py`,
 `compare` and `validate_inventories`, check the main and pending MIG lists;
 they do not enumerate historical instances. The `build-and-release` job
@@ -2408,36 +2430,48 @@ Before 2b, the infrastructure piece must demonstrate that its provider
 lifecycle evidence covers workload restarts as well as VM replacement, or
 prove from the measured launcher policy that a process cannot restart
 without a recorded VM lifecycle boundary. A Compute listing alone cannot
-prove this. An unexplained new card, a restart interval with no card, an
-unknown image, or a VM that ran and left no facts is a gap. Conservatively
-include a VM that may have run the image, even if it never became healthy.
+prove this. For a run's participating boots (below), an unexplained new
+card, a restart interval with no card, an unknown image, or a VM that ran
+and left no facts is a gap. Conservatively count as participating a VM
+that may have run the image while the run's synthetic work could reach
+it, even if it never became healthy. A boot of an earlier digest that was
+deleted before the harness's first create request, and a boot that starts
+after the run's end, are recorded in the ledger but need no closure for
+the run; their facts are production facts.
 
 Read lifecycle records through authenticated provider APIs, retaining the
 query scope and pagination evidence. Do not accept a supplied instance list
 as a substitute. Retain source records in an archive the workload and
 batch-bucket writers cannot edit or delete. Save the export configuration,
 reconciliations and delivery checkpoints too. A log query with no results is not a completeness
-certificate. Before closing a window, require the lifecycle source's
+certificate. Before closing a run, require the lifecycle source's
 reviewed delivery/completeness contract through its end and all pages of
 the queries. A quiet interval or an arbitrary wait is not such a contract.
 Delivery, source retention sufficient to recover delayed exports, archive
 retention for the required lifetime, completeness and process restart
 coverage are open infrastructure prerequisites. The infrastructure owner
-must demonstrate them before the clock starts; the current repository does
-not provide that evidence. If the source cannot establish them, the window
-stays incomplete. Do not assume
+must demonstrate them before the qualifying run; the current repository
+does not provide that evidence. If the source cannot establish them, the
+run stays incomplete. Do not assume
 an audit feed is perfect merely because it is called an audit feed.
 
-For a boot alive at the window end, require a verified snapshot taken after
-that end. Its monotonic facts cover the whole preceding interval. For a
-boot that ends inside the window, require a verified `closed=yes` snapshot
-for that same boot. A last open sample followed by a cloud deletion event
-is insufficient: work could have happened between them. The same rule
-applies to autoscaler removals and failures. No final answer means a gap,
-even if an earlier sample was all no. **A gap fails the entire window, not
-just that boot's coverage.** A new qualifying three-day window starts after
-the gap and any cause needing repair. Abrupt loss can therefore prevent
-qualification. Durable asynchronous reporting cannot promise otherwise
+A run's participating boots are those that can run its synthetic work;
+[the load-test design](sealed-batches-load-test.md) says which boots those
+are for each deployment. In the production fleet they are every gateway
+boot in the production project alive at any time from the harness's
+first create request, accepted or not, to the run's end. The lifecycle
+ledger, allowing for its own uncertainty and the driver's clock margin,
+must show that the last boot of any other digest was deleted before that
+request. For a participating boot alive at the run's end, require a
+verified snapshot taken after that end. Its monotonic facts cover the
+whole preceding interval. For one that ends inside the run, require a
+verified `closed=yes` snapshot for that same boot. A last open
+sample followed by a cloud deletion event is insufficient: work could have
+happened between them. The same rule applies to autoscaler removals and
+failures. No final answer means a gap, even if an earlier sample was all
+no. **A gap fails the entire run, not just that boot's coverage.** A new
+run, with new boots, follows the gap and any cause needing repair. Abrupt
+loss can therefore prevent qualification. Durable asynchronous reporting cannot promise otherwise
 without making work wait for an external record, which this design forbids.
 
 **The collector and its record.** Add a tool
@@ -2460,8 +2494,8 @@ fit these bounds. Retain the archive for at least 45 days and through the
 stay access-controlled; public output is only the decision and fixed
 reason codes, not raw samples or a fleet activity summary.
 
-A window record contains its UTC hour boundaries, collector source and
-schema version, owner decisions C1/C2/P1, accepted image set, release
+A run record contains its UTC hour boundaries, collector source and
+schema version, owner decisions C1/C2/P1, the exact digest, release
 record, lifecycle evidence and its reconciliation, each raw signed snapshot
 and receipt time, each bucket object's name and generation,
 verification result and verifier policy/key material, and a row for every
@@ -2473,7 +2507,7 @@ time without treating a token that has since expired as fresh today.
 Verify tokens with `enclave-go/internal/custody/cstoken/cstoken.go`,
 `Verifier.Verify`, and the claim rules in `cstoken/claims.go`, `readClaims`.
 Require the peer audience, the card binding nonce, production policy,
-nonempty zone, matching VM interval, and a digest allowed for this window.
+nonempty zone, matching VM interval, and, for a run, its exact digest.
 Do not use the unsigned self-read helpers. Verify the snapshot signature.
 At first collection the token must be valid then; a newly found object
 with an expired token is missing evidence.
@@ -2483,54 +2517,57 @@ A newer signed sample cannot clear an older bit. Arrival order is not
 sample order: an older subset can be retained as old evidence, never as
 the latest state. Incomparable bit sets conflict even within one minute.
 Token refresh may change only the token in a card, with the same binding.
-Unresolved signed conflicts fail the window. A signature authenticates a
+Unresolved signed conflicts fail the run. A signature authenticates a
 sample, not the inventory or the collector's clock.
 
 The offline decision is mechanical:
 
-1. Require the approved rules, complete lifecycle ledger, at least three
-   days with only shadow-capable images, one release, and closure of every
-   overlapping boot as above. Verify step 2 tests and store acceptance from
-   their separate records. Never infer these from facts.
-2. OR `disqualified` over all required boot samples. Any yes fails. Use
-   full-boot facts conservatively: a failure before the window or after its
-   end but before the closing sample may reject it too. There is no reset
-   route. A boot with that bit set must retire before a clean window can
-   begin. A failure discovered later invalidates a previously provisional
-   decision for any window whose covered interval includes it.
+1. Require the approved rules, a complete lifecycle ledger through the
+   run, only shadow-capable images anywhere during the run, and closure of
+   every participating boot as above. Every participating boot must be a
+   fresh boot of the run's exact digest. In the production fleet, take the
+   participating boots from the ledger as every gateway boot in the
+   production project alive at any time from the harness's first create
+   request to the run's end, and require the ledger to show the last boot
+   of any other digest deleted before that request, allowing for its own
+   uncertainty and the driver's clock margin. Verify
+   step 2 tests and store acceptance from their separate records. Never
+   infer these from facts.
+2. OR `disqualified` over all required samples of the participating
+   boots. Any yes fails. Use full-boot facts conservatively: a failure
+   after the run's end but before the closing sample rejects it too.
+   There is no reset route; a later run needs new boots in any case. A
+   failure discovered later invalidates a previously provisional pass of
+   the run whose covered interval includes it.
    Readiness never clears this bit. Allowed observations before readiness
    do not set it retroactively. Readiness is local and is not a per-boot
    pass condition. Manifest-write failure is internal and non-gating.
    Neither is exported; still require the create success coverage below.
-3. For each attested digest, OR production `seen` per cell. Every such
-   cell needs a production `ok` witness within the window; a load test
-   cannot replace it. To date a witness, require an in-window sample with
-   `ok=yes` and either a boot whose lifecycle began in the window or an
-   earlier in-window `ok=no` sample. Whole-boot yes at the opening boundary
-   does not prove in-window success. With only monotonic facts, old `seen`
-   can demand extra production coverage; do not subtract bits. Samples
-   used to date coverage must lie wholly within the window, accounting
-   for the clock margin in Appendix B. Evidence that cannot date a success
-   earns no coverage, even if it may be real.
-4. For every digest that ran in production, require all twelve cells from
-   those production witnesses or a qualifying exact-digest load run for
-   cells production did not exercise. Unknown exercise history is a gap, not permission to use
-   the load run. Require the load-test pass for every digest in any case.
-   Record the source of each cell. No load success offsets production failure.
+3. Each of the twelve cells needs a dated witness from a participating
+   boot: an in-run sample with `seen=yes` and `ok=yes`. The boot's
+   lifecycle began in the run, so its facts started at no inside it.
+   Samples used to date coverage must lie wholly within the run, accounting
+   for the clock margin in Appendix B. A yes first sampled after the end
+   earns no coverage. Evidence that cannot date a success earns no
+   coverage, even if it may be real.
+4. Require the harness's record of the same run (below), and record each
+   cell's boot and witness sample. Facts from production boots outside the
+   run play no part in this decision; a disqualifying one is investigated
+   before `held` ("Conditions for held").
 
 The deployment, provider, driver, forced procedures and implementation pieces
 are specified in [the stage 2b load-test design](sealed-batches-load-test.md).
-The load run uses the same signatures, boot accounting, closure, zero and
-witness-dating rules as production, applied to its recorded hour-aligned
+The load run uses the signatures, boot accounting, closure, zero and
+witness-dating rules above, applied to its recorded hour-aligned
 boundaries. Complete setup before the run begins. Every participating
 boot must start within those boundaries, including recovery boots; its
 lifecycle evidence must place its start wholly inside the run. A reused
-boot is not eligible, and its earlier yes counts for nothing. Each supplied
-cell needs a dated witness that its facts became yes inside the run: an
-in-run `seen=yes` and `ok=yes` sample from that fresh boot, with the full
-sample interval inside the run under Appendix B's clock margin. A final
-yes after the run ends does not date a success within it. Archive each
-supplied cell's boot, lifecycle start, signed witness, sample interval and
+boot is not eligible, and its earlier yes counts for nothing. Each of the
+twelve cells needs a dated witness that its facts became yes inside the
+run: an in-run `seen=yes` and `ok=yes` sample from that fresh boot, with
+the full sample interval inside the run under Appendix B's clock margin. A
+final yes after the run ends does not date a success within it. Archive
+each cell's boot, lifecycle start, signed witness, sample interval and
 verification result. Plan enough hour marks to collect those witnesses
 before the end and after-end samples for survivors. Keep the same gap rule.
 
@@ -2539,12 +2576,12 @@ stage 2b: exact production digest, stand-in provider, real store, sizing
 target and unit,
 held duration of at least an hour, synthetic job/request totals, and the
 forced cases and their results. These totals come from the harness's own
-synthetic schedule, never from instance reporting or production. The image
-bytes must be unchanged. Bind all participating boot cards to the run;
-a differently built test image supplies no coverage. A test deployment
-uses a separately pinned verifier policy for its project and service
-account, with the same production image and Confidential Space checks;
-it cannot supply production evidence. The stand-in provider must be
+synthetic schedule, never from instance reporting or customer work. The
+image bytes must be unchanged. Bind all participating boot cards to the
+run; a differently built test image supplies no coverage. A deployment in
+another project uses a separately pinned verifier policy for its project
+and service account, with the same production image and Confidential
+Space checks; it cannot qualify a run. The stand-in provider must be
 reachable through the exact image's supported harness path, with no new
 operator input to the reporter. If that path is unavailable, the load test
 is blocked, not replaced by a different digest.
@@ -2648,7 +2685,7 @@ signing closure. Do not emit closed merely on receiving the signal.
   cases must match the P1 disclosure accepted by the owner.
 - Repeated equal snapshots have equal size. Publication is on compiled UTC
   hour marks, independent of jobs, failures or bit changes, with only the
-  closed write at exit. Test aligned window boundaries, missed ticks and
+  closed write at exit. Test aligned run boundaries, missed ticks and
   no catch-up writes. Only closed samples may use a non-hour minute.
   Attestation retains its required issuer time fields, not copies of
   workload times. Test the reporting bucket and archive access policies
@@ -2663,14 +2700,17 @@ signing closure. Do not emit closed merely on receiving the signal.
   same VM, an autoscaler removal, delayed lifecycle records, failure after
   the last open sample, and orderly closure with an unfinished job. The
   first five cannot pass without complete evidence; a saved open sample
-  cannot substitute for closure. Test window boundaries and coverage that
-  predates the window. A retained bad fact cannot be cleared by later
+  cannot substitute for closure. Test run boundaries and coverage that
+  predates the run. A retained bad fact cannot be cleared by later
   objects.
 - Reject a load run that reuses a boot whose `ok` became yes during setup
   or an earlier run, even if its final facts are yes and its outer operations
   succeed. Test fresh boots with facts dated inside the recorded run,
   recovery boots, samples straddling its boundaries and successes first
-  witnessed after its end. Archive a dated witness for each supplied cell.
+  witnessed after its end. Archive a dated witness for each of the twelve
+  cells. In the production fleet, test that a boot of another digest alive
+  between the first create request and the run's end fails the run, and
+  that a boot that starts after the run's end does not participate.
 - Stall signing, token refresh, the collector and storage. Batch serving
   and custody transfer must proceed. Prove shutdown cannot sign closed
   while any worker can still observe, and cannot resume work after closed.
@@ -2684,32 +2724,60 @@ and startup wording with C1 and C2's boot ordering and non-gating treatment
 of storage failure, and use the mechanical record checks in "What shadow reports".
 Missing evidence never satisfies a condition.
 
-- `shadow` has run for at least 3 days, counted from the day no image
-  without this code ran anywhere any more, and those days include one
-  release; a count required to stay zero that is not zero restarts the 3
-  days once its cause is fixed;
-- the load test has passed (`sealed-batches-rollout.md`, stage 2b): runs
-  of the batch paths of the exact image digests that ran, with a stand-in
-  provider, at the sizing target, over the operations named for `side_ok`
-  above, for managed and for Pool jobs;
-- in the qualifying 3 days and in the qualifying load-test runs
-  `side_failed`, `side_missing`, `self_stopped` and `would_give_up` are
-  zero;
-- `side_ok` was counted for each combination of image digest, operation
-  and job kind for every image that ran in those days: from production for
-  the combinations production exercised, and from a load-test run of that
-  exact digest for the others;
+- `shadow` is on in production, no image without this code runs anywhere,
+  and a load run has passed (`sealed-batches-rollout.md`, stage 2b): fresh
+  boots of an exact image digest running in production in `shadow`, on
+  its batch paths, with a stand-in provider, at the sizing target, over
+  the operations named for `side_ok` above, for managed and for Pool jobs.
+  The qualifying run below is the last one that passed. A run in which a
+  count required to stay zero is not zero fails, and the fact that failed
+  it takes the route of a production fact (below);
+- in the qualifying run `side_failed`, `side_missing`, `self_stopped` and
+  `would_give_up` are zero on every participating boot;
+- the run's fresh boots counted `side_ok` for each combination of
+  operation and job kind, all twelve, each with a dated in-run witness;
+- every disqualifying fact that a production boot in `shadow` reported
+  outside a run, or that failed a run, has been investigated, and its
+  cause found or recorded by the owner as unexplained. The evidence is one
+  bit per boot, dated only by its samples, with no logs, so a cause may
+  not be knowable. A cause is found when a reviewed record, kept with the
+  archive, names what set the bit from outside evidence: bucket objects
+  and their generations, holder marks, lifecycle and release records,
+  custody reports, or a test that reproduces it. A fact needs a run when
+  its cause is a defect or when it is recorded as unexplained. Production
+  facts do not otherwise gate `held`;
+- the release that turns `held` on ships the batch and custody code of
+  the qualifying run, changed only in the storage switch's value. Every
+  participating boot of that run started after the sample that first
+  reported each fact that needs a run, and for a defect its digest carries
+  the fix. That code is every file other than a `_test.go` file: under
+  `enclave-go/internal/batch/`, `enclave-go/internal/custody/` and
+  `enclave-go/internal/shadowfacts/`; in every other package of the module
+  that these import, as `go list -deps` lists them with the image's build
+  tags (`cloud_gcp`, `llm_multi`, and `pq_required` when the build sets
+  it, as in `enclave-go/Dockerfile.enclave.gcp.multi`), at both commits
+  compared; in `enclave-go/cmd/enclave/`, every file that imports
+  `internal/batch` or `internal/custody`, every `batch*.go` and
+  `sealed_*.go` file, and `main.go`; and in the whole sidecar module,
+  `enclave-go/sidecar/`, with the local modules its `go.mod` replaces in
+  (today `enclave-go/third_party/tinfoil-verifier/`). It also covers the
+  gateway module's `go.mod` and `go.sum`, and the Go toolchain that builds
+  the image (the builder stage of the same Dockerfile). The release record
+  of every release in `shadow` keeps its comparison with the last passing
+  run's release commit (`sealed-batches-rollout.md`, stage 2b, "The code
+  `held` ships");
 - independently of `shadow`, one real rotation of the epoch has happened
   in production, and afterwards every instance holds every epoch of the
   verified pre-rotation inventory and the new one(s) (outside evidence: the
   monitor's per-instance epochs, full ids, before and after);
-- `no_epoch_at_create` and `no_manifest_at_create` together are under one
-  in a thousand creates, and `side_none` with `not_usable` happens only in
-  the time it takes an instance to acquire the epoch, write its mark and
-  meet "Choosing the epoch". Opening can start at import; a create can
-  use a pending epoch with a fresh mark from another holder. Offering it
-  for sealing needs 30 minutes of local holding, the region condition and
-  a document mint, not just the first few minutes after boot;
+- in the qualifying run, `no_epoch_at_create` and `no_manifest_at_create`
+  together are under one in a thousand creates, and `side_none` with
+  `not_usable` happens only in the time it takes an instance to acquire
+  the epoch, write its mark and meet "Choosing the epoch". Opening can
+  start at import; a create can use a pending epoch with a fresh mark from
+  another holder. Offering it for sealing needs 30 minutes of local
+  holding, the region condition and a document mint, not just the first
+  few minutes after boot;
 - the tests of this step pass. They, and not `shadow`, show what `shadow`
   cannot: the strict reading of the envelope and of a format 3 artifact;
   the manifest as a precondition; rewrites of the envelope and the
@@ -2959,7 +3027,11 @@ bounded create-only reporting client there.
   and with planted epoch ids in between, every job and every marker is
   reached in order; a restart starts again and still reaches them.
 - **Shadow counts**: every count is produced by the case it names, and a
-  missing field is told from a note.
+  missing field is told from a note. A job from before `shadow` that a
+  `shadow` image claims, rewrites and finishes, a Pool job's copy to its
+  finished name included, keeps no field or note anywhere and changes no
+  count or fact. A `shadow` job that has a manifest and whose record lost
+  its field counts as `side_missing`.
 - **`internal/batch` imports no custody package**; step 1's guards pass
   unchanged with `sealedStorageMode` at each value.
 - Every refusing test is shown to fail when its check is removed.
@@ -3210,14 +3282,14 @@ mark. A final closed sample instead uses its actual UTC minute and requires
 both reads to agree. It can fall between hour marks and discloses shutdown
 timing. Together with boot start and lifecycle evidence it can also narrow
 first exercise, first success or failure below an hour, down to a short
-boot's lifetime with the clock margins. Production and load-run boundaries
-are UTC hour marks.
+boot's lifetime with the clock margins. Load-run boundaries are UTC hour
+marks.
 
 With step 1's five-minute clock bound, the collector treats the sample as
 lying anywhere from that minute's start minus five minutes
 to the next minute's start plus five minutes. The entire interval must be
-after a window's end to close a still-running boot's window coverage, or
-inside the window to date a coverage witness. A final closed snapshot
+after a run's end to close a still-running boot's interval, or inside the
+run to date a coverage witness. A final closed snapshot
 covers the boot's full work regardless of its upload time. Require its
 sample interval to be consistent with the lifecycle interval. A clock
 outside the assumed bound makes evidence unavailable. Do not narrow the
@@ -3247,7 +3319,7 @@ more than 66 minutes behind receipt and no more than five minutes
 ahead. These bounds allow one hourly cadence, minute rounding and the
 clock margin. An older open snapshot can contribute a retained yes
 but cannot close a later interval. Freshness alone never replaces the
-window-end time test above. Signed closed facts never reopen. Receipt times,
+run-end time test above. Signed closed facts never reopen. Receipt times,
 provider lifecycle times and token times are retained at the precision
 needed for authentication and boot matching, not as workload event times.
 
