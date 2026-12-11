@@ -523,7 +523,10 @@ the tests of step 2 pass; the acceptance test has passed; and:
   the combinations it covered. A load-test success never offsets a nonzero
   count seen in production.
 
-**The load test.** It runs the batch paths of an exact image digest that
+**The load test.** The pieces to build, deployment options, stand-in provider,
+driver, forced procedures and owner decisions are in
+[Sealed batches: the stage 2b load test](sealed-batches-load-test.md).
+It runs the batch paths of an exact image digest that
 ran in production in `shadow`, with a stand-in provider in place of the
 model providers, against the real store. Its record names the image
 digest, the sizing target and its unit (requests per minute; the figure
