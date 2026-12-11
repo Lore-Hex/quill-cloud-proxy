@@ -462,3 +462,45 @@ func TestManagedHeartbeatRightAfterProgressIsPaced(t *testing.T) {
 		requireManagedSpacing(t, writes)
 	})
 }
+
+type slowInputStore struct {
+	ObjectStore
+	name  string
+	delay time.Duration
+}
+
+func (s slowInputStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if name == s.name {
+		time.Sleep(s.delay)
+	}
+	return s.ObjectStore.Get(ctx, name)
+}
+
+// The paced heartbeat keeps the original heartbeat's schedule
+// across the switch. Lease 9 s, so one interval is 3 s; managed work starts
+// 2 s into the pass, so the first paced renewal is due 1 s after the switch.
+func TestManagedHeartbeatKeepsScheduleAcrossSwitch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, store, meta, generation := newManagedPaceService(t, 1, func(*http.Request) (*http.Response, error) {
+			time.Sleep(10 * time.Second)
+			return jsonResponse(http.StatusOK, `{"choices":[]}`), nil
+		})
+		service.store = slowInputStore{ObjectStore: store, name: meta.InputObject, delay: 2 * time.Second}
+		var mu sync.Mutex
+		var waits []time.Duration
+		service.managedRenewWait = func(ctx context.Context, d time.Duration) error {
+			mu.Lock()
+			waits = append(waits, d)
+			mu.Unlock()
+			return auctionSleepDefault(ctx, d)
+		}
+		if err := service.process(t.Context(), meta, generation); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(waits) == 0 || waits[0] != time.Second {
+			t.Fatalf("paced heartbeat waits = %v, want the first to be 1s", waits)
+		}
+	})
+}

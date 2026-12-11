@@ -328,8 +328,10 @@ func (l *jobLease) maintainManaged(ctx context.Context, cancel context.CancelFun
 		for {
 			// One schedule with the original heartbeat: the next renewal is an
 			// interval after the last one, not a full interval after the switch.
+			// The stamp has no monotonic reading: cap the wait at one interval
+			// so a backward step of the wall clock cannot stretch it.
 			wait := interval - l.service.now().Sub(time.Unix(0, l.renewedAt.Load()))
-			if err := l.service.managedRenewWait(renewCtx, max(wait, 0)); err != nil {
+			if err := l.service.managedRenewWait(renewCtx, min(max(wait, 0), interval)); err != nil {
 				return
 			}
 			// As the original heartbeat does, a format 3 job's clearance and
@@ -343,9 +345,11 @@ func (l *jobLease) maintainManaged(ctx context.Context, cancel context.CancelFun
 			l.renewedAt.Store(l.service.now().UnixNano())
 			if err := l.update(renewCtx, nil); err != nil {
 				if renewCtx.Err() == nil {
+					// Cancel first: the snapshot below waits for mu, which a paced
+					// write may hold for seconds.
+					cancel()
 					current, _ := l.snapshot()
 					l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
-					cancel()
 				}
 				return
 			}
