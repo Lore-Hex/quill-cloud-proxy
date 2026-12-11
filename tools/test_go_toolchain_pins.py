@@ -1,5 +1,18 @@
-"""Keep CI and shipped Go binaries on the reviewed security-patched toolchains."""
-import ast
+"""Pin the Go toolchain selectors this repository uses today, by file.
+
+Literal searches of tracked regular files inventory every GOTOOLCHAIN and
+golang: occurrence, Go distribution archive/downloader name, and go.work path.
+Only Markdown prose and this test are excluded from the text searches. New,
+changed, removed, or repeated occurrences require review into the inventory,
+including occurrences in comments, examples, and here-document data. Named
+Docker stages, setup-go steps, and the owned module directives retain their pins.
+
+This does not prove that no other mechanism can choose a compiler. A compiler
+fetched by an indirect script, a URL built at run time, and other mechanisms
+without these literal selectors remain review matters. We do not interpret
+shell commands or resolve expressions to determine the effective compiler.
+"""
+from collections import Counter
 from pathlib import Path
 import re
 import shlex
@@ -32,24 +45,50 @@ SETUP_GO = {
     ".github/workflows/deploy-enclave-gcp.yml": 1,
     ".github/workflows/publish-aws-eif.yml": 1,
 }
-# These tools are not shipped. Their older mutation-run compiler is intentional;
-# changing or removing any selector requires review, just like a shipped pin.
-TEST_TOOLCHAINS = {
-    "tools/check_async_settle_mutations.py": "go1.24.13",
-    "enclave-go/internal/speculation/testdata/eligibility_mutations.py": "go1.24.13",
-    "enclave-go/internal/shadowcoord/testdata/mutate.py": "go1.24.13",
-}
-# No reviewed external COPY/RUN Go images, Docker ENV/ARG selectors, module
-# toolchain directives, or workflow/action image/download selectors exist today.
+# Exact literal text, with multiplicity and file location. local/auto policies
+# and the older mutation-run compiler are intentional reviewed selections.
+TOOLCHAIN_LITERALS = [
+    ("enclave-go/third_party/privatemode/build.sh", "GOTOOLCHAIN=local"),
+    ("docs/evidence/privatemode-v164-build-review.sh", "GOTOOLCHAIN=local"),
+    ("tools/check_e0_mutations.py", 'GOTOOLCHAIN="auto"'),
+    (".github/actions/osv-scanner/action.yml", "GOTOOLCHAIN=auto"),
+    ("tools/check_async_settle_mutations.py", 'GOTOOLCHAIN="go1.24.13"'),
+    ("enclave-go/internal/speculation/testdata/eligibility_mutations.py", 'GOTOOLCHAIN="go1.24.13"'),
+    ("enclave-go/internal/shadowcoord/testdata/mutate.py", 'GOTOOLCHAIN="go1.24.13"'),
+    ("enclave-go/internal/trustedrouter/testdata/async_live_main/source.txt", "GOTOOLCHAIN=go1.24.13"),
+]
+IMAGE_LITERALS = [
+    (name, image) for (name, stage), image in STAGE_PINS.items()
+] + [
+    ("enclave-go/Dockerfile.enclave", "golang:1.26-bookworm"),
+    ("enclave-go/Dockerfile.enclave", "golang:1.26-bookworm"),
+    ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
+    ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
+    ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
+]
+# No reviewed external COPY Go images, module toolchain directives, downloads,
+# workspaces, or action documents outside .github/actions exist today.
 DOCKER_IMAGE_PINS = {}
-DOCKER_TOOLCHAINS = {}
 MODULE_TOOLCHAINS = {}
-WORKFLOW_SELECTORS = {}
+DOWNLOAD_LITERALS = []
+EXTRA_ACTIONS = set()
 DOWNLOAD = re.compile(
     r"go[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:rc|beta)[0-9]+)?"
-    r"\.[a-z0-9]+-[a-z0-9]+\.tar\.gz"
+    r"\.[a-z0-9]+-[a-z0-9]+\.(?:tar\.gz|zip)"
     r"|golang\.org/dl/go[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:rc|beta)[0-9]+)?"
+    r"|dl\.google\.com/go/"
 )
+
+
+def _literal_text(content, marker, tail):
+    """Find every marker, retaining its adjacent literal text without parsing.
+
+    The tails include the current selector values, quotes for environment
+    assignments, and image tags/digests. Each marker is counted separately even
+    when several occur on one line. No comments or shell expansions are removed.
+    """
+    for match in re.finditer(re.escape(marker), content):
+        yield re.match(tail, content[match.start():])[0]
 
 
 def _tracked_files():
@@ -82,11 +121,27 @@ def _go_image(image):
 
 
 def _docker_instructions(content):
-    """Join Docker continuations and discard full-line Docker comments."""
+    """Read FROM/COPY, skipping Docker here-document bodies and comments.
+
+    RUN text is used only to locate here-document delimiters, never split into
+    shell words. Quoted strings and shell comments cannot open a here-document.
+    """
+    heredoc = re.compile(
+        r"'[^']*'"
+        + r'|"(?:\\.|[^"\\])*"|\\.|(?<!\S)\#.*'
+        + r"|(?<!<)<<(?!<)(?P<tabs>-?)[ \t]*"
+        + r"(?:'(?P<single>[^']+)'|\"(?P<double>[^\"]+)\"|(?P<bare>[\w.-]+))"
+    )
     escape = "\\"
     pending = ""
     start = 0
+    bodies = []
     for number, line in enumerate(content.splitlines(), 1):
+        if bodies:
+            delimiter, tabs = bodies[0]
+            if (line.lstrip("\t") if tabs else line) == delimiter:
+                bodies.pop(0)
+            continue
         directive = re.fullmatch(r"\s*#\s*escape=([`\\])\s*", line, re.I)
         if directive and not pending:
             escape = directive[1]
@@ -102,12 +157,19 @@ def _docker_instructions(content):
         pending = ""
         match = re.fullmatch(r"\s*([a-z]+)\s+(.*)", instruction, re.I)
         if match:
-            yield start, match[1].upper(), match[2]
+            kind, body = match[1].upper(), match[2]
+            if kind in ("RUN", "COPY"):
+                for marker in heredoc.finditer(body):
+                    delimiter = marker["single"] or marker["double"] or marker["bare"]
+                    if delimiter:
+                        bodies.append((delimiter, marker["tabs"] == "-"))
+            if kind in ("FROM", "COPY"):
+                yield start, kind, body
     assert not pending, "Unfinished Docker instruction continuation"
 
 
 def _docker_flags(body):
-    """Read only leading instruction flags, never the RUN shell command."""
+    """Read only leading COPY flags, never here-document data."""
     lexer = shlex.shlex(body, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -145,23 +207,39 @@ class GoToolchainPinsTest(unittest.TestCase):
                     MODULE_TOOLCHAINS.get(name, []), f"{name}: unreviewed module toolchain",
                 )
 
-    def test_explicit_script_toolchains(self):
-        name = "enclave-go/third_party/privatemode/build.sh"
-        tokens = shlex.split(self.source_text(name), comments=True)
-        self.assertEqual([t for t in tokens if t.startswith("GOTOOLCHAIN=")], ["GOTOOLCHAIN=local"])
-        for name, version in TEST_TOOLCHAINS.items():
-            with self.subTest(script=name):
-                tree = ast.parse(self.source_text(name))
-                selectors = [node.value for node in ast.walk(tree)
-                             if isinstance(node, ast.keyword) and node.arg == "GOTOOLCHAIN"]
-                self.assertTrue(all(isinstance(value, ast.Constant) for value in selectors))
-                self.assertEqual([value.value for value in selectors], [version])
+    def test_literal_selector_inventory(self):
+        toolchains, images, downloads = [], [], []
+        for name in self.files:
+            if name.endswith(".md") or name == "tools/test_go_toolchain_pins.py":
+                continue
+            if not _regular_file(name):
+                continue
+            # Include all tracked regular files, even non-UTF-8 data. Never walk
+            # dependency directories or follow links beyond the Git inventory.
+            content = (ROOT / name).read_bytes().decode("utf-8", errors="surrogateescape")
+            toolchains.extend((name, text) for text in _literal_text(
+                content, "GOTOOLCHAIN", r"[^\s,;]+"))
+            images.extend((name, text) for text in _literal_text(
+                content, "golang:", r"[^\s'\"`,;]+"))
+            downloads.extend((name, match[0]) for match in DOWNLOAD.finditer(content))
+        for label, actual, expected in (
+            ("GOTOOLCHAIN", toolchains, TOOLCHAIN_LITERALS),
+            ("golang:", images, IMAGE_LITERALS),
+            ("Go download", downloads, DOWNLOAD_LITERALS),
+        ):
+            with self.subTest(selector=label):
+                self.assertEqual(Counter(actual), Counter(expected),
+                                 f"{label}: literal occurrences must match the reviewed inventory")
+
+    def test_no_tracked_go_work(self):
+        self.assertEqual([name for name in self.files if Path(name).name == "go.work"], [],
+                         "New Go workspace files require review")
 
     def test_all_go_image_stages_are_pinned_and_patched(self):
-        stages, external, selectors = {}, {}, {}
-        for name in self.files:
-            if not Path(name).name.startswith("Dockerfile") or not _regular_file(name):
-                continue
+        stages, external = {}, {}
+        # Only owned builder files need instruction parsing. The literal search
+        # covers new Go image occurrences in every tracked non-prose file.
+        for name in sorted({name for name, stage in STAGE_PINS}):
             for line, instruction, body in _docker_instructions(self.source_text(name)):
                 with self.subTest(dockerfile=name, line=line):
                     if instruction == "FROM":
@@ -176,35 +254,17 @@ class GoToolchainPinsTest(unittest.TestCase):
                         if key in STAGE_PINS or _go_image(image):
                             self.assertNotIn(key, stages, "Duplicate Go stage")
                             stages[key] = image
-                    elif instruction in ("COPY", "RUN"):
-                        images = []
+                    elif instruction == "COPY":
                         for flag in _docker_flags(body):
-                            if instruction == "COPY" and flag.startswith("--from="):
-                                images.append(flag.partition("=")[2])
-                            elif instruction == "RUN" and flag.startswith("--mount="):
-                                images.extend(part.partition("=")[2] for part in flag[8:].split(",")
-                                              if part.startswith("from="))
-                        for index, image in enumerate(images):
-                            if _go_image(image):
-                                external[(name, line, instruction, index)] = image
-                    elif instruction in ("ENV", "ARG"):
-                        tokens = shlex.split(body)
-                        values = [t.partition("=")[2] for t in tokens if t.startswith("GOTOOLCHAIN=")]
-                        if tokens and tokens[0] == "GOTOOLCHAIN":
-                            values.append(" ".join(tokens[1:]))
-                        if values:
-                            selectors[(name, line, instruction)] = values
+                            if flag.startswith("--from="):
+                                image = flag.partition("=")[2]
+                                if _go_image(image):
+                                    external[(name, line)] = image
         self.assertEqual(stages, STAGE_PINS, "Go stages must match their reviewed file, name and image")
-        self.assertEqual(external, DOCKER_IMAGE_PINS, "Unreviewed COPY/RUN Go image")
-        self.assertEqual(selectors, DOCKER_TOOLCHAINS, "Unreviewed Docker GOTOOLCHAIN selector")
+        self.assertEqual(external, DOCKER_IMAGE_PINS, "Unreviewed COPY Go image")
 
     def test_ci_and_release_toolchains_match_modules(self):
-        found, selectors = {}, {}
-
-        def image_at(name, location, value):
-            self.assertIsInstance(value, str, f"{name}: {location} image must be a string")
-            if _go_image(value):
-                selectors[(name, location)] = value
+        found = {}
 
         def steps_at(name, location, steps):
             self.assertIsInstance(steps, list, f"{name}: {location} steps must be a list")
@@ -216,18 +276,11 @@ class GoToolchainPinsTest(unittest.TestCase):
                     self.assertEqual(inputs.get("go-version"), VERSION, f"{name}: setup-go pin")
                     self.assertNotIn("go-version-file", inputs, f"{name}: unreviewed setup-go selector")
                     found[name] = found.get(name, 0) + 1
-                if "run" in step:
-                    self.assertIsInstance(step["run"], str, f"{name}: run must be a string")
-                    # Ignore shell comments while preserving quoted URLs.
-                    command = " ".join(shlex.split(step["run"], comments=True))
-                    downloads = DOWNLOAD.findall(command)
-                    if downloads:
-                        selectors[(name, f"{location}/steps/{index}/run")] = downloads
 
         for name in self.files:
             path = Path(name)
             workflow = path.parent.as_posix() == ".github/workflows" and path.suffix in (".yml", ".yaml")
-            action = path.name in ("action.yml", "action.yaml")
+            action = (name.startswith(".github/actions/") and path.name in ("action.yml", "action.yaml")) or name in EXTRA_ACTIONS
             if not (workflow or action) or not _regular_file(name):
                 continue
             with self.subTest(document=name):
@@ -238,25 +291,14 @@ class GoToolchainPinsTest(unittest.TestCase):
                     for job_name, job in jobs.items():
                         self.assertIsInstance(job, dict, f"{name}: job must be a mapping")
                         location = f"jobs/{job_name}"
-                        if "container" in job:
-                            container = job["container"]
-                            image_at(name, location + "/container", container.get("image") if isinstance(container, dict) else container)
-                        services = job.get("services", {})
-                        self.assertIsInstance(services, dict, f"{name}: services must be a mapping")
-                        for service_name, service in services.items():
-                            self.assertIsInstance(service, dict, f"{name}: service must be a mapping")
-                            image_at(name, location + f"/services/{service_name}", service.get("image"))
                         steps_at(name, location, job.get("steps", []))
                 if action:
                     runs = document.get("runs")
                     self.assertIsInstance(runs, dict, f"{name}: runs must be a mapping")
                     self.assertIsInstance(runs.get("using"), str, f"{name}: runs.using must be a string")
-                    if runs["using"] == "docker":
-                        image_at(name, "runs/image", runs.get("image"))
                     if runs["using"] == "composite":
                         steps_at(name, "runs", runs.get("steps"))
         self.assertEqual(found, SETUP_GO)
-        self.assertEqual(selectors, WORKFLOW_SELECTORS, "Unreviewed workflow/action Go selector")
 
     def test_required_host_job_runs_the_full_suite_for_each_sidecar(self):
         jobs = self.yaml_document(".github/workflows/ci.yml")["jobs"]
