@@ -2252,30 +2252,69 @@ authentication envelope necessarily contains the boot id, identity public
 key, peer card and attestation. The token binds that card to a cloud
 project, VM id, zone and image digest. The token retains its issuer key
 reference as needed to verify it. These are infrastructure evidence,
-not job, batch, workspace, customer key or request identifiers. A random
-collector challenge is not a service request id. Literal prohibition of
-*all* identifiers on the channel is incompatible with proving which boot
-reported. **Owner decision P1:** permit only this authentication evidence
-and infrastructure inventory in a restricted collector record; keep the
-fact payload identifier-free. Do not publish the raw record. This narrows
-the reporting constraint, not an end condition. The bits disclose whether
-a fixed operation occurred, as the required coverage necessarily does;
-they disclose neither how often nor what it processed. If even that
-existence is disallowed, the requested coverage cannot be established.
+not job, batch, workspace, customer key or request identifiers. Literal
+prohibition of *all* identifiers on the channel is incompatible with
+proving which boot reported.
 
-**The three channel choices.** All use the identity key and Appendix B's
-labels. `enclave-go/internal/custody/possession.go`,
-`BuildPossessionAnswer`, already signs a nonce-bound answer with that key.
-`enclave-go/internal/custody/identity.go`, `NewIdentity`, `Binding` and
-`Card`, define its boot and attested card. The proof route itself is a
-stage 1c piece; today's `isSealingKeyRoute` in
-`enclave-go/cmd/enclave/sealed_custody.go` matches only `/sealing-key`.
+**Owner decision P1:** permit this authentication evidence, infrastructure
+inventory and the following timing disclosure in restricted records.
+Each boot is linkable across its objects. Their sequence discloses the
+hour in which each fact first became yes: first exercise and first success
+of each cell, readiness, manifest-write failure and disqualification. The
+closed object and lifecycle record also disclose its shutdown time, with
+the precisions and clock margin in Appendix B. Missing samples can widen
+a transition's interval beyond an hour; they cannot make it more precise.
+These facts disclose existence and timing, never a count, a job or a
+customer. Keep the fact payload identifier-free and the raw records
+private. This narrows the reporting constraint, not an end condition.
 
-| Choice | What it proves, what it costs and what can be lost |
-| --- | --- |
-| Poll `GET /sealing-key/shadow?nonce=<hex>` | The identity signature binds the collector's fresh 32-byte nonce to a signed snapshot. It proves this boot answered this poll, not that the snapshot was taken at the poll. Check the snapshot's time too. One bounded request per boot per collection. Bucket writers cannot alter this evidence. A boot gone before collection, or work after its last snapshot, is a gap. A release-only poll misses autoscaler and failure removals. |
-| Rewrite a signed object per boot | Use `trustedrouter-custody/v1/shadow/<boot id>/facts.json` in the existing batch bucket. One write on a fixed five-minute cadence, whether or not facts changed, plus a best-effort final write. The signed minute and attestation establish the sample's age; an object generation does not. Facts can outlive their boot. A bucket writer can erase them, replace them with older valid bytes, or put them under another name. They cannot change bits, time, boot or card without invalidating the signature. An old open snapshot never proves the final tail. |
-| Both, recommended | Polls give fresh challenges and an independent copy; objects retain final answers when the VM is gone. The collector retains every verified sample and takes the OR, never replacing a yes with a later no. This costs both reads and periodic writes, bounded independently of traffic. Neither source alone nor their union enumerates all boots or closes an unreported tail. The inventory and closure rules below are still required. |
+If hourly history is not acceptable, the owner may request a reviewed
+coarser compiled cadence or interval-only facts. A coarser cadence gives
+wider transition intervals, fewer datable coverage witnesses and a longer
+wait for after-end samples. Interval-only facts require a new design to
+date coverage to fixed intervals without retaining transition history;
+they cannot supply this design's in-window baseline and first-yes proofs.
+Both still need evidence after the end for surviving boots and closed
+facts for ended boots. Neither closes an abrupt-exit tail. If the owner
+declines both this P1 disclosure and a revised alternative, stage 2b stays
+blocked. If even operation existence is disallowed, the required coverage
+cannot be established.
+
+**One channel: signed objects.** Use the identity key and Appendix B's
+snapshot label. `enclave-go/internal/custody/identity.go`, `NewIdentity`,
+`Binding` and `Card`, define the boot and attested card. Shadow reporting
+adds no instance route or caller-requested answer.
+
+Each boot replaces `trustedrouter-custody/v1/shadow/<boot id>/facts.json`
+in the existing batch bucket. The compiled cadence is every hour on the
+hour in UTC, whether or not facts changed, plus a best-effort `closed`
+write at orderly exit. Hour marks bound the activity-time disclosure and
+provide regular coverage samples over three days, with less write traffic
+than a five-minute cadence. There is no startup, bit-change or catch-up write.
+Production windows and load-run boundaries begin and end on UTC hour
+marks. A failed or missed tick waits for the next hour. The collector can
+still read every five minutes; reads do not trigger instance snapshots.
+
+The signed sample time and attestation establish a sample's age; an object
+generation does not. Objects can outlive their boot. A bucket writer can
+erase them, replace them with older valid bytes, or put them under another
+name. It cannot change bits, time, boot or card without invalidating the
+signature. The collector archives every collected sample and takes the
+OR of verified facts, never replacing a yes with a later no. Qualification
+rests on these signed objects, the independent lifecycle record and the
+protected archive, under the same gap rule. They cannot close an
+unreported tail.
+
+Before collection, the infrastructure owner must enforce a separate
+batch-bucket read restriction for `trustedrouter-custody/v1/shadow/`.
+Only the collector, release and review roles may read the raw objects,
+which carry boot and VM identity and attestation. Use prefix-scoped cloud
+storage IAM conditions and remove any broader read grant that would also
+cover this prefix. Public, customer and workload identities must not have
+read access to it. Demonstrate allowed reads and refused reads by those
+other roles. This is separate from the archive's access policy; archive
+restrictions do not protect the batch bucket. If the restriction cannot
+be enforced, stage 2b stays blocked.
 
 Use conditional replacement by object generation. Existing
 `enclave-go/internal/custody/gcsdrop/gcsdrop.go`, `Store.Create`, is
@@ -2289,7 +2328,7 @@ next fixed tick, without a retry loop. A writer who erases every object
 still cannot erase independently retained inventory or collector records.
 It can make a window unavailable, never make a gap pass.
 
-**Every boot, including ones no poll saw.** Start a restricted lifecycle
+**Every boot, including ones no collection saw.** Start a restricted lifecycle
 ledger before the window. Take a full Compute instance and MIG inventory,
 then continuously retain the candidate source: Google Cloud Audit Logs
 Admin Activity and System Event records for Compute instances, covering
@@ -2352,8 +2391,8 @@ requests or custody transfer. The scheduler is not a completeness source.
 A delayed run may recover from objects; missing evidence remains a gap.
 
 Each collection has a four-minute deadline, at most 16 concurrent calls,
-a ten-second poll timeout, a 128 KiB answer cap, and no poll retry. Bound
-inventory and object listing to 100 pages of 1,000 entries each. Reaching a
+a ten-second object-read timeout, a 96 KiB snapshot cap, and no read retry.
+Bound inventory and object listing to 100 pages of 1,000 entries each. Reaching a
 limit without exhausting the source records an incomplete collection; do
 not silently truncate or choose a subset. The reviewed fleet sizing must
 fit these bounds. Retain the archive for at least 45 days and through the
@@ -2361,10 +2400,10 @@ fit these bounds. Retain the archive for at least 45 days and through the
 stay access-controlled; public output is only the decision and fixed
 reason codes, not raw samples or a fleet activity summary.
 
-A window record contains its UTC minute boundaries, collector source and
+A window record contains its UTC hour boundaries, collector source and
 schema version, owner decisions C1/C2/P1, accepted image set, release
-record, lifecycle evidence and its reconciliation, each raw signed answer,
-nonce and poll receipt interval, each bucket object's name and generation,
+record, lifecycle evidence and its reconciliation, each raw signed snapshot
+and receipt time, each bucket object's name and generation,
 verification result and verifier policy/key material, and a row for every
 VM interval and boot. Keep conflicting or refused evidence as well. Sign
 the archive index with the collector workflow identity and hash its files.
@@ -2375,9 +2414,9 @@ Verify tokens with `enclave-go/internal/custody/cstoken/cstoken.go`,
 `Verifier.Verify`, and the claim rules in `cstoken/claims.go`, `readClaims`.
 Require the peer audience, the card binding nonce, production policy,
 nonempty zone, matching VM interval, and a digest allowed for this window.
-Do not use the unsigned self-read helpers. Verify the snapshot signature
-and the poll signature separately. At first collection the token must be
-valid then; a newly found object with an expired token is missing evidence.
+Do not use the unsigned self-read helpers. Verify the snapshot signature.
+At first collection the token must be valid then; a newly found object
+with an expired token is missing evidence.
 Archive the token and issuer verification material at collection time.
 Reject a path/card mismatch or changed public keys for the same boot.
 A newer signed sample cannot clear an older bit. Arrival order is not
@@ -2413,15 +2452,29 @@ The offline decision is mechanical:
    used to date coverage must lie wholly within the window, accounting
    for the clock margin in Appendix B. Evidence that cannot date a success
    earns no coverage, even if it may be real.
-4. For every digest that ran, require all twelve cells from those production
-   witnesses or a qualifying exact-digest load run for cells production did
-   not exercise. Unknown exercise history is a gap, not permission to use
+4. For every digest that ran in production, require all twelve cells from
+   those production witnesses or a qualifying exact-digest load run for
+   cells production did not exercise. Unknown exercise history is a gap, not permission to use
    the load run. Require the load-test pass for every digest in any case.
    Record the source of each cell. No load success offsets production failure.
 
-The load-run record uses the same signatures, boot accounting, closure and
-zero rules, plus the harness's private record required by stage 2b: exact
-production digest, stand-in provider, real store, sizing target and unit,
+The load run uses the same signatures, boot accounting, closure, zero and
+witness-dating rules as production, applied to its recorded hour-aligned
+boundaries. Complete setup before the run begins. Every participating
+boot must start within those boundaries, including recovery boots; its
+lifecycle evidence must place its start wholly inside the run. A reused
+boot is not eligible, and its earlier yes counts for nothing. Each supplied
+cell needs a dated witness that its facts became yes inside the run: an
+in-run `seen=yes` and `ok=yes` sample from that fresh boot, with the full
+sample interval inside the run under Appendix B's clock margin. A final
+yes after the run ends does not date a success within it. Archive each
+supplied cell's boot, lifecycle start, signed witness, sample interval and
+verification result. Plan enough hour marks to collect those witnesses
+before the end and after-end samples for survivors. Keep the same gap rule.
+
+The load-run record also keeps the harness's private evidence required by
+stage 2b: exact production digest, stand-in provider, real store, sizing
+target and unit,
 held duration of at least an hour, synthetic job/request totals, and the
 forced cases and their results. These totals come from the harness's own
 synthetic schedule, never from instance reporting or production. The image
@@ -2461,8 +2514,8 @@ queue that can drop facts. There is no input string, allocation,
 clock read, signing, token mint, storage call or reporting mutex on a batch
 request path. A missing observation hook is a correctness defect.
 
-Wire lifecycle, route and publisher in `cmd/enclave/sealed_custody*.go`
-and `internal/custody/manager`. Add typed snapshot and poll signers in
+Wire lifecycle and publisher in `cmd/enclave/sealed_custody*.go`
+and `internal/custody/manager`. Add a typed snapshot signer in
 `internal/custody`, not a public arbitrary-byte signing method. Keep the
 private key inside `Identity`. Pin one identity for the entire process,
 before any batch work; keep accumulating facts even before attestation is
@@ -2472,18 +2525,16 @@ those retries; neither retry nor token refresh may reset facts or boot id.
 Failure to create an identity must not delay serving for reporting: record
 no evidence, and let the collector reject that boot's interval.
 
-One background worker snapshots and publishes on the fixed cadence. It
-reuses the current peer token through an immutable published card; it
-never asks the launcher to mint for a poll. Respect the existing custody
-mint budget. A missing or expired card gives a fixed unavailable answer.
-Publish a signed snapshot behind an atomic pointer. The route loads it
-once and signs only the challenge wrapper. Admit at most one route signer
-at a time and one per second; refuse excess work immediately, without a
-queue. No request waits for a new snapshot, token or bucket write. Use an
+One background worker snapshots and publishes on the compiled UTC hour
+marks. It reuses the current peer token through an immutable published
+card. Respect the existing custody mint budget. A missing or expired card
+means no sample at that tick; there is no caller-facing answer. Use an
 independent storage client and token-source gate so a stalled report does
-not hold custody or batch locks. Keep one pending snapshot, no event queue
-and no unbounded retries. No new environment, metadata, config or
-operator-selected destination, cadence, fields or thresholds.
+not hold custody or batch locks. Conditional replacement uses the last
+successful write's returned generation, or create-if-absent for the first
+write; the publisher needs no object read. Keep one pending snapshot, no
+event queue and no unbounded retries. No new environment, metadata, config
+or operator-selected destination, cadence, fields or thresholds.
 
 On normal shutdown, build the final snapshot only after `closed` can be
 set. A best-effort upload may use the remaining existing shutdown budget;
@@ -2506,29 +2557,42 @@ signing closure. Do not emit closed merely on receiving the signal.
 - Assert the complete wire field allowlist and exact bytes in Appendix B.
   No counts, ratios, totals, rates, sizes, error text, dynamic labels, job,
   batch, workspace, epoch, customer or sealing key, or service request id
-  may occur, including in object names, headers and failure answers. No
+  may occur, including in object names and headers. No
   epoch inventory, key hash or customer-derived fingerprint is exported.
-  Only the listed identity
-  evidence and random collector challenge are exceptions under P1.
+  Only the listed identity evidence is an identifier exception under P1.
 - Vary model, endpoint, owner, prompts, responses, stored content and
   customer fields while holding the fixed check outcomes and their order
   constant, including usable epoch selection. The
   fact bytes must be identical. No content bytes, hashes, lengths or
   derived labels reach the reporter. The required outcome booleans are
   the entire allowed information flow from a check.
-- Repeated equal snapshots have equal size. Publication cadence is fixed,
-  independent of jobs, failures or bit changes. Report time is minute
-  precision; no event time or finer workload timing is carried. Attestation
-  retains its required issuer time fields, not copies of workload times.
-- Check stale objects, deletion, replacement, wrong VM/card/digest/nonce,
+- Vary observation times while keeping the same final facts, boot identity,
+  lifecycle, card and shutdown time. Nothing may change except the disclosed
+  hour marks at which facts first appear as yes and the signatures covering
+  them. Moves within the same sampled hour produce identical snapshots;
+  moves across marks change only that fact's position in the hourly
+  sequence. Include readiness, manifest failure and disqualification.
+- Repeated equal snapshots have equal size. Publication is on compiled UTC
+  hour marks, independent of jobs, failures or bit changes, with only the
+  closed write at exit. Test aligned window boundaries, missed ticks and
+  no catch-up writes. Only closed samples may use a non-hour minute.
+  Attestation retains its required issuer time fields, not copies of
+  workload times. Test the separate prefix and archive read restrictions
+  with allowed roles and refused public, customer and workload reads.
+- Check stale objects, deletion, replacement, wrong VM/card/digest/binding,
   conflicting bits, invalid spelling, expired first-seen tokens, and
   truncated inventories. Each must withhold the affected decision.
-- Rehearse a VM that starts and vanishes between polls, a restart on the
+- Rehearse a VM that starts and vanishes between collections, a restart on the
   same VM, an autoscaler removal, delayed lifecycle records, failure after
   the last open sample, and orderly closure with an unfinished job. The
   first five cannot pass without complete evidence; a saved open sample
   cannot substitute for closure. Test window boundaries and coverage that
   predates the window. A retained bad fact cannot be erased by bucket edits.
+- Reject a load run that reuses a boot whose `ok` became yes during setup
+  or an earlier run, even if its final facts are yes and its outer operations
+  succeed. Test fresh boots with facts dated inside the recorded run,
+  recovery boots, samples straddling its boundaries and successes first
+  witnessed after its end. Archive a dated witness for each supplied cell.
 - Stall signing, token refresh, the collector and storage. Batch serving
   and custody transfer must proceed. Prove shutdown cannot sign closed
   while any worker can still observe, and cannot resume work after closed.
@@ -3016,29 +3080,26 @@ of those: `side` {`none`: `no_epoch`, `no_manifest` or `not_usable`}. The
 record's bytes "without the field" are the stored bytes before `,"side":`
 followed by the closing brace.
 
-## Shadow fact snapshot and poll answer
+## Shadow fact snapshot
 
-These messages have their own labels. They use Appendix A's `canonical`
-framing and Appendix B's one JSON spelling. They are not batch records or
-possession proofs. The bit meanings are "What shadow reports", with C1 and
+This message has its own label. It uses Appendix A's `canonical`
+framing and Appendix B's one JSON spelling. It is not a batch record or
+possession proof. The bit meanings are "What shadow reports", with C1 and
 C2 accepted; a different rule needs a new version and label, not a flag.
 
 | Structure | Label | Fields in order |
 | --- | --- | --- |
 | shadow snapshot signature input (signed as is) | `trustedrouter-sealed-v1/shadow-facts` | `v` u64 (1), card binding hash, SHA-256 of exact card token text as a hash, `sample_minute` u64, facts as 4 raw bytes |
-| shadow poll signature input (signed as is) | `trustedrouter-sealed-v1/shadow-poll` | `v` u64 (1), nonce as 32 raw bytes, SHA-256 of the exact signed snapshot JSON bytes as a hash |
 
-Both signatures are Ed25519 with that card's identity key. The snapshot
+The signature is Ed25519 with that card's identity key. The snapshot
 binds the boot and both public keys through the Appendix A card binding,
 and binds the exact attestation token too. The token's peer audience is
 `trustedrouter-custody-peer-v1`; its sole nonce must equal the card binding.
-The poll binds the complete snapshot, including its signature and card.
-No epoch key signs either message. No image digest is self-reported.
+No epoch key signs this message. No image digest is self-reported.
 
 | Object | Limit | Fields, in order |
 | --- | --- | --- |
 | shadow snapshot | 96 KiB | `v` 1, `sample_minute` integer, `facts` hex 8, `card` as in Appendix A, `sig` base64 of 64 bytes |
-| shadow poll answer | 128 KiB | `v` 1, `nonce` hex 64, `snapshot` the snapshot object above, `sig` base64 of 64 bytes |
 
 The card fields have Appendix A's order and lengths, including its 64 KiB
 token limit. Serialize them with Appendix B's exact spelling. Apply the
@@ -3062,42 +3123,43 @@ Refuse an `ok` bit without its `seen` bit. All fields and bit positions are
 present even when zero. There are no optional diagnostic fields.
 
 `sample_minute` is floor(UTC Unix seconds / 60), not an event time or an
-uptime counter. It is an integer in the Appendix B range. The snapshotter
-reads the UTC minute immediately before and after its one atomic fact
-load. It publishes only if both reads give the same minute; otherwise it
-skips this tick. With step 1's five-minute clock bound, the collector treats
-the sample as lying anywhere from that minute's start minus five minutes
+uptime counter. It is an integer in the Appendix B range. For periodic
+samples it is a multiple of 60: the compiled worker runs at each UTC hour
+mark. It reads the UTC minute immediately before and after its one atomic
+fact load. Both must equal that scheduled hour's first minute; otherwise
+it skips the tick. It never takes a delayed sample labelled as an earlier
+mark. A final closed sample instead uses its actual UTC minute and requires
+both reads to agree. It can fall between hour marks and discloses shutdown
+timing. Production and load-run boundaries are UTC hour marks.
+
+With step 1's five-minute clock bound, the collector treats the sample as
+lying anywhere from that minute's start minus five minutes
 to the next minute's start plus five minutes. The entire interval must be
 after a window's end to close a still-running boot's window coverage, or
 inside the window to date a coverage witness. A final closed snapshot
 covers the boot's full work regardless of its upload time. Require its
 sample interval to be consistent with the lifecycle interval. A clock
 outside the assumed bound makes evidence unavailable. Do not narrow the
-margin from a poll's receive time alone.
-
-The GET route accepts exactly one `nonce` parameter of 64 lowercase hex
-digits, no other query parameter and no body. The collector generates it
-randomly for each poll, records its send/receipt interval, and never
-accepts a reply for another poll. Do not log the query. The route returns
-`Cache-Control: no-store`. Unready or stale-card answers are empty 503;
-admission-limit answers are empty 429. Neither has variable diagnostics
-or counts as facts. The route uses its cached signed snapshot, so a new nonce is evidence of
-a live signer, not a promise of a newly sampled fact set.
+margin from object receipt time alone. The sample at the ending hour mark
+straddles that boundary under this margin, so it cannot close a surviving
+boot's interval; a later hour's sample is needed. The same margin excludes
+boundary-straddling samples as dated coverage witnesses.
 
 The bucket stores only the exact snapshot bytes, no wrapper or metadata
 copied from a job. The path contains only the fixed prefix and this card's
 boot id. The collector checks that equality. It validates a snapshot at
 first receipt with a then-valid token and saves the evidence. For an open
 snapshot it marks freshness only when the reported minute's start is no
-more than eleven minutes behind receipt and no more than five minutes
-ahead. These bounds allow one five-minute cadence, minute rounding and
-the clock margin. An older open snapshot can contribute a retained yes
+more than 66 minutes behind receipt and no more than five minutes
+ahead. These bounds allow one hourly cadence, minute rounding and the
+clock margin. An older open snapshot can contribute a retained yes
 but cannot close a later interval. Freshness alone never replaces the
 window-end time test above. Signed closed facts never reopen. Receipt times,
 provider lifecycle times and token times are retained at the precision
 needed for authentication and boot matching, not as workload event times.
 
-Fixed vectors must cover each bit position, both signature inputs, a
-changed nonce, token and card, all spelling refusals, and the time bounds.
+Fixed vectors must cover each bit position, the snapshot signature input,
+a changed token and card, all spelling refusals, hourly and closed sample
+times, and the time bounds.
 A second implementation must produce the same bytes before this channel
 is used for stage 2b.

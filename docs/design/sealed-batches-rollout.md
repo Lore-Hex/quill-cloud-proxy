@@ -324,10 +324,11 @@ The holder marks, the permission and the three tasks run as they will in
 instance. The channel in `sealed-batches.md`, "What shadow reports" and
 Appendix B, must be built and reviewed before this stage begins. It is
 not available today. Its facts contain no identifiers, counts or customer
-content. It uses nonce-bound polling and a signed object per boot in the
-existing batch bucket, with a separate lifecycle ledger and collector
-archive. Complete its code tests, byte vectors, lifecycle-source review,
-restart accounting and missing-tail rehearsals before starting the clock.
+content. It uses only a signed object per boot in the existing batch
+bucket, with a separate lifecycle ledger and collector archive. There is
+no shadow reporting route or caller-requested instance answer. Complete
+its code tests, byte vectors, lifecycle-source review, restart accounting
+and missing-tail rehearsals before starting the clock.
 Neither a release report nor a list of the VMs still alive proves that all
 instances have been counted.
 
@@ -338,13 +339,14 @@ can replace with a quiet dashboard:
 
 | Missing piece | Who makes it, and what must be ready |
 | --- | --- |
-| Instance facts and reporting channels | Gateway maintainers build the 28-bit facts, the readiness ordering, typed observation hooks, one identity per process across custody retries, snapshot and poll signers, the poll route, and the fixed-cadence object publisher. They add bounded conditional object replacement and independent reporting clients. They prove all local batch work joins before `closed` and test both channels and the byte vectors with an independent implementation. |
-| Collector and decision tool | Release maintainers build `tools/collect-shadow-facts.py` and `.github/workflows/collect-shadow-facts-gcp.yml`, its five-minute schedule, one-run concurrency, bounded collection, inventory reconciliation and offline decision. They connect stage 1b reports and stage 1c's pre-deletion gate to the same tool and archive. The infrastructure owner provisions the workflow identity, API read grants and network access for inventory, lifecycle records, polls and boot objects. |
-| Retained signed archive | The infrastructure owner provisions a dedicated collector archive bucket, separate from the batch bucket, and fixes its destination in the collector deployment. It stores signed snapshots, poll answers, lifecycle source records and delivery evidence, verification material, private load-run records and the signed index. Retention is locked for at least 45 days; owner-managed object holds protect records through the `held` decision if later. The workload and batch-bucket writers have no write or delete grants. The collector can append objects under unique names, not replace or delete retained evidence or release holds. Read access is restricted to the collector, release and review roles. The owner demonstrates these controls before collection starts. |
+| Instance facts and signed objects | Gateway maintainers build the 28-bit facts, the readiness ordering, typed observation hooks, one identity per process across custody retries, a snapshot signer and the compiled hourly object publisher. They add bounded conditional object replacement and independent reporting clients. They prove all local batch work joins before `closed` and test the object channel and byte vectors with an independent implementation. Tests include varying observation times with the same final facts, with only the disclosed hour marks and their signatures changing. |
+| Collector and decision tool | Release maintainers build `tools/collect-shadow-facts.py` and `.github/workflows/collect-shadow-facts-gcp.yml`, its five-minute schedule, one-run concurrency, bounded collection, inventory reconciliation and offline decision. They connect stage 1b reports and stage 1c's pre-deletion gate to the same tool and archive. The infrastructure owner provisions the workflow identity, API read grants and network access for inventory, lifecycle records and boot objects. |
+| Raw boot-object read restriction | The infrastructure owner enforces prefix-scoped cloud storage IAM conditions on `trustedrouter-custody/v1/shadow/` in the batch bucket. Only the collector, release and review roles may read these objects, which carry boot and VM identity and attestation. Remove broader read grants covering the prefix; public, customer and workload identities must not have read access. Demonstrate allowed and refused reads before collection. This restriction is separate from the archive policy. If it cannot be enforced, the stage stays blocked. |
+| Retained signed archive | The infrastructure owner provisions a dedicated collector archive bucket, separate from the batch bucket, and fixes its destination in the collector deployment. It stores signed snapshots, lifecycle source records and delivery evidence, verification material, private load-run records and the signed index. Retention is locked for at least 45 days; owner-managed object holds protect records through the `held` decision if later. The workload and batch-bucket writers have no write or delete grants. The collector can append objects under unique names, not replace or delete retained evidence or release holds. Read access is restricted to the collector, release and review roles. The owner demonstrates these controls before collection starts. |
 | Archive signing and verification | Release maintainers implement the index signature using the collector workflow identity and file hashes. The infrastructure owner provisions its signing trust and restricted grants. Reviewers pin the accepted workflow identity and verification policy. The collector saves the token issuer material and first-receipt evidence needed for later offline verification. The same archive protections cover this material. |
 | Lifecycle source and export | The infrastructure owner configures a separate retained ledger from the candidate source, Google Cloud Audit Logs Admin Activity and System Event records for Compute instance creation, start, reset, stop, deletion, repair and automatic replacement. It covers all gateway templates and service-account instances in every region, including pending regions and instances outside expected MIGs. Source records, export configuration, delivery checkpoints and full inventory reconciliations go to the protected archive. Before the clock starts, an open item is to demonstrate delivery and completeness through a window boundary, source retention sufficient to recover delayed exports, and archive retention for the required lifetime. Another open item is coverage of process restarts on the same VM, or proof from the measured launcher policy that each process restart requires a recorded VM lifecycle boundary. None of these properties is established today. Current MIG lists and an empty audit query do not prove them. If this source cannot meet them, the stage waits for another reviewed source. |
 | Capacity and evidence rehearsals | Release maintainers and the infrastructure owner demonstrate fleet and lifecycle collection within the design's call, page, body and deadline bounds. They rehearse delayed delivery, a short-lived VM, process restarts, autoscaler removal, missing tails and closed exits. Reviewers verify that any gap fails the whole window and that retained records support the offline decision. |
-| Exact-image load harness | Batch maintainers build the stand-in-provider path for the unchanged production image, real-store run, forced cases and private coverage record. The infrastructure owner provisions the test deployment, separate pinned verifier policy and archive grants. Release maintainers bind its boots and evidence to each qualifying run, including C3 if needed. |
+| Exact-image load harness | Batch maintainers build the stand-in-provider path for the unchanged production image, real-store run, forced cases and private coverage record. The infrastructure owner provisions the test deployment, separate pinned verifier policy and archive grants. Release maintainers require fresh boots started within each run after setup, apply the production dating rule to its boundaries, and archive a dated witness for each supplied cell, including C3 if needed. Tests reject coverage from a reused boot's earlier yes. |
 
 The stage owner records decisions C1, C2, P1 and, if needed, C3. Reviewers
 check the infrastructure evidence and code acceptance tests before the
@@ -392,15 +394,41 @@ qualify. A missing fact is never treated as no.
 
 **Owner decision P1, reporting constraint only:** permit the boot id,
 identity public keys, attestation (including its issuer key reference)
-and random collector challenge in the authentication envelope, and VM
-lifecycle identity in a restricted record.
+and VM lifecycle identity in restricted records. Each boot is linkable
+across its objects. The sequence discloses the hour in which each fact
+first became yes: first exercise and first success of each cell, readiness,
+manifest-write failure and disqualification. The closed object and
+lifecycle record also disclose its shutdown time, with the precisions and
+clock margin in Appendix B. Missing samples can widen the transition
+interval beyond an hour; they cannot make it more precise. These facts
+disclose existence and timing, never a count, a job or a customer.
+
 The fact payload remains identifier-free. Literal absence of every
-identifier cannot prove which boot of which VM reported. Coverage also
-necessarily reveals the existence of a fixed operation, never its count.
-Keep the raw record private. No job, batch, workspace, epoch, customer or
-sealing key id, service request id, model, customer field or content-derived
-value may leave through this channel. No new operator input selects fields
-or rules.
+identifier cannot prove which boot of which VM reported. Keep both raw
+boot objects and the archive private under their separate read policies.
+No job, batch, workspace, epoch, customer or sealing key id, service request
+id, model, customer field or content-derived value may leave through this
+channel. No new operator input selects fields or rules.
+
+If hourly history is not acceptable, the owner may request a reviewed
+coarser compiled cadence or interval-only facts. A coarser cadence gives
+wider transition intervals, fewer datable coverage witnesses and a longer
+wait for after-end samples. Interval-only facts require a new design to
+date coverage to fixed intervals without retaining transition history;
+they cannot supply this design's in-window baseline and first-yes proofs.
+Both still need evidence after the end for surviving boots and closed
+facts for ended boots. Neither closes an abrupt-exit tail. If the owner
+declines both this P1 disclosure and a revised alternative, stage 2b stays
+blocked. If even operation existence is disallowed, the required coverage
+cannot be established.
+
+Instances write on a compiled cadence of every hour on the hour in UTC,
+whether or not facts changed, and at orderly exit with `closed`. Hour
+marks bound the disclosed activity timing and provide regular coverage
+samples over three days with less write traffic than a five-minute cadence.
+Production windows and load runs begin and end on those marks. There are
+no startup, bit-change or catch-up writes. A missed tick waits for the next
+hour. Collector reads every five minutes do not trigger new snapshots.
 
 **What to watch.** The outside checks of 1a, 1b's release reports, holder
 marks in the bucket, and ordinary create, read and finish answers. These
@@ -421,8 +449,8 @@ and from 1b's reports and 1c's pre-deletion gate. Each run is bounded to
 four minutes, with bounded calls, bodies and inventory pages. A limit or
 missing page is incomplete evidence. The workload never waits for it.
 
-The restricted, signed archive keeps raw answers and attestations, poll
-challenges, bucket generations, verification material, lifecycle records
+The restricted, signed archive keeps raw signed snapshots and attestations,
+receipt times, bucket generations, verification material, lifecycle records
 and their delivery evidence, the window boundaries and release record,
 and one row for every VM interval and boot. Retain it for at least 45 days
 and through the `held` decision. Reconcile initial, periodic and final
@@ -433,7 +461,9 @@ the repository's current MIG inventory is not that evidence. A quiet log
 query is not a completeness certificate.
 
 Require a final `closed` snapshot for every boot that ended in the window,
-and a snapshot taken after the end for every boot that survived. An
+and a snapshot whose full clock interval is after the end for every boot
+that survived. The sample at the ending hour mark straddles the boundary
+under Appendix B's clock margin; a later hour's sample is needed. An
 instance that ran and left no facts, or whose last facts leave an
 unreported tail, is a gap. **Any gap fails the whole window**, not just
 that instance's coverage. Autoscaler deletion and failures get no
@@ -452,8 +482,8 @@ digest. The twelve cells are create, read, claim, rewrite, finishing and
 recovery, each for managed and Pool. Boot facts are never reset. Old yes
 bits cannot prove an in-window success; apply the design's baseline and
 clock rules, which can conservatively demand extra coverage or reject a
-window. Archive each cell's evidence source. A load success never offsets
-production failure. Tests, store acceptance, the real release and later
+window. Archive each cell's evidence source and dated witness. A load
+success never offsets production failure. Tests, store acceptance, the real release and later
 rotation and deploy gates retain their own evidence and requirements.
 
 **It ends** under the original conditions below until the owner accepts
@@ -488,9 +518,24 @@ schedule and stay in the private load-run record; they are not facts
 exported by production instances and are not published here.
 
 Keep the same signed boot evidence and complete inventory as for a
-production window. Bind every participating boot to this run and verify
-the exact unchanged production digest. A test project has a separately
-pinned verifier policy; its facts cannot become production evidence. Keep
+production window. Complete setup before its recorded hour-aligned start.
+Every participating boot, including recovery boots, must start within the
+run's recorded boundaries. Its lifecycle evidence must place its start
+wholly inside the run. Bind each boot to the run and verify the exact
+unchanged production digest. A reused boot is not eligible; its earlier
+yes counts for nothing. Apply the production witness-dating rule against
+the run's boundaries: coverage requires facts that became yes inside the
+run, with an in-run `seen=yes` and `ok=yes` sample from that fresh boot.
+Its full sample interval must lie inside the run under Appendix B's clock
+margin. A final yes after the run ends earns no in-run coverage. Archive
+the boot, lifecycle start, signed witness, sample interval and verification
+result for each supplied cell. Plan enough hour marks for those witnesses
+and after-end samples for surviving boots. Code acceptance tests must
+reject a reused boot's setup or earlier-run yes, even if its final facts
+are yes and its outer operations succeed. Also test fresh and recovery
+boots, boundary-straddling samples and first witnesses after the run.
+A test project has a separately pinned verifier policy; its facts cannot
+become production evidence. Keep
 stand-in-provider and real-store checks, target-rate duration, forced-case
 results, and the per-digest coverage matrix with the archive. If the exact
 image cannot use the harness's stand-in provider, the test is blocked;
@@ -737,11 +782,13 @@ then the paths of `held`, which can be built during `shadow`.
 
 ## The owner's part
 
-Everything else is a reviewed change and a release.
+Once these owner tasks and each stage's prerequisites and decisions are
+settled, the remaining code work is a reviewed change and a release.
 
 | When | What |
 | --- | --- |
 | Every release | the two TLS access grants for the exact new gateway image: the cache bucket and wrapping key. `tools/check_gcp_tls_admission.py` stops admission if either is missing; see `docs/runbooks/gcp-tls-cache-cutover.md`. Every release waits for this owner's part |
+| Before shadow | assign and complete [stage 2b's prerequisites and owner decisions](#2b-shadow), including the raw boot-prefix read restriction, retained archive and holds, lifecycle export and completeness evidence, collector grants and signing trust, exact-image test deployment, and C1, C2, P1 and C3 if needed |
 | Before `held` | the bucket's deletion age from 30 to 45 days |
 | Before `held` | the two confirmations at the control plane |
 | Before the first sealed batches (3c) | a yes for each paid run on the probe workspace |
