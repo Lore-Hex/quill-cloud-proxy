@@ -40,6 +40,18 @@ func TestStorageServiceBoundaries(t *testing.T) {
 				if !ok {
 					return true
 				}
+				// The shadow seam of today's protector is reached from the
+				// format dispatch alone, and from the protector's own Seal and
+				// Open, which are it with nothing shown.
+				if method.Sel.Name == "sealSide" || method.Sel.Name == "openSide" {
+					switch {
+					case name == "storage.go" && (fn.Name.Name == "openArtifact" || fn.Name.Name == "sealArtifact"):
+					case name == "crypto.go" && (fn.Name.Name == "Seal" || fn.Name.Name == "Open"):
+					default:
+						t.Errorf("cloud protector's shadow seam outside format dispatch: %s %s", name, fn.Name.Name)
+					}
+					return true
+				}
 				receiver, ok := method.X.(*ast.SelectorExpr)
 				if !ok || receiver.Sel.Name != "protector" {
 					return true
@@ -47,8 +59,9 @@ func TestStorageServiceBoundaries(t *testing.T) {
 				if method.Sel.Name != "Seal" && method.Sel.Name != "Open" {
 					return true
 				}
+				// Creates seal their input through sealArtifact too.
 				switch fn.Name.Name {
-				case "Create", "createAuction", "openArtifact", "sealArtifact":
+				case "openArtifact", "sealArtifact":
 				default:
 					t.Errorf("cloud protector outside format dispatch: %s %s", name, fn.Name.Name)
 				}

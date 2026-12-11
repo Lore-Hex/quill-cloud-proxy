@@ -16,12 +16,21 @@ import (
 )
 
 // HeldRuntime is supplied before Start. The clocks and peer request belong to
-// the same custody instance as Keys. No storage-mode switch selects a reader.
+// the same custody instance as Keys. No storage-mode switch selects a reader:
+// Mode decides only what a new job gets.
 type HeldRuntime struct {
+	// Mode is the storage switch, the compiled sealedStorageMode: "off" (or
+	// empty), today's creates, or "shadow", today's creates with the side
+	// fields of shadow beside them. Any other value is refused: "held" is
+	// not built yet.
+	Mode     string
 	Keys     HeldKeyring
 	Clocks   HeldClocks
 	AskPeers func()
 	Ready    func() bool
+	// Shadow, in shadow, is told every shadow observation before the
+	// service counts it. It may be nil.
+	Shadow ShadowObserver
 }
 
 type storageRuntime struct {
@@ -33,6 +42,7 @@ type storageRuntime struct {
 	markers   *heldMarkerSearch
 	ask       func()
 	running   func() time.Duration
+	custody   func() time.Time
 	ready     func() bool
 	mu        sync.Mutex
 	nextAsk   time.Duration
@@ -43,6 +53,14 @@ type storageRuntime struct {
 func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 	if config.Keys == nil {
 		return nil
+	}
+	shadow := false
+	switch config.Mode {
+	case "", StorageModeOff:
+	case StorageModeShadow:
+		shadow = true
+	default:
+		return errors.New("batch: this storage mode is not built")
 	}
 	if config.Ready == nil {
 		config.Ready = func() bool { return true }
@@ -60,7 +78,15 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 		protector: &heldProtector{keys: &permittedKeys{keyring: config.Keys, permissions: permissions}, now: config.Clocks.Custody},
 		marks:     marks, judge: judge, giving: giving,
 		jobs:    newHeldJobSearch(store, config.Keys, judge, giving),
-		markers: newHeldMarkerSearch(store, giving), ask: config.AskPeers, running: config.Clocks.Running, ready: config.Ready,
+		markers: newHeldMarkerSearch(store, giving), ask: config.AskPeers, running: config.Clocks.Running,
+		custody: config.Clocks.Custody, ready: config.Ready,
+	}
+	if shadow {
+		runtime := newShadowRuntime(config.Shadow)
+		s.shadow = runtime
+		s.storage.jobs.shadowLost = func(batchID string) {
+			runtime.observe(ShadowSearch, shadowKindOf(batchID), ShadowWouldGiveUp)
+		}
 	}
 	s.invalid = &heldRetryLines{running: config.Clocks.Running, last: map[string]time.Duration{}}
 	s.looks = newHeldLooks(s.store, config.Clocks.Running)
@@ -316,6 +342,12 @@ func sameManifest(b Batch, owner string, deadline int64, m format3.Manifest) boo
 		int64(b.RequestCounts.Total) == m.Count && b.CreatedAt == m.CreatedAt && deadline <= m.DeadlineBound
 }
 func (s *Service) loadJob(ctx context.Context, stored StoredObject, caller string) (job, error) {
+	return s.loadJobAs(ctx, stored, caller, shadowLoadOperation(caller))
+}
+
+// loadJobAs is loadJob whose shadow checks, for a record of today's format,
+// are counted under the given operation.
+func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller string, operation ShadowOperation) (job, error) {
 	op, data, err := s.openRecord(ctx, stored, caller)
 	if err != nil {
 		return job{}, err
@@ -329,6 +361,14 @@ func (s *Service) loadJob(ctx context.Context, stored StoredObject, caller strin
 		return j, s.invalidRecord(stored.Name, op, check)
 	}
 	if op == nil {
+		// A read by a caller who is not the owner is answered 404 by its
+		// caller: nothing beside the job is looked at for it.
+		if s.shadow != nil && (caller == "" || caller == j.OwnerLookupHash) {
+			if operation == ShadowClaim {
+				operation = s.shadowWorkerOperation(j.LeaseOwner, j.LeaseUntil)
+			}
+			j.side = s.shadowLoad(ctx, operation, stored, caller, func(m format3.Manifest) bool { return matchesManaged(j, m) })
+		}
 		return j, nil
 	}
 	m := op.job.manifest
@@ -342,6 +382,12 @@ func (s *Service) loadJob(ctx context.Context, stored StoredObject, caller strin
 	return j, nil
 }
 func (s *Service) loadAuctionJob(ctx context.Context, stored StoredObject, caller string) (auctionJob, error) {
+	return s.loadAuctionJobAs(ctx, stored, caller, shadowLoadOperation(caller))
+}
+
+// loadAuctionJobAs is loadAuctionJob whose shadow checks, for a record of
+// today's format, are counted under the given operation.
+func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, caller string, operation ShadowOperation) (auctionJob, error) {
 	op, data, err := s.openRecord(ctx, stored, caller)
 	if err != nil {
 		return auctionJob{}, err
@@ -355,6 +401,12 @@ func (s *Service) loadAuctionJob(ctx context.Context, stored StoredObject, calle
 		return j, s.invalidRecord(stored.Name, op, check)
 	}
 	if op == nil {
+		if s.shadow != nil && (caller == "" || caller == j.OwnerLookupHash) {
+			if operation == ShadowClaim {
+				operation = s.shadowWorkerOperation(j.LeaseOwner, j.LeaseUntil)
+			}
+			j.side = s.shadowLoad(ctx, operation, stored, caller, func(m format3.Manifest) bool { return matchesPool(j, m) })
+		}
 		return j, nil
 	}
 	m := op.job.manifest
@@ -454,6 +506,13 @@ func (s *Service) openArtifact(ctx context.Context, id, kind, name string, data 
 		plaintext, err := op.protector.open(op.job, name, data)
 		return plaintext, op.rememberError(err)
 	}
+	if job, operation := s.shadowFrom(ctx, id); job != nil {
+		// A shadow job is opened as today; its data key is then shown to
+		// the check beside the artifact, which changes nothing of the open.
+		if sides, ok := s.protector.(sideProtector); ok {
+			return sides.openSide(ctx, id, kind, data, func(dek []byte) { s.shadowCheckArtifact(job, operation, data, dek) })
+		}
+	}
 	return s.protector.Open(ctx, id, kind, data)
 }
 func (s *Service) sealArtifact(ctx context.Context, id, kind, name string, data []byte) ([]byte, error) {
@@ -466,6 +525,13 @@ func (s *Service) sealArtifact(ctx context.Context, id, kind, name string, data 
 		}
 		stored, err := op.protector.seal(op.job, name, data)
 		return stored, op.rememberError(err)
+	}
+	if job, operation := s.shadowFrom(ctx, id); job != nil {
+		// A shadow job is sealed as today, with the same calls of the cloud
+		// key service; its side field is added from the data key used.
+		if sides, ok := s.protector.(sideProtector); ok {
+			return sides.sealSide(ctx, id, kind, data, func(dek []byte) []byte { return s.shadowArtifactField(job, operation, dek) })
+		}
 	}
 	return s.protector.Seal(ctx, id, kind, data)
 }
@@ -491,6 +557,14 @@ func (s *Service) putObject(ctx context.Context, name string, data []byte, condi
 		}
 		if err := op.check(); err != nil {
 			return StoredObject{}, err
+		}
+	} else if s.shadow != nil {
+		// A record of a shadow job gets its field made anew for the name it
+		// is written under, whatever it carried before.
+		if id, record := recordBatchID(name); record {
+			if job, operation := s.shadowFrom(ctx, id); job != nil {
+				data = s.shadowRecord(job, operation, name, data)
+			}
 		}
 	}
 	return s.store.Put(ctx, name, data, condition)
@@ -544,6 +618,18 @@ func storageCheck(ctx context.Context) error { return sendcheck.Check(ctx) }
 func (s *Service) recordWriteMatches(ctx context.Context, stored StoredObject, data []byte) bool {
 	op := storageFrom(ctx)
 	if op == nil {
+		if s.shadow == nil {
+			return bytes.Equal(stored.Data, data)
+		}
+		if id, record := recordBatchID(stored.Name); record {
+			if job, _ := s.shadowFrom(ctx, id); job != nil {
+				// The field of a shadow job's record is made at each write
+				// and may differ between two tries: the record is compared.
+				storedRecord, _ := format3.CutSide(stored.Data, true)
+				record, _ := format3.CutSide(data, true)
+				return bytes.Equal(storedRecord, record)
+			}
+		}
 		return bytes.Equal(stored.Data, data)
 	}
 	h, plain, err := s.openRecord(ctx, stored, "")
@@ -571,6 +657,19 @@ func matchesPool(j auctionJob, m format3.Manifest) bool {
 	terms := format3.PoolTerms{OrderID: j.OrderID, Grade: j.Grade, LimitBPS: int64(j.LimitBPS), LifetimeSeconds: int64(j.LifetimeSeconds), OnDeadline: j.OnDeadline, MinPrivacy: j.MinPrivacy, MaxPrice: j.MaxPrice, FinishWithin: j.FinishWithin, Instant: j.Instant}
 	return m.Kind == format3.KindPool && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && m.Pool != nil && *m.Pool == terms
 }
+
+// shadowRecordAgrees decodes a record of today's format of a shadow job and
+// compares its copies of the manifest's fields with the manifest, as check 4
+// does.
+func shadowRecordAgrees(data []byte, m format3.Manifest) bool {
+	if m.Kind == format3.KindPool {
+		j, err := decodeAuctionJob(data)
+		return err == nil && matchesPool(j, m)
+	}
+	j, err := decodeJob(data)
+	return err == nil && matchesManaged(j, m)
+}
+
 func validRecordFor(op *storageOperation, data []byte) bool {
 	if op.job.manifest.Kind == format3.KindPool {
 		j, err := decodeAuctionJob(data)

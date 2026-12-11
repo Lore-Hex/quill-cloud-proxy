@@ -35,8 +35,10 @@ POLL_SECONDS = 15
 # custody-final-report job captures rollout_finished after rollout ends.
 OBSERVER_JOB_SECONDS = 360 * 60
 OBSERVER_SETUP_SECONDS = (2 + 2 + 3 + 1 + 1) * 60 + 30
+OBSERVER_RUNTIME_SECONDS = 180
 OBSERVER_UPLOAD_SECONDS = 2 * 60
-FOLLOW_SECONDS = OBSERVER_JOB_SECONDS - OBSERVER_SETUP_SECONDS - OBSERVER_UPLOAD_SECONDS - 60
+FOLLOW_SECONDS = (OBSERVER_JOB_SECONDS - OBSERVER_SETUP_SECONDS - OBSERVER_RUNTIME_SECONDS
+                  - OBSERVER_UPLOAD_SECONDS - 60)
 MAX_FAILED_READS = 3
 CENTRAL_STEP = "Roll the GCP MIG (us-central1)"
 CLEANUP_STEP = "Clear healthy rollout-created canonical drains"
@@ -456,7 +458,7 @@ def rollout_job(repository: str, run_id: str, token: str) -> dict:
     raise ValueError("jobs page bound")
 
 
-def follow(repository: str, run_id: str, token: str, *, evidence=None) -> int:
+def follow(repository: str, run_id: str, token: str, *, evidence=None, possession=None) -> int:
     if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
             or not re.fullmatch(r"[0-9]+", run_id) or not token or len(token) > 4096):
         emit("warning", missing="valid explicit Actions arguments")
@@ -506,6 +508,11 @@ def follow(repository: str, run_id: str, token: str, *, evidence=None) -> int:
                     ran(s) and s.get("name") != CLEANUP_STEP for s in steps[marker + 1:]))
                 completed = {s.get("name"): s.get("conclusion") for s in steps
                              if s.get("status") == "completed" and ran(s)}
+                if possession is not None:
+                    try:
+                        possession.tick(result)
+                    except Exception:
+                        emit("warning", missing="possession gate observation")
                 if central_done:
                     conclusion = central.get("conclusion")
                     capture("after_us_central1", step_conclusion=conclusion if conclusion in CONCLUSIONS else "unknown")
@@ -528,25 +535,70 @@ def follow(repository: str, run_id: str, token: str, *, evidence=None) -> int:
     return 0
 
 
+def possession_gates():
+    try:
+        from tools import release_possession as gate
+    except ModuleNotFoundError:
+        import release_possession as gate
+    return gate
+
+
 def main(argv=None) -> int:
     # Argument and runtime errors are contained too; the workflow supplies the
-    # sole reviewed blocking switch and also covers interpreter/startup errors.
+    # custody wait's reviewed blocking switch (the possession gates' is
+    # compiled, and off) and also covers interpreter/startup errors.
     blocking = False
     try:
         parser = QuietParser()
-        parser.add_argument("command", choices=("report", "wait", "follow", "final-report"))
+        parser.add_argument("command", choices=("report", "wait", "follow", "final-report", "drain-cleanup", "gate-audit"))
         parser.add_argument("--incoming", default="")
         parser.add_argument("--blocking", choices=("true", "false"), default="false")
         parser.add_argument("--repository", default="")
         parser.add_argument("--run-id", default="")
         parser.add_argument("--token-stdin", action="store_true")
         parser.add_argument("--evidence-dir")
+        parser.add_argument("--summary")
+        parser.add_argument("--prior-evidence-dir")
+        parser.add_argument("--possession", action="store_true")
         parser.add_argument("--rollout-result", choices=("success", "failure", "cancelled", "skipped"))
         args = parser.parse_args(argv)
         evidence = Evidence(args.evidence_dir) if args.evidence_dir else None
         blocking = args.command == "wait" and args.blocking == "true"
+        possession = None
+        if args.command in ("drain-cleanup", "gate-audit"):
+            gate = possession_gates()
+            if not re.fullmatch(r"[0-9]+", args.run_id):
+                raise ValueError("explicit release identity required")
+            reporter = gate.Reporter(evidence, args.summary)
+            if args.command == "gate-audit":
+                token = sys.stdin.read(4097) if args.token_stdin else ""
+                if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository)
+                        or not token or len(token) > 4096 or not args.prior_evidence_dir):
+                    raise ValueError("explicit final audit arguments required")
+                job = parallel({"job": lambda: rollout_job(args.repository, args.run_id, token)}, API_SECONDS)["job"]
+                if not job or job.get("status") != "completed":
+                    reporter.save(dict(verdict="void", reasons=["final_actions_read_unavailable"]), "possession-audit")
+                else:
+                    gate.final_audit(job, args.prior_evidence_dir, reporter)
+                return 0
+            gate.cleanup("release:" + args.run_id, reporter, prior=args.prior_evidence_dir, phase="final")
+            return 0
+        if args.possession:
+            # The stage 1b boundaries never depend on the possession gates.
+            try:
+                gate = possession_gates()
+                if not re.fullmatch(r"[0-9]+", args.run_id):
+                    raise ValueError("explicit release identity required")
+                possession = gate.Observer(args.run_id, gate.Reporter(evidence, args.summary))
+            except Exception:
+                emit("warning", missing="possession gate setup")
         if args.command == "follow":
-            return follow(args.repository, args.run_id, sys.stdin.read(4097) if args.token_stdin else "", evidence=evidence)
+            kwargs = {"evidence": evidence}
+            if possession is not None:
+                kwargs["possession"] = possession
+            status = follow(args.repository, args.run_id, sys.stdin.read(4097) if args.token_stdin else "", **kwargs)
+            # The gates' verdicts become the observer's outcome here alone.
+            return status if possession is None else max(status, possession.status())
         if args.command == "final-report":
             if args.rollout_result is None:
                 raise ValueError("explicit rollout result required")

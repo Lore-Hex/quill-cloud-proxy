@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import re
 import sys
+import subprocess
+from unittest.mock import call, patch
 import unittest
 from pathlib import Path
 
@@ -382,6 +384,82 @@ class RescueTests(unittest.TestCase):
         github = FakeGitHub([run(12, 3, C, "completed", "failure"), run(11, 2, B, "queued"),
                              run(10, 1, A, "completed", "success")], jobs={12: {"rollout": "failure"}, 10: SKIPPED})
         self.assertTrue(decide(github, sha=B, run_id=11).proceed)
+
+
+class JobLogReadTests(unittest.TestCase):
+    def test_log_read_retries_then_returns_the_original_log(self):
+        responses = [subprocess.CompletedProcess([], 1, "", "HTTP 503: log archive unavailable"),
+                     subprocess.CompletedProcess([], 0, "train-yielded-to-run=12\n", "")]
+        with patch.object(train.subprocess, "run", side_effect=responses) as command, \
+                patch.object(train.time, "sleep") as sleep:
+            self.assertEqual(train.GitHub("example/repo").job_log(1), "train-yielded-to-run=12\n")
+        self.assertEqual(command.call_count, 2)
+        self.assertEqual(command.call_args_list[0], command.call_args_list[1])
+        self.assertEqual(command.call_args.kwargs["timeout"], 60)
+        sleep.assert_called_once_with(20)
+
+    def test_log_read_retries_process_errors(self):
+        responses = [subprocess.TimeoutExpired("gh", 60), OSError("unavailable"),
+                     subprocess.CompletedProcess([], 0, "complete log", "")]
+        with patch.object(train.subprocess, "run", side_effect=responses) as command, \
+                patch.object(train.time, "sleep") as sleep:
+            self.assertEqual(train.GitHub("example/repo").job_log(1), "complete log")
+        self.assertEqual(command.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(20), call(40)])
+
+    def test_final_log_failure_keeps_a_bounded_reason(self):
+        failed = subprocess.CompletedProcess([], 1, "", "HTTP 503: log archive unavailable. " * 50)
+        with patch.object(train.subprocess, "run", return_value=failed) as command, \
+                patch.object(train.time, "sleep") as sleep:
+            with self.assertRaises(train.Unknown) as caught:
+                train.GitHub("example/repo").job_log(1)
+        self.assertEqual(command.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(20), call(40)])
+        prefix = "log of job 1: gh exit 1: "
+        message = str(caught.exception)
+        self.assertTrue(message.startswith(prefix + "HTTP 503: log archive unavailable."))
+        self.assertEqual(len(message.removeprefix(prefix)), 240)
+        self.assertTrue(message.endswith("..."))
+
+    def test_final_log_failure_removes_credentials(self):
+        examples = [
+            ("Authorization: Bearer short-value", "short-value"),
+            ('{"Authorization": "Basic short-value"}', "short-value"),
+            ("proxy-authorization: Basic short-value", "short-value"),
+            ("Bearer short-value", "short-value"),
+            ("token short-value", "short-value"),
+            ('{"access_token": "short-value"}', "short-value"),
+            ("?token=short-value&next=1", "short-value"),
+            ("GH_TOKEN=short-value", "short-value"),
+            ("credential: 'short value'", "short value"),
+            ("gh" + "p_" + "a" * 36, "a" * 36),
+            ("github_" + "pat_" + "b" * 60, "b" * 60),
+            ("eyJ" + "a" * 8 + "." + "b" * 8 + "." + "c" * 8, "b" * 8),
+            ("a" * 36 + "." + "b" * 36 + "." + "c" * 36, "a" * 36),
+            # A redirected log download names a signed storage address.
+            ("Get \"https://logs.example.net/job/1?sv=2026&se=x&sig=ab%2Bcd%2Fef%3D\": EOF", "ab%2Bcd"),
+            ("Get https://logs.example.net/job/1?urlSignature=signedvalue123 failed", "signedvalue123"),
+        ]
+        for detail, secret in examples:
+            with self.subTest(detail=detail[:12]):
+                failed = subprocess.CompletedProcess([], 1, "", "HTTP 503\n" + detail + "\ntry later")
+                with patch.object(train.subprocess, "run", return_value=failed), \
+                        patch.object(train.time, "sleep"):
+                    with self.assertRaises(train.Unknown) as caught:
+                        train.GitHub("example/repo").job_log(1)
+                message = str(caught.exception)
+                self.assertIn("HTTP 503", message)
+                self.assertIn("[redacted]", message)
+                self.assertNotIn(secret, message)
+                self.assertNotIn("authorization", message.lower())
+                self.assertNotIn("\n", message)
+
+    def test_log_read_success_has_no_pause(self):
+        with patch.object(train.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "log", "")) as command, \
+                patch.object(train.time, "sleep") as sleep:
+            self.assertEqual(train.GitHub("example/repo").job_log(1), "log")
+        command.assert_called_once()
+        sleep.assert_not_called()
 
 
 def glob_regex(pattern):
