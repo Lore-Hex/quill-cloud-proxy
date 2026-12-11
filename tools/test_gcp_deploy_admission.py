@@ -20,6 +20,8 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
 COORDINATOR_PIN = REPO_ROOT / "tools" / "cloud-rollout-source.json"
@@ -70,11 +72,23 @@ def _setting(job: str, pattern: str) -> int:
 
 class GcpDeployAdmissionTests(unittest.TestCase):
 
+    def test_all_custody_steps_precede_reservation(self) -> None:
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["admit-cloud"]["steps"]
+        reservation = next(i for i, s in enumerate(steps)
+                           if s.get("name") == "Reserve GCP across both repositories")
+        checks = [i for i, s in enumerate(steps)
+                  if "before reserving or draining GCP" in s.get("name", "")]
+        custody = [i for i, s in enumerate(steps) if "custody" in json.dumps(s).lower()]
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(len(custody), 2)
+        self.assertTrue(all(max(checks) < i < reservation for i in custody))
+        self.assertEqual(reservation, len(steps) - 1)
+
 
     def test_the_admission_wait_is_the_pinned_coordinators_cap(self) -> None:
         job = _admit_cloud_job()
         wait = _setting(job, r'TR_DEPLOY_WAIT_SECONDS: "(\d+)"')
-        timeout_minutes = _setting(job, r"timeout-minutes: (\d+)")
+        timeout_minutes = _setting(job, r"\n    timeout-minutes: (\d+)")
         ttl = _setting(job, r'TR_DEPLOY_MUTEX_TTL_SECONDS: "(\d+)"')
         assert wait == PINNED_COORDINATOR_CAP_SECONDS
         assert timeout_minutes * 60 > wait
@@ -95,12 +109,16 @@ class GcpDeployAdmissionTests(unittest.TestCase):
         """
         job = _admit_cloud_job()
         wait = _setting(job, r'TR_DEPLOY_WAIT_SECONDS: "(\d+)"')
-        timeout_minutes = _setting(job, r"timeout-minutes: (\d+)")
+        timeout_minutes = _setting(job, r"\n    timeout-minutes: (\d+)")
         # Before the wait starts, the bootstrap fetches the coordinator, and the
         # coordinator checks the journal bucket with one command.
         bootstrap_fetch = _setting(BOOTSTRAP.read_text(), r"timeout=(\d+)")
         before_the_wait = RUNNER_SETUP_SECONDS + bootstrap_fetch + PINNED_JOURNAL_COMMAND_SECONDS
         assert PINNED_ADMISSION_ATTEMPT_SECONDS == 685
+        # Custody setup and its bounded list wait run before reservation.
+        custody_steps = sum(int(n) for n in re.findall(r"\n        timeout-minutes: (\d+)", job)) * 60
+        assert custody_steps == 7 * 60
+        before_the_wait += custody_steps
         assert timeout_minutes * 60 >= before_the_wait + wait + PINNED_ADMISSION_ATTEMPT_SECONDS
         assert timeout_minutes <= GITHUB_DEFAULT_JOB_TIMEOUT_MINUTES
 
