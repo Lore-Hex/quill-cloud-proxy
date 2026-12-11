@@ -586,7 +586,9 @@ class Driver:
             if batch_id in state.by_batch or batch_id in state.foreign:  # as of this entry, not of the pass
                 continue
             job = candidates.get(batch_id)
-            if job is not None:  # the create's own answer named this batch
+            # The create's own answer named this batch, and no batch earlier in this pass was found to be
+            # the create's: otherwise this one is a second batch for it, which the general path names.
+            if job is not None and job.batch_id is None:
                 status, verdict, _ = self.read(batch_id, self.expectation(job, batch_id))
                 if status == 200 and verdict is not None and verdict["refusal"] != "incomplete_stream":
                     self._named(job, batch_id, "control_plane_receipt_and_answer", verdict)
