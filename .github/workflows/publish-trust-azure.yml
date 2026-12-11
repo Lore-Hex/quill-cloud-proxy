@@ -118,13 +118,14 @@ jobs:
       - name: Verify each new regional measurement against the signed rollout build
         run: python3 tools/azure_build_witness.py verify
       - name: Sign the Azure Confidential Containers record
+        timeout-minutes: 14
         env:
           COSIGN_YES: "true"
         run: |
           set -euo pipefail
           for f in trust-page/trust/azure-release.json trust-page/trust/hostdata-azure.txt trust-page/trust/accepted-hostdata-azure.txt; do
             test -f "$f" || { echo "missing $f" >&2; exit 1; }
-            cosign sign-blob --bundle "$f.bundle" "$f"
+            bash tools/cosign-sign-blob-retry.sh --bundle "$f.bundle" "$f"
           done
           # trust-page/ carries a byte-identical copy of each record, as it does
           # for GCP. A record names its bundle relative to itself, so each copy

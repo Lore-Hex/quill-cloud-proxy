@@ -37,7 +37,7 @@ PLANES = ("gcp", "aws", "azure")
 def _signed_files(plane: str) -> set[str]:
     """Files the per-plane workflow signs.
 
-    Parsed from the step that actually runs `cosign sign-blob`, not by regexing
+    Parsed from the step that calls `cosign-sign-blob-retry.sh`, not by regexing
     the file. The workflow contains two identical-looking loops — one signs, one
     verifies — and an earlier version of this helper matched whichever came
     first, so removing a file from the SIGNING loop left the test green because
@@ -50,7 +50,7 @@ def _signed_files(plane: str) -> set[str]:
     scripts = [
         step["run"]
         for step in document["jobs"]["sign"]["steps"]
-        if isinstance(step, dict) and "cosign sign-blob" in str(step.get("run", ""))
+        if isinstance(step, dict) and "cosign-sign-blob-retry.sh" in str(step.get("run", ""))
     ]
     if not scripts:
         raise AssertionError(f"publish-trust-{plane}.yml no longer signs anything")
@@ -124,6 +124,7 @@ class SigningIdentityMatchesDocumentation(unittest.TestCase):
         # signs as well, its signature is the one that reaches the published
         # surface and every documented per-plane identity becomes wrong.
         text = (WORKFLOWS / "publish-trust-page.yml").read_text()
+        self.assertNotIn("cosign-sign-blob-retry.sh", text)
         self.assertNotIn(
             "cosign sign-blob",
             text,

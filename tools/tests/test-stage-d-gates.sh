@@ -316,9 +316,9 @@ grep -Fq 'select(.key == "tee-env-QUILL_USAGE_HEARTBEAT")' tools/verify-region-b
 grep -Fq 'needs: [build-and-release, rollout]' .github/workflows/deploy-enclave-gcp.yml
 grep -Fq -- '--kind final' .github/workflows/deploy-enclave-gcp.yml
 grep -Fq 'trust-page/gcp/stage-d-accepted.json; do' .github/workflows/publish-trust-gcp.yml
-grep -Fq "cosign sign-blob --bundle \"\$f.bundle\" \"\$f\"" .github/workflows/publish-trust-gcp.yml
+grep -Fq "bash tools/cosign-sign-blob-retry.sh --bundle \"\$f.bundle\" \"\$f\"" .github/workflows/publish-trust-gcp.yml
 stage_d_sign_block="$(grep -A5 -F "if [ \"\$f\" = \"\$stage_d_policy\" ]; then" .github/workflows/publish-trust-gcp.yml)"
-grep -Fq "cosign sign-blob --new-bundle-format --bundle \"\$f.bundle\" \"\$f\"" <<<"${stage_d_sign_block}"
+grep -Fq "bash tools/cosign-sign-blob-retry.sh --new-bundle-format --bundle \"\$f.bundle\" \"\$f\"" <<<"${stage_d_sign_block}"
 grep -Fq 'cosign verify-blob --new-bundle-format' .github/workflows/publish-trust-gcp.yml
 # The deploy path verifies each Stage D policy it fetches only through the
 # publishers' checker, which verifies that path's bundle as a protobuf bundle.
