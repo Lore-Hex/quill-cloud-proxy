@@ -270,7 +270,7 @@ jobs:
   dubai:
     needs: [preflight, admit-cloud]
     runs-on: ubuntu-latest
-    # Drain 6, deploy about 45, trust PR 75 + signer 25 + public 30, narrow,
+    # Drain 6, deploy about 45, trust PR 75 + signer 35 + public 30, narrow,
     # audit and enable 15.
     timeout-minutes: 240
     environment: azure-gateway-rollout
@@ -415,7 +415,7 @@ jobs:
   sydney:
     needs: [preflight, admit-cloud, dubai]
     runs-on: ubuntu-latest
-    # Drain 6, deploy about 45, trust PR 75 + signer 25 + public 30, narrow,
+    # Drain 6, deploy about 45, trust PR 75 + signer 35 + public 30, narrow,
     # audit and enable 15.
     timeout-minutes: 240
     environment: azure-gateway-rollout

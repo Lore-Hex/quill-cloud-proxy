@@ -146,7 +146,11 @@ autoscalers").
   same bijection as a serving one);
 - adds the region to `region_mig()` in `tools/cleanup-enclave-rollout-drains.sh`,
   to the `region` options of `.github/workflows/relieve-mig-stockout.yml`, and
-  to the usage text of `tools/dx/enclave-logs.sh`.
+  to the usage text of `tools/dx/enclave-logs.sh`;
+- adds the roll step and its region to `ACTIONS` in `tools/release_possession.py`.
+  The possession gate reads both inventories, and
+  `tools/test_release_possession.py` requires an action for every region either
+  file lists.
 
 `python3 tools/test_rollout_safety.py` cross-checks those lists against both
 inventories. The commit deploys the gateway and rebuilds the scheduled

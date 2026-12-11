@@ -345,6 +345,7 @@ jobs:
           python3 -m unittest tools.test_azure_build_witness
           python3 -m unittest tools.test_verify_release_oci tools.test_stage_qualified_oci
           python3 -m unittest tools.test_sealing_key_check
+          python3 -m unittest tools.test_shadow_facts
           python3 tools/test_go_toolchain_pins.py
           python3 tools/test_secret_scan_workflow.py
           python3 tools/test_nitro_root_pin.py

@@ -113,7 +113,8 @@ func configureSealedStorage(service *batch.Service, mgr *manager.Manager) error 
 	keys := sealedStorageKeys("dark", mgr)
 	// The storage switch reaches the service here and nowhere else: it decides
 	// what a new job gets ("off": today's format; "shadow": today's format
-	// and its side fields).
+	// and its side fields). The process's shadow facts are handed over with
+	// it; the service tells their observer anything only in shadow.
 	return service.ConfigureHeldStorage(batch.HeldRuntime{Mode: sealedStorageMode, Keys: keys, Clocks: batch.HeldClocks{
 		Running: batch.RunningClock,
 		Custody: func() time.Time {
@@ -122,5 +123,5 @@ func configureSealedStorage(service *batch.Service, mgr *manager.Manager) error 
 			}
 			return time.Now()
 		},
-	}, AskPeers: mgr.AskPeers, Ready: func() bool { return mgr.Keyring() != nil }})
+	}, AskPeers: mgr.AskPeers, Ready: func() bool { return mgr.Keyring() != nil }, Shadow: batch.ShadowFactsObserver(&sealedShadowFacts)})
 }
