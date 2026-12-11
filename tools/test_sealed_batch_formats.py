@@ -585,6 +585,30 @@ class JsonObjectTests(unittest.TestCase):
                               ("index_overflowing_to_infinity", "1e400")):
             raw = b64([c for c in cases if c["variant"] == variant][0]["plaintext_b64"])
             self.assertIn(b'"index":' + case.encode() + b",", raw)
+        # An escape of a lone surrogate reads as U+FFFD and counts as its 3 bytes; a pair
+        # of escapes is the one character it makes.
+        replacement, backslash = chr(0xFFFD), b"\x5c"
+        plaintexts = {c["variant"]: b64(c["plaintext_b64"]) for c in cases}
+        for variant, escapes, message in (
+                ("message_with_a_lone_surrogate", b"ud800", "a" + replacement + "b"),
+                ("message_with_a_lone_low_surrogate", b"udc00", "a" + replacement + "b"),
+                ("message_with_surrogates_in_the_wrong_order", b"udc00" + backslash + b"ud800",
+                 "a" + replacement * 2 + "b"),
+                ("message_with_a_surrogate_pair", b"ud83d" + backslash + b"ude00", "a" + chr(0x1F600) + "b")):
+            self.assertIn(b'"message":"a' + backslash + escapes + b'b"', plaintexts[variant], variant)
+            self.assertEqual(by_name[variant]["message"], message, variant)
+        for variant, shown, first in (("message_of_4096_bytes_with_a_replacement", True, replacement),
+                                      ("message_of_4097_bytes_with_a_replacement", False, replacement),
+                                      ("message_of_4096_bytes_with_a_surrogate_pair", True, chr(0x1F600))):
+            self.assertEqual(by_name[variant]["shown"], shown, variant)
+            message = json.loads(plaintexts[variant])["message"]
+            self.assertEqual(len(sbf._lone_surrogates_replaced(message).encode()), 4097 - shown, variant)
+            self.assertEqual(sbf._lone_surrogates_replaced(message)[0], first, variant)
+            if shown:
+                self.assertEqual(by_name[variant]["message"], sbf._lone_surrogates_replaced(message))
+        # The writer replaces a lone surrogate the same way.
+        written = sbf.encode_detail_plaintext(0, "x", "a" + chr(0xD800) + "b")
+        self.assertEqual(sbf.parse_detail_plaintext(written, count=1).message, "a" + replacement + "b")
 
     def test_detail_plaintext_writer_cuts_to_fit(self) -> None:
         # Where the cut falls is not fixed; that it falls at a character boundary, to at
@@ -647,13 +671,55 @@ class JsonObjectTests(unittest.TestCase):
                      [{"run": "1-1", "items": "0-3"}]):
             with self.subTest(kept=kept), self.assertRaises(sbf.FormatError):
                 sbf.kept_runs_by_index(kept, 3)
-        # A run is <generation>-<n>: digits only, no leading zeros, n at least 1.
-        for run in ("0-1", "9-1", "10-1", "1801101300000001-12", "123456789012345678901234-1"):
+        # A run is <generation>-<n>: digits only, no leading zeros, n at least 1, each
+        # part at most 19 digits (the gateway writes both as int64).
+        largest = str(2**63 - 1)
+        for run in ("0-1", "9-1", "10-1", "1801101300000001-12", f"{largest}-{largest}", "9" * 19 + "-" + "9" * 19):
             self.assertEqual(sbf._check_run(run, allow_empty=False), run)
-        for run in ("1-0", "01-1", "1-01", "1", "-1", "1-", "1-1-1", "a-1", "1_1", " 1-1", ""):
+        for run in ("1-0", "01-1", "1-01", "1", "-1", "1-", "1-1-1", "a-1", "1_1", " 1-1", "",
+                    "123456789012345678901234-1", "1" + "0" * 19 + "-1", "1-1" + "0" * 19):
             with self.subTest(run=run), self.assertRaises(sbf.FormatError):
                 sbf._check_run(run, allow_empty=False)
         self.assertEqual(sbf._check_run("", allow_empty=True), "")
+
+    def test_run_names(self) -> None:
+        document = vectors("answers.json")
+        cases = document["run_names"]
+        by_name = {case["variant"]: case for case in cases}
+        self.assertEqual(len(by_name), len(cases))
+        # At the bound: 19 digits a part are read, 20 are not, whatever the value.
+        for variant, accepted in (("parts_at_the_largest_int64", True), ("generation_of_19_digits_above_int64", True),
+                                  ("n_of_19_digits_above_int64", True), ("generation_of_20_digits", False),
+                                  ("n_of_20_digits", False), ("empty", False)):
+            self.assertEqual(by_name[variant]["expect"]["accepted"], accepted, variant)
+        self.assertEqual(by_name["parts_at_the_largest_int64"]["run"], "9223372036854775807-9223372036854775807")
+        for variant in ("generation_of_20_digits", "n_of_20_digits"):
+            self.assertEqual(max(len(part) for part in by_name[variant]["run"].split("-")), 20)
+        pool = [c for c in document["cases"] if c["kind"] == "pool"][0]
+        stored = pool["answers"][0]["stored_json"].encode()
+        summary = pool["summary"]["json"].encode()
+        first_run = pool["answers"][0]["run"]
+        self.assertIn(b'"run":"' + first_run.encode() + b'"', summary)
+        for case in cases:
+            run, accepted = case["run"], case["expect"]["accepted"]
+            with self.subTest(variant=case["variant"]):
+                self.assertEqual(self._accepts(lambda: sbf._check_run(run, allow_empty=False)), accepted)
+                self.assertEqual(self._accepts(lambda: sbf.answer_object_name(pool["batch_id"], 0, run)), accepted)
+                # The same name in an answer's `run` and in a kept entry's `run`.
+                in_answer = stored.replace(b'"run":"' + first_run.encode() + b'"', b'"run":"' + run.encode() + b'"', 1)
+                self.assertNotEqual(in_answer == stored, run != first_run)
+                if run:
+                    self.assertEqual(self._accepts(lambda: sbf.parse_stored_answer(in_answer)), accepted)
+                in_kept = summary.replace(b'"run":"' + first_run.encode() + b'"', b'"run":"' + run.encode() + b'"', 1)
+                self.assertEqual(self._accepts(lambda: sbf.parse_final_summary(in_kept)), accepted)
+
+    @staticmethod
+    def _accepts(read) -> bool:
+        try:
+            read()
+        except sbf.FormatError:
+            return False
+        return True
 
     def test_object_names(self) -> None:
         managed, pool = "batch_" + "a" * 32, "batch_pool_" + "b" * 32
@@ -795,14 +861,16 @@ class CreateTests(unittest.TestCase):
 
 # What the client's checks make of each variant of answers.json, fixed here and not
 # read from the vectors or the module: the number of the check that refuses it.
-# Only "valid" is accepted (step 3, "What the client checks").
+# Only "valid" is accepted, in any order of its answers (step 3, "What the client checks").
 EXPECTED_CHECK = {
     "valid": None,
+    "answers_in_another_order": None,
     "summary_signed_by_another_key": 1,
     "summary_changed_after_signing": 1,
     "summary_of_another_batch": 1,
     "summary_of_another_epoch": 1,
     "summary_with_another_count": 1,
+    "summary_with_kept_that_does_not_fit": 1,
     "shortened_set": 2,
     "answer_repeated": 2,
     "answer_of_another_batch": 3,
@@ -855,8 +923,15 @@ class ClientCheckTests(unittest.TestCase):
                     self.assertEqual(caught.exception.check, want)
                     self.assertEqual(caught.exception.reason, check["expect"]["reason"])
                     self.assertEqual(caught.exception.index, check["expect"].get("index"))
+            # The set, not the order; and a kept that does not fit the job is check 1's.
+            by_variant = {check["variant"]: check for check in case["client_checks"]}
+            valid, moved = by_variant["valid"]["answers"], by_variant["answers_in_another_order"]["answers"]
+            self.assertEqual(sorted(moved), sorted(valid))
+            self.assertNotEqual(moved, valid)
+            self.assertEqual(by_variant["summary_with_kept_that_does_not_fit"]["expect"]["reason"],
+                             "summary_kept" if case["kind"] == "pool" else "summary_spelling")
 
-    def test_decoys_never_carry_a_real_answer(self) -> None:
+    def test_decoys_never_carry_the_answer_they_stand_in_for(self) -> None:
         # A client that took a decoy for the answer it stands in for would open other
         # bytes than the real ones, wherever the decoy opens.
         siblings = {c["name"]: c["another_batch"] for c in vectors("receipt-refusal-detail.json")["cases"]}

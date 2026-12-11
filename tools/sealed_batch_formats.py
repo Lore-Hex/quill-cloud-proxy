@@ -227,8 +227,9 @@ _HEX_RE = {n: re.compile(r"\A[0-9a-f]{%d}\Z" % n, re.ASCII) for n in (32, 64)}
 _BATCH_ID_RE = re.compile(r"\Abatch_(?:pool_)?[0-9a-f]{32}\Z", re.ASCII)
 _RULE_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z", re.ASCII)
 # A Pool run is "<generation of the write that took the job>-<n>"
-# (docs/design/batch-api.md): digits only, no leading zeros, n at least 1.
-_RUN_RE = re.compile(r"\A(?:0|[1-9][0-9]*)-[1-9][0-9]*\Z", re.ASCII)
+# (docs/design/batch-api.md): digits only, no leading zeros, n at least 1, and
+# each part at most 19 digits (the gateway writes both as int64).
+_RUN_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,18})-[1-9][0-9]{0,18}\Z", re.ASCII)
 _ITEMS_PART_RE = re.compile(r"\A(0|[1-9][0-9]{0,15})(?:-(0|[1-9][0-9]{0,15}))?\Z", re.ASCII)
 
 
@@ -1774,6 +1775,15 @@ def _cut_utf8(message: str, limit: int) -> str:
     return message.encode("utf-8")[:limit].decode("utf-8", "ignore")
 
 
+def _lone_surrogates_replaced(text: str) -> str:
+    """`text` with each lone surrogate (U+D800 to U+DFFF, which a JSON escape can give
+    but UTF-8 cannot carry) replaced by U+FFFD, as Go's JSON parser reads such an
+    escape. JavaScript's JSON.parse keeps the lone surrogate; writing the string as
+    UTF-8, or toWellFormed(), makes it U+FFFD. A pair of escapes that makes one
+    character is not a surrogate here: the JSON parser has already joined it."""
+    return "".join(chr(0xFFFD) if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
 def encode_detail_plaintext(index: int, rule: str, message: str) -> bytes:
     """The detail's plaintext, its `message` cut to fit 4096 bytes and the whole to 8 KiB."""
     if type(index) is not int or not 0 <= index < MAX_REQUESTS:
@@ -1782,7 +1792,7 @@ def encode_detail_plaintext(index: int, rule: str, message: str) -> bytes:
         raise FormatError("invalid_value", "rule")
     if not isinstance(message, str):
         raise FormatError("invalid_value", "message")
-    message = _cut_utf8(message, MAX_DETAIL_MESSAGE_BYTES)
+    message = _cut_utf8(_lone_surrogates_replaced(message), MAX_DETAIL_MESSAGE_BYTES)
     while True:
         raw = json.dumps({"index": index, "rule": rule, "message": message},
                          separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -1817,7 +1827,8 @@ def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
     Member names are compared exactly (after JSON's escapes are read); of a member
     given twice, the last counts; any other member is ignored. `index` is a number
     whose binary64 value is a whole number from 0 to count - 1; `rule` is 1 to 64 of
-    the characters a-z, 0-9 and _; `message` is a string of at most 4096 bytes in UTF-8.
+    the characters a-z, 0-9 and _; `message` is a string of at most 4096 bytes in UTF-8,
+    in which an escape of a lone surrogate reads as U+FFFD and counts as its 3 bytes.
     A detail that lacks one of the three or has one of another type is refused.
     """
     raw = _require_bytes(raw, "detail plaintext")
@@ -1841,10 +1852,8 @@ def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
         raise FormatError("invalid_value", "detail rule")
     if not isinstance(message, str):
         raise FormatError("invalid_value", "detail message")
-    try:
-        size = len(message.encode("utf-8"))
-    except UnicodeEncodeError:
-        raise FormatError("invalid_value", "detail message is not UTF-8") from None
+    message = _lone_surrogates_replaced(message)
+    size = len(message.encode("utf-8"))
     if size > MAX_DETAIL_MESSAGE_BYTES:
         raise FormatError("invalid_value", "detail message is longer than 4096 bytes")
     return DetailPlaintext(index, rule, message)
@@ -2664,6 +2673,16 @@ def _vector_bytes(name: str, size: int) -> bytes:
 
 _EPOCH_SPECS = (("epoch", 1801000000), ("other-epoch", 1801086400))
 _CALLERS = ("vector-caller-one-0001", "vector-caller-two-0002")
+def _kept_of(runs: Sequence[str]) -> list[dict]:
+    """`kept` for a Pool job whose index i counts the answer of runs[i], in the record's
+    order: by the first index each entry names."""
+    by_run: dict[str, list[int]] = {}
+    for index, run in enumerate(runs):
+        by_run.setdefault(run, []).append(index)
+    return [{"run": run, "items": _format_kept_items(indexes)}
+            for run, indexes in sorted(by_run.items(), key=lambda item: min(item[1]))]
+
+
 _RUN_A = "1801101300000001-1"
 _RUN_B = "1801101900000002-2"
 
@@ -2706,11 +2725,13 @@ _CASES = (
 # checks").
 _CLIENT_CHECK_OF_VARIANT = {
     "valid": None,
+    "answers_in_another_order": None,
     "summary_signed_by_another_key": 1,
     "summary_changed_after_signing": 1,
     "summary_of_another_batch": 1,
     "summary_of_another_epoch": 1,
     "summary_with_another_count": 1,
+    "summary_with_kept_that_does_not_fit": 1,
     "shortened_set": 2,
     "answer_repeated": 2,
     "answer_of_another_batch": 3,
@@ -2906,12 +2927,7 @@ class _Material:
             end_bound = case.created_at + _lifetime_seconds(case.pool["finish_within"]) + 3600 + 86400
             finalized_at, ended_at = end_bound + 120, end_bound
             status = "expired" if case.pool["finish_within"] == "instant" else "completed"
-            by_run: dict[str, list[int]] = {}
-            for index, run in enumerate(self.runs()):
-                by_run.setdefault(run, []).append(index)
-            # The record's order: by the first index each entry names.
-            kept = [{"run": run, "items": _format_kept_items(indexes)}
-                    for run, indexes in sorted(by_run.items(), key=lambda item: min(item[1]))]
+            kept = _kept_of(self.runs())
         else:
             finalized_at = ended_at = case.created_at + 1800
             status, kept = "completed", None
@@ -3200,10 +3216,16 @@ def _batch_doc(sealed: SealedCreate) -> dict:
             "header_hash_hex": sealed.header_hash.hex()}
 
 
+def _escape_of(*code_units: int) -> bytes:
+    """JSON's escapes of UTF-16 code units, as they stand in a JSON string."""
+    return b"".join(b"\x5cu%04x" % unit for unit in code_units)
+
+
 def _detail_plaintext_cases() -> list[dict]:
     """The plaintext of a validation error's detail as a JSON parser reads it (count 3)."""
     count = 3
     out = []
+    in_message = b'{"index":1,"rule":"x","message":"'
     for variant, raw in (
         ("valid", b'{"index":1,"rule":"duplicate_custom_id","message":"m"}'),
         ("members_in_another_order", b'{"message":"m","rule":"duplicate_custom_id","index":1}'),
@@ -3242,6 +3264,18 @@ def _detail_plaintext_cases() -> list[dict]:
          + b'"}'),
         ("message_of_4097_bytes", '{"index":1,"rule":"x","message":"'.encode() + "é".encode() * 2048
          + b'm"}'),
+        # An escape of a lone surrogate reads as U+FFFD (3 bytes in UTF-8); a pair of
+        # escapes that makes one character is that character.
+        ("message_with_a_lone_surrogate", in_message + b"a" + _escape_of(0xD800) + b'b"}'),
+        ("message_with_a_lone_low_surrogate", in_message + b"a" + _escape_of(0xDC00) + b'b"}'),
+        ("message_with_surrogates_in_the_wrong_order", in_message + b"a" + _escape_of(0xDC00, 0xD800) + b'b"}'),
+        ("message_with_a_surrogate_pair", in_message + b"a" + _escape_of(0xD83D, 0xDE00) + b'b"}'),
+        ("message_of_4096_bytes_with_a_replacement", in_message + _escape_of(0xD800) + "é".encode() * 2046
+         + b'm"}'),
+        ("message_of_4097_bytes_with_a_replacement", in_message + _escape_of(0xD800) + "é".encode() * 2046
+         + b'mm"}'),
+        ("message_of_4096_bytes_with_a_surrogate_pair", in_message + _escape_of(0xD83D, 0xDE00)
+         + "é".encode() * 2046 + b'"}'),
         ("message_null", b'{"index":1,"rule":"x","message":null}'),
         ("not_an_object", b'[1,"x","m"]'),
         ("not_utf8", b'{"index":1,"rule":"x","message":"\xff"}'),
@@ -3259,7 +3293,10 @@ def _detail_plaintext_cases() -> list[dict]:
                  "index_with_an_exponent", "index_with_a_fraction_and_an_exponent", "index_negative_zero",
                  "index_whose_binary64_value_is_whole", "index_rounding_up_to_a_whole_number",
                  "index_underflowing_to_zero", "member_given_twice_the_last_counts", "name_with_an_escape",
-                 "other_members_ignored", "rule_of_64_characters", "message_of_4096_bytes"}:
+                 "other_members_ignored", "rule_of_64_characters", "message_of_4096_bytes",
+                 "message_with_a_lone_surrogate", "message_with_a_lone_low_surrogate",
+                 "message_with_surrogates_in_the_wrong_order", "message_with_a_surrogate_pair",
+                 "message_of_4096_bytes_with_a_replacement", "message_of_4096_bytes_with_a_surrogate_pair"}:
         raise AssertionError(f"detail plaintexts shown: {sorted(shown)}")
     return out
 
@@ -3462,7 +3499,8 @@ def _detail_vectors(material: _Material) -> dict:
 def _client_case(material: _Material, variant: str, summaries: Mapping[str, bytes],
                  answers: Mapping[str, bytes], summary_name: str, answer_names: Sequence[str]) -> dict:
     """One set of answers.json's client_checks, with what the client's checks make of it. Only
-    the variant "valid" may be accepted, and each other is refused by the check it is made for."""
+    the variants "valid" and "answers_in_another_order" may be accepted, and each other is
+    refused by the check it is made for."""
     sealed = material.sealed
     want = _CLIENT_CHECK_OF_VARIANT[variant]
     try:
@@ -3484,6 +3522,22 @@ def _client_case(material: _Material, variant: str, summaries: Mapping[str, byte
     return {"variant": variant, "summary": summary_name, "answers": list(answer_names), "expect": expect}
 
 
+def _summary_with_kept_that_does_not_fit(material: _Material, sealed: SealedCreate) -> bytes:
+    """A summary that the epoch signed whose `kept` does not fit the job: for a Pool job
+    one that leaves the last index out, for a managed job one that is there at all."""
+    if material.pool:
+        return material.summary(sealed, kept=_kept_of(material.runs()[:-1]))
+    unsigned = summary_unsigned_bytes(material.summary(sealed))
+    kept_json = '"kept":[{"run":"%s","items":"0-%d"}]' % (_RUN_A, material.case.count - 1)
+    unsigned = unsigned[:-1] + b"," + kept_json.encode("ascii") + b"}"
+    sig = ed25519_sign(material.signing_seed, canonical(LABEL_FINAL, field_text(sealed.batch_id),
+                                                          _sha256(unsigned)))
+    summary = unsigned[:-1] + _SIG_FIELD + b'"' + _b64e(sig).encode("ascii") + b'"}'
+    if summary_unsigned_bytes(summary) != unsigned:
+        raise AssertionError("summary with kept")
+    return summary
+
+
 def _signed_with_run(material: _Material, index: int, run: str) -> SealedAnswer:
     """An answer of a managed job that the epoch signed as if it had a run."""
     sealed, case = material.sealed, material.case
@@ -3496,6 +3550,41 @@ def _signed_with_run(material: _Material, index: int, run: str) -> SealedAnswer:
     message = canonical(LABEL_ANSWER_SIG, field_text(sealed.batch_id), sealed.header_hash, field_u64(index),
                         field_u64(case.count), field_text(run), _sha256(enc), _sha256(ciphertext))
     return SealedAnswer(index, run, enc, ciphertext, ed25519_sign(material.signing_seed, message))
+
+
+def _run_name_cases() -> list[dict]:
+    """A Pool run's name as a reader judges it, at the bound of 19 digits a part."""
+    int64_max = str(2**63 - 1)
+    out = []
+    for variant, run in (
+        ("smallest", "0-1"),
+        ("generation_of_16_digits", "1801101300000001-12"),
+        ("parts_at_the_largest_int64", f"{int64_max}-{int64_max}"),
+        ("generation_of_19_digits_above_int64", "9" * 19 + "-1"),
+        ("n_of_19_digits_above_int64", "1-" + "9" * 19),
+        ("generation_of_20_digits", "1" + "0" * 19 + "-1"),
+        ("n_of_20_digits", "1-1" + "0" * 19),
+        ("generation_with_a_leading_zero", "01-1"),
+        ("n_with_a_leading_zero", "1-01"),
+        ("n_zero", "1-0"),
+        ("generation_only", "1"),
+        ("three_parts", "1-1-1"),
+        ("not_digits", "a-1"),
+        ("sign", "+1-1"),
+        ("empty", ""),
+    ):
+        try:
+            _check_run(run, allow_empty=False)
+        except FormatError:
+            accepted = False
+        else:
+            accepted = True
+        out.append({"variant": variant, "run": run, "expect": {"accepted": accepted}})
+    accepted_variants = {entry["variant"] for entry in out if entry["expect"]["accepted"]}
+    if accepted_variants != {"smallest", "generation_of_16_digits", "parts_at_the_largest_int64",
+                             "generation_of_19_digits_above_int64", "n_of_19_digits_above_int64"}:
+        raise AssertionError(f"run names accepted: {sorted(accepted_variants)}")
+    return out
 
 
 def _answers_set(materials: Sequence[_Material]) -> dict:
@@ -3537,6 +3626,7 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
             "summary-of-another-batch": material.summary(sibling),
             "summary-of-another-epoch": material.summary(sealed, epoch=material.other_epoch_id),
             "summary-with-another-count": material.summary(sealed, count=case.count + 1),
+            "summary-with-kept-that-does-not-fit": _summary_with_kept_that_does_not_fit(material, sealed),
         }
         moved = answers[1]
         changed = parse_returned_answer(answers[1].returned())
@@ -3572,11 +3662,13 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
         checks = [_client_case(material, variant, summaries, table, summary_name, answer_names)
                   for variant, summary_name, answer_names in (
                       ("valid", "summary", names),
+                      ("answers_in_another_order", "summary", names[::-1]),
                       ("summary_signed_by_another_key", "summary-signed-by-another-key", names),
                       ("summary_changed_after_signing", "summary-changed-after-signing", names),
                       ("summary_of_another_batch", "summary-of-another-batch", names),
                       ("summary_of_another_epoch", "summary-of-another-epoch", names),
                       ("summary_with_another_count", "summary-with-another-count", names),
+                      ("summary_with_kept_that_does_not_fit", "summary-with-kept-that-does-not-fit", names),
                       ("shortened_set", "summary", names[:-1]),
                       ("answer_repeated", "summary", names + names[:1]),
                       ("answer_of_another_batch", "summary", replaced(1, "answer-1-of-another-batch")),
@@ -3622,9 +3714,18 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                   "client checks\" with nothing but the case's header, enc, epoch, result key and signing key: "
                   "`summary` names \"summary\" (summary.json) or an entry of extra_summaries, and `answers` "
                   "lists, in the order returned, \"answer-<i>\" (answers[i].returned_json) or entries of "
-                  "extra_answers, whose plaintexts are never those of the real answers. Only the variant "
-                  "\"valid\" is accepted; each other breaks one rule and `check` is the rule's number (1 to 4)."),
+                  "extra_answers. An entry of extra_answers never carries the plaintext of the answer it "
+                  "stands in for: answer-1-moved-to-index-0 carries answer 1's at index 0, and each other "
+                  "carries a plaintext of its own or does not open. The variants \"valid\" and "
+                  "\"answers_in_another_order\" are accepted (the client checks the set of answers, not "
+                  "their order); each other breaks one rule and `check` is the rule's number (1 to 4). "
+                  "A summary's `kept` that does not fit the job (a Pool job's that leaves an index out, or "
+                  "one in a managed job's summary) breaks check 1. run_names: a Pool "
+                  "run's name, \"<generation>-<n>\", as a reader judges it wherever it stands (an answer's "
+                  "`run`, a kept entry's `run`, an answer's object name): digits only, no leading zeros, n at "
+                  "least 1, each part at most 19 digits; a managed job's run is the empty text."),
         "cases": cases,
+        "run_names": _run_name_cases(),
     }
 
 
