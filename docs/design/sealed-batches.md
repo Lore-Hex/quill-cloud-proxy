@@ -2163,6 +2163,18 @@ artifact of a job created in `shadow` carries the field, real or a note.
 A field that is simply missing was dropped by an image without this code,
 or removed.
 
+`no_manifest` also stands for a manifest the instance could not read: the
+read failed, or did not answer within five seconds, the bound on every
+`shadow` storage call at create and at load. The job keeps its epoch, and
+its later writes carry real fields again once a read of the manifest
+succeeds. While a release turns `shadow` on, images that still write as
+today (at `off`, or older) rewrite jobs created in `shadow`: their
+rewrites drop the field (`side_missing`), and their copy of a finished
+Pool record keeps the field made for the active name (`side_failed`).
+Those are production facts of that window. The qualifying load run
+follows an earlier release in `shadow` and does not meet them
+(`sealed-batches-rollout.md`, 2b).
+
 A job created before `shadow`, or by an image at `off`, has no field
 anywhere and no manifest. The checks tell a `shadow` job by its record's
 field, real or a note, or else by its `manifest.enc`. They pass a job with
@@ -2193,7 +2205,7 @@ line:
 | `side_missing` | a record or artifact of a `shadow` job with no field at all |
 | `side_failed` | a field is there and does not check: a defect, or an object that was changed. A field whose `schema` this image does not know is counted apart and not checked |
 | `self_stopped` | an operation on a `shadow` job while the keyring held the epoch and the instance had no permission |
-| `would_give_up` | `shadow` jobs whose epoch was judged lost, each once per process |
+| `would_give_up` | `shadow` jobs whose epoch was judged lost, each once per process. The search walks active jobs only, so a finished job is never counted |
 
 These are internal counts, not visible production logs. The production
 image fixes `tee.launch_policy.log_redirect=never`
@@ -2433,8 +2445,9 @@ without a recorded VM lifecycle boundary. A Compute listing alone cannot
 prove this. For a run's participating boots (below), an unexplained new
 card, a restart interval with no card, an unknown image, or a VM that ran
 and left no facts is a gap. Conservatively count as participating a VM
-that may have run the image while the run's synthetic work could reach
-it, even if it never became healthy. A boot of an earlier digest that was
+that may have run the image at any time when a boot would participate
+(below; in the production fleet, from the harness's first create request
+to the run's end), even if it never became healthy. A boot of an earlier digest that was
 deleted before the harness's first create request, and a boot that starts
 after the run's end, are recorded in the ledger but need no closure for
 the run; their facts are production facts.
@@ -2749,8 +2762,10 @@ Missing evidence never satisfies a condition.
 - the release that turns `held` on ships the batch and custody code of
   the qualifying run, changed only in the storage switch's value. Every
   participating boot of that run started after the sample that first
-  reported each fact that needs a run, and for a defect its digest carries
-  the fix. That code is every file other than a `_test.go` file: under
+  reported each fact that needs a run: the boot's lifecycle start
+  interval, with the lifecycle source's uncertainty, lies wholly after
+  that sample's interval under Appendix B's clock margin. For a defect,
+  its digest carries the fix. That code is every file other than a `_test.go` file: under
   `enclave-go/internal/batch/`, `enclave-go/internal/custody/` and
   `enclave-go/internal/shadowfacts/`; in every other package of the module
   that these import, as `go list -deps` lists them with the image's build

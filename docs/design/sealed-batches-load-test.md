@@ -14,8 +14,8 @@ in a restricted record. One passing run ends stage 2b: its fresh boots
 supply all twelve operation/kind cells and the zero conditions. There is
 no multi-day production window. `held` ships the batch and custody code
 of the last passing run, changed only in the storage switch's value, and
-every participating boot of that run must have started after each
-disqualifying fact that needs a run. The rollout plan defines that code
+every participating boot of that run must have started after the sample
+that first reported each disqualifying fact that needs a run. The rollout plan defines that code
 as a comparison between release commits, and which facts need a run
 ([stage 2b, "Production facts" and "The code `held`
 ships"](sealed-batches-rollout.md#2b-shadow)). So a later release in
@@ -125,7 +125,12 @@ documented alternative, and the owner may still choose it.
   balancer alone is not enough, and no procedure takes one VM out of both
   today. Build and rehearse one (piece 5), or drain the VM's whole region
   as a release drains a cohort; the owner approves which. That planned
-  drain is part of the run and does not fail it. Leaving the serving
+  drain is part of the run and does not fail it. Lift it as soon as the
+  stopped VM's closure is archived: a one-VM drain ends with that VM, and
+  a region drain is cleared at once
+  (`tools/reconcile-enclave-dns.py --clear-drain-region <region>`, as the
+  release workflow does) and recorded with the run. The rollout cleanup
+  does not clear it. Leaving the serving
   backend and DNS does not stop the VM's batch workers: they still hold,
   and can still claim, customer jobs in the shared active prefix. The
   orderly stop cancels their dispatch, so those customer items are
@@ -532,8 +537,9 @@ Neither replaces the other.
    can run on several VMs: the case binds only when all its held requests
    come from one VM, and is repeated otherwise. Other production holders
    remain available for custody.
-2. In the production fleet, drain that VM first (L1); the barrier's bound
-   must outlast the drain. Then request the ordinary orderly instance
+2. In the production fleet, drain that VM first (L1), and lift the drain
+   after its closure is archived (L1); the barrier's bound must outlast
+   the drain. Then request the ordinary orderly instance
    stop; in the production fleet it interrupts the VM's customer batch
    work too, as L1 says. The required lifecycle code stops admission,
    cancels dispatch, joins local workers and observations, and produces

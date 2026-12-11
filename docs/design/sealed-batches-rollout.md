@@ -645,8 +645,10 @@ route. The next paragraph says what answers such a fact.
 **The code `held` ships.** `held` ships the batch and custody code of the
 last passing run, changed only in the storage switch's value. Every
 participating boot of that run started after the sample that first
-reported each fact that needs a run, and for a defect that run's digest
-carries the fix. So a run that predates such a fact, or a digest without
+reported each fact that needs a run: the boot's lifecycle start
+interval, with the lifecycle source's uncertainty, lies wholly after
+that sample's interval under Appendix B's clock margin. For a defect,
+that run's digest carries the fix. So a run that predates such a fact, or a digest without
 its fix, cannot be the one `held` ships from. The batch and custody code
 is the gateway module's `go.mod` and `go.sum`, the Go toolchain that
 builds the image (the builder stage of
@@ -694,8 +696,10 @@ its data keys.
 - This release ships the batch and custody code of the last passing run,
   apart from the storage switch's value. Every participating boot of that
   run started after the sample that first reported each fact that needs a
-  run, and for a defect its digest carries the fix. The release record
-  shows the comparison (2b, "The code `held` ships").
+  run: the boot's lifecycle start interval, with the lifecycle source's
+  uncertainty, lies wholly after that sample's interval under Appendix
+  B's clock margin. For a defect, its digest carries the fix. The release
+  record shows the comparison (2b, "The code `held` ships").
 - One real rotation of the epoch has happened in production: the monitor's
   per-instance epochs (`monitor --json`, full ids; an instance holds the
   union of its document's `epochs`, `pending` and `open_only`) from before
@@ -896,7 +900,7 @@ No dates follow from them; releases and clean observations are required.
 | --- | --- | --- |
 | The end of 1a | two real releases after `dark` rolls out, every instance holding the epochs that existed before each; the fleet tests stand in for the first rotation | a few days |
 | `shadow` rolls out | the end of 1a, image 1, the acceptance test, safe reporting for the internal checks | one release later, if that work is ready |
-| `held` may roll out | every disqualifying fact from `shadow` investigated and its cause found or recorded as unexplained; a passing load run whose batch and custody code `held` ships, whose boots all started after each fact that needs a run, and whose internal conditions are established; the admission and possession gates blocking; and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of the passing run and the first real rotation |
+| `held` may roll out | every disqualifying fact from `shadow` investigated and its cause found or recorded as unexplained; the last passing load run, whose batch and custody code `held` ships, whose boots all started after the sample that first reported each fact that needs a run, and whose internal conditions are established; the admission and possession gates blocking; and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of the passing run and the first real rotation |
 | Step 3's reader, deleting, then `accept` | one release each, and deletions seen in production between the second and the third; the code can be reviewed and merged during `shadow` | about a week |
 
 The earlier **four to five weeks** from `dark` to the first sealed batch
