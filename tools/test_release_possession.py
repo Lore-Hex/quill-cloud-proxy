@@ -1156,12 +1156,13 @@ class GateTests(unittest.TestCase):
         self.assertEqual(gate.PENDING_REGIONS, {line.split(":")[0] for line in pending})
         self.assertEqual({r for regions in gate.ACTIONS.values() for r in regions}, set(gate.REGIONS))
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "migs.txt"
+            path, none = Path(directory) / "migs.txt", Path(directory) / "pending.txt"
+            none.write_text("")
             path.write_text("\n".join([*lines, "asia-east1:quill-enclave-mig-asia"]) + "\n")
-            self.assertEqual(gate.serving_groups(path)["asia-east1"], "quill-enclave-mig-asia")
+            self.assertEqual(gate.serving_groups(path, none)["asia-east1"], "quill-enclave-mig-asia")
             path.write_text("us-central1:quill-enclave-mig-us\nus-central1:quill-enclave-mig-us\n")
             with self.assertRaises(ValueError):
-                gate.serving_groups(path)
+                gate.serving_groups(path, none)
 
     def test_pending_region_whose_group_appears_mid_release_is_observed(self):
         # us-west1 is being bootstrapped: listed in the pending inventory, its
