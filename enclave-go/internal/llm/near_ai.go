@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -323,6 +324,7 @@ func fetchNearAIAttestation(
 }
 
 type nearAISingleConnection struct {
+	checked     *sendcheck.Transport
 	transport   *http.Transport
 	expected    string
 	attempt     int
@@ -355,8 +357,9 @@ func newNearAISingleConnection(domain string) (*nearAISingleConnection, *http.Cl
 		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 	}
 	connection.transport.DialTLSContext = connection.dialTLS
+	connection.checked = sendcheck.NewTransport(connection.transport)
 	httpc := &http.Client{
-		Transport: &pinnedProviderEgressTransport{base: connection.transport, host: domain},
+		Transport: &pinnedProviderEgressTransport{base: connection.checked, host: domain},
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return errors.New("llm/near-ai: redirects are forbidden on attested direct endpoints")
 		},
@@ -450,5 +453,8 @@ func (c *nearAISingleConnection) Dials() int32 {
 }
 
 func (c *nearAISingleConnection) CloseIdleConnections() {
+	if c.checked != nil {
+		c.checked.CloseIdleConnections()
+	}
 	c.transport.CloseIdleConnections()
 }

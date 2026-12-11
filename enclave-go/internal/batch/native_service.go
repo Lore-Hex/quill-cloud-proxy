@@ -1395,10 +1395,10 @@ func (s *Service) storeItemCheckpoint(ctx context.Context, batchID string, index
 		Region:           result.Usage.Region,
 	})
 	if err == nil {
-		encoded, err = s.protector.Seal(ctx, batchID, itemResultKind(index), encoded)
+		encoded, err = s.sealArtifact(ctx, batchID, itemResultKind(index), itemResultName(batchID, index), encoded)
 	}
 	if err == nil {
-		_, err = s.store.Put(ctx, itemResultName(batchID, index), encoded, PutCondition{Generation: 0})
+		_, err = s.putObject(ctx, itemResultName(batchID, index), encoded, PutCondition{Generation: 0})
 	}
 	if err == nil {
 		err = s.storeItemStateCheckpoint(ctx, batchID, index, stateForResult(result))
@@ -1422,10 +1422,10 @@ func (s *Service) storeItemStateCheckpoint(
 		Region:           state.usage.Region,
 	})
 	if err == nil {
-		encoded, err = s.protector.Seal(ctx, batchID, itemStateKind(index), encoded)
+		encoded, err = s.sealArtifact(ctx, batchID, itemStateKind(index), itemStateName(batchID, index), encoded)
 	}
 	if err == nil {
-		_, err = s.store.Put(ctx, itemStateName(batchID, index), encoded, PutCondition{Generation: 0})
+		_, err = s.putObject(ctx, itemStateName(batchID, index), encoded, PutCondition{Generation: 0})
 	}
 	if errors.Is(err, ErrPrecondition) {
 		return nil
@@ -1633,7 +1633,7 @@ func (s *Service) loadNativeLedgerCheckpoint(
 	if err != nil {
 		return nativeLedgerCheckpoint{}, false, err
 	}
-	plaintext, err := s.protector.Open(ctx, batchID, nativeLedgerKind(index), stored.Data)
+	plaintext, err := s.openArtifact(ctx, batchID, nativeLedgerKind(index), stored.Name, stored.Data)
 	if err != nil {
 		return nativeLedgerCheckpoint{}, false, err
 	}
@@ -1653,10 +1653,10 @@ func (s *Service) storeNativeLedgerCheckpoint(
 ) (nativeLedgerCheckpoint, error) {
 	encoded, err := json.Marshal(checkpoint)
 	if err == nil {
-		encoded, err = s.protector.Seal(ctx, batchID, nativeLedgerKind(index), encoded)
+		encoded, err = s.sealArtifact(ctx, batchID, nativeLedgerKind(index), nativeLedgerName(batchID, index), encoded)
 	}
 	if err == nil {
-		_, err = s.store.Put(ctx, nativeLedgerName(batchID, index), encoded, PutCondition{Generation: 0})
+		_, err = s.putObject(ctx, nativeLedgerName(batchID, index), encoded, PutCondition{Generation: 0})
 	}
 	if errors.Is(err, ErrPrecondition) {
 		existing, found, loadErr := s.loadNativeLedgerCheckpoint(ctx, batchID, index)
@@ -1890,7 +1890,7 @@ func (s *Service) loadNativeInputPayload(ctx context.Context, job job) (encrypte
 	if err != nil {
 		return encryptedPayload{}, err
 	}
-	plaintext, err := s.protector.Open(ctx, job.ID, "input", input.Data)
+	plaintext, err := s.openArtifact(ctx, job.ID, "input", input.Name, input.Data)
 	if err != nil {
 		return encryptedPayload{}, err
 	}
@@ -1952,10 +1952,10 @@ func (s *Service) loadOrAuthorizeNative(
 	}
 	encoded, err := json.Marshal(authorization)
 	if err == nil {
-		encoded, err = s.protector.Seal(ctx, job.ID, nativeAuthorizationKind(index), encoded)
+		encoded, err = s.sealArtifact(ctx, job.ID, nativeAuthorizationKind(index), nativeAuthorizationName(job.ID, index), encoded)
 	}
 	if err == nil {
-		_, err = s.store.Put(ctx, nativeAuthorizationName(job.ID, index), encoded, PutCondition{Generation: 0})
+		_, err = s.putObject(ctx, nativeAuthorizationName(job.ID, index), encoded, PutCondition{Generation: 0})
 	}
 	if errors.Is(err, ErrPrecondition) {
 		return s.loadNativeAuthorization(ctx, job.ID, index)
@@ -1979,7 +1979,7 @@ func (s *Service) loadNativeAuthorization(
 	if err != nil {
 		return NativeAuthorization{}, err
 	}
-	plaintext, err := s.protector.Open(ctx, batchID, nativeAuthorizationKind(index), stored.Data)
+	plaintext, err := s.openArtifact(ctx, batchID, nativeAuthorizationKind(index), stored.Name, stored.Data)
 	if err != nil {
 		return NativeAuthorization{}, err
 	}
@@ -2002,7 +2002,7 @@ func (s *Service) loadNativeState(
 	if err != nil {
 		return nativeState{}, 0, false, err
 	}
-	plaintext, err := s.protector.Open(ctx, batchID, nativeStateKind, stored.Data)
+	plaintext, err := s.openArtifact(ctx, batchID, nativeStateKind, stored.Name, stored.Data)
 	if err != nil {
 		return nativeState{}, 0, false, err
 	}
@@ -2030,12 +2030,12 @@ func (s *Service) saveNativeState(
 ) (int64, error) {
 	encoded, err := json.Marshal(state)
 	if err == nil {
-		encoded, err = s.protector.Seal(ctx, batchID, nativeStateKind, encoded)
+		encoded, err = s.sealArtifact(ctx, batchID, nativeStateKind, nativeStateName(batchID), encoded)
 	}
 	if err != nil {
 		return generation, err
 	}
-	stored, err := s.store.Put(
+	stored, err := s.putObject(
 		ctx, nativeStateName(batchID), encoded, PutCondition{Generation: generation},
 	)
 	if err != nil {

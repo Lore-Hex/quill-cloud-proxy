@@ -708,3 +708,6 @@ func (k *Keyring) Records() []EpochRecord {
 	}
 	return records
 }
+
+// CurrentTime reads the same nondecreasing clock used by every key operation.
+func (k *Keyring) CurrentTime() time.Time { return k.now() }

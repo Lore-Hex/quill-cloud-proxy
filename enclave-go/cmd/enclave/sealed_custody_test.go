@@ -437,7 +437,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		checkGuardedCall := func(funcName, calleeName string) {
+		checkGuardedCall := func(funcName, calleeName string, statements int) {
 			t.Helper()
 			var stack []ast.Node
 			guarded := 0
@@ -468,7 +468,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 							continue
 						}
 						if ifStmt.Init == nil && ifStmt.Else == nil && isDarkModeCond(ifStmt.Cond) &&
-							len(ifStmt.Body.List) == 1 && i+1 < len(stack) && stack[i+1] == ifStmt.Body {
+							len(ifStmt.Body.List) == statements && i+1 < len(stack) && stack[i+1] == ifStmt.Body {
 							inExactGuard = true
 							break
 						}
@@ -486,9 +486,11 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 					funcName, calleeName, guarded, unguarded)
 			}
 		}
-		checkGuardedCall("main", "startSealedCustody")
-		checkGuardedCall("serveOneRequest", "maybeServeSealingKey")
-		checkGuardedCall("serveOneRequest", "maybeServeSealingProof")
+		// Startup also configures the storage tasks before workers start.
+		checkGuardedCall("main", "startSealedCustody", 2)
+		checkGuardedCall("main", "configureSealedStorage", 2)
+		checkGuardedCall("serveOneRequest", "maybeServeSealingKey", 1)
+		checkGuardedCall("serveOneRequest", "maybeServeSealingProof", 1)
 	})
 
 	t.Run("startSealedCustody called once in main after batch block and before listener", func(t *testing.T) {

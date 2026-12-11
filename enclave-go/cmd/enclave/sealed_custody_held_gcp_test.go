@@ -353,10 +353,10 @@ func TestHeldAdapterConcurrent(t *testing.T) {
 	})
 }
 
-// In GCP builds "shadow" and "held" construct the adapter around the
+// In GCP builds running custody constructs the adapter around the
 // manager, before the manager is ready.
 func TestSealedStorageConstructionGCP(t *testing.T) {
-	for _, mode := range []string{"shadow", "held"} {
+	for _, mode := range []string{"dark"} {
 		mgr := &manager.Manager{}
 		keys, ok := sealedStorageKeys(mode, mgr).(*sealedCustodyHeldKeyring)
 		if !ok || keys.manager != mgr {
