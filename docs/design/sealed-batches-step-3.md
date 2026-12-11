@@ -1049,6 +1049,7 @@ item runs. That is the trust the attestation carries.
 | Stored receipt | 4 KiB |
 | `seal` object in an answer, signed refusal | 4 KiB each |
 | An answer that hands a stored receipt on, the body of `409 sealing_key_expired` | 4 KiB each; a client checks the size before it parses either |
+| The body of `400 sealed_request_rejected` | 16,438 bytes: the detail's 16 KiB and the 54 bytes around it; a client checks the size before it parses it |
 | An answer as the finished-answers branch returns it | 256 MiB, as the stored answer |
 | Plaintext of a validation error's detail | 8 KiB; its `message` at most 4096 bytes, cut at a character boundary to fit |
 | Deletion marker | 4 KiB |
@@ -1314,9 +1315,10 @@ value after `Bearer ` in `Authorization`, or the trimmed `x-api-key`).
 
 **Runs and `kept`.** A run's name is `<generation>-<n>`
 (`batch-api.md`): each part a decimal integer within int64's range (at
-most 9223372036854775807), since the gateway writes both as int64, with
-no leading zero, and `n` at least 1 (`9-1` and `9223372036854775807-1`;
-not `1-0`, `01-1`, `9223372036854775808-1` or `1-9999999999999999999`).
+most 9223372036854775807), since the gateway writes both as int64,
+written in digits only, with no sign and no leading zero, and `n` at
+least 1 (`9-1` and `9223372036854775807-1`; not `1-0`, `01-1`, `+1-1`,
+`-1-1`, `1--1`, `9223372036854775808-1` or `1-9999999999999999999`).
 An answer's `run` is empty exactly when the batch id is `batch_`
 and 32 hex digits (a managed job), and a run's name otherwise; it is the
 one text of these objects that may be empty. `kept` is present exactly
@@ -1350,31 +1352,54 @@ reader checks its size before it looks at a byte.
 `409 sealing_key_expired` is
 `{"error":{"code":"sealing_key_expired","refusal":{..}}}`, with the
 signed refusal in its one spelling; the refusal's `reason` is not
-repeated outside it. An instance that hands a stored receipt on answers
-`{"id":"batch_..","sealed":true,"seal":{..}}`. Each of these answers
-is at most 4 KiB, and a client checks the size before it parses one. A
-read of a finished job is
+repeated outside it. The body of `400 sealed_request_rejected` is
+`{"error":{"code":"sealed_request_rejected","detail":{..}}}`, with the
+sealed detail in its one spelling ("What the enclave does with a sealed
+create", step 7). An instance that hands a stored receipt on answers
+`{"id":"batch_..","sealed":true,"seal":{..}}`. The 409 body and the
+handed-on answer are at most 4 KiB each, and the 400 body at most 16,438
+bytes, the detail's 16 KiB and the 54 bytes that the gateway writes
+around it; a client checks the size before it parses one. A read of a
+finished job is
 `{"id":..,"status":..,"sealed":true,"final":{..},"results":[..]}` and
-may hold other members of a batch object. Every answer of the API that a
-client receives, these among them, is read as ordinary JSON, as stock
-JSON parsers read it: its members in any order, white space between its
-tokens as today's, and of a member given twice the last. Only an object
-that a client hashes or verifies is written again, from the parsed
-members, in its one spelling (one that lacks a field or has another
-cannot be, and is refused), and those are the bytes it checks: the
-`seal` object, the refusal (whose bytes the sealed job file keeps, step
-4), the summary from `final` and each answer from `results`. So a member
-given twice cannot change what verifies. Wherever stored bytes are read
-in their one spelling, its rules hold, and a member given twice is
-refused.
+may hold other members of a batch object.
+
+Every answer of the API that a client receives, these among them, is
+read as ordinary JSON, as stock JSON parsers read it, by these rules:
+
+- Its bytes are valid UTF-8 with no byte order mark, which a client
+  checks before it parses them, as for a detail's plaintext (below). A
+  JavaScript client reads the answer's bytes and decodes them with a
+  fatal `TextDecoder` with `ignoreBOM: true`, not with `response.json()`;
+  a Python client does not decode them as `utf-8-sig`.
+- Its members come in any order, with white space between its tokens as
+  today's, and of a member given twice the last counts.
+- Member names are compared exactly, after JSON's escapes are read:
+  `Refusal` is not `refusal`, and `re\u0061son` is `reason`. A Go client
+  does not rely on `encoding/json`'s matching of struct fields, which
+  ignores case.
+- Only an object that a client hashes or verifies is written again, from
+  the parsed members, in its one spelling (one that lacks a field or has
+  another cannot be, and is refused), and those are the bytes it checks:
+  the `seal` object, the refusal (whose bytes the sealed job file keeps,
+  step 4), the sealed detail, the summary from `final` and each answer
+  from `results`. An integer of such an object is read by its IEEE 754
+  binary64 value and written back as an integer, so `3.0` and `0e0` are
+  3 and 0; a value that is not whole, or is outside the field's range, is
+  refused.
+
+So neither a member given twice nor a number in another form can change
+what verifies. Wherever stored bytes are read in their one spelling, its
+rules hold, and a member given twice is refused.
 
 **The plaintext of a validation error's detail** is JSON in UTF-8 as a
 JSON parser reads it, not in one spelling. Its bytes must be valid UTF-8,
 and every client checks that explicitly before it parses them: in Go
 `utf8.Valid` on the bytes, in JavaScript a `TextDecoder` that is fatal and
 keeps a byte order mark (`ignoreBOM: true`), in Python a strict decode.
-Go's and JavaScript's JSON parsers would otherwise read an invalid byte as
-U+FFFD. A byte order mark is not white space, and is refused. Member names
+Go's JSON parser, and JavaScript's decoder when it is not fatal, would
+otherwise read an invalid byte as U+FFFD. A byte order mark is not white
+space, and is refused. Member names
 are compared exactly, after JSON's escapes are read (`Index` is not
 `index`; `\u0069ndex` is). Of a member given twice, the last counts. Any
 other member is ignored. `index` is judged by its IEEE 754 binary64 value,

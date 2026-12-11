@@ -119,14 +119,14 @@ __all__ = [
     "encode_final_summary", "parse_final_summary",
     "encode_deletion_marker", "parse_deletion_marker",
     "SealedCreateBody", "encode_create_body", "parse_sealed_create",
-    "encode_refusal_answer", "encode_read_response",
+    "encode_refusal_answer", "encode_rejected_answer", "encode_read_response",
     # both sides
     "SealedCreate", "seal_create", "open_sealed_create", "sign_receipt",
     "make_signed_refusal", "SealedAnswer", "seal_answer", "seal_validation_detail",
     "make_final_summary", "make_deletion_marker",
     # the client's checks
     "OpenedAnswer", "check_receipt", "check_api_seal", "check_handed_on_receipt",
-    "check_refusal", "refusal_from_answer", "open_validation_detail",
+    "check_refusal", "refusal_from_answer", "detail_from_answer", "open_validation_detail",
     "check_finished_answers", "read_response_parts",
     # vectors
     "VECTOR_DIR", "VECTOR_FILES", "build_vector_files", "write_vector_files",
@@ -227,9 +227,9 @@ _HEX_RE = {n: re.compile(r"\A[0-9a-f]{%d}\Z" % n, re.ASCII) for n in (32, 64)}
 _BATCH_ID_RE = re.compile(r"\Abatch_(?:pool_)?[0-9a-f]{32}\Z", re.ASCII)
 _RULE_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z", re.ASCII)
 # A Pool run is "<generation of the write that took the job>-<n>"
-# (docs/design/batch-api.md): digits only, no leading zeros, n at least 1, and
-# each part a decimal integer within int64's range, since the gateway writes both
-# as int64. The pattern keeps a part to 19 digits; _check_run checks the value.
+# (docs/design/batch-api.md): decimal digits only, with no sign and no leading
+# zeros, n at least 1, and each part within int64's range, since the gateway writes
+# both as int64. The pattern keeps a part to 19 digits; _check_run checks the value.
 _RUN_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,18})-[1-9][0-9]{0,18}\Z", re.ASCII)
 _INT64_MAX = (1 << 63) - 1
 _ITEMS_PART_RE = re.compile(r"\A(0|[1-9][0-9]{0,15})(?:-(0|[1-9][0-9]{0,15}))?\Z", re.ASCII)
@@ -1833,8 +1833,8 @@ def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
     the characters a-z, 0-9 and _; `message` is a string of at most 4096 bytes in UTF-8,
     in which an escape of a lone surrogate reads as U+FFFD and counts as its 3 bytes.
     A detail that lacks one of the three or has one of another type is refused. The
-    bytes are valid UTF-8, which is checked before they are parsed: Go's and
-    JavaScript's JSON parsers would read an invalid byte as U+FFFD.
+    bytes are valid UTF-8, which is checked before they are parsed: Go's JSON parser,
+    and JavaScript's decoder when it is not fatal, would read an invalid byte as U+FFFD.
     """
     raw = _require_bytes(raw, "detail plaintext")
     if len(raw) > MAX_DETAIL_PLAINTEXT_BYTES:
@@ -2447,16 +2447,52 @@ def check_api_seal(raw: bytes, *, header: bytes, enc: bytes, signing_public_key:
     return seal
 
 
+def _answer_text(raw: bytes, what: str) -> str:
+    """The bytes of an answer of the API as text: valid UTF-8 with no byte order mark,
+    checked before they are parsed (not decoded leniently, and not as utf-8-sig)."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise FormatError("not_utf8", what) from None
+    if text.startswith(chr(0xFEFF)):
+        raise FormatError("byte_order_mark", what)
+    return text
+
+
+def _as_binary64(value: Any) -> Any:
+    """The numbers of a parsed answer as every SDK's JSON parser gives them: by their IEEE
+    754 binary64 value, a whole one as the integer it is (3.0 and 0e0 are 3 and 0). A
+    number that is not whole, or does not fit binary64, is left for the field's check to
+    refuse."""
+    if isinstance(value, dict):
+        return {key: _as_binary64(member) for key, member in value.items()}
+    if isinstance(value, list):
+        return [_as_binary64(element) for element in value]
+    if type(value) in (int, float):
+        whole = _whole_number(value)
+        return value if whole is None else whole
+    return value
+
+
+def _rebuilt(value: Any, fields: Sequence[_Field], what: str) -> bytes:
+    """An object taken from an answer of the API, written again in its one spelling from
+    its parsed members (names compared exactly, integers by their binary64 value)."""
+    ordered = _in_order(_as_binary64(value), [f.name for f in fields])
+    return _encode_json(_check_object(ordered, fields, what)).encode("ascii")
+
+
 def _read_answer(raw: bytes, limit: int, what: str) -> Any:
-    """An answer of the API that holds an Appendix C object: its size first, then ordinary
-    JSON, as a stock parser reads it: members in any order, white space as today's, and
-    of a member given twice the last. Only the objects that are checked are written
-    again in their one spelling, so a member given twice cannot change what verifies."""
+    """An answer of the API that holds an Appendix C object: its size first, its bytes as
+    UTF-8 with no byte order mark, then ordinary JSON, as a stock parser reads it: members
+    in any order, white space as today's, and of a member given twice the last; names
+    are compared exactly. Only the objects that are checked are written again in their
+    one spelling, so a member given twice cannot change what verifies."""
     raw = _require_bytes(raw, what)
     if len(raw) > limit:
         raise FormatError("too_large", f"{what} exceeds {limit} bytes")
+    text = _answer_text(raw, what)
     try:
-        return json.loads(raw.decode("utf-8"), parse_constant=_refuse_constant)
+        return json.loads(text, parse_constant=_refuse_constant)
     except FormatError:
         raise
     except (ValueError, RecursionError):
@@ -2480,8 +2516,7 @@ def check_handed_on_receipt(raw: bytes, *, header: bytes, enc: bytes, signing_pu
     document = _read_answer(raw, MAX_HANDED_ON_BYTES, "handed-on answer")
     if not isinstance(document, dict) or document.get("id") != batch_id or document.get("sealed") is not True:
         raise FormatError("receipt_batch_id")
-    seal = _in_order(document.get("seal"), [f.name for f in _API_SEAL_FIELDS])
-    return check_api_seal(_encode_json(_check_object(seal, _API_SEAL_FIELDS, "seal")).encode("ascii"),
+    return check_api_seal(_rebuilt(document.get("seal"), _API_SEAL_FIELDS, "seal"),
                           header=header, enc=enc, signing_public_key=signing_public_key)
 
 
@@ -2502,11 +2537,34 @@ def refusal_from_answer(raw: bytes) -> bytes:
     error = document.get("error") if isinstance(document, dict) else None
     if not isinstance(error, dict) or error.get("code") != REFUSAL_ANSWER_CODE or "refusal" not in error:
         raise FormatError("refusal_answer")
-    names = [f.name for f in _SIGNED_REFUSAL_FIELDS]
-    refusal = _encode_json(_check_object(_in_order(error["refusal"], names), _SIGNED_REFUSAL_FIELDS,
-                                         "signed refusal")).encode("ascii")
+    refusal = _rebuilt(error["refusal"], _SIGNED_REFUSAL_FIELDS, "signed refusal")
     parse_signed_refusal(refusal)
     return refusal
+
+
+REJECTED_ANSWER_CODE = "sealed_request_rejected"
+_REJECTED_ENVELOPE = (b'{"error":{"code":"' + REJECTED_ANSWER_CODE.encode("ascii") + b'","detail":', b"}}")
+# The body of 400 sealed_request_rejected: the detail's 16 KiB and the 54 bytes around it.
+MAX_REJECTED_ANSWER_BYTES = MAX_DETAIL_BYTES + sum(len(part) for part in _REJECTED_ENVELOPE)
+
+
+def encode_rejected_answer(detail: bytes) -> bytes:
+    """The body of `400 sealed_request_rejected`: {"error":{"code":..,"detail":{..}}}, the
+    sealed detail in its one spelling."""
+    parse_sealed_detail(detail)
+    return _REJECTED_ENVELOPE[0] + bytes(detail) + _REJECTED_ENVELOPE[1]
+
+
+def detail_from_answer(raw: bytes) -> bytes:
+    """The sealed detail of a 400's body, read as every answer of the API is and written in
+    its one spelling: the bytes whose signature a client checks before it opens them."""
+    document = _read_answer(raw, MAX_REJECTED_ANSWER_BYTES, "rejected answer")
+    error = document.get("error") if isinstance(document, dict) else None
+    if not isinstance(error, dict) or error.get("code") != REJECTED_ANSWER_CODE or "detail" not in error:
+        raise FormatError("rejected_answer")
+    detail = _rebuilt(error["detail"], _SEALED_DETAIL_FIELDS, "detail")
+    parse_sealed_detail(detail)
+    return detail
 
 
 def check_refusal(raw: bytes, *, header: bytes, enc: bytes, signing_public_key: bytes) -> str:
@@ -2570,9 +2628,9 @@ def read_response_parts(raw: bytes) -> tuple[bytes, list[bytes]]:
     """The summary and the answers of a read of a finished sealed job, each written back
     in its one spelling: the stored bytes that the signatures cover. The read itself is
     ordinary JSON, as _read_answer reads an answer of the API."""
+    text = _answer_text(_require_bytes(raw, "read answer"), "read answer")
     try:
-        document = json.loads(_require_bytes(raw, "read answer").decode("utf-8"),
-                              parse_constant=_refuse_constant)
+        document = json.loads(text, parse_constant=_refuse_constant)
     except FormatError:
         raise
     except (ValueError, RecursionError):
@@ -2582,14 +2640,12 @@ def read_response_parts(raw: bytes) -> tuple[bytes, list[bytes]]:
     final, results = document.get("final"), document.get("results")
     if not isinstance(final, dict) or not isinstance(results, list):
         raise FormatError("read_answer", "final and results")
-    final = _in_order(final, [f.name for f in _SUMMARY_FIELDS])
+    final = _in_order(_as_binary64(final), [f.name for f in _SUMMARY_FIELDS])
     final["usage"] = _in_order(final.get("usage"), [f.name for f in _USAGE_FIELDS])
     if isinstance(final.get("kept"), list):
         final["kept"] = [_in_order(entry, [f.name for f in _KEPT_FIELDS]) for entry in final["kept"]]
     summary = _encode_json(_check_object(final, _SUMMARY_FIELDS, "summary")).encode("ascii")
-    names = [f.name for f in _RETURNED_ANSWER_FIELDS]
-    answers = [_encode_json(_check_object(_in_order(r, names), _RETURNED_ANSWER_FIELDS, "answer")).encode("ascii")
-               for r in results]
+    answers = [_rebuilt(r, _RETURNED_ANSWER_FIELDS, "answer") for r in results]
     return summary, answers
 
 
@@ -3254,6 +3310,124 @@ def _given_twice(raw: bytes, member: bytes, other: bytes, *, last_right: bool) -
     return raw.replace(member, other + b"," + member if last_right else member + b"," + other)
 
 
+def _once(raw: bytes, old: bytes, new: bytes) -> bytes:
+    if raw.count(old) != 1:
+        raise AssertionError(f"not once: {old!r}")
+    return raw.replace(old, new)
+
+
+# The cases whose answers are also given as a client may receive them: how a client reads
+# an answer does not depend on the suite or the kind of job.
+_AS_RECEIVED_CASES = ("managed-x25519", "pool-xwing")
+_NOT_UTF8_MEMBER = b'"note":"\xff",'
+_BYTE_ORDER_MARK = b"\xef\xbb\xbf"
+
+
+def _answers_as_received(material: _Material, *, refusal_answer: bytes, handed_on: bytes,
+                         rejected_answer: bytes, with_size_limit: bool) -> list[dict]:
+    """The 409 body, the handed-on answer and the 400 body as a client may receive them,
+    each with what the client makes of it: bytes that are not UTF-8 or that begin with a
+    byte order mark, a member name in another case or with an escape, and for the 400
+    body its one spelling, another order, a member given twice and its size limit."""
+    sealed = material.sealed
+    public = material.epoch.result_signing_public
+    escape = b"\x5cu00"
+    detail = parse_sealed_detail(detail_from_answer(rejected_answer))
+    detail_message = create_error_message(sealed.batch_id, sealed.header_hash, _b64d(detail["enc"], "enc"),
+                                          _b64d(detail["ciphertext"], "ciphertext"))
+    right_sig = b'"sig":"' + detail["sig"].encode("ascii") + b'"'
+    wrong_sig = b'"sig":"' + _b64e(ed25519_sign(material.other_epoch.result_signing_seed,
+                                                detail_message)).encode("ascii") + b'"'
+
+    def verdict(kind: str, body: bytes) -> dict:
+        try:
+            if kind == "409":
+                check_refusal(refusal_from_answer(body), header=sealed.header, enc=sealed.enc,
+                              signing_public_key=public)
+            elif kind == "handed_on":
+                check_handed_on_receipt(body, header=sealed.header, enc=sealed.enc, signing_public_key=public)
+            else:
+                open_validation_detail(detail_from_answer(body), header=sealed.header, enc=sealed.enc,
+                                       result_private_key=material.result_private, signing_public_key=public)
+        except FormatError as exc:
+            return {"accepted": False, "reason": exc.reason}
+        return {"accepted": True}
+
+    out = []
+    for kind, body, name, other_case, escaped in (
+        ("409", refusal_answer, b'"reason":', b'"Reason":', b'"re' + escape + b'61son":'),
+        ("handed_on", handed_on, b'"receipt":', b'"Receipt":', b'"rec' + escape + b'65ipt":'),
+        ("400", rejected_answer, b'"sig":', b'"Sig":', b'"s' + escape + b'69g":'),
+    ):
+        variants = [
+            ("with_a_byte_that_is_not_utf8", body[:1] + _NOT_UTF8_MEMBER + body[1:], False),
+            ("with_a_byte_order_mark", _BYTE_ORDER_MARK + body, False),
+            ("with_a_member_name_in_another_case", _once(body, name, other_case), False),
+            ("with_an_escape_in_a_member_name", _once(body, name, escaped), True),
+        ]
+        if kind == "400":
+            variants += [
+                ("in_its_one_spelling", body, True),
+                ("in_another_order", _out_of_order(body), True),
+                ("sig_given_twice_last_right", _given_twice(body, right_sig, wrong_sig, last_right=True), True),
+                ("sig_given_twice_last_wrong", _given_twice(body, right_sig, wrong_sig, last_right=False), False),
+            ]
+            if with_size_limit:
+                # White space after the first brace, to the limit and one byte past it.
+                for variant, size, accepted in (("at_its_size_limit", MAX_REJECTED_ANSWER_BYTES, True),
+                                                ("one_byte_over_its_size_limit", MAX_REJECTED_ANSWER_BYTES + 1,
+                                                 False)):
+                    padded = body[:1] + b" " * (size - len(body)) + body[1:]
+                    if len(padded) != size:
+                        raise AssertionError(variant)
+                    variants.append((variant, padded, accepted))
+        for variant, raw, accepted in variants:
+            expect = verdict(kind, raw)
+            if expect["accepted"] != accepted:
+                raise AssertionError(f"{kind}_{variant}: {expect}")
+            out.append({"variant": f"{kind}_{variant}", "answer": kind, "body_b64": _b64e(raw), "expect": expect})
+    return out
+
+
+def _reads_as_received(material: _Material, read_response: bytes) -> list[dict]:
+    """The read of a finished job as a client may receive it, with what the client makes
+    of it: bytes that are not UTF-8 or begin with a byte order mark, a member name in
+    another case or with an escape, and integers of a rebuilt object in other forms."""
+    sealed, case = material.sealed, material.case
+    created_at = parse_final_summary(read_response_parts(read_response)[0])["created_at"]
+    escape = b"\x5cu00"
+    variants = [
+        ("with_a_byte_that_is_not_utf8", read_response[:1] + _NOT_UTF8_MEMBER + read_response[1:], False),
+        ("with_a_byte_order_mark", _BYTE_ORDER_MARK + read_response, False),
+        ("with_a_member_name_in_another_case", _once(read_response, b'"created_at":', b'"Created_at":'), False),
+        ("with_an_escape_in_a_member_name", _once(read_response, b'"created_at":', b'"cre' + escape + b'61ted_at":'),
+         True),
+        ("count_with_a_fraction", _once(read_response, b'"count":%d,' % case.count, b'"count":%d.0,' % case.count),
+         True),
+        ("index_with_an_exponent", _once(read_response, b'"index":0,', b'"index":0e0,'), True),
+        ("created_at_not_whole", _once(read_response, b'"created_at":%d,' % created_at,
+                                       b'"created_at":%d.5,' % created_at), False),
+        ("created_at_outside_its_range", _once(read_response, b'"created_at":%d,' % created_at,
+                                               b'"created_at":-1,'), False),
+    ]
+    out = []
+    for variant, raw, accepted in variants:
+        try:
+            check_finished_answers(*read_response_parts(raw), header=sealed.header, enc=sealed.enc,
+                                   epoch=material.epoch_id, result_private_key=material.result_private,
+                                   signing_public_key=material.epoch.result_signing_public)
+        except CheckError as exc:
+            expect: dict[str, Any] = {"accepted": False, "check": exc.check, "reason": exc.reason}
+        except FormatError as exc:
+            expect = {"accepted": False, "reason": exc.reason}
+        else:
+            expect = {"accepted": True}
+        if expect["accepted"] != accepted:
+            raise AssertionError(f"{variant}: {expect}")
+        out.append({"variant": variant, "body_b64": _b64e(raw), "expect": expect})
+    return out
+
+
 def _escape_of(*code_units: int) -> bytes:
     """JSON's escapes of UTF-16 code units, as they stand in a JSON string."""
     return b"".join(b"\x5cu%04x" % unit for unit in code_units)
@@ -3346,6 +3520,7 @@ def _detail_plaintext_cases() -> list[dict]:
 
 def _receipt_set(materials: Sequence[_Material]) -> dict:
     cases = []
+    as_received: list[dict] = []
     for material in materials:
         sealed, sibling = material.sealed, material.sibling
         seed, epoch_id = material.signing_seed, material.epoch_id
@@ -3481,6 +3656,12 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                                     "expect": {"accepted": False, "reason": exc.reason}})
                 continue
             raise AssertionError(variant)
+        detail_doc = _detail_vectors(material)
+        if material.case.name in _AS_RECEIVED_CASES:
+            as_received += [dict(entry, case=material.case.name) for entry in _answers_as_received(
+                material, refusal_answer=refusals[0]["answer_409_json"].encode("ascii"), handed_on=handed_on,
+                rejected_answer=detail_doc["answer_400_json"].encode("ascii"),
+                with_size_limit=material.case.name == _AS_RECEIVED_CASES[0])]
         cases.append({
             "name": material.case.name,
             "this_batch": _batch_doc(sealed),
@@ -3497,7 +3678,7 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
             "refusals": refusals,
             "refusal_signatures_that_must_not_verify": refusal_sig_not,
             "refusals_that_must_not_be_accepted": refusal_not,
-            "validation_detail": _detail_vectors(material),
+            "validation_detail": detail_doc,
         })
     return {
         "set": "receipt, refusal, detail",
@@ -3512,14 +3693,29 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                   "the same refusal and the same seal object from them. Of a member given twice the last "
                   "counts, as stock JSON parsers read it: answers_with_a_member_given_twice has, for the "
                   "409 body and the handed-on answer, a member given twice whose last value is the right "
-                  "one (accepted) and one whose last value is wrong (refused by the signature). A validation error's detail is one "
+                  "one (accepted) and one whose last value is wrong (refused by the signature). The body "
+                  "of `400 sealed_request_rejected` is validation_detail's answer_400_json (and "
+                  "answer_400_out_of_order_json). answers_as_received holds, for the cases it names, the 409 "
+                  "body, the handed-on answer and the 400 body as a client may receive them, in body_b64 "
+                  "with what the client makes of each: bytes that are not UTF-8 or begin with a byte order mark (refused), a "
+                  "member name in another case (refused) or with an escape (accepted), and for the 400 "
+                  "body its one spelling, another order, a member given twice and, in the first case, its "
+                  "size limit of 16438 bytes. A validation error's detail is one "
                   "single-shot HPKE message to the result key (answers.json gives the case's result key) with "
                   "the batch-create-error info and empty additional data, signed over the hashes of enc and "
                   "of the ciphertext; `checked_by` names the batch whose header and enc the client holds. "
                   "detail_plaintexts are plaintexts of a detail as a JSON parser reads them."),
         "cases": cases,
         "detail_plaintexts": _detail_plaintext_cases(),
+        "answers_as_received": as_received,
     }
+
+
+def _rejected_answer_checked(detail: bytes) -> bytes:
+    answer = encode_rejected_answer(detail)
+    if detail_from_answer(answer) != detail or detail_from_answer(_out_of_order(answer)) != detail:
+        raise AssertionError("rejected answer")
+    return answer
 
 
 def _detail_vectors(material: _Material) -> dict:
@@ -3580,6 +3776,8 @@ def _detail_vectors(material: _Material) -> dict:
                                              _randomness(f"{name}/valid/ikm_e", case.result_suite)),
         "hpke": hpke_doc,
         "detail_json": raw.decode("ascii"),
+        "answer_400_json": _rejected_answer_checked(raw).decode("ascii"),
+        "answer_400_out_of_order_json": _out_of_order(_rejected_answer_checked(raw)).decode("ascii"),
         "signature_message_hex": create_error_message(
             sealed.batch_id, sealed.header_hash, base64.b64decode(obj["enc"]),
             base64.b64decode(obj["ciphertext"])).hex(),
@@ -3666,6 +3864,9 @@ def _run_name_cases() -> list[dict]:
         ("three_parts", "1-1-1"),
         ("not_digits", "a-1"),
         ("sign", "+1-1"),
+        ("generation_with_a_minus_sign", "-1-1"),
+        ("n_with_a_minus_sign", "1--1"),
+        ("n_with_a_plus_sign", "1-+1"),
         ("empty", ""),
     ):
         try:
@@ -3684,6 +3885,7 @@ def _run_name_cases() -> list[dict]:
 
 def _answers_set(materials: Sequence[_Material]) -> dict:
     cases = []
+    reads_as_received: list[dict] = []
     for material in materials:
         case, sealed, sibling = material.case, material.sealed, material.sibling
         sealed_answers = material.answers(sealed)
@@ -3778,6 +3980,8 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
         read_response = encode_read_response(batch_id=sealed.batch_id, status=status, summary=summary,
                                              answers=[answer.returned() for answer in answers])
         read_response_moved = _out_of_order(read_response)
+        if case.name in _AS_RECEIVED_CASES:
+            reads_as_received += [dict(entry, case=case.name) for entry in _reads_as_received(material, read_response)]
         for response in (read_response, read_response_moved):
             if read_response_parts(response) != (summary, [answer.returned() for answer in answers]):
                 raise AssertionError("read response")
@@ -3832,6 +4036,11 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                   "reverse order and white space, from which a client gets the same parts; of a member "
                   "given twice the last counts, and reads_with_a_member_given_twice has the summary's "
                   "created_at given twice, last right (accepted) and last wrong (refused by check 1). "
+                  "reads_as_received holds, for the cases it names, the read as a client may receive it, "
+                  "in body_b64: bytes that are "
+                  "not UTF-8 or begin with a byte order mark, a member name in another case or with an "
+                  "escape, and integers of the summary or an answer in another form (3.0 and 0e0 are read "
+                  "as 3 and 0; a value that is not whole or is outside its range is refused). "
                   "client_checks runs \"What the "
                   "client checks\" with nothing but the case's header, enc, epoch, result key and signing key: "
                   "`summary` names \"summary\" (summary.json) or an entry of extra_summaries, and `answers` "
@@ -3849,6 +4058,7 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                   "managed job's run is the empty text."),
         "cases": cases,
         "run_names": _run_name_cases(),
+        "reads_as_received": reads_as_received,
     }
 
 

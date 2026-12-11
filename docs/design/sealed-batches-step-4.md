@@ -250,14 +250,16 @@ back to an older list. One that keeps none still makes every check above.
 | Gateway | opens both, seals answers to both | |
 | Go (1.26, `crypto/hpke`) | yes | yes |
 | Python (`cryptography`) | yes | where `cryptography` has ML-KEM-768; else not offered |
-| JavaScript (Node 20 and later, WebCrypto) | yes | where the runtime has ML-KEM-768; else not offered |
+| JavaScript (Node 20 and later) | yes | where the runtime has ML-KEM-768, and SHAKE256 and SHA3-256, which X-Wing also needs: Node's `crypto` has both, WebCrypto neither; else not offered |
 
 - An SDK uses X-Wing for the create and for the result key where it has
   it, and X25519 otherwise. It says which it used in the job file.
-- Every SDK carries RFC 9180's base mode, its key schedule and its
-  context (the nonce of each message from its sequence number, the
-  additional data), for both suites, on top of its library's KEM and
-  AEAD, checked against RFC 9180's vectors, draft-ietf-hpke-pq's and ours.
+- Every SDK whose library's HPKE cannot seal the create carries RFC
+  9180's base mode, its key schedule and its context (the nonce of each
+  message from its sequence number, the additional data), for both
+  suites, on top of its library's KEM and AEAD, checked against RFC
+  9180's vectors, draft-ietf-hpke-pq's and ours; the Go SDK carries it in
+  its tests (below).
   A library's own HPKE may limit the length of `info` or seal single
   messages only; the create stays one context with many messages, and
   `info` stays as step 3's Appendix C makes it.
@@ -392,8 +394,8 @@ script that fails when the copy is stale.
 | --- | --- |
 | Header and id | inputs and the exact header bytes, header hash and batch id, for managed and Pool, both suites |
 | Sealing | a fixed recipient key pair and fixed sender randomness, the requests, `enc` and every ciphertext |
-| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on, also with its members in another order; a signed refusal that verifies, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and ones that must not; a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
-| Answers | a result key pair, stored answers, the summary, a read of the finished job (also with its members in another order); the whole set in another order, which is accepted; for each rule of "What the client checks" one set that breaks only that rule; and run names at the bound of int64's range |
+| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on, also with its members in another order; a signed refusal that verifies, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and ones that must not; the 409 body, the handed-on answer and the `400` body as a client may receive them (not UTF-8, a byte order mark, a member name in another case or with an escape; for the `400` body another order, a member given twice and its size limit); a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
+| Answers | a result key pair, stored answers, the summary, a read of the finished job (also with its members in another order, and as a client may receive it: not UTF-8, a byte order mark, a member name in another case or with an escape, integers in another form); the whole set in another order, which is accepted; for each rule of "What the client checks" one set that breaks only that rule; and run names at the bound of int64's range |
 | Key document | a document, a token signed by a test issuer, a custody list with a bundle made against a test trust root; and one case for each check of "Getting and checking the sealing key" that breaks only that check |
 | Job file | for each suite: a job file in each state with its seed, the key pair derived from it, an answer that opens under it, a file with `external` and one with `replaces`; a file whose seed does not give its public key, which must be refused; and what each tool command prints for each |
 | Tool | input and output files for `create --dry-run`, `results` and `verify` |
@@ -497,5 +499,5 @@ and nothing else changes.
 | Where the private half is | in the job file, or with the caller if they bring their own key | Wrap it under a passphrase by default; adds a prompt to every automated use |
 | The verifier | an extra, a peer dependency, a module of its own | Part of the core; every user of the SDK then carries Sigstore |
 | X-Wing | where the language's own crypto library has ML-KEM-768; the SDK composes X-Wing from it and X25519 | Carry an ML-KEM implementation in the SDK; we do not want to own one |
-| The HPKE key schedule | carried by every SDK on its library's KEM and AEAD, for both suites | A library's own HPKE; some limit `info` or seal single messages only, which would change the create |
+| The HPKE key schedule | carried, on its library's KEM and AEAD, by every SDK whose library's HPKE cannot seal the create; the Go SDK in its tests | A library's own HPKE alone; some limit `info` or seal single messages only, which would change the create |
 | Preview before `accept` | the SDKs ship first and refuse clearly | Ship after; then the first sealed batch waits for three releases |

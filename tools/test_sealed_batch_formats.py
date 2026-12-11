@@ -690,7 +690,8 @@ class JsonObjectTests(unittest.TestCase):
             self.assertEqual(sbf._check_run(run, allow_empty=False), run)
         for run in ("1-0", "01-1", "1-01", "1", "-1", "1-", "1-1-1", "a-1", "1_1", " 1-1", "",
                     "123456789012345678901234-1", "1" + "0" * 19 + "-1", "1-1" + "0" * 19,
-                    f"{largest + 1}-1", f"1-{largest + 1}", "9" * 19 + "-" + "9" * 19):
+                    f"{largest + 1}-1", f"1-{largest + 1}", "9" * 19 + "-" + "9" * 19,
+                    "+1-1", "-1-1", "1--1", "1-+1"):
             with self.subTest(run=run), self.assertRaises(sbf.FormatError):
                 sbf._check_run(run, allow_empty=False)
         self.assertEqual(sbf._check_run("", allow_empty=True), "")
@@ -713,6 +714,10 @@ class JsonObjectTests(unittest.TestCase):
                 ("n_of_19_digits_above_int64", "1-" + "9" * 19, False),
                 ("generation_of_20_digits", "1" + "0" * 19 + "-1", False),
                 ("n_of_20_digits", "1-1" + "0" * 19, False),
+                ("sign", "+1-1", False),
+                ("generation_with_a_minus_sign", "-1-1", False),
+                ("n_with_a_minus_sign", "1--1", False),
+                ("n_with_a_plus_sign", "1-+1", False),
                 ("empty", "", False)):
             self.assertEqual((by_name[variant]["run"], by_name[variant]["expect"]["accepted"]), (run, accepted),
                              variant)
@@ -1102,6 +1107,97 @@ class ClientCheckTests(unittest.TestCase):
         with self.assertRaises(sbf.FormatError) as caught:
             sbf.parse_stored_receipt(stored[:-1] + b',"v":1}')
         self.assertEqual(caught.exception.reason, "duplicate_field")
+
+    def test_answers_as_received(self) -> None:
+        # Every answer of the API is ordinary JSON read from valid UTF-8 with no byte order
+        # mark, names compared exactly (after JSON's escapes are read).
+        document = vectors("receipt-refusal-detail.json")
+        by_name = {c["name"]: c for c in document["cases"]}
+        entries = document["answers_as_received"]
+        self.assertEqual({e["case"] for e in entries}, {"managed-x25519", "pool-xwing"})
+        results = vectors("answers.json")["cases"]
+        for entry in entries:
+            with self.subTest(case=entry["case"], variant=entry["variant"]):
+                case = by_name[entry["case"]]
+                this = case["this_batch"]
+                view = {"header": b64(this["header_b64"]), "enc": b64(this["enc_b64"]),
+                        "signing_public_key": epoch_public("epoch")}
+                raw = b64(entry["body_b64"])
+                try:
+                    if entry["answer"] == "409":
+                        sbf.check_refusal(sbf.refusal_from_answer(raw), **view)
+                    elif entry["answer"] == "handed_on":
+                        sbf.check_handed_on_receipt(raw, **view)
+                    else:
+                        private = bytes.fromhex([c for c in results if c["name"] == entry["case"]][0]
+                                                ["result_key"]["private_hex"])
+                        opened = sbf.open_validation_detail(sbf.detail_from_answer(raw), result_private_key=private,
+                                                            **view)
+                        self.assertEqual(opened.rule, case["validation_detail"]["rule"])
+                except sbf.FormatError as exc:
+                    self.assertEqual({"accepted": False, "reason": exc.reason}, entry["expect"])
+                else:
+                    self.assertEqual({"accepted": True}, entry["expect"])
+                variant = entry["variant"].split("_", 1)[1]
+                if variant == "with_a_byte_that_is_not_utf8":
+                    with self.assertRaises(UnicodeDecodeError):
+                        raw.decode("utf-8")
+                elif variant == "with_a_byte_order_mark":
+                    self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+                elif variant == "with_a_member_name_in_another_case":
+                    self.assertIsNotNone(re.search(rb'"[A-Z][a-z]+":', raw))
+                elif variant == "with_an_escape_in_a_member_name":
+                    self.assertIn(b"\x5cu00", raw)
+                elif variant.endswith("size_limit"):
+                    self.assertEqual(len(raw), sbf.MAX_REJECTED_ANSWER_BYTES + (variant.startswith("one_byte")))
+        accepted = {e["variant"] for e in entries if e["expect"]["accepted"]}
+        self.assertEqual(accepted, {"409_with_an_escape_in_a_member_name", "handed_on_with_an_escape_in_a_member_name",
+                                    "400_with_an_escape_in_a_member_name", "400_in_its_one_spelling",
+                                    "400_in_another_order", "400_sig_given_twice_last_right",
+                                    "400_at_its_size_limit"})
+        self.assertEqual(sbf.MAX_REJECTED_ANSWER_BYTES, 16 * 1024 + 54)
+
+    def test_rejected_answers_give_back_the_detail(self) -> None:
+        for case in vectors("receipt-refusal-detail.json")["cases"]:
+            with self.subTest(case=case["name"]):
+                detail = case["validation_detail"]
+                answer = detail["answer_400_json"].encode()
+                self.assertEqual(json.loads(answer), {"error": {"code": "sealed_request_rejected",
+                                                                "detail": json.loads(detail["detail_json"])}})
+                self.assertEqual(sbf.detail_from_answer(answer), detail["detail_json"].encode())
+                moved = detail["answer_400_out_of_order_json"].encode()
+                self.assertNotEqual(list(json.loads(moved)["error"]), list(json.loads(answer)["error"]))
+                self.assertEqual(sbf.detail_from_answer(moved), detail["detail_json"].encode())
+                with self.assertRaises(sbf.FormatError):
+                    sbf.detail_from_answer(answer.replace(b"sealed_request_rejected", b"sealed_request_invalid"))
+
+    def test_reads_as_received(self) -> None:
+        cases = {c["name"]: c for c in vectors("answers.json")["cases"]}
+        entries = vectors("answers.json")["reads_as_received"]
+        self.assertEqual({e["case"] for e in entries}, {"managed-x25519", "pool-xwing"})
+        for entry in entries:
+            with self.subTest(case=entry["case"], variant=entry["variant"]):
+                case = cases[entry["case"]]
+                raw = b64(entry["body_b64"])
+                try:
+                    summary, answers = sbf.read_response_parts(raw)
+                    self.check_answers(case, summary, answers)
+                except sbf.CheckError as exc:
+                    self.assertEqual({"accepted": False, "check": exc.check, "reason": exc.reason}, entry["expect"])
+                except sbf.FormatError as exc:
+                    self.assertEqual({"accepted": False, "reason": exc.reason}, entry["expect"])
+                else:
+                    self.assertEqual({"accepted": True}, entry["expect"])
+                    # Written back, the parts are those of the plain read.
+                    self.assertEqual((summary, answers), sbf.read_response_parts(case["read_response_json"].encode()))
+        accepted = {e["variant"] for e in entries if e["expect"]["accepted"]}
+        self.assertEqual(accepted, {"with_an_escape_in_a_member_name", "count_with_a_fraction",
+                                    "index_with_an_exponent"})
+        by_variant = {e["variant"]: b64(e["body_b64"]) for e in entries if e["case"] == "managed-x25519"}
+        self.assertIn(b'"index":0e0,', by_variant["index_with_an_exponent"])
+        self.assertRegex(by_variant["count_with_a_fraction"].decode(), r'"count":[0-9]+\.0,')
+        self.assertRegex(by_variant["created_at_not_whole"].decode(), r'"created_at":[0-9]+\.5,')
+        self.assertIn(b'"created_at":-1,', by_variant["created_at_outside_its_range"])
 
     def test_handed_on_answers_are_read_after_a_size_check(self) -> None:
         case = vectors("receipt-refusal-detail.json")["cases"][0]

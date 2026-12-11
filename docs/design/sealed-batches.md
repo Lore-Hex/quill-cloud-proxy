@@ -684,11 +684,13 @@ Appendix A gives every byte format. In short:
   an ASCII label, one `0x00` byte, then typed fields in a fixed order, each
   with a 4-byte big-endian length. Ids and hashes are their raw bytes,
   never hex. Integers are 8 bytes, big-endian, unsigned.
-- **Messages** are JSON objects. Byte strings are standard base64 with
-  padding; ids are lowercase hex. A decoder enforces the size limit before
-  parsing and rejects unknown fields, duplicate keys and trailing data.
-  The one exception is the published key document, whose readers ignore
-  fields they do not know.
+- **Messages** of this step are JSON objects. Byte strings are standard
+  base64 with padding; ids are lowercase hex. A decoder of these messages
+  enforces the size limit before parsing and rejects unknown fields,
+  duplicate keys and trailing data. The one exception among them is the
+  published key document, whose readers ignore fields they do not know.
+  The answers of the API that step 3 adds are read by its own rule, as
+  ordinary JSON (`sealed-batches-step-3.md`, Appendix C).
 - **Image digests** are `sha256:` followed by 64 lowercase hex digits.
 
 Attestation audiences: `trustedrouter-sealing-key-v1` and
