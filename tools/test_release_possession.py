@@ -580,6 +580,293 @@ class GateTests(unittest.TestCase):
         self.assertEqual(record["first_deletion_seen"], refused + 30)
         self.assertEqual(record["surviving_cohort"], [kept.vm.name])
 
+    def test_failed_deletion_read_keeps_a_pass_and_a_refusal_a_later_read_covers(self):
+        # A recorded pass. The read after it fails, the next one finds the
+        # cohort's deletion after the pass, and the action ends on a failed read.
+        gone = fleet(self.b, self.c)
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        passed_at = current.proofs_collected
+        self.assertTrue(current.passed)
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+        self.assertFalse(current.void)
+        with patch.object(gate, "inventory", return_value=gone), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: passed_at + 60}):
+            obs.tick(job())
+        with patch.object(gate, "inventory", return_value=gone), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertTrue(current.finished)
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["passed_at"]), ("pass", passed_at))
+        self.assertEqual(record["first_deletion_seen"], passed_at + 60)
+        self.assertGreater(record["deletion_history_read_at"], passed_at)
+        # A final refusal. Its deadline passes on a failed read, the next read
+        # finds the deletion after it, and the action ends on a failed read.
+        kept = member(4, drain="release:42")
+        rows, survivors = fleet(self.a, kept, self.b, self.c), fleet(kept, self.b, self.c)
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        current = obs.gates[0]
+        current.deadline = time.monotonic() - 100
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+        refused = current.refused_at
+        self.assertIsNotNone(refused)
+        self.assertEqual(self.records[-1]["verdict"], "fail")
+        with patch.object(gate, "inventory", return_value=survivors), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: refused + 30}):
+            obs.tick(job())
+        with patch.object(gate, "inventory", return_value=survivors), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        self.assertTrue(current.finished)
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["refused_at"]), ("fail", refused))
+        self.assertEqual(record["first_deletion_seen"], refused + 30)
+        self.assertEqual(record["surviving_cohort"], [kept.vm.name])
+
+    def test_action_that_ends_without_a_good_read_after_the_verdict_is_void(self):
+        gone = fleet(self.b, self.c)
+        # The read of the passing tick came before the pass; every later one fails.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        self.assertTrue(current.passed)
+        with patch.object(gate, "inventory", return_value=gone), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+            self.assertFalse(current.void)
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertTrue(current.void)
+        self.assertIn({"reason": "deletion_history_unavailable"}, current.reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        # A refusal with no good read at all.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.deadline = time.monotonic() - 1
+        with patch.object(gate, "inventory", return_value=gone), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+            self.assertEqual(self.records[-1]["verdict"], "fail")
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        self.assertIn({"reason": "deletion_history_unavailable"}, current.reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        # An empty cohort deletes nothing, so its pass needs no read.
+        empty = fleet(self.b, self.c)
+        obs = self.observer()
+        obs.previous = empty
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), empty, 50)
+        self.assertEqual(obs.gates[0].members, {})
+        with patch.object(gate, "inventory", return_value=empty), patch.object(gate, "deletions") as read, \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        read.assert_not_called()
+        self.assertTrue(obs.gates[0].finished)
+        self.assertEqual(self.records[-1]["verdict"], "pass")
+
+    def test_drain_value_no_release_wrote_is_kept_counted_and_never_cleared(self):
+        # The drain values the platform holds, written and read through fakes.
+        state = {self.a.key: "kept by hand"}
+
+        def write(target, value):
+            if value is None:
+                state.pop(target.key, None)
+            else:
+                state[target.key] = value
+
+        def current(strict=True):
+            return fleet(*(replace(m, drain=state.get(m.key)) for m in (self.a, self.b, self.c)))
+        obs = self.observer()
+        obs.previous = current()
+        with patch.object(gate, "metadata", side_effect=write):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), current(), 50)
+        result = obs.gates[0]
+        self.assertEqual(state, {self.a.key: "kept by hand"})
+        self.assertEqual(self.records[-1]["drain_kept"], [self.a.key])
+        self.assertIn(self.a.key, self.records[-1]["drain_set"])
+        # It counts as draining once the signed answer says so, not before.
+        not_draining = {**self.answers, self.a.key: answer(EPOCH, draining=0)}
+        for answers, reasons in ((not_draining, [dict(instance=self.a.vm.name, reason="drain_not_applied")]),
+                                 (self.answers, [])):
+            with patch.object(gate, "inventory", side_effect=current), patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=(answers, "ab" * 32)):
+                obs.tick(job())
+            self.assertEqual(result.reasons, reasons)
+            self.assertEqual(result.passed, not reasons)
+            self.assertFalse(result.void)
+        # The action fails and the VM survives: neither the cleanup at its
+        # end nor the final one clears the value.
+        progress = job(status="completed", conclusion="failure")
+        progress["steps"].append(dict(name="Wait for us-central1 MIG to be stable", status="completed",
+                                      conclusion="skipped"))
+        with patch.object(gate, "inventory", side_effect=current), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "metadata", side_effect=write):
+            obs.tick(progress)
+            self.assertEqual(release.main(["drain-cleanup", "--run-id", "42"]), 0)
+        self.assertTrue(result.finished)
+        self.assertEqual(state, {self.a.key: "kept by hand"})
+        # Both cleanups ran and saw the value: the action's, saved here, and
+        # the final one, printed by its own reporter.
+        printed = [json.loads(line) for line in self.output.getvalue().splitlines() if line.startswith("{")]
+        cleanups = [r for r in self.records + printed if "cleanup" in r]
+        row = dict(instance=self.a.vm.name, region="us-central1", writer="unrecognized", cleared=False)
+        self.assertEqual([(r["phase"], r["drained"], r["cleared"]) for r in cleanups],
+                         [("action_end", [row], []), ("final", [row], [])])
+        self.assertNotIn("by hand", json.dumps(self.records) + self.output.getvalue())
+        # Removing a kept value voids the gate, as removing the release's own does.
+        obs = self.observer()
+        obs.previous = current()
+        with patch.object(gate, "metadata", side_effect=write):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), current(), 50)
+        state.clear()
+        with patch.object(gate, "inventory", side_effect=current), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        self.assertIn({"reason": "drain_no_longer_set"}, obs.gates[0].reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+
+    def test_empty_drain_value_is_kept_as_found(self):
+        # Any present value drains, an empty one too, and no release wrote it.
+        empty = replace(self.a, drain="")
+        rows = fleet(empty, self.b, self.c)
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        write.assert_not_called()
+        self.assertEqual(self.records[-1]["drain_kept"], [empty.key])
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        self.assertTrue(obs.gates[0].passed)
+        self.assertFalse(obs.gates[0].void)
+
+    def test_failed_template_read_keeps_a_pass_and_a_refusal_whose_end_is_read(self):
+        # A recorded pass. One template read after it times out, every other
+        # read succeeds, and the cohort goes ten minutes after the verdict.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        passed_at = current.proofs_collected
+        self.assertTrue(current.passed)
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes", side_effect=TimeoutError):
+            obs.tick(job())
+        self.assertFalse(current.void)
+        with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: passed_at + 600}):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["passed_at"], record["action_finished"]), ("pass", passed_at, True))
+        self.assertEqual(record["first_deletion_seen"], passed_at + 600)
+        self.assertGreater(record["template_history_read_at"], passed_at)
+        # A final refusal whose own tick's template read times out.
+        kept = member(4, drain="release:42")
+        rows = fleet(self.a, kept, self.b, self.c)
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        current = obs.gates[0]
+        current.deadline = time.monotonic() - 1
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes", side_effect=TimeoutError):
+            obs.tick(job())
+        refused = current.refused_at
+        self.assertEqual(self.records[-1]["verdict"], "fail")
+        with patch.object(gate, "inventory", return_value=fleet(kept, self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: refused + 600}):
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["refused_at"], record["action_finished"]), ("fail", refused, True))
+        self.assertEqual(record["first_deletion_seen"], refused + 600)
+
+    def test_failed_template_read_keeps_an_observed_recovery_pass(self):
+        eu = member(4, "europe-west4", drain="release:42")
+        fresh = member(5, "europe-west4", "new", drain="release:42")
+        wave = release.ROLLOUT_STEPS[1]
+        original = fleet(self.a, self.b, self.c, eu)
+        forward = fleet(self.a, self.b, self.c, eu, fresh)
+        forward.targets["europe-west4"] = "new"
+        restored = fleet(self.a, self.b, self.c, eu, fresh)
+        held = {k: answer(EPOCH) for k in (fresh.key, self.a.key, self.c.key)}
+        obs = self.observer()
+        obs.previous = original
+        with patch.object(gate, "metadata"), patch.object(gate, "deletions", return_value={}):
+            for rows in (original, forward, restored):
+                with patch.object(gate, "inventory", return_value=rows), \
+                        patch.object(obs.reader, "collect", return_value=({}, None)):
+                    obs.tick(job(wave))
+            recovery = obs.gates[1]
+            self.assertEqual((recovery.step, set(recovery.members)), ("recovery:europe-west4", {fresh.key}))
+            with patch.object(gate, "inventory", return_value=restored), \
+                    patch.object(obs.reader, "collect", return_value=(held, "ab" * 32)):
+                obs.tick(job(wave))
+            self.assertTrue(recovery.passed)
+            with patch.object(gate, "inventory", return_value=restored), \
+                    patch.object(gate, "template_changes", side_effect=TimeoutError):
+                obs.tick(job(wave))
+            self.assertFalse(recovery.void)
+            with patch.object(gate, "inventory", return_value=restored):
+                obs.tick(job(wave, status="completed", conclusion="failure", complete=True))
+        self.assertTrue(recovery.finished)
+        self.assertEqual([r["verdict"] for r in self.records if r.get("gate") == recovery.number][-1], "pass")
+
+    def test_action_that_ends_on_a_failed_template_read_is_void(self):
+        # Template reads after the pass succeed, but the one in the tick that
+        # sees the action end fails: a recovery before the end would have
+        # superseded the pass, and no read since the end shows there was none.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+            obs.tick(job())
+        self.assertTrue(current.passed)
+        self.assertGreater(current.template_read, current.proofs_collected)
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes", side_effect=TimeoutError):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertTrue(current.finished)
+        self.assertIn({"reason": "template_history_unavailable"}, current.reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        # The recovery step of its own has no template read; its gate keeps
+        # its pass.
+        fresh = replace(self.a, template="new")
+        rows = fleet(fresh, self.b, self.c)
+        rows.targets["us-central1"] = "new"
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata"):
+            obs.start(gate.PRIMARY_RECOVERY, ("us-central1",), rows, 50, recovery=True)
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes") as read, \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job(gate.PRIMARY_RECOVERY))
+            obs.tick(job(gate.PRIMARY_RECOVERY, status="completed", conclusion="success", complete=True))
+        read.assert_not_called()
+        self.assertTrue(obs.gates[0].finished)
+        self.assertEqual(self.records[-1]["verdict"], "pass")
+
     def test_pass_survives_later_instability_of_holder_regions(self):
         obs = self.observer()
         with patch.object(gate, "metadata"):
@@ -857,6 +1144,39 @@ class WorkflowTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(release.main(["follow", "--repository", "fixture/repo", "--run-id", "42",
                                           "--token-stdin", "--possession"]), 0)
+
+    def test_blocking_switch_is_read_where_the_verdicts_become_the_observer_outcome(self):
+        self.assertIs(gate.POSSESSION_BLOCKING, False)
+        observer = gate.Observer("42", gate.Reporter(None, None))
+        passed = gate.Gate(1, ("us-central1",), release.CENTRAL_STEP, 50, {})
+        passed.passed, passed.proofs_collected = True, 100
+        refused = gate.Gate(2, ("us-west1",), release.ROLLOUT_STEPS[2], 60, {})
+        refused.refused_at = 300
+        voided = gate.Gate(3, ("us-west1",), release.ROLLOUT_STEPS[2], 60, {}, void=True)
+        pending = gate.Gate(4, ("us-west1",), release.ROLLOUT_STEPS[2], 60, {})
+
+        def run(*gates):
+            observer.gates = list(gates)
+            with patch.object(gate, "Observer", return_value=observer), \
+                    patch.object(release, "follow", return_value=0) as follow, \
+                    patch.object(release.sys, "stdin", io.StringIO("fixture")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = release.main(["follow", "--repository", "fixture/repo", "--run-id", "42",
+                                       "--token-stdin", "--possession"])
+            self.assertIs(follow.call_args.kwargs["possession"], observer)
+            return status
+        # Reporting only: no verdict changes the observer's outcome, and the
+        # release does not wait for the observer's job or take its result.
+        for gates in ((passed,), (passed, refused), (voided,), (pending,)):
+            self.assertEqual(run(*gates), 0, [g.outcome() for g in gates])
+        jobs = self.jobs()
+        self.assertNotIn("custody-report", jobs["rollout"]["needs"])
+        self.assertIs(jobs["custody-report"]["continue-on-error"], True)
+        # The switch is read there: blocking, anything but a pass refuses.
+        with patch.object(gate, "POSSESSION_BLOCKING", True):
+            self.assertEqual(run(passed), 0)
+            for gates in ((passed, refused), (voided,), (pending,)):
+                self.assertEqual(run(*gates), 1, [g.outcome() for g in gates])
 
     def test_gate_setup_failure_still_follows_the_boundaries(self):
         with patch.object(gate, "Observer", side_effect=RuntimeError), \

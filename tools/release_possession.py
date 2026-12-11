@@ -23,7 +23,9 @@ except ModuleNotFoundError:
     import release_custody as release
 
 check = release.check
-POSSESSION_BLOCKING = False  # Piece 3 requires a synchronous replacement interlock.
+# Read in one place, Observer.status(). Piece 3 requires a synchronous
+# replacement interlock before it may be True.
+POSSESSION_BLOCKING = False
 DRAIN = "tr-sealing-drain"
 GATE_SECONDS = 240
 READ_SECONDS = 20
@@ -355,12 +357,19 @@ class Gate:
     nonce: str = field(default_factory=lambda: secrets.token_hex(32))
     deadline: float = field(default_factory=lambda: time.monotonic() + GATE_SECONDS)
     drain_set: dict = field(default_factory=dict)
+    # Values no release wrote, found on cohort VMs and kept as found. Only
+    # the VMs are evidence, never the values.
+    drain_kept: dict = field(default_factory=dict)
     drain_applied: dict = field(default_factory=dict)
     answers: dict = field(default_factory=dict)
     holders: dict = field(default_factory=dict)
     reasons: list = field(default_factory=list)
     proofs_collected: float | None = None
     first_deletion: float | None = None
+    # When the last deletion-history read that succeeded for this gate began.
+    history_read: float | None = None
+    # When the last template-history read that succeeded for this gate began.
+    template_read: float | None = None
     list_hash: str | None = None
     passed: bool = False
     # When the deadline passed without a pass: the refusal is final from then.
@@ -394,8 +403,10 @@ class Gate:
                     refused_at=self.refused_at, surviving_cohort=self.survivors,
                     reasons=reasons, cohort=[dict(instance=m.vm.name, vm=k) for k, m in self.members.items()],
                     outside_holders=self.holders, started=self.started, drain_set=self.drain_set,
+                    drain_kept=sorted(self.drain_kept),
                     drain_applied=self.drain_applied, proofs_collected=self.proofs_collected,
                     first_deletion_seen=self.first_deletion, first_deletion_observed_at=self.deletion_observed_at,
+                    deletion_history_read_at=self.history_read, template_history_read_at=self.template_read,
                     answers=self.answers,
                     custody_list_sha256=self.list_hash, nonce_sha256=hashlib.sha256(self.nonce.encode()).hexdigest(),
                     waited_seconds=round(min(GATE_SECONDS, max(0, time.monotonic() - (self.deadline - GATE_SECONDS))), 3))
@@ -416,6 +427,13 @@ def late(gate):
     if gate.refused_at is not None:
         return gate.first_deletion < gate.refused_at
     return True
+
+
+def covered(gate):
+    """Whether a deletion-history read that succeeded began after the gate's
+    verdict, and so holds every cohort deletion that came before it."""
+    at = gate.proofs_collected if gate.passed else gate.refused_at
+    return at is not None and gate.history_read is not None and gate.history_read > at
 
 
 class Reporter:
@@ -453,6 +471,13 @@ class Observer:
         self.gates = []
         self.seen = set()
         self.reader = ProofReader()
+
+    def status(self):
+        """The observer's exit status, and the one place a blocking gate would
+        act on the verdicts: it would refuse unless every cohort's gate passed.
+        While POSSESSION_BLOCKING is False every verdict is reported and none
+        changes this status, or the release's outcome."""
+        return int(POSSESSION_BLOCKING and any(g.outcome() != "pass" for g in self.gates))
 
     def keep_forward(self, fleet, regions):
         # Before the target changes, no VM is on the incoming template.
@@ -496,6 +521,14 @@ class Observer:
             if member.action in ("DELETING", "RECREATING", "ABANDONING"):
                 gate.void = True
                 gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
+                continue
+            if member.drain is not None and writer(member.drain, self.owner) == "unrecognized":
+                # A value no release wrote already drains the VM. It is kept
+                # as found: never overwritten here, and never cleared, as the
+                # cleanup clears only values releases wrote. The verdict still
+                # needs the signed answer to say draining.
+                gate.drain_kept[key] = member.drain
+                gate.drain_set[key] = time.time()
                 continue
             try:
                 metadata(member, self.owner)
@@ -574,6 +607,7 @@ class Observer:
                    and any(g.parent == name and not g.finished for g in self.gates)}
         if forward:
             relevant = [g for g in self.gates if g.parent in forward and not g.finished]
+            read_at = time.time()
             try:
                 changes = template_changes(min(forward.values()))
                 for name, since in forward.items():
@@ -592,34 +626,39 @@ class Observer:
                                 g.reasons.append(dict(reason="replacement_history_gap"))
                                 self.reporter.save(g.record(), f"possession-{g.number:02d}")
                             self.reporter.save(missed.record(), f"possession-{missed.number:02d}")
-            except Exception:
                 for g in relevant:
-                    g.void = True
-                    if not any(r["reason"] == "template_history_unavailable" for r in g.reasons):
-                        g.reasons.append(dict(reason="template_history_unavailable"))
-                        self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                    g.template_read = read_at
+            except Exception:
+                # A failed read voids nothing by itself: the next one covers
+                # the same time, and the end of the action below decides.
+                pass
         replaced = {r for name in active for r in ACTIONS[name]}
         replaced.update(r for r, stable in fleet.stable.items() if not stable)
         replaced.update(m.region for m in fleet.members.values() if m.action != "NONE")
-        # One deletion-history read covers every open gate.
+        # One deletion-history read covers every open gate, from the earliest
+        # start, so a read that fails loses nothing that a later one finds.
         open_gates = [g for g in self.gates if not g.finished]
         watched = [g for g in open_gates if g.members]
         deleted = {}
         if watched:
+            read_at = time.time()
             try:
                 deleted = deletions(min(g.started for g in watched),
                                     {m.vm.zone for g in watched for m in g.members.values()})
             except Exception:
                 deleted = None
+            else:
+                for g in watched:
+                    g.history_read = read_at
         ended_regions = set()
         for gate in open_gates:
             previous_verdict = gate.void, gate.passed, gate.refused_at
             parent = gate.parent
             ended = job.get("status") == "completed" or (
                 steps.get(parent, {}).get("status") == "completed" and parent not in active)
-            if deleted is None:
-                void(gate, "deletion_history_unavailable")
-            else:
+            # A failed read voids nothing by itself; the end of the action
+            # below decides whether the history after the verdict was read.
+            if deleted is not None:
                 since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
                          if deleted.get(m.vm.instance_id, gate.started - 1) >= gate.started}
                 if since:
@@ -640,8 +679,8 @@ class Observer:
             # A pass permits deletion only while the cohort stays drained. A
             # final refusal permits nothing, so a later change cannot undo it.
             if gate.refused_at is None and any(
-                    k in fleet.members and fleet.members[k].drain != self.owner and at < inventory_started
-                    for k, at in gate.drain_set.items()):
+                    k in fleet.members and fleet.members[k].drain != gate.drain_kept.get(k, self.owner)
+                    and at < inventory_started for k, at in gate.drain_set.items()):
                 void(gate, "drain_no_longer_set")
             collected = False
             if (not gate.passed and gate.refused_at is None and not gate.void and not ended
@@ -673,6 +712,17 @@ class Observer:
                 # any later replacement of them runs a gate of its own.
                 if not gate.void and not gate.passed and gate.refused_at is None:
                     void(gate, "action_ended_before_verdict")
+                # A verdict stands only once a read made after it has found
+                # no cohort deletion before it.
+                if not gate.void and gate.members and not covered(gate):
+                    void(gate, "deletion_history_unavailable")
+                # A recovery at any time until the action ends supersedes its
+                # gates, after their verdicts too, so the template read must
+                # have begun after the end: in this tick, whose job read showed
+                # it. A recovery step of its own has no template read.
+                if (not gate.void and gate.parent not in RECOVERY_STEPS
+                        and (gate.template_read is None or gate.template_read < inventory_started)):
+                    void(gate, "template_history_unavailable")
                 gate.survivors = sorted(m.vm.name for k, m in gate.members.items() if k in fleet.members)
                 gate.finished = True
                 ended_regions.update(gate.regions)

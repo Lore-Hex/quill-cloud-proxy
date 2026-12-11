@@ -545,7 +545,8 @@ def possession_gates():
 
 def main(argv=None) -> int:
     # Argument and runtime errors are contained too; the workflow supplies the
-    # sole reviewed blocking switch and also covers interpreter/startup errors.
+    # custody wait's reviewed blocking switch (the possession gates' is
+    # compiled, and off) and also covers interpreter/startup errors.
     blocking = False
     try:
         parser = QuietParser()
@@ -595,7 +596,9 @@ def main(argv=None) -> int:
             kwargs = {"evidence": evidence}
             if possession is not None:
                 kwargs["possession"] = possession
-            return follow(args.repository, args.run_id, sys.stdin.read(4097) if args.token_stdin else "", **kwargs)
+            status = follow(args.repository, args.run_id, sys.stdin.read(4097) if args.token_stdin else "", **kwargs)
+            # The gates' verdicts become the observer's outcome here alone.
+            return status if possession is None else max(status, possession.status())
         if args.command == "final-report":
             if args.rollout_result is None:
                 raise ValueError("explicit rollout result required")
