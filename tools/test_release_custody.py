@@ -4,6 +4,7 @@ import io
 import json
 import tempfile
 import re
+import shlex
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from pathlib import Path
@@ -190,6 +191,51 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(monitor["instances"][0]["outcome"], "ok")
         self.assertNotIn("document", self.output.getvalue())
 
+    def test_final_report_saves_one_sanitized_snapshot_for_each_rollout_result(self):
+        source = json.loads(fixtures._make_document_bytes(custody_list_bytes=listing().raw))
+        source["extra"] = "do_not_save_this_value"
+        envelope = fixtures._make_envelope_bytes(document_bytes=json.dumps(source).encode())
+        keys = check.StaticKeySource({fixtures._KEY_PRIMARY.kid: fixtures._KEY_PRIMARY.public})
+        self.enterContext(patch.object(check.time, "time", return_value=fixtures.NOW))
+        self.enterContext(patch.object(release, "SharedKeys", return_value=keys))
+        self.enterContext(patch.object(release, "discover", return_value=[VM]))
+        self.enterContext(patch.object(release, "load_list", return_value=listing()))
+        self.enterContext(patch.object(check, "fetch_sealing_key", return_value=check.FetchResponse(200, envelope)))
+        for result in ("success", "failure", "cancelled", "skipped"):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as directory:
+                with patch.object(release, "snapshot", wraps=release.snapshot) as snapshot:
+                    self.assertEqual(release.main(["final-report", "--rollout-result", result,
+                                                   "--evidence-dir", directory]), 0)
+                self.assertEqual(snapshot.call_count, 1)
+                self.assertEqual(snapshot.call_args.kwargs["boundary"], "rollout_finished")
+                files = list(Path(directory).iterdir())
+                self.assertEqual([f.name for f in files], ["snapshot-01.json"])
+                raw = files[0].read_text()
+                record = json.loads(raw)
+                self.assertEqual(record["boundary"], "rollout_finished")
+                self.assertEqual(record["outcomes"], {"conclusion": result})
+                self.assertEqual(record["observed_at"], fixtures.NOW)
+                self.assertEqual(record["instances"][0]["document"], release.public_document(
+                    check.parse_sealing_key_document(json.dumps(source).encode())))
+                self.assertTrue(record["instances"][0]["monitors"])
+                for excluded in (source["extra"], json.loads(envelope)["att"], "public_key"):
+                    self.assertNotIn(excluded, raw)
+
+    def test_final_report_requires_explicit_valid_result_and_contains_errors(self):
+        with patch.object(release, "snapshot") as snapshot:
+            self.assertEqual(release.main(["final-report", "--rollout-result", "success"]), 0)
+            snapshot.assert_called_once_with(boundary="rollout_finished", evidence=None,
+                                             outcomes={"conclusion": "success"})
+        for arguments in ([], ["--rollout-result", "unknown"], ["--rollout-result", "do_not_print"]):
+            with self.subTest(arguments=arguments), patch.object(release, "snapshot") as snapshot:
+                self.assertEqual(release.main(["final-report", *arguments]), 0)
+                snapshot.assert_not_called()
+        for error in (OSError("do_not_print"), SystemExit(7), KeyboardInterrupt()):
+            with patch.object(release, "snapshot", side_effect=error):
+                self.assertEqual(release.main(["final-report", "--rollout-result", "failure"]), 0)
+        self.assertNotIn("do_not_print", self.output.getvalue())
+        self.assertIn("::warning::", self.output.getvalue())
+
     def test_evidence_excludes_failed_bodies_headers_and_exception_text(self):
         private = "do_not_save_this_value"
         self.enterContext(patch.object(release, "discover", return_value=[VM]))
@@ -361,8 +407,8 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "fetch", side_effect=HTTPError("fixture", 503, "private", {}, None)):
             self.assertEqual(release.list_attempt(release.TRUST_HOSTS[0]), release.ListFailure("host_unavailable"))
 
-    def run_follow(self, replies, *, snapshot_cost=0, api_cost=0):
-        tick = [0.0]
+    def run_follow(self, replies, *, snapshot_cost=0, api_cost=0, clock=None):
+        tick = clock if clock is not None else [0.0]
         seen = []
         pending = iter(replies)
         def api(*args):
@@ -404,26 +450,26 @@ class ReleaseTests(unittest.TestCase):
         west = self.job(step_statuses=("completed", "completed", "completed"))
         final = self.job("completed", "success", ("completed",) * 3)
         seen, seconds, calls = self.run_follow([{}, central, central, wave, wave, west, west, final])
-        self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east", "after_us_west", "rollout_finished"])
+        self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east", "after_us_west"])
         self.assertEqual(seconds, 7 * 30)
         self.assertEqual(calls, 8)
         rows = [json.loads(line) for line in self.output.getvalue().splitlines() if line.startswith("{")]
-        self.assertEqual(rows[-1]["conclusion"], "success")
+        self.assertFalse(any(row.get("boundary") == "rollout_finished" for row in rows))
 
     def test_follow_observes_any_step_after_refresh_start(self):
         job = self.job()
         job["steps"].insert(2, {"name": "later public step", "status": "in_progress"})
         seen, _, _ = self.run_follow([job, self.job("completed", "failure")])
-        self.assertEqual(seen, ["start", "after_us_central1", "rollout_finished"])
+        self.assertEqual(seen, ["start", "after_us_central1"])
 
     def test_follow_completed_job_first_poll_keeps_boundary_order(self):
         seen, _, calls = self.run_follow([self.job("completed", "success", ("completed",) * 3)])
-        self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east", "after_us_west", "rollout_finished"])
+        self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east", "after_us_west"])
         self.assertEqual(calls, 1)
 
     def test_follow_request_failure_warns_then_continues(self):
         seen, seconds, calls = self.run_follow([OSError("PRIVATE_RESPONSE"), self.job("completed", "success")])
-        self.assertEqual(seen, ["start", "after_us_central1", "rollout_finished"])
+        self.assertEqual(seen, ["start", "after_us_central1"])
         self.assertEqual(seconds, 30)
         self.assertEqual(calls, 2)
         self.assertIn("::warning::", self.output.getvalue())
@@ -436,7 +482,7 @@ class ReleaseTests(unittest.TestCase):
         for step in job["steps"][1:]:
             step["conclusion"] = "skipped"
         seen, _, calls = self.run_follow([job])
-        self.assertEqual(seen, ["start", "after_us_central1", "rollout_finished"])
+        self.assertEqual(seen, ["start", "after_us_central1"])
         self.assertEqual(calls, 1)
 
     def test_follow_region_boundary_carries_its_step_conclusion(self):
@@ -445,18 +491,18 @@ class ReleaseTests(unittest.TestCase):
         job["steps"][2]["conclusion"] = "failure"
         job["steps"][3]["conclusion"] = "skipped"
         seen, _, _ = self.run_follow([job])
-        self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east", "rollout_finished"])
+        self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east"])
         rows = [json.loads(line) for line in self.output.getvalue().splitlines() if line.startswith("{")]
         wave = [row for row in rows if row.get("custody") == "boundary" and row.get("boundary") == "after_europe_us_east"]
         self.assertEqual([row["step_conclusion"] for row in wave], ["failure"])
 
-    def test_follow_early_finish_has_conclusion_without_unseen_waves(self):
+    def test_follow_early_finish_stops_without_unseen_waves_or_final_record(self):
         for conclusion in ("failure", "cancelled", "skipped"):
             with self.subTest(conclusion=conclusion):
                 seen, _, calls = self.run_follow([dict(name="rollout", status="completed", conclusion=conclusion, steps=[])])
-                self.assertEqual(seen, ["start", "rollout_finished"])
+                self.assertEqual(seen, ["start"])
                 self.assertEqual(calls, 1)
-                self.assertIn('"conclusion": "' + conclusion + '"', self.output.getvalue())
+                self.assertNotIn("rollout_finished", self.output.getvalue())
 
     def test_follow_compiled_maximum_includes_snapshots_and_sleep(self):
         seen, seconds, calls = self.run_follow([self.job()] * 1000, snapshot_cost=30)
@@ -464,6 +510,75 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(seen, ["start"])
         self.assertEqual(calls, (release.FOLLOW_SECONDS - 30) // 30)
         self.assertIn("rollout completion within report deadline", self.output.getvalue())
+
+    def test_late_us_west_recovery_has_final_evidence_after_observer_stops(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/deploy-enclave-gcp.yml").read_text())["jobs"]
+        rollout = jobs["rollout"]
+        # Use the same enforced late-West path as the rollout budget guard:
+        # shared hold budget, primary gate reads, successful wave tail, recovery.
+        gate_reads = (60 + 60 + 15 + 5) + (15 + 5 + 30) + 60
+        gates = {"Blocking per-instance streaming gate (us-central1)",
+                 "Wait for us-central1 synthetic up",
+                 "Canary gate — watch us-central1 only (post-stable)",
+                 "Verify image discovery on attested origin"}
+        primary_recovery = {"Refresh AWS credentials for primary recovery",
+                            "Recover us-central1 after any failed rollout step"}
+        west_end = 3 * 60 + int(rollout["env"]["TR_CP_HOLD_BUDGET_SECONDS"])
+        for step in rollout["steps"]:
+            name = step.get("name")
+            if name in primary_recovery:
+                continue
+            if name in gates:
+                west_end += int(step["env"]["TR_CP_HOLD_ATTEMPT_SECONDS"]) + gate_reads
+            elif name == release.ROLLOUT_STEPS[1]:
+                wave_start = west_end
+                west_end += int(step["env"]["TR_SECONDARY_WORKER_TIMEOUT"]) + 4 * 60
+                wave_end = west_end
+            else:
+                if name == release.ROLLOUT_STEPS[2]:
+                    west_start = west_end
+                west_end += step["timeout-minutes"] * 60
+            if name == release.ROLLOUT_STEPS[2]:
+                break
+        cleanup = next(s for s in rollout["steps"] if s.get("name") == release.CLEANUP_STEP)
+        finished = west_end + cleanup["timeout-minutes"] * 60
+        self.assertEqual(west_end, 349.5 * 60)
+        self.assertEqual(finished, 354.5 * 60)
+        tick = [0.0]
+        def response():
+            def status(start, end):
+                return "pending" if tick[0] < start else "in_progress" if tick[0] < end else "completed"
+            states = ("pending" if tick[0] < wave_start else "completed",
+                      status(wave_start, wave_end), status(west_start, west_end))
+            job = self.job("in_progress" if tick[0] < finished else "completed", "failure", states)
+            job["steps"][0]["status"] = "in_progress" if tick[0] < wave_start else "completed"
+            return job
+        seen, stopped, _ = self.run_follow([response] * 1000, snapshot_cost=release.REPORT_SECONDS, clock=tick)
+        self.assertEqual(stopped, release.FOLLOW_SECONDS)
+        self.assertLess(stopped, west_end)
+        self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east"])
+        self.assertNotIn("Actions rollout job read", self.output.getvalue())
+        final = jobs["custody-final-report"]
+        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud"})
+        step = next(s for s in final["steps"] if s.get("name") == "Report final rollout custody")
+        self.assertEqual(step["env"], {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"})
+        # Run the final job's actual CLI arguments once rollout has completed.
+        tick[0] = finished
+        with tempfile.TemporaryDirectory() as directory:
+            command = step["run"].split("2>/dev/null", 1)[0]
+            command = command.replace('"$ROLLOUT_RESULT"', '"failure"')
+            command = command.replace("${{ runner.temp }}/release-evidence", directory)
+            argv = shlex.split(command.replace("\\\n", ""))
+            with patch.object(release.time, "time", return_value=fixtures.NOW + tick[0]), patch.object(release, "discover", return_value=[VM]), patch.object(release, "load_list", return_value=listing()), patch.object(check, "fetch_sealing_key", return_value=check.FetchResponse(503)), patch.object(release, "snapshot", wraps=release.snapshot) as snapshot:
+                self.assertEqual(release.main(argv[argv.index("tools/release_custody.py") + 1:]), 0)
+            self.assertEqual(snapshot.call_count, 1)
+            files = list(Path(directory).glob("*.json"))
+            self.assertEqual(len(files), 1)
+            record = json.loads(files[0].read_text())
+        self.assertEqual(record["boundary"], "rollout_finished")
+        self.assertEqual(record["outcomes"], {"conclusion": "failure"})
+        self.assertEqual(record["observed_at"], fixtures.NOW + finished)
+        self.assertEqual(record["instances"][0]["observation"]["instance"], VM.name)
 
     def test_follow_stops_when_completed_rollout_cannot_be_read(self):
         # The release finishes just after the last successful API response.
@@ -488,7 +603,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(seen, ["start"])
 
     def test_follow_malformed_reads_use_the_failure_budget(self):
-        job = self.job("completed", [])
+        job = self.job("completed", "success")
+        job["steps"] = None
         seen, _, calls = self.run_follow([job] * 20)
         self.assertEqual(calls, release.MAX_FAILED_READS)
         self.assertNotIn("rollout_finished", seen)
@@ -509,7 +625,7 @@ class ReleaseTests(unittest.TestCase):
         failures = [OSError("PRIVATE_RESPONSE")] * (release.MAX_FAILED_READS - 1)
         seen, _, calls = self.run_follow(failures + [self.job()] + failures + [self.job("completed", "success")])
         self.assertEqual(calls, 2 * release.MAX_FAILED_READS)
-        self.assertEqual(seen[-1], "rollout_finished")
+        self.assertEqual(seen, ["start", "after_us_central1"])
 
     def test_central_requires_execution_and_forward_progress(self):
         for central_status, central_conclusion in (("pending", None), ("completed", "skipped")):
@@ -517,7 +633,7 @@ class ReleaseTests(unittest.TestCase):
             job["steps"][0].update(status=central_status, conclusion=central_conclusion)
             job["steps"].append(dict(name=release.CLEANUP_STEP, status="completed", conclusion="success"))
             seen, _, _ = self.run_follow([job])
-            self.assertEqual(seen, ["start", "rollout_finished"])
+            self.assertEqual(seen, ["start"])
         marker_only = self.job(step_statuses=("in_progress", "pending", "pending"))
         seen, _, _ = self.run_follow([marker_only] + [{}] * release.MAX_FAILED_READS)
         self.assertEqual(seen, ["start"])
@@ -528,7 +644,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(seen, ["start"])
         job["status"] = "completed"
         seen, _, _ = self.run_follow([job])
-        self.assertEqual(seen, ["start", "after_us_central1", "rollout_finished"])
+        self.assertEqual(seen, ["start", "after_us_central1"])
         rows = [json.loads(line) for line in self.output.getvalue().splitlines() if line.startswith("{")]
         central = [r for r in rows if r.get("boundary") == "after_us_central1"]
         self.assertEqual(central[-1]["step_conclusion"], "failure")
@@ -590,12 +706,18 @@ class WorkflowTests(unittest.TestCase):
         steps = admission["steps"]
         wait = next(s for s in steps if "tools/release_custody.py wait" in s.get("run", ""))
         reservation = next(i for i, s in enumerate(steps) if s.get("id") == "admit")
-        custody = [i for i, s in enumerate(steps) if "custody" in json.dumps(s).lower()]
+        names = [s.get("name") for s in steps]
         checks = [i for i, s in enumerate(steps) if "before reserving or draining GCP" in s.get("name", "")]
         self.assertEqual(len(checks), 2)
-        self.assertEqual(len(custody), 3)
-        self.assertTrue(all(max(checks) < i < reservation for i in custody))
-        self.assertEqual(reservation, len(steps) - 2)
+        for name in ("Install custody list verifier before rollout",
+                     "Retry custody list verifier before rollout",
+                     "Report custody and wait for both custody lists before rollout",
+                     "Save public observation evidence"):
+            self.assertEqual(names.count(name), 1)
+            self.assertLess(max(checks), names.index(name))
+            self.assertLess(names.index(name), reservation)
+        self.assertEqual(names[-2], "Save public observation evidence")
+        self.assertEqual(reservation, len(steps) - 1)
         self.assertEqual(self.workflow["concurrency"]["group"], "deploy-enclave-gcp")
         self.assertIs(self.workflow["concurrency"]["cancel-in-progress"], False)
         self.assertEqual(wait["continue-on-error"], "${{ env.CUSTODY_LIST_BLOCKING != 'true' }}")
@@ -609,16 +731,18 @@ class WorkflowTests(unittest.TestCase):
     def test_shell_covers_missing_runtime_and_nonzero_statuses(self):
         jobs = self.workflow["jobs"]
         wait = next(s for s in jobs["admit-cloud"]["steps"] if "tools/release_custody.py wait" in s.get("run", ""))
-        report = next(s for s in jobs["custody-report"]["steps"] if s.get("name") == "Follow rollout custody boundaries")
+        reports = [next(s for s in jobs[name]["steps"] if "tools/release_custody.py" in s.get("run", ""))
+                   for name in ("custody-report", "custody-final-report")]
         for status in (1, 124, 127, 137):
             for blocking in ("false", "true"):
                 prefix = f'timeout() {{ return {status}; }}\nINCOMING_DIGEST={B}\nCUSTODY_LIST_BLOCKING={blocking}\n'
                 result = subprocess.run(["bash", "-e", "-c", prefix + wait["run"].replace("${{ runner.temp }}", "/tmp")], capture_output=True)
                 self.assertEqual(result.returncode, int(blocking == "true"))
                 self.assertIn(b"warning", result.stdout)
-            result = subprocess.run(["bash", "-e", "-c", f'timeout() {{ return {status}; }}\n' + report["run"].replace("${{ runner.temp }}", "/tmp")], capture_output=True)
-            self.assertEqual(result.returncode, 0)
-            self.assertIn(b"warning", result.stdout)
+            for report in reports:
+                result = subprocess.run(["bash", "-e", "-c", f'timeout() {{ return {status}; }}\n' + report["run"].replace("${{ runner.temp }}", "/tmp")], capture_output=True)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(b"warning", result.stdout)
 
     def test_reports_are_contained_and_cover_each_parallel_region(self):
         jobs = self.workflow["jobs"]
@@ -648,11 +772,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('--repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin', step["run"])
         self.assertIn("printf '%s' \"$GH_TOKEN\" | timeout -s 9 20860s", step["run"])
         self.assertIn("||", step["run"])
-        for job in ("admit-cloud", "custody-report"):
+        for job in ("admit-cloud", "custody-report", "custody-final-report"):
             installer = next(s for s in jobs[job]["steps"] if s.get("name", "").startswith("Install custody list verifier"))
             self.assertIs(installer["continue-on-error"], True)
             self.assertEqual(installer["timeout-minutes"], 1)
-            # Admission's retry follows its switch; the observer stays closed.
+            # Admission's retry follows its switch; reporting retries fail their job.
             retry = [s for s in jobs[job]["steps"] if s.get("if") == "steps.cosign-install.outcome == 'failure'" and "uses" in s]
             self.assertEqual(len(retry), 1)
             if job == "admit-cloud":
@@ -662,6 +786,40 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(retry[0]["uses"], installer["uses"])
         wave = (ROOT / "tools/roll-secondary-wave.sh").read_text()
         self.assertIn('tools/roll-secondary-region.sh "${args[@]}"', wave)
+
+    def test_final_report_dependencies_permissions_and_budget(self):
+        jobs = self.workflow["jobs"]
+        final = jobs["custody-final-report"]
+        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud"})
+        condition = "${{ always() && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.admit-cloud.result == 'success' }}"
+        self.assertEqual(final["if"], condition)
+        self.assertEqual(final["if"], jobs["finalize-cloud"]["if"])
+        self.assertIs(final["continue-on-error"], True)
+        for job in jobs.values():
+            self.assertNotIn("custody-final-report", job.get("needs", []))
+            self.assertNotIn("needs.custody-final-report", json.dumps(job))
+        self.assertEqual(final["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertNotIn("secrets.", json.dumps(final))
+        self.assertNotIn("CUSTODY_LIST_BLOCKING", json.dumps(final))
+        self.assertNotIn("cloud-rollout.py", json.dumps(final))
+        self.assertNotIn("env", final)
+        self.assertIs(final["steps"][0]["with"]["persist-credentials"], False)
+        self.assertEqual([s["env"] for s in final["steps"] if "env" in s], [
+            {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"}])
+        pauses = [s for s in final["steps"] if s.get("run", "").startswith("sleep ")]
+        self.assertEqual(len(pauses), 1)
+        self.assertTrue(all("timeout-minutes" in s for s in final["steps"] if s not in pauses))
+        budget = sum(s.get("timeout-minutes", 0) * 60 for s in final["steps"])
+        budget += sum(int(s["run"].split()[1]) for s in pauses)
+        self.assertLessEqual(budget + 30, final["timeout-minutes"] * 60)
+        self.assertLessEqual(final["timeout-minutes"], 8)
+        report = next(s for s in final["steps"] if s.get("name") == "Report final rollout custody")
+        self.assertIn('--rollout-result "$ROLLOUT_RESULT"', report["run"])
+        self.assertIn("tools/release_custody.py final-report", report["run"])
+        outer = int(re.search(r"timeout -s 9 (\d+)s", report["run"])[1])
+        self.assertLess(release.REPORT_SECONDS, outer)
+        self.assertLess(outer, report["timeout-minutes"] * 60)
+        self.assertEqual(final["steps"][-1]["with"]["name"], "release-evidence-final-${{ github.run_attempt }}")
 
     def test_observer_budget_matches_compiled_limit_and_uploads(self):
         report = self.workflow["jobs"]["custody-report"]
@@ -677,9 +835,11 @@ class WorkflowTests(unittest.TestCase):
         outer = int(re.search(r"timeout -s 9 (\d+)s", follow["run"])[1])
         self.assertLess(release.FOLLOW_SECONDS, outer)
         self.assertLess(outer, follow["timeout-minutes"] * 60)
-        for name in ("admit-cloud", "custody-report"):
+        for name in ("admit-cloud", "custody-report", "custody-final-report"):
             job = self.workflow["jobs"][name]
-            upload = job["steps"][-1]
+            uploads = [s for s in job["steps"] if s.get("name") == "Save public observation evidence"]
+            self.assertEqual(len(uploads), 1)
+            upload = uploads[0]
             self.assertEqual(upload["if"], "always()")
             self.assertIs(upload["continue-on-error"], True)
             self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/release-evidence/*.json")

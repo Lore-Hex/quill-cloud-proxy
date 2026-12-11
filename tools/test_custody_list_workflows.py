@@ -53,6 +53,7 @@ RELEASE_CUSTODY_LINES = (
     '# Check custody before taking the reservation. The shared deploy',
     '- name: Install custody list verifier before rollout',
     "continue-on-error: ${{ env.CUSTODY_LIST_BLOCKING != 'true' }}",
+    '- name: Retry custody list verifier before rollout',
     '- name: Report custody and wait for both custody lists before rollout',
     "continue-on-error: ${{ env.CUSTODY_LIST_BLOCKING != 'true' }}",
     'if timeout -s 9 310s python3 tools/release_custody.py wait \\',
@@ -64,6 +65,11 @@ RELEASE_CUSTODY_LINES = (
     '- name: Follow rollout custody boundaries',
     'python3 tools/release_custody.py follow \\',
     "echo '::warning::Custody boundary reporting did not complete.'",
+    'custody-final-report:',
+    '- name: Install custody list verifier for final report',
+    '- name: Report final rollout custody',
+    'timeout -s 9 40s python3 tools/release_custody.py final-report \\',
+    "echo '::warning::Custody final reporting did not complete.'",
 )
 
 

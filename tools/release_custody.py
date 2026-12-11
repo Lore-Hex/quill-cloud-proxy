@@ -31,7 +31,8 @@ WAIT_SECONDS = 300
 POLL_SECONDS = 15
 # Match custody-report's job budget, setup limits (including the retry pause),
 # upload limit and one minute of process/step overhead. A rollout using its full
-# recovery budget can outlast this observer: it warns and lacks a final boundary.
+# recovery budget can outlast this intermediate observer. The independent
+# custody-final-report job captures rollout_finished after rollout ends.
 OBSERVER_JOB_SECONDS = 360 * 60
 OBSERVER_SETUP_SECONDS = (2 + 2 + 3 + 1 + 1) * 60 + 30
 OBSERVER_UPLOAD_SECONDS = 2 * 60
@@ -514,8 +515,6 @@ def follow(repository: str, run_id: str, token: str, *, evidence=None) -> int:
                         conclusion = completed[name]
                         capture(boundary, step_conclusion=conclusion if conclusion in CONCLUSIONS else "unknown")
                 if finished:
-                    conclusion = result.get("conclusion")
-                    capture("rollout_finished", conclusion=conclusion if conclusion in CONCLUSIONS else "unknown")
                     return 0
                 valid_read = True
             except Exception:
@@ -535,18 +534,26 @@ def main(argv=None) -> int:
     blocking = False
     try:
         parser = QuietParser()
-        parser.add_argument("command", choices=("report", "wait", "follow"))
+        parser.add_argument("command", choices=("report", "wait", "follow", "final-report"))
         parser.add_argument("--incoming", default="")
         parser.add_argument("--blocking", choices=("true", "false"), default="false")
         parser.add_argument("--repository", default="")
         parser.add_argument("--run-id", default="")
         parser.add_argument("--token-stdin", action="store_true")
         parser.add_argument("--evidence-dir")
+        parser.add_argument("--rollout-result", choices=("success", "failure", "cancelled", "skipped"))
         args = parser.parse_args(argv)
         evidence = Evidence(args.evidence_dir) if args.evidence_dir else None
         blocking = args.command == "wait" and args.blocking == "true"
         if args.command == "follow":
             return follow(args.repository, args.run_id, sys.stdin.read(4097) if args.token_stdin else "", evidence=evidence)
+        if args.command == "final-report":
+            if args.rollout_result is None:
+                raise ValueError("explicit rollout result required")
+            emit("boundary", boundary="rollout_finished", conclusion=args.rollout_result)
+            snapshot(boundary="rollout_finished", evidence=evidence,
+                     outcomes={"conclusion": args.rollout_result})
+            return 0
         if args.command == "report":
             snapshot(evidence=evidence)
             return 0
