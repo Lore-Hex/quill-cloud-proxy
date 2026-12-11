@@ -59,7 +59,10 @@ Limits that public text must state:
 - **Some things stay visible**: request counts and sizes, timing, the model
   or grade, token totals for billing, and which key owns the batch. See "What
   stays visible".
-- **If every enclave that holds the key stops at once, the key is gone.**
+- **If every holder stops and no acceptable hand-off answer remains for
+  a surviving instance, the key is gone.** An answer can still carry the
+  epoch to the living boot whose private hand-off key and remembered
+  request match it ("Ways the key is lost").
   Jobs that still need that epoch then fail once the loss is established:
   not before two hours after the last holder wrote its mark in storage,
   and then as the instances get to each job (step 2 says how). They have
@@ -177,6 +180,9 @@ answers as an unknown route does.
    valid custody list) means no hand-off, not a hand-off without the check.
 5. **Nothing secret in logs.** Log lines carry epoch ids, image digests,
    list issue times and outcomes. Never a seed, a private key or a token.
+   These lines are internal: the production image fixes
+   `tee.launch_policy.log_redirect=never`, so no workload output leaves
+   the instance. They are not a production observation channel.
 6. **A deadline is checked where the key is used**, not only by a cleanup
    timer.
 
@@ -569,7 +575,11 @@ the run; keeping a single open issue is by convention and best effort.
   job that a release waits for.
 
 A later change ("required mode") will make a release wait for a list that
-names its image before it rolls out. Nothing of that is wired here.
+is verified, unexpired and served by both trust hosts, naming the incoming
+image and the images holding the epochs, before its first replacement
+action. It stops otherwise. Nothing of that is wired here; the rollout
+plan requires it before `held`, preferably in stage 1b. The ordinary trust
+and Stage D gates do not establish custody-list admission.
 
 **Verification.** The sidecar gets one endpoint, `POST
 /verify-custody-list`, taking a list's exact bytes and its bundle. It
@@ -767,7 +777,10 @@ of these hold:
 Once it advertises an epoch it keeps doing so. Until then the epoch is
 `pending`: held, usable to open what a peer's client sealed, and not
 offered to clients by this instance. An instance that hears from nobody
-else advertises after the 30 minutes.
+else meets the region condition after the 30 minutes too. The offer is
+visible only after a document mint. A new instance can open with an epoch
+as soon as it imports it, but its own 30-minute holding period starts at
+that import, however old the epoch is.
 
 This is evidence from the past. It shows that the epoch was held in those
 regions when their instances signed, not that those instances still run,
@@ -1024,6 +1037,14 @@ check is mutual on purpose: a requester that took seeds from an unverified
 sender could be given a key that someone outside an enclave knows, and
 would then publish it as its own.
 
+A live holder is a usable donor only if the recipient's accepted,
+unexpired list still allows the holder's image when it checks the donor,
+including the recheck at import. Removing an image does not destroy its
+epochs, and it can still answer a listed recipient. But a recipient
+already on the new-only list refuses that donor, even for an answer
+written before removal. A recipient still on old+new can accept it and
+adopt the bundled newer list in the same import.
+
 **Replays.** A replayed request only produces ciphertext for the original
 requester's hand-off key. A response is bound to one request hash.
 
@@ -1150,6 +1171,12 @@ clear start history. A published document answers 200 without these headers. COR
 exposure is unchanged; the monitor keeps `unavailable` for 503 and includes valid
 headers in text and JSON reports.
 
+The minute summaries never leave a production instance. Outside checks
+use these route answers, the drop's requests, responses and locks,
+processor use and public attestation latency and status. A 200 does not
+prove that hand-off or attestation serving is healthy; `as_of` is a cached
+attested snapshot, not a heartbeat. The rollout plan gives the checks.
+
 **What a client checks:**
 
 1. The token: signature, issuer, the sealing-key audience, the time window,
@@ -1210,19 +1237,28 @@ Options, which combine:
 ## Operations
 
 - **Rollouts.** A region's new instances start beside the old ones and take
-  the key from any holder in any region through the drop. Old instances are
-  deleted about ten minutes after the new ones are ready, so the fleet as a
-  whole, not the region, carries the key across a release. A new instance
-  serving traffic is not evidence that it has the key.
+  the key through the drop from a live holder whose image the recipient's
+  accepted list still allows as a donor. The MIG's 600-second readiness
+  hold is not a custody-ready hold: RUNNING precedes secrets, certificates
+  and serving. The fleet carries the key across the regional cohorts;
+  the rollout plan gives the conditional timing and its limits. A new
+  instance serving traffic is not evidence that it has the key. Today a
+  release does not wait for custody-list admission. If the last holder
+  disappears before any surviving successor imports its epoch, and no
+  acceptable addressed answer remains for a surviving boot, later
+  admission cannot recover it. Admission just before deletion may still
+  leave too little time for list acceptance and hand-off. Required mode
+  closes the admission ordering gap; only the possession gate below
+  protects the epoch inventory against a failed hand-off during rollout.
 - **The first release with custody** finds no holder: its first instances
   make the first epoch after the five-minute wait, and the regions rolled
   later take it from them.
 - **Monitor** (the tail of step 1): a tool asks every instance for
   `/sealing-key`, verifies the answers, and reports each instance's image
   digest, epoch ids and list issue time. The deploy runs it before and
-  after each region's roll and prints the result. While custody is dark it
-  only reports. A saved answer would pass these checks, so the monitor is a
-  report and not a proof.
+  after each region's roll and prints the result once stage 1b is built.
+  While custody is dark it only reports. A saved answer would pass these
+  checks, so the monitor is a report and not a proof.
 - **Proof of possession, and the gate** (before step 2 leaves shadow mode).
   `GET /sealing-key/proof?nonce=<64 hex>` answers with a signature by each
   held epoch's possession key over the nonce, the boot id and the time, the
@@ -1263,13 +1299,18 @@ Options, which combine:
   when that instance answered, or from an instance outside the cohort.
   The gate does not cover a second fault: a keeper that stops by itself
   after the gate passed.
+  The release keeps donor images on the custody list until the new images
+  hold every epoch, with this gate's evidence, before moving to new-only.
+  Today's finalizer waits for successful regional rollout, but has no such
+  custody evidence.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
   can actually fetch and verify is older than three days. If the list does
   expire: clients can no longer verify a sealing key, so no new sealed
   batch can be submitted even though every holder is running; holders keep
   their keys, hand out none and make none; jobs already accepted keep
-  running. A new list ends this; a release publishes one before it rolls.
+  running. A new list ends this. Required mode will make a release wait
+  for its transitional list before replacing instances; today it does not.
 - **Log lines**: `custody.started`, `custody.list_accepted`,
   `custody.list_refused`, `custody.request_published`,
   `custody.response_sent`, `custody.merged`, `custody.epoch_created`,
@@ -1278,7 +1319,13 @@ Options, which combine:
 
 **Ways the key is lost**, none of which exposes anything:
 
-- every holder stops at once;
+- every holder stops and no acceptable answer remains addressed to a
+  living boot with the matching private hand-off key and remembered
+  request. That boot can still import after all donors stop. The manager
+  has only the rest of its two-minute response watch, further limited by
+  token and list validity, donor admission and any remembered refusal.
+  The core's ten-minute request limit is not ten minutes of polling.
+  If all boots stop, ciphertext addressed to them cannot help new boots;
 - a rollout replaces every holder while hand-off is not working: the
   sidecar or the Sigstore trust root unusable on the instances involved, no
   peer token in time, storage unavailable or flooded, or the new image not
@@ -1727,7 +1774,8 @@ shows that some instance wrote one in the last half hour, and it is not
 authenticated. An instance can be alone with an epoch after a start in
 which nobody answered, after it made the next epoch while cut off from the
 others, or when the instance it got the epoch from has stopped since. The
-conditions make that rare; a job whose only holder stops is lost with it.
+conditions make that rare; if its only holder stops and no acceptable
+answer remains for a surviving boot, the epoch is lost with it.
 The deploy gate of step 1 is a different thing and is not weakened by this:
 it covers every epoch that an instance about to be replaced holds.
 
@@ -2034,8 +2082,11 @@ line. What is stored in the marker is what counts.
 
 **Money.** The steps stop and release; none charges, settles or refunds,
 and none uses an amount, a grant or an authorization from the record. What
-that leaves, each of it named in the `batch.key_lost` line so that a
-person can settle it:
+that leaves, each of it named in the internal `batch.key_lost` line:
+
+That line never leaves a production instance. How a person learns what
+needs settlement must be resolved before `held`; the rollout plan's
+reporting constraints apply.
 
 | What | What happens by itself |
 | --- | --- |
@@ -2102,6 +2153,14 @@ line:
 | `self_stopped` | an operation on a `shadow` job while the keyring held the epoch and the instance had no permission |
 | `would_give_up` | `shadow` jobs whose epoch was judged lost, each once per process |
 
+These are internal counts, not visible production logs. Today there is no
+way for them to leave an instance. Before `shadow` begins, a way to
+establish its exit conditions must be designed, built and reviewed. It
+must carry no identifiers, counts that reveal usage, or anything that
+depends on customer content. Aim for a small set of yes/no facts per
+instance. This document does not design it; outside route and bucket
+checks alone cannot establish the conditions below.
+
 `held` is turned on only when all of this is true:
 
 - `shadow` has run for at least 14 days, counted from the day no image
@@ -2113,7 +2172,11 @@ line:
   managed jobs and for Pool jobs, on every image that ran;
 - `no_epoch_at_create` and `no_manifest_at_create` together are under one
   in a thousand creates, and `side_none` with `not_usable` happens only in
-  the first minutes of an instance;
+  the time it takes an instance to acquire the epoch, write its mark and
+  meet "Choosing the epoch". Opening can start at import; a create can
+  use a pending epoch with a fresh mark from another holder. Offering it
+  for sealing needs 30 minutes of local holding, the region condition and
+  a document mint, not just the first few minutes after boot;
 - the tests of this step pass. They, and not `shadow`, show what `shadow`
   cannot: the strict reading of the envelope and of a format 3 artifact;
   the manifest as a precondition; rewrites of the envelope and the
@@ -2125,6 +2188,9 @@ line:
   45 days;
 - step 1's deploy gate and drain state are in force, since from here on a
   rollout that loses the epochs loses jobs;
+- the release waits for the verified, unexpired transitional custody list
+  on both trust hosts before its first replacement action, as required
+  mode specifies;
 - two things are confirmed at the control plane ("Money"): that it ends
   an authorization that nobody settled, and that it refuses to cancel an
   order for a key hash that does not own it.
