@@ -84,11 +84,13 @@ type heldJudge struct {
 	making  map[format3.EpochID]*heldJudgementInFlight
 	counter uint64
 
-	// admit, when set, admits each pass as work that the batch service's
-	// Stop waits for: a pass is not tied to the caller who started it, so
-	// it is joined there instead. It returns the function that ends the
-	// work, or false once the service has stopped; then no pass starts.
-	admit func() (leave func(), ok bool)
+	// admit, when set, admits each pass as work of the batch service: a
+	// pass is not tied to the caller who started it, so the service's Stop
+	// ends it, since nobody waits for its verdict after that, and waits for
+	// it to return. It returns the pass's context and the function that
+	// ends the work, or false once the service has stopped; then no pass
+	// starts.
+	admit func(ctx context.Context) (context.Context, func(), bool)
 }
 
 type heldJudgement struct {
@@ -189,10 +191,10 @@ func (j *heldJudge) verdictIf(ctx context.Context, epoch format3.EpochID, maySta
 // to the caller who started it. When admit refuses it, nothing starts and
 // startLocked returns nil.
 func (j *heldJudge) startLocked(ctx context.Context, epoch format3.EpochID) *heldJudgementInFlight {
-	leave := func() {}
+	passCtx, leave := context.WithoutCancel(ctx), func() {}
 	if j.admit != nil {
 		var admitted bool
-		if leave, admitted = j.admit(); !admitted {
+		if passCtx, leave, admitted = j.admit(passCtx); !admitted {
 			return nil
 		}
 	}
@@ -200,7 +202,7 @@ func (j *heldJudge) startLocked(ctx context.Context, epoch format3.EpochID) *hel
 	j.making[epoch] = flight
 	go func() {
 		defer leave()
-		j.make(context.WithoutCancel(ctx), epoch, flight)
+		j.make(passCtx, epoch, flight)
 	}()
 	return flight
 }

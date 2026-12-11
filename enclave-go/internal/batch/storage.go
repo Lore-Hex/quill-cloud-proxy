@@ -72,7 +72,7 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 	permissions := newHeldPermissions(config.Clocks)
 	marks := newHeldMarks(store, config.Keys, permissions, s.workerID, s.storageTaskLog)
 	judge := newHeldJudge(marks, config.Keys, config.Clocks.Running)
-	judge.admit = s.work.admit
+	judge.admit = s.work.admitUntilStop
 	giving := newHeldGivingUp(store, judge, storageReleaser{s}, config.Clocks.Custody, config.Clocks.Running, s.storageTaskLog)
 	s.heldKeyring = config.Keys
 	s.storage = &storageRuntime{

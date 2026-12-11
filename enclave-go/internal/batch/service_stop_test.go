@@ -487,9 +487,9 @@ func TestStopWaitsForEveryUnreleasedRead(t *testing.T) {
 }
 
 // A held judgement's pass is not tied to the caller who started it: a caller
-// that goes away at the exit leaves the pass going on, and Stop waits for it
-// as for any other work. Once the service has stopped no pass starts, and
-// the judge asks the store nothing more.
+// that goes away at the exit leaves the pass going on, and Stop ends it and
+// waits for it, here for a store write that was in flight. Once the service
+// has stopped no pass starts, and the judge asks the store nothing more.
 func TestStopWaitsForAJudgementPass(t *testing.T) {
 	f, facts, guard := newStopFixture(t)
 	created := f.create(t, false)
@@ -531,11 +531,11 @@ func TestStopWaitsForAJudgementPass(t *testing.T) {
 	if !stopWithin(t, f.service) {
 		t.Fatal("Stop did not join the pass")
 	}
-	// The joined pass ended and its judgement is kept; no new pass starts,
-	// for another epoch or for this one once more.
+	// Stop ended the pass, which concluded nothing; no new pass starts, for
+	// this epoch or another, or for this one once more.
 	calls := f.storeCallCount()
-	if verdict, made := judge.verdict(t.Context(), epoch); verdict != heldUnknown || made {
-		t.Fatalf("the joined pass's judgement: %s, made %v", verdict, made)
+	if verdict, made := judge.verdict(t.Context(), epoch); verdict != heldNothing || made {
+		t.Fatalf("the ended pass's epoch after Stop: %s, made %v", verdict, made)
 	}
 	if verdict, made := judge.verdict(t.Context(), format3.EpochID{0x6b, 0x6b, 0x6b}); verdict != heldNothing || made {
 		t.Fatalf("another epoch after Stop: %s, made %v", verdict, made)
@@ -585,6 +585,50 @@ func holdOnce() (hold func(), entered, release chan struct{}) {
 			<-release
 		})
 	}, entered, release
+}
+
+// A judgement pass whose store does not answer is ended by Stop, since
+// nobody waits for its verdict once the service stops: Stop joins it within
+// its own deadline instead of waiting out the store's time limits, and the
+// pass concludes nothing.
+func TestStopEndsASlowJudgementPass(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	judge := f.service.storage.judge
+	epoch := format3.EpochID{0x5a, 0x5a, 0x5a}
+	listing := make(chan struct{})
+	var once sync.Once
+	f.timed.mu.Lock()
+	f.timed.beforeList = func(ctx context.Context, prefix string) error {
+		if prefix == epochMarksPrefix(epoch) {
+			once.Do(func() { close(listing) })
+			// A store that answers only once its caller gives up.
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	f.timed.mu.Unlock()
+	caller, leave := context.WithCancel(t.Context())
+	answered := make(chan heldVerdict, 1)
+	go func() {
+		verdict, _ := judge.verdict(caller, epoch)
+		answered <- verdict
+	}()
+	<-listing
+	leave()
+	if verdict := <-answered; verdict != heldNothing {
+		t.Fatalf("the caller that went away got %s", verdict)
+	}
+	stopCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if !f.service.Stop(stopCtx) {
+		t.Fatal("a judgement pass whose store does not answer held Stop past its deadline")
+	}
+	if verdict, _ := judge.keptVerdict(epoch); verdict != heldNothing {
+		t.Fatalf("the ended pass was kept as %s", verdict)
+	}
+	afterStop(t, f, facts, guard, created)
 }
 
 // The task that writes this instance's holder marks is joined: its write in
