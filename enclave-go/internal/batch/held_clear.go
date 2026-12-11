@@ -305,3 +305,17 @@ func (c *heldClearance) maySend() error {
 	defer c.mu.Unlock()
 	return c.clearLocked(false)
 }
+
+// remember records a marker observed by either background search as soon as
+// it is known, so already running workers stop their next send as well.
+func (l *heldLooks) remember(batchID string, look heldMarkerLook) {
+	if !look.givenUp() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if prior, ok := l.seen.get(batchID, 0); ok && prior.state == markerClosed {
+		return
+	}
+	l.seen.put(batchID, 0, look)
+}

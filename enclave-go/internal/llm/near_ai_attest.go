@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const nearAIProofLifetime = 2 * time.Minute
@@ -64,7 +66,7 @@ func verifyNearAIEvidenceWithSidecar(
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := chutesSidecarHTTPClient().Do(req)
+	resp, err := sendcheck.Do(chutesSidecarHTTPClient(), req)
 	if err != nil {
 		return nil, fmt.Errorf("near-ai: attestation sidecar unavailable: %w", err)
 	}

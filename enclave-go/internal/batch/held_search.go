@@ -311,6 +311,7 @@ func (s *heldJobSearch) giveUp(ctx context.Context, id, name string) (closed, st
 		}
 		look = taken
 	}
+	s.giving.remember(id, look)
 	return look.state == markerClosed, false
 }
 
@@ -353,6 +354,7 @@ func (s *heldMarkerSearch) visit(ctx context.Context, _ string, object ObjectMet
 	if err != nil {
 		return true
 	}
+	s.giving.remember(id, look)
 	if look.state == markerMarked {
 		taken, err := s.giving.takeUp(ctx, look)
 		if err == nil {

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/net/idna"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 // IPResolver is the DNS surface used by the guarded dialer. It is injectable
@@ -304,7 +306,7 @@ func (t *idleBodyTransport) CloseIdleConnections() {
 }
 
 func (t *idleBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	response, err := t.base.RoundTrip(req)
+	response, err := (sendcheck.Transport{Base: t.base}).RoundTrip(req)
 	if err != nil || response == nil || response.Body == nil || t.timeout <= 0 {
 		return response, err
 	}

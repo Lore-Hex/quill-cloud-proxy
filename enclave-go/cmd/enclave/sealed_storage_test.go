@@ -83,7 +83,7 @@ func TestSealedStorageSwitchCombinations(t *testing.T) {
 // The modes that construct a keyring are tested per build: in GCP builds in
 // sealed_custody_held_gcp_test.go, elsewhere in sealed_storage_other_test.go.
 func TestSealedStorageConstruction(t *testing.T) {
-	for _, mode := range []string{"off", "", "closed", "SHADOW", "HELD", "unknown"} {
+	for _, mode := range []string{"off", "shadow", "held", "", "closed", "DARK", "unknown"} {
 		if keys := sealedStorageKeys(mode, nil); keys != nil {
 			t.Errorf("mode %q constructs %T", mode, keys)
 		}
@@ -124,37 +124,30 @@ func TestSealedStorageSourceSeam(t *testing.T) {
 	}
 	requireAuctionGrantReferences(t, []auctionGrantReference{
 		{name: "sealedStorageMode", file: "cmd/enclave/sealed_storage_config.go", function: "package level"},
-		{name: "sealedStorageMode", file: "cmd/enclave/main.go", function: "main"},
-		{name: "sealedStorageMode", file: "cmd/enclave/main.go", function: "main"},
-		{name: "sealedStorageMode", file: "cmd/enclave/main.go", function: "main"},
 	}, "sealedStorageMode")
 	requireAuctionGrantReferences(t, []auctionGrantReference{
 		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "sealedStorageKeys"},
+		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "configureSealedStorage"},
 		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_other.go", function: "sealedStorageKeys"},
-		{name: "sealedStorageKeys", file: "cmd/enclave/main.go", function: "main"},
 	}, "sealedStorageKeys")
-	// No request path consumes the reserved service field yet.
-	requireAuctionGrantReferences(t, []auctionGrantReference{
-		{name: "heldKeyring", file: "internal/batch/service.go", function: "package level"},
-		{name: "heldKeyring", file: "internal/batch/storage.go", function: "ConfigureHeldKeyring"},
-	}, "heldKeyring")
+
 }
 
 func storageOffSymbol(name string) bool {
 	return strings.Contains(name, "main.(*sealedCustodyHeldKeyring)") ||
 		strings.Contains(name, "main.sealedStorageKeys") ||
 		strings.Contains(name, "main.sealedCustodyHeldError") ||
-		strings.Contains(name, "/internal/batch.(*Service).ConfigureHeldKeyring")
+		strings.Contains(name, "/internal/batch.(*Service).ConfigureHeldStorage")
 }
 
-func requireStorageOffGatewaySymbols(t *testing.T, symbols []nmSymbol) {
+func requireStorageCustodySymbols(t *testing.T, symbols []nmSymbol, custodyOff bool) {
 	t.Helper()
 	if sealedStorageMode != "off" {
 		t.Fatal("revisit storage symbol guard when moving the switch")
 	}
 	for _, symbol := range symbols {
-		if storageOffSymbol(symbol.name) {
-			t.Errorf("storage off links %s", symbol.name)
+		if custodyOff && storageOffSymbol(symbol.name) {
+			t.Errorf("custody off links %s", symbol.name)
 		}
 	}
 }
@@ -163,7 +156,7 @@ func TestSealedStorageOffSymbolGuard(t *testing.T) {
 	for _, name := range []string{
 		"main.(*sealedCustodyHeldKeyring).Has", "main.(*sealedCustodyHeldKeyring).WrapDEK",
 		"main.sealedStorageKeys", "main.sealedCustodyHeldError",
-		sealedCustodyModulePath + "/internal/batch.(*Service).ConfigureHeldKeyring",
+		sealedCustodyModulePath + "/internal/batch.(*Service).ConfigureHeldStorage",
 	} {
 		if !storageOffSymbol(name) {
 			t.Errorf("symbol not recognized: %s", name)
@@ -171,5 +164,40 @@ func TestSealedStorageOffSymbolGuard(t *testing.T) {
 	}
 	if storageOffSymbol("main.startSealedCustodyWithMode") {
 		t.Fatal("storage off must allow dark custody")
+	}
+}
+
+func TestSealedStorageConfiguredBeforeWorkersAndListener(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var configured, started, listener token.Pos
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := call.Fun.(*ast.Ident); ok {
+			switch id.Name {
+			case "configureSealedStorage":
+				configured = call.Pos()
+			case "newRawListener":
+				listener = call.Pos()
+			}
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Start" {
+			if id, ok := sel.X.(*ast.Ident); ok && id.Name == "batchGateway" {
+				if started != 0 {
+					t.Error("multiple batch starts")
+				}
+				started = call.Pos()
+			}
+		}
+		return true
+	})
+	if configured == 0 || started <= configured || listener <= started {
+		t.Fatal("held storage must be configured before workers and listener")
 	}
 }
