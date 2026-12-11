@@ -1151,7 +1151,9 @@ class GateTests(unittest.TestCase):
 
     def test_regions_come_from_the_inventory_and_every_region_has_an_action(self):
         lines = (ROOT / "tools/gcp-enclave-migs.txt").read_text().split()
-        self.assertEqual(gate.REGIONS, dict(line.split(":") for line in lines))
+        pending = (ROOT / "tools/gcp-enclave-migs-pending.txt").read_text().split()
+        self.assertEqual(gate.REGIONS, dict(line.split(":") for line in (*lines, *pending)))
+        self.assertEqual(gate.PENDING_REGIONS, {line.split(":")[0] for line in pending})
         self.assertEqual({r for regions in gate.ACTIONS.values() for r in regions}, set(gate.REGIONS))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "migs.txt"
