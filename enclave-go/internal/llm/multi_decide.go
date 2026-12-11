@@ -25,6 +25,8 @@ func (m *multiClient) InvokeDecide(ctx context.Context, req *DecideRequest, opti
 		switch host {
 		case "fireworks":
 			client = m.fireworks
+		case "cloudflare-workers-ai":
+			client = m.cloudflareWorkersAI
 		case "deepinfra":
 			client = m.deepinfra
 		case "siliconflow":
