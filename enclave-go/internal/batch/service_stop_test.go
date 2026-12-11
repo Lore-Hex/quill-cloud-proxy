@@ -120,6 +120,15 @@ func (f *shadowFixture) storeCallCount() int {
 	return len(f.timed.puts) + len(f.timed.gets) + len(f.timed.lists) + len(f.timed.deletes)
 }
 
+// stopWithin stops the service and gives its work 30 seconds to join, so
+// that work which never joins fails the test instead of hanging it.
+func stopWithin(t *testing.T, s *Service) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	return s.Stop(ctx)
+}
+
 // afterStop checks what holds once Stop has returned true: nothing admitted
 // runs, nothing can be admitted, no observation follows, and the facts, once
 // closed, do not change.
@@ -230,7 +239,7 @@ func TestStopCancelsNothingItself(t *testing.T) {
 		t.Fatalf("while the tasks' context lived Stop joined %v and the call was canceled %v", joined, canceled.Load())
 	}
 	exit()
-	if !f.service.Stop(t.Context()) || !canceled.Load() {
+	if !stopWithin(t, f.service) || !canceled.Load() {
 		t.Fatal("Stop did not join once the tasks' context ended")
 	}
 	afterStop(t, f, facts, guard, created)
@@ -332,7 +341,7 @@ func TestStopReportsWorkThatDidNotJoinInTime(t *testing.T) {
 		t.Fatalf("a create after a Stop that did not join: %#v", apiErr)
 	}
 	close(release)
-	if !f.service.Stop(t.Context()) {
+	if !stopWithin(t, f.service) {
 		t.Fatal("the second Stop did not join")
 	}
 	afterStop(t, f, facts, guard, created)
@@ -370,7 +379,9 @@ func TestStopWaitsForAReadAndRefusesItsRest(t *testing.T) {
 	}()
 	<-reading
 	stopped := make(chan bool, 1)
-	go func() { stopped <- f.service.Stop(context.Background()) }()
+	stopCtx, cancelStop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelStop()
+	go func() { stopped <- f.service.Stop(stopCtx) }()
 	select {
 	case <-stopped:
 		t.Fatal("Stop returned while a result was being read")
@@ -396,7 +407,7 @@ func TestStopOfAnIdleServiceRefusesEverythingAfter(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newShadowFixture(t, mode)
 			created := f.create(t, false)
-			if !f.service.Stop(t.Context()) {
+			if !stopWithin(t, f.service) {
 				t.Fatal("Stop of an idle service did not join")
 			}
 			calls := f.storeCallCount()
@@ -412,7 +423,7 @@ func TestStopOfAnIdleServiceRefusesEverythingAfter(t *testing.T) {
 			if got := f.storeCallCount(); got != calls {
 				t.Fatalf("%d store calls after Stop", got-calls)
 			}
-			if !f.service.Stop(t.Context()) {
+			if !stopWithin(t, f.service) {
 				t.Fatal("a second Stop did not return at once")
 			}
 		})
@@ -456,7 +467,7 @@ func TestStopUnderConcurrentWork(t *testing.T) {
 		}
 		time.Sleep(time.Duration(round) * 3 * time.Millisecond)
 		exit()
-		if !f.service.Stop(t.Context()) {
+		if !stopWithin(t, f.service) {
 			t.Fatal("Stop did not join")
 		}
 		guard.stopped.Store(true)
