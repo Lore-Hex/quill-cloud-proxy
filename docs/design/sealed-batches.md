@@ -2518,6 +2518,8 @@ The offline decision is mechanical:
    the load run. Require the load-test pass for every digest in any case.
    Record the source of each cell. No load success offsets production failure.
 
+The deployment, provider, driver, forced procedures and implementation pieces
+are specified in [the stage 2b load-test design](sealed-batches-load-test.md).
 The load run uses the same signatures, boot accounting, closure, zero and
 witness-dating rules as production, applied to its recorded hour-aligned
 boundaries. Complete setup before the run begins. Every participating
