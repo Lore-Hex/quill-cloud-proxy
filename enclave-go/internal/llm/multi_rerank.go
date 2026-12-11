@@ -9,7 +9,7 @@ import (
 )
 
 func (c *openAICompatibleClient) InvokeRerank(ctx context.Context, req *qtypes.RerankRequest, options ...InvokeOptions) (*qtypes.RerankResponse, error) {
-	if c.provider != "voyage" && c.provider != "deepinfra" {
+	if c.provider != "voyage" && c.provider != "deepinfra" && c.provider != "fireworks" {
 		return nil, ErrRerankUnsupported
 	}
 	return invokeRerank(ctx, c.httpc, c.provider, c.baseURL, c.apiKey, req, firstOptions(options))
@@ -28,6 +28,11 @@ func (m *multiClient) InvokeRerank(ctx context.Context, req *qtypes.RerankReques
 		return nil, ErrRerankUnsupported
 	}
 	switch normalizeDirectProvider(option.Provider) {
+	case "fireworks":
+		if m.fireworks == nil {
+			return nil, ErrRerankUnsupported
+		}
+		return m.fireworks.InvokeRerank(ctx, req, options...)
 	case "deepinfra":
 		if m.deepinfra == nil {
 			return nil, ErrRerankUnsupported

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
@@ -34,9 +35,10 @@ type DecideRequest struct {
 // DecideResponse is the upstream result BEFORE verification. The caller must
 // run decide.Verify on Answers; nothing here is trusted.
 type DecideResponse struct {
-	Answers      map[string]decide.Answer
-	InputTokens  int
-	OutputTokens int
+	Answers           map[string]decide.Answer
+	InputTokens       int
+	CachedInputTokens int
+	OutputTokens      int
 }
 
 // maxDecideResponseBytes bounds the upstream body. It must never be smaller
@@ -130,6 +132,8 @@ func decodeDecideBody(provider string, raw []byte, into any) error {
 
 func managedDecisionBase(provider string) string {
 	switch provider {
+	case "fireworks":
+		return fireworksBase
 	case "deepinfra":
 		return "https://api.deepinfra.com/v1/openai"
 	case "upstage":
@@ -139,6 +143,11 @@ func managedDecisionBase(provider string) string {
 	}
 	return ""
 }
+
+const cfDecisionHost = "cloudflare-workers-ai"
+
+// The account is boot configuration, not a request parameter.
+var cfDecisionBase = regexp.MustCompile(`^https://api\.cloudflare\.com/client/v4/accounts/[0-9a-f]{32}/ai/v1$`)
 
 func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRequest, options ...InvokeOptions) (*DecideResponse, error) {
 	option := firstOptions(options)
@@ -161,10 +170,17 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 	var apiKey string
 	baseURL := c.baseURL
 	host, native := decide.ManagedDecision(req.Model)
-	if host != "" || managedDecisionBase(c.provider) != "" || managedDecisionBase(provider) != "" {
+	if (host == "fireworks" || c.provider == "fireworks" || provider == "fireworks") && !fireworksPrepaid(option, fireworksRune) {
+		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+	}
+	if host != "" || managedDecisionBase(c.provider) != "" || managedDecisionBase(provider) != "" || c.provider == cfDecisionHost || provider == cfDecisionHost {
+		validBase := baseURL == managedDecisionBase(host)
+		if host == cfDecisionHost {
+			validBase = cfDecisionBase.MatchString(baseURL) && option.EndpointID == req.Model+"@"+host+"/prepaid"
+		}
 		if host == "" || c.provider != host || provider != host || option.Provider != host ||
 			option.Model != req.Model || option.UpstreamModel != native || option.ProviderAPIKey != "" ||
-			option.UsageType != "Credits" || len(req.Images) != 0 || baseURL != managedDecisionBase(host) {
+			option.UsageType != "Credits" || len(req.Images) != 0 || !validBase {
 			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
 		}
 	}
@@ -253,6 +269,15 @@ func postDecideJSON(ctx context.Context, httpc *http.Client, provider, url, apiK
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", "TrustedRouter/1.0")
+	if provider == cfDecisionHost {
+		if httpc == nil {
+			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+		}
+		cloudflareGatewayHeaders(httpReq.Header)
+		client := *httpc
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpc = &client
+	}
 	// A fixed provider identity selects both the key and tariff. Caller headers
 	// never choose a tier, and an EU request has no Global fallback candidate.
 	if tier := system1Tier(provider); tier != "" {
@@ -260,6 +285,9 @@ func postDecideJSON(ctx context.Context, httpc *http.Client, provider, url, apiK
 	}
 	if httpc == nil {
 		httpc = defaultHTTPClient()
+	}
+	if provider == "fireworks" {
+		httpc = fireworksFixedClient(httpc)
 	}
 	resp, err := httpc.Do(httpReq)
 	if err != nil {
@@ -348,12 +376,30 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	}
 	wire := DecideRequest{Model: model, State: req.State, Questions: questions, Images: req.Images}
 	endpoint := baseURL + "/systemone"
+	if provider == cfDecisionHost {
+		wire.Model = "clef-2"
+		endpoint = strings.TrimSuffix(baseURL, "/v1") + "/run/" + model
+	}
 	if provider == "deepinfra" {
 		endpoint = "https://api.deepinfra.com/v1/decisions"
 	}
 	raw, err := postDecideJSON(ctx, httpc, provider, endpoint, apiKey, wire)
 	if err != nil {
 		return nil, err
+	}
+	if provider == cfDecisionHost {
+		var envelope struct {
+			Success bool              `json:"success"`
+			Errors  []json.RawMessage `json:"errors"`
+			Result  json.RawMessage   `json:"result"`
+		}
+		if err := decodeDecideBody(provider, raw, &envelope); err != nil {
+			return nil, err
+		}
+		if !envelope.Success || len(envelope.Errors) != 0 {
+			return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+		}
+		raw = envelope.Result
 	}
 	var parsed struct {
 		Model   string `json:"model"`
@@ -368,11 +414,15 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 		Usage struct {
 			InputTokens  int  `json:"input_tokens"`
 			OutputTokens *int `json:"output_tokens"`
+			CachedInput  *int `json:"cached_input_tokens"`
 			Decisions    int  `json:"decisions"`
 		} `json:"usage"`
 	}
 	if err := decodeDecideBody(provider, raw, &parsed); err != nil {
 		return nil, err
+	}
+	if provider == cfDecisionHost && (parsed.Model != "clef-2" || parsed.Usage.InputTokens <= 0 || parsed.Usage.InputTokens > 65536 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0) {
+		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
 	if tier := system1Tier(provider); tier != "" && (parsed.Tier != tier || parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0 || parsed.Usage.Decisions != 1) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
@@ -388,6 +438,13 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	}
 	if managedDecisionBase(provider) != "" && (parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+	}
+	cachedInput := 0
+	if provider == "fireworks" {
+		if parsed.Usage.InputTokens > 262144 || *parsed.Usage.OutputTokens != 0 || parsed.Usage.CachedInput == nil || *parsed.Usage.CachedInput < 0 || *parsed.Usage.CachedInput > parsed.Usage.InputTokens {
+			return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+		}
+		cachedInput = *parsed.Usage.CachedInput
 	}
 	// Azure returns the underlying model identity rather than its deployment
 	// name. Output tokens are counted, but the published tariff is input-only.
@@ -412,5 +469,5 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	if parsed.Usage.OutputTokens != nil {
 		outputTokens = *parsed.Usage.OutputTokens
 	}
-	return &DecideResponse{Answers: answers, InputTokens: parsed.Usage.InputTokens, OutputTokens: outputTokens}, nil
+	return &DecideResponse{Answers: answers, InputTokens: parsed.Usage.InputTokens, CachedInputTokens: cachedInput, OutputTokens: outputTokens}, nil
 }
