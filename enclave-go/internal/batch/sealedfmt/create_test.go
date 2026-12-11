@@ -11,6 +11,9 @@ import (
 	"testing"
 )
 
+// unknownSuite names a suite the gateway does not offer.
+const unknownSuite = "x448-hkdf-sha512-aes-256-gcm"
+
 // The create, the header and the result key, beyond the vectors: a round
 // trip through the client's sealing and the gateway's opening, what a create
 // may and may not be, and that nothing of a create is in an error.
@@ -199,7 +202,7 @@ func TestCheckResultKey(t *testing.T) {
 		{"an X-Wing key whose X25519 half is of order eight", SuiteXWing, append(bytes.Clone(xwing[:1184]), orderEight...), false},
 		{"an X25519 key under the X-Wing suite", SuiteXWing, x25519, false},
 		{"an X-Wing key under the X25519 suite", SuiteX25519, xwing, false},
-		{"a key of an unknown suite", "x448-hkdf-sha512-aes-256-gcm", x25519, false},
+		{"an unknown suite", unknownSuite, x25519, false},
 	} {
 		err := CheckResultKey(c.suite, c.key)
 		if c.usable != (err == nil) || (err != nil && !errors.Is(err, ErrResultKeyUnusable)) {
