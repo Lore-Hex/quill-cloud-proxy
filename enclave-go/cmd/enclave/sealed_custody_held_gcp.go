@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -21,8 +22,8 @@ type sealedCustodyHeldKeyring struct {
 	manager *manager.Manager
 }
 
-func sealedStorageKeys(mode string, mgr *manager.Manager) batch.HeldKeyring {
-	if mode != "shadow" && mode != "held" {
+func sealedStorageKeys(custodyMode string, mgr *manager.Manager) batch.HeldKeyring {
+	if custodyMode != "dark" {
 		return nil
 	}
 	return &sealedCustodyHeldKeyring{manager: mgr}
@@ -103,4 +104,24 @@ func (k *sealedCustodyHeldKeyring) MAC(epoch format3.EpochID, message []byte) ([
 	}
 	mac, err := ring.MAC(custody.EpochID(epoch), message)
 	return mac, sealedCustodyHeldError(err)
+}
+
+func configureSealedStorage(service *batch.Service, mgr *manager.Manager) error {
+	if mgr == nil {
+		return nil
+	}
+	keys := sealedStorageKeys("dark", mgr)
+	// The storage switch reaches the service here and nowhere else: it decides
+	// what a new job gets ("off": today's format; "shadow": today's format
+	// and its side fields). The process's shadow facts are handed over with
+	// it; the service tells their observer anything only in shadow.
+	return service.ConfigureHeldStorage(batch.HeldRuntime{Mode: sealedStorageMode, Keys: keys, Clocks: batch.HeldClocks{
+		Running: batch.RunningClock,
+		Custody: func() time.Time {
+			if ring := mgr.Keyring(); ring != nil {
+				return ring.CurrentTime()
+			}
+			return time.Now()
+		},
+	}, AskPeers: mgr.AskPeers, Ready: func() bool { return mgr.Keyring() != nil }, Shadow: batch.ShadowFactsObserver(&sealedShadowFacts)})
 }

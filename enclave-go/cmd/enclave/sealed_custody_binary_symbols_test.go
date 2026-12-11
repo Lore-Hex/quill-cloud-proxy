@@ -136,6 +136,10 @@ var sealedCustodyGatewayBuilds = []struct {
 // function of package main that builds and starts the manager, and the
 // manager's loop.
 var darkRequiredSymbolsOnGCP = []string{
+	sealedCustodyModulePath + "/internal/batch.(*Service).ConfigureHeldStorage",
+	sealedCustodyModulePath + "/internal/batch.(*heldMarks).run",
+	sealedCustodyModulePath + "/internal/batch.(*heldJobSearch).run",
+	sealedCustodyModulePath + "/internal/batch.(*heldMarkerSearch).run",
 	"main.startSealedCustodyWithMode",
 	"main.runSealingDrain",
 	"main.readSealingDrain",
@@ -160,7 +164,7 @@ func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
 	for _, b := range sealedCustodyGatewayBuilds {
 		t.Run(b.name, func(t *testing.T) {
 			symbols := builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, b.extraArgs)
-			requireStorageOffGatewaySymbols(t, symbols)
+			requireStorageCustodySymbols(t, symbols, !gcp)
 			report := analyzeBuiltGatewaySymbols(symbols, darkCustodyDataSymbolsOutsideGCP)
 			if report.totalSymbols == 0 || !report.sawMainMain {
 				t.Fatalf("go tool nm output (%s) did not look like a gateway binary (parsed %d symbols, saw main.main=%v)",

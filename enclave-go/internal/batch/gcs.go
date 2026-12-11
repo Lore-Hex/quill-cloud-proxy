@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"io"
 	"net/http"
 	"net/url"
@@ -23,6 +24,7 @@ const (
 var (
 	ErrNotFound     = errors.New("batch object not found")
 	ErrPrecondition = errors.New("batch object precondition failed")
+	ErrThrottled    = errors.New("batch object write throttled")
 )
 
 type StoredObject struct {
@@ -84,7 +86,7 @@ func (s *GCSStore) Get(ctx context.Context, name string) (StoredObject, error) {
 		return StoredObject{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := s.httpc.Do(req)
+	resp, err := sendcheck.Do(s.httpc, req)
 	if err != nil {
 		return StoredObject{}, fmt.Errorf("batch gcs get: %w", err)
 	}
@@ -159,13 +161,16 @@ func (s *GCSStore) put(ctx context.Context, name string, data []byte, condition 
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := s.httpc.Do(req)
+	resp, err := sendcheck.Do(s.httpc, req)
 	if err != nil {
 		return StoredObject{}, nil, fmt.Errorf("batch gcs put: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusPreconditionFailed {
 		return StoredObject{}, nil, ErrPrecondition
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return StoredObject{}, nil, ErrThrottled
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return StoredObject{}, nil, gcsStatusError("put", resp)
@@ -202,7 +207,7 @@ func (s *GCSStore) Delete(ctx context.Context, name string, generation int64) er
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := s.httpc.Do(req)
+	resp, err := sendcheck.Do(s.httpc, req)
 	if err != nil {
 		return fmt.Errorf("batch gcs delete: %w", err)
 	}
@@ -244,7 +249,7 @@ func (s *GCSStore) List(
 		return nil, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := s.httpc.Do(req)
+	resp, err := sendcheck.Do(s.httpc, req)
 	if err != nil {
 		return nil, "", fmt.Errorf("batch gcs list: %w", err)
 	}
@@ -304,7 +309,7 @@ func (s *GCSStore) ListTimed(
 		return nil, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := s.httpc.Do(req)
+	resp, err := sendcheck.Do(s.httpc, req)
 	if err != nil {
 		return nil, "", fmt.Errorf("batch gcs list: %w", err)
 	}
@@ -435,7 +440,7 @@ type gcsListAfterPage struct {
 
 func (s *GCSStore) listAfterPage(req *http.Request) (gcsListAfterPage, error) {
 	var decoded gcsListAfterPage
-	resp, err := s.httpc.Do(req)
+	resp, err := sendcheck.Do(s.httpc, req)
 	if err != nil {
 		return decoded, fmt.Errorf("batch gcs list: %w", err)
 	}

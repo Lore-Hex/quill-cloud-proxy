@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
@@ -63,8 +64,12 @@ func maybeServeBatchRoute(
 		writeBatchError(conn, apiErr)
 		return true
 	}
+	if apiErr := result.CheckRead(); apiErr != nil {
+		writeBatchError(conn, apiErr)
+		return true
+	}
 	if !result.ResultSet {
-		writeBatchJSON(conn, http.StatusOK, &result.Batch)
+		writeBatchJSON(result.Writer(conn), http.StatusOK, &result.Batch)
 		return true
 	}
 	// Result objects can contain tens of thousands of large provider bodies.
@@ -77,6 +82,7 @@ func maybeServeBatchRoute(
 }
 
 func writePreparedBatch(ctx context.Context, w io.Writer, prepared *batchapi.PreparedBatch) error {
+	w = prepared.Writer(w)
 	batch := prepared.Batch
 	prefix, err := json.Marshal(struct {
 		ID               string                 `json:"id"`
@@ -174,6 +180,10 @@ func writeBatchJSON(w io.Writer, status int, value any) {
 func writeBatchError(w io.Writer, apiErr *batchapi.APIError) {
 	if apiErr == nil {
 		apiErr = &batchapi.APIError{Status: 500, Message: "batch error", Type: "server_error", Code: "internal_error"}
+	}
+	if apiErr.RetryAfter > 0 {
+		writeOpenAIErrorWithHeaders(w, apiErr.Status, apiErr.Message, apiErr.Type, apiErr.Code, apiErr.Param, map[string]string{"Retry-After": strconv.Itoa(apiErr.RetryAfter)})
+		return
 	}
 	writeOpenAIError(w, apiErr.Status, apiErr.Message, apiErr.Type, apiErr.Code, apiErr.Param)
 }

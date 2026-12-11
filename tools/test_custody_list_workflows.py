@@ -41,10 +41,14 @@ UNTOUCHED_FILES = (
     "tools/check-trust-copies.py",
 )
 
-# Every custody mention in the release must be one reviewed line, including
-# comments and trigger paths. Exact counts also reject a duplicated allowance.
+# Every custody, possession, sealing or proof mention in the release must be
+# one reviewed line, including comments, trigger paths, step names and warning
+# text. Exact counts also reject a duplicated allowance.
+RELEASE_KEYWORDS = ("custody", "possession", "sealing", "proof")
 RELEASE_CUSTODY_LINES = (
+    '- "tools/sealing_key_check.py"',
     '- "tools/release_custody.py"',
+    '- "tools/release_possession.py"',
     '- "tools/test_release_custody.py"',
     '- name: Test release custody observations (offline)',
     'python3 -m unittest tools.test_release_custody',
@@ -63,6 +67,12 @@ RELEASE_CUSTODY_LINES = (
     'custody-report:',
     '- name: Install custody list verifier for regional reports',
     '- name: Follow rollout custody boundaries',
+    "# Without the proof checker's runtime the boundaries are still",
+    'if timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${{ runner.temp }}/proof-verifier"; then',
+    '"${{ runner.temp }}/proof-verifier/bin/python" tools/release_custody.py follow \\',
+    '--possession --summary "$GITHUB_STEP_SUMMARY" \\',
+    "echo '::warning::Custody boundary reporting did not complete.'",
+    "echo '::warning::Proof verifier setup did not complete; custody boundaries are reported without possession gates.'",
     'python3 tools/release_custody.py follow \\',
     "echo '::warning::Custody boundary reporting did not complete.'",
     'custody-final-report:',
@@ -70,11 +80,29 @@ RELEASE_CUSTODY_LINES = (
     '- name: Report final rollout custody',
     'timeout -s 9 40s python3 tools/release_custody.py final-report \\',
     "echo '::warning::Custody final reporting did not complete.'",
+    '# carries a sealing drain and clear those whose replacement is over. A job',
+    '# group; tools/test_release_possession.py pins them.',
+    'possession-final:',
+    'needs: [rollout, custody-report]',
+    "if: ${{ always() && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.custody-report.result != 'skipped' }}",
+    "- name: Read the observer's possession evidence",
+    'path: ${{ runner.temp }}/possession-evidence',
+    '- name: Audit possession gates after the rollout',
+    "printf '%s' \"$GH_TOKEN\" | timeout -s 9 50s python3 tools/release_custody.py gate-audit \\",
+    '--summary "$GITHUB_STEP_SUMMARY" --prior-evidence-dir "${{ runner.temp }}/possession-evidence" \\',
+    "echo '::warning::Possession gate audit did not complete; unaudited results are void.'",
+    '- name: Report and clear sealing drains after the rollout and its observer stop',
+    'timeout -s 9 110s python3 tools/release_custody.py drain-cleanup \\',
+    '--prior-evidence-dir "${{ runner.temp }}/possession-evidence" \\',
+    "echo '::warning::Sealing drain cleanup did not complete; inspect gateway sealing drains.'",
+    '- name: Save public possession evidence',
+    'name: release-evidence-possession-${{ github.run_attempt }}',
 )
 
 
 def assert_release_custody_policy(case, raw):
-    actual = [line.strip() for line in raw.splitlines() if "custody" in line.lower()]
+    actual = [line.strip() for line in raw.splitlines()
+              if any(word in line.lower() for word in RELEASE_KEYWORDS)]
     case.assertEqual(Counter(actual), Counter(RELEASE_CUSTODY_LINES))
     lowered = raw.lower()
     for forbidden in ("custody-list-step.sh", "custody-list-gcp", "custody-accepted.json",
@@ -242,7 +270,7 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(occurrences), 1, occurrences)
         rel_path, lineno, line = occurrences[0]
         self.assertEqual(rel_path, "tools/custody-list-step.sh")
-        self.assertIn("cosign sign-blob --new-bundle-format", line)
+        self.assertIn('cosign-sign-blob-retry.sh" --new-bundle-format', line)
 
         # Confirm that line sits inside the issue() function body.
         script_lines = (TOOLS / "custody-list-step.sh").read_text(encoding="utf-8").splitlines()
@@ -319,7 +347,7 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         lines = [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
         self.assertEqual(
             lines,
-            [f"python3 {f}" for f in custody_files] + ["python3 -m unittest tools.test_release_custody"],
+            [f"python3 {f}" for f in custody_files] + ["python3 -m unittest tools.test_release_custody tools.test_release_possession"],
         )
 
     def test_no_workflow_sets_unexpected_custody_env_var(self) -> None:
@@ -1116,6 +1144,12 @@ class UntouchedAndDeletedFilesTests(unittest.TestCase):
             "run: aws s3 cp list s3://trust.quill.lorehex.co/gcp/custody-accepted.json",
             "run: gcloud storage cp list gs://trust.trustedrouter.com/gcp/custody-accepted.json",
             'CUSTODY_LIST_BLOCKING: "false"',
+            # The possession tail: step names, evidence paths and warnings.
+            "- name: Read the observer's possession evidence",
+            "run: gcloud compute instances remove-metadata vm --keys=tr-sealing-drain",
+            "echo '::warning::Sealing drain cleanup did not complete; inspect gateway sealing drains.'",
+            "echo '::warning::Proof verifier setup did not complete; release continues.'",
+            "path: ${{ runner.temp }}/possession-evidence",
         ):
             with self.subTest(line=line), self.assertRaises(AssertionError):
                 assert_release_custody_policy(self, raw + "\n" + line)

@@ -113,3 +113,36 @@ func TestGCSStoreRejectsOversizedPutBeforeTokenOrNetwork(t *testing.T) {
 		t.Fatalf("Put error = %v, want object-too-large", err)
 	}
 }
+
+func TestGCSStoreWriteStatusMapping(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusPreconditionFailed, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return jsonResponse(status, "response-detail"), nil
+			})}
+			store := NewGCSStoreForTest("bucket", client, fixedAccessToken("token"))
+			for _, timed := range []bool{false, true} {
+				var err error
+				if timed {
+					_, err = store.PutTimed(t.Context(), "record", nil, PutCondition{Generation: 1})
+				} else {
+					_, err = store.Put(t.Context(), "record", nil, PutCondition{Generation: 1})
+				}
+				switch status {
+				case http.StatusTooManyRequests:
+					if err != ErrThrottled || strings.Contains(err.Error(), "response-detail") {
+						t.Fatalf("throttling error = %v", err)
+					}
+				case http.StatusPreconditionFailed:
+					if err != ErrPrecondition {
+						t.Fatalf("conditional error = %v", err)
+					}
+				default:
+					if err == nil || err.Error() != "batch gcs put status 503: response-detail" {
+						t.Fatalf("status error = %v", err)
+					}
+				}
+			}
+		})
+	}
+}

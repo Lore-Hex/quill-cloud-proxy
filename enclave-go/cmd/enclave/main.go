@@ -404,7 +404,6 @@ func main() {
 					fmt.Fprintf(os.Stderr, "batch.service_start_failed err=%q\n", err.Error())
 					batchGateway = nil
 				} else {
-					batchGateway.Start(ctx)
 					fmt.Fprintf(os.Stderr, "batch.service_started bucket=%q\n", batchConfig.Bucket)
 				}
 			}
@@ -416,11 +415,14 @@ func main() {
 		sealedCustodyManager = startSealedCustody(ctx, func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		})
-	}
-	if sealedStorageMode == "shadow" || sealedStorageMode == "held" {
 		if batchGateway != nil {
-			batchGateway.ConfigureHeldKeyring(sealedStorageKeys(sealedStorageMode, sealedCustodyManager))
+			if err := configureSealedStorage(batchGateway, sealedCustodyManager); err != nil {
+				fmt.Fprintln(os.Stderr, "batch.held_storage_unavailable")
+			}
 		}
+	}
+	if batchGateway != nil {
+		batchGateway.Start(ctx)
 	}
 
 	// 3. Listen on vsock/TCP. When QUILL_ENCLAVE_TLS=true, wrap the listener

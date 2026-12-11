@@ -16,3 +16,5 @@ import (
 func sealedStorageKeys(string, *manager.Manager) batch.HeldKeyring {
 	return nil
 }
+
+func configureSealedStorage(*batch.Service, *manager.Manager) error { return nil }

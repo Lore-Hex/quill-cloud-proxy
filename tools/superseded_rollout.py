@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -51,6 +52,26 @@ YIELD_MARKER = "train-yielded-to-run="
 
 class Unknown(RuntimeError):
     """Evidence could not be read; never skip on it."""
+
+
+def log_read_reason(stderr: str) -> str:
+    """Keep a short CLI reason without credentials or terminal control codes."""
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", stderr)
+    # A redirected log download names a signed storage address; its query
+    # carries the signature.
+    text = re.sub(r"(https?://[^\s?\"']*)\?[^\s\"']*", r"\1?[redacted]", text)
+    text = re.sub(r"(?im)\b(?:proxy-)?authorization\b[^\r\n]*", "[redacted]", text)
+    text = re.sub(r"(?i)\b(?:bearer|token)\s+\S+", "[redacted]", text)
+    text = re.sub(
+        r"(?i)\b[\w-]*(?:token|password|secret|credential|api[_-]?key)[\w-]*"
+        r"[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s&,;]+)",
+        "[redacted]", text,
+    )
+    text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b", "[redacted]", text)
+    text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*", "[redacted]", text)
+    text = re.sub(r"[A-Za-z0-9_+/=-]{32,}(?:\.[A-Za-z0-9_+/=-]+)*", "[redacted]", text)
+    text = " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())
+    return (text[:237] + "...") if len(text) > 240 else (text or "no stderr reason")
 
 
 class GitHub:
@@ -97,16 +118,22 @@ class GitHub:
             page += 1
 
     def job_log(self, job_id: int) -> str:
-        try:
-            result = subprocess.run(  # noqa: S603 - fixed CLI, repository-scoped read
-                ["gh", "api", f"repos/{self.repo}/actions/jobs/{job_id}/logs"],
-                capture_output=True, text=True, timeout=60, check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise Unknown(f"log of job {job_id}: {type(exc).__name__}") from exc
-        if result.returncode != 0:
-            raise Unknown(f"log of job {job_id}: gh exit {result.returncode}")
-        return result.stdout
+        waits = (20, 40)
+        for attempt in range(len(waits) + 1):
+            try:
+                result = subprocess.run(  # noqa: S603 - fixed CLI, repository-scoped read
+                    ["gh", "api", f"repos/{self.repo}/actions/jobs/{job_id}/logs"],
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                reason = type(exc).__name__
+            else:
+                if result.returncode == 0:
+                    return result.stdout
+                reason = f"gh exit {result.returncode}: {log_read_reason(result.stderr)}"
+            if attempt < len(waits):
+                time.sleep(waits[attempt])
+        raise Unknown(f"log of job {job_id}: {reason}")
 
     def compare(self, base: str, head: str) -> str:
         body = self.api(f"repos/{self.repo}/compare/{base}...{head}")

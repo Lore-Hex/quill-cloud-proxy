@@ -284,6 +284,7 @@ jobs:
           python3 tools/test_aws_fargate_pins.py
           python3 tools/test_check_trust_copies.py
           python3 tools/test_check_trust_signatures.py
+          python3 tools/test_cosign_sign_blob_retry.py
           python3 tools/test_workflow_action_policy.py
           python3 tools/test_wait_stage_d_policy.py
           python3 tools/test_reconcile_enclave_dns.py
@@ -331,6 +332,7 @@ jobs:
           python3 -m unittest tools.test_azure_build_witness
           python3 -m unittest tools.test_verify_release_oci tools.test_stage_qualified_oci
           python3 -m unittest tools.test_sealing_key_check
+          python3 -m unittest tools.test_shadow_facts
           python3 tools/test_go_toolchain_pins.py
           python3 tools/test_secret_scan_workflow.py
           python3 tools/test_nitro_root_pin.py
@@ -349,7 +351,7 @@ jobs:
           python3 tools/test_custody_list.py
           python3 tools/test_custody_list_step.py
           python3 tools/test_custody_list_workflows.py
-          python3 -m unittest tools.test_release_custody
+          python3 -m unittest tools.test_release_custody tools.test_release_possession
       - name: Verify the attestation dependency lock
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags

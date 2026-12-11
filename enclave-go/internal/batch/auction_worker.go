@@ -418,7 +418,7 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	next.LeaseOwner = l.service.workerID
 	next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
 	next.Results = nil
-	return l.put(ctx, next)
+	return l.put(ctx, next, ShadowRewrite)
 }
 
 // finish writes the terminal job into the active object under this lease's
@@ -442,7 +442,7 @@ func (l *auctionJobLease) finish(ctx context.Context, mutate func(*auctionJob)) 
 	if err != nil {
 		return auctionJob{}, 0, nil, err
 	}
-	if err := l.putEncoded(ctx, next, encoded); err != nil {
+	if err := l.putEncoded(ctx, next, encoded, ShadowFinishing); err != nil {
 		return auctionJob{}, 0, nil, err
 	}
 	return l.job, l.generation, encoded, nil
@@ -450,25 +450,28 @@ func (l *auctionJobLease) finish(ctx context.Context, mutate func(*auctionJob)) 
 
 // put writes next as the active job under the lease's generation and keeps
 // it as the lease's copy only when storage took it. The caller holds l.mu.
-func (l *auctionJobLease) put(ctx context.Context, next auctionJob) error {
+// operation is the shadow operation the write is counted under.
+func (l *auctionJobLease) put(ctx context.Context, next auctionJob, operation ShadowOperation) error {
 	encoded, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
-	return l.putEncoded(ctx, next, encoded)
+	return l.putEncoded(ctx, next, encoded, operation)
 }
 
 // putEncoded is put for a job that is encoded already. A write that storage
 // did not answer is made again. When storage refuses a repeat, the job is
 // read: the bytes of this write say that an earlier try landed, anything else
 // that another instance has the job.
-func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encoded []byte) error {
+func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encoded []byte, operation ShadowOperation) error {
+	ctx = storageContext(ctx, next.storage)
+	ctx = shadowContext(ctx, next.side, operation)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	name := auctionActiveJobName(next.ID)
 	cond := PutCondition{Generation: l.generation}
-	updated, err := l.service.store.Put(ctx, name, encoded, cond)
+	updated, err := l.service.putObject(ctx, name, encoded, cond)
 	if err != nil && !errors.Is(err, ErrPrecondition) {
 		updated, err = l.service.repeatAuctionWrite(ctx, name, encoded, cond)
 		if errors.Is(err, ErrPrecondition) {
@@ -482,7 +485,7 @@ func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encod
 				}
 				return getErr
 			}
-			if bytes.Equal(stored.Data, encoded) {
+			if l.service.recordWriteMatches(ctx, stored, encoded) {
 				updated = stored
 				err = nil
 			}
@@ -514,7 +517,7 @@ func (l *auctionJobLease) releaseAt(ctx context.Context, nextAttemptAt int64) er
 	next.LeaseUntil = 0
 	next.NextAttemptAt = max(nextAttemptAt, 0)
 	next.Results = nil
-	return l.put(ctx, next)
+	return l.put(ctx, next, ShadowRewrite)
 }
 
 func (l *auctionJobLease) maintain(ctx context.Context, cancel context.CancelFunc) func() {
@@ -532,6 +535,11 @@ func (l *auctionJobLease) maintain(ctx context.Context, cancel context.CancelFun
 		}
 		for {
 			if err := wait(waitCtx, interval); err != nil {
+				return
+			}
+			renewJob, _ := l.snapshot()
+			if err := renewJob.storage.renew(ctx); err != nil {
+				cancel()
 				return
 			}
 			if err := l.update(ctx, nil); err != nil {
@@ -745,6 +753,8 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 }
 
 func (s *Service) claimAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) (*auctionJobLease, bool, error) {
+	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, s.shadowWorkerOperation(aj.LeaseOwner, aj.LeaseUntil))
 	now := s.now()
 	if aj.terminal() {
 		return nil, false, nil
@@ -763,7 +773,7 @@ func (s *Service) claimAuctionJob(ctx context.Context, stored StoredObject, aj a
 	if err != nil {
 		return nil, false, err
 	}
-	updated, err := s.store.Put(
+	updated, err := s.putObject(
 		ctx,
 		auctionActiveJobName(aj.ID),
 		encoded,
@@ -802,7 +812,9 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 	if err != nil {
 		return
 	}
-	aj, err := decodeAuctionJob(stored.Data)
+	aj, err := s.loadAuctionJob(ctx, stored, "")
+	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if err != nil || !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
@@ -888,11 +900,13 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 var errAuctionInputMismatch = errors.New("auction batch input metadata mismatch")
 
 func (s *Service) openAuctionInput(ctx context.Context, aj auctionJob) (auctionEncryptedPayload, error) {
+	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	input, err := s.store.Get(ctx, aj.InputObject)
 	if err != nil {
 		return auctionEncryptedPayload{}, err
 	}
-	plaintext, err := s.protector.Open(ctx, aj.ID, "input", input.Data)
+	plaintext, err := s.openArtifact(ctx, aj.ID, "input", input.Name, input.Data)
 	if err != nil {
 		return auctionEncryptedPayload{}, err
 	}
@@ -1657,6 +1671,9 @@ func (s *Service) invokeAuctionGrantedItem(
 	idempotencyKey string,
 	grant trustedrouter.AuctionGrant,
 ) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+	if err := storageCheck(ctx); err != nil {
+		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
+	}
 	return s.auction.Executor.ExecuteGranted(ctx, apiKeyLookupHash, endpoint, body, idempotencyKey, grant)
 }
 
@@ -2031,13 +2048,13 @@ func (s *Service) createAuctionGrantRecord(
 	if err != nil {
 		return false, err
 	}
-	sealed, err := s.protector.Seal(ctx, batchID, auctionGrantKind(grant.GrantID), encoded)
+	sealed, err := s.sealArtifact(ctx, batchID, auctionGrantKind(grant.GrantID), auctionGrantRecordName(batchID, grant.GrantID), encoded)
 	clear(encoded)
 	if err != nil {
 		return false, err
 	}
 	name, create := auctionGrantRecordName(batchID, grant.GrantID), PutCondition{Generation: 0}
-	_, err = s.store.Put(ctx, name, sealed, create)
+	_, err = s.putObject(ctx, name, sealed, create)
 	if errors.Is(err, ErrPrecondition) {
 		return true, nil
 	}
@@ -2061,7 +2078,7 @@ func (s *Service) getAuctionGrantRecord(
 	if err != nil {
 		return trustedrouter.AuctionClaimedGrant{}, err
 	}
-	plaintext, err := s.protector.Open(ctx, batchID, auctionGrantKind(grantID), stored.Data)
+	plaintext, err := s.openArtifact(ctx, batchID, auctionGrantKind(grantID), stored.Name, stored.Data)
 	if err != nil {
 		return trustedrouter.AuctionClaimedGrant{}, err
 	}
@@ -2301,13 +2318,13 @@ func (s *Service) storeAuctionItemCheckpoint(
 	if err != nil {
 		return auctionItemState{}, err
 	}
-	sealed, err := s.protector.Seal(ctx, batchID, itemResultKind(index), encoded)
+	sealed, err := s.sealArtifact(ctx, batchID, itemResultKind(index), auctionItemResultName(batchID, index, run), encoded)
 	clear(encoded)
 	if err != nil {
 		return auctionItemState{}, err
 	}
 	name := auctionItemResultName(batchID, index, run)
-	_, err = s.store.Put(ctx, name, sealed, PutCondition{Generation: 0})
+	_, err = s.putObject(ctx, name, sealed, PutCondition{Generation: 0})
 	if err != nil && !errors.Is(err, ErrPrecondition) {
 		// The write was not answered: repeat it so a transient transport
 		// failure does not discard a delivered result.
@@ -2349,12 +2366,12 @@ func (s *Service) storeAuctionItemStateCheckpoint(
 	if err != nil {
 		return err
 	}
-	sealed, err := s.protector.Seal(ctx, batchID, itemStateKind(index), encoded)
+	sealed, err := s.sealArtifact(ctx, batchID, itemStateKind(index), auctionItemStateName(batchID, index, run), encoded)
 	clear(encoded)
 	if err != nil {
 		return err
 	}
-	_, err = s.store.Put(ctx, auctionItemStateName(batchID, index, run), sealed, PutCondition{Generation: 0})
+	_, err = s.putObject(ctx, auctionItemStateName(batchID, index, run), sealed, PutCondition{Generation: 0})
 	if errors.Is(err, ErrPrecondition) {
 		return nil
 	}
@@ -2367,7 +2384,10 @@ func (s *Service) openAuctionItemResult(
 	index int,
 	encoded []byte,
 ) (auctionItemCheckpoint, error) {
-	plaintext, err := s.protector.Open(ctx, batchID, itemResultKind(index), encoded)
+	return s.openAuctionItemResultAt(ctx, batchID, index, auctionOldItemResultName(batchID, index), encoded)
+}
+func (s *Service) openAuctionItemResultAt(ctx context.Context, batchID string, index int, name string, encoded []byte) (auctionItemCheckpoint, error) {
+	plaintext, err := s.openArtifact(ctx, batchID, itemResultKind(index), name, encoded)
 	if err != nil {
 		return auctionItemCheckpoint{}, err
 	}
@@ -2391,7 +2411,7 @@ func (s *Service) openAuctionItemState(
 	run string,
 	encoded []byte,
 ) (auctionItemState, error) {
-	plaintext, err := s.protector.Open(ctx, batchID, itemStateKind(index), encoded)
+	plaintext, err := s.openArtifact(ctx, batchID, itemStateKind(index), auctionItemStateName(batchID, index, run), encoded)
 	if err != nil {
 		return auctionItemState{}, err
 	}
@@ -2489,7 +2509,7 @@ func (s *Service) loadKeptAuctionItemStates(
 					stored, err = s.store.Get(workCtx, auctionItemResultName(batchID, index, run))
 					if err == nil {
 						var cp auctionItemCheckpoint
-						cp, err = s.openAuctionItemResult(workCtx, batchID, index, stored.Data)
+						cp, err = s.openAuctionItemResultAt(workCtx, batchID, index, stored.Name, stored.Data)
 						state = auctionStateForCheckpoint(cp, run)
 					}
 					if err == nil {
@@ -2660,7 +2680,9 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if err != nil {
 		return true
 	}
-	aj, err := decodeAuctionJob(stored.Data)
+	aj, err := s.loadAuctionJob(ctx, stored, "")
+	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if err != nil {
 		return true
 	}
@@ -2671,6 +2693,9 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if auctionStateIsRegistered(aj.State) && aj.terminal() {
 		storedCopy, ajCopy := stored, aj
 		action := func(runCtx context.Context) {
+			// A finished job found under its active name: the copy to the
+			// finished name gets a field made anew for that name.
+			runCtx = shadowContext(storageContext(runCtx, ajCopy.storage), ajCopy.side, ShadowRecovery)
 			_ = s.moveFinishedAuctionJob(runCtx, ajCopy.ID, storedCopy.Data, storedCopy.Generation)
 		}
 		status := s.tryStartAuctionBatch(ctx, aj.ID, action)
@@ -2790,6 +2815,8 @@ func (s *Service) logAuctionDeadlineWait(aj auctionJob, res *trustedrouter.Aucti
 }
 
 func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) {
+	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if aj.State != auctionStateRegistering {
 		return
 	}
@@ -2862,17 +2889,19 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 	}
 	released = true
 	_, generation := lease.snapshot()
-	delErr := s.store.Delete(ctx, auctionActiveJobName(aj.ID), generation)
+	delErr := s.deleteObject(ctx, auctionActiveJobName(aj.ID), generation)
 	if errors.Is(delErr, ErrPrecondition) {
 		return
 	}
 	if delErr == nil {
-		_ = s.store.Delete(ctx, aj.InputObject, 0)
+		_ = s.deleteObject(ctx, aj.InputObject, 0)
 		s.logf("batch.auction_registering_ended id=%q order_id=%q reason=%q", aj.ID, aj.OrderID, reason)
 	}
 }
 
 func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObject, aj auctionJob) {
+	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
@@ -3526,7 +3555,7 @@ func (s *Service) finishAuctionBatch(
 	if err != nil {
 		return err
 	}
-	_ = s.moveFinishedAuctionJob(ctx, finalJob.ID, encoded, activeGeneration)
+	_ = s.moveFinishedAuctionJob(shadowContext(ctx, finalJob.side, ShadowFinishing), finalJob.ID, encoded, activeGeneration)
 
 	costMicro := 0
 	if finalJob.Usage != nil {
@@ -3549,10 +3578,10 @@ func (s *Service) finishAuctionBatch(
 // finished ones and deletes the active object. It needs no lease: the copy is
 // made once, and the delete is of the generation that was copied.
 func (s *Service) moveFinishedAuctionJob(ctx context.Context, id string, encoded []byte, activeGeneration int64) error {
-	if _, err := s.store.Put(ctx, auctionTerminalJobName(id), encoded, PutCondition{Generation: 0}); err != nil && !errors.Is(err, ErrPrecondition) {
+	if err := s.finishStoredRecord(ctx, auctionTerminalJobName(id), encoded); err != nil {
 		return err
 	}
-	if err := s.store.Delete(ctx, auctionActiveJobName(id), activeGeneration); err != nil && !errors.Is(err, ErrPrecondition) {
+	if err := s.deleteObject(ctx, auctionActiveJobName(id), activeGeneration); err != nil && !errors.Is(err, ErrPrecondition) {
 		return err
 	}
 	return nil

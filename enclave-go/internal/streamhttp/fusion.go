@@ -4,6 +4,7 @@ package streamhttp
 import (
 	"context"
 	"fmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"io"
 	"net/http"
 	"os"
@@ -55,7 +56,7 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	watch.mu.Unlock()
 	copyClient := *client
 	copyClient.Timeout = limits.total
-	resp, err := copyClient.Do(req.Clone(ctx))
+	resp, err := sendcheck.Do(&copyClient, req.Clone(ctx))
 	if err != nil {
 		cause := context.Cause(ctx)
 		watch.stop()

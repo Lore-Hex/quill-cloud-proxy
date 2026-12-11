@@ -1,0 +1,1308 @@
+"""Offline reporting gate verification, lifecycle, and workflow contracts."""
+import contextlib
+from dataclasses import replace
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import yaml
+from tools import release_possession as gate
+from tools import release_custody as release
+from tools import test_sealing_key_proof as vectors
+
+ROOT = Path(__file__).resolve().parents[1]
+EPOCH = "ab" * 16
+# Imports one module the way the release's test job runs it, with
+# cryptography made unimportable, as it is in that job.
+IMPORT_PROBE = """
+import importlib, importlib.util, os, sys
+sys.modules["cryptography"] = None
+kind, name = sys.argv[1:3]
+if kind == "module":
+    sys.path.insert(0, os.getcwd())
+    importlib.import_module(name)
+else:
+    # As a script runs, without its main block: registered, then executed.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(name)))
+    spec = importlib.util.spec_from_file_location("release_test_probe", name)
+    sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sys.modules[spec.name])
+"""
+
+
+def member(number, region="us-central1", template="old", action="NONE", drain=None):
+    vm = release.Instance("quill-enclave-mig-unit-" + str(number), "192.0.2." + str(number),
+                          str(number), region + "-a")
+    return gate.Member(vm, region, template, action, drain)
+
+
+def fleet(*members, targets=None, stable=True):
+    return gate.Fleet({m.key: m for m in members}, targets or {r: "old" for r in gate.REGIONS},
+                      {r: stable for r in gate.REGIONS})
+
+
+def answer(*epochs, draining=1):
+    return dict(verification="ok", epochs=list(epochs), draining=draining, collected_at=100)
+
+
+def job(name=release.CENTRAL_STEP, status="in_progress", conclusion=None, complete=False):
+    return dict(status="completed" if complete else "in_progress", steps=[
+        dict(name=name, status=status, conclusion=conclusion, started_at="1970-01-01T00:00:50Z")])
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.real_cloud = gate.cloud
+        self.real_template_changes = gate.template_changes
+        self.enterContext(patch.object(gate, "template_changes", return_value={r: [] for r in gate.REGIONS}))
+        self.output = io.StringIO()
+        self.enterContext(contextlib.redirect_stdout(self.output))
+        self.enterContext(patch.object(gate, "cloud", side_effect=AssertionError("unexpected cloud call")))
+        self.enterContext(patch.object(release, "list_attempt", side_effect=AssertionError("unexpected list read")))
+        self.enterContext(patch.object(gate.check, "fetch_sealing_key", side_effect=AssertionError("unexpected document read")))
+        self.enterContext(patch.object(gate.check, "fetch_possession", side_effect=AssertionError("unexpected proof read")))
+        self.a, self.b, self.c = member(1, drain="release:42"), member(2, "us-east4"), member(3, "us-west1")
+        self.fleet = fleet(self.a, self.b, self.c)
+        self.answers = {m.key: answer(EPOCH) for m in (self.a, self.b, self.c)}
+        self.records = []
+        self.reporter = gate.Reporter(None, None)
+        self.enterContext(patch.object(self.reporter, "save", side_effect=lambda record, name: self.records.append(record)))
+
+    def judge(self, answers=None, members=None, replaced=None):
+        return gate.verdict({self.a.key: self.a}, members or self.fleet.members,
+                            self.answers if answers is None else answers,
+                            replaced or {"us-central1"}, {self.a.key: 90})
+
+    def test_complete_partial_invalid_and_non_draining_verdicts(self):
+        self.assertTrue(self.judge()[0])
+        for bad in (None, {"verification": "unverified"}, answer(EPOCH, draining=0)):
+            self.assertFalse(self.judge({**self.answers, self.a.key: bad})[0])
+        self.assertTrue(self.judge({self.a.key: answer()})[0])
+        passed, reasons, _ = gate.verdict({self.a.key: self.a}, self.fleet.members,
+                                         self.answers, {"us-central1"}, {})
+        self.assertFalse(passed)
+        self.assertIn("drain_not_set", [r["reason"] for r in reasons])
+
+    def test_two_distinct_vms_outside_every_replaced_group(self):
+        self.assertFalse(self.judge({self.a.key: self.answers[self.a.key], self.b.key: self.answers[self.b.key]})[0])
+        self.assertFalse(self.judge(replaced={"us-central1", "us-east4"})[0])
+        moving = {**self.fleet.members, self.c.key: replace(self.c, action="DELETING")}
+        self.assertFalse(self.judge(members=moving)[0])
+        self.assertEqual(self.judge()[2][EPOCH], sorted((self.b.key, self.c.key)))
+
+    def test_cohorts_cover_wave_outgoing_and_recovery(self):
+        eu = member(4, "europe-west4")
+        fresh = member(5, "europe-west4", "new")
+        rows = fleet(self.a, self.b, self.c, eu, fresh)
+        wave = gate.ACTIONS[release.ROLLOUT_STEPS[1]]
+        # A forward action keeps only its incoming template.
+        self.assertEqual(set(gate.cohort(rows, wave, {r: "new" for r in wave})), {eu.key, self.b.key})
+        rows.targets["europe-west4"] = "old"
+        # A recovery keeps its restored target.
+        self.assertEqual(set(gate.cohort(rows, ("europe-west4",), rows.targets)), {fresh.key})
+        self.assertEqual(gate.ACTIONS[release.CENTRAL_STEP], ("us-central1",))
+        self.assertEqual(gate.ACTIONS[release.ROLLOUT_STEPS[2]], ("us-west1",))
+        self.assertEqual(gate.ACTIONS["Recover us-central1 after any failed rollout step"], ("us-central1",))
+
+    def observer(self):
+        obs = gate.Observer("42", self.reporter)
+        obs.previous = self.fleet
+        obs.original_targets = dict(self.fleet.targets)
+        return obs
+
+    def test_drain_only_selected_cohort_and_nonce_is_fresh(self):
+        obs = self.observer()
+        absent = member(4)
+        obs.previous = fleet(self.a, self.b, self.c, absent)
+        with patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 60)
+        self.assertEqual([c.args for c in write.call_args_list], [(self.a, "release:42")] * 2)
+        self.assertEqual(set(obs.gates[0].drain_set), {self.a.key})
+        self.assertIn(absent.key, obs.gates[0].members)
+        self.assertNotEqual(obs.gates[0].nonce, obs.gates[1].nonce)
+        self.assertRegex(obs.gates[0].nonce, r"^[0-9a-f]{64}$")
+
+    def test_missing_baseline_never_drains_a_possible_new_instance(self):
+        obs = gate.Observer("42", self.reporter)
+        with patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        write.assert_not_called()
+        self.assertTrue(obs.gates[0].void)
+
+    def test_failed_cancelled_and_timed_out_actions_void_before_cleanup(self):
+        for conclusion in ("failure", "cancelled", "timed_out", "success"):
+            obs = self.observer()
+            with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=self.fleet), \
+                    patch.object(gate, "deletions", return_value={}), patch.object(gate, "cleanup") as clean:
+                obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+                obs.tick(job(status="completed", conclusion=conclusion, complete=True))
+            self.assertTrue(obs.gates[0].void)
+            self.assertIn({"reason": "action_ended_before_verdict"}, obs.gates[0].reasons)
+            self.assertTrue(obs.gates[0].finished)
+            # Once the rollout has completed, the final job clears what remains.
+            clean.assert_not_called()
+            self.assertEqual(self.records[-1]["verdict"], "void")
+        # An action that ends while the rollout continues is cleaned once.
+        obs = self.observer()
+        progress = job(status="completed", conclusion="failure")
+        progress["steps"].append(dict(name="Wait for us-central1 MIG to be stable", status="completed",
+                                      conclusion="skipped"))
+        with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={}), patch.object(gate, "cleanup") as clean:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+            obs.tick(progress)
+        self.assertTrue(obs.gates[0].finished)
+        self.assertEqual(clean.call_count, 1)
+        self.assertEqual(clean.call_args.kwargs["regions"], ("us-central1",))
+
+    def test_cleanup_waits_for_quiescence_and_names_every_uncleared_vm(self):
+        own = replace(self.a, drain="release:42")
+        other = replace(self.b, drain="release:99")
+        for stable, target, action in ((False, "old", "NONE"), (True, "new", "NONE"), (True, "old", "DELETING")):
+            rows = fleet(replace(own, action=action), other, stable=stable)
+            rows.targets["us-central1"] = target
+            with patch.object(gate, "metadata") as write:
+                gate.cleanup("release:42", self.reporter, fleet=rows)
+            write.assert_not_called()
+            self.assertEqual(self.records[-1]["uncleared"], [own.vm.name])
+        with patch.object(gate, "metadata") as write:
+            gate.cleanup("release:42", self.reporter, fleet=fleet(own, other))
+        self.assertEqual(write.call_args.args, (own, None))
+        self.assertEqual(self.records[-1]["cleared"], [own.vm.name])
+        with patch.object(gate, "metadata", side_effect=TimeoutError):
+            gate.cleanup("release:42", self.reporter, fleet=fleet(own))
+        self.assertEqual(self.records[-1]["uncleared"], [own.vm.name])
+
+    def test_late_deletion_voids_previously_passing_gate(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.passed = True
+        current.proofs_collected = 100
+        current.holders = {EPOCH: [self.b.key, self.c.key]}
+        with patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: 99}):
+            obs.tick(job())
+        self.assertTrue(current.void)
+        self.assertEqual(current.first_deletion, 99)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        self.assertIn({"reason": "gate_late"}, current.reasons)
+
+    def test_reported_gate_collects_draining_proofs_and_wait_duration(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)) as collect:
+            obs.tick(job())
+        self.assertEqual(collect.call_count, 1)
+        current = obs.gates[0]
+        self.assertTrue(current.passed)
+        self.assertEqual(set(current.drain_applied), {self.a.key})
+        self.assertLessEqual(self.records[-1]["waited_seconds"], gate.GATE_SECONDS)
+        self.assertEqual(current.holders[EPOCH], sorted((self.b.key, self.c.key)))
+
+    def test_spreading_retries_within_deadline_and_empty_answers_do_not_pass(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=({self.a.key: answer(EPOCH)}, "ab" * 32)):
+            obs.tick(job())
+        current = obs.gates[0]
+        self.assertFalse(current.passed)
+        self.assertIn("spreading_or_missing", [r["reason"] for r in current.reasons])
+        current.spreading_since[EPOCH] = time.monotonic() - 12
+        waiting = next(r for r in current.record()["reasons"] if r["reason"] == "spreading_or_missing")
+        self.assertGreaterEqual(waiting["waited_seconds"], 12)
+        self.assertLessEqual(waiting["waited_seconds"], gate.GATE_SECONDS)
+        current.deadline = time.monotonic() - 1
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect") as collect:
+            obs.tick(job())
+        collect.assert_not_called()
+
+    def test_wave_recovery_has_own_nonce_and_cohort(self):
+        eu = member(4, "europe-west4")
+        fresh = member(5, "europe-west4", "new")
+        original = fleet(self.a, self.b, self.c, eu)
+        obs = self.observer()
+        obs.previous = original
+        wave = release.ROLLOUT_STEPS[1]
+        with patch.object(gate, "metadata"), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=({}, None)):
+            with patch.object(gate, "inventory", return_value=original):
+                obs.tick(job(wave))
+            forward = fleet(self.a, self.b, self.c, eu, fresh)
+            forward.targets["europe-west4"] = "new"
+            with patch.object(gate, "inventory", return_value=forward):
+                obs.tick(job(wave))
+            restored = fleet(self.a, self.b, self.c, eu, fresh)
+            with patch.object(gate, "inventory", return_value=restored):
+                obs.tick(job(wave))
+        self.assertEqual(len(obs.gates), 2)
+        self.assertEqual(set(obs.gates[0].members), {eu.key, self.b.key})
+        self.assertEqual(set(obs.gates[1].members), {fresh.key})
+        self.assertTrue(obs.gates[0].void)
+        self.assertNotEqual(obs.gates[0].nonce, obs.gates[1].nonce)
+        self.assertEqual(obs.gates[1].started, 50)
+
+    def test_primary_recovery_selects_outgoing_before_target_is_restored(self):
+        obs = self.observer()
+        fresh = replace(self.a, template="new")
+        current = fleet(fresh, self.b, self.c)
+        current.targets["us-central1"] = "new"
+        with patch.object(gate, "metadata") as write:
+            obs.start("Recover us-central1 after any failed rollout step", ("us-central1",), current, 50, recovery=True)
+        self.assertEqual(write.call_args.args, (fresh, "release:42"))
+        self.assertEqual(set(obs.gates[-1].members), {fresh.key})
+
+    def test_evidence_has_hashes_and_public_fields_in_summary_and_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "summary"
+            reporter = gate.Reporter(release.Evidence(directory), summary)
+            current = gate.Gate(1, ("us-central1",), release.CENTRAL_STEP, 50, {self.a.key: self.a})
+            current.answers = self.answers
+            reporter.save(current.record(), "possession-01")
+            saved = (Path(directory) / "possession-01.json").read_text()
+            self.assertIn(saved.strip(), summary.read_text())
+            data = json.loads(saved)
+            self.assertNotIn("nonce", data)
+            self.assertIn("nonce_sha256", data)
+            for field in ("cohort", "outside_holders", "drain_set", "drain_applied", "proofs_collected", "first_deletion_seen"):
+                self.assertIn(field, data)
+
+    def test_metadata_commands_are_instance_scoped(self):
+        with patch.object(gate, "cloud", return_value=None) as cloud:
+            gate.metadata(self.a, "release:42")
+            gate.metadata(self.a, None)
+        self.assertEqual(cloud.call_args_list[0].args[0], ["instances", "add-metadata", self.a.vm.name,
+                         "--zone=us-central1-a", "--metadata=tr-sealing-drain=release:42"])
+        self.assertEqual(cloud.call_args_list[1].args[0][-1], "--keys=tr-sealing-drain")
+
+    def test_cleanup_total_bound(self):
+        tick = [0]
+        def write(*args):
+            tick[0] += gate.READ_SECONDS
+        rows = fleet(*(replace(member(n), drain="release:42") for n in range(1, 10)))
+        with patch.object(gate.time, "monotonic", side_effect=lambda: tick[0]), patch.object(gate, "metadata", side_effect=write):
+            gate.cleanup("release:42", self.reporter, fleet=rows)
+        self.assertLessEqual(tick[0], gate.CLEANUP_SECONDS)
+        self.assertTrue(self.records[-1]["uncleared"])
+
+    def test_cloud_command_and_response_are_bounded(self):
+        def run(args, **kwargs):
+            self.assertEqual(kwargs["timeout"], gate.READ_SECONDS)
+            self.assertTrue(kwargs["check"])
+            self.assertIn("--format=json", args)
+            kwargs["stdout"].write(b"[]")
+        with patch.object(gate.subprocess, "run", side_effect=run):
+            self.assertEqual(self.real_cloud(["instances", "list"]), [])
+        def large(args, **kwargs):
+            kwargs["stdout"].write(b" " * (gate.MAX_BYTES + 1))
+        with patch.object(gate.subprocess, "run", side_effect=large):
+            with self.assertRaisesRegex(ValueError, "cloud response bound"):
+                self.real_cloud(["instances", "list"])
+
+    def test_runtime_install_uses_locked_hashes_and_fits_existing_step(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append((args, kwargs["timeout"]))
+            if "pip" in args:
+                self.assertIn("--require-hashes", args)
+                self.assertIn("--no-deps", args)
+                self.assertIn("--isolated", args)
+                text = Path(args[-1]).read_text()
+                self.assertEqual(len(text.splitlines()), 3)
+                for name in ("cryptography", "cffi", "pycparser"):
+                    self.assertRegex(text, name + r"==[0-9.]+ --hash=sha256:[0-9a-f]{64}")
+        with patch.object(gate.subprocess, "run", side_effect=run):
+            gate.prepare_runtime("fixture-runtime")
+        self.assertEqual(len(calls), 2)
+        self.assertLess(sum(limit for _, limit in calls), gate.RUNTIME_SECONDS)
+        self.assertEqual(gate.RUNTIME_SECONDS, release.OBSERVER_RUNTIME_SECONDS)
+
+    def test_final_audit_voids_unfinished_missing_and_late_recovery_gates(self):
+        changes = {r: [] for r in gate.REGIONS}
+        changes["us-central1"] = [60, 70]
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "possession-02.json").write_text("{")
+            with patch.object(gate, "template_changes", return_value=changes):
+                gate.final_audit(job(status="completed", conclusion="success", complete=True), directory, self.reporter)
+            self.assertEqual([r["action"] for r in self.records], [release.CENTRAL_STEP, "recovery:us-central1"])
+            self.assertTrue(all(r["verdict"] == "void" for r in self.records))
+            self.records.clear()
+            record = gate.Gate(1, ("us-central1",), release.CENTRAL_STEP, 50, {self.a.key: self.a})
+            record.parent, record.passed = release.CENTRAL_STEP, True
+            (Path(directory) / "possession-01.json").write_text(json.dumps(record.record()))
+            gate.final_audit(job(status="completed", conclusion="success", complete=True), directory, self.reporter)
+            self.assertEqual(self.records[0]["reasons"], [{"reason": "final_action_result_not_observed"}])
+
+    def test_inventory_uses_group_membership_and_retains_names_on_group_read_failure(self):
+        row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a",
+                   metadata={"items": [{"key": gate.DRAIN, "value": "release:42"}]})
+        def cloud(args):
+            if args[:2] == ["instances", "list"]:
+                return [row]
+            if args[2] == "describe":
+                return {"instanceTemplate": "old", "status": {"isStable": True}}
+            return ([{"instance": "zones/us-central1-a/instances/" + self.a.vm.name,
+                      "version": {"instanceTemplate": "old"}, "currentAction": "NONE"}]
+                    if "--region=us-central1" in args else [])
+        with patch.object(gate, "cloud", side_effect=cloud):
+            result = gate.inventory()
+        self.assertEqual(result.members[self.a.key].drain, "release:42")
+        self.assertEqual(result.members[self.a.key].region, "us-central1")
+        with patch.object(gate, "cloud", return_value=[row]), \
+                patch.object(release, "parallel", return_value={r: None for r in gate.REGIONS}):
+            with self.assertRaises(ValueError):
+                gate.inventory()
+            partial = gate.inventory(strict=False)
+        self.assertEqual(partial.members[self.a.key].vm.name, self.a.vm.name)
+        self.assertFalse(partial.stable["us-central1"])
+
+    def test_prior_evidence_names_uncleared_instances_and_voids_survivors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = gate.Gate(1, ("us-central1",), release.CENTRAL_STEP, 50, {self.a.key: self.a}).record()
+            (Path(directory) / "possession-01.json").write_text(json.dumps(record))
+            with patch.object(gate, "inventory", side_effect=TimeoutError):
+                gate.cleanup("release:42", self.reporter, prior=directory)
+            self.assertEqual(self.records[-1]["uncleared"], [self.a.vm.name])
+            self.assertEqual(self.records[-1]["gate_results"], "void_without_final_inventory")
+            self.assertIn(self.a.vm.name, self.output.getvalue())
+        with patch.object(gate, "metadata"):
+            gate.cleanup("release:42", self.reporter, fleet=fleet(replace(self.a, drain="release:42")))
+        self.assertEqual(self.records[-1]["gate_results"], "void_for_surviving_cohorts")
+
+    def test_changed_drain_voids_a_previous_pass(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.passed, current.proofs_collected = True, 100
+        with patch.object(gate, "inventory", return_value=fleet(replace(self.a, drain=None), self.b, self.c)), patch.object(gate, "deletions", return_value={}):
+            obs.tick(job())
+        self.assertTrue(current.void)
+        self.assertIn({"reason": "drain_no_longer_set"}, current.reasons)
+
+    def test_completed_action_missed_by_observer_is_void_without_writes(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata") as write, patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={}), patch.object(gate, "cleanup"):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        write.assert_not_called()
+        self.assertEqual(len(obs.gates), 1)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+
+    def test_forward_selection_keeps_original_template_when_api_is_late(self):
+        obs = self.observer()
+        fresh = member(4, template="new")
+        current = fleet(self.a, self.b, self.c, fresh)
+        current.targets["us-central1"] = "new"
+        obs.previous = current
+        with patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), current, 50)
+        self.assertEqual(write.call_args_list[0].args[0], self.a)
+        self.assertEqual(write.call_count, 1)
+
+    def test_delete_history_is_bounded_and_uses_operation_time(self):
+        row = dict(targetId=self.a.vm.instance_id, targetLink="zones/us-central1-a/instances/" + self.a.vm.name,
+                   insertTime="1970-01-01T00:01:40Z")
+        with patch.object(gate, "cloud", return_value=[row]) as cloud:
+            self.assertEqual(gate.deletions(50), {self.a.vm.instance_id: 100})
+        self.assertIn("--limit=1025", cloud.call_args.args[0])
+        with patch.object(gate, "cloud", return_value=[dict(row, insertTime="1970-01-01T00:01:30Z"), row]):
+            self.assertEqual(gate.deletions(50), {self.a.vm.instance_id: 90})
+        with patch.object(gate, "cloud", return_value=[row] * 1025):
+            with self.assertRaises(ValueError):
+                gate.deletions(50)
+
+    def test_recovery_between_reads_is_void_and_does_not_drain_kept_instances(self):
+        obs = self.observer()
+        changes = {r: [] for r in gate.REGIONS}
+        changes["us-central1"] = [60, 70]
+        with patch.object(gate, "metadata") as write, patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={}), patch.object(gate, "template_changes", return_value=changes):
+            obs.tick(job())
+        self.assertEqual(len(obs.gates), 2)
+        self.assertTrue(all(g.void for g in obs.gates))
+        self.assertEqual(obs.gates[1].reasons[0]["reason"], "recovery_transition_not_observed")
+        self.assertEqual(write.call_count, 1)
+
+    def test_template_operation_history_maps_groups_and_bounds_rows(self):
+        row = dict(targetLink="projects/example/regions/us-central1/instanceGroupManagers/" + gate.REGIONS["us-central1"],
+                   insertTime="1970-01-01T00:01:40Z")
+        with patch.object(gate, "cloud", return_value=[row]):
+            self.assertEqual(self.real_template_changes(50)["us-central1"], [100])
+        with patch.object(gate, "cloud", return_value=[row] * 1025):
+            with self.assertRaises(ValueError):
+                self.real_template_changes(50)
+
+    def test_deleted_cohort_keeps_drain_until_absent(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+            current = obs.gates[0]
+            current.passed, current.proofs_collected = True, 100
+            with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                    patch.object(gate, "deletions", return_value={self.a.vm.instance_id: 110}):
+                obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertEqual(write.call_args_list[0].args, (self.a, "release:42"))
+        self.assertEqual(write.call_count, 1)
+        self.assertTrue(current.passed)
+        self.assertFalse(current.void)
+        self.assertEqual(current.first_deletion, 110)
+
+    def test_primary_action_remains_open_through_the_cloud_stable_wait(self):
+        obs = self.observer()
+        progress = job(status="completed", conclusion="success")
+        progress["steps"].append(dict(name="Wait for us-central1 MIG to be stable", status="queued"))
+        with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(progress)
+        self.assertEqual(len(obs.gates), 1)
+        self.assertFalse(obs.gates[0].finished)
+        self.assertTrue(obs.gates[0].passed)
+
+    def test_one_cleanup_and_one_deletion_read_per_tick(self):
+        eu = member(4, "europe-west4")
+        rows = fleet(self.a, self.b, self.c, eu)
+        obs = self.observer()
+        obs.previous = rows
+        wave = release.ROLLOUT_STEPS[1]
+        with patch.object(gate, "metadata"):
+            # An open gate elsewhere, whose VMs the cleanup must never touch.
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+            obs.start(wave, gate.ACTIONS[wave], rows, 50)
+            obs.start("recovery:europe-west4", ("europe-west4",), rows, 50, recovery=True, parent=wave)
+        with patch.object(gate, "inventory", return_value=rows), \
+                patch.object(gate, "deletions", return_value={}) as read, patch.object(gate, "cleanup") as clean, \
+                patch.object(obs.reader, "collect", return_value=({}, None)):
+            obs.tick(job(wave, status="completed", conclusion="failure"))
+        self.assertEqual([g.finished for g in obs.gates], [False, True, True])
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(clean.call_count, 1)
+        self.assertEqual(clean.call_args.kwargs["regions"], ("europe-west4", "us-east4"))
+        self.assertEqual(clean.call_args.kwargs["exclude"], {self.a.key})
+        own = replace(self.a, drain="release:42")
+        with patch.object(gate, "metadata") as write:
+            gate.cleanup("release:42", self.reporter, fleet=fleet(own), exclude={own.key})
+        write.assert_not_called()
+        self.assertEqual(self.records[-1]["cleared"], [])
+
+    def test_final_cleanup_reports_every_drain_and_clears_ended_releases_when_quiescent(self):
+        own = replace(self.a, drain="release:42")
+        ended = replace(self.b, drain="release:7")
+        stuck = replace(member(4, "europe-west4"), drain="release:7")
+        manual = replace(self.c, drain="hold")
+        rows = fleet(own, ended, stuck, manual)
+        rows.stable["europe-west4"] = False
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "metadata") as write:
+            self.assertEqual(release.main(["drain-cleanup", "--run-id", "42"]), 0)
+        self.assertEqual(sorted(c.args[0].vm.name for c in write.call_args_list), sorted([own.vm.name, ended.vm.name]))
+        self.assertTrue(all(c.args[1] is None for c in write.call_args_list))
+        lines = self.output.getvalue().splitlines()
+        record = next(json.loads(line) for line in lines if line.startswith("{") and '"cleanup"' in line)
+        self.assertEqual(record["phase"], "final")
+        self.assertEqual(record["uncleared"], [stuck.vm.name])
+        self.assertEqual({r["instance"]: (r["writer"], r["cleared"]) for r in record["drained"]},
+                         {own.vm.name: ("this_release", True), ended.vm.name: ("ended_release", True),
+                          stuck.vm.name: ("ended_release", False), manual.vm.name: ("unrecognized", False)})
+        warnings = [line for line in lines if line.startswith("::warning::")]
+        for name in (stuck.vm.name, manual.vm.name):
+            self.assertTrue(any(name in line for line in warnings), name)
+
+    def test_first_read_reports_drains_and_clears_only_where_the_release_has_not_begun(self):
+        begun = replace(self.a, drain="release:7")
+        ended = replace(member(4, "europe-west4"), drain="release:7")
+        earlier = replace(self.b, drain="release:42")  # an earlier attempt of this run
+        manual = replace(self.c, drain="hold")
+        rows = fleet(begun, ended, earlier, manual)
+        queued = dict(status="in_progress", steps=[dict(name=release.CENTRAL_STEP, status="queued")])
+        for progress, cleared in ((job(), {ended, earlier}), (queued, {begun, ended, earlier})):
+            obs = gate.Observer("42", self.reporter)
+            self.records.clear()
+            with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "metadata") as write, \
+                    patch.object(gate, "deletions", return_value={}):
+                obs.tick(progress)
+                # Only the first read of the release clears.
+                obs.tick(progress)
+            # Removals only: the action that had begun before the first read
+            # has no baseline, so its gate is void and drains nothing.
+            self.assertEqual(sorted(c.args[0].vm.name for c in write.call_args_list),
+                             sorted(m.vm.name for m in cleared))
+            self.assertTrue(all(c.args[1] is None for c in write.call_args_list))
+            self.assertTrue(all(g.void for g in obs.gates))
+            report = [r for r in self.records if r.get("phase") == "start"]
+            self.assertEqual(len(report), 1)
+            self.assertEqual({r["instance"] for r in report[0]["drained"]},
+                             {m.vm.name for m in (begun, ended, earlier, manual)})
+
+    def test_final_refusal_before_deletion_stays_a_refusal(self):
+        kept = member(4, drain="release:42")
+        rows = fleet(self.a, kept, self.b, self.c)
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        current = obs.gates[0]
+        spreading = {self.a.key: answer(EPOCH), kept.key: answer(EPOCH)}
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(spreading, "ab" * 32)):
+            obs.tick(job())
+        self.assertEqual(self.records[-1]["verdict"], "pending")
+        current.deadline = time.monotonic() - 1
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}):
+            obs.tick(job())
+        refused = current.refused_at
+        self.assertIsNotNone(refused)
+        self.assertEqual(self.records[-1]["verdict"], "fail")
+        # The cohort's first deletion follows the final refusal; one VM survives.
+        with patch.object(gate, "inventory", return_value=fleet(kept, self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: refused + 30}):
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        self.assertFalse(current.void)
+        self.assertTrue(current.finished)
+        record = self.records[-1]
+        self.assertEqual(record["verdict"], "fail")
+        self.assertEqual(record["refused_at"], refused)
+        self.assertEqual(record["first_deletion_seen"], refused + 30)
+        self.assertEqual(record["surviving_cohort"], [kept.vm.name])
+
+    def test_failed_deletion_read_keeps_a_pass_and_a_refusal_a_later_read_covers(self):
+        # A recorded pass. The read after it fails, the next one finds the
+        # cohort's deletion after the pass, and the action ends on a failed read.
+        gone = fleet(self.b, self.c)
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        passed_at = current.proofs_collected
+        self.assertTrue(current.passed)
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+        self.assertFalse(current.void)
+        with patch.object(gate, "inventory", return_value=gone), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: passed_at + 60}):
+            obs.tick(job())
+        with patch.object(gate, "inventory", return_value=gone), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertTrue(current.finished)
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["passed_at"]), ("pass", passed_at))
+        self.assertEqual(record["first_deletion_seen"], passed_at + 60)
+        self.assertGreater(record["deletion_history_read_at"], passed_at)
+        # A final refusal. Its deadline passes on a failed read, the next read
+        # finds the deletion after it, and the action ends on a failed read.
+        kept = member(4, drain="release:42")
+        rows, survivors = fleet(self.a, kept, self.b, self.c), fleet(kept, self.b, self.c)
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        current = obs.gates[0]
+        current.deadline = time.monotonic() - 100
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+        refused = current.refused_at
+        self.assertIsNotNone(refused)
+        self.assertEqual(self.records[-1]["verdict"], "fail")
+        with patch.object(gate, "inventory", return_value=survivors), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: refused + 30}):
+            obs.tick(job())
+        with patch.object(gate, "inventory", return_value=survivors), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        self.assertTrue(current.finished)
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["refused_at"]), ("fail", refused))
+        self.assertEqual(record["first_deletion_seen"], refused + 30)
+        self.assertEqual(record["surviving_cohort"], [kept.vm.name])
+
+    def test_action_that_ends_without_a_good_read_after_the_verdict_is_void(self):
+        gone = fleet(self.b, self.c)
+        # The read of the passing tick came before the pass; every later one fails.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        self.assertTrue(current.passed)
+        with patch.object(gate, "inventory", return_value=gone), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+            self.assertFalse(current.void)
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertTrue(current.void)
+        self.assertIn({"reason": "deletion_history_unavailable"}, current.reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        # A refusal with no good read at all.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.deadline = time.monotonic() - 1
+        with patch.object(gate, "inventory", return_value=gone), patch.object(gate, "deletions", side_effect=TimeoutError):
+            obs.tick(job())
+            self.assertEqual(self.records[-1]["verdict"], "fail")
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        self.assertIn({"reason": "deletion_history_unavailable"}, current.reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        # An empty cohort deletes nothing, so its pass needs no read.
+        empty = fleet(self.b, self.c)
+        obs = self.observer()
+        obs.previous = empty
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), empty, 50)
+        self.assertEqual(obs.gates[0].members, {})
+        with patch.object(gate, "inventory", return_value=empty), patch.object(gate, "deletions") as read, \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        read.assert_not_called()
+        self.assertTrue(obs.gates[0].finished)
+        self.assertEqual(self.records[-1]["verdict"], "pass")
+
+    def test_drain_value_no_release_wrote_is_kept_counted_and_never_cleared(self):
+        # The drain values the platform holds, written and read through fakes.
+        state = {self.a.key: "kept by hand"}
+
+        def write(target, value):
+            if value is None:
+                state.pop(target.key, None)
+            else:
+                state[target.key] = value
+
+        def current(strict=True):
+            return fleet(*(replace(m, drain=state.get(m.key)) for m in (self.a, self.b, self.c)))
+        obs = self.observer()
+        obs.previous = current()
+        with patch.object(gate, "metadata", side_effect=write):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), current(), 50)
+        result = obs.gates[0]
+        self.assertEqual(state, {self.a.key: "kept by hand"})
+        self.assertEqual(self.records[-1]["drain_kept"], [self.a.key])
+        self.assertIn(self.a.key, self.records[-1]["drain_set"])
+        # It counts as draining once the signed answer says so, not before.
+        not_draining = {**self.answers, self.a.key: answer(EPOCH, draining=0)}
+        for answers, reasons in ((not_draining, [dict(instance=self.a.vm.name, reason="drain_not_applied")]),
+                                 (self.answers, [])):
+            with patch.object(gate, "inventory", side_effect=current), patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=(answers, "ab" * 32)):
+                obs.tick(job())
+            self.assertEqual(result.reasons, reasons)
+            self.assertEqual(result.passed, not reasons)
+            self.assertFalse(result.void)
+        # The action fails and the VM survives: neither the cleanup at its
+        # end nor the final one clears the value.
+        progress = job(status="completed", conclusion="failure")
+        progress["steps"].append(dict(name="Wait for us-central1 MIG to be stable", status="completed",
+                                      conclusion="skipped"))
+        with patch.object(gate, "inventory", side_effect=current), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "metadata", side_effect=write):
+            obs.tick(progress)
+            self.assertEqual(release.main(["drain-cleanup", "--run-id", "42"]), 0)
+        self.assertTrue(result.finished)
+        self.assertEqual(state, {self.a.key: "kept by hand"})
+        # Both cleanups ran and saw the value: the action's, saved here, and
+        # the final one, printed by its own reporter.
+        printed = [json.loads(line) for line in self.output.getvalue().splitlines() if line.startswith("{")]
+        cleanups = [r for r in self.records + printed if "cleanup" in r]
+        row = dict(instance=self.a.vm.name, region="us-central1", writer="unrecognized", cleared=False)
+        self.assertEqual([(r["phase"], r["drained"], r["cleared"]) for r in cleanups],
+                         [("action_end", [row], []), ("final", [row], [])])
+        self.assertNotIn("by hand", json.dumps(self.records) + self.output.getvalue())
+        # Removing a kept value voids the gate, as removing the release's own does.
+        obs = self.observer()
+        obs.previous = current()
+        with patch.object(gate, "metadata", side_effect=write):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), current(), 50)
+        state.clear()
+        with patch.object(gate, "inventory", side_effect=current), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        self.assertIn({"reason": "drain_no_longer_set"}, obs.gates[0].reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+
+    def test_empty_drain_value_is_kept_as_found(self):
+        # Any present value drains, an empty one too, and no release wrote it.
+        empty = replace(self.a, drain="")
+        rows = fleet(empty, self.b, self.c)
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        write.assert_not_called()
+        self.assertEqual(self.records[-1]["drain_kept"], [empty.key])
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        self.assertTrue(obs.gates[0].passed)
+        self.assertFalse(obs.gates[0].void)
+
+    def test_failed_template_read_keeps_a_pass_and_a_refusal_whose_end_is_read(self):
+        # A recorded pass. One template read after it times out, every other
+        # read succeeds, and the cohort goes ten minutes after the verdict.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        passed_at = current.proofs_collected
+        self.assertTrue(current.passed)
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes", side_effect=TimeoutError):
+            obs.tick(job())
+        self.assertFalse(current.void)
+        with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: passed_at + 600}):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["passed_at"], record["action_finished"]), ("pass", passed_at, True))
+        self.assertEqual(record["first_deletion_seen"], passed_at + 600)
+        self.assertGreater(record["template_history_read_at"], passed_at)
+        # A final refusal whose own tick's template read times out.
+        kept = member(4, drain="release:42")
+        rows = fleet(self.a, kept, self.b, self.c)
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        current = obs.gates[0]
+        current.deadline = time.monotonic() - 1
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes", side_effect=TimeoutError):
+            obs.tick(job())
+        refused = current.refused_at
+        self.assertEqual(self.records[-1]["verdict"], "fail")
+        with patch.object(gate, "inventory", return_value=fleet(kept, self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: refused + 600}):
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["refused_at"], record["action_finished"]), ("fail", refused, True))
+        self.assertEqual(record["first_deletion_seen"], refused + 600)
+
+    def test_failed_template_read_keeps_an_observed_recovery_pass(self):
+        eu = member(4, "europe-west4", drain="release:42")
+        fresh = member(5, "europe-west4", "new", drain="release:42")
+        wave = release.ROLLOUT_STEPS[1]
+        original = fleet(self.a, self.b, self.c, eu)
+        forward = fleet(self.a, self.b, self.c, eu, fresh)
+        forward.targets["europe-west4"] = "new"
+        restored = fleet(self.a, self.b, self.c, eu, fresh)
+        held = {k: answer(EPOCH) for k in (fresh.key, self.a.key, self.c.key)}
+        obs = self.observer()
+        obs.previous = original
+        with patch.object(gate, "metadata"), patch.object(gate, "deletions", return_value={}):
+            for rows in (original, forward, restored):
+                with patch.object(gate, "inventory", return_value=rows), \
+                        patch.object(obs.reader, "collect", return_value=({}, None)):
+                    obs.tick(job(wave))
+            recovery = obs.gates[1]
+            self.assertEqual((recovery.step, set(recovery.members)), ("recovery:europe-west4", {fresh.key}))
+            with patch.object(gate, "inventory", return_value=restored), \
+                    patch.object(obs.reader, "collect", return_value=(held, "ab" * 32)):
+                obs.tick(job(wave))
+            self.assertTrue(recovery.passed)
+            with patch.object(gate, "inventory", return_value=restored), \
+                    patch.object(gate, "template_changes", side_effect=TimeoutError):
+                obs.tick(job(wave))
+            self.assertFalse(recovery.void)
+            with patch.object(gate, "inventory", return_value=restored):
+                obs.tick(job(wave, status="completed", conclusion="failure", complete=True))
+        self.assertTrue(recovery.finished)
+        self.assertEqual([r["verdict"] for r in self.records if r.get("gate") == recovery.number][-1], "pass")
+
+    def test_action_that_ends_on_a_failed_template_read_is_void(self):
+        # Template reads after the pass succeed, but the one in the tick that
+        # sees the action end fails: a recovery before the end would have
+        # superseded the pass, and no read since the end shows there was none.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+            obs.tick(job())
+        self.assertTrue(current.passed)
+        self.assertGreater(current.template_read, current.proofs_collected)
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes", side_effect=TimeoutError):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertTrue(current.finished)
+        self.assertIn({"reason": "template_history_unavailable"}, current.reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        # The recovery step of its own has no template read; its gate keeps
+        # its pass.
+        fresh = replace(self.a, template="new")
+        rows = fleet(fresh, self.b, self.c)
+        rows.targets["us-central1"] = "new"
+        obs = self.observer()
+        obs.previous = rows
+        with patch.object(gate, "metadata"):
+            obs.start(gate.PRIMARY_RECOVERY, ("us-central1",), rows, 50, recovery=True)
+        with patch.object(gate, "inventory", return_value=rows), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes") as read, \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job(gate.PRIMARY_RECOVERY))
+            obs.tick(job(gate.PRIMARY_RECOVERY, status="completed", conclusion="success", complete=True))
+        read.assert_not_called()
+        self.assertTrue(obs.gates[0].finished)
+        self.assertEqual(self.records[-1]["verdict"], "pass")
+
+    def test_pass_survives_later_instability_of_holder_regions(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        self.assertTrue(current.passed)
+        passed_at = current.proofs_collected
+        unstable = fleet(self.a, self.b, self.c)
+        unstable.stable["us-east4"] = False
+        with patch.object(gate, "inventory", return_value=unstable), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)) as collect:
+            obs.tick(job())
+        collect.assert_not_called()
+        self.assertTrue(current.passed)
+        gone = fleet(self.b, self.c)
+        gone.stable["us-east4"] = False
+        with patch.object(gate, "inventory", return_value=gone), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: passed_at + 60}):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertFalse(current.void)
+        self.assertEqual(self.records[-1]["verdict"], "pass")
+        self.assertEqual(self.records[-1]["passed_at"], passed_at)
+
+    def test_genuinely_late_gates_are_void(self):
+        # The first deletion came before the pass.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        before = obs.gates[0].proofs_collected - 1
+        with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: before}):
+            obs.tick(job())
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        self.assertIn({"reason": "gate_late"}, obs.gates[0].reasons)
+        # The first deletion came while the gate had no final word: no more proofs are read.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: 60}), \
+                patch.object(obs.reader, "collect") as collect:
+            obs.tick(job())
+        collect.assert_not_called()
+        self.assertIn({"reason": "gate_late"}, obs.gates[0].reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        # The first deletion came before the refusal became final.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        obs.gates[0].deadline = time.monotonic() - 1
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}):
+            obs.tick(job())
+        refused = obs.gates[0].refused_at
+        with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                patch.object(gate, "deletions", return_value={self.a.vm.instance_id: refused - 1}):
+            obs.tick(job())
+        self.assertIn({"reason": "gate_late"}, obs.gates[0].reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+
+    def test_managed_instance_without_vm_marks_region_unstable_without_raising(self):
+        row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a",
+                   metadata={"items": [{"key": gate.DRAIN, "value": "release:42"}]})
+
+        def cloud(args, ambiguous=()):
+            if args[:2] == ["instances", "list"]:
+                return [row]
+            region = next(a.split("=", 1)[1] for a in args if a.startswith("--region="))
+            if args[2] == "describe":
+                return {"instanceTemplate": "old", "status": {"isStable": True},
+                        "versions": [{}, {}] if region in ambiguous else [{}]}
+            if region == "us-central1":
+                return [{"instance": "zones/us-central1-a/instances/" + self.a.vm.name,
+                         "version": {"instanceTemplate": "old"}, "currentAction": "NONE"}]
+            if region == "us-east4":
+                # Created by the group, its VM not there yet.
+                return [{"instance": "zones/us-east4-a/instances/quill-enclave-mig-unit-9", "currentAction": "CREATING"}]
+            return []
+        with patch.object(gate, "cloud", side_effect=cloud):
+            result = gate.inventory()
+        self.assertEqual(set(result.members), {self.a.key})
+        self.assertEqual(result.without_vm, {"us-east4": ["quill-enclave-mig-unit-9"]})
+        self.assertFalse(result.stable["us-east4"])
+        self.assertTrue(result.stable["us-central1"])
+        # Without strict reads one region's problem stays in that region, and
+        # the final cleanup still clears drains everywhere else.
+        with patch.object(gate, "cloud", side_effect=lambda args: cloud(args, ambiguous=("europe-west4",))):
+            with self.assertRaises(ValueError):
+                gate.inventory()
+            partial = gate.inventory(strict=False)
+        self.assertFalse(partial.stable["europe-west4"])
+        self.assertFalse(partial.stable["us-east4"])
+        self.assertTrue(partial.stable["us-central1"])
+        with patch.object(gate, "inventory", return_value=partial), patch.object(gate, "metadata") as write:
+            gate.cleanup("release:42", self.reporter, phase="final")
+        self.assertEqual(write.call_args.args, (partial.members[self.a.key], None))
+        self.assertEqual(self.records[-1]["managed_without_vm"], {"us-east4": ["quill-enclave-mig-unit-9"]})
+
+    def test_forward_cohort_includes_vms_left_on_a_third_template(self):
+        older = member(4, template="older")
+        fresh = member(5, template="new")
+        before = fleet(self.a, older, self.b, self.c)
+        after = fleet(self.a, older, fresh, self.b, self.c)
+        after.targets["us-central1"] = "new"
+        for rows in (before, after):
+            obs = self.observer()
+            obs.previous = rows
+            with patch.object(gate, "metadata") as write:
+                obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+            self.assertEqual({c.args[0].vm.name for c in write.call_args_list}, {self.a.vm.name, older.vm.name})
+            self.assertEqual(set(obs.gates[0].members), {self.a.key, older.key})
+
+    def test_history_reads_are_scoped_at_the_server(self):
+        with patch.object(gate, "cloud", return_value=[]) as cloud:
+            self.real_template_changes(50)
+            gate.deletions(50, {"us-central1-b", "us-central1-a"})
+        template, deletion = (c.args[0] for c in cloud.call_args_list)
+        self.assertIn("--regions=" + ",".join(gate.REGIONS), template)
+        self.assertIn("--zones=us-central1-a,us-central1-b", deletion)
+        for args in (template, deletion):
+            query = next(a for a in args if a.startswith("--filter="))
+            self.assertIn("targetLink~quill-enclave-mig-", query)
+            self.assertIn("insertTime>=1970-01-01T00:00:50+00:00", query)
+            self.assertIn("--limit=1025", args)
+
+    def test_regions_come_from_the_inventory_and_every_region_has_an_action(self):
+        lines = (ROOT / "tools/gcp-enclave-migs.txt").read_text().split()
+        self.assertEqual(gate.REGIONS, dict(line.split(":") for line in lines))
+        self.assertEqual({r for regions in gate.ACTIONS.values() for r in regions}, set(gate.REGIONS))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "migs.txt"
+            path.write_text("\n".join([*lines, "asia-east1:quill-enclave-mig-asia"]) + "\n")
+            self.assertEqual(gate.serving_groups(path)["asia-east1"], "quill-enclave-mig-asia")
+            path.write_text("us-central1:quill-enclave-mig-us\nus-central1:quill-enclave-mig-us\n")
+            with self.assertRaises(ValueError):
+                gate.serving_groups(path)
+
+    def test_primary_recovery_step_is_not_an_unobserved_recovery(self):
+        steps = [dict(name=release.CENTRAL_STEP, status="completed", conclusion="failure",
+                      started_at="1970-01-01T00:00:50Z"),
+                 dict(name="Wait for us-central1 MIG to be stable", status="completed", conclusion="skipped"),
+                 dict(name=gate.PRIMARY_RECOVERY, status="in_progress", started_at="1970-01-01T00:02:00Z")]
+        changes = {r: [] for r in gate.REGIONS}
+        changes["us-central1"] = [60, 200]
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=self.fleet), \
+                patch.object(gate, "deletions", return_value={}), patch.object(gate, "cleanup"), \
+                patch.object(gate, "template_changes", return_value=changes), \
+                patch.object(obs.reader, "collect", return_value=({}, None)):
+            obs.tick(dict(status="in_progress", steps=steps))
+        self.assertEqual([g.step for g in obs.gates], [release.CENTRAL_STEP, gate.PRIMARY_RECOVERY])
+        self.assertNotIn({"reason": "replacement_history_gap"}, obs.gates[0].reasons)
+        done = [dict(s, status="completed", conclusion=s.get("conclusion") or "failure") for s in steps]
+        for second, missed in ((200, []), (100, ["recovery:us-central1"])):
+            changes["us-central1"] = [60, second]
+            with tempfile.TemporaryDirectory() as directory:
+                for g in obs.gates:
+                    g.finished = True
+                    (Path(directory) / f"possession-{g.number:02d}.json").write_text(json.dumps(g.record()))
+                self.records.clear()
+                with patch.object(gate, "template_changes", return_value=changes):
+                    gate.final_audit(dict(status="completed", steps=done), directory, self.reporter)
+            # A change before the recovery step began is still an unobserved recovery.
+            self.assertEqual([r["action"] for r in self.records], missed)
+
+
+class ProofTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = vectors.PossessionTests()
+        cls.fixture.setUp()
+
+    def collect(self, raw=None, *, nonce=None, identity=None, slow=False):
+        f = self.fixture
+        listing = release.VerifiedList(f.list_bytes, f.now, gate.check.parse_custody_list(f.list_bytes))
+        obj = json.loads(f.answer)
+        obj["card"]["token"] = f.token()
+        envelope = f.envelope
+        claims = gate.check.check_envelope(envelope, custody_list=f.list_bytes,
+                  custody_list_integrated_time=f.now, keys=f.keys, clock=lambda: f.now).claims
+        m = gate.Member(release.Instance("quill-enclave-mig-proof", "192.0.2.1", identity or claims.instance_id, claims.zone),
+                        "us-central1", "old")
+        raw = f.encoded(obj) if raw is None else raw
+        reader = gate.ProofReader()
+        reader.keys = f.keys
+        tick = [0.0]
+        def fetch(*args):
+            if slow:
+                tick[0] += 2
+            return gate.check.FetchResponse(200, raw)
+        with (patch.object(gate.time, "monotonic", side_effect=lambda: tick[0]) if slow else contextlib.nullcontext()), \
+                patch.object(release, "list_attempt", return_value=listing), \
+                patch.object(gate.check, "fetch_sealing_key", return_value=gate.check.FetchResponse(200, envelope)), \
+                patch.object(gate.check, "fetch_possession", side_effect=fetch), \
+                patch.object(gate.time, "time", return_value=f.now):
+            result, digest = reader.collect({m.key: m}, nonce or f.nonce, 1 if slow else 3)
+        return result.get(m.key), digest
+
+    def test_real_verifier_accepts_valid_rejects_partial_invalid_nonce_and_wrong_vm(self):
+        answer, digest = self.collect()
+        self.assertEqual(answer["verification"], "ok")
+        self.assertEqual(len(digest), 64)
+        self.assertNotIn("token", json.dumps(answer))
+        for kwargs in ({"raw": b"{"}, {"raw": b'{"proofs":[]}'}, {"nonce": "00" * 32}, {"identity": "999"}):
+            self.assertIsNone(self.collect(**kwargs)[0])
+
+    def test_late_read_is_not_counted(self):
+        self.assertIsNone(self.collect(slow=True)[0])
+
+    def test_unverified_or_different_lists_are_not_used(self):
+        reader = gate.ProofReader()
+        with patch.object(release, "list_attempt", return_value=release.ListFailure("verification_failed")), \
+                patch.object(gate.check, "fetch_possession") as fetch:
+            self.assertEqual(reader.collect({}, "00" * 32, 1), ({}, None))
+        fetch.assert_not_called()
+
+    def test_one_inflight_answer_per_vm_even_across_rounds(self):
+        reader = gate.ProofReader()
+        f = self.fixture
+        listing = release.VerifiedList(f.list_bytes, f.now, gate.check.parse_custody_list(f.list_bytes))
+        m = member(1)
+        reader.locks[m.key] = threading.Lock()
+        reader.locks[m.key].acquire()
+        with patch.object(release, "list_attempt", return_value=listing), \
+                patch.object(gate.check, "fetch_sealing_key", side_effect=ValueError), \
+                patch.object(gate.check, "fetch_possession") as fetch:
+            results, _ = reader.collect({m.key: m}, f.nonce, 1)
+        self.assertIsNone(results[m.key])
+        fetch.assert_not_called()
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_follow_dispatches_completed_job_to_gate_observer(self):
+        observer = unittest.mock.Mock()
+        with patch.object(release, "snapshot"), \
+                patch.object(release, "parallel", return_value={"job": job(complete=True)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(release.follow("fixture/repo", "42", "fixture", possession=observer), 0)
+        observer.tick.assert_called_once()
+
+    def test_reporting_switch_off_cleanup_always_and_no_rollout_dependency(self):
+        self.assertIs(gate.POSSESSION_BLOCKING, False)
+        jobs = yaml.safe_load((ROOT / ".github/workflows/deploy-enclave-gcp.yml").read_text())["jobs"]
+        observer = jobs["custody-report"]
+        follow = next(s for s in observer["steps"] if s.get("name") == "Follow rollout custody boundaries")
+        self.assertIn('--possession --summary "$GITHUB_STEP_SUMMARY"', follow["run"])
+        self.assertIs(observer["continue-on-error"], True)
+        self.assertEqual(follow["timeout-minutes"], 348)
+        self.assertIn("180s", follow["run"])
+        self.assertNotIn("custody-report", jobs["rollout"]["needs"])
+        final = jobs["possession-final"]
+        self.assertIn("custody-report", final["needs"])
+        audit = next(s for s in final["steps"] if "gate-audit" in s.get("run", ""))
+        self.assertEqual(audit["if"], "always()")
+        self.assertIs(audit["continue-on-error"], True)
+        clean = next(s for s in final["steps"] if "drain-cleanup" in s.get("run", ""))
+        self.assertEqual(clean["if"], "always()")
+        self.assertIs(clean["continue-on-error"], True)
+        self.assertEqual(clean["timeout-minutes"], 2)
+        self.assertIn("110s", clean["run"])
+        self.assertLess(gate.CLEANUP_SECONDS, 110)
+        for name in ("custody-report", "custody-final-report", "possession-final"):
+            self.assertEqual(jobs[name]["steps"][-1]["with"]["retention-days"], 14)
+
+    def test_observer_error_cannot_change_release_result(self):
+        with patch.object(release, "follow", side_effect=RuntimeError), \
+                patch.object(release.sys, "stdin", io.StringIO("fixture")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(release.main(["follow", "--repository", "fixture/repo", "--run-id", "42",
+                                          "--token-stdin", "--possession"]), 0)
+
+    def test_blocking_switch_is_read_where_the_verdicts_become_the_observer_outcome(self):
+        self.assertIs(gate.POSSESSION_BLOCKING, False)
+        observer = gate.Observer("42", gate.Reporter(None, None))
+        passed = gate.Gate(1, ("us-central1",), release.CENTRAL_STEP, 50, {})
+        passed.passed, passed.proofs_collected = True, 100
+        refused = gate.Gate(2, ("us-west1",), release.ROLLOUT_STEPS[2], 60, {})
+        refused.refused_at = 300
+        voided = gate.Gate(3, ("us-west1",), release.ROLLOUT_STEPS[2], 60, {}, void=True)
+        pending = gate.Gate(4, ("us-west1",), release.ROLLOUT_STEPS[2], 60, {})
+
+        def run(*gates):
+            observer.gates = list(gates)
+            with patch.object(gate, "Observer", return_value=observer), \
+                    patch.object(release, "follow", return_value=0) as follow, \
+                    patch.object(release.sys, "stdin", io.StringIO("fixture")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = release.main(["follow", "--repository", "fixture/repo", "--run-id", "42",
+                                       "--token-stdin", "--possession"])
+            self.assertIs(follow.call_args.kwargs["possession"], observer)
+            return status
+        # Reporting only: no verdict changes the observer's outcome, and the
+        # release does not wait for the observer's job or take its result.
+        for gates in ((passed,), (passed, refused), (voided,), (pending,)):
+            self.assertEqual(run(*gates), 0, [g.outcome() for g in gates])
+        jobs = self.jobs()
+        self.assertNotIn("custody-report", jobs["rollout"]["needs"])
+        self.assertIs(jobs["custody-report"]["continue-on-error"], True)
+        # The switch is read there: blocking, anything but a pass refuses.
+        with patch.object(gate, "POSSESSION_BLOCKING", True):
+            self.assertEqual(run(passed), 0)
+            for gates in ((passed, refused), (voided,), (pending,)):
+                self.assertEqual(run(*gates), 1, [g.outcome() for g in gates])
+
+    def test_gate_setup_failure_still_follows_the_boundaries(self):
+        with patch.object(gate, "Observer", side_effect=RuntimeError), \
+                patch.object(release, "follow", return_value=0) as follow, \
+                patch.object(release.sys, "stdin", io.StringIO("fixture")), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(release.main(["follow", "--repository", "fixture/repo", "--run-id", "42",
+                                          "--token-stdin", "--possession"]), 0)
+        follow.assert_called_once()
+        self.assertNotIn("possession", follow.call_args.kwargs)
+        self.assertIn("possession gate setup", output.getvalue())
+
+    def jobs(self):
+        return yaml.safe_load((ROOT / ".github/workflows/deploy-enclave-gcp.yml").read_text())["jobs"]
+
+    def test_release_test_job_modules_import_without_cryptography(self):
+        # The release's own test job has no cryptography: its custody step
+        # installs PyYAML alone. ci.yml runs the possession suite, which needs it.
+        test = self.jobs()["test"]
+        default = test.get("defaults", {}).get("run", {}).get("working-directory", ".")
+        targets = []
+        for step in test["steps"]:
+            cwd = ROOT / step.get("working-directory", default)
+            for line in str(step.get("run", "")).splitlines():
+                words = shlex.split(line)
+                if "python3" not in words:
+                    self.assertNotIn("python", line)
+                    continue
+                args = words[words.index("python3") + 1:]
+                if args[:2] == ["-m", "unittest"]:
+                    self.assertTrue(args[2:], line)
+                    for name in args[2:]:
+                        self.assertRegex(name, r"^tools\.[a-z0-9_]+$")
+                        targets.append(("module", name, cwd))
+                else:
+                    self.assertRegex(args[0], r"^tools/[a-z0-9_]+\.py$")
+                    targets.append(("path", args[0], cwd))
+        self.assertIn(("module", "tools.test_release_custody", ROOT), targets)
+        self.assertGreaterEqual(len(targets), 7)
+        for kind, name, cwd in targets:
+            with self.subTest(target=name):
+                result = subprocess.run([sys.executable, "-I", "-c", IMPORT_PROBE, kind, name], cwd=cwd,
+                                        capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace")[-2000:])
+
+    def test_stage_1b_final_report_never_waits_for_the_observer_and_the_tail_is_pinned(self):
+        jobs = self.jobs()
+        final = jobs["custody-final-report"]
+        self.assertEqual(final["needs"], ["rollout", "admit-cloud"])
+        self.assertEqual(final["timeout-minutes"], 8)
+        self.assertNotIn("custody-report", json.dumps(final))
+        self.assertNotIn("possession", json.dumps(final).lower())
+        tail = jobs["possession-final"]
+        self.assertEqual(tail["needs"], ["rollout", "custody-report"])
+        self.assertEqual(tail["if"], "${{ always() && github.repository == 'Lore-Hex/quill-cloud-proxy' "
+                                     "&& needs.custody-report.result != 'skipped' }}")
+        self.assertIs(tail["continue-on-error"], True)
+        self.assertEqual(tail["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
+        self.assertNotIn("secrets.", json.dumps(tail))
+        # The run holds the concurrency group until its last job ends: these
+        # limits are what the possession tail adds after the observer stops.
+        self.assertTrue(all("timeout-minutes" in s for s in tail["steps"]))
+        self.assertFalse(any(s.get("run", "").startswith("sleep ") for s in tail["steps"]))
+        self.assertEqual(sum(s["timeout-minutes"] for s in tail["steps"]), 8)
+        self.assertEqual(tail["timeout-minutes"], 9)
+        for name, other in jobs.items():
+            self.assertNotIn("possession-final", other.get("needs", []), name)
+            self.assertNotIn("needs.possession-final", json.dumps(other), name)
+        audit = next(s for s in tail["steps"] if "gate-audit" in s.get("run", ""))
+        clean = next(s for s in tail["steps"] if "drain-cleanup" in s.get("run", ""))
+        for step, seconds in ((audit, release.API_SECONDS + gate.AUDIT_SECONDS), (clean, gate.CLEANUP_SECONDS)):
+            outer = int(re.search(r"timeout -s 9 (\d+)s", step["run"])[1])
+            self.assertLess(seconds, outer)
+            self.assertLess(outer, step["timeout-minutes"] * 60)
+            self.assertIn('--prior-evidence-dir "${{ runner.temp }}/possession-evidence"', step["run"])
+            self.assertIn('--evidence-dir "${{ runner.temp }}/release-evidence"', step["run"])
+            for status in (1, 124, 127, 137):
+                script = (f"timeout() {{ return {status}; }}\n" + step["run"]
+                          .replace("${{ runner.temp }}", "/nonexistent").replace("${{ github.run_id }}", "42"))
+                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(b"::warning::", result.stdout)
+        read = next(s for s in tail["steps"] if s.get("name") == "Read the observer's possession evidence")
+        self.assertRegex(read["uses"], r"^actions/download-artifact@[0-9a-f]{40}$")
+        self.assertEqual(read["with"], {"name": jobs["custody-report"]["steps"][-1]["with"]["name"],
+                                        "path": "${{ runner.temp }}/possession-evidence"})
+        upload = tail["steps"][-1]
+        self.assertRegex(upload["uses"], r"^actions/upload-artifact@[0-9a-f]{40}$")
+        self.assertEqual((upload["if"], upload["continue-on-error"]), ("always()", True))
+        self.assertEqual(upload["with"]["name"], "release-evidence-possession-${{ github.run_attempt }}")
+        self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/release-evidence/*.json")
+        # The tail runs on the runner's own Python, which has no cryptography.
+        for step in (audit, clean):
+            self.assertIn(" python3 tools/release_custody.py ", step["run"])
+        for name in ("tools/release_custody.py", "tools/release_possession.py"):
+            result = subprocess.run([sys.executable, "-I", "-c", IMPORT_PROBE, "path", name], cwd=ROOT,
+                                    capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace")[-2000:])
+
+    def test_boundaries_are_followed_without_the_proof_runtime(self):
+        report = self.jobs()["custody-report"]
+        follow = next(s for s in report["steps"] if s.get("name") == "Follow rollout custody boundaries")
+        for runtime in (1, 0):
+            with tempfile.TemporaryDirectory() as directory:
+                calls = Path(directory) / "calls"
+                stub = ('timeout() { printf "%s\\n" "$*" >> "$CALLS"; cat >/dev/null; '
+                        f'case "$*" in *prepare-runtime*) return {runtime};; esac; }}\n')
+                result = subprocess.run(
+                    ["bash", "-e", "-c", stub + follow["run"].replace("${{ runner.temp }}", directory)],
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CALLS": str(calls),
+                         "GH_TOKEN": "fixture", "RELEASE_REPOSITORY": "fixture/repo", "RELEASE_RUN_ID": "42",
+                         "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
+                    capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+                self.assertEqual(result.returncode, 0)
+                made = calls.read_text().splitlines()
+            self.assertEqual(len(made), 2, made)
+            self.assertIn("prepare-runtime", made[0])
+            self.assertTrue(made[1].startswith("-s 9 20680s "), made[1])
+            if runtime:
+                self.assertIn(" python3 tools/release_custody.py follow ", made[1])
+                self.assertNotIn("--possession", made[1])
+                self.assertIn(b"without possession gates", result.stdout)
+            else:
+                self.assertIn("/proof-verifier/bin/python tools/release_custody.py follow ", made[1])
+                self.assertIn("--possession", made[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

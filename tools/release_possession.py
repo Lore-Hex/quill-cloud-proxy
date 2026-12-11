@@ -1,0 +1,898 @@
+#!/usr/bin/env python3
+"""Reporting-only possession gates, driven by the independent release observer."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+try:
+    from tools import gcp_enclave_inventory as inventories
+    from tools import release_custody as release
+except ModuleNotFoundError:
+    import gcp_enclave_inventory as inventories
+    import release_custody as release
+
+check = release.check
+# Read in one place, Observer.status(). Piece 3 requires a synchronous
+# replacement interlock before it may be True.
+POSSESSION_BLOCKING = False
+DRAIN = "tr-sealing-drain"
+GATE_SECONDS = 240
+READ_SECONDS = 20
+ROUND_SECONDS = 30
+CLEANUP_SECONDS = 100
+MAX_INSTANCES = 256
+MAX_ACTIONS = 12
+MAX_BYTES = 4 * 1024 * 1024
+RUNTIME_SECONDS = 180
+# The final audit makes one operation-history read; the rollout read precedes it.
+AUDIT_SECONDS = 30
+RELEASE_VALUE = re.compile(r"release:[0-9]+")
+
+
+def serving_groups(path=inventories.MAIN_INVENTORY):
+    """Each serving region's group, from the inventory the release rolls."""
+    with open(path, "rb") as source:
+        raw = source.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("gateway inventory bound")
+    main = inventories.parse_migs(raw.decode("utf-8"), "main")
+    inventories.validate_inventories(main, ())
+    return {mig.region: mig.name for mig in main}
+
+
+# Read from the inventory, so that a region added there is inventoried here
+# too, instead of leaving gateways no group accounts for, which stops every
+# observation of the release.
+REGIONS = serving_groups()
+PRIMARY_RECOVERY = "Recover us-central1 after any failed rollout step"
+ACTIONS = {release.CENTRAL_STEP: ("us-central1",),
+           release.ROLLOUT_STEPS[1]: ("europe-west4", "us-east4"),
+           release.ROLLOUT_STEPS[2]: ("us-west1",),
+           PRIMARY_RECOVERY: ("us-central1",)}
+# Recoveries that run as steps of their own. Each is observed as its own
+# action, so a template change it makes is never an unobserved recovery
+# inside the forward action before it.
+RECOVERY_STEPS = {PRIMARY_RECOVERY: ("us-central1",)}
+
+
+def prepare_runtime(directory):
+    """Install only the proof checker dependencies, from the existing lock."""
+    import tomllib
+    lock = Path(__file__).with_name("verify-attestation.py.lock")
+    with lock.open("rb") as source:
+        raw = source.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("dependency lock bound")
+    packages = {p["name"]: p for p in tomllib.loads(raw.decode())["package"]}
+    requirements = []
+    for name in ("cryptography", "cffi", "pycparser"):
+        package = packages[name]
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", package["version"]):
+            raise ValueError("dependency version")
+        hashes = [w["hash"] for w in package["wheels"]]
+        if not hashes or not all(re.fullmatch(r"sha256:[0-9a-f]{64}", h) for h in hashes):
+            raise ValueError("dependency hashes")
+        requirements.append(name + "==" + package["version"] + " "
+                            + " ".join("--hash=" + h for h in hashes))
+    subprocess.run([sys.executable, "-m", "venv", directory], check=True, timeout=45,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with tempfile.TemporaryDirectory(prefix="proof-runtime-") as temporary:
+        path = Path(temporary) / "requirements.txt"
+        path.write_text("\n".join(requirements) + "\n")
+        subprocess.run([str(Path(directory) / "bin/python"), "-m", "pip", "--isolated", "install",
+                        "--disable-pip-version-check", "--no-cache-dir", "--only-binary=:all:",
+                        "--require-hashes", "--no-deps", "-r", str(path)], check=True, timeout=120,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cloud(args):
+    """Finite command lifetime and bounded reads; stderr never enters evidence."""
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(["gcloud", "compute", *args, f"--project={release.PROJECT}",
+                        "--format=json", "--quiet"], stdout=output, stderr=subprocess.DEVNULL,
+                       timeout=READ_SECONDS, check=True)
+        output.seek(0)
+        raw = output.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("cloud response bound")
+    return json.loads(raw or b"null")
+
+
+@dataclass(frozen=True)
+class Member:
+    vm: release.Instance
+    region: str
+    template: str
+    action: str = "NONE"
+    drain: str | None = None
+
+    @property
+    def key(self):
+        return self.vm.zone + "/" + self.vm.instance_id
+
+
+@dataclass
+class Fleet:
+    members: dict[str, Member]
+    targets: dict[str, str]
+    stable: dict[str, bool]
+    # Managed instances whose VM does not exist yet, by region.
+    without_vm: dict[str, list] = field(default_factory=dict)
+
+
+def inventory(*, strict=True):
+    """The gateway VMs and their groups.
+
+    A managed instance whose VM does not exist yet (being created, or held by
+    a capacity shortage) has nothing to drain, prove or delete: it is recorded
+    and its region counts as unstable. Without `strict`, a problem in one
+    region marks that region unstable and never stops the others.
+    """
+    rows = cloud(["instances", "list", "--filter=name~^quill-enclave-mig-", "--limit=257"])
+    if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
+        raise ValueError("inventory bound")
+    instances = {}
+    for row in rows:
+        name, zone, identity = row["name"], row["zone"].rsplit("/", 1)[-1], str(row["id"])
+        if (not re.fullmatch(r"quill-enclave-mig-[a-z0-9-]{1,63}", name)
+                or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]-[a-z]", zone) or not identity.isdecimal()):
+            raise ValueError("inventory identity")
+        ips = [str(release.ipaddress.ip_address(c["natIP"])) for n in row.get("networkInterfaces", [])
+               for c in n.get("accessConfigs", []) if c.get("natIP")]
+        attrs = {v["key"]: v.get("value", "") for v in row.get("metadata", {}).get("items", [])}
+        instances[(zone, name)] = (release.Instance(name, ips[0] if ips else None, identity, zone), attrs.get(DRAIN))
+    calls = {}
+    for region, group in REGIONS.items():
+        calls[region] = lambda region=region, group=group: (
+            cloud(["instance-groups", "managed", "describe", group, f"--region={region}"]),
+            cloud(["instance-groups", "managed", "list-instances", group, f"--region={region}"]))
+    groups = release.parallel(calls, READ_SECONDS * 2 + 1)
+    members, targets, stable, without_vm = {}, {}, {}, {}
+    for region, pair in groups.items():
+        try:
+            if pair is None:
+                raise ValueError("group inventory incomplete")
+            group, rows = pair
+            target = group.get("instanceTemplate")
+            if not target or len(group.get("versions", [])) > 1:
+                raise ValueError("ambiguous target")
+            if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
+                raise ValueError("group inventory bound")
+            found, missing = {}, []
+            for row in rows:
+                parts = row["instance"].split("/")
+                if not re.fullmatch(r"quill-enclave-mig-[a-z0-9-]{1,63}", parts[-1]):
+                    raise ValueError("inventory identity")
+                if (parts[-3], parts[-1]) not in instances:
+                    missing.append(parts[-1])
+                    continue
+                vm, drain = instances[(parts[-3], parts[-1])]
+                member = Member(vm, region, row["version"]["instanceTemplate"], row["currentAction"], drain)
+                if member.key in members or member.key in found:
+                    raise ValueError("duplicate VM")
+                found[member.key] = member
+        except Exception:
+            if strict:
+                raise
+            targets[region], stable[region] = "", False
+            continue
+        members.update(found)
+        targets[region] = target
+        stable[region] = group.get("status", {}).get("isStable") is True and not missing
+        if missing:
+            without_vm[region] = sorted(missing)
+    # A gateway outside the known groups cannot become an unaccounted keeper.
+    if len(members) != len(instances):
+        if strict:
+            raise ValueError("unmapped gateway")
+        for vm, drain in instances.values():
+            key = vm.zone + "/" + vm.instance_id
+            if key not in members:
+                region = vm.zone.rsplit("-", 1)[0]
+                members[key] = Member(vm, region, "", "UNKNOWN", drain)
+                stable[region], targets[region] = False, ""
+    return Fleet(members, targets, stable, without_vm)
+
+
+def metadata(member, value):
+    if value is None:
+        args = ["remove-metadata", f"--keys={DRAIN}"]
+    else:
+        args = ["add-metadata", f"--metadata={DRAIN}={value}"]
+    cloud(["instances", args[0], member.vm.name, f"--zone={member.vm.zone}", *args[1:]])
+
+
+def timestamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def history_filter(kind, since):
+    # The gateway's own name prefix scopes the read at the server, with the
+    # zones or regions the caller names; the row bound still applies.
+    return (f"--filter=operationType={kind} AND targetLink~quill-enclave-mig- AND "
+            f"insertTime>={datetime.fromtimestamp(since, timezone.utc).isoformat()}")
+
+
+def deletions(since, zones=None):
+    scope = [f"--zones={','.join(sorted(zones))}"] if zones else []
+    rows = cloud(["operations", "list", *scope, history_filter("delete", since), "--limit=1025"])
+    if not isinstance(rows, list) or len(rows) > 1024:
+        raise ValueError("deletion history incomplete")
+    first = {}
+    for row in rows:
+        if "/instances/" in row.get("targetLink", "") and "targetId" in row:
+            identity, at = str(row["targetId"]), timestamp(row["insertTime"])
+            first[identity] = min(first.get(identity, at), at)
+    return first
+
+
+def template_changes(since):
+    rows = cloud(["operations", "list", "--regions=" + ",".join(REGIONS),
+                  history_filter("setInstanceTemplate", since), "--limit=1025"])
+    if not isinstance(rows, list) or len(rows) > 1024:
+        raise ValueError("template history incomplete")
+    changes = {r: [] for r in REGIONS}
+    for row in rows:
+        target = row.get("targetLink", "")
+        for region, group in REGIONS.items():
+            if target.endswith(f"/regions/{region}/instanceGroupManagers/{group}"):
+                changes[region].append(timestamp(row["insertTime"]))
+    return {r: sorted(times) for r, times in changes.items()}
+
+
+def recovered_by_step(region, at, steps):
+    """A template change at or after the start of a recovery that runs as its
+    own step belongs to that step: observed as an action of its own, or named
+    as missed by the final audit."""
+    for name, regions in RECOVERY_STEPS.items():
+        step = steps.get(name) or {}
+        if (region in regions and step.get("status") in ("in_progress", "completed")
+                and step.get("conclusion") != "skipped" and step.get("started_at")
+                and timestamp(step["started_at"]) <= at):
+            return True
+    return False
+
+
+def cohort(fleet, regions, keep):
+    """The VMs an action replaces: those of its regions not on the template
+    it keeps. A forward action keeps only its incoming template (None until
+    the target changes, when no VM is on it yet), so VMs an unfinished earlier
+    update left on a third template are drained and checked too. A recovery
+    keeps its restored target."""
+    return {k: m for k, m in fleet.members.items()
+            if m.region in regions and m.template != keep.get(m.region)}
+
+
+def verdict(cohort_members, members, answers, replaced, drain_set):
+    reasons, held, holders = [], set(), {}
+    for key, member in cohort_members.items():
+        answer = answers.get(key)
+        if key not in drain_set:
+            reasons.append({"instance": member.vm.name, "reason": "drain_not_set"})
+        if not answer or answer.get("verification") != "ok":
+            reasons.append({"instance": member.vm.name, "reason": "complete_valid_answer_missing"})
+            continue
+        if answer["draining"] != 1:
+            reasons.append({"instance": member.vm.name, "reason": "drain_not_applied"})
+        held.update(answer["epochs"])
+    for epoch in sorted(held):
+        holders[epoch] = sorted({key for key, answer in answers.items()
+                                if answer and answer.get("verification") == "ok"
+                                and key in members and key not in cohort_members
+                                and members[key].region not in replaced
+                                and members[key].action == "NONE" and epoch in answer["epochs"]})
+        if len(holders[epoch]) < 2:
+            reasons.append({"epoch": epoch, "reason": "spreading_or_missing", "holders": len(holders[epoch])})
+    return not reasons, reasons, holders
+
+
+class ProofReader:
+    """One in-flight request per VM, including reads that outlive a round."""
+    def __init__(self):
+        self.keys = release.SharedKeys()
+        self.locks = {}
+
+    def collect(self, members, nonce, seconds):
+        deadline = time.monotonic() + seconds
+        lists = release.parallel({h: lambda h=h: release.list_attempt(h) for h in release.TRUST_HOSTS},
+                                 min(20, seconds))
+        if (not all(isinstance(v, release.VerifiedList) for v in lists.values())
+                or len({v.raw for v in lists.values()}) != 1):
+            return {}, None
+        listing = next(iter(lists.values()))
+        documents = release.parallel({k: lambda m=m: check.check_envelope(
+            check._proof_response(check.fetch_sealing_key(m.vm.ip, release.HOST)),
+            custody_list=listing.raw, custody_list_integrated_time=listing.integrated_time,
+            keys=self.keys) for k, m in members.items() if m.vm.ip},
+            max(0, deadline - time.monotonic()) / 2)
+        verified = [d for d in documents.values() if d is not None]
+
+        def read(key, member):
+            lock = self.locks.setdefault(key, threading.Lock())
+            if not lock.acquire(blocking=False):
+                return None
+            try:
+                if time.monotonic() >= deadline or not member.vm.ip:
+                    return None
+                start = int(time.time())
+                raw = check._proof_response(check.fetch_possession(member.vm.ip, release.HOST, nonce))
+                end = int(time.time())
+                result = check.check_possession(raw, nonce=nonce, documents=verified,
+                    custody_list=listing.raw, custody_list_integrated_time=listing.integrated_time,
+                    keys=self.keys, request_interval=(start, end))
+                if (result["instance_id"], result["zone"]) != (member.vm.instance_id, member.vm.zone):
+                    return None
+                if time.monotonic() >= deadline:
+                    return None
+                # No card, token, public key or signature is persisted.
+                return dict(verification="ok", draining=result["draining"], epochs=result["epochs"],
+                            answer_sha256=hashlib.sha256(raw).hexdigest(), collected_at=time.time())
+            except Exception:
+                return None
+            finally:
+                lock.release()
+        answers = release.parallel({k: lambda k=k, m=m: read(k, m) for k, m in members.items()},
+                                   max(0, deadline - time.monotonic()))
+        return answers, hashlib.sha256(listing.raw).hexdigest()
+
+
+@dataclass
+class Gate:
+    number: int
+    regions: tuple
+    step: str
+    started: float
+    members: dict
+    nonce: str = field(default_factory=lambda: secrets.token_hex(32))
+    deadline: float = field(default_factory=lambda: time.monotonic() + GATE_SECONDS)
+    drain_set: dict = field(default_factory=dict)
+    # Values no release wrote, found on cohort VMs and kept as found. Only
+    # the VMs are evidence, never the values.
+    drain_kept: dict = field(default_factory=dict)
+    drain_applied: dict = field(default_factory=dict)
+    answers: dict = field(default_factory=dict)
+    holders: dict = field(default_factory=dict)
+    reasons: list = field(default_factory=list)
+    proofs_collected: float | None = None
+    first_deletion: float | None = None
+    # When the last deletion-history read that succeeded for this gate began.
+    history_read: float | None = None
+    # When the last template-history read that succeeded for this gate began.
+    template_read: float | None = None
+    list_hash: str | None = None
+    passed: bool = False
+    # When the deadline passed without a pass: the refusal is final from then.
+    refused_at: float | None = None
+    void: bool = False
+    finished: bool = False
+    parent: str = ""
+    reported_deletion: float | None = None
+    expired_reported: bool = False
+    deletion_observed_at: float | None = None
+    spreading_since: dict = field(default_factory=dict)
+    survivors: list = field(default_factory=list)
+
+    def outcome(self):
+        # A pass is final when recorded; a refusal when the deadline passes.
+        if self.void:
+            return "void"
+        if self.passed:
+            return "pass"
+        return "fail" if self.refused_at is not None else "pending"
+
+    def record(self):
+        reasons = [dict(r) for r in self.reasons]
+        for reason in reasons:
+            if reason.get("reason") == "spreading_or_missing":
+                since = self.spreading_since.get(reason["epoch"], time.monotonic())
+                reason["waited_seconds"] = round(max(0, min(self.deadline, time.monotonic()) - since), 3)
+        return dict(gate=self.number, regions=list(self.regions), action=self.step,
+                    parent_action=self.parent, action_finished=self.finished,
+                    verdict=self.outcome(), passed_at=self.proofs_collected if self.passed else None,
+                    refused_at=self.refused_at, surviving_cohort=self.survivors,
+                    reasons=reasons, cohort=[dict(instance=m.vm.name, vm=k) for k, m in self.members.items()],
+                    outside_holders=self.holders, started=self.started, drain_set=self.drain_set,
+                    drain_kept=sorted(self.drain_kept),
+                    drain_applied=self.drain_applied, proofs_collected=self.proofs_collected,
+                    first_deletion_seen=self.first_deletion, first_deletion_observed_at=self.deletion_observed_at,
+                    deletion_history_read_at=self.history_read, template_history_read_at=self.template_read,
+                    answers=self.answers,
+                    custody_list_sha256=self.list_hash, nonce_sha256=hashlib.sha256(self.nonce.encode()).hexdigest(),
+                    waited_seconds=round(min(GATE_SECONDS, max(0, time.monotonic() - (self.deadline - GATE_SECONDS))), 3))
+
+
+def void(gate, reason):
+    gate.void = True
+    if not any(r.get("reason") == reason for r in gate.reasons):
+        gate.reasons.append(dict(reason=reason))
+
+
+def late(gate):
+    """Whether the first cohort deletion came before the gate's final word."""
+    if gate.first_deletion is None:
+        return False
+    if gate.passed:
+        return gate.proofs_collected is None or gate.first_deletion <= gate.proofs_collected
+    if gate.refused_at is not None:
+        return gate.first_deletion < gate.refused_at
+    return True
+
+
+def covered(gate):
+    """Whether a deletion-history read that succeeded began after the gate's
+    verdict, and so holds every cohort deletion that came before it."""
+    at = gate.proofs_collected if gate.passed else gate.refused_at
+    return at is not None and gate.history_read is not None and gate.history_read > at
+
+
+class Reporter:
+    def __init__(self, evidence, summary):
+        self.directory = evidence.directory if evidence else None
+        self.summary = Path(summary) if summary else None
+        self.writes = 0
+        self.bytes = 0
+
+    def save(self, record, name):
+        raw = json.dumps(record, sort_keys=True)
+        if len(raw.encode()) > MAX_BYTES or self.writes >= 256 or self.bytes + len(raw.encode()) > 16 * MAX_BYTES:
+            release.emit("warning", missing="possession evidence within bound")
+            return
+        self.writes += 1
+        self.bytes += len(raw.encode())
+        release.emit("possession", **record)
+        if self.directory:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            if name == "possession-cleanup":
+                name += f"-{self.writes:03d}"
+            (self.directory / (name + ".json")).write_text(raw + "\n")
+        if self.summary:
+            with self.summary.open("a") as output:
+                output.write("\n```json\n" + raw + "\n```\n")
+
+
+class Observer:
+    def __init__(self, run_id, reporter):
+        self.owner = "release:" + run_id
+        self.reporter = reporter
+        self.previous = None
+        self.original_targets = None
+        self.original_members = {}
+        self.gates = []
+        self.seen = set()
+        self.reader = ProofReader()
+
+    def status(self):
+        """The observer's exit status, and the one place a blocking gate would
+        act on the verdicts: it would refuse unless every cohort's gate passed.
+        While POSSESSION_BLOCKING is False every verdict is reported and none
+        changes this status, or the release's outcome."""
+        return int(POSSESSION_BLOCKING and any(g.outcome() != "pass" for g in self.gates))
+
+    def keep_forward(self, fleet, regions):
+        # Before the target changes, no VM is on the incoming template.
+        return {r: fleet.targets.get(r) if self.original_targets is not None
+                and fleet.targets.get(r) != self.original_targets.get(r) else None for r in regions}
+
+    def start(self, step, regions, fleet, started, recovery=False, parent=None):
+        if len(self.gates) >= MAX_ACTIONS:
+            release.emit("warning", missing="possession action within bound")
+            return
+        if recovery:
+            restored = (self.original_targets if step.startswith("Recover ") else fleet.targets) or fleet.targets
+            keep = {r: restored.get(r) for r in regions}
+        else:
+            keep = self.keep_forward(fleet, regions)
+        selected = cohort(fleet, regions, keep)
+        gate = Gate(len(self.gates) + 1, regions, step, started, dict(selected))
+        gate.parent = parent or step
+        self.seen.add(gate.parent)
+        self.gates.append(gate)
+        if (self.previous is None or (not recovery or step.startswith("Recover "))
+                and self.original_targets is not None
+                and any(self.original_targets.get(r) is None for r in regions)):
+            gate.void = True
+            gate.reasons.append(dict(reason="pre_action_inventory_missing"))
+        else:
+            # Include disappeared members so a late observer cannot silently
+            # shrink its cohort to the surviving VMs.
+            gate.members.update(cohort(self.previous, regions, keep))
+            if not recovery:
+                gate.members.update(cohort(Fleet(self.original_members, {}, {}), regions, keep))
+        if gate.void:
+            self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
+            return
+        # Persist the candidate names before the first metadata write, so the
+        # final job can name them even if a later inventory read fails.
+        self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
+        for key, member in selected.items():
+            if time.monotonic() + READ_SECONDS >= gate.deadline:
+                break
+            if member.action in ("DELETING", "RECREATING", "ABANDONING"):
+                gate.void = True
+                gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
+                continue
+            if member.drain is not None and writer(member.drain, self.owner) == "unrecognized":
+                # A value no release wrote already drains the VM. It is kept
+                # as found: never overwritten here, and never cleared, as the
+                # cleanup clears only values releases wrote. The verdict still
+                # needs the signed answer to say draining.
+                gate.drain_kept[key] = member.drain
+                gate.drain_set[key] = time.time()
+                continue
+            try:
+                metadata(member, self.owner)
+                gate.drain_set[key] = time.time()
+            except Exception:
+                gate.reasons.append(dict(instance=member.vm.name, reason="drain_write_unconfirmed"))
+        self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
+
+    def tick(self, job):
+        inventory_started = time.time()
+        fleet = inventory()
+        steps = {s.get("name"): s for s in job.get("steps", [])}
+        if self.original_targets is None:
+            self.original_targets = dict(fleet.targets)
+            self.original_members = dict(fleet.members)
+            begun = set()
+            for name, step in steps.items():
+                if name in ACTIONS and step.get("status") in ("in_progress", "completed"):
+                    for region in ACTIONS[name]:
+                        self.original_targets[region] = None
+                        begun.add(region)
+            if job.get("status") != "completed":
+                # Before this release drains anything: name every drained VM,
+                # and clear what ended releases left where this one has not
+                # begun. The final job does the same once the release ends.
+                cleanup(self.owner, self.reporter, fleet=fleet, phase="start",
+                        regions=tuple(r for r in REGIONS if r not in begun))
+        active = {name for name, s in steps.items() if name in ACTIONS and s.get("status") == "in_progress"}
+        central = steps.get(release.CENTRAL_STEP, {})
+        stable_step = steps.get("Wait for us-central1 MIG to be stable", {})
+        if (central.get("status") == "completed" and central.get("conclusion") == "success"
+                and stable_step.get("status") != "completed" and job.get("status") != "completed"):
+            # The template-setting command can finish while the updater still
+            # owns the deletion; the subsequent stable wait closes that action.
+            active.add(release.CENTRAL_STEP)
+        # Read template transitions on every tick: secondary recoveries happen
+        # inside their original Actions step, independently in each region.
+        for name in active:
+            regions = ACTIONS[name]
+            if name not in self.seen:
+                self.seen.add(name)
+                self.start(name, regions, fleet, timestamp(steps[name]["started_at"]),
+                           recovery=name.startswith("Recover "))
+            elif self.previous and not name.startswith("Recover "):
+                for region in regions:
+                    if fleet.targets[region] != self.previous.targets[region]:
+                        previous_gates = [g for g in self.gates if region in g.regions]
+                        # The first transition away from the initial outgoing
+                        # template is the forward action already being observed.
+                        initial = previous_gates[0] if previous_gates else None
+                        outgoing = {m.template for m in initial.members.values() if m.region == region} if initial else set()
+                        if outgoing and self.previous.targets[region] not in outgoing:
+                            for g in previous_gates:
+                                g.void = True
+                                g.reasons.append(dict(reason="replacement_superseded"))
+                                self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                            self.start("recovery:" + region, (region,), fleet,
+                                       timestamp(steps[name]["started_at"]), recovery=True, parent=name)
+        for name, step in steps.items():
+            if (name in ACTIONS and name not in self.seen and step.get("status") == "completed"
+                    and step.get("conclusion") != "skipped" and len(self.gates) < MAX_ACTIONS):
+                self.seen.add(name)
+                regions = ACTIONS[name]
+                selected = cohort(fleet, regions, self.keep_forward(fleet, regions))
+                missed = Gate(len(self.gates) + 1, regions, name, timestamp(step["started_at"]), selected)
+                missed.void = True
+                missed.parent = name
+                missed.reasons.append(dict(reason="action_not_observed_before_completion"))
+                self.gates.append(missed)
+        # A forward change and its restoration can both occur between reads.
+        # Operation history makes that gap explicit; it cannot reconstruct the
+        # complete lost cohort, so it never produces a passing recovery gate.
+        # One read covers every open forward action.
+        forward = {name: timestamp(steps[name]["started_at"]) for name in self.seen & ACTIONS.keys()
+                   if name not in RECOVERY_STEPS and name in steps
+                   and any(g.parent == name and not g.finished for g in self.gates)}
+        if forward:
+            relevant = [g for g in self.gates if g.parent in forward and not g.finished]
+            read_at = time.time()
+            try:
+                changes = template_changes(min(forward.values()))
+                for name, since in forward.items():
+                    own = [g for g in relevant if g.parent == name]
+                    for region in ACTIONS[name]:
+                        times = [t for t in changes[region] if t >= since and not recovered_by_step(region, t, steps)]
+                        if (len(times) >= 2 and not any(g.step == "recovery:" + region for g in own)
+                                and len(self.gates) < MAX_ACTIONS):
+                            missed = Gate(len(self.gates) + 1, (region,), "recovery:" + region,
+                                          times[1], cohort(fleet, (region,), {region: fleet.targets.get(region)}))
+                            missed.parent, missed.void = name, True
+                            missed.reasons.append(dict(reason="recovery_transition_not_observed"))
+                            self.gates.append(missed)
+                            for g in own:
+                                g.void = True
+                                g.reasons.append(dict(reason="replacement_history_gap"))
+                                self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                            self.reporter.save(missed.record(), f"possession-{missed.number:02d}")
+                for g in relevant:
+                    g.template_read = read_at
+            except Exception:
+                # A failed read voids nothing by itself: the next one covers
+                # the same time, and the end of the action below decides.
+                pass
+        replaced = {r for name in active for r in ACTIONS[name]}
+        replaced.update(r for r, stable in fleet.stable.items() if not stable)
+        replaced.update(m.region for m in fleet.members.values() if m.action != "NONE")
+        # One deletion-history read covers every open gate, from the earliest
+        # start, so a read that fails loses nothing that a later one finds.
+        open_gates = [g for g in self.gates if not g.finished]
+        watched = [g for g in open_gates if g.members]
+        deleted = {}
+        if watched:
+            read_at = time.time()
+            try:
+                deleted = deletions(min(g.started for g in watched),
+                                    {m.vm.zone for g in watched for m in g.members.values()})
+            except Exception:
+                deleted = None
+            else:
+                for g in watched:
+                    g.history_read = read_at
+        ended_regions = set()
+        for gate in open_gates:
+            previous_verdict = gate.void, gate.passed, gate.refused_at
+            parent = gate.parent
+            ended = job.get("status") == "completed" or (
+                steps.get(parent, {}).get("status") == "completed" and parent not in active)
+            # A failed read voids nothing by itself; the end of the action
+            # below decides whether the history after the verdict was read.
+            if deleted is not None:
+                since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
+                         if deleted.get(m.vm.instance_id, gate.started - 1) >= gate.started}
+                if since:
+                    gate.first_deletion = min(since.values())
+                    gate.deletion_observed_at = gate.deletion_observed_at or time.time()
+                if any(k not in fleet.members and k not in since for k in gate.members):
+                    void(gate, "deletion_time_unavailable")
+            expired = time.monotonic() >= gate.deadline and not gate.expired_reported
+            if expired:
+                gate.expired_reported = True
+                if not gate.passed:
+                    gate.reasons.append(dict(reason="proof_deadline", waited_seconds=GATE_SECONDS))
+                    if not gate.void:
+                        # No answer read after the deadline counts.
+                        gate.refused_at = time.time() - (time.monotonic() - gate.deadline)
+            if late(gate):
+                void(gate, "gate_late")
+            # A pass permits deletion only while the cohort stays drained. A
+            # final refusal permits nothing, so a later change cannot undo it.
+            if gate.refused_at is None and any(
+                    k in fleet.members and fleet.members[k].drain != gate.drain_kept.get(k, self.owner)
+                    and at < inventory_started for k, at in gate.drain_set.items()):
+                void(gate, "drain_no_longer_set")
+            collected = False
+            if (not gate.passed and gate.refused_at is None and not gate.void and not ended
+                    and time.monotonic() < gate.deadline):
+                answers, list_hash = self.reader.collect(fleet.members, gate.nonce,
+                                                        min(ROUND_SECONDS, gate.deadline - time.monotonic()))
+                collected = True
+                gate.answers = answers
+                gate.list_hash = list_hash
+                for key in gate.members:
+                    if answers.get(key) and answers[key]["draining"] == 1:
+                        gate.drain_applied.setdefault(key, answers[key]["collected_at"])
+                passed, reasons, holders = verdict(gate.members, fleet.members, answers, replaced, gate.drain_set)
+                if list_hash is None:
+                    passed = False
+                    reasons.append(dict(reason="verified_custody_list_missing"))
+                gate.reasons = [r for r in gate.reasons if r["reason"] not in
+                                ("complete_valid_answer_missing", "drain_not_applied", "spreading_or_missing",
+                                 "drain_not_set", "verified_custody_list_missing")]
+                gate.reasons.extend(reasons)
+                for reason in reasons:
+                    if reason["reason"] == "spreading_or_missing":
+                        gate.spreading_since.setdefault(reason["epoch"], time.monotonic())
+                gate.holders = holders
+                gate.proofs_collected = time.time()
+                gate.passed = passed
+            if ended:
+                # Survivors keep this result for the deletions the action made;
+                # any later replacement of them runs a gate of its own.
+                if not gate.void and not gate.passed and gate.refused_at is None:
+                    void(gate, "action_ended_before_verdict")
+                # A verdict stands only once a read made after it has found
+                # no cohort deletion before it.
+                if not gate.void and gate.members and not covered(gate):
+                    void(gate, "deletion_history_unavailable")
+                # A recovery at any time until the action ends supersedes its
+                # gates, after their verdicts too, so the template read must
+                # have begun after the end: in this tick, whose job read showed
+                # it. A recovery step of its own has no template read.
+                if (not gate.void and gate.parent not in RECOVERY_STEPS
+                        and (gate.template_read is None or gate.template_read < inventory_started)):
+                    void(gate, "template_history_unavailable")
+                gate.survivors = sorted(m.vm.name for k, m in gate.members.items() if k in fleet.members)
+                gate.finished = True
+                ended_regions.update(gate.regions)
+            if (ended or collected or expired or previous_verdict != (gate.void, gate.passed, gate.refused_at)
+                    or gate.first_deletion != gate.reported_deletion):
+                self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
+                gate.reported_deletion = gate.first_deletion
+        if ended_regions and job.get("status") != "completed":
+            # One cleanup per read, never on a VM an open gate holds drained.
+            # Once the rollout completes, the final job clears what remains.
+            cleanup(self.owner, self.reporter, fleet=fleet, regions=tuple(sorted(ended_regions)),
+                    exclude={k for g in self.gates if not g.finished for k in g.members})
+        self.previous = fleet
+
+
+def known_cohort_names(directory):
+    names = set()
+    if directory:
+        for number in range(1, MAX_ACTIONS + 1):
+            path = Path(directory) / f"possession-{number:02d}.json"
+            if not path.is_file():
+                continue
+            with path.open("rb") as source:
+                raw = source.read(MAX_BYTES + 1)
+            if len(raw) > MAX_BYTES:
+                continue
+            for row in json.loads(raw).get("cohort", [])[:MAX_INSTANCES]:
+                name = row.get("instance", "")
+                if re.fullmatch(r"quill-enclave-mig-[a-z0-9-]{1,63}", name):
+                    names.add(name)
+    return sorted(names)
+
+
+def final_audit(job, directory, reporter):
+    """Name missed actions and void provisional results after the observer ends."""
+    deadline = time.monotonic() + AUDIT_SECONDS
+    records = []
+    for number in range(1, MAX_ACTIONS + 1):
+        path = Path(directory) / f"possession-{number:02d}.json"
+        try:
+            with path.open("rb") as source:
+                raw = source.read(MAX_BYTES + 1)
+            if len(raw) <= MAX_BYTES:
+                record = json.loads(raw)
+                if isinstance(record, dict):
+                    records.append(record)
+        except (OSError, ValueError):
+            continue
+    actions = {r.get("action") for r in records}
+    number = 0
+
+    def absent(action, regions, started, reason, previous=None):
+        nonlocal number
+        number += 1
+        record = Gate(number, regions, action, started, {}).record()
+        if previous:
+            record.update({key: previous[key] for key in record if key in previous})
+        record.update(verdict="void", reasons=[*record["reasons"], dict(reason=reason)], cohort_complete=False,
+                      action_finished=True)
+        reporter.save(record, f"possession-audit-{number:02d}")
+
+    for record in records:
+        if not record.get("action_finished"):
+            action = record.get("action")
+            regions = ACTIONS.get(record.get("parent_action"), ())
+            if regions and (action in ACTIONS or action in {"recovery:" + r for r in REGIONS}):
+                absent(action, regions, record["started"], "final_action_result_not_observed", record)
+    steps = {s.get("name"): s for s in job.get("steps", [])}
+    forward = {}
+    for step in job.get("steps", []):
+        name = step.get("name")
+        if name not in ACTIONS or step.get("status") != "completed" or step.get("conclusion") == "skipped":
+            continue
+        started, regions = timestamp(step["started_at"]), ACTIONS[name]
+        if name not in actions:
+            absent(name, regions, started, "action_outside_observation_window")
+        if name not in RECOVERY_STEPS:
+            forward[name] = started
+    if not forward:
+        return
+    try:
+        if time.monotonic() + READ_SECONDS > deadline:
+            raise TimeoutError
+        # One read covers every forward action. A change made by a recovery
+        # step of its own belongs to that step, observed or named above.
+        changes = template_changes(min(forward.values()))
+        for name, started in forward.items():
+            for region in ACTIONS[name]:
+                times = [t for t in changes[region] if t >= started and not recovered_by_step(region, t, steps)]
+                action = "recovery:" + region
+                if len(times) >= 2 and action not in actions:
+                    absent(action, (region,), times[1], "recovery_outside_observation_window")
+    except Exception:
+        for name, started in forward.items():
+            absent(name, ACTIONS[name], started, "final_template_history_unavailable")
+
+
+def writer(value, owner):
+    if value == owner:
+        return "this_release"
+    return "ended_release" if RELEASE_VALUE.fullmatch(value) else "unrecognized"
+
+
+def cleanup(owner, reporter, *, fleet=None, regions=None, prior=None, phase="action_end", exclude=()):
+    """Clear sealing drains only where the replacement is over: a quiescent
+    MIG whose target keeps the VM, no action on the VM, and no open gate of
+    this release holding it drained.
+
+    At "action_end", this release's own values in the regions whose actions
+    ended. At "start", before this release drains anything, and at "final",
+    once the rollout and its observer have both stopped, also values that
+    other releases wrote: the concurrency group runs one release at a time,
+    so their writers have ended. A value no release wrote is named, never
+    cleared. Every VM that carries the attribute is reported.
+    """
+    deadline = time.monotonic() + CLEANUP_SECONDS
+    regions = tuple(REGIONS) if regions is None else tuple(regions)
+    clearable = ("this_release",) if phase == "action_end" else ("this_release", "ended_release")
+    try:
+        fleet = fleet or inventory(strict=False)
+        drained = [m for m in fleet.members.values() if m.drain is not None]
+        remaining = [m for m in drained if m.region in regions and m.key not in exclude
+                     and writer(m.drain, owner) in clearable]
+        uncleared, cleared = [], []
+        for member in remaining:
+            if (time.monotonic() + READ_SECONDS > deadline or not fleet.stable.get(member.region)
+                    or member.action != "NONE" or member.template != fleet.targets.get(member.region)):
+                uncleared.append(member.vm.name)
+                continue
+            try:
+                metadata(member, None)
+                cleared.append(member.vm.name)
+            except Exception:
+                uncleared.append(member.vm.name)
+        report = []
+        for member in drained:
+            row = dict(instance=member.vm.name, region=member.region,
+                       writer=writer(member.drain, owner), cleared=member.vm.name in cleared)
+            if RELEASE_VALUE.fullmatch(member.drain):
+                row["value"] = member.drain
+            report.append(row)
+        reporter.save(dict(cleanup="complete" if not uncleared else "incomplete", phase=phase,
+                           gate_results="void_for_surviving_cohorts",
+                           surviving_instances=[m.vm.name for m in remaining],
+                           cleared=cleared, uncleared=uncleared, drained=report,
+                           managed_without_vm=fleet.without_vm), "possession-cleanup")
+        for name in uncleared:
+            release.emit("warning", instance=name, missing="sealing drain cleared after replacement quiescence")
+        if phase != "action_end":
+            for row in report:
+                if not row["cleared"] and row["instance"] not in uncleared:
+                    release.emit("warning", instance=row["instance"], writer=row["writer"],
+                                 missing="sealing drain cleared by a release")
+    except Exception:
+        try:
+            names = known_cohort_names(prior or reporter.directory)
+        except Exception:
+            names = []
+        reporter.save(dict(cleanup="inventory_unavailable", phase=phase, cleared=[], uncleared=names,
+                           gate_results="void_without_final_inventory"), "possession-cleanup")
+        for name in names:
+            release.emit("warning", instance=name, missing="sealing drain clearance or deletion confirmed")
+        release.emit("warning", missing="sealing drain cleanup inventory")
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) != 3 or sys.argv[1] != "prepare-runtime":
+            raise ValueError("runtime arguments")
+        prepare_runtime(sys.argv[2])
+    except BaseException:
+        release.emit("warning", missing="proof verification runtime")
+        sys.exit(1)
