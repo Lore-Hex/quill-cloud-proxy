@@ -7,9 +7,13 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -35,7 +39,10 @@ import (
 // has code that uses them, through that code: writeMark for the marks,
 // listMarks for a prefix of marks, heldWalk for the walks. They write, read
 // and list only under a prefix of their own, which no task of the gateway
-// lists, and Clear removes everything under it.
+// lists, and Clear removes everything under it. Run is a whole run: the
+// checks within one budget and, however they end, the clearing within
+// another; StoreAcceptanceFits says whether a test binary's deadline leaves
+// room for both.
 //
 // This file is compiled only with the build tag storeacceptance. No image of
 // the gateway is built with that tag, and no ordinary test run sets it.
@@ -43,6 +50,20 @@ import (
 // StoreAcceptancePrefix is the part of the bucket the acceptance test uses.
 // Each run takes a prefix of its own below it.
 const StoreAcceptancePrefix = "trustedrouter-store-acceptance/v1/"
+
+const (
+	// StoreAcceptanceChecksFor bounds the five checks together.
+	StoreAcceptanceChecksFor = 8 * time.Minute
+	// StoreAcceptanceClearFor bounds what follows them, however they ended:
+	// Clear, the wait for a write that may still land, Clear again and the
+	// last listing.
+	StoreAcceptanceClearFor = 3 * time.Minute
+	// StoreAcceptanceTimeout is the least -timeout a test binary needs for one
+	// run: both budgets and a minute to spare. A binary that reaches its
+	// -timeout stops at once, without Clear, and leaves objects under the
+	// run's prefix; StoreAcceptanceFits refuses a run that would not fit.
+	StoreAcceptanceTimeout = StoreAcceptanceChecksFor + StoreAcceptanceClearFor + time.Minute
+)
 
 const (
 	// acceptanceCallLimit bounds every call to the store that a check makes
@@ -116,22 +137,161 @@ type StoreAcceptanceCheck struct {
 
 // StoreAcceptance is one run of the acceptance test against one store.
 type StoreAcceptance struct {
-	store  TimedStore
+	store TimedStore
+	// other is the same store through an adapter of its own, as another
+	// instance has it: a listing that follows a write is listed through it.
+	other  TimedStore
 	prefix string
 	clock  StoreAcceptanceClock
+	notes  *acceptanceNotes
 }
 
 // NewStoreAcceptance begins a run under a new prefix of its own: below
 // StoreAcceptancePrefix, the time by the instance's clock and a random
-// suffix. Every call of the run to the store passes a fence that refuses
+// suffix. other is the same store through an adapter of its own (its own
+// client and connections), as another instance would reach it; nil means
+// store itself. Every call of the run to either passes a fence that refuses
 // any name and any prefix outside the run's.
-func NewStoreAcceptance(store TimedStore, clock StoreAcceptanceClock) *StoreAcceptance {
+func NewStoreAcceptance(store, other TimedStore, clock StoreAcceptanceClock) *StoreAcceptance {
+	if other == nil {
+		other = store
+	}
 	prefix := StoreAcceptancePrefix + clock.Now().UTC().Format("20060102T150405Z") + "-" + randomID("", 8) + "/"
-	return &StoreAcceptance{store: acceptanceFence{TimedStore: store, prefix: prefix}, prefix: prefix, clock: clock}
+	return &StoreAcceptance{
+		store:  acceptanceFence{store: store, prefix: prefix},
+		other:  acceptanceFence{store: other, prefix: prefix},
+		prefix: prefix, clock: clock, notes: &acceptanceNotes{},
+	}
 }
 
 // Prefix is the run's prefix.
 func (a *StoreAcceptance) Prefix() string { return a.prefix }
+
+// StoreAcceptanceFits reports whether a run fits before the test binary's
+// deadline, as testing.T's Deadline gives it (hasDeadline false: there is
+// none): StoreAcceptanceTimeout has to be left. A run that does not fit must
+// not begin: the binary would stop at its -timeout part of the way, without
+// clearing what the run wrote.
+func StoreAcceptanceFits(now, deadline time.Time, hasDeadline bool) error {
+	if !hasDeadline {
+		return nil
+	}
+	if left := deadline.Sub(now); left < StoreAcceptanceTimeout {
+		return fmt.Errorf("the test binary's -timeout leaves %v and a run needs %v: run it alone with -timeout %v or more "+
+			"(go test -run '^TestStoreAcceptance$' -timeout %v, or -test.timeout=%v for a built binary)",
+			left.Round(time.Second), StoreAcceptanceTimeout, StoreAcceptanceTimeout, StoreAcceptanceTimeout, StoreAcceptanceTimeout)
+	}
+	return nil
+}
+
+// StoreAcceptanceResult is what one run found.
+type StoreAcceptanceResult struct {
+	// Checks are the checks' results, in order. A check that did not begin
+	// because the run was stopped has the stop as its error.
+	Checks []StoreAcceptanceCheckResult
+	// Notes are what the checks could not conclude, as they said it.
+	Notes []string
+	// Clear is the error of clearing the prefix, Left what the last listing
+	// of the prefix found there, and Listing that listing's error.
+	Clear   error
+	Left    []string
+	Listing error
+}
+
+// StoreAcceptanceCheckResult is one check's result.
+type StoreAcceptanceCheckResult struct {
+	Name string
+	Err  error
+}
+
+// Run runs the five checks within StoreAcceptanceChecksFor, and then,
+// however they ended (also when one panics, or when the process is asked to
+// stop), clears the run's prefix within StoreAcceptanceClearFor and lists it
+// a last time. So a run takes at most the two budgets together.
+//
+// The run's prefix goes to log before anything is written, and so does each
+// note as it is made: log is meant to be the test binary's stderr, which
+// keeps them however the binary ends and whatever its flags. An interrupt or
+// a termination signal ends the checks, not the process; the signals stay
+// caught until the prefix is cleared.
+func (a *StoreAcceptance) Run(ctx context.Context, log io.Writer) (result StoreAcceptanceResult) {
+	if log == nil {
+		log = io.Discard
+	}
+	fmt.Fprintf(log, "store acceptance: the run's prefix is %s\n", a.prefix)
+	if a.notes == nil {
+		a.notes = &acceptanceNotes{}
+	}
+	a.notes.mu.Lock()
+	a.notes.log = log
+	a.notes.mu.Unlock()
+	signals, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	defer func() {
+		clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StoreAcceptanceClearFor)
+		defer cancel()
+		result.Clear, result.Left, result.Listing = a.clearAndConfirm(clearCtx, log)
+		result.Notes = a.Notes()
+		switch {
+		case result.Listing != nil:
+			fmt.Fprintf(log, "store acceptance: the last listing of %s failed, so what is left there is not known: %v\n", a.prefix, result.Listing)
+		case len(result.Left) > 0:
+			fmt.Fprintf(log, "store acceptance: %d objects are left under %s\n", len(result.Left), a.prefix)
+		default:
+			fmt.Fprintf(log, "store acceptance: nothing is left under %s\n", a.prefix)
+		}
+	}()
+	checksCtx, cancel := context.WithTimeout(signals, StoreAcceptanceChecksFor)
+	defer cancel()
+	for _, check := range a.Checks() {
+		if err := checksCtx.Err(); err != nil {
+			result.Checks = append(result.Checks, StoreAcceptanceCheckResult{
+				Name: check.Name, Err: fmt.Errorf("not begun: the run was stopped: %w", err),
+			})
+			continue
+		}
+		result.Checks = append(result.Checks, StoreAcceptanceCheckResult{Name: check.Name, Err: check.Run(checksCtx)})
+	}
+	return result
+}
+
+// Notes are what the checks could not conclude, as they said it.
+func (a *StoreAcceptance) Notes() []string {
+	if a.notes == nil {
+		return nil
+	}
+	a.notes.mu.Lock()
+	defer a.notes.mu.Unlock()
+	return append([]string(nil), a.notes.notes...)
+}
+
+// acceptanceNotes keeps what the checks could not conclude, and passes it on
+// to the run's log as it is said.
+type acceptanceNotes struct {
+	mu    sync.Mutex
+	log   io.Writer
+	notes []string
+}
+
+func (a *StoreAcceptance) note(format string, args ...any) {
+	if a.notes == nil {
+		return
+	}
+	text := fmt.Sprintf(format, args...)
+	a.notes.mu.Lock()
+	defer a.notes.mu.Unlock()
+	a.notes.notes = append(a.notes.notes, text)
+	if a.notes.log != nil {
+		fmt.Fprintf(a.notes.log, "store acceptance: note: %s\n", text)
+	}
+}
+
+// as is the run with its calls going to store instead.
+func (a *StoreAcceptance) as(store TimedStore) *StoreAcceptance {
+	view := *a
+	view.store = store
+	return &view
+}
 
 // Checks are the five checks, in the order of the rollout plan.
 func (a *StoreAcceptance) Checks() []StoreAcceptanceCheck {
@@ -159,7 +319,9 @@ func (a *StoreAcceptance) ownPrefix() error {
 // does that again until a listing finds nothing. It goes by the listing, not
 // by what the checks remember writing, so it also removes an object whose
 // write was never answered. A removal refused because the object was
-// written again after the listing is left to the next round.
+// written again after the listing is left to the next round, and so is one
+// turned away because the object changed less than a second ago: rounds are
+// acceptanceSameName apart.
 func (a *StoreAcceptance) Clear(ctx context.Context) error {
 	if err := a.ownPrefix(); err != nil {
 		return err
@@ -182,12 +344,37 @@ func (a *StoreAcceptance) Clear(ctx context.Context) error {
 				failures = append(failures, fmt.Errorf("the removal of %s: %w", object.Name, err))
 			}
 		}
+		if err := a.clock.Sleep(ctx, acceptanceSameName); err != nil {
+			failures = append(failures, err)
+			break
+		}
 	}
 	failures = append(failures, fmt.Errorf("objects may be left under %s after %d rounds", a.prefix, acceptanceClearRounds))
 	return errors.Join(failures...)
 }
 
+// clearAndConfirm is what a run does after its checks, within the context's
+// time: Clear; then a wait of one call's limit, so that a write the run
+// stopped waiting for and that the store still applies has landed; Clear
+// again; and the last listing. Clear's error is the second one's; the
+// first's goes to log.
+func (a *StoreAcceptance) clearAndConfirm(ctx context.Context, log io.Writer) (cleared error, left []string, listing error) {
+	if err := a.Clear(ctx); err != nil {
+		fmt.Fprintf(log, "store acceptance: the first clearing of %s: %v\n", a.prefix, err)
+	}
+	if err := a.clock.Sleep(ctx, acceptanceCallLimit); err != nil {
+		fmt.Fprintf(log, "store acceptance: the wait for late writes under %s: %v\n", a.prefix, err)
+	}
+	cleared = a.Clear(ctx)
+	left, listing = a.Remaining(ctx)
+	return cleared, left, listing
+}
+
 // Remaining lists the run's prefix to its end and returns the names there.
+// They are the live objects. Nothing live is nothing left only while the
+// bucket keeps no noncurrent versions and no soft-deleted objects, as
+// tools/provision-gcp-batch-resources.sh sets it up (--no-versioning,
+// --clear-soft-delete).
 func (a *StoreAcceptance) Remaining(ctx context.Context) ([]string, error) {
 	if err := a.ownPrefix(); err != nil {
 		return nil, err
@@ -304,12 +491,14 @@ func (a *StoreAcceptance) checkListingTimes(ctx context.Context) error {
 // A listing that follows a write sees it: the object after its first write,
 // its new generation after a rewrite, and no object after a removal, in the
 // timed listing the marks use and in the listing behind a name the walks
-// use.
+// use. The writes go through the run's store and the listings through the
+// other adapter, so what is seen is what another instance would see.
 func (a *StoreAcceptance) checkListingFollowsWrite(ctx context.Context) error {
 	if err := a.ownPrefix(); err != nil {
 		return err
 	}
 	dir := a.prefix + "listing-follows-write/"
+	other := a.as(a.other)
 	present := map[string]TimedObject{}
 	for i := 0; i < acceptanceFollowed; i++ {
 		name := fmt.Sprintf("%s%02d.json", dir, i)
@@ -318,7 +507,7 @@ func (a *StoreAcceptance) checkListingFollowsWrite(ctx context.Context) error {
 			return fmt.Errorf("the write of %s: %w", name, err)
 		}
 		present[name] = created.TimedObject
-		if err := a.seesAll(ctx, dir, present, "right after the write of "+name); err != nil {
+		if err := other.seesAll(ctx, dir, present, "right after the write of "+name); err != nil {
 			return err
 		}
 		if err := a.clock.Sleep(ctx, acceptanceSameName); err != nil {
@@ -329,7 +518,7 @@ func (a *StoreAcceptance) checkListingFollowsWrite(ctx context.Context) error {
 			return fmt.Errorf("the rewrite of %s: %w", name, err)
 		}
 		present[name] = rewritten.TimedObject
-		if err := a.seesAll(ctx, dir, present, "right after the rewrite of "+name); err != nil {
+		if err := other.seesAll(ctx, dir, present, "right after the rewrite of "+name); err != nil {
 			return err
 		}
 	}
@@ -341,7 +530,7 @@ func (a *StoreAcceptance) checkListingFollowsWrite(ctx context.Context) error {
 		return fmt.Errorf("the removal of %s: %w", gone, err)
 	}
 	delete(present, gone)
-	return a.seesAll(ctx, dir, present, "right after the removal of "+gone)
+	return other.seesAll(ctx, dir, present, "right after the removal of "+gone)
 }
 
 // The conditions of a mark's rewrite, through the marks' own write
@@ -458,7 +647,7 @@ func (a *StoreAcceptance) checkMarkConditions(ctx context.Context) error {
 	}
 
 	// 8. Both instances at the same moment.
-	if err := a.raceMarks(ctx, markDir, mark, first, second); err != nil {
+	if err := a.raceMarks(ctx, markDir, mark, first, second, a5); err != nil {
 		return err
 	}
 
@@ -535,19 +724,26 @@ func (a *StoreAcceptance) checkPlainConditions(ctx context.Context, name string)
 // raceMarks has both instances write the mark at the same moment, round
 // after round. Each write either is acknowledged or ends refused after its
 // one more write; it is conditioned on its instance's own last write and its
-// one more write on what its read found; each round acknowledges at least
-// one of the two; no two acknowledged writes have the same generation; and
-// the mark is left at the generation of one that was acknowledged in the
-// last round, with that write's time. A round in which the store turns a
-// write away as too quick says nothing and is tried again after a pause.
-func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, first, second *acceptanceWriter) error {
+// one more write on what its read found; no two acknowledged writes have the
+// same generation; and the mark is left at the generation of a write that
+// the latest round with an acknowledged write acknowledged, with that write's
+// time (before any such round: latest, the mark as the step before the rounds
+// left it).
+//
+// A writer whose first write is refused pauses after its read, so that its
+// one more write does not follow the other's change within a second, which
+// the store may turn away as too quick. A round in which the store turns a
+// write away all the same says nothing about the conditions and is not
+// counted (its acknowledged writes are still checked); every counted round
+// acknowledges at least one of the two. If fewer than acceptanceRaceRounds
+// rounds can be counted in acceptanceRaceTries, that is noted and is no
+// failure: the steps before the rounds have checked each condition.
+func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, first, second *acceptanceWriter, latest TimedObject) error {
 	acknowledged := map[int64]string{}
-	var last []TimedObject
-	rounds := 0
-	for try := 0; rounds < acceptanceRaceRounds; try++ {
-		if try == acceptanceRaceTries {
-			return fmt.Errorf("only %d of %d rounds of two writes at the same moment were not turned away as too quick", rounds, acceptanceRaceRounds)
-		}
+	last := []TimedObject{latest}
+	rounds, tries := 0, 0
+	pause := func() { _ = a.clock.Sleep(ctx, acceptanceSameName) }
+	for ; rounds < acceptanceRaceRounds && tries < acceptanceRaceTries; tries++ {
 		if err := a.clock.Sleep(ctx, acceptanceSameName); err != nil {
 			return err
 		}
@@ -557,6 +753,7 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for i, writer := range writers {
+			writer.recorder.setBetween(pause)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -567,6 +764,9 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 		}
 		close(start)
 		wg.Wait()
+		for _, writer := range writers {
+			writer.recorder.setBetween(nil)
+		}
 		throttled := false
 		var won []TimedObject
 		for i, result := range results {
@@ -575,16 +775,19 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 				continue
 			}
 			if err := raceWriteAsDesigned(writers[i].name, before[i], result); err != nil {
-				return fmt.Errorf("round %d: %w", rounds+1, err)
+				return fmt.Errorf("round %d: %w", tries+1, err)
 			}
 			if result.err == nil {
 				if other, ok := acknowledged[result.written.Generation]; ok {
 					return fmt.Errorf("round %d: %s's write and %s's were both acknowledged as generation %d",
-						rounds+1, writers[i].name, other, result.written.Generation)
+						tries+1, writers[i].name, other, result.written.Generation)
 				}
 				acknowledged[result.written.Generation] = writers[i].name
 				won = append(won, result.written)
 			}
+		}
+		if len(won) > 0 {
+			last = won
 		}
 		if throttled {
 			if err := a.clock.Sleep(ctx, 2*acceptanceGap); err != nil {
@@ -593,10 +796,13 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 			continue
 		}
 		if len(won) == 0 {
-			return fmt.Errorf("round %d: neither write was acknowledged: %s; %s", rounds+1, results[0], results[1])
+			return fmt.Errorf("round %d: neither write was acknowledged: %s; %s", tries+1, results[0], results[1])
 		}
-		last = won
 		rounds++
+	}
+	if rounds < acceptanceRaceRounds {
+		a.note("the conditions of a mark's rewrite: %d of %d rounds of two writes at the same moment were not turned away "+
+			"as too quick in %d tries; the conditions of each step before them were checked all the same", rounds, acceptanceRaceRounds, tries)
 	}
 	entries, err := a.listTimed(ctx, markDir, heldMarkListPageSize)
 	if err != nil {
@@ -609,7 +815,7 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 			}
 		}
 	}
-	return fmt.Errorf("after the last round the mark's prefix shows %s; the last round acknowledged %s",
+	return fmt.Errorf("after the rounds the mark's prefix shows %s; the write acknowledged last was %s",
 		acceptanceDescribe(entries), acceptanceDescribe(last))
 }
 
@@ -726,8 +932,12 @@ func (a *StoreAcceptance) checkListingBehindAName(ctx context.Context) error {
 			}
 		}
 	}
-	// Behind a name that was removed.
+	// Behind a name that was removed. The pause keeps the removal from
+	// following the name's write within a second.
 	removed := names[len(names)/3]
+	if err := a.clock.Sleep(ctx, acceptanceSameName); err != nil {
+		return err
+	}
 	if err := a.remove(ctx, removed, generations[removed]); err != nil {
 		return fmt.Errorf("the removal of %s: %w", removed, err)
 	}
@@ -1272,10 +1482,14 @@ func (w acceptanceRaceWrite) String() string {
 
 // acceptanceFence is the store as a run has it: any call for a name or a
 // prefix outside the run's prefix is refused before it reaches the store.
+// The store is a named field and every method is written out, so that a
+// method added to TimedStore does not compile until it is fenced too.
 type acceptanceFence struct {
-	TimedStore
+	store  TimedStore
 	prefix string
 }
+
+var _ TimedStore = acceptanceFence{}
 
 func (f acceptanceFence) inside(name string) error {
 	if f.prefix == "" || !strings.HasPrefix(name, f.prefix) {
@@ -1288,49 +1502,49 @@ func (f acceptanceFence) Get(ctx context.Context, name string) (StoredObject, er
 	if err := f.inside(name); err != nil {
 		return StoredObject{}, err
 	}
-	return f.TimedStore.Get(ctx, name)
+	return f.store.Get(ctx, name)
 }
 
 func (f acceptanceFence) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
 	if err := f.inside(name); err != nil {
 		return StoredObject{}, err
 	}
-	return f.TimedStore.Put(ctx, name, data, condition)
+	return f.store.Put(ctx, name, data, condition)
 }
 
 func (f acceptanceFence) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
 	if err := f.inside(name); err != nil {
 		return TimedObject{}, err
 	}
-	return f.TimedStore.PutTimed(ctx, name, data, condition)
+	return f.store.PutTimed(ctx, name, data, condition)
 }
 
 func (f acceptanceFence) Delete(ctx context.Context, name string, generation int64) error {
 	if err := f.inside(name); err != nil {
 		return err
 	}
-	return f.TimedStore.Delete(ctx, name, generation)
+	return f.store.Delete(ctx, name, generation)
 }
 
 func (f acceptanceFence) List(ctx context.Context, prefix string, limit int, token string) ([]ObjectMeta, string, error) {
 	if err := f.inside(prefix); err != nil {
 		return nil, "", err
 	}
-	return f.TimedStore.List(ctx, prefix, limit, token)
+	return f.store.List(ctx, prefix, limit, token)
 }
 
 func (f acceptanceFence) ListTimed(ctx context.Context, prefix string, limit int, token string) ([]TimedObject, string, error) {
 	if err := f.inside(prefix); err != nil {
 		return nil, "", err
 	}
-	return f.TimedStore.ListTimed(ctx, prefix, limit, token)
+	return f.store.ListTimed(ctx, prefix, limit, token)
 }
 
 func (f acceptanceFence) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error) {
 	if err := f.inside(prefix); err != nil {
 		return nil, false, err
 	}
-	return f.TimedStore.ListAfter(ctx, prefix, after, limit)
+	return f.store.ListAfter(ctx, prefix, after, limit)
 }
 
 // acceptanceLister is the store as the walks see it, with a deadline on

@@ -38,11 +38,40 @@ type gcsEmulator struct {
 	// missingNotFound answers a write conditioned on a generation where
 	// nothing is with 404, not 412.
 	missingNotFound bool
+	// throttle turns away, with 429, a change of an object less than a
+	// second after its last change, as Cloud Storage may. throttleChanges
+	// looks at the condition first: a write it refuses changes nothing and
+	// is answered 412 as always. throttleAttempts turns away any write or
+	// removal of such an object before its condition is looked at.
+	throttle gcsThrottle
 
 	mu      sync.Mutex
 	next    int64
 	objects map[string]gcsEmulated
 	first   map[string]time.Time
+	changed map[string]time.Time
+	// writesTurnedAway and removalsTurnedAway count the writes and the
+	// removals answered with 429.
+	writesTurnedAway, removalsTurnedAway int
+}
+
+type gcsThrottle int
+
+const (
+	throttleNone gcsThrottle = iota
+	throttleChanges
+	throttleAttempts
+)
+
+// tooSoon reports whether a change of name now would follow its last change
+// within a second. The caller holds mu.
+func (e *gcsEmulator) tooSoon(name string) bool {
+	last, ok := e.changed[name]
+	return e.throttle != throttleNone && ok && e.now().Sub(last) < time.Second
+}
+
+func gcsTurnedAway(request *http.Request) *http.Response {
+	return gcsAnswer(request, http.StatusTooManyRequests, `{"error":{"code":429,"message":"The object exceeded the rate limit for object mutation operations"}}`, nil)
 }
 
 type gcsEmulated struct {
@@ -54,7 +83,7 @@ type gcsEmulated struct {
 func newGCSEmulator(now func() time.Time) *gcsEmulator {
 	return &gcsEmulator{
 		bucket: "acceptance-bucket", now: now, next: 1765000000000000,
-		objects: map[string]gcsEmulated{}, first: map[string]time.Time{},
+		objects: map[string]gcsEmulated{}, first: map[string]time.Time{}, changed: map[string]time.Time{},
 	}
 }
 
@@ -125,15 +154,24 @@ func (e *gcsEmulator) insert(request *http.Request, query url.Values) (*http.Res
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	present, exists := e.objects[name]
+	if e.throttle == throttleAttempts && e.tooSoon(name) {
+		e.writesTurnedAway++
+		return gcsTurnedAway(request), nil
+	}
 	if condition != present.generation {
 		if !exists && condition != 0 && e.missingNotFound {
 			return gcsAnswer(request, http.StatusNotFound, `{"error":{"code":404}}`, nil), nil
 		}
 		return gcsAnswer(request, http.StatusPreconditionFailed, `{"error":{"code":412}}`, nil), nil
 	}
+	if e.tooSoon(name) {
+		e.writesTurnedAway++
+		return gcsTurnedAway(request), nil
+	}
 	e.next++
 	object := gcsEmulated{data: data, generation: e.next, created: e.now()}
 	e.objects[name] = object
+	e.changed[name] = object.created
 	created := object.created
 	if first, ok := e.first[name]; ok && e.firstTime {
 		created = first
@@ -169,6 +207,10 @@ func (e *gcsEmulator) get(request *http.Request, name string, query url.Values) 
 func (e *gcsEmulator) remove(request *http.Request, name string, query url.Values) (*http.Response, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.throttle == throttleAttempts && e.tooSoon(name) {
+		e.removalsTurnedAway++
+		return gcsTurnedAway(request), nil
+	}
 	object, ok := e.objects[name]
 	if !ok {
 		return gcsAnswer(request, http.StatusNotFound, `{"error":{"code":404}}`, nil), nil
@@ -178,7 +220,12 @@ func (e *gcsEmulator) remove(request *http.Request, name string, query url.Value
 			return gcsAnswer(request, http.StatusPreconditionFailed, `{"error":{"code":412}}`, nil), nil
 		}
 	}
+	if e.tooSoon(name) {
+		e.removalsTurnedAway++
+		return gcsTurnedAway(request), nil
+	}
 	delete(e.objects, name)
+	e.changed[name] = e.now()
 	return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody, Request: request}, nil
 }
 
@@ -232,11 +279,37 @@ func (e *gcsEmulator) list(request *http.Request, query url.Values) (*http.Respo
 	return gcsAnswer(request, http.StatusOK, string(body), nil), nil
 }
 
+// gcsCounting counts the requests that go through one adapter's client.
+type gcsCounting struct {
+	next     http.RoundTripper
+	mu       sync.Mutex
+	requests int
+}
+
+func (c *gcsCounting) RoundTrip(request *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	c.requests++
+	c.mu.Unlock()
+	return c.next.RoundTrip(request)
+}
+
+func (c *gcsCounting) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.requests
+}
+
 func TestStoreAcceptanceChecksGoThroughTheAdapter(t *testing.T) {
+	raceNote := "rounds of two writes at the same moment were not turned away"
 	cases := []struct {
 		name  string
 		alter func(*gcsEmulator)
 		fails []string
+		// notes: whether the run may note that it could not conclude
+		// something; a run with notes it may not have fails.
+		notes bool
+		// noWriteTurnedAway: no write may be answered with 429.
+		noWriteTurnedAway bool
 	}{
 		{name: "a store that keeps the documented promises", alter: func(*gcsEmulator) {}},
 		{
@@ -249,6 +322,21 @@ func TestStoreAcceptanceChecksGoThroughTheAdapter(t *testing.T) {
 			alter: func(e *gcsEmulator) { e.missingNotFound = true },
 			fails: []string{"the conditions of a mark's rewrite"},
 		},
+		{
+			// The late writer of a round waits after its read, so its one
+			// more write is never a second change within a second: every
+			// round counts.
+			name:              "a store that turns away a second change of an object within a second",
+			alter:             func(e *gcsEmulator) { e.throttle = throttleChanges },
+			noWriteTurnedAway: true,
+		},
+		{
+			// Here the late writer's first write can already be turned away:
+			// such rounds say nothing, and the run notes how many counted.
+			name:  "a store that turns away any write of an object within a second of its last change",
+			alter: func(e *gcsEmulator) { e.throttle = throttleAttempts },
+			notes: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,24 +344,64 @@ func TestStoreAcceptanceChecksGoThroughTheAdapter(t *testing.T) {
 			clock := fake.clock()
 			emulator := newGCSEmulator(clock.Now)
 			tc.alter(emulator)
-			store := NewGCSStoreForTest(emulator.bucket, &http.Client{Transport: emulator}, fixedAccessToken("acceptance"))
-			run := NewStoreAcceptance(store, clock)
-			failed, errs := failingChecks(t, run)
+			// Two adapters, each with its own client: the run's, and the
+			// other instance's.
+			mine, theirs := &gcsCounting{next: emulator}, &gcsCounting{next: emulator}
+			store := NewGCSStoreForTest(emulator.bucket, &http.Client{Transport: mine}, fixedAccessToken("acceptance"))
+			other := NewGCSStoreForTest(emulator.bucket, &http.Client{Transport: theirs}, fixedAccessToken("acceptance"))
+			run := NewStoreAcceptance(store, other, clock)
+			var log lockedBuffer
+			result := run.Run(t.Context(), &log)
+			var failed []string
+			for _, check := range result.Checks {
+				if check.Err != nil {
+					failed = append(failed, check.Name)
+					t.Logf("%s: %v", check.Name, check.Err)
+				}
+			}
 			if fmt.Sprint(failed) != fmt.Sprint(tc.fails) {
 				t.Errorf("the checks that failed: %q; the ones that had to: %q", failed, tc.fails)
 			}
-			for _, name := range failed {
-				t.Logf("%s: %v", name, errs[name])
+			for _, note := range result.Notes {
+				if !tc.notes || !strings.Contains(note, raceNote) {
+					t.Errorf("a note the run may not have: %s", note)
+				}
 			}
-			if err := run.Clear(t.Context()); err != nil {
-				t.Errorf("Clear: %v", err)
-			}
-			if left, err := run.Remaining(t.Context()); err != nil || len(left) != 0 {
-				t.Errorf("after Clear: %q, %v", left, err)
+			if result.Clear != nil || result.Listing != nil || len(result.Left) != 0 {
+				t.Errorf("after the run: clearing %v, listing %v, left %q", result.Clear, result.Listing, result.Left)
 			}
 			if left := emulator.names(); len(left) != 0 {
-				t.Errorf("after Clear the store holds %q", left)
+				t.Errorf("after the run the store holds %q", left)
 			}
+			if tc.fails == nil && (mine.count() == 0 || theirs.count() == 0) {
+				t.Errorf("requests: %d through the run's client, %d through the other's; a listing that follows a write goes through the other",
+					mine.count(), theirs.count())
+			}
+			if tc.noWriteTurnedAway && emulator.writesTurnedAway != 0 {
+				t.Errorf("%d writes were turned away as too quick; the late writer of a round has to wait after its read", emulator.writesTurnedAway)
+			}
+			t.Logf("answered with 429: %d writes, %d removals", emulator.writesTurnedAway, emulator.removalsTurnedAway)
 		})
+	}
+}
+
+func TestStoreAcceptanceClearWaitsBetweenRounds(t *testing.T) {
+	// An object written a moment ago: the store turns its removal away as a
+	// second change within a second, and the next round, a pause later,
+	// removes it.
+	fake := newAcceptanceFake()
+	clock := fake.clock()
+	emulator := newGCSEmulator(clock.Now)
+	emulator.throttle = throttleChanges
+	store := NewGCSStoreForTest(emulator.bucket, &http.Client{Transport: emulator}, fixedAccessToken("acceptance"))
+	run := NewStoreAcceptance(store, nil, clock)
+	if _, err := run.put(t.Context(), run.Prefix()+"just-written.json", []byte(`{}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Clear(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if emulator.removalsTurnedAway != 1 || len(emulator.names()) != 0 {
+		t.Errorf("%d removals turned away; the store holds %q", emulator.removalsTurnedAway, emulator.names())
 	}
 }

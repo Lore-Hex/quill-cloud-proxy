@@ -19,15 +19,33 @@ import (
 // exactly the checks of that promise fail. Clear removes what a run leaves,
 // whatever its checks found, and nothing else; every call is bounded.
 // store_acceptance_adapter_test.go runs the checks through the Cloud Storage
-// adapter itself. The real store is checked by cmd/enclave's
-// TestStoreAcceptance, which only the workflow store-acceptance-gcp.yml runs.
+// adapter itself, and store_acceptance_run_test.go a whole run. The real
+// store is checked by cmd/enclave's TestStoreAcceptance, which is run by hand
+// with a token it is handed: no workflow runs it.
 
 // acceptanceFake is the fake store with the instance's clock beside it: a
-// sleep moves both, and between sleeps no time passes.
+// sleep moves both, and between sleeps no time passes. A write can be made
+// to land later than it was answered (later): it lands when a sleep passes
+// its time.
 type acceptanceFake struct {
 	store *fakeTimedStore
 	mu    sync.Mutex
 	now   time.Time
+	late  []acceptanceLateWrite
+}
+
+// acceptanceLateWrite is a write the store applies after its caller stopped
+// waiting for it.
+type acceptanceLateWrite struct {
+	at   time.Time
+	name string
+}
+
+// later has the write of name land after the given time has passed.
+func (f *acceptanceFake) later(name string, after time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.late = append(f.late, acceptanceLateWrite{at: f.now.Add(after), name: name})
 }
 
 func newAcceptanceFake() *acceptanceFake {
@@ -48,8 +66,22 @@ func (f *acceptanceFake) clock() StoreAcceptanceClock {
 			}
 			f.mu.Lock()
 			f.now = f.now.Add(d)
+			now := f.now
+			var due []acceptanceLateWrite
+			kept := f.late[:0]
+			for _, write := range f.late {
+				if !write.at.After(now) {
+					due = append(due, write)
+				} else {
+					kept = append(kept, write)
+				}
+			}
+			f.late = kept
 			f.mu.Unlock()
 			f.store.advance(d)
+			for _, write := range due {
+				f.store.plant(write.name, 0)
+			}
 			return nil
 		},
 	}
@@ -92,7 +124,7 @@ func failingChecks(t *testing.T, run *StoreAcceptance) ([]string, map[string]err
 
 func TestStoreAcceptanceChecksPassOnTheFakeStore(t *testing.T) {
 	fake := newAcceptanceFake()
-	run := NewStoreAcceptance(fake.store, fake.clock())
+	run := NewStoreAcceptance(fake.store, fake.store, fake.clock())
 	checks := run.Checks()
 	if len(checks) != len(acceptancePlan) {
 		t.Fatalf("%d checks; the rollout plan names %d", len(checks), len(acceptancePlan))
@@ -246,9 +278,38 @@ func (s *laggingStore) PutTimed(ctx context.Context, name string, data []byte, c
 	before, existed := s.object(name)
 	written, err := s.fakeTimedStore.PutTimed(ctx, name, data, condition)
 	if err == nil {
-		s.mu.Lock()
-		s.name, s.before, s.existed = name, before, existed
-		s.mu.Unlock()
+		s.wrote(name, before, existed)
+	}
+	return written, err
+}
+
+// wrote records a write that the listings do not show yet.
+func (s *laggingStore) wrote(name string, before fakeTimedObject, existed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.name, s.before, s.existed = name, before, existed
+}
+
+// tellingStore is the fake store as one instance has it, telling a lagging
+// store (another instance's view of the same objects) of each write it makes.
+type tellingStore struct {
+	*fakeTimedStore
+	lag *laggingStore
+}
+
+func (s *tellingStore) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	written, err := s.PutTimed(ctx, name, data, condition)
+	if err != nil {
+		return StoredObject{}, err
+	}
+	return StoredObject{Name: name, Data: data, Generation: written.Generation}, nil
+}
+
+func (s *tellingStore) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
+	before, existed := s.object(name)
+	written, err := s.fakeTimedStore.PutTimed(ctx, name, data, condition)
+	if err == nil {
+		s.lag.wrote(name, before, existed)
 	}
 	return written, err
 }
@@ -293,8 +354,19 @@ func TestStoreAcceptanceChecksFailOnAStoreThatBreaksTheirPromise(t *testing.T) {
 		name string
 		// fails: exactly the checks that have to fail.
 		fails []string
+		// store is the run's store, and the other instance's too; pair, if
+		// set, gives the two instead.
 		store func(fake *fakeTimedStore) TimedStore
+		pair  func(fake *fakeTimedStore) (store, other TimedStore)
 	}{
+		{
+			name:  "another instance's listing does not show the last write yet",
+			fails: []string{"a listing that follows a write"},
+			pair: func(fake *fakeTimedStore) (TimedStore, TimedStore) {
+				lag := &laggingStore{fakeTimedStore: fake}
+				return &tellingStore{fakeTimedStore: fake, lag: lag}, lag
+			},
+		},
 		{
 			name:  "a rewrite is answered with the time of the object's first generation",
 			fails: acceptancePlan[:4],
@@ -490,7 +562,13 @@ func TestStoreAcceptanceChecksFailOnAStoreThatBreaksTheirPromise(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newAcceptanceFake()
-			run := NewStoreAcceptance(tc.store(fake.store), fake.clock())
+			var store, other TimedStore
+			if tc.pair != nil {
+				store, other = tc.pair(fake.store)
+			} else {
+				store = tc.store(fake.store)
+			}
+			run := NewStoreAcceptance(store, other, fake.clock())
 			failed, errs := failingChecks(t, run)
 			if fmt.Sprint(failed) != fmt.Sprint(tc.fails) {
 				t.Errorf("the checks that failed: %q; the ones that had to: %q", failed, tc.fails)
@@ -520,7 +598,7 @@ func TestStoreAcceptanceClearRemovesWhatARunLeftAndNothingElse(t *testing.T) {
 		}
 		return condition, nil
 	}
-	run := NewStoreAcceptance(store, fake.clock())
+	run := NewStoreAcceptance(store, nil, fake.clock())
 	if failed, _ := failingChecks(t, run); fmt.Sprint(failed) != fmt.Sprint([]string{"the conditions of a mark's rewrite"}) {
 		t.Fatalf("the checks that failed: %q", failed)
 	}
@@ -528,13 +606,22 @@ func TestStoreAcceptanceClearRemovesWhatARunLeftAndNothingElse(t *testing.T) {
 
 	// An object whose write the store made and never answered, which no
 	// check knows of; an object outside the run's prefix; and objects that
-	// are written again between Clear's listing and their removal.
+	// are written again between Clear's listing and their removal. Every
+	// removal has to be at the generation the object had when Clear listed
+	// it: the first one of each object, made after the object was written
+	// again, has to be refused and the second, after a new listing, made.
 	unanswered := run.Prefix() + "mark-conditions/unanswered.json"
 	fake.store.plant(unanswered, 0)
 	outside := activePrefix + "batch_00000000000000000000000000000000.json"
 	fake.store.plant(outside, 0)
 	again := map[string]bool{}
+	var removals []string
 	store.removal = func(name string, generation int64) int64 {
+		present, _ := fake.store.object(name)
+		if generation <= 0 || generation != present.generation {
+			t.Errorf("Clear removed %s at generation %d; it had generation %d when Clear listed it", name, generation, present.generation)
+		}
+		removals = append(removals, fmt.Sprintf("%s@%d", name, generation))
 		if !again[name] {
 			again[name] = true
 			fake.store.plant(name, 0)
@@ -544,6 +631,16 @@ func TestStoreAcceptanceClearRemovesWhatARunLeftAndNothingElse(t *testing.T) {
 
 	if err := run.Clear(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	// Each object twice: the first removal, refused, and the second.
+	seen := map[string]int{}
+	for _, removal := range removals {
+		seen[removal[:strings.LastIndex(removal, "@")]]++
+	}
+	for name := range again {
+		if seen[name] != 2 {
+			t.Errorf("%s was removed %d times; its first removal, at the listed generation, had to be refused", name, seen[name])
+		}
 	}
 	if left, err := run.Remaining(t.Context()); err != nil || len(left) != 0 {
 		t.Errorf("after Clear: %q, %v", left, err)
@@ -558,7 +655,7 @@ func TestStoreAcceptanceClearRemovesWhatARunLeftAndNothingElse(t *testing.T) {
 	// A run that is not one of NewStoreAcceptance's has no prefix of its
 	// own, and Clear refuses it.
 	for _, prefix := range []string{"", StoreAcceptancePrefix, activePrefix, StoreAcceptancePrefix + "a/b/", StoreAcceptancePrefix + "x"} {
-		other := &StoreAcceptance{store: fake.store, prefix: prefix, clock: fake.clock()}
+		other := &StoreAcceptance{store: fake.store, other: fake.store, prefix: prefix, clock: fake.clock()}
 		if err := other.Clear(t.Context()); err == nil {
 			t.Errorf("Clear of a run with the prefix %q went ahead", prefix)
 		}
@@ -585,15 +682,19 @@ func TestStoreAcceptanceStaysInsideItsOwnPrefix(t *testing.T) {
 		auctionArtifactPrefix, holdersPrefix, clockMarksPrefix, lostPrefix,
 		"trustedrouter-custody/v1/", "trustedrouter-settle-outbox/v1/",
 	}
-	top := func(prefix string) string { return prefix[:strings.Index(prefix, "/")+1] }
-	for _, prefix := range production {
-		if top(prefix) == top(StoreAcceptancePrefix) {
-			t.Errorf("the acceptance test's prefix %s shares its top with %s", StoreAcceptancePrefix, prefix)
+	if err := apartFromProduction(StoreAcceptancePrefix, production); err != nil {
+		t.Error(err)
+	}
+	// The guard itself: prefixes that a listing of either would reach into
+	// the other's are refused.
+	for _, near := range []string{"trustedrouter-", "trustedrouter-batches/", "trustedrouter-batches/v1/active/x/", "trustedrouter-custody/v1", ""} {
+		if apartFromProduction(near, production) == nil {
+			t.Errorf("the guard lets %q through", near)
 		}
 	}
 
 	fake := newAcceptanceFake()
-	first, second := NewStoreAcceptance(fake.store, fake.clock()), NewStoreAcceptance(fake.store, fake.clock())
+	first, second := NewStoreAcceptance(fake.store, nil, fake.clock()), NewStoreAcceptance(fake.store, nil, fake.clock())
 	if first.Prefix() == second.Prefix() {
 		t.Errorf("two runs have the one prefix %s", first.Prefix())
 	}
@@ -630,6 +731,25 @@ func TestStoreAcceptanceStaysInsideItsOwnPrefix(t *testing.T) {
 	if object, ok := fake.store.object(outside); !ok || object.generation == 0 {
 		t.Error("a call through the fence reached the object outside the run's prefix")
 	}
+}
+
+// apartFromProduction refuses a prefix that is a string prefix of one of the
+// gateway's own prefixes, or has one of them as its string prefix: a listing
+// of either would then reach into the other's objects. It also refuses one
+// that shares its first part (up to the first "/") with any of them.
+func apartFromProduction(prefix string, production []string) error {
+	top := func(name string) string {
+		if i := strings.Index(name, "/"); i >= 0 {
+			return name[:i+1]
+		}
+		return name
+	}
+	for _, other := range production {
+		if strings.HasPrefix(other, prefix) || strings.HasPrefix(prefix, other) || top(prefix) == top(other) {
+			return fmt.Errorf("the prefix %q and the gateway's %q are not apart", prefix, other)
+		}
+	}
+	return nil
 }
 
 // hangingStore is the fake store with one kind of call that never answers:
@@ -725,7 +845,7 @@ func TestStoreAcceptanceBoundsEveryCall(t *testing.T) {
 		t.Run(call, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				store := &hangingStore{fakeTimedStore: newFakeTimedStore(), call: call}
-				run := NewStoreAcceptance(store, RealStoreAcceptanceClock())
+				run := NewStoreAcceptance(store, nil, RealStoreAcceptanceClock())
 				for _, check := range run.Checks() {
 					before, began := store.hung(), time.Now()
 					err := check.Run(context.Background())
