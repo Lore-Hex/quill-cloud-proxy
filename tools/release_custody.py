@@ -535,6 +535,14 @@ def follow(repository: str, run_id: str, token: str, *, evidence=None, possessio
     return 0
 
 
+def possession_gates():
+    try:
+        from tools import release_possession as gate
+    except ModuleNotFoundError:
+        import release_possession as gate
+    return gate
+
+
 def main(argv=None) -> int:
     # Argument and runtime errors are contained too; the workflow supplies the
     # sole reviewed blocking switch and also covers interpreter/startup errors.
@@ -556,11 +564,8 @@ def main(argv=None) -> int:
         evidence = Evidence(args.evidence_dir) if args.evidence_dir else None
         blocking = args.command == "wait" and args.blocking == "true"
         possession = None
-        if args.possession or args.command in ("drain-cleanup", "gate-audit"):
-            try:
-                from tools import release_possession as gate
-            except ModuleNotFoundError:
-                import release_possession as gate
+        if args.command in ("drain-cleanup", "gate-audit"):
+            gate = possession_gates()
             if not re.fullmatch(r"[0-9]+", args.run_id):
                 raise ValueError("explicit release identity required")
             reporter = gate.Reporter(evidence, args.summary)
@@ -575,10 +580,17 @@ def main(argv=None) -> int:
                 else:
                     gate.final_audit(job, args.prior_evidence_dir, reporter)
                 return 0
-            if args.command == "drain-cleanup":
-                gate.cleanup("release:" + args.run_id, reporter, prior=args.prior_evidence_dir)
-                return 0
-            possession = gate.Observer(args.run_id, reporter)
+            gate.cleanup("release:" + args.run_id, reporter, prior=args.prior_evidence_dir, phase="final")
+            return 0
+        if args.possession:
+            # The stage 1b boundaries never depend on the possession gates.
+            try:
+                gate = possession_gates()
+                if not re.fullmatch(r"[0-9]+", args.run_id):
+                    raise ValueError("explicit release identity required")
+                possession = gate.Observer(args.run_id, gate.Reporter(evidence, args.summary))
+            except Exception:
+                emit("warning", missing="possession gate setup")
         if args.command == "follow":
             kwargs = {"evidence": evidence}
             if possession is not None:

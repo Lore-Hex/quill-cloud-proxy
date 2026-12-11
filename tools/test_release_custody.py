@@ -559,7 +559,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(seen, ["start", "after_us_central1", "after_europe_us_east"])
         self.assertNotIn("Actions rollout job read", self.output.getvalue())
         final = jobs["custody-final-report"]
-        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud", "custody-report"})
+        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud"})
         step = next(s for s in final["steps"] if s.get("name") == "Report final rollout custody")
         self.assertEqual(step["env"], {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"})
         # Run the final job's actual CLI arguments once rollout has completed.
@@ -756,7 +756,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("secrets.", json.dumps(report))
         self.assertNotIn("secrets.", json.dumps(self.workflow.get("env", {})))
         for key, job in jobs.items():
-            if key == "custody-final-report":
+            # Only the possession tail waits for the observer
+            # (tools/test_release_possession.py pins it).
+            if key == "possession-final":
                 continue
             self.assertNotIn("custody-report", job.get("needs", []))
             self.assertNotIn("needs.custody-report", json.dumps(job))
@@ -792,7 +794,7 @@ class WorkflowTests(unittest.TestCase):
     def test_final_report_dependencies_permissions_and_budget(self):
         jobs = self.workflow["jobs"]
         final = jobs["custody-final-report"]
-        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud", "custody-report"})
+        self.assertEqual(set(final["needs"]), {"rollout", "admit-cloud"})
         condition = "${{ always() && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.admit-cloud.result == 'success' }}"
         self.assertEqual(final["if"], condition)
         self.assertEqual(final["if"], jobs["finalize-cloud"]["if"])
@@ -800,23 +802,21 @@ class WorkflowTests(unittest.TestCase):
         for job in jobs.values():
             self.assertNotIn("custody-final-report", job.get("needs", []))
             self.assertNotIn("needs.custody-final-report", json.dumps(job))
-        self.assertEqual(final["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
+        self.assertEqual(final["permissions"], {"contents": "read", "id-token": "write"})
         self.assertNotIn("secrets.", json.dumps(final))
         self.assertNotIn("CUSTODY_LIST_BLOCKING", json.dumps(final))
         self.assertNotIn("cloud-rollout.py", json.dumps(final))
         self.assertNotIn("env", final)
         self.assertIs(final["steps"][0]["with"]["persist-credentials"], False)
         self.assertEqual([s["env"] for s in final["steps"] if "env" in s], [
-            {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"},
-            {"GH_TOKEN": "${{ github.token }}", "RELEASE_REPOSITORY": "${{ github.repository }}",
-             "RELEASE_RUN_ID": "${{ github.run_id }}"}])
+            {"ROLLOUT_RESULT": "${{ needs.rollout.result }}"}])
         pauses = [s for s in final["steps"] if s.get("run", "").startswith("sleep ")]
         self.assertEqual(len(pauses), 1)
         self.assertTrue(all("timeout-minutes" in s for s in final["steps"] if s not in pauses))
         budget = sum(s.get("timeout-minutes", 0) * 60 for s in final["steps"])
         budget += sum(int(s["run"].split()[1]) for s in pauses)
         self.assertLessEqual(budget + 30, final["timeout-minutes"] * 60)
-        self.assertLessEqual(final["timeout-minutes"], 13)
+        self.assertLessEqual(final["timeout-minutes"], 8)
         report = next(s for s in final["steps"] if s.get("name") == "Report final rollout custody")
         self.assertIn('--rollout-result "$ROLLOUT_RESULT"', report["run"])
         self.assertIn("tools/release_custody.py final-report", report["run"])
