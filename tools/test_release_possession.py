@@ -1130,6 +1130,57 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.serving_groups(path)
 
+    def test_pending_region_whose_group_appears_mid_release_is_observed(self):
+        # us-west1 is being bootstrapped: listed in the pending inventory, its
+        # group created by the release's own US West step.
+        lines = (ROOT / "tools/gcp-enclave-migs.txt").read_text().split()
+        with tempfile.TemporaryDirectory() as directory:
+            main, pending = Path(directory) / "main.txt", Path(directory) / "pending.txt"
+            main.write_text("".join(line + "\n" for line in lines if not line.startswith("us-west1:")))
+            pending.write_text("us-west1:quill-enclave-mig-uswest1\n")
+            regions = gate.serving_groups(main, pending)
+            waiting = frozenset(mig.region for mig in gate.read_groups(pending, "pending"))
+        self.assertEqual((regions, waiting), (dict(line.split(":") for line in lines), {"us-west1"}))
+        eu, west = member(4, "europe-west4"), member(7, "us-west1", "new")
+        created, listed = [], []
+
+        def cloud(args):
+            vms = [self.a, self.b, eu, *([west] if created else [])]
+            if args[:2] == ["instances", "list"]:
+                return [dict(name=m.vm.name, id=m.vm.instance_id, zone="zones/" + m.vm.zone) for m in vms]
+            region = next(a.split("=", 1)[1] for a in args if a.startswith(("--region=", "--regions=")))
+            if region == "us-west1" and not created:
+                if args[2] == "list":
+                    listed.append(args)
+                    return []
+                raise subprocess.CalledProcessError(1, "gcloud")
+            if args[2] == "describe":
+                return {"instanceTemplate": "new" if region == "us-west1" else "old", "status": {"isStable": True}}
+            return [{"instance": f"zones/{m.vm.zone}/instances/{m.vm.name}", "currentAction": "NONE",
+                     "version": {"instanceTemplate": m.template}} for m in vms if m.region == region]
+        step = dict(name=release.ROLLOUT_STEPS[2], started_at="1970-01-01T00:00:50Z")
+        progress = [dict(status="in_progress", steps=[dict(step, status="queued")]),
+                    dict(status="in_progress", steps=[dict(step, status="in_progress")]),
+                    dict(status="in_progress", steps=[dict(step, status="in_progress")]),
+                    dict(status="completed", steps=[dict(step, status="completed", conclusion="success")])]
+        obs = gate.Observer("42", self.reporter)
+        with patch.object(gate, "REGIONS", regions), patch.object(gate, "PENDING_REGIONS", waiting), \
+                patch.object(gate, "cloud", side_effect=cloud), patch.object(gate, "metadata") as write, \
+                patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=({}, "ab" * 32)):
+            for number, state in enumerate(progress):
+                if number == 2:
+                    created.append(True)
+                obs.tick(state)
+                if number == 0:
+                    self.assertEqual((obs.previous.targets["us-west1"], obs.previous.stable["us-west1"]), ("", True))
+        self.assertTrue(listed)
+        write.assert_not_called()
+        self.assertEqual(obs.previous.members[west.key].region, "us-west1")
+        # A new region replaces nothing: its first rollout's cohort is empty.
+        self.assertEqual((obs.gates[0].step, obs.gates[0].members), (release.ROLLOUT_STEPS[2], {}))
+        self.assertEqual([r["verdict"] for r in self.records if r.get("gate") == 1][-1], "pass")
+
     def test_primary_recovery_step_is_not_an_unobserved_recovery(self):
         steps = [dict(name=release.CENTRAL_STEP, status="completed", conclusion="failure",
                       started_at="1970-01-01T00:00:50Z"),

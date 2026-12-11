@@ -40,21 +40,29 @@ AUDIT_SECONDS = 30
 RELEASE_VALUE = re.compile(r"release:[0-9]+")
 
 
-def serving_groups(path=inventories.MAIN_INVENTORY):
-    """Each serving region's group, from the inventory the release rolls."""
-    with open(path, "rb") as source:
-        raw = source.read(MAX_BYTES + 1)
+def read_groups(path, source):
+    with open(path, "rb") as handle:
+        raw = handle.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("gateway inventory bound")
-    main = inventories.parse_migs(raw.decode("utf-8"), "main")
-    inventories.validate_inventories(main, ())
-    return {mig.region: mig.name for mig in main}
+    return inventories.parse_migs(raw.decode("utf-8"), source)
 
 
-# Read from the inventory, so that a region added there is inventoried here
-# too, instead of leaving gateways no group accounts for, which stops every
-# observation of the release.
+def serving_groups(path=inventories.MAIN_INVENTORY, pending=inventories.PENDING_INVENTORY):
+    """Each region's group: those of the main inventory, which the release
+    rolls, and those of the pending one, whose group a first rollout creates."""
+    main, new = read_groups(path, "main"), read_groups(pending, "pending")
+    inventories.validate_inventories(main, new)
+    return {mig.region: mig.name for mig in (*main, *new)}
+
+
+# Read from the inventories, so that a region added there is inventoried
+# here too, instead of leaving gateways no group accounts for, which stops
+# every observation of the release.
 REGIONS = serving_groups()
+# A pending region's group may not exist yet. Until it does, the region has
+# no members and nothing to replace: its first rollout has an empty cohort.
+PENDING_REGIONS = frozenset(mig.region for mig in read_groups(inventories.PENDING_INVENTORY, "pending"))
 PRIMARY_RECOVERY = "Recover us-central1 after any failed rollout step"
 ACTIONS = {release.CENTRAL_STEP: ("us-central1",),
            release.ROLLOUT_STEPS[1]: ("europe-west4", "us-east4"),
@@ -131,6 +139,23 @@ class Fleet:
     without_vm: dict[str, list] = field(default_factory=dict)
 
 
+def read_group(region, group):
+    """A group's description and instances, at most two reads. A pending
+    region's group that a listing shows absent is no group yet, (None, []);
+    any other failure raises."""
+    try:
+        described = cloud(["instance-groups", "managed", "describe", group, f"--region={region}"])
+    except Exception:
+        if region not in PENDING_REGIONS:
+            raise
+        listed = cloud(["instance-groups", "managed", "list", f"--regions={region}",
+                        f"--filter=name={group}", "--limit=2"])
+        if not isinstance(listed, list) or any(row.get("name") == group for row in listed):
+            raise
+        return None, []
+    return described, cloud(["instance-groups", "managed", "list-instances", group, f"--region={region}"])
+
+
 def inventory(*, strict=True):
     """The gateway VMs and their groups.
 
@@ -152,11 +177,8 @@ def inventory(*, strict=True):
                for c in n.get("accessConfigs", []) if c.get("natIP")]
         attrs = {v["key"]: v.get("value", "") for v in row.get("metadata", {}).get("items", [])}
         instances[(zone, name)] = (release.Instance(name, ips[0] if ips else None, identity, zone), attrs.get(DRAIN))
-    calls = {}
-    for region, group in REGIONS.items():
-        calls[region] = lambda region=region, group=group: (
-            cloud(["instance-groups", "managed", "describe", group, f"--region={region}"]),
-            cloud(["instance-groups", "managed", "list-instances", group, f"--region={region}"]))
+    calls = {region: lambda region=region, group=group: read_group(region, group)
+             for region, group in REGIONS.items()}
     groups = release.parallel(calls, READ_SECONDS * 2 + 1)
     members, targets, stable, without_vm = {}, {}, {}, {}
     for region, pair in groups.items():
@@ -164,9 +186,14 @@ def inventory(*, strict=True):
             if pair is None:
                 raise ValueError("group inventory incomplete")
             group, rows = pair
-            target = group.get("instanceTemplate")
-            if not target or len(group.get("versions", [])) > 1:
-                raise ValueError("ambiguous target")
+            if group is None:
+                # A pending region before its first rollout creates the group.
+                target, settled = "", True
+            else:
+                target = group.get("instanceTemplate")
+                if not target or len(group.get("versions", [])) > 1:
+                    raise ValueError("ambiguous target")
+                settled = group.get("status", {}).get("isStable") is True
             if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
                 raise ValueError("group inventory bound")
             found, missing = {}, []
@@ -189,7 +216,7 @@ def inventory(*, strict=True):
             continue
         members.update(found)
         targets[region] = target
-        stable[region] = group.get("status", {}).get("isStable") is True and not missing
+        stable[region] = settled and not missing
         if missing:
             without_vm[region] = sorted(missing)
     # A gateway outside the known groups cannot become an unaccounted keeper.
