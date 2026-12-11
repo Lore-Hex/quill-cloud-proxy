@@ -24,7 +24,9 @@ except ModuleNotFoundError:
 
 check = release.check
 # Read in one place, Observer.status(). Piece 3 requires a synchronous
-# replacement interlock before it may be True.
+# replacement interlock before it may be True: a rollout step that runs the
+# gate before replacing instances (tools/test_release_possession.py fails
+# while it is True without one).
 POSSESSION_BLOCKING = False
 DRAIN = "tr-sealing-drain"
 GATE_SECONDS = 240
@@ -40,21 +42,29 @@ AUDIT_SECONDS = 30
 RELEASE_VALUE = re.compile(r"release:[0-9]+")
 
 
-def serving_groups(path=inventories.MAIN_INVENTORY):
-    """Each serving region's group, from the inventory the release rolls."""
-    with open(path, "rb") as source:
-        raw = source.read(MAX_BYTES + 1)
+def read_groups(path, source):
+    with open(path, "rb") as handle:
+        raw = handle.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("gateway inventory bound")
-    main = inventories.parse_migs(raw.decode("utf-8"), "main")
-    inventories.validate_inventories(main, ())
-    return {mig.region: mig.name for mig in main}
+    return inventories.parse_migs(raw.decode("utf-8"), source)
 
 
-# Read from the inventory, so that a region added there is inventoried here
-# too, instead of leaving gateways no group accounts for, which stops every
-# observation of the release.
+def serving_groups(path=inventories.MAIN_INVENTORY, pending=inventories.PENDING_INVENTORY):
+    """Each region's group: those of the main inventory, which the release
+    rolls, and those of the pending one, whose group a first rollout creates."""
+    main, new = read_groups(path, "main"), read_groups(pending, "pending")
+    inventories.validate_inventories(main, new)
+    return {mig.region: mig.name for mig in (*main, *new)}
+
+
+# Read from the inventories, so that a region added there is inventoried
+# here too, instead of leaving gateways no group accounts for, which stops
+# every observation of the release.
 REGIONS = serving_groups()
+# A pending region's group may not exist yet. Until it does, the region has
+# no members and nothing to replace: its first rollout has an empty cohort.
+PENDING_REGIONS = frozenset(mig.region for mig in read_groups(inventories.PENDING_INVENTORY, "pending"))
 PRIMARY_RECOVERY = "Recover us-central1 after any failed rollout step"
 ACTIONS = {release.CENTRAL_STEP: ("us-central1",),
            release.ROLLOUT_STEPS[1]: ("europe-west4", "us-east4"),
@@ -131,6 +141,23 @@ class Fleet:
     without_vm: dict[str, list] = field(default_factory=dict)
 
 
+def read_group(region, group):
+    """A group's description and instances, at most two reads. A pending
+    region's group that a listing shows absent is no group yet, (None, []);
+    any other failure raises."""
+    try:
+        described = cloud(["instance-groups", "managed", "describe", group, f"--region={region}"])
+    except Exception:
+        if region not in PENDING_REGIONS:
+            raise
+        listed = cloud(["instance-groups", "managed", "list", f"--regions={region}",
+                        f"--filter=name={group}", "--limit=2"])
+        if not isinstance(listed, list) or any(row.get("name") == group for row in listed):
+            raise
+        return None, []
+    return described, cloud(["instance-groups", "managed", "list-instances", group, f"--region={region}"])
+
+
 def inventory(*, strict=True):
     """The gateway VMs and their groups.
 
@@ -152,11 +179,8 @@ def inventory(*, strict=True):
                for c in n.get("accessConfigs", []) if c.get("natIP")]
         attrs = {v["key"]: v.get("value", "") for v in row.get("metadata", {}).get("items", [])}
         instances[(zone, name)] = (release.Instance(name, ips[0] if ips else None, identity, zone), attrs.get(DRAIN))
-    calls = {}
-    for region, group in REGIONS.items():
-        calls[region] = lambda region=region, group=group: (
-            cloud(["instance-groups", "managed", "describe", group, f"--region={region}"]),
-            cloud(["instance-groups", "managed", "list-instances", group, f"--region={region}"]))
+    calls = {region: lambda region=region, group=group: read_group(region, group)
+             for region, group in REGIONS.items()}
     groups = release.parallel(calls, READ_SECONDS * 2 + 1)
     members, targets, stable, without_vm = {}, {}, {}, {}
     for region, pair in groups.items():
@@ -164,9 +188,14 @@ def inventory(*, strict=True):
             if pair is None:
                 raise ValueError("group inventory incomplete")
             group, rows = pair
-            target = group.get("instanceTemplate")
-            if not target or len(group.get("versions", [])) > 1:
-                raise ValueError("ambiguous target")
+            if group is None:
+                # A pending region before its first rollout creates the group.
+                target, settled = "", True
+            else:
+                target = group.get("instanceTemplate")
+                if not target or len(group.get("versions", [])) > 1:
+                    raise ValueError("ambiguous target")
+                settled = group.get("status", {}).get("isStable") is True
             if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
                 raise ValueError("group inventory bound")
             found, missing = {}, []
@@ -189,7 +218,7 @@ def inventory(*, strict=True):
             continue
         members.update(found)
         targets[region] = target
-        stable[region] = group.get("status", {}).get("isStable") is True and not missing
+        stable[region] = settled and not missing
         if missing:
             without_vm[region] = sorted(missing)
     # A gateway outside the known groups cannot become an unaccounted keeper.
@@ -203,6 +232,17 @@ def inventory(*, strict=True):
                 members[key] = Member(vm, region, "", "UNKNOWN", drain)
                 stable[region], targets[region] = False, ""
     return Fleet(members, targets, stable, without_vm)
+
+
+def current_drain(member):
+    """The VM's drain value now, read just before a write so that a value set
+    since the inventory read is seen. Raises if the read fails, or if the name
+    now belongs to another VM."""
+    row = cloud(["instances", "describe", member.vm.name, f"--zone={member.vm.zone}"])
+    if not isinstance(row, dict) or str(row.get("id")) != member.vm.instance_id:
+        raise ValueError("instance identity")
+    items = (row.get("metadata") or {}).get("items") or []
+    return next((item.get("value", "") for item in items if item.get("key") == DRAIN), None)
 
 
 def metadata(member, value):
@@ -382,6 +422,9 @@ class Gate:
     deletion_observed_at: float | None = None
     spreading_since: dict = field(default_factory=dict)
     survivors: list = field(default_factory=list)
+    # Regions whose replacement a recovery ended, with when that was seen:
+    # from then on the result permits nothing there.
+    superseded: dict = field(default_factory=dict)
 
     def outcome(self):
         # A pass is final when recorded; a refusal when the deadline passes.
@@ -400,7 +443,7 @@ class Gate:
         return dict(gate=self.number, regions=list(self.regions), action=self.step,
                     parent_action=self.parent, action_finished=self.finished,
                     verdict=self.outcome(), passed_at=self.proofs_collected if self.passed else None,
-                    refused_at=self.refused_at, surviving_cohort=self.survivors,
+                    refused_at=self.refused_at, superseded_at=self.superseded, surviving_cohort=self.survivors,
                     reasons=reasons, cohort=[dict(instance=m.vm.name, vm=k) for k, m in self.members.items()],
                     outside_holders=self.holders, started=self.started, drain_set=self.drain_set,
                     drain_kept=sorted(self.drain_kept),
@@ -416,6 +459,25 @@ def void(gate, reason):
     gate.void = True
     if not any(r.get("reason") == reason for r in gate.reasons):
         gate.reasons.append(dict(reason=reason))
+
+
+def supersede(gate, region, at, reason):
+    """A recovery restored the region's template, ending its replacement.
+
+    A verdict stands for the deletions made under it, since `late()` already
+    voids a gate whose cohort lost a VM before the verdict, and the recovery's
+    own gate covers what the recovery deletes: the time is recorded and the
+    verdict kept. A gate keeps collecting while one of its regions is still
+    being replaced; once every region was superseded before any verdict, it
+    gates nothing and is void. Returns whether the gate's record changed.
+    """
+    if gate.void or region in gate.superseded:
+        return False
+    gate.superseded[region] = at
+    decided = gate.proofs_collected if gate.passed else gate.refused_at
+    if all(r in gate.superseded and (decided is None or gate.superseded[r] < decided) for r in gate.regions):
+        void(gate, reason)
+    return True
 
 
 def late(gate):
@@ -434,6 +496,18 @@ def covered(gate):
     verdict, and so holds every cohort deletion that came before it."""
     at = gate.proofs_collected if gate.passed else gate.refused_at
     return at is not None and gate.history_read is not None and gate.history_read > at
+
+
+def observe_deletions(gate, deleted, fleet, read_at):
+    """Apply a successful deletion-history read that began at `read_at`."""
+    gate.history_read = read_at
+    since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
+             if deleted.get(m.vm.instance_id, gate.started - 1) >= gate.started}
+    if since:
+        gate.first_deletion = min(since.values())
+        gate.deletion_observed_at = gate.deletion_observed_at or time.time()
+    if any(k not in fleet.members and k not in since for k in gate.members):
+        void(gate, "deletion_time_unavailable")
 
 
 class Reporter:
@@ -516,18 +590,28 @@ class Observer:
         # final job can name them even if a later inventory read fails.
         self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
         for key, member in selected.items():
-            if time.monotonic() + READ_SECONDS >= gate.deadline:
+            # A read of the value and a write, each bounded.
+            if time.monotonic() + 2 * READ_SECONDS >= gate.deadline:
                 break
             if member.action in ("DELETING", "RECREATING", "ABANDONING"):
                 gate.void = True
                 gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
                 continue
-            if member.drain is not None and writer(member.drain, self.owner) == "unrecognized":
+            found = member.drain
+            if found is None or writer(found, self.owner) != "unrecognized":
+                # The inventory read came first: read again just before the
+                # write, so that a value set since then is kept too.
+                try:
+                    found = current_drain(member)
+                except Exception:
+                    gate.reasons.append(dict(instance=member.vm.name, reason="drain_write_unconfirmed"))
+                    continue
+            if found is not None and writer(found, self.owner) == "unrecognized":
                 # A value no release wrote already drains the VM. It is kept
                 # as found: never overwritten here, and never cleared, as the
                 # cleanup clears only values releases wrote. The verdict still
                 # needs the signed answer to say draining.
-                gate.drain_kept[key] = member.drain
+                gate.drain_kept[key] = found
                 gate.drain_set[key] = time.time()
                 continue
             try:
@@ -581,10 +665,12 @@ class Observer:
                         initial = previous_gates[0] if previous_gates else None
                         outgoing = {m.template for m in initial.members.values() if m.region == region} if initial else set()
                         if outgoing and self.previous.targets[region] not in outgoing:
+                            # A recovery, seen by this read: it gets a gate of
+                            # its own, and the earlier ones keep their verdicts.
+                            seen_at = time.time()
                             for g in previous_gates:
-                                g.void = True
-                                g.reasons.append(dict(reason="replacement_superseded"))
-                                self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                                if supersede(g, region, seen_at, "replacement_superseded"):
+                                    self.reporter.save(g.record(), f"possession-{g.number:02d}")
                             self.start("recovery:" + region, (region,), fleet,
                                        timestamp(steps[name]["started_at"]), recovery=True, parent=name)
         for name, step in steps.items():
@@ -601,6 +687,7 @@ class Observer:
         # A forward change and its restoration can both occur between reads.
         # Operation history makes that gap explicit; it cannot reconstruct the
         # complete lost cohort, so it never produces a passing recovery gate.
+        # The action's own gates keep their verdicts, as for a recovery seen.
         # One read covers every open forward action.
         forward = {name: timestamp(steps[name]["started_at"]) for name in self.seen & ACTIONS.keys()
                    if name not in RECOVERY_STEPS and name in steps
@@ -618,19 +705,20 @@ class Observer:
                                 and len(self.gates) < MAX_ACTIONS):
                             missed = Gate(len(self.gates) + 1, (region,), "recovery:" + region,
                                           times[1], cohort(fleet, (region,), {region: fleet.targets.get(region)}))
+                            # Its cohort was replaced with no gate at all.
                             missed.parent, missed.void = name, True
                             missed.reasons.append(dict(reason="recovery_transition_not_observed"))
                             self.gates.append(missed)
                             for g in own:
-                                g.void = True
-                                g.reasons.append(dict(reason="replacement_history_gap"))
-                                self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                                if supersede(g, region, times[1], "replacement_history_gap"):
+                                    self.reporter.save(g.record(), f"possession-{g.number:02d}")
                             self.reporter.save(missed.record(), f"possession-{missed.number:02d}")
                 for g in relevant:
                     g.template_read = read_at
             except Exception:
-                # A failed read voids nothing by itself: the next one covers
-                # the same time, and the end of the action below decides.
+                # A failed read voids nothing: the next one covers the same
+                # time, and the final audit reads the history again after the
+                # rollout and names any recovery the observer missed.
                 pass
         replaced = {r for name in active for r in ACTIONS[name]}
         replaced.update(r for r, stable in fleet.stable.items() if not stable)
@@ -639,17 +727,17 @@ class Observer:
         # start, so a read that fails loses nothing that a later one finds.
         open_gates = [g for g in self.gates if not g.finished]
         watched = [g for g in open_gates if g.members]
-        deleted = {}
-        if watched:
+
+        def read_deletions():
             read_at = time.time()
             try:
-                deleted = deletions(min(g.started for g in watched),
-                                    {m.vm.zone for g in watched for m in g.members.values()})
+                return read_at, deletions(min(g.started for g in watched),
+                                          {m.vm.zone for g in watched for m in g.members.values()})
             except Exception:
-                deleted = None
-            else:
-                for g in watched:
-                    g.history_read = read_at
+                return read_at, None
+        read_at, deleted = read_deletions() if watched else (None, None)
+        # At most one more, at the end of an action, and only when needed.
+        fresh = []
         ended_regions = set()
         for gate in open_gates:
             previous_verdict = gate.void, gate.passed, gate.refused_at
@@ -658,14 +746,8 @@ class Observer:
                 steps.get(parent, {}).get("status") == "completed" and parent not in active)
             # A failed read voids nothing by itself; the end of the action
             # below decides whether the history after the verdict was read.
-            if deleted is not None:
-                since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
-                         if deleted.get(m.vm.instance_id, gate.started - 1) >= gate.started}
-                if since:
-                    gate.first_deletion = min(since.values())
-                    gate.deletion_observed_at = gate.deletion_observed_at or time.time()
-                if any(k not in fleet.members and k not in since for k in gate.members):
-                    void(gate, "deletion_time_unavailable")
+            if deleted is not None and gate.members:
+                observe_deletions(gate, deleted, fleet, read_at)
             expired = time.monotonic() >= gate.deadline and not gate.expired_reported
             if expired:
                 gate.expired_reported = True
@@ -713,16 +795,18 @@ class Observer:
                 if not gate.void and not gate.passed and gate.refused_at is None:
                     void(gate, "action_ended_before_verdict")
                 # A verdict stands only once a read made after it has found
-                # no cohort deletion before it.
+                # no cohort deletion before it. If none has (the deadline
+                # passed during this tick's read, or that read failed), one
+                # fresh read, begun now and so after the verdict, decides.
                 if not gate.void and gate.members and not covered(gate):
-                    void(gate, "deletion_history_unavailable")
-                # A recovery at any time until the action ends supersedes its
-                # gates, after their verdicts too, so the template read must
-                # have begun after the end: in this tick, whose job read showed
-                # it. A recovery step of its own has no template read.
-                if (not gate.void and gate.parent not in RECOVERY_STEPS
-                        and (gate.template_read is None or gate.template_read < inventory_started)):
-                    void(gate, "template_history_unavailable")
+                    if not fresh:
+                        fresh.append(read_deletions())
+                    if fresh[0][1] is not None:
+                        observe_deletions(gate, fresh[0][1], fleet, fresh[0][0])
+                        if late(gate):
+                            void(gate, "gate_late")
+                    if not gate.void and not covered(gate):
+                        void(gate, "deletion_history_unavailable")
                 gate.survivors = sorted(m.vm.name for k, m in gate.members.items() if k in fleet.members)
                 gate.finished = True
                 ended_regions.update(gate.regions)
