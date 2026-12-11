@@ -1150,8 +1150,18 @@ class ClientCheckTests(unittest.TestCase):
                     self.assertIn(b"\x5cu00", raw)
                 elif variant.endswith("size_limit"):
                     self.assertEqual(len(raw), sbf.MAX_REJECTED_ANSWER_BYTES + (variant.startswith("one_byte")))
+        # A member other than those shown is ignored: the same member with a byte that is not
+        # UTF-8 is refused for that byte alone.
+        bodies = {(e["case"], e["variant"]): b64(e["body_b64"]) for e in entries}
+        for (case_name, variant), raw in bodies.items():
+            if variant.endswith("_with_another_member"):
+                kind = variant[:-len("_with_another_member")]
+                self.assertEqual(raw.replace(b'"note":"m"', b'"note":"\xff"', 1),
+                                 bodies[(case_name, kind + "_with_a_byte_that_is_not_utf8")])
         accepted = {e["variant"] for e in entries if e["expect"]["accepted"]}
-        self.assertEqual(accepted, {"409_with_an_escape_in_a_member_name", "handed_on_with_an_escape_in_a_member_name",
+        self.assertEqual(accepted, {"409_with_another_member", "handed_on_with_another_member",
+                                    "400_with_another_member",
+                                    "409_with_an_escape_in_a_member_name", "handed_on_with_an_escape_in_a_member_name",
                                     "400_with_an_escape_in_a_member_name", "400_in_its_one_spelling",
                                     "400_in_another_order", "400_sig_given_twice_last_right",
                                     "400_at_its_size_limit"})
@@ -1191,9 +1201,11 @@ class ClientCheckTests(unittest.TestCase):
                     # Written back, the parts are those of the plain read.
                     self.assertEqual((summary, answers), sbf.read_response_parts(case["read_response_json"].encode()))
         accepted = {e["variant"] for e in entries if e["expect"]["accepted"]}
-        self.assertEqual(accepted, {"with_an_escape_in_a_member_name", "count_with_a_fraction",
+        self.assertEqual(accepted, {"with_another_member", "with_an_escape_in_a_member_name", "count_with_a_fraction",
                                     "index_with_an_exponent"})
         by_variant = {e["variant"]: b64(e["body_b64"]) for e in entries if e["case"] == "managed-x25519"}
+        self.assertEqual(by_variant["with_another_member"].replace(b'"note":"m"', b'"note":"\xff"', 1),
+                         by_variant["with_a_byte_that_is_not_utf8"])
         self.assertIn(b'"index":0e0,', by_variant["index_with_an_exponent"])
         self.assertRegex(by_variant["count_with_a_fraction"].decode(), r'"count":[0-9]+\.0,')
         self.assertRegex(by_variant["created_at_not_whole"].decode(), r'"created_at":[0-9]+\.5,')

@@ -1370,10 +1370,17 @@ read as ordinary JSON, as stock JSON parsers read it, by these rules:
 - Its bytes are valid UTF-8 with no byte order mark, which a client
   checks before it parses them, as for a detail's plaintext (below). A
   JavaScript client reads the answer's bytes and decodes them with a
-  fatal `TextDecoder` with `ignoreBOM: true`, not with `response.json()`;
-  a Python client does not decode them as `utf-8-sig`.
+  fatal `TextDecoder` with `ignoreBOM: true`, not with `response.json()`.
+  A Python client decodes them itself, strictly
+  (`raw.decode("utf-8")`), and does not hand them to `json.loads`, which
+  decodes bytes as `utf-8-sig` and so strips a byte order mark (and lets
+  an encoded surrogate through), nor to `requests`'s `.json()`, which
+  strips one too (and reads an invalid byte in a guessed charset).
 - Its members come in any order, with white space between its tokens as
-  today's, and of a member given twice the last counts.
+  today's, and of a member given twice the last counts. A member other
+  than those shown is ignored, in the 409, 400 and handed-on bodies as in
+  a read (whose other members are those of a batch object), except
+  inside an object that is written again (below), which refuses one.
 - Member names are compared exactly, after JSON's escapes are read:
   `Refusal` is not `refusal`, and `re\u0061son` is `reason`. A Go client
   does not rely on `encoding/json`'s matching of struct fields, which
@@ -1396,7 +1403,8 @@ rules hold, and a member given twice is refused.
 JSON parser reads it, not in one spelling. Its bytes must be valid UTF-8,
 and every client checks that explicitly before it parses them: in Go
 `utf8.Valid` on the bytes, in JavaScript a `TextDecoder` that is fatal and
-keeps a byte order mark (`ignoreBOM: true`), in Python a strict decode.
+keeps a byte order mark (`ignoreBOM: true`), in Python a strict decode
+(not `json.loads` on the bytes, which strips a byte order mark).
 Go's JSON parser, and JavaScript's decoder when it is not fatal, would
 otherwise read an invalid byte as U+FFFD. A byte order mark is not white
 space, and is refused. Member names
