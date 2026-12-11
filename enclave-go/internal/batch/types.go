@@ -128,7 +128,10 @@ type Batch struct {
 // consumed incrementally. Callers must read Next in order and must not reuse a
 // PreparedBatch concurrently.
 type PreparedBatch struct {
-	storage   *storageOperation
+	storage *storageOperation
+	// side is a shadow job's side for the read, which checks every result it
+	// opens.
+	side      *shadowJob
 	Batch     Batch
 	ResultSet bool
 
@@ -148,6 +151,7 @@ func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
 		if err := storageCheck(ctx); err != nil {
 			return Result{}, false, err
 		}
+		ctx = shadowContext(ctx, p.side, ShadowRead)
 	}
 	if p == nil || !p.ResultSet {
 		return Result{}, false, nil
@@ -219,6 +223,9 @@ type encryptedPayload struct {
 
 type job struct {
 	storage *storageOperation
+	// side is a shadow job's side (nil for every other job), from its create
+	// or from the record's load; it is never stored.
+	side *shadowJob
 	Batch
 	OwnerLookupHash string `json:"owner_lookup_hash"`
 	InputObject     string `json:"input_object"`

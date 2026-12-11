@@ -67,6 +67,12 @@ type vectorFile struct {
 	// The side MAC of shadow over the same record, name and manifest.
 	RecordSideMACInputHex string `json:"record_side_mac_input_hex"`
 	RecordSideMACHex      string `json:"record_side_mac_hex"`
+	// The side fields of shadow: an artifact's (the epoch's wrap of the
+	// data key), the record stored with its field as its last field (that
+	// MAC), and a note.
+	ArtifactSide   string `json:"artifact_side"`
+	RecordWithSide string `json:"record_with_side"`
+	NoteNotUsable  string `json:"note_not_usable"`
 	// A marker in each phase, and a holder mark.
 	MarkerMarked string `json:"marker_marked"`
 	MarkerClosed string `json:"marker_closed"`
@@ -148,6 +154,10 @@ func computeVectors(t *testing.T, in vectorInputs) vectorFile {
 	sideInput := mustBytes(t)(RecordSideMACInput(in.RecordName, RecordSchema, epoch, managedHash, []byte(in.Record)))
 	sideMAC := hmac.New(sha256.New, macKey)
 	sideMAC.Write(sideInput)
+	var sideSum [MACSize]byte
+	copy(sideSum[:], sideMAC.Sum(nil))
+	recordSide := mustBytes(t)(RecordSideField(epoch, RecordSchema, managedHash, sideSum))
+	recordWithSide := mustBytes(t)(WithSide([]byte(in.Record), recordSide))
 
 	marked := markedMarker()
 	marked.BatchID, marked.Owner, marked.Epoch = in.ManagedBatchID, in.Owner, epoch
@@ -172,7 +182,10 @@ func computeVectors(t *testing.T, in vectorInputs) vectorFile {
 		RecordMACHex:              hex.EncodeToString(envelope.MAC[:]),
 		Envelope:                  string(envelopeText),
 		RecordSideMACInputHex:     hex.EncodeToString(sideInput),
-		RecordSideMACHex:          hex.EncodeToString(sideMAC.Sum(nil)),
+		RecordSideMACHex:          hex.EncodeToString(sideSum[:]),
+		ArtifactSide:              string(ArtifactSideField(epoch, wrapped)),
+		RecordWithSide:            string(recordWithSide),
+		NoteNotUsable:             string(mustBytes(t)(NoteSideField(NoteNotUsable))),
 		MarkerMarked:              string(mustBytes(t)(marked.Encode())),
 		MarkerClosed:              string(mustBytes(t)(closed.Encode())),
 		HolderMark:                string(HolderMark()),
@@ -253,6 +266,30 @@ func TestVectors(t *testing.T) {
 	mac.Write(macInput)
 	if !hmac.Equal(mac.Sum(nil), envelope.MAC[:]) {
 		t.Error("the envelope vector's MAC does not verify under the test key and its own name")
+	}
+
+	// The side fields read back as what they were made from, and the
+	// record's side MAC verifies over the stored bytes without the field.
+	without, side := CutSide([]byte(file.RecordWithSide), true)
+	if side.Kind != SideRecord || side.Epoch != epoch || side.Schema != RecordSchema ||
+		hex.EncodeToString(side.Manifest[:]) != file.ManifestManagedSHA256 ||
+		hex.EncodeToString(side.MAC[:]) != file.RecordSideMACHex || string(without) != file.Inputs.Record {
+		t.Errorf("the record's side vector reads back as %+v", side)
+	}
+	sideInput := mustBytes(t)(RecordSideMACInput(file.Inputs.RecordName, side.Schema, side.Epoch, side.Manifest, without))
+	sideMAC := hmac.New(sha256.New, unhex(t, file.Inputs.MACKeyHex, 32))
+	sideMAC.Write(sideInput)
+	if !hmac.Equal(sideMAC.Sum(nil), side.MAC[:]) {
+		t.Error("the record's side MAC does not verify over the stored bytes without the field")
+	}
+	artifactObject := mustBytes(t)(WithSide([]byte(file.Inputs.Record), []byte(file.ArtifactSide)))
+	if _, side := CutSide(artifactObject, false); side.Kind != SideArtifact || side.Epoch != epoch ||
+		hex.EncodeToString(side.WrappedDEK[:]) != file.Inputs.WrappedDEKHex {
+		t.Errorf("the artifact's side vector reads back as %+v", side)
+	}
+	noteObject := mustBytes(t)(WithSide([]byte(file.Inputs.Record), []byte(file.NoteNotUsable)))
+	if _, side := CutSide(noteObject, true); side.Kind != SideNote || side.Note != NoteNotUsable {
+		t.Errorf("the note vector reads back as %+v", side)
 	}
 
 	for name, text := range map[string]string{"managed": file.ManifestManaged, "pool": file.ManifestPool} {
