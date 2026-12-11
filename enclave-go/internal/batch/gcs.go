@@ -24,6 +24,7 @@ const (
 var (
 	ErrNotFound     = errors.New("batch object not found")
 	ErrPrecondition = errors.New("batch object precondition failed")
+	ErrThrottled    = errors.New("batch object write throttled")
 )
 
 type StoredObject struct {
@@ -167,6 +168,9 @@ func (s *GCSStore) put(ctx context.Context, name string, data []byte, condition 
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusPreconditionFailed {
 		return StoredObject{}, nil, ErrPrecondition
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return StoredObject{}, nil, ErrThrottled
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return StoredObject{}, nil, gcsStatusError("put", resp)
