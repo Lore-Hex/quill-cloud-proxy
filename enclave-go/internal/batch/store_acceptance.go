@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -229,7 +230,18 @@ type StoreAcceptanceCheckResult struct {
 // left alone, so that Ctrl-\ still gives its stack dump: go test sends it
 // only when a binary outlives its -timeout by a minute, which
 // StoreAcceptanceFits rules out.
+//
+// SIGPIPE is caught for the whole run too. go test can read the binary's
+// stderr through a pipe, and a hangup or a termination can end go test while
+// the binary goes on: a write to log would then end the binary on the spot,
+// part of the way through the clearing. Caught, the signal only makes such a
+// write fail. When the run ends, signal.Stop gives SIGPIPE back its default
+// (signal.Ignore would serve during the run, but signal.Reset does not undo
+// it).
 func (a *StoreAcceptance) Run(ctx context.Context, log io.Writer) (result StoreAcceptanceResult) {
+	pipes := make(chan os.Signal, 1)
+	signal.Notify(pipes, syscall.SIGPIPE)
+	defer signal.Stop(pipes)
 	if log == nil {
 		log = io.Discard
 	}
@@ -777,7 +789,7 @@ func (a *StoreAcceptance) raceMarks(ctx context.Context, markDir, mark string, f
 	if err := a.raceTwoInstances(ctx, mark, first, second, race); err != nil {
 		return err
 	}
-	if err := a.raceFromOneGeneration(ctx, mark, race); err != nil {
+	if err := a.raceFromOneGeneration(ctx, markDir, mark, race); err != nil {
 		return err
 	}
 	return a.raceLeft(ctx, markDir, mark, race)
@@ -917,7 +929,7 @@ func (a *StoreAcceptance) raceTwoInstances(ctx context.Context, mark string, fir
 				throttled = true
 				continue
 			}
-			if err := raceWriteAsDesigned(writers[i].name, before[i], result); err != nil {
+			if err := raceWriteAsDesigned(writers[i].name, before[i], result, false); err != nil {
 				return fmt.Errorf("round %d: %w", tries+1, err)
 			}
 			checked = append(checked, result)
@@ -958,10 +970,11 @@ func (a *StoreAcceptance) raceTwoInstances(ctx context.Context, mark string, fir
 // against that one generation at the same moment: the store has to
 // acknowledge exactly one of the two writes and refuse the other, one change
 // in the round. A round in which a write is turned away as too quick says
-// nothing about that and is not counted; if fewer than
-// acceptanceOneGenerationRounds rounds can be counted in
-// acceptanceOneGenerationTries, that is noted.
-func (a *StoreAcceptance) raceFromOneGeneration(ctx context.Context, mark string, race *acceptanceRace) error {
+// nothing about that and is not counted. Nor, as a rule, is a round in which
+// the store answers a write neither way (acceptanceUndecided); settleUndecided
+// says when it is. If fewer than acceptanceOneGenerationRounds rounds can be
+// counted in acceptanceOneGenerationTries, that is noted.
+func (a *StoreAcceptance) raceFromOneGeneration(ctx context.Context, markDir, mark string, race *acceptanceRace) error {
 	rounds, tries := 0, 0
 	pause := func() { _ = a.clock.Sleep(ctx, acceptanceSameName) }
 	for ; rounds < acceptanceOneGenerationRounds && tries < acceptanceOneGenerationTries; tries++ {
@@ -973,32 +986,45 @@ func (a *StoreAcceptance) raceFromOneGeneration(ctx context.Context, mark string
 			a.writer(fmt.Sprintf("the second new instance of round %d", tries+1)),
 		}
 		results := a.writeTogether(ctx, mark, writers, pause, true)
-		throttled := false
+		throttled, undecided := false, false
 		for i, result := range results {
 			if errors.Is(result.err, ErrThrottled) {
 				throttled = true
 				continue
 			}
-			if err := raceWriteAsDesigned(writers[i].name, 0, result); err != nil {
+			if err := raceWriteAsDesigned(writers[i].name, 0, result, true); err != nil {
 				return fmt.Errorf("round %d from one generation: %w", tries+1, err)
 			}
-			if len(result.steps) != 3 {
+			if result.steps[0].outcome == acceptanceWritten {
 				return fmt.Errorf("round %d from one generation: %s's create-only write was acknowledged: %s; the mark was there",
 					tries+1, writers[i].name, result)
 			}
+			undecided = undecided || acceptanceUndecided(result.err) != 0
 		}
 		if err := race.acknowledge(tries+1, writers, results); err != nil {
 			return err
 		}
-		if throttled {
+		if !throttled && len(results[0].steps) == 3 && len(results[1].steps) == 3 {
+			if read := []int64{results[0].steps[1].generation, results[1].steps[1].generation}; read[0] != read[1] {
+				return fmt.Errorf("round %d from one generation: the two instances read generations %d and %d, and nothing "+
+					"changed the mark between the two reads: %s; %s", tries+1, read[0], read[1], results[0], results[1])
+			}
+		}
+		if undecided {
+			counted, err := a.settleUndecided(ctx, markDir, mark, tries+1, writers, results, race)
+			if err != nil {
+				return err
+			}
+			if counted {
+				rounds++
+				continue
+			}
+		}
+		if throttled || undecided {
 			if err := a.clock.Sleep(ctx, 2*acceptanceGap); err != nil {
 				return err
 			}
 			continue
-		}
-		if read := []int64{results[0].steps[1].generation, results[1].steps[1].generation}; read[0] != read[1] {
-			return fmt.Errorf("round %d from one generation: the two instances read generations %d and %d, and nothing "+
-				"changed the mark between the two reads: %s; %s", tries+1, read[0], read[1], results[0], results[1])
 		}
 		won := 0
 		for _, result := range results {
@@ -1015,31 +1041,112 @@ func (a *StoreAcceptance) raceFromOneGeneration(ctx context.Context, mark string
 	}
 	if rounds < acceptanceOneGenerationRounds {
 		a.note("the conditions of a mark's rewrite: %d of %d rounds of two writes against one generation at the same moment were "+
-			"counted in %d tries (the others had a write turned away as too quick); the conditions of each step before them "+
-			"were checked all the same", rounds, acceptanceOneGenerationRounds, tries)
+			"counted in %d tries (the others had a write turned away as too quick, or answered neither way); the conditions of "+
+			"each step before them were checked all the same", rounds, acceptanceOneGenerationRounds, tries)
 	}
 	return nil
 }
 
-// raceWriteAsDesigned checks one write of a round against the design.
-func raceWriteAsDesigned(who string, before int64, result acceptanceRaceWrite) error {
+// settleUndecided ends a round from one generation in which the store
+// answered a write neither way (acceptanceUndecided), and says whether the
+// round is counted. It lists the mark, which has to be there. When one write
+// of the round was acknowledged, the mark has to show that write, at its
+// generation and with its time: every other write of the round was
+// conditioned on no generation or on the one that write replaced, so none of
+// them may replace it.
+//
+// The round is counted when, besides, the other write is the one more write
+// against the generation both instances read and was answered 409: Cloud
+// Storage documents 409 for a change that conflicts with another one made at
+// the same moment, and does not make such a change, so that write was
+// refused. Any other such round is not counted. A write answered 503 may have
+// been made, before the acknowledged one replaced it, so the round cannot
+// show that the store refused it; and when no write was acknowledged, the
+// mark as listed is what later rounds and raceLeft go by. Either way the
+// round is noted.
+func (a *StoreAcceptance) settleUndecided(ctx context.Context, markDir, mark string, round int, writers []*acceptanceWriter, results []acceptanceRaceWrite, race *acceptanceRace) (bool, error) {
+	entries, err := a.listTimed(ctx, markDir, heldMarkListPageSize)
+	if err != nil {
+		return false, err
+	}
+	writes := fmt.Sprintf("%s: %s; %s: %s", writers[0].name, results[0], writers[1].name, results[1])
+	if len(entries) != 1 || entries[0].Name != mark {
+		return false, fmt.Errorf("round %d from one generation: after the round the mark's prefix shows %s; the mark was there, "+
+			"and no write removes it: %s", round, acceptanceDescribe(entries), writes)
+	}
+	present := entries[0]
+	for i, result := range results {
+		if result.err != nil {
+			continue
+		}
+		if present.Generation != result.written.Generation || !present.Stored.Equal(result.written.Stored) {
+			return false, fmt.Errorf("round %d from one generation: after the round the mark shows %s, but %s's write was "+
+				"acknowledged as generation %d with the time %s, and every other write of the round was conditioned on no "+
+				"generation or on the one it replaced: %s", round, acceptanceDescribe(entries), writers[i].name,
+				result.written.Generation, acceptanceStamp(result.written.Stored), writes)
+		}
+		if lost := results[1-i]; len(lost.steps) == 3 && acceptanceUndecided(lost.err) == http.StatusConflict {
+			a.note("the conditions of a mark's rewrite: in round %d from one generation the write that lost was answered 409 "+
+				"(a conflict), not 412; the mark shows the write that won, so the round is counted with the 409 as the "+
+				"refusal: %s", round, writes)
+			return true, nil
+		}
+	}
+	race.last = []TimedObject{present}
+	a.note("the conditions of a mark's rewrite: round %d from one generation is not counted: a write was answered neither way, "+
+		"and the mark shows %s: %s", round, acceptanceDescribe(entries), writes)
+	return false, nil
+}
+
+// acceptanceUndecided is the status of an answer to a write that neither
+// acknowledges nor refuses it, and 0 for any other answer or error: 409,
+// which Cloud Storage documents for a change that conflicts with another one
+// made at the same moment, and 503, with which it may answer a change it has
+// made all the same. The adapter passes either on as an error of its own
+// with the status in its text.
+func acceptanceUndecided(err error) int {
+	if err == nil {
+		return 0
+	}
+	for _, status := range []int{http.StatusConflict, http.StatusServiceUnavailable} {
+		if strings.HasPrefix(err.Error(), fmt.Sprintf("batch gcs put status %d:", status)) {
+			return status
+		}
+	}
+	return 0
+}
+
+// raceWriteAsDesigned checks one write of a round against the design: one
+// write conditioned on the instance's own last write, acknowledged; or that
+// write refused, a read, and one more write against what the read found,
+// acknowledged or refused. With undecided, a write that ends at a write the
+// store answered neither way (acceptanceUndecided) is checked as far as it
+// went.
+func raceWriteAsDesigned(who string, before int64, result acceptanceRaceWrite, undecided bool) error {
 	steps := result.steps
-	if result.err != nil && !errors.Is(result.err, ErrPrecondition) {
+	undecided = undecided && acceptanceUndecided(result.err) != 0
+	if result.err != nil && !errors.Is(result.err, ErrPrecondition) && !undecided {
 		return fmt.Errorf("%s's write made %s and ended with: %w", who, result, result.err)
 	}
 	if len(steps) == 0 || !steps[0].write || steps[0].condition != before {
 		return fmt.Errorf("%s's write began with %s; it has to be a write conditioned on its own last write, generation %d",
 			who, result, before)
 	}
-	ok := len(steps) == 1 && steps[0].outcome == acceptanceWritten
+	end := steps[len(steps)-1]
+	ok := len(steps) == 1 && (end.outcome == acceptanceWritten || undecided)
 	ok = ok || len(steps) == 3 && steps[0].outcome == acceptanceRefused &&
 		!steps[1].write && (steps[1].outcome == acceptanceRead || steps[1].outcome == acceptanceNothing) &&
 		steps[2].write && steps[2].condition == steps[1].generation &&
-		(steps[2].outcome == acceptanceWritten || steps[2].outcome == acceptanceRefused)
+		(end.outcome == acceptanceWritten || end.outcome == acceptanceRefused || undecided)
 	if !ok {
 		return fmt.Errorf("%s's write made %s; it has to be one write, or a refused write, a read and one more write against what the read found", who, result)
 	}
-	end := steps[len(steps)-1]
+	if undecided {
+		if end.outcome != "failed: "+result.err.Error() {
+			return fmt.Errorf("%s's write returned %v after %s", who, result.err, result)
+		}
+		return nil
+	}
 	if (result.err == nil) != (end.outcome == acceptanceWritten) || result.err == nil && result.written.Generation != end.generation {
 		return fmt.Errorf("%s's write returned %d, %v after %s", who, result.written.Generation, result.err, result)
 	}

@@ -44,12 +44,20 @@ type gcsEmulator struct {
 	// is answered 412 as always. throttleAttempts turns away any write or
 	// removal of such an object before its condition is looked at.
 	throttle gcsThrottle
+	// decide, if set, answers a write before its condition is looked at: it
+	// is given the write's condition, the object's present generation and
+	// the generation the object's last change replaced, and returns the
+	// status to answer with (0: the write goes on as usual) and whether the
+	// write is made all the same. decided counts the writes it answered.
+	decide func(condition, present, replaced int64) (status int, made bool)
 
-	mu      sync.Mutex
-	next    int64
-	objects map[string]gcsEmulated
-	first   map[string]time.Time
-	changed map[string]time.Time
+	mu       sync.Mutex
+	next     int64
+	objects  map[string]gcsEmulated
+	first    map[string]time.Time
+	changed  map[string]time.Time
+	replaced map[string]int64
+	decided  int
 	// writesTurnedAway and removalsTurnedAway count the writes and the
 	// removals answered with 429.
 	writesTurnedAway, removalsTurnedAway int
@@ -84,6 +92,7 @@ func newGCSEmulator(now func() time.Time) *gcsEmulator {
 	return &gcsEmulator{
 		bucket: "acceptance-bucket", now: now, next: 1765000000000000,
 		objects: map[string]gcsEmulated{}, first: map[string]time.Time{}, changed: map[string]time.Time{},
+		replaced: map[string]int64{},
 	}
 }
 
@@ -158,6 +167,15 @@ func (e *gcsEmulator) insert(request *http.Request, query url.Values) (*http.Res
 		e.writesTurnedAway++
 		return gcsTurnedAway(request), nil
 	}
+	if e.decide != nil {
+		if status, made := e.decide(condition, present.generation, e.replaced[name]); status != 0 {
+			e.decided++
+			if made {
+				e.write(name, data)
+			}
+			return gcsAnswer(request, status, fmt.Sprintf(`{"error":{"code":%d,"message":"answered by the test"}}`, status), nil), nil
+		}
+	}
 	if condition != present.generation {
 		if !exists && condition != 0 && e.missingNotFound {
 			return gcsAnswer(request, http.StatusNotFound, `{"error":{"code":404}}`, nil), nil
@@ -168,16 +186,7 @@ func (e *gcsEmulator) insert(request *http.Request, query url.Values) (*http.Res
 		e.writesTurnedAway++
 		return gcsTurnedAway(request), nil
 	}
-	e.next++
-	object := gcsEmulated{data: data, generation: e.next, created: e.now()}
-	e.objects[name] = object
-	e.changed[name] = object.created
-	created := object.created
-	if first, ok := e.first[name]; ok && e.firstTime {
-		created = first
-	} else if !ok {
-		e.first[name] = object.created
-	}
+	object, created := e.write(name, data)
 	body, err := json.Marshal(map[string]string{
 		"name": name, "bucket": e.bucket, "generation": strconv.FormatInt(object.generation, 10),
 		"timeCreated": gcsTime(created), "updated": gcsTime(object.created),
@@ -186,6 +195,23 @@ func (e *gcsEmulator) insert(request *http.Request, query url.Values) (*http.Res
 		return nil, err
 	}
 	return gcsAnswer(request, http.StatusOK, string(body), nil), nil
+}
+
+// write makes a new generation of name, and returns it with the time the
+// answer to the write gives for it. The caller holds mu.
+func (e *gcsEmulator) write(name string, data []byte) (gcsEmulated, time.Time) {
+	e.next++
+	object := gcsEmulated{data: data, generation: e.next, created: e.now()}
+	e.replaced[name] = e.objects[name].generation
+	e.objects[name] = object
+	e.changed[name] = object.created
+	created := object.created
+	if first, ok := e.first[name]; ok && e.firstTime {
+		created = first
+	} else if !ok {
+		e.first[name] = object.created
+	}
+	return object, created
 }
 
 func (e *gcsEmulator) get(request *http.Request, name string, query url.Values) (*http.Response, error) {
@@ -224,6 +250,7 @@ func (e *gcsEmulator) remove(request *http.Request, name string, query url.Value
 		e.removalsTurnedAway++
 		return gcsTurnedAway(request), nil
 	}
+	e.replaced[name] = object.generation
 	delete(e.objects, name)
 	e.changed[name] = e.now()
 	return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody, Request: request}, nil
@@ -337,6 +364,21 @@ func TestStoreAcceptanceChecksGoThroughTheAdapter(t *testing.T) {
 			alter: func(e *gcsEmulator) { e.throttle = throttleAttempts },
 			notes: true,
 		},
+		{
+			// A 409 is taken for a refusal only in a round from one
+			// generation; each step of the mark's rewrite before the rounds
+			// has to be refused with 412.
+			name: "a store that answers 409 to a write against the generation its last change replaced",
+			alter: func(e *gcsEmulator) {
+				e.decide = func(condition, present, replaced int64) (int, bool) {
+					if condition != 0 && condition != present && condition == replaced {
+						return http.StatusConflict, false
+					}
+					return 0, false
+				}
+			},
+			fails: []string{"the conditions of a mark's rewrite"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,5 +445,229 @@ func TestStoreAcceptanceClearWaitsBetweenRounds(t *testing.T) {
 	}
 	if emulator.removalsTurnedAway != 1 || len(emulator.names()) != 0 {
 		t.Errorf("%d removals turned away; the store holds %q", emulator.removalsTurnedAway, emulator.names())
+	}
+}
+
+func TestStoreAcceptanceUndecidedIsReadFromTheAdapter(t *testing.T) {
+	// The errors are the adapter's own: a write answered 409 or 503 is
+	// answered neither way; the answers the adapter has errors of its own for
+	// (412, 429), another server error and any answer to a read are not.
+	for _, tc := range []struct {
+		call   string
+		status int
+		want   int
+	}{
+		{"write", http.StatusConflict, http.StatusConflict},
+		{"write", http.StatusServiceUnavailable, http.StatusServiceUnavailable},
+		{"write", http.StatusPreconditionFailed, 0},
+		{"write", http.StatusTooManyRequests, 0},
+		{"write", http.StatusInternalServerError, 0},
+		{"read", http.StatusServiceUnavailable, 0},
+		{"read", http.StatusConflict, 0},
+	} {
+		answer := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			return gcsAnswer(request, tc.status, fmt.Sprintf(`{"error":{"code":%d}}`, tc.status), nil), nil
+		})
+		store := NewGCSStoreForTest("acceptance-bucket", &http.Client{Transport: answer}, fixedAccessToken("acceptance"))
+		var err error
+		if tc.call == "write" {
+			_, err = store.PutTimed(t.Context(), "acceptance/object.json", []byte(`{}`), PutCondition{})
+		} else {
+			_, err = store.Get(t.Context(), "acceptance/object.json")
+		}
+		if got := acceptanceUndecided(err); err == nil || got != tc.want {
+			t.Errorf("a %s answered %d returned %v, taken as answered neither way with %d; it has to be %d", tc.call, tc.status, err, got, tc.want)
+		}
+	}
+}
+
+func TestStoreAcceptanceRoundsFromOneGenerationAnsweredNeitherWay(t *testing.T) {
+	// The rounds from one generation, through the adapter, against a store
+	// that answers a write of each round neither way: 409, which Cloud
+	// Storage documents for a change that conflicts with another one made at
+	// the same moment, or 503. In each round the write that won is the one
+	// conditioned on the present generation, and the write that lost the one
+	// conditioned on the generation the round's change replaced.
+	lost := func(condition, present, replaced int64) bool {
+		return condition != 0 && condition != present && condition == replaced
+	}
+	won := func(condition, present, _ int64) bool { return condition != 0 && condition == present }
+	// everyOther picks every other create-only write where the mark is: in
+	// each round, one of the two new instances' first writes. The store
+	// calls it with its lock held.
+	everyOther := func() func(condition, present, replaced int64) bool {
+		writes := 0
+		return func(condition, present, _ int64) bool {
+			if condition != 0 || present == 0 {
+				return false
+			}
+			writes++
+			return writes%2 == 1
+		}
+	}
+	cases := []struct {
+		name   string
+		which  func(condition, present, replaced int64) bool
+		status int
+		made   bool
+		// firstTime: the store answers every write with the time of the
+		// mark's first generation (gcsEmulator.firstTime). stillClock: the
+		// store's clock stands still, so every generation has one time.
+		firstTime, stillClock bool
+		// fails is what the rounds' error has to say; "" means they pass.
+		fails string
+		// counted is how many rounds count, acknowledged how many writes
+		// are acknowledged, and noted what each round's note says.
+		counted, acknowledged int
+		noted                 string
+	}{
+		{
+			// Taken as the refusal it stands for: every round counts.
+			name: "the write that lost answered 409", which: lost, status: http.StatusConflict,
+			counted: acceptanceOneGenerationRounds, acknowledged: acceptanceOneGenerationRounds,
+			noted: "the write that lost was answered 409 (a conflict), not 412",
+		},
+		{
+			// A 409 is taken for a refusal only while the mark shows the
+			// write that won, at its generation (here the mark differs from
+			// it in nothing else) and with its time.
+			name: "the write that lost answered 409 and made all the same", which: lost, status: http.StatusConflict, made: true,
+			stillClock: true,
+			fails:      "after the round the mark shows",
+		},
+		{
+			name: "the write that lost answered 409, the store keeping one time per name", which: lost, status: http.StatusConflict,
+			firstTime: true,
+			fails:     "after the round the mark shows",
+		},
+		{
+			// In each round one new instance's create-only write is answered
+			// 409, and it writes no more: no two writes are made against one
+			// generation, and no round counts.
+			name: "one instance's create-only write answered 409", which: everyOther(), status: http.StatusConflict,
+			counted: 0, acknowledged: acceptanceOneGenerationTries,
+			noted: "is not counted: a write was answered neither way",
+		},
+		{
+			// The write that lost may have been made before the one that won
+			// replaced it: no round counts, and none fails.
+			name: "the write that lost answered 503", which: lost, status: http.StatusServiceUnavailable,
+			counted: 0, acknowledged: acceptanceOneGenerationTries,
+			noted: "is not counted: a write was answered neither way",
+		},
+		{
+			name: "the write that lost answered 503 and made all the same", which: lost, status: http.StatusServiceUnavailable, made: true,
+			stillClock: true,
+			fails:      "after the round the mark shows",
+		},
+		{
+			// Nothing is acknowledged: the mark as the store shows it is what
+			// the next round goes on from, and what has to be left at the end.
+			name: "the write that won made and answered 503", which: won, status: http.StatusServiceUnavailable, made: true,
+			counted: 0, acknowledged: 0,
+			noted: "is not counted: a write was answered neither way",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newAcceptanceFake()
+			clock := fake.clock()
+			emulator := newGCSEmulator(clock.Now)
+			emulator.firstTime = tc.firstTime
+			if still := clock.Now(); tc.stillClock {
+				emulator.now = func() time.Time { return still }
+			}
+			store := NewGCSStoreForTest(emulator.bucket, &http.Client{Transport: emulator}, fixedAccessToken("acceptance"))
+			run := NewStoreAcceptance(store, nil, clock)
+			markDir := run.Prefix() + "race/"
+			first := run.writer("the first instance")
+			mark := markDir + first.marks.workerID + ".json"
+			written, _, err := first.write(t.Context(), mark)
+			if err != nil {
+				t.Fatal(err)
+			}
+			emulator.decide = func(condition, present, replaced int64) (int, bool) {
+				if tc.which(condition, present, replaced) {
+					return tc.status, tc.made
+				}
+				return 0, false
+			}
+			race := &acceptanceRace{acknowledged: map[int64]string{}, last: []TimedObject{written}}
+			err = run.raceFromOneGeneration(t.Context(), markDir, mark, race)
+			if tc.fails != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.fails) {
+					t.Fatalf("the rounds ended with %v; they have to fail: %s", err, tc.fails)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			tries := acceptanceOneGenerationTries
+			if tc.counted == acceptanceOneGenerationRounds {
+				tries = acceptanceOneGenerationRounds
+			}
+			if emulator.decided != tries || len(race.acknowledged) != tc.acknowledged {
+				t.Errorf("%d writes answered neither way and %d acknowledged; %d tries have to answer one each and acknowledge %d",
+					emulator.decided, len(race.acknowledged), tries, tc.acknowledged)
+			}
+			// Each round's note shows the adapter's own error.
+			roundNotes, counted := 0, ""
+			for _, note := range run.Notes() {
+				switch {
+				case strings.Contains(note, tc.noted) && strings.Contains(note, fmt.Sprintf("failed: batch gcs put status %d:", tc.status)):
+					roundNotes++
+				case strings.Contains(note, " rounds of two writes against one generation "):
+					counted = note
+				default:
+					t.Errorf("a note the rounds may not have: %s", note)
+				}
+			}
+			if roundNotes != tries {
+				t.Errorf("%d rounds noted; each of the %d tries has to be: %q", roundNotes, tries, run.Notes())
+			}
+			want := fmt.Sprintf("%d of %d rounds of two writes against one generation at the same moment were counted in %d tries",
+				tc.counted, acceptanceOneGenerationRounds, tries)
+			if (tc.counted < acceptanceOneGenerationRounds) != strings.Contains(counted, want) {
+				t.Errorf("the note of the rounds counted: %q; %d rounds count", counted, tc.counted)
+			}
+			if err := run.raceLeft(t.Context(), markDir, mark, race); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestStoreAcceptanceRoundsOfTwoInstancesTakeNoAnswerForARefusal(t *testing.T) {
+	// Only the rounds from one generation take a 409 for a refusal, or let a
+	// round with a 503 pass uncounted: in the rounds of the two instances, a
+	// write the store answers neither way fails the check, as before.
+	for _, status := range []int{http.StatusConflict, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			fake := newAcceptanceFake()
+			clock := fake.clock()
+			emulator := newGCSEmulator(clock.Now)
+			store := NewGCSStoreForTest(emulator.bucket, &http.Client{Transport: emulator}, fixedAccessToken("acceptance"))
+			run := NewStoreAcceptance(store, nil, clock)
+			first, second := run.writer("the first instance"), run.writer("the second instance")
+			mark := run.Prefix() + "race/" + first.marks.workerID + ".json"
+			written, _, err := first.write(t.Context(), mark)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The second instance's write, conditioned on no generation while
+			// the mark is there, is answered so in place of 412.
+			emulator.decide = func(condition, present, _ int64) (int, bool) {
+				if condition != present {
+					return status, false
+				}
+				return 0, false
+			}
+			race := &acceptanceRace{acknowledged: map[int64]string{}, last: []TimedObject{written}}
+			err = run.raceTwoInstances(t.Context(), mark, first, second, race)
+			if want := fmt.Sprintf("ended with: batch gcs put status %d:", status); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("the rounds ended with %v; they have to fail: %s", err, want)
+			}
+		})
 	}
 }
