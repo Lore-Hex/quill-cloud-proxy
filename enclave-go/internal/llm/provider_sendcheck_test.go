@@ -1,12 +1,14 @@
 package llm
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -15,31 +17,35 @@ import (
 func TestProviderSendCheckAtConnection(t *testing.T) {
 	for _, pinned := range []bool{false, true} {
 		for _, checked := range []bool{false, true} {
-			allowed, sends := true, 0
+			var ended atomic.Bool
+			var sends atomic.Int32
 			refused := errors.New("permission ended during preparation")
 			ctx := t.Context()
 			if checked {
 				ctx = sendcheck.With(ctx, func() error {
-					if !allowed {
+					if ended.Load() {
 						return refused
 					}
 					return nil
 				})
 			}
-			base := byokRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-				allowed = false
+			base := &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+				ended.Store(true)
 				local, remote := net.Pipe()
-				defer local.Close()
-				defer remote.Close()
-				if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.GotConn != nil {
-					trace.GotConn(httptrace.GotConnInfo{Conn: local})
-				}
-				if req.Context().Err() != nil {
-					return nil, req.Context().Err()
-				}
-				sends++
-				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
-			})
+				go func() {
+					defer remote.Close()
+					req, err := http.ReadRequest(bufio.NewReader(remote))
+					if err != nil {
+						return
+					}
+					_, _ = io.Copy(io.Discard, req.Body)
+					_ = req.Body.Close()
+					sends.Add(1)
+					_, _ = io.WriteString(remote, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+				}()
+				return local, nil
+			}}
+			defer base.CloseIdleConnections()
 			var tr http.RoundTripper = &providerEgressTransport{base: base}
 			if pinned {
 				tr = &pinnedProviderEgressTransport{base: base, host: "api.openai.com"}
@@ -50,11 +56,11 @@ func TestProviderSendCheckAtConnection(t *testing.T) {
 				_ = response.Body.Close()
 			}
 			if checked {
-				if sends != 0 || !errors.Is(err, refused) {
-					t.Fatalf("pinned=%t sends=%d err=%v", pinned, sends, err)
+				if sends.Load() != 0 || !errors.Is(err, refused) {
+					t.Fatalf("pinned=%t sends=%d err=%v", pinned, sends.Load(), err)
 				}
-			} else if sends != 1 || err != nil {
-				t.Fatalf("legacy pinned=%t sends=%d err=%v", pinned, sends, err)
+			} else if err != nil || sends.Load() != 1 {
+				t.Fatalf("legacy pinned=%t sends=%d err=%v", pinned, sends.Load(), err)
 			}
 		}
 	}

@@ -3,10 +3,12 @@ package sendcheck
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"sync"
 )
 
 type key struct{}
@@ -52,13 +54,46 @@ func RefuseHelper(ctx context.Context) error {
 	return ErrHelperUnavailable
 }
 
-// Transport checks redirects at RoundTrip and transport-internal retries at
-// GotConn. Both Go HTTP/1 and HTTP/2 call GotConn before each request attempt.
-// A refused connection is closed synchronously: cancellation alone can race
-// the HTTP/1 writer. An HTTP/2 refusal can therefore close a shared connection.
-// Successful sends retain the original transport and its connection pools.
-type Transport struct{ Base http.RoundTripper }
-type tracedKey struct{}
+// Transport isolates checked requests on an HTTP/1 connection owned by that
+// attempt. Custom transports must apply Transport to their underlying
+// *http.Transport after their own preparation (for example, signing or pinning).
+// Unchecked requests retain the original transport, pools and protocols.
+type Transport struct {
+	Base http.RoundTripper
+	pool *checkedPool
+}
+
+type checkedPool struct {
+	once      sync.Once
+	transport *http.Transport
+}
+
+// NewTransport retains a checked-only pool across attempts. HTTP/1 assigns a
+// connection exclusively to one request until its response has been consumed.
+func NewTransport(base *http.Transport) *Transport {
+	return &Transport{Base: base, pool: &checkedPool{}}
+}
+
+// HTTP1Only tells custom TLS dialers to offer only HTTP/1 for an isolated send.
+// The dialer still owns all certificate validation and address policy.
+func HTTP1Only(ctx context.Context) bool {
+	isolated, _ := ctx.Value(isolatedKey{}).(bool)
+	return isolated
+}
+
+type isolatedKey struct{}
+
+func cloneHTTP1(original *http.Transport) *http.Transport {
+	isolated := original.Clone()
+	isolated.ForceAttemptHTTP2 = false
+	isolated.Protocols = new(http.Protocols)
+	isolated.Protocols.SetHTTP1(true)
+	isolated.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if isolated.TLSClientConfig != nil {
+		isolated.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+	return isolated
+}
 
 func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	base := t.Base
@@ -74,18 +109,49 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
-	if req.Context().Value(tracedKey{}) != nil {
+	original, ok := base.(*http.Transport)
+	if !ok {
+		// Policy wrappers perform their own preparation and reach this wrapper
+		// again at the underlying transport. Never close their shared connection.
 		return base.RoundTrip(req)
 	}
+
+	var isolated *http.Transport
+	if t.pool != nil {
+		t.pool.once.Do(func() { t.pool.transport = cloneHTTP1(original) })
+		isolated = t.pool.transport
+	} else {
+		isolated = cloneHTTP1(original)
+		// Short-lived wrappers must not leave idle connections behind.
+		isolated.DisableKeepAlives = true
+		defer isolated.CloseIdleConnections()
+	}
+
 	ctx, cancel := context.WithCancelCause(req.Context())
-	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		if err := Check(ctx); err != nil {
+
+	previous := httptrace.ContextClientTrace(ctx)
+	trace := &httptrace.ClientTrace{}
+	ctx = context.WithValue(httptrace.WithClientTrace(ctx, trace), isolatedKey{}, true)
+	// Install this hook after trace composition so attribution and caller hooks
+	// finish before the final check. Only this request owns the HTTP/1 connection.
+	trace.GotConn = func(info httptrace.GotConnInfo) {
+		if previous != nil && previous.GotConn != nil {
+			previous.GotConn(info)
+		}
+		err := Check(ctx)
+		if conn, ok := info.Conn.(*tls.Conn); err == nil && ok {
+			proto := conn.ConnectionState().NegotiatedProtocol
+			if proto != "" && proto != "http/1.1" {
+				err = errors.New("sendcheck: HTTP/1 required")
+			}
+		}
+		if err != nil {
 			cancel(err)
 			_ = info.Conn.Close()
 		}
-	}}
-	ctx = context.WithValue(httptrace.WithClientTrace(ctx, trace), tracedKey{}, true)
-	response, err := base.RoundTrip(req.Clone(ctx))
+	}
+
+	response, err := isolated.RoundTrip(req.Clone(ctx))
 	if cause := context.Cause(ctx); cause != nil {
 		if response != nil && response.Body != nil {
 			_ = response.Body.Close()
@@ -113,6 +179,10 @@ type cancelBody struct {
 func (b *cancelBody) Close() error { defer b.cancel(nil); return b.ReadCloser.Close() }
 
 func (t Transport) CloseIdleConnections() {
+	if t.pool != nil {
+		t.pool.once.Do(func() { t.pool.transport = cloneHTTP1(t.Base.(*http.Transport)) })
+		t.pool.transport.CloseIdleConnections()
+	}
 	base := t.Base
 	if base == nil {
 		base = http.DefaultTransport
@@ -122,7 +192,7 @@ func (t Transport) CloseIdleConnections() {
 	}
 }
 
-// Do preserves the client's redirect policy, timeout, jar and pooled transport.
+// Do preserves the client's redirect policy, timeout and jar.
 // Contexts without a check use the original client without any wrapping.
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	if fn, _ := req.Context().Value(key{}).(check); fn == nil {

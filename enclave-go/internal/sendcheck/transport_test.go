@@ -88,7 +88,7 @@ func TestTransportInternalRetry(t *testing.T) {
 				return client, nil
 			}}
 			defer tr.CloseIdleConnections()
-			client := &http.Client{Transport: tr}
+			client := &http.Client{Transport: NewTransport(tr)}
 			ctx := t.Context()
 			if checked {
 				ctx = With(ctx, func() error {

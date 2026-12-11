@@ -14,6 +14,8 @@ import (
 	"net/http/httptrace"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 var rawBase64URL = base64.RawURLEncoding
@@ -195,6 +197,9 @@ func (r *Registry) DialTLSContext(
 		if config != nil {
 			cfg = config.Clone()
 		}
+		if sendcheck.HTTP1Only(ctx) {
+			cfg.NextProtos = []string{"http/1.1"}
+		}
 		if cfg.ServerName == "" {
 			cfg.ServerName = host
 		}
@@ -248,7 +253,7 @@ type Transport struct {
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	a, tracked := begin(req.Context())
 	if !tracked {
-		return t.Base.RoundTrip(req)
+		return (sendcheck.Transport{Base: t.Base}).RoundTrip(req)
 	}
 
 	var state struct {
@@ -266,7 +271,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		state.Unlock()
 	}}
 	requestWithTrace := req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
-	response, err := t.Base.RoundTrip(requestWithTrace)
+	response, err := (sendcheck.Transport{Base: t.Base}).RoundTrip(requestWithTrace)
 	state.Lock()
 	gotConn := state.gotConn
 	fingerprint := state.fingerprint

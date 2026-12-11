@@ -79,13 +79,13 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 	return nil
 }
 
-// Task logs contain event names only. Markers retain the release outcome.
-func (s *Service) storageTaskLog(format string, _ ...any) {
+// Loss helpers supply only validated marker fields and fixed reason categories.
+func (s *Service) storageTaskLog(format string, args ...any) {
 	switch {
 	case strings.HasPrefix(format, "batch.key_lost "):
-		s.logf("batch.key_lost level=error")
+		s.logf(format, args...)
 	case strings.HasPrefix(format, "batch.key_lost_retry "):
-		s.logf("batch.key_lost_retry level=warn")
+		s.logf(format, args...)
 	case strings.HasPrefix(format, "batch.custody_mark_failed "):
 		s.logf("batch.custody_mark_failed")
 	}
@@ -401,7 +401,7 @@ func storageAPIError(err error) *APIError {
 	case errors.Is(err, errFormatNewer):
 		status, code = 503, "batch_format_newer"
 	case errors.Is(err, errStorageOwner):
-		status, code = 404, "not_found"
+		return &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
 	case errors.Is(err, errStorageLost):
 		status, code = 410, "sealing_key_lost"
 	default:
