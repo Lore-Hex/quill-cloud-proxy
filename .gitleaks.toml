@@ -39,6 +39,19 @@ paths = [
 ]
 
 [[allowlists]]
+description = """Sealed batches possession-answer test vector, shared by a Go test \
+(enclave-go/internal/custody/possession_vector_test.go) and a Python test \
+(tools/test_sealing_key_proof.py): a peer token signed with the deterministic \
+test RSA key of tools/test_sealing_key_check.py (its seed is committed there), \
+valid only around the vector's fixed past time, and the answer that carries it \
+in its card. Not a credential."""
+targetRules = ["jwt"]
+paths = [
+  '''^enclave-go/internal/custody/testdata/possession_peer_token\.txt$''',
+  '''^enclave-go/internal/custody/testdata/possession_answer\.json$''',
+]
+
+[[allowlists]]
 description = """Sigstore signature bundles for the published trust artifacts. \
 The square-access-token hits are runs inside base64 certificates and Rekor \
 entries; the bundles are public by design."""
