@@ -126,11 +126,13 @@ documented alternative, and the owner may still choose it.
   today. Build and rehearse one (piece 5), or drain the VM's whole region
   as a release drains a cohort; the owner approves which. That planned
   drain is part of the run and does not fail it. Lift it as soon as the
-  stopped VM's closure is archived: a one-VM drain ends with that VM, and
-  a region drain is cleared at once
-  (`tools/reconcile-enclave-dns.py --clear-drain-region <region>`, as the
-  release workflow does) and recorded with the run. The rollout cleanup
-  does not clear it. Leaving the serving
+  stopped VM's closure is archived, or when the stop is called off: a
+  one-VM drain ends with that VM, and a region drain, set as an operator
+  drain (`tools/reconcile-enclave-dns.py --set-drain-region <region>`), is
+  cleared at once with `--clear-drain-region <region>` under the release
+  workflow's `QUILL_API_HOST` and `QUILL_DNS_ZONE`, and recorded with the
+  run. `tools/cleanup-enclave-rollout-drains.sh` clears only drains a
+  rollout recorded, so it never clears this one. Leaving the serving
   backend and DNS does not stop the VM's batch workers: they still hold,
   and can still claim, customer jobs in the shared active prefix. The
   orderly stop cancels their dispatch, so those customer items are
@@ -537,14 +539,14 @@ Neither replaces the other.
    can run on several VMs: the case binds only when all its held requests
    come from one VM, and is repeated otherwise. Other production holders
    remain available for custody.
-2. In the production fleet, drain that VM first (L1), and lift the drain
-   after its closure is archived (L1); the barrier's bound must outlast
-   the drain. Then request the ordinary orderly instance
-   stop; in the production fleet it interrupts the VM's customer batch
-   work too, as L1 says. The required lifecycle code stops admission,
-   cancels dispatch, joins local workers and observations, and produces
-   signed `closed=yes` facts while the stored job is unfinished. Wait for the collector to verify
-   and archive closure. A health change or custody drain alone does not
+2. In the production fleet, drain that VM first (L1); the barrier's bound
+   must outlast the time the drain takes. Then request the ordinary
+   orderly instance stop; in the production fleet it interrupts the VM's
+   customer batch work too, as L1 says. The required lifecycle code stops
+   admission, cancels dispatch, joins local workers and observations, and
+   produces signed `closed=yes` facts while the stored job is unfinished.
+   Wait for the collector to verify and archive closure, then lift the
+   drain (L1); lift it too if the stop is called off. A health change or custody drain alone does not
    establish closure. Prove the epoch inventory is held outside this
    instance before its removal; if the gate refuses, do not stop it. The
    held requests' connections must end at the stop, and the job's lease
@@ -794,8 +796,8 @@ until a disqualifying one is investigated and its cause found or recorded
 as unexplained (stage 2b, "Production facts"). A run with a nonzero
 condition fails, and the fact that failed it takes the same route.
 `held` then ships the code of the last passing run, whose boots all
-started after every fact that needs a run (stage 2b, "The code `held`
-ships"). Publish only an approved pass/fail summary, digest and coverage
+started after the sample that first reported each fact that needs a run
+(stage 2b, "The code `held` ships"). Publish only an approved pass/fail summary, digest and coverage
 description; keep run rates, counts and infrastructure identifiers
 restricted.
 
