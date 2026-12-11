@@ -13,3 +13,7 @@ import (
 func startSealedCustody(context.Context, func(string, ...any)) *manager.Manager {
 	return nil
 }
+
+func buildSealingProof(*manager.Manager, [32]byte) ([]byte, string) {
+	return nil, "no_manager"
+}

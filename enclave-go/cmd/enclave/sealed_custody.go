@@ -10,7 +10,7 @@ import (
 // sealedCustodyManager holds the running key custody manager, or nil when
 // custody is off or unavailable. main sets it once before the listener is
 // created and nothing writes it while the gateway serves, so serveSealingKey
-// reads it plainly. Manager request-path methods load only atomics.
+// reads it plainly. Proof requests additionally use bounded local signing.
 var sealedCustodyManager *manager.Manager
 
 // Startup writes this before the listener exists, just like the manager pointer.
@@ -88,6 +88,7 @@ func serveSealingKey(conn io.Writer) bool {
 func sealingKeyUnavailable(conn io.Writer, state, lastError string) bool {
 	headers := map[string]string{
 		"Retry-After":          "30",
+		"Cache-Control":        "no-store",
 		publicCORSOriginHeader: "*",
 	}
 	for name, value := range map[string]string{

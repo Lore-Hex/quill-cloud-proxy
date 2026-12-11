@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reference client-side verification and fleet monitor for GET /sealing-key.
 
-Standard-library-only implementation of the Step 1 key-custody client checks
+Reference implementation of the Step 1 key-custody client checks
+(the proof command also requires cryptography)
 described in docs/design/sealed-batches.md:
 - canonical document binding (SHA-256 over length-prefixed canonical bytes)
 - strict custody-list parsing and freshness/ordering checks
@@ -29,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -2260,6 +2262,18 @@ class _PinnedHTTPSConnection(_DeadlineHTTPSConnection):
 def fetch_sealing_key(
     ip: str, host: str, *, timeout: float = HTTP_TIMEOUT_SECONDS
 ) -> FetchResponse:
+    return _fetch_instance_path(ip, host, "/sealing-key", timeout=timeout)
+
+
+def fetch_possession(ip: str, host: str, nonce: str) -> FetchResponse:
+    if not isinstance(nonce, str) or _HEX64_RE.fullmatch(nonce) is None:
+        raise CheckError("invalid_nonce")
+    return _fetch_instance_path(ip, host, "/sealing-key/proof?nonce=" + nonce)
+
+
+def _fetch_instance_path(
+    ip: str, host: str, path: str, *, timeout: float = HTTP_TIMEOUT_SECONDS
+) -> FetchResponse:
     """GET /sealing-key from ip:443 with TLS SNI and HTTP Host set to host.
 
     Connects directly to the validated numeric IP (no DNS lookup thread runs) and uses
@@ -2291,7 +2305,7 @@ def fetch_sealing_key(
             conn.sock = _DeadlineSocket(conn.sock, deadline)
         conn.request(
             "GET",
-            "/sealing-key",
+            path,
             headers={
                 "Host": host,
                 "Accept": "application/json",
@@ -2607,51 +2621,319 @@ def format_monitor_json(report: MonitorReport) -> str:
     return json.dumps(payload, indent=2)
 
 
+# Possession answers use the same token and custody-list policy as the monitor.
+MAX_PROOF_BYTES = 1024 * 1024
+MAX_PROOFS = 256
+XWING_PUBLIC_BYTES = 1216
+# Allow one minute of clock difference, matching the peer-token clock policy.
+# Request duration is accounted for separately; key fetches and signature work
+# must not widen the accepted answer-time interval.
+MAX_PROOF_CLOCK_SKEW_SECONDS = 60
+
+
+def _canonical_fields(label: str, *fields: bytes) -> bytes:
+    return label.encode("ascii") + b"\x00" + b"".join(
+        struct.pack(">I", len(value)) + value for value in fields
+    )
+
+
+def _proof_shape(value: Any, fields: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != fields:
+        raise CheckError("invalid_proof_shape")
+    return value
+
+
+def _proof_hex(value: Any, pattern: re.Pattern[str]) -> bytes:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise CheckError("invalid_proof_hex")
+    return bytes.fromhex(value)
+
+
+def _proof_b64(value: Any, size: int) -> bytes:
+    raw = _decode_standard_b64(value, field="proof", reason="invalid_proof_base64")
+    if len(raw) != size:
+        raise CheckError("invalid_proof_key_or_signature_size")
+    return raw
+
+
+def _verify_ed25519(public: bytes, signature: bytes, message: bytes, reason: str) -> None:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(signature, message)
+    except (ValueError, InvalidSignature) as exc:
+        raise CheckError(reason) from exc
+
+
+def check_possession(
+    answer: bytes,
+    *,
+    nonce: str,
+    documents: list[Result],
+    custody_list: bytes,
+    custody_list_integrated_time: int,
+    keys: KeySource,
+    clock: Callable[[], int] = _default_wall_clock,
+    policy: Policy = PRODUCTION_POLICY,
+    request_interval: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Verify Appendix A against already verified sealing-key Results.
+
+    As with check_envelope, the caller must verify the list signature first.
+    No unverified document or public key is accepted by the command.
+    request_interval contains clock readings just before and after the request.
+    Without it, the entry clock reading is used for both bounds. The signed
+    time must be within that interval plus 60 seconds on either side, even for
+    an empty answer. The token's validity window also contains the signed time.
+    """
+    mono_clock = _NondecreasingClock(clock)
+    received_at = mono_clock()
+    request_start, request_end = (received_at, received_at) if request_interval is None else request_interval
+    request_start = _require_safe_int(request_start, field="request_start", reason="invalid_proof_interval")
+    request_end = _require_safe_int(request_end, field="request_end", reason="invalid_proof_interval")
+    if not request_start <= request_end <= received_at:
+        raise CheckError("invalid_proof_interval")
+    expected_nonce = _proof_hex(nonce, _HEX64_RE)
+    obj = _loads_strict_object(answer, max_bytes=MAX_PROOF_BYTES,
+                              too_large_reason="proof_too_large")
+    _proof_shape(obj, {"v", "nonce", "time", "draining", "card", "proofs", "sig"})
+    version = _require_safe_int(obj["v"], field="v", reason="invalid_proof_version")
+    if version != 1:
+        raise CheckError("invalid_proof_version")
+    raw_nonce = _proof_hex(obj["nonce"], _HEX64_RE)
+    if raw_nonce != expected_nonce:
+        raise CheckError("proof_nonce_mismatch")
+    at = _require_safe_int(obj["time"], field="time", reason="invalid_proof_time")
+    draining = _require_safe_int(obj["draining"], field="draining", reason="invalid_draining")
+    if draining not in (0, 1):
+        raise CheckError("invalid_draining")
+    card = _proof_shape(obj["card"], {"boot_id", "sign_pub", "kem_pub", "token"})
+    boot = _proof_hex(card["boot_id"], _HEX32_RE)
+    sign_pub = _proof_b64(card["sign_pub"], 32)
+    kem_pub = _proof_b64(card["kem_pub"], XWING_PUBLIC_BYTES)
+    # ML-KEM's encoded coefficients must be reduced modulo q.
+    for offset in range(0, 1184 - 32, 3):
+        a, b, c = kem_pub[offset:offset + 3]
+        if (a | ((b & 15) << 8)) >= 3329 or ((b >> 4) | (c << 4)) >= 3329:
+            raise CheckError("invalid_proof_kem_key")
+    signature = _proof_b64(obj["sig"], 64)
+    entries = obj["proofs"]
+    if not isinstance(entries, list) or len(entries) > MAX_PROOFS:
+        raise CheckError("invalid_proof_count")
+    proofs: list[tuple[str, bytes, bytes]] = []
+    previous = ""
+    for entry in entries:
+        _proof_shape(entry, {"epoch_id", "sig"})
+        epoch = _proof_hex(entry["epoch_id"], _HEX32_RE)
+        if entry["epoch_id"] <= previous:
+            raise CheckError("proof_order")
+        previous = entry["epoch_id"]
+        proofs.append((previous, epoch, _proof_b64(entry["sig"], 64)))
+
+    claims = verify_token(card["token"], audience=PEER_AUDIENCE, keys=keys,
+                          clock=mono_clock, policy=policy)
+    binding = hashlib.sha256(_canonical_fields(
+        "trustedrouter-sealed-v1/peer-card", boot, sign_pub, kem_pub
+    )).digest()
+    if not hmac.compare_digest(binding, claims.nonce):
+        raise CheckError("card_binding_mismatch")
+    parsed_list = parse_custody_list(custody_list)
+    integrated = _require_safe_int(custody_list_integrated_time,
+                                  field="integrated_time", reason="invalid_integrated_time")
+    now = mono_clock()
+    if now >= parsed_list.expires_at:
+        raise CheckError("custody_list_expired")
+    if parsed_list.issued_at > now + MAX_CUSTODY_LIST_SKEW_SECONDS:
+        raise CheckError("custody_list_future_clock")
+    if parsed_list.issued_at > integrated + MAX_CUSTODY_LIST_SKEW_SECONDS:
+        raise CheckError("custody_list_future_log_time")
+    if not parsed_list.contains(claims.image_digest):
+        raise CheckError("image_digest_not_in_custody_list")
+
+    at_bytes = struct.pack(">Q", at)
+    signed = _canonical_fields("trustedrouter-sealed-v1/possession-answer",
+                               raw_nonce, boot, at_bytes, struct.pack(">Q", draining))
+    signed += struct.pack(">I", len(proofs))
+    signed += b"".join(struct.pack(">I", 80) + epoch + sig for _, epoch, sig in proofs)
+    _verify_ed25519(sign_pub, signature, signed, "proof_identity_signature")
+
+    if at < request_start - MAX_PROOF_CLOCK_SKEW_SECONDS:
+        raise CheckError("proof_time_stale")
+    if at > request_end + MAX_PROOF_CLOCK_SKEW_SECONDS:
+        raise CheckError("proof_time_future")
+    if at < claims.iat or (claims.nbf is not None and at < claims.nbf) or at >= claims.exp:
+        raise CheckError("proof_token_time")
+    _check_token_times(exp=claims.exp, iat=claims.iat, nbf=claims.nbf, now=at)
+
+    known: dict[str, tuple[bytes, int]] = {}
+    for result in documents:
+        for epoch in (*result.document.epochs, *result.document.pending, *result.document.open_only):
+            value = (epoch.possession_key.public_key, epoch.open_not_after)
+            if epoch.epoch_id in known and known[epoch.epoch_id] != value:
+                raise CheckError("proof_epoch_conflict")
+            known[epoch.epoch_id] = value
+    for epoch_id, epoch_raw, sig in proofs:
+        if epoch_id not in known:
+            raise CheckError("proof_epoch_unknown")
+        public, expires = known[epoch_id]
+        if max(now, at) >= expires:
+            raise CheckError("proof_epoch_expired")
+        message = _canonical_fields("trustedrouter-sealed-v1/possession",
+                                    raw_nonce, boot, epoch_raw, at_bytes)
+        _verify_ed25519(public, sig, message, "proof_epoch_signature")
+    # Recheck token, list and epoch freshness after signature work.
+    now = mono_clock()
+    _check_token_times(exp=claims.exp, iat=claims.iat, nbf=claims.nbf, now=now)
+    if now >= parsed_list.expires_at:
+        raise CheckError("custody_list_expired")
+    if any(now >= known[e][1] for e, _, _ in proofs):
+        raise CheckError("proof_epoch_expired")
+    return {"instance_id": claims.instance_id, "zone": claims.zone,
+            "image_digest": claims.image_digest, "draining": draining,
+            "epochs": [e for e, _, _ in proofs]}
+
+
+def _proof_response(response: FetchResponse) -> bytes:
+    if response.status == 200:
+        return response.body
+    if response.status == 503:
+        raise CheckError("unavailable")
+    if response.status == 404:
+        raise CheckError("absent")
+    if 300 <= response.status < 400:
+        raise CheckError("redirect_refused")
+    raise CheckError(f"http_{response.status}")
+
+
+def _proof_command(args: argparse.Namespace, list_bytes: bytes, integrated: int,
+                   keys: KeySource, fetcher: Any, proof_fetcher: Any,
+                   clock: Callable[[], int], policy: Policy) -> int:
+    nonce = args.nonce if args.nonce is not None else secrets.token_bytes(32).hex()
+    if _HEX64_RE.fullmatch(nonce) is None:
+        print("error: invalid_nonce", file=sys.stderr)
+        return 1
+    fetch_doc = fetcher if fetcher is not None else fetch_sealing_key
+    fetch_proof = proof_fetcher if proof_fetcher is not None else fetch_possession
+    mono_clock = _NondecreasingClock(clock)
+    def verify_doc(raw: bytes) -> Result:
+        return check_envelope(raw, custody_list=list_bytes,
+                              custody_list_integrated_time=integrated, keys=keys,
+                              clock=mono_clock, policy=policy)
+    saved: list[Result] = []
+    try:
+        for path in args.sealing_key:
+            saved.append(verify_doc(_read_bounded_file(
+                path, max_bytes=MAX_ENVELOPE_BYTES, too_large_reason="envelope_too_large")))
+    except (CheckError, OSError):
+        print("error: invalid_sealing_key_file", file=sys.stderr)
+        return 1
+    documents = list(saved)
+    current_documents: dict[str, Result] = {}
+    if not saved:
+        for ip in args.ips:
+            try:
+                current = verify_doc(_proof_response(fetch_doc(ip, args.host)))
+            except (CheckError, OSError, http.client.HTTPException, TimeoutError, ValueError):
+                # An empty possession answer needs no epoch public keys.
+                # Other instances may publish keys this one has just received.
+                continue
+            current_documents[ip] = current
+            documents.append(current)
+    reports = []
+    for ip in args.ips:
+        report: dict[str, Any] = {"ip": ip, "outcome": "ok", "instance_id": None,
+                                  "zone": None, "draining": None, "epochs": []}
+        response = None
+        try:
+            current = current_documents.get(ip)
+            request_start = mono_clock()
+            response = fetch_proof(ip, args.host, nonce)
+            request_end = mono_clock()
+            result = check_possession(_proof_response(response), nonce=nonce,
+                                      documents=documents, custody_list=list_bytes,
+                                      custody_list_integrated_time=integrated, keys=keys,
+                                      clock=mono_clock, policy=policy,
+                                      request_interval=(request_start, request_end))
+            if current is not None and (result["instance_id"], result["zone"], result["image_digest"]) != (
+                    current.claims.instance_id, current.claims.zone, current.claims.image_digest):
+                raise CheckError("proof_vm_mismatch")
+            report.update(result)
+        except ssl.SSLCertVerificationError:
+            report["outcome"] = "tls_verification_failed"
+        except CheckError as exc:
+            report["outcome"] = exc.reason
+        except (OSError, http.client.HTTPException, TimeoutError, ValueError):
+            report["outcome"] = "unavailable"
+        if response is not None and response.status == 503:
+            report.update(custody_status_headers(response.headers))
+        reports.append(report)
+    all_ok = bool(reports) and all(r["outcome"] == "ok" for r in reports)
+    if args.as_json:
+        print(json.dumps({"host": args.host, "nonce": nonce, "instances": reports,
+                          "summary": {"all_ok": all_ok}}, sort_keys=True))
+    else:
+        for r in reports:
+            print(f"{_safe_inline_token(r['ip'])} {_safe_inline_token(r['outcome'])} "
+                  f"instance={_safe_inline_token(r['instance_id'])} "
+                  f"zone={_safe_inline_token(r['zone'])} draining={r['draining']} "
+                  f"epochs={','.join(r['epochs']) or '-'}" + "".join(
+                      f" {name}={_safe_inline_token(r[name])}"
+                      for name in ("custody_state", "custody_error") if name in r))
+    return 1 if args.strict and not all_ok else 0
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Verify and monitor GET /sealing-key across gateway instances."
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    mon = sub.add_parser("monitor", help="Query instances and report held epochs.")
-    mon.add_argument(
-        "--host",
-        required=True,
-        help="TLS server name and HTTP Host header (e.g. api.trustedrouter.com).",
-    )
-    mon.add_argument(
-        "--ip",
-        action="append",
-        required=True,
-        dest="ips",
-        help="Instance IP address to query (repeat for multiple instances).",
-    )
-    mon.add_argument(
-        "--custody-list",
-        type=Path,
-        required=True,
-        help="Path to the custody list JSON file.",
-    )
-    mon.add_argument(
-        "--custody-bundle",
-        type=Path,
-        required=True,
-        help=(
-            "Path to the Sigstore bundle for the custody list "
-            f"(must verify under {CUSTODY_LIST_SIGNER_IDENTITY} "
-            f"with issuer {CUSTODY_LIST_SIGNER_ISSUER})."
-        ),
-    )
-    mon.add_argument(
-        "--json",
-        action="store_true",
-        dest="as_json",
-        help="Print one JSON object instead of human-readable lines.",
-    )
-    mon.add_argument(
-        "--strict",
-        action="store_true",
-        help="Exit 1 if any instance did not verify or instances disagree on epochs.",
-    )
+    for command in ("monitor", "proof"):
+        mon = sub.add_parser(command, help="Query and verify instance custody answers.")
+        mon.add_argument(
+            "--host",
+            required=True,
+            help="TLS server name and HTTP Host header (e.g. api.trustedrouter.com).",
+        )
+        mon.add_argument(
+            "--ip",
+            action="append",
+            required=True,
+            dest="ips",
+            help="Instance IP address to query (repeat for multiple instances).",
+        )
+        mon.add_argument(
+            "--custody-list",
+            type=Path,
+            required=True,
+            help="Path to the custody list JSON file.",
+        )
+        mon.add_argument(
+            "--custody-bundle",
+            type=Path,
+            required=True,
+            help=(
+                "Path to the Sigstore bundle for the custody list "
+                f"(must verify under {CUSTODY_LIST_SIGNER_IDENTITY} "
+                f"with issuer {CUSTODY_LIST_SIGNER_ISSUER})."
+            ),
+        )
+        mon.add_argument(
+            "--json",
+            action="store_true",
+            dest="as_json",
+            help="Print one JSON object instead of human-readable lines.",
+        )
+        mon.add_argument(
+            "--strict",
+            action="store_true",
+            help=("Exit 1 if any possession answer fails." if command == "proof" else
+                  "Exit 1 if any instance did not verify or instances disagree on epochs."),
+        )
+        if command == "proof":
+            mon.add_argument("--nonce", help="64 lowercase hex digits; random when omitted.")
+            mon.add_argument("--sealing-key", type=Path, action="append", default=[],
+                             help="Saved sealing-key envelope (repeat); verified before use.")
     return parser
 
 
@@ -2663,6 +2945,7 @@ def main(
     fetcher: Callable[[str, str], FetchResponse] | None = None,
     clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
+    proof_fetcher: Callable[[str, str, str], FetchResponse] | None = None,
 ) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -2676,6 +2959,9 @@ def main(
         return 1
 
     key_source = keys if keys is not None else GoogleKeys(policy.issuer)
+    if args.command == "proof":
+        return _proof_command(args, list_bytes, integrated_time, key_source,
+                              fetcher, proof_fetcher, clock, policy)
     try:
         report = monitor_instances(
             host=args.host,

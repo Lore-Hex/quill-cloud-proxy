@@ -6,9 +6,9 @@ package main
 // image digest.
 //
 // Only the exact value "dark" enables key custody: the manager runs in the
-// background and GET /sealing-key answers, while nothing else in the gateway
-// depends on the key yet.
+// background and GET /sealing-key and /sealing-key/proof answer, while the gateway
+// does not use the key yet.
 // "off" and any other value behave as off: nothing of key custody is
-// constructed or started and /sealing-key is an unknown route on every
+// constructed or started and both sealing routes are unknown on every
 // hostname tier.
 const sealedCustodyMode = "dark" // "off" or "dark" (only "dark" enables custody)

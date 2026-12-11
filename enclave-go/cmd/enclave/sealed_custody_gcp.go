@@ -27,6 +27,7 @@ type sealedCustodyStartHooks struct {
 	newTokenSource func(provider string) (gcsdrop.TokenSource, error)
 	newDropStore   func(bucket string, tokens gcsdrop.TokenSource) (manager.Store, error)
 	runManager     func(m *manager.Manager, ctx context.Context)
+	runDrain       func(context.Context, func(bool))
 }
 
 // startSealedCustody constructs and starts the key custody manager on GCP when
@@ -118,6 +119,13 @@ func startSealedCustodyWithMode(
 		hooks.runManager(mgr, ctx)
 	} else {
 		go mgr.Run(ctx)
+	}
+	if hooks != nil {
+		if hooks.runDrain != nil {
+			hooks.runDrain(ctx, mgr.SetDraining)
+		}
+	} else {
+		startSealingDrain(ctx, mgr.SetDraining)
 	}
 	return mgr
 }

@@ -268,6 +268,7 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 			s.peerBackoff = 0
 			s.peerNextDue = active.start.Add(peerTokenRefreshInterval)
 			s.pendingResult = nil
+			m.wakeProofVerification(ctx)
 
 		case mintDoc:
 			if res.panicked {

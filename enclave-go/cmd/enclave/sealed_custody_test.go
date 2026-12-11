@@ -163,11 +163,14 @@ func TestSealedCustodyOffIsOff(t *testing.T) {
 			for _, b := range sealedCustodyWireBearers {
 				name := fmt.Sprintf("%s/%s/%s", h.name, method, b.name)
 				t.Run(name, func(t *testing.T) {
-					gotWire := normalizePerRequestWireFields(runRequestWireBytes(h.host, method, "/sealing-key", b.header))
-					wantWire := normalizePerRequestWireFields(runRequestWireBytes(h.host, method, "/sealing-key-unknown-route", b.header))
-					if !bytes.Equal(gotWire, wantWire) {
-						t.Fatalf("wire response mismatch for %s:\n got %q\nwant %q", name, gotWire, wantWire)
+					for _, proofPath := range []string{"/sealing-key", "/sealing-key/proof?nonce=" + strings.Repeat("a", 64)} {
+						gotWire := normalizePerRequestWireFields(runRequestWireBytes(h.host, method, proofPath, b.header))
+						wantWire := normalizePerRequestWireFields(runRequestWireBytes(h.host, method, "/sealing-key-unknown-route", b.header))
+						if !bytes.Equal(gotWire, wantWire) {
+							t.Fatalf("wire response mismatch for %s:\n got %q\nwant %q", name, gotWire, wantWire)
+						}
 					}
+
 				})
 			}
 		}
@@ -327,6 +330,9 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "main"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "serveOneRequest"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "serveOneRequest"},
+			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "serveOneRequest"},
+			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "serveOneRequest"},
+			{name: "sealedCustodyMode", file: "cmd/enclave/main.go", function: "serveOneRequest"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/sealed_custody_config.go", function: "package level"},
 			{name: "sealedCustodyMode", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustody"},
 		}
@@ -372,6 +378,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			}
 		}
 		checkCallArg("main.go", "serveOneRequest", "maybeServeSealingKey", 0)
+		checkCallArg("main.go", "serveOneRequest", "maybeServeSealingProof", 0)
 		checkCallArg("confidential_host.go", "validatePrivacyHostRequest", "validatePrivacyHostRequestWithCustodyMode", 5)
 		checkCallArg("catalog.go", "isPublicCORSRoute", "isPublicCORSRouteWithCustodyMode", 1)
 		checkCallArg("catalog.go", "maybeServePublicPreflight", "maybeServePublicPreflightWithCustodyMode", 3)
@@ -393,6 +400,8 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			{name: "maybeServePublicPreflightWithCustodyMode", file: "cmd/enclave/catalog.go", function: "maybeServePublicPreflight"},
 			{name: "maybeServePublicPreflightWithCustodyMode", file: "cmd/enclave/catalog.go", function: "maybeServePublicPreflightWithCustodyMode"},
 			{name: "maybeServeSealingKey", file: "cmd/enclave/main.go", function: "serveOneRequest"},
+			{name: "maybeServeSealingProof", file: "cmd/enclave/main.go", function: "serveOneRequest"},
+			{name: "maybeServeSealingProof", file: "cmd/enclave/sealed_custody_proof.go", function: "maybeServeSealingProof"},
 			{name: "maybeServeSealingKey", file: "cmd/enclave/sealed_custody.go", function: "maybeServeSealingKey"},
 			{name: "startSealedCustodyWithMode", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustody"},
 			{name: "startSealedCustodyWithMode", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustodyWithMode"},
@@ -402,6 +411,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			"isPublicCORSRouteWithCustodyMode",
 			"maybeServePublicPreflightWithCustodyMode",
 			"maybeServeSealingKey",
+			"maybeServeSealingProof",
 			"startSealedCustodyWithMode",
 			"validatePrivacyHostRequestWithCustodyMode",
 		)
@@ -478,6 +488,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		}
 		checkGuardedCall("main", "startSealedCustody")
 		checkGuardedCall("serveOneRequest", "maybeServeSealingKey")
+		checkGuardedCall("serveOneRequest", "maybeServeSealingProof")
 	})
 
 	t.Run("startSealedCustody called once in main after batch block and before listener", func(t *testing.T) {
@@ -556,6 +567,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 			{name: "sealedCustodyManager", file: "cmd/enclave/main.go", function: "main"},
 			{name: "sealedCustodyManager", file: "cmd/enclave/sealed_custody.go", function: "package level"},
 			{name: "sealedCustodyManager", file: "cmd/enclave/sealed_custody.go", function: "serveSealingKey"},
+			{name: "sealedCustodyManager", file: "cmd/enclave/sealed_custody_proof.go", function: "maybeServeSealingProof"},
 		}, "sealedCustodyManager")
 
 		// Verify sealedCustodyManager is assigned only once in main() before
@@ -1052,8 +1064,9 @@ var defaultCustodyPkgNames = map[string]bool{
 
 // checkSealedCustodyWiringFiles verifies two rules across the non-test
 // cmd/enclave/sealed_custody*.go files:
-//  1. Only sealedCustodyManager and the string sealedCustodyStartError may be
-//     package variables, both without initializers, and there is no func init.
+//  1. Only sealedCustodyManager, sealedCustodyStartError and the atomic
+//     sealingProofActive counter may be package variables, without initializers.
+//     There is no func init.
 //  2. No identifier of custody, cstoken, manager, gcsdrop, or trustfetch (or
 //     any alias importing them) is used outside a function body, except in type
 //     positions of declarations (a variable's or field's type, a type
@@ -1144,10 +1157,26 @@ func checkSealedCustodyWiringFiles(fset *token.FileSet, files []*ast.File) []cus
 								if !ok || typ.Name != "string" {
 									violations = append(violations, custodyInitViolation{pos: fset.Position(id.Pos()), desc: "sealedCustodyStartError must be a plain string"})
 								}
+							} else if id.Name == "sealingProofActive" {
+								typ, ok := vs.Type.(*ast.SelectorExpr)
+								valid := false
+								if ok {
+									pkg, isIdent := typ.X.(*ast.Ident)
+									if isIdent && pkg.Name == "atomic" && typ.Sel.Name == "Int32" {
+										for _, imp := range parsed.Imports {
+											if imp.Name == nil && imp.Path.Value == `"sync/atomic"` {
+												valid = true
+											}
+										}
+									}
+								}
+								if !valid {
+									violations = append(violations, custodyInitViolation{pos: fset.Position(id.Pos()), desc: "sealingProofActive must be atomic.Int32"})
+								}
 							} else if id.Name != "sealedCustodyManager" {
 								violations = append(violations, custodyInitViolation{
 									pos:  fset.Position(id.Pos()),
-									desc: fmt.Sprintf("disallowed package-level var %q (only sealedCustodyManager and sealedCustodyStartError are allowed)", id.Name),
+									desc: fmt.Sprintf("disallowed package-level var %q (only sealedCustodyManager, sealedCustodyStartError and sealingProofActive are allowed)", id.Name),
 								})
 							}
 						}

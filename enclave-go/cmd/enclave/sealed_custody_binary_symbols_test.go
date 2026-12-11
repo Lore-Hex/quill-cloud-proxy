@@ -104,6 +104,14 @@ var offForbiddenMainSymbols = []string{
 	"main.maybeServeSealingKey",
 	"main.serveSealingKey",
 	"main.sealedCustodyManager",
+	"main.maybeServeSealingProof",
+	"main.buildSealingProof",
+	"main.sealingProofNonce",
+	"main.isSealingProofTarget",
+	"main.sealingProofActive",
+	"main.startSealingDrain",
+	"main.runSealingDrain",
+	"main.readSealingDrain",
 	"main.sealedStorageKeys",
 	"main.sealedCustodyHeldError",
 	"main.(*sealedCustodyHeldKeyring)",
@@ -129,6 +137,9 @@ var sealedCustodyGatewayBuilds = []struct {
 // manager's loop.
 var darkRequiredSymbolsOnGCP = []string{
 	"main.startSealedCustodyWithMode",
+	"main.runSealingDrain",
+	"main.readSealingDrain",
+	sealedCustodyModulePath + "/internal/custody/manager.(*Manager).PossessionAnswer",
 	sealedCustodyModulePath + "/internal/custody/manager.(*Manager).Run",
 }
 

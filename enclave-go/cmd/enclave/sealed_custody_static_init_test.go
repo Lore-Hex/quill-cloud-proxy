@@ -653,6 +653,9 @@ func TestSealedCustodyWiringSourcePinRule(t *testing.T) {
 		wantOK   bool
 		wantLine int
 	}{
+		{name: "allow/proof_counter", src: "package main\nimport \"sync/atomic\"\nvar sealingProofActive atomic.Int32\n", wantOK: true},
+		{name: "refuse/proof_counter_type", src: "package main\nvar sealingProofActive int32\n", wantLine: 2},
+		{name: "refuse/proof_counter_initializer", src: "package main\nimport \"sync/atomic\"\nvar sealingProofActive = atomic.Int32{}\n", wantLine: 3},
 		{
 			name: "allow/uninitialized_sealedCustodyManager_and_type_positions",
 			src: `package main

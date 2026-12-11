@@ -75,5 +75,6 @@ func TestSealingKeyStartupErrorSource(t *testing.T) {
 		{name: "sealedCustodyStartError", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustodyWithMode"},
 		{name: "sealedCustodyStartError", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustodyWithMode"},
 		{name: "sealedCustodyStartError", file: "cmd/enclave/sealed_custody_gcp.go", function: "startSealedCustodyWithMode"},
+		{name: "sealedCustodyStartError", file: "cmd/enclave/sealed_custody_proof.go", function: "maybeServeSealingProof"},
 	}, "sealedCustodyStartError")
 }
