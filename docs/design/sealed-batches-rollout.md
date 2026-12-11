@@ -155,12 +155,12 @@ owner's part, including these releases.
 
 | Observation | Expected |
 | --- | --- |
-| `GET /sealing-key` on every instance, checked by `tools/sealing_key_check.py monitor` | answers verify; compare the list issue time and hash, held epochs and their windows before and after each release. Every pre-release epoch remains, not just a new epoch common to all instances |
+| `GET /sealing-key` on every instance, checked by `tools/sealing_key_check.py monitor --json` | answers verify; compare each instance's full epoch ids and list issue time before and after each release (the JSON output has full ids; the text output shortens them). Each instance's list hash and epoch windows are in its verified document, not in the monitor's top-level hash, which is the hash of the list the check was given. Every pre-release epoch remains, not just a new epoch common to all instances |
 | `X-TR-Sealing-Key-State` and `X-TR-Sealing-Key-Error` on a 503 | progress through the states in "When the key is not ready" in `sealed-batches.md`. The error is start history, not a live loop-error feed; it may be absent or remain after recovery. A 200 has neither header |
 | `trustedrouter-custody/v1/requests/`, `responses/` and `locks/` in the batch bucket | requests after list acceptance, response turnover and eventual epoch convergence; occasional `locks/create.json`. Requests alone do not prove reads, deletes or imports work. Watch aging leftovers and lock churn |
 | Processor use on each instance | no sustained busy loop; low use with no progress can still mean an integration failure |
 | Public `/attestation` time and status | no serving regression. Watch latency and retryable 503 separately: a single slow custody mint can exhaust the public budget even with low processor use and a healthy sealing document |
-| Release admission, rollout and trust publication jobs; the custody-list workflow's issue, confirm and report jobs | success, with the list verified on both hosts and naming the running images. Ordinary release success alone does not prove custody admission |
+| Release admission, rollout and trust publication jobs; the custody-list workflow's `issue`, `confirm` and `report` jobs | the release jobs succeed; `issue` and `confirm` succeed and `report` is skipped (it runs only when a run is degraded or unhealthy, and then it opens an attention issue and fails: investigate it). Independently, the list verifies on both hosts and names the running images. Ordinary release success alone does not prove custody admission |
 
 A document is a cached attested snapshot, not a heartbeat. An initial 200
 may contain only `pending` epochs. An instance can open with an imported
@@ -172,7 +172,10 @@ longer to clear a flooded prefix. More than one cold-start epoch is allowed.
 **What this stage is for.** "Ways the key is lost" in `sealed-batches.md`
 lists six. Dark mode exists to meet them before a job depends on the key.
 The stage has done its work when the key has been carried across two
-releases and one rotation without help.
+real releases without help: after each, every instance holds every epoch
+that existed before it. The virtual-time fleet tests stand in only for the
+wait for the first rotation; a real rotation is still required before
+`held` (2c).
 
 **It has to stop** (back to `off`) if serving is affected in any way:
 slower attestation answers than the one extra mint the design allows, any
@@ -337,13 +340,26 @@ checks passed. The new reporting must establish these internal conditions:
 
 **It ends** when all of this is true at once: 3 days since the last image
 without this code stopped running anywhere; one release inside those days;
-the counts as above; the tests of step 2 pass; the acceptance test has
-passed; and the load test has passed: a run of the batch paths of a
-`shadow` image with a stand-in provider at the rate the service is sized
-for, on every operation the counts name, managed and Pool, with the same
-conditions on the counts. The load test stands in for the days a real
-workload would need to reach every operation; the 3 days are there to see
-real traffic agree with it.
+the tests of step 2 pass; the acceptance test has passed; and:
+
+- *In production, over the 3 days:* the counts required to stay zero are
+  zero, the create ratio holds, and `side_ok` is counted on every image
+  that ran for each operation production reached.
+- *In the load test:* the counts required to stay zero are zero and
+  `side_ok` is counted for every operation of the table, managed and Pool.
+  The load test may supply the coverage of an operation that production
+  traffic did not reach in the 3 days; it never offsets a nonzero count
+  seen in production.
+
+**The load test.** It runs the batch paths of the exact image digest that
+runs in production in `shadow`, with a stand-in provider in place of the
+model providers, against the real store. Its record names the image
+digest, the sizing target and its unit (requests per minute; the figure
+itself need not be public), how long the target rate was held (at least
+an hour), the number of jobs and requests of each kind, and the forced
+cases: an instance stopped while it works on a job and its recovery after
+the stop, a rewrite under contention, and finishing. It passes on the
+same count conditions as the table above.
 
 A count required to stay zero restarts the 3 days if it is nonzero, once
 its cause is fixed. The days are there to see the fix hold.
@@ -364,6 +380,10 @@ its data keys.
 **Before**, all of it (`sealed-batches.md`, "Shadow"):
 
 - 2b has ended, and no image older than image 1 runs anywhere.
+- One real rotation of the epoch has happened in production: the monitor's
+  per-instance epochs (`monitor --json`, full ids) from before and after it
+  show every instance holding the epoch that existed before and the new
+  one. This does not have to fall inside 2b's 3 days.
 - The deploy gate of 1c blocks.
 - The custody-list admission check of 1b blocks before the first
   replacement action, through rollbacks and recoveries too.
