@@ -5,9 +5,9 @@ name: Publish custody list (gcp)
 #
 #   https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main
 #
-# The release workflow (deploy-enclave-gcp.yml) and the GCP trust signer
-# (publish-trust-gcp.yml) do not run, wait for or read anything of the custody
-# list, and `main` receives no custody commits. When phase one (180 seconds on
+# The release workflow reads the served list with a bounded report-only wait;
+# it never issues or signs a list. The GCP trust signer (publish-trust-gcp.yml)
+# does not read it, and `main` receives no custody commits. When phase one (180 seconds on
 # Python's monotonic clock) ends without both trust hosts serving the new list,
 # `confirm` starts one ordinary run of publish-trust-page.yml. It does not rely
 # on the mirror publisher following that run: in phase two, once the first host

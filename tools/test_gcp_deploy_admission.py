@@ -20,6 +20,8 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
 COORDINATOR_PIN = REPO_ROOT / "tools" / "cloud-rollout-source.json"
@@ -70,11 +72,36 @@ def _setting(job: str, pattern: str) -> int:
 
 class GcpDeployAdmissionTests(unittest.TestCase):
 
+    def test_all_custody_steps_precede_reservation(self) -> None:
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["admit-cloud"]["steps"]
+        reservation = next(i for i, s in enumerate(steps)
+                           if s.get("name") == "Reserve GCP across both repositories")
+        checks = [i for i, s in enumerate(steps)
+                  if "before reserving or draining GCP" in s.get("name", "")]
+        names = [s.get("name") for s in steps]
+        reporting_names = (
+            "Install custody list verifier before rollout",
+            "Retry custody list verifier before rollout",
+            "Report custody and wait for both custody lists before rollout",
+            "Save public observation evidence",
+        )
+        self.assertEqual(len(checks), 2)
+        for name in reporting_names:
+            self.assertEqual(names.count(name), 1)
+            self.assertLess(max(checks), names.index(name))
+            self.assertLess(names.index(name), reservation)
+        install = names.index(reporting_names[0])
+        self.assertEqual(steps[install + 1], {
+            "if": "steps.cosign-install.outcome == 'failure'", "run": "sleep 30"})
+        self.assertEqual(names.index(reporting_names[1]), install + 2)
+        self.assertEqual(names.index(reporting_names[-1]), reservation - 1)
+        self.assertEqual(reservation, len(steps) - 1)
+
 
     def test_the_admission_wait_is_the_pinned_coordinators_cap(self) -> None:
         job = _admit_cloud_job()
         wait = _setting(job, r'TR_DEPLOY_WAIT_SECONDS: "(\d+)"')
-        timeout_minutes = _setting(job, r"timeout-minutes: (\d+)")
+        timeout_minutes = _setting(job, r"\n    timeout-minutes: (\d+)")
         ttl = _setting(job, r'TR_DEPLOY_MUTEX_TTL_SECONDS: "(\d+)"')
         assert wait == PINNED_COORDINATOR_CAP_SECONDS
         assert timeout_minutes * 60 > wait
@@ -95,12 +122,23 @@ class GcpDeployAdmissionTests(unittest.TestCase):
         """
         job = _admit_cloud_job()
         wait = _setting(job, r'TR_DEPLOY_WAIT_SECONDS: "(\d+)"')
-        timeout_minutes = _setting(job, r"timeout-minutes: (\d+)")
+        timeout_minutes = _setting(job, r"\n    timeout-minutes: (\d+)")
         # Before the wait starts, the bootstrap fetches the coordinator, and the
         # coordinator checks the journal bucket with one command.
         bootstrap_fetch = _setting(BOOTSTRAP.read_text(), r"timeout=(\d+)")
-        before_the_wait = RUNNER_SETUP_SECONDS + bootstrap_fetch + PINNED_JOURNAL_COMMAND_SECONDS
+        # TLS reads two policies at 30 seconds each; the proxy preflight's
+        # total deadline is 40 seconds. Neither is part of runner setup.
+        preflights = 2 * 30 + 40
+        before_the_wait = RUNNER_SETUP_SECONDS + preflights + bootstrap_fetch + PINNED_JOURNAL_COMMAND_SECONDS
         assert PINNED_ADMISSION_ATTEMPT_SECONDS == 685
+        # Custody setup (an install, its pause and its retry) and the bounded
+        # list wait and evidence upload run before reservation. The pause has no
+        # timeout of its own (tools/test_check_trust_signatures.py pins its shape).
+        custody_steps = sum(int(n) for n in re.findall(r"\n        timeout-minutes: (\d+)", job)) * 60
+        assert custody_steps == 10 * 60
+        pause = _setting(job, r"\n        run: sleep (\d+)\n")
+        assert pause == 30
+        before_the_wait += custody_steps + pause
         assert timeout_minutes * 60 >= before_the_wait + wait + PINNED_ADMISSION_ATTEMPT_SECONDS
         assert timeout_minutes <= GITHUB_DEFAULT_JOB_TIMEOUT_MINUTES
 
