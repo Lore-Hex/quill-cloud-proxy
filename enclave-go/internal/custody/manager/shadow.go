@@ -134,7 +134,8 @@ func (r *ShadowReports) publishMark(ctx context.Context, mark int64) {
 // boot's batch work and report whether all of it joined; only after it has
 // does Close set closed (setClosed), take the closed sample, sign it and
 // write it once, as the boot's one closed object. While stop waits, the
-// store prepares that write (Prepare), within one write's limit. When stop
+// store prepares that write (Prepare), within one write's limit; a panic in
+// the preparation is logged and the write goes on without it. When stop
 // does not join before ctx's deadline less one write, closed stays at no and
 // nothing is written: the collector then finds the end of the boot
 // unreported. Close reports whether the closed object was written.
@@ -149,6 +150,13 @@ func (r *ShadowReports) Close(ctx context.Context, stop func(context.Context) bo
 	prepared := make(chan struct{})
 	go func() {
 		defer close(prepared)
+		// A panic in the preparation loses only the preparation: the write
+		// fetches its own credential.
+		defer func() {
+			if recover() != nil {
+				r.manager.logf("custody.shadow_report kind=closed outcome=prepare_panic")
+			}
+		}()
 		_ = r.store.Prepare(prepareCtx)
 	}()
 	defer func() {

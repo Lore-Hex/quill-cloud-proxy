@@ -677,6 +677,32 @@ func TestShadowReportsClosePreparesWhileTheWorkJoins(t *testing.T) {
 	})
 }
 
+// A panic in the preparation of the closed write ends only the preparation,
+// with one fixed log line: the batch work joins, closed is set and the
+// closed object is written all the same.
+func TestShadowReportsClosePreparationPanicIsRecovered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := shadowNode(t, nil)
+		defer n.stop()
+		time.Sleep(10 * time.Minute)
+		facts := &closingFacts{word: 0x00000001}
+		bucket := newShadowBucket()
+		bucket.prepare = func(context.Context) error { panic("a defect in the preparation") }
+		reports := n.mgr.ReportShadowFacts(facts.load, bucket)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+		defer cancel()
+		if !reports.Close(ctx, func(context.Context) bool { return true }, facts.setClosed) {
+			t.Fatal("the closed snapshot was not written")
+		}
+		if writes := bucket.all(); len(writes) != 1 || facts.word&(1<<25) == 0 {
+			t.Fatalf("writes %v, facts %08x", writes, facts.word)
+		}
+		if n.logs.countPrefix("custody.shadow_report kind=closed outcome=prepare_panic") != 1 {
+			t.Fatalf("logs %v", n.logs.snapshot())
+		}
+	})
+}
+
 // The reporting log lines are fixed text: a kind and an outcome.
 func TestShadowReportLogLines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
