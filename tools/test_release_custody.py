@@ -455,7 +455,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("custody-report", job.get("needs", []))
             self.assertNotIn("needs.custody-report", json.dumps(job))
         self.assertLessEqual(report["timeout-minutes"], 360)
-        self.assertLessEqual(sum(s["timeout-minutes"] for s in report["steps"]), report["timeout-minutes"])
+        pauses = [s for s in report["steps"] if s.get("run", "").startswith("sleep ")]
+        self.assertTrue(all("timeout-minutes" in s for s in report["steps"] if s not in pauses))
+        budget = sum(s.get("timeout-minutes", 0) for s in report["steps"]) * 60
+        budget += sum(int(s["run"].split()[1]) for s in pauses)
+        self.assertLessEqual(budget, report["timeout-minutes"] * 60)
         step = report["steps"][-1]
         self.assertLess(release.FOLLOW_SECONDS, step["timeout-minutes"] * 60)
         self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}",
@@ -468,6 +472,12 @@ class WorkflowTests(unittest.TestCase):
             installer = next(s for s in jobs[job]["steps"] if s.get("name", "").startswith("Install custody list verifier"))
             self.assertIs(installer["continue-on-error"], True)
             self.assertEqual(installer["timeout-minutes"], 1)
+            # The retry of a failed install has no continue-on-error, so a second
+            # failure fails the job, before the reservation in admit-cloud.
+            retry = [s for s in jobs[job]["steps"] if s.get("if") == "steps.cosign-install.outcome == 'failure'" and "uses" in s]
+            self.assertEqual(len(retry), 1)
+            self.assertNotIn("continue-on-error", retry[0])
+            self.assertEqual(retry[0]["uses"], installer["uses"])
         wave = (ROOT / "tools/roll-secondary-wave.sh").read_text()
         self.assertIn('tools/roll-secondary-region.sh "${args[@]}"', wave)
 

@@ -209,7 +209,7 @@ jobs:
         timeout-minutes: 5
         run: >-
           uv run --no-project --python 3.12
-          --with 'PyYAML==6.0.3' --with 'cryptography==50.0.2'
+          --with 'PyYAML==6.0.3'
           python3 -m unittest tools.test_release_custody
       - run: go test -tags 'cloud_gcp,llm_multi' ./...
 
@@ -686,8 +686,8 @@ jobs:
     # under 7. A job that ended inside the attempt could be killed with the
     # journal write in flight, leaving a lease that no job holds or releases.
     # parent/tests/test_gcp_deploy_admission.py recomputes the sum.
-    # Seven more minutes before the lease wait cover custody setup and reporting.
-    timeout-minutes: 267
+    # Nine more minutes before the lease wait cover custody setup and reporting.
+    timeout-minutes: 269
     env:
       # Stage 1b reports only. Change this one literal before stage 2c.
       CUSTODY_LIST_BLOCKING: "false"
@@ -712,9 +712,20 @@ jobs:
       # Check custody before taking the reservation. The shared deploy
       # concurrency group keeps gateway releases from changing fleet images
       # while this run waits for the lease; list freshness can still change.
+      # Installed as the release's other cosign installs are: a failed first
+      # install is retried once after a pause, and a second failure fails the
+      # job (tools/test_check_trust_signatures.py checks this).
       - name: Install custody list verifier before rollout
+        id: cosign-install
         timeout-minutes: 1
         continue-on-error: true
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        timeout-minutes: 1
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           cosign-release: v2.6.5
@@ -1375,17 +1386,23 @@ jobs:
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         timeout-minutes: 3
-      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
-        timeout-minutes: 2
+      # Installed as the release's other cosign installs are: a failed first
+      # install is retried once after a pause, and a second failure fails the
+      # job (tools/test_check_trust_signatures.py checks this).
       - name: Install custody list verifier for regional reports
+        id: cosign-install
         timeout-minutes: 1
         continue-on-error: true
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           cosign-release: v2.6.5
-      - name: Prepare report interpreter
-        timeout-minutes: 2
-        run: uv run --no-project --python 3.12 --with 'cryptography==50.0.2' python3 -c 'import cryptography'
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        timeout-minutes: 1
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
       - name: Follow rollout custody boundaries
         timeout-minutes: 346
         env:
@@ -1394,7 +1411,6 @@ jobs:
           RELEASE_RUN_ID: ${{ github.run_id }}
         run: |
           printf '%s' "$GH_TOKEN" | timeout -s 9 20710s \
-            uv run --offline --no-project --python 3.12 --with 'cryptography==50.0.2' \
             python3 tools/release_custody.py follow \
             --repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin 2>/dev/null ||
             echo '::warning::Custody boundary reporting did not complete.'

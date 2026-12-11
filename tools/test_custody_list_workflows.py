@@ -49,7 +49,7 @@ RELEASE_CUSTODY_LINES = (
     '- "tools/test_release_custody.py"',
     '- name: Test release custody observations (offline)',
     'python3 -m unittest tools.test_release_custody',
-    '# Seven more minutes before the lease wait cover custody setup and reporting.',
+    '# Nine more minutes before the lease wait cover custody setup and reporting.',
     'CUSTODY_LIST_BLOCKING: "false"',
     '# Check custody before taking the reservation. The shared deploy',
     '- name: Install custody list verifier before rollout',

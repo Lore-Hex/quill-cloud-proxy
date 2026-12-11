@@ -115,10 +115,14 @@ class GcpDeployAdmissionTests(unittest.TestCase):
         bootstrap_fetch = _setting(BOOTSTRAP.read_text(), r"timeout=(\d+)")
         before_the_wait = RUNNER_SETUP_SECONDS + bootstrap_fetch + PINNED_JOURNAL_COMMAND_SECONDS
         assert PINNED_ADMISSION_ATTEMPT_SECONDS == 685
-        # Custody setup and its bounded list wait run before reservation.
+        # Custody setup (an install, its pause and its retry) and the bounded
+        # list wait run before reservation. The pause step has no timeout of
+        # its own (tools/test_check_trust_signatures.py pins its shape).
         custody_steps = sum(int(n) for n in re.findall(r"\n        timeout-minutes: (\d+)", job)) * 60
-        assert custody_steps == 7 * 60
-        before_the_wait += custody_steps
+        assert custody_steps == 8 * 60
+        pause = _setting(job, r"\n        run: sleep (\d+)\n")
+        assert pause == 30
+        before_the_wait += custody_steps + pause
         assert timeout_minutes * 60 >= before_the_wait + wait + PINNED_ADMISSION_ATTEMPT_SECONDS
         assert timeout_minutes <= GITHUB_DEFAULT_JOB_TIMEOUT_MINUTES
 
