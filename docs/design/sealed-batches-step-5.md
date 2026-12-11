@@ -568,7 +568,7 @@ switch of this design.
 ## Open points
 
 To settle against the code of the day before this step is built. None
-of 1 to 6 changes the formats above; 7 and 8 are rules of Appendix D that
+of 1 to 6 changes the formats above; 7 to 9 are rules of Appendix D that
 are not decided yet.
 
 1. **Idempotent submits.** Which video providers accept an idempotency
@@ -600,6 +600,11 @@ are not decided yet.
    of a media item as returned" no limit. Step 3's answer as returned has
    the stored answer's 256 MiB; whether a media answer's is the same is
    not decided.
+9. **The limit of the body of `400 batch_commit_rejected`.** The body has
+   the shape of step 3's `400 sealed_request_rejected`,
+   `{"error":{"code":"batch_commit_rejected","detail":{..}}}`, and no
+   limit. By step 3's arithmetic it would be 16,436 bytes: the detail's
+   16 KiB and the 52 bytes around it. Not decided.
 
 ---
 
