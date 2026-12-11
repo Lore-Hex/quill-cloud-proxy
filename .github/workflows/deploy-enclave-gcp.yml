@@ -81,6 +81,7 @@ on:
       - "tools/superseded_rollout.py"
       - "tools/sealing_key_check.py"
       - "tools/release_custody.py"
+      - "tools/release_possession.py"
       - "tools/test_release_custody.py"
       - ".github/workflows/deploy-enclave-gcp.yml"
       - ".github/workflows/qualify-release-oci.yml"
@@ -1424,11 +1425,23 @@ jobs:
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_RUN_ID: ${{ github.run_id }}
         run: |
-          printf '%s' "$GH_TOKEN" | timeout -s 9 20860s \
-            python3 tools/release_custody.py follow \
-            --repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin \
-            --evidence-dir "${{ runner.temp }}/release-evidence" 2>/dev/null ||
-            echo '::warning::Custody boundary reporting did not complete.'
+          # Without the proof checker's runtime the boundaries are still
+          # reported, by the runner's own Python and with no gates.
+          if timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${{ runner.temp }}/proof-verifier"; then
+            printf '%s' "$GH_TOKEN" | timeout -s 9 20680s \
+              "${{ runner.temp }}/proof-verifier/bin/python" tools/release_custody.py follow \
+              --repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin \
+              --possession --summary "$GITHUB_STEP_SUMMARY" \
+              --evidence-dir "${{ runner.temp }}/release-evidence" 2>/dev/null ||
+              echo '::warning::Custody boundary reporting did not complete.'
+          else
+            echo '::warning::Proof verifier setup did not complete; custody boundaries are reported without possession gates.'
+            printf '%s' "$GH_TOKEN" | timeout -s 9 20680s \
+              python3 tools/release_custody.py follow \
+              --repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin \
+              --evidence-dir "${{ runner.temp }}/release-evidence" 2>/dev/null ||
+              echo '::warning::Custody boundary reporting did not complete.'
+          fi
       - name: Save public observation evidence
         if: always()
         continue-on-error: true
@@ -1494,6 +1507,77 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-evidence-final-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Stage 1c, piece 2 reports only. Once the rollout and its observer have
+  # both stopped: name what the observer missed, then report every VM that
+  # carries a sealing drain and clear those whose replacement is over. A job
+  # of its own, so the final report above never waits for the observer. Its
+  # step limits are all it adds to the release's hold of the concurrency
+  # group; tools/test_release_possession.py pins them.
+  possession-final:
+    needs: [rollout, custody-report]
+    if: ${{ always() && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.custody-report.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 9
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        timeout-minutes: 1
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        timeout-minutes: 1
+      - name: Read the observer's possession evidence
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-evidence-boundaries-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/possession-evidence
+      - name: Audit possession gates after the rollout
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_RUN_ID: ${{ github.run_id }}
+        run: |
+          printf '%s' "$GH_TOKEN" | timeout -s 9 50s python3 tools/release_custody.py gate-audit \
+            --repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin \
+            --summary "$GITHUB_STEP_SUMMARY" --prior-evidence-dir "${{ runner.temp }}/possession-evidence" \
+            --evidence-dir "${{ runner.temp }}/release-evidence" 2>/dev/null ||
+            echo '::warning::Possession gate audit did not complete; unaudited results are void.'
+      - name: Report and clear sealing drains after the rollout and its observer stop
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          timeout -s 9 110s python3 tools/release_custody.py drain-cleanup \
+            --run-id "${{ github.run_id }}" --summary "$GITHUB_STEP_SUMMARY" \
+            --prior-evidence-dir "${{ runner.temp }}/possession-evidence" \
+            --evidence-dir "${{ runner.temp }}/release-evidence" 2>/dev/null ||
+            echo '::warning::Sealing drain cleanup did not complete; inspect gateway sealing drains.'
+      - name: Save public possession evidence
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-evidence-possession-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-evidence/*.json
           if-no-files-found: warn
           retention-days: 14
