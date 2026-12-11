@@ -11,7 +11,7 @@
 #   - Larger PCR0/image_digest surface
 #   - Both providers' egress targets must be in the firewall
 
-# Single Go 1.26.11 builder. Earlier we kept the main enclave on Go 1.24
+# Single Go 1.26.12 builder. Earlier we kept the main enclave on Go 1.24
 # because deploy 25592563258 (which linked the tinfoil verifier directly
 # into the main binary AND bumped Go to 1.25) trashed the enclave's
 # vsock+TLS request loop within minutes of rollout. Two variables
@@ -31,7 +31,7 @@
 # that cleanly isolates Go 1.25 stdlib as the actual culprit.
 
 # Build only the MIT client from pinned source, with our bounded control-plane patch.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS privatemode
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS privatemode
 ARG TARGETARCH=amd64
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}
 WORKDIR /src
@@ -45,7 +45,7 @@ WORKDIR /src
 COPY maple-transport ./
 RUN sh build.sh
 
-FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS builder
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \

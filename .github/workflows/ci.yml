@@ -110,7 +110,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           version: "0.13.4"
@@ -180,7 +180,7 @@ jobs:
         id: sidecar-go
         if: ${{ !cancelled() && steps.host-checkout.outcome == 'success' }}
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: enclave-go/sidecar/go.sum
       - name: Build, vet, race-test and scan AWS attestation sidecar
         if: &sidecar-ready ${{ !cancelled() && steps.sidecar-go.outcome == 'success' }}
