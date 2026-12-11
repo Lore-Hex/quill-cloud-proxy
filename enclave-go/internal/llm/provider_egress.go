@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"net"
 	"net/http"
 	"net/url"
@@ -172,6 +173,9 @@ func (t *providerEgressTransport) RoundTrip(req *http.Request) (*http.Response, 
 		}
 		return nil, errProviderEgress
 	}
+	if err := sendcheck.Check(req.Context()); err != nil {
+		return nil, err
+	}
 	return t.base.RoundTrip(req)
 }
 
@@ -200,6 +204,9 @@ func (t *pinnedProviderEgressTransport) RoundTrip(req *http.Request) (*http.Resp
 			_ = req.Body.Close()
 		}
 		return nil, errProviderEgress
+	}
+	if err := sendcheck.Check(req.Context()); err != nil {
+		return nil, err
 	}
 	return t.base.RoundTrip(req)
 }

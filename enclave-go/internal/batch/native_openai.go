@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"io"
 	"mime/multipart"
 	"net"
@@ -390,7 +391,7 @@ func (p *OpenAIFileBatchProvider) uploadInput(
 	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	req.Header.Set("Content-Type", contentType)
-	resp, err := p.httpc.Do(req)
+	resp, err := sendcheck.Do(p.httpc, req)
 	// A provider may reject the upload before consuming the whole request.
 	// Closing the read side unblocks the streaming encoder in that case.
 	_ = reader.Close()
@@ -470,7 +471,7 @@ func (p *OpenAIFileBatchProvider) doJSON(
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 	}
-	resp, err := p.httpc.Do(req)
+	resp, err := sendcheck.Do(p.httpc, req)
 	if err != nil {
 		return &nativeProviderTransportError{provider: p.name, operation: requestPath}
 	}
@@ -508,7 +509,7 @@ func (p *OpenAIFileBatchProvider) streamResultFile(
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	resp, err := p.httpc.Do(req)
+	resp, err := sendcheck.Do(p.httpc, req)
 	if err != nil {
 		return &nativeProviderTransportError{provider: p.name, operation: "result"}
 	}

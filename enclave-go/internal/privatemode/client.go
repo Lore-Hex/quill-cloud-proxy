@@ -17,6 +17,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const (
@@ -102,6 +104,9 @@ func (t restrictedTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		!((r.Method == http.MethodPost && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/embeddings" || r.URL.Path == "/v1/audio/transcriptions")) ||
 			(r.Method == http.MethodGet && r.URL.Path == "/readyz")) {
 		return nil, errors.New("privatemode: request outside encrypted inference interface")
+	}
+	if err := sendcheck.Check(r.Context()); err != nil {
+		return nil, err
 	}
 	return t.base.RoundTrip(r)
 }

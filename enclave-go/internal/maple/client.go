@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const (
@@ -182,6 +184,11 @@ func start(ctx context.Context, key, scope string, body []byte, launch processSt
 		return 0, nil, ErrCapacityExhausted
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	if err := sendcheck.Check(ctx); err != nil {
+		cancel()
+		slots <- uid
+		return 0, nil, err
+	}
 	p, err := launch(ctx, input, uid)
 	if err != nil {
 		cancel()

@@ -151,6 +151,7 @@ type auctionJobGrant struct {
 }
 
 type auctionJob struct {
+	storage *storageOperation
 	Batch
 	OwnerLookupHash string `json:"owner_lookup_hash"`
 	InputObject     string `json:"input_object"`
@@ -583,7 +584,8 @@ func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID s
 			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "read_failed")
 			return
 		}
-		decoded, err := decodeAuctionJob(stored.Data)
+		decoded, err := s.loadAuctionJob(abandonCtx, stored, "")
+		abandonCtx = storageContext(abandonCtx, decoded.storage)
 		if err != nil {
 			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "decode_failed")
 			return
@@ -593,7 +595,7 @@ func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID s
 			if decoded.LeaseOwner != "" || decoded.LeaseUntil > now.Unix() {
 				return
 			}
-			_, err := s.store.Put(abandonCtx, name, stored.Data, PutCondition{Generation: stored.Generation})
+			_, err := s.putObject(abandonCtx, name, stored.Data, PutCondition{Generation: stored.Generation})
 			if err == nil {
 				return
 			}
@@ -634,7 +636,7 @@ func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID s
 			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "encode_failed")
 			return
 		}
-		updated, err := s.store.Put(abandonCtx, name, encoded, PutCondition{Generation: stored.Generation})
+		updated, err := s.putObject(abandonCtx, name, encoded, PutCondition{Generation: stored.Generation})
 		if errors.Is(err, ErrPrecondition) {
 			return
 		}
@@ -683,7 +685,7 @@ func (s *Service) removeAuctionObjects(ctx context.Context, objects ...StoredObj
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auctionCleanupTimeout)
 	defer cancel()
 	for _, object := range objects {
-		_ = s.store.Delete(cleanupCtx, object.Name, object.Generation)
+		_ = s.deleteObject(cleanupCtx, object.Name, object.Generation)
 	}
 }
 
@@ -720,7 +722,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "encryption_unavailable")
 		return nil, internalAPIError("batch storage encryption unavailable")
 	}
-	inputObject, err := s.store.Put(ctx, aj.InputObject, encrypted, PutCondition{Generation: 0})
+	inputObject, err := s.putObject(ctx, aj.InputObject, encrypted, PutCondition{Generation: 0})
 	if err != nil {
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "storage_unavailable")
 		return nil, internalAPIError("batch storage unavailable")
@@ -732,7 +734,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "encode_job")
 		return nil, internalAPIError("could not encode batch")
 	}
-	activeObject, err := s.store.Put(ctx, auctionActiveJobName(id), jobData, PutCondition{Generation: 0})
+	activeObject, err := s.putObject(ctx, auctionActiveJobName(id), jobData, PutCondition{Generation: 0})
 	if err != nil {
 		s.removeAuctionObjects(ctx, inputObject)
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "storage_unavailable")
@@ -823,7 +825,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		if err != nil {
 			return unknownOutcome("encode_registered")
 		}
-		registeredObj, err := s.store.Put(ctx, activeObject.Name, updatedData, PutCondition{Generation: activeObject.Generation})
+		registeredObj, err := s.putObject(ctx, activeObject.Name, updatedData, PutCondition{Generation: activeObject.Generation})
 		confirmedAJ := aj
 		if err != nil {
 			// The write may have landed with its answer lost, and a job
@@ -875,7 +877,7 @@ func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []by
 			return StoredObject{}, waitErr
 		}
 		tryCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
-		stored, err = s.store.Put(tryCtx, name, data, condition)
+		stored, err = s.putObject(tryCtx, name, data, condition)
 		cancel()
 		if err == nil || errors.Is(err, ErrPrecondition) {
 			return stored, err
@@ -914,7 +916,7 @@ func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, aj au
 		if err != nil {
 			continue
 		}
-		decoded, err := decodeAuctionJob(stored.Data)
+		decoded, err := s.loadAuctionJob(ctx, stored, "")
 		if err == nil && auctionStateIsRegistered(decoded.State) {
 			return stored, decoded, true
 		}
@@ -1110,6 +1112,9 @@ func classifyAuctionRegisterError(err error) (*APIError, bool) {
 }
 
 func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*PreparedBatch, *APIError) {
+	if err := s.readMarker(ctx, id, trustedrouter.LookupHash(bearer)); err != nil {
+		return nil, storageAPIError(err)
+	}
 	stored, err := s.store.Get(ctx, auctionActiveJobName(id))
 	if errors.Is(err, ErrNotFound) {
 		stored, err = s.store.Get(ctx, auctionTerminalJobName(id))
@@ -1120,14 +1125,15 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 	if err != nil {
 		return nil, internalAPIError("batch storage unavailable")
 	}
-	aj, err := decodeAuctionJob(stored.Data)
+	aj, err := s.loadAuctionJob(ctx, stored, trustedrouter.LookupHash(bearer))
 	if err != nil {
-		return nil, internalAPIError("batch metadata unavailable")
+		return nil, storageAPIError(err)
 	}
 	if aj.OwnerLookupHash != trustedrouter.LookupHash(bearer) {
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
 	}
-	prepared := &PreparedBatch{Batch: aj.publicBatch(), service: s, batchID: id, auction: true}
+	ctx = storageContext(ctx, aj.storage)
+	prepared := &PreparedBatch{Batch: aj.publicBatch(), service: s, batchID: id, auction: true, storage: aj.storage}
 	if prepared.Batch.Status == StatusCompleted || prepared.Batch.Status == StatusExpired {
 		prepared.ResultSet = true
 		if aj.ResultsObject != "" {
@@ -1135,8 +1141,11 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 			if err != nil {
 				return nil, internalAPIError("batch results unavailable")
 			}
-			plaintext, err := s.protector.Open(ctx, id, "results", resultObject.Data)
+			plaintext, err := s.openArtifact(ctx, id, "results", resultObject.Name, resultObject.Data)
 			if err != nil {
+				if aj.storage != nil {
+					return nil, storageAPIError(err)
+				}
 				return nil, internalAPIError("batch results unavailable")
 			}
 			if err := json.Unmarshal(plaintext, &prepared.legacy); err != nil {
@@ -1172,6 +1181,9 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 			}
 			prepared.auctionRuns = runs
 		}
+	}
+	if err := storageCheck(ctx); err != nil {
+		return nil, storageAPIError(err)
 	}
 	return prepared, nil
 }

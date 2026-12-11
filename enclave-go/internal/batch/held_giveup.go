@@ -78,6 +78,7 @@ func readRecordFacts(stored []byte) heldRecordFacts {
 
 // heldGivingUp takes the steps of giving a job up.
 type heldGivingUp struct {
+	looks    *heldLooks
 	store    ObjectStore
 	judge    *heldJudge
 	releaser heldReleaser
@@ -132,6 +133,7 @@ func (g *heldGivingUp) markActive(ctx context.Context, batchID string, facts hel
 		BatchID: batchID, Epoch: facts.epoch, Owner: facts.owner,
 		Phase: format3.PhaseMarked, At: g.custody().Unix(),
 	})
+	g.remember(batchID, look)
 	return look, err
 }
 
@@ -149,6 +151,7 @@ func (g *heldGivingUp) markFinished(ctx context.Context, batchID string, epoch f
 	if err == nil && wrote {
 		g.logLost(marker, heldClosedFinished)
 	}
+	g.remember(batchID, look)
 	return look, err
 }
 
@@ -163,6 +166,7 @@ func (g *heldGivingUp) markFinished(ctx context.Context, batchID string, epoch f
 // The batch id is the one in the marker's name, which the look carries, and
 // nothing else is taken from the marker but the owner hash.
 func (g *heldGivingUp) takeUp(ctx context.Context, look heldMarkerLook) (heldMarkerLook, error) {
+	g.remember(look.marker.BatchID, look)
 	if look.state != markerMarked {
 		return look, nil
 	}
@@ -339,4 +343,10 @@ func (l *heldRetryLines) allow(batchID string) bool {
 	}
 	l.last[batchID] = now
 	return true
+}
+
+func (g *heldGivingUp) remember(batchID string, look heldMarkerLook) {
+	if g.looks != nil {
+		g.looks.remember(batchID, look)
+	}
 }
