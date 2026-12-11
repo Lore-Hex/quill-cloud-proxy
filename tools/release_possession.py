@@ -232,6 +232,17 @@ def inventory(*, strict=True):
     return Fleet(members, targets, stable, without_vm)
 
 
+def current_drain(member):
+    """The VM's drain value now, read just before a write so that a value set
+    since the inventory read is seen. Raises if the read fails, or if the name
+    now belongs to another VM."""
+    row = cloud(["instances", "describe", member.vm.name, f"--zone={member.vm.zone}"])
+    if not isinstance(row, dict) or str(row.get("id")) != member.vm.instance_id:
+        raise ValueError("instance identity")
+    items = (row.get("metadata") or {}).get("items") or []
+    return next((item.get("value", "") for item in items if item.get("key") == DRAIN), None)
+
+
 def metadata(member, value):
     if value is None:
         args = ["remove-metadata", f"--keys={DRAIN}"]
@@ -577,18 +588,28 @@ class Observer:
         # final job can name them even if a later inventory read fails.
         self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
         for key, member in selected.items():
-            if time.monotonic() + READ_SECONDS >= gate.deadline:
+            # A read of the value and a write, each bounded.
+            if time.monotonic() + 2 * READ_SECONDS >= gate.deadline:
                 break
             if member.action in ("DELETING", "RECREATING", "ABANDONING"):
                 gate.void = True
                 gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
                 continue
-            if member.drain is not None and writer(member.drain, self.owner) == "unrecognized":
+            found = member.drain
+            if found is None or writer(found, self.owner) != "unrecognized":
+                # The inventory read came first: read again just before the
+                # write, so that a value set since then is kept too.
+                try:
+                    found = current_drain(member)
+                except Exception:
+                    gate.reasons.append(dict(instance=member.vm.name, reason="drain_write_unconfirmed"))
+                    continue
+            if found is not None and writer(found, self.owner) == "unrecognized":
                 # A value no release wrote already drains the VM. It is kept
                 # as found: never overwritten here, and never cleared, as the
                 # cleanup clears only values releases wrote. The verdict still
                 # needs the signed answer to say draining.
-                gate.drain_kept[key] = member.drain
+                gate.drain_kept[key] = found
                 gate.drain_set[key] = time.time()
                 continue
             try:

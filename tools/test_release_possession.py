@@ -64,7 +64,10 @@ class GateTests(unittest.TestCase):
     def setUp(self):
         self.real_cloud = gate.cloud
         self.real_template_changes = gate.template_changes
+        self.real_current_drain = gate.current_drain
         self.enterContext(patch.object(gate, "template_changes", return_value={r: [] for r in gate.REGIONS}))
+        # The read just before a drain write finds what the inventory found.
+        self.enterContext(patch.object(gate, "current_drain", side_effect=lambda m: m.drain))
         self.output = io.StringIO()
         self.enterContext(contextlib.redirect_stdout(self.output))
         self.enterContext(patch.object(gate, "cloud", side_effect=AssertionError("unexpected cloud call")))
@@ -753,6 +756,34 @@ class GateTests(unittest.TestCase):
             obs.tick(job())
         self.assertTrue(obs.gates[0].passed)
         self.assertFalse(obs.gates[0].void)
+
+    def test_drain_value_set_after_the_inventory_read_is_kept(self):
+        # The inventory read shows no value on the VM; what the read just
+        # before the write finds decides.
+        bare = replace(self.a, drain=None)
+        identity = self.a.vm.instance_id
+
+        def described(value=None, vm=identity):
+            items = [] if value is None else [{"key": gate.DRAIN, "value": value}]
+            return {"id": vm, "metadata": {"fingerprint": "f", "items": items}}
+        unconfirmed = [dict(instance=bare.vm.name, reason="drain_write_unconfirmed")]
+        for reply, written, reasons in ((described("hold"), False, []), (described(""), False, []),
+                                        (described(), True, []), (described("release:7"), True, []),
+                                        (described("hold", vm="999"), False, unconfirmed),
+                                        (TimeoutError(), False, unconfirmed)):
+            with self.subTest(reply=reply):
+                obs = self.observer()
+                with patch.object(gate, "current_drain", self.real_current_drain), \
+                        patch.object(gate, "cloud", side_effect=[reply]) as cloud, \
+                        patch.object(gate, "metadata") as write:
+                    obs.start(release.CENTRAL_STEP, ("us-central1",), fleet(bare, self.b, self.c), 50)
+                self.assertEqual(cloud.call_args.args[0], ["instances", "describe", bare.vm.name, "--zone=us-central1-a"])
+                self.assertEqual(write.called, written)
+                current = obs.gates[0]
+                self.assertEqual(current.reasons, reasons)
+                kept = not written and not reasons
+                self.assertEqual(current.drain_kept, {bare.key: reply["metadata"]["items"][0]["value"]} if kept else {})
+                self.assertEqual(bare.key in current.drain_set, written or kept)
 
     def test_failed_template_read_keeps_a_pass_and_a_refusal_whose_end_is_read(self):
         # A recorded pass. One template read after it times out, every other
