@@ -142,11 +142,15 @@ them.
    minus 1 to be named exactly once.
 5. **The plaintext of a validation error's detail.** JSON in UTF-8 as a
    JSON parser reads it. Member names are compared exactly, after JSON's
-   escapes are read (`Index` is not `index`; `index` is). Of a member
+   escapes are read (`Index` is not `index`; `\u0069ndex` is). Of a member
    given twice, the last counts. Any other member is ignored. `index` is
-   judged by its value: a JSON number whose exact value is a whole number
-   from 0 to `count` minus 1 (`1.0`, `1e0` and `10e-1` are 1; `1.5` is not
-   whole; `true` and `"1"` are not numbers). `rule` is 1 to 64 of `a`-`z`,
+   judged by its IEEE 754 binary64 value, the value every SDK's JSON parser
+   gives: a JSON number whose binary64 value is a whole number from 0 to
+   `count` minus 1 is accepted (`1.0`, `1e0`, `10e-1` and
+   `1.0000000000000001` are 1; `1e-400` is 0); a number whose binary64 value
+   is not whole (`1.5`, `0.9999999999999999`), is outside the range, or
+   overflows to infinity (`1e400`) is refused; `true` and `"1"` are not
+   numbers. `rule` is 1 to 64 of `a`-`z`,
    `0`-`9` and `_`. `message` is a string of at most 4096 bytes in UTF-8. A
    plaintext over 8 KiB is refused. `detail_plaintexts` has a case for each
    of these.

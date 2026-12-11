@@ -36,7 +36,6 @@ import argparse
 import base64
 import binascii
 from dataclasses import dataclass
-import decimal
 import hashlib
 import hmac
 import json
@@ -1792,15 +1791,23 @@ def encode_detail_plaintext(index: int, rule: str, message: str) -> bytes:
         message = message[:-1]
 
 
-def _whole_number(value: Any) -> int | decimal.Decimal | None:
-    """A JSON number whose value is a whole number (an int, or a Decimal read from a
-    number with a fraction or an exponent); None for anything else. The value is the
-    number's exact decimal value: 1.0, 1e0 and 10e-1 are 1, 1.5 is not whole."""
+def _whole_number(value: Any) -> int | None:
+    """What a JSON number stands for as an index: its IEEE 754 binary64 value, the value
+    every SDK's JSON parser gives, when that is a whole number. 1.0, 1e0, 10e-1 and
+    1.0000000000000001 are 1, 1e-400 is 0; None for a value that is not whole (1.5,
+    0.9999999999999999), that overflows to infinity (1e400), or that is not a number."""
     if type(value) is int:
-        return value
-    if isinstance(value, decimal.Decimal) and value.is_finite() and value == value.to_integral_value():
-        return value
-    return None
+        try:
+            binary64 = float(value)
+        except OverflowError:
+            return None
+    elif type(value) is float:
+        binary64 = value
+    else:
+        return None
+    if not binary64.is_integer():
+        return None
+    return int(binary64)
 
 
 def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
@@ -1809,29 +1816,27 @@ def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
 
     Member names are compared exactly (after JSON's escapes are read); of a member
     given twice, the last counts; any other member is ignored. `index` is a number
-    whose value is a whole number from 0 to count - 1; `rule` is 1 to 64 of the
-    characters a-z, 0-9 and _; `message` is a string of at most 4096 bytes in UTF-8.
+    whose binary64 value is a whole number from 0 to count - 1; `rule` is 1 to 64 of
+    the characters a-z, 0-9 and _; `message` is a string of at most 4096 bytes in UTF-8.
     A detail that lacks one of the three or has one of another type is refused.
     """
     raw = _require_bytes(raw, "detail plaintext")
     if len(raw) > MAX_DETAIL_PLAINTEXT_BYTES:
         raise FormatError("too_large", "detail plaintext")
     try:
-        value = json.loads(raw.decode("utf-8"), parse_float=decimal.Decimal, parse_constant=_refuse_constant)
+        value = json.loads(raw.decode("utf-8"), parse_constant=_refuse_constant)
     except FormatError:
         raise
-    except (ValueError, RecursionError, decimal.DecimalException):
+    except (ValueError, RecursionError):
         raise FormatError("not_json", "detail plaintext") from None
     if not isinstance(value, dict):
         raise FormatError("invalid_value", "detail plaintext must be an object")
     for name in ("index", "rule", "message"):
         if name not in value:
             raise FormatError("invalid_fields", f"detail plaintext lacks {name}")
-    whole, rule, message = _whole_number(value["index"]), value["rule"], value["message"]
-    # The range first: a whole number with a large exponent is compared, never expanded.
-    if whole is None or not 0 <= whole < count:
+    index, rule, message = _whole_number(value["index"]), value["rule"], value["message"]
+    if index is None or not 0 <= index < count:
         raise FormatError("invalid_value", "detail index")
-    index = int(whole)
     if not isinstance(rule, str) or _RULE_RE.fullmatch(rule) is None:
         raise FormatError("invalid_value", "detail rule")
     if not isinstance(message, str):
@@ -3208,9 +3213,17 @@ def _detail_plaintext_cases() -> list[dict]:
         ("index_with_an_exponent", b'{"index":1e0,"rule":"x","message":"m"}'),
         ("index_with_a_fraction_and_an_exponent", b'{"index":10e-1,"rule":"x","message":"m"}'),
         ("index_negative_zero", b'{"index":-0,"rule":"x","message":"m"}'),
+        # The index is the number's binary64 value: at the boundary of a whole number,
+        # what the value rounds to decides.
+        ("index_whose_binary64_value_is_whole", b'{"index":1.0000000000000001,"rule":"x","message":"m"}'),
+        ("index_rounding_up_to_a_whole_number", b'{"index":0.99999999999999999,"rule":"x","message":"m"}'),
+        ("index_just_below_a_whole_number", b'{"index":0.9999999999999999,"rule":"x","message":"m"}'),
+        ("index_underflowing_to_zero", b'{"index":1e-400,"rule":"x","message":"m"}'),
         ("index_not_whole", b'{"index":1.5,"rule":"x","message":"m"}'),
         ("index_beyond_count", b'{"index":3,"rule":"x","message":"m"}'),
-        ("index_beyond_count_by_its_exponent", b'{"index":1e400,"rule":"x","message":"m"}'),
+        ("index_beyond_count_by_its_exponent", b'{"index":1e2,"rule":"x","message":"m"}'),
+        ("index_overflowing_to_infinity", b'{"index":1e400,"rule":"x","message":"m"}'),
+        ("index_integer_overflowing_to_infinity", b'{"index":1' + b"0" * 400 + b',"rule":"x","message":"m"}'),
         ("index_negative", b'{"index":-1,"rule":"x","message":"m"}'),
         ("index_a_string", b'{"index":"1","rule":"x","message":"m"}'),
         ("index_true", b'{"index":true,"rule":"x","message":"m"}'),
@@ -3244,8 +3257,9 @@ def _detail_plaintext_cases() -> list[dict]:
     shown = {entry["variant"] for entry in out if entry["expect"]["shown"]}
     if shown != {"valid", "members_in_another_order", "white_space", "message_not_ascii", "index_with_a_fraction",
                  "index_with_an_exponent", "index_with_a_fraction_and_an_exponent", "index_negative_zero",
-                 "member_given_twice_the_last_counts", "name_with_an_escape", "other_members_ignored",
-                 "rule_of_64_characters", "message_of_4096_bytes"}:
+                 "index_whose_binary64_value_is_whole", "index_rounding_up_to_a_whole_number",
+                 "index_underflowing_to_zero", "member_given_twice_the_last_counts", "name_with_an_escape",
+                 "other_members_ignored", "rule_of_64_characters", "message_of_4096_bytes"}:
         raise AssertionError(f"detail plaintexts shown: {sorted(shown)}")
     return out
 

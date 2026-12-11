@@ -1935,6 +1935,47 @@
    }
   },
   {
+   "variant": "index_whose_binary64_value_is_whole",
+   "count": 3,
+   "plaintext_b64": "eyJpbmRleCI6MS4wMDAwMDAwMDAwMDAwMDAxLCJydWxlIjoieCIsIm1lc3NhZ2UiOiJtIn0=",
+   "expect": {
+    "shown": true,
+    "index": 1,
+    "rule": "x",
+    "message": "m"
+   }
+  },
+  {
+   "variant": "index_rounding_up_to_a_whole_number",
+   "count": 3,
+   "plaintext_b64": "eyJpbmRleCI6MC45OTk5OTk5OTk5OTk5OTk5OSwicnVsZSI6IngiLCJtZXNzYWdlIjoibSJ9",
+   "expect": {
+    "shown": true,
+    "index": 1,
+    "rule": "x",
+    "message": "m"
+   }
+  },
+  {
+   "variant": "index_just_below_a_whole_number",
+   "count": 3,
+   "plaintext_b64": "eyJpbmRleCI6MC45OTk5OTk5OTk5OTk5OTk5LCJydWxlIjoieCIsIm1lc3NhZ2UiOiJtIn0=",
+   "expect": {
+    "shown": false
+   }
+  },
+  {
+   "variant": "index_underflowing_to_zero",
+   "count": 3,
+   "plaintext_b64": "eyJpbmRleCI6MWUtNDAwLCJydWxlIjoieCIsIm1lc3NhZ2UiOiJtIn0=",
+   "expect": {
+    "shown": true,
+    "index": 0,
+    "rule": "x",
+    "message": "m"
+   }
+  },
+  {
    "variant": "index_not_whole",
    "count": 3,
    "plaintext_b64": "eyJpbmRleCI6MS41LCJydWxlIjoieCIsIm1lc3NhZ2UiOiJtIn0=",
@@ -1953,7 +1994,23 @@
   {
    "variant": "index_beyond_count_by_its_exponent",
    "count": 3,
+   "plaintext_b64": "eyJpbmRleCI6MWUyLCJydWxlIjoieCIsIm1lc3NhZ2UiOiJtIn0=",
+   "expect": {
+    "shown": false
+   }
+  },
+  {
+   "variant": "index_overflowing_to_infinity",
+   "count": 3,
    "plaintext_b64": "eyJpbmRleCI6MWU0MDAsInJ1bGUiOiJ4IiwibWVzc2FnZSI6Im0ifQ==",
+   "expect": {
+    "shown": false
+   }
+  },
+  {
+   "variant": "index_integer_overflowing_to_infinity",
+   "count": 3,
+   "plaintext_b64": "eyJpbmRleCI6MTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAsInJ1bGUiOiJ4IiwibWVzc2FnZSI6Im0ifQ==",
    "expect": {
     "shown": false
    }

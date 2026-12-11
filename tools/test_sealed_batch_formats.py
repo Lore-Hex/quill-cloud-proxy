@@ -573,6 +573,18 @@ class JsonObjectTests(unittest.TestCase):
         self.assertFalse(by_name["name_in_another_case"]["shown"])
         self.assertTrue(by_name["index_with_an_exponent"]["shown"])
         self.assertFalse(by_name["index_not_whole"]["shown"])
+        # The index is the number's IEEE 754 binary64 value, as every JSON parser gives it.
+        self.assertEqual(by_name["index_whose_binary64_value_is_whole"]["index"], 1)
+        self.assertEqual(by_name["index_rounding_up_to_a_whole_number"]["index"], 1)
+        self.assertEqual(by_name["index_underflowing_to_zero"]["index"], 0)
+        for variant in ("index_just_below_a_whole_number", "index_overflowing_to_infinity",
+                        "index_integer_overflowing_to_infinity", "index_beyond_count_by_its_exponent"):
+            self.assertFalse(by_name[variant]["shown"], variant)
+        for variant, case in (("index_whose_binary64_value_is_whole", "1.0000000000000001"),
+                              ("index_just_below_a_whole_number", "0.9999999999999999"),
+                              ("index_overflowing_to_infinity", "1e400")):
+            raw = b64([c for c in cases if c["variant"] == variant][0]["plaintext_b64"])
+            self.assertIn(b'"index":' + case.encode() + b",", raw)
 
     def test_detail_plaintext_writer_cuts_to_fit(self) -> None:
         # Where the cut falls is not fixed; that it falls at a character boundary, to at
