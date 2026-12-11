@@ -2,6 +2,10 @@
 
 Literal searches of tracked regular files inventory every GOTOOLCHAIN and
 golang: occurrence, Go distribution archive/downloader name, and go.work path.
+The archive names recognized are the forms the Go project publishes:
+go<version>.<os>-<arch>.tar.gz|zip, go<version>.src.tar.gz and
+go1.4-bootstrap-<date>.tar.gz, besides golang.org/dl/go<version> and
+dl.google.com/go/.
 Only Markdown prose and this test are excluded from the text searches. New,
 changed, removed, or repeated occurrences require review into the inventory,
 including occurrences in comments, examples, and here-document data. Named
@@ -11,6 +15,14 @@ This does not prove that no other mechanism can choose a compiler. A compiler
 fetched by an indirect script, a URL built at run time, and other mechanisms
 without these literal selectors remain review matters. We do not interpret
 shell commands or resolve expressions to determine the effective compiler.
+
+Dockerfiles are read for FROM and COPY --from= only, skipping here-document
+bodies by a simple rule: a delimiter that is one unquoted or fully quoted word,
+with $((...)) arithmetic up to one level of nesting not taken for one. Other
+here-document forms (a partly quoted or escaped delimiter, deeper arithmetic)
+are not understood; the reader then takes the rest of the file for body text,
+a pinned stage goes missing and the test fails. It fails closed: extend the
+reader when a Dockerfile needs such a form.
 """
 from collections import Counter
 from pathlib import Path
@@ -75,6 +87,7 @@ EXTRA_ACTIONS = set()
 DOWNLOAD = re.compile(
     r"go[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:rc|beta)[0-9]+)?"
     r"\.(?:[a-z0-9]+-[a-z0-9]+|src)\.(?:tar\.gz|zip)"
+    r"|go1\.4-bootstrap-[0-9]{8}\.tar\.gz"
     r"|golang\.org/dl/go[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:rc|beta)[0-9]+)?"
     r"|dl\.google\.com/go/"
 )
