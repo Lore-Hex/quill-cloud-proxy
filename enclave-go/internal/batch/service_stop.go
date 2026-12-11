@@ -2,7 +2,6 @@ package batch
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -10,7 +9,8 @@ import (
 
 // The end of a service's batch work (design, "What shadow reports": the
 // closed fact). Everything that reads or writes a job is admitted here: each
-// request (Create, PrepareGet, every PreparedBatch.Next), each task that
+// request (a Create, and a read from PrepareGet until it is released), each
+// task that
 // Start runs (the workers of managed and Pool jobs, the three held tasks and
 // the counts line) and each pass of a held judgement, which is not tied to
 // the caller who started it. Whatever those start in turn they wait for
@@ -23,15 +23,13 @@ import (
 // it (the signal) before it stops the service. A job being worked on then
 // stops where it is and stays stored, unfinished, for another instance to
 // take up when its lease runs out. A request that is running is not
-// canceled: each one is short (a create, a read's preparation, one result of
-// a read), and a read that would go on is refused at its next result.
+// canceled: a create, and a read that was prepared before Stop, go on to
+// their end, which the exit's drain of its requests bounds. Only new
+// requests are refused.
 
 // serviceWorkStopped is the bit of serviceWork.state that says Stop was
 // called; the bits below it count the admitted work.
 const serviceWorkStopped int64 = 1 << 62
-
-// errServiceStopped refuses a result of a read once the service has stopped.
-var errServiceStopped = errors.New("batch: the service has stopped")
 
 // serviceWork admits a service's work and waits for it. Its zero value is
 // ready to use.

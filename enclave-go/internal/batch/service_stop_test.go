@@ -1,7 +1,9 @@
 package batch
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -356,55 +358,130 @@ func TestStopReportsWorkThatDidNotJoinInTime(t *testing.T) {
 	afterStop(t, f, facts, guard, created)
 }
 
-// A read's preparation that is on its way when Stop is called is waited for;
-// the rest of the read is refused, result by result.
-func TestStopWaitsForAReadAndRefusesItsRest(t *testing.T) {
+// readAll reads a prepared read to its end and releases it.
+func readAll(t *testing.T, prepared *PreparedBatch) []Result {
+	t.Helper()
+	defer prepared.Release()
+	var results []Result
+	for {
+		result, more, err := prepared.Next(t.Context())
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if !more {
+			return results
+		}
+		results = append(results, result)
+	}
+}
+
+// A read prepared before Stop goes on to its end: the result on its way when
+// Stop is called comes, and every result after it, all as a read that
+// nothing interrupted gets them; Stop waits until the read is released. A
+// new read and a new create are refused meanwhile.
+func TestStopLetsAReadInProgressFinish(t *testing.T) {
 	f, facts, guard := newStopFixture(t)
 	created := f.create(t, false)
 	if err := f.service.runAvailable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	whole, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID)
+	if apiErr != nil || !whole.ResultSet {
+		t.Fatalf("prepare: %#v", apiErr)
+	}
+	want, err := json.Marshal(readAll(t, whole))
+	if err != nil {
 		t.Fatal(err)
 	}
 	prepared, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID)
 	if apiErr != nil || !prepared.ResultSet {
 		t.Fatalf("prepare: %#v", apiErr)
 	}
-	reading, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
+	hold, entered, release := holdOnce()
 	f.timed.mu.Lock()
-	f.timed.beforeGet = func(ctx context.Context, name string) error {
+	f.timed.beforeGet = func(_ context.Context, name string) error {
 		if strings.Contains(name, "/items/") {
-			once.Do(func() {
-				close(reading)
-				<-release
-			})
+			hold()
 		}
 		return nil
 	}
 	f.timed.mu.Unlock()
-	next := make(chan error, 1)
+	type next struct {
+		result Result
+		more   bool
+		err    error
+	}
+	first := make(chan next, 1)
 	go func() {
-		_, _, err := prepared.Next(context.Background())
-		next <- err
+		result, more, err := prepared.Next(context.Background())
+		first <- next{result, more, err}
 	}()
-	<-reading
+	<-entered
 	stopped := make(chan bool, 1)
 	stopCtx, cancelStop := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancelStop()
 	go func() { stopped <- f.service.Stop(stopCtx) }()
 	select {
 	case <-stopped:
-		t.Fatal("Stop returned while a result was being read")
+		t.Fatal("Stop returned while a read was in progress")
 	case <-time.After(100 * time.Millisecond):
 	}
+	if _, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID); apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("a new read while Stop waits: %#v", apiErr)
+	}
+	if _, apiErr := f.service.Create(t.Context(), "sk-tr-owner", twoRequestBatch()); apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("a create while Stop waits: %#v", apiErr)
+	}
 	close(release)
-	if err := <-next; err != nil {
-		t.Fatalf("the result on its way: %v", err)
+	on := <-first
+	if on.err != nil || !on.more {
+		t.Fatalf("the result on its way: %v, more %v", on.err, on.more)
+	}
+	got, err := json.Marshal(append([]Result{on.result}, readAll(t, prepared)...))
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !<-stopped {
-		t.Fatal("Stop did not join")
+		t.Fatal("Stop did not join the read")
 	}
-	if _, _, err := prepared.Next(t.Context()); err != errServiceStopped {
-		t.Fatalf("the next result after Stop: %v", err)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("the read finished as\n%s\nwant\n%s", got, want)
+	}
+	if _, _, err := prepared.Next(t.Context()); err != errReadReleased {
+		t.Fatalf("a result after the read was released: %v", err)
+	}
+	afterStop(t, f, facts, guard, created)
+}
+
+// A caller that stops reading early releases its read: Stop waits for every
+// read that is not released, and releasing a read twice ends nothing else.
+func TestStopWaitsForEveryUnreleasedRead(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	if err := f.service.runAvailable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID)
+	if apiErr != nil {
+		t.Fatalf("prepare: %#v", apiErr)
+	}
+	b, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID)
+	if apiErr != nil {
+		t.Fatalf("prepare: %#v", apiErr)
+	}
+	if _, more, err := a.Next(t.Context()); err != nil || !more {
+		t.Fatalf("the first result: %v, more %v", err, more)
+	}
+	a.Release()
+	a.Release()
+	short, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if f.service.Stop(short) {
+		t.Fatal("Stop joined while a read was not released")
+	}
+	b.Release()
+	if !stopWithin(t, f.service) {
+		t.Fatal("Stop did not join once every read was released")
 	}
 	afterStop(t, f, facts, guard, created)
 }
@@ -662,6 +739,7 @@ func TestStopUnderConcurrentWork(t *testing.T) {
 								break
 							}
 						}
+						prepared.Release()
 					}
 				}
 			}()

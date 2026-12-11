@@ -550,7 +550,18 @@ func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedB
 	if !s.work.enter() {
 		return nil, stoppedAPIError()
 	}
-	defer s.work.leave()
+	prepared, apiErr := s.prepareGet(ctx, bearer, id)
+	if apiErr != nil || prepared == nil {
+		s.work.leave()
+		return prepared, apiErr
+	}
+	// The read keeps its admission until it is released: a read prepared
+	// before Stop goes on to its end, and Stop waits for it.
+	prepared.release = sync.OnceFunc(s.work.leave)
+	return prepared, nil
+}
+
+func (s *Service) prepareGet(ctx context.Context, bearer, id string) (*PreparedBatch, *APIError) {
 	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
 		return nil, controlPlaneAPIError(err)
 	}

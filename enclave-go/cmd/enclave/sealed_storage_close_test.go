@@ -278,3 +278,61 @@ func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
 		t.Fatalf("main serves at %d, flushes at %d, awaits the closure at %d and exits at %d", served, flushed, awaited, exited)
 	}
 }
+
+// Every read of the batch service that main serves is released when its
+// handler returns: the one call of PrepareGet outside tests is followed, once
+// its error is answered, by a deferred Release of the read it returned. An
+// orderly exit lets a read prepared before it finish, and waits for it until
+// it is released.
+func TestBatchReadsAreReleased(t *testing.T) {
+	var calls []string
+	forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if selector, ok := call.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == "PrepareGet" {
+						calls = append(calls, relative+" ("+fn.Name.Name+")")
+					}
+				}
+				return true
+			})
+		}
+	})
+	if len(calls) != 1 || calls[0] != "cmd/enclave/batch.go (maybeServeBatchRoute)" {
+		t.Fatalf("PrepareGet is called in %v", calls)
+	}
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, "batch.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := func(node ast.Node) string {
+		var text strings.Builder
+		if err := printer.Fprint(&text, fset, node); err != nil {
+			t.Fatal(err)
+		}
+		return text.String()
+	}
+	for _, decl := range parsed.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "maybeServeBatchRoute" {
+			continue
+		}
+		statements := fn.Body.List
+		for i, statement := range statements {
+			if source(statement) != "result, apiErr := batchGateway.PrepareGet(ctx, bearer, id)" {
+				continue
+			}
+			if i+2 >= len(statements) || !strings.HasPrefix(source(statements[i+1]), "if apiErr != nil {") ||
+				source(statements[i+2]) != "defer result.Release()" {
+				t.Fatal("the prepared read is not released as soon as its error is answered")
+			}
+			return
+		}
+	}
+	t.Fatal("maybeServeBatchRoute does not prepare a read")
+}
