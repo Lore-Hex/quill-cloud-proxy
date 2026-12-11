@@ -230,7 +230,18 @@ type StoreAcceptanceCheckResult struct {
 // left alone, so that Ctrl-\ still gives its stack dump: go test sends it
 // only when a binary outlives its -timeout by a minute, which
 // StoreAcceptanceFits rules out.
+//
+// SIGPIPE is caught for the whole run too. go test can read the binary's
+// stderr through a pipe, and a hangup or a termination can end go test while
+// the binary goes on: a write to log would then end the binary on the spot,
+// part of the way through the clearing. Caught, the signal only makes such a
+// write fail. When the run ends, signal.Stop gives SIGPIPE back its default
+// (signal.Ignore would serve during the run, but signal.Reset does not undo
+// it).
 func (a *StoreAcceptance) Run(ctx context.Context, log io.Writer) (result StoreAcceptanceResult) {
+	pipes := make(chan os.Signal, 1)
+	signal.Notify(pipes, syscall.SIGPIPE)
+	defer signal.Stop(pipes)
 	if log == nil {
 		log = io.Discard
 	}

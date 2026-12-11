@@ -3,12 +3,15 @@
 package batch
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
 	"strings"
@@ -22,9 +25,9 @@ import (
 
 // A whole run (Run), against the fake store: it tells its prefix before it
 // writes; it clears the prefix however the checks end, after a panic, after
-// an interrupt and after a write that lands late; it keeps to its two
-// budgets on any store; it begins only when the test binary's deadline leaves
-// room for both.
+// an interrupt, after a write that lands late and when nothing reads its
+// stderr any more; it keeps to its two budgets on any store; it begins only
+// when the test binary's deadline leaves room for both.
 
 // lockedBuffer is a log that the run and the test can share.
 type lockedBuffer struct {
@@ -245,6 +248,132 @@ func TestStoreAcceptanceRunClearsWhenSignalled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// storeAcceptanceStderrClosed makes the test binary the run that
+// TestStoreAcceptanceRunClearsWithItsStderrClosed starts as a process of its
+// own.
+var storeAcceptanceStderrClosed = flag.Bool("store-acceptance-stderr-closed", false,
+	"be the run that TestStoreAcceptanceRunClearsWithItsStderrClosed starts, whose stderr nothing reads")
+
+// stderrClosedStore is the fake store of that run. Its first write waits for
+// a line on stdin, which the test sends once nothing reads the run's stderr;
+// its plain listings, which only the clearing makes, fail as often as the
+// first Clear lists, so the clearing writes that Clear's failure to its log.
+type stderrClosedStore struct {
+	*fakeTimedStore
+	once  sync.Once
+	mu    sync.Mutex
+	fails int
+}
+
+func (s *stderrClosedStore) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
+	s.once.Do(func() { _, _ = bufio.NewReader(os.Stdin).ReadString('\n') })
+	return s.fakeTimedStore.PutTimed(ctx, name, data, condition)
+}
+
+func (s *stderrClosedStore) List(ctx context.Context, prefix string, limit int, token string) ([]ObjectMeta, string, error) {
+	s.mu.Lock()
+	fail := s.fails > 0
+	if fail {
+		s.fails--
+	}
+	s.mu.Unlock()
+	if fail {
+		return nil, "", errors.New("the listing failed")
+	}
+	return s.fakeTimedStore.List(ctx, prefix, limit, token)
+}
+
+// stderrWrites is that run's log: the process's stderr, keeping the errors
+// of the writes to it.
+type stderrWrites struct {
+	mu     sync.Mutex
+	failed []error
+}
+
+func (w *stderrWrites) Write(p []byte) (int, error) {
+	n, err := os.Stderr.Write(p)
+	if err != nil {
+		w.mu.Lock()
+		w.failed = append(w.failed, err)
+		w.mu.Unlock()
+	}
+	return n, err
+}
+
+func TestStoreAcceptanceRunClearsWithItsStderrClosed(t *testing.T) {
+	if *storeAcceptanceStderrClosed {
+		runWithStderrClosed(t)
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("there is no SIGPIPE here")
+	}
+	// A run whose log is the process's stderr, as in cmd/enclave's
+	// TestStoreAcceptance, in a process of its own. Once the run has told its
+	// prefix, nothing reads that stderr, as when a hangup has ended go test.
+	// The clearing writes to it all the same, and has to finish.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	run := "-test.run=^TestStoreAcceptanceRunClearsWithItsStderrClosed$"
+	child := exec.CommandContext(ctx, os.Args[0], run, "-store-acceptance-stderr-closed") //nolint:gosec // Relaunch this test binary with fixed arguments.
+	var stdout lockedBuffer
+	child.Stdout = &stdout
+	stderr, err := child.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	told, err := bufio.NewReader(stderr).ReadString('\n')
+	if err != nil || !strings.HasPrefix(told, "store acceptance: the run's prefix is ") {
+		t.Errorf("the run's first line on stderr: %q, %v", told, err)
+	}
+	if err := stderr.Close(); err != nil {
+		t.Error(err)
+	}
+	if _, err := io.WriteString(stdin, "nothing reads the run's stderr now\n"); err != nil {
+		t.Error(err)
+	}
+	_ = stdin.Close()
+	if err := child.Wait(); err != nil || !strings.Contains(stdout.String(), "the run cleared its prefix with its stderr closed") {
+		t.Fatalf("the run ended with %v; it has to clear its prefix and end well. Its output:\n%s", err, stdout.String())
+	}
+}
+
+// runWithStderrClosed is the run that TestStoreAcceptanceRunClearsWithItsStderrClosed
+// starts.
+func runWithStderrClosed(t *testing.T) {
+	fake := newAcceptanceFake()
+	store := &stderrClosedStore{fakeTimedStore: fake.store, fails: acceptanceClearRounds + 1}
+	run := NewStoreAcceptance(store, nil, fake.clock())
+	log := &stderrWrites{}
+	result := run.Run(t.Context(), log)
+	for _, check := range result.Checks {
+		if check.Err != nil {
+			t.Errorf("%s: %v", check.Name, check.Err)
+		}
+	}
+	if result.Clear != nil || result.Listing != nil || len(result.Left) != 0 {
+		t.Errorf("clearing %v, listing %v, left %q", result.Clear, result.Listing, result.Left)
+	}
+	if left := underPrefix(fake, run); len(left) != 0 {
+		t.Errorf("the store holds %q", left)
+	}
+	// The first Clear's failure and the last line went to the closed stderr.
+	log.mu.Lock()
+	failed := log.failed
+	log.mu.Unlock()
+	if len(failed) != 2 || !errors.Is(failed[0], syscall.EPIPE) || !errors.Is(failed[1], syscall.EPIPE) {
+		t.Errorf("the writes to the closed stderr returned %v; the clearing's two have to fail with EPIPE", failed)
+	}
+	fmt.Printf("store acceptance: %d writes to stderr failed, and the run cleared its prefix with its stderr closed\n", len(failed))
 }
 
 func TestStoreAcceptanceRunClearsWhenARaceWriterPanics(t *testing.T) {
