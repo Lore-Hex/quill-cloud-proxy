@@ -111,7 +111,10 @@ func configureSealedStorage(service *batch.Service, mgr *manager.Manager) error 
 		return nil
 	}
 	keys := sealedStorageKeys("dark", mgr)
-	return service.ConfigureHeldStorage(batch.HeldRuntime{Keys: keys, Clocks: batch.HeldClocks{
+	// The storage switch reaches the service here and nowhere else: it decides
+	// what a new job gets ("off": today's format; "shadow": today's format
+	// and its side fields).
+	return service.ConfigureHeldStorage(batch.HeldRuntime{Mode: sealedStorageMode, Keys: keys, Clocks: batch.HeldClocks{
 		Running: batch.RunningClock,
 		Custody: func() time.Time {
 			if ring := mgr.Keyring(); ring != nil {

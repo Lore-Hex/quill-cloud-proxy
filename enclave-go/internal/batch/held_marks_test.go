@@ -29,6 +29,9 @@ type fakeTimedStore struct {
 	afterPut func(name string) error
 	// beforeList runs before a listing; an error fails the listing.
 	beforeList func(ctx context.Context, prefix string) error
+	// beforeGet runs before a read is answered, with the read's context; an
+	// error fails the read. It may also wait, for as long as it likes.
+	beforeGet  func(ctx context.Context, name string) error
 	puts       []string
 	conditions []int64
 	gets       []string
@@ -69,10 +72,18 @@ func (s *fakeTimedStore) object(name string) (fakeTimedObject, bool) {
 	return object, ok
 }
 
-func (s *fakeTimedStore) Get(_ context.Context, name string) (StoredObject, error) {
+func (s *fakeTimedStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	s.mu.Lock()
+	s.gets = append(s.gets, name)
+	hook := s.beforeGet
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, name); err != nil {
+			return StoredObject{}, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.gets = append(s.gets, name)
 	object, ok := s.objects[name]
 	if !ok {
 		return StoredObject{}, ErrNotFound
