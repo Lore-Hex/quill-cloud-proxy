@@ -110,7 +110,7 @@ this plan takes custody back to `off` once `held` has been on.
 | 1c | Proof of possession, the drain state, the deploy gate | 1b | the gate has passed and has refused, each in a real release or a rehearsal of one |
 | 2a | Format 3 code, storage switch off | any time; independent of 1a to 1c | every piece is merged and an image with all of it runs everywhere |
 | 2b | `shadow` | 1a has ended; 2a has ended; the store's acceptance test has passed; "What shadow reports" is built and reviewed, its owner decisions settled, and complete boot evidence can be collected | a load run of the exact digest that runs in production in `shadow` passes, its fresh boots supplying all twelve operation/kind cells and the zero conditions (below) |
-| 2c | `held` | 2b has ended; every disqualifying fact from `shadow`, in production or in a failed run, investigated and its cause found or recorded as unexplained; `held` ships the last passing run's batch and custody code, apart from the switch, and every boot of that run started after each fact that needs a run (2b, "The code `held` ships"); 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
+| 2c | `held` | 2b has ended; every disqualifying fact from `shadow`, in production or in a failed run, investigated and its cause found or recorded as unexplained; `held` ships the last passing run's batch and custody code, apart from the switch, and every participating boot of that run started after the sample that first reported each fact that needs a run (2b, "The code `held` ships"); 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
 | 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
 | 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
 | 3b | Deleting: the delete route and the 7 days | 3a has ended | deletions by owners and by age have run in production, and one release has passed with them |
@@ -349,7 +349,11 @@ The events this stage sees are the run's load and, in the recommended
 deployment, the release that opens the run and the customer traffic that
 shares the fleet. That release should follow an earlier release in
 `shadow`: the run then sees a release in `shadow`, with boots and jobs
-that carry side fields on both sides of it. A run opened by the release
+that carry side fields on both sides of it. Objects that images at `off`
+wrote while `shadow` was turned on stay in the bucket and can still fail
+a run that meets them (`sealed-batches.md`, "Shadow"); opening the run
+well after the release that turned `shadow` on, once the jobs those
+images worked on have ended and been read, makes that unlikely. A run opened by the release
 that turns `shadow` on would begin with boots at `off` still creating
 jobs without side fields. Jobs from before `shadow` remain in either case;
 the checks pass them over ("Shadow" in the design). With a temporary
@@ -645,8 +649,10 @@ route. The next paragraph says what answers such a fact.
 **The code `held` ships.** `held` ships the batch and custody code of the
 last passing run, changed only in the storage switch's value. Every
 participating boot of that run started after the sample that first
-reported each fact that needs a run, and for a defect that run's digest
-carries the fix. So a run that predates such a fact, or a digest without
+reported each fact that needs a run: the boot's lifecycle start
+interval, with the lifecycle source's uncertainty, lies wholly after
+that sample's interval under Appendix B's clock margin. For a defect,
+that run's digest carries the fix. So a run that predates such a fact, or a digest without
 its fix, cannot be the one `held` ships from. The batch and custody code
 is the gateway module's `go.mod` and `go.sum`, the Go toolchain that
 builds the image (the builder stage of
@@ -673,8 +679,8 @@ is possible only for the digest whose release opens it: that release, or
 a later one with the same code.
 
 **The way back.** `off`. A job created in `shadow` is a job of today's
-format; an image without this code reads it and drops the fields beside
-it.
+format; an image at `off`, or without this code, reads it and drops the
+fields beside it.
 
 **Public text.** Nothing changes.
 
@@ -694,8 +700,10 @@ its data keys.
 - This release ships the batch and custody code of the last passing run,
   apart from the storage switch's value. Every participating boot of that
   run started after the sample that first reported each fact that needs a
-  run, and for a defect its digest carries the fix. The release record
-  shows the comparison (2b, "The code `held` ships").
+  run: the boot's lifecycle start interval, with the lifecycle source's
+  uncertainty, lies wholly after that sample's interval under Appendix
+  B's clock margin. For a defect, its digest carries the fix. The release
+  record shows the comparison (2b, "The code `held` ships").
 - One real rotation of the epoch has happened in production: the monitor's
   per-instance epochs (`monitor --json`, full ids; an instance holds the
   union of its document's `epochs`, `pending` and `open_only`) from before
@@ -896,7 +904,7 @@ No dates follow from them; releases and clean observations are required.
 | --- | --- | --- |
 | The end of 1a | two real releases after `dark` rolls out, every instance holding the epochs that existed before each; the fleet tests stand in for the first rotation | a few days |
 | `shadow` rolls out | the end of 1a, image 1, the acceptance test, safe reporting for the internal checks | one release later, if that work is ready |
-| `held` may roll out | every disqualifying fact from `shadow` investigated and its cause found or recorded as unexplained; a passing load run whose batch and custody code `held` ships, whose boots all started after each fact that needs a run, and whose internal conditions are established; the admission and possession gates blocking; and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of the passing run and the first real rotation |
+| `held` may roll out | every disqualifying fact from `shadow` investigated and its cause found or recorded as unexplained; the last passing load run, whose batch and custody code `held` ships, whose boots all started after the sample that first reported each fact that needs a run, and whose internal conditions are established; the admission and possession gates blocking; and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of the passing run and the first real rotation |
 | Step 3's reader, deleting, then `accept` | one release each, and deletions seen in production between the second and the third; the code can be reviewed and merged during `shadow` | about a week |
 
 The earlier **four to five weeks** from `dark` to the first sealed batch
