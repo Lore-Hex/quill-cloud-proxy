@@ -431,6 +431,33 @@ func TestReadinessAndObservationsRunConcurrently(t *testing.T) {
 	}
 }
 
+// SetClosed adds the closed bit and nothing else, keeps every fact there is,
+// and nothing takes it away.
+func TestSetClosed(t *testing.T) {
+	var f Facts
+	f.OK(Read, Pool)
+	f.Ready()
+	f.Disqualify()
+	before := f.Snapshot()
+	f.SetClosed()
+	if f.Snapshot() != before|Closed || f.word.Load()&ready == 0 {
+		t.Fatalf("closed: %#x", f.word.Load())
+	}
+	f.SetClosed()
+	f.Seen(Claim, Managed)
+	if f.Snapshot() != before|Closed|SeenBit(Claim, Managed) {
+		t.Fatalf("after closing again: %#08x", f.Snapshot())
+	}
+	w := &recordingWord{value: ready}
+	setClosed(w)
+	if len(w.history) != 1 || w.value != ready|uint64(Closed) {
+		t.Fatalf("one update: %v, %#x", w.history, w.value)
+	}
+	if n := testing.AllocsPerRun(100, f.SetClosed); n != 0 {
+		t.Fatalf("SetClosed allocates %g", n)
+	}
+}
+
 func TestUpdatesAllocateNothing(t *testing.T) {
 	var f Facts
 	for name, update := range map[string]func(){
@@ -490,10 +517,11 @@ func TestBitsAreTheVectorsBits(t *testing.T) {
 				t.Fatalf("disqualified is %#x, the vectors' bit %d", Disqualified, i)
 			}
 		case "closed":
-			if Closed != 1<<i {
+			f.SetClosed()
+			want = 1 << i
+			if Closed != want {
 				t.Fatalf("closed is %#x, the vectors' bit %d", Closed, i)
 			}
-			continue
 		case "reserved":
 			if Exported&(1<<i) != 0 {
 				t.Fatalf("reserved bit %d is exported", i)

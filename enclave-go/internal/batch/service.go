@@ -67,6 +67,8 @@ type Options struct {
 }
 
 type Service struct {
+	// work admits every request and task and lets Stop wait for them.
+	work                  serviceWork
 	heldKeyring           HeldKeyring
 	managedWait           func(context.Context, time.Duration) error
 	managedRenewWait      func(context.Context, time.Duration) error
@@ -443,23 +445,42 @@ func New(options Options) (*Service, error) {
 	}, nil
 }
 
+// Start runs the service's tasks until ctx ends. Each task is admitted as
+// work that Stop waits for (service_stop.go); after Stop, Start starts
+// nothing.
 func (s *Service) Start(ctx context.Context) {
+	if s.work.stopped() {
+		return
+	}
+	run := func(task func(context.Context)) {
+		if !s.work.enter() {
+			return
+		}
+		go func() {
+			defer s.work.leave()
+			task(ctx)
+		}()
+	}
 	if s.storage != nil {
-		go s.storage.marks.run(ctx)
-		go heldRunEvery(ctx, s.storage.searchJobs)
-		go heldRunEvery(ctx, s.storage.searchMarkers)
+		run(s.storage.marks.run)
+		run(func(ctx context.Context) { heldRunEvery(ctx, s.storage.searchJobs) })
+		run(func(ctx context.Context) { heldRunEvery(ctx, s.storage.searchMarkers) })
 	}
 	if s.shadow != nil {
-		go s.shadow.logCounts(ctx, shadowCountsEvery, s.logf)
+		run(func(ctx context.Context) { s.shadow.logCounts(ctx, shadowCountsEvery, s.logf) })
 	}
-	go s.workerLoop(ctx)
+	run(s.workerLoop)
 	if s.auction != nil {
 		s.auctionWorker.setContext(ctx)
-		go s.auctionWorkerLoop(ctx)
+		run(s.auctionWorkerLoop)
 	}
 }
 
 func (s *Service) Create(ctx context.Context, bearer string, raw []byte) (*Batch, *APIError) {
+	if !s.work.enter() {
+		return nil, stoppedAPIError()
+	}
+	defer s.work.leave()
 	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
 		return nil, controlPlaneAPIError(err)
 	}
@@ -526,6 +547,10 @@ func batchPlaintextTooLarge(size int) bool {
 // index before callers write response headers. Result bodies remain encrypted
 // in object storage until Next asks for one.
 func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedBatch, *APIError) {
+	if !s.work.enter() {
+		return nil, stoppedAPIError()
+	}
+	defer s.work.leave()
 	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
 		return nil, controlPlaneAPIError(err)
 	}

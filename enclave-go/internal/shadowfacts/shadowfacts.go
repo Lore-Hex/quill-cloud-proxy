@@ -119,6 +119,12 @@ func (f *Facts) Disqualify() { disqualify(&f.word) }
 // a successful compare-and-swap on the word, made even when no bit is added.
 func (f *Facts) DisqualifyIfReady() { disqualifyIfReady(&f.word) }
 
+// SetClosed records that the boot's batch work has ended (closed): every
+// request and worker has joined and no observation can follow. Only the
+// process's orderly exit calls it, after the batch service's Stop has
+// returned true; nothing clears it.
+func (f *Facts) SetClosed() { setClosed(&f.word) }
+
 // Snapshot returns the 26 exported facts as Appendix B numbers them, from one
 // atomic load. Bits 26 to 31 are zero.
 func (f *Facts) Snapshot() uint32 {
@@ -148,6 +154,8 @@ func agreed[W word](w W, op Operation, kind Kind) {
 func setReady[W word](w W) { w.Or(ready) }
 
 func disqualify[W word](w W) { w.Or(uint64(Disqualified)) }
+
+func setClosed[W word](w W) { w.Or(uint64(Closed)) }
 
 // disqualifyIfReady reads ready from the word it compares against and adds
 // disqualified only if ready is there, keeping every other bit. A word that

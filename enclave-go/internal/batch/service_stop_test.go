@@ -1,0 +1,499 @@
+package batch
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowfacts"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+)
+
+// The tests of Stop (service_stop.go): the orderly end of a service's batch
+// work, after which a boot's facts can be closed.
+
+// stopGuard counts the observations made after it was told that Stop
+// returned. There must never be one.
+type stopGuard struct {
+	stopped atomic.Bool
+	seen    atomic.Int64
+	late    atomic.Int64
+}
+
+func (g *stopGuard) ObserveShadow(ShadowObservation) {
+	g.seen.Add(1)
+	if g.stopped.Load() {
+		g.late.Add(1)
+	}
+}
+
+// newStopFixture is an instance in shadow whose observations keep facts and
+// are guarded. A started service polls for Pool orders every millisecond.
+func newStopFixture(t *testing.T) (*shadowFixture, *shadowfacts.Facts, *stopGuard) {
+	t.Helper()
+	f := newShadowInstance(t, shadowUnconfigured, "shadow-worker-1", newFakeTimedStore(), &fakeKMS{}, nil, nil)
+	facts, guard := &shadowfacts.Facts{}, &stopGuard{}
+	if err := f.service.ConfigureHeldStorage(HeldRuntime{
+		Mode: StorageModeShadow, Keys: f.keys, Clocks: f.clocks.clocks(),
+		Shadow: shadowTee{f.seen, guard, ShadowFactsObserver(facts)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.service.storage.marks.writeAll(t.Context())
+	f.service.auctionSleep = func(ctx context.Context, _ time.Duration) error {
+		timer := time.NewTimer(time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	return f, facts, guard
+}
+
+// grantsFor answers the Pool worker's control plane for one job: its order is
+// ready, one grant for both items is claimed once, and each item runs through
+// execute.
+func (f *shadowFixture) grantsFor(created *Batch, execute func(ctx context.Context) error) {
+	orderID := created.Pool.OrderID
+	f.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		return &trustedrouter.AuctionOrdersReadyResult{Orders: []trustedrouter.AuctionReadyOrder{
+			{OrderID: orderID, BatchID: created.ID, Grade: "professional", OfferedGrants: 1, OfferedQuantity: 2},
+		}}, nil
+	}
+	var claimed atomic.Int32
+	f.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+		if claimed.Add(1) > 1 {
+			return &trustedrouter.AuctionGrantsClaimResult{}, nil
+		}
+		return &trustedrouter.AuctionGrantsClaimResult{Grants: []trustedrouter.AuctionClaimedGrant{{
+			GrantID: "grant_stop_1", OrderID: orderID, Quantity: 2, Price: 987654,
+			Model: "moonshotai/kimi-k3", Provider: "chutes", LeaseExpiresAt: "2026-08-04T12:10:00Z",
+		}}}, nil
+	}
+	f.grantExec.fn = func(ctx context.Context, _, _ string, _ []byte, idempotencyKey string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+		if err := execute(ctx); err != nil {
+			return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
+		}
+		index := 0
+		if strings.HasSuffix(idempotencyKey, ":1") {
+			index = 1
+		}
+		body := fmt.Sprintf(`{"id":"chatcmpl-%d","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"answer-%d"}}],"usage":{"prompt_tokens":20,"completion_tokens":10}}`, index, grant.Model, index)
+		return http.StatusOK, fmt.Sprintf("req-%d", index), []byte(body), trustedrouter.AuctionGrantOutcome{
+			Authorized: true, Settled: true, ProviderAttempts: 1, ProviderAnswered: true,
+			Usage: trustedrouter.Usage{InputTokens: 20, OutputTokens: 10},
+		}, nil
+	}
+	f.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+		return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 7500}, nil
+	}
+}
+
+// executeThrough makes every provider call of a managed or Pool job run
+// execute first.
+func (f *shadowFixture) executeThrough(t *testing.T, created *Batch, pool bool, execute func(ctx context.Context) error) {
+	t.Helper()
+	if pool {
+		f.grantsFor(created, execute)
+		return
+	}
+	f.ordExec.fn = func(ctx context.Context, _, _ string, _ []byte, _ string) (int, string, []byte, error) {
+		if err := execute(ctx); err != nil {
+			return 0, "", nil, err
+		}
+		return http.StatusOK, "req-spot", []byte(`{"id":"chatcmpl-spot","usage":{"prompt_tokens":8,"completion_tokens":4,"cost_microdollars":2500}}`), nil
+	}
+}
+
+// storeCallCount is how many calls the instance's store has had.
+func (f *shadowFixture) storeCallCount() int {
+	f.timed.mu.Lock()
+	defer f.timed.mu.Unlock()
+	return len(f.timed.puts) + len(f.timed.gets) + len(f.timed.lists) + len(f.timed.deletes)
+}
+
+// afterStop checks what holds once Stop has returned true: nothing admitted
+// runs, nothing can be admitted, no observation follows, and the facts, once
+// closed, do not change.
+func afterStop(t *testing.T, f *shadowFixture, facts *shadowfacts.Facts, guard *stopGuard, created *Batch) {
+	t.Helper()
+	guard.stopped.Store(true)
+	if state := f.service.work.state.Load(); state != serviceWorkStopped {
+		t.Fatalf("work state %#x after Stop", state)
+	}
+	before := facts.Snapshot()
+	facts.SetClosed()
+	calls := f.storeCallCount()
+	if _, apiErr := f.service.Create(t.Context(), "sk-tr-owner", twoRequestBatch()); apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("a create after Stop: %#v", apiErr)
+	}
+	if _, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID); apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("a read after Stop: %#v", apiErr)
+	}
+	f.service.Start(t.Context())
+	f.service.signalWorker()
+	time.Sleep(20 * time.Millisecond)
+	if got := f.storeCallCount(); got != calls {
+		t.Fatalf("the store had %d calls after Stop", got-calls)
+	}
+	if late := guard.late.Load(); late != 0 {
+		t.Fatalf("%d observations after Stop returned", late)
+	}
+	if got := facts.Snapshot(); got != before|shadowfacts.Closed {
+		t.Fatalf("facts %#08x after closing %#08x", got, before)
+	}
+}
+
+// A job in the middle of its work, its provider call held: Stop cancels it,
+// waits for every worker, and leaves the job stored and unfinished. Every
+// observation of the work came before Stop returned, and none after.
+func TestStopEndsAJobMidWorkAndJoinsEveryObservation(t *testing.T) {
+	for _, pool := range []bool{false, true} {
+		t.Run(shadowTestKindName(pool), func(t *testing.T) {
+			f, facts, guard := newStopFixture(t)
+			created := f.create(t, pool)
+			held := make(chan struct{})
+			var once sync.Once
+			var canceled atomic.Bool
+			f.executeThrough(t, created, pool, func(ctx context.Context) error {
+				once.Do(func() { close(held) })
+				<-ctx.Done()
+				canceled.Store(true)
+				return ctx.Err()
+			})
+			startCtx, exit := context.WithCancel(t.Context())
+			defer exit()
+			f.service.Start(startCtx)
+			select {
+			case <-held:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the job's provider call was not reached")
+			}
+			// An orderly exit: the signal ends the tasks' context, then the
+			// service is stopped.
+			exit()
+			stopCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			if !f.service.Stop(stopCtx) {
+				t.Fatal("Stop did not join the work")
+			}
+			if !canceled.Load() {
+				t.Fatal("the held provider call was not canceled")
+			}
+			// The job stays stored and unfinished, for another instance.
+			got, err := decodeStoredStatus(f.object(t, activeName(created.ID)), pool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.status == StatusCompleted || got.completed >= 2 {
+				t.Fatalf("the job finished: %+v", got)
+			}
+			i, _ := shadowFactsCellOf(ShadowClaim, shadowTestKind(pool))
+			if facts.Snapshot()&(1<<i) == 0 || guard.seen.Load() == 0 {
+				t.Fatalf("the work was not observed: %#08x", facts.Snapshot())
+			}
+			afterStop(t, f, facts, guard, created)
+		})
+	}
+}
+
+// Stop cancels nothing itself: while the context Start was given lives, a
+// held provider call goes on and Stop cannot join; once that context ends,
+// it joins.
+func TestStopCancelsNothingItself(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	held := make(chan struct{})
+	var once sync.Once
+	var canceled atomic.Bool
+	f.executeThrough(t, created, false, func(ctx context.Context) error {
+		once.Do(func() { close(held) })
+		<-ctx.Done()
+		canceled.Store(true)
+		return ctx.Err()
+	})
+	startCtx, exit := context.WithCancel(t.Context())
+	defer exit()
+	f.service.Start(startCtx)
+	<-held
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if joined := f.service.Stop(short); joined || canceled.Load() {
+		t.Fatalf("while the tasks' context lived Stop joined %v and the call was canceled %v", joined, canceled.Load())
+	}
+	exit()
+	if !f.service.Stop(t.Context()) || !canceled.Load() {
+		t.Fatal("Stop did not join once the tasks' context ended")
+	}
+	afterStop(t, f, facts, guard, created)
+}
+
+// storedStatus is what a stored record says of a job's progress.
+type storedStatus struct {
+	status    string
+	completed int
+}
+
+func decodeStoredStatus(stored []byte, pool bool) (storedStatus, error) {
+	if pool {
+		aj, err := decodeAuctionJob(stored)
+		return storedStatus{status: aj.Status, completed: aj.RequestCounts.Completed}, err
+	}
+	j, err := decodeJob(stored)
+	return storedStatus{status: j.Status, completed: j.RequestCounts.Completed}, err
+}
+
+// A checkpoint write is on its way when Stop is called: Stop waits for it,
+// and for whatever the worker observes after it, before it returns.
+func TestStopWaitsForACheckpointWriteInFlight(t *testing.T) {
+	for _, pool := range []bool{false, true} {
+		t.Run(shadowTestKindName(pool), func(t *testing.T) {
+			f, facts, guard := newStopFixture(t)
+			created := f.create(t, pool)
+			f.executeThrough(t, created, pool, func(context.Context) error { return nil })
+			writing, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			f.timed.beforePut = func(name string) error {
+				if strings.Contains(name, "/items/") {
+					once.Do(func() {
+						close(writing)
+						<-release
+					})
+				}
+				return nil
+			}
+			startCtx, exit := context.WithCancel(t.Context())
+			defer exit()
+			f.service.Start(startCtx)
+			select {
+			case <-writing:
+			case <-time.After(30 * time.Second):
+				t.Fatal("no checkpoint was written")
+			}
+			exit()
+			stopped := make(chan bool, 1)
+			go func() {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				stopped <- f.service.Stop(stopCtx)
+			}()
+			select {
+			case <-stopped:
+				t.Fatal("Stop returned while a checkpoint write was on its way")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if guard.late.Load() != 0 {
+				t.Fatal("an observation was counted late before Stop returned")
+			}
+			close(release)
+			if !<-stopped {
+				t.Fatal("Stop did not join the work")
+			}
+			afterStop(t, f, facts, guard, created)
+		})
+	}
+}
+
+// Stop that cannot join before its context ends says so; the work is still
+// stopped, and a later Stop joins it.
+func TestStopReportsWorkThatDidNotJoinInTime(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	writing, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.timed.beforePut = func(name string) error {
+		if strings.Contains(name, "/items/") {
+			once.Do(func() {
+				close(writing)
+				<-release
+			})
+		}
+		return nil
+	}
+	startCtx, exit := context.WithCancel(t.Context())
+	defer exit()
+	f.service.Start(startCtx)
+	<-writing
+	exit()
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if f.service.Stop(short) {
+		t.Fatal("Stop joined while a write was held")
+	}
+	if _, apiErr := f.service.Create(t.Context(), "sk-tr-owner", twoRequestBatch()); apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("a create after a Stop that did not join: %#v", apiErr)
+	}
+	close(release)
+	if !f.service.Stop(t.Context()) {
+		t.Fatal("the second Stop did not join")
+	}
+	afterStop(t, f, facts, guard, created)
+}
+
+// A read's preparation that is on its way when Stop is called is waited for;
+// the rest of the read is refused, result by result.
+func TestStopWaitsForAReadAndRefusesItsRest(t *testing.T) {
+	f, facts, guard := newStopFixture(t)
+	created := f.create(t, false)
+	if err := f.service.runAvailable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	prepared, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID)
+	if apiErr != nil || !prepared.ResultSet {
+		t.Fatalf("prepare: %#v", apiErr)
+	}
+	reading, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.timed.mu.Lock()
+	f.timed.beforeGet = func(ctx context.Context, name string) error {
+		if strings.Contains(name, "/items/") {
+			once.Do(func() {
+				close(reading)
+				<-release
+			})
+		}
+		return nil
+	}
+	f.timed.mu.Unlock()
+	next := make(chan error, 1)
+	go func() {
+		_, _, err := prepared.Next(context.Background())
+		next <- err
+	}()
+	<-reading
+	stopped := make(chan bool, 1)
+	go func() { stopped <- f.service.Stop(context.Background()) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while a result was being read")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-next; err != nil {
+		t.Fatalf("the result on its way: %v", err)
+	}
+	if !<-stopped {
+		t.Fatal("Stop did not join")
+	}
+	if _, _, err := prepared.Next(t.Context()); err != errServiceStopped {
+		t.Fatalf("the next result after Stop: %v", err)
+	}
+	afterStop(t, f, facts, guard, created)
+}
+
+// A service that does no work stops at once, and nothing it is asked to do
+// afterwards runs: no task starts, no request is answered but with 503.
+func TestStopOfAnIdleServiceRefusesEverythingAfter(t *testing.T) {
+	for _, mode := range []string{StorageModeShadow, StorageModeOff, shadowUnconfigured} {
+		t.Run(mode, func(t *testing.T) {
+			f := newShadowFixture(t, mode)
+			created := f.create(t, false)
+			if !f.service.Stop(t.Context()) {
+				t.Fatal("Stop of an idle service did not join")
+			}
+			calls := f.storeCallCount()
+			f.service.Start(t.Context())
+			f.service.signalWorker()
+			if _, apiErr := f.service.Create(t.Context(), "sk-tr-owner", twoRequestBatch()); apiErr == nil || apiErr.Status != http.StatusServiceUnavailable {
+				t.Fatalf("create: %#v", apiErr)
+			}
+			if _, apiErr := f.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID); apiErr == nil || apiErr.Code != "batch_unavailable" {
+				t.Fatalf("read: %#v", apiErr)
+			}
+			time.Sleep(20 * time.Millisecond)
+			if got := f.storeCallCount(); got != calls {
+				t.Fatalf("%d store calls after Stop", got-calls)
+			}
+			if !f.service.Stop(t.Context()) {
+				t.Fatal("a second Stop did not return at once")
+			}
+		})
+	}
+}
+
+// Many requests and both workers at once, with Stop at a moment of the
+// race's choosing: whatever ran was observed before Stop returned, and
+// nothing after it.
+func TestStopUnderConcurrentWork(t *testing.T) {
+	for round := range 6 {
+		f, facts, guard := newStopFixture(t)
+		jobs := []*Batch{f.create(t, false), f.create(t, true), f.create(t, false)}
+		for _, created := range jobs {
+			if created.Pool != nil {
+				f.grantsFor(created, func(context.Context) error { return nil })
+			}
+		}
+		startCtx, exit := context.WithCancel(t.Context())
+		f.service.Start(startCtx)
+		var requests sync.WaitGroup
+		for i := range 8 {
+			requests.Add(1)
+			go func() {
+				defer requests.Done()
+				for j := range 6 {
+					if (i+j)%2 == 0 {
+						_, _ = f.service.Create(context.Background(), "sk-tr-owner", twoRequestBatch())
+						continue
+					}
+					if prepared, apiErr := f.service.PrepareGet(context.Background(), "sk-tr-owner", jobs[j%len(jobs)].ID); apiErr == nil {
+						for {
+							_, more, err := prepared.Next(context.Background())
+							if err != nil || !more {
+								break
+							}
+						}
+					}
+				}
+			}()
+		}
+		time.Sleep(time.Duration(round) * 3 * time.Millisecond)
+		exit()
+		if !f.service.Stop(t.Context()) {
+			t.Fatal("Stop did not join")
+		}
+		guard.stopped.Store(true)
+		requests.Wait()
+		if late := guard.late.Load(); late != 0 {
+			t.Fatalf("round %d: %d observations after Stop returned", round, late)
+		}
+		before := facts.Snapshot()
+		facts.SetClosed()
+		if facts.Snapshot() != before|shadowfacts.Closed {
+			t.Fatal("the facts changed after closing")
+		}
+	}
+}
+
+// The facts a service keeps exist only in shadow, and only when it was handed
+// the facts observer itself.
+func TestServiceShadowFacts(t *testing.T) {
+	facts := &shadowfacts.Facts{}
+	configure := func(mode string, observer ShadowObserver) *Service {
+		f := newShadowInstance(t, shadowUnconfigured, "shadow-worker-1", newFakeTimedStore(), &fakeKMS{}, nil, nil)
+		if mode != shadowUnconfigured {
+			if err := f.service.ConfigureHeldStorage(HeldRuntime{Mode: mode, Keys: f.keys, Clocks: f.clocks.clocks(), Shadow: observer}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return f.service
+	}
+	if configure(StorageModeShadow, ShadowFactsObserver(facts)).ShadowFacts() != facts {
+		t.Fatal("shadow did not give its facts")
+	}
+	for _, mode := range []string{StorageModeOff, "", shadowUnconfigured} {
+		if configure(mode, ShadowFactsObserver(facts)).ShadowFacts() != nil {
+			t.Fatalf("mode %q gave facts", mode)
+		}
+	}
+	if configure(StorageModeShadow, &shadowRecorder{}).ShadowFacts() != nil {
+		t.Fatal("an observer of no facts gave facts")
+	}
+}

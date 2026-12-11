@@ -146,6 +146,14 @@ type PreparedBatch struct {
 
 // Next returns the next persisted result in request order.
 func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
+	if p != nil && p.service != nil {
+		// Each result is admitted as work of its own: a read that is still
+		// going on when the service stops is refused at its next result.
+		if !p.service.work.enter() {
+			return Result{}, false, errServiceStopped
+		}
+		defer p.service.work.leave()
+	}
 	if p != nil {
 		ctx = storageContext(ctx, p.storage)
 		if err := storageCheck(ctx); err != nil {
