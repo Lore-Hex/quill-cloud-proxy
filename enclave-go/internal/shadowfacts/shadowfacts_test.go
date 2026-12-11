@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -356,9 +357,10 @@ func TestConcurrentUpdatesAndSnapshots(t *testing.T) {
 	}
 }
 
-// An observation on one goroutine that happens before readiness on another
-// stays allowed; one that happens after it disqualifies.
-func TestReadinessOrdersObservationsAcrossGoroutines(t *testing.T) {
+// Readiness and observations on separate goroutines, each joined before the
+// next starts: an observation that happens before readiness stays allowed,
+// and one that happens after it disqualifies.
+func TestReadinessOrdersObservationsByHappensBefore(t *testing.T) {
 	for range 200 {
 		var f Facts
 		run := func(update func()) {
@@ -374,6 +376,57 @@ func TestReadinessOrdersObservationsAcrossGoroutines(t *testing.T) {
 		run(f.DisqualifyIfReady)
 		if f.Snapshot()&Disqualified == 0 {
 			t.Fatal("an observation after readiness did not disqualify")
+		}
+	}
+}
+
+// Readiness and readiness-dependent observations at the same time, on many
+// goroutines. An observation that begins after Ready has returned has to
+// disqualify. The boot can be disqualified only by an observation that was
+// still running when Ready was called: one that returned before cannot be
+// ordered after readiness.
+func TestReadinessAndObservationsRunConcurrently(t *testing.T) {
+	for round := range 400 {
+		var f Facts
+		var readyCalled, readyReturned, beganAfter, endedAfterCall atomic.Bool
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 16 {
+					began := readyReturned.Load()
+					f.DisqualifyIfReady()
+					if began {
+						beganAfter.Store(true)
+					}
+					if readyCalled.Load() {
+						endedAfterCall.Store(true)
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range round % 9 {
+				runtime.Gosched()
+			}
+			readyCalled.Store(true)
+			f.Ready()
+			readyReturned.Store(true)
+		}()
+		close(start)
+		wg.Wait()
+		disqualified := f.Snapshot()&Disqualified != 0
+		if beganAfter.Load() && !disqualified {
+			t.Fatalf("round %d: an observation that began after readiness did not disqualify", round)
+		}
+		if disqualified && !endedAfterCall.Load() {
+			t.Fatalf("round %d: disqualified, though every observation ended before readiness was asked for", round)
 		}
 	}
 }

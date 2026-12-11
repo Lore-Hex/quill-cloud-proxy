@@ -22,7 +22,8 @@ type shadowFactsObserver struct {
 // ObserveShadow updates the facts for one observation. The operation and the
 // kind only choose the cell; the outcome decides the fact:
 //
-//   - a check entered, or a create begun (the count created): seen;
+//   - a check entered, a note made in place of a field, or a create begun
+//     (the count created): seen;
 //   - a check that agreed (side_ok): ok, with seen in the same update;
 //   - a usable epoch found at a create, before its manifest is written:
 //     ready, which is local and never exported;

@@ -72,6 +72,9 @@ const (
 	// ShadowMissing, ShadowFailed, ShadowUnknownSchema or ShadowSelfStopped,
 	// or in nothing when its storage read fails or an operation of the held
 	// key fails for a reason of its own, which says nothing about the job.
+	// A note written in place of a field begins one too: it ends in the
+	// note's reason, after ShadowSelfStopped when the instance stopped
+	// itself.
 	ShadowEntered ShadowOutcome = iota
 	// ShadowCreated: a create in shadow begins (the count created). It comes
 	// before anything else of the create.
