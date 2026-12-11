@@ -568,7 +568,8 @@ switch of this design.
 ## Open points
 
 To settle against the code of the day before this step is built. None
-changes the formats above.
+of 1 to 6 changes the formats above; 7 and 8 are rules of Appendix D that
+are not decided yet.
 
 1. **Idempotent submits.** Which video providers accept an idempotency
    key on the submit. For one that does not, a stop between the submit and
@@ -591,6 +592,14 @@ changes the formats above.
    owner's to decide.
 6. **Limits.** The table above, against what the providers of the day
    take and return.
+7. **A commit error's `file`.** The plaintext of a commit error's detail
+   has `file`, "an integer from 0". Whether it is read as step 3 reads
+   `index` (by its IEEE 754 binary64 value, a whole number below the
+   number of the item's files) is not decided.
+8. **The limit of a media answer as returned.** Appendix D gives "answer
+   of a media item as returned" no limit. Step 3's answer as returned has
+   the stored answer's 256 MiB; whether a media answer's is the same is
+   not decided.
 
 ---
 
@@ -606,13 +615,13 @@ step 3's.
 | key of the parts of input file `k` of item `i` (32 bytes) | HKDF-Expand(SHA-256, the parts secret, `canonical(label, i, k)`) | label `trustedrouter-sealed-v1/batch-part-key`, `i` u64, `k` u64 |
 | nonce of input part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
 | additional data of input part `p` | `trustedrouter-sealed-v1/batch-part` | batch id text, `i` u64, `k` u64, `p` u64, `last` u64 (1 for the file's last part, else 0) |
-| `info` of an output file's HPKE context | `trustedrouter-sealed-v1/batch-file` | batch id text, header hash, index u64, `k` u64, run text (empty), attempt id16 |
+| `info` of an output file's HPKE context | `trustedrouter-sealed-v1/batch-file` | batch id text, the header hash as a hash, index u64, `k` u64, run text (empty), attempt id16 |
 | key of the parts of an output file (32 bytes) | that context's export, with the exporter context `trustedrouter-sealed-v1/batch-file-key` | |
 | nonce of output part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
 | additional data of output part `p` | `trustedrouter-sealed-v1/batch-file-part` | batch id text, index u64, `k` u64, `p` u64, `last` u64 |
 | digest of an output file | `trustedrouter-sealed-v1/batch-file-digest` (SHA-256 of the canonical bytes) | part count u64, then the SHA-256 of each sealed part in order, each as a hash |
-| `info` of a commit error's sealed detail | `trustedrouter-sealed-v1/batch-commit-error` | batch id text, header hash |
-| signature input of a commit error's sealed detail (signed as is) | `trustedrouter-sealed-v1/batch-commit-error-sig` | batch id text, header hash, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
+| `info` of a commit error's sealed detail | `trustedrouter-sealed-v1/batch-commit-error` | batch id text, the header hash as a hash |
+| signature input of a commit error's sealed detail (signed as is) | `trustedrouter-sealed-v1/batch-commit-error-sig` | batch id text, the header hash as a hash, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
 
 An input part and an output part are AES-256-GCM with the key, nonce and
 additional data above. A key is used for one file. Under one key each
