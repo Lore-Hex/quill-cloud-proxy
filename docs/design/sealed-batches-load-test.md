@@ -22,10 +22,12 @@ before the qualifying three-day window. The harness then runs the released
 bytes unchanged. An older digest without them is blocked, not repairable
 by a launch setting. Start a new production window with eligible images.
 
-Every digest that runs in the window needs its own passing run, and
-gateway releases are frequent. **Owner decision L10:** hold gateway
-releases through the three-day window, except fixes, which then need
-their own run; or budget one run per released digest.
+Stage 2b needs one release inside its three days, every digest that runs
+in the window needs its own passing run, and gateway releases are
+frequent. **Owner decision L10:** plan one qualifying release inside the
+window and hold other gateway releases through it, except fixes, each of
+which then needs its own run; or let releases run and budget one run per
+digest that ran.
 
 ## Where it runs
 
@@ -246,9 +248,12 @@ latency limits and maximum backlog. The manifest is immutable once the run
 starts. Use 100-item jobs as an initial sizing case; separately test small
 jobs and larger jobs up to the approved size. [validate.go](../../enclave-go/internal/batch/validate.go)
 limits a batch to 50,000 requests and requires `endpoint` and `model` before
-`requests`; Pool also requires its block before `requests`. Respect the
-input byte limit as well as the item limit. More items in one job do not
-increase that job's worker concurrency.
+`requests`; Pool also requires its block before `requests`. A smaller limit
+comes first: [main.go](../../enclave-go/cmd/enclave/main.go) sets
+`maxRequestBodyBytes` to 10 MiB, enforced on the whole HTTP body before the
+batch route runs. At 50,000 items that leaves about 200 bytes per item. The
+driver checks the full encoded create body against it. More items in one
+job do not increase that job's worker concurrency.
 
 Keep an append-only schedule and accepted-job ledger. Record refused and
 ambiguous creates separately. A timed-out create may have made a job:
@@ -286,8 +291,13 @@ method and clock uncertainty. Track retries, duplicates, HTTP errors,
 expired jobs, incomplete result streams and unresolved work separately.
 
 **Owner decision L7:** approve hard maxima for elapsed time, accepted items,
-outstanding jobs and bytes, VM count, stub instances, store operations and
-cloud spend. Set a deadline in both the driver and an independent controller.
+outstanding jobs and bytes, VM count, stub instances and cloud spend, and a
+stop threshold for store operations. Accepted work keeps checkpointing,
+renewing, retrying and recovering after new submissions stop, and idle
+workers keep scanning, so store operations are not capped by the driver or
+the stub: the threshold carries an allowance for detection delay,
+outstanding work and cleanup. Set a deadline in both the driver and an
+independent controller.
 Estimate worst-case operations, retention and cleanup cost before starting;
 reserve cleanup capacity within the ceiling. Cloud billing alerts alone
 are too late to bound the run. Enforce request quotas at the control plane
@@ -453,12 +463,12 @@ The final shadow wiring and reporting add work that must be measured.
 | `service.go`: default concurrency 8, job workers 2; production `main.go` leaves both at defaults. Pool has its own two-job worker pool using the same job-worker setting. Each active grant or spot run uses up to 8 item workers. | Up to 16 managed item executions and separately up to 16 Pool item executions per instance under these paths; not one global limit of 16. Measure occupancy, CPU, memory and waiting for checkpoints. Both pools compete for the same resources. |
 | Managed `runAvailable` lists up to 1,000 active entries per page, checks leases and waits for that page's work before the next pass. Default poll is 5 seconds; job leases are 2 minutes with renewal every third of the lease. | Many instances scan the same namespace and compete for claims. Measure scan calls, unsuccessful claims, queue age and page delay as instance and job counts grow. Adding instances can increase store work faster than useful progress. |
 | Managed `storeItemCheckpoint` and `storeItemStateCheckpoint` in [native_service.go](../../enclave-go/internal/batch/native_service.go), then `process` in `service.go`: two create-only artifact writes and one serialized active-record rewrite per completed item. | Baseline about 3 writes per item, before create, manifests, reads, claim/renewal, shadow work, retries and finishing. Each active object is a serialized hot spot. Measure write latency and throttling; eight provider workers do not give eight concurrent progress writes. |
-| Cloud Storage documents a limit of one write per second to the same object name; faster writes can get throttling answers (HTTP 429). Managed `process` rewrites the active record after every completed item, one at a time and unpaced. `gcs.go` does not retry a throttling answer, so a throttled rewrite ends the pass with an error and the job waits for its lease to expire. Pool already spaces its progress writes `auctionJobWriteGap` (one second) apart and combines completions. | One managed job can complete about 60 items a minute before its rewrites risk throttling, whatever its worker count. With two job workers, that is about 120 managed items a minute per instance from this bound alone. Measure throttling answers, failed passes and lease-expiry delays per job at each step. |
+| Cloud Storage documents a limit of one write per second to the same object name; faster writes can get throttling answers (HTTP 429). Managed `process` rewrites the active record after every completed item, one at a time and unpaced. `gcs.go` does not retry a throttling answer, so a throttled rewrite ends the pass with an error. The same worker can claim the job again on a later scan before its lease expires; another worker waits for expiry. Claims, the first rewrite of a pass, restored counts, heartbeats and finishing write the same object. Pool already spaces its progress writes `auctionJobWriteGap` (one second) apart and combines completions. | One managed job can complete about 60 items a minute before its rewrites risk throttling, whatever its worker count. With two job workers, that is about 120 managed items a minute per instance from this bound alone. Measure throttling answers, failed passes, reclaims by the same worker and takeovers after expiry, per job at each step. |
 | Pool `storeAuctionItemCheckpoint` writes a result and a state per attempt kept on disk. `auctionJobLease.pace` sets a one-second gap between progress writes and combines ready completions. Spot `stillOwned` lists the active name before each dispatch. | About 2 artifact writes per checkpointed attempt, plus grouped progress and grant writes. Spot adds roughly one ownership list per attempt. Discarded or repeated runs cost operations too. Measure group size, progress wait, renewals, kept versus discarded work, and actual operations per useful result. |
 | Pool defaults in `auction_service.go`: live ready poll 15 seconds, quiet poll and store scan 60 seconds; grant lease 600 seconds, renewal 200 seconds. `auction_worker.go` bounds ready retrieval at 500 and claim batches at 100. | Measure ready/claim pagination, time to first grant, grant size, renewals, settlement and order completion. These settings are not request-per-minute guarantees. |
 | `service.go` create/get call key validation; [client.go](../../enclave-go/internal/trustedrouter/client.go) `ValidateKeyInfo` calls `/internal/gateway/validate`. Managed items run through ordinary authorize/settle/refund handling via `batch_executor.go`. | Creates and status polling add control-plane calls. Synchronous managed success normally requires authorize and settle per item; async settlement, caches, retries and refunds alter wire counts. Measure actual endpoint calls, queueing and outbox drain for the selected production mode. |
 | Pool `ExecuteGranted` uses the pinned grant and records settlement locally, with no ordinary per-item control-plane calls. Orders, ready, claim, renew, overload, aggregate settle and cancel remain; spot uses the ordinary execution path. | Large grants amortize control-plane work. Small grants, errors and spot fallback can erase that gain. Record the grant distribution and calls per completed item. Zero-price routes still exercise these calls. |
-| [crypto.go](../../enclave-go/internal/batch/crypto.go) caches data keys for one hour with 256 entries. GCS objects are limited to 256 MiB; managed plaintext leaves space for encoding. `batch.go` streams result checkpoints, but create/input processing holds request data in memory. | Key-service work is not one call per item on a warm job. Measure cold jobs, eviction, recovery unwraps, memory by job size, output bytes and result-read cost. Include shadow manifest and side-field CPU/storage overhead. |
+| [crypto.go](../../enclave-go/internal/batch/crypto.go) caches data keys for one hour with 256 entries. The gateway's GCS client caps an object at 256 MiB (`maxGCSObjectSize` in `gcs.go`); managed plaintext leaves space for encoding. `batch.go` streams result checkpoints, but create/input processing holds request data in memory. | Key-service work is not one call per item on a warm job. Measure cold jobs, eviction, recovery unwraps, memory by job size, output bytes and result-read cost. Include shadow manifest and side-field CPU/storage overhead. |
 | Provider transport, request timeouts, retries and concurrency; stub service and network caps | Vary first-byte and total latency, output size and error rate. Measure provider attempts per useful result and stub saturation. A stub result cannot establish a real provider's quotas, model throughput or confidential transport capacity. |
 
 For a rough concurrency calculation, let `L` be mean seconds occupying an
@@ -470,12 +480,17 @@ slot time, 100,000 requests per minute needs at least 1,667 slots, about
 slots. These are lower-bound arithmetic, not a recommendation to provision
 that fleet.
 
-At today's defaults the per-object write limit binds first for managed
-work. Holding `R` managed items a minute needs at least `R / 60` managed
-jobs in progress at once, and `ceil(R / 120)` instances. At 100,000 that is
-about 1,667 jobs and 834 instances, eight times the slot estimate. At a
-few thousand a minute it is already tens of instances. Pool's paced writes
-do not have this bound in the same form; measure Pool separately.
+Compare that with the per-object write limit. Per instance, the slots
+give about `960 / L` managed items a minute and the write limit about 120,
+so the write limit binds first when items hold their slots for less than
+about eight seconds. Then holding `R` managed items a minute needs at least
+`R / 60` managed jobs in progress at once, and `ceil(R / 120)` instances.
+At 100,000 with one-second items that is about 1,667 jobs and 834
+instances, eight times the slot estimate; at a few thousand a minute it is
+already tens of instances. With slower items the slot estimate is the
+larger. Both are estimates before the other writes of the record, overhead
+and headroom. Pool's paced writes do not have this bound in the same form;
+measure Pool separately.
 
 At 100,000 successful managed items per minute, the baseline three writes
 alone imply about 300,000 writes per minute, or 5,000 per second, before
@@ -503,7 +518,12 @@ need not wait for a measurement: pace managed progress rewrites to at most
 one a second per job, combining completions as Pool does, and retry a
 throttling answer with backoff instead of ending the pass. Item results and
 states are already durable in their own create-only objects, so a combined
-rewrite loses no result; only the record's counts lag by up to a second.
+rewrite loses no result. Healthy pacing adds at most one second before a
+write is attempted; the counts a reader sees can lag longer, by the store's
+latency, retries and recovery. A pass that ends after results are durable
+but before the combined rewrite leaves the counts stale until recovery
+rebuilds them from the item states. Retries are bounded, stop with the
+context, keep the lease's generation condition and end inside the lease.
 This is piece 3a below. It also helps today's managed jobs with short
 requests, which can meet the same limit in production.
 
@@ -522,7 +542,7 @@ signed index. It contains:
 
 - Exact image digest, release commit, proof it ran in production in shadow,
   unchanged launch/image checks, harness and stub versions, seeds, approved
-  manifest and owner decisions C1/C2/P1/C3 and L1–L9.
+  manifest and owner decisions C1/C2/P1/C3 and L1–L10.
 - UTC run and phase boundaries, target value and `requests/minute` unit,
   duration held, job sizes, payload/response sizes, latency/error profiles,
   instance inventory and boot assignments. Keep numerical targets private.
@@ -537,10 +557,14 @@ signed index. It contains:
   credentials, customer material or copied workload logs.
 - Verified signed facts, lifecycle source records and completeness checks,
   attestation verification material, first-receipt evidence, closure and
-  custody inventory. For each of the twelve operation/kind cells: digest,
-  boot, lifecycle start interval, signed `seen=yes`/`ok=yes` witness, full
-  sample interval, verification result and source run. The matrix refers
-  to evidence; it is not evidence by itself.
+  custody inventory. For each operation/kind cell this run supplies:
+  digest, boot, lifecycle start interval, signed `seen=yes`/`ok=yes`
+  witness, full sample interval, verification result and source run. The
+  decision joins these with the production witnesses into one twelve-cell
+  matrix per digest. The rule needs load witnesses only for cells
+  production did not exercise; covering all twelve in the run is a useful
+  default, recorded as extra coverage. A matrix refers to evidence; it is
+  not evidence by itself.
 - Cleanup receipts, residual objects and their expiry, final control-plane
   state, retained-resource cost and the signed pass/fail decision.
 
@@ -589,14 +613,14 @@ preserve the failed record and unresolved cleanup list.
 
 | Piece and repository | Reviewable result and prerequisite |
 | --- | --- |
-| 1. Owner plan; gateway design and infrastructure configuration | Accept C1/C2/P1 and C3 as needed; L1–L9. Pin budgets, thresholds, scope, retention and cohort identity. Validate lifecycle delivery and restart coverage. No run starts on an unproved source. |
+| 1. Owner plan; gateway design and infrastructure configuration | Accept C1/C2/P1 and C3 as needed; L1–L10. Pin budgets, thresholds, scope, retention and cohort identity. Validate lifecycle delivery and restart coverage. No run starts on an unproved source. |
 | 2. Control-plane contract; owner's control plane repository | Test workspace/key, attested boot assignment, namespace enforcement, restricted stand-in model and Pool matching, all-zero billing, quotas, stop/reconcile operations and audit receipts. Contract tests prove refusals for ordinary work and for stale or wrong assignments. |
 | 3. Image prerequisites; gateway repository | Fixed provider spec and bootstrap credential, dispatch guards, shared namespace selection in batch paths, physical-name binding tests, and the shadow checks/reporting/closed lifecycle already required by stage 2b. Unit and store acceptance tests cover both namespaces, races, recovery and shutdown. No load-only image flag. |
-| 3a. Paced managed progress; gateway repository | Managed progress rewrites at most one a second per job, combining completions; throttling answers retried with backoff. Tests: a job with many fast items keeps one rewrite a second and loses no counts; a throttled rewrite does not end the pass. Ships before capacity steps above the per-object bound, in an eligible digest. |
+| 3a. Paced managed progress; gateway repository | Every write of a managed job's record by its lease at least one second after the previous one, combining completions; throttling answers retried with a bounded, cancellation-aware backoff under the same generation condition. Tests: a job with many fast items keeps one rewrite a second and its final counts are exact; a throttled rewrite does not end the pass; a pass that ends after results are durable but before the combined rewrite recovers exact counts. Ships before capacity steps above the per-object bound, in an eligible digest. |
 | 4. Stub and driver; gateway `tools/batch-load/` | Versioned configuration schema, seeded fixtures, stub barriers/errors, paced driver, durable accounting, streamed result verifier, bounded helper, independent stop controller and cleanup. Local contract tests cover accounting after timeout/restart and refusal when limits are reached. |
 | 5. Infrastructure; owner's gateway deployment configuration and cloud resources | Temporary group template, real-store grants, restricted direct ingress, stub DNS/TLS/credential, driver identity and secret access, collector/archive grants and scoped helper. Demonstrate isolation, zero billing, clock/lifecycle evidence and storage conflict attribution at small scale. Rehearsal evidence is not qualifying coverage. |
 | 6. Release; gateway pipeline plus owner's control-plane deployment | Deploy compatible control-plane support and image prerequisites. Verify serving workers cannot consume the synthetic namespace. The exact eligible digest must run in production in shadow. Keep it admitted to custody for its load run. Do not substitute a rebuild. |
-| 7. Run and offline decision; gateway harness and shadow collector | Fresh boots inside the run, rate plateau, forced cases, closure, cleanup, signed record and twelve-cell matrix. Repeat for each production digest; combine with the production window under the existing rules. |
+| 7. Run and offline decision; gateway harness and shadow collector | Fresh boots inside the run, rate plateau, forced cases, closure, cleanup, signed record, the cells this run supplies and the combined twelve-cell matrix per digest. Repeat for each production digest; combine with the production window under the existing rules. |
 
 The main unresolved implementation risks are delivery of complete lifecycle
 and closed-exit evidence, the cloud stop grace, attribution of storage
