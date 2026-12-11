@@ -374,7 +374,7 @@ issue() {
   fi
 
   # Sign, verify under our exact identity, and check bundle form + log time.
-  COSIGN_YES=true cosign sign-blob --new-bundle-format \
+  COSIGN_YES=true bash "${SCRIPT_DIR}/cosign-sign-blob-retry.sh" --new-bundle-format \
     --bundle "${new_bundle}" "${new_list}"
   verify_pair "${new_list}" "${new_bundle}" "${WORK_DIR}/new.der" 0 ||
     die "newly signed custody list failed verification under ${SIGNER_IDENTITY}"

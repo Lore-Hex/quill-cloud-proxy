@@ -67,13 +67,14 @@ jobs:
       - name: Bind the primary PCR0 to the independent build workflow before signing
         run: python3 -m tools.aws_eif_admission verify-primary-build
       - name: Sign the AWS Nitro Enclaves record
+        timeout-minutes: 23
         env:
           COSIGN_YES: "true"
         run: |
           set -euo pipefail
           for f in trust-page/trust/aws-release.json trust-page/trust/pcr0-aws.txt trust-page/trust/accepted-pcr0s-aws.txt trust-page/pcr0.txt; do
             test -f "$f" || { echo "missing $f" >&2; exit 1; }
-            cosign sign-blob --bundle "$f.bundle" "$f"
+            bash tools/cosign-sign-blob-retry.sh --bundle "$f.bundle" "$f"
           done
           # trust-page/ carries a byte-identical copy of each record, as it does
           # for GCP. A record names its bundle relative to itself, so each copy
@@ -89,7 +90,7 @@ jobs:
           # the correction is published beside it rather than instead of it.
           shopt -s nullglob
           for f in trust-page/trust/retractions/*.json; do
-            cosign sign-blob --bundle "$f.bundle" "$f"
+            bash tools/cosign-sign-blob-retry.sh --bundle "$f.bundle" "$f"
           done
       - name: Verify each signature under THIS workflow's identity
         run: |

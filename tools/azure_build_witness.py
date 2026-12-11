@@ -87,8 +87,12 @@ def main():
         path = path_for(args.record.parent, value)
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
-        subprocess.run(["cosign", "sign-blob", "--yes", "--new-bundle-format", "--bundle",
-                        str(path) + ".bundle", str(path)], check=True, timeout=120)
+        # The shared retry helper survives a short outage of the signing
+        # services; it signs inside this workflow, so the identity is unchanged.
+        # Its worst case is 260 seconds.
+        helper = Path(__file__).with_name("cosign-sign-blob-retry.sh")
+        subprocess.run(["bash", str(helper), "--yes", "--new-bundle-format", "--bundle",
+                        str(path) + ".bundle", str(path)], check=True, timeout=300)
         print(verify(args.record.parent, region))
     else:
         for region in regions:

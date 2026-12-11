@@ -270,7 +270,7 @@ class CustodyWorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(occurrences), 1, occurrences)
         rel_path, lineno, line = occurrences[0]
         self.assertEqual(rel_path, "tools/custody-list-step.sh")
-        self.assertIn("cosign sign-blob --new-bundle-format", line)
+        self.assertIn('cosign-sign-blob-retry.sh" --new-bundle-format', line)
 
         # Confirm that line sits inside the issue() function body.
         script_lines = (TOOLS / "custody-list-step.sh").read_text(encoding="utf-8").splitlines()
