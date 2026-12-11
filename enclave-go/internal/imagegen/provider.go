@@ -468,6 +468,13 @@ func (r *Registry) generateBFL(
 		"prompt": resolved.Request.Prompt, "width": 1024, "height": 1024,
 		"output_format": "jpeg",
 	}
+	if resolved.Spec.UpstreamID == "flux-3-image" {
+		delete(payload, "output_format") // Not part of Flux3ImageInputs.
+		payload["grounding"] = "off"
+	}
+	if resolved.Spec.UpstreamID == "flux-3.1-image" {
+		payload = map[string]any{"prompt": resolved.Request.Prompt, "mode": "quality", "resolution": "1k", "aspect_ratio": "1:1", "grounding": "off", "output_format": "png"}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("encode BFL request: %w", err)
@@ -491,11 +498,19 @@ func (r *Registry) generateBFL(
 		return nil, decodeProviderError(status, responseBody)
 	}
 	var submitted struct {
-		ID         string `json:"id"`
-		PollingURL string `json:"polling_url"`
+		ID         string          `json:"id"`
+		PollingURL string          `json:"polling_url"`
+		Cost       json.RawMessage `json:"cost"`
 	}
 	if err := decodeExactJSON(responseBody, &submitted); err != nil || strings.TrimSpace(submitted.ID) == "" {
 		return nil, fmt.Errorf("BFL returned an invalid job response")
+	}
+	if resolved.Spec.UpstreamID == "flux-3-image" || resolved.Spec.UpstreamID == "flux-3.1-image" {
+		// BFL quotes credits (100 per USD). Never settle a changed tariff.
+		microcredits, err := exactUSDMicrodollars(json.Number(submitted.Cost))
+		if err != nil || microcredits != 100*resolved.FixedProviderCostMicrodollars() {
+			return nil, fmt.Errorf("BFL 1K job quote differs from the fixed provider tariff")
+		}
 	}
 	pollURL, err := validateBFLPollingURL(submitted.PollingURL, submitted.ID)
 	if err != nil {
