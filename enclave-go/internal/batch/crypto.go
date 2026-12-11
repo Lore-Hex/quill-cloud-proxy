@@ -13,6 +13,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 )
 
 const (
@@ -74,7 +76,28 @@ type encryptedArtifact struct {
 	Ciphertext string `json:"ciphertext"`
 }
 
+// sideProtector is today's protector with the one seam that the side fields
+// of shadow need: it does what Seal and Open do, with the same calls of the
+// cloud key service, and shows the data key it used to a function of the
+// caller's. Only EnvelopeProtector implements it.
+type sideProtector interface {
+	// sealSide is Seal, and field, given the data key the artifact is
+	// encrypted under, returns a side field to add as the artifact's last
+	// field, or nil for none.
+	sealSide(ctx context.Context, batchID, kind string, plaintext []byte, field func(dek []byte) []byte) ([]byte, error)
+	// openSide is Open, and seen is given the data key that opened the
+	// artifact, once the artifact has opened under it, and only then.
+	openSide(ctx context.Context, batchID, kind string, encoded []byte, seen func(dek []byte)) ([]byte, error)
+}
+
 func (p *EnvelopeProtector) Seal(ctx context.Context, batchID, kind string, plaintext []byte) ([]byte, error) {
+	return p.sealSide(ctx, batchID, kind, plaintext, nil)
+}
+
+// sealSide is Seal with the seam of sideProtector. With field nil it is Seal.
+// A field is added after today's artifact is encoded, whose bytes stay the
+// prefix of what is stored: nothing that today's reader reads changes.
+func (p *EnvelopeProtector) sealSide(ctx context.Context, batchID, kind string, plaintext []byte, field func(dek []byte) []byte) ([]byte, error) {
 	if p == nil || p.KMS == nil || p.KeyName == "" {
 		return nil, fmt.Errorf("batch encryption unavailable")
 	}
@@ -97,16 +120,32 @@ func (p *EnvelopeProtector) Seal(ctx context.Context, batchID, kind string, plai
 	}
 	aad := artifactAAD(encryptedArtifactVersion, batchID, kind)
 	ciphertext := aead.Seal(nil, nonce, plaintext, aad)
-	return json.Marshal(encryptedArtifact{
+	encoded, err := json.Marshal(encryptedArtifact{
 		Version:    encryptedArtifactVersion,
 		KMSKey:     p.KeyName,
 		WrappedDEK: base64.StdEncoding.EncodeToString(wrapped),
 		Nonce:      base64.StdEncoding.EncodeToString(nonce),
 		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
 	})
+	if err != nil || field == nil {
+		return encoded, err
+	}
+	if side := field(dek); side != nil {
+		if withSide, sideErr := format3.WithSide(encoded, side); sideErr == nil {
+			return withSide, nil
+		}
+	}
+	return encoded, nil
 }
 
 func (p *EnvelopeProtector) Open(ctx context.Context, batchID, kind string, encoded []byte) ([]byte, error) {
+	return p.openSide(ctx, batchID, kind, encoded, nil)
+}
+
+// openSide is Open with the seam of sideProtector. With seen nil it is Open.
+// What it reads of the stored bytes, what it asks of the cloud key service
+// and what it answers are Open's: seen cannot change any of it.
+func (p *EnvelopeProtector) openSide(ctx context.Context, batchID, kind string, encoded []byte, seen func(dek []byte)) ([]byte, error) {
 	if p == nil || p.KMS == nil {
 		return nil, fmt.Errorf("batch decryption unavailable")
 	}
@@ -163,6 +202,9 @@ func (p *EnvelopeProtector) Open(ctx context.Context, batchID, kind string, enco
 	)
 	if err != nil {
 		return nil, fmt.Errorf("batch ciphertext authentication failed")
+	}
+	if seen != nil {
+		seen(dek)
 	}
 	return plaintext, nil
 }

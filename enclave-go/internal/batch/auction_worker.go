@@ -418,7 +418,7 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	next.LeaseOwner = l.service.workerID
 	next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
 	next.Results = nil
-	return l.put(ctx, next)
+	return l.put(ctx, next, ShadowRewrite)
 }
 
 // finish writes the terminal job into the active object under this lease's
@@ -442,7 +442,7 @@ func (l *auctionJobLease) finish(ctx context.Context, mutate func(*auctionJob)) 
 	if err != nil {
 		return auctionJob{}, 0, nil, err
 	}
-	if err := l.putEncoded(ctx, next, encoded); err != nil {
+	if err := l.putEncoded(ctx, next, encoded, ShadowFinishing); err != nil {
 		return auctionJob{}, 0, nil, err
 	}
 	return l.job, l.generation, encoded, nil
@@ -450,20 +450,22 @@ func (l *auctionJobLease) finish(ctx context.Context, mutate func(*auctionJob)) 
 
 // put writes next as the active job under the lease's generation and keeps
 // it as the lease's copy only when storage took it. The caller holds l.mu.
-func (l *auctionJobLease) put(ctx context.Context, next auctionJob) error {
+// operation is the shadow operation the write is counted under.
+func (l *auctionJobLease) put(ctx context.Context, next auctionJob, operation ShadowOperation) error {
 	encoded, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
-	return l.putEncoded(ctx, next, encoded)
+	return l.putEncoded(ctx, next, encoded, operation)
 }
 
 // putEncoded is put for a job that is encoded already. A write that storage
 // did not answer is made again. When storage refuses a repeat, the job is
 // read: the bytes of this write say that an earlier try landed, anything else
 // that another instance has the job.
-func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encoded []byte) error {
+func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encoded []byte, operation ShadowOperation) error {
 	ctx = storageContext(ctx, next.storage)
+	ctx = shadowContext(ctx, next.side, operation)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -515,7 +517,7 @@ func (l *auctionJobLease) releaseAt(ctx context.Context, nextAttemptAt int64) er
 	next.LeaseUntil = 0
 	next.NextAttemptAt = max(nextAttemptAt, 0)
 	next.Results = nil
-	return l.put(ctx, next)
+	return l.put(ctx, next, ShadowRewrite)
 }
 
 func (l *auctionJobLease) maintain(ctx context.Context, cancel context.CancelFunc) func() {
@@ -752,6 +754,7 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 
 func (s *Service) claimAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) (*auctionJobLease, bool, error) {
 	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, s.shadowWorkerOperation(aj.LeaseOwner, aj.LeaseUntil))
 	now := s.now()
 	if aj.terminal() {
 		return nil, false, nil
@@ -811,6 +814,7 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 	}
 	aj, err := s.loadAuctionJob(ctx, stored, "")
 	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if err != nil || !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
@@ -897,6 +901,7 @@ var errAuctionInputMismatch = errors.New("auction batch input metadata mismatch"
 
 func (s *Service) openAuctionInput(ctx context.Context, aj auctionJob) (auctionEncryptedPayload, error) {
 	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	input, err := s.store.Get(ctx, aj.InputObject)
 	if err != nil {
 		return auctionEncryptedPayload{}, err
@@ -2677,6 +2682,7 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	}
 	aj, err := s.loadAuctionJob(ctx, stored, "")
 	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if err != nil {
 		return true
 	}
@@ -2687,7 +2693,10 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if auctionStateIsRegistered(aj.State) && aj.terminal() {
 		storedCopy, ajCopy := stored, aj
 		action := func(runCtx context.Context) {
-			_ = s.moveFinishedAuctionJob(storageContext(runCtx, ajCopy.storage), ajCopy.ID, storedCopy.Data, storedCopy.Generation)
+			// A finished job found under its active name: the copy to the
+			// finished name gets a field made anew for that name.
+			runCtx = shadowContext(storageContext(runCtx, ajCopy.storage), ajCopy.side, ShadowRecovery)
+			_ = s.moveFinishedAuctionJob(runCtx, ajCopy.ID, storedCopy.Data, storedCopy.Generation)
 		}
 		status := s.tryStartAuctionBatch(ctx, aj.ID, action)
 		return status != auctionStartPoolFull && status != auctionStartContextDone
@@ -2807,6 +2816,7 @@ func (s *Service) logAuctionDeadlineWait(aj auctionJob, res *trustedrouter.Aucti
 
 func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) {
 	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if aj.State != auctionStateRegistering {
 		return
 	}
@@ -2891,6 +2901,7 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 
 func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObject, aj auctionJob) {
 	ctx = storageContext(ctx, aj.storage)
+	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
@@ -3544,7 +3555,7 @@ func (s *Service) finishAuctionBatch(
 	if err != nil {
 		return err
 	}
-	_ = s.moveFinishedAuctionJob(ctx, finalJob.ID, encoded, activeGeneration)
+	_ = s.moveFinishedAuctionJob(shadowContext(ctx, finalJob.side, ShadowFinishing), finalJob.ID, encoded, activeGeneration)
 
 	costMicro := 0
 	if finalJob.Usage != nil {

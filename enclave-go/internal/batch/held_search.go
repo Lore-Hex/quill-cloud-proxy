@@ -26,6 +26,9 @@ const (
 	heldSearchJudgements = 16
 	// heldSearchPage: names are listed this many at a time.
 	heldSearchPage = 1000
+	// heldShadowRemembered: Looking for jobs remembers this many of the
+	// shadow jobs whose epoch it found lost.
+	heldShadowRemembered = 100000
 )
 
 // heldWalk goes through the objects under some prefixes in name order and
@@ -170,6 +173,10 @@ type heldSeenRecord struct {
 	schema int64
 	epoch  format3.EpochID
 	closed bool
+	// shadow: the record is of today's format and its side field names
+	// epoch, in the schema this image knows: a job created in shadow. It is
+	// set only while the storage switch is at shadow.
+	shadow bool
 }
 
 // heldJobSearch is the task Looking for jobs.
@@ -185,13 +192,21 @@ type heldJobSearch struct {
 	// the ones it asks for where none is kept, and the one that is made once
 	// more before each marker it writes.
 	judgements int
+	// shadowLost is set when the storage switch is at shadow. It is told the
+	// batch id of a job created in shadow whose epoch a judgement called
+	// lost, once per job and process: held would have given the job up.
+	// Nothing is marked, released or changed for it.
+	shadowLost func(batchID string)
+	// shadowTold remembers the jobs shadowLost was told of.
+	shadowTold *heldRemembered[struct{}]
 }
 
 func newHeldJobSearch(store TimedStore, keyring HeldKeyring, judge *heldJudge, giving *heldGivingUp) *heldJobSearch {
 	return &heldJobSearch{
 		store: store, keyring: keyring, judge: judge, giving: giving,
-		walk: &heldWalk{store: store, prefixes: []string{activePrefix, auctionActivePrefix}},
-		seen: newHeldRemembered[heldSeenRecord](heldSearchRemembered),
+		walk:       &heldWalk{store: store, prefixes: []string{activePrefix, auctionActivePrefix}},
+		seen:       newHeldRemembered[heldSeenRecord](heldSearchRemembered),
+		shadowTold: newHeldRemembered[struct{}](heldShadowRemembered),
 	}
 }
 
@@ -244,8 +259,16 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 		}
 		facts := readRecordFacts(stored.Data)
 		seen = heldSeenRecord{schema: facts.schema, epoch: facts.epoch}
+		if !facts.envelope && s.shadowLost != nil {
+			if _, side := format3.CutSide(stored.Data, true); side.Kind == format3.SideRecord {
+				seen.shadow, seen.epoch = true, side.Epoch
+			}
+		}
 		generation = stored.Generation
 		s.seen.put(object.Name, generation, seen)
+	}
+	if seen.shadow {
+		return s.visitShadow(ctx, id, object.Name, generation, seen)
 	}
 	if seen.schema != format3.RecordSchema || seen.closed || s.keyring.Has(seen.epoch) {
 		return true
@@ -272,6 +295,34 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 		seen.closed = true
 		s.seen.put(object.Name, generation, seen)
 	}
+	return true
+}
+
+// visitShadow judges the epoch of a job created in shadow, which the keyring
+// does not hold, as visit judges a format 3 job's: the judgement costs the run
+// what any other does. A job of today's format is never given up: one whose
+// epoch is judged lost is told to shadowLost, once per job and process, and
+// is then passed over at this generation.
+func (s *heldJobSearch) visitShadow(ctx context.Context, id, name string, generation int64, seen heldSeenRecord) bool {
+	if seen.closed || s.keyring.Has(seen.epoch) {
+		return true
+	}
+	verdict, made, ok := s.judge.verdictIf(ctx, seen.epoch, s.judgements > 0)
+	if !ok {
+		return false
+	}
+	if made {
+		s.judgements--
+	}
+	if verdict != heldLost {
+		return true
+	}
+	if _, told := s.shadowTold.get(id, 0); !told {
+		s.shadowTold.put(id, 0, struct{}{})
+		s.shadowLost(id)
+	}
+	seen.closed = true
+	s.seen.put(name, generation, seen)
 	return true
 }
 

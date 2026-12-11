@@ -71,6 +71,7 @@ type Service struct {
 	managedWait           func(context.Context, time.Duration) error
 	managedRenewWait      func(context.Context, time.Duration) error
 	storage               *storageRuntime
+	shadow                *shadowRuntime
 	looks                 *heldLooks
 	invalid               *heldRetryLines
 	store                 ObjectStore
@@ -132,6 +133,7 @@ func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	ctx = storageContext(ctx, l.storage)
+	ctx = shadowContext(ctx, l.job.side, ShadowRewrite)
 	if l.managed {
 		return l.writeManaged(ctx, mutate, false)
 	}
@@ -246,6 +248,7 @@ func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	ctx = storageContext(ctx, l.storage)
+	ctx = shadowContext(ctx, l.job.side, ShadowRewrite)
 	if l.managed {
 		return l.writeManaged(ctx, func(next *job) {
 			next.LeaseOwner = ""
@@ -446,6 +449,9 @@ func (s *Service) Start(ctx context.Context) {
 		go heldRunEvery(ctx, s.storage.searchJobs)
 		go heldRunEvery(ctx, s.storage.searchMarkers)
 	}
+	if s.shadow != nil {
+		go s.shadow.logCounts(ctx, shadowCountsEvery, s.logf)
+	}
 	go s.workerLoop(ctx)
 	if s.auction != nil {
 		s.auctionWorker.setContext(ctx)
@@ -483,7 +489,12 @@ func (s *Service) Create(ctx context.Context, bearer string, raw []byte) (*Batch
 			Param:   "requests",
 		}
 	}
-	encrypted, err := s.protector.Seal(ctx, id, "input", payload)
+	// In shadow the epoch is picked and the manifest written before the
+	// input; the input and the record then carry their side fields. With the
+	// switch off job.side is nil and ctx carries nothing.
+	job.side = s.shadowCreate(ctx, shadowManagedManifest(job))
+	ctx = shadowContext(ctx, job.side, ShadowCreate)
+	encrypted, err := s.sealArtifact(ctx, id, "input", job.InputObject, payload)
 	clear(payload)
 	if err != nil {
 		return nil, internalAPIError("batch storage encryption unavailable")
@@ -545,7 +556,8 @@ func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedB
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
 	}
 	ctx = storageContext(ctx, job.storage)
-	prepared := &PreparedBatch{Batch: job.Batch, service: s, batchID: id, storage: job.storage}
+	ctx = shadowContext(ctx, job.side, ShadowRead)
+	prepared := &PreparedBatch{Batch: job.Batch, service: s, batchID: id, storage: job.storage, side: job.side}
 	if prepared.Batch.Status == StatusCompleted || prepared.Batch.Status == StatusExpired {
 		prepared.ResultSet = true
 		if job.ResultsObject != "" {
@@ -665,10 +677,11 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 		return job, 0, false, err
 	}
 	ctx = storageContext(ctx, job.storage)
+	ctx = shadowContext(ctx, job.side, s.shadowWorkerOperation(job.LeaseOwner, job.LeaseUntil))
 	now := s.now()
 	if job.terminal() {
 		if job.storage != nil {
-			return s.finishTerminal(ctx, job, stored.Generation)
+			return s.finishTerminal(ctx, job, stored.Generation, ShadowRecovery)
 		}
 		return job, stored.Generation, false, nil
 	}
@@ -746,7 +759,7 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 		}
 		stopHeartbeat()
 		job, generation := lease.snapshot()
-		return s.finishTerminal(ctx, job, generation)
+		return s.finishTerminal(ctx, job, generation, ShadowFinishing)
 	}
 	return job, updated.Generation, true, nil
 }
@@ -756,8 +769,14 @@ func (s *Service) loadItemStates(ctx context.Context, job job) ([]itemState, err
 	return states, err
 }
 
-func (s *Service) finishTerminal(ctx context.Context, job job, activeGeneration int64) (job, int64, bool, error) {
+// finishTerminal writes a finished job under its finished name and deletes its
+// active record. operation is ShadowFinishing for the worker that finished
+// the job, and ShadowRecovery for a start that found it finished under its
+// active name: a shadow job's finished record gets its field made anew for
+// the finished name.
+func (s *Service) finishTerminal(ctx context.Context, job job, activeGeneration int64, operation ShadowOperation) (job, int64, bool, error) {
 	ctx = storageContext(ctx, job.storage)
+	ctx = shadowContext(ctx, job.side, operation)
 	job.LeaseOwner = ""
 	job.LeaseUntil = 0
 	job.Results = nil
@@ -787,6 +806,9 @@ func (s *Service) usesManagedLease(ctx context.Context, meta job) bool {
 
 func (s *Service) process(ctx context.Context, job job, generation int64) error {
 	ctx = storageContext(ctx, job.storage)
+	// The claimed run's own work (its input, its results and states) is the
+	// claim's; the lease's writes of the record are rewrites.
+	ctx = shadowContext(ctx, job.side, ShadowClaim)
 	remaining := time.Unix(job.ExpiresAt, 0).Sub(s.now())
 	if remaining <= 0 {
 		return context.DeadlineExceeded
@@ -1001,7 +1023,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	job.Status = StatusCompleted
 	finalized := s.now().Unix()
 	job.FinalizedAt = &finalized
-	_, _, _, err = s.finishTerminal(processCtx, job, generation)
+	_, _, _, err = s.finishTerminal(processCtx, job, generation, ShadowFinishing)
 	if err == nil {
 		s.logf("batch.completed id=%q total=%d completed=%d failed=%d cost_microdollars=%d", job.ID, job.RequestCounts.Total, job.RequestCounts.Completed, job.RequestCounts.Failed, job.Usage.CostMicrodollars)
 	}
