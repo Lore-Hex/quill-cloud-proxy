@@ -140,12 +140,17 @@ class SigningWiringTests(unittest.TestCase):
                         or path.name.startswith(("test_", "test-")) or "tests" in path.parts):
                     continue
                 for line in path.read_text().splitlines():
-                    if not line.lstrip().startswith("#") and re.search(r"\bcosign\s+sign-blob\b", line):
+                    if not line.lstrip().startswith("#") and re.search(r"\bcosign[\s\"',]+sign-blob\b", line):
                         found.append(path.relative_to(ROOT).as_posix())
         self.assertEqual(found, ["tools/cosign-sign-blob-retry.sh"])
         for name in ("publish-trust-gcp", "publish-trust-aws", "publish-trust-azure", "publish-aws-eif"):
             self.assertIn("bash tools/cosign-sign-blob-retry.sh", (WORKFLOWS / f"{name}.yml").read_text())
         self.assertIn('bash "${SCRIPT_DIR}/cosign-sign-blob-retry.sh"', (ROOT / "tools/custody-list-step.sh").read_text())
+        witness = (ROOT / "tools/azure_build_witness.py").read_text()
+        self.assertIn('with_name("cosign-sign-blob-retry.sh")', witness)
+        # The witness's own process limit covers the helper's worst case.
+        limit = int(re.search(r'str\(path\) \+ "\.bundle", str\(path\)\], check=True, timeout=(\d+)\)', witness).group(1))
+        self.assertGreaterEqual(limit, self.retry_budget())
 
     def retry_budget(self):
         source = HELPER.read_text()

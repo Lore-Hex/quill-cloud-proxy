@@ -436,6 +436,9 @@ class JobLogReadTests(unittest.TestCase):
             ("github_" + "pat_" + "b" * 60, "b" * 60),
             ("eyJ" + "a" * 8 + "." + "b" * 8 + "." + "c" * 8, "b" * 8),
             ("a" * 36 + "." + "b" * 36 + "." + "c" * 36, "a" * 36),
+            # A redirected log download names a signed storage address.
+            ("Get \"https://logs.example.net/job/1?sv=2026&se=x&sig=ab%2Bcd%2Fef%3D\": EOF", "ab%2Bcd"),
+            ("Get https://logs.example.net/job/1?urlSignature=signedvalue123 failed", "signedvalue123"),
         ]
         for detail, secret in examples:
             with self.subTest(detail=detail[:12]):

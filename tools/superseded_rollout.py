@@ -57,6 +57,9 @@ class Unknown(RuntimeError):
 def log_read_reason(stderr: str) -> str:
     """Keep a short CLI reason without credentials or terminal control codes."""
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", stderr)
+    # A redirected log download names a signed storage address; its query
+    # carries the signature.
+    text = re.sub(r"(https?://[^\s?\"']*)\?[^\s\"']*", r"\1?[redacted]", text)
     text = re.sub(r"(?im)\b(?:proxy-)?authorization[\"']?\s*[:=][^\r\n]*", "[redacted]", text)
     text = re.sub(r"(?i)\b(?:bearer|token)\s+\S+", "[redacted]", text)
     text = re.sub(
