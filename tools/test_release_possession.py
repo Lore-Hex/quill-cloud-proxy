@@ -829,10 +829,10 @@ class GateTests(unittest.TestCase):
         self.assertTrue(recovery.finished)
         self.assertEqual([r["verdict"] for r in self.records if r.get("gate") == recovery.number][-1], "pass")
 
-    def test_action_that_ends_on_a_failed_template_read_is_void(self):
-        # Template reads after the pass succeed, but the one in the tick that
-        # sees the action end fails: a recovery before the end would have
-        # superseded the pass, and no read since the end shows there was none.
+    def test_failed_template_read_at_the_action_end_keeps_the_verdict(self):
+        # The central action ends on a template read that fails, the wave keeps
+        # the observer going, and the next read succeeds. A recovery no longer
+        # voids a verdict, so the end needs no template read: the pass stands.
         obs = self.observer()
         with patch.object(gate, "metadata"):
             obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
@@ -840,15 +840,23 @@ class GateTests(unittest.TestCase):
         with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
                 patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
             obs.tick(job())
-            obs.tick(job())
         self.assertTrue(current.passed)
-        self.assertGreater(current.template_read, current.proofs_collected)
+        progress = dict(status="in_progress", steps=[
+            dict(name=release.CENTRAL_STEP, status="completed", conclusion="success",
+                 started_at="1970-01-01T00:00:50Z"),
+            dict(name="Wait for us-central1 MIG to be stable", status="completed", conclusion="success"),
+            dict(name=release.ROLLOUT_STEPS[1], status="in_progress", started_at="1970-01-01T00:01:40Z")])
         with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
-                patch.object(gate, "template_changes", side_effect=TimeoutError):
-            obs.tick(job(status="completed", conclusion="success", complete=True))
-        self.assertTrue(current.finished)
-        self.assertIn({"reason": "template_history_unavailable"}, current.reasons)
-        self.assertEqual(self.records[-1]["verdict"], "void")
+                patch.object(gate, "metadata"), patch.object(gate, "cleanup"), \
+                patch.object(obs.reader, "collect", return_value=({}, None)):
+            with patch.object(gate, "template_changes", side_effect=TimeoutError):
+                obs.tick(progress)
+            self.assertTrue(current.finished)
+            obs.tick(progress)
+        self.assertEqual(obs.gates[1].step, release.ROLLOUT_STEPS[1])
+        self.assertIsNotNone(obs.gates[1].template_read)
+        self.assertFalse(current.void)
+        self.assertEqual([r["verdict"] for r in self.records if r.get("gate") == current.number][-1], "pass")
         # The recovery step of its own has no template read; its gate keeps
         # its pass.
         fresh = replace(self.a, template="new")
@@ -866,6 +874,70 @@ class GateTests(unittest.TestCase):
         read.assert_not_called()
         self.assertTrue(obs.gates[0].finished)
         self.assertEqual(self.records[-1]["verdict"], "pass")
+
+    def test_secondary_recovery_keeps_the_wave_pass_and_records_when_it_ended(self):
+        # The wave passes before any deletion, Europe's old VM goes under that
+        # pass, then US East fails late and restores its template.
+        eu, east = member(4, "europe-west4", drain="release:42"), replace(self.b, drain="release:42")
+        new_eu, new_east = member(5, "europe-west4", "new"), member(6, "us-east4", "new")
+        rolled = {r: "old" for r in gate.REGIONS} | {"europe-west4": "new", "us-east4": "new"}
+        before = fleet(self.a, east, self.c, eu)
+        forward = fleet(self.a, east, self.c, eu, new_eu, new_east, targets=dict(rolled))
+        europe_done = fleet(self.a, east, self.c, new_eu, new_east, targets=dict(rolled))
+        restored = fleet(self.a, east, self.c, new_eu, new_east, targets=rolled | {"us-east4": "old"})
+        held = {k: answer(EPOCH) for k in (eu.key, east.key, self.a.key, self.c.key)}
+        wave = release.ROLLOUT_STEPS[1]
+        obs = self.observer()
+        obs.previous = before
+        with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=before), \
+                patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(held, "ab" * 32)):
+            obs.tick(job(wave))
+        current = obs.gates[0]
+        passed_at = current.proofs_collected
+        self.assertTrue(current.passed)
+        gone = {eu.vm.instance_id: passed_at + 60}
+        with patch.object(gate, "metadata"), patch.object(obs.reader, "collect", return_value=({}, None)):
+            for rows, deleted, progress in ((forward, {}, job(wave)), (europe_done, gone, job(wave)),
+                                            (restored, gone, job(wave)),
+                                            (restored, gone, job(wave, status="completed", conclusion="failure",
+                                                                 complete=True))):
+                with patch.object(gate, "inventory", return_value=rows), \
+                        patch.object(gate, "deletions", return_value=deleted):
+                    obs.tick(progress)
+        record = [r for r in self.records if r.get("gate") == current.number][-1]
+        self.assertEqual((record["verdict"], record["passed_at"], record["action_finished"]), ("pass", passed_at, True))
+        self.assertEqual(list(record["superseded_at"]), ["us-east4"])
+        self.assertGreater(record["superseded_at"]["us-east4"], passed_at)
+        self.assertEqual(record["first_deletion_seen"], passed_at + 60)
+        self.assertEqual(record["surviving_cohort"], [east.vm.name])
+        # The recovery has a gate of its own, for the VMs it replaces.
+        self.assertEqual((obs.gates[1].step, set(obs.gates[1].members)), ("recovery:us-east4", {new_east.key}))
+
+    def test_recovery_found_in_history_keeps_the_verdict_and_voids_only_its_own_gate(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        passed_at = current.proofs_collected
+        self.assertTrue(current.passed)
+        # The forward change and its restoration, both between two reads, the
+        # restoration after the pass.
+        changes = {r: [] for r in gate.REGIONS} | {"us-central1": [60, passed_at + 30]}
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(gate, "template_changes", return_value=changes):
+            obs.tick(job())
+        self.assertFalse(current.void)
+        self.assertEqual(current.superseded, {"us-central1": passed_at + 30})
+        missed = obs.gates[1]
+        self.assertEqual((missed.step, missed.void, missed.reasons),
+                         ("recovery:us-central1", True, [{"reason": "recovery_transition_not_observed"}]))
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}):
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        self.assertEqual([r["verdict"] for r in self.records if r.get("gate") == current.number][-1], "pass")
 
     def test_pass_survives_later_instability_of_holder_regions(self):
         obs = self.observer()

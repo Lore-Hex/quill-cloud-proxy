@@ -382,6 +382,9 @@ class Gate:
     deletion_observed_at: float | None = None
     spreading_since: dict = field(default_factory=dict)
     survivors: list = field(default_factory=list)
+    # Regions whose replacement a recovery ended, with when that was seen:
+    # from then on the result permits nothing there.
+    superseded: dict = field(default_factory=dict)
 
     def outcome(self):
         # A pass is final when recorded; a refusal when the deadline passes.
@@ -400,7 +403,7 @@ class Gate:
         return dict(gate=self.number, regions=list(self.regions), action=self.step,
                     parent_action=self.parent, action_finished=self.finished,
                     verdict=self.outcome(), passed_at=self.proofs_collected if self.passed else None,
-                    refused_at=self.refused_at, surviving_cohort=self.survivors,
+                    refused_at=self.refused_at, superseded_at=self.superseded, surviving_cohort=self.survivors,
                     reasons=reasons, cohort=[dict(instance=m.vm.name, vm=k) for k, m in self.members.items()],
                     outside_holders=self.holders, started=self.started, drain_set=self.drain_set,
                     drain_kept=sorted(self.drain_kept),
@@ -416,6 +419,25 @@ def void(gate, reason):
     gate.void = True
     if not any(r.get("reason") == reason for r in gate.reasons):
         gate.reasons.append(dict(reason=reason))
+
+
+def supersede(gate, region, at, reason):
+    """A recovery restored the region's template, ending its replacement.
+
+    A verdict stands for the deletions made under it, since `late()` already
+    voids a gate whose cohort lost a VM before the verdict, and the recovery's
+    own gate covers what the recovery deletes: the time is recorded and the
+    verdict kept. A gate keeps collecting while one of its regions is still
+    being replaced; once every region was superseded before any verdict, it
+    gates nothing and is void. Returns whether the gate's record changed.
+    """
+    if gate.void or region in gate.superseded:
+        return False
+    gate.superseded[region] = at
+    decided = gate.proofs_collected if gate.passed else gate.refused_at
+    if all(r in gate.superseded and (decided is None or gate.superseded[r] < decided) for r in gate.regions):
+        void(gate, reason)
+    return True
 
 
 def late(gate):
@@ -581,10 +603,12 @@ class Observer:
                         initial = previous_gates[0] if previous_gates else None
                         outgoing = {m.template for m in initial.members.values() if m.region == region} if initial else set()
                         if outgoing and self.previous.targets[region] not in outgoing:
+                            # A recovery, seen by this read: it gets a gate of
+                            # its own, and the earlier ones keep their verdicts.
+                            seen_at = time.time()
                             for g in previous_gates:
-                                g.void = True
-                                g.reasons.append(dict(reason="replacement_superseded"))
-                                self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                                if supersede(g, region, seen_at, "replacement_superseded"):
+                                    self.reporter.save(g.record(), f"possession-{g.number:02d}")
                             self.start("recovery:" + region, (region,), fleet,
                                        timestamp(steps[name]["started_at"]), recovery=True, parent=name)
         for name, step in steps.items():
@@ -601,6 +625,7 @@ class Observer:
         # A forward change and its restoration can both occur between reads.
         # Operation history makes that gap explicit; it cannot reconstruct the
         # complete lost cohort, so it never produces a passing recovery gate.
+        # The action's own gates keep their verdicts, as for a recovery seen.
         # One read covers every open forward action.
         forward = {name: timestamp(steps[name]["started_at"]) for name in self.seen & ACTIONS.keys()
                    if name not in RECOVERY_STEPS and name in steps
@@ -618,19 +643,20 @@ class Observer:
                                 and len(self.gates) < MAX_ACTIONS):
                             missed = Gate(len(self.gates) + 1, (region,), "recovery:" + region,
                                           times[1], cohort(fleet, (region,), {region: fleet.targets.get(region)}))
+                            # Its cohort was replaced with no gate at all.
                             missed.parent, missed.void = name, True
                             missed.reasons.append(dict(reason="recovery_transition_not_observed"))
                             self.gates.append(missed)
                             for g in own:
-                                g.void = True
-                                g.reasons.append(dict(reason="replacement_history_gap"))
-                                self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                                if supersede(g, region, times[1], "replacement_history_gap"):
+                                    self.reporter.save(g.record(), f"possession-{g.number:02d}")
                             self.reporter.save(missed.record(), f"possession-{missed.number:02d}")
                 for g in relevant:
                     g.template_read = read_at
             except Exception:
-                # A failed read voids nothing by itself: the next one covers
-                # the same time, and the end of the action below decides.
+                # A failed read voids nothing: the next one covers the same
+                # time, and the final audit reads the history again after the
+                # rollout and names any recovery the observer missed.
                 pass
         replaced = {r for name in active for r in ACTIONS[name]}
         replaced.update(r for r, stable in fleet.stable.items() if not stable)
@@ -716,13 +742,6 @@ class Observer:
                 # no cohort deletion before it.
                 if not gate.void and gate.members and not covered(gate):
                     void(gate, "deletion_history_unavailable")
-                # A recovery at any time until the action ends supersedes its
-                # gates, after their verdicts too, so the template read must
-                # have begun after the end: in this tick, whose job read showed
-                # it. A recovery step of its own has no template read.
-                if (not gate.void and gate.parent not in RECOVERY_STEPS
-                        and (gate.template_read is None or gate.template_read < inventory_started)):
-                    void(gate, "template_history_unavailable")
                 gate.survivors = sorted(m.vm.name for k, m in gate.members.items() if k in fleet.members)
                 gate.finished = True
                 ended_regions.update(gate.regions)
