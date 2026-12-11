@@ -2158,10 +2158,10 @@ it, in this order at create:
 
 An instance that cannot make a side field for a `shadow` job writes a note
 in its place, `"side":{"none":".."}`, with `no_epoch`, `no_manifest` or
-`not_usable`. So where every image has this code, every record and
+`not_usable`. So where every image writes in `shadow`, every record and
 artifact of a job created in `shadow` carries the field, real or a note.
-A field that is simply missing was dropped by an image without this code,
-or removed.
+A field that is simply missing was dropped by an image that writes as
+today (at `off`, or older; below), or removed.
 
 `no_manifest` also stands for a manifest the instance could not read: the
 read failed, or did not answer within five seconds, the bound on each
@@ -2177,11 +2177,12 @@ objects stay until a `shadow` image rewrites them or the bucket deletes
 them, and any `shadow` boot that reads or scans one counts it. The
 qualifying run in the production fleet follows an earlier release in
 `shadow`, so no such image runs during it; its boots still serve customer
-reads and scans of the shared prefixes and can meet such an object, which
+reads and scan the shared prefixes and can meet such an object, which
 fails the run (`sealed-batches-rollout.md`, 2b). Opening the run well
 after the release that turned `shadow` on, once the jobs of that window
 have ended and been read, makes that unlikely. A run that meets one
-fails like any other, and its cause is found as for any fact.
+fails like any other, and the fact takes the same route: its cause is
+found or recorded as unexplained.
 
 A job created before `shadow`, or by an image at `off`, has no field
 anywhere and no manifest. The checks tell a `shadow` job by its record's

@@ -67,7 +67,8 @@ documented alternative, and the owner may still choose it.
   run. The rollout is the run's opening phase. Admission, including the
   TLS grants and the custody-list check, may finish before the mark. That
   release should follow an earlier release in `shadow`, so the boots it
-  replaces are already in `shadow` (the rollout plan, 2b).
+  replaces are already in `shadow`, and come well after the release that
+  turned `shadow` on (the rollout plan, 2b).
 - **No test work until the fleet is fresh.** The driver submits nothing
   until the lifecycle ledger and a full inventory show every boot of the
   earlier digest deleted, and every live gateway boot in the production
@@ -127,11 +128,12 @@ documented alternative, and the owner may still choose it.
   as a release drains a cohort; the owner approves which. That planned
   drain is part of the run and does not fail it. Lift it as soon as the
   stopped VM's closure is archived, or when the stop is called off: a
-  one-VM drain ends with that VM, and a region drain, set as an operator
-  drain (`tools/reconcile-enclave-dns.py --set-drain-region <region>`), is
-  cleared at once with `--clear-drain-region <region>` under the release
-  workflow's `QUILL_API_HOST` and `QUILL_DNS_ZONE`, and recorded with the
-  run. `tools/cleanup-enclave-rollout-drains.sh` clears only drains a
+  one-VM drain ends with that VM once it is stopped, and is lifted
+  otherwise; a region drain, set as an operator drain
+  (`tools/reconcile-enclave-dns.py --set-drain-region <region>`), is
+  cleared at once with `--clear-drain-region <region>`, both under the
+  release workflow's `QUILL_API_HOST` and `QUILL_DNS_ZONE`, and recorded
+  with the run. `tools/cleanup-enclave-rollout-drains.sh` clears only drains a
   rollout recorded, so it never clears this one. Leaving the serving
   backend and DNS does not stop the VM's batch workers: they still hold,
   and can still claim, customer jobs in the shared active prefix. The

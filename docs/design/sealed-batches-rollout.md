@@ -352,8 +352,8 @@ shares the fleet. That release should follow an earlier release in
 that carry side fields on both sides of it. Objects that images at `off`
 wrote while `shadow` was turned on stay in the bucket and can still fail
 a run that meets them (`sealed-batches.md`, "Shadow"); opening the run
-well after that release, once those jobs have ended and been read, makes
-that unlikely. A run opened by the release
+well after the release that turned `shadow` on, once the jobs those
+images worked on have ended and been read, makes that unlikely. A run opened by the release
 that turns `shadow` on would begin with boots at `off` still creating
 jobs without side fields. Jobs from before `shadow` remain in either case;
 the checks pass them over ("Shadow" in the design). With a temporary
@@ -679,8 +679,8 @@ is possible only for the digest whose release opens it: that release, or
 a later one with the same code.
 
 **The way back.** `off`. A job created in `shadow` is a job of today's
-format; an image without this code reads it and drops the fields beside
-it.
+format; an image at `off`, or without this code, reads it and drops the
+fields beside it.
 
 **Public text.** Nothing changes.
 
