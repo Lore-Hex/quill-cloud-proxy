@@ -122,15 +122,69 @@ func TestSealedStorageSourceSeam(t *testing.T) {
 	if constants != 1 {
 		t.Fatal("storage constant missing")
 	}
+	// The switch is named at its declaration and in one place more: the
+	// configuration of the batch service, which takes it as its Mode.
 	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "sealedStorageMode", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "configureSealedStorage"},
 		{name: "sealedStorageMode", file: "cmd/enclave/sealed_storage_config.go", function: "package level"},
 	}, "sealedStorageMode")
+	requireStorageModeHandedOver(t)
 	requireAuctionGrantReferences(t, []auctionGrantReference{
 		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "sealedStorageKeys"},
 		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "configureSealedStorage"},
 		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_other.go", function: "sealedStorageKeys"},
 	}, "sealedStorageKeys")
 
+}
+
+// requireStorageModeHandedOver pins how the switch reaches the batch service:
+// configureSealedStorage builds exactly one batch.HeldRuntime, whose Mode is
+// the constant sealedStorageMode by its name, never a literal or another
+// value.
+func requireStorageModeHandedOver(t *testing.T) {
+	t.Helper()
+	parsed, err := parser.ParseFile(token.NewFileSet(), "sealed_custody_held_gcp.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimes, modes := 0, 0
+	for _, decl := range parsed.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			literal, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			selector, ok := literal.Type.(*ast.SelectorExpr)
+			if !ok || selector.Sel.Name != "HeldRuntime" {
+				return true
+			}
+			runtimes++
+			if fn.Name.Name != "configureSealedStorage" {
+				t.Errorf("%s builds a batch.HeldRuntime", fn.Name.Name)
+			}
+			for _, element := range literal.Elts {
+				pair, ok := element.(*ast.KeyValueExpr)
+				if !ok {
+					t.Error("batch.HeldRuntime is built without field names")
+					continue
+				}
+				if key, ok := pair.Key.(*ast.Ident); ok && key.Name == "Mode" {
+					modes++
+					if value, ok := pair.Value.(*ast.Ident); !ok || value.Name != "sealedStorageMode" {
+						t.Error("the held runtime's Mode is not sealedStorageMode")
+					}
+				}
+			}
+			return true
+		})
+	}
+	if runtimes != 1 || modes != 1 {
+		t.Fatalf("batch.HeldRuntime built %d times with Mode %d times, want once each", runtimes, modes)
+	}
 }
 
 func storageOffSymbol(name string) bool {

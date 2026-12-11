@@ -60,14 +60,14 @@ func spelledObjects(t *testing.T) []spelled {
 		out, err := parsed.Encode()
 		return out, true, err
 	}
-	return []spelled{
+	return append([]spelled{
 		{"an artifact", mustBytes(t)(testArtifact(t).Encode()), artifact},
 		{"a record envelope", mustBytes(t)(testEnvelope(t).Encode()), envelope},
 		{"a managed manifest", []byte(managedManifestText), manifest},
 		{"a Pool manifest", []byte(poolManifestText), manifest},
 		{"a marked marker", []byte(markedMarkerText), marker},
 		{"a closed marker", []byte(closedMarkerText), marker},
-	}
+	}, sideSpelled(t)...)
 }
 
 func TestWhatAReaderAcceptsIsWhatTheWriterWrites(t *testing.T) {

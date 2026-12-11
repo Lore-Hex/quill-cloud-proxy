@@ -152,6 +152,9 @@ type auctionJobGrant struct {
 
 type auctionJob struct {
 	storage *storageOperation
+	// side is a shadow job's side (nil for every other job), from its create
+	// or from the record's load; it is never stored.
+	side *shadowJob
 	Batch
 	OwnerLookupHash string `json:"owner_lookup_hash"`
 	InputObject     string `json:"input_object"`
@@ -584,8 +587,9 @@ func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID s
 			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "read_failed")
 			return
 		}
-		decoded, err := s.loadAuctionJob(abandonCtx, stored, "")
+		decoded, err := s.loadAuctionJobAs(abandonCtx, stored, "", ShadowCreate)
 		abandonCtx = storageContext(abandonCtx, decoded.storage)
+		abandonCtx = shadowContext(abandonCtx, decoded.side, ShadowCreate)
 		if err != nil {
 			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "decode_failed")
 			return
@@ -644,7 +648,7 @@ func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID s
 			s.logf("batch.auction_abandon_failed id=%q order_id=%q reason=%q", id, orderID, "write_failed")
 			return
 		}
-		_ = s.moveFinishedAuctionJob(abandonCtx, decoded.ID, encoded, updated.Generation)
+		_ = s.moveFinishedAuctionJob(shadowAs(abandonCtx, ShadowFinishing), decoded.ID, encoded, updated.Generation)
 		s.logf(
 			"batch.auction_abandoned id=%q order_id=%q reason=%q total=%d",
 			decoded.ID,
@@ -716,7 +720,13 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			Param:   "requests",
 		}
 	}
-	encrypted, err := s.protector.Seal(ctx, id, "input", payload)
+	// In shadow the epoch is picked and the manifest written before the
+	// input; the input and every write of the record then carry their side
+	// fields, the registration's rewrite included. With the switch off
+	// aj.side is nil and ctx carries nothing.
+	aj.side = s.shadowCreate(ctx, shadowPoolManifest(aj))
+	ctx = shadowContext(ctx, aj.side, ShadowCreate)
+	encrypted, err := s.sealArtifact(ctx, id, "input", aj.InputObject, payload)
 	clear(payload)
 	if err != nil {
 		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "encryption_unavailable")
@@ -916,7 +926,7 @@ func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, aj au
 		if err != nil {
 			continue
 		}
-		decoded, err := s.loadAuctionJob(ctx, stored, "")
+		decoded, err := s.loadAuctionJobAs(ctx, stored, "", ShadowCreate)
 		if err == nil && auctionStateIsRegistered(decoded.State) {
 			return stored, decoded, true
 		}
@@ -1133,7 +1143,8 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
 	}
 	ctx = storageContext(ctx, aj.storage)
-	prepared := &PreparedBatch{Batch: aj.publicBatch(), service: s, batchID: id, auction: true, storage: aj.storage}
+	ctx = shadowContext(ctx, aj.side, ShadowRead)
+	prepared := &PreparedBatch{Batch: aj.publicBatch(), service: s, batchID: id, auction: true, storage: aj.storage, side: aj.side}
 	if prepared.Batch.Status == StatusCompleted || prepared.Batch.Status == StatusExpired {
 		prepared.ResultSet = true
 		if aj.ResultsObject != "" {
