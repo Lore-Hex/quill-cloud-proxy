@@ -185,7 +185,7 @@ func TestSealedShadowClosureRun(t *testing.T) {
 		go closing.run(lines.logf, func(ctx context.Context) {
 			closedAt = time.Now()
 			deadline, _ = ctx.Deadline()
-			time.Sleep(time.Minute)
+			time.Sleep(sealedShadowCloseLimit / 4)
 		})
 		time.Sleep(time.Hour)
 		synctest.Wait()
@@ -199,7 +199,7 @@ func TestSealedShadowClosureRun(t *testing.T) {
 		case <-time.After(sealedShadowCloseLimit):
 			t.Fatal("the closure did not end")
 		}
-		if !closedAt.Equal(signaled) || !deadline.Equal(signaled.Add(sealedShadowCloseLimit)) || !time.Now().Equal(signaled.Add(time.Minute)) {
+		if !closedAt.Equal(signaled) || !deadline.Equal(signaled.Add(sealedShadowCloseLimit)) || !time.Now().Equal(signaled.Add(sealedShadowCloseLimit/4)) {
 			t.Fatalf("closed at %v with deadline %v, done at %v; signal at %v", closedAt, deadline, time.Now(), signaled)
 		}
 		if got := lines.all(); len(got) != 0 {
