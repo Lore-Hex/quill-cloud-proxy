@@ -514,7 +514,7 @@ func TestStoreAcceptanceRoundsFromOneGenerationAcknowledgeOne(t *testing.T) {
 	}
 	fake := newAcceptanceFake()
 	run, markDir, mark, race := setUp(fake.store, fake)
-	if err := run.raceFromOneGeneration(t.Context(), mark, race); err != nil {
+	if err := run.raceFromOneGeneration(t.Context(), markDir, mark, race); err != nil {
 		t.Fatal(err)
 	}
 	if notes := run.Notes(); len(notes) != 0 || len(race.acknowledged) != acceptanceOneGenerationRounds {
@@ -528,9 +528,112 @@ func TestStoreAcceptanceRoundsFromOneGenerationAcknowledgeOne(t *testing.T) {
 	// generation that was replaced a moment ago: both writes against one
 	// generation are acknowledged, and the rounds have to say so.
 	fake = newAcceptanceFake()
-	run, _, mark, race = setUp(&laxStore{fakeTimedStore: fake.store, replaced: map[string]int64{}}, fake)
-	err := run.raceFromOneGeneration(t.Context(), mark, race)
+	run, markDir, mark, race = setUp(&laxStore{fakeTimedStore: fake.store, replaced: map[string]int64{}}, fake)
+	err := run.raceFromOneGeneration(t.Context(), markDir, mark, race)
 	if err == nil || !strings.Contains(err.Error(), "2 of the two writes were acknowledged") {
 		t.Errorf("rounds against a store that acknowledges both writes against one generation: %v", err)
+	}
+}
+
+func TestStoreAcceptanceRoundsFromOneGenerationRefuseCreateOnlyWrites(t *testing.T) {
+	// A store that lets a create-only write of the mark through while the
+	// mark is there: a new instance's first write is acknowledged, and the
+	// rounds have to say so.
+	fake := newAcceptanceFake()
+	store := &alteredStore{fakeTimedStore: fake.store}
+	run := NewStoreAcceptance(store, nil, fake.clock())
+	markDir := run.Prefix() + "race/"
+	first := run.writer("the first instance")
+	mark := markDir + first.marks.workerID + ".json"
+	written, _, err := first.write(t.Context(), mark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.condition = func(name string, condition PutCondition) (PutCondition, error) {
+		if present, ok := fake.store.object(name); ok && condition.Generation == 0 {
+			condition.Generation = present.generation
+		}
+		return condition, nil
+	}
+	race := &acceptanceRace{acknowledged: map[int64]string{}, last: []TimedObject{written}}
+	err = run.raceFromOneGeneration(t.Context(), markDir, mark, race)
+	if err == nil || !strings.Contains(err.Error(), "create-only write was acknowledged") {
+		t.Errorf("rounds against a store that lets a create-only write through ended with %v; they have to say so", err)
+	}
+}
+
+func TestStoreAcceptanceRoundsFromOneGenerationReadOneGeneration(t *testing.T) {
+	// A store whose mark changes between the two reads of a round, though no
+	// write of the round may change it: the two instances read two
+	// generations, and the round fails, whether the write against the older
+	// one is refused (412) or answered 409, which the rounds otherwise take
+	// for a refusal.
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the write that lost answered 409: %v", conflict), func(t *testing.T) {
+			fake := newAcceptanceFake()
+			store := &alteredStore{fakeTimedStore: fake.store}
+			run := NewStoreAcceptance(store, nil, fake.clock())
+			markDir := run.Prefix() + "race/"
+			first := run.writer("the first instance")
+			mark := markDir + first.marks.workerID + ".json"
+			written, _, err := first.write(t.Context(), mark)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reads atomic.Int64
+			fake.store.beforeGet = func(_ context.Context, name string) error {
+				if reads.Add(1) == 2 {
+					fake.store.plant(name, 0)
+				}
+				return nil
+			}
+			store.condition = func(name string, condition PutCondition) (PutCondition, error) {
+				if present, _ := fake.store.object(name); conflict && condition.Generation != 0 && condition.Generation != present.generation {
+					return condition, errors.New(`batch gcs put status 409: {"error":{"code":409}}`)
+				}
+				return condition, nil
+			}
+			race := &acceptanceRace{acknowledged: map[int64]string{}, last: []TimedObject{written}}
+			err = run.raceFromOneGeneration(t.Context(), markDir, mark, race)
+			if err == nil || !strings.Contains(err.Error(), "the two instances read generations") {
+				t.Errorf("rounds whose instances read two generations ended with %v; they have to fail", err)
+			}
+		})
+	}
+}
+
+func TestStoreAcceptanceRaceWriteAnsweredNeitherWayIsCheckedAsFarAsItWent(t *testing.T) {
+	// A write of a round that ends at a write the store answered neither way
+	// still has to have made the calls the design has it make, up to that
+	// one; and the call it ended at has to be that write.
+	conflict := errors.New(`batch gcs put status 409: {"error":{"code":409}}`)
+	unavailable := errors.New(`batch gcs put status 503: {"error":{"code":503}}`)
+	readUnavailable := errors.New(`batch gcs get status 503: {"error":{"code":503}}`)
+	failed := func(condition int64, err error) acceptanceStep {
+		return acceptanceStep{write: true, condition: condition, outcome: "failed: " + err.Error()}
+	}
+	for _, tc := range []struct {
+		name      string
+		steps     []acceptanceStep
+		err       error
+		undecided bool
+		ok        bool
+	}{
+		{"a create-only write answered 409", []acceptanceStep{failed(0, conflict)}, conflict, true, true},
+		{"the one more write answered 503", []acceptanceStep{stepRefused(0), stepRead(7), failed(7, unavailable)}, unavailable, true, true},
+		{"the one more write answered 409, where it is not taken as answered neither way",
+			[]acceptanceStep{stepRefused(0), stepRead(7), failed(7, conflict)}, conflict, false, false},
+		{"a read answered 503", []acceptanceStep{stepRefused(0), {outcome: "failed: " + readUnavailable.Error()}}, readUnavailable, true, false},
+		{"a write that began with another condition", []acceptanceStep{failed(5, conflict)}, conflict, true, false},
+		{"one more write against what the read did not find", []acceptanceStep{stepRefused(0), stepRead(7), failed(8, conflict)}, conflict, true, false},
+		{"a write that returned 409 after its one more write was acknowledged",
+			[]acceptanceStep{stepRefused(0), stepRead(7), stepWrote(7, 9)}, conflict, true, false},
+		{"a write that returned 409 after its one more write was answered 503",
+			[]acceptanceStep{stepRefused(0), stepRead(7), failed(7, unavailable)}, conflict, true, false},
+	} {
+		err := raceWriteAsDesigned("the instance", 0, acceptanceRaceWrite{steps: tc.steps, err: tc.err}, tc.undecided)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
 	}
 }
