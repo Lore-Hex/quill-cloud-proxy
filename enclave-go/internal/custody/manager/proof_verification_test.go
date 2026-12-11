@@ -117,6 +117,11 @@ func TestProofVerificationCurrentTokenAndBoundedQueue(t *testing.T) {
 		if got := m.proofToken.Load(); got == nil || !bytes.Equal(got.token, second) {
 			t.Fatal("current token evidence missing")
 		}
+		// The 100 wakes sent while the first verification waited coalesce into
+		// one pending wake: no third verification starts once the second ends.
+		if calls != 2 {
+			t.Fatalf("verifications = %d, want 2: pending wakes did not coalesce", calls)
+		}
 	})
 }
 
