@@ -755,7 +755,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["permissions"], {"actions": "read", "contents": "read", "id-token": "write"})
         self.assertNotIn("secrets.", json.dumps(report))
         self.assertNotIn("secrets.", json.dumps(self.workflow.get("env", {})))
-        for job in jobs.values():
+        for key, job in jobs.items():
+            # Only the possession tail waits for the observer
+            # (tools/test_release_possession.py pins it).
+            if key == "possession-final":
+                continue
             self.assertNotIn("custody-report", job.get("needs", []))
             self.assertNotIn("needs.custody-report", json.dumps(job))
         self.assertLessEqual(report["timeout-minutes"], 360)
@@ -770,7 +774,7 @@ class WorkflowTests(unittest.TestCase):
                                      "RELEASE_REPOSITORY": "${{ github.repository }}",
                                      "RELEASE_RUN_ID": "${{ github.run_id }}"})
         self.assertIn('--repository "$RELEASE_REPOSITORY" --run-id "$RELEASE_RUN_ID" --token-stdin', step["run"])
-        self.assertIn("printf '%s' \"$GH_TOKEN\" | timeout -s 9 20860s", step["run"])
+        self.assertIn("printf '%s' \"$GH_TOKEN\" | timeout -s 9 20680s", step["run"])
         self.assertIn("||", step["run"])
         for job in ("admit-cloud", "custody-report", "custody-final-report"):
             installer = next(s for s in jobs[job]["steps"] if s.get("name", "").startswith("Install custody list verifier"))
@@ -831,8 +835,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(release.OBSERVER_JOB_SECONDS, report["timeout-minutes"] * 60)
         upload_seconds = report["steps"][-1]["timeout-minutes"] * 60
         self.assertEqual(release.OBSERVER_UPLOAD_SECONDS, upload_seconds)
-        self.assertEqual(release.FOLLOW_SECONDS, report["timeout-minutes"] * 60 - setup_seconds - upload_seconds - 60)
-        outer = int(re.search(r"timeout -s 9 (\d+)s", follow["run"])[1])
+        self.assertEqual(release.FOLLOW_SECONDS, report["timeout-minutes"] * 60 - setup_seconds
+                         - release.OBSERVER_RUNTIME_SECONDS - upload_seconds - 60)
+        outer = int(re.findall(r"timeout -s 9 (\d+)s", follow["run"])[-1])
+        self.assertLessEqual(release.OBSERVER_RUNTIME_SECONDS + outer, follow["timeout-minutes"] * 60)
         self.assertLess(release.FOLLOW_SECONDS, outer)
         self.assertLess(outer, follow["timeout-minutes"] * 60)
         for name in ("admit-cloud", "custody-report", "custody-final-report"):
