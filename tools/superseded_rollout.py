@@ -60,7 +60,7 @@ def log_read_reason(stderr: str) -> str:
     # A redirected log download names a signed storage address; its query
     # carries the signature.
     text = re.sub(r"(https?://[^\s?\"']*)\?[^\s\"']*", r"\1?[redacted]", text)
-    text = re.sub(r"(?im)\b(?:proxy-)?authorization[\"']?\s*[:=][^\r\n]*", "[redacted]", text)
+    text = re.sub(r"(?im)\b(?:proxy-)?authorization\b[^\r\n]*", "[redacted]", text)
     text = re.sub(r"(?i)\b(?:bearer|token)\s+\S+", "[redacted]", text)
     text = re.sub(
         r"(?i)\b[\w-]*(?:token|password|secret|credential|api[_-]?key)[\w-]*"

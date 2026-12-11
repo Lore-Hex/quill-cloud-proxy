@@ -136,6 +136,19 @@ jobs:
         # actually compiles in.
         run: go test -race -tags '${{ matrix.tags }}' ./...
 
+      # The store's acceptance test (internal/batch/store_acceptance*.go and
+      # cmd/enclave/store_acceptance_test.go) is compiled only with the tag
+      # storeacceptance, which the steps above never set. Its run against the
+      # real bucket is made by hand, with a token it is handed. Here it is
+      # only vetted with every tag set, and its proofs run offline against
+      # the fake store and an in-process stand-in for Cloud Storage: no
+      # bucket, no credentials, no network.
+      - name: Vet the store's acceptance test (${{ matrix.tags }})
+        run: go vet -tags '${{ matrix.tags }},storeacceptance' ./internal/batch ./cmd/enclave
+      - name: Prove the store's acceptance test offline
+        if: matrix.tags == 'cloud_gcp,llm_multi'
+        run: go test -race -tags '${{ matrix.tags }},storeacceptance' -run '^TestStoreAcceptance' ./internal/batch
+
       - name: Test strict-only gateway and provider transport
         if: contains(matrix.tags, 'llm_multi')
         run: go test -race -tags '${{ matrix.tags }},pq_required' ./cmd/enclave ./internal/enclavetls ./internal/llm -run 'TestPQ|TestTinfoil'
@@ -332,6 +345,7 @@ jobs:
           python3 -m unittest tools.test_azure_build_witness
           python3 -m unittest tools.test_verify_release_oci tools.test_stage_qualified_oci
           python3 -m unittest tools.test_sealing_key_check
+          python3 -m unittest tools.test_sealed_batch_formats
           python3 -m unittest tools.test_shadow_facts
           python3 tools/test_go_toolchain_pins.py
           python3 tools/test_secret_scan_workflow.py
@@ -352,6 +366,16 @@ jobs:
           python3 tools/test_custody_list_step.py
           python3 tools/test_custody_list_workflows.py
           python3 -m unittest tools.test_release_custody tools.test_release_possession
+      - name: Test the sealed batches load harness
+        # Loopback only: the stub, a fake gateway, control plane and store.
+        timeout-minutes: 10
+        run: |
+          python3 tools/batch-load/test_batch_load_manifest.py
+          python3 tools/batch-load/test_batch_load_verifier.py
+          python3 tools/batch-load/test_batch_load_stub.py
+          python3 tools/batch-load/test_batch_load_driver.py
+          python3 tools/batch-load/test_batch_load_controller.py
+          python3 tools/batch-load/test_batch_load_helper.py
       - name: Verify the attestation dependency lock
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags

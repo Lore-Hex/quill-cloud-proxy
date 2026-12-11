@@ -45,6 +45,8 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"black-forest-labs/flux-2-klein-9b",
 		"black-forest-labs/flux-2-max",
 		"black-forest-labs/flux-2-pro",
+		"black-forest-labs/flux-3-1-image",
+		"black-forest-labs/flux-3-image",
 		"black-forest-labs/flux-3-image-klein",
 		"black-forest-labs/flux.1-schnell",
 		"bytedance-seed/seedream-4.5",
@@ -438,6 +440,57 @@ func TestBFLPollingBacksOffAcrossTransientStatus(t *testing.T) {
 	}
 	if requests != 6 || len(result.Images) != 1 {
 		t.Fatalf("requests=%d result=%#v", requests, result)
+	}
+}
+
+func TestFlux3ImageRejectsUnqualifiedQuoteBeforePolling(t *testing.T) {
+	resolved, err := Parse([]byte(`{"model":"black-forest-labs/flux-3-image","prompt":"blue square"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, quote := range []string{"null", "0", "5.8", `"4.8"`} {
+		t.Run(quote, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodPost || req.URL.Path != "/v1/flux-3-image" {
+					t.Fatal("unexpected poll or wrong model")
+				}
+				var body map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body["grounding"] != "off" || body["width"] != float64(1024) || body["height"] != float64(1024) || body["output_format"] != nil {
+					t.Fatal("invalid fixed-price request")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"test","cost":` + quote + `}`))}, nil
+			})}
+			_, err := NewRegistry(ProviderKeys{BFL: "test"}, client).Generate(t.Context(), resolved, "", "")
+			if err == nil || !strings.Contains(err.Error(), "quote") {
+				t.Fatalf("expected quote rejection, got %v", err)
+			}
+		})
+	}
+}
+
+func TestBFL31QualityQuote(t *testing.T) {
+	r, err := Parse([]byte(`{"model":"black-forest-labs/flux-3-1-image","prompt":"blue square"}`))
+	if err != nil || r.FixedCustomerCostMicrodollars() != 15825 {
+		t.Fatalf("wrong contract: %v", err)
+	}
+	for _, tc := range []struct {
+		quote string
+		valid bool
+	}{{"1.5", true}, {"3", false}, {"0.75", false}, {`"1.5"`, false}, {"null", false}} {
+		t.Run(tc.quote, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var body map[string]any
+				if req.Method != "POST" || req.URL.String() != "https://api.bfl.ai/v1/flux-3.1-image" || json.NewDecoder(req.Body).Decode(&body) != nil || body["mode"] != "quality" || body["grounding"] != "off" || body["resolution"] != "1k" || body["aspect_ratio"] != "1:1" || body["output_format"] != "png" || len(body) != 6 {
+					t.Fatal("wrong model or request shape")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"one","polling_url":"https://invalid.example/","cost":` + tc.quote + `}`))}, nil
+			})}
+			_, err := NewRegistry(ProviderKeys{BFL: "test"}, client).Generate(t.Context(), r, "", "")
+			// A matching quote advances to polling-URL validation, never to the network.
+			if err == nil || strings.Contains(err.Error(), "quote") == tc.valid {
+				t.Fatalf("unexpected result: %v", err)
+			}
+		})
 	}
 }
 

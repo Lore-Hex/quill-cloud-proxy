@@ -140,7 +140,7 @@ class SigningWiringTests(unittest.TestCase):
                         or path.name.startswith(("test_", "test-")) or "tests" in path.parts):
                     continue
                 for line in path.read_text().splitlines():
-                    if not line.lstrip().startswith("#") and re.search(r"\bcosign[\s\"',]+sign-blob\b", line):
+                    if not line.lstrip().startswith("#") and re.search(r"(?<![\w-])sign-blob\b", line):
                         found.append(path.relative_to(ROOT).as_posix())
         self.assertEqual(found, ["tools/cosign-sign-blob-retry.sh"])
         for name in ("publish-trust-gcp", "publish-trust-aws", "publish-trust-azure", "publish-aws-eif"):
@@ -180,6 +180,7 @@ class SigningWiringTests(unittest.TestCase):
                     count = count or 1
                     with self.subTest(workflow=name):
                         limit = step["timeout-minutes"] * 60
+                        # 60 s covers the step's own work around its signing calls.
                         self.assertGreaterEqual(limit, count * budget + 60)
                         self.assertGreater(job.get("timeout-minutes", 360) * 60, limit)
             self.assertEqual(matched, 1, name)
@@ -200,6 +201,8 @@ class SigningWiringTests(unittest.TestCase):
         wait = (attempts - 1) * pause
         gcp = yaml.safe_load((WORKFLOWS / "publish-trust-gcp.yml").read_text())["jobs"]["sign"]
         signing = next(step for step in gcp["steps"] if "cosign-sign-blob-retry.sh" in step.get("run", ""))
+        # 300 s covers queueing, checkout, verification, the commit and the
+        # page's publication after the signer's step.
         self.assertGreaterEqual(wait, signing["timeout-minutes"] * 60 + 300)
         # Both release gates also wait for the remaining public trust set.
         other = (ROOT / "tools/wait-trust-page-set.sh").read_text()

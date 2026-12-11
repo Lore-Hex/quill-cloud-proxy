@@ -1,0 +1,536 @@
+//go:build storeacceptance
+
+package batch
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// A whole run (Run), against the fake store: it tells its prefix before it
+// writes; it clears the prefix however the checks end, after a panic, after
+// an interrupt and after a write that lands late; it keeps to its two
+// budgets on any store; it begins only when the test binary's deadline leaves
+// room for both.
+
+// lockedBuffer is a log that the run and the test can share.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// underPrefix returns the fake store's names under the run's prefix.
+func underPrefix(fake *acceptanceFake, run *StoreAcceptance) []string {
+	var names []string
+	for _, name := range fake.names() {
+		if strings.HasPrefix(name, run.Prefix()) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func TestStoreAcceptanceFits(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	if StoreAcceptanceTimeout != StoreAcceptanceChecksFor+StoreAcceptanceClearFor+time.Minute || StoreAcceptanceTimeout <= 10*time.Minute {
+		t.Fatalf("a run needs %v, which go test's default -timeout of 10m has to fall short of", StoreAcceptanceTimeout)
+	}
+	for _, tc := range []struct {
+		left time.Duration
+		has  bool
+		fits bool
+	}{
+		{0, false, true},
+		{StoreAcceptanceTimeout, true, true},
+		// -timeout 12m, read a moment after the binary started.
+		{StoreAcceptanceTimeout - 300*time.Millisecond, true, true},
+		{StoreAcceptanceTimeout - time.Second, true, true},
+		{time.Hour, true, true},
+		{StoreAcceptanceTimeout - 1001*time.Millisecond, true, false},
+		{10 * time.Minute, true, false},
+		{0, true, false},
+		{-time.Minute, true, false},
+	} {
+		err := StoreAcceptanceFits(now, now.Add(tc.left), tc.has)
+		if (err == nil) != tc.fits {
+			t.Errorf("%v left (deadline %v): %v", tc.left, tc.has, err)
+		}
+		// The -timeout the refusal advises has to fit.
+		if err != nil {
+			if !strings.Contains(err.Error(), "-timeout "+storeAcceptanceAdvisedTimeout.String()) {
+				t.Errorf("the refusal does not advise -timeout %v: %v", storeAcceptanceAdvisedTimeout, err)
+			}
+			if advised := StoreAcceptanceFits(now, now.Add(storeAcceptanceAdvisedTimeout-time.Second), true); advised != nil {
+				t.Errorf("the -timeout the refusal advises is refused too: %v", advised)
+			}
+		}
+	}
+}
+
+func TestStoreAcceptanceRunTellsItsPrefixFirstAndLeavesNothing(t *testing.T) {
+	fake := newAcceptanceFake()
+	store := &alteredStore{fakeTimedStore: fake.store}
+	var log lockedBuffer
+	var run *StoreAcceptance
+	// The two instances of the race rounds write at once: the count is shared.
+	var toldFirst atomic.Bool
+	var writes atomic.Int64
+	store.condition = func(name string, condition PutCondition) (PutCondition, error) {
+		if writes.Add(1) == 1 {
+			toldFirst.Store(strings.Contains(log.String(), "the run's prefix is "+run.Prefix()+"\n"))
+		}
+		return condition, nil
+	}
+	run = NewStoreAcceptance(store, fake.store, fake.clock())
+	result := run.Run(t.Context(), &log)
+	if !toldFirst.Load() {
+		t.Errorf("the run's prefix was not in the log before its first write; the log: %s", log.String())
+	}
+	if len(result.Checks) != len(acceptancePlan) {
+		t.Fatalf("%d results", len(result.Checks))
+	}
+	for i, check := range result.Checks {
+		if check.Name != acceptancePlan[i] || check.Err != nil {
+			t.Errorf("%s: %v", check.Name, check.Err)
+		}
+	}
+	if result.Clear != nil || result.Listing != nil || len(result.Left) != 0 || len(result.Notes) != 0 {
+		t.Errorf("clearing %v, listing %v, left %q, notes %q", result.Clear, result.Listing, result.Left, result.Notes)
+	}
+	if left := underPrefix(fake, run); len(left) != 0 {
+		t.Errorf("the store holds %q", left)
+	}
+	if !strings.HasSuffix(log.String(), "nothing is left under "+run.Prefix()+"\n") {
+		t.Errorf("the log does not end with what is left: %s", log.String())
+	}
+}
+
+func TestStoreAcceptanceRunClearsWhenACheckPanics(t *testing.T) {
+	fake := newAcceptanceFake()
+	store := &alteredStore{fakeTimedStore: fake.store}
+	var writes atomic.Int64
+	store.condition = func(name string, condition PutCondition) (PutCondition, error) {
+		if writes.Add(1) == 2 {
+			panic("a check's defect")
+		}
+		return condition, nil
+	}
+	run := NewStoreAcceptance(store, nil, fake.clock())
+	var log lockedBuffer
+	recovered := func() (value any) {
+		defer func() { value = recover() }()
+		run.Run(t.Context(), &log)
+		return nil
+	}()
+	if recovered != "a check's defect" {
+		t.Fatalf("the panic reached the caller as %v", recovered)
+	}
+	if writes.Load() < 2 || len(underPrefix(fake, run)) != 0 {
+		t.Errorf("after %d writes and a panic the store holds %q", writes.Load(), underPrefix(fake, run))
+	}
+	if !strings.Contains(log.String(), "nothing is left under "+run.Prefix()) {
+		t.Errorf("the log: %s", log.String())
+	}
+}
+
+// signalSelf sends the test process a signal.
+func signalSelf(sig os.Signal) error {
+	process, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		return err
+	}
+	return process.Signal(sig)
+}
+
+// signalStore is the fake store whose write number at sends the process a
+// signal, as a person at the terminal, a cancelled job or a closed terminal
+// does, and then waits for the write's context to end.
+type signalStore struct {
+	*fakeTimedStore
+	sig    os.Signal
+	mu     sync.Mutex
+	at     int
+	writes int
+}
+
+func (s *signalStore) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
+	s.mu.Lock()
+	s.writes++
+	now := s.writes == s.at
+	s.mu.Unlock()
+	if now {
+		if err := signalSelf(s.sig); err != nil {
+			return TimedObject{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return TimedObject{}, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return TimedObject{}, errors.New("the signal did not end the write's context")
+		}
+	}
+	return s.fakeTimedStore.PutTimed(ctx, name, data, condition)
+}
+
+func TestStoreAcceptanceRunClearsWhenSignalled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("these signals cannot be sent to a process here")
+	}
+	// Each signal the run catches, at the twelfth write (the third check's
+	// second), and the same signal once more during the clearing, in the
+	// wait for late writes: the signals stay caught until the prefix is
+	// cleared. A signal that is not caught ends the test binary.
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		t.Run(sig.String(), func(t *testing.T) {
+			fake := newAcceptanceFake()
+			store := &signalStore{fakeTimedStore: fake.store, sig: sig, at: 12}
+			clock := fake.clock()
+			sleep := clock.Sleep
+			var again atomic.Bool
+			clock.Sleep = func(ctx context.Context, d time.Duration) error {
+				if d == acceptanceCallLimit && again.CompareAndSwap(false, true) {
+					if err := signalSelf(sig); err != nil {
+						t.Error(err)
+					}
+					time.Sleep(300 * time.Millisecond)
+				}
+				return sleep(ctx, d)
+			}
+			run := NewStoreAcceptance(store, nil, clock)
+			var log lockedBuffer
+			result := run.Run(t.Context(), &log)
+			for i, check := range result.Checks {
+				switch {
+				case i < 2 && check.Err != nil:
+					t.Errorf("%s, before the signal: %v", check.Name, check.Err)
+				case i == 2 && !errors.Is(check.Err, context.Canceled):
+					t.Errorf("%s, at the signal: %v", check.Name, check.Err)
+				case i > 2 && (check.Err == nil || !strings.Contains(check.Err.Error(), "not begun")):
+					t.Errorf("%s, after the signal: %v", check.Name, check.Err)
+				}
+			}
+			if !again.Load() {
+				t.Error("the clearing did not wait for late writes, so no second signal was sent")
+			}
+			if result.Clear != nil || result.Listing != nil || len(result.Left) != 0 {
+				t.Errorf("clearing %v, listing %v, left %q", result.Clear, result.Listing, result.Left)
+			}
+			if left := underPrefix(fake, run); len(left) != 0 {
+				t.Errorf("after the signals the store holds %q", left)
+			}
+		})
+	}
+}
+
+func TestStoreAcceptanceRunClearsWhenARaceWriterPanics(t *testing.T) {
+	// The fourteenth write of the mark is the first of the rounds of two
+	// writes at once, made from a writer's own goroutine. The panic reaches
+	// the caller from the run's goroutine, after the clearing.
+	fake := newAcceptanceFake()
+	store := &alteredStore{fakeTimedStore: fake.store}
+	var markWrites atomic.Int64
+	store.condition = func(name string, condition PutCondition) (PutCondition, error) {
+		if strings.Contains(name, "/mark-conditions/") && !strings.Contains(name, "/plain/") && markWrites.Add(1) == 14 {
+			panic("a defect in a race writer's path")
+		}
+		return condition, nil
+	}
+	run := NewStoreAcceptance(store, nil, fake.clock())
+	var log lockedBuffer
+	recovered := func() (value any) {
+		defer func() { value = recover() }()
+		run.Run(t.Context(), &log)
+		return nil
+	}()
+	if text, _ := recovered.(string); !strings.Contains(text, "'s write of the mark panicked: a defect in a race writer's path") {
+		t.Fatalf("the panic reached the caller as %v; it had to come from a race writer's goroutine", recovered)
+	}
+	if left := underPrefix(fake, run); len(left) != 0 {
+		t.Errorf("after a race writer's panic the store holds %q", left)
+	}
+	if !strings.Contains(log.String(), "nothing is left under "+run.Prefix()) {
+		t.Errorf("the log: %s", log.String())
+	}
+}
+
+// lateStore is the fake store whose write of one name is not answered (its
+// caller stops waiting at its deadline) and lands 20 seconds later.
+type lateStore struct {
+	*fakeTimedStore
+	fake   *acceptanceFake
+	suffix string
+	landed bool
+}
+
+func (s *lateStore) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
+	if strings.HasSuffix(name, s.suffix) && !s.landed {
+		s.landed = true
+		s.fake.later(name, 20*time.Second)
+		return TimedObject{}, context.DeadlineExceeded
+	}
+	return s.fakeTimedStore.PutTimed(ctx, name, data, condition)
+}
+
+func TestStoreAcceptanceRunClearsAWriteThatLandsLate(t *testing.T) {
+	fake := newAcceptanceFake()
+	late := "listing-behind-a-name/batch_00000000000000000000000000000000.json"
+	store := &lateStore{fakeTimedStore: fake.store, fake: fake, suffix: late}
+	run := NewStoreAcceptance(store, nil, fake.clock())
+	var log lockedBuffer
+	result := run.Run(t.Context(), &log)
+	if !store.landed || result.Checks[4].Err == nil {
+		t.Fatalf("the late write was not made: %v", result.Checks[4].Err)
+	}
+	if result.Clear != nil || result.Listing != nil || len(result.Left) != 0 {
+		t.Errorf("clearing %v, listing %v, left %q", result.Clear, result.Listing, result.Left)
+	}
+	// Whatever was still to land has landed by now.
+	if err := fake.clock().Sleep(t.Context(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if left := underPrefix(fake, run); len(left) != 0 {
+		t.Errorf("a write that landed after the run's last listing is left: %q", left)
+	}
+	removed := false
+	for _, removal := range fake.store.deletes {
+		removed = removed || strings.HasPrefix(removal, run.Prefix()+late+"@")
+	}
+	if !removed {
+		t.Error("the late write was never removed")
+	}
+}
+
+// slowStore is the fake store whose every call takes 29 seconds of the
+// bubble's time, a second short of a call's limit, and whose writes take the
+// bubble's time.
+type slowStore struct {
+	*fakeTimedStore
+}
+
+func (s *slowStore) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(29 * time.Second):
+		s.mu.Lock()
+		s.now = time.Now()
+		s.mu.Unlock()
+		return nil
+	}
+}
+
+func (s *slowStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if err := s.wait(ctx); err != nil {
+		return StoredObject{}, err
+	}
+	return s.fakeTimedStore.Get(ctx, name)
+}
+
+func (s *slowStore) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	if err := s.wait(ctx); err != nil {
+		return StoredObject{}, err
+	}
+	return s.fakeTimedStore.Put(ctx, name, data, condition)
+}
+
+func (s *slowStore) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
+	if err := s.wait(ctx); err != nil {
+		return TimedObject{}, err
+	}
+	return s.fakeTimedStore.PutTimed(ctx, name, data, condition)
+}
+
+func (s *slowStore) Delete(ctx context.Context, name string, generation int64) error {
+	if err := s.wait(ctx); err != nil {
+		return err
+	}
+	return s.fakeTimedStore.Delete(ctx, name, generation)
+}
+
+func (s *slowStore) List(ctx context.Context, prefix string, limit int, token string) ([]ObjectMeta, string, error) {
+	if err := s.wait(ctx); err != nil {
+		return nil, "", err
+	}
+	return s.fakeTimedStore.List(ctx, prefix, limit, token)
+}
+
+func (s *slowStore) ListTimed(ctx context.Context, prefix string, limit int, token string) ([]TimedObject, string, error) {
+	if err := s.wait(ctx); err != nil {
+		return nil, "", err
+	}
+	return s.fakeTimedStore.ListTimed(ctx, prefix, limit, token)
+}
+
+func (s *slowStore) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error) {
+	if err := s.wait(ctx); err != nil {
+		return nil, false, err
+	}
+	return s.fakeTimedStore.ListAfter(ctx, prefix, after, limit)
+}
+
+func TestStoreAcceptanceRunKeepsToItsBudgets(t *testing.T) {
+	// A run takes at most its two budgets together, on a store whose calls
+	// of one kind never answer and on one whose every call is slow: a test
+	// binary whose -timeout StoreAcceptanceFits accepted is not stopped by
+	// it part of the way. Time here is the bubble's.
+	//
+	// The first watch on signals starts the watcher of the process, which
+	// has to start outside the bubble.
+	_, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	stop()
+	budget := StoreAcceptanceChecksFor + StoreAcceptanceClearFor
+	stores := map[string]func() TimedStore{"every call slow": func() TimedStore { return &slowStore{newFakeTimedStore()} }}
+	for _, call := range []string{"Get", "Put", "PutTimed", "Delete", "List", "ListTimed", "ListAfter"} {
+		stores["never answers: "+call] = func() TimedStore { return &hangingStore{fakeTimedStore: newFakeTimedStore(), call: call} }
+	}
+	for name, newStore := range stores {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := newStore()
+				run := NewStoreAcceptance(store, nil, RealStoreAcceptanceClock())
+				began := time.Now()
+				result := run.Run(context.Background(), io.Discard)
+				if took := time.Since(began); took > budget {
+					t.Errorf("the run took %v; its budgets are %v together", took, budget)
+				}
+				if len(result.Checks) != len(acceptancePlan) {
+					t.Errorf("%d results", len(result.Checks))
+				}
+			})
+		})
+	}
+}
+
+func TestStoreAcceptanceRaceRoundsTurnedAwaySayNothing(t *testing.T) {
+	// A store that turns away every write of the mark whose condition is not
+	// the present generation, before looking at it: the late writer of each
+	// round never reaches the condition. Such rounds conclude nothing; the
+	// rounds are not a failure, the run notes it, and the acknowledged
+	// writes are still checked.
+	fake := newAcceptanceFake()
+	store := &alteredStore{fakeTimedStore: fake.store}
+	run := NewStoreAcceptance(store, nil, fake.clock())
+	ctx := t.Context()
+	markDir := run.Prefix() + "race/"
+	first, second := run.writer("the first instance"), run.writer("the second instance")
+	mark := markDir + first.marks.workerID + ".json"
+	written, _, err := first.write(ctx, mark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turnedAway atomic.Int64
+	store.condition = func(name string, condition PutCondition) (PutCondition, error) {
+		if present, _ := fake.store.object(name); name == mark && condition.Generation != present.generation {
+			turnedAway.Add(1)
+			return condition, ErrThrottled
+		}
+		return condition, nil
+	}
+	if err := run.raceMarks(ctx, markDir, mark, first, second, written); err != nil {
+		t.Fatal(err)
+	}
+	// Each try of the first kind turns away the second instance's write, and
+	// each try of the second kind both new instances' create-only writes.
+	notes := run.Notes()
+	if turnedAway.Load() != acceptanceRaceTries+2*acceptanceOneGenerationTries || len(notes) != 2 ||
+		!strings.Contains(notes[0], fmt.Sprintf("0 of %d rounds of two writes at the same moment", acceptanceRaceRounds)) ||
+		!strings.Contains(notes[1], fmt.Sprintf("0 of %d rounds of two writes against one generation", acceptanceOneGenerationRounds)) {
+		t.Errorf("%d writes turned away; notes %q", turnedAway.Load(), notes)
+	}
+	if first.last == written.Generation {
+		t.Error("the first instance's writes were not made")
+	}
+}
+
+// laxStore is the fake store whose condition also lets a write through
+// against the generation the last write replaced: when two writes against
+// one generation arrive together, both are acknowledged.
+type laxStore struct {
+	*fakeTimedStore
+	lax      sync.Mutex
+	replaced map[string]int64
+}
+
+func (s *laxStore) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	written, err := s.PutTimed(ctx, name, data, condition)
+	if err != nil {
+		return StoredObject{}, err
+	}
+	return StoredObject{Name: name, Data: data, Generation: written.Generation}, nil
+}
+
+func (s *laxStore) PutTimed(ctx context.Context, name string, data []byte, condition PutCondition) (TimedObject, error) {
+	s.lax.Lock()
+	defer s.lax.Unlock()
+	present, _ := s.object(name)
+	if condition.Generation != 0 && condition.Generation == s.replaced[name] {
+		condition.Generation = present.generation
+	}
+	written, err := s.fakeTimedStore.PutTimed(ctx, name, data, condition)
+	if err == nil {
+		s.replaced[name] = present.generation
+	}
+	return written, err
+}
+
+func TestStoreAcceptanceRoundsFromOneGenerationAcknowledgeOne(t *testing.T) {
+	// Two new instances write against one generation at the same moment:
+	// exactly one write is acknowledged, every round.
+	setUp := func(store TimedStore, fake *acceptanceFake) (*StoreAcceptance, string, string, *acceptanceRace) {
+		run := NewStoreAcceptance(store, nil, fake.clock())
+		markDir := run.Prefix() + "race/"
+		first := run.writer("the first instance")
+		mark := markDir + first.marks.workerID + ".json"
+		written, _, err := first.write(t.Context(), mark)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run, markDir, mark, &acceptanceRace{acknowledged: map[int64]string{}, last: []TimedObject{written}}
+	}
+	fake := newAcceptanceFake()
+	run, markDir, mark, race := setUp(fake.store, fake)
+	if err := run.raceFromOneGeneration(t.Context(), mark, race); err != nil {
+		t.Fatal(err)
+	}
+	if notes := run.Notes(); len(notes) != 0 || len(race.acknowledged) != acceptanceOneGenerationRounds {
+		t.Errorf("%d writes acknowledged in %d rounds (exactly one a round); notes %q", len(race.acknowledged), acceptanceOneGenerationRounds, notes)
+	}
+	if err := run.raceLeft(t.Context(), markDir, mark, race); err != nil {
+		t.Error(err)
+	}
+
+	// A store whose condition still lets a write through against the
+	// generation that was replaced a moment ago: both writes against one
+	// generation are acknowledged, and the rounds have to say so.
+	fake = newAcceptanceFake()
+	run, _, mark, race = setUp(&laxStore{fakeTimedStore: fake.store, replaced: map[string]int64{}}, fake)
+	err := run.raceFromOneGeneration(t.Context(), mark, race)
+	if err == nil || !strings.Contains(err.Error(), "2 of the two writes were acknowledged") {
+		t.Errorf("rounds against a store that acknowledges both writes against one generation: %v", err)
+	}
+}
