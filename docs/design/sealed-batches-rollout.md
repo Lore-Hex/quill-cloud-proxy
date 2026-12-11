@@ -109,7 +109,7 @@ this plan takes custody back to `off` once `held` has been on.
 | 1c | Proof of possession, the drain state, the deploy gate | 1b | the gate has passed and has refused, each in a real release or a rehearsal of one |
 | 2a | Format 3 code, storage switch off | any time; independent of 1a to 1c | every piece is merged and an image with all of it runs everywhere |
 | 2b | `shadow` | 1a has ended; 2a has ended; the store's acceptance test has passed; its internal checks can be reported safely | 3 days and one release with the design's count and coverage conditions met, and the load test passed (below) |
-| 2c | `held` | 2b has ended; 1c has ended; one real rotation of the epoch has been seen in production with every instance holding both epochs afterwards; custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
+| 2c | `held` | 2b has ended; 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
 | 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
 | 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
 | 3b | Deleting: the delete route and the 7 days | 3a has ended | deletions by owners and by age have run in production, and one release has passed with them |
@@ -160,7 +160,7 @@ owner's part, including these releases.
 | `trustedrouter-custody/v1/requests/`, `responses/` and `locks/` in the batch bucket | requests after list acceptance, response turnover and eventual epoch convergence; occasional `locks/create.json`. Requests alone do not prove reads, deletes or imports work. Watch aging leftovers and lock churn |
 | Processor use on each instance | no sustained busy loop; low use with no progress can still mean an integration failure |
 | Public `/attestation` time and status | no serving regression. Watch latency and retryable 503 separately: a single slow custody mint can exhaust the public budget even with low processor use and a healthy sealing document |
-| Release admission, rollout and trust publication jobs; the custody-list workflow's `issue`, `confirm` and `report` jobs | the release jobs succeed; `issue` and `confirm` succeed and `report` is skipped (it runs only when a run is degraded or unhealthy, and then it opens an attention issue and fails: investigate it). Independently, the list verifies on both hosts and names the running images. Ordinary release success alone does not prove custody admission |
+| Release admission, rollout and trust publication jobs; the custody-list workflow's `issue`, `confirm` and `report` jobs | the release jobs succeed; `issue` and `confirm` succeed, the degraded and unhealthy outputs are false, and `report` is skipped. `report` runs if `issue` or `confirm` does not succeed, or degraded or unhealthy is true; it creates or comments on an attention issue and fails: investigate it. Independently, the list verifies on both hosts and names the running images. Ordinary release success alone does not prove custody admission |
 
 A document is a cached attested snapshot, not a heartbeat. An initial 200
 may contain only `pending` epochs. An instance can open with an imported
@@ -201,7 +201,10 @@ A job of its own in the release workflow, beside the rollout and not part
 of it (the rollout's own time is fully spoken for), that runs the
 reference check's monitor against every instance before the first region
 rolls and after each region, and prints each instance's image digest, its
-epochs and its list's issue time. It reports and cannot fail the release.
+epochs and its list's issue time. It saves the `monitor --json` output (full
+epoch ids; an instance holds the union of its document's `epochs`,
+`pending` and `open_only`) and the verified documents, for the comparison
+1a describes. It reports and cannot fail the release.
 
 It is the record that stage 1a's end condition is read from: after each
 region, every instance that is not being replaced holds every epoch
@@ -333,8 +336,8 @@ checks passed. The new reporting must establish these internal conditions:
 
 | Count | Has to be |
 | --- | --- |
-| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero over the whole stage |
-| `side_ok` | counted for each operation (create, read, claim, rewrite, finishing, recovery after a stop), for managed and for Pool jobs, on every image that ran |
+| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero in the qualifying 3-day production window and in the qualifying load-test run(s); a window with a nonzero count does not qualify and restarts the 3 days once the cause is fixed (below) |
+| `side_ok` | counted for each combination of image digest, operation (create, read, claim, rewrite, finishing, recovery after a stop) and job kind (managed, Pool) for every image that ran in the window: from production for the combinations production exercised, and from a load-test run of that exact digest for the others |
 | `no_epoch_at_create` and `no_manifest_at_create` together | under one in a thousand creates |
 | `side_none` with `not_usable` | only while an instance acquires the epoch, writes its mark and meets "Choosing the epoch" in the design. Opening can start at import; a sealing offer needs 30 minutes of local holding, the region condition and a document mint |
 
@@ -343,16 +346,17 @@ without this code stopped running anywhere; one release inside those days;
 the tests of step 2 pass; the acceptance test has passed; and:
 
 - *In production, over the 3 days:* the counts required to stay zero are
-  zero, the create ratio holds, and `side_ok` is counted on every image
-  that ran for each operation production reached.
-- *In the load test:* the counts required to stay zero are zero and
-  `side_ok` is counted for every operation of the table, managed and Pool.
-  The load test may supply the coverage of an operation that production
-  traffic did not reach in the 3 days; it never offsets a nonzero count
-  seen in production.
+  zero, the create ratio holds, and `side_ok` is counted for each
+  combination of image digest, operation and job kind that production
+  exercised.
+- *In the load test:* for each image that ran in the window, a run of that
+  exact digest supplies the combinations production did not exercise, with
+  the counts required to stay zero at zero. Its record lists the digest and
+  the combinations it covered. A load-test success never offsets a nonzero
+  count seen in production.
 
-**The load test.** It runs the batch paths of the exact image digest that
-runs in production in `shadow`, with a stand-in provider in place of the
+**The load test.** It runs the batch paths of an exact image digest that
+ran in production in `shadow`, with a stand-in provider in place of the
 model providers, against the real store. Its record names the image
 digest, the sizing target and its unit (requests per minute; the figure
 itself need not be public), how long the target rate was held (at least
@@ -381,9 +385,11 @@ its data keys.
 
 - 2b has ended, and no image older than image 1 runs anywhere.
 - One real rotation of the epoch has happened in production: the monitor's
-  per-instance epochs (`monitor --json`, full ids) from before and after it
-  show every instance holding the epoch that existed before and the new
-  one. This does not have to fall inside 2b's 3 days.
+  per-instance epochs (`monitor --json`, full ids; an instance holds the
+  union of its document's `epochs`, `pending` and `open_only`) from before
+  and after it show every instance holding every epoch of the verified
+  pre-rotation inventory and the new one(s). This does not have to fall
+  inside 2b's 3 days.
 - The deploy gate of 1c blocks.
 - The custody-list admission check of 1b blocks before the first
   replacement action, through rollbacks and recoveries too.

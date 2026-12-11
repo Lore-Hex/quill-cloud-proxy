@@ -2167,19 +2167,21 @@ checks alone cannot establish the conditions below.
   without this code ran anywhere any more, and those days include one
   release; a count required to stay zero that is not zero restarts the 3
   days once its cause is fixed;
-- the load test has passed (`sealed-batches-rollout.md`, stage 2b): the
-  batch paths of the image that runs in production, with a stand-in
-  provider, at the sizing target, over every operation below for managed
-  and for Pool jobs;
-- over those days and in the load test `side_failed`, `side_missing`,
-  `self_stopped` and `would_give_up` are zero;
-- `side_ok` was counted for each of its operations, for managed jobs and
-  for Pool jobs: in production on every image that ran for the operations
-  production reached, and in the load test for every operation;
+- the load test has passed (`sealed-batches-rollout.md`, stage 2b): runs
+  of the batch paths of the exact image digests that ran, with a stand-in
+  provider, at the sizing target, over the operations named for `side_ok`
+  above, for managed and for Pool jobs;
+- in the qualifying 3 days and in the qualifying load-test runs
+  `side_failed`, `side_missing`, `self_stopped` and `would_give_up` are
+  zero;
+- `side_ok` was counted for each combination of image digest, operation
+  and job kind for every image that ran in those days: from production for
+  the combinations production exercised, and from a load-test run of that
+  exact digest for the others;
 - independently of `shadow`, one real rotation of the epoch has happened
-  in production, and afterwards every instance holds both the epoch that
-  existed before it and the new one (outside evidence: the monitor's
-  per-instance epochs before and after);
+  in production, and afterwards every instance holds every epoch of the
+  verified pre-rotation inventory and the new one(s) (outside evidence: the
+  monitor's per-instance epochs, full ids, before and after);
 - `no_epoch_at_create` and `no_manifest_at_create` together are under one
   in a thousand creates, and `side_none` with `not_usable` happens only in
   the time it takes an instance to acquire the epoch, write its mark and
