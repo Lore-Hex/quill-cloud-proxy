@@ -232,8 +232,9 @@ type decideRequest struct {
 }
 
 type decideUsage struct {
-	InputTokens  int `json:"inputTokens"`
-	OutputTokens int `json:"outputTokens"`
+	CachedInputTokens int `json:"cachedInputTokens,omitempty"`
+	InputTokens       int `json:"inputTokens"`
+	OutputTokens      int `json:"outputTokens"`
 }
 
 type decideResponse struct {
@@ -646,7 +647,7 @@ func serveHostedDecide(
 			servedEndpoint = authorization.EndpointID
 		}
 		usage := trustedrouter.Usage{
-			RequestID: newRequestID(), InputTokens: billedInput, OutputTokens: 0, // output is not metered
+			RequestID: newRequestID(), InputTokens: billedInput, CacheReadInputTokens: min(billedInput, upstream.CachedInputTokens), OutputTokens: 0, // output is not metered
 			ElapsedSeconds: maxDurationSeconds(time.Since(requestStarted), 0.001), UsageEstimated: upstream.InputTokens <= 0,
 			FinishReason: "stop", RouteType: decideRouteType, SelectedModel: publicModel, SelectedEndpoint: servedEndpoint,
 			User: attribution.User, SessionID: attribution.SessionID, Trace: attribution.Trace, Metadata: attribution.Metadata,
@@ -662,7 +663,7 @@ func serveHostedDecide(
 		}
 	}
 	fallbackCount := attemptCount - 1
-	writeDecideResponse(ctx, conn, decideResponse{Model: publicModel, Answers: decide.InAskedSpelling(answers, req.askedNoul), Usage: decideUsage{InputTokens: billedInput, OutputTokens: upstream.OutputTokens}}, settlement, authorization, decideRoutingMetadata{
+	writeDecideResponse(ctx, conn, decideResponse{Model: publicModel, Answers: decide.InAskedSpelling(answers, req.askedNoul), Usage: decideUsage{InputTokens: billedInput, CachedInputTokens: min(billedInput, upstream.CachedInputTokens), OutputTokens: upstream.OutputTokens}}, settlement, authorization, decideRoutingMetadata{
 		Served: served, CandidateCount: len(candidates), AttemptCount: attemptCount, FallbackCount: &fallbackCount,
 	})
 }

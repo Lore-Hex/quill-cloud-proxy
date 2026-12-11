@@ -37,6 +37,11 @@ func (m *multiClient) InvokeEmbedding(
 		return client.InvokeEmbedding(ctx, req, options...)
 	}
 	switch provider {
+	case "fireworks":
+		if m.fireworks == nil || req == nil || !fireworksPrepaid(option, fireworksEmbed) || req.Model != option.Model {
+			return nil, fmt.Errorf("llm/fireworks: managed embedding route required")
+		}
+		return m.fireworks.InvokeEmbedding(ctx, req, options...)
 	case "tinfoil":
 		if m.tinfoil == nil {
 			return nil, fmt.Errorf("llm/tinfoil: attested embedding client unavailable")
