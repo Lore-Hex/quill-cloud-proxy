@@ -144,3 +144,127 @@ func TestCanceledCustodyCredentialWaiterLeavesGate(t *testing.T) {
 		}
 	})
 }
+
+// custodyTestSource is a custody token source whose exchange answers at once
+// and whose mint takes mintFor, ending early when its context ends. mints
+// counts the mints.
+func custodyTestSource(t *testing.T, mintFor time.Duration) (*CustodyTokenSource, *int) {
+	t.Helper()
+	client := &http.Client{Transport: kmsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"access_token":"ok","expires_in":3600}`)), Header: make(http.Header)}, nil
+	})}
+	s, err := NewCustodyTokenSource(custodyTestProvider, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mints := new(int)
+	s.source.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
+		*mints++
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(mintFor):
+			return []byte("jwt"), nil
+		}
+	}
+	return s, mints
+}
+
+// A fetch that its caller cancels is no failure of the launcher or the
+// exchange: it arms no back-off, and a fetch right after it mints again and
+// gets its token. That covers the hourly report's fetch cut short by the
+// exit's signal, which ends its write's context by canceling it: the closed
+// report's fetch right after it is not refused.
+func TestCanceledCustodyCredentialFetchArmsNoBackoff(t *testing.T) {
+	for _, caller := range []string{"canceled", "hourly report at the signal"} {
+		t.Run(caller, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, mints := custodyTestSource(t, 500*time.Millisecond)
+				signal, exit := context.WithCancel(context.Background())
+				defer exit()
+				ctx := signal
+				if caller != "canceled" {
+					// The hourly write's own context: its 15-second limit under
+					// the signal.
+					write, cancel := context.WithTimeout(signal, 15*time.Second)
+					defer cancel()
+					ctx = write
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := s.Token(ctx)
+					done <- err
+				}()
+				time.Sleep(200 * time.Millisecond)
+				exit()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("the canceled fetch: %v", err)
+				}
+				time.Sleep(time.Second)
+				next, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if token, err := s.Token(next); err != nil || token != "ok" || *mints != 2 {
+					t.Fatalf("the fetch after it: %q, %v, mints %d", token, err, *mints)
+				}
+				if s.failure != nil || s.backoff != 0 {
+					t.Fatalf("back-off armed: %v, %s", s.failure, s.backoff)
+				}
+			})
+		})
+	}
+}
+
+// A fetch that runs out its caller's deadline arms the back-off like any
+// other failure: the issuer or the exchange was slower than the caller could
+// wait, and the next caller within the back-off is answered without a mint.
+func TestCustodyCredentialFetchPastItsDeadlineArmsBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, mints := custodyTestSource(t, 500*time.Millisecond)
+		caller, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer stop()
+		_, err := s.Token(caller)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(caller.Err(), context.DeadlineExceeded) {
+			t.Fatalf("the fetch past its deadline: %v", err)
+		}
+		if s.failure == nil || s.backoff != 5*time.Second {
+			t.Fatalf("back-off not armed: %v, %s", s.failure, s.backoff)
+		}
+		for range 3 {
+			next, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_, err := s.Token(next)
+			cancel()
+			if err == nil || *mints != 1 {
+				t.Fatalf("a fetch within the back-off: %v, mints %d", err, *mints)
+			}
+		}
+		time.Sleep(5 * time.Second)
+		next, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if token, err := s.Token(next); err != nil || token != "ok" || *mints != 2 {
+			t.Fatalf("the fetch after the back-off: %q, %v, mints %d", token, err, *mints)
+		}
+	})
+}
+
+// Custody's drop store at its own cadence against an issuer slower than the
+// store's 15-second request cap: one call, then a 5-second wait, for five
+// minutes. Each fetch runs out its deadline and arms the back-off, so the
+// custody lane is minted in no more than the 7 times of the back-off's
+// schedule, not at every call.
+func TestSlowIssuerIsNotMintedAtEveryCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, mints := custodyTestSource(t, 20*time.Second)
+		end := time.Now().Add(5 * time.Minute)
+		calls := 0
+		for time.Now().Before(end) {
+			request, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_, _ = s.Token(request)
+			cancel()
+			calls++
+			time.Sleep(5 * time.Second)
+		}
+		if *mints > 7 || calls < 2**mints {
+			t.Fatalf("%d mints in %d calls", *mints, calls)
+		}
+	})
+}

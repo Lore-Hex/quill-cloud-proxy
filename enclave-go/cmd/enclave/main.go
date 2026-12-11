@@ -416,7 +416,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		})
 		if batchGateway != nil {
-			if err := configureSealedStorage(batchGateway, sealedCustodyManager); err != nil {
+			if err := configureSealedStorage(ctx, batchGateway, sealedCustodyManager); err != nil {
 				fmt.Fprintln(os.Stderr, "batch.held_storage_unavailable")
 			}
 		}
@@ -682,6 +682,9 @@ func main() {
 		}
 		startupHarness.RecordShutdownWait(flushStarted, time.Now())
 	}
+	// In shadow, the closure of this boot's facts: begun at the signal, it
+	// ends within the drain's own budget.
+	awaitSealedShadowClose()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave listener stopped unexpectedly: %v\n", err)
 		os.Exit(1)

@@ -162,7 +162,7 @@ const (
 
 	// maxShadowSnapshotBytes: a shadow fact snapshot is at most 96 KiB
 	// encoded (Appendix B). One whose token is at maxTokenBytes is about
-	// 68 KiB; a test measures it.
+	// 66 KiB (67,452 bytes); a test measures it.
 	maxShadowSnapshotBytes = 96 << 10
 
 	// shadowHourMinutes: the periodic snapshot is taken on every UTC hour

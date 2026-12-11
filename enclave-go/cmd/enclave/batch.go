@@ -64,6 +64,9 @@ func maybeServeBatchRoute(
 		writeBatchError(conn, apiErr)
 		return true
 	}
+	// The read is work of the batch service until it is released: an
+	// orderly exit lets it finish, and waits for it.
+	defer result.Release()
 	if apiErr := result.CheckRead(); apiErr != nil {
 		writeBatchError(conn, apiErr)
 		return true

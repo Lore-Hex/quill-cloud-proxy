@@ -552,6 +552,7 @@ func TestShadowObservationCallSites(t *testing.T) {
 		"shadow_fields.go Service.shadowLoad: s.shadow.observe(op, kind, ShadowMissing)",
 		"shadow_fields.go Service.shadowLoad: s.shadow.observe(op, kind, ShadowUnknownSchema)",
 		"shadow_fields.go Service.shadowLoad: s.shadow.observe(op, kind, shadowNoteOutcome(side.Note))",
+		"shadow_fields.go Service.shadowNote: s.shadow.observe(op, job.kind, ShadowEntered)",
 		"shadow_fields.go Service.shadowNote: s.shadow.observe(op, job.kind, ShadowSelfStopped)",
 		"shadow_fields.go Service.shadowNote: s.shadow.observe(op, job.kind, shadowNoteOutcome(reason))",
 		"shadow_fields.go Service.shadowRecordReal: s.shadow.observe(op, job.kind, ShadowEntered)",
@@ -609,5 +610,114 @@ func TestShadowObservationCallSites(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("observation call sites:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// shadowEventLog is one order of events from several sources.
+type shadowEventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *shadowEventLog) add(event string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, event)
+}
+
+func (l *shadowEventLog) first(event string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Index(l.events, event)
+}
+
+// shadowOrderedKeyring logs each question whether it holds an epoch: the
+// first question a create's choice of epoch asks about each one.
+type shadowOrderedKeyring struct {
+	*shadowKeyring
+	log *shadowEventLog
+}
+
+func (k shadowOrderedKeyring) Has(epoch format3.EpochID) bool {
+	k.log.add("has " + epoch.String())
+	return k.shadowKeyring.Has(epoch)
+}
+
+// shadowReadyLog logs readiness into the same order.
+type shadowReadyLog struct{ log *shadowEventLog }
+
+func (o shadowReadyLog) ObserveShadow(observed ShadowObservation) {
+	if observed.Outcome == ShadowReady {
+		o.log.add("ready")
+	}
+}
+
+// A create is ready the moment it finds the first epoch usable for it: before
+// it looks at the next one, even when the next one is the one it takes.
+func TestShadowReadyAtTheFirstUsableEpoch(t *testing.T) {
+	f := newShadowInstance(t, shadowUnconfigured, "shadow-worker-1", newFakeTimedStore(), &fakeKMS{}, nil, nil)
+	keys := newShadowKeyring(f.clock.Now(), heldTestEpoch, heldOtherEpoch)
+	keys.change(heldTestEpoch, func(e *HeldEpoch) { e.Preferred = false })
+	keys.change(heldOtherEpoch, func(e *HeldEpoch) { e.Preferred = true })
+	log := &shadowEventLog{}
+	facts := &shadowfacts.Facts{}
+	if err := f.service.ConfigureHeldStorage(HeldRuntime{
+		Mode: StorageModeShadow, Keys: shadowOrderedKeyring{keys, log}, Clocks: f.clocks.clocks(),
+		Shadow: shadowTee{f.seen, shadowReadyLog{log}, ShadowFactsObserver(facts)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.keys = keys
+	f.service.storage.marks.writeAll(t.Context())
+	log.mu.Lock()
+	log.events = nil
+	log.mu.Unlock()
+	created := f.create(t, false)
+	first, second, ready := log.first("has "+heldTestEpoch.String()), log.first("has "+heldOtherEpoch.String()), log.first("ready")
+	if first < 0 || second < 0 || ready < 0 || !(first < ready && ready < second) {
+		t.Fatalf("events %v", log.events)
+	}
+	readies := 0
+	for _, o := range f.seen.observations() {
+		if o.Outcome == ShadowReady {
+			readies++
+		}
+	}
+	if readies != 1 {
+		t.Fatalf("%d readiness observations for one create", readies)
+	}
+	// The create took the preferred epoch all the same.
+	if side, _ := f.recordField(t, activeName(created.ID)); side.Epoch != heldOtherEpoch {
+		t.Fatalf("epoch %s", side.Epoch)
+	}
+}
+
+// A write that can only carry a note enters its operation's check: an
+// instance without the job's epoch works on it, and the cells of the
+// writes it made with notes are seen, with no ok bit.
+func TestShadowFactsNoteOnlyWritesAreSeen(t *testing.T) {
+	for _, pool := range []bool{false, true} {
+		t.Run(shadowTestKindName(pool), func(t *testing.T) {
+			f := newShadowFixture(t, StorageModeShadow)
+			created := f.create(t, pool)
+			g, facts := f.anotherWithFacts(t, "shadow-worker-2", newShadowKeyring(f.clock.Now(), heldOtherEpoch), nil)
+			g.run(t, created, pool)
+			if got := note(t, f.object(t, finishedName(created.ID)), true); got != format3.NoteNotUsable {
+				t.Fatalf("finished record note %q", got)
+			}
+			got := facts.Snapshot()
+			if want := wantFromObservations(t, g.seen.observations()); got != want {
+				t.Fatalf("facts %#08x, the table gives %#08x", got, want)
+			}
+			for _, op := range []ShadowOperation{ShadowRewrite, ShadowFinishing} {
+				i, _ := shadowFactsCellOf(op, shadowTestKind(pool))
+				if got&(1<<i) == 0 || got&(1<<(12+i)) != 0 {
+					t.Errorf("operation %d: facts %#08x", op, got)
+				}
+			}
+			if got&shadowFactsDisqualified != 0 {
+				t.Fatalf("not_usable before readiness disqualified: %#08x", got)
+			}
+		})
 	}
 }

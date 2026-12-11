@@ -83,6 +83,14 @@ type heldJudge struct {
 	kept    map[format3.EpochID]heldJudgement
 	making  map[format3.EpochID]*heldJudgementInFlight
 	counter uint64
+
+	// admit, when set, admits each pass as work of the batch service: a
+	// pass is not tied to the caller who started it, so the service's Stop
+	// ends it, since nobody waits for its verdict after that, and waits for
+	// it to return. It returns the pass's context and the function that
+	// ends the work, or false once the service has stopped; then no pass
+	// starts.
+	admit func(ctx context.Context) (context.Context, func(), bool)
 }
 
 type heldJudgement struct {
@@ -163,6 +171,11 @@ func (j *heldJudge) verdictIf(ctx context.Context, epoch format3.EpochID, maySta
 			return heldNothing, false, false
 		}
 		flight = j.startLocked(ctx, epoch)
+		if flight == nil {
+			// The service has stopped: no pass starts any more.
+			j.mu.Unlock()
+			return heldNothing, false, false
+		}
 	}
 	j.mu.Unlock()
 	select {
@@ -175,11 +188,22 @@ func (j *heldJudge) verdictIf(ctx context.Context, epoch format3.EpochID, maySta
 
 // startLocked starts a pass for the epoch and enters it as the one that is
 // being made. There is at most one for an epoch at a time. It is not tied
-// to the caller who started it.
+// to the caller who started it. When admit refuses it, nothing starts and
+// startLocked returns nil.
 func (j *heldJudge) startLocked(ctx context.Context, epoch format3.EpochID) *heldJudgementInFlight {
+	passCtx, leave := context.WithoutCancel(ctx), func() {}
+	if j.admit != nil {
+		var admitted bool
+		if passCtx, leave, admitted = j.admit(passCtx); !admitted {
+			return nil
+		}
+	}
 	flight := &heldJudgementInFlight{done: make(chan struct{})}
 	j.making[epoch] = flight
-	go j.make(context.WithoutCancel(ctx), epoch, flight)
+	go func() {
+		defer leave()
+		j.make(passCtx, epoch, flight)
+	}()
 	return flight
 }
 
@@ -236,6 +260,9 @@ func (j *heldJudge) again(ctx context.Context, epoch format3.EpochID) heldVerdic
 		if !busy {
 			flight := j.startLocked(ctx, epoch)
 			j.mu.Unlock()
+			if flight == nil {
+				return heldNothing
+			}
 			select {
 			case <-flight.done:
 				return flight.verdict

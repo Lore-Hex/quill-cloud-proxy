@@ -103,9 +103,9 @@ func (s *Service) shadowCreate(ctx context.Context, manifest format3.Manifest) *
 // deadline bound, and the instance advertises it or its last look at the
 // epoch's marks showed another holder's mark under 30 minutes old. The
 // preferred epoch is taken if it is usable, otherwise the newest usable one
-// (by created_at, then the lowest id). A create that finds a usable epoch
-// reports ShadowReady before the epoch is returned and before the manifest
-// is written; the observer keeps the first.
+// (by created_at, then the lowest id). A create reports ShadowReady as soon
+// as it finds the first epoch usable for it, before it looks at the next
+// one, before the epoch is returned and before the manifest is written.
 func (s *Service) shadowEpoch(kind ShadowKind, deadlineBound int64) (format3.EpochID, bool) {
 	r := s.storage
 	if r == nil || s.heldKeyring == nil || !r.ready() {
@@ -120,6 +120,11 @@ func (s *Service) shadowEpoch(kind ShadowKind, deadlineBound int64) (format3.Epo
 			(!epoch.Advertised && !r.marks.otherHolderSeen(epoch.ID)) {
 			continue
 		}
+		if !found {
+			// The first epoch usable for this create: the boot is ready from
+			// this moment, whichever epoch the create takes in the end.
+			s.shadow.observe(ShadowCreate, kind, ShadowReady)
+		}
 		if epoch.Preferred {
 			best, found = epoch, true
 			break
@@ -128,9 +133,6 @@ func (s *Service) shadowEpoch(kind ShadowKind, deadlineBound int64) (format3.Epo
 			(epoch.CreatedAt == best.CreatedAt && bytes.Compare(epoch.ID[:], best.ID[:]) < 0) {
 			best, found = epoch, true
 		}
-	}
-	if found {
-		s.shadow.observe(ShadowCreate, kind, ShadowReady)
 	}
 	return best.ID, found
 }
@@ -177,7 +179,12 @@ func shadowNoteOutcome(reason string) ShadowOutcome {
 // not be read now, and a field that could not be made because the held key
 // failed for a reason of its own: held answers both with today's errors,
 // which are not what not_usable says.
+//
+// Making the note enters the operation's shadow check as making a field
+// does: ShadowEntered comes first, so that a write which can only carry a
+// note marks its cell seen.
 func (s *Service) shadowNote(job *shadowJob, op ShadowOperation) []byte {
+	s.shadow.observe(op, job.kind, ShadowEntered)
 	reason := job.note
 	if reason == "" {
 		reason = format3.NoteNoManifest

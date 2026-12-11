@@ -9,10 +9,12 @@ refusal happens.
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import unittest
 
 from cryptography.hazmat.primitives import serialization
@@ -358,6 +360,42 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual(log, events)
 
 
+_SHELL_OPERATORS = frozenset(("&&", "||", ";", "|", ">", ">>", "<", "&"))
+
+
+def discovery_pattern(arguments):
+    """The file name pattern of the tests a `python -m unittest` command finds
+    by discovery, given the words after `unittest`; None when it names its
+    tests. A bare command, or one with options only, discovers too."""
+    words = []
+    for word in shlex.split(arguments, comments=True):
+        if word in _SHELL_OPERATORS:
+            break
+        words.append(word)
+    discover = bool(words) and words[0] == "discover"
+    if discover:
+        words = words[1:]
+    pattern, positional, index = "test*.py", [], 0
+    while index < len(words):
+        word = words[index]
+        if word in ("-p", "--pattern") and index + 1 < len(words):
+            pattern = words[index + 1]
+            index += 2
+        elif word.startswith("--pattern="):
+            pattern = word.split("=", 1)[1]
+            index += 1
+        elif word in ("-s", "--start-directory", "-t", "--top-level-directory", "-k"):
+            index += 2
+        elif word.startswith("-"):
+            index += 1
+        else:
+            positional.append(word)
+            index += 1
+    if discover:
+        return positional[1] if len(positional) > 1 else pattern
+    return None if positional else pattern
+
+
 class WorkflowTests(unittest.TestCase):
     """This module needs cryptography. It runs in ci.yml's job that installs
     the attestation lock, which has it, beside the sealing key checks, and in
@@ -374,6 +412,47 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(text.count("shadow_facts"), 1, path.name)
             else:
                 self.assertNotIn("shadow_facts", text, path.name)
+
+    def test_no_discovery_picks_this_module_up(self):
+        # A `unittest discover` whose pattern matches this module's file name,
+        # or a bare `python -m unittest`, which discovers, would import this
+        # module wherever it runs, cryptography or not. ci.yml names it.
+        workflows = ROOT / ".github/workflows"
+        files = sorted(workflows.glob("*.yml")) + sorted(workflows.glob("*.yaml"))
+        commands = 0
+        for path in files:
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                for command in re.split(r"&&|\|\||;", line):
+                    found = re.search(r"python3? -m unittest(?![\w.])(.*)", command)
+                    if found is None:
+                        continue
+                    commands += 1
+                    pattern = discovery_pattern(found.group(1))
+                    if pattern is not None and fnmatch.fnmatchcase("test_shadow_facts.py", pattern):
+                        self.fail(f"{path.name}:{number} discovers test_shadow_facts.py")
+        self.assertGreater(commands, 30)
+
+    def test_discovery_pattern(self):
+        for arguments, want in (
+                ("discover -s tools -p 'test_maple*.py'", "test_maple*.py"),
+                ("discover -s tools -p test_stage_central_bc.py", "test_stage_central_bc.py"),
+                ("discover --pattern=test_*.py", "test_*.py"),
+                ("discover tools 'test_s*.py' .", "test_s*.py"),
+                ("discover -s tools", "test*.py"),
+                ("discover", "test*.py"),
+                ("", "test*.py"),
+                ("-v", "test*.py"),
+                ("-k shadow", "test*.py"),
+                ("tools.test_sealing_key_check", None),
+                ("-v tools.test_shadow_facts", None),
+                ("tools.test_a tools.test_b && echo done", None),
+                ("discover -s tools -p 'test_maple*.py' && python3 -m unittest", "test_maple*.py")):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(discovery_pattern(arguments), want)
+        for pattern, matches in (("test*.py", True), ("test_*.py", True), ("test_s*.py", True),
+                                 ("test_maple*.py", False), ("test_check_gcp_outbox_monitor.py", False)):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(fnmatch.fnmatchcase("test_shadow_facts.py", pattern), matches)
 
     def test_ci_runs_it_where_cryptography_is_installed(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

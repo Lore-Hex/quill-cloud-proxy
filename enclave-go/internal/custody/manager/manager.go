@@ -114,10 +114,24 @@ type Manager struct {
 	lists         *custody.ListState
 	handoff       *custody.Handoff
 
+	// bootIdentity is the identity of this process, pinned once: by
+	// PinIdentity before Run, or else by the first start attempt that can
+	// make one. A retried start and a refreshed peer token keep it, so the
+	// boot id and the card's keys never change while the process lives.
+	bootIdentity atomic.Pointer[custody.Identity]
+	// pinnedBeforeRun is that identity once PinIdentity has pinned it; a
+	// start attempt that makes the identity leaves it unset.
+	pinnedBeforeRun atomic.Pointer[custody.Identity]
+
 	// Current peer token, updated only by startup and tokensLoop.
-	peerTokenMu     sync.RWMutex
-	peerToken       []byte
-	proofToken      atomic.Pointer[proofToken]
+	peerTokenMu sync.RWMutex
+	peerToken   []byte
+	proofToken  atomic.Pointer[proofToken]
+	// card is the last peer token whose verified evidence was kept for this
+	// identity: the card a shadow fact snapshot is signed with. It is
+	// replaced when a newer token is verified and never cleared, so a token
+	// refresh leaves the previous card in use until it expires.
+	card            atomic.Pointer[proofToken]
 	proofVerifyOnce sync.Once
 	proofVerifyWake chan struct{}
 
@@ -384,8 +398,9 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	wrappedTokens := newSerializedTokens(m.opts.Tokens)
 	wrappedLists := newSerializedLists(m.opts.Lists)
 
-	// 1. Instance identity.
-	identity, err := custody.NewIdentity(randReader)
+	// 1. Instance identity: the one pinned for the process, made and pinned
+	// now if no attempt has made it yet.
+	identity, err := m.pinnedIdentity(randReader)
 	if err != nil {
 		m.counts.recordStartError("new_identity")
 		m.logf("custody.error op=new_identity")
@@ -495,6 +510,49 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	m.drainMu.Unlock()
 
 	return startDone
+}
+
+// pinnedIdentity returns the identity of this process, making and pinning it
+// the first time.
+func (m *Manager) pinnedIdentity(random io.Reader) (*custody.Identity, error) {
+	if identity := m.bootIdentity.Load(); identity != nil {
+		return identity, nil
+	}
+	made, err := custody.NewIdentity(random)
+	if err != nil {
+		return nil, err
+	}
+	if !m.bootIdentity.CompareAndSwap(nil, made) {
+		return m.bootIdentity.Load(), nil
+	}
+	return made, nil
+}
+
+// PinIdentity makes this process's identity before Run, so that its boot id
+// and the keys of its card are fixed before any batch work of the process,
+// and returns the boot id. It reports false when the randomness source
+// failed; Run then makes the identity at its first start attempt. It
+// performs no I/O.
+func (m *Manager) PinIdentity() (custody.BootID, bool) {
+	identity, err := m.pinnedIdentity(&lockedReader{inner: m.opts.Rand})
+	if err != nil {
+		return custody.BootID{}, false
+	}
+	m.pinnedBeforeRun.Store(identity)
+	return identity.BootID(), true
+}
+
+// PinnedBootID returns the boot id of the identity PinIdentity pinned,
+// without drawing any randomness. It reports false when PinIdentity has not
+// pinned one, because it was not called or its draw failed, even if a start
+// attempt has made the identity since: a boot whose identity was not pinned
+// before Run reports no shadow facts.
+func (m *Manager) PinnedBootID() (custody.BootID, bool) {
+	identity := m.pinnedBeforeRun.Load()
+	if identity == nil {
+		return custody.BootID{}, false
+	}
+	return identity.BootID(), true
 }
 
 func (m *Manager) runLoop(ctx context.Context, name string, fn func(context.Context)) {

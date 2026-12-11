@@ -3,6 +3,7 @@ package batch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"time"
 
@@ -126,7 +127,8 @@ type Batch struct {
 
 // PreparedBatch is an authenticated batch read whose terminal results can be
 // consumed incrementally. Callers must read Next in order and must not reuse a
-// PreparedBatch concurrently.
+// PreparedBatch concurrently. A read from PrepareGet is work of the service
+// until the caller releases it (Release): the service's Stop waits for it.
 type PreparedBatch struct {
 	storage *storageOperation
 	// side is a shadow job's side for the read, which checks every result it
@@ -142,10 +144,35 @@ type PreparedBatch struct {
 	auctionRuns []string
 	next        int
 	legacy      []Result
+	// release ends the read's admission, once; released reports that it
+	// was called.
+	release  func()
+	released bool
+}
+
+// errReadReleased refuses a result of a read that was released.
+var errReadReleased = errors.New("batch: the read was released")
+
+// Release ends the read. A read that has been prepared goes on to its end
+// even after the service's Stop was called, and Stop waits until it is
+// released; every caller of PrepareGet releases its read when it stops
+// reading, at its end or before. Next after Release returns an error.
+// Release may be called more than once.
+func (p *PreparedBatch) Release() {
+	if p == nil {
+		return
+	}
+	p.released = true
+	if p.release != nil {
+		p.release()
+	}
 }
 
 // Next returns the next persisted result in request order.
 func (p *PreparedBatch) Next(ctx context.Context) (Result, bool, error) {
+	if p != nil && p.released {
+		return Result{}, false, errReadReleased
+	}
 	if p != nil {
 		ctx = storageContext(ctx, p.storage)
 		if err := storageCheck(ctx); err != nil {

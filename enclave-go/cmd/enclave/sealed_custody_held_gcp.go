@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -106,7 +107,7 @@ func (k *sealedCustodyHeldKeyring) MAC(epoch format3.EpochID, message []byte) ([
 	return mac, sealedCustodyHeldError(err)
 }
 
-func configureSealedStorage(service *batch.Service, mgr *manager.Manager) error {
+func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *manager.Manager) error {
 	if mgr == nil {
 		return nil
 	}
@@ -115,7 +116,7 @@ func configureSealedStorage(service *batch.Service, mgr *manager.Manager) error 
 	// what a new job gets ("off": today's format; "shadow": today's format
 	// and its side fields). The process's shadow facts are handed over with
 	// it; the service tells their observer anything only in shadow.
-	return service.ConfigureHeldStorage(batch.HeldRuntime{Mode: sealedStorageMode, Keys: keys, Clocks: batch.HeldClocks{
+	err := service.ConfigureHeldStorage(batch.HeldRuntime{Mode: sealedStorageMode, Keys: keys, Clocks: batch.HeldClocks{
 		Running: batch.RunningClock,
 		Custody: func() time.Time {
 			if ring := mgr.Keyring(); ring != nil {
@@ -124,4 +125,13 @@ func configureSealedStorage(service *batch.Service, mgr *manager.Manager) error 
 			return time.Now()
 		},
 	}, AskPeers: mgr.AskPeers, Ready: func() bool { return mgr.Keyring() != nil }, Shadow: batch.ShadowFactsObserver(&sealedShadowFacts)})
+	if err != nil {
+		return err
+	}
+	// In shadow the service keeps the facts, and this boot reports them; at
+	// off it keeps none, and nothing starts.
+	if facts := service.ShadowFacts(); facts != nil {
+		startSealedShadowReports(ctx, service, mgr, facts)
+	}
+	return nil
 }

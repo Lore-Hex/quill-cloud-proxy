@@ -19,10 +19,25 @@ type shadowFactsObserver struct {
 	facts *shadowfacts.Facts
 }
 
+// ShadowFacts returns the facts the service keeps its shadow observations
+// in: those of the observer from ShadowFactsObserver that ConfigureHeldStorage
+// was handed. It returns nil when the service is not in shadow, so with the
+// switch off it is always nil.
+func (s *Service) ShadowFacts() *shadowfacts.Facts {
+	if s.shadow == nil {
+		return nil
+	}
+	if observer, ok := s.shadow.observer.(shadowFactsObserver); ok {
+		return observer.facts
+	}
+	return nil
+}
+
 // ObserveShadow updates the facts for one observation. The operation and the
 // kind only choose the cell; the outcome decides the fact:
 //
-//   - a check entered, or a create begun (the count created): seen;
+//   - a check entered, a note made in place of a field, or a create begun
+//     (the count created): seen;
 //   - a check that agreed (side_ok): ok, with seen in the same update;
 //   - a usable epoch found at a create, before its manifest is written:
 //     ready, which is local and never exported;

@@ -23,7 +23,7 @@
     "cache.go": "25710290d59e6073b783864a78d0c21829f24ecc52b1fa1e1cf8776a23b18653",
     "confidential_space_token.go": "9b7b0f5bdd5a3fbd6cc06b90fb73b062e7b7766dce893d5d59dac8c86210ab6c",
     "confidential_space_token_other.go": "9744c64218561ec6546bac3cc644272beb74205d98d0d712ddd75bdaf4b40057",
-    "custody_source_gcp.go": "8261dce65bef8299e20e7ef01e20ff5dbe022975fde1f0cc2b4efc83328204b1",
+    "custody_source_gcp.go": "5f89b8ccce77fe92d439032da3ab93b1e3ae0872f43ada720c0e9bcd37058ce8",
     "kms_gcp.go": "e3e806baf051a5a9053fd7c8d1f5fec5913774265baa79469a5b41f40d42ab18",
     "kms_http_aws.go": "18367e8918d8eef306b36ed535bcbd0824e68f6024b253cf4a0d32e818a2721a",
     "kms_http_gcp.go": "d1c3f3b2cced91e4c310018a488f3eb00dd352f807cd903ab9425b16ebf49200"
