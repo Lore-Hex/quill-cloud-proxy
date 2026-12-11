@@ -63,6 +63,7 @@ jobs:
         with:
           cosign-release: v2.6.5
       - name: Sign the GCP Confidential Space record
+        timeout-minutes: 27
         env:
           COSIGN_YES: "true"
         run: |
@@ -79,7 +80,7 @@ jobs:
               # The router's sigstore.models.Bundle.from_json consumer requires
               # protobuf JSON. Incident: the legacy bundle left its accepted
               # digest set empty, blocking enclave boots and spend leases.
-              cosign sign-blob --new-bundle-format --bundle "$f.bundle" "$f"
+              bash tools/cosign-sign-blob-retry.sh --new-bundle-format --bundle "$f.bundle" "$f"
               # The router resolves this policy relative to /trust/gcp-release.json.
               # Publish the same signed bytes at both paths; signing twice would
               # produce different bundles even for an identical document.
@@ -87,7 +88,7 @@ jobs:
               cp "$f" trust-page/trust/gcp/stage-d-accepted.json
               cp "$f.bundle" trust-page/trust/gcp/stage-d-accepted.json.bundle
             else
-              cosign sign-blob --bundle "$f.bundle" "$f"
+              bash tools/cosign-sign-blob-retry.sh --bundle "$f.bundle" "$f"
               # trust-page/<name> serves the same document as trust/<name>
               # (tools/check-trust-copies.py), so it gets the same bundle.
               # Without this the root copies were published unsigned while

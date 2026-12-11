@@ -67,6 +67,7 @@ jobs:
           fi
       - id: issue
         name: Issue and push custody list
+        timeout-minutes: 8
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash tools/custody-list-step.sh issue

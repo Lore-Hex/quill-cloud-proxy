@@ -514,7 +514,7 @@ class StepHarness(unittest.TestCase):
         # Copy only the tools this script runs into the checkout (no .git from real repo).
         tools_dst = self.checkout / "tools"
         tools_dst.mkdir()
-        for src in (STEP_SCRIPT, TOOL_SCRIPT, STAGE_D_SCRIPT):
+        for src in (STEP_SCRIPT, TOOL_SCRIPT, STAGE_D_SCRIPT, TOOLS_DIR / "cosign-sign-blob-retry.sh"):
             shutil.copy2(src, tools_dst / src.name)
         (self.checkout / "trust-page/gcp").mkdir(parents=True)
         self.commit_stage_d(kind="transitional", sequence=200, digests=[D1])
