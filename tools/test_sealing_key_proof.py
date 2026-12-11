@@ -13,6 +13,7 @@ from unittest.mock import patch
 from contextlib import redirect_stdout, redirect_stderr
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives import serialization
 
 from tools import sealing_key_check as skc
 from tools import test_sealing_key_check as fixtures
@@ -60,6 +61,104 @@ class PossessionTests(unittest.TestCase):
 
     def encoded(self, obj):
         return json.dumps(obj, separators=(",", ":")).encode()
+
+    def signed_answer(self, at, *, empty=False, **token_times):
+        """Re-sign all time-bearing messages and attest the matching keys."""
+        obj = copy.deepcopy(self.obj)
+        obj["time"] = at
+        identity = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+        epoch_key = Ed25519PrivateKey.from_private_bytes(bytes(range(32, 64)))
+        public = identity.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        epoch_public = epoch_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        obj["card"]["sign_pub"] = base64.b64encode(public).decode()
+        boot = bytes.fromhex(obj["card"]["boot_id"])
+        nonce = bytes.fromhex(self.nonce)
+        at_bytes = struct.pack(">Q", at)
+        binding = hashlib.sha256(skc._canonical_fields(
+            "trustedrouter-sealed-v1/peer-card", boot, public,
+            base64.b64decode(obj["card"]["kem_pub"]))).hexdigest()
+        obj["card"]["token"] = self.token(nonce_hex=binding, **token_times)
+        if empty:
+            obj["proofs"] = []
+        for proof in obj["proofs"]:
+            message = skc._canonical_fields("trustedrouter-sealed-v1/possession", nonce, boot,
+                                            bytes.fromhex(proof["epoch_id"]), at_bytes)
+            proof["sig"] = base64.b64encode(epoch_key.sign(message)).decode()
+        message = skc._canonical_fields("trustedrouter-sealed-v1/possession-answer", nonce, boot,
+                                        at_bytes, struct.pack(">Q", obj["draining"]))
+        message += struct.pack(">I", len(obj["proofs"]))
+        message += b"".join(struct.pack(">I", 80) + bytes.fromhex(p["epoch_id"]) +
+                            base64.b64decode(p["sig"]) for p in obj["proofs"])
+        obj["sig"] = base64.b64encode(identity.sign(message)).decode()
+        doc = json.loads(self.document)
+        for group in ("epochs", "pending", "open_only"):
+            for epoch in doc[group]:
+                epoch["possession_key"]["public_key"] = base64.b64encode(epoch_public).decode()
+        documents = [] if empty else [self.verify_doc(self.envelope_for(self.encoded(doc)))]
+        return self.encoded(obj), documents
+
+    def test_signed_answer_time_boundaries(self):
+        for empty in (False, True):
+            for offset, reason in [(-61, "proof_time_stale"), (-60, None), (60, None),
+                                   (61, "proof_time_future"), (-self.now, "proof_time_stale"),
+                                   (86400, "proof_time_future"), ((1 << 53) - self.now, "proof_time_future")]:
+                with self.subTest(empty=empty, offset=offset):
+                    answer, documents = self.signed_answer(self.now + offset, empty=empty)
+                    if reason:
+                        with self.assertRaisesRegex(skc.CheckError, "^" + reason + "$"):
+                            self.check(answer, documents=documents)
+                    else:
+                        self.check(answer, documents=documents)
+
+    def test_signed_time_inside_token_window(self):
+        cases = [(dict(iat=self.now - 30), -31, False), (dict(iat=self.now - 30), -30, True),
+                 (dict(nbf=self.now - 30), -31, False), (dict(nbf=self.now - 30), -30, True),
+                 (dict(exp=self.now + 30), 29, True), (dict(exp=self.now + 30), 30, False)]
+        for empty in (False, True):
+            for times, offset, accepted in cases:
+                with self.subTest(empty=empty, times=times, offset=offset):
+                    answer, documents = self.signed_answer(self.now + offset, empty=empty, **times)
+                    if accepted:
+                        self.check(answer, documents=documents)
+                    else:
+                        with self.assertRaisesRegex(skc.CheckError, "^proof_token_time$"):
+                            self.check(answer, documents=documents)
+
+    def test_signed_time_uses_request_interval(self):
+        for offset, reason in [(-61, "proof_time_stale"), (-60, None), (180, None), (181, "proof_time_future")]:
+            with self.subTest(offset=offset):
+                answer, documents = self.signed_answer(self.now + offset, empty=True)
+                args = dict(documents=documents, clock=lambda: self.now + 120,
+                            request_interval=(self.now, self.now + 120))
+                if reason:
+                    with self.assertRaisesRegex(skc.CheckError, "^" + reason + "$"):
+                        self.check(answer, **args)
+                else:
+                    self.check(answer, **args)
+
+    def test_signature_work_does_not_extend_time_bound(self):
+        answer, documents = self.signed_answer(self.now + 61, empty=True)
+        ticks = [self.now]
+        original = skc._verify_ed25519
+        def slow(*args):
+            original(*args)
+            ticks[0] += 120
+        with patch.object(skc, "_verify_ed25519", side_effect=slow):
+            with self.assertRaisesRegex(skc.CheckError, "^proof_time_future$"):
+                self.check(answer, documents=documents, clock=lambda: ticks[0])
+
+    def test_cli_records_time_around_request(self):
+        for offset, reason in [(-61, "proof_time_stale"), (-60, "ok"), (180, "ok"), (181, "proof_time_future")]:
+            with self.subTest(offset=offset):
+                answer, _ = self.signed_answer(self.now + offset, empty=True)
+                ticks = [self.now]
+                def fetch(*_):
+                    ticks[0] += 120
+                    return skc.FetchResponse(200, answer)
+                code, out, _ = self.cli(["--nonce", self.nonce, "--strict", "--json"],
+                                        proof=fetch, clock=lambda: ticks[0])
+                self.assertEqual(code, int(reason != "ok"))
+                self.assertEqual(json.loads(out)["instances"][0]["outcome"], reason)
 
     def test_literal_go_bytes(self):
         self.assertEqual(self.obj["card"]["token"], (DATA / "possession_peer_token.txt").read_text())
@@ -219,13 +318,13 @@ class PossessionTests(unittest.TestCase):
             with self.assertRaisesRegex(skc.CheckError, "token_expired"):
                 self.check(clock=lambda: ticks[0])
 
-    def cli(self, extra=(), proof=None, document=None):
+    def cli(self, extra=(), proof=None, document=None, clock=None):
         argv = ["proof", "--host", "api.trustedrouter.com", "--ip", "203.0.113.1",
                 "--custody-list", "list", "--custody-bundle", "bundle", *extra]
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = skc.main(argv, verify_list_fn=lambda *_: (self.list_bytes, self.now), keys=self.keys,
-                            clock=lambda: self.now,
+                            clock=clock or (lambda: self.now),
                             fetcher=document or (lambda *_: skc.FetchResponse(200, self.envelope)),
                             proof_fetcher=proof or (lambda *_: skc.FetchResponse(200, self.answer)))
         return code, out.getvalue(), err.getvalue()

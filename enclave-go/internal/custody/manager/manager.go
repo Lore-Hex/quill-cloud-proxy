@@ -115,9 +115,11 @@ type Manager struct {
 	handoff       *custody.Handoff
 
 	// Current peer token, updated only by startup and tokensLoop.
-	peerTokenMu sync.RWMutex
-	peerToken   []byte
-	proofToken  atomic.Pointer[proofToken]
+	peerTokenMu     sync.RWMutex
+	peerToken       []byte
+	proofToken      atomic.Pointer[proofToken]
+	proofVerifyOnce sync.Once
+	proofVerifyWake chan struct{}
 
 	// Rate limiter for FetchLists (scheduled + RefreshList combined).
 	listFetchMu    sync.Mutex

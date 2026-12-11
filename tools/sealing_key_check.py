@@ -2625,6 +2625,10 @@ def format_monitor_json(report: MonitorReport) -> str:
 MAX_PROOF_BYTES = 1024 * 1024
 MAX_PROOFS = 256
 XWING_PUBLIC_BYTES = 1216
+# Allow one minute of clock difference, matching the peer-token clock policy.
+# Request duration is accounted for separately; key fetches and signature work
+# must not widen the accepted answer-time interval.
+MAX_PROOF_CLOCK_SKEW_SECONDS = 60
 
 
 def _canonical_fields(label: str, *fields: bytes) -> bytes:
@@ -2672,13 +2676,24 @@ def check_possession(
     keys: KeySource,
     clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
+    request_interval: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Verify Appendix A against already verified sealing-key Results.
 
     As with check_envelope, the caller must verify the list signature first.
     No unverified document or public key is accepted by the command.
+    request_interval contains clock readings just before and after the request.
+    Without it, the entry clock reading is used for both bounds. The signed
+    time must be within that interval plus 60 seconds on either side, even for
+    an empty answer. The token's validity window also contains the signed time.
     """
     mono_clock = _NondecreasingClock(clock)
+    received_at = mono_clock()
+    request_start, request_end = (received_at, received_at) if request_interval is None else request_interval
+    request_start = _require_safe_int(request_start, field="request_start", reason="invalid_proof_interval")
+    request_end = _require_safe_int(request_end, field="request_end", reason="invalid_proof_interval")
+    if not request_start <= request_end <= received_at:
+        raise CheckError("invalid_proof_interval")
     expected_nonce = _proof_hex(nonce, _HEX64_RE)
     obj = _loads_strict_object(answer, max_bytes=MAX_PROOF_BYTES,
                               too_large_reason="proof_too_large")
@@ -2743,6 +2758,14 @@ def check_possession(
     signed += b"".join(struct.pack(">I", 80) + epoch + sig for _, epoch, sig in proofs)
     _verify_ed25519(sign_pub, signature, signed, "proof_identity_signature")
 
+    if at < request_start - MAX_PROOF_CLOCK_SKEW_SECONDS:
+        raise CheckError("proof_time_stale")
+    if at > request_end + MAX_PROOF_CLOCK_SKEW_SECONDS:
+        raise CheckError("proof_time_future")
+    if at < claims.iat or (claims.nbf is not None and at < claims.nbf) or at >= claims.exp:
+        raise CheckError("proof_token_time")
+    _check_token_times(exp=claims.exp, iat=claims.iat, nbf=claims.nbf, now=at)
+
     known: dict[str, tuple[bytes, int]] = {}
     for result in documents:
         for epoch in (*result.document.epochs, *result.document.pending, *result.document.open_only):
@@ -2759,7 +2782,7 @@ def check_possession(
         message = _canonical_fields("trustedrouter-sealed-v1/possession",
                                     raw_nonce, boot, epoch_raw, at_bytes)
         _verify_ed25519(public, sig, message, "proof_epoch_signature")
-    # All freshness checks use a final reading after signature work.
+    # Recheck token, list and epoch freshness after signature work.
     now = mono_clock()
     _check_token_times(exp=claims.exp, iat=claims.iat, nbf=claims.nbf, now=now)
     if now >= parsed_list.expires_at:
@@ -2824,11 +2847,14 @@ def _proof_command(args: argparse.Namespace, list_bytes: bytes, integrated: int,
         response = None
         try:
             current = current_documents.get(ip)
+            request_start = mono_clock()
             response = fetch_proof(ip, args.host, nonce)
+            request_end = mono_clock()
             result = check_possession(_proof_response(response), nonce=nonce,
                                       documents=documents, custody_list=list_bytes,
                                       custody_list_integrated_time=integrated, keys=keys,
-                                      clock=mono_clock, policy=policy)
+                                      clock=mono_clock, policy=policy,
+                                      request_interval=(request_start, request_end))
             if current is not None and (result["instance_id"], result["zone"], result["image_digest"]) != (
                     current.claims.instance_id, current.claims.zone, current.claims.image_digest):
                 raise CheckError("proof_vm_mismatch")

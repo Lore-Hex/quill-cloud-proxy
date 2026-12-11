@@ -2,6 +2,7 @@ package manager
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"time"
 
@@ -17,6 +18,46 @@ var ErrPossessionToken = errors.New("manager: possession needs a valid current p
 type proofToken struct {
 	token    []byte
 	evidence custody.PeerEvidence
+}
+
+// wakeProofVerification starts one worker for Run's lifetime, with at most one
+// pending wake. Renewals coalesce: the worker always reads the current token.
+// The token loop never waits for verification or handles its failures.
+func (m *Manager) wakeProofVerification(ctx context.Context) {
+	m.proofVerifyOnce.Do(func() {
+		m.proofVerifyWake = make(chan struct{}, 1)
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-m.proofVerifyWake:
+					if ctx.Err() != nil {
+						return
+					}
+					m.verifyProofToken(ctx)
+				}
+			}
+		}()
+	})
+	select {
+	case m.proofVerifyWake <- struct{}{}:
+	default:
+	}
+}
+
+// verifyProofToken contains each attempt's panic without entering any document
+// cleanup. serializedTokens bounds the lane wait and verification together to
+// 30 seconds, using Run's context; Run also joins this worker on shutdown.
+func (m *Manager) verifyProofToken(ctx context.Context) {
+	defer func() { _ = recover() }()
+	token := m.getPeerToken()
+	evidence, err := m.wrappedTokens.VerifyToken(ctx, token, custody.AudiencePeer)
+	if err == nil && ctx.Err() == nil {
+		m.rememberProofToken(token, evidence)
+	}
 }
 
 // rememberProofToken retains only verified evidence for the current hand-off
