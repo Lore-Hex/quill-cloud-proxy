@@ -63,6 +63,7 @@ type Options struct {
 }
 
 type Service struct {
+	heldKeyring           HeldKeyring
 	store                 ObjectStore
 	protector             Protector
 	keys                  KeyValidator

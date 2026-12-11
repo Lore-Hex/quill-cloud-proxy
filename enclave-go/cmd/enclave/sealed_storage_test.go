@@ -1,0 +1,175 @@
+package main
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
+)
+
+// Rows are the projection of "Allowed together" in the rollout plan onto
+// the switches that exist. Add a column to the rows, domains and current
+// values as create, delete and media arrive; do not add separate pair rules.
+var sealedSwitchRows = [][]string{
+	{"off", "off"},
+	{"dark", "off"},
+	{"dark", "shadow"},
+	{"dark", "held"},
+}
+
+func allowedSealedSwitches(values []string) bool {
+	for _, row := range sealedSwitchRows {
+		if slices.Equal(values, row) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSealedStorageSwitchCombinations(t *testing.T) {
+	current := []string{sealedCustodyMode, sealedStorageMode}
+	if !allowedSealedSwitches(current) {
+		t.Fatalf("switches %v are not listed in Allowed together", current)
+	}
+	domains := [][]string{{"off", "dark"}, {"off", "shadow", "held"}}
+	total := 1
+	for _, domain := range domains {
+		total *= len(domain)
+	}
+	accepted, refused := 0, 0
+	var visit func([]string)
+	visit = func(values []string) {
+		if len(values) != len(domains) {
+			for _, value := range domains[len(values)] {
+				visit(append(slices.Clone(values), value))
+			}
+			return
+		}
+		if allowedSealedSwitches(values) {
+			accepted++
+		} else {
+			refused++
+		}
+		for column := range values {
+			bad := slices.Clone(values)
+			for _, unknown := range []string{"", "unknown", "closed", strings.ToUpper(values[column])} {
+				bad[column] = unknown
+				if allowedSealedSwitches(bad) {
+					t.Errorf("unlisted values accepted: %v", bad)
+				}
+			}
+		}
+	}
+	visit(nil)
+	if accepted != len(sealedSwitchRows) || refused != total-len(sealedSwitchRows) {
+		t.Fatalf("accepted %d, refused %d; want %d, %d", accepted, refused, len(sealedSwitchRows), total-len(sealedSwitchRows))
+	}
+	for _, storage := range []string{"shadow", "held"} {
+		withoutCustody := slices.Clone(current)
+		withoutCustody[0], withoutCustody[1] = "off", storage
+		if allowedSealedSwitches(withoutCustody) {
+			t.Errorf("custody off with storage %s", storage)
+		}
+	}
+	if allowedSealedSwitches(nil) || allowedSealedSwitches(append(current, "off")) {
+		t.Fatal("wrong column count accepted")
+	}
+}
+
+// The modes that construct a keyring are tested per build: in GCP builds in
+// sealed_custody_held_gcp_test.go, elsewhere in sealed_storage_other_test.go.
+func TestSealedStorageConstruction(t *testing.T) {
+	for _, mode := range []string{"off", "", "closed", "SHADOW", "HELD", "unknown"} {
+		if keys := sealedStorageKeys(mode, nil); keys != nil {
+			t.Errorf("mode %q constructs %T", mode, keys)
+		}
+		if keys := sealedStorageKeys(mode, &manager.Manager{}); keys != nil {
+			t.Errorf("mode %q constructs %T with a manager", mode, keys)
+		}
+		if n := testing.AllocsPerRun(100, func() { _ = sealedStorageKeys(mode, nil) }); n != 0 {
+			t.Errorf("mode %q allocates %g", mode, n)
+		}
+	}
+}
+
+func TestSealedStorageSourceSeam(t *testing.T) {
+	parsed, err := parser.ParseFile(token.NewFileSet(), "sealed_storage_config.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	constants := 0
+	for _, decl := range parsed.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			t.Fatal("storage config must contain only its compiled constant")
+		}
+		for _, spec := range gen.Specs {
+			value := spec.(*ast.ValueSpec)
+			if len(value.Names) != 1 || value.Names[0].Name != "sealedStorageMode" || len(value.Values) != 1 {
+				t.Fatal("storage constant changed")
+			}
+			literal, ok := value.Values[0].(*ast.BasicLit)
+			if !ok || literal.Kind != token.STRING || literal.Value != `"off"` {
+				t.Fatal("storage switch must ship off")
+			}
+			constants++
+		}
+	}
+	if constants != 1 {
+		t.Fatal("storage constant missing")
+	}
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "sealedStorageMode", file: "cmd/enclave/sealed_storage_config.go", function: "package level"},
+		{name: "sealedStorageMode", file: "cmd/enclave/main.go", function: "main"},
+		{name: "sealedStorageMode", file: "cmd/enclave/main.go", function: "main"},
+		{name: "sealedStorageMode", file: "cmd/enclave/main.go", function: "main"},
+	}, "sealedStorageMode")
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "sealedStorageKeys"},
+		{name: "sealedStorageKeys", file: "cmd/enclave/sealed_custody_held_other.go", function: "sealedStorageKeys"},
+		{name: "sealedStorageKeys", file: "cmd/enclave/main.go", function: "main"},
+	}, "sealedStorageKeys")
+	// No request path consumes the reserved service field yet.
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "heldKeyring", file: "internal/batch/service.go", function: "package level"},
+		{name: "heldKeyring", file: "internal/batch/storage.go", function: "ConfigureHeldKeyring"},
+	}, "heldKeyring")
+}
+
+func storageOffSymbol(name string) bool {
+	return strings.Contains(name, "main.(*sealedCustodyHeldKeyring)") ||
+		strings.Contains(name, "main.sealedStorageKeys") ||
+		strings.Contains(name, "main.sealedCustodyHeldError") ||
+		strings.Contains(name, "/internal/batch.(*Service).ConfigureHeldKeyring")
+}
+
+func requireStorageOffGatewaySymbols(t *testing.T, symbols []nmSymbol) {
+	t.Helper()
+	if sealedStorageMode != "off" {
+		t.Fatal("revisit storage symbol guard when moving the switch")
+	}
+	for _, symbol := range symbols {
+		if storageOffSymbol(symbol.name) {
+			t.Errorf("storage off links %s", symbol.name)
+		}
+	}
+}
+
+func TestSealedStorageOffSymbolGuard(t *testing.T) {
+	for _, name := range []string{
+		"main.(*sealedCustodyHeldKeyring).Has", "main.(*sealedCustodyHeldKeyring).WrapDEK",
+		"main.sealedStorageKeys", "main.sealedCustodyHeldError",
+		sealedCustodyModulePath + "/internal/batch.(*Service).ConfigureHeldKeyring",
+	} {
+		if !storageOffSymbol(name) {
+			t.Errorf("symbol not recognized: %s", name)
+		}
+	}
+	if storageOffSymbol("main.startSealedCustodyWithMode") {
+		t.Fatal("storage off must allow dark custody")
+	}
+}
