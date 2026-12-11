@@ -417,6 +417,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		})
 	}
+	if sealedStorageMode == "shadow" || sealedStorageMode == "held" {
+		if batchGateway != nil {
+			batchGateway.ConfigureHeldKeyring(sealedStorageKeys(sealedStorageMode, sealedCustodyManager))
+		}
+	}
 
 	// 3. Listen on vsock/TCP. When QUILL_ENCLAVE_TLS=true, wrap the listener
 	// with an enclave-owned cert so TLS is terminated INSIDE the attested
