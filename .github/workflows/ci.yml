@@ -136,6 +136,19 @@ jobs:
         # actually compiles in.
         run: go test -race -tags '${{ matrix.tags }}' ./...
 
+      # The store's acceptance test (internal/batch/store_acceptance*.go and
+      # cmd/enclave/store_acceptance_test.go) is compiled only with the tag
+      # storeacceptance, which the steps above never set. Its run against the
+      # real bucket is made by hand, with a token it is handed. Here it is
+      # only vetted with every tag set, and its proofs run offline against
+      # the fake store and an in-process stand-in for Cloud Storage: no
+      # bucket, no credentials, no network.
+      - name: Vet the store's acceptance test (${{ matrix.tags }})
+        run: go vet -tags '${{ matrix.tags }},storeacceptance' ./internal/batch ./cmd/enclave
+      - name: Prove the store's acceptance test offline
+        if: matrix.tags == 'cloud_gcp,llm_multi'
+        run: go test -race -tags '${{ matrix.tags }},storeacceptance' -run '^TestStoreAcceptance' ./internal/batch
+
       - name: Test strict-only gateway and provider transport
         if: contains(matrix.tags, 'llm_multi')
         run: go test -race -tags '${{ matrix.tags }},pq_required' ./cmd/enclave ./internal/enclavetls ./internal/llm -run 'TestPQ|TestTinfoil'
