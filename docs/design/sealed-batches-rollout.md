@@ -104,12 +104,12 @@ this plan takes custody back to `off` once `held` has been on.
 
 | # | Stage | Begins when | Ends when |
 | --- | --- | --- | --- |
-| 1a | Custody runs, dark | the custody list is issued and can be verified from both trust hosts; the gateway's verifier accepts the list's signer | two releases and one rotation of the epoch have passed with every epoch held by every instance afterwards |
+| 1a | Custody runs, dark | the custody list is issued and can be verified from both trust hosts; the gateway's verifier accepts the list's signer | two real releases have passed with every instance holding, afterwards, the epochs that existed before them; the virtual-time fleet tests (`custody_ninedays_test.go`, `custody_fleet_faults_test.go`) stand in for the wait for the first rotation. A real rotation is still seen before `held` (2c) |
 | 1b | The deploy reports custody | 1a has started | it has reported through one release |
 | 1c | Proof of possession, the drain state, the deploy gate | 1b | the gate has passed and has refused, each in a real release or a rehearsal of one |
 | 2a | Format 3 code, storage switch off | any time; independent of 1a to 1c | every piece is merged and an image with all of it runs everywhere |
-| 2b | `shadow` | 1a has ended; 2a has ended; the store's acceptance test has passed | 14 days, two releases and one rotation with the counts the design names at zero |
-| 2c | `held` | 2b has ended; 1c has ended; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
+| 2b | `shadow` | 1a has ended; 2a has ended; the store's acceptance test has passed; "What shadow reports" is built and reviewed, its owner decisions settled, and complete boot evidence can be collected | 3 days and one release with the design's count and coverage conditions met, and the load test passed (below) |
+| 2c | `held` | 2b has ended; 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
 | 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
 | 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
 | 3b | Deleting: the delete route and the 7 days | 3a has ended | deletions by owners and by age have run in production, and one release has passed with them |
@@ -118,8 +118,17 @@ this plan takes custody back to `off` once `held` has been on.
 | 5a | Media reader | 3c, 4 | an image with it runs everywhere |
 | 5b | `images`, then `images+videos` | 5a has ended; the open points of step 5 are settled | does not end |
 
-Stages 2a and 4 are building, and run beside the soaks. The soaks are what
-the calendar is made of ("Calendar").
+Stages 2a and 4 are building, and run beside the soaks. The code still to
+be written now sets the pace ("Calendar").
+
+**Watching production.** There are no instance logs to watch. The
+production image fixes `tee.launch_policy.log_redirect=never`; the
+launcher cannot forward workload output (`tools/write-trust-artifacts.py`
+and the image labels). No `custody.*` or `batch.*` line leaves an instance.
+At every stage, keep watching the outside checks of 1a and the release
+workflow's jobs, including 1b's report once it exists. Later stages add
+the service's answers to customers. An internal count is not an outside
+observation; where a stage needs one, its reporting is work still to do.
 
 ### 1a. Custody runs, dark
 
@@ -136,29 +145,37 @@ nobody holds one, and serves `GET /sealing-key`. Nothing uses the key.
 - The guards of the `off` state run against a build of the same tree with
   the switch at `off`, so that the way back stays tested.
 
-**The owner.** The two access grants that every new image needs before it
-is admitted, as for any release. Nothing else.
+**The owner.** Every new gateway image needs its two TLS access grants:
+the TLS cache bucket and its wrapping key. Admission checks them with
+`tools/check_gcp_tls_admission.py`, before reserving or draining GCP
+(`docs/runbooks/gcp-tls-cache-cutover.md`). Every release waits for the
+owner's part, including these releases.
 
-**What to watch**, in the instances' logs:
+**What to watch**, from outside:
 
-| Line | Expected |
+| Observation | Expected |
 | --- | --- |
-| `custody.started` | once for each instance |
-| `custody.list_accepted` | at each new list |
-| `custody.epoch_created` | once in the first release, by one instance (two if two started cold at the same moment; both epochs then spread and one is preferred everywhere); then once at each rotation |
-| `custody.merged` | on each instance that takes an epoch from another |
-| `custody.handoff_refused`, `custody.list_refused` (counts, once a minute) | none in steady state. A few while a release is in progress and the new image is not on every holder's list yet |
-| `custody.error` (counts by operation, once a minute) | none |
-| `custody.epoch_conflict`, `custody.capacity` | never |
+| `GET /sealing-key` on every instance, checked by `tools/sealing_key_check.py monitor --json` | answers verify; compare each instance's full epoch ids and list issue time before and after each release (the JSON output has full ids; the text output shortens them). Each instance's list hash and epoch windows are in its verified document, not in the monitor's top-level hash, which is the hash of the list the check was given. Every pre-release epoch remains, not just a new epoch common to all instances |
+| `X-TR-Sealing-Key-State` and `X-TR-Sealing-Key-Error` on a 503 | progress through the states in "When the key is not ready" in `sealed-batches.md`. The error is start history, not a live loop-error feed; it may be absent or remain after recovery. A 200 has neither header |
+| `trustedrouter-custody/v1/requests/`, `responses/` and `locks/` in the batch bucket | requests after list acceptance, response turnover and eventual epoch convergence; occasional `locks/create.json`. Requests alone do not prove reads, deletes or imports work. Watch aging leftovers and lock churn |
+| Processor use on each instance | no sustained busy loop; low use with no progress can still mean an integration failure |
+| Public `/attestation` time and status | no serving regression. Watch latency and retryable 503 separately: a single slow custody mint can exhaust the public budget even with low processor use and a healthy sealing document |
+| Release admission, rollout and trust publication jobs; the custody-list workflow's `issue`, `confirm` and `report` jobs | the release jobs succeed; `issue` and `confirm` succeed, the degraded and unhealthy outputs are false, and `report` is skipped. `report` runs if `issue` or `confirm` does not succeed, or degraded or unhealthy is true; it creates or comments on an attention issue and fails: investigate it. Independently, the list verifies on both hosts and names the running images. Ordinary release success alone does not prove custody admission |
 
-And from outside: `GET /sealing-key` on every instance, checked by the
-reference check (`tools/sealing_key_check.py monitor`): each answer
-verifies, and all instances name the same epochs.
+A document is a cached attested snapshot, not a heartbeat. An initial 200
+may contain only `pending` epochs. An instance can open with an imported
+epoch at once, but offers it for sealing only after 30 minutes of local
+holding, the region condition and a document mint. Cleanup makes drop
+objects older than an hour eligible; bounded scans and deletes can take
+longer to clear a flooded prefix. More than one cold-start epoch is allowed.
 
 **What this stage is for.** "Ways the key is lost" in `sealed-batches.md`
 lists six. Dark mode exists to meet them before a job depends on the key.
 The stage has done its work when the key has been carried across two
-releases and one rotation without help.
+real releases without help: after each, every instance holds every epoch
+that existed before it. The virtual-time fleet tests stand in only for the
+wait for the first rotation; a real rotation is still required before
+`held` (2c).
 
 **It has to stop** (back to `off`) if serving is affected in any way:
 slower attestation answers than the one extra mint the design allows, any
@@ -169,9 +186,11 @@ what the stage is there to find, and it is fixed forward.
 
 **The way back.** The literal at `off`, one release.
 
-**What it costs.** Each instance lists one storage prefix every five
-seconds and writes a few small objects an hour. One more attestation
-token every 30 minutes on each instance.
+**What it costs.** Each instance polls requests every five seconds,
+cleans the three prefixes each minute, and polls its own response watches
+every two seconds. It refreshes peer and document tokens every 30 minutes
+each, and separately obtains the drop credential. Changed documents,
+retries and peer work add to this; the design's budgets bound the work.
 
 **Public text.** Nothing changes. No claim is made about a key that no job
 uses.
@@ -182,10 +201,62 @@ A job of its own in the release workflow, beside the rollout and not part
 of it (the rollout's own time is fully spoken for), that runs the
 reference check's monitor against every instance before the first region
 rolls and after each region, and prints each instance's image digest, its
-epochs and its list's issue time. It reports and cannot fail the release.
+epochs and its list's issue time. It saves the `monitor --json` output (full
+epoch ids; an instance holds the union of its document's `epochs`,
+`pending` and `open_only`) and the verified documents, for the comparison
+1a describes. It reports and cannot fail the release.
 
 It is the record that stage 1a's end condition is read from: after each
-region, every instance that is not being replaced holds every epoch.
+region, every instance that is not being replaced holds every epoch
+recorded before the release, as well as any made since. Reports include
+503 states and start-error headers; a missing answer is not a pass.
+
+**Admission, a separate blocking check.** Build this preferably in 1b,
+and require it before 2c. Before its first replacement action, the release
+waits for the same verified, unexpired transitional custody list on both
+trust hosts. It must name the incoming image and the images of every
+instance holding an epoch. The release stops otherwise. This check blocks;
+the monitor above still only reports.
+
+Today `.github/workflows/deploy-enclave-gcp.yml` waits for ordinary trust
+artifacts and the transitional Stage D policy, not the custody list. The
+custody issuer runs separately, can wait behind an earlier issue/confirm
+run, and can re-issue the old membership on degraded input. Old images
+can hold an epoch while unlisted successors boot and replacement continues.
+If no successor imports it, and no acceptable answer addressed to a
+surviving boot remains when the last holder goes, later admission makes a
+new cold epoch, not the old one. Admission just before deletion can also
+be too late for the hand-off.
+
+The successful release gives more overlap than one fleet-wide ten-minute
+wait, but no guaranteed spare margin for custody. `tools/deploy-gcp-mig.sh`
+uses a 600-second MIG readiness hold, zero unavailable and substitute
+replacement. Fixed surge defaults to three; for an autoscaled group it is
+`max(3, zones × max(2, ceil(regionalSize/2)))`. RUNNING precedes secrets,
+certificates and serving; the workflow allows 5–8 minutes for GCA tokens.
+The hold is not ten minutes after custody starts or accepts its list.
+
+The workflow rolls US Central first, then Europe and US East together,
+then US West.
+On a successful path through existing regions, with one readiness hold
+per cohort, the time from first primary readiness to deletion of the last
+old cohort is at least 41m30s: three 600-second holds, the primary
+watchdog's 60-second grace and three 60-second observations, the parallel
+wave's 120-second grace and three 60-second observations, and two
+75-second DNS drains. From before the primary drain it is 42m45s. Two
+holds per cohort make it 71m30s from first primary readiness. These omit
+startup, commands and probes. They assume the epoch was held across the
+fleet; an epoch confined to the first cohort has only that cohort's
+lifetime. A new last region with no old holder adds no donor time.
+
+These are conditional lower bounds, not promised durations. The primary
+36-minute stable limit and secondary 55-minute forward deadlines are
+failure caps, not sleeps that preserve holders; an issued MIG update can
+keep replacing them after failure. Custody confirmation can itself wait
+48m34s plus local work, after issue and scheduling, and fail. There is no
+finite maximum admission delay. The admission check closes this ordering
+gap, but not a failed fetch or hand-off after it passes. Stage 1c protects
+the epoch inventory before deletion; a longer sleep cannot replace it.
 
 ### 1c. Proof of possession, the drain state, the deploy gate
 
@@ -205,6 +276,12 @@ loses the epochs loses jobs. It is rehearsed first: a release in which the
 gate is made to refuse (a cohort drained while the others are held back
 from the hand-off in a test project, or a dry run against recorded
 answers) shows that it stops the deletion.
+
+Only after the new images hold every epoch may the release move the
+custody list to the new image alone. This gate gives the evidence. Today's
+finalizer already waits for successful regional rollout, but that proves
+instance replacement, not custody transfer. A live old holder is a usable
+donor only while the recipient's accepted list still allows its image.
 
 **The way back.** Before `held`, each piece is a workflow change or a
 switch, and the gate can be put back to reporting by a reviewed change.
@@ -243,22 +320,250 @@ what they find beside each job. Nothing fails that would not fail today.
 The holder marks, the permission and the three tasks run as they will in
 `held`, and nothing is stopped and nothing is given up.
 
-**What to watch.** One line a minute, `batch.custody`:
+**Before.** The design's `batch.custody` counts exist only inside each
+instance. The channel in `sealed-batches.md`, "What shadow reports" and
+Appendix B, must be built and reviewed before this stage begins. It is
+not available today. Its facts contain no identifiers, counts or customer
+content. Each snapshot is a new signed object in a separate reporting
+bucket whose name is a compiled constant. Workload access is create-only,
+with a separate lifecycle ledger and collector archive. There is no
+shadow reporting route or caller-requested instance answer. Complete
+its code tests, byte vectors, lifecycle-source review, restart accounting
+and missing-tail rehearsals before starting the clock.
+Neither a release report nor a list of the VMs still alive proves that all
+instances have been counted.
+
+The following pieces do not exist today. The stage owner assigns and
+records the responsible roles and accepts their evidence before the clock
+starts. These are build and infrastructure tasks, not checks an operator
+can replace with a quiet dashboard:
+
+| Missing piece | Who makes it, and what must be ready |
+| --- | --- |
+| Instance facts and signed objects | Gateway maintainers build the 26 exported facts, local readiness ordering, typed observation hooks, one identity per process across custody retries, a snapshot signer and the compiled hourly object publisher. They add bounded create-only writes under unique names for each boot and hour mark, plus one closed object, and independent reporting clients. They prove all local batch work joins before `closed` and test the object channel and byte vectors with an independent implementation. Tests include varying observation times with the same final facts, plus non-hour closure and short-lived boots. They verify the combined timing inference in P1 and that readiness and manifest-write failure are not exported. |
+| Collector and decision tool | Release maintainers build `tools/collect-shadow-facts.py` and `.github/workflows/collect-shadow-facts-gcp.yml`, its five-minute schedule, one-run concurrency, bounded collection, inventory reconciliation and offline decision. They connect stage 1b reports and stage 1c's pre-deletion gate to the same tool and archive. The infrastructure owner provisions the workflow identity, API read grants and network access for inventory, lifecycle records and boot objects. |
+| Separate reporting bucket | The infrastructure owner provisions a bucket separate from the batch bucket and archive, with its name compiled into the gateway. Grant `roles/storage.objectCreator` on it to the gateway workload identity pool as one pool-wide principal set. Every accepted report has its own verified signature, attestation, accepted digest and matching boot lifecycle, so no per-image reporting grant is needed at release. Remove inherited or other grants that add workload access. The workload may create only: no list, body get, metadata get, overwrite or delete. Only collector, release and review roles may list and read bodies and metadata. Public, customer and unrelated identities have no access. Lock retention for at least 45 days and use owner-managed holds through the `held` decision if later. Nobody deletes or overwrites retained objects before that period ends. |
+| Reporting grants across releases | Release maintainers make the grant and prune paths of `tools/reconcile-gcp-batch-image-access.sh` and its tests preserve bucket separation. Its broad `roles/storage.objectAdmin` batch-bucket grant stays scoped there and cannot reach the reporting bucket. The infrastructure owner verifies the reporting bucket's pool grant and effective permissions before collection and after every release reconciliation, including grant and prune. Allow workload creation; refuse workload list, body get, metadata get, overwrite and delete. Refuse an unrelated identity outside those grants all six operations, including creation. Allow collector, release and review roles to list and read bodies and metadata; refuse overwrite and delete of retained objects by every role. Check the archive's separate policy too. If these controls cannot be enforced, stage 2b stays blocked. |
+| Retained signed archive | The infrastructure owner provisions a dedicated collector archive bucket, separate from the batch and reporting buckets, and fixes its destination in the collector deployment. It stores signed snapshots, lifecycle source records and delivery evidence, verification material, private load-run records and the signed index. Retention is locked for at least 45 days; owner-managed object holds protect records through the `held` decision if later. The workload and batch-bucket writers have no write or delete grants. The collector can append objects under unique names, not replace or delete retained evidence or release holds. Read access is restricted to the collector, release and review roles. The owner demonstrates these controls before collection starts. |
+| Archive signing and verification | Release maintainers implement the index signature using the collector workflow identity and file hashes. The infrastructure owner provisions its signing trust and restricted grants. Reviewers pin the accepted workflow identity and verification policy. The collector saves the token issuer material and first-receipt evidence needed for later offline verification. The same archive protections cover this material. |
+| Lifecycle source and export | The infrastructure owner configures a separate retained ledger from the candidate source, Google Cloud Audit Logs Admin Activity and System Event records for Compute instance creation, start, reset, stop, deletion, repair and automatic replacement. It covers all gateway templates and service-account instances in every region, including pending regions and instances outside expected MIGs. Source records, export configuration, delivery checkpoints and full inventory reconciliations go to the protected archive. Before the clock starts, an open item is to demonstrate delivery and completeness through a window boundary, source retention sufficient to recover delayed exports, and archive retention for the required lifetime. Another open item is coverage of process restarts on the same VM, or proof from the measured launcher policy that each process restart requires a recorded VM lifecycle boundary. None of these properties is established today. Current MIG lists and an empty audit query do not prove them. If this source cannot meet them, the stage waits for another reviewed source. |
+| Capacity and evidence rehearsals | Release maintainers and the infrastructure owner demonstrate fleet and lifecycle collection within the design's call, page, body and deadline bounds. They rehearse delayed delivery, a short-lived VM, process restarts, autoscaler removal, missing tails and closed exits. Reviewers verify that any gap fails the whole window and that retained records support the offline decision. |
+| Exact-image load harness | Batch maintainers build the stand-in-provider path for the unchanged production image, real-store run, forced cases and private coverage record. The infrastructure owner provisions the test deployment, separate pinned verifier policy and archive grants. Release maintainers require fresh boots started within each run after setup, apply the production dating rule to its boundaries, and archive a dated witness for each supplied cell, including C3 if needed. Tests reject coverage from a reused boot's earlier yes. |
+
+The stage owner records decisions C1, C2, P1 and, if needed, C3. Reviewers
+check the infrastructure evidence and code acceptance tests before the
+owner starts the window. No lifecycle guarantee is assumed from the
+source's name.
+
+**Owner decisions, not yet changes to the conditions.** Keep the table
+below until these proposals are accepted in both documents:
+
+- **C1:** replace "under one in a thousand creates" with a rule within
+  each boot: `no_epoch_at_create` disqualifies only after that boot was
+  ready. Before readiness it is allowed. The shadow create epoch-selection
+  path sets local `ready` immediately on finding an epoch usable for that
+  create under "Choosing the epoch", including its deadline bound, before
+  returning the selection or attempting the manifest write. It never
+  clears. Readiness is not exported. `no_manifest_at_create` remains an
+  internal, non-gating storage failure and is not exported; in `held`,
+  the same create is answered with today's storage error. This gives up
+  the ratio's bound on startup and storage failures, and removes its small
+  allowance for epoch failures after readiness. A monotonic fact cannot express a window ratio that may
+  improve with more creates. Systematic manifest-write failure leaves
+  `ok[create,kind]` missing, so the existing coverage requirement still
+  prevents qualification.
+- **C2:** a `side_none` observation with `not_usable`, met or written,
+  disqualifies only after the boot was ready. Before readiness it is
+  allowed. This replaces "first minutes" with an ordering, giving up any
+  elapsed-time limit before readiness and any grace after it. Later loss
+  of usability never restores the allowance; readiness for one create
+  does not promise an epoch that fits every later job. Both C1 and C2 use
+  the design's atomic ordering in production and qualifying load runs.
+  Neither needs a count or timer. Import, create usability and offering
+  keep their existing meanings.
+- **C3, if the forced stop below means abrupt loss:** use an orderly stop
+  during an unfinished stored job for the qualifying load run, after local
+  work joins and closed facts can be captured. Retain a separate abrupt-loss
+  rehearsal which must show the collector refusing its gap. This changes
+  the stop evidence: it cannot prove zero internal failures in an abrupt
+  stop's unreported tail. It does not remove the recovery case.
+
+C1 and C2 failures restart the three days after their cause is fixed. If
+either is declined, the proposed bit format cannot establish that original
+condition and this stage waits for a revised, reviewed design. If abrupt
+loss is required and C3 is declined, a run with an unreported tail cannot
+qualify. A missing fact is never treated as no.
+
+**Owner decision P1, reporting constraint only:** permit the boot id,
+identity public keys, attestation (including its issuer key reference)
+and VM lifecycle identity in restricted records. Each boot is linkable
+across its objects, names and publication metadata. Periodic samples bound
+when each fact first became yes: first exercise and first success of each
+cell, or failure recorded by `disqualified`. Hour marks, orderly closure
+at a non-hour minute, boot start and the lifecycle record together can
+narrow a first exercise, first success or failure to less than an hour,
+down to a short boot's lifetime, with Appendix B's clock margins and the
+lifecycle source's uncertainty. Closure also discloses shutdown timing.
+Missing samples can widen the interval between periodic samples; boot and
+closure bounds can still narrow it. These facts disclose existence and
+timing, never a count, a job or a customer.
+
+The fact payload remains identifier-free. Literal absence of every
+identifier cannot prove which boot of which VM reported. Keep both raw
+boot objects and the archive private under their separate list and read
+policies. No job, batch, workspace, epoch, customer or sealing key id, service request
+id, model, customer field or content-derived value may leave through this
+channel. No new operator input selects fields or rules.
+
+If this timing disclosure is not acceptable, the owner may request a
+reviewed coarser compiled cadence or interval-only facts. A coarser cadence
+widens intervals between periodic samples, gives fewer datable coverage
+witnesses and increases the wait for after-end samples. It does not remove
+the finer bounds from boot start, closure and lifecycle evidence.
+Interval-only facts require a new design to date coverage to fixed
+intervals without retaining transition history;
+they cannot supply this design's in-window baseline and first-yes proofs.
+Both still need evidence after the end for surviving boots and closed
+facts for ended boots. Neither closes an abrupt-exit tail. If the owner
+declines this P1 disclosure, stage 2b stays blocked until a revised
+alternative is reviewed and accepted. If even operation existence is
+disallowed, the required coverage cannot be established.
+
+Instances create a new object with `ifGenerationMatch=0` on a compiled
+cadence of every hour on the hour in UTC, whether or not facts changed,
+and at orderly exit with `closed`. Appendix B fixes names by boot and hour
+mark, plus one closed object per boot. Hour marks bound timing between
+periodic samples, subject to clock margins. Boot start, closure and
+lifecycle evidence can give finer bounds under P1. Hourly samples provide
+regular coverage over three days with less write traffic than a five-minute
+cadence.
+Production windows and load runs begin and end on those marks. There are
+no startup, bit-change or catch-up writes. A missed tick waits for the next
+hour. A name conflict or uncertain write response is not retried or
+overwritten; the next tick uses a new name. The collector may recover a
+valid object whose write response was lost. Collector reads every five
+minutes do not trigger new snapshots.
+
+**What to watch.** The outside checks of 1a, 1b's release reports, holder
+marks in the bucket, and ordinary create, read and finish answers. These
+show progress and serving effects, but cannot establish that the side
+checks passed. The new reporting must establish these internal conditions:
 
 | Count | Has to be |
 | --- | --- |
-| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero over the whole stage |
-| `side_ok` | counted for each operation (create, read, claim, rewrite, finishing, recovery after a stop), for managed and for Pool jobs, on every image that ran |
+| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero in the qualifying 3-day production window and in the qualifying load-test run(s); a window with a nonzero count does not qualify and restarts the 3 days once the cause is fixed (below) |
+| `side_ok` | counted for each combination of image digest, operation (create, read, claim, rewrite, finishing, recovery after a stop) and job kind (managed, Pool) for every image that ran in the window: from production for the combinations production exercised, and from a load-test run of that exact digest for the others |
 | `no_epoch_at_create` and `no_manifest_at_create` together | under one in a thousand creates |
-| `side_none` with `not_usable` | only in the first minutes of an instance |
+| `side_none` with `not_usable` | only while an instance acquires the epoch, writes its mark and meets "Choosing the epoch" in the design. Opening can start at import; a sealing offer needs 30 minutes of local holding, the region condition and a document mint |
 
-**It ends** when all of this is true at once: 14 days since the last image
-without this code stopped running anywhere; two releases and one rotation
-inside those days; the counts as above; the tests of step 2 pass; the
-acceptance test has passed.
+**How the record decides.** Use the offline decision in "What shadow
+reports", with the accepted owner decisions recorded. The proposed
+`tools/collect-shadow-facts.py` runs every five minutes in its own workflow,
+and from 1b's reports and 1c's pre-deletion gate. Each run is bounded to
+four minutes, with bounded calls, bodies and inventory pages. A limit or
+missing page is incomplete evidence. The workload never waits for it.
 
-A count that is not zero restarts the 14 days once its cause is fixed. The
-days are there to see the fix hold.
+The restricted, signed archive keeps raw signed snapshots and attestations,
+receipt times, bucket generations, verification material, lifecycle records
+and their delivery evidence, the window boundaries and release record,
+and one row for every VM interval and boot. Retain it for at least 45 days
+and through the `held` decision. Reconcile initial, periodic and final
+inventories with retained provider lifecycle events, including automatic
+removals and restarts. Demonstrate the source's completeness and process
+restart coverage, delivery and retention before 2b, as listed in "Before";
+the repository's current MIG inventory is not that evidence. A quiet log
+query is not a completeness certificate.
+
+Require a final `closed` snapshot for every boot that ended in the window,
+and a snapshot whose full clock interval is after the end for every boot
+that survived. The sample at the ending hour mark straddles the boundary
+under Appendix B's clock margin; a later hour's sample is needed. An
+instance that ran and left no facts, or whose last facts leave an
+unreported tail, is a gap. **Any gap fails the whole window**, not just
+that instance's coverage. Autoscaler deletion and failures get no
+exception. Retained earlier objects and pool-wide creation do not change
+this rule. Conflicts or collection limits can withhold evidence, never
+make a gap pass. Start a new three-day window after the gap and needed
+repairs.
+
+With C1 and C2 accepted, any boot's `disqualified` bit fails the window.
+The 26 exported facts are the 24 coverage bits, `disqualified` and
+`closed`. Readiness stays local and permanent within the boot. It does
+not turn allowed earlier observations into failures and is not a per-boot
+pass condition. Manifest-write failure stays internal and non-gating;
+create success coverage still gates. Neither is exported or changes the
+other zero conditions. Appendix B keeps bits 0–25 in place and reserves
+bits 26–31 as zero.
+For each attested image digest, production `seen` cells must have dated
+production `ok` witnesses; a load test cannot supply those. Every remaining
+operation × kind cell needs a witness from a qualifying run of that exact
+digest. The twelve cells are create, read, claim, rewrite, finishing and
+recovery, each for managed and Pool. Boot facts are never reset. Old yes
+bits cannot prove an in-window success; apply the design's baseline and
+clock rules, which can conservatively demand extra coverage or reject a
+window. Archive each cell's evidence source and dated witness. A load
+success never offsets production failure. Tests, store acceptance, the real release and later
+rotation and deploy gates retain their own evidence and requirements.
+
+**It ends** under the original conditions below until the owner accepts
+C1 and C2. After acceptance, their local readiness rules and non-gating
+treatment of storage failure replace the create ratio and startup wording.
+The other conditions and mechanical evidence checks still apply. All must be true at once:
+3 days since the last image without this code stopped running anywhere;
+one release inside those days;
+the tests of step 2 pass; the acceptance test has passed; and:
+
+- *In production, over the 3 days:* the counts required to stay zero are
+  zero, the create ratio holds, and `side_ok` is counted for each
+  combination of image digest, operation and job kind that production
+  exercised.
+- *In the load test:* for each image that ran in the window, a run of that
+  exact digest supplies the combinations production did not exercise, with
+  the counts required to stay zero at zero. Its record lists the digest and
+  the combinations it covered. A load-test success never offsets a nonzero
+  count seen in production.
+
+**The load test.** It runs the batch paths of an exact image digest that
+ran in production in `shadow`, with a stand-in provider in place of the
+model providers, against the real store. Its record names the image
+digest, the sizing target and its unit (requests per minute; the figure
+itself need not be public), how long the target rate was held (at least
+an hour), the number of jobs and requests of each kind, and the forced
+cases: an instance stopped while it works on a job and its recovery after
+the stop, a rewrite under contention, and finishing. It passes on the
+same count conditions as the table above, subject only to accepted C1,
+C2 and C3. The harness's job and request totals describe its own synthetic
+schedule and stay in the private load-run record; they are not facts
+exported by production instances and are not published here.
+
+Keep the same signed boot evidence and complete inventory as for a
+production window. Complete setup before its recorded hour-aligned start.
+Every participating boot, including recovery boots, must start within the
+run's recorded boundaries. Its lifecycle evidence must place its start
+wholly inside the run. Bind each boot to the run and verify the exact
+unchanged production digest. A reused boot is not eligible; its earlier
+yes counts for nothing. Apply the production witness-dating rule against
+the run's boundaries: coverage requires facts that became yes inside the
+run, with an in-run `seen=yes` and `ok=yes` sample from that fresh boot.
+Its full sample interval must lie inside the run under Appendix B's clock
+margin. A final yes after the run ends earns no in-run coverage. Archive
+the boot, lifecycle start, signed witness, sample interval and verification
+result for each supplied cell. Plan enough hour marks for those witnesses
+and after-end samples for surviving boots. Code acceptance tests must
+reject a reused boot's setup or earlier-run yes, even if its final facts
+are yes and its outer operations succeed. Also test fresh and recovery
+boots, boundary-straddling samples and first witnesses after the run.
+A test project has a separately pinned verifier policy; its facts cannot
+become production evidence. Keep
+stand-in-provider and real-store checks, target-rate duration, forced-case
+results, and the per-digest coverage matrix with the archive. If the exact
+image cannot use the harness's stand-in provider, the test is blocked;
+a different test build does not qualify. Every ended boot needs closed
+facts. The design explains how to stop mid-job without finishing the
+stored job, and why an abrupt unreported tail cannot pass.
+
+A count required to stay zero restarts the 3 days if it is nonzero, once
+its cause is fixed. The days are there to see the fix hold.
 
 **The way back.** `off`. A job created in `shadow` is a job of today's
 format; an image without this code reads it and drops the fields beside
@@ -276,7 +581,15 @@ its data keys.
 **Before**, all of it (`sealed-batches.md`, "Shadow"):
 
 - 2b has ended, and no image older than image 1 runs anywhere.
+- One real rotation of the epoch has happened in production: the monitor's
+  per-instance epochs (`monitor --json`, full ids; an instance holds the
+  union of its document's `epochs`, `pending` and `open_only`) from before
+  and after it show every instance holding every epoch of the verified
+  pre-rotation inventory and the new one(s). This does not have to fall
+  inside 2b's 3 days.
 - The deploy gate of 1c blocks.
+- The custody-list admission check of 1b blocks before the first
+  replacement action, through rollbacks and recoveries too.
 - **The owner:** the bucket's deletion age is 45 days, not 30.
 - **The owner:** two things are confirmed at the control plane: it ends an
   authorization that nobody settled, and it refuses to cancel an order for
@@ -289,16 +602,27 @@ under it fail once the loss is established (`410 sealing_key_lost`) and
 have to be submitted again. Both are rare by design and both are new, so
 they go into the public documentation of batches with this release.
 
-**What to watch.** The lines of step 2: `batch.custody_invalid` (a failed
-check; should not occur), `batch.key_lost` and `batch.key_lost_retry`
-(should not occur while the key is held), the rate of
-`503 sealing_key_unavailable` on creates and reads, and the custody lines
-of 1a. An alert on any `batch.key_lost` and on any `custody.epoch_*`
-line that is not a planned rotation.
+**What to watch.** The outside checks of 1a and the release reports and
+gates of 1b and 1c. In the service's answers, watch
+`500 batch_state_invalid`, `410 sealing_key_lost` and
+`503 sealing_key_unavailable` on creates and reads. Compare them with
+holder marks and loss markers in the bucket and the epochs reported by
+each instance. Investigate a lost pre-release epoch or an unexpected new
+epoch. These checks cannot expose every failed worker check or retry;
+any such internal condition needed to judge this stage needs safe
+reporting under 2b's constraints before this stage begins. How to identify
+and settle charges left by a lost key must also be resolved before `held`;
+the design's internal `batch.key_lost` line cannot notify anyone outside.
 
 **It has to stop** if epochs are lost in ordinary releases, or if
-`sealing_key_unavailable` is answered outside the first minutes of an
-instance. Going back means the current image with storage at `shadow`:
+`sealing_key_unavailable` persists on established instances, or a rollout
+leaves no instance able to accept creates while replacements warm. An
+instance first needs the epoch and the permission and create conditions
+in the design. A pending epoch can already open; an unsealed create can
+use it with a fresh mark from another holder. Offering it for sealing
+still needs 30 minutes of local
+holding, the region condition and a document mint. Going back means the
+current image with storage at `shadow`:
 new jobs are stored as before, and the format 3 jobs that exist keep
 being served. That way exists until 2d and not after it ("How far
 back").
@@ -354,10 +678,12 @@ marks ended jobs by age and removes their objects (step 3, "Deleting",
 **Before.** 3a runs everywhere: no image that does not honour a marker
 is left.
 
-**What to watch.** `batch.deleted` by `owner` and by `age`; reads
-answered `410 batch_expired` and `410 batch_deleted`; the time a round of
-the deletion task takes; and that the objects of a deleted job are gone
-after the task has passed it.
+**What to watch.** Successful owner delete answers, reads answered
+`410 batch_expired` and `410 batch_deleted`, deletion markers and the
+removal of the objects they name, for both owner and age deletion.
+Measure the time from a marker to removal from outside; the duration of
+an internal task round is not visible. Keep the checks of 1a and the
+release reports and gates running.
 
 **It has to stop** if anything is removed that was not 7 days past its
 end or deleted by its owner, or if a read is refused for age too early.
@@ -393,21 +719,27 @@ from the reference client; then one from each SDK, each read by another
 SDK from its job file. For each: the receipt verifies, every answer
 verifies and opens, a second read from a build of the gateway that holds
 no epoch returns the same answers, a delete removes them, and nothing of
-the requests or the answers is in any log line of the run.
+the requests or the answers is in the reference client's diagnostics.
+Production probes cannot inspect workload logs; source review and tests
+must check that those carry no content.
 
-**What to watch.** `batch.sealed_created`; `batch.sealed_refused` by
-stage (a rise in `sealing_key_unknown` means epochs are not spreading; a
-rise in `sealing_key_expired` means clients hold old key documents);
-`batch.receipt_repaired` (one that says `wrong` means that somebody
-wrote the bucket); `batch.final`; `batch.hard_end` (should be rare: each
-line is a request that was paid for and not delivered, and a person
-gives its charge back); `batch.deleted`.
+**What to watch.** Create answers and their verified receipts; refusals
+with `sealing_key_unknown` or `sealing_key_expired`; verified final
+summaries and answers; and delete and subsequent read answers. Unknown
+keys can mean epochs have not spread; expired keys can mean a client has
+an old document. Keep the checks of 1a and the release reports and gates
+running. A receipt repair or a charged answer lost at the hard end is not
+fully observable through these answers. Before this stage, resolve how
+to detect and settle those cases without exporting workload logs or
+customer-dependent diagnostics (2b's constraints). Customer answers alone
+do not establish that all charges for undelivered work were returned.
 
 **It has to stop** (the current image with create at `off`: sealed
 creates are refused again, and the sealed jobs that exist run to their
 end and stay readable) if a sealed job's content appears anywhere it must
 not, if receipts or answers fail to verify in the field, or if
-`batch.hard_end` is not rare.
+charged work left undelivered at the hard end is not rare. That condition
+needs the evidence above; missing diagnostics do not show it is rare.
 
 **The floor** is the one that 3b set, now for a second reason: an image
 older than step 3's reader passes every schema 2 job over.
@@ -440,40 +772,46 @@ hold among them, which is the owner's to decide.
 
 ## Calendar
 
-No dates, and no minimum that follows from the gates alone: the gates are
-events, and how long they take depends on how often releases go out and
-on whether a soak is clean. What can be said:
+The code still to be written, not the soaks, now sets the pace: 1b and
+1c, the rest of 2a and safe reporting for 2b, step 3, the vectors and
+three SDK clients. The waits below still apply once that code is ready.
+No dates follow from them; releases and clean observations are required.
 
 | Gate | What it needs | With releases about every working day |
 | --- | --- | --- |
-| The end of 1a | one rotation of the epoch and two releases after `dark` rolls out. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | about a week |
-| `shadow` rolls out | the end of 1a, image 1, the acceptance test | one release later |
-| `held` may roll out | 14 days of `shadow` with two releases and one rotation, counts at zero | two weeks, more if a count restarts them |
+| The end of 1a | two real releases after `dark` rolls out, every instance holding the epochs that existed before each; the fleet tests stand in for the first rotation | a few days |
+| `shadow` rolls out | the end of 1a, image 1, the acceptance test, safe reporting for the internal checks | one release later, if that work is ready |
+| `held` may roll out | 3 days of `shadow` with one release and the load test, its internal conditions established, the admission and possession gates blocking, and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of 3 days of `shadow` and the first real rotation |
 | Step 3's reader, deleting, then `accept` | one release each, and deletions seen in production between the second and the third; the code can be reviewed and merged during `shadow` | about a week |
 
-As an estimate, then: the first sealed batch in production comes about
-**four to five weeks** after `dark` rolls out, if every soak is clean the
-first time and all the code is ready when its stage opens. It can be a few days
-less with quick releases, and it is more by the length of any soak that
-has to start again. The building that has to be finished in those weeks:
-the rest of step 2 (2a), 1b and 1c, step 3, the vectors and three SDK
-clients.
+The earlier **four to five weeks** from `dark` to the first sealed batch
+assumed all code was ready when each stage opened and every soak passed
+the first time. It is a conditional wait estimate, not the current
+delivery forecast. Unfinished code and any repeated soak add time.
+
+The owner decided two changes to the calendar: 1a ends after two real
+releases that preserve the epochs on every instance, with the virtual-time
+fleet tests standing in only for the wait for the first rotation, and a
+real rotation is still seen before `held`; and `shadow` lasts 3 days plus
+a load test instead of 14 days.
 
 The work is ordered so that the soaks start as early as they can: `dark`
 first, because everything waits for it; then whatever `shadow` needs;
-then the paths of `held`, which `shadow`'s 14 days leave time for.
+then the paths of `held`, which can be built during `shadow`.
 
 ## The owner's part
 
-Everything else is a reviewed change and a release.
+Once these owner tasks and each stage's prerequisites and decisions are
+settled, the remaining code work is a reviewed change and a release.
 
 | When | What |
 | --- | --- |
-| Every release | the two access grants for the new image, as today |
+| Every release | the two TLS access grants for the exact new gateway image: the cache bucket and wrapping key. `tools/check_gcp_tls_admission.py` stops admission if either is missing; see `docs/runbooks/gcp-tls-cache-cutover.md`. Every release waits for this owner's part |
+| Before shadow | assign and complete [stage 2b's prerequisites and owner decisions](#2b-shadow), including the compiled reporting bucket, create-only pool grant, retention and access checks after release grant and prune, retained archive and holds, lifecycle export and completeness evidence, collector grants and signing trust, exact-image test deployment, and C1, C2, P1 and C3 if needed |
 | Before `held` | the bucket's deletion age from 30 to 45 days |
 | Before `held` | the two confirmations at the control plane |
 | Before the first sealed batches (3c) | a yes for each paid run on the probe workspace |
-| From 3c on, when a `batch.hard_end` line says so | giving back the charge of a request that was paid for and not delivered at a job's hard end (step 3, "The hard end"). It should be rare |
+| From 3c on, when charged but undelivered work is established | giving back its charge (step 3, "The hard end"). It should be rare; the evidence and settlement gap in 3c must be resolved first, since its log line never leaves the instance |
 | At 2d | withdrawing the cloud key's grant from the gateway |
 | Before step 5 | the storage hold: its unit, its quota, its price if any |
 | Any time | the decisions that the step documents list at their ends; each can be changed until its step is built |
@@ -482,12 +820,12 @@ Everything else is a reviewed change and a release.
 
 | What | In `dark` | In `shadow` | In `held` and after |
 | --- | --- | --- | --- |
-| Every holder stops at once; the epoch is gone | Nothing depends on it. New instances make a new epoch. The stage's count of clean releases starts again | The same, and `would_give_up` shows what `held` would have lost | Jobs under that epoch are given up once the loss is established. Customers submit them again. Finished answers of sealed jobs stay fetchable. Find out why two holders outside the cohort were not enough, before the next release |
+| Every holder stops and no acceptable answer remains for a surviving boot with its hand-off key and remembered request; the epoch is gone | Nothing depends on it. New instances make a new epoch. The stage's count of clean releases starts again | The same, and the internal `would_give_up` check shows what `held` would have lost, once 2b's safe reporting exists | Jobs under that epoch are given up once the loss is established. Customers submit them again. Finished answers of sealed jobs stay fetchable. Find out why two holders outside the cohort were not enough, before the next release |
 | Hand-off is refused everywhere (a list the holders do not accept, a token rule that production does not meet) | Fix forward; each instance keeps what it has | Fix forward | The deploy gate refuses to replace holders. Do not go around it: fix the cause and release again |
 | The custody list expires | Holders keep their keys and hand out none. Issue a list (its workflow, by hand if the schedule failed) | The same | The same, and no new sealed batch can be submitted until a list is issued, because clients cannot verify a key |
 | An instance holds an epoch and cannot write its mark | Not applicable | It counts `self_stopped` | It stops itself after 30 minutes; if every holder is in that state for two hours, their jobs are given up. A failing storage prefix shows as jobs that stand still: look at the marks first |
 | A release has to be taken back | The image before it | The image before it | The current image with one switch moved; never below the floor of "How far back" |
-| A check beside a job fails | Not applicable | `side_failed`: a defect or a changed object. The stage does not end until it is explained | `batch.custody_invalid`: the job is passed over and never given up for it. A person looks at it |
+| A check beside a job fails | Not applicable | The internal `side_failed` condition, reported safely under 2b: a defect or a changed object. The stage does not end until it is explained | A read answers `500 batch_state_invalid`; workers pass the job over and never give it up for that. A person investigates; the internal log is unavailable |
 | Deleting removes or refuses what it should not (from 3b) | Not applicable | Not applicable | The current image with delete `off`. Markers that exist are still honoured; what was removed does not come back |
 | Format 3 storage misbehaves, and new jobs must not use it | Not applicable | Not applicable: no job is in format 3 | Before 2d: the current image with storage `shadow`, create `off` first. From 2d: storage `closed`, which stops every new batch until a fix is released |
 
@@ -496,13 +834,13 @@ again as it was.
 
 ## Status
 
-As of 2026-12-09. This section is the one part of the plan that goes
+As of 2026-12-10. This section is the one part of the plan that goes
 stale; the pull requests and the release log are the record.
 
 | Stage | State |
 | --- | --- |
 | Designs | Steps 1 and 2 in full, reviewed and merged. Steps 3, 4, 5 and this plan: these documents |
-| 1a | Every piece of step 1 is merged and deployed with the switch at `off`: the core, the token verifier, the list's verification in the sidecar, the manager, the wiring, the custody list's workflow, the reference check. The first custody list is issued. The change that turns the switch to `dark` is in review |
+| 1a | Step 1 is merged and is being rolled out in `dark`: the core, the token verifier, the list's verification in the sidecar, the manager, the wiring, the custody list's workflow, the reference check. Its production end conditions remain to be met |
 | 1b, 1c | Not started |
 | 2a | Merged: the byte formats (deployed), the held key's interface and the format 3 protector, the store's times with the permission and the holder marks. In review: the loss rule with the marker and the two tasks. Written: the looks for a marker. Not started: the adapter, the service's paths, the side fields, the switch |
 | 2b and later | Not started |

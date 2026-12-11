@@ -59,7 +59,10 @@ Limits that public text must state:
 - **Some things stay visible**: request counts and sizes, timing, the model
   or grade, token totals for billing, and which key owns the batch. See "What
   stays visible".
-- **If every enclave that holds the key stops at once, the key is gone.**
+- **If every holder stops and no acceptable hand-off answer remains for
+  a surviving instance, the key is gone.** An answer can still carry the
+  epoch to the living boot whose private hand-off key and remembered
+  request match it ("Ways the key is lost").
   Jobs that still need that epoch then fail once the loss is established:
   not before two hours after the last holder wrote its mark in storage,
   and then as the instances get to each job (step 2 says how). They have
@@ -177,6 +180,9 @@ answers as an unknown route does.
    valid custody list) means no hand-off, not a hand-off without the check.
 5. **Nothing secret in logs.** Log lines carry epoch ids, image digests,
    list issue times and outcomes. Never a seed, a private key or a token.
+   These lines are internal: the production image fixes
+   `tee.launch_policy.log_redirect=never`, so no workload output leaves
+   the instance. They are not a production observation channel.
 6. **A deadline is checked where the key is used**, not only by a cleanup
    timer.
 
@@ -569,7 +575,11 @@ the run; keeping a single open issue is by convention and best effort.
   job that a release waits for.
 
 A later change ("required mode") will make a release wait for a list that
-names its image before it rolls out. Nothing of that is wired here.
+is verified, unexpired and served by both trust hosts, naming the incoming
+image and the images holding the epochs, before its first replacement
+action. It stops otherwise. Nothing of that is wired here; the rollout
+plan requires it before `held`, preferably in stage 1b. The ordinary trust
+and Stage D gates do not establish custody-list admission.
 
 **Verification.** The sidecar gets one endpoint, `POST
 /verify-custody-list`, taking a list's exact bytes and its bundle. It
@@ -767,7 +777,10 @@ of these hold:
 Once it advertises an epoch it keeps doing so. Until then the epoch is
 `pending`: held, usable to open what a peer's client sealed, and not
 offered to clients by this instance. An instance that hears from nobody
-else advertises after the 30 minutes.
+else meets the region condition after the 30 minutes too. The offer is
+visible only after a document mint. A new instance can open with an epoch
+as soon as it imports it, but its own 30-minute holding period starts at
+that import, however old the epoch is.
 
 This is evidence from the past. It shows that the epoch was held in those
 regions when their instances signed, not that those instances still run,
@@ -1024,6 +1037,14 @@ check is mutual on purpose: a requester that took seeds from an unverified
 sender could be given a key that someone outside an enclave knows, and
 would then publish it as its own.
 
+A live holder is a usable donor only if the recipient's accepted,
+unexpired list still allows the holder's image when it checks the donor,
+including the recheck at import. Removing an image does not destroy its
+epochs, and it can still answer a listed recipient. But a recipient
+already on the new-only list refuses that donor, even for an answer
+written before removal. A recipient still on old+new can accept it and
+adopt the bundled newer list in the same import.
+
 **Replays.** A replayed request only produces ciphertext for the original
 requester's hand-off key. A response is bound to one request hash.
 
@@ -1150,6 +1171,12 @@ clear start history. A published document answers 200 without these headers. COR
 exposure is unchanged; the monitor keeps `unavailable` for 503 and includes valid
 headers in text and JSON reports.
 
+The minute summaries never leave a production instance. Outside checks
+use these route answers, the drop's requests, responses and locks,
+processor use and public attestation latency and status. A 200 does not
+prove that hand-off or attestation serving is healthy; `as_of` is a cached
+attested snapshot, not a heartbeat. The rollout plan gives the checks.
+
 **What a client checks:**
 
 1. The token: signature, issuer, the sealing-key audience, the time window,
@@ -1210,19 +1237,28 @@ Options, which combine:
 ## Operations
 
 - **Rollouts.** A region's new instances start beside the old ones and take
-  the key from any holder in any region through the drop. Old instances are
-  deleted about ten minutes after the new ones are ready, so the fleet as a
-  whole, not the region, carries the key across a release. A new instance
-  serving traffic is not evidence that it has the key.
+  the key through the drop from a live holder whose image the recipient's
+  accepted list still allows as a donor. The MIG's 600-second readiness
+  hold is not a custody-ready hold: RUNNING precedes secrets, certificates
+  and serving. The fleet carries the key across the regional cohorts;
+  the rollout plan gives the conditional timing and its limits. A new
+  instance serving traffic is not evidence that it has the key. Today a
+  release does not wait for custody-list admission. If the last holder
+  disappears before any surviving successor imports its epoch, and no
+  acceptable addressed answer remains for a surviving boot, later
+  admission cannot recover it. Admission just before deletion may still
+  leave too little time for list acceptance and hand-off. Required mode
+  closes the admission ordering gap; only the possession gate below
+  protects the epoch inventory against a failed hand-off during rollout.
 - **The first release with custody** finds no holder: its first instances
   make the first epoch after the five-minute wait, and the regions rolled
   later take it from them.
 - **Monitor** (the tail of step 1): a tool asks every instance for
   `/sealing-key`, verifies the answers, and reports each instance's image
   digest, epoch ids and list issue time. The deploy runs it before and
-  after each region's roll and prints the result. While custody is dark it
-  only reports. A saved answer would pass these checks, so the monitor is a
-  report and not a proof.
+  after each region's roll and prints the result once stage 1b is built.
+  While custody is dark it only reports. A saved answer would pass these
+  checks, so the monitor is a report and not a proof.
 - **Proof of possession, and the gate** (before step 2 leaves shadow mode).
   `GET /sealing-key/proof?nonce=<64 hex>` answers with a signature by each
   held epoch's possession key over the nonce, the boot id and the time, the
@@ -1263,13 +1299,18 @@ Options, which combine:
   when that instance answered, or from an instance outside the cohort.
   The gate does not cover a second fault: a keeper that stops by itself
   after the gate passed.
+  The release keeps donor images on the custody list until the new images
+  hold every epoch, with this gate's evidence, before moving to new-only.
+  Today's finalizer waits for successful regional rollout, but has no such
+  custody evidence.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
   can actually fetch and verify is older than three days. If the list does
   expire: clients can no longer verify a sealing key, so no new sealed
   batch can be submitted even though every holder is running; holders keep
   their keys, hand out none and make none; jobs already accepted keep
-  running. A new list ends this; a release publishes one before it rolls.
+  running. A new list ends this. Required mode will make a release wait
+  for its transitional list before replacing instances; today it does not.
 - **Log lines**: `custody.started`, `custody.list_accepted`,
   `custody.list_refused`, `custody.request_published`,
   `custody.response_sent`, `custody.merged`, `custody.epoch_created`,
@@ -1278,7 +1319,13 @@ Options, which combine:
 
 **Ways the key is lost**, none of which exposes anything:
 
-- every holder stops at once;
+- every holder stops and no acceptable answer remains addressed to a
+  living boot with the matching private hand-off key and remembered
+  request. That boot can still import after all donors stop. The manager
+  has only the rest of its two-minute response watch, further limited by
+  token and list validity, donor admission and any remembered refusal.
+  The core's ten-minute request limit is not ten minutes of polling.
+  If all boots stop, ciphertext addressed to them cannot help new boots;
 - a rollout replaces every holder while hand-off is not working: the
   sidecar or the Sigstore trust root unusable on the instances involved, no
   peer token in time, storage unavailable or flooded, or the new image not
@@ -1727,7 +1774,8 @@ shows that some instance wrote one in the last half hour, and it is not
 authenticated. An instance can be alone with an epoch after a start in
 which nobody answered, after it made the next epoch while cut off from the
 others, or when the instance it got the epoch from has stopped since. The
-conditions make that rare; a job whose only holder stops is lost with it.
+conditions make that rare; if its only holder stops and no acceptable
+answer remains for a surviving boot, the epoch is lost with it.
 The deploy gate of step 1 is a different thing and is not weakened by this:
 it covers every epoch that an instance about to be replaced holds.
 
@@ -2034,8 +2082,11 @@ line. What is stored in the marker is what counts.
 
 **Money.** The steps stop and release; none charges, settles or refunds,
 and none uses an amount, a grant or an authorization from the record. What
-that leaves, each of it named in the `batch.key_lost` line so that a
-person can settle it:
+that leaves, each of it named in the internal `batch.key_lost` line:
+
+That line never leaves a production instance. How a person learns what
+needs settlement must be resolved before `held`; the rollout plan's
+reporting constraints apply.
 
 | What | What happens by itself |
 | --- | --- |
@@ -2094,7 +2145,7 @@ line:
 | --- | --- |
 | `created` | creates in `shadow` |
 | `no_epoch_at_create` | of those: no usable epoch. `held` would have answered `503` |
-| `no_manifest_at_create` | of those: the manifest could not be written |
+| `no_manifest_at_create` | of those: the manifest write failed. In `held`, the same create is answered with today's storage error |
 | `side_ok`, one count for each of: create, read, claim, rewrite, finishing, recovery after a stop | a check beside a job that agreed, by the operation that made it |
 | `side_none` | a note met or written, by its reason. `not_usable` is what `held` would have answered with a retry |
 | `side_missing` | a record or artifact of a `shadow` job with no field at all |
@@ -2102,18 +2153,530 @@ line:
 | `self_stopped` | an operation on a `shadow` job while the keyring held the epoch and the instance had no permission |
 | `would_give_up` | `shadow` jobs whose epoch was judged lost, each once per process |
 
-`held` is turned on only when all of this is true:
+These are internal counts, not visible production logs. The production
+image fixes `tee.launch_policy.log_redirect=never`
+(`enclave-go/Dockerfile.enclave.gcp.multi`, launch labels;
+`tools/write-trust-artifacts.py`, `trust_html`). The reporting design
+below must be built and reviewed before `shadow` begins. Outside route
+and bucket checks alone cannot establish the conditions below.
 
-- `shadow` has run for at least 14 days, counted from the day no image
-  without this code ran anywhere any more, and those days include two
-  releases and one rotation of the epoch;
-- over those days `side_failed`, `side_missing`, `self_stopped` and
-  `would_give_up` are zero;
-- over those days `side_ok` was counted for each of its operations, for
-  managed jobs and for Pool jobs, on every image that ran;
+### What shadow reports
+
+This is a later code piece, not an available channel. It reports a fixed
+set of facts for one process lifetime, called a boot here. Facts start at
+no. Each can become yes once and stays yes until that boot ends. No count,
+per-job entry or event stream leaves the process. A restart makes a new
+boot; it cannot erase the old boot from the collector's record.
+
+**Owner decisions, required before this design can be used.** The end
+conditions below remain the requirements until these changes are accepted
+in both this document and stage 2b:
+
+- **C1: replace the create ratio with an ordering within each boot.**
+  `no_epoch_at_create` disqualifies only after that boot was ready, as
+  defined below. Before readiness it is allowed. `no_manifest_at_create`
+  remains an internal, non-gating storage failure: in `held`, the same
+  create is answered with today's storage error. It is not exported. A
+  ratio can improve with later creates; fixed monotonic facts cannot
+  recover it for arbitrary windows. This proposal gives up the ratio's bound on startup exceptions
+  and manifest-write failures. It also removes its small allowance for
+  epoch failures after readiness. It applies in production and qualifying
+  load runs. Systematic manifest-write failure cannot supply
+  `ok[create,kind]`: no create would succeed with side fields. The existing
+  coverage rule still requires that success for each exercised kind and
+  attested image, from production when production exercised the cell.
+- **C2: replace "first minutes" with the same boot ordering.** A
+  `side_none` observation with `not_usable`, whether met or written,
+  disqualifies only after that boot was ready. Before readiness it is
+  allowed, in production and qualifying load runs. This gives up any
+  elapsed-time limit on startup and any grace after first readiness.
+  A later loss of usability never restores the allowance. Readiness for
+  one create does not mean every later job's deadline will fit an epoch;
+  such later failures still disqualify. Import, create usability and
+  offering keep their existing meanings.
+
+**Readiness stays inside the process.** Set local `ready` in the shadow
+create epoch-selection path, immediately when it first finds an epoch
+usable for that create under every condition in "Choosing the epoch",
+before returning that selection or attempting the manifest write. This
+includes the create's deadline bound. It does not wait for a successful
+manifest write, side check or create response. Import alone, a health
+probe and a sealing offer do not set it. Once set, it never clears, even
+if all epochs later become unusable. "After ready" means the readiness
+update precedes the observation in the atomic ordering described below,
+within this same boot. There is no startup count, timer or event time.
+
+These proposals change the old rules; they do not estimate their ratios
+or durations.
+If either is declined, this fact format cannot establish that condition;
+2b remains blocked pending a revised, reviewed design. No operator flag
+selects a weaker rule. Accepted C1 and C2 failures restart the three days
+once their cause is fixed, just like the existing zero conditions.
+
+The reporting set has 25 facts before closure. Twelve cells are the
+ordered product of operations (create, read, claim, rewrite,
+finishing, recovery after a stop) and kinds (managed, Pool). There is no
+image field in a fact; the verifier gets the digest from attestation.
+
+| Fact | Exactly what sets it to yes |
+| --- | --- |
+| `seen[operation,kind]` (12) | Entering that operation's shadow check, including a check that will find a note, a missing field or an unknown schema. For create, entering the shadow create attempt that the internal `created` counter counts. Set before its result is known. The operation and kind are fixed call-site enums, never parsed from customer text. |
+| `ok[operation,kind]` (12) | The same event that increments `side_ok` for that cell. Set its `seen` bit in the same atomic update. A skipped check never sets `ok`. |
+| `disqualified` (1) | Any event that increments `side_failed`, `side_missing`, `self_stopped` or `would_give_up`; or, under C1, `no_epoch_at_create` observed after `ready`; or, under C2, `side_none` with `not_usable` observed after `ready`. The logical OR is enough: every member prevents qualification. |
+
+`side_none` with `no_epoch` or `no_manifest` uses the corresponding create
+rule when written at create. Meeting such a note later sets `seen`
+and no `ok`, but adds no new zero requirement. Unknown schemas remain
+counted apart internally as today; they set `seen`, not `ok`, and do not
+silently become `side_failed`. `created` needs no separate fact: its
+existence is the OR of the two create `seen` bits. Separate bad-reason
+bits would aid diagnosis but would not change the decision, so omit them.
+The two bits per cell distinguish unexercised, exercised without success,
+and exercised with success. An absent success alone cannot tell the
+collector whether a load test may supply that cell.
+
+One more monotonic fact, `closed`, proves completeness at orderly exit.
+Only the process lifecycle code sets it, after admission of batch work
+has ended, every batch request and background worker has joined, and all
+shadow observations have been recorded. There can be no later fact update
+or batch work in that boot. A custody drain flag, a health change, an empty
+queue, or an upload finishing is not this proof. If shutdown cannot reach
+that state, it must leave `closed` at no. It may leave unfinished stored
+jobs for another instance to recover. This makes 26 exported facts in all:
+24 coverage bits, `disqualified` and `closed`. Neither local `ready` nor
+`no_manifest_at_create` is exported.
+
+**Identity and privacy.** The fact payload contains no identifiers. The
+authentication envelope necessarily contains the boot id, identity public
+key, peer card and attestation. The token binds that card to a cloud
+project, VM id, zone and image digest. The token retains its issuer key
+reference as needed to verify it. These are infrastructure evidence,
+not job, batch, workspace, customer key or request identifiers. Literal
+prohibition of *all* identifiers on the channel is incompatible with
+proving which boot reported.
+
+**Owner decision P1:** permit this authentication evidence, infrastructure
+inventory and the following timing disclosure in restricted records.
+Each boot is linkable across its objects, names and publication metadata.
+Periodic samples bound when each fact first became yes: first exercise
+and first success of each cell, or failure recorded by `disqualified`.
+Hour marks, orderly closure at a non-hour minute, boot start and the
+lifecycle record together can narrow a first exercise, first success or
+failure to less than an hour, down to a short boot's lifetime, with
+Appendix B's clock margins and the lifecycle source's uncertainty. Closure
+also discloses shutdown timing. Missing samples can widen the interval
+between periodic samples; boot and closure bounds can still narrow it.
+These facts disclose existence and timing, never a count, a job or a
+customer. Keep the fact payload identifier-free and the raw records
+private. This narrows the reporting constraint, not an end condition.
+
+If this timing disclosure is not acceptable, the owner may request a
+reviewed coarser compiled cadence or interval-only facts. A coarser cadence
+widens intervals between periodic samples, gives fewer datable coverage
+witnesses and increases the wait for after-end samples. It does not remove
+the finer bounds from boot start, closure and lifecycle evidence.
+Interval-only facts require a new design to date coverage to fixed
+intervals without retaining transition history;
+they cannot supply this design's in-window baseline and first-yes proofs.
+Both still need evidence after the end for surviving boots and closed
+facts for ended boots. Neither closes an abrupt-exit tail. If the owner
+declines this P1 disclosure, stage 2b stays blocked until a revised
+alternative is reviewed and accepted. If even operation existence is
+disallowed, the required coverage cannot be established.
+
+**One channel: signed objects.** Use the identity key and Appendix B's
+snapshot label. `enclave-go/internal/custody/identity.go`, `NewIdentity`,
+`Binding` and `Card`, define the boot and attested card. Shadow reporting
+adds no instance route or caller-requested answer.
+
+Each snapshot is a new object in a separate reporting bucket whose name
+is a compiled constant. Appendix B names each periodic object by boot and
+hour mark, with one separate closed object per boot. All writes are
+create-only. The compiled cadence is every hour on the hour in UTC,
+whether or not facts changed, plus a best-effort `closed` write at orderly
+exit. Hour marks bound timing between periodic samples, subject to clock
+margins. Boot start, closure and lifecycle evidence can give finer bounds
+under P1. Hourly samples provide regular coverage over three days, with
+less write traffic than a five-minute cadence. There is no startup,
+bit-change or catch-up write.
+Production windows and load-run boundaries begin and end on UTC hour
+marks. A failed or missed tick waits for the next hour. The collector can
+still read every five minutes; reads do not trigger instance snapshots.
+
+The signed sample time and attestation establish a sample's age; an object
+generation does not. Objects can outlive their boot. Creation permission
+alone is not evidence of origin. Another writer in the pool can place
+bytes under an unused name, including an old valid snapshot. It cannot
+change bits, time, boot or card without invalidating the signature. The
+collector checks the name against the signed fields, archives every
+collected sample and takes the OR of verified facts. It never replaces a
+yes with a later no. Qualification rests on these signed objects, the
+independent lifecycle record and the protected archive, under the same gap
+rule. They cannot close an unreported tail.
+
+Before collection, the infrastructure owner must provision the reporting
+bucket separately from both the batch bucket and the collector archive.
+Grant `roles/storage.objectCreator` on this bucket to the gateway workload
+identity pool as one pool-wide principal set. That single grant is enough:
+every accepted report has its own verified signature and attestation,
+including the accepted image digest and matching boot lifecycle. No
+per-image reporting grant is required at release. This grant permits only
+object creation for the workload: no list, object-body or metadata get,
+overwrite or delete. Remove any inherited or other grant that adds those
+permissions. Public, customer and unrelated identities have no access.
+Only the collector, release and review roles may list objects and read
+their bodies and metadata. Lock retention for at least 45 days and use
+owner-managed holds through the `held` decision if later. Nobody may delete
+or overwrite a retained object before that period ends.
+
+The batch bucket still needs workload listing and its existing batch
+access. `tools/reconcile-gcp-batch-image-access.sh` grants and prunes
+`roles/storage.objectAdmin` there; that bucket grant cannot reach the
+reporting bucket. Release maintainers must make its grant and prune paths
+and tests preserve this separation. Check the reporting bucket's pool
+grant and effective permissions before collection and after each release
+reconciliation, including grant and prune. Demonstrate allowed workload
+creation and refused workload list, body get, metadata get, overwrite and
+delete. An unrelated identity outside those grants must be refused all
+six operations, including creation. Demonstrate allowed list, body and metadata reads for
+the collector, release and review roles, and refused overwrite and delete
+of retained objects by every role. Test the archive's separate policy too.
+If these controls cannot be enforced, stage 2b stays blocked.
+
+Use create-if-absent with `ifGenerationMatch=0` for every snapshot.
+Existing `enclave-go/internal/custody/gcsdrop/gcsdrop.go`, `Store.Create`,
+is create-only. Use a separate reporting client with the compiled bucket
+and strict Appendix B name validation. Preserve the fixed API host, no
+redirects and the existing 15-second request cap. No replacement method,
+object read or delete is needed. Only the reporter's own boot paths are
+writable by its code; pool-wide IAM does not enforce that separation.
+A name conflict or uncertain write response is a failed attempt. Do not
+retry or overwrite it; the next fixed tick uses a new name. The collector
+may recover a valid object whose write response was lost. Shared creation
+can cause conflicts or fill collection bounds, but cannot make missing
+evidence pass. The gap rule is unchanged: any unreported required interval
+fails the whole window, even with retained earlier objects.
+
+**Every boot, including ones no collection saw.** Start a restricted lifecycle
+ledger before the window. Take a full Compute instance and MIG inventory,
+then continuously retain the candidate source: Google Cloud Audit Logs
+Admin Activity and System Event records for Compute instances, covering
+creation, start, reset, stop, deletion, repair and automatic replacement.
+Include all gateway templates and service-account instances, in all
+regions, including pending regions and instances outside expected MIGs.
+Reconcile full inventories at each collection and at window close. Use
+numeric VM identity, not a reused name. `tools/gcp_enclave_inventory.py`,
+`compare` and `validate_inventories`, check the main and pending MIG lists;
+they do not enumerate historical instances. The `build-and-release` job
+in `.github/workflows/deploy-enclave-gcp.yml` lists currently RUNNING
+templates. Neither is evidence that a short-lived VM never existed.
+
+The ledger joins VM intervals to verified boot cards. Every process restart
+needs a new card and a separately accounted interval, even on the same VM.
+Before 2b, the infrastructure piece must demonstrate that its provider
+lifecycle evidence covers workload restarts as well as VM replacement, or
+prove from the measured launcher policy that a process cannot restart
+without a recorded VM lifecycle boundary. A Compute listing alone cannot
+prove this. An unexplained new card, a restart interval with no card, an
+unknown image, or a VM that ran and left no facts is a gap. Conservatively
+include a VM that may have run the image, even if it never became healthy.
+
+Read lifecycle records through authenticated provider APIs, retaining the
+query scope and pagination evidence. Do not accept a supplied instance list
+as a substitute. Retain source records in an archive the workload and
+batch-bucket writers cannot edit or delete. Save the export configuration,
+reconciliations and delivery checkpoints too. A log query with no results is not a completeness
+certificate. Before closing a window, require the lifecycle source's
+reviewed delivery/completeness contract through its end and all pages of
+the queries. A quiet interval or an arbitrary wait is not such a contract.
+Delivery, source retention sufficient to recover delayed exports, archive
+retention for the required lifetime, completeness and process restart
+coverage are open infrastructure prerequisites. The infrastructure owner
+must demonstrate them before the clock starts; the current repository does
+not provide that evidence. If the source cannot establish them, the window
+stays incomplete. Do not assume
+an audit feed is perfect merely because it is called an audit feed.
+
+For a boot alive at the window end, require a verified snapshot taken after
+that end. Its monotonic facts cover the whole preceding interval. For a
+boot that ends inside the window, require a verified `closed=yes` snapshot
+for that same boot. A last open sample followed by a cloud deletion event
+is insufficient: work could have happened between them. The same rule
+applies to autoscaler removals and failures. No final answer means a gap,
+even if an earlier sample was all no. **A gap fails the entire window, not
+just that boot's coverage.** A new qualifying three-day window starts after
+the gap and any cause needing repair. Abrupt loss can therefore prevent
+qualification. Durable asynchronous reporting cannot promise otherwise
+without making work wait for an external record, which this design forbids.
+
+**The collector and its record.** Add a tool
+`tools/collect-shadow-facts.py` with collection and offline decision modes,
+and a dedicated `.github/workflows/collect-shadow-facts-gcp.yml`, every
+five minutes, one run at a time without cancelling a running collection.
+Stage 1b's reports and stage 1c's pre-deletion gate call the same tool and
+archive results. The gate's last open snapshot is useful but cannot replace
+closure. Keep this work in its own job; no extra wait is charged to batch
+requests or custody transfer. The scheduler is not a completeness source.
+A delayed run may recover from objects; missing evidence remains a gap.
+
+Each collection has a four-minute deadline, at most 16 concurrent calls,
+a ten-second object-read timeout, a 96 KiB snapshot cap, and no read retry.
+Bound inventory and object listing to 100 pages of 1,000 entries each. Reaching a
+limit without exhausting the source records an incomplete collection; do
+not silently truncate or choose a subset. The reviewed fleet sizing must
+fit these bounds. Retain the archive for at least 45 days and through the
+`held` decision, whichever is later. Infrastructure identifiers and tokens
+stay access-controlled; public output is only the decision and fixed
+reason codes, not raw samples or a fleet activity summary.
+
+A window record contains its UTC hour boundaries, collector source and
+schema version, owner decisions C1/C2/P1, accepted image set, release
+record, lifecycle evidence and its reconciliation, each raw signed snapshot
+and receipt time, each bucket object's name and generation,
+verification result and verifier policy/key material, and a row for every
+VM interval and boot. Keep conflicting or refused evidence as well. Sign
+the archive index with the collector workflow identity and hash its files.
+A later reviewer can repeat verification at the recorded first-receipt
+time without treating a token that has since expired as fresh today.
+
+Verify tokens with `enclave-go/internal/custody/cstoken/cstoken.go`,
+`Verifier.Verify`, and the claim rules in `cstoken/claims.go`, `readClaims`.
+Require the peer audience, the card binding nonce, production policy,
+nonempty zone, matching VM interval, and a digest allowed for this window.
+Do not use the unsigned self-read helpers. Verify the snapshot signature.
+At first collection the token must be valid then; a newly found object
+with an expired token is missing evidence.
+Archive the token and issuer verification material at collection time.
+Reject a path/card mismatch or changed public keys for the same boot.
+A newer signed sample cannot clear an older bit. Arrival order is not
+sample order: an older subset can be retained as old evidence, never as
+the latest state. Incomparable bit sets conflict even within one minute.
+Token refresh may change only the token in a card, with the same binding.
+Unresolved signed conflicts fail the window. A signature authenticates a
+sample, not the inventory or the collector's clock.
+
+The offline decision is mechanical:
+
+1. Require the approved rules, complete lifecycle ledger, at least three
+   days with only shadow-capable images, one release, and closure of every
+   overlapping boot as above. Verify step 2 tests and store acceptance from
+   their separate records. Never infer these from facts.
+2. OR `disqualified` over all required boot samples. Any yes fails. Use
+   full-boot facts conservatively: a failure before the window or after its
+   end but before the closing sample may reject it too. There is no reset
+   route. A boot with that bit set must retire before a clean window can
+   begin. A failure discovered later invalidates a previously provisional
+   decision for any window whose covered interval includes it.
+   Readiness never clears this bit. Allowed observations before readiness
+   do not set it retroactively. Readiness is local and is not a per-boot
+   pass condition. Manifest-write failure is internal and non-gating.
+   Neither is exported; still require the create success coverage below.
+3. For each attested digest, OR production `seen` per cell. Every such
+   cell needs a production `ok` witness within the window; a load test
+   cannot replace it. To date a witness, require an in-window sample with
+   `ok=yes` and either a boot whose lifecycle began in the window or an
+   earlier in-window `ok=no` sample. Whole-boot yes at the opening boundary
+   does not prove in-window success. With only monotonic facts, old `seen`
+   can demand extra production coverage; do not subtract bits. Samples
+   used to date coverage must lie wholly within the window, accounting
+   for the clock margin in Appendix B. Evidence that cannot date a success
+   earns no coverage, even if it may be real.
+4. For every digest that ran in production, require all twelve cells from
+   those production witnesses or a qualifying exact-digest load run for
+   cells production did not exercise. Unknown exercise history is a gap, not permission to use
+   the load run. Require the load-test pass for every digest in any case.
+   Record the source of each cell. No load success offsets production failure.
+
+The load run uses the same signatures, boot accounting, closure, zero and
+witness-dating rules as production, applied to its recorded hour-aligned
+boundaries. Complete setup before the run begins. Every participating
+boot must start within those boundaries, including recovery boots; its
+lifecycle evidence must place its start wholly inside the run. A reused
+boot is not eligible, and its earlier yes counts for nothing. Each supplied
+cell needs a dated witness that its facts became yes inside the run: an
+in-run `seen=yes` and `ok=yes` sample from that fresh boot, with the full
+sample interval inside the run under Appendix B's clock margin. A final
+yes after the run ends does not date a success within it. Archive each
+supplied cell's boot, lifecycle start, signed witness, sample interval and
+verification result. Plan enough hour marks to collect those witnesses
+before the end and after-end samples for survivors. Keep the same gap rule.
+
+The load-run record also keeps the harness's private evidence required by
+stage 2b: exact production digest, stand-in provider, real store, sizing
+target and unit,
+held duration of at least an hour, synthetic job/request totals, and the
+forced cases and their results. These totals come from the harness's own
+synthetic schedule, never from instance reporting or production. The image
+bytes must be unchanged. Bind all participating boot cards to the run;
+a differently built test image supplies no coverage. A test deployment
+uses a separately pinned verifier policy for its project and service
+account, with the same production image and Confidential Space checks;
+it cannot supply production evidence. The stand-in provider must be
+reachable through the exact image's supported harness path, with no new
+operator input to the reporter. If that path is unavailable, the load test
+is blocked, not replaced by a different digest.
+
+For the forced stop, stop an instance during a stored job, join its local
+work without completing that job, and capture its closed facts; then prove
+recovery on another instance. An abrupt stop without final facts is a
+useful gap rehearsal, but cannot be a passing load run under these rules.
+If the existing load-test requirement is intended to require abrupt loss,
+**owner decision C3** is needed: use the closed mid-job stop for the
+qualifying run and retain a separate abrupt-loss rehearsal that must show
+the collector refusing the gap. This changes the stop evidence; it does
+not claim zero internal failures in the unreported part of that rehearsal.
+
+**The instance code.** Put the 26 exported facts, local readiness and fixed
+enums in a new `enclave-go/internal/shadowfacts` package. `internal/batch`
+calls its typed observation methods; it still imports no custody package.
+Keep the facts and local readiness in one `atomic.Uint64`; a snapshot is
+one atomic load masked to the 26 exported bits. Keep local `ready` outside
+the wire word, for example at bit 32. Unconditional updates use atomic OR.
+For either readiness-dependent observation, use a compare-and-swap loop on that same word. Read `ready` from the expected
+word and add `disqualified` only if it is yes; preserve every existing bit.
+Retry on a changed word. The successful comparison orders the observation
+against readiness, even when no bit needs adding. Never read readiness
+separately and later OR a decision based on that stale read. Set `ready`
+at the epoch-selection point above. In each outcome branch, update its
+fact before the corresponding internal counter and before returning.
+Never defer the observation or hand it to another goroutine. There is no
+queue that can drop facts. There is no input string, allocation,
+clock read, signing, token mint, storage call or reporting mutex on a batch
+request path. A missing observation hook is a correctness defect.
+
+Wire lifecycle and publisher in `cmd/enclave/sealed_custody*.go`
+and `internal/custody/manager`. Add a typed snapshot signer in
+`internal/custody`, not a public arbitrary-byte signing method. Keep the
+private key inside `Identity`. Pin one identity for the entire process,
+before any batch work; keep accumulating facts even before attestation is
+ready. Today `manager/manager.go`, `runStartAttempt`, creates a new identity
+on each startup attempt. The code piece must move that lifetime out of
+those retries; neither retry nor token refresh may reset facts or boot id.
+Failure to create an identity must not delay serving for reporting: record
+no evidence, and let the collector reject that boot's interval.
+
+One background worker snapshots and publishes on the compiled UTC hour
+marks. It reuses the current peer token through an immutable published
+card. Respect the existing custody mint budget. A missing or expired card
+means no sample at that tick; there is no caller-facing answer. Use an
+independent storage client and token-source gate so a stalled report does
+not hold custody or batch locks. Every write creates a new object with
+`ifGenerationMatch=0`; the publisher needs no object read or prior
+generation. Keep one pending snapshot, no event queue and no unbounded
+retries. No new environment, metadata, config
+or operator-selected destination, cadence, fields or thresholds.
+
+On normal shutdown, build the final snapshot only after `closed` can be
+set. A best-effort upload may use the remaining existing shutdown budget;
+reporting never extends it or delays termination. The current shutdown in
+`enclave-go/cmd/enclave/main.go`, `main`, is not itself a proof that all
+batch workers have joined. The code piece must establish that join before
+signing closure. Do not emit closed merely on receiving the signal.
+
+**Review and tests for the code piece.** These are acceptance checks:
+
+- Enumerate all observation call sites. Each takes only fixed enums and
+  booleans. Test each count outcome against its exact bit, every operation
+  and both kinds, concurrency, startup retries, and no yes-to-no change.
+  Check both allowed outcomes before readiness, both disqualifying outcomes
+  after it, later loss of usability, and concurrent readiness and outcome
+  updates. A usable selection sets readiness even if its manifest write
+  fails. Manifest-write failure sets only the usual exercise bit in the
+  export, never `ok` or `disqualified` by itself. Neither readiness nor
+  manifest-write failure has an exported bit. Systematic failure
+  must leave create success coverage missing. No retry resets readiness.
+- Assert the complete wire field allowlist and exact bytes in Appendix B.
+  No counts, ratios, totals, rates, sizes, error text, dynamic labels, job,
+  batch, workspace, epoch, customer or sealing key, or service request id
+  may occur, including in object names and headers. No
+  epoch inventory, key hash or customer-derived fingerprint is exported.
+  Only the listed identity evidence is an identifier exception under P1.
+- Vary model, endpoint, owner, prompts, responses, stored content and
+  customer fields while holding the fixed check outcomes and their order
+  constant, including usable epoch selection. The
+  fact bytes must be identical. No content bytes, hashes, lengths or
+  derived labels reach the reporter. The required outcome booleans are
+  the entire allowed information flow from a check.
+- Vary observation times while keeping the same final facts, boot identity,
+  lifecycle, card and shutdown time. Nothing may change except the disclosed
+  hour marks at which facts first appear as yes and the signatures covering
+  them. Moves within the same sampled hour produce identical snapshots;
+  moves across marks change only that fact's position in the hourly
+  sequence. Include exercise, success and disqualification. Vary local
+  readiness and manifest-write failure while holding the exported outcomes
+  fixed; neither may add a field or bit to the wire.
+- Test a non-hour closure: an open no at 12:00 and closed yes at 12:05
+  bound the first exercise, success or disqualifying failure to
+  11:55–12:11 with Appendix B's margins. Test a short-lived boot that
+  starts and closes between hour marks. Its first yes can be bounded by
+  that boot's lifetime and the lifecycle and sample clock uncertainties.
+  Check the combined inference from hour marks, boot start, closure and
+  lifecycle evidence, including with a coarser periodic cadence. These
+  cases must match the P1 disclosure accepted by the owner.
+- Repeated equal snapshots have equal size. Publication is on compiled UTC
+  hour marks, independent of jobs, failures or bit changes, with only the
+  closed write at exit. Test aligned window boundaries, missed ticks and
+  no catch-up writes. Only closed samples may use a non-hour minute.
+  Attestation retains its required issuer time fields, not copies of
+  workload times. Test the reporting bucket and archive access policies
+  before collection and after release grant and prune reconciliation.
+  Include every allowed and refused operation listed above for the
+  workload, unrelated identities and the collector, release and review
+  roles. Verify batch grants cannot reach the reporting bucket.
+- Check stale objects, missing objects, name conflicts, wrong VM, card,
+  digest or binding, conflicting bits, invalid spelling, expired first-seen tokens, and
+  truncated inventories. Each must withhold the affected decision.
+- Rehearse a VM that starts and vanishes between collections, a restart on the
+  same VM, an autoscaler removal, delayed lifecycle records, failure after
+  the last open sample, and orderly closure with an unfinished job. The
+  first five cannot pass without complete evidence; a saved open sample
+  cannot substitute for closure. Test window boundaries and coverage that
+  predates the window. A retained bad fact cannot be cleared by later
+  objects.
+- Reject a load run that reuses a boot whose `ok` became yes during setup
+  or an earlier run, even if its final facts are yes and its outer operations
+  succeed. Test fresh boots with facts dated inside the recorded run,
+  recovery boots, samples straddling its boundaries and successes first
+  witnessed after its end. Archive a dated witness for each supplied cell.
+- Stall signing, token refresh, the collector and storage. Batch serving
+  and custody transfer must proceed. Prove shutdown cannot sign closed
+  while any worker can still observe, and cannot resume work after closed.
+
+### Conditions for held
+
+`held` is turned on only when all of this is true. These are the existing
+conditions; C1, C2 and, if needed, C3 above are proposed changes for the
+owner, not changes already in force. After acceptance, replace the ratio
+and startup wording with C1 and C2's boot ordering and non-gating treatment
+of storage failure, and use the mechanical record checks in "What shadow reports".
+Missing evidence never satisfies a condition.
+
+- `shadow` has run for at least 3 days, counted from the day no image
+  without this code ran anywhere any more, and those days include one
+  release; a count required to stay zero that is not zero restarts the 3
+  days once its cause is fixed;
+- the load test has passed (`sealed-batches-rollout.md`, stage 2b): runs
+  of the batch paths of the exact image digests that ran, with a stand-in
+  provider, at the sizing target, over the operations named for `side_ok`
+  above, for managed and for Pool jobs;
+- in the qualifying 3 days and in the qualifying load-test runs
+  `side_failed`, `side_missing`, `self_stopped` and `would_give_up` are
+  zero;
+- `side_ok` was counted for each combination of image digest, operation
+  and job kind for every image that ran in those days: from production for
+  the combinations production exercised, and from a load-test run of that
+  exact digest for the others;
+- independently of `shadow`, one real rotation of the epoch has happened
+  in production, and afterwards every instance holds every epoch of the
+  verified pre-rotation inventory and the new one(s) (outside evidence: the
+  monitor's per-instance epochs, full ids, before and after);
 - `no_epoch_at_create` and `no_manifest_at_create` together are under one
   in a thousand creates, and `side_none` with `not_usable` happens only in
-  the first minutes of an instance;
+  the time it takes an instance to acquire the epoch, write its mark and
+  meet "Choosing the epoch". Opening can start at import; a create can
+  use a pending epoch with a fresh mark from another holder. Offering it
+  for sealing needs 30 minutes of local holding, the region condition and
+  a document mint, not just the first few minutes after boot;
 - the tests of this step pass. They, and not `shadow`, show what `shadow`
   cannot: the strict reading of the envelope and of a format 3 artifact;
   the manifest as a precondition; rewrites of the envelope and the
@@ -2125,6 +2688,9 @@ line:
   45 days;
 - step 1's deploy gate and drain state are in force, since from here on a
   rollout that loses the epochs loses jobs;
+- the release waits for the verified, unexpired transitional custody list
+  on both trust hosts before its first replacement action, as required
+  mode specifies;
 - two things are confirmed at the control plane ("Money"): that it ends
   an authorization that nobody settled, and that it refuses to cancel an
   order for a key hash that does not own it.
@@ -2258,7 +2824,9 @@ release failed and will be tried again; at most one per job an hour).
     enclave-go/cmd/enclave/               sealedStorageMode; the adapter from that interface to the keyring and the manager, in a sealed_custody*.go file
 
 The store adapter gains what "the rule needs from the store" lists.
-Nothing is added to `internal/custody`.
+Storage formats add nothing to `internal/custody`. The separate reporting
+piece in "What shadow reports" adds its typed signers, manager wiring and
+bounded create-only reporting client there.
 
 ## Tests for step 2
 
@@ -2556,3 +3124,102 @@ integer, `manifest` hex 64, `mac` base64 of 32 bytes}. In either, in place
 of those: `side` {`none`: `no_epoch`, `no_manifest` or `not_usable`}. The
 record's bytes "without the field" are the stored bytes before `,"side":`
 followed by the closing brace.
+
+## Shadow fact snapshot
+
+This message has its own label. It uses Appendix A's `canonical`
+framing and Appendix B's one JSON spelling. It is not a batch record or
+possession proof. The bit meanings are "What shadow reports", with C1 and
+C2 accepted; a different rule needs a new version and label, not a flag.
+
+| Structure | Label | Fields in order |
+| --- | --- | --- |
+| shadow snapshot signature input (signed as is) | `trustedrouter-sealed-v1/shadow-facts` | `v` u64 (1), card binding hash, SHA-256 of exact card token text as a hash, `sample_minute` u64, facts as 4 raw bytes |
+
+The signature is Ed25519 with that card's identity key. The snapshot
+binds the boot and both public keys through the Appendix A card binding,
+and binds the exact attestation token too. The token's peer audience is
+`trustedrouter-custody-peer-v1`; its sole nonce must equal the card binding.
+No epoch key signs this message. No image digest is self-reported.
+
+| Object | Limit | Fields, in order |
+| --- | --- | --- |
+| shadow snapshot | 96 KiB | `v` 1, `sample_minute` integer, `facts` hex 8, `card` as in Appendix A, `sig` base64 of 64 bytes |
+
+The card fields have Appendix A's order and lengths, including its 64 KiB
+token limit. Serialize them with Appendix B's exact spelling. Apply the
+outer byte limit before parsing, then every inner limit. Missing, extra,
+duplicate or reordered fields, white space, escapes, noncanonical numbers,
+upper-case hex, wrong base64 padding and trailing bytes are refused.
+
+`facts` is an unsigned 32-bit big-endian word, encoded as exactly eight
+lowercase hex digits. Number bits from the least significant bit, zero.
+Cells 0 through 11 are create/managed, create/Pool, read/managed, read/Pool,
+claim/managed, claim/Pool, rewrite/managed, rewrite/Pool, finishing/managed,
+finishing/Pool, recovery/managed, recovery/Pool. Bits 0 through 11 are
+`seen` for those cells. Bits 12 through 23 are their `ok` bits. Bit 24 is
+`disqualified`; bit 25 is `closed`. Bits 26 through 31 are reserved and
+must be zero, including the freed bits 26 and 27. The 26 exported facts
+contain no count or timer. Local `ready` is set at usable epoch selection
+before the manifest write. Only observations ordered after that update
+can set the C1/C2 part of `disqualified`. Neither readiness nor manifest
+failure is exported. They do not change the other zero conditions.
+Refuse an `ok` bit without its `seen` bit. All fields and bit positions are
+present even when zero. There are no optional diagnostic fields.
+
+`sample_minute` is floor(UTC Unix seconds / 60), not an event time or an
+uptime counter. It is an integer in the Appendix B range. For periodic
+samples it is a multiple of 60: the compiled worker runs at each UTC hour
+mark. It reads the UTC minute immediately before and after its one atomic
+fact load. Both must equal that scheduled hour's first minute; otherwise
+it skips the tick. It never takes a delayed sample labelled as an earlier
+mark. A final closed sample instead uses its actual UTC minute and requires
+both reads to agree. It can fall between hour marks and discloses shutdown
+timing. Together with boot start and lifecycle evidence it can also narrow
+first exercise, first success or failure below an hour, down to a short
+boot's lifetime with the clock margins. Production and load-run boundaries
+are UTC hour marks.
+
+With step 1's five-minute clock bound, the collector treats the sample as
+lying anywhere from that minute's start minus five minutes
+to the next minute's start plus five minutes. The entire interval must be
+after a window's end to close a still-running boot's window coverage, or
+inside the window to date a coverage witness. A final closed snapshot
+covers the boot's full work regardless of its upload time. Require its
+sample interval to be consistent with the lifecycle interval. A clock
+outside the assumed bound makes evidence unavailable. Do not narrow the
+margin from object receipt time alone. The sample at the ending hour mark
+straddles that boundary under this margin, so it cannot close a surviving
+boot's interval; a later hour's sample is needed. The same margin excludes
+boundary-straddling samples as dated coverage witnesses.
+
+The separate reporting bucket has a compiled name. It stores only the
+exact snapshot bytes, no wrapper or metadata copied from a job. Each write
+creates a new object with `ifGenerationMatch=0`. Names are:
+
+- Periodic: `trustedrouter-custody/v1/shadow/<boot id>/hour/<sample_minute>.json`.
+- Closed: `trustedrouter-custody/v1/shadow/<boot id>/closed.json`.
+
+The boot id has the card's exact spelling. The hour component is the
+signed `sample_minute` in canonical decimal, without leading zeroes,
+and must be a multiple of 60. A periodic object has `closed=no`; the one
+closed object has `closed=yes` and may have a non-hour minute. Even closure
+on an hour mark has its own name. The collector checks each name against
+the signed card, minute and closed bit; other names are refused. Names and
+provider publication metadata are restricted under P1 along with the
+bodies. No workload list or get is needed. The collector validates a
+snapshot at first receipt with a then-valid token and saves the evidence.
+For an open snapshot it marks freshness only when the reported minute's start is no
+more than 66 minutes behind receipt and no more than five minutes
+ahead. These bounds allow one hourly cadence, minute rounding and the
+clock margin. An older open snapshot can contribute a retained yes
+but cannot close a later interval. Freshness alone never replaces the
+window-end time test above. Signed closed facts never reopen. Receipt times,
+provider lifecycle times and token times are retained at the precision
+needed for authentication and boot matching, not as workload event times.
+
+Fixed vectors must cover each bit position, the snapshot signature input,
+a changed token and card, all spelling refusals, hourly and closed sample
+times, reserved bits, object names and the time bounds.
+A second implementation must produce the same bytes before this channel
+is used for stage 2b.
