@@ -104,6 +104,9 @@ var offForbiddenMainSymbols = []string{
 	"main.maybeServeSealingKey",
 	"main.serveSealingKey",
 	"main.sealedCustodyManager",
+	"main.sealedStorageKeys",
+	"main.sealedCustodyHeldError",
+	"main.(*sealedCustodyHeldKeyring)",
 }
 
 // sealedCustodyGatewayBuilds are the two builds of the gateway that the symbol
@@ -146,6 +149,7 @@ func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
 	for _, b := range sealedCustodyGatewayBuilds {
 		t.Run(b.name, func(t *testing.T) {
 			symbols := builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, b.extraArgs)
+			requireStorageOffGatewaySymbols(t, symbols)
 			report := analyzeBuiltGatewaySymbols(symbols, darkCustodyDataSymbolsOutsideGCP)
 			if report.totalSymbols == 0 || !report.sawMainMain {
 				t.Fatalf("go tool nm output (%s) did not look like a gateway binary (parsed %d symbols, saw main.main=%v)",

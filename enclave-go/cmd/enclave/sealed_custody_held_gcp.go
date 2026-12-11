@@ -1,0 +1,106 @@
+//go:build cloud_gcp
+
+package main
+
+import (
+	"errors"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
+)
+
+// sealedCustodyHeldKeyring supplies the custody half of batch's heldKeys.
+// batch.permittedKeys adds the permission before every use, including its
+// memory-only MayUse, and translates ErrHeldEpochNotHeld to unavailable.
+// The manager pointer never changes. Its Keyring method loads an atomic,
+// so an adapter made before Run is ready sees the keyring when it arrives.
+// Nothing here calls the batch service or retains caller-owned bytes.
+type sealedCustodyHeldKeyring struct {
+	manager *manager.Manager
+}
+
+func sealedStorageKeys(mode string, mgr *manager.Manager) batch.HeldKeyring {
+	if mode != "shadow" && mode != "held" {
+		return nil
+	}
+	return &sealedCustodyHeldKeyring{manager: mgr}
+}
+
+func (k *sealedCustodyHeldKeyring) keyring() *custody.Keyring {
+	if k == nil || k.manager == nil {
+		return nil
+	}
+	return k.manager.Keyring()
+}
+
+func (k *sealedCustodyHeldKeyring) Held() []batch.HeldEpoch {
+	ring := k.keyring()
+	if ring == nil {
+		return nil
+	}
+	public := ring.Public()
+	held := make([]batch.HeldEpoch, len(public))
+	for i, epoch := range public {
+		held[i] = batch.HeldEpoch{
+			ID:           format3.EpochID(epoch.Record.EpochID),
+			CreatedAt:    epoch.Record.CreatedAt,
+			SealNotAfter: epoch.Record.SealNotAfter,
+			OpenNotAfter: epoch.Record.OpenNotAfter,
+			Advertised:   epoch.Advertised,
+			Preferred:    epoch.Preferred,
+		}
+	}
+	return held
+}
+
+func (k *sealedCustodyHeldKeyring) Has(epoch format3.EpochID) bool {
+	ring := k.keyring()
+	return ring != nil && ring.Has(custody.EpochID(epoch))
+}
+
+// Each act checks before handing over even malformed bytes: custody checks
+// some sizes and reads wrap randomness before checking whether it holds the
+// epoch. A second check in custody covers expiry during the operation.
+func (k *sealedCustodyHeldKeyring) forEpoch(epoch format3.EpochID) (*custody.Keyring, error) {
+	ring := k.keyring()
+	if ring == nil || !ring.Has(custody.EpochID(epoch)) {
+		return nil, batch.ErrHeldEpochNotHeld
+	}
+	return ring, nil
+}
+
+func sealedCustodyHeldError(err error) error {
+	if errors.Is(err, custody.ErrEpochNotHeld) {
+		return batch.ErrHeldEpochNotHeld
+	}
+	return err
+}
+
+func (k *sealedCustodyHeldKeyring) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error) {
+	ring, err := k.forEpoch(epoch)
+	if err != nil {
+		return nil, err
+	}
+	wrapped, err := ring.WrapDEK(custody.EpochID(epoch), dek, aad)
+	return wrapped, sealedCustodyHeldError(err)
+}
+
+func (k *sealedCustodyHeldKeyring) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error) {
+	ring, err := k.forEpoch(epoch)
+	if err != nil {
+		return nil, err
+	}
+	dek, err := ring.UnwrapDEK(custody.EpochID(epoch), wrapped, aad)
+	return dek, sealedCustodyHeldError(err)
+}
+
+func (k *sealedCustodyHeldKeyring) MAC(epoch format3.EpochID, message []byte) ([]byte, error) {
+	ring, err := k.forEpoch(epoch)
+	if err != nil {
+		return nil, err
+	}
+	mac, err := ring.MAC(custody.EpochID(epoch), message)
+	return mac, sealedCustodyHeldError(err)
+}
