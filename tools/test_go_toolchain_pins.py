@@ -74,7 +74,7 @@ DOWNLOAD_LITERALS = []
 EXTRA_ACTIONS = set()
 DOWNLOAD = re.compile(
     r"go[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:rc|beta)[0-9]+)?"
-    r"\.[a-z0-9]+-[a-z0-9]+\.(?:tar\.gz|zip)"
+    r"\.(?:[a-z0-9]+-[a-z0-9]+|src)\.(?:tar\.gz|zip)"
     r"|golang\.org/dl/go[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:rc|beta)[0-9]+)?"
     r"|dl\.google\.com/go/"
 )
@@ -130,8 +130,9 @@ def _docker_instructions(content):
         r"'[^']*'"
         + r'|"(?:\\.|[^"\\])*"|\\.|(?<!\S)\#.*'
         + r"|(?<!<)<<(?!<)(?P<tabs>-?)[ \t]*"
-        + r"(?:'(?P<single>[^']+)'|\"(?P<double>[^\"]+)\"|(?P<bare>[\w.-]+))"
+        + r"(?:'(?P<single>[^']+)'|\"(?P<double>[^\"]+)\"|(?P<bare>[^\s'\"<>|;&()\\]+))"
     )
+    arithmetic = re.compile(r"\$\(\((?:[^()]|\([^()]*\))*\)\)")
     escape = "\\"
     pending = ""
     start = 0
@@ -159,6 +160,8 @@ def _docker_instructions(content):
         if match:
             kind, body = match[1].upper(), match[2]
             if kind in ("RUN", "COPY"):
+                # Shell arithmetic such as $((1<<2)) shifts; it opens no here-document.
+                body = arithmetic.sub(" ", body)
                 for marker in heredoc.finditer(body):
                     delimiter = marker["single"] or marker["double"] or marker["bare"]
                     if delimiter:
@@ -218,7 +221,8 @@ class GoToolchainPinsTest(unittest.TestCase):
             # dependency directories or follow links beyond the Git inventory.
             content = (ROOT / name).read_bytes().decode("utf-8", errors="surrogateescape")
             toolchains.extend((name, text) for text in _literal_text(
-                content, "GOTOOLCHAIN", r"[^\s,;]+"))
+                content, "GOTOOLCHAIN",
+                r"GOTOOLCHAIN[^\s;\"',]*(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s;]*)"))
             images.extend((name, text) for text in _literal_text(
                 content, "golang:", r"[^\s'\"`,;]+"))
             downloads.extend((name, match[0]) for match in DOWNLOAD.finditer(content))
