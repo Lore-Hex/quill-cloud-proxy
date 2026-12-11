@@ -17,6 +17,8 @@ if [[ -z "$bundle" ]]; then
 fi
 
 waits=(20 40 60)
+# Shorter than cosign's own three-minute default on purpose: a failed
+# upload has given up in under a second, so a stalled attempt is cut short.
 attempt_seconds=30
 grace_seconds=5
 attempts=$((${#waits[@]} + 1))
