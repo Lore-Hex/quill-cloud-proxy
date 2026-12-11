@@ -144,3 +144,60 @@ func TestCanceledCustodyCredentialWaiterLeavesGate(t *testing.T) {
 		}
 	})
 }
+
+// A fetch that its caller's own context ends, such as an hourly report's
+// fetch at the exit's signal, is no failure of the launcher or the exchange:
+// it arms no back-off, and a fetch right after it, such as the closed
+// report's, mints again and gets its token.
+func TestEndedCustodyCredentialFetchArmsNoBackoff(t *testing.T) {
+	for _, end := range []string{"canceled", "deadline"} {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &http.Client{Transport: kmsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"access_token":"ok","expires_in":3600}`)), Header: make(http.Header)}, nil
+				})}
+				s, err := NewCustodyTokenSource(custodyTestProvider, client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mints := 0
+				s.source.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
+					mints++
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(500 * time.Millisecond):
+						return []byte("jwt"), nil
+					}
+				}
+				var caller context.Context
+				var stop context.CancelFunc
+				if end == "canceled" {
+					caller, stop = context.WithCancel(context.Background())
+				} else {
+					caller, stop = context.WithTimeout(context.Background(), 200*time.Millisecond)
+				}
+				defer stop()
+				done := make(chan error, 1)
+				go func() {
+					_, err := s.Token(caller)
+					done <- err
+				}()
+				time.Sleep(200 * time.Millisecond)
+				stop()
+				if err := <-done; err == nil || caller.Err() == nil {
+					t.Fatalf("the ended fetch: %v", err)
+				}
+				time.Sleep(time.Second)
+				next, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if token, err := s.Token(next); err != nil || token != "ok" || mints != 2 {
+					t.Fatalf("the fetch after it: %q, %v, mints %d", token, err, mints)
+				}
+				if s.failure != nil || s.backoff != 0 {
+					t.Fatalf("back-off armed: %v, %s", s.failure, s.backoff)
+				}
+			})
+		})
+	}
+}

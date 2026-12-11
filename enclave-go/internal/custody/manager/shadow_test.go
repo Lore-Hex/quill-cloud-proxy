@@ -35,9 +35,23 @@ type shadowBucket struct {
 	writes []shadowWrite
 	held   map[string]bool
 	answer func(ctx context.Context, name string) error
+	// prepare, when set, answers Prepare; prepares counts its calls.
+	prepare  func(ctx context.Context) error
+	prepares int
 }
 
 func newShadowBucket() *shadowBucket { return &shadowBucket{held: map[string]bool{}} }
+
+func (b *shadowBucket) Prepare(ctx context.Context) error {
+	b.mu.Lock()
+	b.prepares++
+	prepare := b.prepare
+	b.mu.Unlock()
+	if prepare != nil {
+		return prepare(ctx)
+	}
+	return nil
+}
 
 func (b *shadowBucket) Create(ctx context.Context, name string, data []byte) (int64, error) {
 	deadline, _ := ctx.Deadline()
@@ -538,6 +552,60 @@ func TestShadowReportsCloseOnlyAfterTheJoin(t *testing.T) {
 		writes := bucket.all()
 		if len(writes) != 1 || verifyWrite(t, writes[0]).SampleMinute != time.Now().Unix()/60 || loads.Load() != 2 {
 			t.Fatalf("writes %d, loads %d", len(writes), loads.Load())
+		}
+	})
+}
+
+// The closed write's credential is fetched while the batch work joins: Close
+// asks the store to prepare the write as it begins, within one write's
+// limit, so stop finds the preparation under way; the write follows the
+// join, and Close returns only once the preparation has ended.
+func TestShadowReportsClosePreparesWhileTheWorkJoins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := shadowNode(t, nil)
+		defer n.stop()
+		time.Sleep(10 * time.Minute)
+		facts := &closingFacts{word: 0x00000001}
+		bucket := newShadowBucket()
+		begun := make(chan struct{})
+		var prepareCtx context.Context
+		var prepareDeadline time.Time
+		var prepareEnded atomic.Bool
+		bucket.prepare = func(ctx context.Context) error {
+			prepareCtx = ctx
+			prepareDeadline, _ = ctx.Deadline()
+			close(begun)
+			// A fetch still under way when the write is done.
+			<-ctx.Done()
+			prepareEnded.Store(true)
+			return ctx.Err()
+		}
+		reports := n.mgr.ReportShadowFacts(facts.load, bucket)
+		closedAt := time.Now()
+		ctx, cancel := context.WithDeadline(context.Background(), closedAt.Add(100*time.Second))
+		defer cancel()
+		written := reports.Close(ctx, func(ctx context.Context) bool {
+			select {
+			case <-begun:
+			case <-ctx.Done():
+				return false
+			}
+			time.Sleep(10 * time.Second) // the join
+			// The fetch goes on for as long as the join takes.
+			return prepareCtx.Err() == nil
+		}, facts.setClosed)
+		if !written {
+			t.Fatal("the closed snapshot was not written")
+		}
+		if !prepareEnded.Load() {
+			t.Fatal("Close returned while the preparation was under way")
+		}
+		if !prepareDeadline.Equal(closedAt.Add(15 * time.Second)) {
+			t.Fatalf("the preparation had until %s", prepareDeadline)
+		}
+		writes := bucket.all()
+		if len(writes) != 1 || !writes[0].at.Equal(closedAt.Add(10*time.Second)) || bucket.prepares != 1 {
+			t.Fatalf("writes %v, prepares %d", writes, bucket.prepares)
 		}
 	})
 }

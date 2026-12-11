@@ -42,15 +42,15 @@ func TestReportBucketIsCompiled(t *testing.T) {
 	}
 }
 
-// The client can create and do nothing else: no list, read, replacement or
-// delete is reachable through it.
+// The client can create, and prepare a create, and do nothing else: no list,
+// read, replacement or delete is reachable through it.
 func TestReportsOnlyCreate(t *testing.T) {
 	typ := reflect.TypeFor[*Reports]()
 	var methods []string
 	for i := range typ.NumMethod() {
 		methods = append(methods, typ.Method(i).Name)
 	}
-	if !slices.Equal(methods, []string{"Create"}) {
+	if !slices.Equal(methods, []string{"Create", "Prepare"}) {
 		t.Fatalf("methods %v", methods)
 	}
 	fields := reflect.TypeFor[Reports]()
@@ -87,6 +87,39 @@ func TestReportsCreateExactRequest(t *testing.T) {
 		if req.auth != "Bearer "+testToken || !bytes.Equal(req.body, snapshot) {
 			t.Fatalf("%s: auth %q body %q", name, req.auth, req.body)
 		}
+	}
+}
+
+// Prepare fetches one credential through the client's gate and sends
+// nothing to the bucket; a credential that cannot be had is an error that
+// carries no text of the token source.
+func TestReportsPrepareSendsNothing(t *testing.T) {
+	fake := newFakeGCS(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"generation":"1"}`)
+	})
+	tokens := &staticTokenSource{token: testToken}
+	reports, err := NewReports(testBoot, tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachLoopbackServer(t, reports.store, fake.server)
+	if err := reports.Prepare(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if tokens.calls.Load() != 1 || fake.count() != 0 {
+		t.Fatalf("%d credentials fetched, %d requests", tokens.calls.Load(), fake.count())
+	}
+	failing, err := NewReports(testBoot, &staticTokenSource{err: errors.New("source failed with " + testToken)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = failing.Prepare(context.Background())
+	if err == nil {
+		t.Fatal("a credential that cannot be had")
+	}
+	assertErrHidesToken(t, err, testToken)
+	if strings.Contains(err.Error(), "source failed") {
+		t.Fatalf("the error carries the token source's text: %v", err)
 	}
 }
 

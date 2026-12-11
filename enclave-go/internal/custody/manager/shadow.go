@@ -45,9 +45,13 @@ func (m *Manager) ShadowSnapshot(minute int64, facts uint32) (string, []byte, er
 
 // ShadowReportStore creates objects in the reporting bucket. Create makes a
 // new object only when the name is unused (ifGenerationMatch=0), and returns
-// ErrExists when it is taken.
+// ErrExists when it is taken. Prepare readies the next Create without
+// writing anything, such as by fetching its credential: Close calls it while
+// the boot's batch work joins, so that the closed write does not wait for it
+// afterwards.
 type ShadowReportStore interface {
 	Create(ctx context.Context, name string, data []byte) (generation int64, err error)
+	Prepare(ctx context.Context) error
 }
 
 // ShadowReports publishes one boot's shadow fact snapshots. Every write creates
@@ -129,10 +133,11 @@ func (r *ShadowReports) publishMark(ctx context.Context, mark int64) {
 // Close ends the boot's reporting at its orderly exit. stop has to end the
 // boot's batch work and report whether all of it joined; only after it has
 // does Close set closed (setClosed), take the closed sample, sign it and
-// write it once, as the boot's one closed object. When stop does not join
-// before ctx's deadline less one write, closed stays at no and nothing is
-// written: the collector then finds the end of the boot unreported. Close
-// reports whether the closed object was written.
+// write it once, as the boot's one closed object. While stop waits, the
+// store prepares that write (Prepare), within one write's limit. When stop
+// does not join before ctx's deadline less one write, closed stays at no and
+// nothing is written: the collector then finds the end of the boot
+// unreported. Close reports whether the closed object was written.
 func (r *ShadowReports) Close(ctx context.Context, stop func(context.Context) bool, setClosed func()) bool {
 	joinCtx := ctx
 	if deadline, ok := ctx.Deadline(); ok {
@@ -140,6 +145,16 @@ func (r *ShadowReports) Close(ctx context.Context, stop func(context.Context) bo
 		joinCtx, cancel = context.WithDeadline(ctx, deadline.Add(-shadowReportWriteLimit))
 		defer cancel()
 	}
+	prepareCtx, cancelPrepare := context.WithTimeout(ctx, shadowReportWriteLimit)
+	prepared := make(chan struct{})
+	go func() {
+		defer close(prepared)
+		_ = r.store.Prepare(prepareCtx)
+	}()
+	defer func() {
+		cancelPrepare()
+		<-prepared
+	}()
 	if !stop(joinCtx) {
 		r.manager.logf("custody.shadow_report kind=closed outcome=not_joined")
 		return false

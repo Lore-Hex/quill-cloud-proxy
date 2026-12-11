@@ -12,8 +12,10 @@ import (
 
 // CustodyTokenSource keeps drop credentials in the custody launcher lane.
 // Failure back-off lives here, covering both mint and exchange failures, with
-// the manager's mint back-off values: 5 seconds, doubling to one minute.
-// The ordinary batch token source retains its existing behavior.
+// the manager's mint back-off values: 5 seconds, doubling to one minute. A
+// fetch that ended because its caller's own context ended is no failure of
+// the launcher or the exchange and arms no back-off: the next caller tries
+// at once. The ordinary batch token source retains its existing behavior.
 type CustodyTokenSource struct {
 	source  *ConfidentialSpaceTokenSource
 	gate    chan struct{}
@@ -46,9 +48,11 @@ func (s *CustodyTokenSource) Token(ctx context.Context) (string, error) {
 	}
 	token, err := s.source.Token(ctx)
 	if err != nil {
-		s.backoff = min(time.Minute, max(5*time.Second, 2*s.backoff))
-		s.retryAt = s.source.Now().Add(s.backoff)
-		s.failure = err
+		if ctx.Err() == nil {
+			s.backoff = min(time.Minute, max(5*time.Second, 2*s.backoff))
+			s.retryAt = s.source.Now().Add(s.backoff)
+			s.failure = err
+		}
 		return "", err
 	}
 	s.failure, s.retryAt, s.backoff = nil, time.Time{}, 0

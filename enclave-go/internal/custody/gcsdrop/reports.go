@@ -32,9 +32,9 @@ const (
 // that boot's own names, in Appendix B's form: the periodic
 // <prefix>/<boot id>/hour/<minute>.json and the closed
 // <prefix>/<boot id>/closed.json. It has no list, read, replacement or
-// delete. It keeps the drop store's fixed API host, its refusal of redirects,
-// its one attempt per call and its 15-second limit per request, with a
-// client and a token gate of its own.
+// delete; Prepare only fetches a credential. It keeps the drop store's fixed
+// API host, its refusal of redirects, its one attempt per call and its
+// 15-second limit per request, with a client and a token gate of its own.
 type Reports struct {
 	store  *Store
 	prefix string
@@ -66,6 +66,17 @@ func (r *Reports) Create(ctx context.Context, name string, data []byte) (int64, 
 		return 0, errors.New("gcsdrop: report: snapshot size out of range")
 	}
 	return r.store.Create(ctx, name, data)
+}
+
+// Prepare fetches a credential for the next Create through the client's own
+// token gate, so that a write that follows does not wait for the fetch: the
+// token source keeps it. It sends nothing to the bucket, and its error, like
+// every error of the client, carries no text of the token source.
+func (r *Reports) Prepare(ctx context.Context) error {
+	if _, err := r.store.acquireToken(ctx); err != nil {
+		return contextOrFixedError(ctx, "report", err, "credential unavailable")
+	}
+	return nil
 }
 
 // ownName reports whether name is one of this boot's snapshot names: the
