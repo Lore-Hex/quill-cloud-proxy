@@ -471,6 +471,31 @@ class LifecycleTests(StubCase):
         thread.join(10)
         self.assertEqual(result["status"], 200)
 
+    def test_an_item_held_when_the_stub_stopped_is_not_restored_as_let_through(self):
+        self.admin("POST", "/admin/barrier", {"name": "hold-s1", "job": "s1", "pass_first_items": 1,
+                                              "max_hold_seconds": 600, "max_held": 4})
+        self.assertEqual(self.post(self.body(item=0))[0], 200)
+        thread = threading.Thread(target=lambda: self.post(self.body(item=1)))
+        thread.start()
+        self.wait_for(lambda: any(r["k"] == "hold" for r in self.harness.ledger()))
+        path = self.harness.document["stub"]["ledger_file"]
+        crashed = read_bytes(path)  # a stub that stopped here: the hold recorded, its end not
+        self.harness.stop_stub()
+        thread.join(10)
+        with open(path, "wb") as target:
+            target.write(crashed)
+        self.harness.start_stub()
+        self.port, self.admin_port = self.harness.ports
+        (barrier,) = self.status()["barriers"]
+        self.assertEqual((barrier["state"], barrier["passed"]), ("armed", 1))
+        result = {}
+        held = threading.Thread(target=lambda: result.update(status=self.post(self.body(item=1))[0]))
+        held.start()
+        self.wait_for(lambda: len(self.status()["held"]) == 1)  # held again, not let through
+        self.admin("POST", "/admin/release", {"name": "hold-s1"})
+        held.join(10)
+        self.assertEqual(result["status"], 200)
+
     def test_the_request_count_and_refused_bodies_survive_a_restart(self):
         self.harness.stop_stub()
         self.harness.document["stub"]["max_requests"] = 3

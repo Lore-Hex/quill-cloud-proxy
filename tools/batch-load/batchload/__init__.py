@@ -20,8 +20,9 @@ Modules:
 * helper:     the bounded rewrite helper of "Rewrite under contention".
 
 The command line is tools/batch-load/batch_load.py; it needs Python 3.10 or
-later (CI runs 3.12). No module has a default target, credential or
-address: every one comes from the manifest.
+later. CI runs the Python that uv chooses for the job's virtual environment
+(3.14 at this writing); the tests also pass on 3.10 and 3.12. No module has
+a default target, credential or address: every one comes from the manifest.
 
 What other pieces must supply is listed in the docstrings of controller
 (the control-plane run operations, piece 2) and stub (the provider route of

@@ -565,11 +565,11 @@ class Driver:
     def _resolve_candidates(self, receipts):
         listed = None if receipts is None else {entry["batch_id"] for entry in receipts["batches"]}
         for job in self.state.unresolved():
-            if job.candidate is None or job.batch_id is not None:
+            if job.candidate is None or job.batch_id is not None or job.candidate in self.state.foreign:
                 continue
             status, verdict, _ = self.read(job.candidate, self.expectation(job, job.candidate))
             if status == 200 and verdict is not None and verdict["refusal"] != "incomplete_stream":
-                self._created(job, job.candidate, "gateway_read", verdict)
+                self._named(job, job.candidate, "gateway_read", verdict)
             elif status == 404 and job.absent_t is None:
                 self.journal.append({"k": "absent", "job": job.job, "batch_id": job.candidate})
             elif status == 404 and listed is not None and job.candidate not in listed \
@@ -580,17 +580,16 @@ class Driver:
 
     def _resolve_receipts(self, receipts):
         state = self.state
-        known = set(state.by_batch) | set(state.foreign)
         candidates = {job.candidate: job for job in state.unresolved() if job.candidate and job.batch_id is None}
         for entry in receipts["batches"]:
             batch_id, kind = entry["batch_id"], entry["kind"]
-            if batch_id in known:
+            if batch_id in state.by_batch or batch_id in state.foreign:  # as of this entry, not of the pass
                 continue
             job = candidates.get(batch_id)
             if job is not None:  # the create's own answer named this batch
                 status, verdict, _ = self.read(batch_id, self.expectation(job, batch_id))
                 if status == 200 and verdict is not None and verdict["refusal"] != "incomplete_stream":
-                    self._created(job, batch_id, "control_plane_receipt_and_answer", verdict)
+                    self._named(job, batch_id, "control_plane_receipt_and_answer", verdict)
                 continue
 
             def expect(name: str, batch_id=batch_id, kind=kind):
@@ -601,7 +600,9 @@ class Driver:
                 continue  # read again on a later pass
             named = state.jobs.get(verdict["job"]) if verdict["job"] else None
             if named is None:
-                if verdict["refusal"] is not None:
+                # "unattributed": it ended (completed or expired) with no result to name its job, as a
+                # failed or cancelled batch, which streams none, ends too.
+                if verdict["refusal"] not in (None, "unattributed"):
                     self._foreign(batch_id, verdict["job"], verdict["refusal"])
                 elif verdict["status"] not in TERMINAL:
                     continue  # unfinished: its results will name its job
@@ -618,6 +619,15 @@ class Driver:
             elif named.outcome is not None:  # a create this process has in flight settles itself
                 anomaly = named.outcome if named.outcome != "ambiguous" else named.resolution
                 self._created(named, batch_id, "control_plane_receipt", verdict, anomaly=anomaly)
+
+    def _named(self, job: Job, batch_id: str, evidence: str, verdict: dict):
+        """The batch a create's own answer named is that create's, refused
+        results and all, unless its results name another job or another
+        batch: then it is foreign, and the create stays unresolved."""
+        if verdict["refusal"] in ("unknown_item", "batch_id"):
+            self._foreign(batch_id, None, verdict["refusal"])
+        else:
+            self._created(job, batch_id, evidence, verdict)
 
     def _created(self, job: Job, batch_id: str, evidence: str, verdict: dict, anomaly: str | None = None):
         record = {"k": "resolved", "job": job.job, "outcome": "created", "batch_id": batch_id,
@@ -767,6 +777,7 @@ class Driver:
                 body = self.m.body(case, kind, job, items)
                 if len(body) > self.m.body_limit():
                     raise Refused(f"{job}: the create body exceeds the gateway's limit")
+                self._room_for(body)  # before a barrier is armed for a job that may not be made
                 if arm is not None:
                     try:
                         self.admin.arm(arm["name"], job, arm["pass_first"], arm["max_hold"], arm["max_held"])
@@ -780,12 +791,15 @@ class Driver:
         finally:
             self._close("case")
 
-    def _dispatch_now(self, job, kind, case, items, body):
+    def _room_for(self, body: bytes):
         limits = self.m["limits"]
+        jobs, _, size = self.state.outstanding()
+        if jobs + 1 > limits["max_outstanding_jobs"] or size + len(body) > limits["max_outstanding_bytes"]:
+            raise Refused("an outstanding bound refuses the case job")
+
+    def _dispatch_now(self, job, kind, case, items, body):
         with self.journal.lock:
-            jobs, _, size = self.state.outstanding()
-            if jobs + 1 > limits["max_outstanding_jobs"] or size + len(body) > limits["max_outstanding_bytes"]:
-                raise Refused("an outstanding bound refuses the case job")
+            self._room_for(body)
             self._create_slots.acquire()
             self.journal.append({"k": "intent", "job": job, "kind": kind, "phase": case, "case": case,
                                  "items": items, "bytes": len(body), "due": self.clock.now(), "late": 0.0,

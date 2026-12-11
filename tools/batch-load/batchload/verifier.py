@@ -336,6 +336,8 @@ def verify(read: Callable[[int], bytes], limits: Limits, expect: Expectation | N
                      "items_missing": None, "errors": {}, "result_sha256": None, "job": None, "order_id": None}
     try:
         fields = read_batch(read, limits, check.item)
+        if fields.get("status") in STATUSES:  # kept with a refusal too: an ended batch says so
+            verdict["status"] = fields["status"]
         _batch(fields, check)
         verdict.update(status=fields["status"], batch_id=fields["id"], total=fields["request_counts"]["total"],
                        completed=fields["request_counts"]["completed"], failed=fields["request_counts"]["failed"],

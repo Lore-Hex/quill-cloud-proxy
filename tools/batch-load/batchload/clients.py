@@ -19,7 +19,8 @@ and expects exactly:
   "payouts_microdollars": N, "open_orders": N, "open_grants": N,
   "real_provider_routes": N, "stopped": BOOL}, where batches lists every
   batch the control plane has seen for the run's key (a Pool batch from its
-  order registration, a managed batch from its first authorization).
+  order registration, a managed batch from its first authorization), each
+  once.
 """
 from __future__ import annotations
 
@@ -134,11 +135,15 @@ class ControlPlane(_Service):
                 or any(type(answer[name]) is not int or answer[name] < 0 for name in _COUNTERS) \
                 or type(answer["batches"]) is not list:
             raise AnswerError("receipts answered outside the contract")
+        listed = set()
         for entry in answer["batches"]:
             if type(entry) is not dict or set(entry) != {"batch_id", "kind"} \
                     or type(entry["batch_id"]) is not str or not _BATCH_ID.fullmatch(entry["batch_id"]) \
                     or entry["kind"] != ("pool" if entry["batch_id"].startswith("batch_pool_") else "managed"):
                 raise AnswerError("receipts list a batch outside the contract")
+            if entry["batch_id"] in listed:
+                raise AnswerError("receipts list a batch twice")
+            listed.add(entry["batch_id"])
         return answer
 
 
