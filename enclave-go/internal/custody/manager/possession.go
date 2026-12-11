@@ -69,8 +69,23 @@ func (m *Manager) rememberProofToken(token []byte, evidence custody.PeerEvidence
 	m.peerTokenMu.Lock()
 	defer m.peerTokenMu.Unlock()
 	if bytes.Equal(token, m.peerToken) {
-		m.proofToken.Store(&proofToken{bytes.Clone(token), evidence})
+		verified := &proofToken{bytes.Clone(token), evidence}
+		m.proofToken.Store(verified)
+		m.card.Store(verified)
 	}
+}
+
+// tokenValid reports whether a verified token may be shown now, as a
+// possession answer's is: it has not expired, was not issued in the future
+// beyond a minute's skew, and is at most two hours old.
+func (m *Manager) tokenValid(token *proofToken) bool {
+	if token == nil {
+		return false
+	}
+	now := m.now()
+	return now.Before(token.evidence.ExpiresAt) &&
+		!token.evidence.IssuedAt.After(now.Add(time.Minute)) &&
+		!now.After(token.evidence.IssuedAt.Add(2*time.Hour))
 }
 
 // PossessionAnswer signs a fresh nonce with this instance's identity and every
@@ -83,13 +98,7 @@ func (m *Manager) PossessionAnswer(nonce [32]byte) ([]byte, error) {
 	}
 	token := m.proofToken.Load()
 	valid := func() bool {
-		if token == nil || m.proofToken.Load() != token {
-			return false
-		}
-		now := m.now()
-		return now.Before(token.evidence.ExpiresAt) &&
-			!token.evidence.IssuedAt.After(now.Add(time.Minute)) &&
-			!now.After(token.evidence.IssuedAt.Add(2*time.Hour))
+		return token != nil && m.proofToken.Load() == token && m.tokenValid(token)
 	}
 	if !valid() {
 		return nil, ErrPossessionToken

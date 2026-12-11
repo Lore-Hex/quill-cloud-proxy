@@ -162,6 +162,14 @@ const (
 	// maxConflictLogSamples bounds how many distinct epoch ids are reported as
 	// samples on one aggregated custody.epoch_conflict summary line per minute.
 	maxConflictLogSamples = 3
+	// shadowReportWriteLimit bounds one write of a shadow fact snapshot to the
+	// reporting bucket, as the reporting client bounds each request: an
+	// answer that has not come by then is an uncertain write, never retried.
+	shadowReportWriteLimit = 15 * time.Second
+	// shadowReportMarkMinutes: periodic snapshots are taken at every UTC hour
+	// mark, whose first minute is a multiple of 60.
+	shadowReportMarkMinutes int64 = 60
+
 	// panicRestartDelay is how long a loop waits after recovering from a panic before
 	// starting again.
 	panicRestartDelay = time.Minute
