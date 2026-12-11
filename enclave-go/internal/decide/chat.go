@@ -81,6 +81,8 @@ func IsTinfoilModel(model string) bool {
 // Catalog publication and metering remain separate control-plane gates.
 func ManagedDecision(model string) (host, native string) {
 	switch model {
+	case "cloudflare/clef-2":
+		return "cloudflare-workers-ai", "@cf/cloudflare/clef-2"
 	case "nace-ai/drex-max", "nace-ai/drex-max-finance":
 		return "deepinfra", model
 	case "upstage/solar-decide", "upstage/solar-decide-flash":
