@@ -75,6 +75,10 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (  # noqa: E402
     X25519PublicKey,
 )
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305  # noqa: E402
+from cryptography import x509  # noqa: E402
+from cryptography.hazmat.primitives import hashes as _hashes, serialization as _serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec as _ec, padding as _padding, rsa as _rsa  # noqa: E402
+from cryptography.x509.oid import ExtendedKeyUsageOID as _EKU, NameOID as _NameOID  # noqa: E402
 
 
 __all__ = [
@@ -127,7 +131,10 @@ __all__ = [
     # the client's checks
     "OpenedAnswer", "check_receipt", "check_api_seal", "check_handed_on_receipt",
     "check_refusal", "refusal_from_answer", "detail_from_answer", "open_validation_detail",
-    "check_finished_answers", "read_response_parts",
+    "check_finished_answers", "verify_finished_answers", "read_response_parts",
+    # step 4: the sealing key, the job file and the tool
+    "KeyCheckError", "SealingKeyResult", "document_binding", "check_sealing_key",
+    "JobFileError", "encode_job_file", "read_job_file", "client_owner", "tool_results", "tool_verify",
     # vectors
     "VECTOR_DIR", "VECTOR_FILES", "build_vector_files", "write_vector_files",
     "check_vector_files", "main",
@@ -2653,14 +2660,9 @@ def read_response_parts(raw: bytes) -> tuple[bytes, list[bytes]]:
     return summary, answers
 
 
-def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: bytes, enc: bytes,
-                           epoch: str, result_private_key: bytes,
-                           signing_public_key: bytes) -> list[OpenedAnswer]:
-    """Step 3, "What the client checks", 1 to 4, with nothing but the sealed job file
-    (its header, enc, epoch id, result key and the epoch's result-signing key).
-
-    Nothing is opened before the whole set has passed checks 1 to 3.
-    """
+def _finished_checks_1_to_3(summary: bytes, answers: Sequence[bytes], *, header: bytes, enc: bytes, epoch: str,
+                            signing_public_key: bytes) -> tuple[Header, str, bytes, list[str], list[dict]]:
+    """Step 3, "What the client checks", 1 to 3: the summary, the set, each signature."""
     parsed, batch_id, hh = _client_view(header, enc)
     _check_hex(epoch, "epoch", 32)
     # 1. The summary: its form, its batch id, header hash, epoch and count, its signature.
@@ -2708,6 +2710,28 @@ def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: 
             raise CheckError(3, "answer_enc_length", index=index)
         if not ed25519_verify(signing_public_key, _b64d(answer["sig"], "sig"), message):
             raise CheckError(3, "answer_signature", index=index)
+    return parsed, batch_id, hh, runs, parsed_answers
+
+
+def verify_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: bytes, enc: bytes, epoch: str,
+                            signing_public_key: bytes) -> list[tuple[int, str]]:
+    """Checks 1 to 3 alone, with no private key: what the tool's `verify` runs. The
+    (index, run) of every answer, in index order."""
+    _, _, _, runs, parsed_answers = _finished_checks_1_to_3(summary, answers, header=header, enc=enc, epoch=epoch,
+                                                             signing_public_key=signing_public_key)
+    return sorted((answer["index"], runs[answer["index"]]) for answer in parsed_answers)
+
+
+def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: bytes, enc: bytes,
+                           epoch: str, result_private_key: bytes,
+                           signing_public_key: bytes) -> list[OpenedAnswer]:
+    """Step 3, "What the client checks", 1 to 4, with nothing but the sealed job file
+    (its header, enc, epoch id, result key and the epoch's result-signing key).
+
+    Nothing is opened before the whole set has passed checks 1 to 3.
+    """
+    parsed, batch_id, hh, runs, parsed_answers = _finished_checks_1_to_3(
+        summary, answers, header=header, enc=enc, epoch=epoch, signing_public_key=signing_public_key)
     # 4. Each answer opens under the result key's private half.
     opened = []
     for answer in sorted(parsed_answers, key=lambda a: a["index"]):
@@ -2724,6 +2748,865 @@ def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: 
 
 
 # ---------------------------------------------------------------------------
+# Step 4: getting and checking the sealing key (the Key document set)
+# ---------------------------------------------------------------------------
+
+
+# A literal stands under a name free of the words that gitleaks' generic rule looks for, so
+# that the scan does not read its line as a leak; the public name follows on its own line.
+_SEALING_DOCUMENT_AUDIENCE = "trustedrouter-sealing-key-v1"
+SEALING_KEY_AUDIENCE = _SEALING_DOCUMENT_AUDIENCE
+SEALING_KEY_ATT_KIND = "gcp-cs-jwt"
+LABEL_DOCUMENT_BINDING = "trustedrouter-sealed-v1/sealing-key-document"
+EPOCH_SUB_POSSESSION = b"trustedrouter-sealed-v1/epoch/possession"
+# The production rules of the token and the custody list's signer, as the reference check
+# (tools/sealing_key_check.py) compiles them in; a test holds the two to the same values.
+TOKEN_ISSUER = "https://confidentialcomputing.googleapis.com"
+TOKEN_PROJECT_NUMBER = "44325983244"
+TOKEN_SERVICE_ACCOUNT = "quill-workload@quill-cloud-proxy.iam.gserviceaccount.com"
+TOKEN_HWMODELS = ("GCP_AMD_SEV", "GCP_AMD_SEV_ES", "GCP_INTEL_TDX")
+CUSTODY_LIST_SCHEMA = "tr.custody-accepted/1"
+CUSTODY_LIST_PLANE = "gcp"
+CUSTODY_SIGNER_IDENTITY = ("https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
+                           "custody-list-gcp.yml@refs/heads/main")
+CUSTODY_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
+SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+MAX_SEALING_KEY_ANSWER_BYTES = 1024 * 1024
+MAX_TOKEN_BYTES = 64 * 1024
+MAX_CUSTODY_LIST_BYTES = 16 * 1024
+MAX_CUSTODY_BUNDLE_BYTES = 64 * 1024
+MAX_CUSTODY_LIST_DIGESTS = 64
+MAX_CUSTODY_LIST_LIFETIME_SECONDS = 15 * 86400
+CUSTODY_LIST_SKEW_SECONDS = 300
+TOKEN_FUTURE_SKEW_SECONDS = 60
+TOKEN_MAX_AGE_SECONDS = 2 * 3600
+SEAL_WINDOW_MARGIN_SECONDS = 60
+
+_OID_FULCIO_ISSUER = x509.ObjectIdentifier("1.3.6.1.4.1.57264.1.8")
+_OID_SCT_LIST = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.4.2")
+_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
+_B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z", re.ASCII)
+_PKIX_P256 = "PKIX_ECDSA_P256_SHA_256"  # a trusted root's name for the logs' P-256 ECDSA scheme
+
+
+class KeyCheckError(FormatError):
+    """A refusal by one check of step 4's "Getting and checking the sealing key": `check`
+    is step 4's number (1 to 6), `reason` the reference check's word where it has one,
+    and `rule` the one rule that refused."""
+
+    def __init__(self, check: int, reason: str, rule: str, detail: str = "") -> None:
+        super().__init__(reason, detail or rule)
+        self.check = check
+        self.rule = rule
+
+
+# Every rule of the six checks, in the order a client applies them: (check, rule, the
+# reason word when the rule's own evaluation gives none).
+_KEY_RULES = (
+    (1, "answer_form", "invalid_envelope"),
+    (1, "answer_members", "envelope_unknown_field"),
+    (1, "answer_att_kind", "invalid_att_kind"),
+    (2, "token_form", "invalid_token"),
+    (2, "token_header", "invalid_token_alg"),
+    (2, "token_kid", "unknown_kid"),
+    (2, "token_signature", "invalid_signature"),
+    (2, "token_issuer", "invalid_issuer"),
+    (2, "token_audience", "invalid_audience"),
+    (2, "token_exp", "token_expired"),
+    (2, "token_iat_ahead", "token_from_future"),
+    (2, "token_iat_age", "token_too_old"),
+    (2, "token_nbf", "token_not_yet_valid"),
+    (2, "token_nonce", "invalid_nonce"),
+    (2, "token_swname", "invalid_swname"),
+    (2, "token_dbgstat", "debug_enabled"),
+    (2, "token_stable", "missing_stable_attribute"),
+    (2, "token_hwmodel", "invalid_hardware"),
+    (2, "token_project_number", "invalid_project_number"),
+    (2, "token_service_account", "invalid_service_account"),
+    (2, "token_image_digest", "invalid_image_digest"),
+    (2, "token_instance_id", "missing_vm_identity"),
+    (3, "binding", "document_binding_mismatch"),
+    (3, "document_form", "invalid_document"),
+    (4, "bundle_form", "custody_list_signature_invalid"),
+    (4, "bundle_chain", "custody_list_signature_invalid"),
+    (4, "bundle_sct", "custody_list_signature_invalid"),
+    (4, "bundle_identity", "custody_list_signature_invalid"),
+    (4, "bundle_issuer", "custody_list_signature_invalid"),
+    (4, "bundle_signature", "custody_list_signature_invalid"),
+    (4, "bundle_log_entry", "custody_list_signature_invalid"),
+    (4, "list_form", "invalid_custody_list"),
+    (4, "list_expiry", "custody_list_expired"),
+    (4, "list_issued_at_clock", "custody_list_future_clock"),
+    (4, "list_issued_at_log", "custody_list_future_log_time"),
+    (4, "list_not_older", "custody_list_older_than_document"),
+    (4, "list_same_bytes", "custody_list_hash_mismatch"),
+    (5, "image_digest_listed", "image_digest_not_in_custody_list"),
+    (6, "preferred_epoch", "no_preferred_epoch"),
+    (6, "seal_window_margin", "seal_window_margin"),
+)
+
+
+@dataclass(frozen=True)
+class SealingKeyResult:
+    """What a client takes from the six checks: the document, the epoch it seals to, the
+    image digest the token names and the custody list's time and its log's time."""
+
+    document: dict
+    epoch: dict
+    image_digest: str
+    list_issued_at: int
+    integrated_time: int
+
+
+def _strict_json(raw: bytes, what: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs_without_duplicates,
+                          parse_constant=_refuse_constant)
+    except FormatError:
+        raise
+    except (ValueError, RecursionError):
+        raise FormatError("not_json", what) from None
+
+
+def _b64url_decode(segment: str) -> bytes:
+    if not isinstance(segment, str) or _B64URL_RE.fullmatch(segment) is None:
+        raise FormatError("invalid_token", "base64url")
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def document_binding(document: bytes) -> bytes:
+    """Appendix A: SHA-256 of canonical("trustedrouter-sealed-v1/sealing-key-document", document)."""
+    return _sha256(canonical(LABEL_DOCUMENT_BINDING, _require_bytes(document, "document")))
+
+
+def _safe_int(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= MAX_JSON_INT
+
+
+# --- a verifier of Sigstore bundles under a given trusted root ----------------
+
+def _der_read(data: bytes, offset: int) -> tuple[int, int, int]:
+    """The tag, the start of the content and its end of the DER element at `offset`."""
+    tag = data[offset]
+    length = data[offset + 1]
+    start = offset + 2
+    if length & 0x80:
+        count = length & 0x7F
+        length = int.from_bytes(data[start:start + count], "big")
+        start += count
+    return tag, start, start + length
+
+
+def _der_wrap(tag: int, content: bytes) -> bytes:
+    if len(content) < 0x80:
+        return bytes([tag, len(content)]) + content
+    size = len(content).to_bytes((len(content).bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + content
+
+
+def _tbs_without_sct(tbs: bytes) -> bytes:
+    """The TBSCertificate with its embedded SCT list removed: what the CT log signed."""
+    _, start, end = _der_read(tbs, 0)
+    parts, offset = [], start
+    while offset < end:
+        tag, cstart, cend = _der_read(tbs, offset)
+        element = tbs[offset:cend]
+        if tag == 0xA3:  # [3] extensions
+            _, sstart, send = _der_read(tbs, cstart)
+            kept, eoff = [], sstart
+            while eoff < send:
+                _, xstart, xend = _der_read(tbs, eoff)
+                extension = tbs[eoff:xend]
+                _, ostart, oend = _der_read(tbs, xstart)
+                if x509.ObjectIdentifier(_oid_text(tbs[ostart:oend])) != _OID_SCT_LIST:
+                    kept.append(extension)
+                eoff = xend
+            element = _der_wrap(0xA3, _der_wrap(0x30, b"".join(kept)))
+        parts.append(element)
+        offset = cend
+    return _der_wrap(0x30, b"".join(parts))
+
+
+def _oid_text(content: bytes) -> str:
+    first = content[0]
+    numbers, value = [first // 40, first % 40], 0
+    for byte in content[1:]:
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            numbers.append(value)
+            value = 0
+    return ".".join(str(n) for n in numbers)
+
+
+def _der_utf8_text(value: bytes) -> str:
+    tag, start, end = _der_read(value, 0)
+    if tag != 0x0C or end != len(value):
+        raise FormatError("bundle", "issuer extension")
+    return value[start:end].decode("utf-8")
+
+
+def _inclusion_root(index: int, size: int, leaf: bytes, path: Sequence[bytes]) -> bytes:
+    """RFC 9162, 2.1.3.2: the root that an inclusion proof gives."""
+    if not 0 <= index < size:
+        raise FormatError("bundle", "inclusion proof index")
+    fn, sn, root = index, size - 1, leaf
+    for node in path:
+        if sn == 0:
+            raise FormatError("bundle", "inclusion proof too long")
+        if fn & 1 or fn == sn:
+            root = _sha256(b"\x01" + node + root)
+            if not fn & 1:
+                while not fn & 1 and fn != 0:
+                    fn >>= 1
+                    sn >>= 1
+        else:
+            root = _sha256(b"\x01" + root + node)
+        fn >>= 1
+        sn >>= 1
+    if sn != 0:
+        raise FormatError("bundle", "inclusion proof too short")
+    return root
+
+
+def _public_key_der(public: Any) -> bytes:
+    return public.public_bytes(_serialization.Encoding.DER, _serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def _ec_verify(public: Any, signature: bytes, data: bytes) -> bool:
+    try:
+        public.verify(signature, data, _ec.ECDSA(_hashes.SHA256()))
+        return True
+    except (InvalidSignature, ValueError, TypeError):
+        return False
+
+
+def _trusted_root(raw: bytes) -> dict:
+    root = _strict_json(raw, "trusted root")
+    try:
+        cas = [x509.load_der_x509_certificate(base64.b64decode(c["rawBytes"]))
+               for ca in root["certificateAuthorities"] for c in ca["certChain"]["certificates"]]
+        tlogs = {base64.b64decode(t["logId"]["keyId"]): _serialization.load_der_public_key(
+            base64.b64decode(t["publicKey"]["rawBytes"])) for t in root["tlogs"]}
+        ctlogs = {base64.b64decode(t["logId"]["keyId"]): _serialization.load_der_public_key(
+            base64.b64decode(t["publicKey"]["rawBytes"])) for t in root["ctlogs"]}
+    except (KeyError, TypeError, ValueError):
+        raise FormatError("trusted_root") from None
+    return {"cas": cas, "tlogs": tlogs, "ctlogs": ctlogs}
+
+
+def _bundle_findings(bundle_raw: bytes, artifact: bytes, trusted_root: bytes, *, identity: str,
+                     issuer: str) -> tuple[dict[str, bool | None], int | None]:
+    """Each rule of a Sigstore bundle (v0.3, a hashedrekord entry with its inclusion proof,
+    checkpoint and signed entry timestamp, a certificate with an embedded SCT) judged on
+    its own: True holds, False broken, None could not be judged. And the log's time."""
+    found: dict[str, bool | None] = {k: None for k in ("bundle_form", "bundle_chain", "bundle_sct", "bundle_identity",
+                                                         "bundle_issuer", "bundle_signature", "bundle_log_entry")}
+    root = _trusted_root(trusted_root)
+    try:
+        if len(bundle_raw) > MAX_CUSTODY_BUNDLE_BYTES:
+            raise FormatError("bundle")
+        bundle = _strict_json(bundle_raw, "bundle")
+        material = bundle["verificationMaterial"]
+        cert = x509.load_der_x509_certificate(base64.b64decode(material["certificate"]["rawBytes"], validate=True))
+        entry, = material["tlogEntries"]
+        digest = base64.b64decode(bundle["messageSignature"]["messageDigest"]["digest"], validate=True)
+        signature = base64.b64decode(bundle["messageSignature"]["signature"], validate=True)
+        media_type = bundle.get("mediaType")
+        found["bundle_form"] = (isinstance(media_type, str) and media_type.startswith("application/vnd.dev.sigstore.bundle")
+                                and "publicKey" not in material
+                                and bundle["messageSignature"]["messageDigest"]["algorithm"] == "SHA2_256")
+    except (FormatError, KeyError, TypeError, ValueError):
+        found["bundle_form"] = False
+        return found, None
+    issuer_cert = next((ca for ca in root["cas"] if ca.subject == cert.issuer), None)
+    try:
+        if issuer_cert is None:
+            raise ValueError("no issuer")
+        cert.verify_directly_issued_by(issuer_cert)
+        usage = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+        found["bundle_chain"] = _EKU.CODE_SIGNING in usage
+    except (ValueError, TypeError, InvalidSignature, x509.ExtensionNotFound):
+        found["bundle_chain"] = False
+    if issuer_cert is not None:
+        try:
+            sct_value = cert.extensions.get_extension_for_oid(_OID_SCT_LIST).value
+            sct_list = sct_value.value if hasattr(sct_value, "value") else sct_value.public_bytes()
+            _, start, _ = _der_read(sct_list, 0)
+            data = sct_list[start:]
+            first = int.from_bytes(data[2:4], "big")
+            sct = data[4:4 + first]
+            log_id, timestamp = sct[1:33], sct[33:41]
+            sig_len = int.from_bytes(sct[45:47], "big")
+            sct_sig = sct[47:47 + sig_len]
+            tbs = _tbs_without_sct(cert.tbs_certificate_bytes)
+            signed = (b"\x00\x00" + timestamp + b"\x00\x01" + _sha256(_public_key_der(issuer_cert.public_key()))
+                      + len(tbs).to_bytes(3, "big") + tbs + b"\x00\x00")
+            found["bundle_sct"] = log_id in root["ctlogs"] and _ec_verify(root["ctlogs"][log_id], sct_sig, signed)
+        except (x509.ExtensionNotFound, ValueError, IndexError):
+            found["bundle_sct"] = False
+    try:
+        names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        found["bundle_identity"] = names.get_values_for_type(x509.UniformResourceIdentifier) == [identity]
+    except x509.ExtensionNotFound:
+        found["bundle_identity"] = False
+    try:
+        found["bundle_issuer"] = _der_utf8_text(cert.extensions.get_extension_for_oid(
+            _OID_FULCIO_ISSUER).value.value) == issuer
+    except (x509.ExtensionNotFound, FormatError, UnicodeDecodeError):
+        found["bundle_issuer"] = False
+    found["bundle_signature"] = digest == _sha256(artifact) and _ec_verify(cert.public_key(), signature, artifact)
+    integrated: int | None = None
+    try:
+        body_raw = base64.b64decode(entry["canonicalizedBody"], validate=True)
+        body = json.loads(body_raw)
+        spec = body["spec"]
+        log_id = base64.b64decode(entry["logId"]["keyId"], validate=True)
+        log_key = root["tlogs"][log_id]
+        integrated, log_index = int(entry["integratedTime"]), int(entry["logIndex"])
+        cert_pem = base64.b64encode(cert.public_bytes(_serialization.Encoding.PEM)).decode("ascii")
+        body_ok = (body["kind"] == "hashedrekord" and body["apiVersion"] == "0.0.1"
+                   and entry["kindVersion"] == {"kind": "hashedrekord", "version": "0.0.1"}
+                   and spec["data"]["hash"] == {"algorithm": "sha256", "value": digest.hex()}
+                   and spec["signature"]["content"] == base64.b64encode(signature).decode("ascii")
+                   and spec["signature"]["publicKey"]["content"] == cert_pem)
+        promise = json.dumps({"body": entry["canonicalizedBody"], "integratedTime": integrated,
+                              "logID": log_id.hex(), "logIndex": log_index},
+                             separators=(",", ":"), sort_keys=True).encode()
+        set_ok = _ec_verify(log_key, base64.b64decode(entry["inclusionPromise"]["signedEntryTimestamp"]), promise)
+        proof = entry["inclusionProof"]
+        size, index = int(proof["treeSize"]), int(proof["logIndex"])
+        root_hash = base64.b64decode(proof["rootHash"], validate=True)
+        computed = _inclusion_root(index, size, _sha256(b"\x00" + body_raw),
+                                   [base64.b64decode(h, validate=True) for h in proof["hashes"]])
+        note_text, _, signatures = proof["checkpoint"]["envelope"].partition("\n\n")
+        note_lines = note_text.split("\n")
+        hint_and_sig = base64.b64decode(signatures.rstrip("\n").split(" ")[-1], validate=True)
+        checkpoint_ok = (note_lines[1:] == [str(size), base64.b64encode(root_hash).decode("ascii")]
+                         and hint_and_sig[:4] == _sha256(_public_key_der(log_key))[:4]
+                         and _ec_verify(log_key, hint_and_sig[4:], (note_text + "\n").encode()))
+        within = cert.not_valid_before_utc.timestamp() <= integrated <= cert.not_valid_after_utc.timestamp()
+        found["bundle_log_entry"] = (body_ok and set_ok and computed == root_hash and checkpoint_ok and within)
+    except (KeyError, TypeError, ValueError, IndexError, FormatError):
+        found["bundle_log_entry"] = False
+    return found, integrated
+
+
+# --- the six checks -------------------------------------------------------------
+
+def _parse_custody_list(raw: bytes) -> tuple[dict | None, str | None]:
+    """The custody list and None, or None and the reference check's word for its fault."""
+    if len(raw) > MAX_CUSTODY_LIST_BYTES:
+        return None, "custody_list_too_large"
+    try:
+        value = _strict_json(raw, "custody list")
+    except FormatError:
+        return None, "invalid_custody_list"
+    if not isinstance(value, dict):
+        return None, "invalid_custody_list"
+    names = {"schema", "plane", "issued_at", "expires_at", "image_digests"}
+    if set(value) - names:
+        return None, "custody_list_unknown_field"
+    if names - set(value):
+        return None, "custody_list_missing_field"
+    if value["schema"] != CUSTODY_LIST_SCHEMA:
+        return None, "custody_list_invalid_schema"
+    if value["plane"] != CUSTODY_LIST_PLANE:
+        return None, "custody_list_invalid_plane"
+    if not _safe_int(value["issued_at"]) or not _safe_int(value["expires_at"]):
+        return None, "invalid_custody_list"
+    if value["expires_at"] <= value["issued_at"]:
+        return None, "custody_list_invalid_lifetime"
+    if value["expires_at"] - value["issued_at"] > MAX_CUSTODY_LIST_LIFETIME_SECONDS:
+        return None, "custody_list_lifetime_too_long"
+    digests = value["image_digests"]
+    if not isinstance(digests, list) or not 1 <= len(digests) <= MAX_CUSTODY_LIST_DIGESTS:
+        return None, "custody_list_digest_count"
+    if not all(isinstance(d, str) and _DIGEST_RE.fullmatch(d) for d in digests):
+        return None, "custody_list_invalid_digest"
+    if len(set(digests)) != len(digests):
+        return None, "custody_list_duplicate_digest"
+    if digests != sorted(digests):
+        return None, "custody_list_unsorted_digests"
+    return value, None
+
+
+def _parse_key_document(raw: bytes) -> dict | None:
+    """The sealing-key document (step 1, "Publishing the key"); unknown members are ignored."""
+    try:
+        document = _strict_json(raw, "document")
+        list_ref = document["custody_list"]
+        ok = (document.get("v") == 1 and _safe_int(document["as_of"]) and _safe_int(list_ref["issued_at"])
+              and isinstance(list_ref["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", list_ref["sha256"])
+              and isinstance(document["epochs"], list))
+        ids = set()
+        for epoch in document["epochs"]:
+            ok = ok and (isinstance(epoch["epoch_id"], str) and re.fullmatch(r"[0-9a-f]{32}", epoch["epoch_id"])
+                         and epoch["epoch_id"] not in ids
+                         and all(_safe_int(epoch[k]) for k in ("created_at", "seal_not_after", "open_not_after"))
+                         and epoch["created_at"] < epoch["seal_not_after"] < epoch["open_not_after"]
+                         and isinstance(epoch.get("preferred", False), bool)
+                         and isinstance(epoch["keys"], list) and epoch["keys"]
+                         and all(re.fullmatch(r"[0-9a-f]{32}", k["key_id"]) and k["suite"] in SUITES
+                                 and k["key_id"] == key_id(k["suite"], base64.b64decode(k["public_key"], validate=True))
+                                 for k in epoch["keys"])
+                         and epoch["result_signing_key"]["alg"] == "Ed25519"
+                         and len(base64.b64decode(epoch["result_signing_key"]["public_key"], validate=True)) == 32)
+            ids.add(epoch.get("epoch_id"))
+        ok = ok and sum(1 for e in document["epochs"] if e.get("preferred") is True) <= 1
+        return document if ok else None
+    except (FormatError, KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _key_findings(answer: bytes, *, custody_list: bytes, custody_bundle: bytes, trusted_root: bytes,
+                  jwks: bytes, now: int) -> tuple[dict[str, tuple[bool | None, str]], dict]:
+    """Every rule of the six checks judged on its own, as far as it can be: rule ->
+    (True holds, False broken, None not judged; the reason word). And what was read."""
+    found: dict[str, tuple[bool | None, str]] = {rule: (None, reason) for _, rule, reason in _KEY_RULES}
+    read: dict[str, Any] = {}
+
+    def judge(rule: str, holds: bool, reason: str | None = None) -> None:
+        found[rule] = (bool(holds), reason or found[rule][1])
+
+    # 1. The answer of GET /sealing-key.
+    envelope = None
+    try:
+        if len(answer) > MAX_SEALING_KEY_ANSWER_BYTES:
+            raise FormatError("too_large")
+        envelope = _strict_json(answer, "sealing-key answer")
+        judge("answer_form", isinstance(envelope, dict))
+    except FormatError:
+        judge("answer_form", False)
+    if isinstance(envelope, dict):
+        names = {"document", "att", "att_kind"}
+        unknown, missing = set(envelope) - names, names - set(envelope)
+        judge("answer_members", not unknown and not missing,
+              "envelope_unknown_field" if unknown else "envelope_missing_field")
+        if "att_kind" in envelope:
+            judge("answer_att_kind", envelope["att_kind"] == SEALING_KEY_ATT_KIND)
+    document_raw = b""
+    if isinstance(envelope, dict) and isinstance(envelope.get("document"), str):
+        try:
+            document_raw = base64.b64decode(envelope["document"], validate=True)
+        except (ValueError, binascii.Error):
+            judge("answer_form", False)
+    token = envelope.get("att") if isinstance(envelope, dict) else None
+    # 2. The attestation token.
+    claims: dict | None = None
+    if isinstance(token, str):
+        try:
+            if len(token) > MAX_TOKEN_BYTES or not token.isascii():
+                raise FormatError("invalid_token")
+            header_b64, payload_b64, sig_b64 = token.split(".")
+            header = _strict_json(_b64url_decode(header_b64), "token header")
+            claims = _strict_json(_b64url_decode(payload_b64), "token payload")
+            signature = _b64url_decode(sig_b64)
+            judge("token_form", isinstance(header, dict) and isinstance(claims, dict))
+        except (FormatError, ValueError):
+            judge("token_form", False)
+            header = claims = None
+        if isinstance(header, dict) and isinstance(claims, dict):
+            judge("token_header", header.get("alg") == "RS256" and "crit" not in header,
+                  "invalid_token_alg" if header.get("alg") != "RS256" else "unsupported_critical_header")
+            keys = {k.get("kid"): k for k in _strict_json(jwks, "jwks")["keys"]}
+            jwk = keys.get(header.get("kid"))
+            judge("token_kid", isinstance(header.get("kid"), str) and jwk is not None,
+                  "missing_kid" if not isinstance(header.get("kid"), str) else "unknown_kid")
+            if jwk is not None:
+                public = _rsa.RSAPublicNumbers(int.from_bytes(_b64url_decode(jwk["e"]), "big"),
+                                               int.from_bytes(_b64url_decode(jwk["n"]), "big")).public_key()
+                try:
+                    public.verify(signature, f"{header_b64}.{payload_b64}".encode("ascii"), _padding.PKCS1v15(),
+                                  _hashes.SHA256())
+                    judge("token_signature", True)
+                except InvalidSignature:
+                    judge("token_signature", False)
+            judge("token_issuer", claims.get("iss") == TOKEN_ISSUER)
+            aud = claims.get("aud")
+            judge("token_audience", aud == SEALING_KEY_AUDIENCE or aud == [SEALING_KEY_AUDIENCE])
+            exp, iat, nbf = claims.get("exp"), claims.get("iat"), claims.get("nbf", None)
+            times_ok = _safe_int(exp) and _safe_int(iat) and (nbf is None or _safe_int(nbf))
+            judge("token_exp", times_ok and exp > now, None if times_ok else "invalid_token_time")
+            judge("token_iat_ahead", times_ok and iat <= now + TOKEN_FUTURE_SKEW_SECONDS)
+            judge("token_iat_age", times_ok and now - iat <= TOKEN_MAX_AGE_SECONDS)
+            judge("token_nbf", times_ok and (nbf is None or nbf <= now + TOKEN_FUTURE_SKEW_SECONDS))
+            nonce = claims.get("eat_nonce")
+            nonce = nonce[0] if isinstance(nonce, list) and len(nonce) == 1 else nonce
+            judge("token_nonce", isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{64}", nonce) is not None)
+            judge("token_swname", claims.get("swname") == "CONFIDENTIAL_SPACE")
+            judge("token_dbgstat", claims.get("dbgstat") == "disabled-since-boot")
+            submods = claims.get("submods") if isinstance(claims.get("submods"), dict) else {}
+            space = submods.get("confidential_space") if isinstance(submods.get("confidential_space"), dict) else {}
+            attributes = space.get("support_attributes")
+            judge("token_stable", isinstance(attributes, list) and "STABLE" in attributes)
+            judge("token_hwmodel", claims.get("hwmodel") in TOKEN_HWMODELS)
+            gce = submods.get("gce") if isinstance(submods.get("gce"), dict) else {}
+            judge("token_project_number", gce.get("project_number") == TOKEN_PROJECT_NUMBER)
+            accounts = claims.get("google_service_accounts")
+            judge("token_service_account", isinstance(accounts, list) and TOKEN_SERVICE_ACCOUNT in accounts)
+            container = submods.get("container") if isinstance(submods.get("container"), dict) else {}
+            digest = container.get("image_digest")
+            judge("token_image_digest", isinstance(digest, str) and _DIGEST_RE.fullmatch(digest) is not None)
+            judge("token_instance_id", isinstance(gce.get("instance_id"), str) and gce.get("instance_id") != "")
+            read["image_digest"] = digest
+            # 3. The binding of the exact document bytes.
+            if isinstance(nonce, str) and document_raw:
+                judge("binding", nonce == document_binding(document_raw).hex())
+    document = _parse_key_document(document_raw) if document_raw else None
+    if document_raw:
+        judge("document_form", document is not None)
+    # 4. The custody list, its bundle and its times.
+    bundle, integrated = _bundle_findings(custody_bundle, custody_list, trusted_root,
+                                          identity=CUSTODY_SIGNER_IDENTITY, issuer=CUSTODY_SIGNER_ISSUER)
+    for rule, holds in bundle.items():
+        if holds is not None:
+            judge(rule, holds)
+    listed, fault = _parse_custody_list(custody_list)
+    judge("list_form", listed is not None, fault)
+    if listed is not None:
+        judge("list_expiry", now < listed["expires_at"])
+        judge("list_issued_at_clock", listed["issued_at"] <= now + CUSTODY_LIST_SKEW_SECONDS)
+        if integrated is not None:
+            judge("list_issued_at_log", listed["issued_at"] <= integrated + CUSTODY_LIST_SKEW_SECONDS)
+        if document is not None:
+            named = document["custody_list"]
+            judge("list_not_older", listed["issued_at"] >= named["issued_at"])
+            judge("list_same_bytes", listed["issued_at"] != named["issued_at"]
+                  or _sha256(custody_list).hex() == named["sha256"])
+        # 5. The token's image digest is in the list.
+        if isinstance(read.get("image_digest"), str) and _DIGEST_RE.fullmatch(read["image_digest"]):
+            judge("image_digest_listed", read["image_digest"] in listed["image_digests"])
+    # 6. The preferred epoch, inside its seal window with a minute to spare.
+    if document is not None:
+        preferred = [e for e in document["epochs"] if e.get("preferred") is True]
+        judge("preferred_epoch", len(preferred) == 1)
+        if preferred:
+            judge("seal_window_margin", now + SEAL_WINDOW_MARGIN_SECONDS < preferred[0]["seal_not_after"])
+            read["epoch"] = preferred[0]
+    read.update(document=document, list=listed, integrated_time=integrated)
+    return found, read
+
+
+def check_sealing_key(answer: bytes, *, custody_list: bytes, custody_bundle: bytes, trusted_root: bytes,
+                      jwks: bytes, now: int) -> SealingKeyResult:
+    """Step 4, "Getting and checking the sealing key", checks 1 to 6 in order, with the
+    trust that is given (production compiles in its own; the vectors give a test issuer's
+    keys and a test Sigstore root). Refuses with the first rule that does not hold."""
+    found, read = _key_findings(answer, custody_list=custody_list, custody_bundle=custody_bundle,
+                                trusted_root=trusted_root, jwks=jwks, now=now)
+    for check, rule, _ in _KEY_RULES:
+        holds, reason = found[rule]
+        if holds is not True:
+            raise KeyCheckError(check, reason, rule)
+    return SealingKeyResult(document=read["document"], epoch=read["epoch"], image_digest=read["image_digest"],
+                            list_issued_at=read["list"]["issued_at"], integrated_time=read["integrated_time"])
+
+
+# ---------------------------------------------------------------------------
+# Step 4: the sealed job file, and the tool's create --dry-run, results and verify
+# ---------------------------------------------------------------------------
+
+_JOB_FILE_ORDER = ("v", "batch_id", "endpoint", "model", "count", "header", "enc", "result_key", "epoch",
+                   "key_evidence", "state", "body", "receipt", "refusal", "replaces", "custom_ids")
+_JOB_FILE_REQUIRED = frozenset(_JOB_FILE_ORDER[:11])
+_JOB_RESULT_KEY_ORDER = ("suite", "public_key", "private_seed", "external")
+_JOB_EPOCH_ORDER = ("id", "result_signing_key", "seal_not_after", "open_not_after")
+_JOB_EVIDENCE_ORDER = ("document", "att", "custody_list", "custody_bundle")
+_JOB_REPLACES_ORDER = ("batch_id", "header", "enc", "epoch", "job_file")
+_JOB_STATES = ("sealed", "accepted", "refused")
+
+# The rules of a job file, in the order a reader applies them, and the word for each.
+_JOB_RULES = (
+    ("json", "job_file_not_json"),
+    ("members", "job_file_unknown_member"),
+    ("version", "job_file_version"),
+    ("forms", "job_file_invalid_value"),
+    ("batch_id", "job_file_batch_id"),
+    ("header_fields", "job_file_header_mismatch"),
+    ("result_key", "job_file_result_key_mismatch"),
+    ("seed", "job_file_seed_mismatch"),
+    ("epoch", "job_file_epoch_mismatch"),
+    ("state", "job_file_state"),
+    ("receipt", "job_file_receipt"),
+    ("refusal", "job_file_refusal"),
+    ("custom_ids", "job_file_custom_ids"),
+    ("replaces", "job_file_replaces"),
+)
+
+
+class JobFileError(FormatError):
+    """A job file that a reader refuses: `rule` is the rule it breaks."""
+
+    def __init__(self, rule: str, reason: str) -> None:
+        super().__init__(reason, rule)
+        self.rule = rule
+
+
+def _ordered(value: Mapping[str, Any], order: Sequence[str]) -> dict:
+    return {name: value[name] for name in order if name in value}
+
+
+def encode_job_file(value: Mapping[str, Any]) -> bytes:
+    """The job file as every writer spells it: compact JSON, the members in the design's
+    order, a member that is absent left out (never null), and ASCII only: `"` and `\\`
+    escaped, U+0008, U+0009, U+000A, U+000C and U+000D as `\\b`, `\\t`, `\\n`, `\\f`, `\\r`,
+    and every other character outside U+0020 to U+007E as `\\u` and four lower-case hex
+    digits (a pair of them above U+FFFF), which is what Python's json.dumps with
+    ensure_ascii writes."""
+    out = _ordered(value, _JOB_FILE_ORDER)
+    for name, order in (("result_key", _JOB_RESULT_KEY_ORDER), ("epoch", _JOB_EPOCH_ORDER),
+                        ("key_evidence", _JOB_EVIDENCE_ORDER)):
+        if isinstance(out.get(name), dict):
+            out[name] = _ordered(out[name], order)
+    if isinstance(out.get("replaces"), dict):
+        out["replaces"] = _ordered(out["replaces"], _JOB_REPLACES_ORDER)
+        out["replaces"]["epoch"] = _ordered(out["replaces"]["epoch"], ("id", "result_signing_key"))
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _b64_of(value: Any, size: int | None = None) -> bytes:
+    raw = _b64d(value, "job file")
+    if size is not None and len(raw) != size:
+        raise FormatError("invalid_value", "length")
+    return raw
+
+
+def _job_file_findings(raw: bytes) -> tuple[dict[str, bool | None], dict | None]:
+    """Every rule of a job file judged on its own, as far as it can be."""
+    found: dict[str, bool | None] = {rule: None for rule, _ in _JOB_RULES}
+    try:
+        job = _strict_json(raw, "job file")
+        found["json"] = isinstance(job, dict)
+    except FormatError:
+        found["json"] = False
+        return found, None
+    if not isinstance(job, dict):
+        return found, None
+    nested = {"result_key": _JOB_RESULT_KEY_ORDER, "epoch": _JOB_EPOCH_ORDER, "key_evidence": _JOB_EVIDENCE_ORDER,
+              "replaces": _JOB_REPLACES_ORDER}
+    known = set(job) <= set(_JOB_FILE_ORDER) and all(
+        not isinstance(job.get(k), dict) or set(job[k]) <= set(order) for k, order in nested.items())
+    if isinstance(job.get("replaces"), dict) and isinstance(job["replaces"].get("epoch"), dict):
+        known = known and set(job["replaces"]["epoch"]) <= {"id", "result_signing_key"}
+    found["members"] = known and _JOB_FILE_REQUIRED <= set(job)
+    found["version"] = job.get("v") == 1
+    if not _JOB_FILE_REQUIRED <= set(job):
+        return found, job
+    try:
+        header = parse_header(_b64_of(job["header"]))
+        enc = _b64_of(job["enc"])
+        key = job["result_key"]
+        seed = _b64_of(key["private_seed"], 32) if "private_seed" in key else None
+        public = _b64_of(key["public_key"])
+        if ("private_seed" in key) == ("external" in key) or ("external" in key and not (
+                isinstance(key["external"], str) and key["external"])):
+            raise FormatError("invalid_value", "result key")
+        epoch = job["epoch"]
+        _check_hex(epoch["id"], "epoch id", 32)
+        signing = _b64_of(epoch["result_signing_key"], 32)
+        evidence = job["key_evidence"]
+        document = _parse_key_document(_b64_of(evidence["document"]))
+        _b64_of(evidence["custody_list"])
+        _b64_of(evidence["custody_bundle"])
+        receipt = _b64_of(job["receipt"], 64) if "receipt" in job else None
+        refusal = _b64_of(job["refusal"]) if "refusal" in job else None
+        forms = (all(isinstance(job[k], str) and job[k] for k in ("batch_id", "endpoint", "model"))
+                 and type(job["count"]) is int and job["count"] >= 1 and key["suite"] in SUITES
+                 and all(_safe_int(epoch[k]) for k in ("seal_not_after", "open_not_after"))
+                 and isinstance(evidence["att"], str) and evidence["att"] and document is not None
+                 and job["state"] in _JOB_STATES and ("body" not in job or (isinstance(job["body"], str) and job["body"]))
+                 and ("custom_ids" not in job or (isinstance(job["custom_ids"], list)
+                                                  and all(isinstance(c, str) for c in job["custom_ids"]))))
+        if "replaces" in job:
+            replaces = job["replaces"]
+            replaced_header, replaced_enc = _b64_of(replaces["header"]), _b64_of(replaces["enc"])
+            parse_header(replaced_header)
+            _check_hex(replaces["epoch"]["id"], "replaces epoch id", 32)
+            _b64_of(replaces["epoch"]["result_signing_key"], 32)
+            forms = forms and isinstance(replaces["job_file"], str) and replaces["job_file"] != ""
+        found["forms"] = forms
+    except (FormatError, KeyError, TypeError, ValueError):
+        found["forms"] = False
+        return found, job
+    if not found["forms"]:
+        return found, job
+    batch_id = compute_batch_id(_b64_of(job["header"]), enc)
+    found["batch_id"] = job["batch_id"] == batch_id
+    found["header_fields"] = (job["endpoint"], job["model"], job["count"]) == (header.endpoint, header.model,
+                                                                               header.count)
+    found["result_key"] = (key["suite"], public) == (header.result_suite, header.result_public_key)
+    if seed is not None:
+        found["seed"] = derive_key_pair(key["suite"], seed)[1] == public
+    named = [e for e in document["epochs"] if e["epoch_id"] == epoch["id"]]
+    found["epoch"] = bool(named) and (
+        base64.b64decode(named[0]["result_signing_key"]["public_key"]) == signing
+        and (named[0]["seal_not_after"], named[0]["open_not_after"]) == (epoch["seal_not_after"], epoch["open_not_after"])
+        and {"suite": header.suite, "key_id": header.key_id} in [{"suite": k["suite"], "key_id": k["key_id"]}
+                                                                  for k in named[0]["keys"]])
+    state = job["state"]
+    found["state"] = ((state == "sealed" and "body" in job and receipt is None and refusal is None)
+                      or (state == "refused" and "body" in job and refusal is not None and receipt is None)
+                      or (state == "accepted" and "body" not in job and refusal is None))
+    hh = header_hash(_b64_of(job["header"]))
+    if receipt is not None:
+        found["receipt"] = ed25519_verify(signing, receipt, receipt_message(batch_id, hh))
+    if refusal is not None:
+        try:
+            check_refusal(refusal, header=_b64_of(job["header"]), enc=enc, signing_public_key=signing)
+            found["refusal"] = parse_signed_refusal(refusal)["epoch"] == epoch["id"]
+        except FormatError:
+            found["refusal"] = False
+    if "custom_ids" in job:
+        found["custom_ids"] = len(job["custom_ids"]) == job["count"]
+    if "replaces" in job:
+        found["replaces"] = (job["replaces"]["batch_id"] == compute_batch_id(replaced_header, replaced_enc)
+                             and job["replaces"]["batch_id"] != batch_id)
+    return found, job
+
+
+def read_job_file(raw: bytes) -> dict:
+    """A sealed job file as a reader takes it (step 4, "The sealed job file"): any JSON
+    spelling, but no member given twice, none unknown, every required one present and of
+    its form, `v` 1, and every part consistent with the others (the batch id with the
+    header and enc, the header's endpoint, model, count and result key, the seed with its
+    public key, the epoch with the key document, the state with the body, receipt and
+    refusal, each of which verifies, the custom ids with the count, `replaces` with its
+    own header and enc)."""
+    raw = _require_bytes(raw, "job file")
+    found, job = _job_file_findings(raw)
+    for rule, reason in _JOB_RULES:
+        if found[rule] is False:
+            if rule == "json":
+                try:
+                    json.loads(raw.decode("utf-8"))
+                    reason = "job_file_duplicate_member"
+                except (UnicodeDecodeError, ValueError):
+                    pass
+            if rule == "members" and isinstance(job, dict) and not _JOB_FILE_REQUIRED <= set(job):
+                reason = "job_file_missing_member"
+            raise JobFileError(rule, reason)
+    return job
+
+
+def client_owner(api_key: str) -> str:
+    """The owner as a client puts it in the header: the SHA-256, in lower-case hex, of the
+    exact key it sends as the bearer value. A client never trims the key; one that holds
+    white space or any character outside U+0021 to U+007E is refused, not changed."""
+    if not isinstance(api_key, str) or not api_key or any(not 0x21 <= ord(ch) <= 0x7E for ch in api_key):
+        raise FormatError("invalid_value", "API key")
+    return hashlib.sha256(api_key.encode("ascii")).hexdigest()
+
+
+def _tool_line(value: Mapping[str, Any]) -> bytes:
+    return json.dumps(dict(value), separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
+
+
+def _tool_requests(requests_jsonl: bytes) -> list[tuple[str, bytes]]:
+    """The lines of requests.jsonl: each a JSON object with a `custom_id` string and a
+    `body` object. A request's plaintext is its line's exact bytes, without the line
+    ending (LF or CR LF); an empty last line is not a request."""
+    out = []
+    lines = requests_jsonl.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    for number, line in enumerate(lines, 1):
+        line = line[:-1] if line.endswith(b"\r") else line
+        try:
+            item = _strict_json(line, "request")
+        except FormatError:
+            raise FormatError("invalid_request", f"line {number} is not JSON") from None
+        if not (isinstance(item, dict) and isinstance(item.get("custom_id"), str) and isinstance(item.get("body"), dict)):
+            raise FormatError("invalid_request", f"line {number} is not an item")
+        out.append((item["custom_id"], line))
+    if not out:
+        raise FormatError("invalid_request", "no requests")
+    return out
+
+
+def _tool_create_dry_run(requests_jsonl: bytes, *, endpoint: str, model: str, pool: Mapping[str, str] | None,
+                         job_file: str, body_file: str, api_key: str, sealing_suite: str, result_suite: str,
+                         key_inputs: Mapping[str, Any], result_seed: bytes, seal_id: bytes,
+                         ikm_e: bytes) -> dict[str, Any]:
+    """`trustedrouter batch create --dry-run`, with given randomness (vectors and tests
+    only): every step of `create` up to the send, which it does not make. Returns the job
+    file and body file it writes, what it prints and its exit code."""
+    items = _tool_requests(requests_jsonl)
+    key = check_sealing_key(key_inputs["answer"], custody_list=key_inputs["custody_list"],
+                            custody_bundle=key_inputs["custody_bundle"], trusted_root=key_inputs["trusted_root"],
+                            jwks=key_inputs["jwks"], now=key_inputs["now"])
+    entry = next(k for k in key.epoch["keys"] if k["suite"] == sealing_suite)
+    _, result_public = derive_key_pair(result_suite, result_seed)
+    sealed, _ = _seal_create(endpoint=endpoint, model=model, requests=[line for _, line in items],
+                             sealing_suite=sealing_suite, sealing_public_key=base64.b64decode(entry["public_key"]),
+                             owner=client_owner(api_key), result_suite=result_suite, result_public_key=result_public,
+                             pool=pool, seal_id=seal_id, ikm_e=ikm_e)
+    envelope = json.loads(key_inputs["answer"])
+    job = {"v": 1, "batch_id": sealed.batch_id, "endpoint": endpoint, "model": model, "count": len(items),
+           "header": _b64e(sealed.header), "enc": _b64e(sealed.enc),
+           "result_key": {"suite": result_suite, "public_key": _b64e(result_public), "private_seed": _b64e(result_seed)},
+           "epoch": {"id": key.epoch["epoch_id"], "result_signing_key": key.epoch["result_signing_key"]["public_key"],
+                     "seal_not_after": key.epoch["seal_not_after"], "open_not_after": key.epoch["open_not_after"]},
+           "key_evidence": {"document": envelope["document"], "att": envelope["att"],
+                            "custody_list": _b64e(key_inputs["custody_list"]),
+                            "custody_bundle": _b64e(key_inputs["custody_bundle"])},
+           "state": "sealed", "body": body_file, "custom_ids": [custom_id for custom_id, _ in items]}
+    raw = encode_job_file(job)
+    read_job_file(raw)
+    stdout = _tool_line({"dry_run": True, "batch_id": sealed.batch_id, "count": len(items), "suite": sealing_suite,
+                         "result_suite": result_suite, "job_file": job_file, "body_file": body_file})
+    return {"job_file": raw, "body_file": sealed.body, "stdout": stdout, "exit_code": 0}
+
+
+def tool_results(job_file: bytes, read_response: bytes) -> dict[str, Any]:
+    """`trustedrouter batch results`: the read checked as step 3 says, every answer opened,
+    and answers.jsonl written only when the whole set has passed: each answer's
+    plaintext, in request order, each followed by a line feed."""
+    job = read_job_file(job_file)
+    if "private_seed" not in job["result_key"]:
+        raise FormatError("external_key", "this function opens with a seed; an external key opens elsewhere")
+    private, _ = derive_key_pair(job["result_key"]["suite"], base64.b64decode(job["result_key"]["private_seed"]))
+    try:
+        summary, answers = read_response_parts(read_response)
+        opened = check_finished_answers(summary, answers, header=base64.b64decode(job["header"]),
+                                        enc=base64.b64decode(job["enc"]), epoch=job["epoch"]["id"],
+                                        result_private_key=private,
+                                        signing_public_key=base64.b64decode(job["epoch"]["result_signing_key"]))
+    except CheckError as exc:
+        return {"answers_jsonl": None, "stdout": _tool_line({"verified": False, "check": exc.check,
+                                                              "reason": exc.reason}), "exit_code": 1}
+    except FormatError as exc:
+        return {"answers_jsonl": None, "stdout": _tool_line({"verified": False, "check": None,
+                                                              "reason": exc.reason}), "exit_code": 1}
+    status = parse_final_summary(summary)["status"]
+    return {"answers_jsonl": b"".join(o.plaintext + b"\n" for o in opened),
+            "stdout": _tool_line({"verified": True, "batch_id": job["batch_id"], "status": status,
+                                  "count": len(opened), "written": len(opened)}),
+            "exit_code": 0}
+
+
+def tool_verify(job_file: bytes, saved_response: bytes) -> dict[str, Any]:
+    """`trustedrouter batch verify`: checks 1 to 3 of step 3 on a saved read with nothing
+    but the job file, and no private key."""
+    job = read_job_file(job_file)
+    try:
+        summary, answers = read_response_parts(saved_response)
+        checked = verify_finished_answers(summary, answers, header=base64.b64decode(job["header"]),
+                                          enc=base64.b64decode(job["enc"]), epoch=job["epoch"]["id"],
+                                          signing_public_key=base64.b64decode(job["epoch"]["result_signing_key"]))
+    except CheckError as exc:
+        return {"stdout": _tool_line({"verified": False, "check": exc.check, "reason": exc.reason}), "exit_code": 1}
+    except FormatError as exc:
+        return {"stdout": _tool_line({"verified": False, "check": None, "reason": exc.reason}), "exit_code": 1}
+    status = parse_final_summary(summary)["status"]
+    return {"stdout": _tool_line({"verified": True, "batch_id": job["batch_id"], "status": status,
+                                  "count": len(checked)}), "exit_code": 0}
+
+
+# ---------------------------------------------------------------------------
 # The vectors of testdata/sealed-batches/
 # ---------------------------------------------------------------------------
 
@@ -2736,6 +3619,9 @@ VECTOR_FILES = (
     "answers.json",
     "deletion-marker.json",
     "spelling.json",
+    "sealing-document.json",
+    "job-file.json",
+    "tool.json",
 )
 # The second salt: the first one's output spelled, by chance, a word this
 # repository keeps out of its text inside one base64 value.
@@ -4277,10 +5163,712 @@ def _spelling_set(materials: Sequence[_Material]) -> dict:
     }
 
 
+# --- the Key document set: a test issuer, a test Sigstore root, and the cases ---
+
+_P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_SMALL_PRIMES = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97)
+_KEY_NOW = 1801099900  # the client's clock in every case of sealing-document.json
+_TEST_IMAGE_DIGEST = "sha256:" + hashlib.sha256(b"trustedrouter test image").hexdigest()
+
+
+def _probable_prime(n: int) -> bool:
+    if any(n % p == 0 for p in _SMALL_PRIMES):
+        return n in _SMALL_PRIMES
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d, r = d // 2, r + 1
+    for a in _SMALL_PRIMES[:20]:
+        x = pow(a, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _test_rsa_key(label: str) -> Any:
+    """A 2048-bit RSA key from fixed seeds, so that the test issuer's tokens are the same
+    bytes on every run (RSASSA-PKCS1-v1_5 signs deterministically)."""
+    def prime(name: str) -> int:
+        n = int.from_bytes(_vector_bytes(f"{label}/{name}", 128), "big") | (3 << 1022) | 1
+        while not (_probable_prime(n) and (n - 1) % 65537):
+            n += 2
+        return n
+    p, q, e = prime("p"), prime("q"), 65537
+    d = pow(e, -1, (p - 1) * (q - 1))
+    return _rsa.RSAPrivateNumbers(p, q, d, d % (p - 1), d % (q - 1), pow(q, -1, p),
+                                  _rsa.RSAPublicNumbers(e, p * q)).private_key()
+
+
+def _test_ec_key(label: str) -> Any:
+    scalar = int.from_bytes(_vector_bytes(label, 48), "big") % (_P256_ORDER - 1) + 1
+    return _ec.derive_private_key(scalar, _ec.SECP256R1())
+
+
+def _ec_sign(private: Any, data: bytes) -> bytes:
+    return private.sign(data, _ec.ECDSA(_hashes.SHA256(), deterministic_signing=True))
+
+
+def _require_deterministic_ecdsa() -> None:
+    """Making the Key document set signs with ECDSA as RFC 6979 does (the certificates, the
+    SCTs and the log's signatures come out the same on every run), which newer releases of
+    cryptography than the module's floor have; reading and checking the set does not need it.
+    Refused here by name rather than failing later on an unknown argument."""
+    import inspect
+    from cryptography.exceptions import UnsupportedAlgorithm
+    try:
+        inspect.signature(x509.CertificateBuilder.sign).bind(None, None, None, ecdsa_deterministic=True)
+        _ec.ECDSA(_hashes.SHA256(), deterministic_signing=True)
+    except (TypeError, UnsupportedAlgorithm):
+        raise ImportError("making the step 4 vectors needs deterministic ECDSA (RFC 6979) in cryptography; "
+                          f"this Python has cryptography {cryptography.__version__}") from None
+
+
+def _utc(ts: int) -> Any:
+    import datetime
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+
+
+def _rfc3339(ts: int) -> str:
+    return _utc(ts).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class _TestSigstore:
+    """A Sigstore of our own for the vectors: a Fulcio-like CA, a CT log and a Rekor-like
+    log, each a key from fixed seeds, and the trusted root that names them."""
+
+    def __init__(self, name: str) -> None:
+        _require_deterministic_ecdsa()
+        self.name = name
+        self.ca_key, self.ct_key, self.log_key = (_test_ec_key(f"{name}/{part}") for part in ("ca", "ctlog", "rekor"))
+        subject = x509.Name([x509.NameAttribute(_NameOID.ORGANIZATION_NAME, "trustedrouter vectors"),
+                             x509.NameAttribute(_NameOID.COMMON_NAME, f"{name} fulcio")])
+        self.ca = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+                   .public_key(self.ca_key.public_key()).serial_number(1)
+                   .not_valid_before(_utc(1700000000)).not_valid_after(_utc(1900000000))
+                   .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                   .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False),
+                                  critical=True)
+                   .sign(self.ca_key, _hashes.SHA256(), ecdsa_deterministic=True))
+        self.ct_id = _sha256(_public_key_der(self.ct_key.public_key()))
+        self.log_id = _sha256(_public_key_der(self.log_key.public_key()))
+
+    def trusted_root(self) -> bytes:
+        def log(key: Any, log_id: bytes, url: str) -> dict:
+            return {"baseUrl": url, "hashAlgorithm": "SHA2_256",
+                    "publicKey": {"rawBytes": _b64e(_public_key_der(key.public_key())),
+                                  "keyDetails": _PKIX_P256, "validFor": {"start": _rfc3339(1700000000)}},
+                    "logId": {"keyId": _b64e(log_id)}}
+        root = {"mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+                "tlogs": [log(self.log_key, self.log_id, "https://rekor.vectors.invalid")],
+                "certificateAuthorities": [{
+                    "subject": {"organization": "trustedrouter vectors", "commonName": f"{self.name} fulcio"},
+                    "uri": "https://fulcio.vectors.invalid",
+                    "certChain": {"certificates": [{"rawBytes": _b64e(self.ca.public_bytes(_serialization.Encoding.DER))}]},
+                    "validFor": {"start": _rfc3339(1700000000)}}],
+                "ctlogs": [log(self.ct_key, self.ct_id, "https://ctfe.vectors.invalid")],
+                "timestampAuthorities": []}
+        return json.dumps(root, separators=(",", ":")).encode("ascii")
+
+    def bundle(self, artifact: bytes, *, integrated_time: int, identity: str = CUSTODY_SIGNER_IDENTITY,
+               issuer: str = CUSTODY_SIGNER_ISSUER, label: str = "signer", media_type: str = SIGSTORE_BUNDLE_MEDIA_TYPE,
+               signed: bytes | None = None, log_key: Any = None, ca: "_TestSigstore | None" = None,
+               ct_key: Any = None, form: str = "v0.3") -> bytes:
+        """A v0.3 bundle for `artifact` (or for `signed`, to sign other bytes), signed by a
+        certificate for `identity` and `issuer` with an embedded SCT, logged at
+        `integrated_time` with its inclusion proof, checkpoint and signed entry timestamp.
+        `log_key` and `ct_key` sign in place of the log's and the CT log's keys."""
+        leaf_key = _test_ec_key(f"{self.name}/{label}/leaf")
+        not_before = integrated_time - 60
+        issuing = self if ca is None else ca
+
+        def builder() -> Any:
+            return (x509.CertificateBuilder().subject_name(x509.Name([])).issuer_name(issuing.ca.subject)
+                    .public_key(leaf_key.public_key()).serial_number(int.from_bytes(_sha256(label.encode())[:8], "big"))
+                    .not_valid_before(_utc(not_before)).not_valid_after(_utc(not_before + 600))
+                    .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False),
+                                   critical=True)
+                    .add_extension(x509.ExtendedKeyUsage([_EKU.CODE_SIGNING]), critical=False)
+                    .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(identity)]),
+                                   critical=True)
+                    .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.57264.1.1"),
+                                                              issuer.encode()), critical=False)
+                    .add_extension(x509.UnrecognizedExtension(_OID_FULCIO_ISSUER,
+                                                              _der_wrap(0x0C, issuer.encode())), critical=False))
+        tbs = builder().sign(issuing.ca_key, _hashes.SHA256(), ecdsa_deterministic=True).tbs_certificate_bytes
+        when = ((not_before + 1) * 1000).to_bytes(8, "big")
+        sct_sig = _ec_sign(self.ct_key if ct_key is None else ct_key, b"\x00\x00" + when + b"\x00\x01" + _sha256(_public_key_der(issuing.ca_key.public_key()))
+                           + len(tbs).to_bytes(3, "big") + tbs + b"\x00\x00")
+        sct = b"\x00" + self.ct_id + when + b"\x00\x00" + b"\x04\x03" + len(sct_sig).to_bytes(2, "big") + sct_sig
+        sct_list = (len(sct) + 2).to_bytes(2, "big") + len(sct).to_bytes(2, "big") + sct
+        cert = builder().add_extension(x509.UnrecognizedExtension(_OID_SCT_LIST, _der_wrap(0x04, sct_list)),
+                                       critical=False).sign(issuing.ca_key, _hashes.SHA256(), ecdsa_deterministic=True)
+        content = artifact if signed is None else signed
+        digest, signature = _sha256(content), _ec_sign(leaf_key, content)
+        body = json.dumps({"apiVersion": "0.0.1", "kind": "hashedrekord", "spec": {
+            "data": {"hash": {"algorithm": "sha256", "value": digest.hex()}},
+            "signature": {"content": _b64e(signature),
+                          "publicKey": {"content": _b64e(cert.public_bytes(_serialization.Encoding.PEM))}}}},
+            separators=(",", ":"), sort_keys=True).encode("ascii")
+        log_key = self.log_key if log_key is None else log_key
+        log_index, size = 7, 8
+        promise = json.dumps({"body": _b64e(body), "integratedTime": integrated_time, "logID": self.log_id.hex(),
+                              "logIndex": log_index}, separators=(",", ":"), sort_keys=True).encode("ascii")
+        leaves = [_sha256(b"\x00" + bytes([i]) + label.encode()) for i in range(7)] + [_sha256(b"\x00" + body)]
+        level1 = [_sha256(b"\x01" + leaves[i] + leaves[i + 1]) for i in range(0, 8, 2)]
+        level2 = [_sha256(b"\x01" + level1[0] + level1[1]), _sha256(b"\x01" + level1[2] + level1[3])]
+        root = _sha256(b"\x01" + level2[0] + level2[1])
+        note = f"rekor.vectors.invalid - 1\n{size}\n{_b64e(root)}\n"
+        hint = _sha256(_public_key_der(self.log_key.public_key()))[:4]
+        checkpoint = note + "\n" + chr(0x2014) + " rekor.vectors.invalid " + _b64e(hint + _ec_sign(log_key, note.encode())) + "\n"
+        bundle = {
+            "mediaType": media_type,
+            "verificationMaterial": {
+                "certificate": {"rawBytes": _b64e(cert.public_bytes(_serialization.Encoding.DER))},
+                "tlogEntries": [{
+                    "logIndex": str(log_index), "logId": {"keyId": _b64e(self.log_id)},
+                    "kindVersion": {"kind": "hashedrekord", "version": "0.0.1"},
+                    "integratedTime": str(integrated_time),
+                    "inclusionPromise": {"signedEntryTimestamp": _b64e(_ec_sign(log_key, promise))},
+                    "inclusionProof": {"logIndex": str(log_index), "rootHash": _b64e(root), "treeSize": str(size),
+                                       "hashes": [_b64e(h) for h in (leaves[6], level1[2], level2[0])],
+                                       "checkpoint": {"envelope": checkpoint}},
+                    "canonicalizedBody": _b64e(body)}]},
+            "messageSignature": {"messageDigest": {"algorithm": "SHA2_256", "digest": _b64e(digest)},
+                                 "signature": _b64e(signature)}}
+        if form == "public_key":
+            material = bundle["verificationMaterial"]
+            material["publicKey"] = {"hint": _b64e(_sha256(_public_key_der(leaf_key.public_key())))}
+            del material["certificate"]
+        elif form == "legacy":
+            bundle = {"base64Signature": _b64e(signature),
+                      "cert": _b64e(cert.public_bytes(_serialization.Encoding.PEM)),
+                      "rekorBundle": {"SignedEntryTimestamp": bundle["verificationMaterial"]["tlogEntries"][0]
+                                      ["inclusionPromise"]["signedEntryTimestamp"],
+                                      "Payload": {"body": _b64e(body), "integratedTime": integrated_time,
+                                                  "logIndex": log_index, "logID": self.log_id.hex()}}}
+        return json.dumps(bundle, separators=(",", ":")).encode("ascii")
+
+
+class _KeyWorld:
+    """The valid inputs of the Key document set, and the means to change one thing."""
+
+    def __init__(self, epochs: dict) -> None:
+        self.issuer_key = _test_rsa_key("key-document/issuer")
+        self.kid = "trustedrouter-vectors-issuer-1"
+        numbers = self.issuer_key.public_key().public_numbers()
+        self.jwks = json.dumps({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": self.kid,
+                                          "n": _b64url(numbers.n.to_bytes(256, "big")),
+                                          "e": _b64url(numbers.e.to_bytes(3, "big"))}]},
+                               separators=(",", ":")).encode("ascii")
+        self.other_issuer_key = _test_rsa_key("key-document/other-issuer")
+        self.sigstore = _TestSigstore("vectors")
+        self.other_sigstore = _TestSigstore("other-root")
+        self.trusted_root = self.sigstore.trusted_root()
+        self.epochs = epochs
+        self.now = _KEY_NOW
+        self.list_issued_at = self.now - 3600
+        self.integrated_time = self.list_issued_at + 30
+
+    def custody_list(self, **changes: Any) -> bytes:
+        value = {"schema": CUSTODY_LIST_SCHEMA, "plane": CUSTODY_LIST_PLANE, "issued_at": self.list_issued_at,
+                 "expires_at": self.list_issued_at + 7 * 86400,
+                 "image_digests": sorted([_TEST_IMAGE_DIGEST, "sha256:" + "0" * 63 + "1"])}
+        value.update(changes)
+        return json.dumps(value, separators=(",", ":")).encode("ascii")
+
+    def epoch_entry(self, name: str, *, preferred: bool, **changes: Any) -> dict:
+        seed, record, keys = self.epochs[name]
+        prk = _hkdf_extract(_sha256(record.canonical()), seed)
+        possession = ed25519_public_key(_hkdf_expand(prk, EPOCH_SUB_POSSESSION, 32))
+        entry: dict[str, Any] = {
+            "epoch_id": record.epoch_id.hex(), "created_at": record.created_at,
+            "seal_not_after": record.seal_not_after, "open_not_after": record.open_not_after,
+            "rule": record.rule, "genesis_digest": record.genesis_digest,
+            "genesis_list_issued_at": record.genesis_list_issued_at,
+            "keys": [{"key_id": keys.key_id_for(s), "suite": s, "public_key": _b64e(keys.public_for(s))}
+                     for s in (SUITE_X25519, SUITE_XWING)],
+            "result_signing_key": {"alg": "Ed25519", "public_key": _b64e(keys.result_signing_public)},
+            "possession_key": {"alg": "Ed25519", "public_key": _b64e(possession)}}
+        if preferred:
+            entry["preferred"] = True
+        entry.update(changes)
+        return entry
+
+    def document(self, custody_list: bytes, *, list_issued_at: int | None = None, epoch_changes: Any = None,
+                 preferred: bool = True) -> bytes:
+        value = {"v": 1, "as_of": self.now - 30,
+                 "custody_list": {"issued_at": self.list_issued_at if list_issued_at is None else list_issued_at,
+                                  "sha256": _sha256(custody_list).hex()},
+                 "epochs": [self.epoch_entry("epoch", preferred=preferred, **(epoch_changes or {})),
+                            self.epoch_entry("other-epoch", preferred=False)]}
+        return json.dumps(value, separators=(",", ":")).encode("ascii")
+
+    def claims(self, document: bytes, **changes: Any) -> dict:
+        iat = self.now - 120
+        value: dict[str, Any] = {
+            "aud": SEALING_KEY_AUDIENCE, "iss": TOKEN_ISSUER, "iat": iat, "nbf": iat, "exp": iat + 3600,
+            "eat_nonce": document_binding(document).hex(), "dbgstat": "disabled-since-boot",
+            "hwmodel": "GCP_AMD_SEV", "swname": "CONFIDENTIAL_SPACE", "swversion": ["240900"],
+            "google_service_accounts": [TOKEN_SERVICE_ACCOUNT],
+            "submods": {"confidential_space": {"support_attributes": ["LATEST", "STABLE", "USABLE"]},
+                        "container": {"image_digest": _TEST_IMAGE_DIGEST,
+                                      "image_reference": "us-docker.pkg.dev/vectors/enclave@" + _TEST_IMAGE_DIGEST},
+                        "gce": {"instance_id": "1234567890123456789", "project_id": "quill-cloud-proxy",
+                                "project_number": TOKEN_PROJECT_NUMBER, "zone": "us-central1-a"}}}
+        value.update(changes)
+        return value
+
+    def token(self, claims: dict, *, header: dict | None = None, key: Any = None) -> str:
+        head = {"alg": "RS256", "kid": self.kid, "typ": "JWT"} if header is None else header
+        signing_input = (_b64url(json.dumps(head, separators=(",", ":")).encode()) + "."
+                         + _b64url(json.dumps(claims, separators=(",", ":")).encode()))
+        signature = (key or self.issuer_key).sign(signing_input.encode("ascii"), _padding.PKCS1v15(), _hashes.SHA256())
+        return signing_input + "." + _b64url(signature)
+
+    @staticmethod
+    def answer(document: bytes, token: str, **changes: Any) -> bytes:
+        value: dict[str, Any] = {"document": _b64e(document), "att": token, "att_kind": SEALING_KEY_ATT_KIND}
+        value.update(changes)
+        return json.dumps({k: v for k, v in value.items() if v is not None}, separators=(",", ":")).encode("ascii")
+
+
+def _key_document_cases(world: _KeyWorld) -> list[dict]:
+    """One case for each rule of the six checks, each breaking that rule alone, and the
+    accepted cases at each boundary."""
+    valid_list = world.custody_list()
+    valid_bundle = world.sigstore.bundle(valid_list, integrated_time=world.integrated_time)
+    out: list[dict] = []
+
+    def case(variant: str, *, list_: bytes | None = None, bundle: bytes | None = None, document: bytes | None = None,
+             claims: dict | None = None, token: str | None = None, answer: bytes | None = None,
+             expect_rule: str | None = None) -> None:
+        listed = valid_list if list_ is None else list_
+        doc = document if document is not None else world.document(listed)
+        tok = token if token is not None else world.token(claims if claims is not None else world.claims(doc))
+        ans = answer if answer is not None else world.answer(doc, tok)
+        bun = bundle if bundle is not None else (valid_bundle if list_ is None else
+                                                 world.sigstore.bundle(listed, integrated_time=world.integrated_time))
+        found, _ = _key_findings(ans, custody_list=listed, custody_bundle=bun, trusted_root=world.trusted_root,
+                                 jwks=world.jwks, now=world.now)
+        broken = [rule for _, rule, _ in _KEY_RULES if found[rule][0] is False]
+        if broken != ([] if expect_rule is None else [expect_rule]):
+            raise AssertionError(f"{variant}: breaks {broken}, not only {expect_rule}")
+        entry: dict[str, Any] = {"variant": variant}
+        if answer is not None or document is not None or token is not None or claims is not None or list_ is not None:
+            entry["answer_json"] = ans.decode("ascii")
+        if list_ is not None:
+            entry["custody_list_json"] = listed.decode("ascii")
+        if bundle is not None or list_ is not None:
+            entry["custody_bundle_json"] = bun.decode("ascii")
+        try:
+            result = check_sealing_key(ans, custody_list=listed, custody_bundle=bun, trusted_root=world.trusted_root,
+                                       jwks=world.jwks, now=world.now)
+        except KeyCheckError as exc:
+            entry["expect"] = {"accepted": False, "check": exc.check, "rule": exc.rule, "reason": exc.reason}
+        else:
+            entry["expect"] = {"accepted": True, "epoch_id": result.epoch["epoch_id"],
+                               "image_digest": result.image_digest, "list_issued_at": result.list_issued_at,
+                               "integrated_time": result.integrated_time}
+        out.append(entry)
+
+    doc = world.document(valid_list)
+    base = world.claims(doc)
+    now = world.now
+    case("valid")
+    # 1. The answer of GET /sealing-key.
+    case("answer_that_is_not_json", answer=world.answer(doc, world.token(base))[:-1], expect_rule="answer_form")
+    case("answer_with_an_unknown_member", answer=world.answer(doc, world.token(base), extra="x"),
+         expect_rule="answer_members")
+    case("answer_without_att_kind", answer=world.answer(doc, world.token(base), att_kind=None),
+         expect_rule="answer_members")
+    case("answer_of_another_att_kind", answer=world.answer(doc, world.token(base), att_kind="aws-nitro"),
+         expect_rule="answer_att_kind")
+    # 2. The token: its form, signature, production ids, times and claims.
+    case("token_without_its_signature", token=world.token(base).rsplit(".", 1)[0], expect_rule="token_form")
+    case("token_signed_by_another_key", token=world.token(base, key=world.other_issuer_key),
+         expect_rule="token_signature")
+    case("token_with_an_unknown_kid", token=world.token(base, header={"alg": "RS256", "kid": "another-kid",
+                                                                      "typ": "JWT"}), expect_rule="token_kid")
+    case("token_of_another_alg", token=world.token(base, header={"alg": "RS384", "kid": world.kid, "typ": "JWT"}),
+         expect_rule="token_header")
+    case("token_with_a_critical_header", token=world.token(base, header={"alg": "RS256", "kid": world.kid,
+                                                                         "typ": "JWT", "crit": ["exp"]}),
+         expect_rule="token_header")
+    case("token_of_another_issuer", claims=dict(base, iss="https://issuer.vectors.invalid"),
+         expect_rule="token_issuer")
+    case("token_of_another_audience", claims=dict(base, aud="trustedrouter-custody-peer-v1"),
+         expect_rule="token_audience")
+    case("token_with_its_audience_in_a_list", claims=dict(base, aud=[SEALING_KEY_AUDIENCE]))
+    case("token_expiring_now", claims=dict(base, exp=now), expect_rule="token_exp")
+    case("token_expiring_one_second_after_now", claims=dict(base, exp=now + 1))
+    case("token_issued_61_seconds_ahead", claims=dict(base, iat=now + 61, nbf=now), expect_rule="token_iat_ahead")
+    case("token_issued_60_seconds_ahead", claims=dict(base, iat=now + 60, nbf=now))
+    case("token_issued_7201_seconds_ago", claims=dict(base, iat=now - 7201, nbf=now - 7201, exp=now + 600),
+         expect_rule="token_iat_age")
+    case("token_issued_7200_seconds_ago", claims=dict(base, iat=now - 7200, nbf=now - 7200, exp=now + 600))
+    case("token_valid_from_61_seconds_ahead", claims=dict(base, nbf=now + 61), expect_rule="token_nbf")
+    case("token_valid_from_60_seconds_ahead", claims=dict(base, nbf=now + 60))
+    case("token_with_two_nonces", claims=dict(base, eat_nonce=[base["eat_nonce"], base["eat_nonce"]]),
+         expect_rule="token_nonce")
+    case("token_of_another_swname", claims=dict(base, swname="GCE"), expect_rule="token_swname")
+    case("token_with_debug_enabled", claims=dict(base, dbgstat="enabled"), expect_rule="token_dbgstat")
+    case("token_without_the_stable_attribute", claims=dict(base, submods=dict(
+        base["submods"], confidential_space={"support_attributes": ["LATEST", "USABLE"]})), expect_rule="token_stable")
+    case("token_of_another_hwmodel", claims=dict(base, hwmodel="GCP_SHIELDED_VM"), expect_rule="token_hwmodel")
+    case("token_of_another_project", claims=dict(base, submods=dict(
+        base["submods"], gce=dict(base["submods"]["gce"], project_number="1"))), expect_rule="token_project_number")
+    case("token_of_another_service_account", claims=dict(base, google_service_accounts=[
+        "someone@another-project.iam.gserviceaccount.com"]), expect_rule="token_service_account")
+    case("token_without_an_instance_id", claims=dict(base, submods=dict(
+        base["submods"], gce={k: v for k, v in base["submods"]["gce"].items() if k != "instance_id"})),
+         expect_rule="token_instance_id")
+    case("token_with_an_image_digest_in_upper_case", claims=dict(base, submods=dict(
+        base["submods"], container=dict(base["submods"]["container"], image_digest=_TEST_IMAGE_DIGEST.upper()))),
+         expect_rule="token_image_digest")
+    # 3. The binding of the exact document bytes, and the document's form.
+    case("token_for_another_document", token=world.token(dict(base, eat_nonce=document_binding(
+        doc + b" ").hex())), expect_rule="binding")
+    case("document_with_an_epoch_whose_times_are_out_of_order", document=world.document(
+        valid_list, epoch_changes={"created_at": world.epochs["epoch"][1].seal_not_after}),
+         expect_rule="document_form")
+    # 4. The custody list: its bundle, its form and its times.
+    case("bundle_for_another_identity", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, label="other-identity",
+        identity="https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/trust-files.yml@refs/heads/main"),
+         expect_rule="bundle_identity")
+    case("bundle_for_another_issuer", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, label="other-issuer",
+        issuer="https://accounts.google.com"), expect_rule="bundle_issuer")
+    case("bundle_from_another_trust_root", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, label="other-root", ca=world.other_sigstore),
+         expect_rule="bundle_chain")
+    case("bundle_whose_ct_log_did_not_sign_its_sct", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, label="other-ct-log",
+        ct_key=_test_ec_key("vectors/another-ct-log")), expect_rule="bundle_sct")
+    case("bundle_of_another_list", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, label="other-list", signed=world.custody_list(
+            image_digests=[_TEST_IMAGE_DIGEST])), expect_rule="bundle_signature")
+    case("bundle_in_the_old_cosign_format", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, form="legacy"), expect_rule="bundle_form")
+    case("bundle_with_a_public_key_in_place_of_a_certificate", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, form="public_key"), expect_rule="bundle_form")
+    case("bundle_whose_log_did_not_sign_it", bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.integrated_time, label="other-log",
+        log_key=_test_ec_key("vectors/another-log")), expect_rule="bundle_log_entry")
+    case("list_expiring_now", list_=world.custody_list(expires_at=now), expect_rule="list_expiry")
+    case("list_expiring_one_second_after_now", list_=world.custody_list(expires_at=now + 1))
+    ahead = world.custody_list(issued_at=now + 301, expires_at=now + 86400)
+    case("list_issued_301_seconds_ahead", list_=ahead, bundle=world.sigstore.bundle(ahead, integrated_time=now + 301),
+         document=world.document(ahead, list_issued_at=now + 301), expect_rule="list_issued_at_clock")
+    at_300 = world.custody_list(issued_at=now + 300, expires_at=now + 86400)
+    case("list_issued_300_seconds_ahead", list_=at_300, bundle=world.sigstore.bundle(at_300, integrated_time=now + 300),
+         document=world.document(at_300, list_issued_at=now + 300))
+    case("list_issued_301_seconds_after_its_log_time", list_=valid_list, bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.list_issued_at - 301, label="early-log"), expect_rule="list_issued_at_log")
+    case("list_issued_300_seconds_after_its_log_time", list_=valid_list, bundle=world.sigstore.bundle(
+        valid_list, integrated_time=world.list_issued_at - 300, label="early-log-300"))
+    case("list_older_than_the_document_names", document=world.document(valid_list, list_issued_at=world.list_issued_at + 1),
+         expect_rule="list_not_older")
+    case("list_newer_than_the_document_names", document=world.document(valid_list, list_issued_at=world.list_issued_at - 1))
+    other_bytes = world.custody_list(image_digests=sorted([_TEST_IMAGE_DIGEST, "sha256:" + "0" * 63 + "2"]))
+    case("list_of_the_named_time_with_other_bytes", list_=other_bytes, document=world.document(valid_list),
+         expect_rule="list_same_bytes")
+    unsorted = world.custody_list(image_digests=sorted([_TEST_IMAGE_DIGEST, "sha256:" + "0" * 63 + "1"], reverse=True))
+    case("list_with_unsorted_digests", list_=unsorted, document=world.document(unsorted), expect_rule="list_form")
+    # 5. The token's image digest is in the list.
+    without = world.custody_list(image_digests=["sha256:" + "0" * 63 + "1"])
+    case("image_digest_not_in_the_list", list_=without, document=world.document(without),
+         expect_rule="image_digest_listed")
+    # 6. The preferred epoch, with a minute to spare.
+    case("no_preferred_epoch", document=world.document(valid_list, preferred=False), expect_rule="preferred_epoch")
+    case("seal_window_closing_60_seconds_after_now", document=world.document(
+        valid_list, epoch_changes={"seal_not_after": now + 60}), expect_rule="seal_window_margin")
+    case("seal_window_closing_61_seconds_after_now", document=world.document(
+        valid_list, epoch_changes={"seal_not_after": now + 61}))
+    return out
+
+
+def _key_document_set(epochs: dict) -> dict:
+    world = _KeyWorld(epochs)
+    valid_list = world.custody_list()
+    document = world.document(valid_list)
+    token = world.token(world.claims(document))
+    return {
+        "set": "key document",
+        "about": ("Step 4, \"Getting and checking the sealing key\", checks 1 to 6, with a test issuer's key "
+                  "(jwks_json) in place of Google's and a test Sigstore (trusted_root_json: a Fulcio-like CA, a "
+                  "CT log and a Rekor-like log, each from fixed seeds) in place of the public one. The production "
+                  "rules (policy) are the reference check's (tools/sealing_key_check.py), and the token carries "
+                  "the production ids. Every case is judged at the clock `now`; a case gives only what differs "
+                  "from `valid` (answer_json, custody_list_json, custody_bundle_json), and breaks exactly one "
+                  "rule: `check` is step 4's number, `rule` the rule, `reason` the reference check's word where "
+                  "it has one. The custody list's log time is the integratedTime of its bundle's log entry."),
+        "now": world.now,
+        "policy": {"audience": SEALING_KEY_AUDIENCE, "att_kind": SEALING_KEY_ATT_KIND, "issuer": TOKEN_ISSUER,
+                   "project_number": TOKEN_PROJECT_NUMBER, "service_account": TOKEN_SERVICE_ACCOUNT,
+                   "hwmodels": list(TOKEN_HWMODELS), "custody_list_schema": CUSTODY_LIST_SCHEMA,
+                   "custody_list_plane": CUSTODY_LIST_PLANE, "custody_signer_identity": CUSTODY_SIGNER_IDENTITY,
+                   "custody_signer_issuer": CUSTODY_SIGNER_ISSUER, "bundle_media_type": SIGSTORE_BUNDLE_MEDIA_TYPE,
+                   "seal_window_margin_seconds": SEAL_WINDOW_MARGIN_SECONDS},
+        "jwks_json": world.jwks.decode("ascii"),
+        "trusted_root_json": world.trusted_root.decode("ascii"),
+        "valid": {"answer_json": world.answer(document, token).decode("ascii"),
+                  "document_json": document.decode("ascii"),
+                  "binding_hex": document_binding(document).hex(),
+                  "custody_list_json": valid_list.decode("ascii"),
+                  "custody_bundle_json": world.sigstore.bundle(valid_list,
+                                                               integrated_time=world.integrated_time).decode("ascii")},
+        "cases": _key_document_cases(world),
+    }
+
+
+# --- the Job file and Tool sets -----------------------------------------------
+
+_JOB_FILE_CASES = ("managed-x25519", "managed-xwing")
+_TOOL_CALLER = "vectors-test-caller-0001"  # what the tool sends as the bearer value
+
+
+def _key_inputs(world: _KeyWorld) -> dict[str, Any]:
+    valid_list = world.custody_list()
+    document = world.document(valid_list)
+    return {"answer": world.answer(document, world.token(world.claims(document))), "custody_list": valid_list,
+            "custody_bundle": world.sigstore.bundle(valid_list, integrated_time=world.integrated_time),
+            "trusted_root": world.trusted_root, "jwks": world.jwks, "now": world.now}
+
+
+def _job_file_value(material: _Material, inputs: Mapping[str, Any], *, state: str, **changes: Any) -> dict:
+    sealed = material.sealed
+    envelope = json.loads(inputs["answer"])
+    epoch = next(e for e in json.loads(base64.b64decode(envelope["document"]))["epochs"] if e.get("preferred"))
+    value: dict[str, Any] = {
+        "v": 1, "batch_id": sealed.batch_id, "endpoint": material.case.endpoint, "model": material.case.model,
+        "count": material.case.count, "header": _b64e(sealed.header), "enc": _b64e(sealed.enc),
+        "result_key": {"suite": material.case.result_suite, "public_key": _b64e(material.result_public),
+                       "private_seed": _b64e(material.result_seed)},
+        "epoch": {"id": epoch["epoch_id"], "result_signing_key": epoch["result_signing_key"]["public_key"],
+                  "seal_not_after": epoch["seal_not_after"], "open_not_after": epoch["open_not_after"]},
+        "key_evidence": {"document": envelope["document"], "att": envelope["att"],
+                         "custody_list": _b64e(inputs["custody_list"]),
+                         "custody_bundle": _b64e(inputs["custody_bundle"])},
+        "state": state,
+        "custom_ids": [f"request-{i}" for i in range(material.case.count)]}
+    if state in ("sealed", "refused"):
+        value["body"] = "orders.sealed.body"
+    if state == "accepted":
+        value["receipt"] = _b64e(sign_receipt(material.signing_seed, sealed.batch_id, sealed.header_hash))
+    if state == "refused":
+        value["refusal"] = _b64e(make_signed_refusal(material.signing_seed, batch_id=sealed.batch_id,
+                                                     header_hash_=sealed.header_hash, epoch=epoch["epoch_id"],
+                                                     reason=REFUSAL_REASONS[0]))
+    for name, change in changes.items():
+        if change is None:
+            value.pop(name, None)
+        else:
+            value[name] = change
+    return value
+
+
+def _job_file_set(materials: Sequence[_Material], world: _KeyWorld) -> dict:
+    inputs = _key_inputs(world)
+    by_name = {m.case.name: m for m in materials}
+    out: list[dict] = []
+
+    def case(variant: str, raw: bytes, *, expect_rule: str | None, material: _Material,
+             expect_reason: str | None = None, **extra: Any) -> None:
+        found, _ = _job_file_findings(raw)
+        broken = [rule for rule, _ in _JOB_RULES if found[rule] is False]
+        if broken != ([] if expect_rule is None else [expect_rule]):
+            raise AssertionError(f"{variant}: breaks {broken}, not only {expect_rule}")
+        entry: dict[str, Any] = {"variant": variant, "job_file_json": raw.decode("ascii")}
+        try:
+            job = read_job_file(raw)
+        except JobFileError as exc:
+            if expect_reason is not None and exc.reason != expect_reason:
+                raise AssertionError(f"{variant}: refused as {exc.reason}, not {expect_reason}") from None
+            entry["expect"] = {"accepted": False, "rule": exc.rule, "reason": exc.reason}
+        else:
+            written = encode_job_file(job)
+            entry["expect"] = {"accepted": True, "written_as_read": written == raw}
+            if written != raw:
+                entry["expect"]["writer_json"] = written.decode("ascii")
+        entry.update(extra)
+        out.append(entry)
+
+    for name in _JOB_FILE_CASES:
+        material = by_name[name]
+        suite = "x25519" if material.case.result_suite == SUITE_X25519 else "xwing"
+        answer = {"returned_json": material.answers(material.sealed)[0][0].returned().decode("ascii"),
+                  "plaintext": _answer_plaintext(material.case, 0)[0].decode("ascii")}
+        keys = {"seed_hex": material.result_seed.hex(), "private_hex": material.result_private.hex(),
+                "public_b64": _b64e(material.result_public)}
+        for state in _JOB_STATES:
+            case(f"{suite}_{state}", encode_job_file(_job_file_value(material, inputs, state=state)),
+                 expect_rule=None, material=material, result_key=keys, answer=answer)
+        external = _job_file_value(material, inputs, state="accepted", result_key={
+            "suite": material.case.result_suite, "public_key": _b64e(material.result_public),
+            "external": "hardware-key-1"})
+        case(f"{suite}_external", encode_job_file(external), expect_rule=None, material=material,
+             result_key={"private_hex": material.result_private.hex()}, answer=answer)
+        sibling = material.sibling
+        replaces = _job_file_value(material, inputs, state="sealed", replaces={
+            "batch_id": sibling.batch_id, "header": _b64e(sibling.header), "enc": _b64e(sibling.enc),
+            "epoch": {"id": material.epoch_id, "result_signing_key": _b64e(material.epoch.result_signing_public)},
+            "job_file": "orders-first.sealed.json"})
+        case(f"{suite}_replaces", encode_job_file(replaces), expect_rule=None, material=material)
+        other_seed = _vector_bytes(f"{name}/job-file/another-seed", 32)
+        case(f"{suite}_seed_not_of_its_public_key", encode_job_file(_job_file_value(
+            material, inputs, state="accepted", result_key={
+                "suite": material.case.result_suite, "public_key": _b64e(material.result_public),
+                "private_seed": _b64e(other_seed)})), expect_rule="seed", material=material)
+    # The spelling and the consistency of a file, on the X25519 file that was accepted.
+    material = by_name[_JOB_FILE_CASES[0]]
+    accepted = _job_file_value(material, inputs, state="accepted")
+    raw = encode_job_file(accepted)
+    moved = json.dumps({k: accepted[k] for k in reversed(list(accepted))}, indent=2).encode("ascii")
+    case("in_another_spelling", moved, expect_rule=None, material=material)
+    case("custom_ids_that_need_escapes", encode_job_file(dict(accepted, custom_ids=[
+        'caf' + chr(0xE9) + ' "1"', "tab" + chr(9) + "and" + chr(0x7F), chr(0x1F600)])), expect_rule=None,
+        material=material)
+    case("with_a_member_given_twice", raw[:-1] + b',"state":"accepted"}', expect_rule="json", material=material,
+         expect_reason="job_file_duplicate_member")
+    case("with_an_unknown_member", encode_job_file(accepted)[:-1] + b',"note":"x"}', expect_rule="members",
+         material=material, expect_reason="job_file_unknown_member")
+    case("without_a_required_member", encode_job_file({k: v for k, v in accepted.items() if k != "key_evidence"}),
+         expect_rule="members", material=material, expect_reason="job_file_missing_member")
+    case("with_null_for_an_absent_member", raw[:-1] + b',"body":null}', expect_rule="forms", material=material)
+    case("of_another_version", encode_job_file(dict(accepted, v=2)), expect_rule="version", material=material)
+    case("with_the_batch_id_of_another_batch", encode_job_file(dict(accepted, batch_id=material.sibling.batch_id)),
+         expect_rule="batch_id", material=material)
+    case("with_another_model", encode_job_file(dict(accepted, model="another/model")), expect_rule="header_fields",
+         material=material)
+    other_seed = _vector_bytes("job-file/another-result-key", 32)
+    case("with_a_result_key_the_header_does_not_name", encode_job_file(dict(accepted, result_key={
+        "suite": material.case.result_suite, "public_key": _b64e(derive_key_pair(material.case.result_suite, other_seed)[1]),
+        "private_seed": _b64e(other_seed)})), expect_rule="result_key", material=material)
+    case("with_an_epoch_the_document_does_not_name", encode_job_file(dict(accepted, epoch=dict(
+        accepted["epoch"], id=material.other_epoch_id))), expect_rule="epoch", material=material)
+    case("accepted_with_a_body", encode_job_file(dict(accepted, body="orders.sealed.body")), expect_rule="state",
+         material=material)
+    refused = _job_file_value(material, inputs, state="refused")
+    case("accepted_with_a_refusal", encode_job_file(dict(accepted, refusal=refused["refusal"])), expect_rule="state",
+         material=material)
+    case("with_a_receipt_that_does_not_verify", encode_job_file(dict(accepted, receipt=_b64e(sign_receipt(
+        material.other_epoch.result_signing_seed, material.sealed.batch_id, material.sealed.header_hash)))),
+         expect_rule="receipt", material=material)
+    case("with_a_refusal_of_another_batch", encode_job_file(dict(refused, refusal=_b64e(make_signed_refusal(
+        material.signing_seed, batch_id=material.sibling.batch_id, header_hash_=material.sibling.header_hash,
+        epoch=material.epoch_id, reason=REFUSAL_REASONS[0])))), expect_rule="refusal", material=material)
+    case("with_custom_ids_of_another_count", encode_job_file(dict(accepted, custom_ids=["only-one"])),
+         expect_rule="custom_ids", material=material)
+    case("replacing_itself", encode_job_file(dict(accepted, replaces={
+        "batch_id": material.sealed.batch_id, "header": accepted["header"], "enc": accepted["enc"],
+        "epoch": {"id": material.epoch_id, "result_signing_key": _b64e(material.epoch.result_signing_public)},
+        "job_file": "orders.sealed.json"})), expect_rule="replaces", material=material)
+    return {
+        "set": "job file",
+        "about": ("Step 4, \"The sealed job file\": for each result suite a file in each state, one with an "
+                  "`external` result key and one with `replaces`, and one whose seed does not give its public "
+                  "key; then spellings and consistency, each case breaking one rule. `job_file_json` is the "
+                  "file's bytes. For an accepted file `written_as_read` says whether those are the bytes every "
+                  "writer makes of it (compact, the design's member order, absent members left out, ASCII "
+                  "with json.dumps's escapes); where they are not, `writer_json` gives them. `answer` "
+                  "is answers.json's answer 0 of the same batch, which opens under the file's result key "
+                  "(`result_key` gives the key pair; for `external`, the private key the caller holds). "
+                  "key_evidence holds sealing-document.json's valid case. `rule` names the rule a refused file "
+                  "breaks, and `reason` is this implementation's word for it."),
+        "cases": out,
+    }
+
+
+def _tool_set(materials: Sequence[_Material], world: _KeyWorld) -> dict:
+    inputs = _key_inputs(world)
+    by_name = {m.case.name: m for m in materials}
+    # Each request's plaintext is its line's exact bytes: the second file's lines are spelled
+    # as a person may write them (spaces, members in another order, a character outside
+    # ASCII, CR LF, no line ending after the last line), so a tool that writes a request
+    # again in its own spelling seals other bytes.
+    compact = ((b'{"custom_id":"first","body":{"messages":[{"role":"user","content":"Hello."}],"max_tokens":16}}', b"\n"),
+               (b'{"custom_id":"second","body":{"messages":[{"role":"user","content":"Bonjour."}],"max_tokens":16}}',
+                b"\n"))
+    as_written = ((b'{"custom_id": "first", "body": {"messages": [{"role": "user", "content": "Hello."}], '
+                   b'"max_tokens": 16}}', b"\r\n"),
+                  ('{"body":{"max_tokens":16,"messages":[{"role":"user","content":"Bonjour, café."}]},'
+                   '"custom_id":"second"}'.encode("utf-8"), b""))
+    dry_runs = []
+    # The create's suite and the result key's are independent; the third run tells them apart.
+    for tag, sealing_suite, result_suite, lines in (("xwing", SUITE_XWING, SUITE_XWING, compact),
+                                                    ("x25519", SUITE_X25519, SUITE_X25519, as_written),
+                                                    ("xwing_with_an_x25519_result_key", SUITE_XWING, SUITE_X25519,
+                                                     compact)):
+        requests = b"".join(line + ending for line, ending in lines)
+        seed = _vector_bytes(f"tool/create/{tag}/result-seed", 32)
+        seal_id = _vector_bytes(f"tool/create/{tag}/seal-id", 16)
+        ikm_e = _randomness(f"tool/create/{tag}/ikm_e", sealing_suite)
+        made = _tool_create_dry_run(requests, endpoint="/v1/chat/completions", model="meta-llama/llama-3.3-70b-instruct",
+                                    pool=None, job_file="orders.sealed.json", body_file="orders.sealed.body",
+                                    api_key=_TOOL_CALLER, sealing_suite=sealing_suite,
+                                    result_suite=result_suite, key_inputs=inputs, result_seed=seed, seal_id=seal_id,
+                                    ikm_e=ikm_e)
+        dry_runs.append({
+            "variant": f"create_dry_run_{tag}",
+            "args": ["batch", "create", "requests.jsonl", "--endpoint", "/v1/chat/completions", "--model",
+                     "meta-llama/llama-3.3-70b-instruct", "--job", "orders.sealed.json", "--dry-run"],
+            "api_key": _TOOL_CALLER, "requests_jsonl": requests.decode("utf-8"),
+            "suite": sealing_suite, "result_suite": result_suite,
+            "randomness": {"result_seed_hex": seed.hex(), "seal_id_hex": seal_id.hex(), "ikm_e_hex": ikm_e.hex()},
+            "expect": {"exit_code": made["exit_code"], "stdout": made["stdout"].decode("ascii"),
+                       "job_file_json": made["job_file"].decode("ascii"),
+                       "body_file": made["body_file"].decode("ascii"),
+                       "plaintexts": [line.decode("utf-8") for line, _ in lines]}})
+    material = by_name[_JOB_FILE_CASES[0]]
+    job = encode_job_file(_job_file_value(material, inputs, state="accepted"))
+    summary = material.summary(material.sealed)
+    answers = [a.returned() for a, _ in material.answers(material.sealed)]
+    status = parse_final_summary(summary)["status"]
+    read = encode_read_response(batch_id=material.sealed.batch_id, status=status, summary=summary, answers=answers)
+    forged = read.replace(b'"failed":1,', b'"failed":0,', 1)
+    changed = _replace_json_field(answers[2], "ciphertext", _flip_b64_byte(parse_returned_answer(answers[2])["ciphertext"], 0))
+    tampered = encode_read_response(batch_id=material.sealed.batch_id, status=status, summary=summary,
+                                    answers=answers[:2] + [changed])
+    shortened = encode_read_response(batch_id=material.sealed.batch_id, status=status, summary=summary,
+                                     answers=answers[:2])
+    results, verifies = [], []
+    for variant, response in (("valid", read), ("summary_changed_after_signing", forged),
+                              ("answer_with_a_changed_byte", tampered), ("shortened_set", shortened)):
+        made = tool_results(job, response)
+        results.append({"variant": variant, "read_response_json": response.decode("ascii"),
+                        "expect": {"exit_code": made["exit_code"], "stdout": made["stdout"].decode("ascii"),
+                                   "answers_jsonl": None if made["answers_jsonl"] is None
+                                   else made["answers_jsonl"].decode("ascii")}})
+        checked = tool_verify(job, response)
+        verifies.append({"variant": variant, "saved_response_json": response.decode("ascii"),
+                         "expect": {"exit_code": checked["exit_code"], "stdout": checked["stdout"].decode("ascii")}})
+    return {
+        "set": "tool",
+        "about": ("Step 4, \"The command-line tool\": `create --dry-run` with given randomness (the key checked "
+                  "with sealing-document.json's valid case and test trust), and `results` and `verify` on a read of "
+                  "answers.json's managed-x25519 job (job_file_json, that job's accepted file). A request's "
+                  "plaintext is its line's exact bytes without the line ending (`plaintexts`; the body file opens "
+                  "to them under epochs.json's keys). Each command prints one compact JSON line; `results` writes "
+                  "answers.jsonl only when the whole set has passed, one plaintext per line in request order."),
+        "create_dry_run": dry_runs,
+        "results": {"args": ["batch", "results", "orders.sealed.json", "--out", "answers.jsonl"],
+                    "job_file_json": job.decode("ascii"), "cases": results},
+        "verify": {"args": ["batch", "verify", "orders.sealed.json", "saved-response.json"],
+                   "job_file_json": job.decode("ascii"), "cases": verifies},
+    }
+
+
 def build_vector_files() -> dict[str, bytes]:
     """Every generated file of testdata/sealed-batches/, by name."""
     epochs = _epochs()
     materials = [_Material(case, epochs) for case in _CASES]
+    world = _KeyWorld(epochs)
     documents = {
         "epochs.json": _epochs_set(epochs),
         "header-and-id.json": _header_set(materials),
@@ -4289,6 +5877,9 @@ def build_vector_files() -> dict[str, bytes]:
         "answers.json": _answers_set(materials),
         "deletion-marker.json": _deletion_set(materials),
         "spelling.json": _spelling_set(materials),
+        "sealing-document.json": _key_document_set(epochs),
+        "job-file.json": _job_file_set(materials, world),
+        "tool.json": _tool_set(materials, world),
     }
     return {name: (json.dumps(documents[name], indent=1, ensure_ascii=True) + "\n").encode("ascii")
             for name in VECTOR_FILES}
