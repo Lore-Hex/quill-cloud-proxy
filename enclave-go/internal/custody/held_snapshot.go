@@ -4,7 +4,10 @@ package custody
 // made by custody. It contains no key material.
 type EpochHeld struct {
 	Record EpochRecord
-	// Advertised is the stored latch, including after the seal window ends.
+	// Advertised says that the instance offers the epoch for sealing now:
+	// custody has already decided to advertise it (the latch is read, never
+	// evaluated) and the epoch is inside its seal window, as advertisedLocked
+	// reports it.
 	Advertised bool
 	// Preferred marks the newest advertised epoch still inside its seal
 	// window, with ties resolved by the lowest id, as in publicAt.
@@ -22,8 +25,8 @@ func (k *Keyring) HeldSnapshot() []EpochHeld {
 	out := make([]EpochHeld, len(live))
 	preferred := -1
 	for i, epoch := range live {
-		out[i] = EpochHeld{Record: epoch.record, Advertised: epoch.advertised}
-		if epoch.advertised && now < epoch.record.SealNotAfter &&
+		out[i] = EpochHeld{Record: epoch.record, Advertised: epoch.advertised && now < epoch.record.SealNotAfter}
+		if out[i].Advertised &&
 			(preferred < 0 || epoch.record.CreatedAt > out[preferred].Record.CreatedAt) {
 			preferred = i
 		}

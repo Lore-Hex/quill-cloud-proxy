@@ -75,7 +75,7 @@ func TestHeldSnapshotClockAndEdges(t *testing.T) {
 		}
 		for i, epoch := range got {
 			id := int(epoch.Record.EpochID[0])
-			if epoch.Record != records[id-1] || epoch.Advertised != (id < 4) || epoch.Preferred != (id == tc.preferred) {
+			if epoch.Record != records[id-1] || epoch.Advertised != (id < 4 && tc.now < records[id-1].SealNotAfter) || epoch.Preferred != (id == tc.preferred) {
 				t.Fatalf("time %d: unexpected metadata %+v", tc.now, epoch)
 			}
 			if i > 0 && compareRecords(got[i-1].Record, epoch.Record) >= 0 {

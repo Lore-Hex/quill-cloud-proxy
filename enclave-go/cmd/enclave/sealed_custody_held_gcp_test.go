@@ -400,13 +400,14 @@ func TestHeldAdapterKeepsAdvertisementDecision(t *testing.T) {
 				}
 				continue
 			}
+			want.Advertised = at < record.SealNotAfter
 			want.Preferred = at < record.SealNotAfter
 			if len(got) != 1 || got[0] != want {
 				t.Fatalf("time %d: inventory = %+v, want %+v", at, got, want)
 			}
 			public = ring.Public()
-			if len(public) != 1 || public[0].Preferred != want.Preferred {
-				t.Fatal("preferred differs from Public")
+			if len(public) != 1 || public[0].Advertised != want.Advertised || public[0].Preferred != want.Preferred {
+				t.Fatal("advertised or preferred differs from Public")
 			}
 		}
 	})
