@@ -130,6 +130,10 @@ One JSON file, written with permissions that let only its owner read it.
 - `custom_ids` lets the caller match answers to requests without opening
   them. It is the one piece of request content in the file, and the caller
   can leave it out.
+- `receipt` is the base64 of the receipt's 64 bytes. `refusal` is the
+  base64 of the signed refusal's bytes in its one spelling (step 3,
+  Appendix C), which the client writes from the `refusal` of the `409`
+  body and checks.
 - `state` is `sealed` from the moment the file is written. It becomes
   `accepted` once something that the epoch signed for this batch has
   verified: the receipt, a final summary or an answer. It becomes
@@ -162,14 +166,17 @@ One JSON file, written with permissions that let only its owner read it.
   answer.
 
 **The result key in the file.** `private_seed` is 32 random bytes, and
-the key pair is what the suite's `DeriveKeyPair` makes of them (RFC 9180,
-section 7.1.3 for X25519; the X-Wing suite's own derivation for X-Wing),
-the way step 1 derives an epoch's key pairs. So one form serves both
-suites and every language, and no library's own private-key encoding is
-in the file. A reader derives the pair from the seed and refuses the file
-if the public key it gets is not the stored `public_key`. The vectors
-hold a job file for each suite with its seed, public key and one opened
-answer.
+the key pair is what the suite's `DeriveKeyPair` makes of them, the way
+step 1 derives an epoch's key pairs: RFC 9180, section 7.1.3, for X25519;
+for X-Wing, draft-ietf-hpke-pq's `DeriveKeyPair` as Go 1.26's
+`crypto/hpke` implements it, which is a SHAKE256 `LabeledDerive` with the
+suite id `KEM` 0x647a and the label `DeriveKeyPair` to 32 bytes, then
+X-Wing's expansion of that private key (not the X-Wing draft's own
+`SHAKE256(ikm, 32)`). So one form serves both suites and every language,
+and no library's own private-key encoding is in the file. A reader
+derives the pair from the seed and refuses the file if the public key it
+gets is not the stored `public_key`. The vectors hold a job file for each
+suite with its seed, public key and one opened answer.
 
 The seed is in this file in the clear. It is as secret as the answers.
 The SDK says so where the file is made, never prints it, and leaves it to
@@ -242,16 +249,30 @@ back to an older list. One that keeps none still makes every check above.
 | --- | --- | --- |
 | Gateway | opens both, seals answers to both | |
 | Go (1.26, `crypto/hpke`) | yes | yes |
-| Python (`cryptography`) | yes | where the installed version has X-Wing as an HPKE KEM; else not offered |
+| Python (`cryptography`) | yes | where `cryptography` has ML-KEM-768; else not offered |
 | JavaScript (Node 20 and later, WebCrypto) | yes | where the runtime has ML-KEM-768; else not offered |
 
 - An SDK uses X-Wing for the create and for the result key where it has
   it, and X25519 otherwise. It says which it used in the job file.
-- An SDK implements a suite only on its language's standard or
-  maintained crypto library. HPKE base mode itself is small: where the
-  library has X25519, HKDF-SHA-256 and AES-256-GCM and no HPKE, the SDK
-  carries RFC 9180's base mode for the X25519 suite, checked against the
-  RFC's own vectors and ours. It never carries a KEM of its own.
+- Every SDK carries RFC 9180's base mode, its key schedule and its
+  context (the nonce of each message from its sequence number, the
+  additional data), for both suites, on top of its library's KEM and
+  AEAD, checked against RFC 9180's vectors, draft-ietf-hpke-pq's and ours.
+  A library's own HPKE may limit the length of `info` or seal single
+  messages only; the create stays one context with many messages, and
+  `info` stays as step 3's Appendix C makes it.
+- An SDK takes every primitive (X25519, ML-KEM-768, SHAKE256, SHA3-256,
+  HKDF-SHA-256, AES-256-GCM) from its language's standard or maintained
+  crypto library, and never carries a KEM of its own. Composing X-Wing
+  from the library's ML-KEM-768 and X25519 is not a KEM of its own, and
+  is allowed: `DeriveKeyPair` (as under "The result key in the file"),
+  the SHAKE256 expansion of the private key and the SHA3-256 combiner,
+  checked against draft-ietf-hpke-pq's vectors and ours.
+- Go's `crypto/hpke` has both suites and neither limit, so the Go SDK
+  seals and opens with it, as the gateway does. The key schedule it
+  carries is for its tests, which seal with given randomness through
+  `crypto/mlkem/mlkemtest.Encapsulate768` and `crypto/ecdh`, as the
+  gateway's tests do (step 3, "Tests for step 3").
 - The suite of the create and the suite of the result key are
   independent. A client that can only do X25519 loses the protection
   against a later quantum computer for that batch, and nothing else. The
@@ -371,8 +392,8 @@ script that fails when the copy is stale.
 | --- | --- |
 | Header and id | inputs and the exact header bytes, header hash and batch id, for managed and Pool, both suites |
 | Sealing | a fixed recipient key pair and fixed sender randomness, the requests, `enc` and every ciphertext |
-| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on; a signed refusal that verifies, and ones that must not; a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
-| Answers | a result key pair, stored answers, the summary; and for each rule of "What the client checks" one set that breaks only that rule |
+| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on; a signed refusal that verifies, with the body of its `409` and the job file's `refusal`, and ones that must not; a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
+| Answers | a result key pair, stored answers, the summary, a read of the finished job; the whole set in another order, which is accepted; for each rule of "What the client checks" one set that breaks only that rule; and run names at the bound of 19 digits a part |
 | Key document | a document, a token signed by a test issuer, a custody list with a bundle made against a test trust root; and one case for each check of "Getting and checking the sealing key" that breaks only that check |
 | Job file | for each suite: a job file in each state with its seed, the key pair derived from it, an answer that opens under it, a file with `external` and one with `replaces`; a file whose seed does not give its public key, which must be refused; and what each tool command prints for each |
 | Tool | input and output files for `create --dry-run`, `results` and `verify` |
@@ -381,6 +402,22 @@ Sealing is random by nature. The vectors fix the randomness, so an SDK
 needs a way to seal with given randomness **in its tests only**: an
 internal entry point that the public API does not reach, pinned by a test
 that the released package does not export it.
+
+The vectors' conventions:
+
+- Sender randomness is given as `ikm_e`, as the published HPKE vectors
+  give it. For X25519 the ephemeral key pair is `DeriveKeyPair(ikm_e)`;
+  for X-Wing, `ikm_e` is ML-KEM-768's encapsulation randomness `m` (32
+  bytes) followed by the ephemeral X25519 private key (32 bytes).
+- An X25519 private key is listed unclamped, the 32 bytes that
+  `DeriveKeyPair` gives, as RFC 9180's vectors list them. Go's
+  `crypto/hpke` returns it clamped from `Bytes()`; the public key is the
+  same either way. An X-Wing private key is its 32 bytes, as
+  `crypto/hpke` takes it and draft-ietf-hpke-pq's vectors list it.
+- Each sealed message carries the KEM's output and the key schedule that
+  sealed it: `enc`, the shared secret, the key, the base nonce and the
+  exporter secret. An SDK that composes the key schedule itself checks
+  each value on its own.
 
 ## What ships, and in what order
 
@@ -459,5 +496,6 @@ and nothing else changes.
 | The private half's form | a 32-byte seed for the suite's `DeriveKeyPair` | Each library's own key encoding; then a file written by one SDK does not open in another |
 | Where the private half is | in the job file, or with the caller if they bring their own key | Wrap it under a passphrase by default; adds a prompt to every automated use |
 | The verifier | an extra, a peer dependency, a module of its own | Part of the core; every user of the SDK then carries Sigstore |
-| X-Wing | where the language's own crypto library has it | Carry an ML-KEM implementation in the SDK; we do not want to own one |
+| X-Wing | where the language's own crypto library has ML-KEM-768; the SDK composes X-Wing from it and X25519 | Carry an ML-KEM implementation in the SDK; we do not want to own one |
+| The HPKE key schedule | carried by every SDK on its library's KEM and AEAD, for both suites | A library's own HPKE; some limit `info` or seal single messages only, which would change the create |
 | Preview before `accept` | the SDKs ship first and refuse clearly | Ship after; then the first sealed batch waits for three releases |

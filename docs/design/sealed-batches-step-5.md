@@ -606,13 +606,13 @@ step 3's.
 | key of the parts of input file `k` of item `i` (32 bytes) | HKDF-Expand(SHA-256, the parts secret, `canonical(label, i, k)`) | label `trustedrouter-sealed-v1/batch-part-key`, `i` u64, `k` u64 |
 | nonce of input part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
 | additional data of input part `p` | `trustedrouter-sealed-v1/batch-part` | batch id text, `i` u64, `k` u64, `p` u64, `last` u64 (1 for the file's last part, else 0) |
-| `info` of an output file's HPKE context | `trustedrouter-sealed-v1/batch-file` | batch id text, header hash, index u64, `k` u64, run text (empty), attempt id16 |
+| `info` of an output file's HPKE context | `trustedrouter-sealed-v1/batch-file` | batch id text, the header hash as a hash, index u64, `k` u64, run text (empty), attempt id16 |
 | key of the parts of an output file (32 bytes) | that context's export, with the exporter context `trustedrouter-sealed-v1/batch-file-key` | |
 | nonce of output part `p` | 12 bytes: 4 zero bytes, then `p` as u64 | |
 | additional data of output part `p` | `trustedrouter-sealed-v1/batch-file-part` | batch id text, index u64, `k` u64, `p` u64, `last` u64 |
 | digest of an output file | `trustedrouter-sealed-v1/batch-file-digest` (SHA-256 of the canonical bytes) | part count u64, then the SHA-256 of each sealed part in order, each as a hash |
-| `info` of a commit error's sealed detail | `trustedrouter-sealed-v1/batch-commit-error` | batch id text, header hash |
-| signature input of a commit error's sealed detail (signed as is) | `trustedrouter-sealed-v1/batch-commit-error-sig` | batch id text, header hash, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
+| `info` of a commit error's sealed detail | `trustedrouter-sealed-v1/batch-commit-error` | batch id text, the header hash as a hash |
+| signature input of a commit error's sealed detail (signed as is) | `trustedrouter-sealed-v1/batch-commit-error-sig` | batch id text, the header hash as a hash, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
 
 An input part and an output part are AES-256-GCM with the key, nonce and
 additional data above. A key is used for one file. Under one key each

@@ -152,12 +152,17 @@ key, its own API key, and a result key.
 2. **The result key.** An HPKE key pair of one of the two suites, made by
    the client. The SDKs make a new one for every batch. The public half
    goes into the header. The private half stays with the customer; whoever
-   has it can read the answers, and without it nobody can.
+   has it can read the answers, and without it nobody can. A client does
+   not seal to a public key that its suite cannot seal to, which the
+   gateway refuses (`400 result_key_unusable`, "What the enclave does with
+   a sealed create", step 2).
 3. **The header.** The canonical bytes of what must never change about the
    batch (Appendix C): the suite and the id of the sealing key, the
-   endpoint, the model, the number of requests, the owner (the SHA-256 of
-   the API key, in lower-case hex, as the gateway computes it), a random
-   16-byte seal id, the result key, and the `pool` block if there is one.
+   endpoint, the model, the number of requests, the owner (step 2's: the
+   SHA-256, in lower-case hex, of the API key as the gateway takes it from
+   the request, which is the value after `Bearer ` in `Authorization`, or
+   the trimmed `x-api-key`), a random 16-byte seal id, the result key, and
+   the `pool` block if there is one.
 
 Then:
 
@@ -172,8 +177,8 @@ Then:
 6. The batch id is a hash of the header and `enc` (Appendix C).
 
 The client keeps, for the life of the job: the header, `enc`, the result
-key's private half, and the epoch's `result_signing_key`. Together they
-are the **sealed job file**. Without the header and `enc` the finished
+key's private half, and the epoch's id and `result_signing_key`. Together
+they are the **sealed job file**. Without the header and `enc` the finished
 answers cannot be fetched once the key is gone; without the private half
 they cannot be read at all.
 
@@ -199,12 +204,18 @@ What the header binds, and why:
      "pool":{..},
      "requests":["<base64 ciphertext 0>","<base64 ciphertext 1>"]}
 
-- The order of the top-level fields is fixed as today: `endpoint`, `model`,
-  then `seal`, then `pool` if there is one, then `requests`. With a
-  `seal` block every element of `requests` is a string; without one,
-  every element is an object, as today. A mix is refused.
-- `seal` has exactly the fields shown, in that order. Base64 is the
-  standard alphabet with padding. `count` equals the length of `requests`.
+- The top-level fields are `endpoint`, `model`, then `seal`, then `pool`
+  if there is one, then `requests`, in that order and with exactly those
+  names: no other field, and none twice. White space between the create's
+  tokens is as today's. With a `seal` block every element of `requests`
+  is a JSON string, the base64 of one ciphertext with no escape in it;
+  without one, every element is an object, as today. A mix is refused.
+- The `seal` block has exactly the fields shown, in that order, and is in
+  its one spelling (Appendix B) and at most 4 KiB, wherever it sits in the
+  body. Base64 is the standard alphabet with padding. `count` equals the
+  length of `requests`.
+- A text of the header (the endpoint, the model, a Pool term) is the
+  create's JSON string as decoded.
 - The owner is not sent: the gateway computes it from the caller's API key
   and builds the same header. A client that sealed under another key's
   hash gets a ciphertext that does not open.
@@ -216,8 +227,15 @@ What the header binds, and why:
 ## What the enclave does with a sealed create
 
 1. Authenticates the caller as today.
-2. Reads the body strictly. A `seal` block while the switch is `off`, a
-   field out of place, a wrong length or a mix of kinds is `400`.
+2. Reads the body strictly ("The create request"). A `seal` block while
+   the switch is `off`, a field out of place, a wrong length or a mix of
+   kinds is `400`. So is a result key that the suite cannot seal to:
+   `400 result_key_unusable`. The enclave makes a trial encapsulation to
+   the key, which fails for an X25519 key of small order (the all-zero key
+   among them), for an X-Wing key whose ML-KEM-768 part fails FIPS 203's
+   modulus check, and for an X-Wing key whose X25519 half is of small
+   order. That is a rule about the clear part, applied before anything is
+   opened: no answer of such a job could ever be sealed.
 3. Builds the header from the request and the caller's key hash, and
    computes the batch id. Neither needs a key.
 4. **Looks for what is stored under that id, before it tries to open
@@ -267,9 +285,12 @@ What the header binds, and why:
      found neither a record nor a summary under the id in step 4, answers
      `409 sealing_key_expired` with a **signed refusal**: the epoch's
      signature over the batch id, the header hash and the reason
-     (Appendix C). It is this instance's word that it refused this body,
-     and why. It is not a statement that the batch does not exist ("What
-     an answer proves").
+     (Appendix C). The body is
+     `{"error":{"code":"sealing_key_expired","refusal":{..}}}`, the
+     refusal object in its one spelling; its `reason` is said inside the
+     refusal and nowhere else in the body. It is this instance's word that
+     it refused this body, and why. It is not a statement that the batch
+     does not exist ("What an answer proves").
    - The instance holds the epoch and has no permission for it (step 2):
      `503 sealing_key_unavailable`, `Retry-After: 5`.
 6. Opens the requests in order. One that does not open ends the create with
@@ -296,11 +317,12 @@ What the header binds, and why:
 
    `index` is the position of the first request that is not valid.
    `rule` is a short word for the rule it broke, and `message` is today's
-   error text. Both are for people to read: the list of rules is open,
-   and a client shows them and decides nothing by them. Nothing of the
-   detail is logged. That a create was refused at this stage, and the
-   length of the sealed detail, stay visible ("What stays visible for a
-   sealed job").
+   error text, cut at a character boundary to fit (Appendix C, which also
+   says how a client reads the plaintext). Both are for people to read:
+   the list of rules is open, and a client shows them and decides nothing
+   by them. Nothing of the detail is logged. That a create was refused at
+   this stage, and the length of the sealed detail, stay visible ("What
+   stays visible for a sealed job").
 
    A rule about the clear part of the create (the endpoint, the model,
    the `pool` block, the sizes) is answered as today. Nothing of that
@@ -420,6 +442,13 @@ manifest and in the API's answers.
 - Everything else is as in step 2, and so are the five checks. A sixth is
   added for a sealed job: on a read, the header that the caller sent
   hashes to the manifest's `header_hash`.
+- A reader of a `v` 2 manifest keeps step 2's rules (the id's form
+  follows `kind`, `pool` is present exactly for a Pool job,
+  `deadline_bound`, the forms of texts and integers) and adds two: `seal`
+  is present exactly when `sealed` is true, and the result key has its
+  suite's length. It does not check what a Pool term says (that an
+  `instant` order has `finish_within` `60s`), nor the value of
+  `end_bound`.
 
 The record inside the envelope keeps today's fields and gains `sealed`
 (true or false) and `end_bound`, which have to equal the manifest's, like
@@ -511,13 +540,13 @@ epoch can take or repeat:
    or the job's hard end if that is earlier ("The seven days").
    `completed` and `failed` count the answers that count, by their
    states.
-   `kept` is present for a Pool job and says, in the form the record keeps
-   it, which run's answer counts for each item. The epoch signs the
-   summary's bytes (Appendix C). The summary is not encrypted: it holds
-   what the job record shows in the clear today, and nothing of a request
-   or an answer. A managed job's summary is under 1 KiB. A Pool job's
-   grows with `kept` as its record does: for 50,000 requests, each kept
-   from another run, about 2.4 MB. The limit is 4 MiB.
+   `kept` is present exactly for a Pool job and says, in the form the
+   record keeps it (Appendix C), which run's answer counts for each item.
+   The epoch signs the summary's bytes (Appendix C). The summary is not
+   encrypted: it holds what the job record shows in the clear today, and
+   nothing of a request or an answer. A managed job's summary is under
+   1 KiB. A Pool job's grows with `kept` as its record does: for 50,000
+   requests, each kept from another run, about 2.4 MB. The limit is 4 MiB.
 3. The finished record is written, as step 2's "Finishing a job writes a
    new record" says.
 4. The job's input is deleted, and its separate state objects.
@@ -601,9 +630,16 @@ each as stored but without its `state`:
      "results":[{"index":0,"run":"","enc":"..","ciphertext":"..","sig":".."},
                 ..]}
 
+The answer may hold other members of a batch object. A client gets the
+summary's stored bytes, and each answer as returned, back by writing
+`final` and each element of `results` in their one spelling (Appendix
+B), and checks those bytes.
+
 - The names it reads follow from the batch id, the index and, for a Pool
   job, the run that the summary's `kept` names for that index, which has
-  to be a well-formed run name. It reads nothing else.
+  to be a run's name in the form of Appendix C. That form is stricter
+  than today's check of a run's name, which lets a leading zero through,
+  and the branch takes no other. It reads nothing else.
 - It verifies nothing about the summary or the answers itself. It cannot:
   that would need the epoch. The client does (below). What the instance
   did check is in steps 2 and 3: the caller is the owner that the batch id
@@ -622,10 +658,15 @@ stayed uncertain learns from such a read that the batch was accepted.
 **What the client checks** on a finished job, with nothing but its sealed
 job file:
 
-1. The summary's signature, with the epoch's `result_signing_key`; its
-   `batch_id` and `header_hash` are the client's own; its `count` is the
-   header's.
+1. The summary: its `batch_id`, `header_hash` and `epoch` are the
+   client's own, and its `count` is the header's; then its signature, with
+   the epoch's `result_signing_key`. For a Pool job its `kept` names every
+   index from 0 to `count` minus 1 exactly once. No other relation between
+   the summary's numbers is checked beyond Appendix C's `ended_at` not
+   later than `finalized_at`.
 2. There is exactly one answer for every index from 0 to `count` minus 1.
+   The client checks the set of answers, not the order in which they
+   come.
 3. Each answer's signature, which binds the batch id, the header hash, the
    index, the count and the run; for a Pool job the run is the one that
    the summary's `kept` names for that index.
@@ -1006,7 +1047,10 @@ item runs. That is the trust the attestation carries.
 | One answer before sealing | 64 MiB as today |
 | Final summary | 4 MiB (a managed job's is under 1 KiB; a Pool job's grows with `kept`) |
 | Stored receipt | 4 KiB |
-| Plaintext of a validation error's detail | 8 KiB; its `message` at most 4096 bytes, cut to fit |
+| `seal` object in an answer, signed refusal | 4 KiB each |
+| An answer that hands a stored receipt on, the body of `409 sealing_key_expired` | 4 KiB each; a client checks the size before it parses either |
+| An answer as the finished-answers branch returns it | 256 MiB, as the stored answer |
+| Plaintext of a validation error's detail | 8 KiB; its `message` at most 4096 bytes, cut at a character boundary to fit |
 | Deletion marker | 4 KiB |
 | A read looks for the deletion marker | a look at most 5 minutes old |
 | Answers served | 7 days from the job's end; the objects are removed when the deletion task next reaches the job |
@@ -1016,6 +1060,7 @@ item runs. That is the trust the attestation carries.
 | --- | --- |
 | A `seal` block while `sealedCreateMode` is `off` | `400`, as an unknown field today |
 | A sealed body that is not in its form | `400` |
+| A result key that the suite cannot seal to | `400 result_key_unusable`, before anything is opened |
 | A create whose id has a record or a final summary | from an instance that may use the epoch: `200`, the batch as it is, with the receipt. From one that may not: the stored receipt handed on if there is one, and otherwise an answer that says nothing about the batch (`409 sealing_key_unknown`, `503 sealing_key_unavailable`) |
 | The key id is no held epoch's | `409 sealing_key_unknown`. It says nothing about whether the batch exists |
 | The epoch's seal window has closed, or it cannot take the job's hard end, and neither a record nor a summary is under the id | `409 sealing_key_expired`, with the signed refusal: that instance's word, and no proof that the batch does not exist |
@@ -1066,7 +1111,12 @@ know schema 2 does nothing with it.
   request, the receipt, an answer, its signature, a final summary and a
   deletion marker, for both suites, first written by a second
   implementation made from Appendix C alone. The same vectors drive the
-  SDKs of step 4.
+  SDKs of step 4. The gateway seals and opens with Go's `crypto/hpke`,
+  which takes no given randomness, and production code keeps it. The
+  tests reproduce the sending side of the vectors with
+  `crypto/mlkem/mlkemtest.Encapsulate768` and `crypto/ecdh` and a key
+  schedule of the tests' own, pinned to RFC 9180's and draft-ietf-hpke-pq's
+  published vectors.
 - **Off is step 2.** With the switch off a `seal` block is refused with
   the bytes of today's unknown-field answer, and a job the image creates is
   stored as step 2 stores it.
@@ -1085,6 +1135,10 @@ know schema 2 does nothing with it.
   count, result key or `pool` block does not open; a request left out,
   repeated or moved does not open; a create by another API key than the
   header's owner is refused.
+- **A result key that cannot be sealed to**: an X25519 key of small order,
+  an X-Wing key whose ML-KEM-768 part is not reduced and one whose X25519
+  half is of small order are each `400 result_key_unusable`, before
+  anything is opened, written or registered.
 - **One identity**: the same body twice is one job and one registration,
   also when the first attempt stopped at each point of the create, before
   its first record included (a manifest alone, a manifest and an input),
@@ -1136,7 +1190,9 @@ know schema 2 does nothing with it.
   does not name is not returned.
 - **The client's checks**, run by a reference client made from this
   document: an answer of another batch, of another index, of another run,
-  a changed byte, a shortened set and a forged summary are each refused.
+  a changed byte, a shortened set, a repeated answer, a forged summary, a
+  summary of another epoch and a summary whose `kept` does not name every
+  index are each refused; the whole set in another order is accepted.
 - **Deleting**: before the end, and while the active record is still
   there, `409`; after it the marker comes first, a read is `410` from the
   first look that sees it, a stop after each step is completed by the
@@ -1216,16 +1272,16 @@ The owner may want another answer; none is built yet.
 | Structure | Label | Fields in order |
 | --- | --- | --- |
 | header (used as is: the `info` of the create's HPKE context) | `trustedrouter-sealed-v1/batch-header` | `v` u64 (1), suite text, key id text (32 hex), endpoint text, model text, `count` u64, owner text (64 hex), `seal_id` id16, result suite text, result public key bytes, the `pool` block as bytes (empty for a managed job) |
-| `pool` block inside the header | `trustedrouter-sealed-v1/batch-header-pool` | `max_price` text, `finish_within` text, `on_deadline` text, `min_privacy` text, each exactly as the create sends it, the defaults written out |
+| `pool` block inside the header | `trustedrouter-sealed-v1/batch-header-pool` | `max_price` text, `finish_within` text, `on_deadline` text, `min_privacy` text, each exactly as the create sends it, with `on_deadline` `spot` and `min_privacy` `confidential` written out when the create leaves them out. `finish_within` `instant` stays `instant`, although the manifest keeps `60s` |
 | header hash | | SHA-256 of the header |
 | batch id (the first 16 bytes of the SHA-256, in hex, after `batch_` or `batch_pool_`) | `trustedrouter-sealed-v1/batch-id` | header bytes, `enc` bytes |
 | additional data of sealed request `i` | `trustedrouter-sealed-v1/batch-item` | `i` u64 |
-| receipt (signed as is) | `trustedrouter-sealed-v1/batch-receipt` | batch id text, header hash |
-| refusal (signed as is) | `trustedrouter-sealed-v1/batch-refusal` | batch id text, header hash, reason text |
-| `info` of a validation error's sealed detail | `trustedrouter-sealed-v1/batch-create-error` | batch id text, header hash |
-| signature input of a validation error's sealed detail (signed as is) | `trustedrouter-sealed-v1/batch-create-error-sig` | batch id text, header hash, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
-| `info` of an answer's HPKE context | `trustedrouter-sealed-v1/batch-answer` | batch id text, header hash, index u64, `count` u64, run text (empty for a managed job) |
-| answer signature input (signed as is) | `trustedrouter-sealed-v1/batch-answer-sig` | batch id text, header hash, index u64, `count` u64, run text, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
+| receipt (signed as is) | `trustedrouter-sealed-v1/batch-receipt` | batch id text, the header hash as a hash |
+| refusal (signed as is) | `trustedrouter-sealed-v1/batch-refusal` | batch id text, the header hash as a hash, reason text |
+| `info` of a validation error's sealed detail | `trustedrouter-sealed-v1/batch-create-error` | batch id text, the header hash as a hash |
+| signature input of a validation error's sealed detail (signed as is) | `trustedrouter-sealed-v1/batch-create-error-sig` | batch id text, the header hash as a hash, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
+| `info` of an answer's HPKE context | `trustedrouter-sealed-v1/batch-answer` | batch id text, the header hash as a hash, index u64, `count` u64, run text (empty for a managed job) |
+| answer signature input (signed as is) | `trustedrouter-sealed-v1/batch-answer-sig` | batch id text, the header hash as a hash, index u64, `count` u64, run text, the SHA-256 of `enc` as a hash, the SHA-256 of the ciphertext as a hash |
 | summary signature input (signed as is) | `trustedrouter-sealed-v1/batch-final` | batch id text, the SHA-256 of the summary's stored bytes without the `sig` field, as a hash |
 
 The create's HPKE context is base mode with the suite the header names,
@@ -1241,29 +1297,92 @@ label is used for exactly one kind of message, so a signature made for
 one kind never verifies as another. The
 summary's bytes "without the `sig` field" are the stored bytes before
 `,"sig":` followed by the closing brace, as for step 2's side field.
+`info` is always the whole structure above, whatever its length; a client
+whose library limits the length of `info` carries RFC 9180's key schedule
+itself (step 4, "Suites").
 
-A text in the header is as the create has it, and has to be made of
-printable ASCII characters other than the quotation mark and the
-backslash: a create whose endpoint or model holds another character, or
-is longer than a manifest allows, is refused, sealed or not, as step 2
-refuses it in `held`.
+A text in the header is as the create has it, the JSON string as
+decoded, and has to be made of printable ASCII characters other than the
+quotation mark and the backslash: a create whose endpoint or model holds
+another character, or is longer than a manifest allows, is refused,
+sealed or not, as step 2 refuses it in `held`. The owner is step 2's: the
+SHA-256, in lower-case hex, of the API key as the gateway takes it (the
+value after `Bearer ` in `Authorization`, or the trimmed `x-api-key`).
 
-JSON objects. Each has one spelling, by the rules of Appendix B.
+**Runs and `kept`.** A run's name is `<generation>-<n>`
+(`batch-api.md`): decimal digits only, no leading zero, `n` at least 1,
+and each part at most 19 digits, since the gateway writes both as int64
+(`9-1` and `9223372036854775807-1`; not `1-0`, `01-1` or
+`10000000000000000000-1`). The bound is a count of digits, not int64's
+range. An answer's `run` is empty exactly when the batch id is `batch_`
+and 32 hex digits (a managed job), and a run's name otherwise; it is the
+one text of these objects that may be empty. `kept` is present exactly
+for a Pool job (a `batch_pool_` id). Its entries are in the record's
+order, by the first index each names, ascending, and each run is named
+once. `items` is a comma-separated list of `a` or `a-b` (`a` less than
+`b`), in decimal without leading zeros, ascending, neither overlapping
+nor adjacent (`0-1,3`, not `0,1,3`). A reader refuses any other form, and
+a client also requires `kept` to name every index from 0 to `count` minus
+1 exactly once ("What the client checks").
+
+JSON objects. Each has one spelling, by the rules of Appendix B, and a
+reader checks its size before it looks at a byte.
 
 | Object | Limit | Fields |
 | --- | --- | --- |
-| `seal` block of a create | 4 KiB | `v` 1, `suite`, `key_id` hex 32, `enc` base64, `seal_id` hex 32, `result_key` {`suite`, `public_key` base64}, `count` integer of at least 1 |
-| sealed request | part of the create | base64 of a ciphertext of at least 17 bytes |
-| `seal` object in the API's answers | | `epoch` hex 32, `header_hash` hex 64, and `receipt` base64 of 64 bytes wherever the answering instance wrote or checked the job with the epoch (the reply to a create, a read of a running job) or hands a stored receipt on |
+| `seal` block of a create | 4 KiB, wherever it sits in the create | `v` 1, `suite`, `key_id` hex 32, `enc` base64, `seal_id` hex 32, `result_key` {`suite`, `public_key` base64}, `count` integer of at least 1 |
+| sealed request | part of the create | base64 of a ciphertext of at least 17 bytes, a JSON string with no escape |
+| `seal` object in the API's answers | 4 KiB | `epoch` hex 32, `header_hash` hex 64, `receipt` base64 of 64 bytes. `receipt` is in every one: the reply to a create, a read of a running job, a stored receipt handed on |
 | stored receipt | 4 KiB | `v` 1, `batch_id`, `header_hash` hex 64, `epoch` hex 32, `receipt` base64 of 64 bytes |
-| signed refusal | | `batch_id`, `epoch` hex 32, `reason` (`seal_window_closed` or `hard_end_beyond_epoch`), `sig` base64 of 64 bytes |
+| signed refusal | 4 KiB | `batch_id`, `epoch` hex 32, `reason` (`seal_window_closed` or `hard_end_beyond_epoch`), `sig` base64 of 64 bytes |
 | sealed detail of a validation error | 16 KiB | `enc` base64, `ciphertext` base64 of at least 17 bytes, `sig` base64 of 64 bytes |
-| plaintext of a validation error's detail | 8 KiB | not in one spelling: JSON in UTF-8 as any JSON parser reads it. An object with `index` (an integer from 0 to `count` minus 1), `rule` (1 to 64 of the characters `a` to `z`, `0` to `9` and `_`) and `message` (a string of at most 4096 bytes). A client refuses a detail that lacks one of the three or has one of another type, and ignores any other member. It shows `rule` and `message` and decides nothing by them |
-| manifest, `v` 2 | 16 KiB | the fields of `v` 1 with `v` 2, and after `epoch`: `end_bound` integer, and when `sealed` is true `seal` {`header_hash` hex 64, `result_suite`, `result_key` base64} |
-| stored answer | 256 MiB for the whole object | `v` 1, `index` integer, `run` (empty for a managed job), `enc` base64, `ciphertext` base64 of at least 17 bytes, `sig` base64 of 64 bytes, `state` a format 3 artifact |
-| answer as returned | | `index`, `run`, `enc`, `ciphertext`, `sig` as stored |
-| final summary | 4 MiB | `v` 1, `batch_id`, `header_hash` hex 64, `epoch` hex 32, `status` (`completed`, `expired`, `cancelled` or `failed`), `count`, `completed`, `failed`, `created_at`, `finalized_at`, `ended_at` integers (`ended_at` not later than `finalized_at`), `usage` {`prompt_tokens`, `completion_tokens`, `cost_microdollars` integers, `is_byok` true or false}, for a Pool job `kept` [{`run`, `items`}], `sig` base64 of 64 bytes |
+| plaintext of a validation error's detail | 8 KiB | not in one spelling (below): an object with `index`, `rule` and `message` |
+| manifest, `v` 2 | 16 KiB | the fields of `v` 1 with `v` 2, and after `epoch`: `end_bound` integer, and when `sealed` is true `seal` {`header_hash` hex 64, `result_suite`, `result_key` base64}. What a reader checks is under "Schema 2" |
+| stored answer | 256 MiB for the whole object | `v` 1, `index` integer, `run` (above: empty for a managed job), `enc` base64, `ciphertext` base64 of at least 17 bytes, `sig` base64 of 64 bytes, `state` a format 3 artifact |
+| answer as returned | 256 MiB | `index`, `run`, `enc`, `ciphertext`, `sig` as stored |
+| final summary | 4 MiB | `v` 1, `batch_id`, `header_hash` hex 64, `epoch` hex 32, `status` (`completed`, `expired`, `cancelled` or `failed`), `count`, `completed`, `failed`, `created_at`, `finalized_at`, `ended_at` integers (`ended_at` not later than `finalized_at`), `usage` {`prompt_tokens`, `completion_tokens`, `cost_microdollars` integers, `is_byok` true or false}, for a Pool job only `kept` [{`run`, `items`}] (above), `sig` base64 of 64 bytes |
 | deletion marker | 4 KiB | `v` 1, `batch_id`, `owner` hex 64, `by` `owner` or `age`, `at` integer of at least 1 |
 
+**The answers that carry these objects.** The body of
+`409 sealing_key_expired` is
+`{"error":{"code":"sealing_key_expired","refusal":{..}}}`, with the
+signed refusal in its one spelling; the refusal's `reason` is not
+repeated outside it. An instance that hands a stored receipt on answers
+`{"id":"batch_..","sealed":true,"seal":{..}}`. Each of these answers
+is at most 4 KiB, and a client checks the size before it parses one. A
+read of a finished job is
+`{"id":..,"status":..,"sealed":true,"final":{..},"results":[..]}` and
+may hold other members of a batch object. A client takes an object out
+of such an answer by writing it in its one spelling, and checks those
+bytes: the `seal` object, the refusal (whose bytes the sealed job file
+keeps, step 4), the summary from `final` and each answer from
+`results`.
+
+**The plaintext of a validation error's detail** is JSON in UTF-8 as a
+JSON parser reads it, not in one spelling. Member names are compared
+exactly, after JSON's escapes are read (`Index` is not `index`;
+`\u0069ndex` is). Of a member given twice, the last counts. Any other
+member is ignored. `index` is judged by its IEEE 754 binary64 value, the
+value every SDK's JSON parser gives: a number whose binary64 value is a
+whole number from 0 to `count` minus 1 is accepted (`1.0`, `1e0`,
+`10e-1` and `1.0000000000000001` are 1; `1e-400` is 0); a number whose
+binary64 value is not whole (`1.5`, `0.9999999999999999`), is outside
+that range, or overflows to infinity (`1e400`) is refused, and `true`
+and `"1"` are not numbers. `rule` is 1 to 64 of the characters `a` to
+`z`, `0` to `9` and `_`. `message` is a string of at most 4096 bytes in
+UTF-8; an escape of a lone surrogate in it (`a\ud800b`) is read as
+U+FFFD and counts as its 3 bytes, as Go's JSON parser reads it
+(JavaScript's `JSON.parse` keeps the lone surrogate, which writing the
+string as UTF-8, or `toWellFormed()`, makes U+FFFD), while two escapes
+that make one character (a surrogate pair) are that character. A
+client refuses a detail that lacks one of the three or breaks one of
+these rules, and one whose plaintext is over 8 KiB. It shows `rule` and
+`message` and decides nothing by them. The enclave cuts `message` at a
+character boundary to at most 4096 bytes and to a plaintext of at most
+8 KiB; where the cut falls is not fixed.
+
 The suites are the two of Appendix A. An encapsulation is 32 bytes for the
-X25519 suite and 1120 for X-Wing; a public key 32 and 1216.
+X25519 suite and 1120 for X-Wing; a public key 32 and 1216. A result key
+that its suite cannot seal to (a trial encapsulation to it fails) is
+refused at the create ("What the enclave does with a sealed create",
+step 2).

@@ -3234,8 +3234,10 @@ missing field, anything after the value) is excluded by that.
 
 The values: an integer is a whole number from 0 to 2^53, both included;
 where the table says "at least 1" zero is excluded too. A text is never
-empty. `deadline_bound` is itself an integer of this range, so a manifest
-whose arithmetic would leave the range does not exist. A reader refuses an
+empty, with one exception: the `run` of an answer of step 3 is empty
+exactly for a managed job (`sealed-batches-step-3.md`, Appendix C).
+`deadline_bound` is itself an integer of this range, so a manifest whose
+arithmetic would leave the range does not exist. A reader refuses an
 object in the right spelling whose values break one of these rules, as it
 refuses a wrong spelling.
 
