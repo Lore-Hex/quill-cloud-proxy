@@ -3320,6 +3320,9 @@ def _once(raw: bytes, old: bytes, new: bytes) -> bytes:
 # an answer does not depend on the suite or the kind of job.
 _AS_RECEIVED_CASES = ("managed-x25519", "pool-xwing")
 _NOT_UTF8_MEMBER = b'"note":"\xff",'
+# The same member with a byte that is UTF-8: a member other than those shown is ignored, so
+# a reader that refused it would refuse the bytes above for another reason than theirs.
+_ANOTHER_MEMBER = b'"note":"m",'
 _BYTE_ORDER_MARK = b"\xef\xbb\xbf"
 
 
@@ -3360,6 +3363,7 @@ def _answers_as_received(material: _Material, *, refusal_answer: bytes, handed_o
         ("400", rejected_answer, b'"sig":', b'"Sig":', b'"s' + escape + b'69g":'),
     ):
         variants = [
+            ("with_another_member", body[:1] + _ANOTHER_MEMBER + body[1:], True),
             ("with_a_byte_that_is_not_utf8", body[:1] + _NOT_UTF8_MEMBER + body[1:], False),
             ("with_a_byte_order_mark", _BYTE_ORDER_MARK + body, False),
             ("with_a_member_name_in_another_case", _once(body, name, other_case), False),
@@ -3397,6 +3401,7 @@ def _reads_as_received(material: _Material, read_response: bytes) -> list[dict]:
     created_at = parse_final_summary(read_response_parts(read_response)[0])["created_at"]
     escape = b"\x5cu00"
     variants = [
+        ("with_another_member", read_response[:1] + _ANOTHER_MEMBER + read_response[1:], True),
         ("with_a_byte_that_is_not_utf8", read_response[:1] + _NOT_UTF8_MEMBER + read_response[1:], False),
         ("with_a_byte_order_mark", _BYTE_ORDER_MARK + read_response, False),
         ("with_a_member_name_in_another_case", _once(read_response, b'"created_at":', b'"Created_at":'), False),
@@ -3697,7 +3702,8 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                   "of `400 sealed_request_rejected` is validation_detail's answer_400_json (and "
                   "answer_400_out_of_order_json). answers_as_received holds, for the cases it names, the 409 "
                   "body, the handed-on answer and the 400 body as a client may receive them, in body_b64 "
-                  "with what the client makes of each: bytes that are not UTF-8 or begin with a byte order mark (refused), a "
+                  "with what the client makes of each: a member other than those shown (accepted: it is "
+                  "ignored), bytes that are not UTF-8 or begin with a byte order mark (refused), a "
                   "member name in another case (refused) or with an escape (accepted), and for the 400 "
                   "body its one spelling, another order, a member given twice and, in the first case, its "
                   "size limit of 16438 bytes. A validation error's detail is one "
@@ -4037,7 +4043,7 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                   "given twice the last counts, and reads_with_a_member_given_twice has the summary's "
                   "created_at given twice, last right (accepted) and last wrong (refused by check 1). "
                   "reads_as_received holds, for the cases it names, the read as a client may receive it, "
-                  "in body_b64: bytes that are "
+                  "in body_b64: a member other than those shown (accepted), bytes that are "
                   "not UTF-8 or begin with a byte order mark, a member name in another case or with an "
                   "escape, and integers of the summary or an answer in another form (3.0 and 0e0 are read "
                   "as 3 and 0; a value that is not whole or is outside its range is refused). "
