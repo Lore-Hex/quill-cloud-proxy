@@ -90,8 +90,8 @@ not verify).
 | `epochs.json` | | The two test epochs: seed, record, its canonical bytes, the derived key pairs and key ids, the result-signing key |
 | `header-and-id.json` | Header and id | For six cases (managed and Pool, both suites, one with the sealing suite and the result suite different, and a Pool case whose runs' names sort in another order than their first items): the inputs, the `pool` block, the header bytes, header hash, `enc` and batch id; and header inputs that must be refused |
 | `sealing.json` | Sealing | The recipient key pair, the sender randomness, the key schedule, each request's plaintext, additional data, nonce and ciphertext, the `seal` block and the whole create body; twelve bodies per case that are read but must not open (another owner, endpoint, model, count, result key, `pool` block, `enc`; a request left out with the count lowered, a request left out with the count kept by repeating another, requests moved, a request repeated, a byte changed), each with the index that fails first; and `bodies_that_are_refused`, creates refused before anything is opened (fields out of order, a field name in another case, an unknown or a duplicate field, a mix of kinds in `requests`, an escape in a request, white space in the `seal` block, no requests, a count that differs from the requests, and result keys that the suite cannot seal to) |
-| `receipt-refusal-detail.json` | Receipt, refusal, detail | The receipt and ones that must not verify (another id, another header, another key, a refusal's signature); the `seal` object of the reply; the stored receipt at `accepted/<id>.json` as an instance without the epoch hands it on, and handed-on answers that must not be accepted; a signed refusal for each reason, with the body of its `409` and the job file's `refusal`, and refusals that must not verify or be accepted; a validation error's sealed detail with its plaintext, and details that must not be shown (the same detail under another batch, a changed byte, another batch's detail, plaintexts that break a rule); and `detail_plaintexts`, plaintexts of a detail as a JSON parser reads them |
-| `answers.json` | Answers | The result key pair, the stored answers (with their names, infos, key schedules, signature inputs and the answers as returned), the final summary, a whole read of the finished job (`read_response_json`), and `client_checks`: the valid set, the same set in another order (accepted too), and for each rule of "What the client checks" sets that break only that rule (a summary signed by another key, changed after signing, of another batch, of another epoch, with another count, with a `kept` that does not fit the job; a shortened set, a repeated answer; an answer of another batch, of another index, of another run, with a changed byte; an answer that does not open). `check` is the rule's number; and `run_names`, names of a Pool run that a reader reads and refuses, at the bound of 19 digits a part |
+| `receipt-refusal-detail.json` | Receipt, refusal, detail | The receipt and ones that must not verify (another id, another header, another key, a refusal's signature); the `seal` object of the reply; the stored receipt at `accepted/<id>.json` as an instance without the epoch hands it on (also with its members in another order), and handed-on answers that must not be accepted; a signed refusal for each reason, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and refusals that must not verify or be accepted; a validation error's sealed detail with its plaintext, and details that must not be shown (the same detail under another batch, a changed byte, another batch's detail, plaintexts that break a rule); and `detail_plaintexts`, plaintexts of a detail as a JSON parser reads them |
+| `answers.json` | Answers | The result key pair, the stored answers (with their names, infos, key schedules, signature inputs and the answers as returned), the final summary, a whole read of the finished job (`read_response_json`, and `read_response_out_of_order_json` with its members in another order), and `client_checks`: the valid set, the same set in another order (accepted too), and for each rule of "What the client checks" sets that break only that rule (a summary signed by another key, changed after signing, of another batch, of another epoch, with another count, with a `kept` that does not fit the job; a shortened set, a repeated answer; an answer of another batch, of another index, of another run, with a changed byte; an answer that does not open). `check` is the rule's number; and `run_names`, names of a Pool run that a reader reads and refuses, at the bound of int64's range |
 | `deletion-marker.json` | (step 3) | Markers by `owner` and by `age`, one with an owner of 64 zeros, and markers that do not count (under another name, a malformed id, another `by`, `at` 0) |
 | `spelling.json` | (Appendix B) | For each JSON object of Appendix C's table, its valid bytes and the variants a reader refuses: white space, a trailing new line, an unknown, duplicate or missing field, fields out of order, upper-case hex, base64 without its padding or not canonical, an integer with a leading zero, above 2^53, negative or with a fraction or exponent (on the first integer that is not a constant), an escape, a byte that is not ASCII |
 | `primitives/hpke-rfc9180.json` | | Published: RFC 9180's vector for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, in the accumulated form of Go 1.26.12's `src/crypto/hpke/testdata/rfc9180.json`, with the accumulation written out |
@@ -133,12 +133,12 @@ the vectors follow these decisions, and the design documents state them:
    `409 sealing_key_expired`, 4 KiB each.
 2. **An empty `run`.** `run` is empty exactly when the batch id is
    `batch_<32 hex>` (managed); it is the one text that may be empty.
-3. **A run's name.** `<generation>-<n>`: decimal digits only, no leading
-   zeros, `n` at least 1, and each part at most 19 digits, since the gateway
-   writes both as int64 (`9-1`, `1801101300000001-12`,
-   `9223372036854775807-1`; not `1-0`, `01-1`, `10000000000000000000-1`).
-   The bound is a count of digits, not int64's range: `9999999999999999999-1`
-   is read. `run_names` has a case at each bound.
+3. **A run's name.** `<generation>-<n>`: each part a decimal integer
+   within int64's range (at most 9223372036854775807), since the gateway
+   writes both as int64, with no leading zeros, and `n` at least 1 (`9-1`,
+   `1801101300000001-12`, `9223372036854775807-9223372036854775807`; not
+   `1-0`, `01-1`, `9223372036854775808-1`, `9999999999999999999-1`).
+   `run_names` has the largest value and one more in each part.
 4. **`kept`.** Present exactly for a Pool batch id (`batch_pool_`). Its
    entries are in the record's order: by the first index each entry names,
    ascending; a reader refuses any other order. Each run is named once.
@@ -148,7 +148,10 @@ the vectors follow these decisions, and the design documents state them:
    minus 1 to be named exactly once (check 1:
    `summary_with_kept_that_does_not_fit`).
 5. **The plaintext of a validation error's detail.** JSON in UTF-8 as a
-   JSON parser reads it. Member names are compared exactly, after JSON's
+   JSON parser reads it. Its bytes must be valid UTF-8, which every client
+   checks before it parses them (Go `utf8.Valid`, JavaScript a fatal
+   `TextDecoder` with `ignoreBOM: true`, Python a strict decode); a byte
+   order mark is refused. Member names are compared exactly, after JSON's
    escapes are read (`Index` is not `index`; `\u0069ndex` is). Of a member
    given twice, the last counts. Any other member is ignored. `index` is
    judged by its IEEE 754 binary64 value, the value every SDK's JSON parser
@@ -157,14 +160,14 @@ the vectors follow these decisions, and the design documents state them:
    `1.0000000000000001` are 1; `1e-400` is 0); a number whose binary64 value
    is not whole (`1.5`, `0.9999999999999999`), is outside the range, or
    overflows to infinity (`1e400`) is refused; `true` and `"1"` are not
-   numbers. `rule` is 1 to 64 of `a`-`z`,
-   `0`-`9` and `_`. `message` is a string of at most 4096 bytes in UTF-8. An
-   escape of a lone surrogate in it (`a\ud800b`) is read as U+FFFD and
-   counts as its 3 bytes, as Go's JSON parser reads it (JavaScript's
-   `JSON.parse` keeps the lone surrogate, which writing the string as
-   UTF-8, or `toWellFormed()`, makes U+FFFD); two escapes that make one
-   character (a surrogate pair) are that character. A plaintext over 8 KiB
-   is refused. `detail_plaintexts` has a case for each of these.
+   numbers. `rule` is 1 to 64 of `a`-`z`, `0`-`9` and `_`. `message` is a
+   string of at most 4096 bytes in UTF-8. An escape that names a lone
+   surrogate in it (`a\ud800b`) is read as U+FFFD and counts as its 3 bytes,
+   as Go's JSON parser reads it (JavaScript's `JSON.parse` keeps the lone
+   surrogate, which writing the string as UTF-8, or `toWellFormed()`, makes
+   U+FFFD); two escapes that make one character (a surrogate pair) are that
+   character. A plaintext over 8 KiB is refused. `detail_plaintexts` has a
+   case for each of these.
 6. **"Cut to fit".** The enclave cuts `message` at a character boundary to
    at most 4096 bytes and to a plaintext of at most 8 KiB. Where the cut
    falls is not fixed, and no vector depends on it.
@@ -223,3 +226,12 @@ the vectors follow these decisions, and the design documents state them:
     order (the all-zero key among them), an X-Wing key whose ML-KEM-768 part
     fails FIPS 203's modulus check, and an X-Wing key whose X25519 half is
     of small order. `bodies_that_are_refused` has a create for each.
+18. **Answers of the API are ordinary JSON.** Every answer a client
+    receives (the body of `409 sealing_key_expired`, a stored receipt
+    handed on, a read of a finished job, and the others) is read with its
+    members in any order and white space as today's. Only an object that a
+    client hashes or verifies is written again, from the parsed members, in
+    its one spelling: the `seal` object, the refusal, the summary and each
+    answer. `answer_409_out_of_order_json`, `handed_on_out_of_order_json`
+    and `read_response_out_of_order_json` are such answers with the members
+    of every object in reverse order and white space.

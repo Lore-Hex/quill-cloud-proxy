@@ -568,7 +568,8 @@ switch of this design.
 ## Open points
 
 To settle against the code of the day before this step is built. None
-changes the formats above.
+of 1 to 6 changes the formats above; 7 and 8 are rules of Appendix D that
+are not decided yet.
 
 1. **Idempotent submits.** Which video providers accept an idempotency
    key on the submit. For one that does not, a stop between the submit and
@@ -591,6 +592,14 @@ changes the formats above.
    owner's to decide.
 6. **Limits.** The table above, against what the providers of the day
    take and return.
+7. **A commit error's `file`.** The plaintext of a commit error's detail
+   has `file`, "an integer from 0". Whether it is read as step 3 reads
+   `index` (by its IEEE 754 binary64 value, a whole number below the
+   number of the item's files) is not decided.
+8. **The limit of a media answer as returned.** Appendix D gives "answer
+   of a media item as returned" no limit. Step 3's answer as returned has
+   the stored answer's 256 MiB; whether a media answer's is the same is
+   not decided.
 
 ---
 

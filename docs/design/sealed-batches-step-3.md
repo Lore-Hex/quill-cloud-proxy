@@ -630,10 +630,10 @@ each as stored but without its `state`:
      "results":[{"index":0,"run":"","enc":"..","ciphertext":"..","sig":".."},
                 ..]}
 
-The answer may hold other members of a batch object. A client gets the
-summary's stored bytes, and each answer as returned, back by writing
-`final` and each element of `results` in their one spelling (Appendix
-B), and checks those bytes.
+The answer may hold other members of a batch object. A client reads it
+as Appendix C says of every answer of the API, and so gets the summary's
+stored bytes and each answer as returned back from `final` and
+`results`.
 
 - The names it reads follow from the batch id, the index and, for a Pool
   job, the run that the summary's `kept` names for that index, which has
@@ -1110,7 +1110,8 @@ know schema 2 does nothing with it.
 - **Byte formats**: fixed vectors for the header, the batch id, a sealed
   request, the receipt, an answer, its signature, a final summary and a
   deletion marker, for both suites, first written by a second
-  implementation made from Appendix C alone. The same vectors drive the
+  implementation made from the design documents alone (Appendix C and the
+  parts of Appendices A and B it uses). The same vectors drive the
   SDKs of step 4. The gateway seals and opens with Go's `crypto/hpke`,
   which takes no given randomness, and production code keeps it. The
   tests reproduce the sending side of the vectors with
@@ -1192,7 +1193,9 @@ know schema 2 does nothing with it.
   document: an answer of another batch, of another index, of another run,
   a changed byte, a shortened set, a repeated answer, a forged summary, a
   summary of another epoch and a summary whose `kept` does not name every
-  index are each refused; the whole set in another order is accepted.
+  index are each refused; the whole set in another order is accepted, and
+  each answer of the API reads the same with its members in another order
+  and with white space.
 - **Deleting**: before the end, and while the active record is still
   there, `409`; after it the marker comes first, a read is `410` from the
   first look that sees it, a stop after each step is completed by the
@@ -1310,11 +1313,11 @@ SHA-256, in lower-case hex, of the API key as the gateway takes it (the
 value after `Bearer ` in `Authorization`, or the trimmed `x-api-key`).
 
 **Runs and `kept`.** A run's name is `<generation>-<n>`
-(`batch-api.md`): decimal digits only, no leading zero, `n` at least 1,
-and each part at most 19 digits, since the gateway writes both as int64
-(`9-1` and `9223372036854775807-1`; not `1-0`, `01-1` or
-`10000000000000000000-1`). The bound is a count of digits, not int64's
-range. An answer's `run` is empty exactly when the batch id is `batch_`
+(`batch-api.md`): each part a decimal integer within int64's range (at
+most 9223372036854775807), since the gateway writes both as int64, with
+no leading zero, and `n` at least 1 (`9-1` and `9223372036854775807-1`;
+not `1-0`, `01-1`, `9223372036854775808-1` or `1-9999999999999999999`).
+An answer's `run` is empty exactly when the batch id is `batch_`
 and 32 hex digits (a managed job), and a run's name otherwise; it is the
 one text of these objects that may be empty. `kept` is present exactly
 for a Pool job (a `batch_pool_` id). Its entries are in the record's
@@ -1352,34 +1355,42 @@ repeated outside it. An instance that hands a stored receipt on answers
 is at most 4 KiB, and a client checks the size before it parses one. A
 read of a finished job is
 `{"id":..,"status":..,"sealed":true,"final":{..},"results":[..]}` and
-may hold other members of a batch object. A client takes an object out
-of such an answer by writing it in its one spelling, and checks those
-bytes: the `seal` object, the refusal (whose bytes the sealed job file
-keeps, step 4), the summary from `final` and each answer from
-`results`.
+may hold other members of a batch object. Every answer of the API that a
+client receives, these among them, is read as ordinary JSON: its members
+in any order, and white space between its tokens as today's. Only an
+object that a client hashes or verifies is written again, from the
+parsed members, in its one spelling (one that lacks a field or has
+another cannot be, and is refused), and those are the bytes it checks:
+the `seal` object, the refusal (whose bytes the sealed job file keeps,
+step 4), the summary from `final` and each answer from `results`.
 
 **The plaintext of a validation error's detail** is JSON in UTF-8 as a
-JSON parser reads it, not in one spelling. Member names are compared
-exactly, after JSON's escapes are read (`Index` is not `index`;
-`\u0069ndex` is). Of a member given twice, the last counts. Any other
-member is ignored. `index` is judged by its IEEE 754 binary64 value, the
-value every SDK's JSON parser gives: a number whose binary64 value is a
-whole number from 0 to `count` minus 1 is accepted (`1.0`, `1e0`,
+JSON parser reads it, not in one spelling. Its bytes must be valid UTF-8,
+and every client checks that explicitly before it parses them: in Go
+`utf8.Valid` on the bytes, in JavaScript a `TextDecoder` that is fatal and
+keeps a byte order mark (`ignoreBOM: true`), in Python a strict decode.
+Go's and JavaScript's JSON parsers would otherwise read an invalid byte as
+U+FFFD. A byte order mark is not white space, and is refused. Member names
+are compared exactly, after JSON's escapes are read (`Index` is not
+`index`; `\u0069ndex` is). Of a member given twice, the last counts. Any
+other member is ignored. `index` is judged by its IEEE 754 binary64 value,
+the value every SDK's JSON parser gives: a number whose binary64 value is
+a whole number from 0 to `count` minus 1 is accepted (`1.0`, `1e0`,
 `10e-1` and `1.0000000000000001` are 1; `1e-400` is 0); a number whose
-binary64 value is not whole (`1.5`, `0.9999999999999999`), is outside
-that range, or overflows to infinity (`1e400`) is refused, and `true`
-and `"1"` are not numbers. `rule` is 1 to 64 of the characters `a` to
-`z`, `0` to `9` and `_`. `message` is a string of at most 4096 bytes in
-UTF-8; an escape of a lone surrogate in it (`a\ud800b`) is read as
-U+FFFD and counts as its 3 bytes, as Go's JSON parser reads it
+binary64 value is not whole (`1.5`, `0.9999999999999999`), is outside that
+range, or overflows to infinity (`1e400`) is refused, and `true` and `"1"`
+are not numbers. `rule` is 1 to 64 of the characters `a` to `z`, `0` to
+`9` and `_`. `message` is a string of at most 4096 bytes in UTF-8; an
+escape that names a lone surrogate (`a\ud800b`) is not an invalid byte: it
+is read as U+FFFD and counts as its 3 bytes, as Go's JSON parser reads it
 (JavaScript's `JSON.parse` keeps the lone surrogate, which writing the
 string as UTF-8, or `toWellFormed()`, makes U+FFFD), while two escapes
-that make one character (a surrogate pair) are that character. A
-client refuses a detail that lacks one of the three or breaks one of
-these rules, and one whose plaintext is over 8 KiB. It shows `rule` and
-`message` and decides nothing by them. The enclave cuts `message` at a
-character boundary to at most 4096 bytes and to a plaintext of at most
-8 KiB; where the cut falls is not fixed.
+that make one character (a surrogate pair) are that character. A client
+refuses a detail that lacks one of the three or breaks one of these rules,
+and one whose plaintext is over 8 KiB. It shows `rule` and `message` and
+decides nothing by them. The enclave cuts `message` at a character
+boundary to at most 4096 bytes and to a plaintext of at most 8 KiB; where
+the cut falls is not fixed.
 
 The suites are the two of Appendix A. An encapsulation is 32 bytes for the
 X25519 suite and 1120 for X-Wing; a public key 32 and 1216. A result key

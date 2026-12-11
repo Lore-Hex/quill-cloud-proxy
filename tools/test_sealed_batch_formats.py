@@ -606,6 +606,17 @@ class JsonObjectTests(unittest.TestCase):
             self.assertEqual(sbf._lone_surrogates_replaced(message)[0], first, variant)
             if shown:
                 self.assertEqual(by_name[variant]["message"], sbf._lone_surrogates_replaced(message))
+        # The bytes themselves must be valid UTF-8, checked before they are parsed, unlike an
+        # escape; a byte order mark is not JSON's white space.
+        for variant in ("not_utf8", "message_with_an_encoded_surrogate", "message_with_an_overlong_encoding"):
+            self.assertFalse(by_name[variant]["shown"], variant)
+            with self.assertRaises(UnicodeDecodeError):
+                plaintexts[variant].decode("utf-8")
+            with self.assertRaises(sbf.FormatError) as caught:
+                sbf.parse_detail_plaintext(plaintexts[variant], count=3)
+            self.assertEqual(caught.exception.reason, "not_utf8", variant)
+        self.assertFalse(by_name["plaintext_with_a_byte_order_mark"]["shown"])
+        self.assertTrue(plaintexts["plaintext_with_a_byte_order_mark"].startswith(b"\xef\xbb\xbf"))
         # The writer replaces a lone surrogate the same way.
         written = sbf.encode_detail_plaintext(0, "x", "a" + chr(0xD800) + "b")
         self.assertEqual(sbf.parse_detail_plaintext(written, count=1).message, "a" + replacement + "b")
@@ -672,12 +683,13 @@ class JsonObjectTests(unittest.TestCase):
             with self.subTest(kept=kept), self.assertRaises(sbf.FormatError):
                 sbf.kept_runs_by_index(kept, 3)
         # A run is <generation>-<n>: digits only, no leading zeros, n at least 1, each
-        # part at most 19 digits (the gateway writes both as int64).
-        largest = str(2**63 - 1)
-        for run in ("0-1", "9-1", "10-1", "1801101300000001-12", f"{largest}-{largest}", "9" * 19 + "-" + "9" * 19):
+        # part a decimal integer within int64's range (the gateway writes both as int64).
+        largest = 2**63 - 1
+        for run in ("0-1", "9-1", "10-1", "1801101300000001-12", f"{largest}-{largest}"):
             self.assertEqual(sbf._check_run(run, allow_empty=False), run)
         for run in ("1-0", "01-1", "1-01", "1", "-1", "1-", "1-1-1", "a-1", "1_1", " 1-1", "",
-                    "123456789012345678901234-1", "1" + "0" * 19 + "-1", "1-1" + "0" * 19):
+                    "123456789012345678901234-1", "1" + "0" * 19 + "-1", "1-1" + "0" * 19,
+                    f"{largest + 1}-1", f"1-{largest + 1}", "9" * 19 + "-" + "9" * 19):
             with self.subTest(run=run), self.assertRaises(sbf.FormatError):
                 sbf._check_run(run, allow_empty=False)
         self.assertEqual(sbf._check_run("", allow_empty=True), "")
@@ -687,14 +699,22 @@ class JsonObjectTests(unittest.TestCase):
         cases = document["run_names"]
         by_name = {case["variant"]: case for case in cases}
         self.assertEqual(len(by_name), len(cases))
-        # At the bound: 19 digits a part are read, 20 are not, whatever the value.
-        for variant, accepted in (("parts_at_the_largest_int64", True), ("generation_of_19_digits_above_int64", True),
-                                  ("n_of_19_digits_above_int64", True), ("generation_of_20_digits", False),
-                                  ("n_of_20_digits", False), ("empty", False)):
-            self.assertEqual(by_name[variant]["expect"]["accepted"], accepted, variant)
-        self.assertEqual(by_name["parts_at_the_largest_int64"]["run"], "9223372036854775807-9223372036854775807")
-        for variant in ("generation_of_20_digits", "n_of_20_digits"):
-            self.assertEqual(max(len(part) for part in by_name[variant]["run"].split("-")), 20)
+        # At int64's bound: its largest value is read in either part, one more is not.
+        largest = 2**63 - 1
+        self.assertEqual(largest, 9223372036854775807)
+        for variant, run, accepted in (
+                ("generation_at_the_largest_int64", f"{largest}-1", True),
+                ("n_at_the_largest_int64", f"1-{largest}", True),
+                ("parts_at_the_largest_int64", f"{largest}-{largest}", True),
+                ("generation_one_above_the_largest_int64", f"{largest + 1}-1", False),
+                ("n_one_above_the_largest_int64", f"1-{largest + 1}", False),
+                ("generation_of_19_digits_above_int64", "9" * 19 + "-1", False),
+                ("n_of_19_digits_above_int64", "1-" + "9" * 19, False),
+                ("generation_of_20_digits", "1" + "0" * 19 + "-1", False),
+                ("n_of_20_digits", "1-1" + "0" * 19, False),
+                ("empty", "", False)):
+            self.assertEqual((by_name[variant]["run"], by_name[variant]["expect"]["accepted"]), (run, accepted),
+                             variant)
         pool = [c for c in document["cases"] if c["kind"] == "pool"][0]
         stored = pool["answers"][0]["stored_json"].encode()
         summary = pool["summary"]["json"].encode()
@@ -971,6 +991,13 @@ class ClientCheckTests(unittest.TestCase):
                 self.assertEqual(answers, [a["returned_json"].encode() for a in case["answers"]])
                 opened = self.check_answers(case, summary, answers)
                 self.assertEqual([o.plaintext.decode() for o in opened], [a["plaintext"] for a in case["answers"]])
+                # The vector with the members of every object in another order and white
+                # space: the same parts.
+                moved = case["read_response_out_of_order_json"].encode()
+                self.assertEqual(json.loads(moved), json.loads(response))
+                self.assertNotEqual(list(json.loads(moved)), list(json.loads(response)))
+                self.assertIn(b"\n", moved)
+                self.assertEqual(sbf.read_response_parts(moved), (summary, answers))
                 # Written again with white space and another order of members, and with
                 # another member of a batch object: the parts written back are the same.
                 document = json.loads(response)
@@ -989,12 +1016,33 @@ class ClientCheckTests(unittest.TestCase):
                                                         "refusal": json.loads(refusal["json"])}})
                     raw = sbf.refusal_from_answer(refusal["answer_409_json"].encode())
                     self.assertEqual(raw, refusal["json"].encode())
+                    moved = refusal["answer_409_out_of_order_json"].encode()
+                    self.assertEqual(json.loads(moved), answer)
+                    self.assertNotEqual(list(json.loads(moved)["error"]), list(answer["error"]))
+                    self.assertNotEqual(list(json.loads(moved)["error"]["refusal"]), list(answer["error"]["refusal"]))
+                    self.assertEqual(sbf.refusal_from_answer(moved), raw)
                     self.assertEqual(b64(refusal["job_file_refusal_b64"]), raw)
                     self.assertEqual(sbf.check_refusal(raw, header=b64(this["header_b64"]), enc=b64(this["enc_b64"]),
                                                        signing_public_key=epoch_public("epoch")), refusal["reason"])
             bad = case["refusals"][0]["answer_409_json"].replace("sealing_key_expired", "sealing_key_unknown")
             with self.assertRaises(sbf.FormatError):
                 sbf.refusal_from_answer(bad.encode())
+
+    def test_handed_on_answers_are_read_in_any_member_order(self) -> None:
+        for case in vectors("receipt-refusal-detail.json")["cases"]:
+            with self.subTest(case=case["name"]):
+                this = case["this_batch"]
+                stored = case["stored_receipt"]
+                raw, moved = stored["handed_on_json"].encode(), stored["handed_on_out_of_order_json"].encode()
+                self.assertEqual(json.loads(moved), json.loads(raw))
+                self.assertNotEqual(list(json.loads(moved)), list(json.loads(raw)))
+                self.assertNotEqual(list(json.loads(moved)["seal"]), list(json.loads(raw)["seal"]))
+                self.assertIn(b"\n", moved)
+
+                def check(answer: bytes) -> dict:
+                    return sbf.check_handed_on_receipt(answer, header=b64(this["header_b64"]), enc=b64(this["enc_b64"]),
+                                                       signing_public_key=epoch_public("epoch"))
+                self.assertEqual(check(moved), check(raw))
 
     def test_handed_on_answers_are_read_after_a_size_check(self) -> None:
         case = vectors("receipt-refusal-detail.json")["cases"][0]
