@@ -24,7 +24,9 @@ except ModuleNotFoundError:
 
 check = release.check
 # Read in one place, Observer.status(). Piece 3 requires a synchronous
-# replacement interlock before it may be True.
+# replacement interlock before it may be True: a rollout step that runs the
+# gate before replacing instances (tools/test_release_possession.py fails
+# while it is True without one).
 POSSESSION_BLOCKING = False
 DRAIN = "tr-sealing-drain"
 GATE_SECONDS = 240

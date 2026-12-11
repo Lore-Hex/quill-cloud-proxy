@@ -1381,6 +1381,31 @@ class WorkflowTests(unittest.TestCase):
             for gates in ((passed, refused), (voided,), (pending,)):
                 self.assertEqual(run(*gates), 1, [g.outcome() for g in gates])
 
+    def test_blocking_needs_a_gate_step_the_rollout_waits_for(self):
+        # The observer runs beside the rollout: its job continues on error,
+        # its step swallows its status, and the rollout never waits for it,
+        # so the switch there blocks nothing. Blocking needs a step of the
+        # rollout job, before the first replacement, that runs the gate and
+        # whose failure stops the job.
+        jobs = self.jobs()
+        follow = next(s for s in jobs["custody-report"]["steps"] if s.get("name") == "Follow rollout custody boundaries")
+        self.assertRegex(follow["run"], r"--possession [^|]*\|\|\s+echo '::warning::")
+        self.assertIs(jobs["custody-report"]["continue-on-error"], True)
+        self.assertNotIn("custody-report", jobs["rollout"]["needs"])
+
+        def gate_steps(steps):
+            first = next(i for i, s in enumerate(steps) if s.get("name") == release.CENTRAL_STEP)
+            return [s for s in steps[:first] if re.search(r"tools/release_(possession|custody)\.py", s.get("run", ""))
+                    and not s.get("continue-on-error") and "||" not in s.get("run", "")
+                    and s.get("if", "success()") == "success()"]
+        steps = jobs["rollout"]["steps"]
+        # The check finds such a step where one is.
+        first = next(i for i, s in enumerate(steps) if s.get("name") == release.CENTRAL_STEP)
+        interlock = dict(name="Possession gate", run="python3 tools/release_possession.py gate")
+        self.assertEqual(gate_steps([*steps[:first], interlock, *steps[first:]]), [interlock])
+        self.assertTrue(gate.POSSESSION_BLOCKING is False or gate_steps(steps),
+                        "POSSESSION_BLOCKING is on, but no rollout step runs the gate before replacing instances")
+
     def test_gate_setup_failure_still_follows_the_boundaries(self):
         with patch.object(gate, "Observer", side_effect=RuntimeError), \
                 patch.object(release, "follow", return_value=0) as follow, \
