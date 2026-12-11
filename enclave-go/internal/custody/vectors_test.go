@@ -143,7 +143,7 @@ func vectorIdentity(t *testing.T) *Identity {
 
 // vectorDocument is the document of a fixed instance that holds an epoch
 // past its seal window, an advertised one and a pending one.
-func vectorDocument(t *testing.T) []byte {
+func vectorDocumentRing(t *testing.T) (*Keyring, *ListState) {
 	t.Helper()
 	fleet := newTestFleet(t)
 	document, bundle := fleet.publish(testDigest("vector image"))
@@ -173,6 +173,11 @@ func vectorDocument(t *testing.T) []byte {
 	if _, err := keyring.Create(); err != nil {
 		t.Fatal(err)
 	}
+	return keyring, lists
+}
+
+func vectorDocument(t *testing.T) []byte {
+	keyring, lists := vectorDocumentRing(t)
 	out, err := BuildDocument(keyring, lists)
 	if err != nil {
 		t.Fatal(err)

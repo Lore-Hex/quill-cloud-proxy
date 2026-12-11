@@ -117,6 +117,7 @@ type Manager struct {
 	// Current peer token, updated only by startup and tokensLoop.
 	peerTokenMu sync.RWMutex
 	peerToken   []byte
+	proofToken  atomic.Pointer[proofToken]
 
 	// Rate limiter for FetchLists (scheduled + RefreshList combined).
 	listFetchMu    sync.Mutex
@@ -457,7 +458,8 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 
 	// 6. Verify own peer token once to warm the issuer key cache before
 	// publishing the keyring or launching loops.
-	if _, err := wrappedTokens.VerifyToken(ctx, peerToken, custody.AudiencePeer); err != nil {
+	peerEvidence, verifyErr := wrappedTokens.VerifyToken(ctx, peerToken, custody.AudiencePeer)
+	if verifyErr != nil {
 		if ctx.Err() != nil {
 			return startCanceled
 		}
@@ -478,6 +480,9 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	m.lists = lists
 	m.handoff = handoff
 	m.setPeerToken(peerToken)
+	if verifyErr == nil {
+		m.rememberProofToken(peerToken, peerEvidence)
+	}
 	m.tokensState.peerNextDue = mintStart.Add(peerTokenRefreshInterval)
 
 	// Apply any draining state set before startup and publish the keyring.
@@ -537,6 +542,7 @@ func (m *Manager) getPeerToken() []byte {
 func (m *Manager) setPeerToken(peerToken []byte) {
 	cloned := bytes.Clone(peerToken)
 	m.peerTokenMu.Lock()
+	m.proofToken.Store(nil)
 	m.peerToken = cloned
 	m.peerTokenMu.Unlock()
 }

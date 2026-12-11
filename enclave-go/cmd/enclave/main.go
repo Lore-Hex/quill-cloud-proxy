@@ -942,6 +942,10 @@ func serveOneRequest(
 		ctx = trustedrouter.WithClientContext(ctx, clientContext)
 	}
 	routePath, nonce, err := parseRequestTarget(path)
+	// The proof route validates its own exact query and emits an empty 400.
+	if sealedCustodyMode == "dark" && method == "GET" && isSealingProofTarget(path) {
+		routePath, nonce, err = "/sealing-key/proof", nil, nil
+	}
 	requestRoute = routePath
 	if err != nil {
 		writeError(conn, 400, err.Error())
@@ -1148,6 +1152,16 @@ func serveOneRequest(
 			return false
 		}
 		return keepAlive
+	}
+	if sealedCustodyMode == "dark" {
+		if handled, keep := maybeServeSealingProof(
+			sealedCustodyMode, conn, method, routePath, path,
+			keepAliveConfig.mode != keepAliveOff && requestAllowsPersistence &&
+				(keepAliveConfig.mode != keepAliveOn || *requestCount < keepAliveConfig.maxRequests),
+			statsConn.SetResponseKeepAlive,
+		); handled {
+			return keep
+		}
 	}
 	if sealedCustodyMode == "dark" {
 		if handled, keep := maybeServeSealingKey(

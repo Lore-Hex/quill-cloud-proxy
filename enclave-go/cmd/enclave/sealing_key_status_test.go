@@ -24,7 +24,7 @@ func TestSealingKeyStatusHeaders(t *testing.T) {
 			// Compare every pre-existing header and body with the original writer.
 			var original bytes.Buffer
 			disableResponseReuse(&original)
-			writeErrorWithSourceHeaders(&original, 503, "sealing key not ready", "router", map[string]string{"Retry-After": "30", publicCORSOriginHeader: "*"})
+			writeErrorWithSourceHeaders(&original, 503, "sealing key not ready", "router", map[string]string{"Retry-After": "30", publicCORSOriginHeader: "*", "Cache-Control": "no-store"})
 			baseline, baselineBody := readRawHTTPResponse(t, original.Bytes())
 			if resp.StatusCode != baseline.StatusCode || !bytes.Equal(body, baselineBody) {
 				t.Fatal("503 status or body changed")

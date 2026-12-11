@@ -265,6 +265,9 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 				return
 			}
 			m.setPeerToken(res.token)
+			if evidence, err := m.wrappedTokens.VerifyToken(ctx, res.token, custody.AudiencePeer); err == nil {
+				m.rememberProofToken(res.token, evidence)
+			}
 			s.peerBackoff = 0
 			s.peerNextDue = active.start.Add(peerTokenRefreshInterval)
 			s.pendingResult = nil

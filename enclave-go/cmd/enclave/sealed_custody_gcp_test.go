@@ -369,3 +369,29 @@ func TestSealedCustodyStartOnlyEnablesDarkMode(t *testing.T) {
 		}
 	}
 }
+
+func TestSealedCustodyStartsDrainOnlyInDark(t *testing.T) {
+	oldError := sealedCustodyStartError
+	defer func() { sealedCustodyStartError = oldError }()
+	for _, mode := range []string{"off", "dark"} {
+		started, drain := false, false
+		mgr := startSealedCustodyWithMode(t.Context(), mode, func(string, ...any) {}, &sealedCustodyStartHooks{
+			newTokenSource: func(string) (gcsdrop.TokenSource, error) { return nil, nil },
+			newDropStore:   func(string, gcsdrop.TokenSource) (manager.Store, error) { return &inMemDropStore{}, nil },
+			runManager:     func(*manager.Manager, context.Context) { started = true },
+			runDrain: func(_ context.Context, apply func(bool)) {
+				if !started {
+					t.Fatal("drain before manager launch")
+				}
+				drain = true
+				apply(true)
+			},
+		})
+		if mode == "dark" && (mgr == nil || !drain) {
+			t.Fatal("drain not started")
+		}
+		if mode == "off" && (mgr != nil || drain || started) {
+			t.Fatal("off started custody")
+		}
+	}
+}
