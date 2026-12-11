@@ -150,15 +150,24 @@ def _docker_instructions(content):
     pending = ""
     start = 0
     bodies = []
+    # Docker reads parser directives (# escape=, # syntax=, # check=) only at
+    # the very top of the file: the first comment, blank line or instruction
+    # that is not a directive ends that preamble, and a later "# escape="
+    # line is an ordinary comment.
+    preamble = True
     for number, line in enumerate(content.splitlines(), 1):
         if bodies:
             delimiter, tabs = bodies[0]
             if (line.lstrip("\t") if tabs else line) == delimiter:
                 bodies.pop(0)
             continue
-        directive = re.fullmatch(r"\s*#\s*escape=([`\\])\s*", line, re.I)
-        if directive and not pending:
-            escape = directive[1]
+        if preamble:
+            directive = re.fullmatch(r"\s*#\s*([a-z]+)\s*=\s*(\S+)\s*", line, re.I)
+            if directive:
+                if directive[1].lower() == "escape" and directive[2] in ("`", "\\"):
+                    escape = directive[2]
+                continue
+            preamble = False
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if not pending:
