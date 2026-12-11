@@ -368,6 +368,8 @@ class Gate:
     first_deletion: float | None = None
     # When the last deletion-history read that succeeded for this gate began.
     history_read: float | None = None
+    # When the last template-history read that succeeded for this gate began.
+    template_read: float | None = None
     list_hash: str | None = None
     passed: bool = False
     # When the deadline passed without a pass: the refusal is final from then.
@@ -404,7 +406,8 @@ class Gate:
                     drain_kept=sorted(self.drain_kept),
                     drain_applied=self.drain_applied, proofs_collected=self.proofs_collected,
                     first_deletion_seen=self.first_deletion, first_deletion_observed_at=self.deletion_observed_at,
-                    deletion_history_read_at=self.history_read, answers=self.answers,
+                    deletion_history_read_at=self.history_read, template_history_read_at=self.template_read,
+                    answers=self.answers,
                     custody_list_sha256=self.list_hash, nonce_sha256=hashlib.sha256(self.nonce.encode()).hexdigest(),
                     waited_seconds=round(min(GATE_SECONDS, max(0, time.monotonic() - (self.deadline - GATE_SECONDS))), 3))
 
@@ -604,6 +607,7 @@ class Observer:
                    and any(g.parent == name and not g.finished for g in self.gates)}
         if forward:
             relevant = [g for g in self.gates if g.parent in forward and not g.finished]
+            read_at = time.time()
             try:
                 changes = template_changes(min(forward.values()))
                 for name, since in forward.items():
@@ -622,12 +626,12 @@ class Observer:
                                 g.reasons.append(dict(reason="replacement_history_gap"))
                                 self.reporter.save(g.record(), f"possession-{g.number:02d}")
                             self.reporter.save(missed.record(), f"possession-{missed.number:02d}")
-            except Exception:
                 for g in relevant:
-                    g.void = True
-                    if not any(r["reason"] == "template_history_unavailable" for r in g.reasons):
-                        g.reasons.append(dict(reason="template_history_unavailable"))
-                        self.reporter.save(g.record(), f"possession-{g.number:02d}")
+                    g.template_read = read_at
+            except Exception:
+                # A failed read voids nothing by itself: the next one covers
+                # the same time, and the end of the action below decides.
+                pass
         replaced = {r for name in active for r in ACTIONS[name]}
         replaced.update(r for r, stable in fleet.stable.items() if not stable)
         replaced.update(m.region for m in fleet.members.values() if m.action != "NONE")
@@ -712,6 +716,13 @@ class Observer:
                 # no cohort deletion before it.
                 if not gate.void and gate.members and not covered(gate):
                     void(gate, "deletion_history_unavailable")
+                # A recovery at any time until the action ends supersedes its
+                # gates, after their verdicts too, so the template read must
+                # have begun after the end: in this tick, whose job read showed
+                # it. A recovery step of its own has no template read.
+                if (not gate.void and gate.parent not in RECOVERY_STEPS
+                        and (gate.template_read is None or gate.template_read < inventory_started)):
+                    void(gate, "template_history_unavailable")
                 gate.survivors = sorted(m.vm.name for k, m in gate.members.items() if k in fleet.members)
                 gate.finished = True
                 ended_regions.update(gate.regions)
