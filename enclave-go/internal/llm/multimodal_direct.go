@@ -25,6 +25,8 @@ import (
 	"net/http"
 	"net/netip"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
@@ -68,7 +70,7 @@ func safeImageHTTPClient() *http.Client {
 	}
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: sendcheck.Transport{Base: transport},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxImageRedirect {
 				return errors.New("llm/image: too many redirects")

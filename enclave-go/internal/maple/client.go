@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const (
@@ -168,6 +170,11 @@ func Start(ctx context.Context, key, scope string, body []byte) (int, io.ReadClo
 }
 
 func start(ctx context.Context, key, scope string, body []byte, launch processStarter) (int, io.ReadCloser, error) {
+	// Format 3 needs a reviewed cross-process permission and clearance protocol.
+	// Refuse before dispatch and retain the refusal in the batch operation.
+	if err := sendcheck.RefuseHelper(ctx); err != nil {
+		return 0, nil, err
+	}
 	input, err := encodeInput(key, scope, body)
 	if err != nil {
 		return 0, nil, err
@@ -182,6 +189,11 @@ func start(ctx context.Context, key, scope string, body []byte, launch processSt
 		return 0, nil, ErrCapacityExhausted
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	if err := sendcheck.Check(ctx); err != nil {
+		cancel()
+		slots <- uid
+		return 0, nil, err
+	}
 	p, err := launch(ctx, input, uid)
 	if err != nil {
 		cancel()

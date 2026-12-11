@@ -198,6 +198,8 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const (
@@ -417,7 +419,7 @@ func fetchTinfoilProof(ctx context.Context, evidence bool) (*sidecarPayload, err
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := sendcheck.Do(client, req)
 	if err != nil {
 		return nil, fmt.Errorf("sidecar dial: %w", err)
 	}
@@ -673,7 +675,7 @@ func (r *attestedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		return nil, errors.New("tinfoil: verified transport unavailable")
 	}
 	RecordProviderProof(req.Context(), tinfoilReceiptVerificationPolicy, verifiedAt, expiresAt, evidence)
-	resp, err := t.RoundTrip(req)
+	resp, err := (sendcheck.Transport{Base: t}).RoundTrip(req)
 	if err == nil || !errors.Is(err, errCertFingerprintMismatch) {
 		return resp, err
 	}
@@ -688,7 +690,7 @@ func (r *attestedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 	evidence = r.evidence
 	r.mu.RUnlock()
 	RecordProviderProof(req.Context(), tinfoilReceiptVerificationPolicy, verifiedAt, expiresAt, evidence)
-	return t.RoundTrip(req)
+	return (sendcheck.Transport{Base: t}).RoundTrip(req)
 }
 
 func (r *attestedRoundTripper) currentTime() time.Time {

@@ -64,6 +64,9 @@ type Options struct {
 
 type Service struct {
 	heldKeyring           HeldKeyring
+	storage               *storageRuntime
+	looks                 *heldLooks
+	invalid               *heldRetryLines
 	store                 ObjectStore
 	protector             Protector
 	keys                  KeyValidator
@@ -110,6 +113,7 @@ type jobLease struct {
 }
 
 func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
+	ctx = storageContext(ctx, l.job.storage)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if mutate != nil {
@@ -137,6 +141,7 @@ func (l *jobLease) release(ctx context.Context) error {
 }
 
 func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
+	ctx = storageContext(ctx, l.job.storage)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.job.LeaseOwner = ""
@@ -147,7 +152,7 @@ func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
 	if err != nil {
 		return err
 	}
-	updated, err := l.service.store.Put(
+	updated, err := l.service.putObject(
 		ctx,
 		activeJobName(l.job.ID),
 		encoded,
@@ -181,6 +186,10 @@ func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func
 			case <-stop:
 				return
 			case <-ticker.C:
+				if err := l.job.storage.renew(ctx); err != nil {
+					cancel()
+					return
+				}
 				if err := l.update(ctx, nil); err != nil {
 					l.service.logf("batch.lease_renewal_failed id=%q err=%q", l.job.ID, err.Error())
 					cancel()
@@ -251,6 +260,8 @@ func New(options Options) (*Service, error) {
 	}
 	return &Service{
 		store:                 options.Store,
+		looks:                 newHeldLooks(options.Store, runningClock),
+		invalid:               &heldRetryLines{running: runningClock, last: map[string]time.Duration{}},
 		protector:             options.Protector,
 		keys:                  options.Keys,
 		executor:              options.Executor,
@@ -275,6 +286,11 @@ func New(options Options) (*Service, error) {
 }
 
 func (s *Service) Start(ctx context.Context) {
+	if s.storage != nil {
+		go s.storage.marks.run(ctx)
+		go heldRunEvery(ctx, s.storage.searchJobs)
+		go heldRunEvery(ctx, s.storage.searchMarkers)
+	}
 	go s.workerLoop(ctx)
 	if s.auction != nil {
 		s.auctionWorker.setContext(ctx)
@@ -317,17 +333,17 @@ func (s *Service) Create(ctx context.Context, bearer string, raw []byte) (*Batch
 	if err != nil {
 		return nil, internalAPIError("batch storage encryption unavailable")
 	}
-	inputObject, err := s.store.Put(ctx, job.InputObject, encrypted, PutCondition{Generation: 0})
+	inputObject, err := s.putObject(ctx, job.InputObject, encrypted, PutCondition{Generation: 0})
 	if err != nil {
 		return nil, internalAPIError("batch storage unavailable")
 	}
 	jobData, err := json.Marshal(job)
 	if err != nil {
-		_ = s.store.Delete(ctx, inputObject.Name, inputObject.Generation)
+		_ = s.deleteObject(ctx, inputObject.Name, inputObject.Generation)
 		return nil, internalAPIError("could not encode batch")
 	}
-	if _, err := s.store.Put(ctx, activeJobName(id), jobData, PutCondition{Generation: 0}); err != nil {
-		_ = s.store.Delete(ctx, inputObject.Name, inputObject.Generation)
+	if _, err := s.putObject(ctx, activeJobName(id), jobData, PutCondition{Generation: 0}); err != nil {
+		_ = s.deleteObject(ctx, inputObject.Name, inputObject.Generation)
 		return nil, internalAPIError("batch storage unavailable")
 	}
 	s.logf("batch.created id=%q endpoint=%q request_count=%d", id, req.Endpoint, len(req.Requests))
@@ -353,6 +369,9 @@ func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedB
 	if !validBatchID(id) {
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
 	}
+	if err := s.readMarker(ctx, id, trustedrouter.LookupHash(bearer)); err != nil {
+		return nil, storageAPIError(err)
+	}
 	stored, err := s.store.Get(ctx, activeJobName(id))
 	if errors.Is(err, ErrNotFound) {
 		stored, err = s.store.Get(ctx, terminalJobName(id))
@@ -363,14 +382,15 @@ func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedB
 	if err != nil {
 		return nil, internalAPIError("batch storage unavailable")
 	}
-	job, err := decodeJob(stored.Data)
+	job, err := s.loadJob(ctx, stored, trustedrouter.LookupHash(bearer))
 	if err != nil {
-		return nil, internalAPIError("batch metadata unavailable")
+		return nil, storageAPIError(err)
 	}
 	if job.OwnerLookupHash != trustedrouter.LookupHash(bearer) {
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
 	}
-	prepared := &PreparedBatch{Batch: job.Batch, service: s, batchID: id}
+	ctx = storageContext(ctx, job.storage)
+	prepared := &PreparedBatch{Batch: job.Batch, service: s, batchID: id, storage: job.storage}
 	if prepared.Batch.Status == StatusCompleted || prepared.Batch.Status == StatusExpired {
 		prepared.ResultSet = true
 		if job.ResultsObject != "" {
@@ -379,8 +399,11 @@ func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedB
 			if err != nil {
 				return nil, internalAPIError("batch results unavailable")
 			}
-			plaintext, err := s.protector.Open(ctx, id, "results", resultObject.Data)
+			plaintext, err := s.openArtifact(ctx, id, "results", resultObject.Name, resultObject.Data)
 			if err != nil {
+				if job.storage != nil {
+					return nil, storageAPIError(err)
+				}
 				return nil, internalAPIError("batch results unavailable")
 			}
 			if err := json.Unmarshal(plaintext, &prepared.legacy); err != nil {
@@ -403,6 +426,9 @@ func (s *Service) PrepareGet(ctx context.Context, bearer, id string) (*PreparedB
 				}
 			}
 		}
+	}
+	if err := storageCheck(ctx); err != nil {
+		return nil, storageAPIError(err)
 	}
 	return prepared, nil
 }
@@ -479,12 +505,16 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 	if err != nil {
 		return job{}, 0, false, err
 	}
-	job, err := decodeJob(stored.Data)
+	job, err := s.loadJob(ctx, stored, "")
 	if err != nil {
 		return job, 0, false, err
 	}
+	ctx = storageContext(ctx, job.storage)
 	now := s.now()
 	if job.terminal() {
+		if job.storage != nil {
+			return s.finishTerminal(ctx, job, stored.Generation)
+		}
 		return job, stored.Generation, false, nil
 	}
 	if job.LeaseUntil > now.Unix() && job.LeaseOwner != s.workerID {
@@ -502,7 +532,7 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 	if err != nil {
 		return job, 0, false, err
 	}
-	updated, err := s.store.Put(ctx, name, encoded, PutCondition{Generation: stored.Generation})
+	updated, err := s.putObject(ctx, name, encoded, PutCondition{Generation: stored.Generation})
 	if errors.Is(err, ErrPrecondition) {
 		return job, 0, false, nil
 	}
@@ -570,6 +600,7 @@ func (s *Service) loadItemStates(ctx context.Context, job job) ([]itemState, err
 }
 
 func (s *Service) finishTerminal(ctx context.Context, job job, activeGeneration int64) (job, int64, bool, error) {
+	ctx = storageContext(ctx, job.storage)
 	job.LeaseOwner = ""
 	job.LeaseUntil = 0
 	job.Results = nil
@@ -577,16 +608,17 @@ func (s *Service) finishTerminal(ctx context.Context, job job, activeGeneration 
 	if err != nil {
 		return job, 0, false, err
 	}
-	if _, err := s.store.Put(ctx, terminalJobName(job.ID), encoded, PutCondition{Generation: 0}); err != nil && !errors.Is(err, ErrPrecondition) {
+	if err := s.finishStoredRecord(ctx, terminalJobName(job.ID), encoded); err != nil {
 		return job, 0, false, err
 	}
-	if err := s.store.Delete(ctx, activeJobName(job.ID), activeGeneration); err != nil && !errors.Is(err, ErrPrecondition) {
+	if err := s.deleteObject(ctx, activeJobName(job.ID), activeGeneration); err != nil && !errors.Is(err, ErrPrecondition) {
 		return job, 0, false, err
 	}
 	return job, 0, false, nil
 }
 
 func (s *Service) process(ctx context.Context, job job, generation int64) error {
+	ctx = storageContext(ctx, job.storage)
 	remaining := time.Unix(job.ExpiresAt, 0).Sub(s.now())
 	if remaining <= 0 {
 		return context.DeadlineExceeded
@@ -610,7 +642,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	if err != nil {
 		return err
 	}
-	plaintext, err := s.protector.Open(processCtx, job.ID, "input", input.Data)
+	plaintext, err := s.openArtifact(processCtx, job.ID, "input", input.Name, input.Data)
 	if err != nil {
 		return err
 	}
@@ -805,7 +837,7 @@ func (s *Service) saveProgress(ctx context.Context, job job, generation int64) (
 	if err != nil {
 		return 0, err
 	}
-	updated, err := s.store.Put(ctx, activeJobName(job.ID), encoded, PutCondition{Generation: generation})
+	updated, err := s.putObject(ctx, activeJobName(job.ID), encoded, PutCondition{Generation: generation})
 	if err != nil {
 		return 0, err
 	}
@@ -813,7 +845,10 @@ func (s *Service) saveProgress(ctx context.Context, job job, generation int64) (
 }
 
 func (s *Service) openItemResult(ctx context.Context, batchID string, index int, encoded []byte) (Result, error) {
-	plaintext, err := s.protector.Open(ctx, batchID, itemResultKind(index), encoded)
+	return s.openItemResultAt(ctx, batchID, index, itemResultName(batchID, index), encoded)
+}
+func (s *Service) openItemResultAt(ctx context.Context, batchID string, index int, name string, encoded []byte) (Result, error) {
+	plaintext, err := s.openArtifact(ctx, batchID, itemResultKind(index), name, encoded)
 	if err != nil {
 		return Result{}, err
 	}
@@ -831,7 +866,7 @@ func (s *Service) openItemResult(ctx context.Context, batchID string, index int,
 }
 
 func (s *Service) openItemState(ctx context.Context, batchID string, index int, encoded []byte) (itemState, error) {
-	plaintext, err := s.protector.Open(ctx, batchID, itemStateKind(index), encoded)
+	plaintext, err := s.openArtifact(ctx, batchID, itemStateKind(index), itemStateName(batchID, index), encoded)
 	if err != nil {
 		return itemState{}, err
 	}

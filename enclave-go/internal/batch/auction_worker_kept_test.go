@@ -1710,8 +1710,8 @@ func TestAuctionUnknownStateJobIgnoredByWorkerAndUnavailableOnGet(t *testing.T) 
 			}
 
 			if _, getErr := h.service.PrepareGet(t.Context(), "sk-tr-owner", created.ID); getErr == nil ||
-				getErr.Status != http.StatusServiceUnavailable || getErr.Code != "batch_unavailable" || getErr.Message != "batch metadata unavailable" {
-				t.Fatalf("PrepareGet on unknown state = %#v, want 503 batch_unavailable (batch metadata unavailable)", getErr)
+				getErr.Status != http.StatusInternalServerError || getErr.Code != "batch_state_invalid" {
+				t.Fatalf("PrepareGet on unknown state = %#v, want 500 batch_state_invalid", getErr)
 			}
 
 			for _, op := range h.store.snapshotOps()[opsBefore:] {
