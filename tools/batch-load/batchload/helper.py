@@ -29,7 +29,7 @@ import re
 import sys
 from urllib.parse import quote, urlencode
 
-from .credentials import read_secret
+from .ownerfiles import read_secret
 from .driver import Clock, state_paths
 from .httpclient import CallError, Endpoint, bearer, strict_loads
 from .journal import fold, read_records

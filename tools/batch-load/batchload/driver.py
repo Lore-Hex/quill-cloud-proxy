@@ -45,7 +45,7 @@ import time
 
 from . import VERSION
 from .clients import AnswerError, ControlPlane, StubAdmin
-from .credentials import read_secret
+from .ownerfiles import read_secret
 from .httpclient import STREAM_DEADLINE_FACTOR, CallError, Endpoint, bearer, strict_loads
 from .journal import Journal, Job, fold, read_records
 from .manifest import CASES, KINDS, MAX_CASE_JOBS, Manifest

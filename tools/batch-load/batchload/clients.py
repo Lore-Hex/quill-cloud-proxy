@@ -27,7 +27,7 @@ import json
 import re
 from urllib.parse import quote
 
-from .credentials import read_secret
+from .ownerfiles import read_secret
 from .httpclient import CallError, Endpoint, bearer, strict_loads
 from .manifest import Manifest
 

@@ -28,7 +28,7 @@ import threading
 from batchload import VERSION
 from batchload.clients import AnswerError
 from batchload.controller import Controller
-from batchload.credentials import CredentialError
+from batchload.ownerfiles import CredentialError
 from batchload.driver import Driver, Refused
 from batchload.helper import Helper, HelperRefused
 from batchload.httpclient import CallError

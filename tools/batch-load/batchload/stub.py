@@ -49,7 +49,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import VERSION, fixtures
-from .credentials import read_secret
+from .ownerfiles import read_secret
 from .manifest import Manifest, ManifestError
 
 PROVIDER_PATH = "/v1/chat/completions"

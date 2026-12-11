@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import loopback_fakes as fakes  # noqa: E402
-from batchload.credentials import CredentialError  # noqa: E402
+from batchload.ownerfiles import CredentialError  # noqa: E402
 from batchload.driver import Driver, Refused, read_stop, write_stop  # noqa: E402
 from batchload.journal import JournalError, fold  # noqa: E402
 
