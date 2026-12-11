@@ -458,6 +458,18 @@ def covered(gate):
     return at is not None and gate.history_read is not None and gate.history_read > at
 
 
+def observe_deletions(gate, deleted, fleet, read_at):
+    """Apply a successful deletion-history read that began at `read_at`."""
+    gate.history_read = read_at
+    since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
+             if deleted.get(m.vm.instance_id, gate.started - 1) >= gate.started}
+    if since:
+        gate.first_deletion = min(since.values())
+        gate.deletion_observed_at = gate.deletion_observed_at or time.time()
+    if any(k not in fleet.members and k not in since for k in gate.members):
+        void(gate, "deletion_time_unavailable")
+
+
 class Reporter:
     def __init__(self, evidence, summary):
         self.directory = evidence.directory if evidence else None
@@ -665,17 +677,17 @@ class Observer:
         # start, so a read that fails loses nothing that a later one finds.
         open_gates = [g for g in self.gates if not g.finished]
         watched = [g for g in open_gates if g.members]
-        deleted = {}
-        if watched:
+
+        def read_deletions():
             read_at = time.time()
             try:
-                deleted = deletions(min(g.started for g in watched),
-                                    {m.vm.zone for g in watched for m in g.members.values()})
+                return read_at, deletions(min(g.started for g in watched),
+                                          {m.vm.zone for g in watched for m in g.members.values()})
             except Exception:
-                deleted = None
-            else:
-                for g in watched:
-                    g.history_read = read_at
+                return read_at, None
+        read_at, deleted = read_deletions() if watched else (None, None)
+        # At most one more, at the end of an action, and only when needed.
+        fresh = []
         ended_regions = set()
         for gate in open_gates:
             previous_verdict = gate.void, gate.passed, gate.refused_at
@@ -684,14 +696,8 @@ class Observer:
                 steps.get(parent, {}).get("status") == "completed" and parent not in active)
             # A failed read voids nothing by itself; the end of the action
             # below decides whether the history after the verdict was read.
-            if deleted is not None:
-                since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
-                         if deleted.get(m.vm.instance_id, gate.started - 1) >= gate.started}
-                if since:
-                    gate.first_deletion = min(since.values())
-                    gate.deletion_observed_at = gate.deletion_observed_at or time.time()
-                if any(k not in fleet.members and k not in since for k in gate.members):
-                    void(gate, "deletion_time_unavailable")
+            if deleted is not None and gate.members:
+                observe_deletions(gate, deleted, fleet, read_at)
             expired = time.monotonic() >= gate.deadline and not gate.expired_reported
             if expired:
                 gate.expired_reported = True
@@ -739,9 +745,18 @@ class Observer:
                 if not gate.void and not gate.passed and gate.refused_at is None:
                     void(gate, "action_ended_before_verdict")
                 # A verdict stands only once a read made after it has found
-                # no cohort deletion before it.
+                # no cohort deletion before it. If none has (the deadline
+                # passed during this tick's read, or that read failed), one
+                # fresh read, begun now and so after the verdict, decides.
                 if not gate.void and gate.members and not covered(gate):
-                    void(gate, "deletion_history_unavailable")
+                    if not fresh:
+                        fresh.append(read_deletions())
+                    if fresh[0][1] is not None:
+                        observe_deletions(gate, fresh[0][1], fleet, fresh[0][0])
+                        if late(gate):
+                            void(gate, "gate_late")
+                    if not gate.void and not covered(gate):
+                        void(gate, "deletion_history_unavailable")
                 gate.survivors = sorted(m.vm.name for k, m in gate.members.items() if k in fleet.members)
                 gate.finished = True
                 ended_regions.update(gate.regions)

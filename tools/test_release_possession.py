@@ -875,6 +875,55 @@ class GateTests(unittest.TestCase):
         self.assertTrue(obs.gates[0].finished)
         self.assertEqual(self.records[-1]["verdict"], "pass")
 
+    def test_refusal_whose_deadline_passes_during_the_closing_tick_stays_a_refusal(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        reads = []
+
+        def read(since, zones):
+            reads.append(time.time())
+            if len(reads) == 1:
+                # The 240 s deadline passes while this tick's read is out.
+                current.deadline = time.monotonic()
+            return {}
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", side_effect=read):
+            obs.tick(job(status="completed", conclusion="failure", complete=True))
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["action_finished"]), ("fail", True))
+        self.assertLess(reads[0], record["refused_at"])
+        self.assertEqual(len(reads), 2)
+        self.assertGreater(record["deletion_history_read_at"], record["refused_at"])
+        # A pass whose closing tick's read fails: the fresh read decides.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        passed_at = current.proofs_collected
+        gone = fleet(self.b, self.c)
+        with patch.object(gate, "inventory", return_value=gone), \
+                patch.object(gate, "deletions", side_effect=[TimeoutError, {self.a.vm.instance_id: passed_at + 60}]):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        record = self.records[-1]
+        self.assertEqual((record["verdict"], record["first_deletion_seen"]), ("pass", passed_at + 60))
+        # And one that finds the cohort's deletion before the pass voids it.
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        with patch.object(gate, "inventory", return_value=self.fleet), patch.object(gate, "deletions", return_value={}), \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+            obs.tick(job())
+        with patch.object(gate, "inventory", return_value=gone), \
+                patch.object(gate, "deletions", side_effect=[TimeoutError, {self.a.vm.instance_id: 60}]):
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertIn({"reason": "gate_late"}, current.reasons)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+
     def test_secondary_recovery_keeps_the_wave_pass_and_records_when_it_ended(self):
         # The wave passes before any deletion, Europe's old VM goes under that
         # pass, then US East fails late and restores its template.
