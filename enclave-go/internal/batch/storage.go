@@ -153,7 +153,7 @@ func storageContext(ctx context.Context, op *storageOperation) context.Context {
 		return ctx
 	}
 	ctx = context.WithValue(ctx, storageContextKey{}, op)
-	return sendcheck.With(ctx, op.check)
+	return sendcheck.OnRefusal(sendcheck.With(ctx, op.check), func(err error) { op.rememberError(err) })
 }
 func storageFrom(ctx context.Context) *storageOperation {
 	op, _ := ctx.Value(storageContextKey{}).(*storageOperation)
@@ -175,7 +175,7 @@ func (o *storageOperation) check() error {
 	return o.stopped
 }
 func (o *storageOperation) rememberError(err error) error {
-	if errors.Is(err, errHeldKeyUnavailable) || errors.Is(err, errHeldNotClear) {
+	if errors.Is(err, errHeldKeyUnavailable) || errors.Is(err, errHeldNotClear) || errors.Is(err, sendcheck.ErrHelperUnavailable) {
 		o.mu.Lock()
 		if o.stopped == nil {
 			o.stopped = err
@@ -396,6 +396,8 @@ func storageAPIError(err error) *APIError {
 	switch {
 	case errors.Is(err, errHeldKeyUnavailable), errors.Is(err, errHeldNotClear), errors.Is(err, errHeldLookTooOld):
 		status, code = 503, "sealing_key_unavailable"
+	case errors.Is(err, sendcheck.ErrHelperUnavailable):
+		status, code = 503, "batch_route_unavailable"
 	case errors.Is(err, errFormatNewer):
 		status, code = 503, "batch_format_newer"
 	case errors.Is(err, errStorageOwner):

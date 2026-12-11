@@ -173,10 +173,7 @@ func (t *providerEgressTransport) RoundTrip(req *http.Request) (*http.Response, 
 		}
 		return nil, errProviderEgress
 	}
-	if err := sendcheck.Check(req.Context()); err != nil {
-		return nil, err
-	}
-	return t.base.RoundTrip(req)
+	return (sendcheck.Transport{Base: t.base}).RoundTrip(req)
 }
 
 func (t *providerEgressTransport) CloseIdleConnections() {
@@ -205,10 +202,7 @@ func (t *pinnedProviderEgressTransport) RoundTrip(req *http.Request) (*http.Resp
 		}
 		return nil, errProviderEgress
 	}
-	if err := sendcheck.Check(req.Context()); err != nil {
-		return nil, err
-	}
-	return t.base.RoundTrip(req)
+	return (sendcheck.Transport{Base: t.base}).RoundTrip(req)
 }
 
 func (t *pinnedProviderEgressTransport) CloseIdleConnections() {

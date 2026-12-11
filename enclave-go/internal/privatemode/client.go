@@ -105,7 +105,12 @@ func (t restrictedTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 			(r.Method == http.MethodGet && r.URL.Path == "/readyz")) {
 		return nil, errors.New("privatemode: request outside encrypted inference interface")
 	}
-	if err := sendcheck.Check(r.Context()); err != nil {
+	// Format 3 needs a reviewed cross-process permission and clearance protocol.
+	// Refuse before dispatch and retain the refusal in the batch operation.
+	if err := sendcheck.RefuseHelper(r.Context()); err != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
 		return nil, err
 	}
 	return t.base.RoundTrip(r)
