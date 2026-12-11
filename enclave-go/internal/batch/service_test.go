@@ -246,6 +246,9 @@ func newTestService(t *testing.T, store ObjectStore, protector Protector, client
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	// Paced writes need no real waiting in these tests; the pacing tests
+	// install their own clock.
+	service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	return service
 }
 

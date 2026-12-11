@@ -797,7 +797,7 @@ func TestStorageManagedHeartbeatRenewsClearance(t *testing.T) {
 	if claimed.storage == nil {
 		t.Fatal("format 3 job loaded without an operation")
 	}
-	lease := &jobLease{service: f.service, job: claimed, generation: generation, managed: true, wroteAt: f.service.now()}
+	lease := &jobLease{service: f.service, storage: claimed.storage, job: claimed, generation: generation, managed: true, wroteAt: f.service.now()}
 	f.service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 	ticks := 0
 	renewed := make(chan struct{})
@@ -828,5 +828,42 @@ func TestStorageManagedHeartbeatRenewsClearance(t *testing.T) {
 	}
 	if err := claimed.storage.check(); err != nil {
 		t.Fatalf("clearance lapsed under the paced heartbeat: %v", err)
+	}
+}
+
+// A throttled paced write of a format 3 record is retried, and the retried
+// attempt is sealed and asked for permission like the first.
+func TestStorageManagedThrottledRetryStaysSealed(t *testing.T) {
+	f := newStorageFixture(t, false)
+	claimed, generation, ok, err := f.service.claim(t.Context(), f.name)
+	if err != nil || !ok {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	f.service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	var throttled atomic.Bool
+	var writes, plain atomic.Int32
+	f.store.beforePut = func(name string) error {
+		if name == f.name && throttled.CompareAndSwap(false, true) {
+			return ErrThrottled
+		}
+		return nil
+	}
+	f.store.afterPut = func(name string) error {
+		if name != f.name {
+			return nil
+		}
+		writes.Add(1)
+		if object, err := f.store.Get(t.Context(), name); err != nil {
+			plain.Add(1)
+		} else if _, ok := format3.ParseEnvelope(object.Data); !ok {
+			plain.Add(1)
+		}
+		return nil
+	}
+	if err := f.service.process(t.Context(), claimed, generation); err != nil {
+		t.Fatal(err)
+	}
+	if !throttled.Load() || writes.Load() == 0 || plain.Load() != 0 {
+		t.Fatalf("throttled=%t record writes = %d, not sealed = %d", throttled.Load(), writes.Load(), plain.Load())
 	}
 }

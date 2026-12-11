@@ -413,3 +413,52 @@ func TestManagedRecoveryAfterUnwrittenProgress(t *testing.T) {
 		}
 	})
 }
+
+// A heartbeat that comes right after a progress write still waits out the
+// gap: every write of the record, heartbeats included, is a second apart.
+func TestManagedHeartbeatRightAfterProgressIsPaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, store, meta, generation := newManagedPaceService(t, 2, func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.Header.Get("Idempotency-Key"), ":1") {
+				time.Sleep(5 * time.Second)
+			}
+			return managedSuccess(r)
+		})
+		progressed := make(chan struct{})
+		var once sync.Once
+		store.answer = func(next job, _ int) error {
+			if next.RequestCounts.Completed == 1 {
+				once.Do(func() { close(progressed) })
+			}
+			return nil
+		}
+		first := true
+		service.managedRenewWait = func(ctx context.Context, _ time.Duration) error {
+			if first {
+				first = false
+				select {
+				case <-progressed:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if err := service.process(t.Context(), meta, generation); err != nil {
+			t.Fatal(err)
+		}
+		writes := store.recorded()
+		heartbeat := false
+		for i := 1; i < len(writes); i++ {
+			if writes[i].meta.Status == StatusInProgress && writes[i].meta.RequestCounts == writes[i-1].meta.RequestCounts {
+				heartbeat = true
+			}
+		}
+		if !heartbeat {
+			t.Fatal("no heartbeat write")
+		}
+		requireManagedSpacing(t, writes)
+	})
+}

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -112,6 +113,14 @@ type itemState struct {
 type jobLease struct {
 	service *Service
 
+	// storage is the job's format 3 operation (nil for format 2). It is fixed
+	// when the lease is made and read without mu, so a heartbeat's renewal
+	// never waits behind a paced write.
+	storage *storageOperation
+	// renewedAt is when the job's clearance was last renewed (UnixNano of the
+	// service clock): both heartbeats keep one schedule across the switch.
+	renewedAt atomic.Int64
+
 	mu         sync.Mutex
 	job        job
 	generation int64
@@ -122,8 +131,7 @@ type jobLease struct {
 func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// Read under mu: a paced write replaces l.job as a whole.
-	ctx = storageContext(ctx, l.job.storage)
+	ctx = storageContext(ctx, l.storage)
 	if l.managed {
 		return l.writeManaged(ctx, mutate, false)
 	}
@@ -224,14 +232,6 @@ func (l *jobLease) waitManaged(ctx context.Context, until time.Time, delay time.
 	return ctx.Err()
 }
 
-// storageOp is the job's format 3 operation (nil for format 2). It never
-// changes during the lease, but l.job is replaced as a whole under mu.
-func (l *jobLease) storageOp() *storageOperation {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.job.storage
-}
-
 func (l *jobLease) snapshot() (job, int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -245,7 +245,7 @@ func (l *jobLease) release(ctx context.Context) error {
 func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	ctx = storageContext(ctx, l.job.storage)
+	ctx = storageContext(ctx, l.storage)
 	if l.managed {
 		return l.writeManaged(ctx, func(next *job) {
 			next.LeaseOwner = ""
@@ -298,10 +298,11 @@ func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func
 			case <-stop:
 				return
 			case <-ticker.C:
-				if err := l.storageOp().renew(ctx); err != nil {
+				if err := l.storage.renew(ctx); err != nil {
 					cancel()
 					return
 				}
+				l.renewedAt.Store(l.service.now().UnixNano())
 				if err := l.update(ctx, nil); err != nil {
 					current, _ := l.snapshot()
 					l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
@@ -323,20 +324,27 @@ func (l *jobLease) maintainManaged(ctx context.Context, cancel context.CancelFun
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		interval := max(time.Second, l.service.lease/3)
 		for {
-			if err := l.service.managedRenewWait(renewCtx, max(time.Second, l.service.lease/3)); err != nil {
+			// One schedule with the original heartbeat: the next renewal is an
+			// interval after the last one, not a full interval after the switch.
+			wait := interval - l.service.now().Sub(time.Unix(0, l.renewedAt.Load()))
+			if err := l.service.managedRenewWait(renewCtx, max(wait, 0)); err != nil {
 				return
 			}
-			// As the original heartbeat does: a format 3 job's clearance and
-			// permission are renewed before its lease is.
-			if err := l.storageOp().renew(renewCtx); err != nil {
+			// As the original heartbeat does, a format 3 job's clearance and
+			// permission are renewed before its lease is, outside mu.
+			if err := l.storage.renew(renewCtx); err != nil {
 				if renewCtx.Err() == nil {
 					cancel()
 				}
 				return
 			}
+			l.renewedAt.Store(l.service.now().UnixNano())
 			if err := l.update(renewCtx, nil); err != nil {
 				if renewCtx.Err() == nil {
+					current, _ := l.snapshot()
+					l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
 					cancel()
 				}
 				return
@@ -689,7 +697,8 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 		expireCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		managed := s.usesManagedLease(expireCtx, job)
-		lease := &jobLease{service: s, job: job, generation: updated.Generation, managed: managed, wroteAt: s.now()}
+		lease := &jobLease{service: s, storage: job.storage, job: job, generation: updated.Generation, managed: managed, wroteAt: s.now()}
+		lease.renewedAt.Store(s.now().UnixNano())
 		stopHeartbeat := lease.maintain(expireCtx, cancel)
 		if err := s.expireNative(expireCtx, job); err != nil {
 			if errors.Is(err, errNativeStateNewerVersion) {
@@ -785,7 +794,9 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	// original lease path, so provider-native submission and polling write as
 	// before; the active record's writes are paced from the moment managed item
 	// work starts (below), which is where one write per completed item came from.
-	lease := &jobLease{service: s, job: job, generation: generation, wroteAt: s.now()}
+	lease := &jobLease{service: s, storage: job.storage, job: job, generation: generation, wroteAt: s.now()}
+	// The claim just looked at the job's markers, renewing its clearance.
+	lease.renewedAt.Store(s.now().UnixNano())
 	stopHeartbeat := lease.maintain(processCtx, cancel)
 	defer stopHeartbeat()
 	if nextAttemptAt, deferred, err := s.nativeDeferred(processCtx, job.ID); err != nil {
@@ -897,7 +908,9 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	workerCtx, stopWorkers := context.WithCancel(processCtx)
 	defer stopWorkers()
 	workerCount := min(s.concurrency, len(pending))
-	completed := make(chan completedItem, workerCount)
+	// Room for completions that arrive while a paced write waits, so workers
+	// keep going; each one's result is already durable.
+	completed := make(chan completedItem, max(workerCount, min(len(pending), 1024)))
 	work := make(chan int)
 	var wg sync.WaitGroup
 	for range workerCount {
