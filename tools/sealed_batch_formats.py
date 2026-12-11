@@ -2514,8 +2514,10 @@ def check_handed_on_receipt(raw: bytes, *, header: bytes, enc: bytes, signing_pu
     is written again in its one spelling, and that is what is checked."""
     _, batch_id, _ = _client_view(header, enc)
     document = _read_answer(raw, MAX_HANDED_ON_BYTES, "handed-on answer")
-    if not isinstance(document, dict) or document.get("id") != batch_id or document.get("sealed") is not True:
+    if not isinstance(document, dict) or document.get("id") != batch_id:
         raise FormatError("receipt_batch_id")
+    if document.get("sealed") is not True:
+        raise FormatError("not_sealed", "handed-on answer")
     return check_api_seal(_rebuilt(document.get("seal"), _API_SEAL_FIELDS, "seal"),
                           header=header, enc=enc, signing_public_key=signing_public_key)
 
@@ -2587,7 +2589,7 @@ def open_validation_detail(raw: bytes, *, header: bytes, enc: bytes, result_priv
     detail_enc = _b64d(detail["enc"], "enc")
     ciphertext = _b64d(detail["ciphertext"], "ciphertext")
     if len(detail_enc) != _suite(parsed.result_suite).enc_bytes:
-        raise FormatError("detail_signature", "enc of another suite")
+        raise FormatError("detail_enc_length", "enc of another length than the result suite's")
     if not ed25519_verify(signing_public_key, _b64d(detail["sig"], "sig"),
                           create_error_message(batch_id, hh, detail_enc, ciphertext)):
         raise FormatError("detail_signature")
@@ -2635,8 +2637,10 @@ def read_response_parts(raw: bytes) -> tuple[bytes, list[bytes]]:
         raise
     except (ValueError, RecursionError):
         raise FormatError("not_json", "read answer") from None
-    if not isinstance(document, dict) or document.get("sealed") is not True:
-        raise FormatError("read_answer", "not a sealed batch")
+    if not isinstance(document, dict):
+        raise FormatError("read_answer", "not an object")
+    if document.get("sealed") is not True:
+        raise FormatError("not_sealed", "read answer")
     final, results = document.get("final"), document.get("results")
     if not isinstance(final, dict) or not isinstance(results, list):
         raise FormatError("read_answer", "final and results")
@@ -2700,8 +2704,9 @@ def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: 
         answer_enc = _b64d(answer["enc"], "enc")
         ciphertext = _b64d(answer["ciphertext"], "ciphertext")
         message = answer_message(batch_id, hh, index, parsed.count, runs[index], answer_enc, ciphertext)
-        if len(answer_enc) != result_enc_bytes or not ed25519_verify(
-                signing_public_key, _b64d(answer["sig"], "sig"), message):
+        if len(answer_enc) != result_enc_bytes:
+            raise CheckError(3, "answer_enc_length", index=index)
+        if not ed25519_verify(signing_public_key, _b64d(answer["sig"], "sig"), message):
             raise CheckError(3, "answer_signature", index=index)
     # 4. Each answer opens under the result key's private half.
     opened = []
@@ -2800,15 +2805,19 @@ _CLIENT_CHECK_OF_VARIANT = {
     "summary_signed_by_another_key": 1,
     "summary_changed_after_signing": 1,
     "summary_of_another_batch": 1,
+    "summary_of_another_header": 1,
     "summary_of_another_epoch": 1,
     "summary_with_another_count": 1,
     "summary_with_kept_that_does_not_fit": 1,
     "shortened_set": 2,
     "answer_repeated": 2,
+    "answer_repeated_in_place_of_another": 2,
+    "answer_of_an_index_beyond_count": 2,
     "answer_of_another_batch": 3,
     "answer_of_another_index": 3,
     "answer_of_another_run": 3,
     "changed_byte": 3,
+    "answer_with_an_enc_of_another_length": 3,
     "answer_that_does_not_open": 4,
 }
 
@@ -3369,6 +3378,11 @@ def _answers_as_received(material: _Material, *, refusal_answer: bytes, handed_o
             ("with_a_member_name_in_another_case", _once(body, name, other_case), False),
             ("with_an_escape_in_a_member_name", _once(body, name, escaped), True),
         ]
+        if kind == "handed_on":
+            variants += [
+                ("not_sealed", _once(body, b'"sealed":true', b'"sealed":false'), False),
+                ("without_sealed", _once(body, b'"sealed":true,', b""), False),
+            ]
         if kind == "400":
             variants += [
                 ("in_its_one_spelling", body, True),
@@ -3376,15 +3390,17 @@ def _answers_as_received(material: _Material, *, refusal_answer: bytes, handed_o
                 ("sig_given_twice_last_right", _given_twice(body, right_sig, wrong_sig, last_right=True), True),
                 ("sig_given_twice_last_wrong", _given_twice(body, right_sig, wrong_sig, last_right=False), False),
             ]
-            if with_size_limit:
-                # White space after the first brace, to the limit and one byte past it.
-                for variant, size, accepted in (("at_its_size_limit", MAX_REJECTED_ANSWER_BYTES, True),
-                                                ("one_byte_over_its_size_limit", MAX_REJECTED_ANSWER_BYTES + 1,
-                                                 False)):
-                    padded = body[:1] + b" " * (size - len(body)) + body[1:]
-                    if len(padded) != size:
-                        raise AssertionError(variant)
-                    variants.append((variant, padded, accepted))
+        if with_size_limit:
+            # White space after the first brace, to the limit and one byte past it: the one
+            # byte over is refused before it is parsed.
+            limit = {"409": MAX_REFUSAL_ANSWER_BYTES, "handed_on": MAX_HANDED_ON_BYTES,
+                     "400": MAX_REJECTED_ANSWER_BYTES}[kind]
+            for variant, size, accepted in (("at_its_size_limit", limit, True),
+                                            ("one_byte_over_its_size_limit", limit + 1, False)):
+                padded = body[:1] + b" " * (size - len(body)) + body[1:]
+                if len(padded) != size:
+                    raise AssertionError(variant)
+                variants.append((variant, padded, accepted))
         for variant, raw, accepted in variants:
             expect = verdict(kind, raw)
             if expect["accepted"] != accepted:
@@ -3402,6 +3418,8 @@ def _reads_as_received(material: _Material, read_response: bytes) -> list[dict]:
     escape = b"\x5cu00"
     variants = [
         ("with_another_member", read_response[:1] + _ANOTHER_MEMBER + read_response[1:], True),
+        ("not_sealed", _once(read_response, b'"sealed":true', b'"sealed":false'), False),
+        ("without_sealed", _once(read_response, b'"sealed":true,', b""), False),
         ("with_a_byte_that_is_not_utf8", read_response[:1] + _NOT_UTF8_MEMBER + read_response[1:], False),
         ("with_a_byte_order_mark", _BYTE_ORDER_MARK + read_response, False),
         ("with_a_member_name_in_another_case", _once(read_response, b'"created_at":', b'"Created_at":'), False),
@@ -3431,6 +3449,13 @@ def _reads_as_received(material: _Material, read_response: bytes) -> list[dict]:
             raise AssertionError(f"{variant}: {expect}")
         out.append({"variant": variant, "body_b64": _b64e(raw), "expect": expect})
     return out
+
+
+def _enc_of_another_length(result_suite: str, label: str) -> bytes:
+    """Fixed bytes of the other suite's encapsulation length, for an `enc` of `result_suite`."""
+    lengths = {_suite(SUITE_X25519).enc_bytes, _suite(SUITE_XWING).enc_bytes}
+    length = (lengths - {_suite(result_suite).enc_bytes}).pop()
+    return hashlib.shake_256(label.encode("ascii")).digest(length)
 
 
 def _escape_of(*code_units: int) -> bytes:
@@ -3705,8 +3730,10 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                   "with what the client makes of each: a member other than those shown (accepted: it is "
                   "ignored), bytes that are not UTF-8 or begin with a byte order mark (refused), a "
                   "member name in another case (refused) or with an escape (accepted), and for the 400 "
-                  "body its one spelling, another order, a member given twice and, in the first case, its "
-                  "size limit of 16438 bytes. A validation error's detail is one "
+                  "body its one spelling, another order and a member given twice; for the handed-on answer "
+                  "`sealed` false or missing (refused); and, in the first case, each body at its size limit "
+                  "(4096 bytes for the 409 and handed-on answers, 16438 for the 400) and one byte over, "
+                  "which is refused before it is parsed. A validation error's detail is one "
                   "single-shot HPKE message to the result key (answers.json gives the case's result key) with "
                   "the batch-create-error info and empty additional data, signed over the hashes of enc and "
                   "of the ciphertext; `checked_by` names the batch whose header and enc the client holds. "
@@ -3746,10 +3773,16 @@ def _detail_vectors(material: _Material) -> dict:
         raise AssertionError("detail")
     obj = parse_sealed_detail(raw)
     changed = _replace_json_field(raw, "ciphertext", _flip_b64_byte(obj["ciphertext"], 0))
+    other_enc = _enc_of_another_length(case.result_suite, f"{name}/enc-of-another-length")
+    detail_ciphertext = base64.b64decode(obj["ciphertext"])
+    other_length = encode_sealed_detail(enc=other_enc, ciphertext=detail_ciphertext, sig=ed25519_sign(
+        material.signing_seed, create_error_message(sealed.batch_id, sealed.header_hash, other_enc,
+                                                    detail_ciphertext)))
     refused = []
     for variant, candidate, checked_by in (
         ("same_detail_under_another_batch", (raw, None), "another_batch"),
         ("changed_byte", (changed, None), "this_batch"),
+        ("enc_of_another_length", (other_length, None), "this_batch"),
         ("detail_of_another_batch", detail(plaintext, "sibling", sibling), "this_batch"),
         ("plaintext_without_message", detail(b'{"index":1,"rule":"duplicate_custom_id"}', "no-message"),
          "this_batch"),
@@ -3927,6 +3960,8 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
             "summary-signed-by-another-key": material.summary(sealed, material.other_epoch.result_signing_seed),
             "summary-changed-after-signing": forged,
             "summary-of-another-batch": material.summary(sibling),
+            # This batch's id, epoch and count, signed by the epoch, with another header hash.
+            "summary-of-another-header": material.summary(sealed, header_hash_=sibling.header_hash),
             "summary-of-another-epoch": material.summary(sealed, epoch=material.other_epoch_id),
             "summary-with-another-count": material.summary(sealed, count=case.count + 1),
             "summary-with-kept-that-does-not-fit": _summary_with_kept_that_does_not_fit(material, sealed),
@@ -3948,6 +3983,16 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
         extra_answers = {name: answer.returned() for name, (answer, _) in decoys.items()}
         extra_answers["answer-1-with-a-changed-byte"] = _replace_json_field(
             answers[1].returned(), "ciphertext", _flip_b64_byte(changed["ciphertext"], 0))
+        # An answer that the epoch signed for index `count`, which no index of the job is.
+        beyond, _ = material.answer_and_schedule(sealed, case.count, runs[-1], tag="beyond-count",
+                                                 plaintext=_decoy_plaintext("answer beyond the count"))
+        extra_answers["answer-of-index-count"] = beyond.returned()
+        # Answer 1 with an `enc` of the other suite's length, signed by the epoch over it.
+        other_enc = _enc_of_another_length(case.result_suite, f"{case.name}/answer-1/enc-of-another-length")
+        extra_answers["answer-1-with-an-enc-of-another-length"] = SealedAnswer(
+            1, runs[1], other_enc, answers[1].ciphertext,
+            ed25519_sign(material.signing_seed, answer_message(sealed.batch_id, sealed.header_hash, 1, case.count,
+                                                               runs[1], other_enc, answers[1].ciphertext))).returned()
         extra_hpke = {name: _hpke_doc(answer.enc, schedule) for name, (answer, schedule) in decoys.items()
                       if schedule is not None}
         summaries = dict(extra_summaries, summary=summary)
@@ -3969,15 +4014,20 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                       ("summary_signed_by_another_key", "summary-signed-by-another-key", names),
                       ("summary_changed_after_signing", "summary-changed-after-signing", names),
                       ("summary_of_another_batch", "summary-of-another-batch", names),
+                      ("summary_of_another_header", "summary-of-another-header", names),
                       ("summary_of_another_epoch", "summary-of-another-epoch", names),
                       ("summary_with_another_count", "summary-with-another-count", names),
                       ("summary_with_kept_that_does_not_fit", "summary-with-kept-that-does-not-fit", names),
                       ("shortened_set", "summary", names[:-1]),
                       ("answer_repeated", "summary", names + names[:1]),
+                      ("answer_repeated_in_place_of_another", "summary", replaced(1, names[0])),
+                      ("answer_of_an_index_beyond_count", "summary", replaced(case.count - 1, "answer-of-index-count")),
                       ("answer_of_another_batch", "summary", replaced(1, "answer-1-of-another-batch")),
                       ("answer_of_another_index", "summary", replaced(0, "answer-1-moved-to-index-0")),
                       ("answer_of_another_run", "summary", replaced(2, "answer-2-of-another-run")),
                       ("changed_byte", "summary", replaced(1, "answer-1-with-a-changed-byte")),
+                      ("answer_with_an_enc_of_another_length", "summary",
+                       replaced(1, "answer-1-with-an-enc-of-another-length")),
                       ("answer_that_does_not_open", "summary", replaced(1, "answer-1-sealed-to-another-key")),
                   )]
         if [check["variant"] for check in checks] != list(_CLIENT_CHECK_OF_VARIANT):
@@ -4043,7 +4093,8 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                   "given twice the last counts, and reads_with_a_member_given_twice has the summary's "
                   "created_at given twice, last right (accepted) and last wrong (refused by check 1). "
                   "reads_as_received holds, for the cases it names, the read as a client may receive it, "
-                  "in body_b64: a member other than those shown (accepted), bytes that are "
+                  "in body_b64: a member other than those shown (accepted), `sealed` false or missing "
+                  "(refused), bytes that are "
                   "not UTF-8 or begin with a byte order mark, a member name in another case or with an "
                   "escape, and integers of the summary or an answer in another form (3.0 and 0e0 are read "
                   "as 3 and 0; a value that is not whole or is outside its range is refused). "
