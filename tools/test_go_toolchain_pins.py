@@ -16,18 +16,17 @@ fetched by an indirect script, a URL built at run time, and other mechanisms
 without these literal selectors remain review matters. We do not interpret
 shell commands or resolve expressions to determine the effective compiler.
 
-Dockerfiles are read for FROM and COPY --from= only, skipping here-document
-bodies by a simple rule: a delimiter that is one unquoted or fully quoted word,
-with $((...)) arithmetic up to one level of nesting not taken for one. Other
-here-document forms (a partly quoted or escaped delimiter, deeper arithmetic)
-are not understood; the reader then takes the rest of the file for body text,
-a pinned stage goes missing and the test fails. It fails closed: extend the
-reader when a Dockerfile needs such a form.
+Dockerfiles are read line by line, not parsed: every line whose first word is
+FROM must be one single-line "FROM [--platform=...] image [AS stage]" and, for a
+Go image or a pinned stage name, exactly its reviewed pin; each pin must appear
+exactly once. A Dockerfile that would need more than this fails the test: a
+parser directive (# syntax=, # escape=, # check=) anywhere, or a FROM continued
+onto another line. The guard is against drift, such as a pin left behind by a
+version bump; a Dockerfile written to mislead a reader is a review matter.
 """
 from collections import Counter
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import unittest
 
@@ -78,9 +77,9 @@ IMAGE_LITERALS = [
     ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
     ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
 ]
-# No reviewed external COPY Go images, module toolchain directives, downloads,
-# workspaces, or action documents outside .github/actions exist today.
-DOCKER_IMAGE_PINS = {}
+# No reviewed module toolchain directives, downloads, workspaces, or action
+# documents outside .github/actions exist today. A COPY --from= of a Go image
+# would be a golang: literal, which the literal inventory refuses unless listed.
 MODULE_TOOLCHAINS = {}
 DOWNLOAD_LITERALS = []
 EXTRA_ACTIONS = set()
@@ -133,75 +132,16 @@ def _go_image(image):
     return image.removeprefix("docker://").split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0] == "golang"
 
 
-def _docker_instructions(content):
-    """Read FROM/COPY, skipping Docker here-document bodies and comments.
+DIRECTIVE = re.compile(r"\s*#\s*(?:syntax|escape|check)\s*=", re.I)
+FROM_LINE = re.compile(r"\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*", re.I)
 
-    RUN text is used only to locate here-document delimiters, never split into
-    shell words. Quoted strings and shell comments cannot open a here-document.
-    """
-    heredoc = re.compile(
-        r"'[^']*'"
-        + r'|"(?:\\.|[^"\\])*"|\\.|(?<!\S)\#.*'
-        + r"|(?<!<)<<(?!<)(?P<tabs>-?)[ \t]*"
-        + r"(?:'(?P<single>[^']+)'|\"(?P<double>[^\"]+)\"|(?P<bare>[^\s'\"<>|;&()\\]+))"
-    )
-    arithmetic = re.compile(r"\$\(\((?:[^()]|\([^()]*\))*\)\)")
-    escape = "\\"
-    pending = ""
-    start = 0
-    bodies = []
-    # Docker reads parser directives (# escape=, # syntax=, # check=) only at
-    # the very top of the file: the first comment, blank line or instruction
-    # that is not a directive ends that preamble, and a later "# escape="
-    # line is an ordinary comment.
-    preamble = True
+
+def _from_lines(content):
+    """Every line whose first word is FROM, with its line number. Docker
+    continuations, here-documents and parser directives are not interpreted."""
     for number, line in enumerate(content.splitlines(), 1):
-        if bodies:
-            delimiter, tabs = bodies[0]
-            if (line.lstrip("\t") if tabs else line) == delimiter:
-                bodies.pop(0)
-            continue
-        if preamble:
-            directive = re.fullmatch(r"\s*#\s*([a-z]+)\s*=\s*(\S+)\s*", line, re.I)
-            if directive:
-                if directive[1].lower() == "escape" and directive[2] in ("`", "\\"):
-                    escape = directive[2]
-                continue
-            preamble = False
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if not pending:
-            start = number
-        line = line.rstrip()
-        if line.endswith(escape):
-            pending += line[:-1] + " "
-            continue
-        instruction = pending + line
-        pending = ""
-        match = re.fullmatch(r"\s*([a-z]+)\s+(.*)", instruction, re.I)
-        if match:
-            kind, body = match[1].upper(), match[2]
-            if kind in ("RUN", "COPY"):
-                # Shell arithmetic such as $((1<<2)) shifts; it opens no here-document.
-                body = arithmetic.sub(" ", body)
-                for marker in heredoc.finditer(body):
-                    delimiter = marker["single"] or marker["double"] or marker["bare"]
-                    if delimiter:
-                        bodies.append((delimiter, marker["tabs"] == "-"))
-            if kind in ("FROM", "COPY"):
-                yield start, kind, body
-    assert not pending, "Unfinished Docker instruction continuation"
-
-
-def _docker_flags(body):
-    """Read only leading COPY flags, never here-document data."""
-    lexer = shlex.shlex(body, posix=True)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    for token in lexer:
-        if not token.startswith("--"):
-            break
-        yield token
+        if re.match(r"\s*FROM(?:\s|$)", line, re.I):
+            yield number, line
 
 
 class GoToolchainPinsTest(unittest.TestCase):
@@ -262,32 +202,25 @@ class GoToolchainPinsTest(unittest.TestCase):
                          "New Go workspace files require review")
 
     def test_all_go_image_stages_are_pinned_and_patched(self):
-        stages, external = {}, {}
-        # Only owned builder files need instruction parsing. The literal search
-        # covers new Go image occurrences in every tracked non-prose file.
+        stages = {}
         for name in sorted({name for name, stage in STAGE_PINS}):
-            for line, instruction, body in _docker_instructions(self.source_text(name)):
-                with self.subTest(dockerfile=name, line=line):
-                    if instruction == "FROM":
-                        tokens = shlex.split(body)
-                        while tokens and tokens[0].startswith("--"):
-                            tokens.pop(0)
-                        self.assertTrue(len(tokens) == 1 or (len(tokens) == 3 and tokens[1].upper() == "AS"),
-                                        "Expected FROM image [AS stage]")
-                        image = tokens[0]
-                        stage = tokens[2] if len(tokens) == 3 else "<unnamed>"
-                        key = (name, stage)
-                        if key in STAGE_PINS or _go_image(image):
-                            self.assertNotIn(key, stages, "Duplicate Go stage")
-                            stages[key] = image
-                    elif instruction == "COPY":
-                        for flag in _docker_flags(body):
-                            if flag.startswith("--from="):
-                                image = flag.partition("=")[2]
-                                if _go_image(image):
-                                    external[(name, line)] = image
+            content = self.source_text(name)
+            for number, line in enumerate(content.splitlines(), 1):
+                with self.subTest(dockerfile=name, line=number):
+                    self.assertIsNone(DIRECTIVE.match(line),
+                                      "Parser directives are not read by this check; extend it first")
+            for number, line in _from_lines(content):
+                with self.subTest(dockerfile=name, line=number):
+                    self.assertFalse(line.rstrip().endswith(("\\", "`")),
+                                     "A FROM continued onto another line is not read by this check")
+                    match = FROM_LINE.fullmatch(line)
+                    self.assertIsNotNone(match, "Expected one-line FROM [--platform=...] image [AS stage]")
+                    image, stage = match[1], match[2] or "<unnamed>"
+                    key = (name, stage)
+                    if key in STAGE_PINS or _go_image(image):
+                        self.assertNotIn(key, stages, "Duplicate Go stage")
+                        stages[key] = image
         self.assertEqual(stages, STAGE_PINS, "Go stages must match their reviewed file, name and image")
-        self.assertEqual(external, DOCKER_IMAGE_PINS, "Unreviewed COPY Go image")
 
     def test_ci_and_release_toolchains_match_modules(self):
         found = {}
