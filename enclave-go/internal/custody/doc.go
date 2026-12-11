@@ -37,5 +37,6 @@
 // advertising an epoch; custodylist.go the list and its acceptance;
 // identity.go and handoff.go the hand-off; bundle.go the one function that
 // serializes a seed; document.go and possession.go what an instance
-// publishes and proves.
+// publishes and proves; shadowfacts.go the signed snapshots of a boot's
+// shadow facts, their names and their sample minutes.
 package custody
