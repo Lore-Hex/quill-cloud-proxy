@@ -291,7 +291,7 @@ func (s *Service) openRecord(ctx context.Context, stored StoredObject, caller st
 	if err != nil {
 		var check *heldCheckError
 		if errors.As(err, &check) {
-			s.invalidRecord(stored.Name, nil, check.check)
+			s.logInvalid(stored.Name, envelope.Epoch.String(), check.check)
 		}
 		return nil, nil, err
 	}
@@ -382,14 +382,40 @@ func (s *Service) bindOperation(ctx context.Context, op *storageOperation, calle
 	}
 	return op.check()
 }
+
+// invalidRecord answers a record that failed a check. A record without an
+// operation took the format 2 path, so it has no epoch to name.
 func (s *Service) invalidRecord(name string, op *storageOperation, check int) error {
-	if s.invalid.allow(name) {
-		s.logf("batch.custody_invalid check=%d", check)
+	epoch := invalidFieldUnavailable
+	if op != nil {
+		epoch = op.job.epoch.String()
 	}
+	s.logInvalid(name, epoch, check)
 	if op != nil {
 		return &heldCheckError{check: check}
 	}
 	return errStorageInvalid
+}
+
+// invalidFieldUnavailable stands in a batch.custody_invalid line for a field
+// that cannot be read: no batch id has this form.
+const invalidFieldUnavailable = "unavailable"
+
+// logInvalid writes batch.custody_invalid for a failed check (design, "Limits,
+// answers and log lines": the batch id, the epoch and the check's number, at
+// most one line per job an hour). The id is written only as validated from the
+// record's object name and the epoch only as parsed from the envelope or the
+// opened manifest; nothing from the record's content, no key and no error text
+// is written.
+func (s *Service) logInvalid(name, epoch string, check int) {
+	id, ok := recordBatchID(name)
+	key := id
+	if !ok {
+		id, key = invalidFieldUnavailable, name
+	}
+	if s.invalid.allow(key) {
+		s.logf("batch.custody_invalid level=error id=%q epoch=%s check=%d", id, epoch, check)
+	}
 }
 func storageAPIError(err error) *APIError {
 	status, code := 500, "batch_state_invalid"
