@@ -23,6 +23,8 @@ func (m *multiClient) InvokeDecide(ctx context.Context, req *DecideRequest, opti
 	if host, _ := decide.ManagedDecision(req.Model); host != "" || managedDecisionBase(provider) != "" {
 		client := m.direct[host]
 		switch host {
+		case "fireworks":
+			client = m.fireworks
 		case "deepinfra":
 			client = m.deepinfra
 		case "siliconflow":

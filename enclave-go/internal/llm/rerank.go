@@ -36,7 +36,10 @@ func DeepInfraRerankModel(model, upstream string) bool {
 }
 
 func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, apiKey string, req *qtypes.RerankRequest, option InvokeOptions) (*qtypes.RerankResponse, error) {
-	if provider != "voyage" && provider != "cohere" && provider != "deepinfra" {
+	if provider != "voyage" && provider != "cohere" && provider != "deepinfra" && provider != "fireworks" {
+		return nil, ErrRerankUnsupported
+	}
+	if provider == "fireworks" && (req == nil || req.Model != fireworksRerank || baseURL != fireworksBase || !fireworksPrepaid(option, fireworksRerank)) {
 		return nil, ErrRerankUnsupported
 	}
 	if option.ProviderAPIKey != "" || strings.EqualFold(option.UsageType, "BYOK") {
@@ -79,6 +82,9 @@ func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, ap
 		fixedOrigin := *httpc
 		fixedOrigin.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpc = &fixedOrigin
+	}
+	if provider == "fireworks" {
+		httpc = fireworksFixedClient(httpc)
 	}
 	resp, err := httpc.Do(request)
 	if err != nil {
@@ -127,10 +133,13 @@ func parseRerankResponse(provider string, raw []byte, count int) (*qtypes.Rerank
 		Score *float64 `json:"relevance_score"`
 	}
 	var wire struct {
+		Model   string `json:"model"`
 		Data    *[]row `json:"data"`
 		Results *[]row `json:"results"`
 		Usage   struct {
-			Total *float64 `json:"total_tokens"`
+			Total  *float64 `json:"total_tokens"`
+			Prompt *int     `json:"prompt_tokens"`
+			Output *int     `json:"completion_tokens"`
 		} `json:"usage"`
 		Meta struct {
 			Billed struct {
@@ -146,6 +155,10 @@ func parseRerankResponse(provider string, raw []byte, count int) (*qtypes.Rerank
 	var search *float64
 	if provider == "cohere" {
 		rows, tokens, search = wire.Results, wire.Meta.Billed.Input, wire.Meta.Billed.Search
+	} else if provider == "fireworks" {
+		if wire.Model != "accounts/fireworks/models/qwen3-reranker-8b" || rows == nil || len(*rows) != count || count < 1 || tokens == nil || wire.Usage.Prompt == nil || *wire.Usage.Prompt <= 0 || float64(*wire.Usage.Prompt) != *tokens || wire.Usage.Output == nil || *wire.Usage.Output != 0 {
+			return nil, invalid
+		}
 	} else if provider != "voyage" {
 		return nil, ErrRerankUnsupported
 	}

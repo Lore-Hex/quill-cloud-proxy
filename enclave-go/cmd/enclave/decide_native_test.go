@@ -531,6 +531,9 @@ func (h *hostScriptedDecider) InvokeDecide(_ context.Context, _ *llm.DecideReque
 	if err := h.failing[provider]; err != nil {
 		return nil, err
 	}
+	if provider == "fireworks" {
+		return &llm.DecideResponse{Answers: h.answers, InputTokens: 444, CachedInputTokens: 111, OutputTokens: 0}, nil
+	}
 	return &llm.DecideResponse{Answers: h.answers, InputTokens: 444, OutputTokens: 30}, nil
 }
 
@@ -631,6 +634,7 @@ func TestGooglePinnedDecision(t *testing.T) {
 
 func TestManagedDecisionPins(t *testing.T) {
 	for _, tc := range []struct{ model, host, native string }{
+		{"fireworks/rune", "fireworks", "accounts/fireworks/models/rune"},
 		{"microsoft/microsoft-decision-1.1", "azure", "tr-decision-1-1"},
 		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max"},
 		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance"},
@@ -698,6 +702,12 @@ func testHostedPin(t *testing.T, model, host, upstream string) {
 					_, _ = io.WriteString(w, `{"data":{"refunded":true}}`)
 				case "/internal/gateway/settle":
 					settlements++
+					if host == "fireworks" {
+						var metered map[string]any
+						if json.NewDecoder(r.Body).Decode(&metered) != nil || metered["actual_input_tokens"] != float64(444) || metered["cache_read_input_tokens"] != float64(111) || metered["actual_output_tokens"] != float64(0) {
+							t.Error("Rune settlement did not preserve total input and its cached subset")
+						}
+					}
 					_, _ = fmt.Fprintf(w, `{"data":{"settled":true,"generation_id":"gen_h","model":%q,"provider":%q,"cost_microdollars":20}}`, model, host)
 				default:
 					t.Errorf("unexpected path: %s", r.URL.Path)

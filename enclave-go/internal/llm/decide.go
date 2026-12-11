@@ -34,9 +34,10 @@ type DecideRequest struct {
 // DecideResponse is the upstream result BEFORE verification. The caller must
 // run decide.Verify on Answers; nothing here is trusted.
 type DecideResponse struct {
-	Answers      map[string]decide.Answer
-	InputTokens  int
-	OutputTokens int
+	Answers           map[string]decide.Answer
+	InputTokens       int
+	CachedInputTokens int
+	OutputTokens      int
 }
 
 // maxDecideResponseBytes bounds the upstream body. It must never be smaller
@@ -130,6 +131,8 @@ func decodeDecideBody(provider string, raw []byte, into any) error {
 
 func managedDecisionBase(provider string) string {
 	switch provider {
+	case "fireworks":
+		return fireworksBase
 	case "deepinfra":
 		return "https://api.deepinfra.com/v1/openai"
 	case "upstage":
@@ -161,6 +164,9 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 	var apiKey string
 	baseURL := c.baseURL
 	host, native := decide.ManagedDecision(req.Model)
+	if (host == "fireworks" || c.provider == "fireworks" || provider == "fireworks") && !fireworksPrepaid(option, fireworksRune) {
+		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+	}
 	if host != "" || managedDecisionBase(c.provider) != "" || managedDecisionBase(provider) != "" {
 		if host == "" || c.provider != host || provider != host || option.Provider != host ||
 			option.Model != req.Model || option.UpstreamModel != native || option.ProviderAPIKey != "" ||
@@ -260,6 +266,9 @@ func postDecideJSON(ctx context.Context, httpc *http.Client, provider, url, apiK
 	}
 	if httpc == nil {
 		httpc = defaultHTTPClient()
+	}
+	if provider == "fireworks" {
+		httpc = fireworksFixedClient(httpc)
 	}
 	resp, err := httpc.Do(httpReq)
 	if err != nil {
@@ -368,6 +377,7 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 		Usage struct {
 			InputTokens  int  `json:"input_tokens"`
 			OutputTokens *int `json:"output_tokens"`
+			CachedInput  *int `json:"cached_input_tokens"`
 			Decisions    int  `json:"decisions"`
 		} `json:"usage"`
 	}
@@ -388,6 +398,13 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	}
 	if managedDecisionBase(provider) != "" && (parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+	}
+	cachedInput := 0
+	if provider == "fireworks" {
+		if parsed.Usage.InputTokens > 262144 || *parsed.Usage.OutputTokens != 0 || parsed.Usage.CachedInput == nil || *parsed.Usage.CachedInput < 0 || *parsed.Usage.CachedInput > parsed.Usage.InputTokens {
+			return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+		}
+		cachedInput = *parsed.Usage.CachedInput
 	}
 	// Azure returns the underlying model identity rather than its deployment
 	// name. Output tokens are counted, but the published tariff is input-only.
@@ -412,5 +429,5 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	if parsed.Usage.OutputTokens != nil {
 		outputTokens = *parsed.Usage.OutputTokens
 	}
-	return &DecideResponse{Answers: answers, InputTokens: parsed.Usage.InputTokens, OutputTokens: outputTokens}, nil
+	return &DecideResponse{Answers: answers, InputTokens: parsed.Usage.InputTokens, CachedInputTokens: cachedInput, OutputTokens: outputTokens}, nil
 }
