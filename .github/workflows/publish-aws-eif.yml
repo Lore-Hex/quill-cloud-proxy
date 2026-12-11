@@ -142,11 +142,12 @@ jobs:
             "$RUNNER_TEMP/aws-eif/manifest.json" > "$RUNNER_TEMP/produced.json"
           diff -u "$RUNNER_TEMP/public-rebuild/independent.json" "$RUNNER_TEMP/produced.json"
       - name: Sign and verify with this workflow identity
+        timeout-minutes: 8
         env:
           COSIGN_YES: 'true'
         run: |
           set -euo pipefail
-          cosign sign-blob --bundle "$RUNNER_TEMP/aws-eif/manifest.json.bundle" "$RUNNER_TEMP/aws-eif/manifest.json"
+          bash tools/cosign-sign-blob-retry.sh --bundle "$RUNNER_TEMP/aws-eif/manifest.json.bundle" "$RUNNER_TEMP/aws-eif/manifest.json"
           python3 -m tools.aws_eif_manifest verify \
             --manifest "$RUNNER_TEMP/aws-eif/manifest.json" \
             --signature "$RUNNER_TEMP/aws-eif/manifest.json.bundle" \

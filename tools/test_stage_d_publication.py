@@ -46,6 +46,7 @@ class StageDPublicationTests(unittest.TestCase):
         # publish-trust-page.yml's validation step runs the shared copy check.
         (self.root / "tools").mkdir()
         shutil.copy2(ROOT / "tools/check-trust-copies.py", self.root / "tools")
+        shutil.copy2(ROOT / "tools/cosign-sign-blob-retry.sh", self.root / "tools")
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.env = {
@@ -253,6 +254,7 @@ class StageDPublicationTests(unittest.TestCase):
             fi
         """,
         )
+        self.stub("timeout", 'shift 3; exec "$@"\n')
         canonical = self.root / "trust-page" / POLICY
         original = canonical.read_bytes()
         # Both first publication and replacement of a stale mirror must work.

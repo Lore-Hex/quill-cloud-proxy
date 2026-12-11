@@ -6,7 +6,8 @@ set -euo pipefail
 
 expected_file="${1:?expected committed Stage D policy path is required}"
 attempts="${TR_STAGE_D_POLICY_VERIFY_ATTEMPTS:-60}"
-sleep_seconds="${TR_STAGE_D_POLICY_VERIFY_SLEEP_SECONDS:-15}"
+# Allow all six GCP signatures to use their full retry budget, then publish.
+sleep_seconds="${TR_STAGE_D_POLICY_VERIFY_SLEEP_SECONDS:-35}"
 base_url="${TR_TRUST_PAGE_BASE_URL:-https://trust.trustedrouter.com}"
 cache_key="${GITHUB_RUN_ID:-local}-$$"
 
