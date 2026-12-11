@@ -36,7 +36,7 @@ func providerRedirectProbes(t *testing.T) []providerRedirectProbe {
 	endpoints := map[string]string{}
 	add := func(provider, endpoint string) { endpoints[endpoint] = provider }
 	for _, spec := range directproviders.All() {
-		if spec.MediaOnly || spec.Provider == "maple" || spec.Provider == "privatemode" {
+		if spec.MediaOnly || spec.Provider == "maple" || spec.Provider == "privatemode" || (confAIDirect && spec.Provider == "confidential-ai") {
 			continue // Encrypted helpers and media use different request protocols.
 		}
 		path := spec.ChatPath()

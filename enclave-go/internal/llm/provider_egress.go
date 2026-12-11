@@ -18,7 +18,7 @@ var providerEgressHosts = func() map[string]struct{} {
 	hosts := map[string]struct{}{}
 	for _, spec := range compiledEgressSpecs() {
 		// These require their dedicated encrypted transports, not ordinary HTTPS.
-		if spec.Provider == "privatemode" || spec.Provider == "maple" {
+		if spec.Provider == "privatemode" || spec.Provider == "maple" || (confAIDirect && spec.Provider == "confidential-ai") {
 			continue
 		}
 		u, err := url.Parse(spec.BaseURL)
@@ -237,7 +237,7 @@ func providerDialWith(ctx context.Context, network, address string, resolver IPR
 	if host == "metadata.google.internal" && port == "80" {
 		return dial(ctx, network, address)
 	}
-	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost && !bflPollOnlyHost(host)) {
+	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost && host != confAIHost && !bflPollOnlyHost(host)) {
 		return nil, errProviderEgress
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

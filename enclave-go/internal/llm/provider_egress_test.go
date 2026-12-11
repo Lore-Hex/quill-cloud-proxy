@@ -19,7 +19,7 @@ import (
 func TestProviderEgressCoversCompiledEndpoints(t *testing.T) {
 	for _, spec := range compiledEgressSpecs() {
 		u, _ := url.Parse(spec.BaseURL)
-		want := spec.Provider != "privatemode" && spec.Provider != "maple"
+		want := spec.Provider != "privatemode" && spec.Provider != "maple" && !(confAIDirect && spec.Provider == "confidential-ai")
 		if approvedProviderURL(u) != want {
 			t.Errorf("provider %s: allowed=%v, want %v", spec.Provider, !want, want)
 		}

@@ -1,0 +1,96 @@
+package verifier
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// These are additional restrictions on the verified published chain, not
+// replacements for quote, operator, TLS, revocation or journal verification.
+const (
+	nodesHash     = "0df8b57c87021cc48b435644162c9a8bcee58c6736a543bb603be1bdacb2d39b"
+	meshHash      = "0563a9d17165269041f98c3423c2ec34ce6910ac46557a709c087758f6667bc5"
+	currentPolicy = "1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f"
+	firstRoute    = "0d102c3e356887ea2545bb4da960de9504af00971d7b6b7ba5b678987dfacba0"
+	firstRevision = 1797017328
+)
+
+var history = []string{
+	"sha256:eb458c20e607382e49a3fe3a7f326cc26bf47dff2884af34d0bf4c31a0d979b1",
+	"sha256:2bbe2cd3ab0484e669e90a795059898f551b6751d4d7fc00422c24efe8073acd",
+	"sha256:d28b12c4ba588c5bb5d8c933fe25c0b981d4a2d396ab9455de5a9279a2d4bfe3",
+	"sha256:680376cde372d9632d82283494c970f2e9223a56b817d199a4b463f3e4d24811",
+	"sha256:affd7e628528bd155f9c0694398b8279c31123e4aee1e9c2dc15a5a8be83c6d6",
+	"sha256:e955d571cf581fa6409a97985112d2081738c6fdca254ae3a9894a035e0aef32",
+	"sha256:ec797eab606f311cd9d9efe0d697d6298949378e5ca094fc5f33a6ab9244e3cc",
+	"sha256:61df16c95070c31acfc256215d3e24cc8d122768dc818f7bfd66f896bcc9d6a6",
+	"sha256:" + currentPolicy,
+}
+
+type TRSession struct {
+	Leaf, Route, Policy string
+	Revision            uint64
+	Expires             time.Time
+}
+
+var errTRPolicy = errors.New("unapproved confidential.ai deployment")
+
+func trHash(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
+// One fresh attester per process, never shared with another request.
+func (e *EndpointAttester) TRProof(ctx context.Context) (TRSession, error) {
+	v, err := e.Attest(ctx)
+	if err != nil {
+		return TRSession{}, err
+	}
+	s := &e.published
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.chain.State
+	if s.ca == nil || state.Routes == nil {
+		return TRSession{}, errTRPolicy
+	}
+	return trSession(v, trHash(s.ca.Raw), trHash([]byte(state.Nodes)), state.Routes.Manifest, time.Now())
+}
+
+func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, now time.Time) (TRSession, error) {
+	if v == nil || v.Partial || len(v.NotProven) != 0 || v.Warning != "" ||
+		v.TrustMode != TrustSpecificCluster || v.TDXTCBStatus != "UpToDate" ||
+		v.WorkloadName != "c8s-router-db52780d94b5" || v.Stamp == nil ||
+		hex.EncodeToString(v.Stamp.AllowlistDigest) != currentPolicy ||
+		v.PolicyCheck != PolicyPinned || !slices.Equal(v.MeasuredPolicies, history) ||
+		v.LeafSHA256 == [32]byte{} || !now.Before(v.LeafNotAfter) ||
+		mesh != meshHash || nodes != nodesHash || v.RouteCheck != RoutePinned ||
+		trHash(manifest) != v.RouteDigest {
+		return TRSession{}, errTRPolicy
+	}
+	// Daily timestamp/revision renewals may not change any routing data.
+	var route struct {
+		Schema        string
+		Revision      uint64
+		NotBefore     time.Time
+		MaxAgeSeconds int
+		Hosts         json.RawMessage
+	}
+	if json.Unmarshal(manifest, &route) != nil || route.Schema != "c8s.routes/v1" ||
+		route.Revision < firstRevision || (route.Revision == firstRevision && v.RouteDigest != firstRoute) ||
+		route.MaxAgeSeconds != 86400 || now.Before(route.NotBefore) ||
+		trHash(route.Hosts) != "1e087f6004cba5f0c4912cb04f0d79cf7d4785d80dbd98ed051d22daae362490" {
+		return TRSession{}, errTRPolicy
+	}
+	expires := route.NotBefore.Add(24 * time.Hour)
+	if v.LeafNotAfter.Before(expires) {
+		expires = v.LeafNotAfter
+	}
+	if !now.Before(expires) {
+		return TRSession{}, errTRPolicy
+	}
+	return TRSession{Leaf: hex.EncodeToString(v.LeafSHA256[:]), Route: v.RouteDigest,
+		Policy: currentPolicy, Revision: route.Revision, Expires: expires}, nil
+}

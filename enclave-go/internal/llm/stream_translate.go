@@ -121,6 +121,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 
 		var chunk struct {
 			ID            json.RawMessage               `json:"id"`
+			Model         json.RawMessage               `json:"model"`
 			Error         *json.RawMessage              `json:"error"`
 			ServiceTier   string                        `json:"service_tier"`
 			Citations     []string                      `json:"citations"`
@@ -175,6 +176,12 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 				return &upstreamHTTPError{status: http.StatusBadGateway, body: "Tencent TokenHub returned a malformed stream chunk"}
 			}
 			continue
+		}
+		if confAIDirect && provider == "confidential-ai" && len(chunk.Model) != 0 {
+			var model string
+			if json.Unmarshal(chunk.Model, &model) != nil || model != confAINative {
+				return invalid()
+			}
 		}
 		if strict {
 			if len(chunk.ID) != 0 {
@@ -324,7 +331,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 		}
 	}
-	if (provider == "privatemode" || provider == "maple") && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
+	if (provider == "privatemode" || provider == "maple" || (confAIDirect && provider == "confidential-ai")) && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
 	}
 	// Ergo's named choice can end in "stop" despite emitting a complete

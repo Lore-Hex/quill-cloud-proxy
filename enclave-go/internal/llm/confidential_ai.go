@@ -1,0 +1,235 @@
+package llm
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
+	"golang.org/x/sync/singleflight"
+)
+
+const (
+	confAIHost   = "api.confidential.ai"
+	confAIBase   = "https://" + confAIHost + "/v1"
+	confAIModel  = "deepseek/deepseek-v4.1-flash-1017"
+	confAINative = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+	confAIPolicy = "1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f"
+)
+
+var errConfAI = errors.New("confidential-ai: attested session unavailable")
+
+func confAIText(content any) bool {
+	content, empty := withoutProviderHistory(content)
+	if empty {
+		return true
+	}
+	switch parts := content.(type) {
+	case string:
+		return true
+	case []qtypes.ChatContentPart:
+		for _, part := range parts {
+			if part.Type != "text" && part.Type != "input_text" {
+				return false
+			}
+		}
+		return true
+	}
+	blocks, ok := anthropicContentBlocks(content)
+	if !ok {
+		return false
+	}
+	for _, block := range blocks {
+		switch block["type"] {
+		case "text", "input_text", "tool_use":
+		case "tool_result":
+			if !confAIText(block["content"]) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func confAIRoute(o InvokeOptions, body *qtypes.AnthropicMessagesRequest) bool {
+	if o.Provider != "confidential-ai" || o.Model != confAIModel || o.UpstreamModel != confAINative ||
+		o.ProviderAPIKey != "" || o.UsageType != "Credits" || o.EndpointID != confAIModel+"@confidential-ai/prepaid" ||
+		body == nil || len(body.Messages) == 0 {
+		return false
+	}
+	for _, m := range body.Messages {
+		if !confAIText(m.Content) {
+			return false
+		}
+	}
+	return true
+}
+
+// The helper emits only public binding data. A verdict never authorizes an
+// unpinned connection, even if another goroutine refreshes the cache.
+type confAIProof struct {
+	Leaf, Route, Policy string
+	Revision            uint64
+	Expires             time.Time
+}
+
+func confAIDigest(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size && s == strings.ToLower(s) && s != strings.Repeat("0", 64)
+}
+
+type confAICache struct {
+	verify  func(context.Context) ([]byte, error)
+	flight  singleflight.Group
+	mu      sync.Mutex
+	last    confAIProof
+	backoff time.Time
+}
+
+func (c *confAICache) get(ctx context.Context) (confAIProof, error) {
+	result := c.flight.DoChan(confAIHost, func() (any, error) {
+		c.mu.Lock()
+		start := time.Now()
+		last, blocked := c.last, start.Before(c.backoff)
+		c.mu.Unlock()
+		if blocked {
+			return nil, errConfAI
+		}
+		if start.Before(last.Expires) {
+			return last, nil
+		}
+
+		// No request-scoped values or credentials are passed to the verifier.
+		deadline, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		raw, err := c.verify(deadline)
+		var p confAIProof
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err != nil || len(raw) > 1024 || json.Unmarshal(raw, &p) != nil ||
+			!confAIDigest(p.Leaf) || !confAIDigest(p.Route) || p.Policy != confAIPolicy ||
+			p.Revision < 1797017328 || p.Revision < last.Revision ||
+			(p.Revision == last.Revision && p.Route != last.Route) ||
+			!time.Now().Before(p.Expires) || deadline.Err() != nil {
+			c.backoff = time.Now().Add(5 * time.Second)
+			return nil, errConfAI
+		}
+		if limit := start.Add(time.Minute); p.Expires.After(limit) {
+			p.Expires = limit
+		}
+		c.last = p
+		return p, nil
+	})
+	select {
+	case <-ctx.Done():
+		return confAIProof{}, ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return confAIProof{}, r.Err
+		}
+		return r.Val.(confAIProof), nil
+	}
+}
+
+func (c *confAICache) valid(p confAIProof) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last == p && time.Now().Before(p.Expires)
+}
+
+func (c *confAICache) invalidate(p confAIProof) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.last == p {
+		// Preserve the route revision floor even after a rejection.
+		c.last.Expires = time.Time{}
+	}
+}
+
+type confAITransport struct {
+	cache *confAICache
+	dial  func(context.Context, string, string) (net.Conn, error)
+	roots *tls.Config
+}
+
+func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	reject := func(err error) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	if req.Method != http.MethodPost || req.Response != nil || req.URL == nil || req.URL.Scheme != "https" ||
+		req.URL.Host != confAIHost || req.URL.User != nil || req.URL.RawPath != "" ||
+		req.URL.String() != confAIBase+"/chat/completions" || req.URL.Opaque != "" ||
+		(req.Host != "" && req.Host != confAIHost) || len(req.Trailer) != 0 {
+		return reject(errProviderEgress)
+	}
+	p, err := t.cache.get(req.Context())
+	if err != nil {
+		return reject(err)
+	}
+	out := req.Clone(req.Context())
+	out.GetBody = nil
+	for k := range out.Header {
+		if strings.HasPrefix(strings.ToLower(k), "x-c8s-") {
+			delete(out.Header, k)
+		}
+	}
+	out.Header.Set("X-C8s-Expect-Allowlist", p.Policy)
+	out.Header.Set("X-C8s-Expect-Route", p.Route)
+
+	// Use one fresh HTTP/1 connection. The certificate registry also applies
+	// the final sendcheck. No retry, redirect, proxy or shared TLS session.
+	cfg := t.roots.Clone()
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 || !t.cache.valid(p) {
+			return errConfAI
+		}
+		sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+		if hex.EncodeToString(sum[:]) != p.Leaf {
+			return errConfAI
+		}
+		return nil
+	}
+	registry := new(upstreamcert.Registry)
+	tr := upstreamcert.Transport{Registry: registry, Base: &http.Transport{
+		DialTLSContext:    registry.DialTLSContext(t.dial, cfg, 10*time.Second),
+		DisableKeepAlives: true, TLSClientConfig: cfg,
+	}}
+	resp, err := tr.RoundTrip(out)
+	if err != nil {
+		t.cache.invalidate(p)
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		t.cache.invalidate(p)
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_ = resp.Body.Close()
+		return nil, errConfAI
+	}
+	return resp, nil
+}
+
+var confAISessions = confAICache{verify: runConfAIVerifier}
+
+func newConfAIClient() *http.Client {
+	return &http.Client{
+		Timeout:       defaultStreamingHTTPTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &confAITransport{cache: &confAISessions, dial: providerDialContext,
+			roots: &tls.Config{MinVersion: tls.VersionTLS13, ServerName: confAIHost, NextProtos: []string{"http/1.1"}}},
+	}
+}

@@ -38,6 +38,10 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/vsockhttp"
 )
 
+// Nitro has no direct DCAP egress. Its current ZDR route is not eligible
+// for Confidential dispatch.
+const confAIDirect = false
+
 // awsProviderTunnels maps every upstream hostname the multi-provider
 // enclave dials to a parent vsock-proxy port.
 //
