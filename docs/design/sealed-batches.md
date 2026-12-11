@@ -1148,6 +1148,9 @@ short compiled names, never identifiers, counts, times, digests, object names or
 | State | Meaning; if it lasts, look at next |
 |---|---|
 | `no_manager` | There is no manager: construction failed, or the build is for a plane without custody (every plane but GCP, for now), which answers this always. Waiting cannot repair it. On GCP, check the start error and compiled configuration. |
+| `no_peer_token` | The proof route has no verified, current peer token. Check peer-token renewal. |
+| `proof_unavailable` | The local proof builder could not encode an answer. No error details are exposed; check the local clock and proof implementation. |
+| `proof_busy` | The proof route could not take one of its four answer slots immediately. Retry later. |
 | `starting` | Startup has not published a keyring. Investigate after three minutes (90-second mint + 30-second self-verification + up to 60-second retry backoff); retries can take longer. Check the start error, identity, launcher and self-token verification. |
 | `no_list` | No list has ever been accepted. Investigate after eight minutes: two work-and-delay cycles allow 2 × (45-second fetch + 2 × 30-second verification + 120-second delay) = 7½ minutes for the two trust hosts. Use the outside reference check below, then investigate the instance's fetch and verifier. |
 | `no_request` | A list was accepted, but no own request was written and no epoch was observed. Beyond 75 seconds after acceptance, the request is late or incomplete: ordinary peer-list adoption can leave a 45-second retry + 20-second successful write = 65 seconds. Check current list validity, peer token and drop write access. |
@@ -1260,7 +1263,7 @@ Options, which combine:
   While custody is dark it only reports. A saved answer would pass these
   checks, so the monitor is a report and not a proof.
 - **Proof of possession, and the gate** (before step 2 leaves shadow mode).
-  `GET /sealing-key/proof?nonce=<64 hex>` answers with a signature by each
+  `GET /sealing-key/proof?nonce=<64 lowercase hex>` answers with a signature by each
   held epoch's possession key over the nonce, the boot id and the time, the
   instance's peer card, and the identity key's signature over the whole
   (Appendix A). The deploy generates the nonce, so a saved answer is of no
@@ -1270,6 +1273,34 @@ Options, which combine:
   of instances, a recovery included. The instances such an action deletes
   are its **cohort**: the first region; then the two regions that roll
   together, as one cohort; then the last region.
+  The proof route is available only in `dark`, with exactly one literal
+  `nonce` query parameter and no other query fields. It permits at most four
+  concurrent answers and refuses immediately when full. Malformed queries
+  return an empty 400; unavailable answers use the same 503 framing and
+  diagnostic headers as `/sealing-key`. Every response is `no-store` with
+  public CORS. The reference check's `proof` command verifies the card and
+  both levels of signatures against verified sealing-key documents.
+
+  For example, run `python3 tools/sealing_key_check.py proof --host
+  api.trustedrouter.com --ip <instance-address> --custody-list <list.json>
+  --custody-bundle <list.bundle> --strict --json`. It chooses a random nonce;
+  `--nonce` supplies a chosen nonce. Repeat `--ip` for more instances. By
+  default sealing-key envelopes from the queried instances are verified first;
+  repeat `--sealing-key <envelope.json>` to use saved envelopes, which are
+  verified before use. Only verified envelopes contribute epoch public keys;
+  an empty possession answer needs no envelope. The proof command requires Python's `cryptography`
+  package for Ed25519 verification.
+
+  The GCP reader follows only the compiled instance attribute
+  `tr-sealing-drain` at the metadata server, with `Metadata-Flavor: Google`.
+  Any present value (including exactly `1`, empty or unrecognized text)
+  drains; 404 clears draining. Errors and panics retain the last applied
+  state. Before the first successful read it is false. The reader uses
+  ETag-based `wait_for_change` with `timeout_sec=55`, a 65-second request
+  deadline, a five-second polling floor, and error backoff capped at one
+  minute. It does not follow redirects or read proxy configuration. Only
+  the proof's signed `draining` exposes the applied state.
+
   - First the deploy puts every instance of the cohort into the **drain
     state**, by an attribute of the virtual machine that only the project's
     administrators can set and that the instance reads from the platform.
@@ -1353,7 +1384,7 @@ Dark mode exists to find these before any job depends on the key.
     enclave-go/internal/attestation/        MintBoundToken and its lane
     enclave-go/internal/llm/                sidecar client for the list check
     enclave-go/sidecar/                     POST /verify-custody-list
-    enclave-go/cmd/enclave/                 sealedCustodyMode, wiring, GET /sealing-key
+    enclave-go/cmd/enclave/                 sealedCustodyMode, wiring, GET /sealing-key and /sealing-key/proof
     tools/                                  the custody list publisher, the reference check, the monitor
 
 `custody` depends only on the standard library and takes the token
@@ -3055,7 +3086,7 @@ Field names and order are as shown in the text. Types:
 | token | 64 KiB | compact JWT text. The limit is the token verifier's own, so that custody carries every token an instance can get and check: a token holds the image's whole environment and grows with it (about 14 KiB for the production image) |
 | lock | 4 KiB | `v` 1, `boot_id` hex 32 |
 | key envelope | | `document` base64, `att` string, `att_kind` |
-| possession answer | | `v` 1, `nonce` hex 64, `time` integer, `draining` 0 or 1, `card`, `proofs` [{`epoch_id`, `sig`}] in ascending id order (empty when nothing is held), `sig` |
+| possession answer | 1 MiB encoded; at most 256 proofs | `v` 1, `nonce` hex 64, `time` integer, `draining` 0 or 1, `card`, `proofs` [{`epoch_id`, `sig`}] in ascending id order (empty when nothing is held), `sig` |
 
 Integers are whole numbers from 0 to 2^53. A bundle holds at most 256
 epochs. The inner limits fit the outer ones: a list and its bundle at their
