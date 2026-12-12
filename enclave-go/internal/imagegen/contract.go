@@ -148,6 +148,11 @@ func buildGoogleNativeSizes() map[string]NativeSize {
 	return result
 }
 
+func googleSquareSpec(upstream string) ModelSpec {
+	return ModelSpec{ID: "google/" + upstream, Provider: "google-ai-studio", UpstreamID: upstream,
+		Pricing: PricingGeminiTokens, NMin: 1, NMax: 1, Resolutions: []string{"1K"}, AspectRatios: []string{"1:1"}}
+}
+
 func googleSpec(id string) ModelSpec {
 	return ModelSpec{
 		ID: id, Provider: "google-ai-studio", UpstreamID: strings.TrimPrefix(id, "google/"),
@@ -289,6 +294,8 @@ var modelSpecs = func() map[string]ModelSpec {
 		nativeImageShape{AspectRatio: "21:9", Size: "1536x672"},
 	)
 	specs := []ModelSpec{
+		googleSquareSpec("gemini-3.1-flash-lite-image"),
+		googleSquareSpec("gemini-3-pro-image"),
 		googleSpec("google/gemini-3.1-flash-image"),
 		{
 			ID: "google/gemini-nano-banana-3", Provider: "google-ai-studio", UpstreamID: "gemini-nano-banana-3",

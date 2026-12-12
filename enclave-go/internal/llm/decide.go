@@ -377,7 +377,7 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	wire := DecideRequest{Model: model, State: req.State, Questions: questions, Images: req.Images}
 	endpoint := baseURL + "/systemone"
 	if provider == cfDecisionHost {
-		wire.Model = "clef-2"
+		wire.Model = strings.TrimPrefix(model, "@cf/cloudflare/")
 		endpoint = strings.TrimSuffix(baseURL, "/v1") + "/run/" + model
 	}
 	if provider == "deepinfra" {
@@ -421,7 +421,7 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	if err := decodeDecideBody(provider, raw, &parsed); err != nil {
 		return nil, err
 	}
-	if provider == cfDecisionHost && (parsed.Model != "clef-2" || parsed.Usage.InputTokens <= 0 || parsed.Usage.InputTokens > 65536 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0) {
+	if provider == cfDecisionHost && (parsed.Model != wire.Model || parsed.Usage.InputTokens <= 0 || parsed.Usage.InputTokens > 65536 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
 	if tier := system1Tier(provider); tier != "" && (parsed.Tier != tier || parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0 || parsed.Usage.Decisions != 1) {

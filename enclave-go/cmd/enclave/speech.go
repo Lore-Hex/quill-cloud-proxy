@@ -55,6 +55,9 @@ func serveSpeech(ctx context.Context, conn io.Writer, raw []byte, gateway *trust
 		IdempotencyKey: idempotencyKey, SpeechInputCharacters: utf8.RuneCountInString(req.Input),
 	}
 	applyAttributionHeaders(meta, attribution)
+	if spec.Provider == "fish-audio" {
+		meta.SpeechInputBytes = len(req.Input)
+	}
 	if err := validateOrObserveRequestMetadata(meta, requestLogID); err != nil {
 		writeError(conn, 400, "invalid request metadata")
 		return
@@ -131,7 +134,11 @@ func serveSpeech(ctx context.Context, conn io.Writer, raw []byte, gateway *trust
 	}
 	// No text/audio reaches logs, broadcasts, or storage. Cost remains available
 	// through generation metadata as well as these binary-response headers.
-	_, err = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Generation-Id: %s\r\nX-Request-Id: %s\r\nX-Usage-Input-Characters: %d\r\nX-Usage-Cost: %v\r\nConnection: %s\r\n\r\n", result.ContentType, len(result.Audio), settled.GenerationID, requestLogID, meta.SpeechInputCharacters, settled.Cost, responseConnection(conn))
+	byteHeader := ""
+	if meta.SpeechInputBytes > 0 {
+		byteHeader = fmt.Sprintf("X-Usage-Input-Bytes: %d\r\n", meta.SpeechInputBytes)
+	}
+	_, err = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Generation-Id: %s\r\nX-Request-Id: %s\r\nX-Usage-Input-Characters: %d\r\n%sX-Usage-Cost: %v\r\nConnection: %s\r\n\r\n", result.ContentType, len(result.Audio), settled.GenerationID, requestLogID, meta.SpeechInputCharacters, byteHeader, settled.Cost, responseConnection(conn))
 	if err == nil {
 		_, _ = conn.Write(result.Audio)
 	}

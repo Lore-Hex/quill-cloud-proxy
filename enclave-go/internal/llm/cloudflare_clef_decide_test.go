@@ -12,14 +12,20 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 )
 
-func TestCloudflareClef2Decision(t *testing.T) {
-	const model = "cloudflare/clef-2"
-	const native = "@cf/cloudflare/clef-2"
+func TestCloudflareClefDecision(t *testing.T) {
+	for _, name := range []string{"clef-2", "clef", "clef-omni"} {
+		t.Run(name, func(t *testing.T) { checkCloudflareClef(t, name) })
+	}
+}
+
+func checkCloudflareClef(t *testing.T, name string) {
+	model := "cloudflare/" + name
+	native := "@cf/cloudflare/" + name
 	const base = "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1"
 	opt := InvokeOptions{Model: model, Provider: cfDecisionHost, UpstreamModel: native, UsageType: "Credits", EndpointID: model + "@" + cfDecisionHost + "/prepaid"}
 	req := basetenDecideRequest()
 	req.Model = model
-	valid := `{"success":true,"errors":[],"result":` + strings.NewReplacer(basetenMammoth, "clef-2", `"output_tokens":3`, `"output_tokens":0`).Replace(basetenDecisionBody) + "}"
+	valid := `{"success":true,"errors":[],"result":` + strings.NewReplacer(basetenMammoth, name, `"output_tokens":3`, `"output_tokens":0`).Replace(basetenDecisionBody) + "}"
 	body := valid
 	calls := 0
 	status := 200
@@ -30,7 +36,7 @@ func TestCloudflareClef2Decision(t *testing.T) {
 			t.Fatal("wrong route or privacy headers")
 		}
 		var wire DecideRequest
-		if json.NewDecoder(r.Body).Decode(&wire) != nil || wire.Model != "clef-2" || wire.Questions["red"].Type != "noul" {
+		if json.NewDecoder(r.Body).Decode(&wire) != nil || wire.Model != name || wire.Questions["red"].Type != "noul" {
 			t.Fatal("wrong decision wire format")
 		}
 		return &http.Response{StatusCode: status, Header: http.Header{"Location": []string{"https://example.invalid"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -47,7 +53,11 @@ func TestCloudflareClef2Decision(t *testing.T) {
 	if _, err = decide.Verify(specs, got.Answers); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{strings.Replace(valid, "clef-2", "clef", 1), strings.Replace(valid, "true", "false", 1), strings.Replace(valid, `"errors":[]`, `"errors":[{}]`, 1), strings.Replace(valid, `,"output_tokens":0`, "", 1), strings.Replace(valid, `"output_tokens":0`, `"output_tokens":1`, 1), strings.Replace(valid, `"input_tokens":231`, `"input_tokens":65537`, 1)} {
+	other := "clef"
+	if name == other {
+		other = "clef-2"
+	}
+	for _, bad := range []string{strings.Replace(valid, name, other, 1), strings.Replace(valid, "true", "false", 1), strings.Replace(valid, `"errors":[]`, `"errors":[{}]`, 1), strings.Replace(valid, `,"output_tokens":0`, "", 1), strings.Replace(valid, `"output_tokens":0`, `"output_tokens":1`, 1), strings.Replace(valid, `"input_tokens":231`, `"input_tokens":65537`, 1)} {
 		body = bad
 		if _, err = m.InvokeDecide(t.Context(), req, opt); DecideErrorClass(err) != DecideErrDecode {
 			t.Fatal("accepted invalid envelope, identity or meter")

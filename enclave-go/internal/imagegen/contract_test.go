@@ -38,6 +38,21 @@ func TestNanoBanana3OnlyQualifiedSizes(t *testing.T) {
 	}
 }
 
+func TestGeminiSquareOnly(t *testing.T) {
+	for _, name := range []string{"gemini-3.1-flash-lite-image", "gemini-3-pro-image"} {
+		prefix := `{"model":"google/` + name + `","prompt":"blue"`
+		r, err := Parse([]byte(prefix + "}"))
+		if err != nil || r.Spec.UpstreamID != name || r.MaxOutputTokens() != 1120 || r.BilledGeminiOutputTokens() != 1120 {
+			t.Fatal(name, err)
+		}
+		for _, option := range []string{`"resolution":"2K"`, `"size":"2048x2048"`, `"aspect_ratio":"16:9"`, `"n":2`} {
+			if _, err := Parse([]byte(prefix + "," + option + "}")); err == nil {
+				t.Fatal(option)
+			}
+		}
+	}
+}
+
 func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 	want := []string{
 		"black-forest-labs/flux-2-flex",
@@ -54,8 +69,10 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"bytedance-seed/seedream-5-0-pro",
 		"decart/lucy-image-2",
 		"fal/flux-1-schnell",
+		"google/gemini-3-pro-image",
 		"google/gemini-3.1-flash-image",
 		"google/gemini-3.1-flash-image-preview",
+		"google/gemini-3.1-flash-lite-image",
 		"google/gemini-nano-banana-3",
 		"krea/krea-2-large",
 		"krea/krea-2-medium",

@@ -938,6 +938,9 @@ func chatAuthorizeBody(c *Client, lookupHash, idempotencyKey string, minted bool
 	}
 	if routeType == "audio.speech" {
 		body["speech_input_characters"] = req.SpeechInputCharacters
+		if speech.Models[req.Model].Provider == "fish-audio" {
+			body["speech_input_bytes"] = req.SpeechInputBytes
+		}
 		body["estimated_input_tokens"] = 0
 		if speech.Models[req.Model].TokenBilled() {
 			body["estimated_input_tokens"] = speech.GeminiInputLimit
