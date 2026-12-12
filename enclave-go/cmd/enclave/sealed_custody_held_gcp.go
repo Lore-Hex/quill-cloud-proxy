@@ -108,15 +108,14 @@ func (k *sealedCustodyHeldKeyring) MAC(epoch format3.EpochID, message []byte) ([
 }
 
 func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *manager.Manager) error {
+	// Pass the compiled switch even when custody did not start. In held
+	// the service must refuse creates in that case.
+	config := batch.HeldRuntime{Mode: sealedStorageMode, Shadow: batch.ShadowFactsObserver(&sealedShadowFacts)}
 	if mgr == nil {
-		return nil
+		return service.ConfigureHeldStorage(config)
 	}
-	keys := sealedStorageKeys("dark", mgr)
-	// The storage switch reaches the service here and nowhere else: it decides
-	// what a new job gets ("off": today's format; "shadow": today's format
-	// and its side fields). The process's shadow facts are handed over with
-	// it; the service tells their observer anything only in shadow.
-	err := service.ConfigureHeldStorage(batch.HeldRuntime{Mode: sealedStorageMode, Keys: keys, Clocks: batch.HeldClocks{
+	config.Keys = sealedStorageKeys("dark", mgr)
+	config.Clocks = batch.HeldClocks{
 		Running: batch.RunningClock,
 		Custody: func() time.Time {
 			if ring := mgr.Keyring(); ring != nil {
@@ -124,12 +123,14 @@ func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *ma
 			}
 			return time.Now()
 		},
-	}, AskPeers: mgr.AskPeers, Ready: func() bool { return mgr.Keyring() != nil }, Shadow: batch.ShadowFactsObserver(&sealedShadowFacts)})
-	if err != nil {
+	}
+	config.AskPeers = mgr.AskPeers
+	config.Ready = func() bool { return mgr.Keyring() != nil }
+	if err := service.ConfigureHeldStorage(config); err != nil {
 		return err
 	}
 	// In shadow the service keeps the facts, and this boot reports them; at
-	// off it keeps none, and nothing starts.
+	// off and held it keeps none, and nothing starts.
 	if facts := service.ShadowFacts(); facts != nil {
 		startSealedShadowReports(ctx, service, mgr, facts)
 	}

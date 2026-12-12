@@ -27,6 +27,10 @@ var (
 	ErrThrottled    = errors.New("batch object write throttled")
 )
 
+// refusedGCSPut preserves the store's error text for existing callers.
+// Only a client error other than "already exists" is a definite refusal.
+type refusedGCSPut struct{ error }
+
 type StoredObject struct {
 	Name       string
 	Data       []byte
@@ -173,7 +177,13 @@ func (s *GCSStore) put(ctx context.Context, name string, data []byte, condition 
 		return StoredObject{}, nil, ErrThrottled
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return StoredObject{}, nil, gcsStatusError("put", resp)
+		err := gcsStatusError("put", resp)
+		// A conflict can mean the object already exists. Keep that and
+		// precondition failures apart from definite refusals of a create.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusConflict {
+			err = refusedGCSPut{err}
+		}
+		return StoredObject{}, nil, err
 	}
 	var metadata struct {
 		Generation  string          `json:"generation"`

@@ -1,7 +1,6 @@
 package batch
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/subtle"
@@ -17,11 +16,6 @@ const (
 	// own: the manifest's write at a create and its reads beside a record.
 	// A call that takes longer counts for nothing, and today's work goes on.
 	shadowStoreLimit = 5 * time.Second
-
-	// shadowOpenMarginSeconds: a new job's epoch has to stay open at least
-	// this long after the job's deadline bound (design, "Choosing the
-	// epoch").
-	shadowOpenMarginSeconds int64 = 7 * 24 * 60 * 60
 
 	// shadowPoolDeadlineMarginSeconds: a Pool job's deadline bound is its
 	// create time plus the lifetime asked for plus one hour.
@@ -97,44 +91,11 @@ func (s *Service) shadowCreate(ctx context.Context, manifest format3.Manifest) *
 	return job
 }
 
-// shadowEpoch picks a new job's epoch as held would (design, "Choosing the
-// epoch"). An epoch is usable when the instance may use it now, it is inside
-// its seal window, its open_not_after is at least seven days after the job's
-// deadline bound, and the instance advertises it or its last look at the
-// epoch's marks showed another holder's mark under 30 minutes old. The
-// preferred epoch is taken if it is usable, otherwise the newest usable one
-// (by created_at, then the lowest id). A create reports ShadowReady as soon
-// as it finds the first epoch usable for it, before it looks at the next
-// one, before the epoch is returned and before the manifest is written.
+// Report readiness on the first usable epoch, before considering another.
 func (s *Service) shadowEpoch(kind ShadowKind, deadlineBound int64) (format3.EpochID, bool) {
-	r := s.storage
-	if r == nil || s.heldKeyring == nil || !r.ready() {
-		return format3.EpochID{}, false
-	}
-	now := r.custody().Unix()
-	var best HeldEpoch
-	found := false
-	for _, epoch := range s.heldKeyring.Held() {
-		if !r.protector.keys.MayUse(epoch.ID) || now >= epoch.SealNotAfter ||
-			deadlineBound > epoch.OpenNotAfter-shadowOpenMarginSeconds ||
-			(!epoch.Advertised && !r.marks.otherHolderSeen(epoch.ID)) {
-			continue
-		}
-		if !found {
-			// The first epoch usable for this create: the boot is ready from
-			// this moment, whichever epoch the create takes in the end.
-			s.shadow.observe(ShadowCreate, kind, ShadowReady)
-		}
-		if epoch.Preferred {
-			best, found = epoch, true
-			break
-		}
-		if !found || epoch.CreatedAt > best.CreatedAt ||
-			(epoch.CreatedAt == best.CreatedAt && bytes.Compare(epoch.ID[:], best.ID[:]) < 0) {
-			best, found = epoch, true
-		}
-	}
-	return best.ID, found
+	return s.createEpoch(deadlineBound, func() {
+		s.shadow.observe(ShadowCreate, kind, ShadowReady)
+	})
 }
 
 // shadowUnusable says why the instance may not use the epoch now: its keyring
