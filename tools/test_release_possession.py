@@ -374,6 +374,80 @@ class GateTests(unittest.TestCase):
         self.assertEqual(partial.members[self.a.key].vm.name, self.a.vm.name)
         self.assertFalse(partial.stable["us-central1"])
 
+    def test_deleting_vm_stays_in_the_inventory_through_its_last_tick(self):
+        row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/" + self.a.vm.zone,
+                   metadata={"items": [{"key": gate.DRAIN, "value": self.a.drain}]})
+        entry = dict(instance=f"zones/{self.a.vm.zone}/instances/{self.a.vm.name}",
+                     currentAction="DELETING", instanceStatus="STOPPING")
+        group = dict(instanceTemplate="old", status={"isStable": True})
+
+        def listing(region, _):
+            return group, [entry] if region == self.a.region else []
+
+        obs = self.observer()
+        with patch.object(gate, "cloud", return_value=[row]), patch.object(gate, "read_group", side_effect=listing):
+            for version in (None, {}, {"instanceTemplate": "old"}):
+                if version is not None:
+                    entry["version"] = version
+                with self.subTest(version=version):
+                    rows = gate.inventory()
+                    current = rows.members[self.a.key]
+                    self.assertEqual((current.vm.name, current.region, current.drain, current.action),
+                                     (self.a.vm.name, self.a.region, self.a.drain, "DELETING"))
+                    self.assertEqual(current.template, "old" if version else "")
+                    self.assertFalse(rows.stable[self.a.region])
+                    self.assertIn(self.a.key, gate.cohort(rows, (self.a.region,), rows.targets))
+                    members = {**self.fleet.members, self.a.key: current}
+                    passed, _, holders = gate.verdict({self.b.key: self.b}, members, self.answers,
+                                                      {self.b.region}, {self.b.key: 90})
+                    self.assertFalse(passed)
+                    self.assertEqual(holders[EPOCH], [self.c.key])
+            del entry["version"]
+            with patch.object(gate, "metadata") as write, patch.object(gate, "deletions",
+                    return_value={self.a.vm.instance_id: 100}), patch.object(obs.reader, "collect") as collect:
+                obs.tick(job())
+            write.assert_not_called()
+            collect.assert_not_called()
+            self.assertTrue(obs.gates[0].void)
+            self.assertEqual(obs.gates[0].first_deletion, 100)
+            self.assertIn(dict(instance=self.a.vm.name, reason="deletion_already_started"), obs.gates[0].reasons)
+            # A gate that passed before deletion still reads the operation
+            # on this tick, while the VM and its drain are visible.
+            earlier = self.observer()
+            with patch.object(gate, "metadata"):
+                earlier.start(release.CENTRAL_STEP, (self.a.region,), self.fleet, 50)
+            current = earlier.gates[0]
+            current.passed, current.proofs_collected = True, 90
+            with patch.object(gate, "deletions", return_value={self.a.vm.instance_id: 100}):
+                earlier.tick(job())
+            self.assertEqual((current.first_deletion, current.outcome()), (100, "pass"))
+            entry["currentAction"] = "NONE"
+            for version in (None, {}, {"instanceTemplate": ""}):
+                if version is not None:
+                    entry["version"] = version
+                with self.subTest(version=version), self.assertRaisesRegex(ValueError, "missing instance template"):
+                    gate.inventory()
+            with patch.object(gate, "read_group", return_value=(group, [])):
+                with self.assertRaisesRegex(ValueError, "unmapped gateway"):
+                    gate.inventory()
+
+    def test_strict_inventory_needs_every_existing_group(self):
+        for pending in (False, True):
+            listed = []
+            def cloud(args):
+                if args[:2] == ["instances", "list"]:
+                    return []
+                if args[2] == "list":
+                    listed.append(args)
+                    return [{"name": "unit-group"}]
+                raise subprocess.CalledProcessError(1, "gcloud")
+            with self.subTest(pending=pending), patch.object(gate, "cloud", side_effect=cloud), \
+                    patch.object(gate, "REGIONS", {"us-west1": "unit-group"}), \
+                    patch.object(gate, "PENDING_REGIONS", {"us-west1"} if pending else set()):
+                with self.assertRaisesRegex(ValueError, "group inventory incomplete"):
+                    gate.inventory()
+                self.assertEqual(bool(listed), pending)
+
     def test_prior_evidence_names_uncleared_instances_and_voids_survivors(self):
         with tempfile.TemporaryDirectory() as directory:
             record = gate.Gate(1, ("us-central1",), release.CENTRAL_STEP, 50, {self.a.key: self.a}).record()
