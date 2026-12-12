@@ -143,3 +143,37 @@ func (a archiveSource) Key(_ context.Context, id string) (*rsa.PublicKey, error)
 func Replay(ctx context.Context, obj Object, vm Interval, issuerID string, issuerDER []byte) (Sample, error) {
 	return Verify(ctx, obj, vm, archiveSource{issuerID, issuerDER})
 }
+
+// VerifyReceipt checks the entire clock interval at first receipt. Replay uses
+// the same function with an authenticated archiveSource. The clock bound comes
+// from a separate trusted measurement. Time and VM membership comparisons in
+// Verify are intervals, so testing both edges covers every possible instant.
+// Resolve the issuer once and keep the exact same bytes for the second edge.
+func VerifyReceipt(ctx context.Context, obj Object, uncertainty time.Duration, vm Interval, source cstoken.KeySource) (Sample, error) {
+	if uncertainty < 0 || len(obj.Raw) > 96<<10 || ctx.Err() != nil {
+		return Sample{}, ErrObject
+	}
+	earliest, latest := obj.Received.Add(-uncertainty), obj.Received.Add(uncertainty)
+	if earliest.Before(time.Unix(0, 0)) || latest.After(time.Unix(0, 1<<63-1)) {
+		return Sample{}, ErrObject
+	}
+	obj.Raw = bytes.Clone(obj.Raw)
+	obj.Received = earliest
+	first, err := Verify(ctx, obj, vm, source)
+	if err != nil {
+		return Sample{}, err
+	}
+	obj.Received = latest
+	last, err := Replay(ctx, obj, vm, first.IssuerID, first.IssuerDER)
+	if err != nil {
+		return Sample{}, err
+	}
+	first.FreshOpen = first.FreshOpen && last.FreshOpen
+	return first, nil
+}
+
+// ReplayReceipt requires the verified original index, issuer material, clock
+// bound and first receipt. It never evaluates a later copy at a new timestamp.
+func ReplayReceipt(ctx context.Context, obj Object, uncertainty time.Duration, vm Interval, issuerID string, issuerDER []byte) (Sample, error) {
+	return VerifyReceipt(ctx, obj, uncertainty, vm, archiveSource{issuerID, issuerDER})
+}

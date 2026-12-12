@@ -72,6 +72,13 @@ func TestFirstReceipt(t *testing.T) {
 			},
 		}
 		switch why {
+		case "activation":
+			c["nbf"] = now.Unix() + 60
+		case "longer":
+			c["exp"] = now.Unix() + 3*3600
+		case "extended":
+			c["iat"] = now.Unix() - 600
+			c["exp"] = now.Unix() + 3*3600
 		case "blank-zone":
 			delete(gce, "zone")
 		case "number":
@@ -136,6 +143,74 @@ func TestFirstReceipt(t *testing.T) {
 	if fmt.Sprintf("%v %+v %#v", obj, vm, checked) != "[shadow object] [shadow interval] [shadow evidence]" {
 		t.Fatal("unrestricted representation")
 	}
+	t.Run("receipt interval", func(t *testing.T) {
+		check := func(name string, o Object, window time.Duration, span Interval, want error) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				got, e := VerifyReceipt(t.Context(), o, window, span, pub)
+				if e != want || !reflect.DeepEqual(got, Sample{}) {
+					t.Fatalf("%s returned evidence or the wrong refusal", name)
+				}
+			})
+		}
+		check("negative margin", obj, -1, vm, ErrObject)
+		check("size bound", Object{obj.Name, 1, now, make([]byte, 96<<10+1)}, 0, vm, ErrObject)
+		check("receipt too early", obj, time.Duration(now.UnixNano())+1, vm, ErrObject)
+		edge := obj
+		edge.Received = time.Unix(0, 1<<63-1)
+		check("receipt too late", edge, 1, vm, ErrObject)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if got, e := VerifyReceipt(ctx, obj, 0, vm, pub); e != ErrObject || !reflect.DeepEqual(got, Sample{}) {
+			t.Fatal("cancelled receipt returned evidence")
+		}
+		session := vm
+		session.Start = now
+		check("VM start uncertain", obj, time.Nanosecond, session, ErrInterval)
+		check("future issue at lower edge", obj, 120*time.Second+1, vm, ErrAttestation)
+		check("not active at lower edge", sign("activation", minute, 1), 1, vm, ErrAttestation)
+		late := obj
+		late.Received = now.Add(time.Hour - 1)
+		check("expiry at upper edge", late, 1, vm, ErrAttestation)
+		aged := sign("longer", minute, 1)
+		aged.Received = now.Add(119 * time.Minute)
+		check("too old at upper edge", aged, 1, vm, ErrAttestation)
+
+		o := obj
+		o.Raw = bytes.Clone(obj.Raw)
+		calls := 0
+		mutable := resolver{pub.public, func() {
+			calls++
+			clear(o.Raw)
+		}}
+		both, e := VerifyReceipt(t.Context(), o, 120*time.Second, vm, mutable)
+		if e != nil || calls != 1 || !reflect.DeepEqual(both, checked) {
+			t.Fatal("receipt changed across its valid interval", e)
+		}
+		again, e := ReplayReceipt(t.Context(), obj, 120*time.Second, vm, both.IssuerID, both.IssuerDER)
+		if e != nil || !reflect.DeepEqual(again, both) {
+			t.Fatal("interval replay changed")
+		}
+		if _, e := ReplayReceipt(t.Context(), late, 1, vm, both.IssuerID, both.IssuerDER); e != ErrAttestation {
+			t.Fatal("replay ignored receipt uncertainty")
+		}
+		for _, receipt := range []time.Time{now.Add(-5 * time.Minute), now.Add(66 * time.Minute)} {
+			o := sign("extended", minute, 1)
+			o.Received = receipt
+			at, e := VerifyReceipt(t.Context(), o, 0, vm, pub)
+			if e != nil || !at.FreshOpen {
+				t.Fatal("exact boundary must be fresh", e)
+			}
+			if receipt.Before(now) {
+				check("sample ahead of possible receipt", o, 1, vm, ErrInterval)
+				continue
+			}
+			around, e := VerifyReceipt(t.Context(), o, 1, vm, pub)
+			if e != nil || around.FreshOpen {
+				t.Fatal("oldest possible sample is stale", e)
+			}
+		}
+	})
 	t.Run("reuse", func(t *testing.T) {
 		o := obj
 		o.Raw = bytes.Clone(obj.Raw)
