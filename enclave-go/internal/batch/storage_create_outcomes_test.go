@@ -125,6 +125,8 @@ func TestHeldCreateRecordOutcome(t *testing.T) {
 			{"missing", 503, false}, {"lands later", 503, false},
 			{"conflict", 409, false}, {"precondition", 412, false}, {"bad metadata", 200, false},
 			{"as sent", 503, true}, {"as sent on conflict", 412, true},
+			{"joined refusal", 403, true}, {"joined throttling", 429, true},
+			{"wrapped refusal", 403, false}, {"wrapped throttling", 429, false},
 			{"later state", 503, true}, {"finished", 503, true}, {"active unreadable and finished", 503, true},
 			{"bad MAC", 503, false}, {"active copied to finished", 503, false},
 			{"different manifest", 503, false}, {"wrong copies", 503, false}, {"old format", 503, false},
@@ -146,6 +148,11 @@ func TestHeldCreateRecordOutcome(t *testing.T) {
 					case "lands later":
 						late = func() { f.put(t, name, data) }
 						return answer
+					case "wrapped refusal", "wrapped throttling":
+						late = func() { f.put(t, name, data) }
+						return fmt.Errorf("uncertain write: %w", answer)
+					case "joined refusal", "joined throttling":
+						answer = errors.Join(answer, errors.New("uncertain write"))
 					case "as sent", "as sent on conflict":
 						// The exact envelope itself is evidence of this write.
 						f.keys.macErr = errors.New("MAC unavailable on read")

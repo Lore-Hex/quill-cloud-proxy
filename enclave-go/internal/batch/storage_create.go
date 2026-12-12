@@ -120,8 +120,9 @@ func (s *Service) writeHeldCreate(ctx context.Context, m format3.Manifest, paylo
 		w.active = active
 		return w, nil
 	}
-	var refusal refusedGCSPut
-	if errors.As(err, &refusal) || errors.Is(err, ErrThrottled) {
+	// Only a direct store refusal settles this write. A refusal inside
+	// another error can accompany an active record that was stored.
+	if _, refused := err.(refusedGCSPut); refused || err == ErrThrottled {
 		cleanup = true
 		return createObjects{}, internalAPIError(unavailable)
 	}
