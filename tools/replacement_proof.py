@@ -30,7 +30,7 @@ class Evidence:
     holders: tuple[tuple[str, tuple[str, ...]], ...]
 
 
-def _cohort(action, prepared, keep):
+def outgoing(action, prepared, keep, replacing):
     # A forward wave always covers both regions, even if one worker
     # reaches the rendezvous first. A recovery may restore just one.
     regions = gate.ACTIONS.get(action)
@@ -53,9 +53,13 @@ def _cohort(action, prepared, keep):
         raise Refused("empty replacement group")
     if any(not m.template or m.action != "NONE" for m in prepared.members.values() if m.region in regions):
         raise Refused("replacement already in progress")
+    if not replacing.issubset(gate.REGIONS):
+        raise Refused("unknown concurrent replacement")
+    if replacing.intersection(keep):
+        raise Refused("overlapping replacement")
     selected = gate.cohort(prepared, regions, keep)
-    if not selected or any(m.drain is None for m in selected.values()):
-        raise Refused("complete drained cohort required")
+    if not selected:
+        raise Refused("empty replacement cohort")
     return selected
 
 
@@ -88,12 +92,10 @@ def with_proof(action, prepared, keep, replacing, started, still_reserved, dispa
     if not started <= time.monotonic() < deadline:
         raise Refused("proof deadline")
     keep = dict(keep)
-    selected = _cohort(action, prepared, keep)
     replacing = frozenset(replacing)
-    if not replacing.issubset(gate.REGIONS):
-        raise Refused("unknown concurrent replacement")
-    if replacing.intersection(keep):
-        raise Refused("overlapping replacement")
+    selected = outgoing(action, prepared, keep, replacing)
+    if not selected or any(m.drain is None for m in selected.values()):
+        raise Refused("complete drained cohort required")
     excluded = set(keep) | replacing
     excluded.update(r for r, stable in prepared.stable.items() if not stable)
     excluded.update(m.region for m in prepared.members.values() if m.action != "NONE")

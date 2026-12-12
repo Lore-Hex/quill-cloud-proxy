@@ -1,6 +1,7 @@
 """Offline replacement rehearsal. Only signed answers can reach the recorder."""
 from dataclasses import replace
 import hashlib
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from tools import release_custody as release
 from tools import release_possession as gate
 from tools import replacement_proof as proof
+from tools import replacement_drain as drain
 from tools import test_sealing_key_proof as vectors
 from tools.test_release_possession import fleet, member
 
@@ -306,3 +308,168 @@ class Rehearsal(unittest.TestCase):
         self.refused()
         self.assertEqual(self.tick, 60)
         self.assertEqual(self.inventory.call_count, 3)
+
+    def prepare(self, *, wave=False, seconds=15):
+        self.tick = gate.GATE_SECONDS - seconds
+        self.enterContext(patch.object(drain, "time", proof.time))
+        self.step = release.ROLLOUT_STEPS[1] if wave else release.CENTRAL_STEP
+        self.keep = {r: "incoming" for r in gate.ACTIONS[self.step]}
+        self.vms = [replace(vm, drain=None) for vm in self.vms]
+        self.prepared = fleet(*self.vms)
+        self.objects = {vm.key: dict(name=vm.vm.name, id=vm.vm.instance_id, zone="zones/" + vm.vm.zone,
+                                      metadata=dict(fingerprint="before", items=[dict(key="prior", value="kept")]))
+                        for vm in self.vms}
+        self.writes = []
+        self.inventory.side_effect = self.observe
+
+    def observe(self, *, strict):
+        self.assertTrue(strict)
+        return fleet(*(replace(vm, drain=self.marker(vm)) for vm in self.vms))
+
+    def marker(self, vm):
+        return next((i["value"] for i in self.objects[vm.key]["metadata"]["items"]
+                     if i["key"] == gate.DRAIN), None)
+
+    def read(self, member, timeout):
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, min(gate.READ_SECONDS, gate.GATE_SECONDS - self.tick))
+        return self.objects[member.key]
+
+    def update(self, member, fingerprint, items, timeout):
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, min(gate.READ_SECONDS, gate.GATE_SECONDS - self.tick))
+        self.writes.append(member.key)
+        row = self.objects[member.key]
+        self.assertEqual(fingerprint, row["metadata"]["fingerprint"])
+        self.assertEqual(items[:-1], row["metadata"]["items"])
+        self.assertEqual(items[-1], dict(key=gate.DRAIN, value="release:42"))
+        row["metadata"] = dict(fingerprint="after", items=items)
+        return member.vm.instance_id
+
+    def run_prepared(self, read=None, update=None, owner="release:42"):
+        return drain.prepare_and_prove(self.step, self.prepared, self.keep, set(), owner, 0, read or self.read,
+                                       update or self.update, self.reserved, self.calls.append)
+
+    def test_parallel_drains_with_less_than_two_read_intervals(self):
+        self.prepare(wave=True)
+        for vm in self.vms:
+            self.record(vm)
+        start = threading.Barrier(2)
+        finish = threading.Barrier(2)
+        def read(m, timeout):
+            row = self.read(m, timeout)
+            if self.marker(m) is None:
+                start.wait(timeout=3)
+            return row
+        def update(*args):
+            finish.wait(timeout=3)
+            return self.update(*args)
+        self.run_prepared(read, update)
+        self.assertCountEqual(self.writes, [vm.key for vm in self.vms[1:3]])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_drains_stay_on_refusal(self):
+        self.prepare()
+        for vm in self.vms:
+            self.record(vm, empty=vm in self.vms[2:])
+        with self.assertRaises(proof.Refused):
+            self.run_prepared()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.marker(self.vms[0]), "release:42")
+        self.assertEqual(self.writes, [self.vms[0].key])
+        self.assertEqual(self.tick, gate.GATE_SECONDS)
+
+    def test_retry_and_preserve_a_new_marker_even_when_empty(self):
+        self.prepare()
+        for vm in self.vms:
+            self.record(vm)
+        def conflict(m, fingerprint, items, timeout):
+            row = self.objects[m.key]
+            row["metadata"] = dict(fingerprint="different", items=[*items[:-1], dict(key=gate.DRAIN, value="")])
+            raise drain.Retry
+        try:
+            self.run_prepared(update=conflict)
+        except proof.Refused as exc:
+            self.fail(f"the existing empty marker must be kept: {exc}")
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.marker(self.vms[0]), "")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_transient_read_and_write_retry_with_fresh_fingerprint(self):
+        self.prepare()
+        for vm in self.vms:
+            self.record(vm)
+        reads = []
+        def read(m, timeout):
+            reads.append(timeout)
+            if len(reads) == 1:
+                raise drain.Retry
+            return self.read(m, timeout)
+        def update(m, fingerprint, items, timeout):
+            if fingerprint == "before":
+                self.objects[m.key]["metadata"] = dict(fingerprint="new", items=[*items[:-1], dict(key="extra")])
+                raise drain.Retry
+            return self.update(m, fingerprint, items, timeout)
+        self.run_prepared(read, update)
+        self.assertEqual(reads, [15, 14, 13, 13])
+        self.assertEqual(self.writes, [self.vms[0].key])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unconfirmed_operation_does_not_repeat_or_dispatch(self):
+        self.prepare()
+        def uncertain(*args):
+            self.update(*args)
+            raise TimeoutError
+        with self.assertRaisesRegex(proof.Refused, "drain operation unconfirmed"):
+            self.run_prepared(update=uncertain)
+        self.assertEqual(self.writes, [self.vms[0].key])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.nonces, [])
+
+    def test_drain_refuses_changed_identity_or_missing_confirmation(self):
+        self.prepare()
+        for change, reason in ((dict(id="99"), "identity changed"),
+                               (dict(zone="wrong"), "identity changed"),
+                               (dict(name="wrong"), "identity changed"),
+                               (dict(metadata={}), "conditional metadata"),
+                               (dict(metadata=dict(fingerprint="before", items=[dict(key="x")]*2)),
+                                "ambiguous metadata")):
+            with self.subTest(field=list(change)), self.assertRaisesRegex(proof.Refused, reason):
+                self.run_prepared(read=lambda m, timeout: {**self.read(m, timeout), **change})
+        with self.assertRaisesRegex(proof.Refused, "operation identity changed"):
+            self.run_prepared(update=lambda *args: "99")
+        with self.assertRaisesRegex(proof.Refused, "write not confirmed"):
+            self.run_prepared(update=lambda m, *args: m.vm.instance_id)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.nonces, [])
+        self.assertEqual(self.calls, [])
+
+    def test_owner_and_existing_drain_are_checked_before_writing(self):
+        self.prepare()
+        with self.assertRaisesRegex(proof.Refused, "invalid drain owner"):
+            self.run_prepared(owner="release:")
+        self.vms[0] = replace(self.vms[0], drain="earlier")
+        self.objects[self.vms[0].key]["metadata"]["items"].append(dict(key=gate.DRAIN, value="earlier"))
+        self.prepared = fleet(*self.vms)
+
+        def changed(m, timeout):
+            row = self.read(m, timeout)
+            row["metadata"]["items"].pop()
+            return row
+
+        with self.assertRaisesRegex(proof.Refused, "existing drain changed"):
+            self.run_prepared(read=changed)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.calls, [])
+
+    def test_retries_stop_at_the_absolute_deadline(self):
+        self.prepare(seconds=3)
+        reads = []
+        def unavailable(m, timeout):
+            reads.append(timeout)
+            raise drain.Retry
+        with self.assertRaisesRegex(proof.Refused, "drain deadline"):
+            self.run_prepared(read=unavailable)
+        self.assertEqual(reads, [3, 2, 1])
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.calls, [])
