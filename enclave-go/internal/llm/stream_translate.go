@@ -86,6 +86,8 @@ const (
 
 func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy) error {
 	strict := policy != standardChatStream
+	attestedConfAI := confAIDirect && provider == "confidential-ai"
+	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 
@@ -177,9 +179,17 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			continue
 		}
-		if confAIDirect && provider == "confidential-ai" && len(chunk.Model) != 0 {
-			var model string
-			if json.Unmarshal(chunk.Model, &model) != nil || model != confAINative {
+		if attestedConfAI {
+			if len(chunk.Model) != 0 {
+				var model string
+				if json.Unmarshal(chunk.Model, &model) != nil || model != confAINative {
+					return invalid()
+				}
+				confAIModelSeen = true
+			}
+			// Usage trailers may omit model, but never emit a choice before
+			// the response has identified the exact approved upstream.
+			if len(chunk.Choices) != 0 && !confAIModelSeen {
 				return invalid()
 			}
 		}
@@ -331,7 +341,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 		}
 	}
-	if (provider == "privatemode" || provider == "maple" || (confAIDirect && provider == "confidential-ai")) && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
+	if (provider == "privatemode" || provider == "maple" || attestedConfAI) && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
 	}
 	// Ergo's named choice can end in "stop" despite emitting a complete

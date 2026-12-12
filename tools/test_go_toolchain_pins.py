@@ -44,10 +44,12 @@ STAGE_PINS = {
     ("enclave-go/Dockerfile.enclave", "privatemode"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.enclave.azure.multi", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.azure.multi", "privatemode"): BUILDERS["privatemode"],
+    ("enclave-go/Dockerfile.enclave.azure.multi", "confai"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.enclave.gcp", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.anthropic", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "privatemode"): BUILDERS["privatemode"],
+    ("enclave-go/Dockerfile.enclave.gcp.multi", "confai"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.parent-pump", "builder"): BUILDERS["builder"],
     ("enclave-go/tools/kms-denial-probe/Dockerfile", "build"): BUILDERS["builder"],
 }
@@ -59,6 +61,8 @@ SETUP_GO = {
 # Exact literal text, with multiplicity and file location. local/auto policies
 # and the older mutation-run compiler are intentional reviewed selections.
 TOOLCHAIN_LITERALS = [
+    ("enclave-go/Dockerfile.enclave.azure.multi", "GOTOOLCHAIN=local"),
+    ("enclave-go/Dockerfile.enclave.gcp.multi", "GOTOOLCHAIN=local"),
     ("enclave-go/third_party/privatemode/build.sh", "GOTOOLCHAIN=local"),
     ("docs/evidence/privatemode-v164-build-review.sh", "GOTOOLCHAIN=local"),
     ("tools/check_e0_mutations.py", 'GOTOOLCHAIN="auto"'),
@@ -73,6 +77,7 @@ IMAGE_LITERALS = [
 ] + [
     ("enclave-go/Dockerfile.enclave", "golang:1.26-bookworm"),
     ("enclave-go/Dockerfile.enclave", "golang:1.26-bookworm"),
+    ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
     ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
     ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),
     ("tools/test_verify_pcr0_build_args.py", r"golang:[^\s]+"),

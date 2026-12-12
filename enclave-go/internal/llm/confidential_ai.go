@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 	"golang.org/x/sync/singleflight"
@@ -180,7 +181,18 @@ func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return reject(err)
 	}
-	out := req.Clone(req.Context())
+	// A verdict can expire or be invalidated by a concurrent 503 after the
+	// TLS handshake. Check it again in GotConn, after the original permission.
+	ctx := req.Context()
+	out := req.Clone(sendcheck.With(ctx, func() error {
+		if err := sendcheck.Check(ctx); err != nil {
+			return err
+		}
+		if !t.cache.valid(p) {
+			return errConfAI
+		}
+		return nil
+	}))
 	out.GetBody = nil
 	for k := range out.Header {
 		if strings.HasPrefix(strings.ToLower(k), "x-c8s-") {
@@ -190,8 +202,8 @@ func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	out.Header.Set("X-C8s-Expect-Allowlist", p.Policy)
 	out.Header.Set("X-C8s-Expect-Route", p.Route)
 
-	// Use one fresh HTTP/1 connection. The certificate registry also applies
-	// the final sendcheck. No retry, redirect, proxy or shared TLS session.
+	// The registry may repeat setup before handing over a connection.
+	// Never replay a request, follow a redirect or share a TLS session.
 	cfg := t.roots.Clone()
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 		if len(cs.PeerCertificates) == 0 || !t.cache.valid(p) {

@@ -37,7 +37,8 @@ func main() {
 		os.Exit(2)
 	}
 	client := &http.Client{
-		Timeout: 25 * time.Second,
+		Timeout:       25 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS13},

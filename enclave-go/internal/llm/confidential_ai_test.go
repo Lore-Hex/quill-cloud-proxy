@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -155,8 +157,19 @@ func TestConfAIManagedOnly(t *testing.T) {
 }
 
 func TestConfAIStreamContract(t *testing.T) {
-	const start = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+	const unidentified = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+	const usage = "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n"
 	const done = "data: [DONE]\n\n"
+	start := strings.Replace(unidentified, "{", `{"model":"`+confAINative+`",`, 1)
+	if err := translateChatStream(strings.NewReader(start+usage+done), io.Discard, "confidential-ai", strictChatStream); err != nil {
+		t.Fatalf("usage trailer without repeated model: %v", err)
+	}
+	for _, first := range []string{unidentified, strings.Replace(start, confAINative, "other", 1)} {
+		var out bytes.Buffer
+		if err := translateChatStream(strings.NewReader(first+usage+done), &out, "confidential-ai", strictChatStream); err == nil || out.Len() != 0 {
+			t.Fatal("emitted data without the approved model")
+		}
+	}
 	for _, stream := range []string{
 		start + done,
 		start + "data: {\"model\":\"other\",\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n" + done,
@@ -174,6 +187,7 @@ func TestConfAITLSDispatch(t *testing.T) {
 		wantCalls int32
 	}{
 		{"stream", 200, 1}, {"wrong-leaf", 200, 0}, {"expired-at-dial", 200, 0}, {"refused", 503, 1}, {"redirect", 307, 1},
+		{"invalidated-after-tls", 200, 0}, {"permission-revoked", 200, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -198,7 +212,7 @@ func TestConfAITLSDispatch(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, `data: {"id":"x","choices":[{"delta":{"content":"ok"},"finish_reason":null}]}
+				_, _ = io.WriteString(w, `data: {"id":"x","model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","choices":[{"delta":{"content":"ok"},"finish_reason":null}]}
 
 data: {"id":"x","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
 
@@ -231,7 +245,28 @@ data: [DONE]
 			req := &qtypes.OpenAIChatRequest{Model: confAIModel}
 			body := &qtypes.AnthropicMessagesRequest{Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "hi"}}}
 			var out bytes.Buffer
-			err := m.InvokeStreaming(t.Context(), req, body, &out, confAITestRoute())
+			ctx := t.Context()
+			var connected atomic.Bool
+			if tc.name == "invalidated-after-tls" || tc.name == "permission-revoked" {
+				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+					connected.Store(true)
+					if tc.name == "invalidated-after-tls" {
+						tr.cache.invalidate(tr.cache.last)
+					}
+				}})
+				if tc.name == "permission-revoked" {
+					ctx = sendcheck.With(ctx, func() error {
+						if connected.Load() {
+							return errors.New("permission revoked")
+						}
+						return nil
+					})
+				}
+			}
+			err := m.InvokeStreaming(ctx, req, body, &out, confAITestRoute())
+			if (tc.name == "invalidated-after-tls" || tc.name == "permission-revoked") && !connected.Load() {
+				t.Fatal("fixture failed before the final send check")
+			}
 			if calls.Load() != tc.wantCalls {
 				t.Fatalf("saw %d calls, want %d", calls.Load(), tc.wantCalls)
 			}
@@ -252,17 +287,17 @@ data: [DONE]
 // Opt-in public endpoint smoke. No credential is read and no inference can
 // be billed. Exercise the actual verifier and TLS handshake, not a mock.
 func TestConfAILiveHandshake(t *testing.T) {
-	path := os.Getenv("TR_TEST_CONFAI_VERIFIER")
-	if path == "" {
-		t.Skip("requires local verifier binary")
-	}
 	client := newConfAIClient()
 	tr := client.Transport.(*confAITransport)
-	tr.cache = &confAICache{verify: func(ctx context.Context) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, path)
-		cmd.Env = []string{}
-		return cmd.Output()
-	}}
+	if path := os.Getenv("TR_TEST_CONFAI_VERIFIER"); path != "" {
+		tr.cache = &confAICache{verify: func(ctx context.Context) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, path)
+			cmd.Env = []string{}
+			return cmd.Output()
+		}}
+	} else if os.Getenv("TR_TEST_CONFAI_PACKAGED") != "1" {
+		t.Skip("requires local verifier binary or packaged Linux gateway")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", confAIBase+"/chat/completions", strings.NewReader("{}"))

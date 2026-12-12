@@ -1,6 +1,7 @@
 package verifier
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -78,7 +79,9 @@ func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, now time.
 		MaxAgeSeconds int
 		Hosts         json.RawMessage
 	}
-	if json.Unmarshal(manifest, &route) != nil || route.Schema != "c8s.routes/v1" ||
+	decoder := json.NewDecoder(bytes.NewReader(manifest))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(manifest) || decoder.Decode(&route) != nil || route.Schema != "c8s.routes/v1" ||
 		route.Revision < firstRevision || (route.Revision == firstRevision && v.RouteDigest != firstRoute) ||
 		route.MaxAgeSeconds != 86400 || now.Before(route.NotBefore) ||
 		trHash(route.Hosts) != "1e087f6004cba5f0c4912cb04f0d79cf7d4785d80dbd98ed051d22daae362490" {

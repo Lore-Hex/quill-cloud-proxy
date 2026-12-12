@@ -41,7 +41,7 @@ RUN bash third_party/privatemode/build.sh /tmp/privatemode-source.tar.gz /out/pr
 
 FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS confai
 ARG TARGETARCH=amd64
-ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}
+ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} GOTOOLCHAIN=local
 WORKDIR /src
 ADD --checksum=sha256:8c59b550cfa5b18bf010faf0ac0aeb89873c2e6cf5128ee4000f2fa054c34256 https://codeload.github.com/confidential-dot-ai/TEErminator/tar.gz/95b3b0c3f60000b3dafa7c56747c1cff4724d163 /tmp/teerminator.tar.gz
 COPY third_party/confidentialai ./third_party/confidentialai

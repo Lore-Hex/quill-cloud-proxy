@@ -31,8 +31,11 @@ trust anchor, target or verifier. Not eligible for the Trusted tier or BYOK.
   and allowlist digest accompany every request.
 - The gateway caches successful bindings for at most one minute from the
   start of verification, bounded by route and certificate expiry. A failed
-  handshake or 503 invalidates the verdict. No request is replayed. Only
-  the exact serving leaf DER over WebPKI TLS 1.3 is accepted. A missing
+  handshake or 503 invalidates the verdict. Recheck both the original send
+  permission and proof after TLS, before writing credentials or a body.
+  No request is replayed. Only the exact serving leaf DER over WebPKI TLS 1.3
+  is accepted. The stream must name the approved model before emitting any
+  choices and may not switch models. A missing
   helper or stale pin interrupts service; never restore plain HTTPS as a
   fallback. Withdraw the route before rolling back to a non-attested build.
 
@@ -64,7 +67,12 @@ from enclave-go, using the pinned source tarball in Dockerfile.enclave.gcp.multi
 Policy tests run against the upstream verifier types. The adjacent .ta.json
 is required and checked by hash. The stock gateway test suite is offline.
 Set TR_TEST_CONFAI_VERIFIER to the absolute path to the local reviewed binary
-and select TestConfAILiveHandshake for a credential-free public check. Only
+and select TestConfAILiveHandshake for a credential-free public check.
+For a Linux image test, instead leave TR_TEST_CONFAI_VERIFIER unset and set
+TR_TEST_CONFAI_PACKAGED=1. Run the test as the launcher with /confai-attest,
+/confai-attest.ta.json and system trust roots in place. This exercises the
+real UID/GID change and sanitized environment, and expects an authenticated
+TLS peer to refuse a credential-free, empty JSON request with 401. Only
 with explicit paid smoke authorization, select TestConfAILiveInference with
 TR_LIVE_CONFAI=1 and CONFIDENTIAL_AI_API_KEY in the test environment. It makes
 one JSON and one streaming request, at most 128 output tokens each, and never

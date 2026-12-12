@@ -86,6 +86,7 @@ func TestTRPolicy(t *testing.T) {
 	check(v, meshHash, nodesHash, renewal, now, true)
 	for _, changed := range []string{
 		strings.Replace(renewal, "gateway-b", "gateway-c", 1),
+		strings.Replace(renewal, "{", `{"newRoutingField":true,`, 1),
 		strings.Replace(renewal, "1797017329", "1797017327", 1),
 		strings.Replace(renewal, "86400", "99999", 1),
 	} {
