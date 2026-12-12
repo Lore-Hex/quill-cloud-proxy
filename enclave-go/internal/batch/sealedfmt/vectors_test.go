@@ -31,12 +31,15 @@ var knownVectorFiles = []string{
 	"deletion-marker.json",
 	"epochs.json",
 	"header-and-id.json",
+	"job-file.json",
 	"primitives/hpke-pq.json",
 	"primitives/hpke-rfc9180.json",
 	"primitives/mlkem768-accumulated.json",
 	"receipt-refusal-detail.json",
+	"sealing-document.json",
 	"sealing.json",
 	"spelling.json",
+	"tool.json",
 }
 
 func TestVectorFilesAreAllRead(t *testing.T) {
