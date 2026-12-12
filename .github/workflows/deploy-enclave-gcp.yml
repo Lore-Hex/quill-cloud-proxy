@@ -663,7 +663,7 @@ jobs:
       - name: Grant only the new measured enclave digest
         env:
           IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
-        run: bash tools/reconcile-gcp-batch-image-access.sh grant "${IMAGE_DIGEST}"
+        run: bash tools/reconcile-gcp-batch-image-access.sh grant "${IMAGE_DIGEST}" gs://quill-cloud-proxy-batch-artifacts
 
   admit-cloud:
     needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page]
