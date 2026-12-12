@@ -61,6 +61,17 @@ targetRules = ["generic-api-key"]
 paths = ['''^testdata/sealed-batches/(?:primitives/)?[a-z0-9-]+\.json$''']
 
 [[allowlists]]
+description = """These three step 4 fixtures carry attestations signed by a test \
+issuer. tools/sealed_batch_formats.py regenerates the fixtures from fixed \
+seeds and checks them against a fixed clock."""
+targetRules = ["jwt"]
+paths = [
+  '''^testdata/sealed-batches/job-file\.json$''',
+  '''^testdata/sealed-batches/sealing-document\.json$''',
+  '''^testdata/sealed-batches/tool\.json$''',
+]
+
+[[allowlists]]
 description = """Sigstore signature bundles for the published trust artifacts. \
 The square-access-token hits are runs inside base64 certificates and Rekor \
 entries; the bundles are public by design."""
