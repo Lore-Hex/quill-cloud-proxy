@@ -37,7 +37,7 @@ MAX_INSTANCES = 256
 MAX_ACTIONS = 12
 MAX_BYTES = 4 * 1024 * 1024
 RUNTIME_SECONDS = 180
-# The final audit makes one operation-history read; the rollout read precedes it.
+# The final audit has up to two attempts after the rollout read.
 AUDIT_SECONDS = 30
 RELEASE_VALUE = re.compile(r"release:[0-9]+")
 

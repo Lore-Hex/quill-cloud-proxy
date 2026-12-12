@@ -99,7 +99,7 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(len(set(self.nonces)), 2)
         self.assertEqual([e.nonce_sha256 for e in self.calls],
                          [hashlib.sha256(n.encode()).hexdigest() for n in self.nonces])
-        self.assertEqual(self.inventory.call_count, 4)
+        self.assertEqual(self.inventory.call_count, 6)
         for call in self.inventory.call_args_list:
             self.assertEqual(call.kwargs, {"strict": True})
         for e in self.calls:
@@ -228,7 +228,9 @@ class Rehearsal(unittest.TestCase):
             with self.subTest(result=result):
                 self.reserved = reserved
                 self.nonces.clear()
-                self.refused(excluding={"us-west1"})
+                with patch.object(proof, "_unchanged", wraps=proof._unchanged) as check:
+                    self.refused(excluding={"us-west1"})
+                    self.assertEqual(check.call_count, 2)
                 self.assertEqual(len(self.nonces), 1)
 
     def test_signed_empty_outgoing_and_existing_drain(self):
@@ -271,3 +273,36 @@ class Rehearsal(unittest.TestCase):
                 self.tick = gate.GATE_SECONDS - 5
                 self.refused(action, keep=keep)
                 self.assertEqual(len(self.nonces), 1)
+
+    def test_affected_group_needs_positive_stability(self):
+        for vm in self.vms:
+            self.record(vm)
+        original = self.prepared
+        for step, region in ((release.CENTRAL_STEP, "us-central1"),
+                             (gate.PRIMARY_RECOVERY, "us-central1"),
+                             (release.ROLLOUT_STEPS[1], "us-east4")):
+            with self.subTest(action=step):
+                unstable = replace(original, stable={**original.stable, region: False})
+                self.prepared = self.inventory.return_value = unstable
+                self.refused(step)
+                self.assertEqual(self.nonces, [])
+
+    def test_no_two_actions_on_one_region(self):
+        for vm in self.vms:
+            self.record(vm)
+        self.refused(excluding={"us-central1"})
+        self.assertEqual(self.nonces, [])
+
+    def test_drain_lost_during_reservation_check(self):
+        for vm in self.vms:
+            self.record(vm)
+
+        def reserve(record, replacing, deadline):
+            self.advance(60)
+            self.inventory.return_value = fleet(replace(self.vms[0], drain=None), *self.vms[1:])
+            return True
+
+        self.reserved = reserve
+        self.refused()
+        self.assertEqual(self.tick, 60)
+        self.assertEqual(self.inventory.call_count, 3)

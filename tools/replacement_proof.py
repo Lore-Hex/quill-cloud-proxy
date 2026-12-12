@@ -45,6 +45,8 @@ def _cohort(action, prepared, keep):
     if any(k != m.key or m.region not in gate.REGIONS or m.vm.zone.rsplit("-", 1)[0] != m.region
            for k, m in prepared.members.items()):
         raise Refused("inconsistent group membership")
+    if any(prepared.stable[r] is not True for r in regions):
+        raise Refused("affected group not stable")
     if any(not prepared.targets[r] or prepared.without_vm.get(r) for r in regions):
         raise Refused("incomplete replacement group")
     if any(not any(m.region == r for m in prepared.members.values()) for r in regions):
@@ -78,7 +80,8 @@ def with_proof(action, prepared, keep, replacing, started, still_reserved, dispa
     includes any other group committed to change concurrently. The caller
     checks the reservation, abort state and concurrent replacements in
     still_reserved, then dispatches the exact operation while holding
-    exclusive control. Cleanup, rollback and retries of the operation
+    exclusive control. The dispatch function must check the local abort
+    and reservation state at the setter. Cleanup, rollback and retries
     must never reuse the record. No callback runs on a worker thread.
     """
     deadline = started + gate.GATE_SECONDS
@@ -89,6 +92,8 @@ def with_proof(action, prepared, keep, replacing, started, still_reserved, dispa
     replacing = frozenset(replacing)
     if not replacing.issubset(gate.REGIONS):
         raise Refused("unknown concurrent replacement")
+    if replacing.intersection(keep):
+        raise Refused("overlapping replacement")
     excluded = set(keep) | replacing
     excluded.update(r for r, stable in prepared.stable.items() if not stable)
     excluded.update(m.region for m in prepared.members.values() if m.action != "NONE")
@@ -115,5 +120,8 @@ def with_proof(action, prepared, keep, replacing, started, still_reserved, dispa
                 raise Refused("replacement no longer reserved")
             if time.monotonic() >= deadline:
                 raise Refused("proof deadline")
+            # Reservation work can itself take time. Under the caller's
+            # exclusive fence, confirm the exact same fleet once more.
+            _unchanged(prepared, deadline)
             return dispatch(record)
         time.sleep(min(5, max(0, deadline - time.monotonic())))
