@@ -41,6 +41,7 @@ jobs:
             -o "$RUNNER_TEMP/pm-source.tar.gz"
           printf '%s  %s\n' "$SOURCE_SHA256" "$RUNNER_TEMP/pm-source.tar.gz" | sha256sum -c -
           printf '%s  %s\n' "$MANIFEST_SHA256" docs/evidence/privatemode-v167-candidate-manifest.json | sha256sum -c -
+          cmp docs/evidence/privatemode-v167-candidate-manifest.json enclave-go/internal/privatemode/manifest.json
           tar -xzf "$RUNNER_TEMP/pm-source.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/pm-source"
           cp docs/evidence/privatemode-v167-candidate-manifest.json "$RUNNER_TEMP/pm-evidence/expected-manifest.json"
           printf '%s\n' "$SOURCE_COMMIT" > "$RUNNER_TEMP/pm-evidence/source-commit.txt"
