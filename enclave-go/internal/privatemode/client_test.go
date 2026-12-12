@@ -13,7 +13,7 @@ import (
 
 func TestManifestIsPinnedAndImmutable(t *testing.T) {
 	sum := sha256.Sum256(manifest)
-	if hex.EncodeToString(sum[:]) != "28bf838e62995e6296828ef78ae82c4f7aa25a189d177ded1c362d943a815c6c" {
+	if hex.EncodeToString(sum[:]) != "712df4071fa6bda9753a32b22db2211f1d3da99306686efa5d473c3bc0af8089" {
 		t.Fatal("manifest changed without a reviewed deployment pin")
 	}
 	var mf struct {
