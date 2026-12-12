@@ -1300,6 +1300,69 @@ class ClientCheckTests(unittest.TestCase):
                                         signing_public_key=epoch_public("epoch"))
         self.assertEqual(caught.exception.reason, "too_large")
 
+    def test_replies_as_received(self) -> None:
+        # The create's reply is read under 64 KiB before it is parsed; a 200 with no `status`
+        # is a stored receipt handed on, whatever else it holds, under its 4 KiB; a 400 of any
+        # code is read under the 16,438 bytes of the rejected answer.
+        document = vectors("receipt-refusal-detail.json")
+        by_name = {c["name"]: c for c in document["cases"]}
+        entries = document["replies_as_received"]
+        limits = {"202_at_its_size_limit": 65536, "202_one_byte_over_its_size_limit": 65537,
+                  "200_with_a_status_beyond_4_kib": 4097, "200_without_a_status_beyond_4_kib": 4097,
+                  "400_of_another_code_at_its_size_limit": 16438,
+                  "400_of_another_code_one_byte_over_its_size_limit": 16439}
+        self.assertEqual(sbf.MAX_CREATE_REPLY_BYTES, 65536)
+        self.assertEqual(sbf.MAX_REJECTED_ANSWER_BYTES, 16438)
+        for entry in entries:
+            with self.subTest(variant=entry["variant"]):
+                this = by_name[entry["case"]]["this_batch"]
+                raw = b64(entry["body_b64"])
+                try:
+                    if entry["answer"] == "create_reply":
+                        sbf.check_create_reply(entry["status"], raw, header=b64(this["header_b64"]),
+                                               enc=b64(this["enc_b64"]), signing_public_key=epoch_public("epoch"))
+                        got = {"accepted": True}
+                    else:
+                        got = {"accepted": True, "code": sbf.error_from_400(raw)["code"]}
+                except sbf.FormatError as exc:
+                    got = {"accepted": False, "reason": exc.reason}
+                self.assertEqual(got, entry["expect"])
+                if entry["variant"] in limits:
+                    self.assertEqual(len(raw), limits[entry["variant"]])
+                    json.loads(raw)  # only white space was added: refused for its size alone
+                value = json.loads(raw)
+                if entry["answer"] == "create_reply":
+                    self.assertEqual("status" in value, not entry["variant"].startswith("200_without_a_status"))
+        self.assertEqual({e["variant"] for e in entries if not e["expect"]["accepted"]},
+                         {"202_one_byte_over_its_size_limit", "200_without_a_status_beyond_4_kib",
+                          "400_of_another_code_one_byte_over_its_size_limit"})
+
+    def test_a_partial_read_reports_what_does_not_verify(self) -> None:
+        document = vectors("answers.json")
+        partial = document["partial_read"]
+        case = [c for c in document["cases"] if c["name"] == partial["case"]][0]
+        this = {"header_b64": case["header_b64"], "enc_b64": case["enc_b64"]}
+        raw = partial["read_json"].encode()
+        value = json.loads(raw)
+        self.assertEqual(partial["status"], 200)
+        self.assertEqual((value["sealed"], value["partial"], "final" in value), (True, True, False))
+        opened, reported = sbf.check_partial_answers(
+            raw, header=b64(this["header_b64"]), enc=b64(this["enc_b64"]),
+            result_private_key=bytes.fromhex(case["result_key"]["private_hex"]), signing_public_key=epoch_public("epoch"))
+        self.assertEqual([{"index": o.index, "run": o.run, "plaintext": o.plaintext.decode()} for o in opened],
+                         partial["expect"]["opened"])
+        self.assertEqual(reported, partial["expect"]["reported"])
+        self.assertEqual(partial["expect"]["reported"], [{"position": 1, "index": 1, "check": 3,
+                                                          "reason": "answer_signature"}])
+        self.assertEqual(partial["expect"]["opened"][0]["plaintext"], case["answers"][0]["plaintext"])
+        self.assertTrue(partial["expect"]["evidence_of_acceptance"])
+        # Not a partial read: with a summary, or without `partial`.
+        for changed in (raw[:-1] + b',"final":{}}', raw.replace(b'"partial":true,', b"")):
+            with self.assertRaises(sbf.FormatError):
+                sbf.check_partial_answers(changed, header=b64(this["header_b64"]), enc=b64(this["enc_b64"]),
+                                          result_private_key=bytes.fromhex(case["result_key"]["private_hex"]),
+                                          signing_public_key=epoch_public("epoch"))
+
     def test_receipts_refusals_and_details(self) -> None:
         keys = {name: epoch_public(name) for name in ("epoch", "other-epoch")}
         answers = {c["name"]: c for c in vectors("answers.json")["cases"]}
@@ -1734,6 +1797,22 @@ class JobFileTests(unittest.TestCase):
             self.assertIn(escaped, raw)
         self.assertTrue(case["expect"]["written_as_read"])
 
+    def test_a_member_given_twice_the_last_counts(self) -> None:
+        # As a stock parser reads it; the checks that the parts agree catch a wrong last value.
+        cases = {c["variant"]: c for c in vectors("job-file.json")["cases"]}
+        first_wrong = cases["with_a_member_given_twice"]
+        self.assertEqual(first_wrong["job_file_json"].count('"model":'), 2)
+        self.assertTrue(first_wrong["expect"]["accepted"])
+        self.assertEqual(json.loads(first_wrong["expect"]["writer_json"])["model"],
+                         json.loads(first_wrong["job_file_json"])["model"])
+        self.assertEqual(first_wrong["expect"]["writer_json"].count('"model":'), 1)
+        last_wrong = cases["with_a_member_given_twice_the_last_wrong"]
+        self.assertEqual(last_wrong["job_file_json"].count('"model":'), 2)
+        self.assertEqual((last_wrong["expect"]["rule"], last_wrong["expect"]["reason"]),
+                         ("header_fields", "job_file_header_mismatch"))
+        self.assertEqual((cases["of_a_newer_version"]["expect"]["reason"], cases["of_version_0"]["expect"]["reason"]),
+                         ("job_file_newer", "job_file_version"))
+
     def test_the_client_owner_is_the_exact_key(self) -> None:
         self.assertEqual(sbf.client_owner("abc"), hashlib.sha256(b"abc").hexdigest())
         for refused in (" abc", "abc ", "a\tb", "abc\n", "caf" + chr(0xE9), "", "a b"):
@@ -1756,10 +1835,11 @@ class ToolTests(unittest.TestCase):
         for case in vectors("tool.json")["create_dry_run"]:
             with self.subTest(variant=case["variant"]):
                 randomness = case["randomness"]
+                job_path = case["args"][case["args"].index("--job") + 1]
                 made = sbf._tool_create_dry_run(
                     case["requests_jsonl"].encode(), endpoint="/v1/chat/completions",
-                    model="meta-llama/llama-3.3-70b-instruct", pool=None, job_file="orders.sealed.json",
-                    body_file="orders.sealed.body", api_key=case["api_key"], sealing_suite=case["suite"],
+                    model="meta-llama/llama-3.3-70b-instruct", pool=None, job_file=job_path,
+                    api_key=case["api_key"], sealing_suite=case["suite"],
                     result_suite=case["result_suite"], key_inputs=self.key_inputs(),
                     result_seed=bytes.fromhex(randomness["result_seed_hex"]),
                     seal_id=bytes.fromhex(randomness["seal_id_hex"]), ikm_e=bytes.fromhex(randomness["ikm_e_hex"]))
@@ -1782,8 +1862,17 @@ class ToolTests(unittest.TestCase):
                                                  "body_file"])
                 self.assertEqual((printed["dry_run"], printed["count"], printed["suite"], printed["result_suite"],
                                   printed["job_file"], printed["body_file"]),
-                                 (True, len(lines), case["suite"], case["result_suite"], "orders.sealed.json",
-                                  "orders.sealed.body"))
+                                 (True, len(lines), case["suite"], case["result_suite"], job_path,
+                                  job_path.removesuffix(".json") + ".body"))
+                self.assertEqual(job["body"], printed["body_file"])
+                # Spelled as the job file spells text: ASCII, `&` as it is, others as \u escapes.
+                self.assertTrue(expect["stdout"].isascii())
+                self.assertNotIn("\\u0026", expect["stdout"])
+                if "&" in job_path:
+                    self.assertIn('"job_file":"orders&returns.sealed.json"', expect["stdout"])
+                if not job_path.isascii():
+                    self.assertIn("\\u00e9t\\u00e9-\\u6ce8\\u6587.sealed", expect["stdout"])
+                    self.assertIn(b"\\u00e9t\\u00e9-\\u6ce8\\u6587.sealed.body", made["job_file"])
                 header = sbf.parse_header(b64(job["header"]))
                 self.assertEqual((header.suite, header.result_suite), (case["suite"], case["result_suite"]))
                 self.assertEqual([p.encode() for p in expect["plaintexts"]], lines)
@@ -1797,6 +1886,15 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual(list(opened.requests), lines)
                 self.assertEqual(opened.batch_id, json.loads(expect["stdout"])["batch_id"])
 
+    def test_a_request_line_is_read_as_a_stock_parser_reads_it(self) -> None:
+        # Of a member given twice the last, as the gateway reads the opened request; the
+        # plaintext stays the line's exact bytes.
+        line = b'{"custom_id":"first","custom_id":"second","body":{}}'
+        self.assertEqual(sbf._tool_requests(line + b"\n"), [("second", line)])
+        for refused in (b'{"custom_id":"a","body":{}', b'{"custom_id":"a","body":NaN}', b"\xef\xbb\xbf" + line):
+            with self.subTest(line=refused), self.assertRaises(sbf.FormatError):
+                sbf._tool_requests(refused)
+
     def test_results_and_verify(self) -> None:
         tool = vectors("tool.json")
         job = tool["results"]["job_file_json"].encode()
@@ -1806,11 +1904,15 @@ class ToolTests(unittest.TestCase):
                 answers = None if made["answers_jsonl"] is None else made["answers_jsonl"].decode()
                 self.assertEqual((made["exit_code"], made["stdout"].decode(), answers),
                                  (case["expect"]["exit_code"], case["expect"]["stdout"], case["expect"]["answers_jsonl"]))
+                # Why it refused goes to stderr, for a person; the vectors do not pin it.
+                self.assertEqual(made["stderr"] != b"", made["exit_code"] != 0)
         for case in tool["verify"]["cases"]:
             with self.subTest(command="verify", variant=case["variant"]):
                 made = sbf.tool_verify(job, case["saved_response_json"].encode())
                 self.assertEqual((made["exit_code"], made["stdout"].decode()),
                                  (case["expect"]["exit_code"], case["expect"]["stdout"]))
+                self.assertEqual(made["stderr"] != b"", made["exit_code"] != 0)
+                self.assertNotIn("stderr", case["expect"])
         valid = [c for c in tool["results"]["cases"] if c["variant"] == "valid"][0]
         lines = valid["expect"]["answers_jsonl"].splitlines()
         self.assertEqual([json.loads(line)["custom_id"] for line in lines], ["request-0", "request-1", "request-2"])
@@ -1822,7 +1924,7 @@ class ToolTests(unittest.TestCase):
                 with self.subTest(command=command, variant=case["variant"]):
                     printed = json.loads(case["expect"]["stdout"])
                     accepted = case["variant"] == "valid"
-                    self.assertEqual(list(printed), members if accepted else ["verified", "check", "reason"])
+                    self.assertEqual(list(printed), members if accepted else ["verified", "check"])
                     self.assertEqual((printed["verified"], case["expect"]["exit_code"]), (accepted, 0 if accepted else 1))
                     if command == "results" and not accepted:
                         self.assertIsNone(case["expect"]["answers_jsonl"])

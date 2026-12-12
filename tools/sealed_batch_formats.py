@@ -132,6 +132,8 @@ __all__ = [
     "OpenedAnswer", "check_receipt", "check_api_seal", "check_handed_on_receipt",
     "check_refusal", "refusal_from_answer", "detail_from_answer", "open_validation_detail",
     "check_finished_answers", "verify_finished_answers", "read_response_parts",
+    "encode_partial_read", "check_partial_answers", "check_create_reply", "error_from_400",
+    "MAX_CREATE_REPLY_BYTES",
     # step 4: the sealing key, the job file and the tool
     "KeyCheckError", "SealingKeyResult", "document_binding", "check_sealing_key",
     "JobFileError", "encode_job_file", "read_job_file", "client_owner", "tool_results", "tool_verify",
@@ -2576,6 +2578,45 @@ def detail_from_answer(raw: bytes) -> bytes:
     return detail
 
 
+# The reply to a create (202, or 200) and a read of a running job: 64 KiB, checked
+# before they are parsed (step 3, "Limits, answers and log lines").
+MAX_CREATE_REPLY_BYTES = 64 * 1024
+
+
+def check_create_reply(status_code: int, raw: bytes, *, header: bytes, enc: bytes,
+                       signing_public_key: bytes) -> dict:
+    """The reply to a create, `202` or `200`: at most 64 KiB, checked before it is parsed.
+    A `200` with no `status` is a stored receipt handed on, whatever other members it has,
+    and holds to the handed-on answer's 4 KiB; any other reply is the instance's own, the
+    batch with its `seal`. Either way the `seal` object is written again in its one
+    spelling and checked: this header's hash and a receipt that verifies. Returns it."""
+    if status_code not in (200, 202):
+        raise FormatError("create_reply_status", str(status_code))
+    document = _read_answer(raw, MAX_CREATE_REPLY_BYTES, "create reply")
+    if not isinstance(document, dict):
+        raise FormatError("create_reply", "not an object")
+    if status_code == 200 and "status" not in document:
+        return check_handed_on_receipt(raw, header=header, enc=enc, signing_public_key=signing_public_key)
+    _, batch_id, _ = _client_view(header, enc)
+    if document.get("id") != batch_id:
+        raise FormatError("receipt_batch_id")
+    if document.get("sealed") is not True:
+        raise FormatError("not_sealed", "create reply")
+    return check_api_seal(_rebuilt(document.get("seal"), _API_SEAL_FIELDS, "seal"), header=header, enc=enc,
+                          signing_public_key=signing_public_key)
+
+
+def error_from_400(raw: bytes) -> dict:
+    """The body of a `400` other than `sealed_request_rejected`, whatever its code: read
+    under the same 16,438 bytes, checked before it is parsed. Its `error` object, which a
+    client reports and does not act on: it is not signed."""
+    document = _read_answer(raw, MAX_REJECTED_ANSWER_BYTES, "400 answer")
+    error = document.get("error") if isinstance(document, dict) else None
+    if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+        raise FormatError("error_answer")
+    return error
+
+
 def check_refusal(raw: bytes, *, header: bytes, enc: bytes, signing_public_key: bytes) -> str:
     """A signed refusal for this batch: its reason. It says nothing about whether the batch exists."""
     _, batch_id, hh = _client_view(header, enc)
@@ -2745,6 +2786,76 @@ def check_finished_answers(summary: bytes, answers: Sequence[bytes], *, header: 
             raise CheckError(4, "answer_open", index=index) from None
         opened.append(OpenedAnswer(index, runs[index], plaintext))
     return opened
+
+
+def encode_partial_read(*, batch_id: str, answers: Sequence[bytes]) -> bytes:
+    """The `200` answer of a read with `partial=1` of a job given up before it ended (step
+    3, "A lost key and a sealed job"): the answers that exist, with no summary and no
+    `final`. A plain read of the same job answers `410 sealing_key_lost` instead."""
+    for answer in answers:
+        parse_returned_answer(answer)
+    return (b'{"id":"' + _check_batch_id(batch_id).encode("ascii") + b'","sealed":true,"partial":true,"results":['
+            + b",".join(bytes(a) for a in answers) + b"]}")
+
+
+def check_partial_answers(raw: bytes, *, header: bytes, enc: bytes, result_private_key: bytes,
+                          signing_public_key: bytes) -> tuple[list[OpenedAnswer], list[dict]]:
+    """The answers of a `partial=1` read, each checked on its own as "What the client
+    checks" says (with no summary there is no check 1, and check 2 is each answer's own
+    form and index): the answers that verify and open, in index order, and a report of
+    every one that does not, never dropped in silence. For a Pool job the first answer of
+    an index that verifies is taken, whatever its run. One answer that verifies is
+    evidence that the batch was accepted."""
+    parsed, batch_id, hh = _client_view(header, enc)
+    text = _answer_text(_require_bytes(raw, "partial read"), "partial read")
+    try:
+        document = json.loads(text, parse_constant=_refuse_constant)
+    except FormatError:
+        raise
+    except (ValueError, RecursionError):
+        raise FormatError("not_json", "partial read") from None
+    if not isinstance(document, dict) or document.get("sealed") is not True:
+        raise FormatError("not_sealed", "partial read")
+    if document.get("partial") is not True or "final" in document or not isinstance(document.get("results"), list):
+        raise FormatError("partial_read", "partial true, results and no final")
+    result_enc_bytes = _suite(parsed.result_suite).enc_bytes
+    opened: dict[int, OpenedAnswer] = {}
+    reported: list[dict] = []
+
+    def report(position: int, index: int | None, check: int, reason: str) -> None:
+        reported.append({"position": position, "index": index, "check": check, "reason": reason})
+
+    for position, item in enumerate(document["results"]):
+        try:
+            answer = parse_returned_answer(_rebuilt(item, _RETURNED_ANSWER_FIELDS, "answer"))
+        except FormatError:
+            report(position, None, 2, "answer_spelling")
+            continue
+        index, run = answer["index"], answer["run"]
+        if index >= parsed.count:
+            report(position, index, 2, "answer_index")
+            continue
+        if parsed.pool is None and run != "":
+            report(position, index, 3, "answer_run")
+            continue
+        answer_enc, ciphertext = _b64d(answer["enc"], "enc"), _b64d(answer["ciphertext"], "ciphertext")
+        if len(answer_enc) != result_enc_bytes:
+            report(position, index, 3, "answer_enc_length")
+            continue
+        if not ed25519_verify(signing_public_key, _b64d(answer["sig"], "sig"),
+                              answer_message(batch_id, hh, index, parsed.count, run, answer_enc, ciphertext)):
+            report(position, index, 3, "answer_signature")
+            continue
+        if index in opened:
+            continue
+        try:
+            plaintext = hpke_open_single(parsed.result_suite, result_private_key, answer_enc,
+                                         answer_info(batch_id, hh, index, parsed.count, run), ciphertext)
+        except FormatError:
+            report(position, index, 4, "answer_open")
+            continue
+        opened[index] = OpenedAnswer(index, run, plaintext)
+    return [opened[index] for index in sorted(opened)], reported
 
 
 # ---------------------------------------------------------------------------
@@ -3375,11 +3486,24 @@ def _b64_of(value: Any, size: int | None = None) -> bytes:
     return raw
 
 
+def _job_file_json(raw: bytes) -> Any:
+    """A job file read as every answer of the API is: UTF-8 with no byte order mark, then
+    ordinary JSON as a stock parser reads it, of a member given twice the last, and its
+    numbers by their binary64 value (3.0 is 3). What matters is caught by the checks that
+    the parts agree, not by the parser."""
+    try:
+        return _as_binary64(json.loads(_answer_text(raw, "job file"), parse_constant=_refuse_constant))
+    except FormatError:
+        raise
+    except (ValueError, RecursionError):
+        raise FormatError("not_json", "job file") from None
+
+
 def _job_file_findings(raw: bytes) -> tuple[dict[str, bool | None], dict | None]:
     """Every rule of a job file judged on its own, as far as it can be."""
     found: dict[str, bool | None] = {rule: None for rule, _ in _JOB_RULES}
     try:
-        job = _strict_json(raw, "job file")
+        job = _job_file_json(raw)
         found["json"] = isinstance(job, dict)
     except FormatError:
         found["json"] = False
@@ -3393,7 +3517,7 @@ def _job_file_findings(raw: bytes) -> tuple[dict[str, bool | None], dict | None]
     if isinstance(job.get("replaces"), dict) and isinstance(job["replaces"].get("epoch"), dict):
         known = known and set(job["replaces"]["epoch"]) <= {"id", "result_signing_key"}
     found["members"] = known and _JOB_FILE_REQUIRED <= set(job)
-    found["version"] = job.get("v") == 1
+    found["version"] = type(job.get("v")) is int and job["v"] == 1
     if not _JOB_FILE_REQUIRED <= set(job):
         return found, job
     try:
@@ -3470,24 +3594,21 @@ def _job_file_findings(raw: bytes) -> tuple[dict[str, bool | None], dict | None]
 
 def read_job_file(raw: bytes) -> dict:
     """A sealed job file as a reader takes it (step 4, "The sealed job file"): any JSON
-    spelling, but no member given twice, none unknown, every required one present and of
-    its form, `v` 1, and every part consistent with the others (the batch id with the
-    header and enc, the header's endpoint, model, count and result key, the seed with its
-    public key, the epoch with the key document, the state with the body, receipt and
-    refusal, each of which verifies, the custom ids with the count, `replaces` with its
-    own header and enc)."""
+    spelling as a stock parser reads it (of a member given twice the last), but no member
+    unknown, every required one present and of its form, `v` 1 (a higher one refused as
+    newer), and every part consistent with the others (the batch id with the header and
+    enc, the header's endpoint, model, count and result key, the seed with its public key,
+    the epoch and the header's sealing key with the key document, the state with the body,
+    receipt and refusal, each of which verifies, the custom ids with the count, `replaces`
+    with its own header and enc)."""
     raw = _require_bytes(raw, "job file")
     found, job = _job_file_findings(raw)
     for rule, reason in _JOB_RULES:
         if found[rule] is False:
-            if rule == "json":
-                try:
-                    json.loads(raw.decode("utf-8"))
-                    reason = "job_file_duplicate_member"
-                except (UnicodeDecodeError, ValueError):
-                    pass
             if rule == "members" and isinstance(job, dict) and not _JOB_FILE_REQUIRED <= set(job):
                 reason = "job_file_missing_member"
+            if rule == "version" and type(job.get("v")) is int and job["v"] > 1:
+                reason = "job_file_newer"
             raise JobFileError(rule, reason)
     return job
 
@@ -3502,13 +3623,33 @@ def client_owner(api_key: str) -> str:
 
 
 def _tool_line(value: Mapping[str, Any]) -> bytes:
+    """One line a tool prints: compact JSON whose strings are spelled as in the job file
+    (ASCII; `"`, `\\` and the characters outside U+0020 to U+007E escaped, nothing else, so
+    `&`, `<` and `>` stay as they are), then a line feed."""
     return json.dumps(dict(value), separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
+
+
+def _tool_refused(command: str, check: int | None, reason: str, **extra: Any) -> dict[str, Any]:
+    """A refusal as a tool reports it: on stdout whether the read verified and the number
+    of step 3's check that refused (null for a read that is not of step 3's form), the same
+    bytes in every SDK; on stderr a line for a person, which no vector pins."""
+    where = f"check {check} of step 3" if check is not None else "the form of the read"
+    return {"stdout": _tool_line({"verified": False, "check": check}),
+            "stderr": f"trustedrouter batch {command}: refused by {where}: {reason}\n".encode("utf-8"),
+            "exit_code": 1, **extra}
+
+
+def _body_file_name(job_file: str) -> str:
+    """The body file beside a job file: the job file's name with its `.json` replaced by
+    `.body`, or `.body` added when the name does not end in `.json`."""
+    return (job_file[:-len(".json")] if job_file.endswith(".json") else job_file) + ".body"
 
 
 def _tool_requests(requests_jsonl: bytes) -> list[tuple[str, bytes]]:
     """The lines of requests.jsonl: each a JSON object with a `custom_id` string and a
-    `body` object. A request's plaintext is its line's exact bytes, without the line
-    ending (LF or CR LF); an empty last line is not a request."""
+    `body` object, read as a stock parser reads it (of a member given twice the last, as
+    the gateway reads the opened request). A request's plaintext is its line's exact
+    bytes, without the line ending (LF or CR LF); an empty last line is not a request."""
     out = []
     lines = requests_jsonl.split(b"\n")
     if lines and lines[-1] == b"":
@@ -3516,8 +3657,8 @@ def _tool_requests(requests_jsonl: bytes) -> list[tuple[str, bytes]]:
     for number, line in enumerate(lines, 1):
         line = line[:-1] if line.endswith(b"\r") else line
         try:
-            item = _strict_json(line, "request")
-        except FormatError:
+            item = json.loads(_answer_text(line, "request"), parse_constant=_refuse_constant)
+        except (FormatError, ValueError, RecursionError):
             raise FormatError("invalid_request", f"line {number} is not JSON") from None
         if not (isinstance(item, dict) and isinstance(item.get("custom_id"), str) and isinstance(item.get("body"), dict)):
             raise FormatError("invalid_request", f"line {number} is not an item")
@@ -3528,12 +3669,13 @@ def _tool_requests(requests_jsonl: bytes) -> list[tuple[str, bytes]]:
 
 
 def _tool_create_dry_run(requests_jsonl: bytes, *, endpoint: str, model: str, pool: Mapping[str, str] | None,
-                         job_file: str, body_file: str, api_key: str, sealing_suite: str, result_suite: str,
+                         job_file: str, api_key: str, sealing_suite: str, result_suite: str,
                          key_inputs: Mapping[str, Any], result_seed: bytes, seal_id: bytes,
                          ikm_e: bytes) -> dict[str, Any]:
-    """`trustedrouter batch create --dry-run`, with given randomness (vectors and tests
-    only): every step of `create` up to the send, which it does not make. Returns the job
-    file and body file it writes, what it prints and its exit code."""
+    """`trustedrouter batch create --dry-run --job JOB_FILE`, with given randomness (vectors
+    and tests only): every step of `create` up to the send, which it does not make. Returns
+    the job file and body file it writes, what it prints and its exit code."""
+    body_file = _body_file_name(job_file)
     items = _tool_requests(requests_jsonl)
     key = check_sealing_key(key_inputs["answer"], custody_list=key_inputs["custody_list"],
                             custody_bundle=key_inputs["custody_bundle"], trusted_root=key_inputs["trusted_root"],
@@ -3558,7 +3700,7 @@ def _tool_create_dry_run(requests_jsonl: bytes, *, endpoint: str, model: str, po
     read_job_file(raw)
     stdout = _tool_line({"dry_run": True, "batch_id": sealed.batch_id, "count": len(items), "suite": sealing_suite,
                          "result_suite": result_suite, "job_file": job_file, "body_file": body_file})
-    return {"job_file": raw, "body_file": sealed.body, "stdout": stdout, "exit_code": 0}
+    return {"job_file": raw, "body_file": sealed.body, "stdout": stdout, "stderr": b"", "exit_code": 0}
 
 
 def tool_results(job_file: bytes, read_response: bytes) -> dict[str, Any]:
@@ -3576,16 +3718,14 @@ def tool_results(job_file: bytes, read_response: bytes) -> dict[str, Any]:
                                         result_private_key=private,
                                         signing_public_key=base64.b64decode(job["epoch"]["result_signing_key"]))
     except CheckError as exc:
-        return {"answers_jsonl": None, "stdout": _tool_line({"verified": False, "check": exc.check,
-                                                              "reason": exc.reason}), "exit_code": 1}
+        return _tool_refused("results", exc.check, exc.reason, answers_jsonl=None)
     except FormatError as exc:
-        return {"answers_jsonl": None, "stdout": _tool_line({"verified": False, "check": None,
-                                                              "reason": exc.reason}), "exit_code": 1}
+        return _tool_refused("results", None, exc.reason, answers_jsonl=None)
     status = parse_final_summary(summary)["status"]
     return {"answers_jsonl": b"".join(o.plaintext + b"\n" for o in opened),
             "stdout": _tool_line({"verified": True, "batch_id": job["batch_id"], "status": status,
                                   "count": len(opened), "written": len(opened)}),
-            "exit_code": 0}
+            "stderr": b"", "exit_code": 0}
 
 
 def tool_verify(job_file: bytes, saved_response: bytes) -> dict[str, Any]:
@@ -3598,12 +3738,12 @@ def tool_verify(job_file: bytes, saved_response: bytes) -> dict[str, Any]:
                                           enc=base64.b64decode(job["enc"]), epoch=job["epoch"]["id"],
                                           signing_public_key=base64.b64decode(job["epoch"]["result_signing_key"]))
     except CheckError as exc:
-        return {"stdout": _tool_line({"verified": False, "check": exc.check, "reason": exc.reason}), "exit_code": 1}
+        return _tool_refused("verify", exc.check, exc.reason)
     except FormatError as exc:
-        return {"stdout": _tool_line({"verified": False, "check": None, "reason": exc.reason}), "exit_code": 1}
+        return _tool_refused("verify", None, exc.reason)
     status = parse_final_summary(summary)["status"]
     return {"stdout": _tool_line({"verified": True, "batch_id": job["batch_id"], "status": status,
-                                  "count": len(checked)}), "exit_code": 0}
+                                  "count": len(checked)}), "stderr": b"", "exit_code": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -4295,6 +4435,57 @@ def _answers_as_received(material: _Material, *, refusal_answer: bytes, handed_o
     return out
 
 
+def _replies_as_received(material: _Material, *, handed_on: bytes) -> list[dict]:
+    """The reply to a create and the body of another 400 as a client may receive them, at
+    their size limits: a 202 (the instance's own reply, the batch with its `seal`) of
+    64 KiB and one byte over, refused before it is parsed; a 200 that has a `status`, read
+    as the instance's own under the same 64 KiB; a 200 with no `status`, read as a stored
+    receipt handed on whatever other members it has, and held to that answer's 4 KiB; and
+    the body of a 400 of another code of 16,438 bytes and one byte over."""
+    sealed = material.sealed
+    public = material.epoch.result_signing_public
+    seal = encode_api_seal(epoch=material.epoch_id, header_hash_=sealed.header_hash,
+                           receipt=sign_receipt(material.signing_seed, sealed.batch_id, sealed.header_hash))
+    own = (b'{"id":"' + sealed.batch_id.encode("ascii") + b'","object":"batch","status":"validating",'
+           b'"sealed":true,"seal":' + seal + b"}")
+    other_400 = b'{"error":{"code":"sealed_request_invalid","message":"request 1 does not open"}}'
+
+    def padded(body: bytes, size: int) -> bytes:
+        # White space after the first brace, to the size wanted.
+        out = body[:1] + b" " * (size - len(body)) + body[1:]
+        if len(out) != size:
+            raise AssertionError(size)
+        return out
+
+    variants = [
+        ("create_reply", 202, "202", own, True),
+        ("create_reply", 202, "202_at_its_size_limit", padded(own, MAX_CREATE_REPLY_BYTES), True),
+        ("create_reply", 202, "202_one_byte_over_its_size_limit", padded(own, MAX_CREATE_REPLY_BYTES + 1), False),
+        ("create_reply", 200, "200_with_a_status_beyond_4_kib", padded(own, MAX_HANDED_ON_BYTES + 1), True),
+        ("create_reply", 200, "200_without_a_status_with_another_member",
+         handed_on[:1] + b'"object":"batch",' + handed_on[1:], True),
+        ("create_reply", 200, "200_without_a_status_beyond_4_kib", padded(handed_on, MAX_HANDED_ON_BYTES + 1), False),
+        ("other_400", 400, "400_of_another_code_at_its_size_limit", padded(other_400, MAX_REJECTED_ANSWER_BYTES),
+         True),
+        ("other_400", 400, "400_of_another_code_one_byte_over_its_size_limit",
+         padded(other_400, MAX_REJECTED_ANSWER_BYTES + 1), False),
+    ]
+    out = []
+    for kind, status, variant, raw, accepted in variants:
+        try:
+            if kind == "create_reply":
+                check_create_reply(status, raw, header=sealed.header, enc=sealed.enc, signing_public_key=public)
+                expect: dict[str, Any] = {"accepted": True}
+            else:
+                expect = {"accepted": True, "code": error_from_400(raw)["code"]}
+        except FormatError as exc:
+            expect = {"accepted": False, "reason": exc.reason}
+        if expect["accepted"] != accepted:
+            raise AssertionError(f"{variant}: {expect}")
+        out.append({"variant": variant, "answer": kind, "status": status, "body_b64": _b64e(raw), "expect": expect})
+    return out
+
+
 def _reads_as_received(material: _Material, read_response: bytes) -> list[dict]:
     """The read of a finished job as a client may receive it, with what the client makes
     of it: bytes that are not UTF-8 or begin with a byte order mark, a member name in
@@ -4437,6 +4628,7 @@ def _detail_plaintext_cases() -> list[dict]:
 def _receipt_set(materials: Sequence[_Material]) -> dict:
     cases = []
     as_received: list[dict] = []
+    replies: list[dict] = []
     for material in materials:
         sealed, sibling = material.sealed, material.sibling
         seed, epoch_id = material.signing_seed, material.epoch_id
@@ -4578,6 +4770,9 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                 material, refusal_answer=refusals[0]["answer_409_json"].encode("ascii"), handed_on=handed_on,
                 rejected_answer=detail_doc["answer_400_json"].encode("ascii"),
                 with_size_limit=material.case.name == _AS_RECEIVED_CASES[0])]
+        if material.case.name == _AS_RECEIVED_CASES[0]:
+            replies = [dict(entry, case=material.case.name)
+                       for entry in _replies_as_received(material, handed_on=handed_on)]
         cases.append({
             "name": material.case.name,
             "this_batch": _batch_doc(sealed),
@@ -4623,10 +4818,19 @@ def _receipt_set(materials: Sequence[_Material]) -> dict:
                   "single-shot HPKE message to the result key (answers.json gives the case's result key) with "
                   "the batch-create-error info and empty additional data, signed over the hashes of enc and "
                   "of the ciphertext; `checked_by` names the batch whose header and enc the client holds. "
-                  "detail_plaintexts are plaintexts of a detail as a JSON parser reads them."),
+                  "detail_plaintexts are plaintexts of a detail as a JSON parser reads them. "
+                  "replies_as_received holds, for the first case, the reply to a create and the body of a 400 "
+                  "of another code at their size limits, with the status they came with: a 202 (the "
+                  "instance's own reply, the batch with its `seal`) of 65536 bytes and one byte over, which "
+                  "is refused before it is parsed; a 200 that has a `status`, read as the instance's own "
+                  "under the same limit; a 200 with no `status`, a stored receipt handed on whatever other "
+                  "members it has, held to its 4096 bytes; and the 400's body of 16438 bytes and one byte "
+                  "over. The 400's other members are not pinned: a client reports its `code` and does not "
+                  "act on it."),
         "cases": cases,
         "detail_plaintexts": _detail_plaintext_cases(),
         "answers_as_received": as_received,
+        "replies_as_received": replies,
     }
 
 
@@ -4998,10 +5202,42 @@ def _answers_set(materials: Sequence[_Material]) -> dict:
                   "run's name, \"<generation>-<n>\", as a reader judges it wherever it stands (an answer's "
                   "`run`, a kept entry's `run`, an answer's object name): digits only, no leading zeros, n at "
                   "least 1, each part a decimal integer within int64's range (at most 9223372036854775807); a "
-                  "managed job's run is the empty text."),
+                  "managed job's run is the empty text. partial_read is the `200` answer of a read with "
+                  "`partial=1` (no summary, no `final`) of the first case's job as if it had been given up "
+                  "after two answers were stored, the second with a byte of its ciphertext changed: the "
+                  "client checks each answer on its own, opens the first and reports the second (`position` "
+                  "in `results`, `index`, the check and the reason), never dropping it in silence; one "
+                  "answer that verifies is evidence that the batch was accepted. A plain read of that job "
+                  "answers `410 sealing_key_lost` with `\"partial\":true`."),
         "cases": cases,
         "run_names": _run_name_cases(),
         "reads_as_received": reads_as_received,
+        "partial_read": _partial_read_case(materials[0]),
+    }
+
+
+def _partial_read_case(material: _Material) -> dict:
+    """A read with `partial=1` of the case's job as if it had been given up after two of
+    its answers were stored: the first as stored, the second with a byte of its ciphertext
+    changed, which does not verify and is reported."""
+    sealed = material.sealed
+    returned = [answer.returned() for answer, _ in material.answers(sealed)]
+    changed = _replace_json_field(returned[1], "ciphertext",
+                                  _flip_b64_byte(parse_returned_answer(returned[1])["ciphertext"], 0))
+    read = encode_partial_read(batch_id=sealed.batch_id, answers=[returned[0], changed])
+    opened, reported = check_partial_answers(read, header=sealed.header, enc=sealed.enc,
+                                             result_private_key=material.result_private,
+                                             signing_public_key=material.epoch.result_signing_public)
+    if [o.index for o in opened] != [0] or [(r["index"], r["check"]) for r in reported] != [(1, 3)]:
+        raise AssertionError("partial read")
+    return {
+        "case": material.case.name,
+        "status": 200,
+        "read_json": read.decode("ascii"),
+        "expect": {"opened": [{"index": o.index, "run": o.run, "plaintext": o.plaintext.decode("ascii")}
+                              for o in opened],
+                   "reported": reported,
+                   "evidence_of_acceptance": bool(opened)},
     }
 
 
@@ -5734,14 +5970,26 @@ def _job_file_set(materials: Sequence[_Material], world: _KeyWorld) -> dict:
     case("custom_ids_that_need_escapes", encode_job_file(dict(accepted, custom_ids=[
         'caf' + chr(0xE9) + ' "1"', "tab" + chr(9) + "and" + chr(0x7F), chr(0x1F600)])), expect_rule=None,
         material=material)
-    case("with_a_member_given_twice", raw[:-1] + b',"state":"accepted"}', expect_rule="json", material=material,
-         expect_reason="job_file_duplicate_member")
+    # Of a member given twice the last counts, as a stock parser reads it; the checks that the
+    # parts agree catch a last value that does not fit.
+    case("with_a_member_given_twice", raw[:1] + b'"model":"another/model",' + raw[1:], expect_rule=None,
+         material=material)
+    case("with_a_member_given_twice_the_last_wrong", raw[:-1] + b',"model":"another/model"}',
+         expect_rule="header_fields", material=material)
+    case("that_is_not_json", raw[:-1], expect_rule="json", material=material, expect_reason="job_file_not_json")
     case("with_an_unknown_member", encode_job_file(accepted)[:-1] + b',"note":"x"}', expect_rule="members",
          material=material, expect_reason="job_file_unknown_member")
     case("without_a_required_member", encode_job_file({k: v for k, v in accepted.items() if k != "key_evidence"}),
          expect_rule="members", material=material, expect_reason="job_file_missing_member")
     case("with_null_for_an_absent_member", raw[:-1] + b',"body":null}', expect_rule="forms", material=material)
-    case("of_another_version", encode_job_file(dict(accepted, v=2)), expect_rule="version", material=material)
+    case("with_both_a_private_seed_and_external", encode_job_file(dict(accepted, result_key=dict(
+        accepted["result_key"], external="hardware-key-1"))), expect_rule="forms", material=material)
+    case("of_a_newer_version", encode_job_file(dict(accepted, v=2)), expect_rule="version", material=material,
+         expect_reason="job_file_newer")
+    case("of_version_0", encode_job_file(dict(accepted, v=0)), expect_rule="version", material=material,
+         expect_reason="job_file_version")
+    case("of_version_true", encode_job_file(dict(accepted, v=True)), expect_rule="version", material=material,
+         expect_reason="job_file_version")
     case("with_the_batch_id_of_another_batch", encode_job_file(dict(accepted, batch_id=material.sibling.batch_id)),
          expect_rule="batch_id", material=material)
     case("with_another_model", encode_job_file(dict(accepted, model="another/model")), expect_rule="header_fields",
@@ -5752,11 +6000,30 @@ def _job_file_set(materials: Sequence[_Material], world: _KeyWorld) -> dict:
         "private_seed": _b64e(other_seed)})), expect_rule="result_key", material=material)
     case("with_an_epoch_the_document_does_not_name", encode_job_file(dict(accepted, epoch=dict(
         accepted["epoch"], id=material.other_epoch_id))), expect_rule="epoch", material=material)
+    sealed_file = _job_file_value(material, inputs, state="sealed")
+    case("with_an_epoch_whose_signing_key_is_not_the_documents", encode_job_file(dict(sealed_file, epoch=dict(
+        sealed_file["epoch"], result_signing_key=_b64e(material.other_epoch.result_signing_public)))),
+         expect_rule="epoch", material=material)
+    case("with_an_epoch_whose_times_are_not_the_documents", encode_job_file(dict(accepted, epoch=dict(
+        accepted["epoch"], seal_not_after=accepted["epoch"]["seal_not_after"] + 1))), expect_rule="epoch",
+         material=material)
+    import dataclasses
+    header = parse_header(material.sealed.header)
+    foreign = dataclasses.replace(header, key_id=material.other_epoch.key_id_for(header.suite)).encode()
+    case("with_a_header_whose_sealing_key_the_epoch_does_not_hold", encode_job_file(dict(
+        sealed_file, header=_b64e(foreign), batch_id=compute_batch_id(foreign, material.sealed.enc))),
+         expect_rule="epoch", material=material)
+    refused = _job_file_value(material, inputs, state="refused")
     case("accepted_with_a_body", encode_job_file(dict(accepted, body="orders.sealed.body")), expect_rule="state",
          material=material)
-    refused = _job_file_value(material, inputs, state="refused")
     case("accepted_with_a_refusal", encode_job_file(dict(accepted, refusal=refused["refusal"])), expect_rule="state",
          material=material)
+    case("sealed_with_a_receipt", encode_job_file(dict(sealed_file, receipt=accepted["receipt"])),
+         expect_rule="state", material=material)
+    case("sealed_with_a_refusal", encode_job_file(dict(sealed_file, refusal=refused["refusal"])),
+         expect_rule="state", material=material)
+    case("refused_without_a_refusal", encode_job_file({k: v for k, v in refused.items() if k != "refusal"}),
+         expect_rule="state", material=material)
     case("with_a_receipt_that_does_not_verify", encode_job_file(dict(accepted, receipt=_b64e(sign_receipt(
         material.other_epoch.result_signing_seed, material.sealed.batch_id, material.sealed.header_hash)))),
          expect_rule="receipt", material=material)
@@ -5769,6 +6036,12 @@ def _job_file_set(materials: Sequence[_Material], world: _KeyWorld) -> dict:
         "batch_id": material.sealed.batch_id, "header": accepted["header"], "enc": accepted["enc"],
         "epoch": {"id": material.epoch_id, "result_signing_key": _b64e(material.epoch.result_signing_public)},
         "job_file": "orders.sealed.json"})), expect_rule="replaces", material=material)
+    sibling = material.sibling
+    not_its_id = sibling.batch_id[:-1] + ("1" if sibling.batch_id[-1] == "0" else "0")
+    case("with_replaces_whose_id_is_not_its_header_and_enc", encode_job_file(dict(accepted, replaces={
+        "batch_id": not_its_id, "header": _b64e(sibling.header), "enc": _b64e(sibling.enc),
+        "epoch": {"id": material.epoch_id, "result_signing_key": _b64e(material.epoch.result_signing_public)},
+        "job_file": "orders-first.sealed.json"})), expect_rule="replaces", material=material)
     return {
         "set": "job file",
         "about": ("Step 4, \"The sealed job file\": for each result suite a file in each state, one with an "
@@ -5801,23 +6074,27 @@ def _tool_set(materials: Sequence[_Material], world: _KeyWorld) -> dict:
                    '"custom_id":"second"}'.encode("utf-8"), b""))
     dry_runs = []
     # The create's suite and the result key's are independent; the third run tells them apart.
-    for tag, sealing_suite, result_suite, lines in (("xwing", SUITE_XWING, SUITE_XWING, compact),
-                                                    ("x25519", SUITE_X25519, SUITE_X25519, as_written),
-                                                    ("xwing_with_an_x25519_result_key", SUITE_XWING, SUITE_X25519,
-                                                     compact)):
+    # The last two name job files whose printed names are spelled as the job file spells
+    # text: `&` as it is, a character outside ASCII as its \u escape.
+    for tag, sealing_suite, result_suite, lines, job_file in (
+            ("xwing", SUITE_XWING, SUITE_XWING, compact, "orders.sealed.json"),
+            ("x25519", SUITE_X25519, SUITE_X25519, as_written, "orders.sealed.json"),
+            ("xwing_with_an_x25519_result_key", SUITE_XWING, SUITE_X25519, compact, "orders.sealed.json"),
+            ("job_path_with_an_ampersand", SUITE_X25519, SUITE_X25519, compact, "orders&returns.sealed.json"),
+            ("job_path_not_ascii", SUITE_X25519, SUITE_X25519, compact, "commandes-" + chr(0xE9) + "t" + chr(0xE9)
+             + "-" + chr(0x6CE8) + chr(0x6587) + ".sealed.json")):
         requests = b"".join(line + ending for line, ending in lines)
         seed = _vector_bytes(f"tool/create/{tag}/result-seed", 32)
         seal_id = _vector_bytes(f"tool/create/{tag}/seal-id", 16)
         ikm_e = _randomness(f"tool/create/{tag}/ikm_e", sealing_suite)
         made = _tool_create_dry_run(requests, endpoint="/v1/chat/completions", model="meta-llama/llama-3.3-70b-instruct",
-                                    pool=None, job_file="orders.sealed.json", body_file="orders.sealed.body",
-                                    api_key=_TOOL_CALLER, sealing_suite=sealing_suite,
+                                    pool=None, job_file=job_file, api_key=_TOOL_CALLER, sealing_suite=sealing_suite,
                                     result_suite=result_suite, key_inputs=inputs, result_seed=seed, seal_id=seal_id,
                                     ikm_e=ikm_e)
         dry_runs.append({
             "variant": f"create_dry_run_{tag}",
             "args": ["batch", "create", "requests.jsonl", "--endpoint", "/v1/chat/completions", "--model",
-                     "meta-llama/llama-3.3-70b-instruct", "--job", "orders.sealed.json", "--dry-run"],
+                     "meta-llama/llama-3.3-70b-instruct", "--job", job_file, "--dry-run"],
             "api_key": _TOOL_CALLER, "requests_jsonl": requests.decode("utf-8"),
             "suite": sealing_suite, "result_suite": result_suite,
             "randomness": {"result_seed_hex": seed.hex(), "seal_id_hex": seal_id.hex(), "ikm_e_hex": ikm_e.hex()},
@@ -5854,8 +6131,13 @@ def _tool_set(materials: Sequence[_Material], world: _KeyWorld) -> dict:
                   "with sealing-document.json's valid case and test trust), and `results` and `verify` on a read of "
                   "answers.json's managed-x25519 job (job_file_json, that job's accepted file). A request's "
                   "plaintext is its line's exact bytes without the line ending (`plaintexts`; the body file opens "
-                  "to them under epochs.json's keys). Each command prints one compact JSON line; `results` writes "
-                  "answers.jsonl only when the whole set has passed, one plaintext per line in request order."),
+                  "to them under epochs.json's keys). The body file is the job file's name with `.json` replaced "
+                  "by `.body`. Each command prints one compact JSON line on stdout, its strings spelled as the "
+                  "job file spells text (`&` as it is, a character outside ASCII as its \\u escape), the same "
+                  "bytes in every SDK; a refusal prints only `verified` false and the number of step 3's check "
+                  "that refused (null for a read not of step 3's form), and says why on stderr, which is not "
+                  "pinned. `results` writes answers.jsonl only when the whole set has passed, one plaintext per "
+                  "line in request order."),
         "create_dry_run": dry_runs,
         "results": {"args": ["batch", "results", "orders.sealed.json", "--out", "answers.jsonl"],
                     "job_file_json": job.decode("ascii"), "cases": results},
