@@ -17,3 +17,11 @@ func TestSealedStorageConstructionOutsideGCP(t *testing.T) {
 		}
 	}
 }
+
+// Outside GCP no adapter runs custody. Enabling the batch service there
+// would let a held build create jobs in the old format.
+func TestSealedStorageNoBatchServiceOutsideGCP(t *testing.T) {
+	if _, enabled := productionBatchConfig(); enabled {
+		t.Fatal("batch service enabled without a custody adapter")
+	}
+}

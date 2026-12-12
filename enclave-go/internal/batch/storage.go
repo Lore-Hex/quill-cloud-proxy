@@ -21,8 +21,7 @@ import (
 type HeldRuntime struct {
 	// Mode is the storage switch, the compiled sealedStorageMode: "off" (or
 	// empty), today's creates, or "shadow", today's creates with the side
-	// fields of shadow beside them. Any other value is refused: "held" is
-	// not built yet.
+	// fields of shadow beside them, or "held", creates in format 3.
 	Mode     string
 	Keys     HeldKeyring
 	Clocks   HeldClocks
@@ -51,12 +50,18 @@ type storageRuntime struct {
 // ConfigureHeldStorage constructs the three independent tasks. It performs no
 // I/O and must be called before Start and before the listener exists.
 func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
+	// A failure here can leave the service running for old jobs. Select
+	// held first so that a failed setup still refuses new jobs.
+	s.createHeld = config.Mode == StorageModeHeld
 	if config.Keys == nil {
+		if s.createHeld {
+			return errors.New("batch: held storage needs a keyring")
+		}
 		return nil
 	}
 	shadow := false
 	switch config.Mode {
-	case "", StorageModeOff:
+	case "", StorageModeOff, StorageModeHeld:
 	case StorageModeShadow:
 		shadow = true
 	default:

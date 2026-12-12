@@ -307,6 +307,63 @@ stub. The control plane must enforce the same restriction. Missing
 credentials mean refusal, never selection of a real provider. This is a
 release prerequisite, not a modification to the digest during a run.
 
+**Proposed clarification of L3.** On approval this supersedes only the
+requirement to put both names literally in the gateway source. “Fix both
+in the gateway source” means the measured source pins the exact DNS name
+and provider slug together with one immutable commitment. Changing either
+name or the commitment requires another reviewed release. No runtime
+override is permitted. All other L3 and L4 requirements remain in force.
+
+The private opening has the following binary format, in order. Lengths
+count bytes. Each length occupies two unsigned big-endian bytes.
+
+1. One version byte with value 1.
+2. The DNS name length followed by the DNS name.
+3. The provider slug length followed by the provider slug.
+4. Exactly 32 private random bytes supplied by the owner, independent of
+   either name, the provider credential and all other uses. Never reuse
+   this value. Reject the all-zero value.
+
+The DNS name is 1 to 253 ASCII bytes, with at least two dot-separated
+labels of 1 to 63 bytes each. Labels contain only lowercase ASCII letters,
+digits and interior hyphens. No label may start with `xn--`. The final
+label must contain a letter. Reject IP literals. The slug is 1 to 63
+ASCII bytes. It starts with a lowercase letter, contains only lowercase
+letters, digits and hyphens, and cannot end in a hyphen. Accept only
+these exact spellings, without trimming, decoding or normalization.
+Reject any other version, invalid length, truncation, trailing bytes or
+opening longer than 353 bytes.
+
+The commitment is the 32 raw bytes of SHA-256 over the ASCII string
+`tr/l3/provider/v1`, one zero byte and the complete opening including
+its version, concatenated in that order. Compare all 32 bytes in constant
+time. A missing, malformed or all-zero source pin leaves the adapter
+unavailable. No request, catalog, environment or bootstrap value can
+supply or replace that pin.
+
+Open the commitment only inside authenticated private bootstrap for the
+measured workload. Keep the opening and dedicated provider credential
+inaccessible to ordinary provider lookup. Before constructing the adapter,
+verify that the owner reserved this public DNS name for the service,
+that the transport interprets it exactly and that neither name overlaps
+an ordinary route, alias or permitted host pattern.
+Any missing material, failed check or mismatch leaves the adapter
+unavailable. Refuse synthetic dispatch without fallback and preserve
+settlement and cleanup. Keep ordinary routing unchanged.
+
+Version 1 fixes `POST /v1/chat/completions` over HTTPS on port 443 in
+the measured client. Use only the committed name for the request
+authority and TLS verification. Require public destination addresses.
+No alternate host, path, query, proxy or redirect is allowed. Check the
+exact authenticated provider slug before routing and check restricted
+permission again at every send.
+
+Keep both names and the opening out of public artifacts. Only the owner
+can authorize publication of the blinded commitment itself. Do not add
+the adapter to ordinary provider inventories. Keep its identity out of
+public replies, receipts and diagnostics. Public HTTPS still exposes the
+DNS name to network infrastructure.
+
 The owner runs the stub on a separately capped service in the production
 project. Use a public HTTPS frontend with valid TLS, because the current
 provider transport refuses private destination addresses. Restrict ingress
