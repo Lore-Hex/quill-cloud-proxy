@@ -906,6 +906,8 @@ jobs:
             echo "production's enclave MIGs do not match the inventories; refusing to roll" >&2
             exit 1
           fi
+          # Publish only after every existing group has a rollback target.
+          # A later read failure must leave primary recovery no partial plan.
           while IFS=: read -r region mig inventory_state; do
             tmpl=""
             # A pending MIG that does not exist yet has no previous template.
@@ -936,17 +938,18 @@ jobs:
             fi
             tmpl_short="${tmpl##*/}"
             key="${region//-/_}_template"
-            echo "${key}=${tmpl_short}" >> "$GITHUB_OUTPUT"
+            echo "${key}=${tmpl_short}" >> "${mig_dir}/previous"
             drain_state="active"
             drain_origin="${drain_origins[${region}]:-none}"
             if [ "${drain_origin}" != "none" ]; then
               drain_state="drained"
             fi
-            echo "${region//-/_}_drain_state=${drain_state}" >> "$GITHUB_OUTPUT"
-            echo "${region//-/_}_drain_origin=${drain_origin}" >> "$GITHUB_OUTPUT"
+            echo "${region//-/_}_drain_state=${drain_state}" >> "${mig_dir}/previous"
+            echo "${region//-/_}_drain_origin=${drain_origin}" >> "${mig_dir}/previous"
             echo "  pre-rollout ${region}: ${tmpl_short:-<none>}"
             echo "  pre-rollout ${region} drain state: ${drain_state}/${drain_origin}"
           done < "${mig_dir}/rollout.txt"
+          cat "${mig_dir}/previous" >> "$GITHUB_OUTPUT"
 
       # Staged regional rollout. Before touching any region, drain it from the
       # canonical API DNS answer and wait one TTL. The regional hostname may be

@@ -781,8 +781,8 @@ printf '%s\\n' "${GCLOUD_JSON}"
     def test_capture_needs_one_verified_rollback_template_per_existing_group(self) -> None:
         script = self._workflow_shell(
             "Capture pre-rollout templates (for rollback)",
-            '            tmpl=""\n',
-            '            drain_state="active"\n',
+            '          while IFS=: read -r region mig inventory_state; do\n',
+            "\n\n      # Staged regional rollout",
         )
         base = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/"
         mig = "quill-enclave-mig-eu"
@@ -790,25 +790,35 @@ printf '%s\\n' "${GCLOUD_JSON}"
         version = {"instanceTemplate": base + template}
         row = {"name": mig, "region": base + "regions/europe-west4", "versions": [version]}
 
-        def capture(state: str, raw: str, status: int = 0) -> tuple[int, str, str]:
+        def capture(
+            state: str, raw: str, status: int = 0, *, primary: bool = False
+        ) -> tuple[int, str, str]:
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                rows = [f"europe-west4:{mig}:{state}"]
+                if primary:
+                    rows.insert(0, "us-central1:quill-enclave-mig-us:main")
+                (root / "rollout.txt").write_text("\n".join(rows) + "\n")
+                central = dict(row, name="quill-enclave-mig-us", region=base + "regions/us-central1")
                 stub = """
-set -eu
-inventory_state=$1
+set -e
+mig_dir=.
+primary_response=$1
 group_json_input=$2
 describe_status=$3
-region=europe-west4
-mig=quill-enclave-mig-eu
 GITHUB_OUTPUT=output
 gcloud() {
   printf '%s\\n' "$*" >> calls
+  if [ "$5" = quill-enclave-mig-us ]; then
+    printf '%s\\n' "$primary_response"
+    return 0
+  fi
   printf '%s\\n' "$group_json_input"
   return "$describe_status"
 }
 """
                 result = subprocess.run(
-                    ["bash", "-c", stub + script, "capture", state, raw, str(status)],
+                    ["bash", "-c", stub + script, "capture", json.dumps(central), raw, str(status)],
                     cwd=root, text=True, capture_output=True, timeout=5,
                 )
 
@@ -818,19 +828,28 @@ gcloud() {
 
                 return result.returncode, read("output"), read("calls")
 
-        self.assertEqual(capture("absent", "", 1), (0, "europe_west4_template=\n", ""))
+        origin = "europe_west4_drain_state=active\neurope_west4_drain_origin=none\n"
+        self.assertEqual(capture("absent", "", 1), (0, "europe_west4_template=\n" + origin, ""))
         expected = (
             "compute instance-groups managed describe quill-enclave-mig-eu "
             "--region=europe-west4 --project=quill-cloud-proxy --format=json(name,region,versions)\n"
         )
+        first = expected.replace(mig, "quill-enclave-mig-us").replace("europe-west4", "us-central1")
+        success = "europe_west4_template=quill-enclave-tpl-eu-001\n" + origin
         for state in ("main", "pending"):
             valid = json.dumps(row)
+            with self.subTest(state=state, reason="failed after primary"):
+                self.assertEqual(capture(state, valid, 1, primary=True), (1, "", first + expected))
+                self.assertEqual(
+                    capture(state, valid, primary=True),
+                    (0, success.replace("europe_west4", "us_central1") + success, first + expected),
+                )
             self.assertEqual(
-                capture(state, valid), (0, "europe_west4_template=quill-enclave-tpl-eu-001\n", expected)
+                capture(state, valid), (0, success, expected)
             )
             alternate = valid.replace("www.googleapis.com", "compute.googleapis.com")
             self.assertEqual(
-                capture(state, alternate), (0, "europe_west4_template=quill-enclave-tpl-eu-001\n", expected)
+                capture(state, alternate), (0, success, expected)
             )
             for label, raw, status in (
                 ("failed describe with output", valid, 1),
