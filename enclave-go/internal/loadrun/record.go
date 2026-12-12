@@ -223,13 +223,13 @@ func (c Classifier) RecordJob(ctx context.Context, j JobIdentity, create, input 
 		return JobPin{}, nil, Classification{}, ErrRecord
 	}
 	header, err := json.Marshal(j.header(result, c.state.boot.BootID, expires))
-	size := len(recordStart) + 2 + len(header) + len(input)
-	if err != nil || !fitsRecord(len(header), len(input)) {
+	n := len(header)
+	if err != nil || n > headerLimit || !fitsRecord(n, len(input)) {
 		return JobPin{}, nil, Classification{}, ErrRecord
 	}
-	frame := make([]byte, 0, size)
+	frame := make([]byte, 0, len(recordStart)+2+n+len(input))
 	frame = append(frame, recordStart...)
-	frame = binary.BigEndian.AppendUint16(frame, uint16(len(header)))
+	frame = binary.BigEndian.AppendUint16(frame, uint16(n))
 	frame = append(frame, header...)
 	frame = append(frame, input...)
 	pin := JobPin{format, sha256.Sum256(frame)}

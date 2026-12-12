@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -203,6 +204,16 @@ func TestJobProvenance(t *testing.T) {
 	}
 }
 
+// Keep oversized fixtures representable so they reach the reader.
+func fixturePrefix(t *testing.T, n int) []byte {
+	t.Helper()
+	if n >= 0 && n <= math.MaxUint16 {
+		return binary.BigEndian.AppendUint16([]byte(recordStart), uint16(n))
+	}
+	t.Fatal("test header length is outside the wire range")
+	return nil
+}
+
 func TestJobFrame(t *testing.T) {
 	x := exampleJob(t, "managed", false)
 	p, frame := x.store(t)
@@ -236,7 +247,7 @@ func TestJobFrame(t *testing.T) {
 			if header == raw {
 				t.Fatal("ineffective case")
 			}
-			changed := binary.BigEndian.AppendUint16([]byte(recordStart), uint16(len(header)))
+			changed := fixturePrefix(t, len(header))
 			changed = append(changed, header...)
 			changed = append(changed, x.input...)
 			refuseJob(t, c, x.j, JobPin{p.Format, sha256.Sum256(changed)}, changed, ErrRecord)
@@ -462,7 +473,7 @@ func TestJobOrdinaryHistory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stored := binary.BigEndian.AppendUint16([]byte(recordStart), uint16(len(header)))
+			stored := fixturePrefix(t, len(header))
 			stored = append(stored, header...)
 			stored = append(stored, x.input...)
 			refuseJob(t, c, x.j, JobPin{pin.Format, sha256.Sum256(stored)}, stored, ErrRecord)
