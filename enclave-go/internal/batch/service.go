@@ -73,6 +73,7 @@ type Service struct {
 	managedWait           func(context.Context, time.Duration) error
 	managedRenewWait      func(context.Context, time.Duration) error
 	storage               *storageRuntime
+	createHeld            bool
 	shadow                *shadowRuntime
 	looks                 *heldLooks
 	invalid               *heldRetryLines
@@ -510,33 +511,45 @@ func (s *Service) Create(ctx context.Context, bearer string, raw []byte) (*Batch
 			Param:   "requests",
 		}
 	}
-	// In shadow the epoch is picked and the manifest written before the
-	// input; the input and the record then carry their side fields. With the
-	// switch off job.side is nil and ctx carries nothing.
-	job.side = s.shadowCreate(ctx, shadowManagedManifest(job))
-	ctx = shadowContext(ctx, job.side, ShadowCreate)
-	encrypted, err := s.sealArtifact(ctx, id, "input", job.InputObject, payload)
-	clear(payload)
-	if err != nil {
-		return nil, internalAPIError("batch storage encryption unavailable")
+	if s.createHeld {
+		_, apiErr = s.writeHeldCreate(ctx, shadowManagedManifest(job), payload, job)
+	} else {
+		apiErr = s.writeManagedFormat2(ctx, job, payload)
 	}
-	inputObject, err := s.putObject(ctx, job.InputObject, encrypted, PutCondition{Generation: 0})
-	if err != nil {
-		return nil, internalAPIError("batch storage unavailable")
-	}
-	jobData, err := json.Marshal(job)
-	if err != nil {
-		_ = s.deleteObject(ctx, inputObject.Name, inputObject.Generation)
-		return nil, internalAPIError("could not encode batch")
-	}
-	if _, err := s.putObject(ctx, activeJobName(id), jobData, PutCondition{Generation: 0}); err != nil {
-		_ = s.deleteObject(ctx, inputObject.Name, inputObject.Generation)
-		return nil, internalAPIError("batch storage unavailable")
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	s.logf("batch.created id=%q endpoint=%q request_count=%d", id, req.Endpoint, len(req.Requests))
 	s.signalWorker()
 	batch := job.Batch
 	return &batch, nil
+}
+
+func (s *Service) writeManagedFormat2(ctx context.Context, job job, payload []byte) *APIError {
+	// In shadow the epoch is picked and the manifest written before the
+	// input; the input and the record then carry their side fields. With the
+	// switch off job.side is nil and ctx carries nothing.
+	job.side = s.shadowCreate(ctx, shadowManagedManifest(job))
+	ctx = shadowContext(ctx, job.side, ShadowCreate)
+	encrypted, err := s.sealArtifact(ctx, job.ID, "input", job.InputObject, payload)
+	clear(payload)
+	if err != nil {
+		return internalAPIError("batch storage encryption unavailable")
+	}
+	inputObject, err := s.putObject(ctx, job.InputObject, encrypted, PutCondition{Generation: 0})
+	if err != nil {
+		return internalAPIError("batch storage unavailable")
+	}
+	jobData, err := json.Marshal(job)
+	if err != nil {
+		_ = s.deleteObject(ctx, inputObject.Name, inputObject.Generation)
+		return internalAPIError("could not encode batch")
+	}
+	if _, err := s.putObject(ctx, activeJobName(job.ID), jobData, PutCondition{Generation: 0}); err != nil {
+		_ = s.deleteObject(ctx, inputObject.Name, inputObject.Generation)
+		return internalAPIError("batch storage unavailable")
+	}
+	return nil
 }
 
 func batchPlaintextTooLarge(size int) bool {
