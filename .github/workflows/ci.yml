@@ -136,6 +136,13 @@ jobs:
         # actually compiles in.
         run: go test -race -tags '${{ matrix.tags }}' ./...
 
+      - name: Check the offline shadow verifier
+        if: matrix.tags == 'cloud_gcp,llm_multi'
+        working-directory: enclave-go/collector
+        run: |
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race ./...
+
       # The store's acceptance test (internal/batch/store_acceptance*.go and
       # cmd/enclave/store_acceptance_test.go) is compiled only with the tag
       # storeacceptance, which the steps above never set. Its run against the
@@ -347,6 +354,8 @@ jobs:
           python3 -m unittest tools.test_sealing_key_check
           python3 -m unittest tools.test_sealed_batch_formats
           python3 -m unittest tools.test_shadow_facts
+          python3 -m unittest tools.test_shadow_decision
+          python3 -m unittest tools.test_shadow_collect tools.test_shadow_receipt
           python3 tools/test_go_toolchain_pins.py
           python3 tools/test_secret_scan_workflow.py
           python3 tools/test_nitro_root_pin.py
@@ -382,6 +391,16 @@ jobs:
           python3 tools/batch-load/test_batch_load_driver.py
           python3 tools/batch-load/test_batch_load_controller.py
           python3 tools/batch-load/test_batch_load_helper.py
+      - name: Verify the offline collector signature policy
+        timeout-minutes: 5
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/collector-review"
+          uv export --locked --script tools/shadow_signature.py \
+            --output-file "$RUNNER_TEMP/collector-requirements.txt" >/dev/null
+          uv pip install --python "$RUNNER_TEMP/collector-review/bin/python" \
+            --require-hashes -r "$RUNNER_TEMP/collector-requirements.txt"
+          "$RUNNER_TEMP/collector-review/bin/python" -m unittest \
+            tools.test_shadow_signature tools.test_shadow_index tools.test_shadow_stream tools.test_shadow_review
       - name: Verify the attestation dependency lock
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags
