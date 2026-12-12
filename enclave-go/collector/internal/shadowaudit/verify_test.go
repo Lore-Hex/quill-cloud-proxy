@@ -143,6 +143,7 @@ func TestFirstReceipt(t *testing.T) {
 	if fmt.Sprintf("%v %+v %#v", obj, vm, checked) != "[shadow object] [shadow interval] [shadow evidence]" {
 		t.Fatal("unrestricted representation")
 	}
+	t.Run("framed receipt", func(t *testing.T) { checkFrames(t, obj, vm, pub, checked) })
 	t.Run("receipt interval", func(t *testing.T) {
 		check := func(name string, o Object, window time.Duration, span Interval, want error) {
 			t.Helper()
