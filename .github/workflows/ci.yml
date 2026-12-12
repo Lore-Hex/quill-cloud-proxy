@@ -366,6 +366,7 @@ jobs:
           python3 tools/test_custody_list_step.py
           python3 tools/test_custody_list_workflows.py
           python3 -m unittest tools.test_release_custody tools.test_release_possession
+          python3 -m unittest tools.test_replacement_proof
       - name: Test the sealed batches load harness
         # Loopback only: the stub, a fake gateway, control plane and store.
         timeout-minutes: 10

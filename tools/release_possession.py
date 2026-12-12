@@ -106,12 +106,12 @@ def prepare_runtime(directory):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def cloud(args):
+def cloud(args, *, timeout=READ_SECONDS):
     """Finite command lifetime and bounded reads; stderr never enters evidence."""
     with tempfile.TemporaryFile() as output:
         subprocess.run(["gcloud", "compute", *args, f"--project={release.PROJECT}",
                         "--format=json", "--quiet"], stdout=output, stderr=subprocess.DEVNULL,
-                       timeout=READ_SECONDS, check=True)
+                       timeout=min(timeout, READ_SECONDS), check=True)
         output.seek(0)
         raw = output.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
@@ -178,6 +178,8 @@ def inventory(*, strict=True):
         ips = [str(release.ipaddress.ip_address(c["natIP"])) for n in row.get("networkInterfaces", [])
                for c in n.get("accessConfigs", []) if c.get("natIP")]
         attrs = {v["key"]: v.get("value", "") for v in row.get("metadata", {}).get("items", [])}
+        if (zone, name) in instances:
+            raise ValueError("duplicate VM")
         instances[(zone, name)] = (release.Instance(name, ips[0] if ips else None, identity, zone), attrs.get(DRAIN))
     calls = {region: lambda region=region, group=group: read_group(region, group)
              for region, group in REGIONS.items()}
@@ -288,9 +290,9 @@ def deletions(since, zones=None):
     return first
 
 
-def template_changes(since):
+def template_changes(since, *, timeout=READ_SECONDS):
     rows = cloud(["operations", "list", "--regions=" + ",".join(REGIONS),
-                  history_filter("setInstanceTemplate", since), "--limit=1025"])
+                  history_filter("setInstanceTemplate", since), "--limit=1025"], timeout=timeout)
     if not isinstance(rows, list) or len(rows) > 1024:
         raise ValueError("template history incomplete")
     changes = {r: [] for r in REGIONS}
@@ -389,6 +391,7 @@ class ProofReader:
                     return None
                 # No card, token, public key or signature is persisted.
                 return dict(verification="ok", draining=result["draining"], epochs=result["epochs"],
+                            image_digest=result["image_digest"],
                             answer_sha256=hashlib.sha256(raw).hexdigest(), collected_at=time.time())
             except Exception:
                 return None
@@ -852,6 +855,23 @@ def known_cohort_names(directory):
     return sorted(names)
 
 
+def final_template_changes(since, deadline):
+    """Retry a failed history read once within the original audit budget."""
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        try:
+            changes = template_changes(since, timeout=min(READ_SECONDS, remaining))
+        except Exception:
+            if attempt:
+                raise
+            continue
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        return changes
+
+
 def final_audit(job, directory, reporter):
     """Name missed actions and void provisional results after the observer ends."""
     deadline = time.monotonic() + AUDIT_SECONDS
@@ -900,11 +920,9 @@ def final_audit(job, directory, reporter):
     if not forward:
         return
     try:
-        if time.monotonic() + READ_SECONDS > deadline:
-            raise TimeoutError
-        # One read covers every forward action. A change made by a recovery
-        # step of its own belongs to that step, observed or named above.
-        changes = template_changes(min(forward.values()))
+        # One history covers every forward action. A change made by a
+        # recovery step of its own belongs to that step, named above.
+        changes = final_template_changes(min(forward.values()), deadline)
         for name, started in forward.items():
             for region in ACTIONS[name]:
                 times = [t for t in changes[region] if t >= started and not recovered_by_step(region, t, steps)]
