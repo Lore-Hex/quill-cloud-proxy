@@ -691,6 +691,20 @@ func TestStoreAcceptanceRoundsFromOneGenerationRefuseCreateOnlyWrites(t *testing
 	}
 }
 
+// serialMarkReads keeps the fake's beforeGet hook and the read it precedes
+// together. Otherwise the second hook can change the mark before either
+// read has seen it. The two writers still race after both reads return.
+type serialMarkReads struct {
+	TimedStore
+	reads sync.Mutex
+}
+
+func (s *serialMarkReads) Get(ctx context.Context, name string) (StoredObject, error) {
+	s.reads.Lock()
+	defer s.reads.Unlock()
+	return s.TimedStore.Get(ctx, name)
+}
+
 func TestStoreAcceptanceRoundsFromOneGenerationReadOneGeneration(t *testing.T) {
 	// A store whose mark changes between the two reads of a round, though no
 	// write of the round may change it: the two instances read two
@@ -701,7 +715,7 @@ func TestStoreAcceptanceRoundsFromOneGenerationReadOneGeneration(t *testing.T) {
 		t.Run(fmt.Sprintf("the write that lost answered 409: %v", conflict), func(t *testing.T) {
 			fake := newAcceptanceFake()
 			store := &alteredStore{fakeTimedStore: fake.store}
-			run := NewStoreAcceptance(store, nil, fake.clock())
+			run := NewStoreAcceptance(&serialMarkReads{TimedStore: store}, nil, fake.clock())
 			markDir := run.Prefix() + "race/"
 			first := run.writer("the first instance")
 			mark := markDir + first.marks.workerID + ".json"
