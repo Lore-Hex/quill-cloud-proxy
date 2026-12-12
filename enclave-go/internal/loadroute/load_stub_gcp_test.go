@@ -45,10 +45,20 @@ func exampleInventory() loadInventory {
 	return loadInventory{[]string{"other.example", "*.unit.invalid"}, []string{"another", "other"}}
 }
 
+func exampleAssignment(item loadrun.Item) (loadAssignment, error) {
+	end := item.Batch.Run.WorkDeadline
+	p := loadrun.Permission{Run: item.Batch.Run, BootID: strings.Repeat("3", 32), Sequence: 1, ValidUntil: end}
+	return loadAssignment{item, p, fixturePin(fixture(loadHost, loadProvider)), end, end}, nil
+}
+
 func newLoadStubWith(value string, resolver llm.IPResolver, dial loadDial, roots *x509.CertPool) (*loadStub, error) {
+	return newStubReading(value, exampleAssignment, resolver, dial, roots)
+}
+
+func newStubReading(value string, read loadGrantReader, resolver llm.IPResolver, dial loadDial, roots *x509.CertPool) (*loadStub, error) {
 	var adapter *loadStub
 	opening := fixture(loadHost, loadProvider)
-	err := verify(opening, fixturePin(opening), loadConsumer(&adapter, value, exampleInventory(), resolver, dial, roots))
+	err := verify(opening, fixturePin(opening), loadConsumer(&adapter, value, exampleInventory(), read, resolver, dial, roots))
 	if err != nil || adapter == nil {
 		return nil, loadrun.ErrDenied
 	}
@@ -60,6 +70,7 @@ type stubWork struct {
 	binding          loadrun.Binding
 	item             loadrun.Item
 	normalized, wire string
+	acquire          func(*loadStub) (loadGrant, error)
 }
 
 func exampleStubWork(t *testing.T, kind string) stubWork {
@@ -92,11 +103,19 @@ func exampleStubWork(t *testing.T, kind string) stubWork {
 	}
 	marker := "trload/1 run=demo phase=example kind=" + kind + " job=s1 item=1 pad="
 	prefix := `{"max_tokens":17,"messages":[{"role":"user","content":"` + marker + strings.Repeat("x", shape.TextBytes-len(marker)) + `"}],"model":"`
-	return stubWork{boot, binding, loadrun.Item{Batch: batch, OrderID: order, Index: 1}, prefix + model + `"}`, prefix + `trustedrouter/stand-in-chat","stream":true}`}
+	item := loadrun.Item{Batch: batch, OrderID: order, Index: 1}
+	// Retain the original fixture independently of any later edit to
+	// the attempted send so the existing transport refusals still run.
+	acquire := func(s *loadStub) (loadGrant, error) { return s.acquire(t.Context(), binding, item) }
+	return stubWork{boot, binding, item, prefix + model + `"}`, prefix + `trustedrouter/stand-in-chat","stream":true}`, acquire}
 }
 
 func (w stubWork) send(ctx context.Context, s *loadStub) (*loadReply, error) {
-	return s.post(ctx, loadProvider, w.binding, w.item, "trload-s1-1", []byte(w.normalized))
+	grant, err := w.acquire(s)
+	if err != nil {
+		return nil, err
+	}
+	return s.post(ctx, loadProvider, grant, w.binding, w.item, "trload-s1-1", []byte(w.normalized))
 }
 
 type stubResolve func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -163,20 +182,30 @@ func TestLoadStubScope(t *testing.T) {
 			}
 		})
 	}
+	grant, err := w.acquire(s)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, provider := range []string{"", "other", strings.ToUpper(loadProvider), loadProvider + " "} {
-		if r, err := s.post(ctx, provider, w.binding, w.item, "trload-s1-1", []byte(w.normalized)); r != nil || !errors.Is(err, loadrun.ErrDenied) {
+		if r, err := s.post(ctx, provider, grant, w.binding, w.item, "trload-s1-1", []byte(w.normalized)); r != nil || !errors.Is(err, loadrun.ErrDenied) {
 			t.Fatal("provider mismatch admitted")
 		}
 	}
 	for _, empty := range []*loadStub{nil, {}} {
+		if r, err := empty.post(ctx, loadProvider, grant, w.binding, w.item, "trload-s1-1", []byte(w.normalized)); r != nil || !errors.Is(err, loadrun.ErrDenied) {
+			t.Fatal("unavailable adapter accepted a grant")
+		}
 		if r, err := w.send(ctx, empty); r != nil || !errors.Is(err, loadrun.ErrDenied) {
 			t.Fatal("unavailable adapter admitted")
 		}
 	}
-	if r, err := s.post(ctx, loadProvider, w.binding, w.item, "other", []byte(w.normalized)); r != nil || !errors.Is(err, loadrun.ErrDenied) {
+	if r, err := s.post(ctx, loadProvider, grant, w.binding, w.item, "other", []byte(w.normalized)); r != nil || !errors.Is(err, loadrun.ErrDenied) {
 		t.Fatal("custom ID mismatch admitted")
 	}
 	w.boot.Stop()
+	if r, err := s.post(ctx, loadProvider, grant, w.binding, w.item, "trload-s1-1", []byte(w.normalized)); r != nil || !errors.Is(err, loadrun.ErrDenied) {
+		t.Fatal("preexisting grant sent after stop")
+	}
 	if r, err := w.send(ctx, s); r != nil || !errors.Is(err, loadrun.ErrDenied) {
 		t.Fatal("stopped work admitted")
 	}
@@ -296,6 +325,11 @@ type stubPipe struct {
 
 func newStubPipe(t *testing.T, host string, trusted bool, reply string) *stubPipe {
 	t.Helper()
+	return newPipeReading(t, host, trusted, reply, exampleAssignment)
+}
+
+func newPipeReading(t *testing.T, host string, trusted bool, reply string, read loadGrantReader) *stubPipe {
+	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -327,7 +361,7 @@ func newStubPipe(t *testing.T, host string, trusted bool, reply string) *stubPip
 		return []netip.Addr{netip.MustParseAddr(stubIPv4)}, nil
 	})
 	managed, pool := exampleStubWork(t, "managed"), exampleStubWork(t, "pool")
-	p.adapter, err = newLoadStubWith("example", resolver, func(_ context.Context, network, addr string) (net.Conn, error) {
+	p.adapter, err = newStubReading("example", read, resolver, func(_ context.Context, network, addr string) (net.Conn, error) {
 		if network != "tcp" || addr != stubIPv4+":443" {
 			t.Error("unexpected dial")
 		}
@@ -712,7 +746,7 @@ func TestLoadStubResponseMetadata(t *testing.T) {
 
 func TestLoadStubSource(t *testing.T) {
 	opening := fixture(loadHost, loadProvider)
-	if adapter, err := newLoadStub(opening, "example", exampleInventory()); adapter != nil || err != loadrun.ErrDenied {
+	if adapter, err := newLoadStub(opening, "example", exampleInventory(), exampleAssignment); adapter != nil || err != loadrun.ErrDenied {
 		t.Fatal("unconfigured source accepted an opening")
 	}
 	for _, tc := range []struct{ id, host, provider string }{
@@ -722,7 +756,7 @@ func TestLoadStubSource(t *testing.T) {
 		t.Run(tc.id, func(t *testing.T) {
 			var adapter *loadStub
 			input := fixture(tc.host, tc.provider)
-			err := verify(input, fixturePin(opening), loadConsumer(&adapter, "example", exampleInventory(), nil, nil, nil))
+			err := verify(input, fixturePin(opening), loadConsumer(&adapter, "example", exampleInventory(), exampleAssignment, nil, nil, nil))
 			if err != errUnavailable || adapter != nil {
 				t.Fatal("changed identity reached transport")
 			}
@@ -758,7 +792,7 @@ func TestLoadStubInventory(t *testing.T) {
 			}
 			input := fixture(tc.host, tc.slug)
 			var adapter *loadStub
-			if err := verify(input, fixturePin(input), loadConsumer(&adapter, "example", ordinary, nil, nil, nil)); err != nil {
+			if err := verify(input, fixturePin(input), loadConsumer(&adapter, "example", ordinary, exampleAssignment, nil, nil, nil)); err != nil {
 				t.Fatal("inventory case failed before verified consumer")
 			}
 			if adapter != nil {

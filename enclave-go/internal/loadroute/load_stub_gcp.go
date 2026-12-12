@@ -59,7 +59,8 @@ func (i loadInventory) excludes(host, slug string) bool {
 // loadStub owns its connection pool. Neither a caller-supplied HTTP request
 // nor a raw client is part of the interface. Keep the bearer in a closure.
 type loadStub struct {
-	send      func(context.Context, string, loadrun.Binding, loadrun.Item, string, []byte) (*loadReply, error)
+	read      loadGrantReader
+	send      func(context.Context, string, loadGrant, loadrun.Binding, loadrun.Item, string, []byte) (*loadReply, error)
 	closeIdle func()
 }
 
@@ -147,21 +148,21 @@ func (r *loadRefusal) failure(err error) error {
 // post is one attempt, after route, order and lease validation. Even a
 // retry must supply the original normalized item and a live dispatch
 // context. A local refusal is terminal. Never select another provider.
-func (s *loadStub) post(ctx context.Context, provider string, binding loadrun.Binding, item loadrun.Item, custom string, normalized []byte) (*loadReply, error) {
+func (s *loadStub) post(ctx context.Context, provider string, grant loadGrant, binding loadrun.Binding, item loadrun.Item, custom string, normalized []byte) (*loadReply, error) {
 	if s == nil || s.send == nil {
 		return nil, loadrun.ErrDenied
 	}
-	return s.send(ctx, provider, binding, item, custom, normalized)
+	return s.send(ctx, provider, grant, binding, item, custom, normalized)
 }
 
 // Dormant. Before calling this, a trusted bootstrap must establish origin
 // ownership and bind authenticated, private material and the complete
 // inventory to this measured release and boot. There is no serving caller.
 // The only production verifier input for the pin is the source constant.
-func newLoadStub(opening []byte, value string, ordinary loadInventory) (*loadStub, error) {
+func newLoadStub(opening []byte, value string, ordinary loadInventory, read loadGrantReader) (*loadStub, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	var adapter *loadStub
-	err := verify(opening, sourcePin, loadConsumer(&adapter, value, ordinary, net.DefaultResolver, dialer.DialContext, nil))
+	err := verify(opening, sourcePin, loadConsumer(&adapter, value, ordinary, read, net.DefaultResolver, dialer.DialContext, nil))
 	if err != nil || adapter == nil {
 		return nil, loadrun.ErrDenied
 	}
@@ -170,11 +171,11 @@ func newLoadStub(opening []byte, value string, ordinary loadInventory) (*loadStu
 
 type loadDial func(context.Context, string, string) (net.Conn, error)
 
-// This is the inner verifier's private consumer. Only the two verified
-// copies enter the transport closure. The opening is never retained.
-func loadConsumer(result **loadStub, value string, ordinary loadInventory, resolver llm.IPResolver, dial loadDial, roots *x509.CertPool) func(string, string) {
-	return func(loadHost, loadProvider string) {
-		if !llm.LoadDestinationDistinct(loadHost, loadProvider) || !ordinary.excludes(loadHost, loadProvider) {
+// The verifier supplies both names and the matched commitment together.
+// The opening is never retained.
+func loadConsumer(result **loadStub, value string, ordinary loadInventory, read loadGrantReader, resolver llm.IPResolver, dial loadDial, roots *x509.CertPool) func(string, string, string) {
+	return func(loadHost, loadProvider, verified string) {
+		if read == nil || !llm.LoadDestinationDistinct(loadHost, loadProvider) || !ordinary.excludes(loadHost, loadProvider) {
 			return
 		}
 		loadURL := "https://" + loadHost + "/v1/chat/completions"
@@ -205,8 +206,9 @@ func loadConsumer(result **loadStub, value string, ordinary loadInventory, resol
 		// reply is consumed. GotConn runs after TLS, attribution and caller
 		// hooks, checking the current item even on a previously used socket.
 		transport := &upstreamcert.Transport{Registry: &sockets.registry, Base: sendcheck.NewTransport(base)}
-		send := func(parent context.Context, provider string, binding loadrun.Binding, item loadrun.Item, custom string, normalized []byte) (*loadReply, error) {
-			if parent == nil || provider != loadProvider {
+		adapter := &loadStub{read: forRoute(read, verified), closeIdle: transport.CloseIdleConnections}
+		adapter.send = func(parent context.Context, provider string, grant loadGrant, binding loadrun.Binding, item loadrun.Item, custom string, normalized []byte) (*loadReply, error) {
+			if parent == nil || provider != loadProvider || grant.check == nil {
 				return nil, loadrun.ErrDenied
 			}
 			// Keep the Pool connection watch. Do not expose authorization
@@ -222,13 +224,7 @@ func loadConsumer(result **loadStub, value string, ordinary loadInventory, resol
 			ctx := upstreamcert.WithAttemptCarrier(bounded, parent)
 			ctx = loadTrace(ctx, parent)
 			ctx, redact := upstreamerror.WithCredentialRedaction(ctx)
-			check := binding.ForSend(parent, item)
-			ctx = sendcheck.With(ctx, func() error {
-				if err := sendcheck.Check(check); err != nil {
-					return err
-				}
-				return bounded.Err()
-			})
+			ctx = sendcheck.With(ctx, loadSendCheck(parent, bounded, adapter, grant, binding, item))
 			var refusal loadRefusal
 			ctx, cancel = sockets.bind(refusal.watch(ctx), cancel)
 			request, err := http.NewRequestWithContext(ctx, http.MethodPost, loadURL, bytes.NewReader(wire))
@@ -262,7 +258,25 @@ func loadConsumer(result **loadStub, value string, ordinary loadInventory, resol
 			}
 			return &loadReply{response.StatusCode, media, response.Body, cancel}, nil
 		}
-		*result = &loadStub{send, transport.CloseIdleConnections}
+		*result = adapter
+	}
+}
+
+func loadSendCheck(parent, bounded context.Context, adapter *loadStub, grant loadGrant, binding loadrun.Binding, item loadrun.Item) func() error {
+	check := binding.ForSend(parent, item)
+	return func() error {
+		if err := sendcheck.Check(check); err != nil {
+			return err
+		}
+		if err := grant.check(adapter, binding, item); err != nil {
+			return err
+		}
+		// The retained permission can wait. Cancellation can take
+		// time to reach the timeout child through loadContext.
+		if err := parent.Err(); err != nil {
+			return err
+		}
+		return bounded.Err()
 	}
 }
 

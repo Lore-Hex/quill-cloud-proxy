@@ -50,7 +50,7 @@ func unavailable(t *testing.T, err error) {
 func refuse(t *testing.T, opening []byte, pin string) {
 	t.Helper()
 	before := bytes.Clone(opening)
-	err := verify(opening, pin, func(string, string) {
+	err := verify(opening, pin, func(string, string, string) {
 		t.Fatal("consumer called on refusal")
 	})
 	unavailable(t, err)
@@ -120,7 +120,10 @@ func TestVerifiedCopies(t *testing.T) {
 		pin := fixturePin(b)
 		var name, slug string
 		calls := 0
-		err := verify(b, pin, func(n, s string) {
+		err := verify(b, pin, func(n, s, verified string) {
+			if verified != pin {
+				t.Fatal("consumer received a different commitment")
+			}
 			clear(b)
 			calls++
 			name, slug = n, s

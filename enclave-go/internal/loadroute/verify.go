@@ -30,7 +30,7 @@ func Verify(opening []byte) error {
 
 // A future same-package constructor can consume both names from this same
 // verified snapshot. Only this inner check accepts a pin for offline tests.
-func verify(opening []byte, pin string, consume func(name, slug string)) error {
+func verify(opening []byte, pin string, consume func(name, slug, verified string)) error {
 	if !nonzero32([]byte(pin)) || len(opening) == 0 || len(opening) > maxOpening {
 		return errUnavailable
 	}
@@ -51,7 +51,7 @@ func verify(opening []byte, pin string, consume func(name, slug string)) error {
 		return errUnavailable
 	}
 	if consume != nil {
-		consume(string(name), string(slug))
+		consume(string(name), string(slug), pin)
 	}
 	return nil
 }
