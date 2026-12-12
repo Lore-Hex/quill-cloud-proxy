@@ -57,7 +57,11 @@ say "published commit:  $COMMIT"
 say "published image:   $IMAGE_REF"
 say "published digest:  $IMAGE_DIGEST"
 
-HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD)"
+if [[ ! "$COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+  say "ERROR: the release record's source_commit is not a 7-40 character commit hash."
+  exit 1
+fi
+HEAD_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)" # full hash: the published prefix length varies
 case "$HEAD_COMMIT" in
   "$COMMIT"*) ;;
   *)

@@ -272,6 +272,35 @@ class RolloutSafetyTests(unittest.TestCase):
         self.assertIn('--build-arg "SOURCE_REVISION=$GITHUB_SHA"', aws_workflow)
         self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', aws_workflow)
 
+    def test_verify_build_accepts_any_published_prefix_of_the_checkout(self) -> None:
+        head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        other = ("0" if head[0] != "0" else "1") + head[1:]
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            # Stop at the rebuild: reaching docker means the commit was accepted.
+            docker = tmp / "docker"
+            docker.write_text("#!/bin/sh\necho reached-docker >&2\nexit 97\n")
+            docker.chmod(0o755)
+            record = tmp / "release.json"
+            for commit, accepted in ((head[:7], True), (head[:8], True), (head[:12], True),
+                                     (head, True), (other[:8], False), (other, False),
+                                     ("", False), (head[:6], False), ("*" * 7, False)):
+                with self.subTest(commit=commit):
+                    record.write_text(json.dumps({"source_commit": commit,
+                                                  "image_reference": "registry.invalid/image:tag",
+                                                  "image_digest": "sha256:" + "0" * 64}))
+                    completed = subprocess.run(
+                        ["bash", str(ROOT / "tools/verify-build.sh")], capture_output=True, text=True,
+                        env={**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}",
+                             "TRUST_URL": record.as_uri()}, check=False)
+                    self.assertEqual(completed.returncode, 97 if accepted else 1, completed.stderr)
+                    self.assertEqual("reached-docker" in completed.stderr, accepted)
+                    if not accepted:
+                        valid = len(commit) >= 7 and "*" not in commit
+                        self.assertIn("but the release was built from" if valid
+                                      else "not a 7-40 character commit hash", completed.stderr)
+
     def test_shared_deploy_lock_queues_without_evicting_pending_releases(self) -> None:
         import yaml
 
