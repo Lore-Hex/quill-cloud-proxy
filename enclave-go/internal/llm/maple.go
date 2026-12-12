@@ -80,8 +80,11 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 	}
 	upstreamerror.Open(out)
 	policy := standardChatStream
-	if option.UpstreamModel == maple.ErgoModel && len(req.Tools) > 0 {
-		policy = mapleErgoToolStream
+	if len(req.Tools) > 0 {
+		switch option.UpstreamModel {
+		case maple.ErgoModel, maple.InklingUncensoredModel:
+			policy = mapleToolStream
+		}
 	}
 	if err := translateChatStream(response, out, "maple", policy); err != nil {
 		return errors.New("llm/maple: encrypted response incomplete or invalid")
