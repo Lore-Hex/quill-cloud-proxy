@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Reference client-side verification and fleet monitor for GET /sealing-key.
 
-Reference implementation of the Step 1 key-custody client checks
-(the proof command also requires cryptography)
-described in docs/design/sealed-batches.md:
+The custody rules come from docs/design/sealed-batches.md. Checks 1 to 6
+follow "Getting and checking the sealing key" in
+docs/design/sealed-batches-step-4.md. The numbers identify the rules.
+The CLI reports reason codes and uses the monitor's seal window.
+
 - canonical document binding (SHA-256 over length-prefixed canonical bytes)
 - strict custody-list parsing and freshness/ordering checks
 - custody-list Sigstore bundle verification under the dedicated custody-list
@@ -11,8 +13,9 @@ described in docs/design/sealed-batches.md:
   (https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/custody-list-gcp.yml@refs/heads/main)
 - Confidential Space RS256 attestation token verification (pure Python RSA)
 - OpenID configuration / JWKS discovery with host, TLS, redirect and size limits
-- GET /sealing-key envelope verification (checks 1 through 5 in order)
-- read-only fleet monitor CLI (`monitor`)
+- GET /sealing-key envelope verification
+- read-only fleet monitor (`monitor`) and possession checks (`proof`, which
+  also requires cryptography)
 """
 
 from __future__ import annotations
@@ -1416,7 +1419,7 @@ def verify_token(
         raise CheckError("invalid_token", "compact JWT must have 3 non-empty segments")
     header_b64, payload_b64, sig_b64 = parts
 
-    # 1. Header check.
+    # Check the token header.
     header_bytes = _decode_b64url(header_b64, reason="invalid_token_header")
     header = _loads_strict_object(
         header_bytes,
@@ -1433,7 +1436,7 @@ def verify_token(
     if not isinstance(kid, str) or not kid:
         raise CheckError("missing_kid", "token header must name a kid")
 
-    # 2. Signature check FIRST, before decoding or reading any payload claims.
+    # Verify the signature before decoding or reading any payload claims.
     sig_bytes = _decode_b64url(sig_b64, reason="invalid_signature")
     key = keys.get_key(kid, now=mono_clock())
     if key is None:
@@ -1446,7 +1449,7 @@ def verify_token(
     # against this single non-decreasing reading.
     now = mono_clock()
 
-    # 3. Payload parsing and claim validation at documented places only.
+    # Read claims only at their documented locations.
     payload_bytes = _decode_b64url(payload_b64, reason="invalid_token_payload")
     payload = _loads_strict_object(
         payload_bytes,
@@ -1588,7 +1591,7 @@ def verify_token(
 
 
 # ---------------------------------------------------------------------------
-# Sealing-key document and envelope parsing (checks 1 to 5)
+# Sealing-key document and envelope checks
 # ---------------------------------------------------------------------------
 
 
@@ -1793,7 +1796,18 @@ def check_envelope(
     clock: Callable[[], int] = _default_wall_clock,
     policy: Policy = PRODUCTION_POLICY,
 ) -> Result:
-    """Run client checks 1 through 5 on a GET /sealing-key envelope, in order.
+    """Check a fetched or saved GET /sealing-key envelope.
+
+    The caller must first verify the custody list and bundle (part of
+    check 4). Pass the exact list bytes and the log time from that bundle.
+    The CLI uses verify_custody_list_files on supplied files before any
+    instance query. The caller obtains the files from the trust hosts.
+    A stateful caller must also reject lists older than any it has accepted.
+
+    Check the envelope (1), token (2) and nonce binding (3). Recheck the
+    token times, then check list freshness (4) before parsing the bound
+    document (3). Compare the list with the document (4), check image
+    membership (5) and report each advertised epoch's seal window (6).
 
     Within one call, clock readings never go back: the verifier retains the
     highest reading seen so far and uses ``max(highest, new_reading)``. A caller
@@ -1807,7 +1821,8 @@ def check_envelope(
     window.
     """
     mono_clock = _NondecreasingClock(clock)
-    # Parse envelope strictly (reject unknown fields, duplicate keys, size > 1 MiB).
+    # Check 1 validates the envelope (at most 1 MiB, exact fields, no
+    # duplicate names), attestation kind and document encoding.
     env_obj = _loads_strict_object(
         envelope,
         max_bytes=MAX_ENVELOPE_BYTES,
@@ -1841,7 +1856,7 @@ def check_envelope(
     if not document_bytes:
         raise CheckError("invalid_envelope", "document must be non-empty")
 
-    # Check 1: verify the attestation token for the sealing-key audience.
+    # Check 2 verifies the attestation token for the sealing-key audience.
     claims = verify_token(
         att_token,
         audience=SEALING_KEY_AUDIENCE,
@@ -1850,7 +1865,7 @@ def check_envelope(
         policy=policy,
     )
 
-    # Check 2: the single nonce equals the binding of the exact document bytes.
+    # Check 3 binds the single nonce to the exact document bytes.
     expected_binding = document_binding(document_bytes)
     if not hmac.compare_digest(claims.nonce, expected_binding):
         raise CheckError(
@@ -1865,9 +1880,8 @@ def check_envelope(
         exp=claims.exp, iat=claims.iat, nbf=claims.nbf, now=now
     )
 
-    # Check 3: custody list is valid, unexpired, within 300s skew of now and
-    # log integrated time, and at least as new as the document's list (with
-    # equal SHA-256 when issued_at is equal).
+    # Check 4 requires an unexpired list issued no more than 300 seconds
+    # ahead of either the client clock or the signature's log time.
     parsed_list = parse_custody_list(custody_list)
     integrated_time = _require_safe_int(
         custody_list_integrated_time,
@@ -1887,7 +1901,10 @@ def check_envelope(
             "custody list issued_at is more than 300s ahead of log integrated time",
         )
 
+    # Finish check 3 by validating the bound document's form.
     doc = parse_sealing_key_document(document_bytes)
+    # Finish check 4. The list must be at least as new as the one named in
+    # the document, with the same SHA-256 at equal issue times.
     if parsed_list.issued_at < doc.custody_list.issued_at:
         raise CheckError(
             "custody_list_older_than_document",
@@ -1900,14 +1917,16 @@ def check_envelope(
                 "custody list sha256 differs at the same issued_at",
             )
 
-    # Check 4: the token's image digest is in the custody list.
+    # Check 5 requires the token's image digest to be in the custody list.
     if not parsed_list.contains(claims.image_digest):
         raise CheckError(
             "image_digest_not_in_custody_list",
             f"image digest {claims.image_digest} is not in the custody list",
         )
 
-    # Check 5: for each advertised epoch, record whether it is inside its seal window.
+    # Check 6 reports now < seal_not_after for every advertised epoch.
+    # The monitor flags expired windows. To seal, an SDK requires
+    # now + 60 < seal_not_after for the preferred epoch.
     epoch_sealable = {
         epoch.epoch_id: (now < epoch.seal_not_after) for epoch in doc.epochs
     }
