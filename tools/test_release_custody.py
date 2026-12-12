@@ -444,6 +444,30 @@ class ReleaseTests(unittest.TestCase):
                     {"name": name, "status": state, "private": "PRIVATE_RESPONSE"}
                     for name, state in zip(release.ROLLOUT_STEPS, step_statuses)]}
 
+    def test_follow_reports_only_public_possession_failures_and_continues(self):
+        private = "PRIVATE_RESPONSE"
+        failures = [(ValueError("unmapped gateway"), "ValueError", "unmapped gateway"),
+                    (KeyError("version"), "KeyError", "missing field version"),
+                    (KeyError(private), "KeyError", "missing field"),
+                    (ValueError(private), "ValueError", "invalid value"),
+                    (subprocess.CalledProcessError(1, [private]), "CalledProcessError", "cloud command failed"),
+                    (subprocess.TimeoutExpired([private], 1), "TimeoutExpired", "cloud read timed out"),
+                    (type(private, (Exception,), {})(private), "Exception", "observation failed")]
+        observer = SimpleNamespace(tick=lambda _: None)
+        with patch.object(observer, "tick", side_effect=[e for e, _, _ in failures] + [None]) as tick, \
+                patch.object(release, "rollout_job", side_effect=[self.job()] * len(failures) + [
+                    self.job("completed", "success")]), patch.object(release.time, "sleep"), \
+                patch.object(release, "snapshot"):
+            self.assertEqual(release.follow("fixture/gateway", "123", "fixture-credential", possession=observer), 0)
+        self.assertEqual(tick.call_count, len(failures) + 1)
+        output = self.output.getvalue()
+        self.assertNotIn(private, output)
+        self.assertNotIn("fixture-credential", output)
+        events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+        self.assertEqual([e for e in events if e["custody"] == "warning"],
+                         [dict(custody="warning", missing="possession gate observation", error=kind, message=message)
+                          for _, kind, message in failures])
+
     def test_follow_boundaries_once_and_in_order(self):
         central = self.job(step_statuses=("completed", "in_progress", "pending"))
         wave = self.job(step_statuses=("completed", "completed", "in_progress"))
