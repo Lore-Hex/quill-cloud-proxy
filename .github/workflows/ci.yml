@@ -390,6 +390,7 @@ jobs:
           python3 tools/batch-load/test_batch_load_stub.py
           python3 tools/batch-load/test_batch_load_driver.py
           python3 tools/batch-load/test_batch_load_controller.py
+          python3 -m unittest discover -s tools/batch-load -p 'test_batch_load_halt.py'
           python3 tools/batch-load/test_batch_load_helper.py
       - name: Verify the offline collector signature policy
         timeout-minutes: 5

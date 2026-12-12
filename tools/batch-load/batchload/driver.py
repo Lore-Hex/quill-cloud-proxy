@@ -41,6 +41,7 @@ before a qualifying run.
 """
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
@@ -56,7 +57,7 @@ import time
 
 from . import VERSION
 from .clients import AnswerError, ControlPlane, StubAdmin
-from .ownerfiles import read_secret
+from .ownerfiles import CredentialError, read_secret
 from .httpclient import STREAM_DEADLINE_FACTOR, CallError, Endpoint, bearer, strict_loads
 from .journal import Journal, Job, fold, read_records
 from .manifest import CASES, KINDS, MAX_CASE_JOBS, Manifest
@@ -124,7 +125,7 @@ def read_stop(path: str) -> str | None:
         return "unreadable"
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return "unreadable"
 
 
@@ -175,6 +176,9 @@ class Driver:
 
     def open(self):
         self.key = read_secret(self.m["target"]["key_file"])
+        return self._open_journal()
+
+    def _open_journal(self):
         self.journal = Journal(self.paths["journal"], self.m.sha256, self.clock)
         self._mark_in_flight()
         return self.journal.state
@@ -193,9 +197,12 @@ class Driver:
     def limit_reason(self, items: int) -> str | None:
         """The first limit that refuses items more (0: whether one is already
         reached)."""
+        return self._limit_reason(items, reserved=False)
+
+    def _limit_reason(self, items: int, *, reserved: bool) -> str | None:
         state, limits, run = self.state, self.m["limits"], self.m["run"]
-        now = self.clock.now()
         stop = read_stop(self.paths["stop"])
+        now = self.clock.now()
         if stop is not None:
             return stop
         if state.stop is not None:
@@ -205,7 +212,7 @@ class Driver:
         if state.epoch is not None and now >= state.epoch + limits["max_elapsed_seconds"]:
             return "max_elapsed_seconds"
         charged = state.charged_items()
-        if charged + items > limits["max_accepted_items"] or charged >= limits["max_accepted_items"]:
+        if charged + items > limits["max_accepted_items"] or (not reserved and charged >= limits["max_accepted_items"]):
             return "max_accepted_items"
         if (charged + items) * limits["cost_per_item_microdollars"] + limits["cleanup_reserve_microdollars"] \
                 > limits["max_cost_microdollars"]:
@@ -242,10 +249,12 @@ class Driver:
             status = self.admin.status()
         except (CallError, AnswerError) as error:
             raise Refused(f"the stub's administration is unreachable ({error})") from None
-        if status.get("manifest_sha256") != self.m.sha256:
+        if status.get("manifest_sha256") != self.m.sha256 or status.get("run") != self.m.run:
             raise Refused("the stub runs another manifest")
-        if status.get("expired") is not None:
+        if "expired" not in status or status["expired"] is not None:
             raise Refused("the stub has expired")
+        if status.get("admission_closed") is not False:
+            raise Refused("the stub is closed to new work")
 
     # Submitting.
 
@@ -396,13 +405,22 @@ class Driver:
         finally:
             self._create_slots.release()
 
+    def _check_create(self):
+        # The durable intent already counts toward both item and spend limits.
+        with self.journal.lock:
+            reason = self._limit_reason(0, reserved=True)
+            if reason is not None:
+                self._stop(reason)
+                raise CallError("stopped", sent=False)
+
     def _send_create(self, job: str, kind: str, body: bytes):
         target = self.m["target"]
-        headers = {**bearer(self.key), "Content-Type": "application/json"}
         started = time.monotonic()
         try:
+            self._check_create()
+            headers = {**bearer(self.key), "Content-Type": "application/json"}
             with self.target.call("POST", CREATE_PATH, body, headers, timeout=target["create_timeout_seconds"],
-                                  deadline=target["create_timeout_seconds"]) as response:
+                                  deadline=target["create_timeout_seconds"], before_send=self._check_create) as response:
                 status, raw = response.status, response.body(MAX_ANSWER_BYTES)
         except CallError as error:
             took = time.monotonic() - started
@@ -553,7 +571,7 @@ class Driver:
             self._resolve_candidates(receipts)
             if receipts is not None:
                 self._resolve_receipts(receipts)
-            self._resolve_markers()
+            return receipts, self._resolve_markers()
 
     def _receipts(self):
         try:
@@ -657,11 +675,12 @@ class Driver:
         except (CallError, AnswerError, OSError, ValueError) as error:
             self.journal.append({"k": "poll_error", "job": None, "why": f"ledger:{type(error).__name__}",
                                  "http": None})
-            return
+            return False
         for job in self.state.unresolved():
             if job.resolution is None and job.job in self._ledger_jobs:
                 self.journal.append({"k": "resolved", "job": job.job, "outcome": "created_unidentified",
                                      "batch_id": None, "evidence": "stub_ledger"})
+        return True
 
     def unsettled(self) -> list[str]:
         """What keeps the accounting from being settled, one line each."""
@@ -703,7 +722,7 @@ class Driver:
             while True:
                 data, after, size = self.admin.ledger_page(offset, LEDGER_PAGE)
                 for line in data.splitlines():
-                    record = json.loads(line)
+                    record = strict_loads(line)
                     if type(record) is not dict or "k" not in record or "seq" not in record:
                         raise ValueError("ledger line is not a record")
                 view = memoryview(data)
@@ -724,10 +743,15 @@ class Driver:
             for line in source:
                 if not line.endswith(b"\n"):
                     break
-                self._ledger_noted += len(line)
-                record = json.loads(line)
+                record = strict_loads(line)
+                if type(record) is not dict or "k" not in record or "seq" not in record:
+                    raise ValueError("ledger line is not a record")
                 if record["k"] == "arrive":
-                    self._ledger_jobs.setdefault(record["marker"]["job"], set()).add(record["marker"]["item"])
+                    marker = record.get("marker")
+                    if type(marker) is not dict or type(marker.get("job")) is not str or type(marker.get("item")) is not int:
+                        raise ValueError("invalid arrival")
+                    self._ledger_jobs.setdefault(marker["job"], set()).add(marker["item"])
+                self._ledger_noted += len(line)
 
     # Draining.
 
@@ -789,6 +813,8 @@ class Driver:
                 self._dispatch_now(job, kind, case, items, body)
                 entry = state.jobs[job]
                 self._say(f"{job} {case} {kind} {entry.outcome} {entry.batch_id or ''}".rstrip())
+                if state.stop is not None:
+                    return 3
             return 0
         finally:
             self._close("case")
@@ -833,36 +859,62 @@ class Driver:
 
     def cleanup(self) -> int:
         """The recorded cleanup phase: stop creates, drain until the work
-        deadline, cancel open Pool orders through the control plane,
-        reconcile, expire the stub, and write what remains for the owner."""
-        state = self.open()
+        deadline, close dispatch, cancel open Pool orders through the
+        control plane, reconcile, and write what remains for the owner."""
+        state = self._open_journal()
         why = "error"
+        errors = {}
         try:
             self.journal.append({"k": "cleanup", "phase": "start"})
-            write_stop(self.paths["stop"], "cleanup", "cleanup", self.clock.now())
-            self._run(schedule=False, resume=None)
+            try:
+                write_stop(self.paths["stop"], "cleanup", "cleanup", self.clock.now())
+            except OSError as error:
+                errors["stop_file"] = type(error).__name__
+            # A failed drain must still leave both stop attempts, cancellation
+            # and the final audit available under the exclusive journal lock.
+            self.key = None
+            try:
+                self.key = read_secret(self.m["target"]["key_file"])
+                self._run(schedule=False, resume=None)
+            except (CallError, AnswerError, OSError, CredentialError, ValueError) as error:
+                errors["drain"] = type(error).__name__
+            try:
+                self.admin.halt("cleanup")
+                stub = "expired"
+            except (CallError, AnswerError, OSError, CredentialError) as error:
+                stub = f"expire failed: {type(error).__name__}"
+            confirmed = False
+            try:
+                self.control.stop("cleanup")
+                confirmed = stub == "expired"
+            except (CallError, AnswerError, OSError, CredentialError) as error:
+                errors["stop"] = type(error).__name__
             cancelled = []
             for job in list(state.jobs.values()):
                 if job.kind == "pool" and job.order_id and not job.terminal:
                     try:
                         answer = self.control.cancel_order(job.order_id)
                         result = answer["status"]
-                    except (CallError, AnswerError) as error:
-                        result = f"failed:{error}"
+                    except (CallError, AnswerError, OSError, CredentialError) as error:
+                        result = f"failed:{type(error).__name__}"
                     self.journal.append({"k": "cancel_order", "job": job.job, "order_id": job.order_id,
                                          "result": result})
                     cancelled.append({"job": job.job, "order_id": job.order_id, "result": result})
-            self.resolve_once()
+            earlier = set()
+            if self.key is not None:
+                try:
+                    audit, copied = self.resolve_once()
+                    if not copied or audit is None:
+                        errors["reconcile"] = "unavailable"
+                    if audit is not None:
+                        earlier = {(entry["batch_id"], entry["kind"]) for entry in audit["batches"]}
+                except (CallError, AnswerError, OSError, CredentialError, ValueError) as error:
+                    errors["reconcile"] = type(error).__name__
             try:
                 receipts = self.control.receipts()
-            except (CallError, AnswerError) as error:
-                receipts = {"error": str(error)}
-            try:
-                self.admin.expire("cleanup")
-                stub = "expired"
-            except (CallError, AnswerError) as error:
-                stub = f"expire failed: {error}"
-            record = self._cleanup_record(cancelled, receipts, stub)
+            except (CallError, AnswerError, OSError, CredentialError) as error:
+                receipts = {"error": type(error).__name__}
+            record = self._cleanup_record(cancelled, receipts, stub, confirmed, errors, earlier)
             _write_json(self.paths["cleanup"], record)
             self.journal.append({"k": "cleanup", "phase": "end", "complete": record["complete"]})
             why = "cleanup"
@@ -871,7 +923,8 @@ class Driver:
         finally:
             self._close(why)
 
-    def _cleanup_record(self, cancelled: list, receipts: dict, stub: str) -> dict:
+    def _cleanup_record(self, cancelled: list, receipts: dict, stub: str, confirmed: bool, errors: dict,
+                        earlier: set) -> dict:
         state = self.state
         retained = [{"job": job.job, "kind": job.kind, "batch_id": job.batch_id, "status": job.status,
                      "terminal": job.terminal, "accepted_at": job.outcome_t, "request_bytes": job.bytes}
@@ -887,8 +940,18 @@ class Driver:
                         for batch_id, record in state.unattributed.items()]
         anomalies = [{"job": name, "journal_said": state.jobs[name].anomaly, "batch_id": state.jobs[name].batch_id}
                      for name in state.anomalies]
-        complete = not unresolved and not unfinished and not foreign and not unattributed and not anomalies \
-            and "error" not in receipts and all(value == 0 for value in counters.values()) and stub == "expired"
+        # Reconciliation may have seen an earlier receipt. Keep every
+        # difference in the final audit outstanding until it is explained.
+        local = Counter((job["batch_id"], job["kind"]) for job in retained)
+        seen = {(entry["batch_id"], entry["kind"]) for entry in receipts.get("batches", [])}
+        differences = [{"batch_id": batch_id, "kind": kind, "local_jobs": local[batch_id, kind],
+                        "in_receipt": (batch_id, kind) in seen}
+                       for batch_id, kind in sorted(local.keys() | seen | earlier)
+                       if local[batch_id, kind] != 1 or (batch_id, kind) not in seen]
+        stopped = confirmed and receipts.get("stopped") is True
+        complete = stopped and not unresolved and not unfinished and not foreign and not unattributed and not anomalies \
+            and not errors and not differences and "error" not in receipts \
+            and all(value == 0 for value in counters.values()) and stub == "expired"
         return {"version": VERSION, "manifest_sha256": self.m.sha256, "run": self.m.run,
                 "generated_at": self.clock.now(), "complete": complete,
                 "retained_jobs": retained, "retention": "the shared bucket's lifecycle removes these jobs' objects;"
@@ -896,6 +959,7 @@ class Driver:
                 "unfinished_jobs": unfinished, "unresolved_creates": unresolved, "cancelled_orders": cancelled,
                 "foreign_batches": foreign, "unattributed_batches": unattributed, "anomalies": anomalies,
                 "control_plane": counters if "error" not in receipts else receipts, "stub": stub,
+                "stop_confirmed": stopped, "receipt_differences": differences, "cleanup_errors": errors,
                 "owner_actions": ["revoke the run's test key and disable the synthetic route (control plane)",
                                   "stop and delete the stub service and its credential",
                                   "remove the helper's object grants", "remove the driver's compute",
