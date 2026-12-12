@@ -287,7 +287,27 @@ class SignedWave(unittest.TestCase):
 
     def test_conflict_then_new_attempt(self):
         self.mode = "conflict"
-        self.attempt()
+        # The fake sleep advances the entire wave in one step. Let the
+        # other worker finish its readback before moving that clock so a
+        # timeout already passed to its transport is checked at issue time.
+        peer = threading.Event()
+        original = journal._Journal.observe
+
+        def observed(log, vm, deadline):
+            original(log, vm, deadline)
+            if vm == self.r.vms[2]:
+                peer.set()
+
+        def retry(seconds):
+            self.assertTrue(peer.wait(5))
+            self.assertEqual(seconds, 1)
+            self.r.advance(seconds)
+
+        start = self.r.tick
+        with patch.object(journal._Journal, "observe", observed), patch.object(proof.time, "sleep", retry):
+            self.attempt()
+        self.assertTrue(peer.is_set())
+        self.assertEqual(self.r.tick, start + 1)
         raw = self.file.read_bytes()
         self.assertIn(b'"conflict"', raw)
         self.assertEqual(len(set(self.sent)), 3)

@@ -136,6 +136,173 @@ class GateTests(unittest.TestCase):
         self.assertNotEqual(obs.gates[0].nonce, obs.gates[1].nonce)
         self.assertRegex(obs.gates[0].nonce, r"^[0-9a-f]{64}$")
 
+    def test_observer_drain_workers(self):
+        rows = fleet(self.a, *(member(i) for i in range(4, 11)), self.b, self.c)
+        obs = self.observer()
+        barrier = threading.Barrier(4, timeout=3)
+        lock = threading.Lock()
+        workers, calls = set(), []
+
+        def write(m, owner):
+            with lock:
+                workers.add(threading.current_thread())
+                calls.append((m.key, owner, len(self.records)))
+            barrier.wait()
+
+        with patch.object(gate, "metadata", side_effect=write):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        expected = [m.key for m in rows.members.values() if m.region == "us-central1"]
+        self.assertEqual(sorted(calls), sorted((k, "release:42", 1) for k in expected))
+        self.assertEqual({c["vm"] for c in self.records[0]["cohort"]}, set(expected))
+        self.assertEqual(len(workers), 4)
+        self.assertFalse(any(t.is_alive() for t in workers))
+        self.assertEqual(list(obs.gates[0].drain_set), expected)
+
+    def test_observer_drain_reads(self):
+        def reply(value=None, vm=None):
+            items = [] if value is None else [{"key": gate.DRAIN, "value": value}]
+            return {"id": vm or self.a.vm.instance_id, "metadata": {"items": items}}
+
+        timeout = subprocess.TimeoutExpired("private example", 20)
+        changed = reply(vm="9")
+        repeated = reply("release:5")
+        repeated["metadata"]["items"].append({"key": gate.DRAIN, "value": "private example"})
+        invalid = {"id": self.a.vm.instance_id, "metadata": {"items": {}}}
+        null = reply("release:5")
+        null["metadata"]["items"][0]["value"] = None
+        for reads, written, kept in (
+            ([timeout, reply()], True, None),
+            ([timeout, reply("")], False, ""),
+            ([timeout, reply("private example")], False, "private example"),
+            ([timeout, changed], False, None),
+            ([timeout, timeout], False, None),
+            ([changed], False, None),
+            ([repeated], False, None),
+            ([invalid], False, None),
+            ([null], False, None),
+            ([reply(1)], False, None),
+            ([subprocess.CalledProcessError(1, "private example")], False, None),
+        ):
+            obs = self.observer()
+            with self.subTest(count=len(reads)), patch.object(gate, "current_drain", self.real_current_drain), \
+                    patch.object(gate, "cloud", side_effect=reads) as cloud, \
+                    patch.object(gate.time, "sleep") as pause, patch.object(gate, "metadata") as write:
+                obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+                self.assertEqual(cloud.call_count, len(reads))
+                self.assertEqual(pause.call_count, len(reads) - 1)
+                self.assertEqual(write.call_count, int(written))
+                current = obs.gates[0]
+                self.assertEqual(self.a.key in current.drain_set, written or kept is not None)
+                self.assertEqual(current.drain_kept, {} if kept is None else {self.a.key: kept})
+                expected = [] if written or kept is not None else ["drain_write_unconfirmed", "drain_read_unconfirmed"]
+                self.assertEqual([r["reason"] for r in self.records[-1]["reasons"]], expected)
+                self.assertNotIn("private example", json.dumps(self.records))
+
+    def test_observer_drain_uncertain(self):
+        for failure in (subprocess.TimeoutExpired("private example", 20), TimeoutError("private example")):
+            obs = self.observer()
+            with patch.object(gate, "metadata", side_effect=failure) as write, \
+                    patch.object(gate, "inventory", return_value=self.fleet), \
+                    patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+                obs.tick(job())
+                obs.tick(job())
+            write.assert_called_once_with(self.a, "release:42")
+            current = obs.gates[0]
+            self.assertEqual(current.drain_set, {})
+            self.assertFalse(current.passed)
+            self.assertEqual(obs.status(), 0)
+            reasons = self.records[-1]["reasons"]
+            self.assertEqual([r["reason"] for r in reasons],
+                             ["drain_write_unconfirmed", "drain_not_set", "drain_write_indeterminate"])
+            self.assertNotIn("private example", json.dumps(self.records))
+
+    def test_observer_drain_deadline(self):
+        # A worker can start with less than two whole command slots left.
+        # A slow read must still leave a full slot for the write.
+        for remaining, read_time, write_time, reads, writes, counted in (
+            (39, 1, 1, 1, 1, True), (20, 0, 0, 0, 0, False),
+            (21, 1, 0, 1, 0, False), (39, 39, 0, 1, 0, False),
+            (45, 10, 35, 1, 1, False),
+        ):
+            obs = self.observer()
+            clock = [0]
+
+            def save(record, name):
+                clock[0] = gate.GATE_SECONDS - remaining
+
+            def read(m):
+                clock[0] += read_time
+                return "hold" if read_time == remaining else None
+
+            def write(m, owner):
+                clock[0] += write_time
+
+            with self.subTest(left=remaining, delay=read_time), \
+                    patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(self.reporter, "save", side_effect=save), \
+                    patch.object(gate, "current_drain", side_effect=read) as describe, \
+                    patch.object(gate, "metadata", side_effect=write) as update:
+                obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+                current = obs.gates[0]
+                self.assertEqual(current.deadline, 240)
+                self.assertEqual((describe.call_count, update.call_count), (reads, writes))
+                self.assertEqual(self.a.key in current.drain_set, counted)
+                if not counted:
+                    self.assertEqual(current.record()["reasons"][-1]["reason"], "drain_budget_exhausted")
+
+    def test_observer_drain_queue(self):
+        obs = self.observer()
+        clock = [0]
+        second = member(5)
+        rows = fleet(self.a, second, self.b, self.c)
+
+        def finish(m, owner):
+            clock[0] = gate.GATE_SECONDS - gate.READ_SECONDS
+
+        with patch.object(gate, "DRAIN_WORKERS", 1), \
+                patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(gate, "current_drain", return_value=None) as describe, \
+                patch.object(gate, "metadata", side_effect=finish) as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        describe.assert_called_once_with(self.a)
+        write.assert_called_once_with(self.a, "release:42")
+        self.assertEqual(set(obs.gates[0].drain_set), {self.a.key})
+        self.assertEqual(self.records[-1]["reasons"][-1],
+                         dict(instance=second.vm.name, reason="drain_budget_exhausted"))
+
+    def test_observer_drain_retry_budget(self):
+        obs = self.observer()
+        clock = [0]
+
+        def read(m):
+            clock[0] = gate.GATE_SECONDS - 2 * gate.READ_SECONDS - gate.ROUND_SECONDS - 1
+            raise subprocess.TimeoutExpired("example", 20)
+
+        with patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(gate.time, "sleep") as pause, \
+                patch.object(gate, "current_drain", side_effect=read) as describe, \
+                patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        describe.assert_called_once()
+        pause.assert_not_called()
+        write.assert_not_called()
+        self.assertEqual(self.records[-1]["reasons"][-1]["reason"], "drain_read_unconfirmed")
+
+    def test_observer_drain_exclusions(self):
+        obs = self.observer()
+        moving = [member(n, action=a) for n, a in enumerate(("DELETING", "RECREATING", "ABANDONING"), 1)]
+        rows = fleet(*moving, self.b, self.c)
+        rows.without_vm[self.a.region] = ["not-created"]
+        with patch.object(gate, "current_drain") as read, patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        read.assert_not_called()
+        write.assert_not_called()
+        current = obs.gates[0]
+        self.assertTrue(current.void)
+        self.assertEqual(current.reasons, [dict(instance=m.vm.name, reason="deletion_already_started")
+                                           for m in moving])
+
     def test_missing_baseline_never_drains_a_possible_new_instance(self):
         obs = gate.Observer("42", self.reporter)
         with patch.object(gate, "metadata") as write:

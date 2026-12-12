@@ -28,6 +28,27 @@ stream end, and 24 input / 0 cached / 60 output tokens. This is not a production
 TrustedRouter receipt. Verify the deployed image and regions before catalog
 activation, then verify the public no-fallback route and actual billing.
 
+### i02 tool qualification (2026-12-12 UTC)
+
+Three bounded synthetic requests through the locked Transport V2 helper on
+`392b97c1` verified the exact native ID, authenticated stream completion and
+usage. Automatic choice produced one function ID and the expected JSON
+arguments with `tool_calls` (138 input / 71 output tokens). A follow-up with
+the matching tool result returned the expected label (178 / 31). Forcing
+that function returned the expected call with native `stop` (153 / 50).
+No external function executed. As for Ergo, the gateway must validate the
+complete call and authenticated end before reporting a tool finish.
+
+Replaying a second set of authenticated live streams in memory through
+`invokeMapleWith` on the patched gateway confirmed `tool_use` for automatic
+and named calls, and `end_turn` for the matching result. The named call
+again finished with native `stop`. Both runs used synthetic data only.
+
+This is encrypted provider qualification, not a production gateway rollout.
+Require the matching measured gateway in each admitted region before publishing
+`tools` and `tool_choice`. No parallel, vision, reasoning-control, stock model,
+BYOK or privacy-level expansion is implied.
+
 ## Ergo release qualification (2026-12-02; serving trust 2026-12-04)
 
 Since 2026-12-04 the native `ergo` route trusts Maple's front enclave exactly
