@@ -217,6 +217,8 @@ func (s *GCSStore) Delete(ctx context.Context, name string, generation int64) er
 		return nil
 	case http.StatusPreconditionFailed:
 		return ErrPrecondition
+	case http.StatusTooManyRequests:
+		return ErrThrottled
 	default:
 		return gcsStatusError("delete", resp)
 	}
