@@ -2,6 +2,7 @@ package sealedfmt
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -17,6 +18,26 @@ import (
 // Pool run names at the bound of int64's range.
 
 type answersFile struct {
+	Partial struct {
+		Case   string `json:"case"`
+		Status int    `json:"status"`
+		Read   string `json:"read_json"`
+		Expect struct {
+			Opened []struct {
+				Index     int64  `json:"index"`
+				Run       string `json:"run"`
+				Plaintext string `json:"plaintext"`
+			} `json:"opened"`
+			Reported []struct {
+				Position int    `json:"position"`
+				Index    int64  `json:"index"`
+				Check    int    `json:"check"`
+				Reason   string `json:"reason"`
+			} `json:"reported"`
+			Accepted bool `json:"evidence_of_acceptance"`
+		} `json:"expect"`
+	} `json:"partial_read"`
+
 	Set             string           `json:"set"`
 	About           string           `json:"about"`
 	Cases           []answersCase    `json:"cases"`
@@ -327,6 +348,52 @@ func TestAnswersVectors(t *testing.T) {
 			states[c.Name] = caseState{batch: batch, result: result, plaintexts: plaintexts}
 		})
 	}
+
+	t.Run("partial", func(t *testing.T) {
+		v := file.Partial
+		s, ok := states[v.Case]
+		if !ok || v.Status != 200 {
+			t.Fatal("missing partial read case")
+		}
+		body := must[map[string]json.RawMessage](t)(readAnswer([]byte(v.Read), 0))
+		if !isString(body["id"], s.batch.ID) || string(body["sealed"]) != "true" || string(body["partial"]) != "true" || body["final"] != nil {
+			t.Fatal("wrong partial read envelope")
+		}
+		var results []json.RawMessage
+		if err := json.Unmarshal(body["results"], &results); err != nil {
+			t.Fatal(err)
+		}
+		var opened, reported int
+		for pos, raw := range results {
+			returned := must[[]byte](t)(rebuild(raw, returnedAnswerShape()))
+			a := must[Answer](t)(ParseReturnedAnswer(returned))
+			b := s.batch
+			if err := VerifyAnswer(epoch.public, a, b.ID, b.HeaderHash, b.Header.Count, a.Run); err != nil {
+				if reported >= len(v.Expect.Reported) {
+					t.Fatalf("unexpected refusal at %d", pos)
+				}
+				want := v.Expect.Reported[reported]
+				if pos != want.Position || a.Index != want.Index || want.Check != 3 || want.Reason != "answer_signature" {
+					t.Fatal("wrong signature refusal")
+				}
+				checkReason(t, "partial answer", err, want.Reason)
+				reported++
+				continue
+			}
+			plain := must[[]byte](t)(OpenAnswer(s.result.suite, s.result.private, a, b.ID, b.HeaderHash, b.Header.Count, a.Run))
+			if opened >= len(v.Expect.Opened) {
+				t.Fatalf("unexpected opening at %d", pos)
+			}
+			want := v.Expect.Opened[opened]
+			if a.Index != want.Index || a.Run != want.Run || string(plain) != want.Plaintext {
+				t.Fatal("wrong partial answer")
+			}
+			opened++
+		}
+		if opened == 0 || reported == 0 || opened != len(v.Expect.Opened) || reported != len(v.Expect.Reported) || v.Expect.Accepted != (opened > 0) {
+			t.Fatal("wrong partial read outcome")
+		}
+	})
 
 	poolID := ""
 	for _, s := range states {

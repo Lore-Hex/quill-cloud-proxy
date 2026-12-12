@@ -236,27 +236,49 @@ class GateTests(unittest.TestCase):
         collect.assert_not_called()
 
     def test_wave_recovery_has_own_nonce_and_cohort(self):
+        self.wave_recovery(lose_drain=False)
+
+    def test_wave_recovery_after_drain_loss_voids_the_forward_gate(self):
+        self.wave_recovery(lose_drain=True)
+
+    def wave_recovery(self, *, lose_drain):
         eu = member(4, "europe-west4")
         fresh = member(5, "europe-west4", "new")
         original = fleet(self.a, self.b, self.c, eu)
         obs = self.observer()
         obs.previous = original
         wave = release.ROLLOUT_STEPS[1]
-        with patch.object(gate, "metadata"), patch.object(gate, "deletions", return_value={}), \
+        drains = {}
+
+        def write(m, value):
+            drains[m.key] = value
+
+        with patch.object(gate, "metadata", side_effect=write), patch.object(gate, "deletions", return_value={}), \
                 patch.object(obs.reader, "collect", return_value=({}, None)):
             with patch.object(gate, "inventory", return_value=original):
                 obs.tick(job(wave))
-            forward = fleet(self.a, self.b, self.c, eu, fresh)
+            self.assertEqual(drains, {eu.key: "release:42", self.b.key: "release:42"})
+            if lose_drain:
+                drains.clear()
+            east = replace(self.b, drain=drains.get(self.b.key))
+            eu = replace(eu, drain=drains.get(eu.key))
+            forward = fleet(self.a, east, self.c, eu, fresh)
             forward.targets["europe-west4"] = "new"
             with patch.object(gate, "inventory", return_value=forward):
                 obs.tick(job(wave))
-            restored = fleet(self.a, self.b, self.c, eu, fresh)
+            restored = fleet(self.a, east, self.c, eu, fresh)
             with patch.object(gate, "inventory", return_value=restored):
                 obs.tick(job(wave))
         self.assertEqual(len(obs.gates), 2)
         self.assertEqual(set(obs.gates[0].members), {eu.key, self.b.key})
         self.assertEqual(set(obs.gates[1].members), {fresh.key})
-        self.assertTrue(obs.gates[0].void)
+        if lose_drain:
+            self.assertTrue(obs.gates[0].void)
+            self.assertIn({"reason": "drain_no_longer_set"}, obs.gates[0].reasons)
+        else:
+            self.assertFalse(obs.gates[0].void)
+            self.assertEqual(list(obs.gates[0].record()["superseded_at"]), ["europe-west4"])
+            self.assertGreater(obs.gates[0].superseded["europe-west4"], 50)
         self.assertNotEqual(obs.gates[0].nonce, obs.gates[1].nonce)
         self.assertEqual(obs.gates[1].started, 50)
 
@@ -350,6 +372,47 @@ class GateTests(unittest.TestCase):
             (Path(directory) / "possession-01.json").write_text(json.dumps(record.record()))
             gate.final_audit(job(status="completed", conclusion="success", complete=True), directory, self.reporter)
             self.assertEqual(self.records[0]["reasons"], [{"reason": "final_action_result_not_observed"}])
+
+    def test_final_history_retry_preserves_coverage_and_budget(self):
+        changes = {r: [] for r in gate.REGIONS}
+        changes["us-central1"] = [60, 70]
+        with tempfile.TemporaryDirectory() as directory:
+            done = job(status="completed", conclusion="success", complete=True)
+            with patch.object(gate, "template_changes", side_effect=[TimeoutError, changes]) as read:
+                gate.final_audit(done, directory, self.reporter)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(self.records[-1]["action"], "recovery:us-central1")
+            self.assertEqual(self.records[-1]["reasons"], [{"reason": "recovery_outside_observation_window"}])
+            self.records.clear()
+            with patch.object(gate, "template_changes", side_effect=TimeoutError) as read:
+                gate.final_audit(done, directory, self.reporter)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(self.records[-1]["reasons"], [{"reason": "final_template_history_unavailable"}])
+
+        with patch.object(gate.time, "monotonic", side_effect=[0, 20, 29]), \
+                patch.object(gate, "template_changes", side_effect=[TimeoutError, changes]) as read:
+            self.assertEqual(gate.final_template_changes(50, 30), changes)
+        self.assertEqual([c.kwargs["timeout"] for c in read.call_args_list], [20, 10])
+        for ticks, expected in (([30], 0), ([0, 30], 1), ([0, 20, 30], 2)):
+            with self.subTest(ticks=ticks), patch.object(gate.time, "monotonic", side_effect=ticks), \
+                    patch.object(gate, "template_changes", side_effect=[TimeoutError, changes]) as read:
+                with self.assertRaises(TimeoutError):
+                    gate.final_template_changes(50, 30)
+                self.assertEqual(read.call_count, expected)
+
+    def test_inventory_refuses_duplicate_vm_rows_before_joining(self):
+        row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a")
+        def read_rows(args):
+            if args[:2] == ["instances", "list"]:
+                return [row, {**row, "id": "99"}]
+            if args[2] == "describe":
+                return {"instanceTemplate": "old"}
+            return []
+
+        with patch.object(gate, "cloud", side_effect=read_rows) as read:
+            with self.assertRaisesRegex(ValueError, "duplicate VM"):
+                gate.inventory(strict=True)
+            self.assertEqual(read.call_count, 1)
 
     def test_inventory_uses_group_membership_and_retains_names_on_group_read_failure(self):
         row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a",

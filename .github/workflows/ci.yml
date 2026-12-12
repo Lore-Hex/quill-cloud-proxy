@@ -366,6 +366,12 @@ jobs:
           python3 tools/test_custody_list_step.py
           python3 tools/test_custody_list_workflows.py
           python3 -m unittest tools.test_release_custody tools.test_release_possession
+      - name: Rehearse replacement decisions offline
+        timeout-minutes: 10
+        run: |
+          python3 -m unittest tools.test_replacement_proof
+          python3 -m unittest tools.test_replacement_metadata tools.test_replacement_final
+          python3 -m unittest tools.test_replacement_journal
       - name: Test the sealed batches load harness
         # Loopback only: the stub, a fake gateway, control plane and store.
         timeout-minutes: 10
