@@ -835,7 +835,11 @@ func (f *shadowFixture) storeCalls(id string) []string {
 }
 
 func TestShadowConfigurationTakesOnlyTheBuiltModes(t *testing.T) {
-	for _, mode := range []string{"held", "closed", "Shadow", "unknown"} {
+	held := newShadowFixture(t, "held")
+	if held.service.shadow != nil || held.service.storage == nil || !held.service.createHeld {
+		t.Fatal("held must configure format 3 creates without shadow")
+	}
+	for _, mode := range []string{"held ", "HELD", "closed", "Shadow", "unknown"} {
 		f := newShadowFixture(t, shadowUnconfigured)
 		err := f.service.ConfigureHeldStorage(HeldRuntime{Mode: mode, Keys: f.keys, Clocks: f.clocks.clocks()})
 		if err == nil || f.service.shadow != nil || f.service.storage != nil {

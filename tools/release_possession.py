@@ -2,6 +2,7 @@
 """Reporting-only possession gates, driven by the independent release observer."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -32,12 +33,13 @@ DRAIN = "tr-sealing-drain"
 GATE_SECONDS = 240
 READ_SECONDS = 20
 ROUND_SECONDS = 30
+DRAIN_WORKERS = 4
 CLEANUP_SECONDS = 100
 MAX_INSTANCES = 256
 MAX_ACTIONS = 12
 MAX_BYTES = 4 * 1024 * 1024
 RUNTIME_SECONDS = 180
-# The final audit makes one operation-history read; the rollout read precedes it.
+# The final audit has up to two attempts after the rollout read.
 AUDIT_SECONDS = 30
 RELEASE_VALUE = re.compile(r"release:[0-9]+")
 
@@ -106,12 +108,12 @@ def prepare_runtime(directory):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def cloud(args):
+def cloud(args, *, timeout=READ_SECONDS):
     """Finite command lifetime and bounded reads; stderr never enters evidence."""
     with tempfile.TemporaryFile() as output:
         subprocess.run(["gcloud", "compute", *args, f"--project={release.PROJECT}",
                         "--format=json", "--quiet"], stdout=output, stderr=subprocess.DEVNULL,
-                       timeout=READ_SECONDS, check=True)
+                       timeout=min(timeout, READ_SECONDS), check=True)
         output.seek(0)
         raw = output.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
@@ -178,6 +180,8 @@ def inventory(*, strict=True):
         ips = [str(release.ipaddress.ip_address(c["natIP"])) for n in row.get("networkInterfaces", [])
                for c in n.get("accessConfigs", []) if c.get("natIP")]
         attrs = {v["key"]: v.get("value", "") for v in row.get("metadata", {}).get("items", [])}
+        if (zone, name) in instances:
+            raise ValueError("duplicate VM")
         instances[(zone, name)] = (release.Instance(name, ips[0] if ips else None, identity, zone), attrs.get(DRAIN))
     calls = {region: lambda region=region, group=group: read_group(region, group)
              for region, group in REGIONS.items()}
@@ -252,8 +256,13 @@ def current_drain(member):
     row = cloud(["instances", "describe", member.vm.name, f"--zone={member.vm.zone}"])
     if not isinstance(row, dict) or str(row.get("id")) != member.vm.instance_id:
         raise ValueError("instance identity")
-    items = (row.get("metadata") or {}).get("items") or []
-    return next((item.get("value", "") for item in items if item.get("key") == DRAIN), None)
+    items = row.get("metadata", {}).get("items", [])
+    if not isinstance(items, list):
+        raise ValueError("instance metadata")
+    values = [item.get("value", "") for item in items if item.get("key") == DRAIN]
+    if len(values) > 1 or (values and not isinstance(values[0], str)):
+        raise ValueError("ambiguous drain")
+    return values[0] if values else None
 
 
 def metadata(member, value):
@@ -288,9 +297,9 @@ def deletions(since, zones=None):
     return first
 
 
-def template_changes(since):
+def template_changes(since, *, timeout=READ_SECONDS):
     rows = cloud(["operations", "list", "--regions=" + ",".join(REGIONS),
-                  history_filter("setInstanceTemplate", since), "--limit=1025"])
+                  history_filter("setInstanceTemplate", since), "--limit=1025"], timeout=timeout)
     if not isinstance(rows, list) or len(rows) > 1024:
         raise ValueError("template history incomplete")
     changes = {r: [] for r in REGIONS}
@@ -389,6 +398,7 @@ class ProofReader:
                     return None
                 # No card, token, public key or signature is persisted.
                 return dict(verification="ok", draining=result["draining"], epochs=result["epochs"],
+                            image_digest=result["image_digest"],
                             answer_sha256=hashlib.sha256(raw).hexdigest(), collected_at=time.time())
             except Exception:
                 return None
@@ -437,6 +447,12 @@ class Gate:
     # Regions whose replacement a recovery ended, with when that was seen:
     # from then on the result permits nothing there.
     superseded: dict = field(default_factory=dict)
+    # Fixed public diagnostics supplement the original gate reasons.
+    drain_failures: dict = field(default_factory=dict)
+    # Private, bounded by the cohort. A successful read before a member
+    # disappeared may have no timing evidence for that member.
+    absent: set[str] = field(default_factory=set)
+    deletion_times: dict[str, float] = field(default_factory=dict)
 
     def outcome(self):
         # A pass is final when recorded; a refusal when the deadline passes.
@@ -448,6 +464,8 @@ class Gate:
 
     def record(self):
         reasons = [dict(r) for r in self.reasons]
+        reasons.extend(dict(instance=self.members[key].vm.name, reason=cause)
+                       for key, cause in self.drain_failures.items())
         for reason in reasons:
             if reason.get("reason") == "spreading_or_missing":
                 since = self.spreading_since.get(reason["epoch"], time.monotonic())
@@ -504,21 +522,23 @@ def late(gate):
 
 
 def covered(gate):
-    """Whether a deletion-history read that succeeded began after the gate's
-    verdict, and so holds every cohort deletion that came before it."""
+    """Require a post-verdict read and a deletion time for every observed gap."""
     at = gate.proofs_collected if gate.passed else gate.refused_at
-    return at is not None and gate.history_read is not None and gate.history_read > at
+    return (at is not None and gate.history_read is not None and gate.history_read > at
+            and gate.absent <= gate.deletion_times.keys())
 
 
-def observe_deletions(gate, deleted, fleet, read_at):
+def observe_deletions(gate, deleted, read_at):
     """Apply a successful deletion-history read that began at `read_at`."""
     gate.history_read = read_at
     since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
              if deleted.get(m.vm.instance_id, gate.started - 1) >= gate.started}
     if since:
-        gate.first_deletion = min(since.values())
+        for key, at in since.items():
+            gate.deletion_times[key] = min(gate.deletion_times.get(key, at), at)
+        gate.first_deletion = min(gate.deletion_times.values())
         gate.deletion_observed_at = gate.deletion_observed_at or time.time()
-    if any(k not in fleet.members and k not in since for k in gate.members):
+    if not gate.absent <= since.keys():
         void(gate, "deletion_time_unavailable")
 
 
@@ -545,6 +565,44 @@ class Reporter:
         if self.summary:
             with self.summary.open("a") as output:
                 output.write("\n```json\n" + raw + "\n```\n")
+
+
+def _observe_drain(member, owner, deadline):
+    """One local worker owns the read and at most one write for this VM."""
+    found = member.drain
+    try:
+        if found is None or writer(found, owner) != "unrecognized":
+            # Read just before writing. Only a timed-out describe is retried.
+            # Allow a full proof round when spending time on the extra read.
+            for attempt in range(2):
+                if time.monotonic() + READ_SECONDS >= deadline:
+                    return None, None, "drain_budget_exhausted"
+                try:
+                    found = current_drain(member)
+                    break
+                except subprocess.TimeoutExpired:
+                    if attempt or time.monotonic() + 1 + 2 * READ_SECONDS + ROUND_SECONDS >= deadline:
+                        raise
+                    time.sleep(1)
+        if time.monotonic() >= deadline:
+            return None, None, "drain_budget_exhausted"
+        if found is not None and writer(found, owner) == "unrecognized":
+            # Keep even an empty marker. Only a signed answer can show that
+            # the VM actually applied it.
+            return time.time(), found, None
+    except Exception:
+        return None, None, "drain_read_unconfirmed"
+    if time.monotonic() + READ_SECONDS >= deadline:
+        return None, None, "drain_budget_exhausted"
+    try:
+        metadata(member, owner)
+    except Exception:
+        # A failed command may have changed the VM. Never retry or infer
+        # success from a later answer.
+        return None, None, "drain_write_indeterminate"
+    if time.monotonic() >= deadline:
+        return None, None, "drain_budget_exhausted"
+    return time.time(), None, None
 
 
 class Observer:
@@ -601,36 +659,25 @@ class Observer:
         # Persist the candidate names before the first metadata write, so the
         # final job can name them even if a later inventory read fails.
         self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
-        for key, member in selected.items():
-            # A read of the value and a write, each bounded.
-            if time.monotonic() + 2 * READ_SECONDS >= gate.deadline:
-                break
-            if member.action in ("DELETING", "RECREATING", "ABANDONING"):
-                gate.void = True
-                gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
-                continue
-            found = member.drain
-            if found is None or writer(found, self.owner) != "unrecognized":
-                # The inventory read came first: read again just before the
-                # write, so that a value set since then is kept too.
-                try:
-                    found = current_drain(member)
-                except Exception:
-                    gate.reasons.append(dict(instance=member.vm.name, reason="drain_write_unconfirmed"))
+        # Join every worker before continuing. The observer alone updates
+        # gate state, in cohort order, including after an individual failure.
+        with ThreadPoolExecutor(max_workers=DRAIN_WORKERS) as pool:
+            pending = {}
+            for key, member in selected.items():
+                if member.action in ("DELETING", "RECREATING", "ABANDONING"):
+                    gate.void = True
+                    gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
                     continue
-            if found is not None and writer(found, self.owner) == "unrecognized":
-                # A value no release wrote already drains the VM. It is kept
-                # as found: never overwritten here, and never cleared, as the
-                # cleanup clears only values releases wrote. The verdict still
-                # needs the signed answer to say draining.
-                gate.drain_kept[key] = found
-                gate.drain_set[key] = time.time()
-                continue
-            try:
-                metadata(member, self.owner)
-                gate.drain_set[key] = time.time()
-            except Exception:
-                gate.reasons.append(dict(instance=member.vm.name, reason="drain_write_unconfirmed"))
+                pending[key] = pool.submit(_observe_drain, member, self.owner, gate.deadline)
+            for key, result in pending.items():
+                at, kept, failure = result.result()
+                if failure is not None:
+                    gate.reasons.append(dict(instance=selected[key].vm.name, reason="drain_write_unconfirmed"))
+                    gate.drain_failures[key] = failure
+                    continue
+                if kept is not None:
+                    gate.drain_kept[key] = kept
+                gate.drain_set[key] = at
         self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
 
     def tick(self, job):
@@ -758,8 +805,9 @@ class Observer:
                 steps.get(parent, {}).get("status") == "completed" and parent not in active)
             # A failed read voids nothing by itself; the end of the action
             # below decides whether the history after the verdict was read.
+            gate.absent.update(gate.members.keys() - fleet.members.keys())
             if deleted is not None and gate.members:
-                observe_deletions(gate, deleted, fleet, read_at)
+                observe_deletions(gate, deleted, read_at)
             expired = time.monotonic() >= gate.deadline and not gate.expired_reported
             if expired:
                 gate.expired_reported = True
@@ -807,14 +855,14 @@ class Observer:
                 if not gate.void and not gate.passed and gate.refused_at is None:
                     void(gate, "action_ended_before_verdict")
                 # A verdict stands only once a read made after it has found
-                # no cohort deletion before it. If none has (the deadline
-                # passed during this tick's read, or that read failed), one
-                # fresh read, begun now and so after the verdict, decides.
+                # no cohort deletion before it. An earlier read also has to
+                # account for each missing member. When evidence is still
+                # missing, the one fresh read shared by closing gates decides.
                 if not gate.void and gate.members and not covered(gate):
                     if not fresh:
                         fresh.append(read_deletions())
                     if fresh[0][1] is not None:
-                        observe_deletions(gate, fresh[0][1], fleet, fresh[0][0])
+                        observe_deletions(gate, fresh[0][1], fresh[0][0])
                         if late(gate):
                             void(gate, "gate_late")
                     if not gate.void and not covered(gate):
@@ -850,6 +898,23 @@ def known_cohort_names(directory):
                 if re.fullmatch(r"quill-enclave-mig-[a-z0-9-]{1,63}", name):
                     names.add(name)
     return sorted(names)
+
+
+def final_template_changes(since, deadline):
+    """Retry a failed history read once within the original audit budget."""
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        try:
+            changes = template_changes(since, timeout=min(READ_SECONDS, remaining))
+        except Exception:
+            if attempt:
+                raise
+            continue
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        return changes
 
 
 def final_audit(job, directory, reporter):
@@ -900,11 +965,9 @@ def final_audit(job, directory, reporter):
     if not forward:
         return
     try:
-        if time.monotonic() + READ_SECONDS > deadline:
-            raise TimeoutError
-        # One read covers every forward action. A change made by a recovery
-        # step of its own belongs to that step, observed or named above.
-        changes = template_changes(min(forward.values()))
+        # One history covers every forward action. A change made by a
+        # recovery step of its own belongs to that step, named above.
+        changes = final_template_changes(min(forward.values()), deadline)
         for name, started in forward.items():
             for region in ACTIONS[name]:
                 times = [t for t in changes[region] if t >= started and not recovered_by_step(region, t, steps)]

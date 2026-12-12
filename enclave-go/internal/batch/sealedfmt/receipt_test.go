@@ -18,6 +18,19 @@ import (
 // byte; everything a client reads is judged as the vector says.
 
 type receiptFile struct {
+	Replies []struct {
+		Variant string `json:"variant"`
+		Case    string `json:"case"`
+		Status  int    `json:"status"`
+		Answer  string `json:"answer"`
+		Body    string `json:"body_b64"`
+		Expect  struct {
+			Accepted bool   `json:"accepted"`
+			Reason   string `json:"reason"`
+			Code     string `json:"code"`
+		} `json:"expect"`
+	} `json:"replies_as_received"`
+
 	Set               string                  `json:"set"`
 	About             string                  `json:"about"`
 	Cases             []receiptCase           `json:"cases"`
@@ -250,6 +263,39 @@ func TestReceiptRefusalDetailVectors(t *testing.T) {
 		})
 	}
 
+	if len(file.Replies) < 8 {
+		t.Fatal("missing create replies")
+	}
+	for _, v := range file.Replies {
+		t.Run("reply/"+v.Case+"/"+v.Variant, func(t *testing.T) {
+			batch, ok := batches[v.Case]
+			if !ok {
+				t.Fatalf("no case %q", v.Case)
+			}
+			body := unb64(t, v.Body)
+			var err error
+			switch v.Answer {
+			case "create_reply":
+				if (v.Status != 200 && v.Status != 202) || v.Expect.Code != "" {
+					t.Fatal("wrong create status or code")
+				}
+				err = checkCreateReply(body, v.Status, batch, epoch)
+			case "other_400":
+				if v.Status != 400 || v.Expect.Accepted != (v.Expect.Code == "sealed_request_invalid") {
+					t.Fatal("wrong rejection status or code")
+				}
+				doc, readErr := readAnswer(body, MaxRejectedAnswerBytes)
+				err = readErr
+				if err == nil {
+					_, err = errorObject(doc, v.Expect.Code)
+				}
+			default:
+				t.Fatalf("unknown reply kind %q", v.Answer)
+			}
+			checkAcceptance(t, v.Variant, err, acceptance{Accepted: v.Expect.Accepted, Reason: v.Expect.Reason})
+		})
+	}
+
 	for _, v := range file.AnswersAsReceived {
 		t.Run("received/"+v.Case+"/"+v.Variant, func(t *testing.T) {
 			batch, ok := batches[v.Case]
@@ -260,6 +306,28 @@ func TestReceiptRefusalDetailVectors(t *testing.T) {
 			checkAcceptance(t, v.Variant, err, v.Expect)
 		})
 	}
+}
+
+// Step 4 allows 64 KiB for a create reply. A 200 without a status hands
+// on a stored receipt and must also fit the smaller handed-on limit.
+func checkCreateReply(body []byte, status int, batch Batch, epoch testEpoch) error {
+	doc, err := readAnswer(body, 64<<10)
+	if err != nil {
+		return err
+	}
+	if _, ok := doc["status"]; !ok && status == 200 {
+		_, err = CheckHandedOn(body, batch, epoch.public)
+		return err
+	}
+	if !isString(doc["id"], batch.ID) || string(doc["sealed"]) != "true" || !isString(doc["status"], "validating") {
+		return ErrAnswer
+	}
+	seal, err := rebuild(doc["seal"], sealObjectShape())
+	if err != nil {
+		return err
+	}
+	_, err = CheckSealObject(seal, batch, epoch.public)
+	return err
 }
 
 // judgeAnswer is what a client makes of a 409 body, a handed-on answer or a
