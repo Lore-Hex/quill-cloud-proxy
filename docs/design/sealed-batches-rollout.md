@@ -109,7 +109,7 @@ this plan takes custody back to `off` once `held` has been on.
 | 1b | The deploy reports custody | 1a has started | it has reported through one release |
 | 1c | Proof of possession, the drain state, the deploy gate | 1b | the gate has passed and has refused, each in a real release or a rehearsal of one |
 | 2a | Format 3 code, storage switch off | any time; independent of 1a to 1c | every piece is merged and an image with all of it runs everywhere |
-| 2b | `shadow` | 1a has ended; 2a has ended; the store's acceptance test has passed; "What shadow reports" is built and reviewed, its owner decisions settled, and complete boot evidence can be collected | a load run of the exact digest that runs in production in `shadow` passes, its fresh boots supplying all twelve operation/kind cells and the zero conditions (below) |
+| 2b | `shadow` | 1a and 2a have ended. The store's acceptance test has passed. "What shadow reports" is built and reviewed under C1, C2, C3 and P1, and complete boot evidence can be collected | a load run of the exact digest that runs in production in `shadow` passes, its fresh boots supplying all twelve operation/kind cells and the zero conditions (below) |
 | 2c | `held` | 2b has ended; every disqualifying fact from `shadow`, in production or in a failed run, investigated and its cause found or recorded as unexplained; `held` ships the last passing run's batch and custody code, apart from the switch, and every participating boot of that run started after the sample that first reported each fact that needs a run (2b, "The code `held` ships"); 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
 | 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
 | 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
@@ -119,8 +119,8 @@ this plan takes custody back to `off` once `held` has been on.
 | 5a | Media reader | 3c, 4 | an image with it runs everywhere |
 | 5b | `images`, then `images+videos` | 5a has ended; the open points of step 5 are settled | does not end |
 
-Stages 2a and 4 are building, and run beside the soaks. The code still to
-be written now sets the pace ("Calendar").
+Stages 2a and 4 can run beside the soaks. The code still to be written
+sets the pace ("Calendar").
 
 **Watching production.** There are no instance logs to watch. The
 production image fixes `tee.launch_policy.log_redirect=never`; the
@@ -212,8 +212,8 @@ region, every instance that is not being replaced holds every epoch
 recorded before the release, as well as any made since. Reports include
 503 states and start-error headers; a missing answer is not a pass.
 
-**Admission, a separate blocking check.** Build this preferably in 1b,
-and require it before 2c. Before its first replacement action, the release
+**Admission.** The wait reports in 1b and must block before 2c. In
+blocking mode, before its first replacement action, the release
 waits for the same verified, unexpired transitional custody list on both
 trust hosts. It must name the incoming image and the images of every
 instance holding an epoch. The release stops otherwise. This check blocks;
@@ -324,8 +324,8 @@ rolled out; storage off does not promise unchanged latency or availability.
 Before the next stage, once: **the store's acceptance test** against the
 real bucket (the time of a write, the times in a listing, a listing that
 follows a write, the conditions of a mark's rewrite, a listing that begins
-behind a name). It runs with the deploy's identity in a prefix of its own
-and leaves nothing behind.
+behind a name). Run it by hand with the deploy's identity in a prefix of
+its own. It must leave nothing behind.
 
 ### 2b. `shadow`
 
@@ -345,26 +345,22 @@ not show. Production boots in `shadow` still report
 their facts through the same channel; those facts are watched for
 diagnosis and do not gate the stage ("Production facts" below).
 
-The events this stage sees are the run's load and, in the recommended
-deployment, the release that opens the run and the customer traffic that
-shares the fleet. That release should follow an earlier release in
-`shadow`: the run then sees a release in `shadow`, with boots and jobs
+Under L1 the production fleet takes the load. The release of the exact
+digest opens the run and follows an earlier release in `shadow`. This
+exercises a release in `shadow`, with boots and jobs
 that carry side fields on both sides of it. Objects that images at `off`
 wrote while `shadow` was turned on stay in the bucket and can still fail
 a run that meets them (`sealed-batches.md`, "Shadow"); opening the run
 well after the release that turned `shadow` on, once the jobs those
-images worked on have ended and been read, makes that unlikely. A run opened by the release
-that turns `shadow` on would begin with boots at `off` still creating
-jobs without side fields. Jobs from before `shadow` remain in either case;
-the checks pass them over ("Shadow" in the design). With a temporary
-group, the alternative, the run sees neither a release nor customer
-traffic; the owner accepts that by choosing it.
+images worked on have ended and been read, makes that unlikely.
+Jobs from before `shadow` remain. The checks pass them over ("Shadow"
+in the design).
 
 **Before.** The design's `batch.custody` counts exist only inside each
 instance. The channel in `sealed-batches.md`, "What shadow reports" and
-Appendix B, must be built and reviewed before this stage begins. It is
-not available today. Its facts contain no identifiers, counts or customer
-content. Each snapshot is a new signed object in a separate reporting
+Appendix B, must be built and reviewed before this stage begins. Its
+facts contain no identifiers, counts or customer content. Each snapshot
+is a new signed object in a separate reporting
 bucket whose name is a compiled constant. Workload access is create-only,
 with a separate lifecycle ledger and collector archive. There is no
 shadow reporting route or caller-requested instance answer. Complete
@@ -373,12 +369,11 @@ and missing-tail rehearsals before the qualifying load run.
 Neither a release report nor a list of the VMs still alive proves that all
 instances have been counted.
 
-The following pieces do not exist today. The stage owner assigns and
-records the responsible roles and accepts their evidence before the
-qualifying load run. These are build and infrastructure tasks, not checks
-an operator can replace with a quiet dashboard:
+The stage owner assigns and records responsibility for each piece and
+accepts its evidence before the qualifying load run. A quiet dashboard
+cannot establish that these requirements are met.
 
-| Missing piece | Who makes it, and what must be ready |
+| Piece | Who makes it, and what must be ready |
 | --- | --- |
 | Instance facts and signed objects | Gateway maintainers build the 26 exported facts, local readiness ordering, typed observation hooks, one identity per process across custody retries, a snapshot signer and the compiled hourly object publisher. They add bounded create-only writes under unique names for each boot and hour mark, plus one closed object, and independent reporting clients. They prove all local batch work joins before `closed` and test the object channel and byte vectors with an independent implementation. Tests include varying observation times with the same final facts, plus non-hour closure and short-lived boots. They verify the combined timing inference in P1 and that readiness and manifest-write failure are not exported. |
 | Collector and decision tool | Release maintainers build `tools/collect-shadow-facts.py` and `.github/workflows/collect-shadow-facts-gcp.yml`, its five-minute schedule, one-run concurrency, bounded collection, inventory reconciliation and offline decision. They connect stage 1b reports and stage 1c's pre-deletion gate to the same tool and archive. The infrastructure owner provisions the workflow identity, API read grants and network access for inventory, lifecycle records and boot objects. |
@@ -388,19 +383,17 @@ an operator can replace with a quiet dashboard:
 | Archive signing and verification | Release maintainers implement the index signature using the collector workflow identity and file hashes. The infrastructure owner provisions its signing trust and restricted grants. Reviewers pin the accepted workflow identity and verification policy. The collector saves the token issuer material and first-receipt evidence needed for later offline verification. The same archive protections cover this material. |
 | Lifecycle source and export | The infrastructure owner configures a separate retained ledger from the candidate source, Google Cloud Audit Logs Admin Activity and System Event records for Compute instance creation, start, reset, stop, deletion, repair and automatic replacement. It covers all gateway templates and service-account instances in every region, including pending regions and instances outside expected MIGs. Source records, export configuration, delivery checkpoints and full inventory reconciliations go to the protected archive. Before the qualifying load run, an open item is to demonstrate delivery and completeness through a run boundary, source retention sufficient to recover delayed exports, and archive retention for the required lifetime. Another open item is coverage of process restarts on the same VM, or proof from the measured launcher policy that each process restart requires a recorded VM lifecycle boundary. None of these properties is established today. Current MIG lists and an empty audit query do not prove them. If this source cannot meet them, the stage waits for another reviewed source. |
 | Capacity and evidence rehearsals | Release maintainers and the infrastructure owner demonstrate fleet and lifecycle collection within the design's call, page, body and deadline bounds. They rehearse delayed delivery, a short-lived VM, process restarts, autoscaler removal, missing tails and closed exits. Reviewers verify that any gap fails the whole run and that retained records support the offline decision. |
-| Exact-image load harness | Batch maintainers build the stand-in-provider path for the unchanged production image, real-store run, forced cases and private coverage record. The infrastructure owner provisions the run's deployment under the load test's L1, and the archive grants. Release maintainers start every participating boot inside the run after setup (through the release of the exact digest, or a temporary group's own start), apply the dating rule to the run's boundaries, and archive a dated witness for each of the twelve cells, including C3 if needed. Tests reject coverage from a reused boot's earlier yes. |
+| Exact-image load harness | Batch maintainers build the stand-in-provider path for the unchanged production image, real-store run, forced cases and private coverage record. The infrastructure owner provisions the deployment under L1 and the archive grants. Release maintainers open the run with the release of the exact digest after setup. They verify every participating boot starts inside the run, apply the dating rule to the run's boundaries and archive a dated witness for each of the twelve cells. Rehearse C3's abrupt loss separately. Tests reject coverage from a reused boot's earlier yes. |
 
-The stage owner records decisions C1, C2, P1 and, if needed, C3. Reviewers
-check the infrastructure evidence and code acceptance tests before the
-owner starts the qualifying run. No lifecycle guarantee is assumed from the
-source's name.
+Reviewers check the infrastructure evidence and code acceptance tests
+before the owner starts the qualifying run. No lifecycle guarantee is
+assumed from the source's name.
 
-**Owner decisions, not yet changes to the conditions.** Keep the table
-below until these proposals are accepted in both documents:
+**Owner decisions C1, C2 and C3.** All three were accepted on 2026-12-12
+under the owner's delegation.
 
-- **C1:** replace "under one in a thousand creates" with a rule within
-  each boot: `no_epoch_at_create` disqualifies only after that boot was
-  ready. Before readiness it is allowed. The shadow create epoch-selection
+- **C1.** Within each boot, `no_epoch_at_create` is allowed before
+  readiness and disqualifies after it. The shadow create epoch-selection
   path sets local `ready` immediately on finding an epoch usable for that
   create under "Choosing the epoch", including its deadline bound, before
   returning the selection or attempting the manifest write. It never
@@ -413,7 +406,7 @@ below until these proposals are accepted in both documents:
   Systematic manifest-write failure leaves
   `ok[create,kind]` missing, so the existing coverage requirement still
   prevents qualification.
-- **C2:** a `side_none` observation with `not_usable`, met or written,
+- **C2.** A `side_none` observation with `not_usable`, met or written,
   disqualifies only after the boot was ready. Before readiness it is
   allowed. This replaces "first minutes" with an ordering, giving up any
   elapsed-time limit before readiness and any grace after it. Later loss
@@ -422,22 +415,19 @@ below until these proposals are accepted in both documents:
   the design's atomic ordering in production and qualifying load runs.
   Neither needs a count or timer. Import, create usability and offering
   keep their existing meanings.
-- **C3, if the forced stop below means abrupt loss:** use an orderly stop
-  during an unfinished stored job for the qualifying load run, after local
-  work joins and closed facts can be captured. Retain a separate abrupt-loss
-  rehearsal which must show the collector refusing its gap. This changes
-  the stop evidence: it cannot prove zero internal failures in an abrupt
-  stop's unreported tail. It does not remove the recovery case.
+- **C3.** Use an orderly stop during an unfinished stored job for the
+  qualifying run. Join local work, capture signed `closed` facts and
+  prove recovery on another instance. Rehearse abrupt loss separately.
+  Show recovery and require the collector to refuse the gap. The
+  rehearsal supplies no coverage. The unreported tail cannot establish
+  zero internal failures.
 
 A C1 or C2 failure fails the run it falls in, like the other zero
 conditions, and its cause takes the same route as a production fact's
-("Production facts" below). If either is declined, the proposed bit
-format cannot establish that original condition and this stage waits for
-a revised, reviewed design. If abrupt
-loss is required and C3 is declined, a run with an unreported tail cannot
-qualify. A missing fact is never treated as no.
+("Production facts" below). A missing fact is never treated as no.
 
-**Owner decision P1, reporting constraint only:** permit the boot id,
+**Owner decision P1.** Accepted on 2026-12-12 under the owner's delegation.
+This decision covers reporting only. Permit the boot id,
 identity public keys, attestation (including its issuer key reference)
 and VM lifecycle identity in restricted records. Each boot is linkable
 across its objects, names and publication metadata. Periodic samples bound
@@ -458,8 +448,7 @@ policies. No job, batch, workspace, epoch, customer or sealing key id, service r
 id, model, customer field or content-derived value may leave through this
 channel. No new operator input selects fields or rules.
 
-If this timing disclosure is not acceptable, the owner may request a
-reviewed coarser compiled cadence or interval-only facts. A coarser cadence
+Changing this disclosure requires review. A coarser compiled cadence
 widens intervals between periodic samples, gives fewer datable coverage
 witnesses and increases the wait for after-end samples. It does not remove
 the finer bounds from boot start, closure and lifecycle evidence.
@@ -467,10 +456,8 @@ Interval-only facts require a new design to date coverage to fixed
 intervals without retaining transition history;
 they cannot supply this design's in-run first-yes proofs.
 Both still need evidence after the end for surviving boots and closed
-facts for ended boots. Neither closes an abrupt-exit tail. If the owner
-declines this P1 disclosure, stage 2b stays blocked until a revised
-alternative is reviewed and accepted. If even operation existence is
-disallowed, the required coverage cannot be established.
+facts for ended boots. Neither closes an abrupt-exit tail. Coverage
+requires evidence that the operation occurred.
 
 Instances create a new object with `ifGenerationMatch=0` on a compiled
 cadence of every hour on the hour in UTC, whether or not facts changed,
@@ -493,15 +480,16 @@ show progress and serving effects, but cannot establish that the side
 checks passed. The new reporting must establish these internal conditions
 for the qualifying load run:
 
-| Count | Has to be |
+| Internal observation | Condition |
 | --- | --- |
-| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero on every participating boot of the qualifying load run; a run with a nonzero count fails, and its cause is found or recorded as unexplained (below) |
-| `side_ok` | counted by the run's fresh boots for each of the twelve combinations of operation (create, read, claim, rewrite, finishing, recovery after a stop) and job kind (managed, Pool), for the exact digest under test |
-| `no_epoch_at_create` and `no_manifest_at_create` together | under one in a thousand creates on the run's boots |
-| `side_none` with `not_usable` | only while an instance acquires the epoch, writes its mark and meets "Choosing the epoch" in the design. Opening can start at import; a sealing offer needs 30 minutes of local holding, the region condition and a document mint |
+| `side_failed`, `side_missing`, `self_stopped`, `would_give_up` | zero on every participating boot throughout the qualifying load run |
+| `side_ok` | a dated in-run witness from the exact digest's fresh boots for each of the twelve combinations of operation (create, read, claim, rewrite, finishing, recovery after a stop) and job kind (managed, Pool) |
+| `no_epoch_at_create` (C1) | allowed only before the same boot sets `ready` |
+| `no_manifest_at_create` (C1) | internal and non-gating. Create still needs a success witness for each kind |
+| `side_none` with `not_usable`, met or written (C2) | allowed only before the same boot sets `ready` |
 
 **How the record decides.** Use the offline decision in "What shadow
-reports", with the accepted owner decisions recorded. The proposed
+reports". Record C1, C2, C3, P1 and L1–L9 in the archive.
 `tools/collect-shadow-facts.py` runs every five minutes in its own workflow,
 and from 1b's reports and 1c's pre-deletion gate. Each collection is
 bounded to four minutes, with bounded calls, bodies and inventory pages. A
@@ -519,11 +507,9 @@ restart coverage, delivery and retention before 2b, as listed in "Before";
 the repository's current MIG inventory is not that evidence. A quiet log
 query is not a completeness certificate.
 
-Every boot that can run the run's synthetic work participates; the
-load-test design says which boots those are for each deployment. In the
-production fleet they are every gateway boot in the production project
-alive at any time from the harness's first create request, accepted or
-not, to the run's end. A boot that starts after the end does not
+Under L1 every gateway boot in the production project that is alive at
+any time from the harness's first create request, accepted or not, to
+the run's end participates. A boot that starts after the end does not
 participate. The lifecycle ledger, allowing for its own uncertainty and
 the driver's clock margin, must show the last boot of any other digest
 deleted before that request. Require a
@@ -541,8 +527,8 @@ follows the gap and needed repairs. A boot of an earlier digest that the
 release deleted before the first create request is recorded in the
 ledger but needs no closure; its facts are production facts.
 
-With C1 and C2 accepted, any participating boot's `disqualified` bit
-fails the run.
+A `disqualified` bit in any required sample of any participating boot
+fails the run, even when set after the end but before the closing sample.
 The 26 exported facts are the 24 coverage bits, `disqualified` and
 `closed`. Readiness stays local and permanent within the boot. It does
 not turn allowed earlier observations into failures and is not a per-boot
@@ -562,42 +548,38 @@ each cell's boot and dated witness sample. Tests, store acceptance,
 the real release and later rotation and deploy gates retain their own
 evidence and requirements.
 
-**It ends** when a load run passes: a run of the exact digest that runs
-in production in `shadow`, whose fresh boots supply all twelve cells and
-the zero conditions. The original conditions below apply until the owner
-accepts C1 and C2. After acceptance, their local readiness rules and
-non-gating treatment of storage failure replace the create ratio and
-startup wording. The other conditions and mechanical evidence checks
-still apply. All must be true at once:
-storage `shadow` is on in production with that digest, and no image
-without this code runs anywhere during the run;
-the tests of step 2 pass; the acceptance test has passed; and, in the run:
+**It ends** when a load run passes the offline decision in "What shadow
+reports". Storage `shadow` must be on in production with the exact digest
+under test. No image without this code may run anywhere during the run.
+The step 2 tests and the store's acceptance test must pass. Verify their
+records separately. Require all of the following in the run.
 
-- the counts required to stay zero are zero on every participating boot,
-  the create ratio holds, and `side_none` with `not_usable` happens only
-  while an instance acquires the epoch, writes its mark and meets
-  "Choosing the epoch";
-- `side_ok` is counted by the run's fresh boots for each of the twelve
-  combinations of operation and job kind, each with a dated in-run
-  witness. The record lists the digest and the witness of each
-  combination.
+- The signed archive establishes complete lifecycle evidence, fresh
+  participating boots of the exact digest and closure of their intervals.
+  The harness record covers the same run, including C3's orderly mid-job
+  stop and recovery.
+- Every required sample has `disqualified=no`. The zero conditions above
+  apply throughout. After a boot sets local `ready`, C1 and C2 also
+  disqualify `no_epoch_at_create` and `side_none` with `not_usable`.
+  Manifest-write failures stay internal and non-gating.
+- Every one of the twelve cells, including create for each kind, has a
+  dated in-run `seen=yes` and `ok=yes` witness. The record lists the
+  digest, boot and witness sample for each cell.
 
-**The load test.** The pieces to build, deployment options, stand-in provider,
+**The load test.** The pieces to build, deployment, stand-in provider,
 driver, forced procedures and owner decisions are in
 [Sealed batches: the stage 2b load test](sealed-batches-load-test.md).
 It runs the batch paths of an exact image digest that
 runs in production in `shadow`, with a stand-in provider in place of the
-model providers, against the real store. The recommended deployment runs
-it through the production fleet right after the release of that digest,
-whose rollout gives the run its fresh boots; a temporary instance group is
-the alternative (the load test's L1 and L2). Its record names the image
-digest, the sizing target and its unit (requests per minute; the figure
-itself need not be public), how long the target rate was held (at least
-an hour), the number of jobs and requests of each kind, and the forced
-cases: an instance stopped while it works on a job and its recovery after
-the stop, a rewrite under contention, and finishing. It passes on the
-same count conditions as the table above, subject only to accepted C1,
-C2 and C3. The harness's job and request totals describe its own synthetic
+model providers, against the real store. The production fleet takes the
+load right after the release of that digest, whose rollout gives the run
+its fresh boots. Revisit L1 and L2 only if rehearsal cannot tie the stop
+case's job to one VM. The private record names the image digest, the
+sizing target and its unit (requests per minute), how long the target
+rate was held (at least an hour), the number of jobs and requests of
+each kind, and the forced cases. These are the orderly mid-job stop and
+recovery, a rewrite under contention, and finishing. The conditions in
+the table above apply. The harness's totals describe its own synthetic
 schedule and stay in the private load-run record; they are not facts
 exported by production instances and are not published here.
 
@@ -895,10 +877,10 @@ hold among them, which is the owner's to decide.
 
 ## Calendar
 
-The code still to be written, not the soaks, now sets the pace: 1b and
-1c, the rest of 2a and safe reporting for 2b, step 3, the vectors and
-three SDK clients. The waits below still apply once that code is ready.
-No dates follow from them; releases and clean observations are required.
+The remaining work includes blocking admission and possession checks,
+the load run and its reporting, the `held` create path, step 3 and the
+SDKs. The waits below still apply once that code is ready. Each stage
+requires releases and clean observations.
 
 | Gate | What it needs | With releases about every working day |
 | --- | --- | --- |
@@ -920,9 +902,9 @@ run in production passes, with no multi-day window; the owner judged that
 days of `shadow` would add little that the run does not show. This
 replaces 14 days, and later 3 days plus a load test.
 
-The work is ordered so that the soaks start as early as they can: `dark`
-first, because everything waits for it; then whatever `shadow` needs;
-then the paths of `held`, which can be built during `shadow`.
+Start `dark` first, then build what `shadow` needs. The paths of `held`
+can be built during `shadow`. Merge them before the qualifying run so
+that its digest includes the code `held` will ship.
 
 ## The owner's part
 
@@ -932,14 +914,14 @@ settled, the remaining code work is a reviewed change and a release.
 | When | What |
 | --- | --- |
 | Every release | the two TLS access grants for the exact new gateway image: the cache bucket and wrapping key. `tools/check_gcp_tls_admission.py` stops admission if either is missing; see `docs/runbooks/gcp-tls-cache-cutover.md`. Every release waits for this owner's part |
-| Before shadow | assign and complete [stage 2b's prerequisites and owner decisions](#2b-shadow), including the compiled reporting bucket, create-only pool grant, retention and access checks after release grant and prune, retained archive and holds, lifecycle export and completeness evidence, collector grants and signing trust, the load run's deployment and its decisions L1–L9, and C1, C2, P1 and C3 if needed |
+| Before shadow | assign and complete [stage 2b's prerequisites](#2b-shadow), including the compiled reporting bucket, create-only pool grant, retention and access checks after release grant and prune, retained archive and holds, lifecycle export and completeness evidence, collector grants and signing trust, the stand-in service and its access controls, the test workspace and its key, and the run's deployment |
 | Before `held` | the bucket's deletion age from 30 to 45 days |
 | Before `held` | the two confirmations at the control plane |
 | Before the first sealed batches (3c) | a yes for each paid run on the probe workspace |
 | From 3c on, when charged but undelivered work is established | giving back its charge (step 3, "The hard end"). It should be rare; the evidence and settlement gap in 3c must be resolved first, since its log line never leaves the instance |
 | At 2d | withdrawing the cloud key's grant from the gateway |
 | Before step 5 | the storage hold: its unit, its quota, its price if any |
-| Any time | the decisions that the step documents list at their ends; each can be changed until its step is built |
+| Any time | the decisions at the ends of the step documents and the decisions for stage 2b. The owner can change each until its part is built |
 
 ## When something goes wrong
 
@@ -959,13 +941,16 @@ again as it was.
 
 ## Status
 
-As of 2026-12-10. This section is the one part of the plan that goes
-stale; the pull requests and the release log are the record.
+As of 2026-12-12. The pull requests and release log are the record.
 
 | Stage | State |
 | --- | --- |
-| Designs | Steps 1 and 2 in full, reviewed and merged. Steps 3, 4, 5 and this plan: these documents |
-| 1a | Step 1 is merged and is being rolled out in `dark`: the core, the token verifier, the list's verification in the sidecar, the manager, the wiring, the custody list's workflow, the reference check. Its production end conditions remain to be met |
-| 1b, 1c | Not started |
-| 2a | Merged: the byte formats (deployed), the held key's interface and the format 3 protector, the store's times with the permission and the holder marks. In review: the loss rule with the marker and the two tasks. Written: the looks for a marker. Not started: the adapter, the service's paths, the side fields, the switch |
-| 2b and later | Not started |
+| Designs | Steps 1 to 5, this plan and the load test are merged. The step 3 and 4 byte rules and their vectors are merged. Further step 4 vector sets are in review. |
+| 1a | Complete. Two releases preserved the epochs and later releases did too. Custody remains in `dark`. A real epoch rotation is still required before `held`. |
+| 1b | The release reports custody at each boundary. The admission wait reports only. |
+| 1c | The proof route, drain state and reporting gate are in place. Blocking and the refusal rehearsal remain. |
+| 2a | Complete. All pieces are merged and image 1 or later runs everywhere. Storage remains `off`. The tagged store acceptance test is written and has yet to run. |
+| 2b | The side fields, facts word, signed hourly and closing snapshots and create-only reporting client are merged. So are paced managed progress and the load tools (stub, driver, verifier, controller and helper). The stand-in adapter, control-plane test workspace, collector and decision tool, infrastructure and rehearsals remain. |
+| 2c | Work on the `held` create path is underway. |
+| 3 | The formats package and vectors are merged. The reader remains to be built. |
+| 4 | The Python client is merged as an unreleased preview. The Go client is in review. Work on the JavaScript client has yet to start. |
