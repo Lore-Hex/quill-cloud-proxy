@@ -2227,10 +2227,10 @@ and bucket checks alone cannot establish the conditions below.
 
 ### What shadow reports
 
-This is a later code piece, not an available channel. It reports a fixed
-set of facts for one process lifetime, called a boot here. Facts start at
-no. Each can become yes once and stays yes until that boot ends. No count,
-per-job entry or event stream leaves the process. A restart makes a new
+The channel reports a fixed set of facts for one process lifetime, called
+a boot here. Each fact starts at no and can become yes once. It then
+stays yes until that boot ends. No count, per-job entry or event stream
+leaves the process. A restart makes a new
 boot; it cannot erase the old boot from the collector's record.
 
 Every boot in `shadow` reports, in production as in a load run. Stage 2b
@@ -2239,24 +2239,23 @@ There is no multi-day production window. Production facts outside a run
 are watched for diagnosis and do not gate 2b; a disqualifying one is
 investigated before `held` ("Conditions for held").
 
-**Owner decisions, required before this design can be used.** The end
-conditions below remain the requirements until these changes are accepted
-in both this document and stage 2b:
+**Owner decisions C1 and C2.** Both were accepted on 2026-12-12 under the
+owner's delegation. They apply to each boot in production and in load runs.
 
-- **C1: replace the create ratio with an ordering within each boot.**
+- **C1. The create rule follows the order of events within each boot.**
   `no_epoch_at_create` disqualifies only after that boot was ready, as
   defined below. Before readiness it is allowed. `no_manifest_at_create`
   remains an internal, non-gating storage failure: in `held`, the same
   create is answered with today's storage error. It is not exported. A
   ratio can improve with later creates; fixed monotonic facts cannot
-  recover it for arbitrary intervals. This proposal gives up the ratio's bound on startup exceptions
-  and manifest-write failures. It also removes its small allowance for
-  epoch failures after readiness. It applies in production and qualifying
-  load runs. Systematic manifest-write failure cannot supply
+  recover it for arbitrary intervals. C1 gives up the ratio's bound on
+  startup exceptions and manifest-write failures. It also removes its
+  small allowance for epoch failures after readiness.
+  Systematic manifest-write failure cannot supply
   `ok[create,kind]`: no create would succeed with side fields. The
   coverage rule still requires that success for each kind, from the
   qualifying run's fresh boots.
-- **C2: replace "first minutes" with the same boot ordering.** A
+- **C2. The same ordering replaces "first minutes".** A
   `side_none` observation with `not_usable`, whether met or written,
   disqualifies only after that boot was ready. Before readiness it is
   allowed, in production and qualifying load runs. This gives up any
@@ -2277,12 +2276,8 @@ if all epochs later become unusable. "After ready" means the readiness
 update precedes the observation in the atomic ordering described below,
 within this same boot. There is no startup count, timer or event time.
 
-These proposals change the old rules; they do not estimate their ratios
-or durations.
-If either is declined, this fact format cannot establish that condition;
-2b remains blocked pending a revised, reviewed design. No operator flag
-selects a weaker rule. Accepted C1 and C2 failures fail the qualifying
-run, just like the existing zero conditions, and their cause takes the
+No operator flag selects a weaker rule. A C1 or C2 failure fails the
+qualifying run, just like the other zero conditions. Its cause takes the
 route in "Conditions for held".
 
 The reporting set has 25 facts before closure. Twelve cells are the
@@ -2294,7 +2289,7 @@ image field in a fact; the verifier gets the digest from attestation.
 | --- | --- |
 | `seen[operation,kind]` (12) | Entering that operation's shadow check, including a check that will find a note, a missing field or an unknown schema. For create, entering the shadow create attempt that the internal `created` counter counts. Set before its result is known. The operation and kind are fixed call-site enums, never parsed from customer text. |
 | `ok[operation,kind]` (12) | The same event that increments `side_ok` for that cell. Set its `seen` bit in the same atomic update. A skipped check never sets `ok`. |
-| `disqualified` (1) | Any event that increments `side_failed`, `side_missing`, `self_stopped` or `would_give_up`; or, under C1, `no_epoch_at_create` observed after `ready`; or, under C2, `side_none` with `not_usable` observed after `ready`. The logical OR is enough: every member prevents qualification. |
+| `disqualified` (1) | Any event that increments `side_failed`, `side_missing`, `self_stopped` or `would_give_up`. After this boot sets `ready`, also `no_epoch_at_create` (C1) or a `side_none` observation with `not_usable`, met or written (C2). Any one of these events prevents qualification. |
 
 `side_none` with `no_epoch` or `no_manifest` uses the corresponding create
 rule when written at create. Meeting such a note later sets `seen`
@@ -2331,8 +2326,9 @@ not job, batch, workspace, customer key or request identifiers. Literal
 prohibition of *all* identifiers on the channel is incompatible with
 proving which boot reported.
 
-**Owner decision P1:** permit this authentication evidence, infrastructure
-inventory and the following timing disclosure in restricted records.
+**Owner decision P1.** Accepted on 2026-12-12 under the owner's delegation.
+Permit this authentication evidence, infrastructure inventory and the
+following timing disclosure in restricted records.
 Each boot is linkable across its objects, names and publication metadata.
 Periodic samples bound when each fact first became yes: first exercise
 and first success of each cell, or failure recorded by `disqualified`.
@@ -2346,8 +2342,7 @@ These facts disclose existence and timing, never a count, a job or a
 customer. Keep the fact payload identifier-free and the raw records
 private. This narrows the reporting constraint, not an end condition.
 
-If this timing disclosure is not acceptable, the owner may request a
-reviewed coarser compiled cadence or interval-only facts. A coarser cadence
+Changing this disclosure requires review. A coarser compiled cadence
 widens intervals between periodic samples, gives fewer datable coverage
 witnesses and increases the wait for after-end samples. It does not remove
 the finer bounds from boot start, closure and lifecycle evidence.
@@ -2355,10 +2350,8 @@ Interval-only facts require a new design to date coverage to fixed
 intervals without retaining transition history;
 they cannot supply this design's in-run first-yes proofs.
 Both still need evidence after the end for surviving boots and closed
-facts for ended boots. Neither closes an abrupt-exit tail. If the owner
-declines this P1 disclosure, stage 2b stays blocked until a revised
-alternative is reviewed and accepted. If even operation existence is
-disallowed, the required coverage cannot be established.
+facts for ended boots. Neither closes an abrupt-exit tail. Coverage
+requires evidence that the operation occurred.
 
 **One channel: signed objects.** Use the identity key and Appendix B's
 snapshot label. `enclave-go/internal/custody/identity.go`, `NewIdentity`,
@@ -2456,11 +2449,10 @@ without a recorded VM lifecycle boundary. A Compute listing alone cannot
 prove this. For a run's participating boots (below), an unexplained new
 card, a restart interval with no card, an unknown image, or a VM that ran
 and left no facts is a gap. Conservatively count as participating a VM
-that may have run a participating boot (below), even if it never became
-healthy: in the production fleet, any gateway VM that may have been alive
-at any time from the harness's first create request to the run's end;
-with a temporary group, any VM that may have been assigned synthetic
-batch work under L2. A boot of an earlier digest that was
+that may have run a participating boot, even if it never became healthy.
+Under L1 this includes any gateway VM that may have been alive at any
+time from the harness's first create request to the run's end.
+A boot of an earlier digest that was
 deleted before the harness's first create request, and a boot that starts
 after the run's end, are recorded in the ledger but need no closure for
 the run; their facts are production facts.
@@ -2481,11 +2473,9 @@ does not provide that evidence. If the source cannot establish them, the
 run stays incomplete. Do not assume
 an audit feed is perfect merely because it is called an audit feed.
 
-A run's participating boots are those that can run its synthetic work;
-[the load-test design](sealed-batches-load-test.md) says which boots those
-are for each deployment. In the production fleet they are every gateway
-boot in the production project alive at any time from the harness's
-first create request, accepted or not, to the run's end. The lifecycle
+Under [the load-test design](sealed-batches-load-test.md), every gateway
+boot in the production project alive at any time from the harness's first
+create request, accepted or not, to the run's end participates. The lifecycle
 ledger, allowing for its own uncertainty and the driver's clock margin,
 must show that the last boot of any other digest was deleted before that
 request. For a participating boot alive at the run's end, require a
@@ -2521,7 +2511,7 @@ stay access-controlled; public output is only the decision and fixed
 reason codes, not raw samples or a fleet activity summary.
 
 A run record contains its UTC hour boundaries, collector source and
-schema version, owner decisions C1/C2/P1, the exact digest, release
+schema version, decisions C1, C2, C3, P1 and L1–L9, the exact digest, release
 record, lifecycle evidence and its reconciliation, each raw signed snapshot
 and receipt time, each bucket object's name and generation,
 verification result and verifier policy/key material, and a row for every
@@ -2612,15 +2602,13 @@ reachable through the exact image's supported harness path, with no new
 operator input to the reporter. If that path is unavailable, the load test
 is blocked, not replaced by a different digest.
 
-For the forced stop, stop an instance during a stored job, join its local
-work without completing that job, and capture its closed facts; then prove
-recovery on another instance. An abrupt stop without final facts is a
-useful gap rehearsal, but cannot be a passing load run under these rules.
-If the existing load-test requirement is intended to require abrupt loss,
-**owner decision C3** is needed: use the closed mid-job stop for the
-qualifying run and retain a separate abrupt-loss rehearsal that must show
-the collector refusing the gap. This changes the stop evidence; it does
-not claim zero internal failures in the unreported part of that rehearsal.
+**Owner decision C3.** Accepted on 2026-12-12 under the owner's delegation.
+For the qualifying run, stop an instance in an orderly way during a stored
+job. Join its local work without completing that job, capture its signed
+`closed` facts, then prove recovery on another instance. Rehearse abrupt
+loss separately. Show recovery and require the collector to refuse the
+gap. That rehearsal supplies no coverage. Its unreported tail cannot
+establish zero internal failures.
 
 **The instance code.** Put the 26 exported facts, local readiness and fixed
 enums in a new `enclave-go/internal/shadowfacts` package. `internal/batch`
@@ -2708,7 +2696,7 @@ signing closure. Do not emit closed merely on receiving the signal.
   that boot's lifetime and the lifecycle and sample clock uncertainties.
   Check the combined inference from hour marks, boot start, closure and
   lifecycle evidence, including with a coarser periodic cadence. These
-  cases must match the P1 disclosure accepted by the owner.
+  cases must match the disclosure in P1.
 - Repeated equal snapshots have equal size. Publication is on compiled UTC
   hour marks, independent of jobs, failures or bit changes, with only the
   closed write at exit. Test aligned run boundaries, missed ticks and
@@ -2743,25 +2731,32 @@ signing closure. Do not emit closed merely on receiving the signal.
 
 ### Conditions for held
 
-`held` is turned on only when all of this is true. These are the existing
-conditions; C1, C2 and, if needed, C3 above are proposed changes for the
-owner, not changes already in force. After acceptance, replace the ratio
-and startup wording with C1 and C2's boot ordering and non-gating treatment
-of storage failure, and use the mechanical record checks in "What shadow reports".
-Missing evidence never satisfies a condition.
+`held` is turned on only when all of this is true. Apply the offline
+decision in "What shadow reports" to the signed record, including the
+lifecycle ledger, closure of every participating boot's interval and
+the harness evidence for the same run. Missing evidence never satisfies
+a condition.
 
 - `shadow` is on in production, no image without this code runs anywhere,
   and a load run has passed (`sealed-batches-rollout.md`, stage 2b): fresh
   boots of an exact image digest running in production in `shadow`, on
   its batch paths, with a stand-in provider, at the sizing target, over
   the operations named for `side_ok` above, for managed and for Pool jobs.
-  The qualifying run below is the last one that passed. A run in which a
-  count required to stay zero is not zero fails, and the fact that failed
-  it takes the route of a production fact (below);
-- in the qualifying run `side_failed`, `side_missing`, `self_stopped` and
-  `would_give_up` are zero on every participating boot;
+  The run includes C3's orderly mid-job stop and recovery. The qualifying
+  run below is the last one that passed. A disqualifying fact fails a
+  run and takes the route of a production fact (below).
+- `disqualified=no` in every required sample of every participating
+  boot. This requires zero `side_failed`, `side_missing`, `self_stopped`
+  and `would_give_up` throughout. Once a boot sets local `ready` when
+  a create first finds a usable epoch, `no_epoch_at_create` (C1) and
+  `side_none` with `not_usable`, met or written (C2), also disqualify.
+  Both are allowed before that update. The ordering is atomic within
+  each boot.
+  Readiness never clears and is not itself required for a boot to pass.
+  `no_manifest_at_create` stays internal and does not disqualify.
 - the run's fresh boots counted `side_ok` for each combination of
-  operation and job kind, all twelve, each with a dated in-run witness;
+  operation and job kind, including create for both kinds. All twelve
+  need a dated `seen=yes` and `ok=yes` witness wholly inside the run.
 - every disqualifying fact that a production boot in `shadow` reported
   outside a run, or that failed a run, has been investigated, and its
   cause found or recorded by the owner as unexplained. The evidence is one
@@ -2798,14 +2793,6 @@ Missing evidence never satisfies a condition.
   in production, and afterwards every instance holds every epoch of the
   verified pre-rotation inventory and the new one(s) (outside evidence: the
   monitor's per-instance epochs, full ids, before and after);
-- in the qualifying run, `no_epoch_at_create` and `no_manifest_at_create`
-  together are under one in a thousand creates, and `side_none` with
-  `not_usable` happens only in the time it takes an instance to acquire
-  the epoch, write its mark and meet "Choosing the epoch". Opening can
-  start at import; a create can use a pending epoch with a fresh mark from
-  another holder. Offering it for sealing needs 30 minutes of local
-  holding, the region condition and a document mint, not just the first
-  few minutes after boot;
 - the tests of this step pass. They, and not `shadow`, show what `shadow`
   cannot: the strict reading of the envelope and of a format 3 artifact;
   the manifest as a precondition; rewrites of the envelope and the
@@ -3264,8 +3251,8 @@ followed by the closing brace.
 
 This message has its own label. It uses Appendix A's `canonical`
 framing and Appendix B's one JSON spelling. It is not a batch record or
-possession proof. The bit meanings are "What shadow reports", with C1 and
-C2 accepted; a different rule needs a new version and label, not a flag.
+possession proof. "What shadow reports" defines the bits, including C1
+and C2. A different rule requires a new version and label.
 
 | Structure | Label | Fields in order |
 | --- | --- | --- |
