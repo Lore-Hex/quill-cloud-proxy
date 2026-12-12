@@ -216,7 +216,7 @@ def read_records(path: str) -> tuple[list[dict], int, bytes]:
                 record = json.loads(line)
                 if type(record) is not dict or type(record.get("k")) is not str:
                     raise ValueError
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise JournalError(f"journal line {number} is not a record") from None
             records.append(record)
     return records, good, torn
