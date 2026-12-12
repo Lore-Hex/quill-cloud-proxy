@@ -249,7 +249,7 @@ dropped at the earliest of the token's expiry, the list's expiry and the
 | 1 | `GET /sealing-key` from the API host, and the answer's form: at most 1 MiB, exactly `document`, `att` and `att_kind`, and `att_kind` `gcp-cs-jwt` | the SDK's own transport |
 | 2 | The attestation token: signature, issuer, the audience `trustedrouter-sealing-key-v1`, the time window, the production Confidential Space claims | the SDK's existing verifier for attestation tokens, with this audience and the claim rules of `sealed-batches.md`, "Verifying" |
 | 3 | The token's single nonce is the binding of the exact document bytes, and the document is in its form (step 1, "Publishing the key") | SHA-256 over Appendix A's canonical bytes |
-| 4 | A custody list from the trust hosts, both asked once the second is approved (below), whose Sigstore bundle verifies for the compiled signer identity and issuer, in the accepted bundle format (a Sigstore bundle that carries a signing certificate, not a bare public key, nor the old cosign format); not expired; its `issued_at` not more than 5 minutes ahead of the client's clock or of the log's time for its signature; at least as new as the one the document names, and the same bytes if it is the same `issued_at` | a Sigstore verifier (below) |
+| 4 | A custody list from either of the two trust hosts, whose Sigstore bundle verifies for the compiled signer identity and issuer, in the accepted bundle format (a Sigstore bundle that carries a signing certificate, not a bare public key, nor the old cosign format); not expired; its `issued_at` not more than 5 minutes ahead of the client's clock or of the log's time for its signature; at least as new as the one the document names, and the same bytes if it is the same `issued_at` | a Sigstore verifier (below) |
 | 5 | The token's image digest is in that list | |
 | 6 | The preferred epoch is inside its seal window by the client's clock, with a minute to spare: `now + 60 < seal_not_after` | |
 
@@ -265,9 +265,11 @@ refusing, as a monitor needs. Its numbering is to follow this table.
 The fetches of check 4 (the custody list from the trust hosts, and the key
 set for the token) take no CA certificates and no proxy from the
 environment: the transport the SDK uses for them ignores it (in Python,
-httpx's `trust_env=False`). Whether an SDK asks the second trust host
-(`https://trust.quill.lorehex.co`) waits for the owner's approval; until
-then an SDK asks `https://trust.trustedrouter.com` alone.
+httpx's `trust_env=False`). The SDK asks both `https://trust.trustedrouter.com`
+and `https://trust.quill.lorehex.co` for the custody list and its bundle.
+The second host is a mirror for availability only. The SDK checks each
+list against its own bundle and uses a list only if it passes every rule
+of check 4. Neither host can vouch for a list.
 
 The client then knows what `sealed-batches.md` says a client knows: when
 the token was minted, an enclave running an image named in an unexpired
@@ -292,7 +294,7 @@ so they are not dependencies of the SDK's core:
 | --- | --- |
 | Python | the extra `trustedrouter[sealed]`, beside today's `[attestation]` |
 | JavaScript | an optional peer dependency that the batch client loads when `create` seals |
-| Go | a module of its own inside the repository (`trusted-router-go/sealed`), so that the main module keeps its lower Go version and its short dependency list |
+| Go | The Sigstore verifier lives in its own module (`trusted-router-go/sealed`). The protocol code can use a `//go:build go1.26` constraint in the main module, which keeps its lower Go version and its short dependency list. |
 
 A client without the verifier refuses to seal (rule 2) and says which
 package is missing.
