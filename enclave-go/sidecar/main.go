@@ -321,6 +321,9 @@ func main() {
 	}
 	nearAIVerifySlots := make(chan struct{}, 4)
 	custodyListAttestor := newCustodyListVerifier()
+	// Phala releases verify under the same public-good Sigstore root.
+	phalaAttestor := newPhalaVerifier(custodyListAttestor.current.Load)
+	phalaVerifySlots := make(chan struct{}, 4)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -429,6 +432,35 @@ func main() {
 		verified, err := nearAIAttestor.verify(r.Context(), &request)
 		if err != nil {
 			log.Printf("near-ai verification refused model=%s domain=%s reason=%v", truncate(request.Model, 48), truncate(request.Domain, 64), err)
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(verified)
+	})
+	mux.HandleFunc("/verify-phala", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		select {
+		case phalaVerifySlots <- struct{}{}:
+			defer func() { <-phalaVerifySlots }()
+		case <-r.Context().Done():
+			http.Error(w, "verification canceled", http.StatusRequestTimeout)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, phalaMaxEvidenceBytes)
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		var request phalaVerificationRequest
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "invalid Phala evidence request", http.StatusBadRequest)
+			return
+		}
+		verified, err := phalaAttestor.verify(r.Context(), &request)
+		if err != nil {
+			log.Printf("phala verification refused model=%s domain=%s reason=%v", truncate(request.Model, 48), truncate(request.Domain, 64), err)
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}

@@ -19,6 +19,8 @@ type ChatPreparationOptions struct {
 	// deployment). Every model-specific decision still uses the authorized
 	// upstream model, so an alias never changes how the request is built.
 	wireModel string
+	// phalaSessionIDs are the verified sessions a Phala request is pinned to.
+	phalaSessionIDs []string
 }
 
 // PreparedChatRequest owns the exact ordinary-dispatch wire bytes and routing metadata.
@@ -116,6 +118,12 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	}
 	if options.wireModel != "" {
 		reqBody.Model = options.wireModel
+	}
+	if normalizeDirectProvider(provider) == "phala" && len(options.phalaSessionIDs) != 0 {
+		reqBody.Provider = &phalaServingConstraint{
+			Only:          []string{"phala"},
+			ACISessionIDs: append([]string(nil), options.phalaSessionIDs...),
+		}
 	}
 	var err error
 	var payload any = reqBody

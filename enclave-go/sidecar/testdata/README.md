@@ -28,3 +28,5 @@ the transparency log's integrated time, not at the time of the test.
   bundle: a bundle format that is refused, whoever signed. (The custody
   list's own workflow writes protobuf bundles only, so there is no real
   bundle of this format by the accepted signer.)
+
+`phala-2026-12-15/` was captured on 2026-12-15 from rapid.api.redpill.ai (attestation, TLS key, session list) and from the attestation proxy for its release `gateway-rapid-2026-12-15` (`release-attestations.json`).

@@ -46,17 +46,23 @@ func verifyNearAIBoot(body *tdxpb.TDQuoteBody, pins *nearAIBootMeasurements, rtm
 	if err := pins.validate(); err != nil {
 		return err
 	}
+	return verifyDstackBoot("NEAR AI", body, pins, rtmr3)
+}
+
+// verifyDstackBoot checks MRTD and RTMR0-2 against pins and RTMR3 against the
+// replayed runtime event log. Shared by the NEAR AI and Phala checks.
+func verifyDstackBoot(label string, body *tdxpb.TDQuoteBody, pins *nearAIBootMeasurements, rtmr3 []byte) error {
 	if body == nil || len(body.GetRtmrs()) != 4 {
-		return errors.New("NEAR AI quote is missing boot registers")
+		return fmt.Errorf("%s quote is missing boot registers", label)
 	}
 	actual := append([][]byte{body.GetMrTd()}, body.GetRtmrs()[:3]...)
 	for index, expected := range pins.values() {
 		if hex.EncodeToString(actual[index]) != expected {
-			return fmt.Errorf("NEAR AI boot measurement %d is outside the reviewed policy", index)
+			return fmt.Errorf("%s boot measurement %d is outside the reviewed policy", label, index)
 		}
 	}
 	if len(rtmr3) != 48 || !bytes.Equal(body.GetRtmrs()[3], rtmr3) {
-		return errors.New("NEAR AI quote does not bind the runtime event log")
+		return fmt.Errorf("%s quote does not bind the runtime event log", label)
 	}
 	return nil
 }
@@ -115,19 +121,25 @@ func replayNearAIRuntimeEvents(events []nearAIRuntimeEvent, compose, osImage str
 			}
 			ready = event.Event == "system-ready"
 		}
-		hash := sha512.New384()
-		var eventType [4]byte
-		binary.LittleEndian.PutUint32(eventType[:], event.EventType)
-		hash.Write(eventType[:])
-		hash.Write([]byte(":" + event.Event + ":"))
-		hash.Write(payload)
-		digest := sha512.Sum384(append(register, hash.Sum(nil)...))
-		register = digest[:]
+		register = extendDstackRTMR3(register, event.EventType, event.Event, payload)
 	}
 	if !seen["compose-hash"] || !seen["os-image-hash"] || !ready {
 		return nil, errors.New("NEAR AI runtime identity events are incomplete")
 	}
 	return register, nil
+}
+
+// extendDstackRTMR3 extends RTMR3 with one runtime event, as described in
+// replayNearAIRuntimeEvents. Shared by the NEAR AI and Phala checks.
+func extendDstackRTMR3(register []byte, eventType uint32, name string, payload []byte) []byte {
+	hash := sha512.New384()
+	var encodedType [4]byte
+	binary.LittleEndian.PutUint32(encodedType[:], eventType)
+	hash.Write(encodedType[:])
+	hash.Write([]byte(":" + name + ":"))
+	hash.Write(payload)
+	digest := sha512.Sum384(append(register, hash.Sum(nil)...))
+	return digest[:]
 }
 
 func validNearAIReplicaKeyEvent(payload []byte) bool {

@@ -323,7 +323,12 @@ func fetchNearAIAttestation(
 	return raw, nil
 }
 
-type nearAISingleConnection struct {
+// attestedSingleConnection carries one TLS connection to a provider whose
+// attestation binds that connection's TLS key. It captures the key on the
+// first dial and refuses a second dial, so every byte sent through its client
+// goes over the connection that was verified.
+type attestedSingleConnection struct {
+	label       string
 	checked     *sendcheck.Transport
 	transport   *http.Transport
 	expected    string
@@ -333,6 +338,8 @@ type nearAISingleConnection struct {
 	once        sync.Once
 }
 
+type nearAISingleConnection = attestedSingleConnection
+
 func newNearAISingleConnection(domain string) (*nearAISingleConnection, *http.Client, error) {
 	approved := false
 	for _, known := range nearAIDirectDomains {
@@ -341,7 +348,14 @@ func newNearAISingleConnection(domain string) (*nearAISingleConnection, *http.Cl
 	if !approved {
 		return nil, nil, errors.New("llm/near-ai: invalid pinned direct endpoint")
 	}
-	connection := &nearAISingleConnection{
+	return newAttestedSingleConnection("near-ai", domain)
+}
+
+// newAttestedSingleConnection builds the connection for an already approved,
+// pinned domain. label names the provider in errors.
+func newAttestedSingleConnection(label, domain string) (*attestedSingleConnection, *http.Client, error) {
+	connection := &attestedSingleConnection{
+		label:       label,
 		expected:    net.JoinHostPort(domain, "443"),
 		fingerprint: make(chan string, 1),
 	}
@@ -361,18 +375,18 @@ func newNearAISingleConnection(domain string) (*nearAISingleConnection, *http.Cl
 	httpc := &http.Client{
 		Transport: &pinnedProviderEgressTransport{base: connection.checked, host: domain},
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return errors.New("llm/near-ai: redirects are forbidden on attested direct endpoints")
+			return fmt.Errorf("llm/%s: redirects are forbidden on attested direct endpoints", label)
 		},
 	}
 	return connection, httpc, nil
 }
 
-func (c *nearAISingleConnection) dialTLS(ctx context.Context, network, address string) (net.Conn, error) {
+func (c *attestedSingleConnection) dialTLS(ctx context.Context, network, address string) (net.Conn, error) {
 	if address != c.expected {
-		return nil, fmt.Errorf("llm/near-ai: refused unexpected TLS endpoint %q", address)
+		return nil, fmt.Errorf("llm/%s: refused unexpected TLS endpoint %q", c.label, address)
 	}
 	if c.dials.Add(1) != 1 {
-		return nil, errors.New("llm/near-ai: attested connection closed; refusing unverified redial")
+		return nil, fmt.Errorf("llm/%s: attested connection closed; refusing unverified redial", c.label)
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	host, port, err := net.SplitHostPort(address)
@@ -383,7 +397,7 @@ func (c *nearAISingleConnection) dialTLS(ctx context.Context, network, address s
 	addresses, err := net.DefaultResolver.LookupHost(lookupCtx, host)
 	cancel()
 	if err != nil {
-		return nil, fmt.Errorf("llm/near-ai: resolve direct endpoint: %w", err)
+		return nil, fmt.Errorf("llm/%s: resolve direct endpoint: %w", c.label, err)
 	}
 	for _, address := range addresses {
 		ip, parseErr := netip.ParseAddr(address)
@@ -413,7 +427,7 @@ func (c *nearAISingleConnection) dialTLS(ctx context.Context, network, address s
 	state := tlsConn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
 		_ = tlsConn.Close()
-		return nil, errors.New("llm/near-ai: direct endpoint returned no TLS certificate")
+		return nil, fmt.Errorf("llm/%s: direct endpoint returned no TLS certificate", c.label)
 	}
 	digest := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	c.once.Do(func() { c.fingerprint <- hex.EncodeToString(digest[:]) })
@@ -438,21 +452,21 @@ func nearAIAddressForAttempt(addresses []string, attempt int) (string, error) {
 	return ordered[attempt%len(ordered)], nil
 }
 
-func (c *nearAISingleConnection) Fingerprint() (string, error) {
+func (c *attestedSingleConnection) Fingerprint() (string, error) {
 	select {
 	case fingerprint := <-c.fingerprint:
 		c.fingerprint <- fingerprint
 		return fingerprint, nil
 	default:
-		return "", errors.New("llm/near-ai: TLS certificate was not captured")
+		return "", fmt.Errorf("llm/%s: TLS certificate was not captured", c.label)
 	}
 }
 
-func (c *nearAISingleConnection) Dials() int32 {
+func (c *attestedSingleConnection) Dials() int32 {
 	return c.dials.Load()
 }
 
-func (c *nearAISingleConnection) CloseIdleConnections() {
+func (c *attestedSingleConnection) CloseIdleConnections() {
 	if c.checked != nil {
 		c.checked.CloseIdleConnections()
 	}

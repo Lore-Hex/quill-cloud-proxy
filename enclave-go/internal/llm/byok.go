@@ -121,6 +121,8 @@ type openAICompatibleRequest struct {
 	ReasoningEffort      string              `json:"reasoning_effort,omitempty"`
 	ServiceTier          string              `json:"service_tier,omitempty"`
 	ChatTemplateKwargs   *chatTemplateKwargs `json:"chat_template_kwargs,omitempty"`
+	// Provider pins a Phala request to the sessions phala.go verified.
+	Provider *phalaServingConstraint `json:"provider,omitempty"`
 	// StreamOptions asks the upstream for the final usage-bearing chunk
 	// (stream_options.include_usage). Always sent: real token counts feed
 	// settlement (replacing chars/4 estimates that miscounted reasoning
@@ -128,6 +130,11 @@ type openAICompatibleRequest struct {
 	// OpenAI, vLLM, and SGLang-backed providers; verified per provider by
 	// the post-deploy smoke matrix.
 	StreamOptions *openAICompatibleStreamOptions `json:"stream_options,omitempty"`
+}
+
+type phalaServingConstraint struct {
+	Only          []string `json:"only"`
+	ACISessionIDs []string `json:"aci_session_ids"`
 }
 
 type chatTemplateKwargs struct {
@@ -266,6 +273,8 @@ type openAICompatibleInvocationOptions struct {
 	// wireModel is sent as "model" in place of the upstream model (an Azure
 	// BYOK deployment name); request preparation still uses the model.
 	wireModel string
+	// phalaSessionIDs are the verified sessions a Phala request is pinned to.
+	phalaSessionIDs []string
 }
 
 // InvokeOpenAICompatibleStreaming is the shared OpenAI-compatible upstream
@@ -360,6 +369,9 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if strings.TrimSpace(upstreamID) == "" {
 		return fmt.Errorf("llm/%s: missing authorized upstream model", provider)
 	}
+	if normalizeDirectProvider(provider) == "phala" && phalaDirectModels[upstreamID] && len(options.phalaSessionIDs) == 0 {
+		return fmt.Errorf("llm/phala: no verified sessions to pin; refusing an unverified route")
+	}
 	// Resolve random cache isolation outside pure preparation.
 	var privateWire *openAICompatibleRequest
 	if normalizeDirectProvider(provider) == "privatemode" {
@@ -376,7 +388,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	}
 	prepared, err := PrepareChatRequest(provider, upstreamModel, req, body, msgs, ChatPreparationOptions{
 		ProviderCacheScope: options.providerCacheScope, privateWire: privateWire, wireModel: options.wireModel,
-		OpenAISafetyIdentifier: options.openAISafetyIdentifier,
+		OpenAISafetyIdentifier: options.openAISafetyIdentifier, phalaSessionIDs: options.phalaSessionIDs,
 	})
 	if err != nil {
 		return err
@@ -1827,7 +1839,6 @@ var phalaModelMap = map[string]string{
 	"moonshotai/kimi-k3":               "moonshotai/kimi-k3",
 	"openai/gpt-oss-120b":              "phala/gpt-oss-120b",
 	"openai/gpt-oss-20b":               "phala/gpt-oss-20b",
-	"qwen/qwen-2.5-7b-instruct":        "phala/qwen-2.5-7b-instruct",
 	"qwen/qwen2.5-vl-72b-instruct":     "phala/qwen2.5-vl-72b-instruct",
 	"qwen/qwen3-vl-30b-a3b-instruct":   "phala/qwen3-vl-30b-a3b-instruct",
 	"qwen/qwen3.5-27b":                 "phala/qwen3.5-27b",
@@ -1842,6 +1853,45 @@ var phalaModelMap = map[string]string{
 	"deepseek/deepseek-v3.2":           "phala/deepseek-v3.2",
 	"deepseek/deepseek-chat-v3.1":      "phala/deepseek-chat-v3.1",
 	"xiaomi/mimo-v2-flash":             "phala/mimo-v2-flash",
+
+	// Phala direct routes (phalaDirectModels): served on Phala's own GPU
+	// machines under the gateway's model IDs.
+	"ath-maas/ovisocr3":                         "ath-maas/ovisocr3",
+	"deepseek/deepseek-v4.1-flash-1017":         "deepseek/deepseek-v4.1-flash-1017",
+	"google/gemma-4-31b-it":                     "google/gemma-4-31b-it",
+	"moonshotai/kimi-k3.1-pro":                  "moonshotai/kimi-k3.1-pro",
+	"paddlepaddle/paddleocr-vl-1.6":             "paddlepaddle/paddleocr-vl-1.6",
+	"phala/deepseek-v4.1-flash-1017-uncensored": "phala/deepseek-v4.1-flash-1017-uncensored",
+	"phala/gemma-4-26b-a4b-uncensored":          "phala/gemma-4-26b-a4b-uncensored",
+	"phala/qwen3.8-27b-uncensored":              "phala/qwen3.8-27b-uncensored",
+	"qwen/qwen-2.5-7b-instruct":                 "qwen/qwen-2.5-7b-instruct",
+	"qwen/qwen3.8-27b":                          "qwen/qwen3.8-27b",
+	"qwen/qwen4-35b-a3b":                        "qwen/qwen4-35b-a3b",
+	"xiaomi/xiaomi-ocr-0":                       "xiaomi/xiaomi-ocr-0",
+	"z-ai/glm-5.3":                              "z-ai/glm-5.3",
+	"z-ai/glm-5.3-uncensored":                   "phala/glm-5.3-uncensored",
+	"z-ai/glm-ocr":                              "z-ai/glm-ocr",
+}
+
+// phalaDirectModels are the gateway model IDs served on Phala's own GPU
+// machines (https://api.redpill.ai/v1/models, 2026-12-11). See phala.go.
+var phalaDirectModels = map[string]bool{
+	"ath-maas/ovisocr3":                         true,
+	"deepseek/deepseek-v4.1-flash-1017":         true,
+	"google/gemma-4-31b-it":                     true,
+	"moonshotai/kimi-k3.1-pro":                  true,
+	"paddlepaddle/paddleocr-vl-1.6":             true,
+	"phala/deepseek-v4.1-flash-1017-uncensored": true,
+	"phala/gemma-4-26b-a4b-uncensored":          true,
+	"phala/glm-5.3-uncensored":                  true,
+	"phala/qwen3.8-27b-uncensored":              true,
+	"phala/qwen4-35b-a3b-uncensored":            true,
+	"qwen/qwen-2.5-7b-instruct":                 true,
+	"qwen/qwen3.8-27b":                          true,
+	"qwen/qwen4-35b-a3b":                        true,
+	"xiaomi/xiaomi-ocr-0":                       true,
+	"z-ai/glm-5.3":                              true,
+	"z-ai/glm-ocr":                              true,
 }
 
 // tinfoilModelMap maps OR-canonical → Tinfoil native. Tinfoil

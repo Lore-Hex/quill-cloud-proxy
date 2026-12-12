@@ -56,6 +56,7 @@ func New(boot *qtypes.BootstrapData) Client {
 		grok:             newOpenAICompatible("grok", boot.GrokAPIKey),
 		novita:           newOpenAICompatible("novita", boot.NovitaAPIKey),
 		phala:            newOpenAICompatible("phala", boot.PhalaAPIKey),
+		phalaDirect:      newPhala(boot.PhalaAPIKey),
 		siliconflow:      newOpenAICompatible("siliconflow", boot.SiliconFlowAPIKey),
 		tinfoil:          newTinfoilAttested(boot.TinfoilAPIKey),
 		nearAI:           newNearAI(boot.NearAIAPIKey),
@@ -129,6 +130,7 @@ type multiClient struct {
 	grok                *openAICompatibleClient
 	novita              *openAICompatibleClient
 	phala               *openAICompatibleClient
+	phalaDirect         *phalaClient
 	siliconflow         *openAICompatibleClient
 	tinfoil             *openAICompatibleClient
 	nearAI              *nearAIClient
@@ -226,6 +228,12 @@ func (m *multiClient) InvokeStreaming(
 	// Chutes API edge and silently lose the E2E guarantee.
 	if provider == "chutes" && strings.TrimSpace(option.ProviderAPIKey) != "" {
 		return m.chutes.InvokeStreaming(ctx, req, body, out, options...)
+	}
+	// Phala direct models take only the verified path (phala.go). BYOK is not
+	// offered there; the send guard in byok.go refuses an unpinned request.
+	if provider == "phala" && option.ProviderAPIKey == "" && req != nil &&
+		phalaDirectModels[directModelID(provider, req.Model, option.UpstreamModel)] {
+		return m.phalaDirect.InvokeStreaming(ctx, req, body, out, options...)
 	}
 	if handled, err := invokeBYOKStreaming(ctx, req, body, out, option); handled {
 		return err

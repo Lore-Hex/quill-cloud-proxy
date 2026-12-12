@@ -47,7 +47,7 @@ diff -ru --exclude=PATCH.md \
 
 ## Blob signature verification for the custody list
 
-Three additions let the embedding sidecar verify a Sigstore signature over a
+Four additions let the embedding sidecar verify a Sigstore signature over a
 blob, the gateway's custody list, with this module's pinned sigstore-go. All
 are new files. No upstream file and no existing function was changed.
 
@@ -87,6 +87,9 @@ are new files. No upstream file and no existing function was changed.
    On any failure it returns `nil, nil, err`. `NewClient` puts no time limit on
    the fetch; with a deadline on `ctx` the fetch returns an error once the
    deadline has passed.
+
+4. `sigstore/attestation_identity.go` adds `VerifyInTotoAttestation` for the
+   Phala gateway release: `VerifyBlob`'s checks, for a DSSE bundle, with a SAN pattern.
 
 None of the additions changes `NewClient`, `VerifyBundle`,
 `VerifyAttestation`, the Tinfoil verification path, a trust root, or this

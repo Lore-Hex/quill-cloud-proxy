@@ -25,7 +25,9 @@ func TestConfidentialRoutesProviderFamilies(t *testing.T) {
 		got = append(got, provider)
 	}
 	sort.Strings(got)
-	want := []string{"chutes", "maple", "privatemode", "tinfoil"}
+	// phala: internal/llm/phala.go sends through the shared OpenAI-compatible
+	// wire builder after verifying the gateway, like privatemode.
+	want := []string{"chutes", "maple", "phala", "privatemode", "tinfoil"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("confidentialRoutes providers = %v, want %v", got, want)
 	}
