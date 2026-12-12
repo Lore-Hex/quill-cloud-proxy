@@ -207,7 +207,18 @@ def inventory(*, strict=True):
                     missing.append(parts[-1])
                     continue
                 vm, drain = instances[(parts[-3], parts[-1])]
-                member = Member(vm, region, row["version"]["instanceTemplate"], row["currentAction"], drain)
+                action = row["currentAction"]
+                version = row.get("version")
+                template = version.get("instanceTemplate") if isinstance(version, dict) else None
+                if action == "DELETING":
+                    # A group may stop reporting the version before the VM
+                    # disappears. Keep its identity and drain through deletion.
+                    # An empty template never identifies a keeper.
+                    settled = False
+                    template = template if isinstance(template, str) else ""
+                elif not isinstance(template, str) or not template:
+                    raise ValueError("missing instance template")
+                member = Member(vm, region, template, action, drain)
                 if member.key in members or member.key in found:
                     raise ValueError("duplicate VM")
                 found[member.key] = member
@@ -309,9 +320,10 @@ def cohort(fleet, regions, keep):
     it keeps. A forward action keeps only its incoming template (None until
     the target changes, when no VM is on it yet), so VMs an unfinished earlier
     update left on a third template are drained and checked too. A recovery
-    keeps its restored target."""
+    keeps its restored target. A VM already being deleted is never
+    considered safe to keep, even on that target."""
     return {k: m for k, m in fleet.members.items()
-            if m.region in regions and m.template != keep.get(m.region)}
+            if m.region in regions and (m.action == "DELETING" or m.template != keep.get(m.region))}
 
 
 def verdict(cohort_members, members, answers, replaced, drain_set):
