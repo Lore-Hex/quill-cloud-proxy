@@ -9,7 +9,10 @@ and expects exactly:
 * POST {url}/stop, body {"run": RUN, "reason": REASON}: stop new synthetic
   authorizations and grants for the run, including cached authorizations
   and grants already issued, while settlement, cancel and cleanup keep
-  working. Idempotent. Answer 200 {"run": RUN, "stopped": true}.
+  working. Idempotent. Answer 200 {"run": RUN, "stopped": true} only after
+  confirming admission closure at this run's stub and the end of every
+  prior dispatch permission. A pending or failed answer needs another
+  request. Only the control plane can confirm this across all boots.
 * POST {url}/orders/cancel, body {"run": RUN, "order_id": ID}: the owner
   operation that cancels one Pool order of the run. Answer 200
   {"run": RUN, "order_id": ID, "status": "cancelled" | "ended"}.
@@ -77,6 +80,15 @@ class _Service:
 class StubAdmin(_Service):
     def __init__(self, manifest: Manifest):
         super().__init__(manifest["stub_admin"])
+        self.run = manifest.run
+        self.digest = manifest.sha256
+
+    def halt(self, expire: str | None = None):
+        """Close admission permanently. Expiry also ends existing responses."""
+        scope = {"run": self.run, "manifest_sha256": self.digest, "expire": expire}
+        answer = self._call("POST", "/admin/halt", scope)
+        if answer != {**scope, "closed": True} or answer.get("closed") is not True:
+            raise AnswerError("missing stub closure confirmation")
 
     def status(self) -> dict:
         return self._call("GET", "/admin/status")
@@ -92,7 +104,8 @@ class StubAdmin(_Service):
                 after, size = int(response.headers["x-ledger-next"]), int(response.headers["x-ledger-size"])
             except (KeyError, ValueError):
                 raise AnswerError("ledger page without its offsets") from None
-            if after != offset + len(data) or after > size or (data and not data.endswith(b"\n")):
+            if after != offset + len(data) or after > size or (not data and after < size) \
+                    or (data and not data.endswith(b"\n")):
                 raise AnswerError("ledger page offsets disagree with its data")
             return data, after, size
 
@@ -117,7 +130,7 @@ class ControlPlane(_Service):
 
     def stop(self, reason: str) -> dict:
         answer = self._call("POST", "/stop", {"run": self.run, "reason": reason})
-        if answer != {"run": self.run, "stopped": True}:
+        if answer != {"run": self.run, "stopped": True} or answer.get("stopped") is not True:
             raise AnswerError("stop answered outside the contract")
         return answer
 
