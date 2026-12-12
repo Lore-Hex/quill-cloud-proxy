@@ -256,11 +256,14 @@ dropped at the earliest of the token's expiry, the list's expiry and the
 These six numbers are the contract: a refusal names its check by them, and
 the vectors (`sealing-document.json`) carry them, with a case for each
 rule that breaks only that rule and the seal window's minute at its
-boundary. The reference check (`tools/sealing_key_check.py`) numbers its
-checks 1 to 5 today: its 1 is the token (2 here), the answer's form has no
-number, it leaves the bundle to cosign, and its 5 records whether each
-epoch can seal, by `now < seal_not_after`, without the minute and without
-refusing, as a monitor needs. Its numbering is to follow this table.
+boundary.
+
+The reference check (`tools/sealing_key_check.py`) uses these numbers in
+its documentation and reports reason codes. Its CLI verifies the supplied
+custody list and bundle with cosign before querying instances. It checks
+the nonce before list freshness and parses the bound document afterward.
+For check 6 it reports `now < seal_not_after` for each advertised epoch.
+The monitor flags expired windows. The extra minute applies when sealing.
 
 The fetches of check 4 (the custody list from the trust hosts, and the key
 set for the token) take no CA certificates and no proxy from the
