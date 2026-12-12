@@ -3,7 +3,8 @@
 This is a design for work to build. It is not a run record or a capacity
 claim. It implements [stage 2b](sealed-batches-rollout.md#2b-shadow) and
 [Shadow](sealed-batches.md#shadow). Those documents own the shadow rules.
-The owner must accept the decisions below before a qualifying run.
+The stage 2b decisions below were made on 2026-12-12 under the owner's
+delegation. The owner can change each until its part is built.
 
 Run managed and Pool text batches against the real production store, using
 a stand-in provider. Run fresh boots of the exact digest that runs in
@@ -23,17 +24,16 @@ ships"](sealed-batches-rollout.md#2b-shadow)). So a later release in
 ship it; other releases need none. A test build cannot stand in for the
 digest.
 
-The recommended deployment is the production fleet, right after a release
-of the exact digest: that release replaces every instance inside the run
-and gives the run its fresh boots. It needs one addition to the production
-image, in that digest or an earlier one: a fixed stand-in provider adapter
-that only the authenticated test workspace can use (L3). It does not exist
-today. It ships normally. The harness then runs the released bytes
-unchanged. An older digest without it is blocked, not repairable by a
-launch setting; release an eligible one. A temporary instance group of the
-exact image is the documented alternative. It also needs separation of
-test batch scheduling from ordinary batch scheduling (L2), released before
-its eligible digest.
+Run through the production fleet right after a release of the exact
+digest that follows an earlier release in `shadow`. The new release
+replaces every instance inside the run and gives it fresh boots.
+The production image must include a fixed stand-in provider adapter that
+only the authenticated test workspace can use (L3). Ship it in that
+digest or an earlier release. The harness then runs the released bytes
+unchanged. An older digest without the adapter cannot qualify. Release
+an eligible one. A temporary group would also require separate scheduling
+for test batches (L2). The alternative below is documented in case the
+stop rehearsal cannot tie a job to one VM.
 
 ## Where it runs
 
@@ -47,26 +47,28 @@ separate project is useful for component tests but cannot host this run.
 
 | Choice | What it touches and can reach | Cost and cleanup |
 | --- | --- | --- |
-| Load through the production fleet, right after a release of the exact digest (recommended) | Production custody, epochs, holder marks, batch bucket, wrapping key, control plane, TLS resources and billing paths, plus shared serving connections, CPU, memory and worker slots. Test load can delay customer requests and jobs directly. Every serving boot can claim test jobs. Reused serving boots cannot supply fresh-boot load coverage, so the release's rollout replaces every one of them inside the run, before any test job is submitted. | No dedicated instances, but capacity headroom for the load and a hold on other planned releases remain. Any release, rollback, region drain or recovery, or group change that customers need still goes ahead at any time; it fails the run and ends the hold. Autoscalers stay in their steady scale-out-only mode. Stop the driver, finish test jobs, reconcile billing and restore approved capacity. Do not delete serving groups. The forced stop drains one serving VM first. |
+| Load through the production fleet, right after a release of the exact digest (selected) | Production custody, epochs, holder marks, batch bucket, wrapping key, control plane, TLS resources and billing paths, plus shared serving connections, CPU, memory and worker slots. Test load can delay customer requests and jobs directly. Every serving boot can claim test jobs. Reused serving boots cannot supply fresh-boot load coverage, so the release's rollout replaces every one of them inside the run, before any test job is submitted. | No dedicated instances, but capacity headroom for the load and a hold on other planned releases remain. Any release, rollback, region drain or recovery, or group change that customers need still goes ahead at any time. It fails the run and ends the hold. Autoscalers stay in their steady scale-out-only mode. Stop the driver, finish test jobs, reconcile billing and restore approved capacity. Do not delete serving groups. The forced stop drains one serving VM first. |
 | Temporary group, exact production image, production project, no serving backend membership (alternative) | Production custody, epochs, holder marks, batch bucket, wrapping key, control plane, TLS resources and billing paths. No customer ingress through the balancer. Without the scheduling boundary (L2), these workers can claim customer jobs and serving workers can claim test jobs. | Extra instances, stub, driver, network, store, key-service and control-plane work. Bound group size. Drain and close every boot, preserve epochs elsewhere, delete the group and its temporary resources. Keep evidence and retained objects. |
 
-**Owner decision L1, revised:** run the load through the production fleet,
-right after a release of the exact digest. Approve that release and the
-run window, the regions and each group's size at the start, the driver's
-network path and the spend ceiling. The earlier recommendation, a
-temporary group, mainly kept synthetic jobs out of production coverage
-and protected serving capacity. With no production window, the first
+**Owner decision L1.** On 2026-12-12 the production fleet was selected
+under the owner's delegation. Run right after a release of the exact
+digest that follows an earlier release in `shadow`. Obtain approval for
+the specific release and run window, the regions and each group's size
+at the start and the driver's network path. L7 sets the spend ceiling.
+The earlier recommendation of a temporary group aimed to keep
+synthetic jobs out of production coverage
+and protect serving capacity. With no production window, the first
 reason is gone. The driver's bounds and stop thresholds cover the
 second, and the owner accepts that the run shares the serving fleet with
-customer work. The temporary group stays the
-documented alternative, and the owner may still choose it.
+customer work. Revisit L1 and L2 only if rehearsal cannot bind the stop
+case's job to one VM.
 
 - **Fresh boots from the release.** The run opens on the UTC hour mark
   before the release begins replacing instances, with enough margin that
   lifecycle uncertainty places every new boot's start wholly inside the
   run. The rollout is the run's opening phase. Admission, including the
   TLS grants and the custody-list check, may finish before the mark. That
-  release should follow an earlier release in `shadow`, so the boots it
+  release must follow an earlier release in `shadow`, so the boots it
   replaces are already in `shadow`, and come well after the release that
   turned `shadow` on (the rollout plan, 2b).
 - **No test work until the fleet is fresh.** The driver submits nothing
@@ -141,7 +143,8 @@ documented alternative, and the owner may still choose it.
   interrupted and retried on other VMs, as when a release replaces a VM.
   The owner accepts this as an ordinary one-VM replacement.
 
-**What each choice still needs.**
+**Deployment requirements.** The temporary group is included only to
+document what a change to L1 and L2 would require.
 
 - *The production fleet:* an eligible release timed to the run, its digest
   carrying L3's adapter and the closed-exit lifecycle, after an earlier
@@ -151,17 +154,18 @@ documented alternative, and the owner may still choose it.
   rehearsed drain of one VM from the balancer and DNS before the forced
   stop, or of its region; a way to bind the stop case's job to one
   VM without sole worker eligibility ("Stop during a job, then recover");
-  the stub's ingress allowlist refreshed to the run's boots; and, from
-  L2's list, only the test-workspace classification, the run binding and
-  their stop tests, which move to L4. A repeat run needs fresh boots
-  again, so it waits for the next eligible release. It needs no group
-  template, direct ingress rules, cohort policy or teardown.
-- *A temporary group:* L2, released before the eligible digest; its
-  participating boots are those assigned synthetic batch work under L2.
-  Approval of its project, regions, machine type, fixed maximum size,
-  launch template, network access, run window and spend ceiling. The same
-  measured identity and launch policy as production, including disabled
-  workload log forwarding. No public DNS or serving backend registration.
+  the stub's ingress allowlist refreshed to the run's boots, plus the
+  test-workspace classification, run binding and stop tests in L4.
+  A repeat run waits for the next eligible release to get fresh boots.
+  It needs no group template, direct ingress rules, cohort policy or
+  teardown.
+- *A temporary group* would need the scheduling boundary below released
+  before the eligible digest. Only boots assigned synthetic work would
+  participate. Approve the project, regions, machine type, maximum size,
+  launch template, network access, run window and spend ceiling. Use the
+  same measured identity and launch policy as production, including
+  disabled workload log forwarding. Keep the group out of public DNS
+  and serving backends.
   The driver reaches instance addresses through a restricted network path,
   under the same TLS and attestation rules as above. Teardown under the
   custody gate. In return it reduces direct serving contention, gives
@@ -190,9 +194,9 @@ combines store scans with control-plane ready orders. There is no test
 workspace filter or instance-group boundary. A firewall on incoming traffic
 does not change this. Merely adding instances is not an isolated test.
 
-**Owner decision L2, revised:** build the permanent, narrow scheduling
-boundary below only for a temporary group. The recommended production-fleet
-run does not need it:
+**Owner decision L2.** On 2026-12-12 the owner's delegate decided against
+building a temporary group or a scheduling boundary. The production fleet
+can run without either for the following reasons.
 
 - *Fresh boots.* After the release, every boot that can claim a test job
   is a fresh boot of the exact digest, because the driver waits for the
@@ -211,19 +215,19 @@ run does not need it:
   design. The driver's bounds, stop thresholds, stand-in-only route and
   zero prices protect customers; a boundary would not.
 
-Three parts of the list below stay needed without it and move to L4: the
-authenticated test-workspace classification at key validation, accepted
-by every boot instead of only synthetic ones; the binding of the test key
-to one run with a hard expiry; and the stop tests that include cached
-authorization and already-issued grants. The stop case loses sole worker
-eligibility and binds its job to one VM by evidence instead. If rehearsal
+L4 still requires every boot to accept the authenticated test-workspace
+classification returned at key validation. Bind the test key to one run
+with a hard expiry. Include cached authorization and already-issued
+grants in the stop tests. The stop case needs evidence that ties its
+job to one VM, since every boot can claim it. If rehearsal
 shows that this evidence cannot attribute the job, the production fleet
 cannot run the stop case. It then needs a temporary group with this
 boundary, or another reviewed selection mechanism; either must be
 released before a run can use it, and the owner decides L1 and L2 again.
 
-With a temporary group, approve a permanent, narrow scheduling boundary in
-the gateway and control plane before an eligible digest is released:
+A temporary group would require approval and release of the following
+scheduling boundary in the gateway and control plane before the eligible
+digest.
 
 - Keep the real bucket and store implementation. Add two fixed batch
   namespaces: the existing namespace and a synthetic namespace outside
@@ -256,12 +260,15 @@ the gateway and control plane before an eligible digest is released:
   must respect the namespace too.
 - Test cross-namespace create, get, scan, ready order, recovery and cleanup
   refusals, including stale assignments and wrong-workspace keys. Exercise
-  both namespaces with the same format vectors and worker tests. Roll this
-  out everywhere before submitting synthetic jobs.
+  both namespaces with the same format vectors and worker tests. Include
+  unit and store acceptance tests, boot assignment and physical-name
+  binding tests. Verify serving workers cannot consume the synthetic
+  namespace. Roll this out everywhere before submitting synthetic jobs.
 
 This is scheduling separation, not a new storage permission boundary.
 The image and its production identity still have broad batch-bucket access
-and hold production epochs. The owner accepts that authority under L2.
+and hold production epochs. Choosing that alternative would require
+accepting this authority.
 In either deployment, the driver and stub receive no customer data. Their
 credentials grant no ordinary batch reads. The helper described below can
 access only named synthetic records. A test prefix still exercises the
@@ -287,9 +294,10 @@ credential. [providers.go](../../enclave-go/internal/directproviders/providers.g
 defines their endpoints. Pool also requires `CanDispatchPrepaid` to accept
 an open grant's provider.
 
-**Owner decision L3:** reserve one owner-controlled DNS name and provider
-slug. Ship its fixed HTTPS endpoint, adapter, credential bootstrap and
-dispatch tests in the production gateway. Add no runtime endpoint override.
+**Owner decision L3.** Accepted on 2026-12-12 under the owner's delegation.
+Reserve one owner-controlled DNS name and one provider slug. Fix both in
+the gateway source with the adapter. Ship the HTTPS endpoint, credential
+bootstrap and dispatch tests with it. Add no runtime endpoint override.
 The image must refuse this provider outside authenticated synthetic batch
 work, including ordinary direct requests, fallback and grants. Synthetic
 batch work is a job created under a key that key validation classifies as
@@ -332,9 +340,10 @@ each request's real client address as the stub's own frontend reports it,
 never a header the caller can set. It distinguishes retries from new
 work. The stub never forwards a request.
 
-**Owner decision L4:** create the test workspace and key, the restricted
-model route and Pool allocation rules in the control plane repository.
-This document does not implement that repository's changes. Required work:
+**Owner decision L4.** Accepted on 2026-12-12 under the owner's delegation.
+The owner creates the test workspace and its key. The control plane must
+implement the restricted model route, Pool allocation rules and all the
+following controls.
 
 - Authorize only the owner-created test workspace, with server-side expiry,
   request and outstanding-work caps. Hide the model from customer catalogs,
@@ -360,8 +369,7 @@ This document does not implement that repository's changes. Required work:
   validation, which every boot accepts in the production fleet. Bind the
   test key to one run with a hard expiry, so that a later run cannot
   execute an earlier run's leftover jobs; after expiry their items are
-  refused, never sent to a real provider. With a temporary group, also
-  implement the boot/namespace contract under L2. Add per-run quota
+  refused, never sent to a real provider. Add per-run quota
   enforcement, stopping new authorizations and grants, and continued
   settlement/cancel access during cleanup. Include cached authorization
   and already-issued grants in the stop tests; stopping new creates alone
@@ -372,13 +380,14 @@ This document does not implement that repository's changes. Required work:
 Infrastructure still costs money. Zero billing here means no workspace,
 customer or provider-account inference charge. L1 funds the cloud costs.
 
-Provider-native batches are excluded from the first qualifying harness.
-Record their job and request counts as zero, with that reason. Their
-submission allowlist and real service URLs are compiled in
+**Owner decision L5.** Accepted on 2026-12-12 under the owner's delegation.
+The first qualifying harness covers managed and Pool jobs. Exclude
+provider-native batches and record that exclusion alongside their zero
+job and request counts. Their submission allowlist and real service URLs
+are compiled in
 [batch_native_config.go](../../enclave-go/cmd/enclave/batch_native_config.go).
 A synthetic model is ineligible for native submission at the control plane
-and gateway. Assert that no native files or jobs are made. **Owner decision
-L5:** accept managed and Pool coverage with native excluded. Adding native
+and gateway. Assert that no native files or jobs are made. Adding native
 coverage later needs a reviewed fixed adapter for the stub's file upload,
 submit, poll, results, cancel and delete protocol, released to production
 first. It cannot use the real native providers for this test.
@@ -403,12 +412,13 @@ hypothetical 6,000-item target with equal managed and Pool shares and
 arithmetic, not measured capacity. At 100,000 items per minute, that job
 size requires 1,000 creates per minute in total.
 
-**Owner decision L6:** approve `R`, kind mix, job-size distribution, request
-and response byte sizes, token caps, latency profiles, Pool lifetime and
-deadline policy, polling frequency, error allowance, completion deadline,
-latency limits and maximum backlog. The manifest is immutable once the run
-starts. Use 100-item jobs as an initial sizing case; separately test small
-jobs and larger jobs up to the approved size. [validate.go](../../enclave-go/internal/batch/validate.go)
+**Owner decision L6.** Approved on 2026-12-12 under the owner's delegation.
+Keep all figures in the private run manifest and freeze it before the run.
+It sets `R`, kind mix, job-size distribution, request and response byte
+sizes, token caps, latency profiles, Pool lifetime and deadline policy,
+polling frequency, error allowance, completion deadline, latency limits
+and maximum backlog. Separately test small and larger jobs up to the
+approved size. [validate.go](../../enclave-go/internal/batch/validate.go)
 limits a batch to 50,000 requests and requires `endpoint` and `model` before
 `requests`; Pool also requires its block before `requests`. A smaller limit
 comes first: [main.go](../../enclave-go/cmd/enclave/main.go) sets
@@ -421,10 +431,10 @@ Keep an append-only schedule and accepted-job ledger. Record refused and
 ambiguous creates separately. A timed-out create may have made a job:
 today `Create` generates a random ID and offers no create idempotency
 contract. Do not resubmit it silently. Charge it against the outstanding
-budget, and reconcile it only from the test workspace's own records: the
-stub ledger's markers, the control plane's receipts and, with L2, the
-synthetic namespace. Never read customer records to find it. Fail complete
-accounting if it cannot be resolved. Deterministic synthetic item markers
+budget. Reconcile it only from the test workspace's own records, using
+the stub ledger's markers and the control plane's receipts. Never read
+customer records to find it. Fail complete accounting if it cannot be
+resolved. Deterministic synthetic item markers
 let the driver reconcile the stub ledger with returned results. Restarting
 the driver resumes polling and accounting; it does not replay creates.
 
@@ -454,11 +464,12 @@ provider response, item completion and job completion, with the sampling
 method and clock uncertainty. Track retries, duplicates, HTTP errors,
 expired jobs, incomplete result streams and unresolved work separately.
 
-**Owner decision L7:** approve hard maxima for elapsed time, accepted items,
-outstanding jobs and bytes, the harness's own instances (driver, stub
-and, with a temporary group, the group) and cloud spend, and a stop
-threshold for store operations. The serving fleet's size is not the harness's to cap:
-in the production fleet its autoscaler stays as L1 says, and the cost of
+**Owner decision L7.** Approved on 2026-12-12 under the owner's delegation.
+The private run manifest sets hard maxima for elapsed time, accepted
+items, outstanding jobs and bytes, the harness's own instances and cloud
+spend. Both the driver and the independent controller enforce every
+maximum, including the spend ceiling, and the stop threshold for store
+operations. The serving fleet's autoscaler stays as L1 says, and the cost of
 what it adds counts toward the spend ceiling. Accepted work keeps checkpointing,
 renewing, retrying and recovering after new submissions stop, and idle
 workers keep scanning, so store operations are not capped by the driver or
@@ -486,8 +497,8 @@ closure, and stops VMs only after the custody gate permits it. In the
 production fleet the boots keep serving, and their samples after the end
 close the run. Retain unfinished records for scoped reconciliation without
 allowing another run to execute them. Budget later reconciliation and
-retained storage in advance. L7 must also fund a custody reserve and name
-the owner escalation if the gate refuses a temporary group's teardown.
+retained storage in advance. A temporary group would also need a custody
+reserve and a named owner to act if the gate refused its teardown.
 Keep the necessary holders running with batch work closed while that
 incident is resolved. The driver and provider work still stop on time;
 total cloud cost cannot have an unconditional hard bound while epoch
@@ -576,26 +587,24 @@ identity, later lease generations, result reconciliation and dated
 recovery witness. If the binding or unfinished state was lost, repeat the
 case within budget.
 
-The required closed-exit lifecycle work is not present in today's
-[main.go](../../enclave-go/cmd/enclave/main.go) and batch `Start` contract.
-Build it as part of “What shadow reports” before releasing the digest.
-Prove cancellation can leave stored work unfinished while joining every
-local observation. Do not assume a cloud stop waits long enough.
+[main.go](../../enclave-go/cmd/enclave/main.go) waits for shadow closure
+on orderly exit. Prove in rehearsal that cancellation can leave stored
+work unfinished while joining every local observation. Do not assume a
+cloud stop waits long enough.
 
-**Owner decision C3:** accept the closed mid-job stop for the qualifying
-run if “stopped” was intended to require abrupt loss. Keep a separate
-abrupt-loss rehearsal: stop without closure, show later job recovery, and
-require the collector to refuse the missing tail. That rehearsal cannot
+**Owner decision C3.** Accepted on 2026-12-12 under the owner's delegation.
+Use the orderly mid-job stop with signed `closed` facts for qualification.
+In a separate abrupt-loss rehearsal, stop without closure, show recovery
+and require the collector to refuse the missing tail. That rehearsal cannot
 pass or donate coverage. Run it outside any qualifying run: inside one,
 its missing tail is a gap that fails the run. Run it on a VM outside the
 serving backend and DNS: one temporary VM of the exact image that DNS
 never publishes (it does not carry the `quill-enclave` tag the reconciler
 looks for), or a production VM after the same drain as the forced stop,
-with the possession gate passed in either case. Without L2 that VM's batch workers can hold customer
-jobs, which the loss interrupts more abruptly than the forced stop; they
-are recovered after their leases expire. C3 cannot excuse a missing tail
-in the qualifying run. If the owner declines this distinction, the
-existing fact design cannot establish a passing abrupt-stop run.
+with the possession gate passed in either case. Since the workers share
+a batch prefix, they can hold customer jobs. Abrupt loss interrupts
+those jobs until the lease expires and another worker recovers them.
+C3 cannot excuse a missing tail in the qualifying run.
 
 ### Rewrite under contention
 
@@ -603,9 +612,8 @@ existing fact design cannot establish a passing abrupt-stop run.
    durable checkpoint. An external helper reads that job's active object
    and generation. Its allowlist contains only the synthetic job created
    for this case. It never receives ordinary-bucket enumeration rights.
-   Without L2's synthetic prefix the job's objects sit beside customer
-   objects, so grant the helper access by their exact names, once the job
-   exists.
+   Test objects sit beside customer objects in the shared prefix. Grant
+   the helper access by exact name once the test job exists.
 2. The helper writes the exact same bytes to the same name with
    `ifGenerationMatch` set to the generation just read. No record fields,
    leases, side fields or MACs are changed. Release responses so the worker
@@ -622,9 +630,10 @@ existing fact design cannot establish a passing abrupt-stop run.
    A claim race alone or a helper-only write is insufficient. Pair the
    generation trace with checkpoint/count changes showing worker progress.
 
-**Owner decision L8:** approve this narrowly scoped helper and its temporary
-read/conditional-write permission. Store receipts retain names, generations,
-byte hashes, times and status in the restricted archive, not job bodies.
+**Owner decision L8.** Accepted on 2026-12-12 under the owner's delegation.
+Use this narrowly scoped helper with temporary read and conditional-write
+permission. Retain names, generations, byte hashes, times and status in
+the restricted archive. Omit job bodies.
 Prove in rehearsal that restricted cloud storage access evidence plus helper
 receipts can attribute the required conflict. If the available evidence
 cannot do that, this procedure is blocked pending a reviewed observation
@@ -667,8 +676,8 @@ The final shadow wiring and reporting add work that must be measured.
 | --- | --- |
 | `service.go`: default concurrency 8, job workers 2; production `main.go` leaves both at defaults. Pool has its own two-job worker pool using the same job-worker setting. Each active grant or spot run uses up to 8 item workers. | Up to 16 managed item executions and separately up to 16 Pool item executions per instance under these paths; not one global limit of 16. Measure occupancy, CPU, memory and waiting for checkpoints. Both pools compete for the same resources. |
 | Managed `runAvailable` lists up to 1,000 active entries per page, checks leases and waits for that page's work before the next pass. Default poll is 5 seconds; job leases are 2 minutes with renewal every third of the lease. | Many instances scan the same namespace and compete for claims. Measure scan calls, unsuccessful claims, queue age and page delay as instance and job counts grow. Adding instances can increase store work faster than useful progress. |
-| Managed `storeItemCheckpoint` and `storeItemStateCheckpoint` in [native_service.go](../../enclave-go/internal/batch/native_service.go), then `process` in `service.go`: two create-only artifact writes and one serialized active-record rewrite per completed item. | Baseline about 3 writes per item, before create, manifests, reads, claim/renewal, shadow work, retries and finishing. Each active object is a serialized hot spot. Measure write latency and throttling; eight provider workers do not give eight concurrent progress writes. |
-| Cloud Storage documents a limit of one write per second to the same object name; faster writes can get throttling answers (HTTP 429). Managed `process` rewrites the active record after every completed item, one at a time and unpaced. `gcs.go` does not retry a throttling answer, so a throttled rewrite ends the pass with an error. The same worker can claim the job again on a later scan before its lease expires; another worker waits for expiry. Claims, the first rewrite of a pass, restored counts, heartbeats and finishing write the same object. Pool already spaces its progress writes `auctionJobWriteGap` (one second) apart and combines completions. | One managed job can complete about 60 items a minute before its rewrites risk throttling, whatever its worker count. With two job workers, that is about 120 managed items a minute per instance from this bound alone. Measure throttling answers, failed passes, reclaims by the same worker and takeovers after expiry, per job at each step. |
+| Managed `storeItemCheckpoint` and `storeItemStateCheckpoint` in [native_service.go](../../enclave-go/internal/batch/native_service.go), then `process` in `service.go` | Each completed item has create-only artifacts for its result and state. The lease combines ready completions in a serialized active-record rewrite. Measure group size, write latency and throttling. |
+| Cloud Storage can throttle frequent writes to the same object (HTTP 429). Claims, progress updates, restored counts, heartbeats and finishing write the same active record. `jobLease.writeManaged` spaces writes and retries explicit throttling answers. | Measure throttling answers, failed passes, reclaims by the same worker and takeovers after expiry, per job at each step. |
 | Pool `storeAuctionItemCheckpoint` writes a result and a state per attempt kept on disk. `auctionJobLease.pace` sets a one-second gap between progress writes and combines ready completions. Spot `stillOwned` lists the active name before each dispatch. | About 2 artifact writes per checkpointed attempt, plus grouped progress and grant writes. Spot adds roughly one ownership list per attempt. Discarded or repeated runs cost operations too. Measure group size, progress wait, renewals, kept versus discarded work, and actual operations per useful result. |
 | Pool defaults in `auction_service.go`: live ready poll 15 seconds, quiet poll and store scan 60 seconds; grant lease 600 seconds, renewal 200 seconds. `auction_worker.go` bounds ready retrieval at 500 and claim batches at 100. | Measure ready/claim pagination, time to first grant, grant size, renewals, settlement and order completion. These settings are not request-per-minute guarantees. |
 | `service.go` create/get call key validation; [client.go](../../enclave-go/internal/trustedrouter/client.go) `ValidateKeyInfo` calls `/internal/gateway/validate`. Managed items run through ordinary authorize/settle/refund handling via `batch_executor.go`. | Creates and status polling add control-plane calls. Synchronous managed success normally requires authorize and settle per item; async settlement, caches, retries and refunds alter wire counts. Measure actual endpoint calls, queueing and outbox drain for the selected production mode. |
@@ -685,24 +694,15 @@ slot time, 100,000 requests per minute needs at least 1,667 slots, about
 slots. These are lower-bound arithmetic, not a recommendation to provision
 that fleet.
 
-Compare that with the per-object write limit. Per instance, the slots
-give about `960 / L` managed items a minute and the write limit about 120,
-so the write limit binds first when items hold their slots for less than
-about eight seconds. Then holding `R` managed items a minute needs at least
-`R / 60` managed jobs in progress at once, and `ceil(R / 120)` instances.
-At 100,000 with one-second items that is about 1,667 jobs and 834
-instances, eight times the slot estimate; at a few thousand a minute it is
-already tens of instances. With slower items the slot estimate is the
-larger. Both are estimates before the other writes of the record, overhead
-and headroom. Pool's paced writes do not have this bound in the same form;
-measure Pool separately.
+The per-object write limit still matters. Before piece 3a each completed
+item needed a separate rewrite. Today the number of rewrites depends on
+how many completions are ready together. Measure that distribution and
+the other writes of the record before sizing the fleet. Measure Pool
+separately.
 
-At 100,000 successful managed items per minute, the baseline three writes
-alone imply about 300,000 writes per minute, or 5,000 per second, before
-all other operations. An hour creates at least six million logical items
-and twelve million item artifacts at two per item. A synchronous two-call
-managed billing path would add about 200,000 control-plane calls per minute
-before creates, reads and retries. Estimate bytes and retention cost from
+Estimate the cost of result and state artifacts separately from the
+combined progress writes. Include the synchronous billing calls as well
+as creates, reads and retries. Estimate bytes and retention cost from
 the declared object sizes, then measure the actual multipliers. Pool has
 different multipliers; do not reuse the managed estimate for it.
 
@@ -718,12 +718,11 @@ design and review batching, scheduling or concurrency changes, release
 them, and test the new production digest. Never tune a special test image
 and attribute its result to production.
 
-The managed progress bound above is known from the source, so its change
-need not wait for a measurement: pace managed progress rewrites to at most
-one a second per job, combining completions as Pool does, and retry a
-throttling answer with backoff instead of ending the pass. Item results and
-states are already durable in their own create-only objects, so a combined
-rewrite loses no result. Healthy pacing adds at most one second before a
+Managed progress rewrites are paced to at most one a second per job.
+As in Pool, the worker combines completions. It retries an explicit
+throttling answer with backoff. Item results and states are already
+durable in their own create-only objects, so a combined rewrite loses
+no result. Healthy pacing adds at most one second before a
 write is attempted; the counts a reader sees can lag longer, by the store's
 latency, retries and recovery. A pass that ends after results are durable
 but before the combined rewrite leaves the counts stale until recovery
@@ -734,8 +733,9 @@ requests, which can meet the same limit in production.
 
 ## Record, decision and cleanup
 
-**Owner decision L9:** use the restricted collector archive specified by
-“What shadow reports”, separate from both the batch and reporting buckets.
+**Owner decision L9.** Accepted on 2026-12-12 under the owner's delegation.
+Use the restricted collector archive specified by “What shadow reports”,
+separate from both the batch and reporting buckets.
 Lock retention for at least 45 days and keep owner-managed holds through
 the `held` decision if later. Restrict reads to collector, release and
 review roles. The harness appends under unique run names; it cannot replace
@@ -748,11 +748,10 @@ signed index. It contains:
 - Exact image digest, release commit, proof it runs in production in
   shadow (in the production fleet, the release that started the run's
   boots), unchanged launch/image checks, harness and stub versions, seeds,
-  approved manifest and owner decisions C1/C2/P1/C3 and L1–L9.
+  approved private manifest and decisions C1, C2, C3, P1 and L1–L9.
 - UTC run and phase boundaries, target value and `requests/minute` unit,
   duration held, job sizes, payload/response sizes, latency/error profiles,
-  instance inventory and, with L2, boot assignments. Keep numerical targets
-  private.
+  instance inventory. Keep numerical targets private.
 - Job and logical-request totals by managed, Pool and native, including
   scheduled, accepted, refused, ambiguous, completed, failed, expired and
   unresolved work. Keep attempts and forced-case totals separate. Include
@@ -772,9 +771,10 @@ signed index. It contains:
 - Cleanup receipts, residual objects and their expiry, final control-plane
   state, retained-resource cost and the signed pass/fail decision.
 
-The decision tool first requires accepted C1/C2/P1, C3 if applicable, and
-the reviewed reporting and lifecycle prerequisites. Missing boot inventory,
-clock evidence, closure or delivery completeness fails the entire run.
+The decision tool first requires the recorded decisions C1, C2, C3, P1
+and L1–L9 and the reviewed reporting and lifecycle prerequisites. Missing
+boot inventory, clock evidence, closure or delivery completeness fails
+the entire run.
 In the production fleet it takes the participating boots from the
 lifecycle ledger: every gateway boot in the production project alive at
 any time from the driver's first create request to the run's end. It
@@ -809,21 +809,14 @@ control-plane operation, reconcile grants, refunds and outbox work, and
 check no future dispatch remains. The current batch API has no general
 DELETE or cancel route; do not invent one in the driver. Keep the test key
 and stub usable for reconciliation, then revoke them and disable the
-synthetic route and, with L2, new assignments. With a temporary group,
-stop the group from recreating VMs before its final removal, so it cannot
-create an unrecorded boot, close workers and preserve epochs using the gate, then
-delete the group, template, addresses and firewall rules. In the
-production fleet, restore the approved capacity and end the hold on other
-releases once the run's closing samples are in. In both, remove helper
-grants and driver/stub compute.
+synthetic route. Restore the approved capacity and end the hold on other
+releases once the run's closing samples are in. Remove helper grants and
+driver/stub compute.
 
-With L2, use a scoped janitor only after all workers and orders are
-settled. It deletes objects on the manifest's synthetic allowlist, in the
-synthetic namespace, with generation conditions, respecting bucket
-retention and holds. Without L2, run no janitor: test objects sit in the
-prefixes customer jobs share, and finding all of a job's objects would
-take a list right over customer objects. The bucket lifecycle removes
-them; record the jobs from the accepted-job ledger, their expiry and their
+Under L2, run no janitor. Test objects share prefixes with customer
+jobs. Finding all of a job's objects would require listing rights over
+customer objects. The bucket lifecycle removes the test objects. Record
+the jobs from the accepted-job ledger, their expiry and their
 storage cost. Failed and ambiguous creates need reconciliation too. Record
 anything that must wait for the bucket lifecycle and its cost. Do not
 lower the shared bucket's retention or delete custody, holder, reporting
@@ -833,17 +826,26 @@ Verify the serving fleet, shared custody inventory and control-plane
 health after cleanup. Stop funding new work even if evidence is incomplete;
 preserve the failed record and unresolved cleanup list.
 
+If L1 and L2 change to use a temporary group, keep a record of its boot
+assignments and approved cohort. Use a reviewed template, real-store
+grants and restricted direct ingress. Disable new assignments at cleanup.
+Stop the group from recreating VMs, close workers and preserve epochs
+using the gate, then delete the group, template, addresses and firewall
+rules. Only in the separate synthetic namespace, after all workers and
+orders settle, use a scoped janitor on the manifest's allowlist. Require
+generation conditions and respect bucket retention and holds.
+
 ## Pieces to build and review, in order
 
 | Piece and repository | Reviewable result and prerequisite |
 | --- | --- |
-| 1. Owner plan; gateway design and infrastructure configuration | Accept C1/C2/P1 and C3 as needed; L1–L9. Pin budgets, thresholds, scope, retention, the run's release and each group's starting size, and with a temporary group its cohort identity. Validate lifecycle delivery and restart coverage. No run starts on an unproved source. |
-| 2. Control-plane contract; owner's control plane repository | Test workspace/key and its authenticated classification, run binding and expiry, restricted stand-in model and Pool matching, all-zero billing, quotas, stop/reconcile operations and audit receipts; with a temporary group, also attested boot assignment and namespace enforcement (L2). Contract tests prove refusals for ordinary work and, with L2, for stale or wrong assignments. |
-| 3. Image prerequisites; gateway repository | Fixed provider spec and bootstrap credential, dispatch guards that refuse the stand-in outside the authenticated test workspace, and the shadow checks/reporting/closed lifecycle already required by stage 2b; with a temporary group, also shared namespace selection in batch paths and physical-name binding tests (L2). Unit and store acceptance tests cover races, recovery and shutdown, and both namespaces with L2. No load-only image flag. |
+| 1. Owner plan, gateway design and infrastructure configuration | Record the decisions made on 2026-12-12 under the owner's delegation (C1, C2, C3, P1 and L1–L9). Pin budgets, thresholds, scope, retention, the run's release and each group's starting size. Validate lifecycle delivery and restart coverage. No run starts on an unproved source. |
+| 2. Control-plane contract in the owner's repository | Test workspace and key, authenticated classification, run binding and expiry, restricted stand-in model and Pool matching, all-zero billing, quotas, stop and reconcile operations and audit receipts. Contract tests prove refusals for ordinary work, stale runs and wrong workspaces. |
+| 3. Image prerequisites in the gateway repository | Fixed provider spec and bootstrap credential, dispatch guards that refuse the stand-in outside the authenticated test workspace, and the shadow checks, reporting and closed lifecycle required by stage 2b. Unit and store acceptance tests cover races, recovery and shutdown. No load-only image flag. |
 | 3a. Paced managed progress; gateway repository | Every write of a managed job's record by its lease at least one second after the previous one, combining completions; throttling answers retried with a bounded, cancellation-aware backoff under the same generation condition. Tests: a job with many fast items keeps one rewrite a second and its final counts are exact; a throttled rewrite does not end the pass; a pass that ends after results are durable but before the combined rewrite recovers exact counts. Ships before capacity steps above the per-object bound, in an eligible digest. |
 | 4. Stub and driver; gateway `tools/batch-load/` | Versioned configuration schema, seeded fixtures, stub barriers/errors, a stub ledger with each request's real client address, paced driver, durable accounting, streamed result verifier, bounded helper, independent stop controller and cleanup. Local contract tests cover accounting after timeout/restart and refusal when limits are reached. |
-| 5. Infrastructure; owner's gateway deployment configuration and cloud resources | Stub DNS/TLS/credential and an ingress allowlist that follows the run's boots, driver identity and secret access, the driver's path to one chosen instance, a drain of one VM from the balancer and DNS (or the choice of a region drain instead), collector/archive grants and scoped helper; with a temporary group, also its template, real-store grants and restricted direct ingress. Demonstrate stand-in-only routing, zero billing, clock/lifecycle evidence, storage conflict attribution and the stop case's binding to one VM at small scale. Rehearsal evidence is not qualifying coverage. |
-| 6. Release; gateway pipeline plus owner's control-plane deployment | Deploy compatible control-plane support and image prerequisites. The exact eligible digest must run in production in shadow. In the production fleet its release opens the run and follows an earlier release in shadow; hold other planned releases until the run's closing samples are in. Any release, rollback, region drain or recovery, or group change that customers need still goes ahead at any time; it fails the run and ends the hold. Autoscalers stay in their steady scale-out-only mode. With a temporary group, verify serving workers cannot consume the synthetic namespace. Keep the digest admitted to custody for its load run. Do not substitute a rebuild. |
+| 5. Infrastructure in the owner's gateway deployment configuration and cloud resources | Stub DNS, TLS, credential and an ingress allowlist that follows the run's boots, driver identity and secret access, the driver's path to one chosen instance, a drain of one VM from the balancer and DNS (or a region drain instead), collector and archive grants and scoped helper. Demonstrate stand-in-only routing, zero billing, clock and lifecycle evidence, storage conflict attribution and the stop case's binding to one VM at small scale. Rehearsal evidence cannot supply qualifying coverage. |
+| 6. Release through the gateway pipeline and the owner's control-plane deployment | Deploy compatible control-plane support and image prerequisites. The exact eligible digest must run in production in shadow. Its release opens the run and follows an earlier release in shadow. Hold other planned releases until the run's closing samples are in. Any release, rollback, region drain or recovery, or group change that customers need still goes ahead at any time. It fails the run and ends the hold. Autoscalers stay in their steady scale-out-only mode. Keep the digest admitted to custody for its load run. Do not substitute a rebuild. |
 | 7. Run and offline decision; gateway harness and shadow collector | Fresh boots inside the run, rate plateau, forced cases, closure, cleanup, signed record and the twelve-cell matrix. One passing run ends stage 2b. |
 
 The main unresolved implementation risks are delivery of complete lifecycle
