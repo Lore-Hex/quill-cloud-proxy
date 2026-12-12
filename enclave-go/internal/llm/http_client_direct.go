@@ -11,6 +11,8 @@ package llm
 
 import "net/http"
 
+const confAIDirect = true
+
 func defaultHTTPClient() *http.Client {
 	return pooledHTTPClient(defaultStreamingHTTPTimeout)
 }

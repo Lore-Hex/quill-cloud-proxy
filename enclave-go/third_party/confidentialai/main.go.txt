@@ -1,0 +1,63 @@
+// The measured verifier takes no input from the inference request. Only a
+// complete, policy-qualified result is written to the parent.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/confidential-dot-ai/TEErminator/internal/config"
+	"github.com/confidential-dot-ai/TEErminator/internal/verifier"
+)
+
+// P-256 public key, independently supplied DER SHA-256
+// 6e554b55f7d4b46b6a29bd214b962b0b9ae92f1769633f7b5cc276c09cfc1a99.
+const operator = `-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPfLw9juSlCH7ZbVhM/FMO0lu8M61
+fnqVsQauBMDEPNIwA73mltsT8PODpMr6tgE0JfoSbICgJLhUx4UDcS8PNA==
+-----END PUBLIC KEY-----`
+
+func main() {
+	log.SetOutput(io.Discard)
+	self, err := os.Executable()
+	if err != nil {
+		os.Exit(1)
+	}
+	path := self + ".ta.json"
+	ta, err := os.ReadFile(path)
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(ta)) != "0e902608707fe4198c1fee8f96c579d7cf8dc2b512e22259a173bc7a5b31de39" {
+		os.Exit(2)
+	}
+	client := &http.Client{
+		Timeout:       25 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS13},
+		},
+	}
+	attester, err := verifier.NewEndpointAttester("https://api.confidential.ai", client, config.Remote{
+		Mode: config.AttestEndpoint, TAImages: path, OperatorKeys: []string{operator},
+		TDXTCBStatus: []string{"UpToDate"}, WorkloadName: "c8s-router-db52780d94b5",
+	}, nil, nil)
+	if err != nil {
+		os.Exit(3)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	proof, err := attester.TRProof(ctx)
+	if err != nil {
+		os.Exit(4)
+	}
+	if json.NewEncoder(os.Stdout).Encode(proof) != nil {
+		os.Exit(5)
+	}
+}

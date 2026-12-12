@@ -177,6 +177,14 @@ func TestMultiClientDispatchesPrepaidOpenAICompatibleProviders(t *testing.T) {
 					UsageType:     "Credits",
 				},
 			)
+			if tt.provider == "confidential-ai" && confAIDirect {
+				// Neither the retired model nor this ordinary HTTP fixture is
+				// eligible. The current model has its own TLS dispatch test.
+				if err != errConfAI || captured != nil || out.Len() != 0 {
+					t.Fatalf("retired Confidential.ai route reached ordinary client: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("InvokeStreaming: %v", err)
 			}

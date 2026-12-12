@@ -1,0 +1,96 @@
+package verifier
+
+import (
+	"encoding/hex"
+	"strings"
+	"testing"
+	"time"
+)
+
+const example = `{
+  "schema": "c8s.routes/v1",
+  "revision": 1797017328,
+  "notBefore": "2026-12-11T19:28:48Z",
+  "maxAgeSeconds": 86400,
+  "hosts": {
+    "api.confidential.ai": {
+      "routes": [
+        {
+          "path": "/",
+          "match": "prefix",
+          "backend": {
+            "address": "c8s-gateway-b.confidential-inference-production.svc.cluster.local:9443",
+            "workload": "gateway-b"
+          }
+        }
+      ]
+    },
+    "c7360ed7-6a99-4ed4-ac74-901f79b287cc.stg.api.confidential.ai": {
+      "routes": [
+        {
+          "path": "/",
+          "match": "prefix",
+          "backend": {
+            "address": "c8s-gateway-b.confidential-inference-production.svc.cluster.local:9443",
+            "workload": "gateway-b"
+          }
+        }
+      ]
+    }
+  }
+}
+`
+
+func TestTRPolicy(t *testing.T) {
+	now := time.Unix(firstRevision+1, 0)
+	digest, _ := hex.DecodeString(currentPolicy)
+	v := SessionVerdict{
+		TrustMode: TrustSpecificCluster, TDXTCBStatus: "UpToDate",
+		Stamp: &MatchedWorkload{AllowlistDigest: digest}, WorkloadName: "c8s-router-db52780d94b5",
+		LeafSHA256: [32]byte{1}, LeafNotAfter: now.Add(2 * 24 * time.Hour),
+		PolicyCheck: PolicyPinned, MeasuredPolicies: history, RouteCheck: RoutePinned, RouteDigest: firstRoute,
+	}
+	check := func(v SessionVerdict, mesh, nodes, route string, at time.Time, want bool) {
+		t.Helper()
+		_, err := trSession(&v, mesh, nodes, []byte(route), at)
+		if (err == nil) != want {
+			t.Fatalf("accepted: %v, want %v", err == nil, want)
+		}
+	}
+	check(v, meshHash, nodesHash, example, now, true)
+	check(v, "other", nodesHash, example, now, false)
+	check(v, meshHash, "other", example, now, false)
+	check(v, meshHash, nodesHash, example, now.Add(-time.Minute), false)
+	check(v, meshHash, nodesHash, example, now.Add(24*time.Hour), false)
+	for _, modify := range []func(*SessionVerdict){
+		func(v *SessionVerdict) { v.Partial = true },
+		func(v *SessionVerdict) { v.Warning = "MRTD only" },
+		func(v *SessionVerdict) { v.TDXTCBStatus = "OutOfDate" },
+		func(v *SessionVerdict) { v.TrustMode = TrustDeploymentClass },
+		func(v *SessionVerdict) { v.Stamp = nil },
+		func(v *SessionVerdict) { v.Stamp = &MatchedWorkload{} },
+		func(v *SessionVerdict) { v.WorkloadName = "other" },
+		func(v *SessionVerdict) { v.LeafSHA256 = [32]byte{} },
+		func(v *SessionVerdict) { v.LeafNotAfter = now },
+		func(v *SessionVerdict) { v.MeasuredPolicies = history[1:] },
+		func(v *SessionVerdict) { v.PolicyCheck = "" },
+		func(v *SessionVerdict) { v.RouteDigest = "" },
+		func(v *SessionVerdict) { v.RouteCheck = RouteUnverified },
+	} {
+		bad := v
+		modify(&bad)
+		check(bad, meshHash, nodesHash, example, now, false)
+	}
+	renewal := strings.Replace(example, "1797017328", "1797017329", 1)
+	v.RouteDigest = trHash([]byte(renewal))
+	check(v, meshHash, nodesHash, renewal, now, true)
+	for _, changed := range []string{
+		strings.Replace(renewal, "gateway-b", "gateway-c", 1),
+		strings.Replace(renewal, "{", `{"newRoutingField":true,`, 1),
+		strings.Replace(renewal, "1797017329", "1797017327", 1),
+		strings.Replace(renewal, "86400", "99999", 1),
+	} {
+		v.RouteDigest = trHash([]byte(changed))
+		check(v, meshHash, nodesHash, changed, now, false)
+	}
+}

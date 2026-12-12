@@ -86,6 +86,8 @@ const (
 
 func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy) error {
 	strict := policy != standardChatStream
+	attestedConfAI := confAIDirect && provider == "confidential-ai"
+	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 
@@ -121,6 +123,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 
 		var chunk struct {
 			ID            json.RawMessage               `json:"id"`
+			Model         json.RawMessage               `json:"model"`
 			Error         *json.RawMessage              `json:"error"`
 			ServiceTier   string                        `json:"service_tier"`
 			Citations     []string                      `json:"citations"`
@@ -175,6 +178,20 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 				return &upstreamHTTPError{status: http.StatusBadGateway, body: "Tencent TokenHub returned a malformed stream chunk"}
 			}
 			continue
+		}
+		if attestedConfAI {
+			if len(chunk.Model) != 0 {
+				var model string
+				if json.Unmarshal(chunk.Model, &model) != nil || model != confAINative {
+					return invalid()
+				}
+				confAIModelSeen = true
+			}
+			// Usage trailers may omit model, but never emit a choice before
+			// the response has identified the exact approved upstream.
+			if len(chunk.Choices) != 0 && !confAIModelSeen {
+				return invalid()
+			}
 		}
 		if strict {
 			if len(chunk.ID) != 0 {
@@ -324,7 +341,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 		}
 	}
-	if (provider == "privatemode" || provider == "maple") && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
+	if (provider == "privatemode" || provider == "maple" || attestedConfAI) && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
 	}
 	// Maple Ergo and Inkling i02 can finish a named call with "stop".
