@@ -144,10 +144,10 @@ plaintext provider to work around a failed verification or unavailable cloud.
 
 ## Pin Updates
 
-### 2026-12-11 v1.67 candidate
+### 2026-12-11 v1.67 Deployment Drift
 
 See the [v1.67 review](privatemode-v167-review-2026-12-11.md) for the
-immutable inputs, trust decision still needed, and regional baseline.
+immutable inputs, recorded recovery-owner approval, and regional baseline.
 An earlier success on a boot probe is not evidence after a deployment switch.
 Never promote an unreviewed identity or refresh a serving pin from the CDN.
 

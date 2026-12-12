@@ -1,7 +1,8 @@
 # PrivateMode v1.67 deployment drift (December 11, 2026)
 
-**Draft, not a production approval.** Do not promote without an explicit
-recovery-owner decision, independent review and all release gates. Retain the
+**Recovery identity approved, not evidence of a completed rollout.** See the
+[December 11 operator decision](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1155#issuecomment-7640738345)
+for the exact fingerprint and manifest below. Retain the
 reviewed v1.64.0 client with per-request credentials, strict OCSP, immutable
 embedded manifest and pinned loopback TLS. Do not substitute plaintext.
 
@@ -72,7 +73,7 @@ europe-west4 showed three manifest mismatches each. Direct TLS-preserving
 checks of Dublin and Paris NLBs and Dubai and Sydney origins reported three
 boot successes each; those are not proof of live v1.67 inference.
 
-Obtain operator approval and complete the [rollout gate](privatemode.md#rollout-gate).
+Complete the [rollout gate](privatemode.md#rollout-gate) on the final revision.
 Use only the coordinated, signed regional workflows. Verify the actual
 image revision, fresh encrypted probes and a synthetic request for each
 region before declaring recovery. No cross-cloud failover is implied.
@@ -82,7 +83,12 @@ the actual embedded bytes to the independently reproduced candidate. Move
 that trigger and comparison to the new version's workflow on the next
 rotation; keep the historical workflow reproducible against its own evidence.
 
-For future rotations, request an advance immutable manifest, public source
+For subsequent routine rotations, the operator delegated the identity decision
+subject to independent verification. Record the exact owner fingerprint, source
+and manifest with each release's evidence. Stop on incomplete verification or
+reduced protections. This does not waive separate cloud administration controls.
+
+Request an advance immutable manifest, public source
 and a pre-cutover qualification endpoint from the vendor. Coordinate
 overlap with regional promotion. Until then, compare the live digest to
 the serving pins independently of boot status, and rely only on already
