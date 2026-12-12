@@ -129,9 +129,10 @@ type jobLease struct {
 	generation int64
 	managed    bool
 	wroteAt    time.Time
-	// A deferred progress write must not extend the acknowledged lease,
-	// even if the service clock moves back before the next heartbeat.
-	deferredLimit time.Time
+	// Pin the elapsed bound from the start of each acknowledged lease.
+	// A slow service clock must not restore time spent before a write,
+	// collecting completions or waiting for the store.
+	elapsedUntil time.Time
 }
 
 func (s *Service) newJobLease(meta job, generation int64, managed bool) *jobLease {
@@ -139,7 +140,12 @@ func (s *Service) newJobLease(meta job, generation int64, managed bool) *jobLeas
 	l := &jobLease{service: s, storage: meta.storage, job: meta, generation: generation, managed: managed, wroteAt: now}
 	// Claim has just checked the job's markers.
 	l.renewedAt.Store(now.UnixNano())
+	l.elapsedUntil = s.leaseLimit(meta.LeaseUntil)
 	return l
+}
+
+func (s *Service) leaseLimit(until int64) time.Time {
+	return time.Now().Add(time.Unix(until, 0).Sub(s.now()))
 }
 
 func (s *Service) heartbeatInterval() time.Duration {
@@ -173,6 +179,7 @@ func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 		mutate(&l.job)
 	}
 	renewedUntil := l.service.now().Add(l.service.lease).Unix()
+	elapsedUntil := l.service.leaseLimit(renewedUntil)
 	generation, err := l.service.saveProgress(ctx, l.job, l.generation)
 	if errors.Is(err, ErrPrecondition) {
 		return errLeaseLost
@@ -182,6 +189,7 @@ func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 	}
 	l.generation = generation
 	l.job.LeaseUntil = renewedUntil
+	l.elapsedUntil = elapsedUntil
 	l.wroteAt = l.service.now()
 	return nil
 }
@@ -191,9 +199,9 @@ func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 // condition remains valid. Mutations run after waiting to collect ready items.
 func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error {
 	until := time.Unix(l.job.LeaseUntil, 0)
-	deadline := time.Now().Add(until.Sub(l.service.now()))
-	if !l.deferredLimit.IsZero() && l.deferredLimit.Before(deadline) {
-		deadline = l.deferredLimit
+	deadline := l.service.leaseLimit(l.job.LeaseUntil)
+	if !l.elapsedUntil.IsZero() && l.elapsedUntil.Before(deadline) {
+		deadline = l.elapsedUntil
 	}
 	if time.Until(deadline) <= 0 {
 		return errLeaseLost
@@ -228,9 +236,11 @@ func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error
 				next.Status = StatusFinalizing
 			}
 		}
+		var elapsedUntil time.Time
 		if !change.release {
 			next.LeaseOwner = l.service.workerID
 			next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
+			elapsedUntil = l.service.leaseLimit(next.LeaseUntil)
 		}
 		next.Results = nil
 		encoded, err := json.Marshal(next)
@@ -254,7 +264,7 @@ func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error
 			if err == nil {
 				l.job = next
 				l.generation = updated.Generation
-				l.deferredLimit = time.Time{}
+				l.elapsedUntil = elapsedUntil
 			}
 			return err
 		}
@@ -266,7 +276,7 @@ func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error
 			if change.progress != nil && next.Status == StatusInProgress &&
 				left > 2*l.service.heartbeatInterval() && writeCtx.Err() == nil {
 				l.job.RequestCounts = next.RequestCounts
-				l.deferredLimit = limit
+				l.elapsedUntil = limit
 				return nil
 			}
 			return err
@@ -306,9 +316,18 @@ func (l *jobLease) waitManaged(ctx context.Context, until time.Time, delay time.
 }
 
 func (l *jobLease) snapshot() (job, int64) {
+	meta, generation, _ := l.snapshotWithLimit(false)
+	return meta, generation
+}
+
+func (l *jobLease) snapshotWithLimit(managed bool) (job, int64, time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.job, l.generation
+	var limit time.Time
+	if managed {
+		limit = l.elapsedUntil
+	}
+	return l.job, l.generation, limit
 }
 
 func (l *jobLease) release(ctx context.Context) error {
@@ -783,7 +802,7 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 	now := s.now()
 	if job.terminal() {
 		if job.storage != nil {
-			return s.finishTerminal(ctx, job, stored.Generation, ShadowRecovery, false)
+			return s.finishTerminal(ctx, job, stored.Generation, ShadowRecovery, time.Time{})
 		}
 		return job, stored.Generation, false, nil
 	}
@@ -859,8 +878,8 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 			return job, updated.Generation, false, err
 		}
 		stopHeartbeat()
-		job, generation := lease.snapshot()
-		return s.finishTerminal(ctx, job, generation, ShadowFinishing, managed)
+		job, generation, limit := lease.snapshotWithLimit(managed)
+		return s.finishTerminal(ctx, job, generation, ShadowFinishing, limit)
 	}
 	return job, updated.Generation, true, nil
 }
@@ -875,11 +894,17 @@ func (s *Service) loadItemStates(ctx context.Context, job job) ([]itemState, err
 // the job, and ShadowRecovery for a start that found it finished under its
 // active name: a shadow job's finished record gets its field made anew for
 // the finished name.
-func (s *Service) finishTerminal(ctx context.Context, job job, activeGeneration int64, operation ShadowOperation, managed bool) (job, int64, bool, error) {
+func (s *Service) finishTerminal(ctx context.Context, job job, activeGeneration int64, operation ShadowOperation, limit time.Time) (job, int64, bool, error) {
 	ctx = storageContext(ctx, job.storage)
 	var until time.Time
-	if managed {
+	if !limit.IsZero() {
 		until = time.Unix(job.LeaseUntil, 0)
+		if !s.now().Before(until) || time.Until(limit) <= 0 {
+			return job, 0, false, errLeaseLost
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, limit)
+		defer cancel()
 	}
 	ctx = shadowContext(ctx, job.side, operation)
 	job.LeaseOwner = ""
@@ -1163,7 +1188,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 		}
 	}
 	stopHeartbeat()
-	job, generation = lease.snapshot()
+	job, generation, limit := lease.snapshotWithLimit(managed)
 	if job.Status != StatusFinalizing {
 		return fmt.Errorf("batch: missing item checkpoints")
 	}
@@ -1171,7 +1196,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	job.Status = StatusCompleted
 	finalized := s.now().Unix()
 	job.FinalizedAt = &finalized
-	_, _, _, err = s.finishTerminal(processCtx, job, generation, ShadowFinishing, managed)
+	_, _, _, err = s.finishTerminal(processCtx, job, generation, ShadowFinishing, limit)
 	if err == nil {
 		s.logf("batch.completed id=%q total=%d completed=%d failed=%d cost_microdollars=%d", job.ID, job.RequestCounts.Total, job.RequestCounts.Completed, job.RequestCounts.Failed, job.Usage.CostMicrodollars)
 	}

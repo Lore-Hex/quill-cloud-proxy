@@ -988,3 +988,120 @@ func TestManagedHeartbeatFailureLog(t *testing.T) {
 		})
 	}
 }
+
+type managedPutStore struct {
+	ObjectStore
+	before func(string) error
+}
+
+func (s managedPutStore) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	if err := s.before(name); err != nil {
+		return StoredObject{}, err
+	}
+	return s.ObjectStore.Put(ctx, name, data, condition)
+}
+
+func TestManagedErrorDuringLastThrottle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resume := make(chan struct{})
+		s, store, meta, generation := newManagedPaceService(t, 2, func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.Header.Get("Idempotency-Key"), ":1") {
+				<-resume
+			}
+			return jsonResponse(http.StatusOK, "{}"), nil
+		})
+		s.lease = time.Minute
+		meta.LeaseUntil = s.now().Add(s.lease).Unix()
+		other := errors.New("checkpoint unavailable")
+		var failed atomic.Bool
+		s.store = managedPutStore{store, func(name string) error {
+			if name == itemResultName(meta.ID, 1) {
+				failed.Store(true)
+				return other
+			}
+			return nil
+		}}
+		store.answer = func(_ job, attempt int) error {
+			if attempt == 4 {
+				close(resume)
+				// Let the worker report its error while the last answer is outstanding.
+				synctest.Wait()
+				if !failed.Load() {
+					t.Error("late checkpoint timing")
+				}
+			}
+			return ErrThrottled
+		}
+		err := s.process(t.Context(), meta, generation)
+		if !errors.Is(err, other) || len(store.recorded()) != 5 {
+			t.Fatalf("late checkpoint error lost, err=%v attempts=%d", err, len(store.recorded())-1)
+		}
+		if _, err := store.Get(t.Context(), terminalJobName(meta.ID)); err != ErrNotFound {
+			t.Fatal("terminal record after failed checkpoint")
+		}
+	})
+}
+
+func TestManagedElapsedLease(t *testing.T) {
+	for _, phase := range []string{"before_progress", "renewed", "switched", "finalizing", "delete"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, store, meta, generation := newManagedPaceService(t, 2, managedSuccess)
+				s.lease = time.Minute
+				wall := time.Now()
+				s.now = func() time.Time { return wall }
+				store.now = s.now
+				s.managedWait = func(ctx context.Context, d time.Duration) error { wall = wall.Add(d); return ctx.Err() }
+				meta.LeaseUntil = wall.Add(s.lease).Unix()
+				ctx := t.Context()
+				if phase == "delete" || phase == "finalizing" {
+					name := terminalJobName(meta.ID)
+					s.store = managedPutStore{store, func(n string) error {
+						if n == name && phase == "delete" {
+							time.Sleep(s.lease + time.Second)
+						}
+						return nil
+					}}
+					store.answer = func(next job, _ int) error {
+						if phase == "finalizing" && next.Status == StatusFinalizing {
+							time.Sleep(s.lease + time.Second)
+						}
+						return nil
+					}
+					s.managedRenewWait = func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() }
+					err := s.process(ctx, meta, generation)
+					if err == nil {
+						t.Fatal("finished after elapsed lease")
+					}
+					if _, err := store.Get(ctx, activeJobName(meta.ID)); err != nil {
+						t.Fatal("active record removed after elapsed lease")
+					}
+					_, terminalErr := store.Get(ctx, name)
+					if phase == "finalizing" && terminalErr != ErrNotFound || phase == "delete" && terminalErr != nil {
+						t.Fatalf("terminal copy at wrong stage, err=%v", terminalErr)
+					}
+					return
+				}
+				lease := s.newJobLease(meta, generation, phase != "switched")
+				if phase != "before_progress" {
+					time.Sleep(10 * time.Second)
+					if err := lease.update(ctx, nil); err != nil {
+						t.Fatal(err)
+					}
+					lease.managed = true
+					time.Sleep(51 * time.Second)
+					writes := len(store.recorded())
+					if err := lease.update(ctx, nil); err != nil || len(store.recorded()) != writes+1 {
+						t.Fatalf("acknowledgement did not advance elapsed deadline, err=%v", err)
+					}
+				}
+				time.Sleep(20 * time.Second)
+				store.answer = func(job, int) error { return ErrThrottled }
+				err := lease.progress(ctx, func() (RequestCounts, error) { return RequestCounts{Total: 2, Completed: 1}, nil })
+				if err != ErrThrottled {
+					t.Fatalf("time before first attempt restored, err=%v", err)
+				}
+			})
+		})
+	}
+}
