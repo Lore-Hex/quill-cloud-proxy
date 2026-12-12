@@ -350,7 +350,7 @@ jobs:
       - name: Configure docker auth (for image describe)
         run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: oci-image-gcp
           path: ${{ runner.temp }}/qualified-image
@@ -1562,7 +1562,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 1
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-evidence-boundaries-${{ github.run_attempt }}
           path: ${{ runner.temp }}/possession-evidence
