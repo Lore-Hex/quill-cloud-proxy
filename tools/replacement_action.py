@@ -11,6 +11,7 @@ from dataclasses import astuple, dataclass
 from hashlib import sha256
 import json
 import math
+import threading
 import time
 
 from tools import release_possession as gate
@@ -67,6 +68,29 @@ def _require(ok):
         raise proof.Refused("reserved action refused")
 
 
+def _dispatch(decision, dispatch, check):
+    """One synchronous preflight, consumed even on error."""
+    owner = threading.current_thread()
+    invalid = threading.Event()
+    available, used, checked = True, False, False
+
+    def preflight():
+        nonlocal used, checked
+        if not available or used or threading.current_thread() is not owner:
+            invalid.set()
+            raise proof.Refused("invalid setter preflight")
+        used = True
+        check()
+        _require(not invalid.is_set())
+        checked = True
+
+    try:
+        _require(dispatch(decision, preflight) is True)
+    finally:
+        available = False
+    _require(checked and not invalid.is_set())
+
+
 def rehearse(directory, expected, before, started, *, request, fenced, read_reserved, active, retain, dispatch):
     """Perform a single synchronous rehearsal with trusted offline callbacks.
 
@@ -79,9 +103,15 @@ def rehearse(directory, expected, before, started, *, request, fenced, read_rese
 
     retain(decision, digest, prefix, deadline) must durably sign and pin
     the private decision and exact journal prefix before returning its
-    prefix hash. dispatch(decision) must atomically recheck the same local
-    controls and time bounds at the exact setter. Only True acknowledges
+    prefix hash. dispatch(decision, preflight) must hold exclusive local
+    control and call preflight() exactly once on this thread immediately
+    before the synchronous setter. Stop on any error. Only True acknowledges
     submission of the whole action. All callbacks obey the shared deadline.
+
+    Sampling cannot establish a continuous clock or prove that the caller
+    held the lock or ordered the setter correctly. Keep the same trusted
+    time source, check local controls and time bounds atomically at mutation
+    and never queue or defer the setter after preflight.
     The returned receipt needs separate signed transfer and reconciliation.
     """
     try:
@@ -92,12 +122,15 @@ def rehearse(directory, expected, before, started, *, request, fenced, read_rese
         required = admission._prepared(plan, before, selected)
         scope = plan.action
         owner = f"release:{scope.run}"
-        admission._confirm(read_reserved, plan, before, started + gate.GATE_SECONDS)
+        clock = admission._Wall()
+        admission._confirm(read_reserved, plan, before, started + gate.GATE_SECONDS, clock)
         log = journal._Journal(directory, scope, started)
         try:
             def control(deadline):
+                clock.read()
                 journal._left(deadline)
                 _require(active(plan, deadline) is True)
+                clock.read()
                 journal._left(deadline)
 
             def hold(attempt, seconds):
@@ -124,29 +157,47 @@ def rehearse(directory, expected, before, started, *, request, fenced, read_rese
 
             def submit(decision):
                 deadline = decision.deadline
-                wall = time.time()
+                wall = clock.read()
+
+                def live():
+                    _require(wall <= clock.read() < decision.expires_at)
+                    journal._left(deadline)
+
+                def local():
+                    control(deadline)
+                    live()
+
+                live()
                 evidence = decision.evidence
                 _require(decision.reserved == plan and evidence.action == scope.name
                          and evidence.outgoing == tuple(z + "/" + i for z, _, i, _ in scope.targets))
                 digest = _digest(decision)
                 log._send(["proved", digest], deadline)
+                live()
                 prefix = log._send(None, deadline)
+                live()
                 pinned = retain(decision, digest, prefix, deadline)
                 _require(type(pinned) is str and pinned == prefix)
-                admission._confirm(read_reserved, plan, before, deadline)
+                live()
+                admission._confirm(read_reserved, plan, before, deadline, clock)
+                live()
                 _require(log._send(None, deadline) == prefix)
+                live()
                 proof._unchanged(prepared, deadline)
-                control(deadline)
-                _require(wall <= time.time() < decision.expires_at)
-                journal._left(deadline)
+                local()
                 try:
-                    _require(dispatch(decision) is True)
+                    _dispatch(decision, dispatch, local)
+                    live()
                     log._send(["submitted", digest], deadline)
-                    return Submitted(decision, log._send(None, deadline))
+                    live()
+                    receipt = log._send(None, deadline)
+                    live()
+                    return Submitted(decision, receipt)
                 except Exception:
                     raise Uncertain("replacement submission unconfirmed") from None
 
-            return admission.with_admission(plan, before, started, read_reserved=read_reserved, dispatch=submit)
+            return admission._with_admission(plan, before, started, read_reserved=read_reserved,
+                                             dispatch=submit, clock=clock)
         finally:
             log.close()
     except Uncertain:

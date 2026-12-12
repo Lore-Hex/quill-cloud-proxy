@@ -129,7 +129,8 @@ class Unified(unittest.TestCase):
             self.f.wall -= 1
         return "0"*64 if self.mode == "wrong pin" else prefix
 
-    def dispatch(self, decision):
+    def dispatch(self, decision, preflight):
+        preflight()
         self.calls.append(decision)
         self.assertIs(threading.current_thread(), threading.main_thread())
         self.assertIs(self.pinned[-1][0], decision)
@@ -433,3 +434,211 @@ class Unified(unittest.TestCase):
             self.plan = plan
             self.assertFalse(self.audit(r))
             self.assertFalse(self.audit(replace(r, decision=replace(d, reserved=plan))))
+
+    def test_wall_between_reservation_and_proof(self):
+        def read(deadline):
+            plan = original(deadline)
+            if len(self.f.reservations) == 2:
+                self.f.wall += 2
+            return plan
+
+        def inventory(*, strict):
+            fleet = self.inventory(strict=strict)
+            if self.queries == 2:
+                self.f.wall -= 1
+            return fleet
+
+        self.f.inventory.side_effect = inventory
+        original = self.reserved
+        self.reserved = read
+        self.refused()
+        self.assertFalse(self.f.challenges)
+
+    def test_wall_across_admission_handoff(self):
+        # Both readings are later than the proof start. Only the shared
+        # floor observes that the handoff moved backwards.
+        original, admit = self.reserved, admission._admit
+
+        def read(deadline):
+            plan = original(deadline)
+            if len(self.f.reservations) == 4:
+                self.f.wall += 2
+            return plan
+
+        def pause(*args):
+            result = admit(*args)
+            self.f.wall -= 1
+            return result
+
+        self.reserved = read
+        with patch.object(admission, "_admit", pause):
+            self.refused()
+        self.assertEqual(len(self.f.reservations), 4)
+        self.assertNotIn(b'"proved"', self.events.read_bytes())
+        self.assertFalse(self.pinned)
+
+    def test_wall_in_final_reservation(self):
+        retain, read = self.retain, self.reserved
+
+        def pin(*args):
+            value = retain(*args)
+            self.f.wall += 2
+            return value
+
+        def changed(deadline):
+            if self.after_pin:
+                self.f.wall -= 1
+            return read(deadline)
+
+        self.retain, self.reserved = pin, changed
+        self.refused()
+        self.assertEqual(len(self.f.reservations), 5)
+        self.assertEqual(self.queries, 3)
+
+    def test_wall_in_final_inventory(self):
+        read = self.reserved
+
+        def changed(deadline):
+            if self.after_pin:
+                self.f.wall += 2
+            return read(deadline)
+
+        def inventory(*, strict):
+            if self.after_pin:
+                self.f.wall -= 1
+            return self.inventory(strict=strict)
+
+        self.reserved = changed
+        self.f.inventory.side_effect = inventory
+        self.refused()
+        self.assertEqual(self.queries, 4)
+
+    def shifted_journal(self, kind):
+        send = journal._Journal._send
+        shifted = False
+
+        def pair(log, event, deadline):
+            nonlocal shifted
+            answer = send(log, event, deadline)
+            if event and event[0] == kind:
+                self.f.wall += 2
+                shifted = True
+            elif shifted and event is None:
+                self.f.wall -= 1
+                shifted = False
+            return answer
+
+        return patch.object(journal._Journal, "_send", pair)
+
+    def test_wall_at_proved_prefix(self):
+        with self.shifted_journal("proved"):
+            self.refused()
+        self.assertIn(b'"proved"', self.events.read_bytes())
+        self.assertFalse(self.pinned)
+
+    def test_wall_at_terminal_receipt(self):
+        with self.shifted_journal("submitted"):
+            self.uncertain("")
+        self.assertIn(b'"submitted"', self.events.read_bytes())
+
+    def test_expired_at_acknowledgment(self):
+        send = self.dispatch
+
+        def expired(decision, preflight):
+            answer = send(decision, preflight)
+            self.f.wall = decision.expires_at
+            return answer
+
+        self.dispatch = expired
+        self.uncertain("")
+        self.assertNotIn(b'"submitted"', self.events.read_bytes())
+
+    def at_setter(self, callback):
+        self.dispatch = callback
+        with self.assertRaisesRegex(action.Uncertain, "^replacement submission unconfirmed$"):
+            self.attempt()
+        self.assertFalse(self.calls)
+        self.assertEqual(len(self.pinned), 1)
+        self.assertNotIn(b'"submitted"', self.events.read_bytes())
+        self.no_narrowing()
+
+    def delayed_setter(self, change):
+        send = self.dispatch
+
+        def delayed(decision, preflight):
+            change(decision)
+            return send(decision, preflight)
+
+        self.at_setter(delayed)
+
+    def test_preflight_expiry(self):
+        self.delayed_setter(lambda d: setattr(self.f, "wall", d.expires_at))
+
+    def test_preflight_reversal(self):
+        self.delayed_setter(lambda _: setattr(self.f, "wall", self.f.wall - 1))
+
+    def test_preflight_elapsed(self):
+        self.delayed_setter(lambda d: setattr(self.f, "tick", d.deadline))
+
+    def test_preflight_abort(self):
+        self.delayed_setter(lambda _: setattr(self, "abort", True))
+
+    def test_preflight_missing(self):
+        self.at_setter(lambda *_: True)
+
+    def test_preflight_repeated(self):
+        caught = []
+
+        def repeated(_, preflight):
+            preflight()
+            try:
+                preflight()
+            except proof.Refused:
+                caught.append(True)
+            return True
+
+        self.at_setter(repeated)
+        self.assertEqual(caught, [True])
+
+    def test_preflight_failure_consumes_call(self):
+        caught = []
+
+        def retry(_, preflight):
+            for self.abort in (True, False):
+                try:
+                    preflight()
+                except proof.Refused:
+                    caught.append(True)
+            return True
+
+        self.at_setter(retry)
+        self.assertEqual(caught, [True, True])
+
+    def test_preflight_wrong_thread(self):
+        caught = []
+
+        def off_thread(_, preflight):
+            def worker():
+                try:
+                    preflight()
+                except proof.Refused:
+                    caught.append(True)
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join()
+            return True
+
+        self.at_setter(off_thread)
+        self.assertEqual(caught, [True])
+
+    def test_preflight_closed_after_exception(self):
+        saved = []
+
+        def lost(_, preflight):
+            saved.append(preflight)
+            raise TimeoutError
+
+        self.at_setter(lost)
+        with self.assertRaises(proof.Refused):
+            saved[0]()
