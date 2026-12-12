@@ -468,6 +468,10 @@ class CleanupTests(DriverCase):
 
     def test_cleanup_cancels_unfinished_pool_orders_and_records_what_remains(self):
         admin = self.driver().admin
+        # Exercise explicit cleanup before the stub clock reaches its own
+        # cutoff. The stub suite separately checks independent expiry.
+        self.harness.stub.clock = FixedClock(self.harness.clock.now())
+        self.harness.stub.ledger.now = self.harness.stub.clock.now
         admin.arm("hold-s2", "s2", 0, 600, 8)  # s2 (Pool) cannot finish before the work deadline
         self.assertEqual(self.driver().submit(), 0)
         self.assertEqual(self.driver().cleanup(), 4)
@@ -484,7 +488,8 @@ class CleanupTests(DriverCase):
         self.assertNotIn("DELETE", {method for method, _ in self.harness.gateway.requests})
         self.assertEqual(admin.status()["expired"], "admin:cleanup")
         self.assertEqual(read_stop(os.path.join(self.harness.state, "stop.json")), "cleanup:cleanup")
-        self.assertEqual(self.records("stop"), [])  # cleanup stops creates, not the run's authorizations
+        self.assertEqual(self.records("stop"), [])  # the stop file alone stops creates
+        self.assertTrue(record["stop_confirmed"])  # dispatch closes after draining
         with self.assertRaises(Refused):
             self.driver().submit()
 
