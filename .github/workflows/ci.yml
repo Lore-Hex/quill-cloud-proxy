@@ -390,7 +390,7 @@ jobs:
             --output-file "$RUNNER_TEMP/collector-requirements.txt" >/dev/null
           uv pip install --python "$RUNNER_TEMP/collector-review/bin/python" \
             --require-hashes -r "$RUNNER_TEMP/collector-requirements.txt"
-          "$RUNNER_TEMP/collector-review/bin/python" -m unittest tools.test_shadow_signature
+          "$RUNNER_TEMP/collector-review/bin/python" -m unittest tools.test_shadow_signature tools.test_shadow_index
       - name: Verify the attestation dependency lock
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags
