@@ -94,7 +94,7 @@ func TestLivePrivatemodeRejectionToAttestedTinfoil(t *testing.T) {
 				ProviderAPIKeys: map[string]string{"privatemode": privateKey},
 			})
 			limit := 512
-			req := &types.OpenAIChatRequest{Model: "nyte/trusted", Stream: streaming, MaxTokens: &limit}
+			req := &types.OpenAIChatRequest{Model: "nyte/confidential", Stream: streaming, MaxTokens: &limit}
 			body := &types.AnthropicMessagesRequest{MaxTokens: limit, Messages: []types.AnthropicMessage{{Role: "user", Content: "Reply exactly PONG. No explanation."}}}
 			verifiedRejections := 0
 			observed := &scriptedProviderStreamClient{invoke: func(option llm.InvokeOptions, out io.Writer) error {

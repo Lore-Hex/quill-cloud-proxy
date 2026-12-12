@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/reproduce-privatemode-v167.yml'
       - 'docs/evidence/privatemode-v167-candidate-manifest.json'
+      # Transfer this trigger and the embedded-file comparison to the next
+      # release's reproduction workflow as part of every reviewed rotation.
+      - 'enclave-go/internal/privatemode/manifest.json'
       - 'enclave-go/third_party/privatemode/**'
   workflow_dispatch:
 
@@ -180,4 +183,4 @@ jobs:
           name: privatemode-v167-${{ matrix.kind }}-${{ github.run_id }}
           path: ${{ runner.temp }}/pm-evidence/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30

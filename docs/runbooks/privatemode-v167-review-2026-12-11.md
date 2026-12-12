@@ -56,6 +56,10 @@ and a scratch filesystem. Synthetic data only. No change to production.
   buffered 75/59, streaming 75/57. Exactly one fallback to PONG in each case.
 - Simulated Tinfoil outage before output, then real encrypted v1.67
   PrivateMode: buffered 75/34, streaming 75/30, exactly one fallback each.
+  Both qualification runs used the Trusted alias with supplied routes.
+  The committed stale-pin test retains the original confidential alias;
+  the opposite direction covers Trusted. The alias itself is not what
+  authorizes these options.
   Both tests exercise the gateway with supplied candidate lists, not a
   production outage or end-to-end control-plane authorization. A named
   model, a no-fallback request or an already committed stream must not
@@ -72,6 +76,11 @@ Obtain operator approval and complete the [rollout gate](privatemode.md#rollout-
 Use only the coordinated, signed regional workflows. Verify the actual
 image revision, fresh encrypted probes and a synthetic request for each
 region before declaring recovery. No cross-cloud failover is implied.
+
+The v1.67 workflow also runs on an embedded manifest change and compares
+the actual embedded bytes to the independently reproduced candidate. Move
+that trigger and comparison to the new version's workflow on the next
+rotation; keep the historical workflow reproducible against its own evidence.
 
 For future rotations, request an advance immutable manifest, public source
 and a pre-cutover qualification endpoint from the vendor. Coordinate
