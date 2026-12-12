@@ -1106,3 +1106,183 @@ func TestManagedElapsedLease(t *testing.T) {
 		})
 	}
 }
+
+// Each delay is elapsed time while the service clock stands still. Reclaim
+// the fixture's record with the same worker to exercise the real claim write.
+func TestManagedClaimTime(t *testing.T) {
+	for _, phase := range []string{"margin", "claim", "expiry", "handoff", "renew", "release"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, store, meta, _ := newManagedPaceService(t, 2, managedSuccess)
+				s.lease = time.Minute
+				wall := time.Now()
+				if phase == "expiry" {
+					wall = time.Unix(meta.ExpiresAt, 0)
+					s.nativeAuthorizer = &fakeNativeAuthorizer{}
+					s.store = slowInputStore{ObjectStore: store, name: nativeStateName(meta.ID), delay: 40 * time.Second}
+				}
+				s.now = func() time.Time { return wall }
+				store.now = s.now
+				s.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+				store.answer = func(_ job, index int) error {
+					if index == 1 {
+						delay := 21 * time.Second
+						if phase == "claim" {
+							delay = s.lease
+						}
+						time.Sleep(delay)
+						return nil
+					}
+					return ErrThrottled
+				}
+				ctx := t.Context()
+				began := time.Now()
+				claimed, generation, ok, err := s.claim(ctx, activeJobName(meta.ID))
+				if phase == "claim" || phase == "expiry" {
+					want := s.lease
+					if phase == "expiry" {
+						want += time.Second
+					}
+					if ok || !errors.Is(err, errLeaseLost) || len(store.recorded()) != 2 || time.Since(began) != want {
+						t.Fatalf("expired %s continued, ok=%t error=%v writes=%d elapsed=%v", phase, ok, err, len(store.recorded()), time.Since(began))
+					}
+					return
+				}
+				if !ok || err != nil || claimed.LeaseUntil != wall.Add(s.lease).Unix() {
+					t.Fatalf("delayed claim ok=%t error=%v", ok, err)
+				}
+				if phase == "handoff" {
+					time.Sleep(39 * time.Second)
+					s.store = slowInputStore{ObjectStore: store, name: meta.InputObject, delay: time.Second}
+					start := time.Now()
+					if err := s.process(ctx, claimed, generation); err != errLeaseLost || !time.Now().Equal(start) {
+						t.Fatalf("expired handoff reached input, err=%v", err)
+					}
+					return
+				}
+				lease := s.newJobLease(claimed, generation, phase == "margin")
+				if phase == "margin" {
+					err = lease.progress(ctx, func() (RequestCounts, error) {
+						return RequestCounts{Total: 2, Completed: 1}, nil
+					})
+					after, gen := lease.snapshot()
+					if err != ErrThrottled || len(store.recorded()) != 6 || gen != generation || after.RequestCounts != claimed.RequestCounts {
+						t.Fatalf("claim delay restored margin, err=%v gen=%d counts=%+v", err, gen, after.RequestCounts)
+					}
+					return
+				}
+				time.Sleep(39 * time.Second)
+				if phase == "renew" {
+					err = lease.update(ctx, nil)
+				} else {
+					err = lease.release(ctx)
+				}
+				if err != errLeaseLost || len(store.recorded()) != 2 {
+					t.Fatalf("expired %s sent active write, err=%v", phase, err)
+				}
+			})
+		})
+	}
+}
+
+func TestManagedAcknowledgedExpiry(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paced_%t", managed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, store, meta, generation := newManagedPaceService(t, 2, managedSuccess)
+				lease := s.newJobLease(meta, generation, managed)
+				s.lease = time.Minute
+				start := time.Now()
+				wall := start.Add(1250 * time.Millisecond)
+				var sample bool
+				s.now = func() time.Time {
+					if sample {
+						sample = false
+						time.Sleep(time.Second)
+						return wall
+					}
+					// The wall moves back after the renewal sample.
+					return wall.Add(-15 * time.Second)
+				}
+				s.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+				store.answer = func(job, int) error { time.Sleep(2 * time.Second); return nil }
+				if err := lease.update(t.Context(), func(*job) { sample = true }); err != nil {
+					t.Fatal(err)
+				}
+				after, gen, limit := lease.snapshotWithLimit(true)
+				stored, err := store.Get(t.Context(), activeJobName(meta.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var wire job
+				if err := json.Unmarshal(stored.Data, &wire); err != nil {
+					t.Fatal(err)
+				}
+				end := wall.Add(s.lease).Unix()
+				want := start.Add(time.Unix(end, 0).Sub(wall))
+				if wire.LeaseUntil != end || after.LeaseUntil != end || wire.LeaseOwner != s.workerID ||
+					gen != stored.Generation || gen == generation || !limit.Equal(want) || time.Since(start) != 3*time.Second {
+					t.Fatalf("different renewal wire=%d local=%d want=%d elapsed=%v want=%v", wire.LeaseUntil, after.LeaseUntil, end, limit.Sub(start), want.Sub(start))
+				}
+				// The wire carries no process clock. A failed write changes
+				// neither the generation nor the acknowledged local state.
+				if raw, err := json.Marshal(after); err != nil || string(raw) != string(stored.Data) {
+					t.Fatal("acknowledged metadata differed from stored bytes")
+				}
+				store.answer = func(job, int) error { return ErrPrecondition }
+				err = lease.update(t.Context(), func(next *job) { next.ExpiryAttempts++ })
+				later, gotGen, gotLimit := lease.snapshotWithLimit(true)
+				if err != errLeaseLost || later.ExpiryAttempts != after.ExpiryAttempts || later.LeaseUntil != end ||
+					gotGen != gen || !gotLimit.Equal(want) {
+					t.Fatalf("unconfirmed renewal changed local state, err=%v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestManagedClaimBounds(t *testing.T) {
+	for _, phase := range []string{"wall", "elapsed", "acknowledged", "cancelled", "cancelled_renewal"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, store, meta, generation := newManagedPaceService(t, 1, managedSuccess)
+				wall := time.Now()
+				first := true
+				s.now = func() time.Time {
+					if first {
+						first = false
+						if phase == "elapsed" {
+							time.Sleep(s.lease)
+						}
+						return wall
+					}
+					if phase == "wall" {
+						return wall.Add(s.lease)
+					}
+					return wall
+				}
+				want, writes := errLeaseLost, 1
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if phase == "cancelled" || phase == "cancelled_renewal" {
+					cancel()
+					want = context.Canceled
+				}
+				if phase == "acknowledged" {
+					writes++
+					store.answer = func(job, int) error { wall = wall.Add(s.lease); return nil }
+				}
+				var ok bool
+				var err error
+				if phase == "cancelled_renewal" {
+					err = s.newJobLease(meta, generation, false).update(ctx, nil)
+				} else {
+					_, _, ok, err = s.claim(ctx, activeJobName(meta.ID))
+				}
+				if ok || !errors.Is(err, want) || len(store.recorded()) != writes {
+					t.Fatalf("inactive %s accepted, ok=%t err=%v writes=%d", phase, ok, err, len(store.recorded()))
+				}
+			})
+		})
+	}
+}

@@ -136,17 +136,47 @@ type jobLease struct {
 	elapsedUntil time.Time
 }
 
+// Sample elapsed time first. A slow clock read, claim write or expiry
+// lookup consumes part of the same lease as the work that follows.
+type leaseSample struct {
+	elapsed, wall time.Time
+}
+
+func (s *Service) sampleLease() leaseSample {
+	return leaseSample{elapsed: time.Now(), wall: s.now()}
+}
+
+func (at leaseSample) limit(until int64) time.Time {
+	// Use the exact whole-second expiry sent to the store.
+	return at.elapsed.Add(time.Unix(until, 0).Sub(at.wall))
+}
+
+func (s *Service) setLease(meta *job, at leaseSample) time.Time {
+	meta.leaseStart = at
+	meta.LeaseOwner = s.workerID
+	meta.LeaseUntil = at.wall.Add(s.lease).Unix()
+	return at.limit(meta.LeaseUntil)
+}
+
 func (s *Service) newJobLease(meta job, generation int64, managed bool) *jobLease {
 	now := s.now()
 	l := &jobLease{service: s, storage: meta.storage, job: meta, generation: generation, managed: managed, wroteAt: now}
 	// Claim has just checked the job's markers.
 	l.renewedAt.Store(now.UnixNano())
-	l.elapsedUntil = s.leaseLimit(meta.LeaseUntil)
+	start := meta.leaseStart
+	if start.elapsed.IsZero() {
+		start = s.sampleLease()
+	}
+	l.elapsedUntil = start.limit(meta.LeaseUntil)
 	return l
 }
 
-func (s *Service) leaseLimit(until int64) time.Time {
-	return time.Now().Add(time.Unix(until, 0).Sub(s.now()))
+func (l *jobLease) deadline() time.Time {
+	deadline := l.service.sampleLease().limit(l.job.LeaseUntil)
+	if !l.elapsedUntil.IsZero() && l.elapsedUntil.Before(deadline) {
+		return l.elapsedUntil
+	}
+	return deadline
 }
 
 func (s *Service) heartbeatInterval() time.Duration {
@@ -176,20 +206,40 @@ func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 	if l.managed {
 		return l.writeManaged(ctx, managedChange{mutate: mutate})
 	}
+	next := l.job
 	if mutate != nil {
-		mutate(&l.job)
+		mutate(&next)
 	}
-	renewedUntil := l.service.now().Add(l.service.lease).Unix()
-	elapsedUntil := l.service.leaseLimit(renewedUntil)
-	generation, err := l.service.saveProgress(ctx, l.job, l.generation)
+	elapsedUntil := l.service.setLease(&next, l.service.sampleLease())
+	return l.saveProgress(ctx, next, elapsedUntil)
+}
+
+// The original heartbeat and release share the same generation guard.
+// A renewal commits exactly the expiry encoded for that attempt.
+func (l *jobLease) saveProgress(ctx context.Context, next job, elapsedUntil time.Time) error {
+	next.Results = nil
+	encoded, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	deadline := l.deadline()
+	if time.Until(deadline) <= 0 {
+		return errLeaseLost
+	}
+	writeCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := writeCtx.Err(); err != nil {
+		return err
+	}
+	updated, err := l.service.putObject(writeCtx, activeJobName(next.ID), encoded, PutCondition{Generation: l.generation})
 	if errors.Is(err, ErrPrecondition) {
 		return errLeaseLost
 	}
 	if err != nil {
 		return err
 	}
-	l.generation = generation
-	l.job.LeaseUntil = renewedUntil
+	l.job = next
+	l.generation = updated.Generation
 	l.elapsedUntil = elapsedUntil
 	l.wroteAt = l.service.now()
 	return nil
@@ -200,10 +250,7 @@ func (l *jobLease) update(ctx context.Context, mutate func(*job)) error {
 // condition remains valid. Mutations run after waiting to collect ready items.
 func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error {
 	until := time.Unix(l.job.LeaseUntil, 0)
-	deadline := l.service.leaseLimit(l.job.LeaseUntil)
-	if !l.elapsedUntil.IsZero() && l.elapsedUntil.Before(deadline) {
-		deadline = l.elapsedUntil
-	}
+	deadline := l.deadline()
 	if time.Until(deadline) <= 0 {
 		return errLeaseLost
 	}
@@ -239,9 +286,7 @@ func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error
 		}
 		var elapsedUntil time.Time
 		if !change.release {
-			next.LeaseOwner = l.service.workerID
-			next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
-			elapsedUntil = l.service.leaseLimit(next.LeaseUntil)
+			elapsedUntil = l.service.setLease(&next, l.service.sampleLease())
 		}
 		next.Results = nil
 		encoded, err := json.Marshal(next)
@@ -340,35 +385,17 @@ func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
 	defer l.mu.Unlock()
 	ctx = storageContext(ctx, l.storage)
 	ctx = shadowContext(ctx, l.job.side, ShadowRewrite)
+	release := func(next *job) {
+		next.LeaseOwner = ""
+		next.LeaseUntil = 0
+		next.NextAttemptAt = max(nextAttemptAt, 0)
+	}
 	if l.managed {
-		return l.writeManaged(ctx, managedChange{release: true, mutate: func(next *job) {
-			next.LeaseOwner = ""
-			next.LeaseUntil = 0
-			next.NextAttemptAt = max(nextAttemptAt, 0)
-		}})
+		return l.writeManaged(ctx, managedChange{release: true, mutate: release})
 	}
-	l.job.LeaseOwner = ""
-	l.job.LeaseUntil = 0
-	l.job.NextAttemptAt = max(nextAttemptAt, 0)
-	l.job.Results = nil
-	encoded, err := json.Marshal(l.job)
-	if err != nil {
-		return err
-	}
-	updated, err := l.service.putObject(
-		ctx,
-		activeJobName(l.job.ID),
-		encoded,
-		PutCondition{Generation: l.generation},
-	)
-	if errors.Is(err, ErrPrecondition) {
-		return errLeaseLost
-	}
-	if err != nil {
-		return err
-	}
-	l.generation = updated.Generation
-	return nil
+	next := l.job
+	release(&next)
+	return l.saveProgress(ctx, next, time.Time{})
 }
 
 func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func() {
@@ -812,7 +839,8 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 	}
 	ctx = storageContext(ctx, job.storage)
 	ctx = shadowContext(ctx, job.side, s.shadowWorkerOperation(job.LeaseOwner, job.LeaseUntil))
-	now := s.now()
+	start := s.sampleLease()
+	now := start.wall
 	if job.terminal() {
 		if job.storage != nil {
 			return s.finishTerminal(ctx, job, stored.Generation, ShadowRecovery, time.Time{})
@@ -827,19 +855,30 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 	}
 	expired := now.Unix() >= job.ExpiresAt
 	job.Status = StatusInProgress
-	job.LeaseOwner = s.workerID
-	job.LeaseUntil = now.Add(s.lease).Unix()
+	limit := s.setLease(&job, start)
 	job.NextAttemptAt = 0
 	encoded, err := json.Marshal(job)
 	if err != nil {
 		return job, 0, false, err
 	}
-	updated, err := s.putObject(ctx, name, encoded, PutCondition{Generation: stored.Generation})
+	if s.now().Unix() >= job.LeaseUntil || time.Until(limit) <= 0 {
+		return job, 0, false, errLeaseLost
+	}
+	writeCtx, stopWrite := context.WithDeadline(ctx, limit)
+	if err := writeCtx.Err(); err != nil {
+		stopWrite()
+		return job, 0, false, err
+	}
+	updated, err := s.putObject(writeCtx, name, encoded, PutCondition{Generation: stored.Generation})
+	stopWrite()
 	if errors.Is(err, ErrPrecondition) {
 		return job, 0, false, nil
 	}
 	if err != nil {
 		return job, 0, false, err
+	}
+	if s.now().Unix() >= job.LeaseUntil || time.Until(limit) <= 0 {
+		return job, updated.Generation, false, errLeaseLost
 	}
 	if expired {
 		// Expiration can stream a large provider result file and reconcile many
@@ -849,6 +888,9 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 		defer cancel()
 		managed := s.usesManagedLease(expireCtx, job)
 		lease := s.newJobLease(job, updated.Generation, managed)
+		if time.Until(lease.deadline()) <= 0 {
+			return job, updated.Generation, false, errLeaseLost
+		}
 		stopHeartbeat := lease.maintain(expireCtx, cancel)
 		if err := s.expireNative(expireCtx, job); err != nil {
 			if errors.Is(err, errNativeStateNewerVersion) {
@@ -1005,6 +1047,9 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	// before; the active record's writes are paced from the moment managed item
 	// work starts (below), which is where one write per completed item came from.
 	lease := s.newJobLease(job, generation, false)
+	if time.Until(lease.deadline()) <= 0 {
+		return errLeaseLost
+	}
 	stopHeartbeat := lease.maintain(processCtx, cancel)
 	defer stopHeartbeat()
 	if nextAttemptAt, deferred, err := s.nativeDeferred(processCtx, job.ID); err != nil {
@@ -1239,21 +1284,6 @@ func (s *Service) executeAndCheckpoint(
 		return itemState{}, err
 	}
 	return stateForResult(result), nil
-}
-
-func (s *Service) saveProgress(ctx context.Context, job job, generation int64) (int64, error) {
-	job.LeaseOwner = s.workerID
-	job.LeaseUntil = s.now().Add(s.lease).Unix()
-	job.Results = nil
-	encoded, err := json.Marshal(job)
-	if err != nil {
-		return 0, err
-	}
-	updated, err := s.putObject(ctx, activeJobName(job.ID), encoded, PutCondition{Generation: generation})
-	if err != nil {
-		return 0, err
-	}
-	return updated.Generation, nil
 }
 
 func (s *Service) openItemResult(ctx context.Context, batchID string, index int, encoded []byte) (Result, error) {
