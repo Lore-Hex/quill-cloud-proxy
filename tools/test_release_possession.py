@@ -939,6 +939,74 @@ class GateTests(unittest.TestCase):
         self.assertEqual(record["first_deletion_seen"], refused + 30)
         self.assertEqual(record["surviving_cohort"], [kept.vm.name])
 
+    def test_closing_read_accounts_for_each_missing_member(self):
+        other = member(4, drain="release:42")
+        initial = fleet(self.a, other, self.b, self.c)
+        gone = fleet(self.b, self.c)
+        first = {self.a.vm.instance_id: 110}
+        for passed in (True, False):
+            for name, retry, verdict, reason in (
+                    ("unavailable", TimeoutError, "void", "deletion_history_unavailable"),
+                    ("incomplete", first, "void", "deletion_time_unavailable"),
+                    ("before_action", {**first, other.vm.instance_id: 49}, "void", "deletion_time_unavailable"),
+                    ("early", {**first, other.vm.instance_id: 99}, "void", "gate_late"),
+                    ("complete", {**first, other.vm.instance_id: 120}, "pass" if passed else "fail", None)):
+                with self.subTest(passed=passed, history=name):
+                    obs = self.observer()
+                    obs.previous = initial
+                    with patch.object(gate, "metadata"):
+                        obs.start(release.CENTRAL_STEP, ("us-central1",), initial, 50)
+                    current = obs.gates[0]
+                    if passed:
+                        current.passed, current.proofs_collected = True, 100
+                    else:
+                        current.expired_reported, current.refused_at = True, 100
+                    # The earlier post-verdict read covered only the first VM.
+                    with patch.object(gate, "inventory", side_effect=[fleet(other, self.b, self.c), gone]), \
+                            patch.object(gate, "deletions", side_effect=[first, TimeoutError, retry]) as read:
+                        obs.tick(job())
+                        self.assertFalse(current.void)
+                        obs.tick(job(status="completed", conclusion="success", complete=True))
+                    record = self.records[-1]
+                    self.assertEqual(record["verdict"], verdict)
+                    if reason:
+                        self.assertIn({"reason": reason}, record["reasons"])
+                    self.assertEqual(read.call_count, 3)
+                    self.assertTrue(record["action_finished"])
+                    self.assertEqual(record["first_deletion_seen"], 99 if name == "early" else 110)
+
+    def test_missing_on_a_failed_read_still_needs_evidence_if_seen_again(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.passed, current.proofs_collected = True, 100
+        # The last read sees the original VM again. It cannot explain the gap.
+        with patch.object(gate, "inventory", side_effect=[self.fleet, fleet(self.b, self.c), self.fleet]), \
+                patch.object(gate, "deletions", side_effect=[{}, TimeoutError, {}]) as read:
+            obs.tick(job())
+            obs.tick(job())
+            self.assertFalse(current.void)
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        self.assertIn({"reason": "deletion_time_unavailable"}, current.reasons)
+        self.assertEqual(read.call_count, 3)
+
+    def test_later_history_cannot_move_the_first_deletion_forward(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.passed, current.proofs_collected = True, 100
+        with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                patch.object(gate, "deletions", side_effect=[{self.a.vm.instance_id: 110},
+                                                            {self.a.vm.instance_id: 120}]) as read:
+            obs.tick(job())
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertEqual(self.records[-1]["first_deletion_seen"], 110)
+        self.assertEqual(self.records[-1]["verdict"], "pass")
+        self.assertEqual(read.call_count, 2)
+
     def test_action_that_ends_without_a_good_read_after_the_verdict_is_void(self):
         gone = fleet(self.b, self.c)
         # The read of the passing tick came before the pass; every later one fails.
