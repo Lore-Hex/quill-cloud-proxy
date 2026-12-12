@@ -778,6 +778,82 @@ printf '%s\\n' "${GCLOUD_JSON}"
                 self.assertNotIn("matches production", completed.stdout)
                 self.assertEqual(github_env, "")
 
+    def test_capture_needs_one_verified_rollback_template_per_existing_group(self) -> None:
+        script = self._workflow_shell(
+            "Capture pre-rollout templates (for rollback)",
+            '            tmpl=""\n',
+            '            drain_state="active"\n',
+        )
+        base = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/"
+        mig = "quill-enclave-mig-eu"
+        template = "global/instanceTemplates/quill-enclave-tpl-eu-001"
+        version = {"instanceTemplate": base + template}
+        row = {"name": mig, "region": base + "regions/europe-west4", "versions": [version]}
+
+        def capture(state: str, raw: str, status: int = 0) -> tuple[int, str, str]:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                stub = """
+set -eu
+inventory_state=$1
+group_json_input=$2
+describe_status=$3
+region=europe-west4
+mig=quill-enclave-mig-eu
+GITHUB_OUTPUT=output
+gcloud() {
+  printf '%s\\n' "$*" >> calls
+  printf '%s\\n' "$group_json_input"
+  return "$describe_status"
+}
+"""
+                result = subprocess.run(
+                    ["bash", "-c", stub + script, "capture", state, raw, str(status)],
+                    cwd=root, text=True, capture_output=True, timeout=5,
+                )
+
+                def read(name: str) -> str:
+                    path = root / name
+                    return path.read_text() if path.exists() else ""
+
+                return result.returncode, read("output"), read("calls")
+
+        self.assertEqual(capture("absent", "", 1), (0, "europe_west4_template=\n", ""))
+        expected = (
+            "compute instance-groups managed describe quill-enclave-mig-eu "
+            "--region=europe-west4 --project=quill-cloud-proxy --format=json(name,region,versions)\n"
+        )
+        for state in ("main", "pending"):
+            valid = json.dumps(row)
+            self.assertEqual(
+                capture(state, valid), (0, "europe_west4_template=quill-enclave-tpl-eu-001\n", expected)
+            )
+            alternate = valid.replace("www.googleapis.com", "compute.googleapis.com")
+            self.assertEqual(
+                capture(state, alternate), (0, "europe_west4_template=quill-enclave-tpl-eu-001\n", expected)
+            )
+            for label, raw, status in (
+                ("failed describe with output", valid, 1),
+                ("empty", "", 0),
+                ("invalid JSON", "{", 0),
+                ("two descriptions", valid + "\n" + valid, 0),
+                ("wrong group", json.dumps(dict(row, name="elsewhere")), 0),
+                ("wrong region", json.dumps(dict(row, region=base + "regions/us-west1")), 0),
+                ("no versions", json.dumps(dict(row, versions=[])), 0),
+                ("multiple versions", json.dumps(dict(row, versions=[version, version])), 0),
+                ("no template", json.dumps(dict(row, versions=[{}])), 0),
+            ):
+                with self.subTest(state=state, reason=label):
+                    self.assertEqual(capture(state, raw, status), (1, "", expected))
+            for value in (
+                "", template, base + template + "\n", base + template + "\nother=value",
+                base + "regions/europe-west4/" + template.removeprefix("global/"),
+                base.replace("quill-cloud-proxy", "another-project") + template,
+            ):
+                with self.subTest(state=state, template=value):
+                    invalid = dict(row, versions=[{"instanceTemplate": value}])
+                    self.assertEqual(capture(state, json.dumps(invalid)), (1, "", expected))
+
     def test_capture_step_lists_production_again_before_it_rolls(self) -> None:
         # The capture loop itself needs bash 4 (an associative array of drain
         # origins). Its listing does not, so run that for real and show what the

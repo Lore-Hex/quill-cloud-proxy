@@ -914,11 +914,27 @@ jobs:
             # touch a region that has nothing to roll back to. Its drain state
             # is still captured below like every other region's.
             if [ "${inventory_state}" != "absent" ]; then
-              tmpl=$(gcloud compute instance-groups managed describe "$mig" \
-                --region="$region" --project=quill-cloud-proxy \
-                --format='value(versions[0].instanceTemplate)' 2>/dev/null || true)
+              # A failed read of an existing group must never select the
+              # first-deployment path. Recovery can restore only one global
+              # template in this project. Do not choose among versions.
+              if ! group_json="$(gcloud compute instance-groups managed describe "$mig" \
+                  --region="$region" --project=quill-cloud-proxy \
+                  --format='json(name,region,versions)')" || \
+                  ! tmpl="$(jq -ers --arg mig "$mig" --arg region "$region" '
+                    def project_path:
+                      capture("\\Ahttps://(www|compute)\\.googleapis\\.com/compute/v1/projects/quill-cloud-proxy/(?<path>[^\\n]+)\\z").path;
+                    select(length == 1) | .[0]
+                    | select(.name == $mig)
+                    | select((.region | project_path) == ("regions/" + $region))
+                    | select(.versions | type == "array" and length == 1)
+                    | .versions[0].instanceTemplate | project_path
+                    | select(test("\\Aglobal/instanceTemplates/[a-z]([-a-z0-9]{0,61}[a-z0-9])?\\z"))
+                  ' <<<"$group_json")"; then
+                echo "cannot establish a single rollback template for ${region}; refusing to roll" >&2
+                exit 1
+              fi
             fi
-            tmpl_short=$(basename "$tmpl")
+            tmpl_short="${tmpl##*/}"
             key="${region//-/_}_template"
             echo "${key}=${tmpl_short}" >> "$GITHUB_OUTPUT"
             drain_state="active"
