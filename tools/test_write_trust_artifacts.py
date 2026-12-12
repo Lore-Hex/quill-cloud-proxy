@@ -32,7 +32,13 @@ class TrustArtifactTests(unittest.TestCase):
             self.assertIn("tee.launch_policy.log_redirect=" + labels["log_redirect"], policy[0])
             self.assertEqual(set(re.findall(r"<code>(\w+)</code>", policy[1])),
                              set(labels["allow_env_override"].split(",")))
-            self.assertIn("Business Source License 1.1", page)
+            self.assertIn(
+                f'href="{trust.ATTESTED_GATEWAY_REPO}/blob/main/LICENSE">Apache License 2.0</a>',
+                page,
+            )
+            self.assertRegex(
+                page, r'/blob/[0-9a-f]+/LICENSE">license for the attested revision</a>'
+            )
             self.assertNotIn("open-source workload", page)
 
     def test_agent_prompt_is_first_and_script_free_on_both_static_pages(self) -> None:
