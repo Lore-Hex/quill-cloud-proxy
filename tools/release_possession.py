@@ -2,6 +2,7 @@
 """Reporting-only possession gates, driven by the independent release observer."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -32,6 +33,7 @@ DRAIN = "tr-sealing-drain"
 GATE_SECONDS = 240
 READ_SECONDS = 20
 ROUND_SECONDS = 30
+DRAIN_WORKERS = 4
 CLEANUP_SECONDS = 100
 MAX_INSTANCES = 256
 MAX_ACTIONS = 12
@@ -254,8 +256,13 @@ def current_drain(member):
     row = cloud(["instances", "describe", member.vm.name, f"--zone={member.vm.zone}"])
     if not isinstance(row, dict) or str(row.get("id")) != member.vm.instance_id:
         raise ValueError("instance identity")
-    items = (row.get("metadata") or {}).get("items") or []
-    return next((item.get("value", "") for item in items if item.get("key") == DRAIN), None)
+    items = row.get("metadata", {}).get("items", [])
+    if not isinstance(items, list):
+        raise ValueError("instance metadata")
+    values = [item.get("value", "") for item in items if item.get("key") == DRAIN]
+    if len(values) > 1 or (values and not isinstance(values[0], str)):
+        raise ValueError("ambiguous drain")
+    return values[0] if values else None
 
 
 def metadata(member, value):
@@ -440,6 +447,8 @@ class Gate:
     # Regions whose replacement a recovery ended, with when that was seen:
     # from then on the result permits nothing there.
     superseded: dict = field(default_factory=dict)
+    # Fixed public diagnostics supplement the original gate reasons.
+    drain_failures: dict = field(default_factory=dict)
 
     def outcome(self):
         # A pass is final when recorded; a refusal when the deadline passes.
@@ -451,6 +460,8 @@ class Gate:
 
     def record(self):
         reasons = [dict(r) for r in self.reasons]
+        reasons.extend(dict(instance=self.members[key].vm.name, reason=cause)
+                       for key, cause in self.drain_failures.items())
         for reason in reasons:
             if reason.get("reason") == "spreading_or_missing":
                 since = self.spreading_since.get(reason["epoch"], time.monotonic())
@@ -550,6 +561,44 @@ class Reporter:
                 output.write("\n```json\n" + raw + "\n```\n")
 
 
+def _observe_drain(member, owner, deadline):
+    """One local worker owns the read and at most one write for this VM."""
+    found = member.drain
+    try:
+        if found is None or writer(found, owner) != "unrecognized":
+            # Read just before writing. Only a timed-out describe is retried.
+            # Allow a full proof round when spending time on the extra read.
+            for attempt in range(2):
+                if time.monotonic() + READ_SECONDS >= deadline:
+                    return None, None, "drain_budget_exhausted"
+                try:
+                    found = current_drain(member)
+                    break
+                except subprocess.TimeoutExpired:
+                    if attempt or time.monotonic() + 1 + 2 * READ_SECONDS + ROUND_SECONDS >= deadline:
+                        raise
+                    time.sleep(1)
+        if time.monotonic() >= deadline:
+            return None, None, "drain_budget_exhausted"
+        if found is not None and writer(found, owner) == "unrecognized":
+            # Keep even an empty marker. Only a signed answer can show that
+            # the VM actually applied it.
+            return time.time(), found, None
+    except Exception:
+        return None, None, "drain_read_unconfirmed"
+    if time.monotonic() + READ_SECONDS >= deadline:
+        return None, None, "drain_budget_exhausted"
+    try:
+        metadata(member, owner)
+    except Exception:
+        # A failed command may have changed the VM. Never retry or infer
+        # success from a later answer.
+        return None, None, "drain_write_indeterminate"
+    if time.monotonic() >= deadline:
+        return None, None, "drain_budget_exhausted"
+    return time.time(), None, None
+
+
 class Observer:
     def __init__(self, run_id, reporter):
         self.owner = "release:" + run_id
@@ -604,36 +653,25 @@ class Observer:
         # Persist the candidate names before the first metadata write, so the
         # final job can name them even if a later inventory read fails.
         self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
-        for key, member in selected.items():
-            # A read of the value and a write, each bounded.
-            if time.monotonic() + 2 * READ_SECONDS >= gate.deadline:
-                break
-            if member.action in ("DELETING", "RECREATING", "ABANDONING"):
-                gate.void = True
-                gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
-                continue
-            found = member.drain
-            if found is None or writer(found, self.owner) != "unrecognized":
-                # The inventory read came first: read again just before the
-                # write, so that a value set since then is kept too.
-                try:
-                    found = current_drain(member)
-                except Exception:
-                    gate.reasons.append(dict(instance=member.vm.name, reason="drain_write_unconfirmed"))
+        # Join every worker before continuing. The observer alone updates
+        # gate state, in cohort order, including after an individual failure.
+        with ThreadPoolExecutor(max_workers=DRAIN_WORKERS) as pool:
+            pending = {}
+            for key, member in selected.items():
+                if member.action in ("DELETING", "RECREATING", "ABANDONING"):
+                    gate.void = True
+                    gate.reasons.append(dict(instance=member.vm.name, reason="deletion_already_started"))
                     continue
-            if found is not None and writer(found, self.owner) == "unrecognized":
-                # A value no release wrote already drains the VM. It is kept
-                # as found: never overwritten here, and never cleared, as the
-                # cleanup clears only values releases wrote. The verdict still
-                # needs the signed answer to say draining.
-                gate.drain_kept[key] = found
-                gate.drain_set[key] = time.time()
-                continue
-            try:
-                metadata(member, self.owner)
-                gate.drain_set[key] = time.time()
-            except Exception:
-                gate.reasons.append(dict(instance=member.vm.name, reason="drain_write_unconfirmed"))
+                pending[key] = pool.submit(_observe_drain, member, self.owner, gate.deadline)
+            for key, result in pending.items():
+                at, kept, failure = result.result()
+                if failure is not None:
+                    gate.reasons.append(dict(instance=selected[key].vm.name, reason="drain_write_unconfirmed"))
+                    gate.drain_failures[key] = failure
+                    continue
+                if kept is not None:
+                    gate.drain_kept[key] = kept
+                gate.drain_set[key] = at
         self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
 
     def tick(self, job):

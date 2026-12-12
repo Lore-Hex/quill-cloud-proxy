@@ -85,6 +85,12 @@ def prepare_and_prove(action, before, keep, replacing, owner, started, read, upd
     while a write is in flight. No background writer can outlive this call.
     Any uncertainty prevents dispatch. No automatic undo on error.
     """
+    prepared, keep, replacing = _prepare(action, before, keep, replacing, owner, started, read, update)
+    return proof.with_proof(action, prepared, keep, replacing, started, still_reserved, dispatch)
+
+
+def _prepare(action, before, keep, replacing, owner, started, read, update):
+    """Join the conditional writes and observations. No dispatch authority."""
     deadline = started + gate.GATE_SECONDS
     if started > time.monotonic() or not re.fullmatch(r"release:[1-9][0-9]*", owner):
         raise proof.Refused("invalid drain owner or start")
@@ -102,5 +108,4 @@ def prepare_and_prove(action, before, keep, replacing, owner, started, read, upd
             for result in pending.values():
                 result.cancel()
             raise
-    prepared = replace(before, members=members)
-    return proof.with_proof(action, prepared, keep, replacing, started, still_reserved, dispatch)
+    return replace(before, members=members), keep, replacing
