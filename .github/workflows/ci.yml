@@ -136,6 +136,13 @@ jobs:
         # actually compiles in.
         run: go test -race -tags '${{ matrix.tags }}' ./...
 
+      - name: Check the offline shadow verifier
+        if: matrix.tags == 'cloud_gcp,llm_multi'
+        working-directory: enclave-go/collector
+        run: |
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race ./...
+
       # The store's acceptance test (internal/batch/store_acceptance*.go and
       # cmd/enclave/store_acceptance_test.go) is compiled only with the tag
       # storeacceptance, which the steps above never set. Its run against the
