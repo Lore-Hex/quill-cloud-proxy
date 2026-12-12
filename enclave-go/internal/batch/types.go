@@ -249,7 +249,9 @@ type encryptedPayload struct {
 }
 
 type job struct {
-	storage *storageOperation
+	// Local clock pair from the write that set LeaseUntil. Never persisted.
+	leaseStart leaseSample
+	storage    *storageOperation
 	// side is a shadow job's side (nil for every other job), from its create
 	// or from the record's load; it is never stored.
 	side *shadowJob
