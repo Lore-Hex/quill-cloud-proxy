@@ -954,11 +954,12 @@ about: each has a signed `batch_item_not_run` answer.
 **A lost key and a sealed job.** A sealed job whose epoch is lost before
 its summary was written has answers in storage that are complete as far as
 they go: each is sealed to the customer and signed. The customer can still
-have them, for 7 days from the time the job was given up. A read with the
-two headers of a job that has a lost marker and no summary answers
-`410 sealing_key_lost` as step 2 says, and adds `"partial":true`. A read
-with the query `partial=1` (no first read is needed) returns the answers
-that exist, as the finished-answers branch does, without a summary:
+have them, for 7 days from the time the job was given up. A plain read
+with the two headers of a job that has a lost marker and no summary
+answers `410 sealing_key_lost` as step 2 says, and adds `"partial":true`.
+A read with the query `partial=1` (no first read is needed) answers `200`
+with the answers that exist, as the finished-answers branch returns them,
+and no summary:
 `{"id":"batch_..","sealed":true,"partial":true,"results":[..]}`, with no
 `final`. The client verifies each as always and knows from the missing
 summary that the set is not the whole job. An answer that verifies is
@@ -1055,7 +1056,7 @@ item runs. That is the trust the attestation carries.
 | Stored receipt | 4 KiB |
 | `seal` object in an answer, signed refusal | 4 KiB each |
 | An answer that hands a stored receipt on, the body of `409 sealing_key_expired` | 4 KiB each; a client checks the size before it parses either |
-| The reply to a create (`202` or `200`) and a read of a running job | 64 KiB; a client checks the size before it parses it. A `200` whose members are `id`, `sealed` and `seal`, with no `status`, is a stored receipt handed on and holds to its 4 KiB |
+| The reply to a create (`202` or `200`) and a read of a running job | 64 KiB; a client checks the size before it parses it. A `200` with no `status` is a stored receipt handed on, whatever other members it has, and holds to its 4 KiB |
 | The body of any other `400` | read with the 16,438 bytes of the `400 sealed_request_rejected` body, checked before it is parsed, whatever its code |
 | The body of `400 sealed_request_rejected` | 16,438 bytes: the detail's 16 KiB and the 54 bytes around it; a client checks the size before it parses it |
 | An answer as the finished-answers branch returns it | 256 MiB, as the stored answer |
@@ -1084,7 +1085,7 @@ item runs. That is the trust the attestation carries.
 | A delete while `sealedDeleteMode` is `off` | `404`, as an unknown route today |
 | A delete of a job of format 2 | `409 batch_format_old` |
 | A read of an ended job after its 7 days, with `sealedDeleteMode` `on` | `410 batch_expired` |
-| A read of a sealed job given up before it ended | `410 sealing_key_lost` with `"partial":true`; with `partial=1`, the answers that exist |
+| A read of a sealed job given up before it ended | `410 sealing_key_lost` with `"partial":true`; with `partial=1`, `200` with the answers that exist (`"sealed":true,"partial":true`, `results`, no `final`) |
 
 Log lines, none with a request, an answer, a header, a key or a
 `custom_id`: `batch.sealed_created` (batch id, epoch, count, kind),
@@ -1364,13 +1365,16 @@ repeated outside it. The body of `400 sealed_request_rejected` is
 `{"error":{"code":"sealed_request_rejected","detail":{..}}}`, with the
 sealed detail in its one spelling ("What the enclave does with a sealed
 create", step 7). An instance that hands a stored receipt on answers
-`{"id":"batch_..","sealed":true,"seal":{..}}`. The 409 body and the
-handed-on answer are at most 4 KiB each, and the 400 body at most 16,438
-bytes, the detail's 16 KiB and the 54 bytes that the gateway writes
-around it; a client checks the size before it parses one. A read of a
-finished job is
+`200` with `{"id":"batch_..","sealed":true,"seal":{..}}`; a client takes a
+`200` with no `status` for this answer, whatever other members it has.
+The 409 body and the handed-on answer are at most 4 KiB each, and the 400
+body at most 16,438 bytes, the detail's 16 KiB and the 54 bytes that the
+gateway writes around it; a client checks the size before it parses one.
+A read of a finished job is
 `{"id":..,"status":..,"sealed":true,"final":{..},"results":[..]}` and
-may hold other members of a batch object.
+may hold other members of a batch object. A read with `partial=1` of a
+job given up before it ended is a `200` with
+`{"id":..,"sealed":true,"partial":true,"results":[..]}` and no `final`.
 
 Every answer of the API that a client receives, these among them, is
 read as ordinary JSON, as stock JSON parsers read it, by these rules:

@@ -88,7 +88,7 @@ calls in their own style (`client.Batches.Create(ctx, ...)`,
 | `refresh` | Reads the job with the two headers of step 3. For a job that is running it returns the status and counts as they come: they are not signed, and are shown as unchecked. It checks the receipt in the answer if the job file holds none yet; one that does not verify is reported, not raised. The job counts as ended only from a summary that verifies; a summary that fails check 1 is an error |
 | `wait` | `refresh` until the job has ended, pausing between reads for the longer of its own pause and the `Retry-After` the server sends |
 | `results` | Reads the finished job, checks the summary and every answer as step 3 says under "What the client checks", opens each answer and yields it. Nothing is yielded before the whole set has passed checks 1 to 3; an answer that then fails to open ends the iteration with an error |
-| `partial_results` | For a job that was given up before it ended: one read with `partial=1` (step 3, "A lost key and a sealed job"), the answers that exist, each verified, and clearly not the whole job. An answer that does not verify is reported, never dropped in silence, and one that verifies makes the job file `accepted` |
+| `partial_results` | For a job that was given up before it ended: one read with `partial=1` (step 3, "A lost key and a sealed job"), which answers `200` with `{"id":..,"sealed":true,"partial":true,"results":[..]}` and no `final`, where a plain read of the job answers `410 sealing_key_lost` with `"partial":true`. It yields the answers that exist, each checked on its own, as clearly not the whole job. An answer that does not verify is reported, never dropped in silence, and one that verifies makes the job file `accepted` |
 | `delete` | Deletes a finished job's answers on our side. The job file stays |
 | `create_unsealed` | An unsealed batch, as today's API has it. No job file. Its results come back as today's `results` do |
 
@@ -151,18 +151,23 @@ One JSON file, written with permissions that let only its owner read it.
   job's epoch id and `result_signing_key`, which is what checking the
   read's answer needs; and the name of that job's file as the caller
   gave it. It holds nothing of that job's result key.
-- `body` names a second file beside the job file: **the exact bytes of the
-  create's body**, as sealed. The sealing cannot be repeated (the sender's
-  side of the HPKE context is gone when sealing ends, by design), so
-  sending the same body again means sending these bytes. The SDK writes
-  the body file and then the job file, each to a temporary name that it
-  renames, before the first byte goes to the gateway. It removes the body
-  file when the state becomes `accepted`. A job file that says `sealed`
-  is safe to pass to `create` again in any later process: the SDK sends
-  the stored body. If the body file is gone while the state is `sealed`,
-  the SDK cannot send again and says so; it reads the batch by its id
-  instead. A read that finds the batch tells that it was accepted. A read
-  that finds nothing tells nothing.
+- `body` names a second file beside the job file, named as the job file
+  with `.body` in place of `.json` (`.body` added to a name that does not
+  end in `.json`): **the exact bytes of the create's body**, as sealed.
+  The sealing cannot be repeated (the sender's side of the HPKE context is
+  gone when sealing ends, by design), so sending the same body again means
+  sending these bytes. The SDK writes the body file and then the job file,
+  each to a temporary name that it renames, before the first byte goes to
+  the gateway. It removes the body file when the state becomes `accepted`.
+  A job file that says `sealed` is safe to pass to `create` again in any
+  later process: the SDK sends the stored body. Before it sends it, the SDK
+  checks that the body is this job's: the body's `seal` block, endpoint and
+  model, with the owner (the hash of the key it sends), rebuild the job
+  file's `header` and `enc`. A body that does not is not sent, and the SDK
+  says so. If the body file is gone while the state is `sealed`, the SDK
+  cannot send again and says so; it reads the batch by its id instead. A
+  read that finds the batch tells that it was accepted. A read that finds
+  nothing tells nothing.
 - The body file holds ciphertext only, up to 32 MiB of it. It needs no
   more care than the network gets.
 - The file does not hold the requests, the API key, or anything of an
@@ -179,10 +184,16 @@ out, and ASCII only. `"` and `\` are written `\"` and `\\`, U+0008,
 U+0009, U+000A, U+000C and U+000D as `\b`, `\t`, `\n`, `\f` and `\r`, and
 every other character outside U+0020 to U+007E as `\u` and four
 lower-case hex digits (a character above U+FFFF as its two surrogates),
-which is what Python's `json.dumps` writes with `ensure_ascii`. A reader
-takes the file in any JSON spelling, and refuses one with a member given
-twice, an unknown or a missing member, or a member of another form (`null`
-among them). It then checks that the parts agree: `v` is 1; the batch id is
+which is what Python's `json.dumps` writes with `ensure_ascii`. No other
+character is escaped: `&`, `<` and `>` stay as they are. A Go writer turns
+off `encoding/json`'s HTML escaping (`SetEscapeHTML(false)`) and escapes
+the characters above U+007E itself, which `encoding/json` writes as UTF-8.
+A reader takes the file in any JSON spelling, as the SDK's stock parser
+reads it: of a member given twice the last counts, as in the gateway's
+answers, and the checks below catch a last value that does not fit. It
+refuses a file with an unknown or a missing member, or a member of another
+form (`null` among them, and a result key with both `private_seed` and
+`external`). It then checks that the parts agree: `v` is 1; the batch id is
 the hash of `header` and `enc`; `endpoint`, `model` and `count` are the
 header's; `result_key` is the header's result key, and `private_seed` gives
 `public_key`; the epoch is one that `key_evidence`'s document names, with
@@ -191,10 +202,10 @@ one of its keys; the state agrees with `body`, `receipt` and `refusal`, and
 a receipt or a refusal verifies; `custom_ids` holds `count` ids; and
 `replaces` names a batch whose id is the hash of its own `header` and
 `enc`, not this one. `v` is how a later format is told apart: a file of
-another `v` is refused as newer, never read as this one. A file that the
-SDK cannot check here, such as one with an X-Wing result key where the SDK
-has no ML-KEM-768 to derive the key pair, is refused for every call,
-`refresh` and `delete` included.
+another `v` is refused (as newer when higher), never read as this one. A
+file that the SDK cannot check here, such as one with an X-Wing result key
+where the SDK has no ML-KEM-768 to derive the key pair, is refused for
+every call, `refresh` and `delete` included.
 
 **The result key in the file.** `private_seed` is 32 random bytes, and
 the key pair is what the suite's `DeriveKeyPair` makes of them, the way
@@ -235,9 +246,9 @@ dropped at the earliest of the token's expiry, the list's expiry and the
 
 | Step | What | With what |
 | --- | --- | --- |
-| 1 | `GET /sealing-key` from the API host | the SDK's own transport |
+| 1 | `GET /sealing-key` from the API host, and the answer's form: at most 1 MiB, exactly `document`, `att` and `att_kind`, and `att_kind` `gcp-cs-jwt` | the SDK's own transport |
 | 2 | The attestation token: signature, issuer, the audience `trustedrouter-sealing-key-v1`, the time window, the production Confidential Space claims | the SDK's existing verifier for attestation tokens, with this audience and the claim rules of `sealed-batches.md`, "Verifying" |
-| 3 | The token's single nonce is the binding of the exact document bytes | SHA-256 over Appendix A's canonical bytes |
+| 3 | The token's single nonce is the binding of the exact document bytes, and the document is in its form (step 1, "Publishing the key") | SHA-256 over Appendix A's canonical bytes |
 | 4 | A custody list from the trust hosts, both asked once the second is approved (below), whose Sigstore bundle verifies for the compiled signer identity and issuer, in the accepted bundle format (a Sigstore bundle that carries a signing certificate, not a bare public key, nor the old cosign format); not expired; its `issued_at` not more than 5 minutes ahead of the client's clock or of the log's time for its signature; at least as new as the one the document names, and the same bytes if it is the same `issued_at` | a Sigstore verifier (below) |
 | 5 | The token's image digest is in that list | |
 | 6 | The preferred epoch is inside its seal window by the client's clock, with a minute to spare: `now + 60 < seal_not_after` | |
@@ -436,14 +447,18 @@ same; the vectors include the tool's file formats.
   request again in its own spelling. The last line may have no line
   ending, and an empty last line is not a request.
 - `create --dry-run`, `results` and `verify` each print one line of
-  compact JSON, with the members in this order, so that the three tools
-  print the same bytes: `create --dry-run` prints
+  compact JSON on stdout, with the members in this order, so that the
+  three tools print the same bytes: `create --dry-run` prints
   `{"dry_run":true,"batch_id":..,"count":..,"suite":..,"result_suite":..,"job_file":..,"body_file":..}`,
   `suite` being the create's and `result_suite` the result key's;
   `results` and `verify` print `{"verified":true,"batch_id":..,"status":..,"count":..}`
-  (`results` adds `"written":..`) or `{"verified":false,"check":..,"reason":..}`,
+  (`results` adds `"written":..` after `count`) or `{"verified":false,"check":..}`,
   `check` being the number of step 3's check that refused, or `null` for a
-  read that is not of step 3's form.
+  read that is not of step 3's form. Why it refused goes to stderr, in
+  words for a person; stderr is not part of what the tools agree on. The
+  line's strings are spelled as the job file spells text ("The file's
+  bytes"): ASCII, `"` and `\` and the characters outside U+0020 to U+007E
+  escaped, and nothing else, so a name with `&` prints as it is.
 - `create --dry-run` does everything `create` does up to the send: it
   checks the key, seals, and writes the job file (state `sealed`) and the
   body file. It sends nothing.
@@ -473,11 +488,11 @@ script that fails when the copy is stale.
 | --- | --- |
 | Header and id | inputs and the exact header bytes, header hash and batch id, for managed and Pool, both suites |
 | Sealing | a fixed recipient key pair and fixed sender randomness, the requests, `enc` and every ciphertext |
-| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on, also with its members in another order; a signed refusal that verifies, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and ones that must not; the 409 body, the handed-on answer and the `400` body as a client may receive them (not UTF-8, a byte order mark, a member name in another case or with an escape; for the `400` body another order, a member given twice and its size limit); a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
-| Answers | a result key pair, stored answers, the summary, a read of the finished job (also with its members in another order, and as a client may receive it: not UTF-8, a byte order mark, a member name in another case or with an escape, integers in another form); the whole set in another order, which is accepted; for each rule of "What the client checks" one set that breaks only that rule; and run names at the bound of int64's range |
+| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on, also with its members in another order; a signed refusal that verifies, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and ones that must not; the 409 body, the handed-on answer and the `400` body as a client may receive them (not UTF-8, a byte order mark, a member name in another case or with an escape; for the `400` body another order, a member given twice and its size limit); the reply to a create at its 64 KiB and one byte over, a `200` with a `status` and one without (a stored receipt handed on, held to its 4 KiB), and the body of a `400` of another code at its 16,438 bytes and one byte over; a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
+| Answers | a result key pair, stored answers, the summary, a read of the finished job (also with its members in another order, and as a client may receive it: not UTF-8, a byte order mark, a member name in another case or with an escape, integers in another form); the whole set in another order, which is accepted; for each rule of "What the client checks" one set that breaks only that rule; run names at the bound of int64's range; and a read with `partial=1` that holds an answer that does not verify, which is reported |
 | Key document | `sealing-document.json`: a document, a token signed by a test issuer, a custody list with a bundle made against a test trust root; and one case for each rule of "Getting and checking the sealing key" that breaks only that rule, with the accepted cases at each boundary |
-| Job file | `job-file.json`: for each suite, a job file in each state with its seed, the key pair derived from it, an answer that opens under it, a file with `external` and one with `replaces`; a file whose seed does not give its public key, which must be refused; files that break one rule of the reader each; and for each the bytes every writer makes of it |
-| Tool | `tool.json`: input and output files for `create --dry-run`, `results` and `verify` |
+| Job file | `job-file.json`: for each suite, a job file in each state with its seed, the key pair derived from it, an answer that opens under it, a file with `external` and one with `replaces`; a file whose seed does not give its public key, which must be refused; a member given twice, whose last value counts; files that break one rule of the reader each; and for each the bytes every writer makes of it |
+| Tool | `tool.json`: input and output files for `create --dry-run` (also with job files whose names hold `&` and characters outside ASCII), `results` and `verify` |
 
 Sealing is random by nature. The vectors fix the randomness, so an SDK
 needs a way to seal with given randomness **in its tests only**: an
