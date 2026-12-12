@@ -382,6 +382,15 @@ jobs:
           python3 tools/batch-load/test_batch_load_driver.py
           python3 tools/batch-load/test_batch_load_controller.py
           python3 tools/batch-load/test_batch_load_helper.py
+      - name: Verify the offline collector signature policy
+        timeout-minutes: 5
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/collector-review"
+          uv export --locked --script tools/shadow_signature.py \
+            --output-file "$RUNNER_TEMP/collector-requirements.txt" >/dev/null
+          uv pip install --python "$RUNNER_TEMP/collector-review/bin/python" \
+            --require-hashes -r "$RUNNER_TEMP/collector-requirements.txt"
+          "$RUNNER_TEMP/collector-review/bin/python" -m unittest tools.test_shadow_signature
       - name: Verify the attestation dependency lock
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags
