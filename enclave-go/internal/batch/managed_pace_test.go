@@ -1049,9 +1049,10 @@ func TestManagedElapsedLease(t *testing.T) {
 				s, store, meta, generation := newManagedPaceService(t, 2, managedSuccess)
 				s.lease = time.Minute
 				wall := time.Now()
-				s.now = func() time.Time { return wall }
+				var offset atomic.Int64
+				s.now = func() time.Time { return wall.Add(time.Duration(offset.Load())) }
 				store.now = s.now
-				s.managedWait = func(ctx context.Context, d time.Duration) error { wall = wall.Add(d); return ctx.Err() }
+				s.managedWait = func(ctx context.Context, d time.Duration) error { offset.Add(int64(d)); return ctx.Err() }
 				meta.LeaseUntil = wall.Add(s.lease).Unix()
 				ctx := t.Context()
 				if phase == "delete" || phase == "finalizing" {
