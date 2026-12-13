@@ -6,6 +6,5 @@ package main
 // runs, whatever this switch says: an existing job is handled as the job
 // itself says. "off" keeps today's creates and adds nothing beside any job.
 // "shadow" stores new jobs as today and writes beside them what format 3
-// would have had. "held" is not built yet: the batch service refuses it, and
-// "closed" belongs to a later release.
+// would have had. "held" creates format 3 jobs under a usable custody epoch.
 const sealedStorageMode = "off" // "off", "shadow" or "held"

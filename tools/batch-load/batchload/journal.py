@@ -56,6 +56,8 @@ class Job:
     terminal: bool = False
     terminal_t: float | None = None
     verdict: dict | None = None
+    refusal: str | None = None
+    refusal_verdict: dict | None = None
 
     @property
     def exists(self) -> bool:
@@ -98,6 +100,7 @@ class State:
         self.unattributed: dict[str, dict] = {}
         self.anomalies: list[str] = []
         self.refusals: list[str] = []
+        self.cancelled_orders: set[str] = set()
         self.certificate_failures = 0
         self.cases = 0
 
@@ -120,6 +123,16 @@ class State:
             job = self.jobs.get(record.get("job") or "")
             if job is not None:
                 self._share(job, +1)
+
+    def _record_refusal(self, job: Job, refusal: str, verdict: dict | None = None):
+        if type(refusal) is not str or not refusal or refusal == "incomplete_stream":
+            raise ValueError("verifier_refusal requires a definite refusal")
+        if job.refusal is None:
+            job.refusal = refusal
+            job.refusal_verdict = verdict
+            self.refusals.append(refusal)
+        elif job.refusal_verdict is None and verdict is not None and verdict.get("refusal") == job.refusal:
+            job.refusal_verdict = verdict
 
     def _apply(self, record: dict, job: Job | None):
         kind = record["k"]
@@ -155,9 +168,13 @@ class State:
                 job.anomaly = record["anomaly"]
                 self.anomalies.append(job.job)
             if record.get("batch_id"):
-                job.batch_id, job.order_id = record["batch_id"], record.get("order_id")
+                job.batch_id = record["batch_id"]
+                if record.get("refusal") is None:
+                    job.order_id = record.get("order_id")
                 self.by_batch[job.batch_id] = job.job
                 self.unattributed.pop(job.batch_id, None)
+            if record.get("refusal") is not None:
+                self._record_refusal(job, record["refusal"])
         elif kind == "absent":
             if job.absent_t is None:
                 job.absent_t = record["t"]
@@ -166,13 +183,27 @@ class State:
                 self.unattributed[record["batch_id"]] = record
         elif kind == "observe":
             job.status, job.completed, job.failed = record["status"], record["completed"], record["failed"]
+            if job.order_id is None and record.get("order_id"):
+                job.order_id = record["order_id"]
+        elif kind == "verifier_refusal":
+            verdict = record["verdict"]
+            self._record_refusal(job, verdict["refusal"], verdict)
+            if verdict.get("status") is not None and not job.terminal:
+                job.status = verdict["status"]
+            if job.order_id is None and verdict.get("order_id"):
+                job.order_id = verdict["order_id"]
         elif kind == "terminal":
             verdict = record["verdict"]
             job.terminal, job.terminal_t, job.verdict = True, record["t"], verdict
             job.status = verdict["status"]
             job.completed, job.failed = verdict["completed"] or 0, verdict["failed"] or 0
             if verdict["refusal"] is not None:
-                self.refusals.append(verdict["refusal"])
+                self._record_refusal(job, verdict["refusal"], verdict)
+            if job.order_id is None and verdict.get("order_id"):
+                job.order_id = verdict["order_id"]
+        elif kind == "cancel_order":
+            if record.get("result") in ("cancelled", "ended") and type(record.get("order_id")) is str:
+                self.cancelled_orders.add(record["order_id"])
         elif kind == "stop":
             if self.stop is None:
                 self.stop = record
@@ -216,7 +247,7 @@ def read_records(path: str) -> tuple[list[dict], int, bytes]:
                 record = json.loads(line)
                 if type(record) is not dict or type(record.get("k")) is not str:
                     raise ValueError
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise JournalError(f"journal line {number} is not a record") from None
             records.append(record)
     return records, good, torn

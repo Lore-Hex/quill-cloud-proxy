@@ -721,3 +721,424 @@ func TestShadowFactsNoteOnlyWritesAreSeen(t *testing.T) {
 		})
 	}
 }
+
+func writeShadowRecordNote(t *testing.T, f *shadowFixture, name, reason string) {
+	t.Helper()
+	without, _ := format3.CutSide(f.object(t, name), true)
+	field, err := format3.NoteSideField(reason)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := format3.WithSide(without, field)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put(t, name, stored)
+}
+
+// Restoring a shadow job's context from its manifest when the record carries a
+// SideNote counts exactly one outcome for the record itself (never double
+// counting recovery or manifest usability), and the next required write
+// reports its own outcome under the epoch's current usability, before and
+// after readiness.
+func TestShadowSideNoteRestorationWriteWithChangedEpochUsability(t *testing.T) {
+	t.Run("usable at load then usability changes before write", func(t *testing.T) {
+		for _, pool := range []bool{false, true} {
+			for _, ready := range []bool{false, true} {
+				for _, noteReason := range []string{format3.NoteNoManifest, format3.NoteNotUsable} {
+					for _, transition := range []string{"stays_usable", "epoch_lost", "permission_expired"} {
+						name := fmt.Sprintf("%s/ready=%v/%s/%s", shadowTestKindName(pool), ready, noteReason, transition)
+						t.Run(name, func(t *testing.T) {
+							f := newShadowFixture(t, StorageModeShadow)
+							created := f.create(t, pool)
+							id, kind := created.ID, shadowTestKind(pool)
+							writeShadowRecordNote(t, f, activeName(id), noteReason)
+
+							keys := newShadowKeyring(f.clock.Now(), heldOtherEpoch, heldTestEpoch)
+							g, facts := f.anotherWithFacts(t, "shadow-worker-2", keys, nil)
+							if ready {
+								g.create(t, pool)
+								if facts.Snapshot()&shadowFactsDisqualified != 0 {
+									t.Fatalf("readiness disqualified: %#08x", facts.Snapshot())
+								}
+							}
+
+							beforeLoad := len(g.seen.observations())
+							beforeOK := g.total(ShadowOK)
+							stored, err := f.timed.Get(t.Context(), activeName(id))
+							if err != nil {
+								t.Fatal(err)
+							}
+							var side *shadowJob
+							var aj auctionJob
+							if pool {
+								aj, err = g.service.loadAuctionJob(t.Context(), stored, "")
+								if err != nil {
+									t.Fatal(err)
+								}
+								side = aj.side
+							} else {
+								var j job
+								j, err = g.service.loadJob(t.Context(), stored, "")
+								if err != nil {
+									t.Fatal(err)
+								}
+								side = j.side
+							}
+							if side == nil || side.held == nil || !side.hasEpoch || side.epoch != heldTestEpoch {
+								t.Fatalf("restored side = %+v, want held context for %s", side, heldTestEpoch)
+							}
+
+							wantNoteOutcome := shadowNoteOutcome(noteReason)
+							gotLoad := g.seen.observations()[beforeLoad:]
+							wantLoad := []ShadowObservation{
+								{ShadowClaim, kind, ShadowEntered},
+								{ShadowClaim, kind, wantNoteOutcome},
+							}
+							if !slices.Equal(gotLoad, wantLoad) {
+								t.Fatalf("load observations = %v, want %v", gotLoad, wantLoad)
+							}
+							if g.total(ShadowOK) != beforeOK || g.count(wantNoteOutcome, ShadowClaim, kind) != 1 {
+								t.Fatalf("after load side_ok=%d (was %d), note=%d", g.total(ShadowOK), beforeOK, g.count(wantNoteOutcome, ShadowClaim, kind))
+							}
+							if got, want := facts.Snapshot(), wantFromObservations(t, g.seen.observations()); got != want {
+								t.Fatalf("after load facts %#08x, want %#08x", got, want)
+							}
+							wantDisqAfterLoad := ready && noteReason == format3.NoteNotUsable
+							if (facts.Snapshot()&shadowFactsDisqualified != 0) != wantDisqAfterLoad {
+								t.Fatalf("after load disqualified = %v, want %v (facts %#08x)", facts.Snapshot()&shadowFactsDisqualified != 0, wantDisqAfterLoad, facts.Snapshot())
+							}
+
+							beforeWrite := len(g.seen.observations())
+							switch transition {
+							case "epoch_lost":
+								g.keys.setUsable(heldTestEpoch, false)
+							case "permission_expired":
+								g.clocks.advanceRunning(heldPermissionFor)
+							}
+							if pool {
+								if _, ok, err := g.service.claimAuctionJob(t.Context(), stored, aj); err != nil || !ok {
+									t.Fatalf("claimAuctionJob: ok=%v err=%v", ok, err)
+								}
+							} else {
+								without, _ := format3.CutSide(stored.Data, true)
+								writeCtx := shadowContext(t.Context(), side, ShadowClaim)
+								if _, err := g.service.putObject(writeCtx, activeJobName(id), without, PutCondition{Generation: stored.Generation}); err != nil {
+									t.Fatalf("putObject: %v", err)
+								}
+							}
+
+							gotWrite := g.seen.observations()[beforeWrite:]
+							claimCell, _ := shadowFactsCellOf(ShadowClaim, kind)
+							switch transition {
+							case "stays_usable":
+								wantWrite := []ShadowObservation{
+									{ShadowClaim, kind, ShadowEntered},
+									{ShadowClaim, kind, ShadowOK},
+								}
+								if !slices.Equal(gotWrite, wantWrite) {
+									t.Fatalf("write observations = %v, want %v", gotWrite, wantWrite)
+								}
+								f.recordField(t, activeName(id))
+								if facts.Snapshot()&(1<<(12+claimCell)) == 0 {
+									t.Fatalf("claim ok bit not set: %#08x", facts.Snapshot())
+								}
+								if (facts.Snapshot()&shadowFactsDisqualified != 0) != wantDisqAfterLoad {
+									t.Fatalf("after usable write disqualified = %v, want %v", facts.Snapshot()&shadowFactsDisqualified != 0, wantDisqAfterLoad)
+								}
+							case "epoch_lost":
+								wantWrite := []ShadowObservation{
+									{ShadowClaim, kind, ShadowEntered},
+									{ShadowClaim, kind, ShadowNoneNotUsable},
+								}
+								if !slices.Equal(gotWrite, wantWrite) {
+									t.Fatalf("write observations = %v, want %v", gotWrite, wantWrite)
+								}
+								if got := note(t, f.object(t, activeName(id)), true); got != format3.NoteNotUsable {
+									t.Fatalf("written note = %q, want %q", got, format3.NoteNotUsable)
+								}
+								if facts.Snapshot()&(1<<(12+claimCell)) != 0 {
+									t.Fatalf("claim ok bit set on unusable write: %#08x", facts.Snapshot())
+								}
+								if (facts.Snapshot()&shadowFactsDisqualified != 0) != ready {
+									t.Fatalf("after epoch_lost write disqualified = %v, want %v", facts.Snapshot()&shadowFactsDisqualified != 0, ready)
+								}
+							case "permission_expired":
+								wantWrite := []ShadowObservation{
+									{ShadowClaim, kind, ShadowEntered},
+									{ShadowClaim, kind, ShadowSelfStopped},
+									{ShadowClaim, kind, ShadowNoneNotUsable},
+								}
+								if !slices.Equal(gotWrite, wantWrite) {
+									t.Fatalf("write observations = %v, want %v", gotWrite, wantWrite)
+								}
+								if got := note(t, f.object(t, activeName(id)), true); got != format3.NoteNotUsable {
+									t.Fatalf("written note = %q, want %q", got, format3.NoteNotUsable)
+								}
+								if facts.Snapshot()&shadowFactsDisqualified == 0 {
+									t.Fatalf("permission_expired write did not disqualify: %#08x", facts.Snapshot())
+								}
+							}
+							if got, want := facts.Snapshot(), wantFromObservations(t, g.seen.observations()); got != want {
+								t.Fatalf("after write facts %#08x, want %#08x", got, want)
+							}
+						})
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("unusable at load then write under same or restored usability", func(t *testing.T) {
+		for _, pool := range []bool{false, true} {
+			for _, ready := range []bool{false, true} {
+				for _, loadState := range []string{"not_held_at_load", "permission_expired_at_load"} {
+					for _, writeState := range []string{"stays_unusable", "becomes_usable"} {
+						name := fmt.Sprintf("%s/ready=%v/%s/%s", shadowTestKindName(pool), ready, loadState, writeState)
+						t.Run(name, func(t *testing.T) {
+							f := newShadowFixture(t, StorageModeShadow)
+							created := f.create(t, pool)
+							id, kind := created.ID, shadowTestKind(pool)
+							writeShadowRecordNote(t, f, activeName(id), format3.NoteNoManifest)
+
+							keys := newShadowKeyring(f.clock.Now(), heldOtherEpoch, heldTestEpoch)
+							g, facts := f.anotherWithFacts(t, "shadow-worker-2", keys, nil)
+							if ready {
+								g.create(t, pool)
+								if facts.Snapshot()&shadowFactsDisqualified != 0 {
+									t.Fatalf("readiness disqualified: %#08x", facts.Snapshot())
+								}
+							}
+							switch loadState {
+							case "not_held_at_load":
+								g.keys.setUsable(heldTestEpoch, false)
+							case "permission_expired_at_load":
+								g.clocks.advanceRunning(heldPermissionFor)
+							}
+
+							beforeLoad := len(g.seen.observations())
+							stored, err := f.timed.Get(t.Context(), activeName(id))
+							if err != nil {
+								t.Fatal(err)
+							}
+							var side *shadowJob
+							var aj auctionJob
+							if pool {
+								aj, err = g.service.loadAuctionJob(t.Context(), stored, "")
+								if err != nil {
+									t.Fatal(err)
+								}
+								side = aj.side
+							} else {
+								var j job
+								j, err = g.service.loadJob(t.Context(), stored, "")
+								if err != nil {
+									t.Fatal(err)
+								}
+								side = j.side
+							}
+							if side == nil || side.held != nil || !side.hasEpoch || side.epoch != heldTestEpoch || side.note != format3.NoteNoManifest {
+								t.Fatalf("unrestored side = %+v, want note=no_manifest with epoch %s", side, heldTestEpoch)
+							}
+
+							// Only the record's own note outcome is counted on load; manifest open failure is not double counted.
+							gotLoad := g.seen.observations()[beforeLoad:]
+							wantLoad := []ShadowObservation{
+								{ShadowClaim, kind, ShadowEntered},
+								{ShadowClaim, kind, ShadowNoneNoManifest},
+							}
+							if !slices.Equal(gotLoad, wantLoad) {
+								t.Fatalf("load observations = %v, want %v", gotLoad, wantLoad)
+							}
+							if g.total(ShadowNoneNotUsable) != 0 || g.total(ShadowSelfStopped) != 0 || g.total(ShadowFailed) != 0 {
+								t.Fatalf("unexpected outcomes on load: not_usable=%d self_stopped=%d failed=%d",
+									g.total(ShadowNoneNotUsable), g.total(ShadowSelfStopped), g.total(ShadowFailed))
+							}
+							if facts.Snapshot()&shadowFactsDisqualified != 0 {
+								t.Fatalf("no_manifest record load disqualified: %#08x", facts.Snapshot())
+							}
+
+							beforeWrite := len(g.seen.observations())
+							if writeState == "becomes_usable" {
+								g.keys.setUsable(heldTestEpoch, true)
+								g.service.storage.marks.writeAll(t.Context())
+							}
+							if pool {
+								if _, ok, err := g.service.claimAuctionJob(t.Context(), stored, aj); err != nil || !ok {
+									t.Fatalf("claimAuctionJob: ok=%v err=%v", ok, err)
+								}
+							} else {
+								without, _ := format3.CutSide(stored.Data, true)
+								writeCtx := shadowContext(t.Context(), side, ShadowClaim)
+								if _, err := g.service.putObject(writeCtx, activeJobName(id), without, PutCondition{Generation: stored.Generation}); err != nil {
+									t.Fatalf("putObject: %v", err)
+								}
+							}
+
+							gotWrite := g.seen.observations()[beforeWrite:]
+							switch {
+							case writeState == "becomes_usable":
+								wantWrite := []ShadowObservation{
+									{ShadowClaim, kind, ShadowEntered},
+									{ShadowClaim, kind, ShadowNoneNoManifest},
+								}
+								if !slices.Equal(gotWrite, wantWrite) {
+									t.Fatalf("write observations = %v, want %v", gotWrite, wantWrite)
+								}
+								if got := note(t, f.object(t, activeName(id)), true); got != format3.NoteNoManifest {
+									t.Fatalf("written note = %q, want %q", got, format3.NoteNoManifest)
+								}
+								if facts.Snapshot()&shadowFactsDisqualified != 0 {
+									t.Fatalf("write after epoch became usable disqualified: %#08x", facts.Snapshot())
+								}
+							case loadState == "not_held_at_load":
+								wantWrite := []ShadowObservation{
+									{ShadowClaim, kind, ShadowEntered},
+									{ShadowClaim, kind, ShadowNoneNotUsable},
+								}
+								if !slices.Equal(gotWrite, wantWrite) {
+									t.Fatalf("write observations = %v, want %v", gotWrite, wantWrite)
+								}
+								if got := note(t, f.object(t, activeName(id)), true); got != format3.NoteNotUsable {
+									t.Fatalf("written note = %q, want %q", got, format3.NoteNotUsable)
+								}
+								if (facts.Snapshot()&shadowFactsDisqualified != 0) != ready {
+									t.Fatalf("after not_held write disqualified = %v, want %v", facts.Snapshot()&shadowFactsDisqualified != 0, ready)
+								}
+							default:
+								wantWrite := []ShadowObservation{
+									{ShadowClaim, kind, ShadowEntered},
+									{ShadowClaim, kind, ShadowSelfStopped},
+									{ShadowClaim, kind, ShadowNoneNotUsable},
+								}
+								if !slices.Equal(gotWrite, wantWrite) {
+									t.Fatalf("write observations = %v, want %v", gotWrite, wantWrite)
+								}
+								if got := note(t, f.object(t, activeName(id)), true); got != format3.NoteNotUsable {
+									t.Fatalf("written note = %q, want %q", got, format3.NoteNotUsable)
+								}
+								if facts.Snapshot()&shadowFactsDisqualified == 0 {
+									t.Fatalf("permission_expired write did not disqualify: %#08x", facts.Snapshot())
+								}
+							}
+							if got, want := facts.Snapshot(), wantFromObservations(t, g.seen.observations()); got != want {
+								t.Fatalf("after write facts %#08x, want %#08x", got, want)
+							}
+						})
+					}
+				}
+			}
+		}
+	})
+}
+
+// Restoring a shadow job's context from its manifest during PrepareGet on a
+// SideNote record counts only the record's note (no double counting recovery),
+// and the next required artifact check in Next reports its own outcome if the
+// epoch's usability changes in between, including after readiness.
+func TestShadowSideNoteRestorationArtifactCheckWithChangedEpochUsability(t *testing.T) {
+	for _, pool := range []bool{false, true} {
+		for _, ready := range []bool{false, true} {
+			for _, transition := range []string{"stays_usable", "epoch_lost", "permission_expired"} {
+				name := fmt.Sprintf("%s/ready=%v/%s", shadowTestKindName(pool), ready, transition)
+				t.Run(name, func(t *testing.T) {
+					f := newShadowFixture(t, StorageModeShadow)
+					created := f.create(t, pool)
+					f.run(t, created, pool)
+					id, kind := created.ID, shadowTestKind(pool)
+					writeShadowRecordNote(t, f, finishedName(id), format3.NoteNoManifest)
+
+					keys := newShadowKeyring(f.clock.Now(), heldOtherEpoch, heldTestEpoch)
+					g, facts := f.anotherWithFacts(t, "shadow-worker-2", keys, nil)
+					if ready {
+						g.create(t, pool)
+						if facts.Snapshot()&shadowFactsDisqualified != 0 {
+							t.Fatalf("readiness disqualified: %#08x", facts.Snapshot())
+						}
+					}
+
+					beforePrep := len(g.seen.observations())
+					beforeOK := g.total(ShadowOK)
+					prepared, apiErr := g.service.PrepareGet(t.Context(), "sk-tr-owner", id)
+					if apiErr != nil || prepared == nil {
+						t.Fatalf("PrepareGet = (%v, %#v)", prepared, apiErr)
+					}
+					defer prepared.Release()
+					if prepared.side == nil || prepared.side.held == nil || !prepared.side.hasEpoch || prepared.side.epoch != heldTestEpoch {
+						t.Fatalf("prepared.side = %+v, want restored held context for %s", prepared.side, heldTestEpoch)
+					}
+
+					gotPrep := g.seen.observations()[beforePrep:]
+					wantPrep := []ShadowObservation{
+						{ShadowRead, kind, ShadowEntered},
+						{ShadowRead, kind, ShadowNoneNoManifest},
+					}
+					if !slices.Equal(gotPrep, wantPrep) {
+						t.Fatalf("PrepareGet observations = %v, want %v", gotPrep, wantPrep)
+					}
+					if g.total(ShadowOK) != beforeOK || g.count(ShadowNoneNoManifest, ShadowRead, kind) != 1 {
+						t.Fatalf("after PrepareGet side_ok=%d (was %d), no_manifest=%d", g.total(ShadowOK), beforeOK, g.count(ShadowNoneNoManifest, ShadowRead, kind))
+					}
+					if facts.Snapshot()&shadowFactsDisqualified != 0 {
+						t.Fatalf("PrepareGet on no_manifest record disqualified: %#08x", facts.Snapshot())
+					}
+
+					beforeNext := len(g.seen.observations())
+					switch transition {
+					case "epoch_lost":
+						g.keys.setUsable(heldTestEpoch, false)
+					case "permission_expired":
+						g.clocks.advanceRunning(heldPermissionFor)
+					}
+					if _, ok, err := prepared.Next(t.Context()); err != nil || !ok {
+						t.Fatalf("Next = (%v, %v)", ok, err)
+					}
+
+					gotNext := g.seen.observations()[beforeNext:]
+					readCell, _ := shadowFactsCellOf(ShadowRead, kind)
+					switch transition {
+					case "stays_usable":
+						wantNext := []ShadowObservation{
+							{ShadowRead, kind, ShadowEntered},
+							{ShadowRead, kind, ShadowOK},
+						}
+						if !slices.Equal(gotNext, wantNext) {
+							t.Fatalf("Next observations = %v, want %v", gotNext, wantNext)
+						}
+						if facts.Snapshot()&(1<<(12+readCell)) == 0 || facts.Snapshot()&shadowFactsDisqualified != 0 {
+							t.Fatalf("after usable Next facts %#08x", facts.Snapshot())
+						}
+					case "epoch_lost":
+						wantNext := []ShadowObservation{
+							{ShadowRead, kind, ShadowEntered},
+							{ShadowRead, kind, ShadowNoneNotUsable},
+						}
+						if !slices.Equal(gotNext, wantNext) {
+							t.Fatalf("Next observations = %v, want %v", gotNext, wantNext)
+						}
+						if facts.Snapshot()&(1<<(12+readCell)) != 0 {
+							t.Fatalf("read ok bit set on unusable Next: %#08x", facts.Snapshot())
+						}
+						if (facts.Snapshot()&shadowFactsDisqualified != 0) != ready {
+							t.Fatalf("after epoch_lost Next disqualified = %v, want %v", facts.Snapshot()&shadowFactsDisqualified != 0, ready)
+						}
+					case "permission_expired":
+						wantNext := []ShadowObservation{
+							{ShadowRead, kind, ShadowEntered},
+							{ShadowRead, kind, ShadowSelfStopped},
+						}
+						if !slices.Equal(gotNext, wantNext) {
+							t.Fatalf("Next observations = %v, want %v", gotNext, wantNext)
+						}
+						if facts.Snapshot()&(1<<(12+readCell)) != 0 || facts.Snapshot()&shadowFactsDisqualified == 0 {
+							t.Fatalf("after permission_expired Next facts %#08x", facts.Snapshot())
+						}
+					}
+					if got, want := facts.Snapshot(), wantFromObservations(t, g.seen.observations()); got != want {
+						t.Fatalf("after Next facts %#08x, want %#08x", got, want)
+					}
+				})
+			}
+		}
+	}
+}

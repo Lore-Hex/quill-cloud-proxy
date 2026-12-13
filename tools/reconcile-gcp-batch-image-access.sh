@@ -7,7 +7,14 @@ set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 PROJECT_NUMBER="${PROJECT_NUMBER:-44325983244}"
-BATCH_BUCKET="${BATCH_BUCKET:-quill-cloud-proxy-batch-artifacts}"
+# This is the bucket compiled into the measured workload. Require its
+# explicit URI so a caller expecting another destination cannot silently
+# operate on this one. Reporting and its archive have separate policies.
+readonly BATCH_BUCKET="quill-cloud-proxy-batch-artifacts"
+if [[ $# -ne 3 || "${3:-}" != "gs://${BATCH_BUCKET}" ]]; then
+  echo "expected the compiled Batch bucket as the final argument" >&2
+  exit 2
+fi
 KMS_LOCATION="${KMS_LOCATION:-us-central1}"
 KMS_KEYRING="${KMS_KEYRING:-trusted-router}"
 KMS_KEY="${KMS_KEY:-batch-envelope}"
@@ -16,7 +23,7 @@ WIF_POOL="${WIF_POOL:-trustedrouter-batch}"
 MODE="${1:-}"
 IMAGE_DIGEST="${2:-}"
 if [[ "${MODE}" != "grant" && "${MODE}" != "prune" ]]; then
-  echo "usage: $0 grant|prune sha256:<64 lowercase hex characters>" >&2
+  echo "usage: $0 grant|prune sha256:<64 lowercase hex characters> gs://${BATCH_BUCKET}" >&2
   exit 2
 fi
 if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -43,9 +50,15 @@ grant_current() {
     --quiet >/dev/null
 }
 
+# Only these two exact resources participate in pruning.
+batch_resource() {
+  [[ "$1" == "gs://${BATCH_BUCKET}" || "$1" == "${KMS_RESOURCE}" ]]
+}
+
 policy_members() {
   local resource="$1"
-  if [[ "${resource}" == gs://* ]]; then
+  batch_resource "${resource}" || return 2
+  if [[ "${resource}" == "gs://${BATCH_BUCKET}" ]]; then
     gcloud storage buckets get-iam-policy "${resource}" --project="${PROJECT_ID}" --format=json
   else
     gcloud kms keys get-iam-policy "${resource}" --project="${PROJECT_ID}" --format=json
@@ -68,7 +81,8 @@ remove_member() {
   local resource="$1"
   local role="$2"
   local member="$3"
-  if [[ "${resource}" == gs://* ]]; then
+  batch_resource "${resource}" || return 2
+  if [[ "${resource}" == "gs://${BATCH_BUCKET}" ]]; then
     gcloud storage buckets remove-iam-policy-binding "${resource}" \
       --project="${PROJECT_ID}" --member="${member}" --role="${role}" --condition=None --quiet >/dev/null
   else

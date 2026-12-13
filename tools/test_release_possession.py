@@ -136,6 +136,173 @@ class GateTests(unittest.TestCase):
         self.assertNotEqual(obs.gates[0].nonce, obs.gates[1].nonce)
         self.assertRegex(obs.gates[0].nonce, r"^[0-9a-f]{64}$")
 
+    def test_observer_drain_workers(self):
+        rows = fleet(self.a, *(member(i) for i in range(4, 11)), self.b, self.c)
+        obs = self.observer()
+        barrier = threading.Barrier(4, timeout=3)
+        lock = threading.Lock()
+        workers, calls = set(), []
+
+        def write(m, owner):
+            with lock:
+                workers.add(threading.current_thread())
+                calls.append((m.key, owner, len(self.records)))
+            barrier.wait()
+
+        with patch.object(gate, "metadata", side_effect=write):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        expected = [m.key for m in rows.members.values() if m.region == "us-central1"]
+        self.assertEqual(sorted(calls), sorted((k, "release:42", 1) for k in expected))
+        self.assertEqual({c["vm"] for c in self.records[0]["cohort"]}, set(expected))
+        self.assertEqual(len(workers), 4)
+        self.assertFalse(any(t.is_alive() for t in workers))
+        self.assertEqual(list(obs.gates[0].drain_set), expected)
+
+    def test_observer_drain_reads(self):
+        def reply(value=None, vm=None):
+            items = [] if value is None else [{"key": gate.DRAIN, "value": value}]
+            return {"id": vm or self.a.vm.instance_id, "metadata": {"items": items}}
+
+        timeout = subprocess.TimeoutExpired("private example", 20)
+        changed = reply(vm="9")
+        repeated = reply("release:5")
+        repeated["metadata"]["items"].append({"key": gate.DRAIN, "value": "private example"})
+        invalid = {"id": self.a.vm.instance_id, "metadata": {"items": {}}}
+        null = reply("release:5")
+        null["metadata"]["items"][0]["value"] = None
+        for reads, written, kept in (
+            ([timeout, reply()], True, None),
+            ([timeout, reply("")], False, ""),
+            ([timeout, reply("private example")], False, "private example"),
+            ([timeout, changed], False, None),
+            ([timeout, timeout], False, None),
+            ([changed], False, None),
+            ([repeated], False, None),
+            ([invalid], False, None),
+            ([null], False, None),
+            ([reply(1)], False, None),
+            ([subprocess.CalledProcessError(1, "private example")], False, None),
+        ):
+            obs = self.observer()
+            with self.subTest(count=len(reads)), patch.object(gate, "current_drain", self.real_current_drain), \
+                    patch.object(gate, "cloud", side_effect=reads) as cloud, \
+                    patch.object(gate.time, "sleep") as pause, patch.object(gate, "metadata") as write:
+                obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+                self.assertEqual(cloud.call_count, len(reads))
+                self.assertEqual(pause.call_count, len(reads) - 1)
+                self.assertEqual(write.call_count, int(written))
+                current = obs.gates[0]
+                self.assertEqual(self.a.key in current.drain_set, written or kept is not None)
+                self.assertEqual(current.drain_kept, {} if kept is None else {self.a.key: kept})
+                expected = [] if written or kept is not None else ["drain_write_unconfirmed", "drain_read_unconfirmed"]
+                self.assertEqual([r["reason"] for r in self.records[-1]["reasons"]], expected)
+                self.assertNotIn("private example", json.dumps(self.records))
+
+    def test_observer_drain_uncertain(self):
+        for failure in (subprocess.TimeoutExpired("private example", 20), TimeoutError("private example")):
+            obs = self.observer()
+            with patch.object(gate, "metadata", side_effect=failure) as write, \
+                    patch.object(gate, "inventory", return_value=self.fleet), \
+                    patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+                obs.tick(job())
+                obs.tick(job())
+            write.assert_called_once_with(self.a, "release:42")
+            current = obs.gates[0]
+            self.assertEqual(current.drain_set, {})
+            self.assertFalse(current.passed)
+            self.assertEqual(obs.status(), 0)
+            reasons = self.records[-1]["reasons"]
+            self.assertEqual([r["reason"] for r in reasons],
+                             ["drain_write_unconfirmed", "drain_not_set", "drain_write_indeterminate"])
+            self.assertNotIn("private example", json.dumps(self.records))
+
+    def test_observer_drain_deadline(self):
+        # A worker can start with less than two whole command slots left.
+        # A slow read must still leave a full slot for the write.
+        for remaining, read_time, write_time, reads, writes, counted in (
+            (39, 1, 1, 1, 1, True), (20, 0, 0, 0, 0, False),
+            (21, 1, 0, 1, 0, False), (39, 39, 0, 1, 0, False),
+            (45, 10, 35, 1, 1, False),
+        ):
+            obs = self.observer()
+            clock = [0]
+
+            def save(record, name):
+                clock[0] = gate.GATE_SECONDS - remaining
+
+            def read(m):
+                clock[0] += read_time
+                return "hold" if read_time == remaining else None
+
+            def write(m, owner):
+                clock[0] += write_time
+
+            with self.subTest(left=remaining, delay=read_time), \
+                    patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(self.reporter, "save", side_effect=save), \
+                    patch.object(gate, "current_drain", side_effect=read) as describe, \
+                    patch.object(gate, "metadata", side_effect=write) as update:
+                obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+                current = obs.gates[0]
+                self.assertEqual(current.deadline, 240)
+                self.assertEqual((describe.call_count, update.call_count), (reads, writes))
+                self.assertEqual(self.a.key in current.drain_set, counted)
+                if not counted:
+                    self.assertEqual(current.record()["reasons"][-1]["reason"], "drain_budget_exhausted")
+
+    def test_observer_drain_queue(self):
+        obs = self.observer()
+        clock = [0]
+        second = member(5)
+        rows = fleet(self.a, second, self.b, self.c)
+
+        def finish(m, owner):
+            clock[0] = gate.GATE_SECONDS - gate.READ_SECONDS
+
+        with patch.object(gate, "DRAIN_WORKERS", 1), \
+                patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(gate, "current_drain", return_value=None) as describe, \
+                patch.object(gate, "metadata", side_effect=finish) as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        describe.assert_called_once_with(self.a)
+        write.assert_called_once_with(self.a, "release:42")
+        self.assertEqual(set(obs.gates[0].drain_set), {self.a.key})
+        self.assertEqual(self.records[-1]["reasons"][-1],
+                         dict(instance=second.vm.name, reason="drain_budget_exhausted"))
+
+    def test_observer_drain_retry_budget(self):
+        obs = self.observer()
+        clock = [0]
+
+        def read(m):
+            clock[0] = gate.GATE_SECONDS - 2 * gate.READ_SECONDS - gate.ROUND_SECONDS - 1
+            raise subprocess.TimeoutExpired("example", 20)
+
+        with patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(gate.time, "sleep") as pause, \
+                patch.object(gate, "current_drain", side_effect=read) as describe, \
+                patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        describe.assert_called_once()
+        pause.assert_not_called()
+        write.assert_not_called()
+        self.assertEqual(self.records[-1]["reasons"][-1]["reason"], "drain_read_unconfirmed")
+
+    def test_observer_drain_exclusions(self):
+        obs = self.observer()
+        moving = [member(n, action=a) for n, a in enumerate(("DELETING", "RECREATING", "ABANDONING"), 1)]
+        rows = fleet(*moving, self.b, self.c)
+        rows.without_vm[self.a.region] = ["not-created"]
+        with patch.object(gate, "current_drain") as read, patch.object(gate, "metadata") as write:
+            obs.start(release.CENTRAL_STEP, ("us-central1",), rows, 50)
+        read.assert_not_called()
+        write.assert_not_called()
+        current = obs.gates[0]
+        self.assertTrue(current.void)
+        self.assertEqual(current.reasons, [dict(instance=m.vm.name, reason="deletion_already_started")
+                                           for m in moving])
+
     def test_missing_baseline_never_drains_a_possible_new_instance(self):
         obs = gate.Observer("42", self.reporter)
         with patch.object(gate, "metadata") as write:
@@ -236,27 +403,49 @@ class GateTests(unittest.TestCase):
         collect.assert_not_called()
 
     def test_wave_recovery_has_own_nonce_and_cohort(self):
+        self.wave_recovery(lose_drain=False)
+
+    def test_wave_recovery_after_drain_loss_voids_the_forward_gate(self):
+        self.wave_recovery(lose_drain=True)
+
+    def wave_recovery(self, *, lose_drain):
         eu = member(4, "europe-west4")
         fresh = member(5, "europe-west4", "new")
         original = fleet(self.a, self.b, self.c, eu)
         obs = self.observer()
         obs.previous = original
         wave = release.ROLLOUT_STEPS[1]
-        with patch.object(gate, "metadata"), patch.object(gate, "deletions", return_value={}), \
+        drains = {}
+
+        def write(m, value):
+            drains[m.key] = value
+
+        with patch.object(gate, "metadata", side_effect=write), patch.object(gate, "deletions", return_value={}), \
                 patch.object(obs.reader, "collect", return_value=({}, None)):
             with patch.object(gate, "inventory", return_value=original):
                 obs.tick(job(wave))
-            forward = fleet(self.a, self.b, self.c, eu, fresh)
+            self.assertEqual(drains, {eu.key: "release:42", self.b.key: "release:42"})
+            if lose_drain:
+                drains.clear()
+            east = replace(self.b, drain=drains.get(self.b.key))
+            eu = replace(eu, drain=drains.get(eu.key))
+            forward = fleet(self.a, east, self.c, eu, fresh)
             forward.targets["europe-west4"] = "new"
             with patch.object(gate, "inventory", return_value=forward):
                 obs.tick(job(wave))
-            restored = fleet(self.a, self.b, self.c, eu, fresh)
+            restored = fleet(self.a, east, self.c, eu, fresh)
             with patch.object(gate, "inventory", return_value=restored):
                 obs.tick(job(wave))
         self.assertEqual(len(obs.gates), 2)
         self.assertEqual(set(obs.gates[0].members), {eu.key, self.b.key})
         self.assertEqual(set(obs.gates[1].members), {fresh.key})
-        self.assertTrue(obs.gates[0].void)
+        if lose_drain:
+            self.assertTrue(obs.gates[0].void)
+            self.assertIn({"reason": "drain_no_longer_set"}, obs.gates[0].reasons)
+        else:
+            self.assertFalse(obs.gates[0].void)
+            self.assertEqual(list(obs.gates[0].record()["superseded_at"]), ["europe-west4"])
+            self.assertGreater(obs.gates[0].superseded["europe-west4"], 50)
         self.assertNotEqual(obs.gates[0].nonce, obs.gates[1].nonce)
         self.assertEqual(obs.gates[1].started, 50)
 
@@ -351,6 +540,47 @@ class GateTests(unittest.TestCase):
             gate.final_audit(job(status="completed", conclusion="success", complete=True), directory, self.reporter)
             self.assertEqual(self.records[0]["reasons"], [{"reason": "final_action_result_not_observed"}])
 
+    def test_final_history_retry_preserves_coverage_and_budget(self):
+        changes = {r: [] for r in gate.REGIONS}
+        changes["us-central1"] = [60, 70]
+        with tempfile.TemporaryDirectory() as directory:
+            done = job(status="completed", conclusion="success", complete=True)
+            with patch.object(gate, "template_changes", side_effect=[TimeoutError, changes]) as read:
+                gate.final_audit(done, directory, self.reporter)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(self.records[-1]["action"], "recovery:us-central1")
+            self.assertEqual(self.records[-1]["reasons"], [{"reason": "recovery_outside_observation_window"}])
+            self.records.clear()
+            with patch.object(gate, "template_changes", side_effect=TimeoutError) as read:
+                gate.final_audit(done, directory, self.reporter)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(self.records[-1]["reasons"], [{"reason": "final_template_history_unavailable"}])
+
+        with patch.object(gate.time, "monotonic", side_effect=[0, 20, 29]), \
+                patch.object(gate, "template_changes", side_effect=[TimeoutError, changes]) as read:
+            self.assertEqual(gate.final_template_changes(50, 30), changes)
+        self.assertEqual([c.kwargs["timeout"] for c in read.call_args_list], [20, 10])
+        for ticks, expected in (([30], 0), ([0, 30], 1), ([0, 20, 30], 2)):
+            with self.subTest(ticks=ticks), patch.object(gate.time, "monotonic", side_effect=ticks), \
+                    patch.object(gate, "template_changes", side_effect=[TimeoutError, changes]) as read:
+                with self.assertRaises(TimeoutError):
+                    gate.final_template_changes(50, 30)
+                self.assertEqual(read.call_count, expected)
+
+    def test_inventory_refuses_duplicate_vm_rows_before_joining(self):
+        row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a")
+        def read_rows(args):
+            if args[:2] == ["instances", "list"]:
+                return [row, {**row, "id": "99"}]
+            if args[2] == "describe":
+                return {"instanceTemplate": "old"}
+            return []
+
+        with patch.object(gate, "cloud", side_effect=read_rows) as read:
+            with self.assertRaisesRegex(ValueError, "duplicate VM"):
+                gate.inventory(strict=True)
+            self.assertEqual(read.call_count, 1)
+
     def test_inventory_uses_group_membership_and_retains_names_on_group_read_failure(self):
         row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a",
                    metadata={"items": [{"key": gate.DRAIN, "value": "release:42"}]})
@@ -373,6 +603,80 @@ class GateTests(unittest.TestCase):
             partial = gate.inventory(strict=False)
         self.assertEqual(partial.members[self.a.key].vm.name, self.a.vm.name)
         self.assertFalse(partial.stable["us-central1"])
+
+    def test_deleting_vm_stays_in_the_inventory_through_its_last_tick(self):
+        row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/" + self.a.vm.zone,
+                   metadata={"items": [{"key": gate.DRAIN, "value": self.a.drain}]})
+        entry = dict(instance=f"zones/{self.a.vm.zone}/instances/{self.a.vm.name}",
+                     currentAction="DELETING", instanceStatus="STOPPING")
+        group = dict(instanceTemplate="old", status={"isStable": True})
+
+        def listing(region, _):
+            return group, [entry] if region == self.a.region else []
+
+        obs = self.observer()
+        with patch.object(gate, "cloud", return_value=[row]), patch.object(gate, "read_group", side_effect=listing):
+            for version in (None, {}, {"instanceTemplate": "old"}):
+                if version is not None:
+                    entry["version"] = version
+                with self.subTest(version=version):
+                    rows = gate.inventory()
+                    current = rows.members[self.a.key]
+                    self.assertEqual((current.vm.name, current.region, current.drain, current.action),
+                                     (self.a.vm.name, self.a.region, self.a.drain, "DELETING"))
+                    self.assertEqual(current.template, "old" if version else "")
+                    self.assertFalse(rows.stable[self.a.region])
+                    self.assertIn(self.a.key, gate.cohort(rows, (self.a.region,), rows.targets))
+                    members = {**self.fleet.members, self.a.key: current}
+                    passed, _, holders = gate.verdict({self.b.key: self.b}, members, self.answers,
+                                                      {self.b.region}, {self.b.key: 90})
+                    self.assertFalse(passed)
+                    self.assertEqual(holders[EPOCH], [self.c.key])
+            del entry["version"]
+            with patch.object(gate, "metadata") as write, patch.object(gate, "deletions",
+                    return_value={self.a.vm.instance_id: 100}), patch.object(obs.reader, "collect") as collect:
+                obs.tick(job())
+            write.assert_not_called()
+            collect.assert_not_called()
+            self.assertTrue(obs.gates[0].void)
+            self.assertEqual(obs.gates[0].first_deletion, 100)
+            self.assertIn(dict(instance=self.a.vm.name, reason="deletion_already_started"), obs.gates[0].reasons)
+            # A gate that passed before deletion still reads the operation
+            # on this tick, while the VM and its drain are visible.
+            earlier = self.observer()
+            with patch.object(gate, "metadata"):
+                earlier.start(release.CENTRAL_STEP, (self.a.region,), self.fleet, 50)
+            current = earlier.gates[0]
+            current.passed, current.proofs_collected = True, 90
+            with patch.object(gate, "deletions", return_value={self.a.vm.instance_id: 100}):
+                earlier.tick(job())
+            self.assertEqual((current.first_deletion, current.outcome()), (100, "pass"))
+            entry["currentAction"] = "NONE"
+            for version in (None, {}, {"instanceTemplate": ""}):
+                if version is not None:
+                    entry["version"] = version
+                with self.subTest(version=version), self.assertRaisesRegex(ValueError, "missing instance template"):
+                    gate.inventory()
+            with patch.object(gate, "read_group", return_value=(group, [])):
+                with self.assertRaisesRegex(ValueError, "unmapped gateway"):
+                    gate.inventory()
+
+    def test_strict_inventory_needs_every_existing_group(self):
+        for pending in (False, True):
+            listed = []
+            def cloud(args):
+                if args[:2] == ["instances", "list"]:
+                    return []
+                if args[2] == "list":
+                    listed.append(args)
+                    return [{"name": "unit-group"}]
+                raise subprocess.CalledProcessError(1, "gcloud")
+            with self.subTest(pending=pending), patch.object(gate, "cloud", side_effect=cloud), \
+                    patch.object(gate, "REGIONS", {"us-west1": "unit-group"}), \
+                    patch.object(gate, "PENDING_REGIONS", {"us-west1"} if pending else set()):
+                with self.assertRaisesRegex(ValueError, "group inventory incomplete"):
+                    gate.inventory()
+                self.assertEqual(bool(listed), pending)
 
     def test_prior_evidence_names_uncleared_instances_and_voids_survivors(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -634,6 +938,74 @@ class GateTests(unittest.TestCase):
         self.assertEqual((record["verdict"], record["refused_at"]), ("fail", refused))
         self.assertEqual(record["first_deletion_seen"], refused + 30)
         self.assertEqual(record["surviving_cohort"], [kept.vm.name])
+
+    def test_closing_read_accounts_for_each_missing_member(self):
+        other = member(4, drain="release:42")
+        initial = fleet(self.a, other, self.b, self.c)
+        gone = fleet(self.b, self.c)
+        first = {self.a.vm.instance_id: 110}
+        for passed in (True, False):
+            for name, retry, verdict, reason in (
+                    ("unavailable", TimeoutError, "void", "deletion_history_unavailable"),
+                    ("incomplete", first, "void", "deletion_time_unavailable"),
+                    ("before_action", {**first, other.vm.instance_id: 49}, "void", "deletion_time_unavailable"),
+                    ("early", {**first, other.vm.instance_id: 99}, "void", "gate_late"),
+                    ("complete", {**first, other.vm.instance_id: 120}, "pass" if passed else "fail", None)):
+                with self.subTest(passed=passed, history=name):
+                    obs = self.observer()
+                    obs.previous = initial
+                    with patch.object(gate, "metadata"):
+                        obs.start(release.CENTRAL_STEP, ("us-central1",), initial, 50)
+                    current = obs.gates[0]
+                    if passed:
+                        current.passed, current.proofs_collected = True, 100
+                    else:
+                        current.expired_reported, current.refused_at = True, 100
+                    # The earlier post-verdict read covered only the first VM.
+                    with patch.object(gate, "inventory", side_effect=[fleet(other, self.b, self.c), gone]), \
+                            patch.object(gate, "deletions", side_effect=[first, TimeoutError, retry]) as read:
+                        obs.tick(job())
+                        self.assertFalse(current.void)
+                        obs.tick(job(status="completed", conclusion="success", complete=True))
+                    record = self.records[-1]
+                    self.assertEqual(record["verdict"], verdict)
+                    if reason:
+                        self.assertIn({"reason": reason}, record["reasons"])
+                    self.assertEqual(read.call_count, 3)
+                    self.assertTrue(record["action_finished"])
+                    self.assertEqual(record["first_deletion_seen"], 99 if name == "early" else 110)
+
+    def test_missing_on_a_failed_read_still_needs_evidence_if_seen_again(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.passed, current.proofs_collected = True, 100
+        # The last read sees the original VM again. It cannot explain the gap.
+        with patch.object(gate, "inventory", side_effect=[self.fleet, fleet(self.b, self.c), self.fleet]), \
+                patch.object(gate, "deletions", side_effect=[{}, TimeoutError, {}]) as read:
+            obs.tick(job())
+            obs.tick(job())
+            self.assertFalse(current.void)
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        self.assertIn({"reason": "deletion_time_unavailable"}, current.reasons)
+        self.assertEqual(read.call_count, 3)
+
+    def test_later_history_cannot_move_the_first_deletion_forward(self):
+        obs = self.observer()
+        with patch.object(gate, "metadata"):
+            obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+        current = obs.gates[0]
+        current.passed, current.proofs_collected = True, 100
+        with patch.object(gate, "inventory", return_value=fleet(self.b, self.c)), \
+                patch.object(gate, "deletions", side_effect=[{self.a.vm.instance_id: 110},
+                                                            {self.a.vm.instance_id: 120}]) as read:
+            obs.tick(job())
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertEqual(self.records[-1]["first_deletion_seen"], 110)
+        self.assertEqual(self.records[-1]["verdict"], "pass")
+        self.assertEqual(read.call_count, 2)
 
     def test_action_that_ends_without_a_good_read_after_the_verdict_is_void(self):
         gone = fleet(self.b, self.c)
@@ -1247,6 +1619,176 @@ class GateTests(unittest.TestCase):
                     gate.final_audit(dict(status="completed", steps=done), directory, self.reporter)
             # A change before the recovery step began is still an unobserved recovery.
             self.assertEqual([r["action"] for r in self.records], missed)
+
+    def _deleting_running_inventory(self, *, present=True, action="DELETING", status="RUNNING", version=None):
+        vms = [self.a, self.b, self.c] if present else [self.b, self.c]
+        rows = [dict(name=m.vm.name, id=m.vm.instance_id, zone="zones/" + m.vm.zone,
+                     metadata={"items": [{"key": gate.DRAIN, "value": m.drain}]} if m.drain is not None else {})
+                for m in vms]
+        group = dict(instanceTemplate="old", status={"isStable": True})
+
+        def listing(region, _):
+            entries = []
+            for m in vms:
+                if m.region != region:
+                    continue
+                if m.key == self.a.key:
+                    entry = dict(instance=f"zones/{m.vm.zone}/instances/{m.vm.name}",
+                                 currentAction=action, instanceStatus=status)
+                    if version is not None:
+                        entry["version"] = version
+                    elif action != "DELETING":
+                        entry["version"] = {"instanceTemplate": m.template}
+                    entries.append(entry)
+                else:
+                    entries.append(dict(instance=f"zones/{m.vm.zone}/instances/{m.vm.name}",
+                                        currentAction="NONE", instanceStatus="RUNNING",
+                                        version={"instanceTemplate": m.template}))
+            return group, entries
+
+        return rows, listing
+
+    def _run_deleting_closure(self, *, earlier_proof, deleting_rows, close_rows, mid_del, close_del):
+        clock = [60.0]
+
+        def tick_time():
+            clock[0] += 1.0
+            return clock[0]
+
+        obs = self.observer()
+        self.records.clear()
+        done = job(status="completed", conclusion="success", complete=True)
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            with patch.object(gate, "metadata"):
+                obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+            current = obs.gates[0]
+            if earlier_proof:
+                with patch.object(gate, "inventory", return_value=self.fleet), \
+                        patch.object(gate, "deletions", return_value={}), \
+                        patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+                    obs.tick(job())
+                passed_at = current.proofs_collected
+                self.assertTrue(current.passed)
+                with patch.object(gate, "cloud", return_value=deleting_rows[0]), \
+                        patch.object(gate, "read_group", side_effect=deleting_rows[1]), \
+                        patch.object(gate, "deletions", side_effect=[mid_del]), \
+                        patch.object(obs.reader, "collect") as collect:
+                    obs.tick(job())
+                collect.assert_not_called()
+            else:
+                self.assertEqual(current.outcome(), "pending")
+                with patch.object(gate, "cloud", return_value=deleting_rows[0]), \
+                        patch.object(gate, "read_group", side_effect=deleting_rows[1]), \
+                        patch.object(gate, "deletions", side_effect=[mid_del]), \
+                        patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+                    obs.tick(job())
+                passed_at = current.proofs_collected
+            self.assertTrue(current.passed)
+            self.assertFalse(current.void)
+            self.assertFalse(current.finished)
+            self.assertEqual(self.records[-1]["verdict"], "pass")
+            self.assertFalse(self.records[-1]["action_finished"])
+            closing_calls = close_del(passed_at)
+            with patch.object(gate, "cloud", return_value=close_rows[0]), \
+                    patch.object(gate, "read_group", side_effect=close_rows[1]), \
+                    patch.object(gate, "deletions", side_effect=closing_calls) as read:
+                obs.tick(done)
+        self.assertEqual(read.call_count, len(closing_calls))
+        self.assertEqual(obs.status(), 0)
+        return current, self.records[-1], passed_at
+
+    def test_versionless_deleting_running_pending_cohort_and_closure_evidence(self):
+        rows, listing = self._deleting_running_inventory(present=True)
+        with patch.object(gate, "cloud", return_value=rows), patch.object(gate, "read_group", side_effect=listing):
+            parsed = gate.inventory()
+        deleting_a = parsed.members[self.a.key]
+        self.assertEqual((deleting_a.template, deleting_a.action, deleting_a.drain), ("", "DELETING", self.a.drain))
+        self.assertFalse(parsed.stable[self.a.region])
+        for pending_label, pending_del in (("lag", {}), ("fail", TimeoutError())):
+            for name, present, closing_del, expected_reason in (
+                    ("late_before_pass_still_deleting", True, lambda t: [{self.a.vm.instance_id: t - 1}], "gate_late"),
+                    ("late_equal_pass_absent", False, lambda t: [{self.a.vm.instance_id: t}], "gate_late"),
+                    ("late_via_closing_retry", False, lambda t: [TimeoutError(), {self.a.vm.instance_id: t}], "gate_late"),
+                    ("missing_history_fails_deleting", True, lambda _: [TimeoutError(), TimeoutError()], "deletion_history_unavailable"),
+                    ("missing_history_fails_absent", False, lambda _: [TimeoutError(), TimeoutError()], "deletion_history_unavailable"),
+                    ("missing_time_lags_absent", False, lambda _: [{}], "deletion_time_unavailable"),
+                    ("missing_time_still_deleting", True, lambda _: [{}, {}], "deletion_time_unavailable")):
+                with self.subTest(pending=pending_label, case=name):
+                    current, record, passed_at = self._run_deleting_closure(
+                        earlier_proof=False, deleting_rows=(rows, listing),
+                        close_rows=self._deleting_running_inventory(present=present),
+                        mid_del=pending_del, close_del=closing_del)
+                    self.assertTrue(current.finished)
+                    self.assertTrue(current.void)
+                    self.assertEqual(record["verdict"], "void")
+                    self.assertIn({"reason": expected_reason}, record["reasons"])
+                    if expected_reason == "gate_late":
+                        self.assertLessEqual(record["first_deletion_seen"], passed_at)
+
+    def test_versionless_deleting_running_preserves_valid_earlier_proof(self):
+        deleting = self._deleting_running_inventory(present=True)
+        gone = self._deleting_running_inventory(present=False)
+        for mid_label, mid_del, close_del in (
+                ("lag_then_post_pass", {}, lambda t: [{self.a.vm.instance_id: t + 10}]),
+                ("fail_then_post_pass", TimeoutError(), lambda t: [{self.a.vm.instance_id: t + 10}]),
+                ("fail_then_retry_post_pass", TimeoutError(), lambda t: [TimeoutError(), {self.a.vm.instance_id: t + 10}])):
+            with self.subTest(case=mid_label):
+                current, record, passed_at = self._run_deleting_closure(
+                    earlier_proof=True, deleting_rows=deleting, close_rows=gone,
+                    mid_del=mid_del, close_del=close_del)
+                self.assertTrue(current.finished)
+                self.assertFalse(current.void)
+                self.assertEqual((record["verdict"], record["passed_at"]), ("pass", passed_at))
+                self.assertEqual(record["first_deletion_seen"], passed_at + 10)
+
+    def test_observed_deleting_member_closure_evidence_pairs(self):
+        deleting = self._deleting_running_inventory(present=True)
+        restored = self._deleting_running_inventory(present=True, action="NONE")
+        pairs = (
+            ("missing_after_retry", lambda _: [{}, {}], "void", "deletion_time_unavailable", None),
+            ("before_action_after_retry", lambda _: [{}, {self.a.vm.instance_id: 49}], "void",
+             "deletion_time_unavailable", None),
+            ("late_equal_after_retry", lambda t: [{}, {self.a.vm.instance_id: t}], "void",
+             "gate_late", lambda t: t),
+            ("valid_after_retry", lambda t: [{}, {self.a.vm.instance_id: t + 10}], "pass",
+             None, lambda t: t + 10),
+            ("valid_first_read", lambda t: [{self.a.vm.instance_id: t + 10}], "pass",
+             None, lambda t: t + 10),
+        )
+
+        def assert_outcome(current, record, passed_at, expected_verdict, expected_reason, expected_deletion):
+            self.assertTrue(current.finished)
+            self.assertEqual(current.void, expected_verdict == "void")
+            self.assertEqual(record["verdict"], expected_verdict)
+            if expected_reason is not None:
+                self.assertIn({"reason": expected_reason}, record["reasons"])
+            else:
+                self.assertEqual(record["passed_at"], passed_at)
+                self.assertGreater(record["deletion_history_read_at"], passed_at)
+            expected_time = expected_deletion(passed_at) if expected_deletion else None
+            self.assertEqual(record["first_deletion_seen"], expected_time)
+
+        for earlier_proof in (False, True):
+            for close_label, close_rows in (("still_deleting", deleting), ("back_to_none", restored)):
+                for name, close_del, expected_verdict, expected_reason, expected_deletion in pairs:
+                    with self.subTest(earlier_proof=earlier_proof, close=close_label, case=name):
+                        current, record, passed_at = self._run_deleting_closure(
+                            earlier_proof=earlier_proof, deleting_rows=deleting, close_rows=close_rows,
+                            mid_del={}, close_del=close_del)
+                        assert_outcome(current, record, passed_at, expected_verdict, expected_reason, expected_deletion)
+        # Closure coverage applies irrespective of version or instanceStatus.
+        for status, version in (
+                ("STOPPING", None),
+                ("RUNNING", {}),
+                ("RUNNING", {"instanceTemplate": "old"}),
+                ("STOPPING", {"instanceTemplate": "old"})):
+            variant = self._deleting_running_inventory(present=True, status=status, version=version)
+            for name, close_del, expected_verdict, expected_reason, expected_deletion in pairs[:4]:
+                with self.subTest(status=status, version=version, case=name):
+                    current, record, passed_at = self._run_deleting_closure(
+                        earlier_proof=True, deleting_rows=variant, close_rows=variant,
+                        mid_del={}, close_del=close_del)
+                    assert_outcome(current, record, passed_at, expected_verdict, expected_reason, expected_deletion)
 
 
 class ProofTests(unittest.TestCase):

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,4 +118,70 @@ func TestReadRequestBodyTimingFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+type repeatByteReader struct {
+	b         byte
+	remaining int
+}
+
+func (r *repeatByteReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.remaining)
+	for i := range n {
+		p[i] = r.b
+	}
+	r.remaining -= n
+	return n, nil
+}
+
+func TestReadRequestBodyLimitIs10MiB(t *testing.T) {
+	const wantLimit = 10 * 1024 * 1024
+	if maxRequestBodyBytes != wantLimit {
+		t.Fatalf("maxRequestBodyBytes = %d, want %d", maxRequestBodyBytes, wantLimit)
+	}
+
+	const (
+		bodyPrefix = `{"endpoint":"/v1/chat/completions","model":"vendor/model-1","requests":["AAAAAAAAAAAAAAAAAAAAAAAA"]`
+		bodySuffix = `}`
+	)
+	buildStream := func(total int) io.Reader {
+		header := fmt.Sprintf("POST /v1/batches HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", total)
+		pad := total - len(bodyPrefix) - len(bodySuffix)
+		return io.MultiReader(
+			strings.NewReader(header),
+			strings.NewReader(bodyPrefix),
+			&repeatByteReader{b: ' ', remaining: pad},
+			strings.NewReader(bodySuffix),
+		)
+	}
+
+	t.Run("exact_limit", func(t *testing.T) {
+		clock := &phaseAuditClock{now: time.Unix(1000, 0)}
+		phases := requesttiming.New(clock.Now(), clock.Now)
+		method, path, _, _, _, body, err := readRequestWithTiming(bufio.NewReader(buildStream(wantLimit)), nil, phases)
+		if err != nil {
+			t.Fatalf("exact 10 MiB body: err=%v, want nil", err)
+		}
+		if method != "POST" || path != "/v1/batches" {
+			t.Fatalf("exact 10 MiB request line: %s %s", method, path)
+		}
+		if len(body) != wantLimit {
+			t.Fatalf("exact 10 MiB body len = %d, want %d", len(body), wantLimit)
+		}
+		if !bytes.HasPrefix(body, []byte(bodyPrefix)) || !bytes.HasSuffix(body, []byte(bodySuffix)) {
+			t.Fatalf("exact 10 MiB body framing mismatch")
+		}
+	})
+
+	t.Run("one_byte_over", func(t *testing.T) {
+		clock := &phaseAuditClock{now: time.Unix(1000, 0)}
+		phases := requesttiming.New(clock.Now(), clock.Now)
+		_, _, _, _, _, _, err := readRequestWithTiming(bufio.NewReader(buildStream(wantLimit+1)), nil, phases)
+		if !errors.Is(err, errBodyTooLarge) {
+			t.Fatalf("10 MiB + 1 body: err=%v, want %v", err, errBodyTooLarge)
+		}
+	})
 }

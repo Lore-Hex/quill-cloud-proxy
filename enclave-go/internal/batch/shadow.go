@@ -23,12 +23,11 @@ import (
 // With the switch off none of this runs: s.shadow is nil, every function of
 // these files returns at once, and the service is today's.
 
-// The storage switch's values that this code builds (cmd/enclave,
-// sealedStorageMode). "held" is a later piece: a service is not configured
-// with it.
+// The storage switch's values (cmd/enclave, sealedStorageMode).
 const (
 	StorageModeOff    = "off"
 	StorageModeShadow = "shadow"
+	StorageModeHeld   = "held"
 )
 
 // ShadowOperation is the operation in which an observation is made. The

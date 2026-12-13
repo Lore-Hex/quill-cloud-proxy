@@ -1824,7 +1824,7 @@ class GoogleKeysTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Tests: check_envelope (checks 1 through 5)
+# Envelope checks 1 to 6 with the list signature assumed verified
 # ---------------------------------------------------------------------------
 
 
@@ -1940,7 +1940,7 @@ class EnvelopeCheckTests(unittest.TestCase):
 
     def test_refuses_envelope_token_failure_before_nonce_check(self) -> None:
         doc = _make_document_bytes(custody_list_bytes=self.custody_list)
-        # Token is both expired AND carries the wrong nonce; check 1 runs first.
+        # Check 2 rejects the expired token before check 3 compares the nonce.
         bad_token = _sign_jwt(
             _make_claims_payload(nonce_hex="00" * 32, exp=NOW - 10)
         )
@@ -2205,7 +2205,7 @@ class EnvelopeCheckTests(unittest.TestCase):
             issued_at=NOW - 14 * 86400, expires_at=NOW
         )
         doc = _make_document_bytes(custody_list_bytes=expired_list)
-        # Check 2 (nonce) fails before Check 3 (expired custody list).
+        # Check 3 (nonce) fails before check 4 (expired custody list).
         wrong_nonce_token = _sign_jwt(
             _make_claims_payload(nonce_hex="00" * 32, image_digest=DIGEST_UNLISTED)
         )
@@ -2222,7 +2222,7 @@ class EnvelopeCheckTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.reason, "document_binding_mismatch")
 
-        # Check 3 (expired custody list) fails before Check 4 (unlisted digest).
+        # Check 4 (expired custody list) fails before check 5 (unlisted digest).
         env_unlisted = _make_envelope_bytes(
             document_bytes=doc, image_digest=DIGEST_UNLISTED
         )

@@ -266,6 +266,67 @@ func TestParseCreateReadsTheCreateStrictly(t *testing.T) {
 	}
 }
 
+func TestCreateBodyLimitIs10MiB(t *testing.T) {
+	const wantLimit = 10 * 1024 * 1024
+	if MaxCreateBytes != wantLimit {
+		t.Fatalf("MaxCreateBytes = %d, want %d", MaxCreateBytes, wantLimit)
+	}
+
+	h, sealingKey, _ := testHeader(t, SuiteX25519, SuiteX25519, 1)
+	small := sealedBody(t, h, sealingKey, nil, [][]byte{[]byte("one request")})
+
+	// Exact limit and one byte over via legal JSON whitespace in ParseCreate.
+	t.Run("ParseCreate_whitespace_boundary", func(t *testing.T) {
+		padded := make([]byte, wantLimit+1)
+		copy(padded, small[:len(small)-1])
+		for i := len(small) - 1; i < wantLimit-1; i++ {
+			padded[i] = ' '
+		}
+		padded[wantLimit-1] = '}'
+		if c, err := ParseCreate(padded[:wantLimit]); err != nil || len(c.Requests) != 1 {
+			t.Fatalf("ParseCreate at exact 10 MiB limit: err=%v count=%d", err, len(c.Requests))
+		}
+		padded[wantLimit-1] = ' '
+		padded[wantLimit] = '}'
+		if _, err := ParseCreate(padded); !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("ParseCreate at 10 MiB + 1: %v, want %v", err, ErrTooLarge)
+		}
+	})
+
+	// Exact limit and one byte over in EncodeCreate (including "]}" framing)
+	// using a field-length variant on model to hit the exact byte boundary.
+	t.Run("EncodeCreate_boundary", func(t *testing.T) {
+		parsed := must[Create](t)(ParseCreate(small))
+		blockBytes := must[[]byte](t)(parsed.Seal.Encode())
+		overhead := len(`{"endpoint":"`) + len(h.Endpoint) +
+			len(`","model":"`) + len(h.Model) +
+			len(`","seal":`) + len(blockBytes) +
+			len(`,"requests":["`) + len(`"]}`)
+		rem := wantLimit - overhead
+		b64Len := (rem / 4) * 4
+		modelPad := rem - b64Len
+		exactModel := h.Model + strings.Repeat("a", modelPad)
+		ct := make([]byte, (b64Len/4)*3)
+
+		t.Run("exact_fit", func(t *testing.T) {
+			exactBody, err := EncodeCreate(h.Endpoint, exactModel, parsed.Seal, nil, [][]byte{ct})
+			if err != nil {
+				t.Fatalf("EncodeCreate at exact 10 MiB limit: %v", err)
+			}
+			if len(exactBody) != wantLimit {
+				t.Fatalf("encoded exact body length = %d, want %d", len(exactBody), wantLimit)
+			}
+			if c, err := ParseCreate(exactBody); err != nil || len(c.Requests) != 1 || len(c.Requests[0]) != len(ct) {
+				t.Fatalf("ParseCreate on encoded exact 10 MiB body: err=%v count=%d", err, len(c.Requests))
+			}
+		})
+
+		if _, err := EncodeCreate(h.Endpoint, exactModel+"a", parsed.Seal, nil, [][]byte{ct}); !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("EncodeCreate at 10 MiB + 1: %v, want %v", err, ErrTooLarge)
+		}
+	})
+}
+
 func TestParseCreateTakesAtMost50000Requests(t *testing.T) {
 	element := `"` + strings.Repeat("A", 24) + `"`
 	h, sealingKey, _ := testHeader(t, SuiteX25519, SuiteX25519, 1)

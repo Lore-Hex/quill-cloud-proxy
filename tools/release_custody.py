@@ -458,6 +458,29 @@ def rollout_job(repository: str, run_id: str, token: str) -> dict:
     raise ValueError("jobs page bound")
 
 
+def observation_error(exc: Exception) -> dict:
+    """Public diagnostics only. Command arguments and cloud values can occur
+    in both exception messages and missing dictionary keys."""
+    kind = type(exc)
+    if kind is ValueError and len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in (
+            "cloud response bound", "inventory bound", "inventory identity", "group inventory incomplete",
+            "ambiguous target", "group inventory bound", "missing instance template", "duplicate VM",
+            "unmapped gateway"):
+        return dict(error=kind.__name__, message=exc.args[0])
+    if kind is KeyError and len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in (
+            "instance", "currentAction", "version", "instanceTemplate", "zone", "name", "id"):
+        return dict(error=kind.__name__, message="missing field " + exc.args[0])
+    messages = {subprocess.TimeoutExpired: "cloud read timed out",
+                subprocess.CalledProcessError: "cloud command failed",
+                json.JSONDecodeError: "invalid JSON", KeyError: "missing field",
+                ValueError: "invalid value", TypeError: "unexpected type",
+                IndexError: "incomplete row", AttributeError: "unexpected field",
+                TimeoutError: "operation timed out", OSError: "I/O error", RuntimeError: "operation failed"}
+    if kind in messages:
+        return dict(error=kind.__name__, message=messages[kind])
+    return dict(error="Exception", message="observation failed")
+
+
 def follow(repository: str, run_id: str, token: str, *, evidence=None, possession=None) -> int:
     if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
             or not re.fullmatch(r"[0-9]+", run_id) or not token or len(token) > 4096):
@@ -511,8 +534,8 @@ def follow(repository: str, run_id: str, token: str, *, evidence=None, possessio
                 if possession is not None:
                     try:
                         possession.tick(result)
-                    except Exception:
-                        emit("warning", missing="possession gate observation")
+                    except Exception as exc:
+                        emit("warning", missing="possession gate observation", **observation_error(exc))
                 if central_done:
                     conclusion = central.get("conclusion")
                     capture("after_us_central1", step_conclusion=conclusion if conclusion in CONCLUSIONS else "unknown")

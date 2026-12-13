@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -588,6 +589,9 @@ func (s *Service) abandonUnansweredAuctionJob(ctx context.Context, id, orderID s
 			return
 		}
 		decoded, err := s.loadAuctionJobAs(abandonCtx, stored, "", ShadowCreate)
+		if op := storageFrom(ctx); op != nil && !sameHeldJob(op.job, decoded.storage) {
+			return
+		}
 		abandonCtx = storageContext(abandonCtx, decoded.storage)
 		abandonCtx = shadowContext(abandonCtx, decoded.side, ShadowCreate)
 		if err != nil {
@@ -720,39 +724,33 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			Param:   "requests",
 		}
 	}
-	// In shadow the epoch is picked and the manifest written before the
-	// input; the input and every write of the record then carry their side
-	// fields, the registration's rewrite included. With the switch off
-	// aj.side is nil and ctx carries nothing.
-	aj.side = s.shadowCreate(ctx, shadowPoolManifest(aj))
+	var written createObjects
+	var apiErr *APIError
+	if s.createHeld {
+		written, apiErr = s.writeHeldCreate(ctx, shadowPoolManifest(aj), payload, aj)
+	} else {
+		written, apiErr = s.writePoolFormat2(ctx, &aj, payload)
+	}
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	aj.storage = written.op
+	if aj.storage != nil {
+		// Registration is a send for the job. Require a fresh marker look
+		// and carry the permission through every attempt and rewrite.
+		if err := s.bindOperation(ctx, aj.storage, ""); err != nil {
+			return nil, internalAPIError("cannot register batch " + id)
+		}
+		ctx = storageContext(ctx, aj.storage)
+	}
 	ctx = shadowContext(ctx, aj.side, ShadowCreate)
-	encrypted, err := s.sealArtifact(ctx, id, "input", aj.InputObject, payload)
-	clear(payload)
-	if err != nil {
-		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "encryption_unavailable")
-		return nil, internalAPIError("batch storage encryption unavailable")
-	}
-	inputObject, err := s.putObject(ctx, aj.InputObject, encrypted, PutCondition{Generation: 0})
-	if err != nil {
-		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "storage_unavailable")
-		return nil, internalAPIError("batch storage unavailable")
-	}
-
-	jobData, err := json.Marshal(aj)
-	if err != nil {
-		s.removeAuctionObjects(ctx, inputObject)
-		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "encode_job")
-		return nil, internalAPIError("could not encode batch")
-	}
-	activeObject, err := s.putObject(ctx, auctionActiveJobName(id), jobData, PutCondition{Generation: 0})
-	if err != nil {
-		s.removeAuctionObjects(ctx, inputObject)
-		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, len(req.Requests), "storage_unavailable")
-		return nil, internalAPIError("batch storage unavailable")
-	}
-
+	activeObject := written.active
 	cleanup := func() {
-		s.removeAuctionObjects(ctx, activeObject, inputObject)
+		if aj.storage != nil {
+			s.removeHeldCreate(ctx, written)
+		} else {
+			s.removeAuctionObjects(ctx, activeObject, written.input)
+		}
 	}
 	cancelOrder := func() (*trustedrouter.AuctionOrderCancelResult, error) {
 		return s.auction.Orders.AuctionOrderCancel(context.WithoutCancel(ctx), trustedrouter.AuctionOrderCancelRequest{
@@ -821,6 +819,9 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		if !ok || outcome.WorkspaceID == "" || outcome.CeilingPrice < 0 || outcome.HoldMicrodollars < 0 {
 			return unknownOutcome("register_unusable_fields")
 		}
+		if aj.storage != nil && expiresAt.After(time.Unix(aj.storage.job.manifest.DeadlineBound, 0)) {
+			return unknownOutcome("register_after_bound")
+		}
 		aj.State = auctionStateRegistered
 		if aj.MinPrivacy == auctionMinPrivacyOpen {
 			aj.State = auctionStateRegisteredOpen
@@ -871,6 +872,41 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 	}
 }
 
+func (s *Service) writePoolFormat2(ctx context.Context, aj *auctionJob, payload []byte) (createObjects, *APIError) {
+	id, orderID := aj.ID, aj.OrderID
+	// In shadow the epoch is picked and the manifest written before the
+	// input; the input and every write of the record then carry their side
+	// fields, the registration's rewrite included. With the switch off
+	// aj.side is nil and ctx carries nothing.
+	aj.side = s.shadowCreate(ctx, shadowPoolManifest(*aj))
+	ctx = shadowContext(ctx, aj.side, ShadowCreate)
+	encrypted, err := s.sealArtifact(ctx, id, "input", aj.InputObject, payload)
+	clear(payload)
+	if err != nil {
+		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, aj.RequestCounts.Total, "encryption_unavailable")
+		return createObjects{}, internalAPIError("batch storage encryption unavailable")
+	}
+	inputObject, err := s.putObject(ctx, aj.InputObject, encrypted, PutCondition{Generation: 0})
+	if err != nil {
+		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, aj.RequestCounts.Total, "storage_unavailable")
+		return createObjects{}, internalAPIError("batch storage unavailable")
+	}
+
+	jobData, err := json.Marshal(aj)
+	if err != nil {
+		s.removeAuctionObjects(ctx, inputObject)
+		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, aj.RequestCounts.Total, "encode_job")
+		return createObjects{}, internalAPIError("could not encode batch")
+	}
+	activeObject, err := s.putObject(ctx, auctionActiveJobName(id), jobData, PutCondition{Generation: 0})
+	if err != nil {
+		s.removeAuctionObjects(ctx, inputObject)
+		s.logf("batch.auction_refused id=%q order_id=%q request_count=%d reason=%q", id, orderID, aj.RequestCounts.Total, "storage_unavailable")
+		return createObjects{}, internalAPIError("batch storage unavailable")
+	}
+	return createObjects{active: activeObject, input: inputObject}, nil
+}
+
 // repeatAuctionWrite makes a conditional write again that storage did not
 // answer, until it does: nil says that the write landed now and returns the
 // stored object, ErrPrecondition that the object is not (or no longer) as the
@@ -913,26 +949,81 @@ func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, aj au
 		if n > 0 && s.auctionWait(ctx, auctionWriteRepeatPause) != nil {
 			return StoredObject{}, auctionJob{}, false
 		}
-		readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
-		stored, err := s.store.Get(readCtx, auctionActiveJobName(id))
-		if errors.Is(err, ErrNotFound) {
-			// A batch that is done by now has moved on.
-			stored, err = s.store.Get(readCtx, auctionTerminalJobName(id))
-		}
-		cancel()
-		if errors.Is(err, ErrNotFound) {
-			return StoredObject{}, auctionJob{}, false
-		}
-		if err != nil {
-			continue
-		}
-		decoded, err := s.loadAuctionJobAs(ctx, stored, "", ShadowCreate)
-		if err == nil && auctionStateIsRegistered(decoded.State) {
+		stored, decoded, retry, ok := s.confirmAuctionRegisteredAttempt(ctx, id, aj)
+		if ok {
 			return stored, decoded, true
 		}
-		return StoredObject{}, auctionJob{}, false
+		if !retry {
+			return StoredObject{}, auctionJob{}, false
+		}
 	}
 	return StoredObject{}, auctionJob{}, false
+}
+
+// confirmAuctionRegisteredAttempt runs one bounded read, decode, and bind
+// confirmation attempt under auctionWriteRepeatLimit, cancelling its context
+// before returning. It reports retry=true only for transient storage Get errors.
+func (s *Service) confirmAuctionRegisteredAttempt(ctx context.Context, id string, aj auctionJob) (StoredObject, auctionJob, bool, bool) {
+	readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
+	defer cancel()
+
+	name := auctionActiveJobName(id)
+	stored, err := s.store.Get(readCtx, name)
+	if errors.Is(err, ErrNotFound) {
+		// A batch that is done by now has moved on.
+		name = auctionTerminalJobName(id)
+		stored, err = s.store.Get(readCtx, name)
+	}
+	if err != nil {
+		return StoredObject{}, auctionJob{}, isTransientAuctionGetError(err), false
+	}
+	if stored.Name != name && (aj.storage != nil || stored.Name != "") {
+		return StoredObject{}, auctionJob{}, false, false
+	}
+	decoded, err := s.loadAuctionJobAs(readCtx, stored, "", ShadowCreate)
+	if err != nil {
+		return StoredObject{}, auctionJob{}, isTransientAuctionLoadError(err), false
+	}
+	if decoded.ID != id {
+		return StoredObject{}, auctionJob{}, false, false
+	}
+	if aj.storage != nil {
+		if !sameHeldJob(aj.storage.job, decoded.storage) {
+			return StoredObject{}, auctionJob{}, false, false
+		}
+	} else if decoded.storage != nil {
+		return StoredObject{}, auctionJob{}, false, false
+	}
+	if auctionStateIsRegistered(decoded.State) {
+		return stored, decoded, false, true
+	}
+	return StoredObject{}, auctionJob{}, false, false
+}
+
+// isTransientAuctionGetError reports whether an error from store.Get is a
+// transient storage read failure rather than object absence or a held refusal.
+func isTransientAuctionGetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, ErrNotFound) &&
+		!errors.Is(err, errHeldKeyUnavailable) &&
+		!errors.Is(err, errHeldNotClear) &&
+		!errors.Is(err, sendcheck.ErrHelperUnavailable)
+}
+
+// isTransientAuctionLoadError reports whether an error from loadAuctionJobAs
+// (with an empty caller) came from a transient manifest or marker store.Get
+// rather than an invalid record/manifest/MAC, newer format, or key/clearance refusal.
+func isTransientAuctionLoadError(err error) bool {
+	if !isTransientAuctionGetError(err) {
+		return false
+	}
+	var check *heldCheckError
+	return !errors.Is(err, errStorageInvalid) &&
+		!errors.Is(err, errFormatNewer) &&
+		!errors.Is(err, errHeldKeyOperation) &&
+		!errors.As(err, &check)
 }
 
 func auctionRegisterStatusAccepted(status string, instant bool) bool {

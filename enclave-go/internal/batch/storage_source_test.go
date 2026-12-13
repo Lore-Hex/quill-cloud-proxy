@@ -23,6 +23,9 @@ func TestStorageServiceBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if strings.HasPrefix(name, "storage_create") {
+			requireHeldCreateBoundary(t, name, file)
+		}
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Body == nil {
@@ -59,7 +62,7 @@ func TestStorageServiceBoundaries(t *testing.T) {
 				if method.Sel.Name != "Seal" && method.Sel.Name != "Open" {
 					return true
 				}
-				// Creates seal their input through sealArtifact too.
+				// Format 2 creates seal their input through sealArtifact too.
 				switch fn.Name.Name {
 				case "openArtifact", "sealArtifact":
 				default:
@@ -69,4 +72,28 @@ func TestStorageServiceBoundaries(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The service owns today's protector as well as the held one. The create
+// path for format 3 must never name the former or call the helpers that
+// fall back to it for an operation with no storage context.
+func requireHeldCreateBoundary(t *testing.T, name string, file *ast.File) {
+	t.Helper()
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.Ident:
+			switch x.Name {
+			case "KMS", "Protector", "EnvelopeProtector", "sideProtector",
+				"sealArtifact", "openArtifact", "writeManagedFormat2", "writePoolFormat2":
+				t.Errorf("%s: format 3 create refers to %s", name, x.Name)
+			}
+		case *ast.SelectorExpr:
+			if x.Sel.Name == "protector" {
+				if parent, ok := x.X.(*ast.SelectorExpr); !ok || parent.Sel.Name != "storage" {
+					t.Errorf("%s: format 3 create may reach only storage.protector", name)
+				}
+			}
+		}
+		return true
+	})
 }

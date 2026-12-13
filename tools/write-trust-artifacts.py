@@ -325,7 +325,7 @@ def trust_html(release: dict[str, Any]) -> str:
         <h2>Source repositories</h2>
         <div class="repo-list">
           <div><a href="{CONTROL_PLANE_REPO}">Lore-Hex/quill-router</a><p>Control plane, billing, keys, compatibility routes, dashboard, and trust page.</p></div>
-          <div><a href="{ATTESTED_GATEWAY_REPO}">Lore-Hex/quill-cloud-proxy</a><p>The attested gateway is source-available under the <a href="{ATTESTED_GATEWAY_REPO}/blob/{source}/LICENSE">Business Source License 1.1</a>.</p></div>
+          <div><a href="{ATTESTED_GATEWAY_REPO}">Lore-Hex/quill-cloud-proxy</a><p>The gateway repository uses the <a href="{ATTESTED_GATEWAY_REPO}/blob/main/LICENSE">Apache License 2.0</a>. See the <a href="{ATTESTED_GATEWAY_REPO}/blob/{source}/LICENSE">license for the attested revision</a>.</p></div>
           <div><a href="{CLOUD_INFRA_REPO}">Lore-Hex/quill-cloud-infra</a><p>Cloud deployment scripts, measured workload bringup, and trust publication flow.</p></div>
           <div><a href="{PYTHON_SDK_REPO}">Lore-Hex/trusted-router-py</a><p>Python SDK repository for attestation-aware client helpers.</p></div>
           <div><a href="{JAVASCRIPT_SDK_REPO}">Lore-Hex/trusted-router-js</a><p>JavaScript SDK repository for browser and Node integrations.</p></div>

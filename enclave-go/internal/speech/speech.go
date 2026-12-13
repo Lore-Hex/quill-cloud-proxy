@@ -48,6 +48,13 @@ var elevenLabsVoices = []string{
 }
 
 var Models = map[string]Spec{
+	"fish-audio/s3-pro":                   {"fish-audio", "s3-pro", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"fish-audio/s2-pro":                   {"fish-audio", "s2-pro", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"fish-audio/s2.1-pro":                 {"fish-audio", "s2.1-pro", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"fish-audio/drama-3":                  {"fish-audio", "drama-3", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"google/gemini-2.5-flash-tts":         {"google-ai-studio", "gemini-2.5-flash-preview-tts", geminiVoices, []string{"pcm"}, 8192, 1, 1},
+	"google/gemini-2.5-pro-tts":           {"google-ai-studio", "gemini-2.5-pro-preview-tts", geminiVoices, []string{"pcm"}, 8192, 1, 1},
+	"google/gemini-3.1-flash-tts-preview": {"google-ai-studio", "gemini-3.1-flash-tts-preview", geminiVoices, []string{"pcm"}, 8192, 1, 1},
 	"minimax/speech-2.8-hd":               {"minimax", "speech-2.8-hd", []string{miniMaxVoice}, []string{"mp3"}, 256, 1, 1},
 	"minimax/speech-2.8-turbo":            {"minimax", "speech-2.8-turbo", []string{miniMaxVoice}, []string{"mp3"}, 256, 1, 1},
 	"elevenlabs/eleven-v4":                {"elevenlabs", "eleven_v4", elevenLabsVoices, []string{"pcm", "mp3"}, 10000, 1, 1},
@@ -118,7 +125,7 @@ func Parse(raw []byte) (*Request, error) {
 	}
 	if req.Format == "" {
 		req.Format = "pcm"
-		if spec.Provider == "tinfoil" || spec.Provider == "deepinfra" {
+		if spec.Provider == "tinfoil" || spec.Provider == "deepinfra" || spec.Provider == "fish-audio" {
 			req.Format = "wav"
 		}
 		if spec.Provider == "minimax" {
@@ -183,6 +190,9 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	if spec.Provider == "minimax" {
 		return c.generateMiniMax(ctx, spec, req, key)
 	}
+	if spec.Provider == "fish-audio" && (req.Format != "wav" || req.Voice != "default" || req.Speed == nil || *req.Speed != 1) {
+		return nil, errors.New("invalid Fish speech options")
+	}
 	url := "https://api.x.ai/v1/tts"
 	body := map[string]any{
 		"text": req.Input, "voice_id": req.Voice, "language": "auto",
@@ -215,7 +225,18 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 		url = "https://api.elevenlabs.io/v1/text-to-speech/" + req.Voice + "?output_format=" + format
 		body = map[string]any{"text": req.Input, "model_id": spec.Upstream}
 	}
-	if spec.TokenBilled() {
+	legacy := spec.TokenBilled() && strings.Contains(spec.Upstream, "preview")
+	if spec.Provider == "fish-audio" {
+		url = "https://api.fish.audio/v1/tts"
+		body = map[string]any{"text": req.Input, "format": "wav"}
+	} else if legacy {
+		url = "https://generativelanguage.googleapis.com/v1beta/models/" + spec.Upstream + ":generateContent"
+		body = map[string]any{
+			"contents": []any{map[string]any{"parts": []any{map[string]any{"text": req.Input}}}},
+			"generationConfig": map[string]any{"maxOutputTokens": GeminiOutputLimit, "responseModalities": []string{"AUDIO"},
+				"speechConfig": map[string]any{"voiceConfig": map[string]any{"prebuiltVoiceConfig": map[string]string{"voiceName": req.Voice}}}},
+		}
+	} else if spec.TokenBilled() {
 		url = "https://generativelanguage.googleapis.com/v1beta/interactions"
 		mimeType := "audio/l16"
 		if req.Format == "wav" {
@@ -247,6 +268,9 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 		return nil, errors.New("invalid speech endpoint")
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if spec.Provider == "fish-audio" {
+		httpReq.Header.Set("model", spec.Upstream)
+	}
 	if spec.TokenBilled() {
 		httpReq.Header.Set("x-goog-api-key", key)
 	} else if spec.Provider == "elevenlabs" {
@@ -302,7 +326,16 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 		if mediaType != "application/json" {
 			return nil, errors.New("invalid speech response type")
 		}
+		if legacy {
+			return decodePreviewAudio(data, spec)
+		}
 		return decodeGeminiAudio(data, spec, req.Format)
+	}
+	if spec.Provider == "fish-audio" {
+		if mediaType != "audio/wav" || !finishFishWAV(data) {
+			return nil, errors.New("invalid Fish WAV")
+		}
+		return &Result{Audio: data, ContentType: "audio/wav"}, nil
 	}
 	if spec.Provider == "deepinfra" {
 		var envelope struct {

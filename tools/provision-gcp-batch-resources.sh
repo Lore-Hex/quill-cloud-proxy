@@ -12,7 +12,14 @@ WORKLOAD_SA="${WORKLOAD_SA:-quill-workload@${PROJECT_ID}.iam.gserviceaccount.com
 BATCH_RELEASE_SA="${BATCH_RELEASE_SA:-tr-batch-release@${PROJECT_ID}.iam.gserviceaccount.com}"
 GITHUB_WIF_POOL="${GITHUB_WIF_POOL:-github-actions}"
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-Lore-Hex/quill-cloud-proxy}"
-BATCH_BUCKET="${BATCH_BUCKET:-quill-cloud-proxy-batch-artifacts}"
+# This is the bucket compiled into the measured workload. Require its
+# explicit URI so a caller expecting another destination cannot silently
+# operate on this one. Reporting and its archive have separate policies.
+readonly BATCH_BUCKET="quill-cloud-proxy-batch-artifacts"
+if [[ $# -ne 2 || "${2:-}" != "gs://${BATCH_BUCKET}" ]]; then
+  echo "expected the compiled Batch bucket as the final argument" >&2
+  exit 2
+fi
 BUCKET_LOCATION="${BUCKET_LOCATION:-US}"
 KMS_LOCATION="${KMS_LOCATION:-us-central1}"
 KMS_KEYRING="${KMS_KEYRING:-trusted-router}"
@@ -23,7 +30,7 @@ DIGEST_MANAGER_ROLE="${DIGEST_MANAGER_ROLE:-trustedRouterBatchDigestManager}"
 IMAGE_DIGEST="${1:-}"
 
 if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-  echo "usage: $0 sha256:<64 lowercase hex characters>" >&2
+  echo "usage: $0 sha256:<64 lowercase hex characters> gs://${BATCH_BUCKET}" >&2
   exit 2
 fi
 
@@ -171,6 +178,6 @@ retry_eventual_iam gcloud kms keys add-iam-policy-binding "${KMS_KEY}" \
   --role="${ROLE_NAME}" \
   --condition=None --quiet
 
-"$(dirname "$0")/reconcile-gcp-batch-image-access.sh" grant "${IMAGE_DIGEST}"
+"$(dirname "$0")/reconcile-gcp-batch-image-access.sh" grant "${IMAGE_DIGEST}" "gs://${BATCH_BUCKET}"
 
 echo "Provisioned attested Batch resources for ${IMAGE_DIGEST}."

@@ -17,8 +17,9 @@ stop.check_interval_seconds it looks, without the driver's help, at:
   evidence.
 
 On any reason it writes the stop file, which the driver obeys before every
-create, and asks the control plane to stop the run's new authorizations and
-grants (settlement and cleanup continue). At the work deadline it also
+create, closes the stub to new work, and asks the control plane to stop
+the run's new authorizations and grants. Accepted replies continue along
+with settlement and cleanup. At the work deadline it also
 expires the stub, which ends the remaining responses. It retries what fails
 on the next check. A stop file it finds (its own from before a restart, or
 the driver's) is a reason too, so a control-plane stop that failed before a
@@ -37,6 +38,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import sys
 
@@ -46,6 +48,7 @@ from .driver import Clock, read_stop, state_paths, write_stop
 from .httpclient import CallError, strict_loads
 from .journal import JournalError, fold, read_records
 from .manifest import THRESHOLDS, Manifest
+from .ownerfiles import CredentialError
 
 OBSERVATIONS_SCHEMA = "tr-batch-load/observations/v1"
 OBSERVED = THRESHOLDS + ("spend_microdollars", "real_provider_routes", "nonzero_charges")
@@ -63,6 +66,7 @@ class Controller:
         self.control = ControlPlane(manifest)
         self.failed_checks = 0
         self.stop_reason: str | None = None
+        self.admission_closed = False
         self.control_stopped = False
         self.stub_expired = False
         self._descriptor = None
@@ -92,18 +96,22 @@ class Controller:
             self._descriptor = None
 
     def run(self) -> int:
-        """Checks until the work is ended: after the work deadline, with the
-        stop requested and the stub expired. Gives up at the stub's own
-        expiry, which ends the responses anyway."""
+        """Require confirmed closure and expiry at the work deadline.
+        The stub's configured expiry bounds retries for missing evidence."""
         self.open()
         try:
             while True:
+                started = self.clock.now()
                 if self.check():
                     return 0
                 if self.clock.now() >= self.m["stub"]["expires_at"]:
                     self._record({"k": "give_up", "why": "stub.expires_at passed before the actions succeeded"})
                     return 1
-                self.clock.sleep(self.m["stop"]["check_interval_seconds"])
+                now = self.clock.now()
+                wake = self.m["run"]["work_deadline"]
+                if started >= wake:
+                    wake = self.m["stub"]["expires_at"]
+                self.clock.sleep(min(self.m["stop"]["check_interval_seconds"], max(0, wake - now)))
         except KeyboardInterrupt:
             self._record({"k": "interrupted"})
             return 130
@@ -114,10 +122,13 @@ class Controller:
         """One check. True once the work deadline has passed and both actions
         have succeeded."""
         now = self.clock.now()
-        deadline = now >= self.m["run"]["work_deadline"]
         found = read_stop(self.paths["stop"])
-        reasons = (["work_deadline"] if deadline else []) + self._time_and_journal(now) + self._stub() \
-            + self._observations(now) + ([f"stop_file:{found}"] if found and not found.startswith("cleanup:") else [])
+        reasons = self._time_and_journal(now) + self._stub() + self._observations(now)
+        if found and not found.startswith("cleanup:"):
+            reasons.insert(0, f"stop_file:{found}")
+        deadline = max(now, self.clock.now()) >= self.m["run"]["work_deadline"]
+        if deadline:
+            reasons.insert(0, "work_deadline")
         actions = []
         if reasons and self.stop_reason is None:
             self.stop_reason = reasons[0]
@@ -127,21 +138,31 @@ class Controller:
                     actions.append("stop_file")
             except OSError as error:  # the control plane is still asked to stop
                 actions.append(f"stop_file_failed:{type(error).__name__}")
+        if self.stop_reason is not None and not self.admission_closed:
+            try:
+                self.admin.halt()
+                self.admission_closed = True
+            except (CallError, AnswerError, OSError, CredentialError) as error:
+                actions.append(f"stub_halt_failed:{type(error).__name__}")
+        # Still halt issuance when the stub is unavailable. Require a new
+        # confirmation after closing admission for this exact manifest.
         if self.stop_reason is not None and not self.control_stopped:
             try:
                 self.control.stop(self.stop_reason)
-                self.control_stopped = True
-                actions.append("control_plane_stop")
-            except (CallError, AnswerError, OSError) as error:
+                self.control_stopped = self.admission_closed
+                actions.append("control_plane_stop" if self.control_stopped else "control_plane_unconfirmed")
+            except (CallError, AnswerError, OSError, CredentialError) as error:
                 actions.append(f"control_plane_stop_failed:{type(error).__name__}")
         if deadline and not self.stub_expired:
             try:
-                self.admin.expire("work_deadline")
+                self.admin.halt("work_deadline")
+                self.admission_closed = True
                 self.stub_expired = True
                 actions.append("stub_expire")
-            except (CallError, AnswerError, OSError) as error:
+            except (CallError, AnswerError, OSError, CredentialError) as error:
                 actions.append(f"stub_expire_failed:{type(error).__name__}")
-        self._record({"k": "check", "reasons": reasons, "actions": actions})
+        self._record({"k": "check", "reasons": reasons, "actions": actions,
+                      "admission_closed": self.admission_closed, "control_stopped": self.control_stopped})
         for action in actions:
             print(f"controller: {action} ({self.stop_reason})", file=self.out, flush=True)
         return deadline and self.control_stopped and self.stub_expired
@@ -161,9 +182,14 @@ class Controller:
         reasons = []
         limits = self.m["limits"]
         if state.stop is not None:
-            reasons.append("driver:" + str(state.stop.get("why")))
-        if state.epoch is not None and now >= state.epoch + limits["max_elapsed_seconds"]:
-            reasons.append("max_elapsed_seconds")
+            if type(state.stop.get("why")) is not str:
+                return ["missing_evidence:journal"]
+            reasons.append("driver:" + state.stop["why"])
+        if state.epoch is not None:
+            if type(state.epoch) not in (int, float) or not 0 <= state.epoch < math.inf:
+                return ["missing_evidence:journal"]
+            if now >= state.epoch + limits["max_elapsed_seconds"]:
+                reasons.append("max_elapsed_seconds")
         if state.charged_items() > limits["max_accepted_items"]:
             reasons.append("max_accepted_items")
         return reasons
@@ -171,6 +197,8 @@ class Controller:
     def _stub(self) -> list[str]:
         try:
             status = self.admin.status()
+        except CredentialError:
+            return ["missing_evidence:stub"]
         except (CallError, AnswerError, OSError):
             self.failed_checks += 1
             if self.failed_checks >= self.m["stop"]["max_failed_checks"]:
@@ -178,12 +206,20 @@ class Controller:
             return []
         self.failed_checks = 0
         reasons = []
-        if status.get("manifest_sha256") != self.m.sha256:
+        if status.get("manifest_sha256") != self.m.sha256 or status.get("run") != self.m.run:
             reasons.append("stub_manifest")
-        if status.get("refused_bodies") != 0:
+        elif (type(status.get("admission_closed")) is not bool or "expired" not in status
+              or status["expired"] is not None and (type(status["expired"]) is not str or not status["expired"])
+              or (self.admission_closed or status["expired"] is not None) and not status["admission_closed"]):
+            reasons.append("stub_closure_lost")
+        if reasons:
+            self.admission_closed = self.control_stopped = self.stub_expired = False
+        elif status.get("admission_closed") is True and not self.admission_closed:
+            reasons.append("stub_admission_closed")
+        if type(status.get("refused_bodies")) is not int or status["refused_bodies"] != 0:
             reasons.append("non_synthetic_request_at_stub")
         ceiling = self.m["limits"]["max_accepted_items"] * self.m["stub"]["max_attempts_per_item"]
-        if type(status.get("requests")) is not int or status["requests"] > ceiling:
+        if type(status.get("requests")) is not int or not 0 <= status["requests"] <= ceiling:
             reasons.append("stub_requests")
         return reasons
 
@@ -201,7 +237,10 @@ class Controller:
                 or document["run"] != self.m.run or type(document["observed_at"]) not in (int, float) \
                 or any(type(document[name]) is not int or document[name] < 0 for name in OBSERVED):
             return ["missing_evidence:observations"]
-        age = now - document["observed_at"]
+        try:
+            age = now - document["observed_at"]
+        except OverflowError:
+            return ["missing_evidence:observations"]
         if age > self.m["stop"]["max_observation_age_seconds"] or age < -CLOCK_SKEW_SECONDS:
             return ["missing_evidence:stale_observations"]
         thresholds, limits = self.m["stop"]["thresholds"], self.m["limits"]

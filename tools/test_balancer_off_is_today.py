@@ -627,7 +627,82 @@ class OffIsToday(unittest.TestCase):
         # (reconcile_dns_pass): the same command, with a pass whose one
         # failure is the membership records a warning (MembershipFailureTests).
         alone = "uv run --script tools/reconcile-enclave-dns.py --apply\n"
+        # The capture step requires a verified rollback template for every
+        # existing group. Pin the full change before comparing to the original
+        # job. The capture tests exercise both inventories and failed reads.
+        capture_now = r'''# Publish only after every existing group has a rollback target.
+# A later read failure must leave primary recovery no partial plan.
+while IFS=: read -r region mig inventory_state; do
+  tmpl=""
+  # A pending MIG that does not exist yet has no previous template.
+  # The empty value is what sends tools/roll-secondary-region.sh down
+  # its first-deployment path, and what makes recovery refuse to
+  # touch a region that has nothing to roll back to. Its drain state
+  # is still captured below like every other region's.
+  if [ "${inventory_state}" != "absent" ]; then
+    # A failed read of an existing group must never select the
+    # first-deployment path. Recovery can restore only one global
+    # template in this project. Do not choose among versions.
+    if ! group_json="$(gcloud compute instance-groups managed describe "$mig" \
+        --region="$region" --project=quill-cloud-proxy \
+        --format='json(name,region,versions)')" || \
+        ! tmpl="$(jq -ers --arg mig "$mig" --arg region "$region" '
+          def project_path:
+            capture("\\Ahttps://(www|compute)\\.googleapis\\.com/compute/v1/projects/quill-cloud-proxy/(?<path>[^\\n]+)\\z").path;
+          select(length == 1) | .[0]
+          | select(.name == $mig)
+          | select((.region | project_path) == ("regions/" + $region))
+          | select(.versions | type == "array" and length == 1)
+          | .versions[0].instanceTemplate | project_path
+          | select(test("\\Aglobal/instanceTemplates/[a-z]([-a-z0-9]{0,61}[a-z0-9])?\\z"))
+        ' <<<"$group_json")"; then
+      echo "cannot establish a single rollback template for ${region}; refusing to roll" >&2
+      exit 1
+    fi
+  fi
+  tmpl_short="${tmpl##*/}"
+  key="${region//-/_}_template"
+  echo "${key}=${tmpl_short}" >> "${mig_dir}/previous"
+  drain_state="active"
+  drain_origin="${drain_origins[${region}]:-none}"
+  if [ "${drain_origin}" != "none" ]; then
+    drain_state="drained"
+  fi
+  echo "${region//-/_}_drain_state=${drain_state}" >> "${mig_dir}/previous"
+  echo "${region//-/_}_drain_origin=${drain_origin}" >> "${mig_dir}/previous"
+  echo "  pre-rollout ${region}: ${tmpl_short:-<none>}"
+  echo "  pre-rollout ${region} drain state: ${drain_state}/${drain_origin}"
+done < "${mig_dir}/rollout.txt"
+cat "${mig_dir}/previous" >> "$GITHUB_OUTPUT"
+'''
+        capture_before = r'''while IFS=: read -r region mig inventory_state; do
+  tmpl=""
+  # A pending MIG that does not exist yet has no previous template.
+  # The empty value is what sends tools/roll-secondary-region.sh down
+  # its first-deployment path, and what makes recovery refuse to
+  # touch a region that has nothing to roll back to. Its drain state
+  # is still captured below like every other region's.
+  if [ "${inventory_state}" != "absent" ]; then
+    tmpl=$(gcloud compute instance-groups managed describe "$mig" \
+      --region="$region" --project=quill-cloud-proxy \
+      --format='value(versions[0].instanceTemplate)' 2>/dev/null || true)
+  fi
+  tmpl_short=$(basename "$tmpl")
+  key="${region//-/_}_template"
+  echo "${key}=${tmpl_short}" >> "$GITHUB_OUTPUT"
+  drain_state="active"
+  drain_origin="${drain_origins[${region}]:-none}"
+  if [ "${drain_origin}" != "none" ]; then
+    drain_state="drained"
+  fi
+  echo "${region//-/_}_drain_state=${drain_state}" >> "$GITHUB_OUTPUT"
+  echo "${region//-/_}_drain_origin=${drain_origin}" >> "$GITHUB_OUTPUT"
+  echo "  pre-rollout ${region}: ${tmpl_short:-<none>}"
+  echo "  pre-rollout ${region} drain state: ${drain_state}/${drain_origin}"
+done < "${mig_dir}/rollout.txt"
+'''
         replaced = {
+            "Capture pre-rollout templates (for rollback)": (capture_now, capture_before),
             "Reconcile enclave DNS": (sourced, pair),
             DRAIN_STEP: (sourced, pair),
             RESTORE_STEP: ("reconcile_and_copy_backup_dns\n", pair),

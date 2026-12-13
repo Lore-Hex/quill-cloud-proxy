@@ -19,8 +19,10 @@ sys.path.insert(0, HERE)
 import loopback_fakes as fakes  # noqa: E402
 from batchload import fixtures  # noqa: E402
 from batchload.clients import AnswerError  # noqa: E402
+from batchload.controller import Controller  # noqa: E402
 from batchload.ownerfiles import CredentialError  # noqa: E402
 from batchload.driver import Driver, Refused, read_stop, write_stop  # noqa: E402
+from batchload.httpclient import CallError  # noqa: E402
 from batchload.journal import JournalError, fold  # noqa: E402
 from batchload.stub import PROVIDER_PATH  # noqa: E402
 
@@ -468,8 +470,25 @@ class CleanupTests(DriverCase):
 
     def test_cleanup_cancels_unfinished_pool_orders_and_records_what_remains(self):
         admin = self.driver().admin
+        # Exercise explicit cleanup before the stub clock reaches its own
+        # cutoff. The stub suite separately checks independent expiry.
+        self.harness.stub.clock = FixedClock(self.harness.clock.now())
+        self.harness.stub.ledger.now = self.harness.stub.clock.now
         admin.arm("hold-s2", "s2", 0, 600, 8)  # s2 (Pool) cannot finish before the work deadline
         self.assertEqual(self.driver().submit(), 0)
+        # Keep s2 deterministically in_progress during the first cleanup even
+        # after stub expiry so we verify both sides: unfinished on first cleanup,
+        # then terminal on a later cleanup without retrying a successful cancel.
+        finish_s2 = threading.Event()
+        original_execute = self.harness.gateway.execute
+
+        def gated_execute(batch, index, request):
+            result = original_execute(batch, index, request)
+            if batch["job"] == "s2":
+                finish_s2.wait(30)
+            return result
+        self.harness.gateway.execute = gated_execute
+        self.addCleanup(finish_s2.set)
         self.assertEqual(self.driver().cleanup(), 4)
         with open(os.path.join(self.harness.state, "cleanup.json")) as source:
             record = json.load(source)
@@ -484,9 +503,22 @@ class CleanupTests(DriverCase):
         self.assertNotIn("DELETE", {method for method, _ in self.harness.gateway.requests})
         self.assertEqual(admin.status()["expired"], "admin:cleanup")
         self.assertEqual(read_stop(os.path.join(self.harness.state, "stop.json")), "cleanup:cleanup")
-        self.assertEqual(self.records("stop"), [])  # cleanup stops creates, not the run's authorizations
+        self.assertEqual(self.records("stop"), [])  # the stop file alone stops creates
+        self.assertTrue(record["stop_confirmed"])  # dispatch closes after draining
         with self.assertRaises(Refused):
             self.driver().submit()
+        # Once the previously cancelled order finishes, a later cleanup rechecks
+        # it and completes without issuing a duplicate successful cancellation.
+        finish_s2.set()
+        self.wait_for(self.harness.gateway.finished)
+        self.assertEqual(self.driver().cleanup(), 0)
+        with open(os.path.join(self.harness.state, "cleanup.json")) as source:
+            after = json.load(source)
+        self.assertTrue(after["complete"])
+        self.assertEqual(after["unfinished_jobs"], [])
+        self.assertEqual(after["cancelled_orders"], [])
+        self.assertEqual([c for c in self.harness.control.calls if c[1] == "/cp/orders/cancel"],
+                         [("POST", "/cp/orders/cancel", {"run": "rehearsal-unit", "order_id": order})])
 
 
 class CrashThenResolveTests(DriverCase):
@@ -1095,6 +1127,923 @@ class QualifyingTests(DriverCase):
                 call(self.driver())
             self.assertIn("fleet-freshness gate", str(caught.exception))
         self.assertEqual(self.harness.gateway.creates, [])
+
+
+def serve_item_cost_once(gateway, target_job: str) -> list[str]:
+    """Serves target_job's first completed read with a nonzero item usage cost
+    (real verifier refusal capturing status='completed' and order_id=None), then
+    clean reads."""
+    original = gateway.serve_batch
+    served_ids: list[str] = []
+
+    def serve(handler, batch):
+        if batch["job"] == target_job and batch["status"] in ("completed", "expired") and not served_ids:
+            served_ids.append(batch["id"])
+            document = gateway.public(batch, results=True)
+            items = [json.loads(json.dumps(batch["results"][index])) for index in sorted(batch["results"])]
+            items[0]["response"]["body"]["usage"]["cost"] = 0.01
+            pool = document.pop("pool", None)
+            document.pop("results")
+            document.pop("error")
+            body = (json.dumps(document, separators=(",", ":"))[:-1]
+                    + ',"results":['
+                    + ",".join(json.dumps(item, separators=(",", ":")) for item in items)
+                    + '],"error":null'
+                    + (',"pool":' + json.dumps(pool, separators=(",", ":")) if pool else "")
+                    + "}").encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+            return
+        return original(handler, batch)
+
+    gateway.serve_batch = serve
+    return served_ids
+
+
+def serve_live_cost_once(gateway, target_job: str) -> list[str]:
+    """Serves target_job's first non-terminal read with a nonzero batch usage
+    cost (real verifier refusal with status='in_progress'), then clean reads."""
+    original = gateway.serve_batch
+    served_ids: list[str] = []
+
+    def serve(handler, batch):
+        if batch["job"] == target_job and batch["status"] not in ("completed", "expired") and not served_ids:
+            served_ids.append(batch["id"])
+            document = gateway.public(batch, results=False)
+            document["usage"] = {"cost": 0.25}
+            return handler.reply(200, document)
+        return original(handler, batch)
+
+    gateway.serve_batch = serve
+    return served_ids
+
+
+def make_live_pool_batch(harness: fakes.Harness, job: str = "s2") -> dict:
+    """Registers a Pool batch that stays deterministically in_progress until a
+    test transitions it."""
+    document = json.loads(harness.manifest.body("plateau", "pool", job, 2))
+    with harness.gateway.lock:
+        batch_id = f"batch_pool_{len(harness.gateway.jobs) + 1:032x}"
+        batch = {"id": batch_id, "job": job, "endpoint": document["endpoint"], "model": document["model"],
+                 "pool": document["pool"], "requests": document["requests"], "status": "in_progress",
+                 "created_at": int(time.time()), "finalized_at": None, "results": {},
+                 "order_id": f"order_{job}_{len(harness.gateway.jobs) + 1}"}
+        harness.gateway.jobs[batch_id] = batch
+    harness.control.register(batch_id)
+    return batch
+
+
+class FirstRefusalTests(DriverCase):
+    def journal_ambiguous(self, harness: fakes.Harness, job: str, kind: str, candidate: str | None):
+        driver = Driver(harness.manifest, harness.clock, io.StringIO())
+        driver.open()
+        driver.journal.append({"k": "start", "epoch": harness.clock.now()})
+        driver.journal.append({"k": "intent", "job": job, "kind": kind, "phase": "plateau", "case": None,
+                               "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+        driver.journal.append({"k": "ambiguous", "job": job, "why": "http_503", "http": 503, "candidate": candidate})
+        driver.journal.close()
+
+    def test_named_pool_item_nonzero_cost_stops_immediately_even_if_later_read_is_good(self):
+        gateway = self.harness.gateway
+        batch = gateway.make(json.loads(self.harness.manifest.body("plateau", "pool", "s2", 2)), "s2", True)
+        self.wait_for(gateway.finished)
+        served_ids = serve_item_cost_once(gateway, "s2")
+        self.journal_ambiguous(self.harness, "s2", "pool", batch["id"])
+
+        self.assertEqual(self.driver().resolve(), 0)
+        self.assertEqual(served_ids, [batch["id"]])
+        resolved = self.by_job("resolved")["s2"]
+        self.assertEqual((resolved["outcome"], resolved["evidence"]), ("created", "gateway_read"))
+        verdict = self.by_job("terminal")["s2"]["verdict"]
+        self.assertEqual((verdict["refusal"], verdict["status"], verdict["order_id"]),
+                         ("nonzero_cost", "completed", None))
+        self.assertEqual(self.records("stop")[0]["why"], "verifier:nonzero_cost")
+        self.assertEqual(self.records("foreign"), [])
+
+        rebuilt = fold(self.harness.journal())
+        self.assertEqual(rebuilt.refusals, ["nonzero_cost"])
+        self.assertEqual((rebuilt.jobs["s2"].refusal, rebuilt.jobs["s2"].terminal), ("nonzero_cost", True))
+        self.assertEqual(rebuilt.stop["why"], "verifier:nonzero_cost")
+
+        # Subsequent reads are clean, yet resume must still refuse and preserve the first refusal.
+        with self.assertRaises(Refused) as caught:
+            self.driver().submit()
+        self.assertIn("verifier:nonzero_cost", str(caught.exception))
+        self.assertEqual(self.driver().drain(), 0)
+        self.assertEqual(self.driver().fetch("s2", None), 5)
+        self.assertFalse(self.by_job("fetch")["s2"]["same_as_first"])
+        report = self.driver().report()
+        self.assertFalse(report["accounting"]["complete"])
+        self.assertEqual(report["accounting"]["why_incomplete"], ["1 result streams refused"])
+        self.assertEqual(report["accounting"]["kinds"]["pool"]["terminal_jobs"], {"refused_by_verifier": 1})
+
+    def test_receipt_resolution_item_nonzero_cost_for_managed_and_pool_stops_across_resume(self):
+        cases = [
+            ("managed", "s1", False, "control_plane_receipt"),
+            ("pool", "s2", False, "control_plane_receipt"),
+            ("pool", "s2", True, "control_plane_receipt_and_answer"),
+        ]
+        for kind, job, via_candidate_receipt, expected_evidence in cases:
+            with self.subTest(kind=kind, job=job, evidence=expected_evidence):
+                harness = fakes.Harness()
+                self.addCleanup(harness.close)
+                gateway = harness.gateway
+                batch = gateway.make(json.loads(harness.manifest.body("plateau", kind, job, 2)), job, kind == "pool")
+                self.wait_for(gateway.finished)
+                served_ids = serve_item_cost_once(gateway, job)
+                if via_candidate_receipt:
+                    serve_cost = gateway.serve_batch
+                    failed_once = []
+
+                    def fail_candidate_then_cost(handler, item_batch, _serve=serve_cost, _seen=failed_once,
+                                                 _batch_id=batch["id"]):
+                        if item_batch["id"] == _batch_id and not _seen:
+                            _seen.append(item_batch["id"])
+                            return handler.reply(503, {"error": {"code": "unavailable"}})
+                        return _serve(handler, item_batch)
+                    gateway.serve_batch = fail_candidate_then_cost
+                self.journal_ambiguous(harness, job, kind, batch["id"] if via_candidate_receipt else None)
+
+                out = io.StringIO()
+                self.assertEqual(Driver(harness.manifest, harness.clock, out).resolve(), 0)
+                self.assertEqual(served_ids, [batch["id"]])
+                journal = harness.journal()
+                resolved = {r["job"]: r for r in journal if r["k"] == "resolved"}[job]
+                self.assertEqual((resolved["outcome"], resolved["evidence"]), ("created", expected_evidence))
+                terminal = {r["job"]: r for r in journal if r["k"] == "terminal"}[job]
+                self.assertEqual((terminal["verdict"]["refusal"], terminal["verdict"]["status"],
+                                  terminal["verdict"]["order_id"]), ("nonzero_cost", "completed", None))
+                stops = [r["why"] for r in journal if r["k"] == "stop"]
+                self.assertEqual(stops, ["verifier:nonzero_cost"])
+                self.assertEqual([r for r in journal if r["k"] == "foreign"], [])
+
+                rebuilt = fold(journal)
+                self.assertEqual(rebuilt.refusals, ["nonzero_cost"])
+                self.assertEqual(rebuilt.jobs[job].refusal, "nonzero_cost")
+                with self.assertRaises(Refused) as caught:
+                    Driver(harness.manifest, harness.clock, out).submit()
+                self.assertIn("verifier:nonzero_cost", str(caught.exception))
+                self.assertEqual(Driver(harness.manifest, harness.clock, out).drain(), 0)
+                report = Driver(harness.manifest, harness.clock, out).report()
+                self.assertFalse(report["accounting"]["complete"])
+                self.assertEqual(report["accounting"]["kinds"][kind]["terminal_jobs"], {"refused_by_verifier": 1})
+
+    def test_unavailable_and_incomplete_stream_stay_retryable_in_named_and_receipt_resolution(self):
+        for kind, job, named in (("pool", "s2", True), ("managed", "s1", False)):
+            with self.subTest(kind=kind, named=named):
+                harness = fakes.Harness()
+                self.addCleanup(harness.close)
+                gateway = harness.gateway
+                batch = gateway.make(json.loads(harness.manifest.body("plateau", kind, job, 2)), job, kind == "pool")
+                self.wait_for(gateway.finished)
+                if named:
+                    harness.control.batches.clear()  # isolate named candidate resolution
+                original = gateway.serve_batch
+                attempts = [0]
+
+                def flaky(handler, item_batch, _orig=original, _attempts=attempts, _batch_id=batch["id"],
+                          _gateway=gateway, _job=job):
+                    if item_batch["id"] == _batch_id:
+                        _attempts[0] += 1
+                        if _attempts[0] == 1:
+                            return handler.reply(503, {"error": {"code": "unavailable"}})
+                        if _attempts[0] == 2:
+                            _gateway.faults[_job] = "truncate_once"
+                    return _orig(handler, item_batch)
+                gateway.serve_batch = flaky
+                self.journal_ambiguous(harness, job, kind, batch["id"] if named else None)
+
+                for expected_attempts in (1, 2):
+                    driver = Driver(harness.manifest, harness.clock, io.StringIO())
+                    driver.open()
+                    try:
+                        driver.resolve_once()
+                    finally:
+                        driver.journal.close()
+                    self.assertEqual(attempts[0], expected_attempts)
+                    state = fold(harness.journal())
+                    self.assertTrue(state.jobs[job].unresolved)
+                    self.assertEqual(state.refusals, [])
+                    self.assertIsNone(state.stop)
+
+                self.assertEqual(Driver(harness.manifest, harness.clock, io.StringIO()).resolve(), 0)
+                state = fold(harness.journal())
+                self.assertEqual((state.jobs[job].resolution, state.jobs[job].terminal, state.jobs[job].refusal),
+                                 ("created", True, None))
+                self.assertIsNone(state.stop)
+                self.assertTrue(Driver(harness.manifest, harness.clock, io.StringIO()).report()["accounting"]["complete"])
+
+    def test_live_pool_order_refusal_preserves_cancellation_and_first_refusal_across_later_good_read(self):
+        # Part 1: named live Pool order sees nonzero_cost while in_progress.
+        # Must stop immediately, NOT mark terminal, and remain cancellable in cleanup.
+        self.harness.stub.clock = FixedClock(self.harness.clock.now())
+        self.harness.stub.ledger.now = self.harness.stub.clock.now
+        batch = make_live_pool_batch(self.harness, "s2")
+        self.harness.control.counters["open_orders"] = 1
+        served_ids = serve_live_cost_once(self.harness.gateway, "s2")
+        self.journal_ambiguous(self.harness, "s2", "pool", batch["id"])
+
+        self.assertEqual(self.driver().resolve(), 0)
+        self.assertEqual(served_ids, [batch["id"]])
+        self.assertEqual(self.records("terminal"), [])
+        (refusal_record,) = self.records("verifier_refusal")
+        self.assertEqual((refusal_record["job"], refusal_record["verdict"]["refusal"],
+                          refusal_record["verdict"]["status"]), ("s2", "nonzero_cost", "in_progress"))
+        self.assertEqual(self.records("stop")[0]["why"], "verifier:nonzero_cost")
+
+        rebuilt = fold(self.harness.journal())
+        self.assertFalse(rebuilt.jobs["s2"].terminal)
+        self.assertEqual(rebuilt.jobs["s2"].refusal, "nonzero_cost")
+        self.assertEqual(rebuilt.refusals, ["nonzero_cost"])
+        self.assertTrue(rebuilt.jobs["s2"].outstanding)
+
+        # Next read is clean in_progress (revealing order_id); cleanup cancels it.
+        past = FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
+        cleanup_driver = Driver(self.harness.manifest, past, self.out)
+        real_cancel = cleanup_driver.control.cancel_order
+
+        def cancel_and_end(order_id):
+            answer = real_cancel(order_id)
+            batch["status"] = "cancelled"
+            batch["finalized_at"] = int(time.time())
+            self.harness.control.counters["open_orders"] = 0
+            return answer
+        cleanup_driver.control.cancel_order = cancel_and_end
+        self.assertEqual(cleanup_driver.cleanup(), 0)
+        cancels = [call[2] for call in self.harness.control.calls if call[1] == "/cp/orders/cancel"]
+        self.assertEqual(cancels, [{"run": "rehearsal-unit", "order_id": batch["order_id"]}])
+
+        # Even after clean terminal "cancelled", journal reconstruction and report keep the first refusal.
+        after = fold(self.harness.journal())
+        self.assertTrue(after.jobs["s2"].terminal)
+        self.assertIsNone(after.jobs["s2"].verdict["refusal"])
+        self.assertEqual(after.jobs["s2"].refusal, "nonzero_cost")
+        self.assertEqual(after.refusals, ["nonzero_cost"])
+        report = self.driver().report()
+        self.assertFalse(report["accounting"]["complete"])
+        self.assertEqual(report["accounting"]["why_incomplete"], ["1 result streams refused"])
+        self.assertEqual(report["accounting"]["kinds"]["pool"]["terminal_jobs"], {"refused_by_verifier": 1})
+
+    def test_live_pool_order_malformed_json_stays_non_terminal_and_first_refusal_survives_clean_end(self):
+        batch = make_live_pool_batch(self.harness, "s2")
+        driver = self.driver()
+        driver.open()
+        driver.journal.append({"k": "start", "epoch": self.harness.clock.now()})
+        driver.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
+                               "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+        driver.journal.append({"k": "accepted", "job": "s2", "batch_id": batch["id"], "order_id": batch["order_id"],
+                               "status": "in_progress", "http": 202, "took": 0.1})
+        original = self.harness.gateway.serve_batch
+        corrupted = [False]
+
+        def serve_malformed_once(handler, item_batch):
+            if item_batch["id"] == batch["id"] and not corrupted[0]:
+                corrupted[0] = True
+                body = b"{not-json"
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+            return original(handler, item_batch)
+        self.harness.gateway.serve_batch = serve_malformed_once
+        try:
+            driver._poll_slots = threading.BoundedSemaphore(1)
+            driver._poll_slots.acquire()
+            driver._poll("s2")
+        finally:
+            driver.journal.close()
+
+        state = fold(self.harness.journal())
+        self.assertFalse(state.jobs["s2"].terminal)
+        self.assertEqual(state.jobs["s2"].refusal, "malformed_json")
+        self.assertEqual(state.refusals, ["malformed_json"])
+        self.assertEqual(state.stop["why"], "verifier:malformed_json")
+
+        # Later clean terminal read on resume must not erase the first refusal.
+        batch["status"] = "cancelled"
+        batch["finalized_at"] = int(time.time())
+        self.assertEqual(self.driver().drain(), 0)
+        rebuilt = fold(self.harness.journal())
+        self.assertTrue(rebuilt.jobs["s2"].terminal)
+        self.assertIsNone(rebuilt.jobs["s2"].verdict["refusal"])
+        self.assertEqual(rebuilt.jobs["s2"].refusal, "malformed_json")
+        self.assertEqual(rebuilt.refusals, ["malformed_json"])
+        with self.assertRaises(Refused) as caught:
+            self.driver().submit()
+        self.assertIn("verifier:malformed_json", str(caught.exception))
+        self.assertEqual(self.driver().fetch("s2", None), 5)
+        self.assertFalse(self.driver().report()["accounting"]["complete"])
+
+    def test_streamed_item_cost_refusal_with_in_progress_or_missing_status_stays_non_terminal_and_cancellable(self):
+        cases = [
+            ("in_progress", "nonzero_cost", "in_progress"),
+            (None, "nonzero_cost", None),
+            ("omit", "results_before_fields", None),
+        ]
+        for streamed_status, expected_refusal, expected_status in cases:
+            with self.subTest(streamed_status=streamed_status):
+                harness = fakes.Harness(change=short_deadlines)
+                self.addCleanup(harness.close)
+                harness.stub.clock = FixedClock(harness.clock.now())
+                harness.stub.ledger.now = harness.stub.clock.now
+                batch = make_live_pool_batch(harness, "s2")
+                harness.control.counters["open_orders"] = 1
+
+                # Build a synthetic valid item 0 with nonzero item cost so the real verifier
+                # reaches the item cost check (or results_before_fields when status is omitted).
+                manifest = harness.manifest
+                profile_name, profile = manifest.profile("plateau")
+                marker = fixtures.Marker(manifest.run, "plateau", "pool", "s2", 0)
+                text, completion, finish = fixtures.expected_output(
+                    manifest.seed, manifest.version, profile_name, profile, marker, 8)
+                prompt = fixtures.prompt_tokens(
+                    fixtures.item_text(manifest.run, "plateau", "pool", "s2", 0, 96))
+                cid = fixtures.custom_id("s2", 0)
+                bad_item = {
+                    "id": fixtures.result_id(batch["id"], cid), "custom_id": cid,
+                    "response": {"status_code": 200, "request_id": "req-0", "body": {
+                        "id": "chatcmpl-0", "object": "chat.completion", "created": 1, "model": "efficient",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                                     "finish_reason": finish}],
+                        "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                                  "total_tokens": prompt + completion, "cost": 0.01}}},
+                    "error": None,
+                }
+                head = {"id": batch["id"], "object": "batch", "endpoint": batch["endpoint"],
+                        "model": batch["model"], "completion_window": "24h", "created_at": batch["created_at"],
+                        "finalized_at": None, "request_counts": {"total": 2, "completed": 1, "failed": 0},
+                        "pool": {**batch["pool"], "order_id": "order_untrusted"}}
+                if streamed_status != "omit":
+                    head["status"] = streamed_status
+                bad_body = (json.dumps(head, separators=(",", ":"))[:-1]
+                            + ',"results":[' + json.dumps(bad_item, separators=(",", ":"))
+                            + '],"error":null}').encode()
+
+                original = harness.gateway.serve_batch
+                served_bad = [False]
+
+                def serve_bad_once(handler, item_batch, _orig=original, _served=served_bad,
+                                   _batch_id=batch["id"], _body=bad_body):
+                    if item_batch["id"] == _batch_id and not _served[0]:
+                        _served[0] = True
+                        handler.send_response(200)
+                        handler.send_header("Content-Type", "application/json")
+                        handler.send_header("Content-Length", str(len(_body)))
+                        handler.end_headers()
+                        handler.wfile.write(_body)
+                        return
+                    return _orig(handler, item_batch)
+                harness.gateway.serve_batch = serve_bad_once
+                self.journal_ambiguous(harness, "s2", "pool", batch["id"])
+
+                out = io.StringIO()
+                self.assertEqual(Driver(harness.manifest, harness.clock, out).resolve(), 0)
+                self.assertTrue(served_bad[0])
+                journal = harness.journal()
+                self.assertEqual([r for r in journal if r["k"] == "terminal"], [])
+                (refusal_record,) = [r for r in journal if r["k"] == "verifier_refusal"]
+                self.assertEqual((refusal_record["verdict"]["refusal"], refusal_record["verdict"]["status"],
+                                  refusal_record["verdict"]["order_id"]),
+                                 (expected_refusal, expected_status, None))
+                self.assertEqual([r["why"] for r in journal if r["k"] == "stop"], ["verifier:" + expected_refusal])
+
+                # Reload from journal: still non-terminal, arbitrary order_id not trusted.
+                rebuilt = fold(journal)
+                self.assertFalse(rebuilt.jobs["s2"].terminal)
+                self.assertIsNone(rebuilt.jobs["s2"].order_id)
+                self.assertEqual(rebuilt.jobs["s2"].refusal, expected_refusal)
+                self.assertEqual(rebuilt.refusals, [expected_refusal])
+
+                # Later clean read during cleanup learns real order_id, cancels once, reconciles to success.
+                past = FixedClock(harness.manifest["run"]["work_deadline"] + 1)
+                cleanup_driver = Driver(harness.manifest, past, out)
+                real_cancel = cleanup_driver.control.cancel_order
+
+                def cancel_and_end(order_id, _real=real_cancel, _batch=batch, _harness=harness):
+                    answer = _real(order_id)
+                    _batch["status"] = "cancelled"
+                    _batch["finalized_at"] = int(time.time())
+                    _harness.control.counters["open_orders"] = 0
+                    return answer
+                cleanup_driver.control.cancel_order = cancel_and_end
+                self.assertEqual(cleanup_driver.cleanup(), 0)
+                cancels = [call[2] for call in harness.control.calls if call[1] == "/cp/orders/cancel"]
+                self.assertEqual(cancels, [{"run": "rehearsal-unit", "order_id": batch["order_id"]}])
+
+                # Reload after clean terminal "cancelled": first refusal still stands and blocks resume/report.
+                after = fold(harness.journal())
+                self.assertTrue(after.jobs["s2"].terminal)
+                self.assertIsNone(after.jobs["s2"].verdict["refusal"])
+                self.assertEqual(after.jobs["s2"].refusal, expected_refusal)
+                self.assertEqual(after.refusals, [expected_refusal])
+                with self.assertRaises(Refused) as caught:
+                    Driver(harness.manifest, harness.clock, out).submit()
+                self.assertIn("verifier:" + expected_refusal, str(caught.exception))
+                self.assertEqual(Driver(harness.manifest, harness.clock, out).fetch("s2", None), 5)
+                report = Driver(harness.manifest, harness.clock, out).report()
+                self.assertFalse(report["accounting"]["complete"])
+                self.assertEqual(report["accounting"]["why_incomplete"], ["1 result streams refused"])
+                self.assertEqual(report["accounting"]["kinds"]["pool"]["terminal_jobs"], {"refused_by_verifier": 1})
+
+    def test_foreign_attribution_preserved_for_receipt_batch_id_mismatch(self):
+        gateway = self.harness.gateway
+        batch = gateway.make(json.loads(self.harness.manifest.body("plateau", "managed", "s1", 2)), "s1", False)
+        self.wait_for(gateway.finished)
+        gateway.faults["s1"] = "renamed"
+        self.journal_ambiguous(self.harness, "s1", "managed", None)
+
+        self.assertEqual(self.driver().resolve(), 4)
+        (foreign,) = self.records("foreign")
+        self.assertEqual((foreign["batch_id"], foreign["refusal"]), (batch["id"], "batch_id"))
+        self.assertEqual(self.records("stop")[0]["why"], "foreign_batch")
+        self.assertEqual(self.records("verifier_refusal"), [])
+        self.assertEqual(self.records("terminal"), [])
+        self.assertTrue(fold(self.harness.journal()).jobs["s1"].unresolved)
+
+    def test_verifier_refusal_enforces_l7_limits_and_independent_stop_checks(self):
+        now = self.harness.clock.now()
+        batch = make_live_pool_batch(self.harness, "s2")
+        # Simulate crash after durable verifier_refusal before stop record was written.
+        driver = self.driver()
+        driver.open()
+        driver.journal.append({"k": "start", "epoch": now})
+        driver.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
+                               "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+        driver.journal.append({"k": "accepted", "job": "s2", "batch_id": batch["id"], "order_id": None,
+                               "status": "in_progress", "http": 202, "took": 0.1})
+        driver.journal.append({"k": "verifier_refusal", "job": "s2",
+                               "verdict": {"refusal": "nonzero_cost", "status": "in_progress", "items_ok": 0,
+                                           "items_failed": 0}})
+        driver.journal.append({"k": "observe", "job": "s2", "status": "in_progress", "completed": 0, "failed": 0,
+                               "order_id": batch["order_id"]})
+        driver.journal.append({"k": "cancel_order", "job": "s2", "order_id": batch["order_id"], "result": "cancelled"})
+        driver.journal.close()
+
+        fixed = FixedClock(now)
+        resumed = Driver(self.harness.manifest, fixed, self.out)
+        resumed.open()
+        try:
+            self.assertEqual(resumed.limit_reason(0), "verifier:nonzero_cost")
+            self.assertEqual(resumed._wait_until(now + 30), "verifier:nonzero_cost")
+            self.assertEqual(fixed.now(), now)  # woke immediately without sleeping until due
+            with self.assertRaises(Refused) as caught:
+                resumed.preflight()
+            self.assertIn("verifier:nonzero_cost", str(caught.exception))
+            with self.assertRaises(CallError) as caught_send:
+                resumed._check_create()
+            self.assertFalse(caught_send.exception.sent)
+            self.assertEqual(resumed.state.stop["why"], "verifier:nonzero_cost")
+            self.assertEqual(resumed.state.jobs["s2"].order_id, batch["order_id"])
+            self.assertIn(batch["order_id"], resumed.state.cancelled_orders)
+        finally:
+            resumed.journal.close()
+
+        # Independent controller cleanly folds the new journal records and sees the driver stop.
+        controller = Controller(self.harness.manifest, fixed, self.out)
+        self.assertEqual(controller._time_and_journal(now), ["driver:verifier:nonzero_cost"])
+
+        # Journal fold rejects invalid verifier_refusal payloads.
+        for bad_refusal in (None, "", "incomplete_stream"):
+            with self.assertRaises(JournalError):
+                fold([{"k": "intent", "t": 1.0, "job": "s1", "kind": "managed", "phase": "plateau", "case": None,
+                       "items": 1, "bytes": 10, "due": 0.0},
+                      {"k": "verifier_refusal", "t": 2.0, "job": "s1", "verdict": {"refusal": bad_refusal}}])
+
+    def test_resolved_refusal_prefix_blocks_restart_and_preserves_first_refusal_across_clean_terminal(self):
+        cases = [
+            ("pool", "s2", True, False, "gateway_read"),
+            ("managed", "s1", False, False, "control_plane_receipt"),
+            ("pool", "s2", False, False, "control_plane_receipt"),
+            ("pool", "s2", True, True, "gateway_read"),
+            ("pool", "s2", False, True, "control_plane_receipt"),
+        ]
+        for kind, job, named, live, expected_evidence in cases:
+            with self.subTest(kind=kind, job=job, named=named, live=live):
+                harness = fakes.Harness(change=short_deadlines if live else None)
+                self.addCleanup(harness.close)
+                gateway = harness.gateway
+                if live:
+                    harness.stub.clock = FixedClock(harness.clock.now())
+                    harness.stub.ledger.now = harness.stub.clock.now
+                    batch = make_live_pool_batch(harness, job)
+                    harness.control.counters["open_orders"] = 1
+                    if named:
+                        served_ids = serve_live_cost_once(gateway, job)
+                    else:
+                        manifest = harness.manifest
+                        profile_name, profile = manifest.profile("plateau")
+                        marker = fixtures.Marker(manifest.run, "plateau", "pool", job, 0)
+                        text, completion, finish = fixtures.expected_output(
+                            manifest.seed, manifest.version, profile_name, profile, marker, 8)
+                        prompt = fixtures.prompt_tokens(
+                            fixtures.item_text(manifest.run, "plateau", "pool", job, 0, 96))
+                        cid = fixtures.custom_id(job, 0)
+                        bad_item = {
+                            "id": fixtures.result_id(batch["id"], cid), "custom_id": cid,
+                            "response": {"status_code": 200, "request_id": "req-0", "body": {
+                                "id": "chatcmpl-0", "object": "chat.completion", "created": 1, "model": "efficient",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                                             "finish_reason": finish}],
+                                "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                                          "total_tokens": prompt + completion, "cost": 0.01}}},
+                            "error": None,
+                        }
+                        head = {"id": batch["id"], "object": "batch", "endpoint": batch["endpoint"],
+                                "model": batch["model"], "completion_window": "24h",
+                                "created_at": batch["created_at"], "finalized_at": None, "status": "in_progress",
+                                "request_counts": {"total": 2, "completed": 1, "failed": 0},
+                                "pool": {**batch["pool"], "order_id": "order_untrusted"}}
+                        bad_body = (json.dumps(head, separators=(",", ":"))[:-1]
+                                    + ',"results":[' + json.dumps(bad_item, separators=(",", ":"))
+                                    + '],"error":null}').encode()
+                        original = gateway.serve_batch
+                        served_ids = []
+
+                        def serve_bad_once(handler, item_batch, _orig=original, _served=served_ids,
+                                           _batch_id=batch["id"], _body=bad_body):
+                            if item_batch["id"] == _batch_id and not _served:
+                                _served.append(item_batch["id"])
+                                handler.send_response(200)
+                                handler.send_header("Content-Type", "application/json")
+                                handler.send_header("Content-Length", str(len(_body)))
+                                handler.end_headers()
+                                handler.wfile.write(_body)
+                                return
+                            return _orig(handler, item_batch)
+                        gateway.serve_batch = serve_bad_once
+                else:
+                    batch = gateway.make(json.loads(harness.manifest.body("plateau", kind, job, 2)),
+                                         job, kind == "pool")
+                    self.wait_for(gateway.finished)
+                    served_ids = serve_item_cost_once(gateway, job)
+
+                self.journal_ambiguous(harness, job, kind, batch["id"] if named else None)
+                out = io.StringIO()
+                resolver = Driver(harness.manifest, harness.clock, out)
+                real_settle = resolver._settle_read
+                before_settle = {}
+
+                def inspect_before_settle(name, verdict, _real=real_settle, _driver=resolver, _out=before_settle):
+                    entry = _driver.state.jobs[name]
+                    _out["job_refusal"] = entry.refusal
+                    _out["refusals"] = list(_driver.state.refusals)
+                    _out["limit"] = _driver.limit_reason(0)
+                    _out["terminal"] = entry.terminal
+                    _out["order_id"] = entry.order_id
+                    return _real(name, verdict)
+                resolver._settle_read = inspect_before_settle
+                self.assertEqual(resolver.resolve(), 0)
+                self.assertEqual(served_ids, [batch["id"]])
+                self.assertEqual(before_settle, {
+                    "job_refusal": "nonzero_cost", "refusals": ["nonzero_cost"],
+                    "limit": "verifier:nonzero_cost", "terminal": False, "order_id": None,
+                })
+
+                # Full run still emits verifier_refusal / terminal and stop without duplicate counting.
+                full_journal = harness.journal()
+                full_state = fold(full_journal)
+                self.assertEqual(full_state.refusals, ["nonzero_cost"])
+                self.assertEqual([r["why"] for r in full_journal if r["k"] == "stop"], ["verifier:nonzero_cost"])
+                if live:
+                    self.assertEqual(len([r for r in full_journal if r["k"] == "verifier_refusal"]), 1)
+                    self.assertEqual([r for r in full_journal if r["k"] == "terminal"], [])
+                else:
+                    self.assertEqual(len([r for r in full_journal if r["k"] == "terminal"]), 1)
+
+                # Truncate journal right after the durable resolved line to simulate a crash before _settle_read.
+                journal_path = os.path.join(harness.state, "journal.jsonl")
+                with open(journal_path, "rb") as source:
+                    raw_lines = source.readlines()
+                resolved_index = next(
+                    idx for idx, line in enumerate(raw_lines)
+                    if json.loads(line).get("k") == "resolved" and json.loads(line).get("job") == job
+                )
+                resolved_record = json.loads(raw_lines[resolved_index])
+                self.assertEqual((resolved_record["outcome"], resolved_record["batch_id"],
+                                  resolved_record["order_id"], resolved_record["evidence"],
+                                  resolved_record["refusal"]),
+                                 ("created", batch["id"], None, expected_evidence, "nonzero_cost"))
+                with open(journal_path, "wb") as target:
+                    target.writelines(raw_lines[:resolved_index + 1])
+
+                # Reload from just the resolved prefix: refusal blocks creates and accounting immediately.
+                prefix = fold(harness.journal())
+                self.assertEqual((prefix.jobs[job].resolution, prefix.jobs[job].batch_id,
+                                  prefix.jobs[job].order_id, prefix.jobs[job].terminal,
+                                  prefix.jobs[job].refusal),
+                                 ("created", batch["id"], None, False, "nonzero_cost"))
+                self.assertEqual(prefix.refusals, ["nonzero_cost"])
+                self.assertIsNone(prefix.stop)
+
+                reloaded = Driver(harness.manifest, harness.clock, out)
+                reloaded.open()
+                try:
+                    self.assertEqual(reloaded.limit_reason(0), "verifier:nonzero_cost")
+                finally:
+                    reloaded.journal.close()
+
+                with self.assertRaises(Refused) as caught:
+                    Driver(harness.manifest, harness.clock, out).submit()
+                self.assertIn("verifier:nonzero_cost", str(caught.exception))
+                self.assertEqual(gateway.creates, [])
+
+                prefix_report = Driver(harness.manifest, harness.clock, out).report()
+                self.assertFalse(prefix_report["accounting"]["complete"])
+                self.assertIn("1 result streams refused", prefix_report["accounting"]["why_incomplete"])
+                self.assertIn("1 jobs not finished", prefix_report["accounting"]["why_incomplete"])
+
+                # A later clean verified read (and Pool cancellation when live) must not erase the original refusal.
+                if live:
+                    past = FixedClock(harness.manifest["run"]["work_deadline"] + 1)
+                    cleanup_driver = Driver(harness.manifest, past, out)
+                    real_cancel = cleanup_driver.control.cancel_order
+
+                    def cancel_and_end(order_id, _real=real_cancel, _batch=batch, _harness=harness):
+                        answer = _real(order_id)
+                        _batch["status"] = "cancelled"
+                        _batch["finalized_at"] = int(time.time())
+                        _harness.control.counters["open_orders"] = 0
+                        return answer
+                    cleanup_driver.control.cancel_order = cancel_and_end
+                    self.assertEqual(cleanup_driver.cleanup(), 0)
+                    cancels = [call[2] for call in harness.control.calls if call[1] == "/cp/orders/cancel"]
+                    self.assertEqual(cancels, [{"run": "rehearsal-unit", "order_id": batch["order_id"]}])
+                else:
+                    self.assertEqual(Driver(harness.manifest, harness.clock, out).drain(), 0)
+
+                after = fold(harness.journal())
+                self.assertTrue(after.jobs[job].terminal)
+                self.assertIsNone(after.jobs[job].verdict["refusal"])
+                self.assertEqual(after.jobs[job].refusal, "nonzero_cost")
+                self.assertEqual(after.refusals, ["nonzero_cost"])
+                self.assertEqual(after.stop["why"], "verifier:nonzero_cost")
+                with self.assertRaises(Refused) as caught_after:
+                    Driver(harness.manifest, harness.clock, out).submit()
+                self.assertIn("verifier:nonzero_cost", str(caught_after.exception))
+                self.assertEqual(gateway.creates, [])
+                self.assertEqual(Driver(harness.manifest, harness.clock, out).fetch(job, None), 5)
+                after_report = Driver(harness.manifest, harness.clock, out).report()
+                self.assertFalse(after_report["accounting"]["complete"])
+                self.assertEqual(after_report["accounting"]["why_incomplete"], ["1 result streams refused"])
+                self.assertEqual(after_report["accounting"]["kinds"][kind]["terminal_jobs"],
+                                 {"refused_by_verifier": 1})
+
+        # Journal fold rejects invalid refusal values on resolved records, ignores untrusted order_id on
+        # refused resolved records, and keeps legacy resolved records without refusal compatible.
+        for bad_refusal in ("", "incomplete_stream", 123):
+            with self.assertRaises(JournalError):
+                fold([{"k": "intent", "t": 1.0, "job": "s1", "kind": "managed", "phase": "plateau", "case": None,
+                       "items": 1, "bytes": 10, "due": 0.0},
+                      {"k": "ambiguous", "t": 2.0, "job": "s1", "why": "TimeoutError", "candidate": None},
+                      {"k": "resolved", "t": 3.0, "job": "s1", "outcome": "created",
+                       "batch_id": "batch_" + "0" * 32, "refusal": bad_refusal}])
+        unsafe = fold([{"k": "intent", "t": 1.0, "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
+                        "items": 2, "bytes": 10, "due": 0.0},
+                       {"k": "ambiguous", "t": 2.0, "job": "s2", "why": "http_503",
+                        "candidate": "batch_pool_" + "0" * 32},
+                       {"k": "resolved", "t": 3.0, "job": "s2", "outcome": "created",
+                        "batch_id": "batch_pool_" + "0" * 32, "order_id": "order_untrusted",
+                        "refusal": "nonzero_cost"}])
+        self.assertIsNone(unsafe.jobs["s2"].order_id)
+        self.assertEqual((unsafe.jobs["s2"].refusal, unsafe.refusals), ("nonzero_cost", ["nonzero_cost"]))
+        legacy = fold([{"k": "intent", "t": 1.0, "job": "s1", "kind": "managed", "phase": "plateau", "case": None,
+                        "items": 1, "bytes": 10, "due": 0.0},
+                       {"k": "ambiguous", "t": 2.0, "job": "s1", "why": "TimeoutError", "candidate": None},
+                       {"k": "resolved", "t": 3.0, "job": "s1", "outcome": "created",
+                        "batch_id": "batch_" + "0" * 32}])
+        self.assertIsNone(legacy.jobs["s1"].refusal)
+        self.assertEqual(legacy.refusals, [])
+
+
+class CleanupDiscoveryTests(DriverCase):
+    change = staticmethod(short_deadlines)
+
+    def prepare_unresolved_live_pool(self, job: str = "s2"):
+        self.harness.stub.clock = FixedClock(self.harness.clock.now())
+        self.harness.stub.ledger.now = self.harness.stub.clock.now
+        batch = make_live_pool_batch(self.harness, job)
+        self.harness.control.counters["open_orders"] = 1
+        driver = self.driver()
+        driver.open()
+        driver.journal.append({"k": "start", "epoch": self.harness.clock.now()})
+        driver.journal.append({"k": "intent", "job": job, "kind": "pool", "phase": "plateau", "case": None,
+                               "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+        driver.journal.append({"k": "ambiguous", "job": job, "why": "http_503", "http": 503,
+                               "candidate": batch["id"]})
+        driver.journal.close()
+        return batch, FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
+
+    def read_cleanup(self) -> dict:
+        with open(os.path.join(self.harness.state, "cleanup.json")) as source:
+            return json.load(source)
+
+    def test_cleanup_cancels_newly_discovered_live_pool_order_and_reconciles_before_success(self):
+        batch, past = self.prepare_unresolved_live_pool("s2")
+        driver = Driver(self.harness.manifest, past, self.out)
+        real_cancel = driver.control.cancel_order
+
+        def cancel_and_finish(order_id):
+            answer = real_cancel(order_id)
+            batch["status"] = "cancelled"
+            batch["finalized_at"] = int(time.time())
+            self.harness.control.counters["open_orders"] = 0
+            return answer
+        driver.control.cancel_order = cancel_and_finish
+
+        self.assertEqual(driver.cleanup(), 0)
+        record = self.read_cleanup()
+        self.assertTrue(record["complete"])
+        self.assertEqual(record["unfinished_jobs"], [])
+        self.assertEqual(record["unresolved_creates"], [])
+        self.assertEqual(record["cancelled_orders"],
+                         [{"job": "s2", "order_id": batch["order_id"], "result": "cancelled"}])
+        calls = self.harness.control.calls
+        cancel_indexes = [idx for idx, call in enumerate(calls) if call[1] == "/cp/orders/cancel"]
+        self.assertEqual(len(cancel_indexes), 1)
+        receipts_after_cancel = [idx for idx, call in enumerate(calls)
+                                 if call[1] == "/cp/receipts" and idx > cancel_indexes[0]]
+        self.assertGreaterEqual(len(receipts_after_cancel), 2)
+
+        # Re-running cleanup must not issue a duplicate successful cancellation.
+        self.assertEqual(Driver(self.harness.manifest, past, self.out).cleanup(), 0)
+        self.assertEqual([c for c in self.harness.control.calls if c[1] == "/cp/orders/cancel"],
+                         [("POST", "/cp/orders/cancel", {"run": "rehearsal-unit", "order_id": batch["order_id"]})])
+
+    def test_cleanup_no_duplicate_successful_cancellation_when_order_remains_live(self):
+        batch, past = self.prepare_unresolved_live_pool("s2")
+        self.assertEqual(Driver(self.harness.manifest, past, self.out).cleanup(), 4)
+        record = self.read_cleanup()
+        self.assertFalse(record["complete"])
+        self.assertEqual(record["unfinished_jobs"], ["s2"])
+        self.assertEqual(record["cancelled_orders"],
+                         [{"job": "s2", "order_id": batch["order_id"], "result": "cancelled"}])
+        self.assertEqual(len([c for c in self.harness.control.calls if c[1] == "/cp/orders/cancel"]), 1)
+
+        # Even across a second cleanup invocation while still live, do not duplicate a successful cancel.
+        self.assertEqual(Driver(self.harness.manifest, past, self.out).cleanup(), 4)
+        self.assertEqual(len([c for c in self.harness.control.calls if c[1] == "/cp/orders/cancel"]), 1)
+
+    def test_cleanup_failed_cancellation_is_bounded_and_retryable_on_next_cleanup(self):
+        batch, past = self.prepare_unresolved_live_pool("s2")
+        first = Driver(self.harness.manifest, past, self.out)
+        attempts = [0]
+
+        def fail_cancel(order_id):
+            attempts[0] += 1
+            raise AnswerError("POST /cp/orders/cancel answered 503")
+        first.control.cancel_order = fail_cancel
+        self.assertEqual(first.cleanup(), 4)
+        self.assertEqual(attempts[0], 1)
+        record = self.read_cleanup()
+        self.assertFalse(record["complete"])
+        self.assertEqual(record["cleanup_errors"]["cancel_order"], "failed:AnswerError")
+        self.assertEqual(record["cancelled_orders"],
+                         [{"job": "s2", "order_id": batch["order_id"], "result": "failed:AnswerError"}])
+
+        # A subsequent cleanup may retry the failed cancellation and succeed.
+        second = Driver(self.harness.manifest, past, self.out)
+        real_cancel = second.control.cancel_order
+
+        def cancel_and_finish(order_id):
+            answer = real_cancel(order_id)
+            batch["status"] = "cancelled"
+            batch["finalized_at"] = int(time.time())
+            self.harness.control.counters["open_orders"] = 0
+            return answer
+        second.control.cancel_order = cancel_and_finish
+        self.assertEqual(second.cleanup(), 0)
+        second_record = self.read_cleanup()
+        self.assertTrue(second_record["complete"])
+        self.assertEqual(second_record["cleanup_errors"], {})
+        self.assertEqual(second_record["unfinished_jobs"], [])
+        self.assertEqual(second_record["cancelled_orders"],
+                         [{"job": "s2", "order_id": batch["order_id"], "result": "cancelled"}])
+        self.assertEqual(Driver(self.harness.manifest, past, self.out).cleanup(), 0)
+        self.assertEqual(len([c for c in self.harness.control.calls if c[1] == "/cp/orders/cancel"]), 1)
+
+    def test_cleanup_handles_unavailable_receipts_without_unbounded_retry(self):
+        # Subtest 1: receipts unavailable on every pass; candidate resolution still discovers and cancels order.
+        batch, past = self.prepare_unresolved_live_pool("s2")
+        driver = Driver(self.harness.manifest, past, self.out)
+        receipt_calls = [0]
+
+        def fail_receipts():
+            receipt_calls[0] += 1
+            raise AnswerError("GET /cp/receipts answered 503")
+        driver.control.receipts = fail_receipts
+        self.assertEqual(driver.cleanup(), 4)
+        record = self.read_cleanup()
+        self.assertFalse(record["complete"])
+        self.assertEqual(record["cleanup_errors"]["reconcile"], "unavailable")
+        self.assertEqual(record["cancelled_orders"],
+                         [{"job": "s2", "order_id": batch["order_id"], "result": "cancelled"}])
+        self.assertLessEqual(receipt_calls[0], 4)  # bounded: pass 0 + post-cancel pass 1 + final audit
+
+        # Subtest 2: receipts succeed on pass 0, then become unavailable on post-cancel reconcile.
+        harness2 = fakes.Harness(change=short_deadlines)
+        self.addCleanup(harness2.close)
+        harness2.stub.clock = FixedClock(harness2.clock.now())
+        harness2.stub.ledger.now = harness2.stub.clock.now
+        batch2 = make_live_pool_batch(harness2, "s2")
+        harness2.control.counters["open_orders"] = 1
+        setup = Driver(harness2.manifest, harness2.clock, io.StringIO())
+        setup.open()
+        setup.journal.append({"k": "start", "epoch": harness2.clock.now()})
+        setup.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
+                              "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+        setup.journal.append({"k": "ambiguous", "job": "s2", "why": "http_503", "http": 503,
+                              "candidate": batch2["id"]})
+        setup.journal.close()
+        past2 = FixedClock(harness2.manifest["run"]["work_deadline"] + 1)
+        driver2 = Driver(harness2.manifest, past2, io.StringIO())
+        real_receipts = driver2.control.receipts
+        real_cancel = driver2.control.cancel_order
+        seen = [0]
+
+        def fail_after_first_receipt():
+            seen[0] += 1
+            if seen[0] > 1:
+                raise AnswerError("GET /cp/receipts answered 503")
+            return real_receipts()
+
+        def cancel_and_finish2(order_id):
+            answer = real_cancel(order_id)
+            batch2["status"] = "cancelled"
+            batch2["finalized_at"] = int(time.time())
+            harness2.control.counters["open_orders"] = 0
+            return answer
+        driver2.control.receipts = fail_after_first_receipt
+        driver2.control.cancel_order = cancel_and_finish2
+        self.assertEqual(driver2.cleanup(), 4)
+        with open(os.path.join(harness2.state, "cleanup.json")) as source:
+            record2 = json.load(source)
+        self.assertFalse(record2["complete"])
+        self.assertEqual(record2["cleanup_errors"]["reconcile"], "unavailable")
+
+    def test_cleanup_handles_hard_stop_failure_and_controller_work_deadline_stop(self):
+        # Subtest 1: control-plane stop fails; cleanup still cancels newly discovered order and refuses success.
+        batch, past = self.prepare_unresolved_live_pool("s2")
+        self.harness.control.fail_stop = 1
+        driver = Driver(self.harness.manifest, past, self.out)
+        real_cancel = driver.control.cancel_order
+
+        def cancel_and_finish(order_id):
+            answer = real_cancel(order_id)
+            batch["status"] = "cancelled"
+            batch["finalized_at"] = int(time.time())
+            self.harness.control.counters["open_orders"] = 0
+            return answer
+        driver.control.cancel_order = cancel_and_finish
+        self.assertEqual(driver.cleanup(), 4)
+        record = self.read_cleanup()
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["stop_confirmed"])
+        self.assertEqual(record["cleanup_errors"]["stop"], "AnswerError")
+        self.assertEqual(record["cancelled_orders"],
+                         [{"job": "s2", "order_id": batch["order_id"], "result": "cancelled"}])
+
+        # Subtest 2: independent controller work_deadline hard stop exits drain immediately and preserves stop file.
+        harness2 = fakes.Harness(change=short_deadlines)
+        self.addCleanup(harness2.close)
+        now = harness2.clock.now()
+        harness2.stub.clock = FixedClock(now)
+        harness2.stub.ledger.now = harness2.stub.clock.now
+        batch2 = make_live_pool_batch(harness2, "s2")
+        harness2.control.counters["open_orders"] = 1
+        stop_path = os.path.join(harness2.state, "stop.json")
+        self.assertTrue(write_stop(stop_path, "work_deadline", "controller", now))
+        setup = Driver(harness2.manifest, harness2.clock, io.StringIO())
+        setup.open()
+        setup.journal.append({"k": "start", "epoch": now})
+        setup.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
+                              "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+        setup.journal.append({"k": "ambiguous", "job": "s2", "why": "http_503", "http": 503,
+                              "candidate": batch2["id"]})
+        setup.journal.close()
+        before_deadline = FixedClock(now)
+        driver2 = Driver(harness2.manifest, before_deadline, io.StringIO())
+        real_cancel2 = driver2.control.cancel_order
+
+        def cancel_and_finish2(order_id):
+            answer = real_cancel2(order_id)
+            batch2["status"] = "cancelled"
+            batch2["finalized_at"] = int(time.time())
+            harness2.control.counters["open_orders"] = 0
+            return answer
+        driver2.control.cancel_order = cancel_and_finish2
+        self.assertEqual(driver2.cleanup(), 0)
+        self.assertEqual(before_deadline.now(), now)  # exited drain immediately on controller:work_deadline
+        self.assertEqual(read_stop(stop_path), "controller:work_deadline")
+        with open(os.path.join(harness2.state, "cleanup.json")) as source:
+            record2 = json.load(source)
+        self.assertTrue(record2["complete"])
+        self.assertEqual(record2["cancelled_orders"],
+                         [{"job": "s2", "order_id": batch2["order_id"], "result": "cancelled"}])
 
 
 if __name__ == "__main__":

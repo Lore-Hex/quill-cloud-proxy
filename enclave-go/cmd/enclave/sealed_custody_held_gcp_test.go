@@ -412,3 +412,18 @@ func TestHeldAdapterKeepsAdvertisementDecision(t *testing.T) {
 		}
 	})
 }
+
+// A failed custody start hands the batch service a nil manager. A held
+// build must still configure the storage switch and refuse new jobs.
+func TestSealedStorageStartupNoManager(t *testing.T) {
+	service, err := batch.New(batch.Options{
+		Store: idleBatchStore{}, Protector: idleBatchProtector{}, Keys: idleBatchKeys{}, Executor: idleBatchExecutor{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = configureSealedStorage(t.Context(), service, nil)
+	if (err != nil) != (sealedStorageMode == batch.StorageModeHeld) {
+		t.Fatalf("storage %s without a manager: %v", sealedStorageMode, err)
+	}
+}

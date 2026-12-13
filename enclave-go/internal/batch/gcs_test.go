@@ -146,3 +146,23 @@ func TestGCSStoreWriteStatusMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestGCSStoreDeleteThrottled(t *testing.T) {
+	for _, status := range []int{429, 404, 412, 503} {
+		client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			if request.Method != http.MethodDelete || request.URL.Query().Get("ifGenerationMatch") != "23" {
+				t.Fatal("missing generation on delete")
+			}
+			return jsonResponse(status, "response-detail"), nil
+		})}
+		store := NewGCSStoreForTest("bucket", client, fixedAccessToken("test"))
+		err := store.Delete(t.Context(), "object", 23)
+		if status == 503 {
+			if err == nil || err == ErrThrottled || err == ErrPrecondition {
+				t.Fatalf("unexpected 503 error %v", err)
+			}
+		} else if err != map[int]error{429: ErrThrottled, 404: nil, 412: ErrPrecondition}[status] {
+			t.Fatalf("delete status %d returned %v", status, err)
+		}
+	}
+}

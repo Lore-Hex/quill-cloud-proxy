@@ -14,7 +14,8 @@ Answers follow the manifest's seeded schedule (delay to first byte, chunk
 spacing, total delay, output length, selected 429/5xx answers, connection
 endings). Barriers hold a job's later items until released, until their
 bound runs out, or until the stub expires. The stub expires at
-stub.expires_at even if nothing else tells it to, and it caps requests,
+the work deadline even if nothing else tells it to. An earlier admission
+halt refuses new work while accepted responses drain. The stub caps requests,
 attempts per item and concurrent work.
 
 The ledger is append-only JSON lines: arrivals with the attempt number (1
@@ -99,6 +100,7 @@ class Ledger:
         self.refused_bodies = 0
         self.seq = 0
         self.restored_expired: str | None = None
+        self.restored_halt = False
         self.restored_allowlist: list[str] | None = None
         self.restored_barriers: dict[str, Barrier] = {}
         self._closed = threading.Event()
@@ -154,6 +156,10 @@ class Ledger:
                     gated[record["seq"]] = (barrier.name, int(marker["item"]))
         elif kind == "refuse" and record.get("reason") in BODY_REFUSALS:
             self.refused_bodies += 1
+        elif kind == "halt":
+            self.restored_halt = True
+            if self.restored_expired is None:
+                self.restored_expired = record["expired"]
         elif kind == "expire" and self.restored_expired is None:
             self.restored_expired = str(record["reason"])
         elif kind == "allowlist":
@@ -194,13 +200,21 @@ class Ledger:
                 self.refused_bodies += 1
             return self._append(record)
 
-    def arrive(self, record: dict, marker: fixtures.Marker, max_attempts: int, max_requests: int):
+    def sync(self):
+        with self.lock:
+            if self._closed.is_set():
+                raise LedgerError("ledger closed")
+            os.fsync(self._descriptor)
+
+    def arrive(self, record: dict, marker: fixtures.Marker, max_attempts: int, max_requests: int, deadline):
         """Numbers the attempt and records the arrival, or names the cap that
         refuses it."""
         with self.lock:
             attempt = self.attempts.get(marker.key, 0) + 1
             if self._closed.is_set():
                 return None, attempt, "closing"
+            if self.now() >= deadline:
+                return None, attempt, "stub_expired"
             if attempt > max_attempts:
                 return None, attempt, "attempt_cap"
             if self.requests >= max_requests:
@@ -274,6 +288,8 @@ class Stub:
         self.connections = itertools.count(1)
         self.ledger = Ledger(self.config["ledger_file"], manifest.sha256, self.config["fsync_interval_ms"] / 1000,
                              self.clock.now)
+        self.deadline = min(manifest["run"]["work_deadline"], self.config["expires_at"])
+        self.halted = self.ledger.restored_halt
         self.expired: str | None = self.ledger.restored_expired
         restored = self.ledger.restored_allowlist
         self.allowlist = list(self.config["allowed_clients"]) if restored is None else \
@@ -296,7 +312,7 @@ class Stub:
         provider, admin = (server.server_address[1] for server in self._servers)
         self.ledger.write({"k": "start", "manifest_sha256": self.manifest.sha256, "version": VERSION,
                            "pid": os.getpid(), "provider_port": provider, "admin_port": admin,
-                           "expires_at": self.config["expires_at"], "expired": self.expired,
+                           "expires_at": self.deadline, "expired": self.expired,
                            "allowlist": [str(network) for network in self.allowlist],
                            "armed_barriers": sorted(b.name for b in self.barriers.values() if b.state == "armed")})
         for server in self._servers:
@@ -325,7 +341,7 @@ class Stub:
         while not self._closing.wait(0.05):
             now = self.clock.now()
             with self.cond:
-                if self.expired is None and now >= self.config["expires_at"]:
+                if self.expired is None and now >= self.deadline:
                     self._expire("expires_at")
                 for barrier in self.barriers.values():
                     if barrier.state == "armed" and now >= barrier.deadline:
@@ -350,13 +366,28 @@ class Stub:
             held = sorted(self.held.values(), key=lambda entry: entry["arrive"])
             barriers = [barrier.view() for barrier in self.barriers.values()]
             expired = self.expired
+            closed = self.halted or expired is not None
             allowlist = [str(network) for network in self.allowlist]
         with self.ledger.lock:
             requests, items, refused = self.ledger.requests, len(self.ledger.attempts), self.ledger.refused_bodies
         return {"version": VERSION, "manifest_sha256": self.manifest.sha256, "run": self.manifest.run,
-                "expired": expired, "expires_at": self.config["expires_at"], "requests": requests, "items": items,
+                "admission_closed": closed, "expired": expired, "expires_at": self.deadline,
+                "requests": requests, "items": items,
                 "refused_bodies": refused, "held": held, "barriers": barriers, "allowlist": allowlist,
                 "ledger_bytes": os.path.getsize(self.config["ledger_file"])}
+
+    def halt(self, expire: str | None):
+        """Acknowledge only a durable halt. Repeating a lost reply is safe."""
+        with self.cond:
+            if self._closing.is_set():
+                raise LedgerError("stub closing")
+            self.halted = True
+            if expire is not None and self.expired is None:
+                self._expire("admin:" + expire)
+            self.ledger.write({"k": "halt", "expired": self.expired})
+            self.ledger.sync()
+            if expire is not None and not self.cond.wait_for(lambda: self.active == 0, timeout=1):
+                raise ValueError("stub replies still ending")
 
     def set_allowlist(self, cidrs: list, client: str):
         if len(cidrs) > 4096:
@@ -370,8 +401,8 @@ class Stub:
         if max_hold > self.config["max_barrier_seconds"] or max_held > self.config["max_held"]:
             raise ValueError("barrier bounds beyond the manifest's")
         with self.cond:
-            if self.expired is not None:
-                raise ValueError("the stub has expired")
+            if self.halted or self.expired is not None or self.clock.now() >= self.deadline:
+                raise ValueError("the stub is closed to new work")
             if name in self.barriers:
                 raise ValueError("a barrier with this name exists")
             if any(b.job == job and b.state == "armed" for b in self.barriers.values()):
@@ -397,6 +428,19 @@ class Stub:
                 self._expire(reason)
 
     # Provider work.
+
+    def admit(self, record: dict, marker: fixtures.Marker):
+        # Reading the body and acquiring capacity can cross a stop or
+        # allowlist change. Serialize the final check and ledger entry.
+        with self.cond:
+            if self.expired is not None:
+                return None, 0, "stub_expired"
+            if self.halted:
+                return None, 0, "admission_closed"
+            if not any(ipaddress.ip_address(record["client"]) in net for net in self.allowlist):
+                return None, 0, "address"
+            return self.ledger.arrive(record, marker, self.config["max_attempts_per_item"],
+                                      self.config["max_requests"], self.deadline)
 
     def parse(self, raw: bytes):
         """The synthetic item in a body, or the reason it is refused."""
@@ -504,17 +548,29 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass  # no request log: it would hold paths and addresses outside the ledger
 
-    def _send(self, data: bytes):
+    def _send(self, data: bytes, *, reply: Stub | None = None):
         try:
+            if reply is not None:
+                # Only successful provider writes have this bound. Admission
+                # closure alone leaves already accepted replies running.
+                left = reply.deadline - reply.clock.now()
+                if reply.expired is not None or left <= 0:
+                    raise _Expired()
+                timeout = reply.config["read_timeout_seconds"]
+                self.connection.settimeout(min(timeout, left))
             self.wfile.write(data)
+            self.bytes_out += len(data)
+            if reply is not None:
+                if reply.expired is not None or reply.clock.now() >= reply.deadline:
+                    raise _Expired()
+                self.connection.settimeout(timeout)
         except OSError:
             raise _Gone() from None
-        self.bytes_out += len(data)
 
-    def _head(self, status: int, headers: list[tuple[str, str]]):
+    def _head(self, status: int, headers: list[tuple[str, str]], *, reply: Stub | None = None):
         reason = self.responses.get(status, ("",))[0]
         lines = [f"HTTP/1.1 {status} {reason}"] + [f"{name}: {value}" for name, value in headers]
-        self._send(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        self._send(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"), reply=reply)
 
     def _json(self, status: int, document, extra=()):
         body = json.dumps(document, separators=(",", ":")).encode()
@@ -553,8 +609,10 @@ class _ProviderHandler(_Handler):
     def do_POST(self):  # noqa: N802 - the stdlib's name
         stub: Stub = self.server.stub
         arrived = stub.clock.now()
-        if stub.expired is not None or arrived >= stub.config["expires_at"]:
+        if stub.expired is not None or arrived >= stub.deadline:
             return self._refuse(503, "stub_expired", "the stand-in has expired", read=False)
+        if stub.halted:
+            return self._refuse(503, "admission_closed", "closed to new work", read=False)
         if not any(ipaddress.ip_address(self.client) in network for network in stub.allowlist):
             return self._refuse(403, "address", "client address not allowed", read=False)
         target = urlsplit(self.path)
@@ -601,12 +659,11 @@ class _ProviderHandler(_Handler):
             stub.slots.release()
 
     def _answer(self, stub: Stub, marker, model, stream, content, shape, size, arrived):
-        config = stub.config
-        seq, attempt, cap = stub.ledger.arrive(
-            {"client": self.client, "stream": stream, "bytes_in": size, "conn": self.number},
-            marker, config["max_attempts_per_item"], config["max_requests"])
+        seq, attempt, cap = stub.admit(
+            {"client": self.client, "stream": stream, "bytes_in": size, "conn": self.number}, marker)
         if seq is None:
-            return self._refuse(503, cap, "the stand-in's cap is reached", read=True, size=size, marker=marker)
+            return self._refuse(403 if cap == "address" else 503, cap, "item refused",
+                                read=True, size=size, marker=marker)
         end = {"k": "end", "arrive": seq, "status": 0, "outcome": "", "cancelled": False, "barrier": None,
                "first_byte": None}
         try:
@@ -724,7 +781,7 @@ class _ProviderHandler(_Handler):
 
     def _wait(self, stub: Stub, until: float):
         while True:
-            if stub.expired is not None:
+            if stub.expired is not None or stub.clock.now() >= stub.deadline:
                 raise _Expired()
             remaining = until - time.monotonic()
             if remaining <= 0:
@@ -744,14 +801,14 @@ class _ProviderHandler(_Handler):
                                         "finish_reason": finish}], "usage": usage},
                           separators=(",", ":")).encode()
         self._head(200, [("Content-Type", "application/json"), ("Content-Length", str(len(body))),
-                         ("Connection", "close" if self.close_connection else "keep-alive")])
+                         ("Connection", "close" if self.close_connection else "keep-alive")], reply=stub)
         if plan.ending == "mid_body":
-            self._send(body[:len(body) // 2])
+            self._send(body[:len(body) // 2], reply=stub)
             end["outcome"] = "ended_mid_body"
             self._cut()
             return
         self._wait(stub, start + max(plan.total_ms, plan.first_byte_ms) / 1000)
-        self._send(body)
+        self._send(body, reply=stub)
         end["outcome"] = "answered"
 
     def _stream(self, stub, plan, profile, name, created, model, text, finish, usage, start, end):
@@ -763,8 +820,8 @@ class _ProviderHandler(_Handler):
 
         self._head(200, [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"),
                          ("Transfer-Encoding", "chunked"),
-                         ("Connection", "close" if self.close_connection else "keep-alive")])
-        self._send(event([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]))
+                         ("Connection", "close" if self.close_connection else "keep-alive")], reply=stub)
+        self._send(event([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]), reply=stub)
         pieces = fixtures.chunks(text, profile["tokens_per_chunk"])
         for number, piece in enumerate(pieces):
             if plan.ending == "mid_body" and number == len(pieces) // 2:
@@ -772,12 +829,12 @@ class _ProviderHandler(_Handler):
                 self._cut()
                 return
             self._wait(stub, time.monotonic() + plan.chunk_ms / 1000)
-            self._send(event([{"index": 0, "delta": {"content": piece}, "finish_reason": None}]))
+            self._send(event([{"index": 0, "delta": {"content": piece}, "finish_reason": None}]), reply=stub)
         self._wait(stub, start + plan.total_ms / 1000)
-        self._send(event([{"index": 0, "delta": {}, "finish_reason": finish}]))
-        self._send(event([], {"usage": usage}))
+        self._send(event([{"index": 0, "delta": {}, "finish_reason": finish}]), reply=stub)
+        self._send(event([], {"usage": usage}), reply=stub)
         done = b"data: [DONE]\n\n"
-        self._send(b"%x\r\n%s\r\n0\r\n\r\n" % (len(done), done))
+        self._send(b"%x\r\n%s\r\n0\r\n\r\n" % (len(done), done), reply=stub)
         end["outcome"] = "answered"
 
 
@@ -831,6 +888,13 @@ class _AdminHandler(_Handler):
                 raise ValueError("bad body size")
             document = _strict(self.rfile.read(size))
             path = urlsplit(self.path).path
+            if path == "/admin/halt":
+                _fields(document, {"run", "manifest_sha256", "expire"})
+                if (document["run"] != stub.manifest.run or document["manifest_sha256"] != stub.manifest.sha256
+                        or document["expire"] not in (None, "work_deadline", "cleanup")):
+                    raise ValueError("invalid halt scope")
+                stub.halt(document["expire"])
+                return self._json(200, {**document, "closed": True})
             if path == "/admin/allowlist":
                 _fields(document, {"cidrs"})
                 if type(document["cidrs"]) is not list or any(type(c) is not str for c in document["cidrs"]):

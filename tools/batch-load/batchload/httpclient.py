@@ -12,6 +12,7 @@ sent, never headers, so a credential cannot reach an error message.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import http.client
 import ipaddress
 import json
@@ -86,7 +87,8 @@ class Endpoint:
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
 
     def call(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None,
-             timeout: float = 30.0, deadline: float | None = None, via: str | None = None) -> "Response":
+             timeout: float = 30.0, deadline: float | None = None, via: str | None = None,
+             before_send: Callable[[], None] | None = None) -> "Response":
         """Sends one request and returns once the status line and headers are
         read. The body is read through the Response, within the deadline."""
         connection = self._connection(min(timeout, self.connect_timeout), via)
@@ -102,9 +104,15 @@ class Endpoint:
             connection.putrequest(method, self.base + path, skip_host=True, skip_accept_encoding=True)
             for name, value in all_headers.items():
                 connection.putheader(name, value)
+            # endheaders writes the buffered headers and request body.
+            if before_send is not None:
+                before_send()
             connection.endheaders(body)
             sent = True
             response = connection.getresponse()
+        except CallError:
+            connection.close()
+            raise
         except ssl.SSLCertVerificationError:
             connection.close()
             raise CallError("SSLCertVerificationError", sent=False, certificate=True) from None
@@ -173,7 +181,10 @@ def strict_loads(raw: bytes):
 
     def constant(_name):
         raise ValueError("non-finite number")
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    except RecursionError:
+        raise ValueError("JSON too deeply nested") from None
 
 
 def bearer(secret) -> dict:
