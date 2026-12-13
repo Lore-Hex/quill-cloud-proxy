@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -143,6 +145,27 @@ class Fleet:
     without_vm: dict[str, list] = field(default_factory=dict)
 
 
+_COMPUTE_PREFIXES = (
+    "https://www.googleapis.com/compute/v1/",
+    "https://compute.googleapis.com/compute/v1/",
+    "",
+)
+_RFC3339 = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})\Z"
+)
+_OP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_INVALID_DRAIN = object()
+_CARRY_UNMAPPED: ContextVar[bool] = ContextVar("carry_unmapped", default=False)
+
+
+class _UnmappedGateway(Exception):
+    """Private mismatch payload carried only from strict inventory() to Observer.tick."""
+    def __init__(self, fleet, unmapped):
+        super().__init__("unmapped gateway")
+        self.fleet = fleet
+        self.unmapped = unmapped
+
+
 def read_group(region, group):
     """A group's description and instances, at most two reads. A pending
     region's group that a listing shows absent is no group yet, (None, []);
@@ -172,6 +195,7 @@ def inventory(*, strict=True):
     if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
         raise ValueError("inventory bound")
     instances = {}
+    bad_drain = set()
     for row in rows:
         name, zone, identity = row["name"], row["zone"].rsplit("/", 1)[-1], str(row["id"])
         if (not re.fullmatch(r"quill-enclave-mig-[a-z0-9-]{1,63}", name)
@@ -179,7 +203,11 @@ def inventory(*, strict=True):
             raise ValueError("inventory identity")
         ips = [str(release.ipaddress.ip_address(c["natIP"])) for n in row.get("networkInterfaces", [])
                for c in n.get("accessConfigs", []) if c.get("natIP")]
-        attrs = {v["key"]: v.get("value", "") for v in row.get("metadata", {}).get("items", [])}
+        items = row.get("metadata", {}).get("items", [])
+        attrs = {v["key"]: v.get("value", "") for v in items}
+        drain_values = [v.get("value", "") for v in items if v.get("key") == DRAIN]
+        if len(drain_values) > 1 or (drain_values and type(drain_values[0]) is not str):
+            bad_drain.add((zone, name))
         if (zone, name) in instances:
             raise ValueError("duplicate VM")
         instances[(zone, name)] = (release.Instance(name, ips[0] if ips else None, identity, zone), attrs.get(DRAIN))
@@ -239,6 +267,13 @@ def inventory(*, strict=True):
     # A gateway outside the known groups cannot become an unaccounted keeper.
     if len(members) != len(instances):
         if strict:
+            if _CARRY_UNMAPPED.get():
+                mapped = {(m.vm.zone, m.vm.name) for m in members.values()}
+                unmapped = tuple(
+                    (vm, _INVALID_DRAIN if pair in bad_drain else drain)
+                    for pair, (vm, drain) in instances.items() if pair not in mapped
+                )
+                raise _UnmappedGateway(Fleet(members, targets, stable, without_vm), unmapped)
             raise ValueError("unmapped gateway")
         for vm, drain in instances.values():
             key = vm.zone + "/" + vm.instance_id
@@ -284,17 +319,117 @@ def history_filter(kind, since):
             f"insertTime>={datetime.fromtimestamp(since, timezone.utc).isoformat()}")
 
 
-def deletions(since, zones=None):
+def _reliable_timestamp(value):
+    if type(value) is not str or not _RFC3339.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    at = parsed.timestamp()
+    return at if math.isfinite(at) else None
+
+
+def _target_instance_name(link):
+    if type(link) is not str or "/instances/" not in link:
+        return None
+    tail = link.split("/instances/", 1)[1]
+    return tail.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+
+
+def _deletion_rows(since, zones=None):
     scope = [f"--zones={','.join(sorted(zones))}"] if zones else []
     rows = cloud(["operations", "list", *scope, history_filter("delete", since), "--limit=1025"])
     if not isinstance(rows, list) or len(rows) > 1024:
         raise ValueError("deletion history incomplete")
+    return rows
+
+
+def _deletion_times(rows):
     first = {}
     for row in rows:
         if "/instances/" in row.get("targetLink", "") and "targetId" in row:
             identity, at = str(row["targetId"]), timestamp(row["insertTime"])
             first[identity] = min(first.get(identity, at), at)
     return first
+
+
+def deletions(since, zones=None):
+    return _deletion_times(_deletion_rows(since, zones))
+
+
+def _verified_deletion_time(rows, vm, since, read_done):
+    """Verify a unique, successful terminal VM deletion operation matching
+    exact project, zone, path, targetId, operation name/selfLink, type and
+    finite chronology completed by post-read wall time."""
+    if not (math.isfinite(since) and math.isfinite(read_done) and since <= read_done):
+        return None
+    relevant = [row for row in rows
+                if (row.get("targetId") is not None and str(row.get("targetId")) == vm.instance_id)
+                or _target_instance_name(row.get("targetLink")) == vm.name]
+    if len(relevant) != 1:
+        return None
+    row = relevant[0]
+    if row.get("operationType") != "delete":
+        return None
+    target_id = row.get("targetId")
+    if type(target_id) is not str or not target_id.isdecimal() or target_id != vm.instance_id:
+        return None
+    if "id" in row and (type(row["id"]) is not str or not row["id"].isdecimal()):
+        return None
+    op_name = row.get("name")
+    if type(op_name) is not str or not _OP_NAME.fullmatch(op_name):
+        return None
+    project = release.PROJECT
+    expected_target = f"projects/{project}/zones/{vm.zone}/instances/{vm.name}"
+    expected_zone = f"projects/{project}/zones/{vm.zone}"
+    expected_self = f"projects/{project}/zones/{vm.zone}/operations/{op_name}"
+    if row.get("targetLink") not in {prefix + expected_target for prefix in _COMPUTE_PREFIXES}:
+        return None
+    if row.get("zone") not in {prefix + expected_zone for prefix in _COMPUTE_PREFIXES}:
+        return None
+    if row.get("selfLink") not in {prefix + expected_self for prefix in _COMPUTE_PREFIXES}:
+        return None
+    if "region" in row and row["region"] is not None:
+        return None
+    if "kind" in row and row["kind"] is not None and row["kind"] != "compute#operation":
+        return None
+    if row.get("status") != "DONE":
+        return None
+    if row.get("error") is not None:
+        return None
+    code = row.get("httpErrorStatusCode")
+    if code is not None and (type(code) is not int or code != 0):
+        return None
+    message = row.get("httpErrorMessage")
+    if message is not None and message != "":
+        return None
+    if "progress" in row and (type(row["progress"]) is not int or row["progress"] != 100):
+        return None
+    inserted_at = _reliable_timestamp(row.get("insertTime"))
+    ended_at = _reliable_timestamp(row.get("endTime"))
+    if (inserted_at is None or ended_at is None
+            or inserted_at < since or ended_at < inserted_at or ended_at > read_done):
+        return None
+    if "startTime" in row:
+        started_at = _reliable_timestamp(row["startTime"])
+        if started_at is None or started_at < inserted_at or started_at > ended_at:
+            return None
+    return inserted_at
+
+
+def _active_actions(steps, job):
+    active = {name for name, s in steps.items() if name in ACTIONS and s.get("status") == "in_progress"}
+    central = steps.get(release.CENTRAL_STEP, {})
+    stable_step = steps.get("Wait for us-central1 MIG to be stable", {})
+    if (central.get("status") == "completed" and central.get("conclusion") == "success"
+            and stable_step.get("status") != "completed" and job.get("status") != "completed"):
+        # The template-setting command can finish while the updater still
+        # owns the deletion; the subsequent stable wait closes that action.
+        active.add(release.CENTRAL_STEP)
+    return active
 
 
 def template_changes(since, *, timeout=READ_SECONDS):
@@ -454,6 +589,7 @@ class Gate:
     absent: set[str] = field(default_factory=set)
     deleting: set[str] = field(default_factory=set)
     deletion_times: dict[str, float] = field(default_factory=dict)
+    unresolved_unmapped: set[str] = field(default_factory=set)
 
     def outcome(self):
         # A pass is final when recorded; a refusal when the deadline passes.
@@ -526,6 +662,7 @@ def covered(gate):
     """Require a post-verdict read and a deletion time for every observed gap or deletion."""
     at = gate.proofs_collected if gate.passed else gate.refused_at
     return (at is not None and gate.history_read is not None and gate.history_read > at
+            and not gate.unresolved_unmapped
             and (gate.absent | gate.deleting) <= gate.deletion_times.keys())
 
 
@@ -611,6 +748,9 @@ class Observer:
         self.owner = "release:" + run_id
         self.reporter = reporter
         self.previous = None
+        self.previous_started = None
+        self.last_reconcile_wall = None
+        self.last_reconcile_monotonic = None
         self.original_targets = None
         self.original_members = {}
         self.gates = []
@@ -681,10 +821,266 @@ class Observer:
                 gate.drain_set[key] = at
         self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
 
+    def _gate_keep(self, gate, fleet):
+        if gate.step in RECOVERY_STEPS:
+            restored = self.original_targets or fleet.targets
+            return {r: restored.get(r) for r in gate.regions}
+        if gate.step.startswith("recovery:"):
+            return {r: fleet.targets.get(r) for r in gate.regions}
+        return self.keep_forward(fleet, gate.regions)
+
+    def _record_unresolved_unmapped(self, mismatch):
+        open_gates = [g for g in self.gates if not g.finished]
+        for raw_vm, _ in mismatch.unmapped:
+            key = raw_vm.zone + "/" + raw_vm.instance_id
+            for gate in open_gates:
+                for member_key, member in gate.members.items():
+                    if (member_key == key or member.vm.instance_id == raw_vm.instance_id
+                            or member.vm.name == raw_vm.name):
+                        gate.unresolved_unmapped.add(member_key)
+
+    def _reconcile_unmapped(self, mismatch, job, steps, inventory_started):
+        if not math.isfinite(inventory_started):
+            return None
+        now_mono = time.monotonic()
+        if not math.isfinite(now_mono):
+            return None
+        if self.previous_started is not None and inventory_started < self.previous_started:
+            return None
+        if self.last_reconcile_wall is not None and inventory_started < self.last_reconcile_wall:
+            return None
+        if self.last_reconcile_monotonic is not None and now_mono < self.last_reconcile_monotonic:
+            return None
+        if self.previous is None or self.original_targets is None or not mismatch.unmapped:
+            return None
+        open_gates = [g for g in self.gates if not g.finished]
+        watched = [g for g in open_gates if g.members]
+        if not watched:
+            return None
+        active = _active_actions(steps, job)
+        # Never use reconstructed membership for any new, recovery, or missed action.
+        if active - self.seen:
+            return None
+        if any(name in ACTIONS and name not in self.seen and step.get("status") == "completed"
+               and step.get("conclusion") != "skipped" for name, step in steps.items()):
+            return None
+        if mismatch.fleet.targets != self.previous.targets:
+            return None
+        mapped_members = mismatch.fleet.members
+        mapped_names = {m.vm.name for m in mapped_members.values()}
+        mapped_ids = {m.vm.instance_id for m in mapped_members.values()}
+        without_names = {name for names in mismatch.fleet.without_vm.values() for name in names}
+        prev_names, prev_ids = set(), set()
+        for member in self.previous.members.values():
+            if member.vm.name in prev_names or member.vm.instance_id in prev_ids:
+                return None
+            prev_names.add(member.vm.name)
+            prev_ids.add(member.vm.instance_id)
+
+        candidates = []
+        seen_keys, seen_names, seen_ids = set(), set(), set()
+        affected_regions = {}
+        for raw_vm, raw_drain in mismatch.unmapped:
+            key = raw_vm.zone + "/" + raw_vm.instance_id
+            if (key in mapped_members or key in seen_keys
+                    or raw_vm.name in mapped_names or raw_vm.name in without_names or raw_vm.name in seen_names
+                    or raw_vm.instance_id in mapped_ids or raw_vm.instance_id in seen_ids):
+                return None
+            seen_keys.add(key)
+            seen_names.add(raw_vm.name)
+            seen_ids.add(raw_vm.instance_id)
+
+            prev = self.previous.members.get(key)
+            if prev is None or prev.action not in ("NONE", "DELETING"):
+                return None
+            region = raw_vm.zone.rsplit("-", 1)[0]
+            if region not in REGIONS or region != prev.region or not mismatch.fleet.targets.get(region):
+                return None
+            if ((raw_vm.name, raw_vm.instance_id, raw_vm.zone)
+                    != (prev.vm.name, prev.vm.instance_id, prev.vm.zone)):
+                return None
+            if raw_vm.ip is not None and prev.vm.ip is not None and raw_vm.ip != prev.vm.ip:
+                return None
+
+            owners = [g for g in open_gates if key in g.members]
+            if len(owners) != 1:
+                return None
+            owner = owners[0]
+            if owner.void or owner.refused_at is not None or owner.unresolved_unmapped:
+                return None
+            if owner.passed:
+                if owner.proofs_collected is None:
+                    return None
+            elif owner.expired_reported or now_mono >= owner.deadline:
+                return None
+            if (owner.parent not in self.seen or owner.parent not in steps
+                    or region not in owner.regions or region in owner.superseded or key in owner.absent):
+                return None
+            owner_step = steps[owner.parent]
+            if (owner_step.get("status") not in ("in_progress", "completed")
+                    or owner_step.get("conclusion") == "skipped"):
+                return None
+            step_started = _reliable_timestamp(owner_step.get("started_at"))
+            if step_started is None or not math.isfinite(owner.started) or step_started != owner.started:
+                return None
+            if owner.started > inventory_started:
+                return None
+            if any(g is not owner and region in g.regions and region not in g.superseded for g in open_gates):
+                return None
+            if any(name != owner.parent and region in ACTIONS[name] for name in active):
+                return None
+            if owner.parent not in RECOVERY_STEPS and any(
+                    region in rs and steps.get(rname, {}).get("status") in ("in_progress", "completed")
+                    and steps.get(rname, {}).get("conclusion") != "skipped"
+                    for rname, rs in RECOVERY_STEPS.items()):
+                return None
+
+            gate_member = owner.members[key]
+            if (gate_member.region != region
+                    or (gate_member.vm.name, gate_member.vm.instance_id, gate_member.vm.zone)
+                    != (raw_vm.name, raw_vm.instance_id, raw_vm.zone)):
+                return None
+            if self.original_targets.get(region) is None:
+                return None
+            keep_target = self._gate_keep(owner, mismatch.fleet).get(region)
+            if type(keep_target) is not str or not keep_target:
+                return None
+            if type(gate_member.template) is not str or not gate_member.template or gate_member.template == keep_target:
+                return None
+            if prev.action != "DELETING" and prev.template == keep_target:
+                return None
+            if prev.action == "DELETING" and prev.template and prev.template == keep_target:
+                return None
+
+            if (key not in owner.drain_set or not math.isfinite(owner.drain_set[key])
+                    or owner.drain_set[key] < owner.started or owner.drain_set[key] > inventory_started):
+                return None
+            for earlier in (owner.proofs_collected, owner.first_deletion):
+                if earlier is not None and (not math.isfinite(earlier)
+                                            or earlier < owner.started or earlier > inventory_started):
+                    return None
+            for earlier_read in (owner.history_read, owner.template_read):
+                if earlier_read is not None and (not math.isfinite(earlier_read) or earlier_read > inventory_started):
+                    return None
+            expected_drain = owner.drain_kept.get(key, self.owner)
+            if type(raw_drain) is not str or raw_drain != expected_drain:
+                return None
+            if (self.previous_started is not None and owner.drain_set[key] < self.previous_started
+                    and prev.drain != expected_drain):
+                return None
+            if any(k in mapped_members and mapped_members[k].drain != owner.drain_kept.get(k, self.owner)
+                   and at < inventory_started for k, at in owner.drain_set.items()):
+                return None
+
+            if region in affected_regions and affected_regions[region] != (owner, keep_target):
+                return None
+            affected_regions[region] = (owner, keep_target)
+            candidates.append((key, raw_vm, raw_drain, region, owner))
+
+        # Refuse unexpected newcomers or cohort name reuse in any affected region.
+        for region, (owner, keep_target) in affected_regions.items():
+            for key, current in mapped_members.items():
+                if current.region != region:
+                    continue
+                if any(current.vm.name == m.vm.name and key != k for k, m in owner.members.items()):
+                    return None
+                if key not in self.previous.members:
+                    if (current.template != keep_target
+                            or current.action in ("DELETING", "RECREATING", "ABANDONING")):
+                        return None
+
+        # Check template history for unobserved recoveries in one shared read.
+        shared_templates = None
+        read_floor = inventory_started
+        try:
+            forward = {name: timestamp(steps[name]["started_at"]) for name in self.seen & ACTIONS.keys()
+                       if name not in RECOVERY_STEPS and name in steps
+                       and any(g.parent == name and not g.finished for g in self.gates)}
+        except Exception:
+            return None
+        if forward:
+            relevant = [g for g in self.gates if g.parent in forward and not g.finished]
+            template_read_at = time.time()
+            if not math.isfinite(template_read_at) or template_read_at < read_floor:
+                return None
+            try:
+                changes = template_changes(min(forward.values()))
+            except Exception:
+                return None
+            template_read_done = time.time()
+            if not math.isfinite(template_read_done) or template_read_done < template_read_at:
+                return None
+            read_floor = template_read_done
+            for name, since in forward.items():
+                own = [g for g in relevant if g.parent == name]
+                for region in ACTIONS[name]:
+                    try:
+                        times = [t for t in changes[region]
+                                 if t >= since and not recovered_by_step(region, t, steps)]
+                    except Exception:
+                        return None
+                    has_recovery = any(g.step == "recovery:" + region for g in own)
+                    if len(times) >= 2 and not has_recovery:
+                        return None
+                    if region in affected_regions and has_recovery and len(times) >= 3:
+                        return None
+            shared_templates = (template_read_at, changes)
+
+        # One shared bounded deletion-history read covering all watched gates.
+        read_at = time.time()
+        if not math.isfinite(read_at) or read_at < read_floor:
+            return None
+        try:
+            rows = _deletion_rows(min(g.started for g in watched),
+                                  {m.vm.zone for g in watched for m in g.members.values()})
+            read_done = time.time()
+            if not math.isfinite(read_done) or read_done < read_at:
+                return None
+            if not all(isinstance(row, dict) for row in rows):
+                return None
+            deleted = _deletion_times(rows)
+        except Exception:
+            return None
+
+        for key, raw_vm, raw_drain, region, owner in candidates:
+            verified_at = _verified_deletion_time(rows, raw_vm, owner.started, read_done)
+            if verified_at is None or deleted.get(raw_vm.instance_id) != verified_at:
+                return None
+
+        self.last_reconcile_wall = read_done
+        self.last_reconcile_monotonic = now_mono
+        members = dict(mapped_members)
+        stable = dict(mismatch.fleet.stable)
+        for key, raw_vm, raw_drain, region, owner in candidates:
+            members[key] = Member(raw_vm, region, "", "DELETING", raw_drain)
+            stable[region] = False
+        reconstructed = Fleet(members, dict(mismatch.fleet.targets), stable,
+                              {r: list(v) for r, v in mismatch.fleet.without_vm.items()})
+        return reconstructed, (read_at, deleted), shared_templates
+
     def tick(self, job):
         inventory_started = time.time()
-        fleet = inventory()
+        can_reconcile = any(not g.finished and g.members for g in self.gates)
+        mismatch = None
+        token = _CARRY_UNMAPPED.set(True) if can_reconcile else None
+        try:
+            fleet = inventory()
+        except _UnmappedGateway as exc:
+            mismatch = exc
+        finally:
+            if token is not None:
+                _CARRY_UNMAPPED.reset(token)
         steps = {s.get("name"): s for s in job.get("steps", [])}
+        reconciled = False
+        shared_deletions = None
+        shared_templates = None
+        if mismatch is not None:
+            resolved = self._reconcile_unmapped(mismatch, job, steps, inventory_started)
+            if resolved is None:
+                self._record_unresolved_unmapped(mismatch)
+                raise ValueError("unmapped gateway")
+            fleet, shared_deletions, shared_templates = resolved
+            reconciled = True
         if self.original_targets is None:
             self.original_targets = dict(fleet.targets)
             self.original_members = dict(fleet.members)
@@ -700,14 +1096,7 @@ class Observer:
                 # begun. The final job does the same once the release ends.
                 cleanup(self.owner, self.reporter, fleet=fleet, phase="start",
                         regions=tuple(r for r in REGIONS if r not in begun))
-        active = {name for name, s in steps.items() if name in ACTIONS and s.get("status") == "in_progress"}
-        central = steps.get(release.CENTRAL_STEP, {})
-        stable_step = steps.get("Wait for us-central1 MIG to be stable", {})
-        if (central.get("status") == "completed" and central.get("conclusion") == "success"
-                and stable_step.get("status") != "completed" and job.get("status") != "completed"):
-            # The template-setting command can finish while the updater still
-            # owns the deletion; the subsequent stable wait closes that action.
-            active.add(release.CENTRAL_STEP)
+        active = _active_actions(steps, job)
         # Read template transitions on every tick: secondary recoveries happen
         # inside their original Actions step, independently in each region.
         for name in active:
@@ -754,9 +1143,12 @@ class Observer:
                    and any(g.parent == name and not g.finished for g in self.gates)}
         if forward:
             relevant = [g for g in self.gates if g.parent in forward and not g.finished]
-            read_at = time.time()
             try:
-                changes = template_changes(min(forward.values()))
+                if shared_templates is not None:
+                    read_at, changes = shared_templates
+                else:
+                    read_at = time.time()
+                    changes = template_changes(min(forward.values()))
                 for name, since in forward.items():
                     own = [g for g in relevant if g.parent == name]
                     for region in ACTIONS[name]:
@@ -783,6 +1175,7 @@ class Observer:
         replaced = {r for name in active for r in ACTIONS[name]}
         replaced.update(r for r, stable in fleet.stable.items() if not stable)
         replaced.update(m.region for m in fleet.members.values() if m.action != "NONE")
+        replaced.update(g.members[k].region for g in self.gates for k in g.unresolved_unmapped if k in g.members)
         # One deletion-history read covers every open gate, from the earliest
         # start, so a read that fails loses nothing that a later one finds.
         open_gates = [g for g in self.gates if not g.finished]
@@ -795,7 +1188,8 @@ class Observer:
                                           {m.vm.zone for g in watched for m in g.members.values()})
             except Exception:
                 return read_at, None
-        read_at, deleted = read_deletions() if watched else (None, None)
+        read_at, deleted = shared_deletions if shared_deletions is not None else (
+            read_deletions() if watched else (None, None))
         # At most one more, at the end of an action, and only when needed.
         fresh = []
         ended_regions = set()
@@ -820,6 +1214,8 @@ class Observer:
                         gate.refused_at = time.time() - (time.monotonic() - gate.deadline)
             if late(gate):
                 void(gate, "gate_late")
+            if gate.unresolved_unmapped:
+                void(gate, "unmapped_gateway_unresolved")
             # A pass permits deletion only while the cohort stays drained. A
             # final refusal permits nothing, so a later change cannot undo it.
             if gate.refused_at is None and any(
@@ -827,7 +1223,7 @@ class Observer:
                     and at < inventory_started for k, at in gate.drain_set.items()):
                 void(gate, "drain_no_longer_set")
             collected = False
-            if (not gate.passed and gate.refused_at is None and not gate.void and not ended
+            if (not reconciled and not gate.passed and gate.refused_at is None and not gate.void and not ended
                     and time.monotonic() < gate.deadline):
                 answers, list_hash = self.reader.collect(fleet.members, gate.nonce,
                                                         min(ROUND_SECONDS, gate.deadline - time.monotonic()))
@@ -851,7 +1247,7 @@ class Observer:
                 gate.holders = holders
                 gate.proofs_collected = time.time()
                 gate.passed = passed
-            if ended:
+            if ended and not (reconciled and gate.passed and not gate.void):
                 # Survivors keep this result for the deletions the action made;
                 # any later replacement of them runs a gate of its own.
                 if not gate.void and not gate.passed and gate.refused_at is None:
@@ -876,12 +1272,15 @@ class Observer:
                     or gate.first_deletion != gate.reported_deletion):
                 self.reporter.save(gate.record(), f"possession-{gate.number:02d}")
                 gate.reported_deletion = gate.first_deletion
-        if ended_regions and job.get("status") != "completed":
+        if ended_regions and job.get("status") != "completed" and not reconciled:
             # One cleanup per read, never on a VM an open gate holds drained.
             # Once the rollout completes, the final job clears what remains.
             cleanup(self.owner, self.reporter, fleet=fleet, regions=tuple(sorted(ended_regions)),
-                    exclude={k for g in self.gates if not g.finished for k in g.members})
-        self.previous = fleet
+                    exclude={k for g in self.gates if not g.finished for k in g.members}
+                    | {k for g in self.gates for k in g.unresolved_unmapped})
+        if not reconciled:
+            self.previous = fleet
+            self.previous_started = inventory_started
 
 
 def known_cohort_names(directory):
