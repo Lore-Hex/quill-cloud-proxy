@@ -1,0 +1,16 @@
+{
+  "schema_version": "2",
+  "tee": "tdx",
+  "measurements": [
+    {
+      "name": "ta",
+      "mrtd": "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1",
+      "rtmr": [
+        null,
+        "701c571cf1a5c2efe15082b66d5d3e8b1ab32b946dac9ade9ba4ce05058e91aade3660257ce574e5f0991bf5410167a6",
+        "1dbd2970b50b7833d0968a4dca6adba1d39c36ddd329a152e95dd05d98635e37284f75ad586a58d77763181887d10ef7",
+        null
+      ]
+    }
+  ]
+}

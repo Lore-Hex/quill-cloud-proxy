@@ -1,0 +1,48 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/mdlayher/vsock"
+)
+
+// TLS stays in Nitro. The parent only forwards bytes for fixed destinations.
+func tunnelPort(addr string, collateral bool) (uint32, bool) {
+	switch {
+	case !collateral && addr == "api.confidential.ai:443":
+		return 8085, true
+	case collateral && addr == "api.trustedservices.intel.com:443":
+		return 8051, true
+	case collateral && addr == "certificates.trustedservices.intel.com:443":
+		return 8102, true
+	}
+	return 0, false
+}
+
+func tunnel(collateral bool) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		port, ok := tunnelPort(addr, collateral)
+		if !ok || network != "tcp" {
+			return nil, errors.New("unapproved verifier destination")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return vsock.Dial(3, port, nil)
+	}
+}
+
+func configureNetwork(client *http.Client) {
+	client.Transport.(*http.Transport).DialContext = tunnel(false)
+	// Pinned go-tdx-guest uses http.DefaultClient for Intel collateral.
+	// This process performs one verification and never carries inference.
+	http.DefaultClient = &http.Client{
+		Timeout:       20 * time.Second,
+		CheckRedirect: client.CheckRedirect,
+		Transport:     &http.Transport{DisableKeepAlives: true, DialContext: tunnel(true)},
+	}
+}

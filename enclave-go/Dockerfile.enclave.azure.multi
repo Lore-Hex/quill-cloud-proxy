@@ -21,7 +21,7 @@
 # Dockerfile.enclave.gcp.multi and applies unchanged here.
 # Build only the MIT client from pinned source, with our bounded control-plane patch.
 # ACR's dependency scanner requires legacy-compatible Dockerfile syntax.
-# Both stages are native amd64; build.sh verifies the archive before extraction.
+# All Go stages are native amd64; each helper verifies its archive before extraction.
 FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS privatemode
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 WORKDIR /src
@@ -30,6 +30,15 @@ RUN curl --fail --show-error --silent --location --retry 3 --max-time 300 \
     -o /tmp/privatemode-source.tar.gz
 COPY third_party/privatemode ./third_party/privatemode
 RUN bash third_party/privatemode/build.sh /tmp/privatemode-source.tar.gz /out/privatemode-proxy
+
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS confai
+ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
+WORKDIR /src
+RUN curl --fail --show-error --silent --location --max-time 300 \
+    https://codeload.github.com/confidential-dot-ai/TEErminator/tar.gz/95b3b0c3f60000b3dafa7c56747c1cff4724d163 \
+    -o /tmp/teerminator.tar.gz
+COPY third_party/confidentialai ./third_party/confidentialai
+RUN bash third_party/confidentialai/build.sh /tmp/teerminator.tar.gz /out/confai-attest
 
 FROM rust:1.94.1-alpine@sha256:77237dd363a0b127bb5ef532c2d64c0deb380b738e43a9c4bdac73398d6d0a08 AS maple
 RUN apk add --no-cache build-base curl patch
@@ -111,6 +120,8 @@ COPY rampart/ ./
 RUN node model.mjs && npm test && sh rootfs.sh
 
 FROM scratch
+COPY --from=confai /out/confai-attest /out/confai-attest.ta.json /
+COPY --from=confai /out/confai-attest.LICENSE /licenses/TEErminator-MIT.txt
 COPY --from=rampart /rootfs/ /
 COPY --from=maple /out/maple-transport /maple-transport
 COPY --from=maple /src/MAPLE-LICENSE /licenses/maple-MIT.txt

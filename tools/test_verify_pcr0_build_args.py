@@ -78,14 +78,15 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
         # use the target platform (native or emulated). The final
         # runtime must retain Docker's requested target architecture.
         stages = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
-        self.assertEqual(len(stages), 5)
+        self.assertEqual(len(stages), 6)
         self.assertRegex(stages[0], r"^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS privatemode$")
-        self.assertRegex(stages[1], r"^FROM rust:1\.94\.1-alpine@sha256:[0-9a-f]{64} AS maple$")
-        self.assertRegex(stages[2], r"^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS builder$")
-        self.assertEqual(dockerfile.count("ARG TARGETARCH=amd64"), 2)
-        self.assertEqual(dockerfile.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}"), 2)
-        self.assertRegex(stages[3], r"^FROM node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$")
-        self.assertEqual(stages[4], "FROM scratch")
+        self.assertRegex(stages[1], r"^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS confai$")
+        self.assertRegex(stages[2], r"^FROM rust:1\.94\.1-alpine@sha256:[0-9a-f]{64} AS maple$")
+        self.assertRegex(stages[3], r"^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS builder$")
+        self.assertEqual(dockerfile.count("ARG TARGETARCH=amd64"), 3)
+        self.assertEqual(dockerfile.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}"), 3)
+        self.assertRegex(stages[4], r"^FROM node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$")
+        self.assertEqual(stages[5], "FROM scratch")
         self.assertIn("COPY --from=rampart /rootfs/ /", dockerfile)
         self.assertIn("COPY --from=maple /out/maple-transport /maple-transport", dockerfile)
 
@@ -112,11 +113,56 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
         recipe = (REPO_ROOT / "enclave-go/third_party/privatemode/build.sh").read_text()
         self.assertNotIn("FROM --platform", dockerfile)
         self.assertNotIn("ADD --checksum", dockerfile)
-        self.assertEqual(dockerfile.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64"), 2)
+        go_stages = re.findall(
+            r"^FROM golang:[^\s]+ AS (\w+)\n(.*?)(?=^FROM |\Z)", dockerfile, re.M | re.S,
+        )
+        self.assertEqual([name for name, _ in go_stages], ["privatemode", "confai", "builder"])
+        for name, stage in go_stages:
+            with self.subTest(stage=name):
+                self.assertEqual(stage.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64"), 1)
         self.assertIn("RUN curl --fail --show-error --silent --location --retry 3 --max-time 300", dockerfile)
         self.assertIn("RUN bash third_party/privatemode/build.sh /tmp/privatemode-source.tar.gz", dockerfile)
         self.assertIn("sha256sum -c -", recipe)
         self.assertLess(recipe.index("sha256sum -c -"), recipe.index("tar -xzf"))
+
+    def test_gateways_package_the_same_pinned_confidential_ai_verifier(self) -> None:
+        enclave = REPO_ROOT / "enclave-go"
+        recipe = (enclave / "third_party/confidentialai/build.sh").read_text()
+        gcp = (enclave / "Dockerfile.enclave.gcp.multi").read_text()
+        source = re.search(
+            r"^ADD --checksum=sha256:([0-9a-f]{64}) "
+            r"(https://codeload.github.com/confidential-dot-ai/TEErminator/tar.gz/[0-9a-f]{40}) "
+            r"/tmp/teerminator.tar.gz$", gcp, re.M,
+        )
+        self.assertIsNotNone(source)
+        assert source is not None
+        digest, url = source.groups()
+        self.assertIn(f'= {digest}', recipe[:recipe.index("tar -xzf")])
+        for cloud in ("gcp", "azure", "aws"):
+            with self.subTest(cloud=cloud):
+                filename = "Dockerfile.enclave" if cloud == "aws" else f"Dockerfile.enclave.{cloud}.multi"
+                dockerfile = (enclave / filename).read_text()
+                stage = dockerfile.split(" AS confai\n", 1)[1].split("\nFROM ", 1)[0]
+                self.assertIn(url, stage)
+                network = " nitro" if cloud == "aws" else ""
+                self.assertIn("RUN bash third_party/confidentialai/build.sh /tmp/teerminator.tar.gz /out/confai-attest" + network + "\n", stage)
+                if cloud == "aws":
+                    self.assertIn(f"ADD --checksum=sha256:{digest} {url}", stage)
+                    self.assertIn("COPY go.sum ./", stage)
+                runtime = dockerfile.split("FROM scratch\n", 1)[1]
+                self.assertIn("COPY --from=confai /out/confai-attest /out/confai-attest.ta.json /", runtime)
+                self.assertIn("COPY --from=confai /out/confai-attest.LICENSE /licenses/TEErminator-MIT.txt", runtime)
+
+    def test_nitro_verifier_uses_deployed_parent_tunnels(self) -> None:
+        verifier = (REPO_ROOT / "enclave-go/third_party/confidentialai/nitro.go.txt").read_text()
+        parent = (TOOLS / "deploy-aws-nitro.sh").read_text()
+        for host, port in (
+            ("api.confidential.ai", 8085),
+            ("api.trustedservices.intel.com", 8051),
+            ("certificates.trustedservices.intel.com", 8102),
+        ):
+            self.assertIn(f'addr == "{host}:443":\n\t\treturn {port}, true', verifier)
+            self.assertRegex(parent, rf"(?m)^write_vsock_unit {port} {re.escape(host)}$")
 
     def test_measured_build_args_match_the_release_script(self) -> None:
         release = _ci_arguments()

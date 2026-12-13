@@ -20,6 +20,39 @@ func TestConfidentialNeverUsesLocalSpendLeaseAdmission(t *testing.T) {
 	}
 }
 
+func TestConfidentialAIManagedTextRoute(t *testing.T) {
+	const provider, model, native = "confidential-ai", "deepseek/deepseek-v4.1-flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+	noFallback := false
+	for _, tc := range []struct {
+		floor, model, upstream, usage string
+		want                          bool
+	}{
+		{"confidential", model, native, "Credits", wantConfidentialAI},
+		{"trusted", model, native, "Credits", false},
+		{"confidential", model, native, "BYOK", false},
+		{"confidential", model, native, "", false},
+		{"confidential", model, "deepseek-ai/DeepSeek-V4-Flash-0731", "Credits", false},
+		{"confidential", "deepseek/deepseek-v4.1-flash", native, "Credits", false},
+	} {
+		ctx := WithRequestPrivacy(t.Context(), tc.model, nil, &qtypes.ProviderRouting{
+			Only: qtypes.StringList{provider}, MinPrivacy: tc.floor, AllowFallbacks: &noFallback,
+		})
+		a := &Authorization{Provider: provider, Model: tc.model, UpstreamModel: tc.upstream, UsageType: tc.usage}
+		if tc.usage == "BYOK" {
+			a.BYOKProvider, a.BYOKSecretRef = provider, "fixture"
+		}
+		if got := validateConfidentialAuthorization(ctx, a) == nil; got != tc.want {
+			t.Errorf("authorization %+v: allowed=%v", tc, got)
+		}
+		if got := PrivateDispatchAllowed(ctx, provider, tc.model, tc.upstream, tc.usage, tc.usage == "BYOK"); got != tc.want {
+			t.Errorf("dispatch %+v: allowed=%v", tc, got)
+		}
+		if PrivateDispatchAllowed(ctx, provider, tc.model, tc.upstream, tc.usage, true) {
+			t.Error("a customer key must never be used on the managed route")
+		}
+	}
+}
+
 func TestMapleErgoConfidentialFloor(t *testing.T) {
 	const model = "amazon/ergo"
 	good := RouteCandidate{Provider: "maple", Model: model, UpstreamModel: "ergo", UsageType: "Credits"}
