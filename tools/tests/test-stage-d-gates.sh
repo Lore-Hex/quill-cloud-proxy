@@ -312,8 +312,16 @@ recovery_gate_line="$(grep -nF 'bash tools/verify-region-before-dns.sh' "${recov
 grep -Fq 'select(.key == "tee-env-QUILL_USAGE_HEARTBEAT")' tools/verify-region-before-dns.sh
 
 # Final publication is structurally unreachable from recovery: only the
-# finalize job writes kind=final, and it requires the whole rollout job.
-grep -Fq 'needs: [build-and-release, rollout]' .github/workflows/deploy-enclave-gcp.yml
+# finalize job writes kind=final, and it requires build-and-release, rollout
+# and continuity-after to all succeed.
+finalize_job_header="$(grep -A2 -Fx '  finalize-trust-artifacts:' .github/workflows/deploy-enclave-gcp.yml)"
+expected_finalize_job_header="$(cat <<'EOF'
+  finalize-trust-artifacts:
+    needs: [build-and-release, rollout, continuity-after]
+    if: ${{ needs.build-and-release.result == 'success' && needs.rollout.result == 'success' && needs.continuity-after.result == 'success' }}
+EOF
+)"
+[ "${finalize_job_header}" = "${expected_finalize_job_header}" ]
 grep -Fq -- '--kind final' .github/workflows/deploy-enclave-gcp.yml
 grep -Fq 'trust-page/gcp/stage-d-accepted.json; do' .github/workflows/publish-trust-gcp.yml
 grep -Fq "bash tools/cosign-sign-blob-retry.sh --bundle \"\$f.bundle\" \"\$f\"" .github/workflows/publish-trust-gcp.yml

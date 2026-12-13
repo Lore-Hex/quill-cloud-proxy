@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -21,6 +23,11 @@ STAGE_D_FILES = (
     f"{POLICY}.bundle",
     f"trust/{POLICY}.bundle",
 )
+SYNTHETIC_FULL_SHA = "0123456789abcdef0123456789abcdef01234567"
+SYNTHETIC_SHORT_SHA = SYNTHETIC_FULL_SHA[:7]
+NEXT_FULL_SHA = "89abcdef0123456789abcdef0123456789abcdef"
+NEXT_SHORT_SHA = NEXT_FULL_SHA[:7]
+NEXT_DIGEST = "sha256:" + "c" * 64
 
 
 def workflow_step(workflow: str, name: str) -> str:
@@ -88,39 +95,133 @@ class StageDPublicationTests(unittest.TestCase):
             ["git", *args], cwd=self.root, text=True, stderr=subprocess.STDOUT
         ).strip()
 
+    def trust_snapshot(self) -> dict[Path, bytes]:
+        return {
+            p.relative_to(self.root): p.read_bytes()
+            for p in sorted((self.root / "trust-page").rglob("*"))
+            if p.is_file()
+        }
+
+    def github_outputs(self) -> dict[str, str]:
+        return dict(
+            line.split("=", 1)
+            for line in (self.root / "output").read_text().splitlines()
+            if "=" in line
+        )
+
+    def write_trust_records(
+        self,
+        *,
+        commit: str,
+        image_ref: str,
+        image_digest: str,
+        accepted_digests: str = "",
+        accepted_references: str = "",
+    ) -> None:
+        cmd = [
+            sys.executable,
+            str(self.root / "tools/write-trust-artifacts.py"),
+            "--out-dir",
+            str(self.root / "trust-page"),
+            "--commit",
+            commit,
+            "--image-reference",
+            image_ref,
+            "--image-digest",
+            image_digest,
+        ]
+        if accepted_digests:
+            cmd.extend(["--accepted-image-digests", accepted_digests])
+        if accepted_references:
+            cmd.extend(["--accepted-image-references", accepted_references])
+        subprocess.run(cmd, cwd=self.root, check=True)
+
     def prepare_release(self, kind: str, missing_mirror: bool) -> None:
         (self.root / "tools").mkdir(exist_ok=True)
         for name in ("write-stage-d-policy.py", "write-trust-artifacts.py"):
             shutil.copy2(ROOT / "tools" / name, self.root / "tools" / name)
         canonical = self.root / "trust-page" / POLICY
+        canonical.parent.mkdir(parents=True, exist_ok=True)
         # The fixed transition is the finalizer's immediate predecessor.
         shutil.copy2(ROOT / "tools/testdata/stage-d-accepted.json", canonical)
+        policy_bytes = canonical.read_bytes()
+        policy = json.loads(policy_bytes)
+        predecessor_digest, previous_digest = policy["image_digests"]
+        predecessor_run = policy["sequence"] // 2
+        predecessor_ref = f"example.invalid/enclave:gcp-release-{SYNTHETIC_SHORT_SHA}"
+        previous_ref = "example.invalid/enclave:gcp-release-previous"
+        self.write_trust_records(
+            commit=SYNTHETIC_SHORT_SHA,
+            image_ref=predecessor_ref,
+            image_digest=predecessor_digest,
+            accepted_digests=f"{previous_digest},{predecessor_digest}",
+            accepted_references=f"{previous_ref},{predecessor_ref}",
+        )
         mirror = self.root / "trust-page/trust" / POLICY
         if missing_mirror:
             shutil.rmtree(mirror.parent, ignore_errors=True)
         else:
             mirror.parent.mkdir(parents=True, exist_ok=True)
-            mirror.write_bytes(canonical.read_bytes())
+            mirror.write_bytes(policy_bytes)
+            mirror_bundle = self.root / "trust-page/trust" / f"{POLICY}.bundle"
+            source_bundle = ROOT / "trust-page/trust" / f"{POLICY}.bundle"
+            if source_bundle.exists() and not mirror_bundle.exists():
+                shutil.copy2(source_bundle, mirror_bundle)
+        (self.root / "output").unlink(missing_ok=True)
         self.git("init", "-q")
         self.git("config", "user.name", "Offline publication test")
         self.git("config", "user.email", "offline@example.invalid")
         self.git("add", "trust-page")
         self.git("commit", "-qm", "baseline", "--allow-empty")
+        if kind == "transitional":
+            full_sha = NEXT_FULL_SHA
+            short_sha = NEXT_SHORT_SHA
+            target_digest = NEXT_DIGEST
+            target_ref = f"example.invalid/enclave:gcp-release-{NEXT_SHORT_SHA}"
+            running_digests = predecessor_digest
+            running_references = predecessor_ref
+            run_number = predecessor_run + 1
+        else:
+            full_sha = SYNTHETIC_FULL_SHA
+            short_sha = SYNTHETIC_SHORT_SHA
+            target_digest = predecessor_digest
+            target_ref = predecessor_ref
+            running_digests = previous_digest
+            running_references = previous_ref
+            run_number = predecessor_run
         self.env.update(
-            GITHUB_RUN_NUMBER="601" if kind == "transitional" else "600",
+            GITHUB_SHA=full_sha,
+            GITHUB_RUN_NUMBER=str(run_number),
             GITHUB_OUTPUT=str(self.root / "output"),
-            SHA="0123456",
-            DIGEST="sha256:" + "a" * 64,
-            IMAGE_DIGEST="sha256:" + "a" * 64,
-            IMAGE_REF="example.invalid/enclave:gcp-release-0123456",
-            RUNNING_DIGESTS="sha256:" + "b" * 64,
-            RUNNING_REFERENCES="example.invalid/enclave:gcp-release-previous",
+            EXPECTED_POLICY_SHA256=hashlib.sha256(policy_bytes).hexdigest(),
+            SHA=short_sha,
+            DIGEST=target_digest,
+            IMAGE_DIGEST=target_digest,
+            IMAGE_REF=target_ref,
+            RUNNING_DIGESTS=running_digests,
+            RUNNING_REFERENCES=running_references,
             TR_TRUST_PUSH_DEPLOY_KEY="",
         )
         # Run real local Git, but never contact a remote from these workflow steps.
         self.env["REAL_GIT"] = shutil.which("git")
         self.stub("git", 'case "$1" in pull|push) exit 0 ;; esac\nexec "$REAL_GIT" "$@"\n')
         self.stub("cosign", 'echo "deploy must not sign" >&2; exit 99\n')
+        # Keep the host's real sha256sum when installed; supply a portable local
+        # fallback only on systems where sha256sum is absent.
+        if shutil.which("sha256sum") is None:
+            if shutil.which("shasum") is not None:
+                self.stub("sha256sum", 'exec shasum -a 256 "$@"\n')
+            else:
+                self.stub(
+                    "sha256sum",
+                    """\
+                    exec python3 - "$@" <<'PY'
+                    import hashlib, pathlib, sys
+                    for path in sys.argv[1:]:
+                        print(f"{hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()}  {path}")
+                    PY
+                    """,
+                )
 
     def release_script(self, kind: str) -> str:
         workflow = "deploy-enclave-gcp.yml"
@@ -132,7 +233,9 @@ class StageDPublicationTests(unittest.TestCase):
         # Exercise the actual document-writing tail with recorded discovery
         # inputs; the preceding curl/cosign/gcloud discovery is outside this test.
         start = script.index("python3 tools/write-stage-d-policy.py \\\n")
-        (self.root / "running-digests.txt").write_text("sha256:" + "b" * 64 + "\n")
+        (self.root / "running-digests.txt").write_text(
+            self.env["RUNNING_DIGESTS"] + "\n"
+        )
         return (
             "set -euo pipefail\n"
             "previous_args=(--accepted-policy trust-page/gcp/stage-d-accepted.json)\n"
@@ -145,14 +248,53 @@ class StageDPublicationTests(unittest.TestCase):
     def check_release_commit(self, kind: str) -> None:
         for missing_mirror in (False, True):
             with self.subTest(kind=kind, missing_mirror=missing_mirror):
-                self.prepare_release(kind, missing_mirror)
+                if kind == "final" and missing_mirror:
+                    # Finalization refuses an absent transition mirror; when a
+                    # release starts without one, the preceding transitional
+                    # producer creates it for the new image before finalization.
+                    self.prepare_release("transitional", missing_mirror=True)
+                    baseline_policy = json.loads(
+                        (self.root / "trust-page" / POLICY).read_text()
+                    )
+                    self.assertNotIn(
+                        self.env["IMAGE_DIGEST"], baseline_policy["image_digests"]
+                    )
+                    self.assert_passed(
+                        self.run_script(self.release_script("transitional"))
+                    )
+                    self.env["EXPECTED_POLICY_SHA256"] = self.github_outputs()[
+                        "policy_sha256"
+                    ]
+                    (self.root / "output").unlink(missing_ok=True)
+                else:
+                    self.prepare_release(kind, missing_mirror)
+                    if kind == "transitional":
+                        baseline_policy = json.loads(
+                            (self.root / "trust-page" / POLICY).read_text()
+                        )
+                        baseline_release = json.loads(
+                            (self.root / "trust-page/gcp-release.json").read_text()
+                        )
+                        self.assertNotIn(
+                            self.env["IMAGE_DIGEST"], baseline_policy["image_digests"]
+                        )
+                        self.assertNotEqual(baseline_release["commit"], self.env["SHA"])
+                        self.assertNotIn(
+                            self.env["IMAGE_DIGEST"],
+                            baseline_release["accepted_image_digests"],
+                        )
+                        self.assertNotIn(
+                            self.env["IMAGE_REF"],
+                            baseline_release["accepted_image_references"],
+                        )
                 bundles = {
                     p.relative_to(self.root): p.read_bytes()
                     for p in (self.root / "trust-page").rglob("*.bundle")
                 }
                 self.assert_passed(self.run_script(self.release_script(kind)))
                 canonical = (self.root / "trust-page" / POLICY).read_bytes()
-                self.assertEqual(json.loads(canonical)["kind"], kind)
+                policy = json.loads(canonical)
+                self.assertEqual(policy["kind"], kind)
                 self.assertEqual(
                     (self.root / "trust-page/trust" / POLICY).read_bytes(), canonical
                 )
@@ -163,6 +305,44 @@ class StageDPublicationTests(unittest.TestCase):
                         ["git", "show", f"HEAD:trust-page/{name}"], cwd=self.root
                     )
                     self.assertEqual(committed, canonical)
+                release = json.loads(
+                    (self.root / "trust-page/gcp-release.json").read_text()
+                )
+                self.assertEqual(release["commit"], self.env["SHA"])
+                self.assertEqual(release["image_digest"], self.env["IMAGE_DIGEST"])
+                self.assertEqual(release["image_reference"], self.env["IMAGE_REF"])
+                self.assertEqual(
+                    (self.root / "trust-page/gcp-release.json").read_bytes(),
+                    (self.root / "trust-page/trust/gcp-release.json").read_bytes(),
+                )
+                if kind == "transitional":
+                    self.assertIn(self.env["IMAGE_DIGEST"], policy["image_digests"])
+                    self.assertEqual(release["release_state"], "rolling")
+                    self.assertIn(
+                        self.env["IMAGE_DIGEST"], release["accepted_image_digests"]
+                    )
+                    self.assertIn(
+                        self.env["IMAGE_REF"], release["accepted_image_references"]
+                    )
+                else:
+                    self.assertEqual(
+                        policy["image_digests"], [self.env["IMAGE_DIGEST"]]
+                    )
+                    self.assertEqual(release["release_state"], "current")
+                    self.assertEqual(
+                        release["accepted_image_digests"], [self.env["IMAGE_DIGEST"]]
+                    )
+                    self.assertEqual(
+                        release["accepted_image_references"], [self.env["IMAGE_REF"]]
+                    )
+                    self.assertEqual(
+                        self.github_outputs()["policy_sha256"],
+                        hashlib.sha256(canonical).hexdigest(),
+                    )
+                    if missing_mirror:
+                        self.assertEqual(release["commit"], NEXT_SHORT_SHA)
+                        self.assertEqual(release["image_digest"], NEXT_DIGEST)
+                        self.assertEqual(policy["image_digests"], [NEXT_DIGEST])
                 self.assertEqual(
                     {p.relative_to(self.root): p.read_bytes()
                      for p in (self.root / "trust-page").rglob("*.bundle")},
@@ -227,6 +407,140 @@ class StageDPublicationTests(unittest.TestCase):
     def test_final_release_commits_document_and_mirror_together(self) -> None:
         self.check_release_commit("final")
 
+    def test_final_release_refuses_missing_or_mismatched_transition_state(self) -> None:
+        canonical_policy = self.root / "trust-page" / POLICY
+        mirror_policy = self.root / "trust-page/trust" / POLICY
+        canonical_release = self.root / "trust-page/gcp-release.json"
+        mirror_release = self.root / "trust-page/trust/gcp-release.json"
+
+        def rewrite_policy(mutate) -> None:
+            payload = json.loads(canonical_policy.read_text(encoding="utf-8"))
+            mutate(payload)
+            raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            canonical_policy.write_bytes(raw)
+            mirror_policy.write_bytes(raw)
+            self.env["EXPECTED_POLICY_SHA256"] = hashlib.sha256(raw).hexdigest()
+
+        cases = [
+            (
+                "missing_policy_mirror",
+                True,
+                lambda: None,
+                ("FileNotFoundError", f"trust-page/trust/{POLICY}"),
+            ),
+            (
+                "drifted_policy_mirror",
+                False,
+                lambda: mirror_policy.write_bytes(mirror_policy.read_bytes() + b"\n"),
+                (f"trust-page/trust/{POLICY} drifted from trust-page/{POLICY}",),
+            ),
+            (
+                "missing_release_mirror",
+                False,
+                lambda: mirror_release.unlink(),
+                ("FileNotFoundError", "trust-page/trust/gcp-release.json"),
+            ),
+            (
+                "drifted_release_mirror",
+                False,
+                lambda: mirror_release.write_bytes(mirror_release.read_bytes() + b"\n"),
+                (
+                    "trust-page/trust/gcp-release.json drifted from trust-page/gcp-release.json",
+                ),
+            ),
+            (
+                "missing_policy_hash",
+                False,
+                lambda: self.env.pop("EXPECTED_POLICY_SHA256"),
+                ("KeyError", "EXPECTED_POLICY_SHA256"),
+            ),
+            (
+                "empty_policy_hash",
+                False,
+                lambda: self.env.update(EXPECTED_POLICY_SHA256=""),
+                ("invalid EXPECTED_POLICY_SHA256",),
+            ),
+            (
+                "stale_policy_hash",
+                False,
+                lambda: self.env.update(EXPECTED_POLICY_SHA256="0" * 64),
+                ("published Stage D policy digest does not match this run",),
+            ),
+            (
+                "wrong_commit",
+                False,
+                lambda: self.env.update(GITHUB_SHA="f" * 40),
+                ("published transition commit does not match GITHUB_SHA",),
+            ),
+            (
+                "short_commit",
+                False,
+                lambda: self.env.update(GITHUB_SHA=SYNTHETIC_SHORT_SHA),
+                ("invalid GITHUB_SHA",),
+            ),
+            (
+                "missing_rolling_record",
+                False,
+                lambda: canonical_release.unlink(),
+                ("FileNotFoundError", "trust-page/gcp-release.json"),
+            ),
+            (
+                "non_rolling_record",
+                False,
+                lambda: self.write_trust_records(
+                    commit=SYNTHETIC_SHORT_SHA,
+                    image_ref=self.env["IMAGE_REF"],
+                    image_digest=self.env["IMAGE_DIGEST"],
+                ),
+                ("published release_state is not rolling",),
+            ),
+            (
+                "wrong_rolling_digest",
+                False,
+                lambda: self.env.update(IMAGE_DIGEST=self.env["RUNNING_DIGESTS"]),
+                ("published image_digest does not match IMAGE_DIGEST",),
+            ),
+            (
+                "missing_policy",
+                False,
+                lambda: canonical_policy.unlink(),
+                (f"could not read Stage D policy trust-page/{POLICY}",),
+            ),
+            (
+                "non_transitional_policy",
+                False,
+                lambda: rewrite_policy(lambda p: p.__setitem__("kind", "final")),
+                ("published Stage D policy does not match this run's transition",),
+            ),
+            (
+                "wrong_run_number",
+                False,
+                lambda: self.env.update(GITHUB_RUN_NUMBER="601"),
+                ("published Stage D policy does not match this run's transition",),
+            ),
+            (
+                "policy_without_incoming_digest",
+                False,
+                lambda: rewrite_policy(
+                    lambda p: p.__setitem__("image_digests", [self.env["RUNNING_DIGESTS"]])
+                ),
+                ("published Stage D policy does not list IMAGE_DIGEST",),
+            ),
+        ]
+
+        for name, missing_mirror, mutate, expected_errors in cases:
+            with self.subTest(case=name):
+                self.prepare_release("final", missing_mirror=missing_mirror)
+                mutate()
+                before_head = self.git("rev-parse", "HEAD")
+                before_trust = self.trust_snapshot()
+                result = self.run_script(self.release_script("final"))
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                for expected in expected_errors:
+                    self.assertIn(expected, result.stderr)
+                self.assertEqual(self.git("rev-parse", "HEAD"), before_head)
+                self.assertEqual(self.trust_snapshot(), before_trust)
+
     def test_release_refuses_a_copy_that_differs(self) -> None:
         for kind in ("transitional", "final"):
             with self.subTest(kind=kind):
@@ -236,6 +550,12 @@ class StageDPublicationTests(unittest.TestCase):
                 self.stub("cp", '"$REAL_CP" "$@"\nprintf "corrupt\\n" >> "$2"\n')
                 result = self.run_script(self.release_script(kind))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(
+                    (self.root / "trust-page/trust" / POLICY)
+                    .read_bytes()
+                    .endswith(b"corrupt\n"),
+                    result.stdout + result.stderr,
+                )
                 self.assertEqual(self.git("rev-parse", "HEAD"), before)
 
     def test_sign_once_copies_exact_document_and_bundle_and_stages_mirror(self) -> None:
