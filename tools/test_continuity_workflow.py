@@ -1,0 +1,996 @@
+"""Offline structural and shell-contract tests for release-boundary continuity."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+STAGE_D_TOOL = ROOT / "tools" / "write-stage-d-policy.py"
+
+PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+SYNTHETIC_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+SYNTHETIC_DIGEST_OLD = "sha256:" + "1" * 64
+SYNTHETIC_DIGEST_NEW = "sha256:" + "2" * 64
+SYNTHETIC_RUN_ID = "100042"
+SYNTHETIC_ATTEMPT = "2"
+SYNTHETIC_RUN_NUMBER = "42"
+
+
+def _step_by_name(job: dict, name: str) -> dict:
+    matches = [step for step in job["steps"] if step.get("name") == name]
+    assert len(matches) == 1, (name, len(matches))
+    return matches[0]
+
+
+def _need_list(job: dict) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else list(needs)
+
+
+def _eval_job_condition(
+    expression: str,
+    needs_results: dict[str, str],
+    *,
+    repo_match: bool = True,
+) -> bool:
+    """Evaluate GitHub Actions job `if` status rules for synthetic result maps."""
+    text = expression.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    has_status_fn = any(fn in text for fn in ("always()", "failure()", "cancelled()", "success()"))
+    if not has_status_fn and not all(v == "success" for v in needs_results.values()):
+        return False
+    parts = [part.strip() for part in text.split("&&")]
+    for part in parts:
+        if part == "always()":
+            continue
+        if part.startswith("github.repository =="):
+            if not repo_match:
+                return False
+            continue
+        match = re.fullmatch(r"needs\.([A-Za-z0-9_-]+)\.result\s*(==|!=)\s*'([a-z]+)'", part)
+        if not match:
+            raise AssertionError(f"unsupported condition clause: {part!r}")
+        job_name, op, expected = match.groups()
+        actual = needs_results.get(job_name)
+        if op == "==" and actual != expected:
+            return False
+        if op == "!=" and actual == expected:
+            return False
+    return True
+
+
+class ContinuityWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.raw_workflow = WORKFLOW.read_text(encoding="utf-8")
+        cls.workflow = yaml.safe_load(cls.raw_workflow)
+        cls.jobs = cls.workflow["jobs"]
+        cls.on = cls.workflow.get("on", cls.workflow.get(True))
+        cls.ci = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_parser_boundaries_and_mandatory_job_ordering(self) -> None:
+        # continuity-before must precede admit-cloud in YAML so parsers slicing
+        # between admit-cloud and rollout keep exact boundaries.
+        before_pos = self.raw_workflow.index("\n  continuity-before:\n")
+        admit_pos = self.raw_workflow.index("\n  admit-cloud:\n")
+        rollout_pos = self.raw_workflow.index("\n  rollout:\n")
+        after_pos = self.raw_workflow.index("\n  continuity-after:\n")
+        finalize_pos = self.raw_workflow.index("\n  finalize-trust-artifacts:\n")
+        self.assertLess(before_pos, admit_pos)
+        self.assertLess(admit_pos, rollout_pos)
+        self.assertLess(rollout_pos, after_pos)
+        self.assertLess(after_pos, finalize_pos)
+        admit_slice = self.raw_workflow[admit_pos:rollout_pos]
+        self.assertNotIn("\n  continuity-before:\n", admit_slice)
+        self.assertNotIn("\n  continuity-after:\n", admit_slice)
+
+        admit_repo_guard = self.jobs["admit-cloud"]["if"]
+
+        self.assertIn("continuity-before", self.jobs)
+        before = self.jobs["continuity-before"]
+        self.assertEqual(
+            _need_list(before),
+            ["build-and-release", "grant-batch-image-access", "verify-transition-trust-page", "admit-cloud"],
+        )
+        self.assertIn(admit_repo_guard, before["if"])
+        for req in ("build-and-release", "grant-batch-image-access", "verify-transition-trust-page", "admit-cloud"):
+            self.assertIn(f"needs.{req}.result == 'success'", before["if"])
+        self.assertNotIn("always()", before["if"])
+        self.assertNotIn("continue-on-error", before)
+
+        rollout = self.jobs["rollout"]
+        observer = self.jobs["custody-report"]
+        expected_rollout_needs = [
+            "build-and-release",
+            "grant-batch-image-access",
+            "verify-transition-trust-page",
+            "continuity-before",
+            "admit-cloud",
+        ]
+        self.assertEqual(_need_list(rollout), expected_rollout_needs)
+        self.assertEqual(_need_list(observer), expected_rollout_needs)
+        self.assertEqual(expected_rollout_needs[-1], "admit-cloud")
+        self.assertEqual(observer["if"], rollout["if"])
+        for req in ("grant-batch-image-access", "verify-transition-trust-page", "continuity-before"):
+            self.assertIn(f"needs.{req}.result == 'success'", rollout["if"])
+        self.assertNotIn("always()", rollout["if"])
+        self.assertNotIn("custody-report", _need_list(rollout))
+        self.assertNotIn("rollout", _need_list(observer))
+
+        self.assertIn("continuity-after", self.jobs)
+        after = self.jobs["continuity-after"]
+        self.assertEqual(
+            _need_list(after),
+            [
+                "build-and-release",
+                "grant-batch-image-access",
+                "verify-transition-trust-page",
+                "admit-cloud",
+                "continuity-before",
+                "rollout",
+            ],
+        )
+        self.assertIn(admit_repo_guard, after["if"])
+        for req in (
+            "build-and-release",
+            "grant-batch-image-access",
+            "verify-transition-trust-page",
+            "admit-cloud",
+            "continuity-before",
+            "rollout",
+        ):
+            self.assertIn(f"needs.{req}.result == 'success'", after["if"])
+        self.assertNotIn("always()", after["if"])
+        self.assertNotIn("continue-on-error", after)
+        for advisory in ("custody-report", "custody-final-report", "possession-final"):
+            self.assertNotIn(advisory, _need_list(after))
+            self.assertNotIn(advisory, json.dumps(after))
+
+        finalize = self.jobs["finalize-trust-artifacts"]
+        self.assertEqual(_need_list(finalize), ["build-and-release", "rollout", "continuity-after"])
+        for req in ("build-and-release", "rollout", "continuity-after"):
+            self.assertIn(f"needs.{req}.result == 'success'", finalize["if"])
+        self.assertNotIn("always()", finalize["if"])
+
+        verify_final = self.jobs["verify-final-trust-page"]
+        self.assertEqual(_need_list(verify_final), ["build-and-release", "finalize-trust-artifacts"])
+
+        release = self.jobs["finalize-cloud"]
+        self.assertEqual(
+            _need_list(release),
+            [
+                "admit-cloud",
+                "continuity-before",
+                "rollout",
+                "continuity-after",
+                "finalize-trust-artifacts",
+                "verify-final-trust-page",
+            ],
+        )
+        self.assertEqual(release["if"], self.jobs["custody-final-report"]["if"])
+
+        # Prior conditions, advisory jobs, workflow permissions and rescue stay intact.
+        self.assertEqual(
+            self.workflow["permissions"],
+            {"actions": "read", "id-token": "write", "contents": "write", "pages": "write"},
+        )
+        self.assertEqual(self.on["workflow_dispatch"], {})
+        self.assertEqual(self.jobs["admit-cloud"]["env"]["CUSTODY_LIST_BLOCKING"], "false")
+        for advisory in ("custody-report", "custody-final-report", "possession-final"):
+            self.assertIs(self.jobs[advisory]["continue-on-error"], True)
+        self.assertEqual(_need_list(self.jobs["rescue-skipped"]), ["train", "rollout"])
+        self.assertNotIn("continuity-", json.dumps(self.jobs["rescue-skipped"]))
+
+    def test_pins_permissions_checkout_cosign_retry_and_no_new_secrets(self) -> None:
+        rollout_steps = self.jobs["rollout"]["steps"]
+        observer_steps = self.jobs["custody-report"]["steps"]
+        expected_checkout = next(s for s in rollout_steps if s.get("uses", "").startswith("actions/checkout@"))
+        expected_auth = next(s for s in rollout_steps if "/gcp-auth@" in s.get("uses", ""))
+        expected_gcloud = next(s for s in rollout_steps if "/setup-gcloud@" in s.get("uses", ""))
+        expected_cosign = next(s for s in observer_steps if "/cosign-install@" in s.get("uses", ""))
+        allowed_uses = {
+            expected_checkout["uses"],
+            expected_auth["uses"],
+            expected_gcloud["uses"],
+            expected_cosign["uses"],
+        }
+
+        for name in ("continuity-before", "continuity-after"):
+            with self.subTest(job=name):
+                job = self.jobs[name]
+                self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
+                self.assertNotIn("env", job)
+                self.assertNotIn("continue-on-error", job)
+
+                used_steps = [step for step in job["steps"] if "uses" in step]
+                self.assertEqual(len(used_steps), 5)
+                for step in used_steps:
+                    self.assertRegex(step["uses"], PINNED_ACTION_RE)
+                    self.assertIn(step["uses"], allowed_uses)
+
+                checkout = job["steps"][0]
+                self.assertEqual(checkout["uses"], expected_checkout["uses"])
+                self.assertEqual(
+                    checkout["with"],
+                    {"ref": "${{ github.sha }}", "persist-credentials": False},
+                )
+
+                auth = next(s for s in job["steps"] if s.get("uses") == expected_auth["uses"])
+                self.assertEqual(auth["with"], expected_auth["with"])
+
+                gcloud = next(s for s in job["steps"] if s.get("uses") == expected_gcloud["uses"])
+                self.assertNotIn("with", gcloud)
+
+                cosign_indices = [
+                    idx for idx, s in enumerate(job["steps"]) if s.get("uses") == expected_cosign["uses"]
+                ]
+                self.assertEqual(len(cosign_indices), 2)
+                first_idx, retry_idx = cosign_indices
+                self.assertEqual(retry_idx, first_idx + 2)
+                first_cosign = job["steps"][first_idx]
+                pause_step = job["steps"][first_idx + 1]
+                retry_cosign = job["steps"][retry_idx]
+                self.assertEqual(first_cosign["id"], "cosign-install")
+                self.assertIs(first_cosign["continue-on-error"], True)
+                self.assertEqual(first_cosign["timeout-minutes"], 1)
+                self.assertEqual(first_cosign["with"], expected_cosign["with"])
+                self.assertEqual(
+                    pause_step,
+                    {"if": "steps.cosign-install.outcome == 'failure'", "run": "sleep 30"},
+                )
+                self.assertEqual(retry_cosign["if"], "steps.cosign-install.outcome == 'failure'")
+                self.assertEqual(retry_cosign["timeout-minutes"], 1)
+                self.assertNotIn("continue-on-error", retry_cosign)
+                self.assertEqual(retry_cosign["with"], expected_cosign["with"])
+
+                # Only the existing coordinator secret may appear, and only on reservation assertions.
+                secrets_found = set(re.findall(r"secrets\.([A-Z0-9_]+)", json.dumps(job)))
+                self.assertEqual(secrets_found, {"TRUST_PUSH_TOKEN"})
+
+    def test_runtime_prep_reservation_checks_and_exact_cli_binding(self) -> None:
+        self.assertEqual(
+            self.jobs["continuity-before"]["outputs"],
+            {"baseline": "${{ steps.continuity-before.outputs.baseline }}"},
+        )
+        self.assertNotIn("outputs", self.jobs["continuity-after"])
+
+        expected_assert_env = {
+            "GH_TOKEN": "${{ secrets.TRUST_PUSH_TOKEN }}",
+            "TR_DEPLOY_MUTEX_OPERATION": "${{ needs.admit-cloud.outputs.operation }}",
+            "TR_DEPLOY_MUTEX_CLOUD": "gcp",
+        }
+
+        for job_name, phase, verify_name in (
+            ("continuity-before", "before", "Verify release continuity before rollout"),
+            ("continuity-after", "after", "Verify release continuity after rollout"),
+        ):
+            steps = self.jobs[job_name]["steps"]
+            prep_idx = next(
+                (i for i, s in enumerate(steps) if s.get("name") == "Prepare continuity verifier runtime"),
+                None,
+            )
+            verify_idx = next((i for i, s in enumerate(steps) if s.get("name") == verify_name), None)
+            self.assertIsNotNone(prep_idx, job_name)
+            self.assertIsNotNone(verify_idx, job_name)
+            assert prep_idx is not None and verify_idx is not None
+            assert_indices = [
+                i for i, s in enumerate(steps) if "tools/cloud-rollout.py assert --cloud gcp" in s.get("run", "")
+            ]
+            self.assertEqual(len(assert_indices), 2, job_name)
+            self.assertLess(prep_idx, assert_indices[0], job_name)
+            self.assertLess(assert_indices[0], verify_idx, job_name)
+            self.assertLess(verify_idx, assert_indices[1], job_name)
+
+            prep = steps[prep_idx]
+            self.assertNotIn("continue-on-error", prep, job_name)
+            self.assertNotIn("||", prep["run"], job_name)
+            self.assertIn('[[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]', prep["run"], job_name)
+            self.assertIn(
+                'timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"',
+                prep["run"],
+                job_name,
+            )
+
+            for idx in assert_indices:
+                step = steps[idx]
+                self.assertNotIn("continue-on-error", step, job_name)
+                self.assertEqual(step["env"], expected_assert_env, job_name)
+                self.assertRegex(
+                    step["run"],
+                    r"^timeout -s 9 165s python3 tools/cloud-rollout\.py assert --cloud gcp$",
+                )
+
+            verify = steps[verify_idx]
+            self.assertNotIn("continue-on-error", verify, job_name)
+            self.assertNotIn("GH_TOKEN", verify.get("env", {}), job_name)
+            self.assertNotIn("secrets.", json.dumps(verify), job_name)
+            self.assertNotIn("${{", verify["run"], job_name)
+            expected_cli = (
+                '"${RUNNER_TEMP}/proof-verifier/bin/python" '
+                f"-m tools.release_continuity {phase} "
+                '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" '
+                '--source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"'
+            )
+            self.assertIn(expected_cli, verify["run"], job_name)
+
+            if phase == "before":
+                self.assertEqual(verify["id"], "continuity-before")
+                self.assertEqual(
+                    verify["env"],
+                    {"INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}"},
+                )
+                self.assertIn("GITHUB_OUTPUT", verify["run"])
+            else:
+                self.assertEqual(
+                    verify["env"],
+                    {
+                        "INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}",
+                        "BASELINE": "${{ needs.continuity-before.outputs.baseline }}",
+                    },
+                )
+                self.assertIn("printf '%s\\n' \"$BASELINE\" | timeout -s 9 250s ", verify["run"])
+                self.assertNotIn("echo \"$BASELINE\"", verify["run"])
+                self.assertNotIn("echo ${BASELINE}", verify["run"])
+
+    def test_budgets_outer_limits_and_lease_headroom(self) -> None:
+        self.assertEqual(self.jobs["rollout"]["timeout-minutes"], 360)
+        self.assertEqual(self.jobs["custody-report"]["timeout-minutes"], 360)
+        self.assertNotIn("release_continuity", json.dumps(self.jobs["rollout"]))
+
+        for job_name, verify_name, inner_seconds, expected_outer, expected_step_min in (
+            ("continuity-before", "Verify release continuity before rollout", 25 * 60, 1510, 26),
+            ("continuity-after", "Verify release continuity after rollout", 4 * 60, 250, 5),
+        ):
+            with self.subTest(job=job_name):
+                job = self.jobs[job_name]
+                pauses = [s for s in job["steps"] if s.get("run", "").startswith("sleep ")]
+                self.assertEqual(len(pauses), 1)
+                self.assertTrue(all("timeout-minutes" in s for s in job["steps"] if s not in pauses))
+                step_budget_seconds = sum(s.get("timeout-minutes", 0) * 60 for s in job["steps"])
+                step_budget_seconds += sum(int(s["run"].split()[1]) for s in pauses)
+                self.assertLess(step_budget_seconds, job["timeout-minutes"] * 60)
+
+                verify = _step_by_name(job, verify_name)
+                self.assertEqual(verify["timeout-minutes"], expected_step_min)
+                outer = int(re.search(r"timeout -s 9 (\d+)s", verify["run"]).group(1))
+                self.assertEqual(outer, expected_outer)
+                self.assertGreater(outer, inner_seconds)
+                self.assertLess(outer, verify["timeout-minutes"] * 60)
+
+                prep = _step_by_name(job, "Prepare continuity verifier runtime")
+                prep_outer = int(re.search(r"timeout -s 9 (\d+)s", prep["run"]).group(1))
+                self.assertGreater(prep_outer, 165)
+                self.assertLess(prep_outer, prep["timeout-minutes"] * 60)
+
+        # Total lease-holding path must fit comfortably inside the 12-hour lease.
+        admit_step = _step_by_name(self.jobs["admit-cloud"], "Reserve GCP across both repositories")
+        lease_seconds = int(admit_step["env"]["TR_DEPLOY_MUTEX_TTL_SECONDS"])
+        self.assertEqual(lease_seconds, 12 * 3600)
+        serial_minutes = (
+            self.jobs["continuity-before"]["timeout-minutes"]
+            + max(
+                self.jobs["rollout"]["timeout-minutes"]
+                + self.jobs["continuity-after"]["timeout-minutes"],
+                self.jobs["custody-report"]["timeout-minutes"]
+                + self.jobs["possession-final"]["timeout-minutes"],
+            )
+            + self.jobs["custody-final-report"]["timeout-minutes"]
+            + self.jobs["finalize-cloud"]["timeout-minutes"]
+        )
+        # Leave at least 3 hours of margin for trust finalization/verification and runner queue jitter.
+        self.assertLessEqual(serial_minutes * 60 + 3 * 3600, lease_seconds)
+
+    def test_workflow_failure_propagation_fails_closed(self) -> None:
+        base_ok = {
+            "build-and-release": "success",
+            "grant-batch-image-access": "success",
+            "verify-transition-trust-page": "success",
+            "admit-cloud": "success",
+        }
+        finalize_cloud_needs = _need_list(self.jobs["finalize-cloud"])
+        release_script = self.jobs["finalize-cloud"]["steps"][-1]["run"]
+        self.assertIn("jq -e 'all(.[]; .result == \"success\")'", release_script)
+
+        def finalize_outcome(results: dict[str, str]) -> str:
+            payload = {name: {"result": results[name]} for name in finalize_cloud_needs}
+            expected = "success" if all(v["result"] == "success" for v in payload.values()) else "failure"
+            if shutil.which("jq"):
+                proc = subprocess.run(
+                    ["jq", "-e", 'all(.[]; .result == "success")'],
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode == 0, expected == "success")
+            return expected
+
+        # Positive control: all mandatory jobs succeed.
+        all_ok = {
+            **base_ok,
+            "continuity-before": "success",
+            "rollout": "success",
+            "continuity-after": "success",
+            "finalize-trust-artifacts": "success",
+            "verify-final-trust-page": "success",
+        }
+        self.assertTrue(_eval_job_condition(self.jobs["continuity-before"]["if"], base_ok))
+        self.assertTrue(
+            _eval_job_condition(
+                self.jobs["rollout"]["if"], {**base_ok, "continuity-before": "success"}
+            )
+        )
+        self.assertTrue(
+            _eval_job_condition(
+                self.jobs["continuity-after"]["if"],
+                {**base_ok, "continuity-before": "success", "rollout": "success"},
+            )
+        )
+        self.assertTrue(
+            _eval_job_condition(
+                self.jobs["finalize-trust-artifacts"]["if"],
+                {
+                    "build-and-release": "success",
+                    "rollout": "success",
+                    "continuity-after": "success",
+                },
+            )
+        )
+        self.assertEqual(finalize_outcome(all_ok), "success")
+
+        # Negative cases: missing, skipped, failed, or cancelled proof stops downstream and retains lease.
+        for bad in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(phase="before", result=bad):
+                before_map = {**base_ok, "continuity-before": bad}
+                self.assertFalse(_eval_job_condition(self.jobs["rollout"]["if"], before_map))
+                self.assertFalse(_eval_job_condition(self.jobs["custody-report"]["if"], before_map))
+                self.assertFalse(
+                    _eval_job_condition(self.jobs["continuity-after"]["if"], {**before_map, "rollout": "skipped"})
+                )
+                self.assertEqual(
+                    finalize_outcome(
+                        {
+                            **all_ok,
+                            "continuity-before": bad,
+                            "rollout": "skipped",
+                            "continuity-after": "skipped",
+                            "finalize-trust-artifacts": "skipped",
+                            "verify-final-trust-page": "skipped",
+                        }
+                    ),
+                    "failure",
+                )
+            with self.subTest(phase="rollout", result=bad):
+                rollout_map = {**base_ok, "continuity-before": "success", "rollout": bad}
+                self.assertFalse(_eval_job_condition(self.jobs["continuity-after"]["if"], rollout_map))
+                self.assertFalse(
+                    _eval_job_condition(
+                        self.jobs["finalize-trust-artifacts"]["if"],
+                        {"build-and-release": "success", "rollout": bad, "continuity-after": "skipped"},
+                    )
+                )
+                self.assertEqual(
+                    finalize_outcome(
+                        {
+                            **all_ok,
+                            "rollout": bad,
+                            "continuity-after": "skipped",
+                            "finalize-trust-artifacts": "skipped",
+                            "verify-final-trust-page": "skipped",
+                        }
+                    ),
+                    "failure",
+                )
+            with self.subTest(phase="after", result=bad):
+                self.assertFalse(
+                    _eval_job_condition(
+                        self.jobs["finalize-trust-artifacts"]["if"],
+                        {"build-and-release": "success", "rollout": "success", "continuity-after": bad},
+                    )
+                )
+                self.assertEqual(
+                    finalize_outcome(
+                        {
+                            **all_ok,
+                            "continuity-after": bad,
+                            "finalize-trust-artifacts": "skipped",
+                            "verify-final-trust-page": "skipped",
+                        }
+                    ),
+                    "failure",
+                )
+
+    def _make_runtime_stub(self, root: Path, body: str) -> tuple[Path, Path, Path]:
+        venv_bin = root / "proof-verifier" / "bin"
+        venv_bin.mkdir(parents=True)
+        stub = venv_bin / "python"
+        stub.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        stub.chmod(0o755)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").symlink_to(sys.executable)
+        timeout_record = root / "timeout-seconds.txt"
+        return bin_dir, timeout_record, root / "captured.json"
+
+    def _run_before_step(
+        self, stdout_bytes: bytes, *, exit_code: int = 0
+    ) -> tuple[subprocess.CompletedProcess[str], str, str, dict]:
+        step = _step_by_name(self.jobs["continuity-before"], "Verify release continuity before rollout")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload_file = root / "payload.bin"
+            payload_file.write_bytes(stdout_bytes)
+            bin_dir, timeout_record, captured = self._make_runtime_stub(
+                root,
+                """
+import json, os, sys
+from pathlib import Path
+Path(os.environ["CAPTURED"]).write_text(json.dumps({
+    "argv": sys.argv[1:],
+    "has_gh_token": "GH_TOKEN" in os.environ,
+}), encoding="utf-8")
+sys.stdout.buffer.write(Path(os.environ["PAYLOAD_FILE"]).read_bytes())
+sys.stdout.buffer.flush()
+raise SystemExit(int(os.environ["STUB_EXIT"]))
+""",
+            )
+            gh_output = root / "github-output.txt"
+            gh_output.touch()
+            wrapper = (
+                'timeout() {\n'
+                '  [ "$1" = "-s" ] && [ "$2" = "9" ] || return 99\n'
+                '  printf "%s\\n" "$3" > "$TIMEOUT_RECORD"\n'
+                '  shift 3\n'
+                '  "$@"\n'
+                '}\n'
+            )
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(root),
+                "GITHUB_RUN_ID": SYNTHETIC_RUN_ID,
+                "GITHUB_RUN_ATTEMPT": SYNTHETIC_ATTEMPT,
+                "GITHUB_SHA": SYNTHETIC_SHA,
+                "INCOMING_DIGEST": SYNTHETIC_DIGEST_NEW,
+                "GITHUB_OUTPUT": str(gh_output),
+                "TIMEOUT_RECORD": str(timeout_record),
+                "CAPTURED": str(captured),
+                "PAYLOAD_FILE": str(payload_file),
+                "STUB_EXIT": str(exit_code),
+            }
+            proc = subprocess.run(
+                ["bash", "-c", wrapper + step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return (
+                proc,
+                gh_output.read_text(encoding="utf-8"),
+                timeout_record.read_text(encoding="utf-8").strip() if timeout_record.exists() else "",
+                json.loads(captured.read_text(encoding="utf-8")) if captured.exists() else {},
+            )
+
+    def test_continuity_before_shell_validates_baseline_and_never_logs_it(self) -> None:
+        max_hex = "ab" * 8192
+        self.assertEqual(len(max_hex), 16384)
+        for label, payload, expected in (
+            ("lowercase_newline", b"0123456789abcdef\n", "0123456789abcdef"),
+            ("lowercase_no_newline", b"deadbeef", "deadbeef"),
+            ("max_16384", (max_hex + "\n").encode("ascii"), max_hex),
+        ):
+            with self.subTest(case=label):
+                proc, gh_out, timeout_arg, info = self._run_before_step(payload)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(gh_out, f"baseline={expected}\n")
+                self.assertEqual(timeout_arg, "1510s")
+                self.assertEqual(proc.stdout, "")
+                self.assertNotIn(expected, proc.stdout + proc.stderr)
+                self.assertFalse(info["has_gh_token"])
+                self.assertEqual(
+                    info["argv"],
+                    [
+                        "-m",
+                        "tools.release_continuity",
+                        "before",
+                        "--run",
+                        SYNTHETIC_RUN_ID,
+                        "--attempt",
+                        SYNTHETIC_ATTEMPT,
+                        "--source",
+                        SYNTHETIC_SHA,
+                        "--incoming",
+                        SYNTHETIC_DIGEST_NEW,
+                    ],
+                )
+
+        bad_cases = (
+            ("empty", b"", 0),
+            ("newline_only", b"\n", 0),
+            ("over_16384", ("a" * 16385 + "\n").encode("ascii"), 0),
+            ("over_16384_no_newline", ("a" * 16385).encode("ascii"), 0),
+            ("two_lines", b"abcd\nef01\n", 0),
+            ("extra_blank_line", b"abcd\n\n", 0),
+            ("carriage_return", b"abcd\r\n", 0),
+            ("non_hex_equals", b"abcd=1234\n", 0),
+            ("non_hex_alpha", b"abcG\n", 0),
+            ("non_hex_space", b"abcd ef01\n", 0),
+            ("non_ascii", b"abcd\xff\n", 0),
+            ("nonzero_exit_with_valid_hex", b"deadbeef\n", 1),
+        )
+        for label, payload, rc in bad_cases:
+            with self.subTest(bad=label):
+                proc, gh_out, _, _ = self._run_before_step(payload, exit_code=rc)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(gh_out, "")
+                self.assertEqual(proc.stdout, "")
+                self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
+                self.assertNotIn("ef01", proc.stdout + proc.stderr)
+
+    def _run_after_step(
+        self, baseline: str, *, exit_code: int = 0
+    ) -> tuple[subprocess.CompletedProcess[str], str, dict]:
+        step = _step_by_name(self.jobs["continuity-after"], "Verify release continuity after rollout")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, timeout_record, captured = self._make_runtime_stub(
+                root,
+                """
+import json, os, sys
+from pathlib import Path
+data = sys.stdin.read()
+Path(os.environ["CAPTURED"]).write_text(json.dumps({
+    "argv": sys.argv[1:],
+    "stdin": data,
+    "has_gh_token": "GH_TOKEN" in os.environ,
+}), encoding="utf-8")
+raise SystemExit(int(os.environ["STUB_EXIT"]))
+""",
+            )
+            wrapper = (
+                'timeout() {\n'
+                '  [ "$1" = "-s" ] && [ "$2" = "9" ] || return 99\n'
+                '  printf "%s\\n" "$3" > "$TIMEOUT_RECORD"\n'
+                '  shift 3\n'
+                '  "$@"\n'
+                '}\n'
+            )
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(root),
+                "GITHUB_RUN_ID": SYNTHETIC_RUN_ID,
+                "GITHUB_RUN_ATTEMPT": SYNTHETIC_ATTEMPT,
+                "GITHUB_SHA": SYNTHETIC_SHA,
+                "INCOMING_DIGEST": SYNTHETIC_DIGEST_NEW,
+                "BASELINE": baseline,
+                "TIMEOUT_RECORD": str(timeout_record),
+                "CAPTURED": str(captured),
+                "STUB_EXIT": str(exit_code),
+            }
+            proc = subprocess.run(
+                ["bash", "-c", wrapper + step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return (
+                proc,
+                timeout_record.read_text(encoding="utf-8").strip() if timeout_record.exists() else "",
+                json.loads(captured.read_text(encoding="utf-8")) if captured.exists() else {},
+            )
+
+    def test_continuity_after_shell_pipes_baseline_without_logging(self) -> None:
+        max_hex = "cd" * 8192
+        for label, value in (("short_hex", "0123456789abcdef"), ("max_16384", max_hex)):
+            with self.subTest(case=label):
+                proc, timeout_arg, info = self._run_after_step(value)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(timeout_arg, "250s")
+                self.assertEqual(info["stdin"], value + "\n")
+                self.assertFalse(info["has_gh_token"])
+                self.assertNotIn(value, proc.stdout + proc.stderr)
+                self.assertEqual(
+                    info["argv"],
+                    [
+                        "-m",
+                        "tools.release_continuity",
+                        "after",
+                        "--run",
+                        SYNTHETIC_RUN_ID,
+                        "--attempt",
+                        SYNTHETIC_ATTEMPT,
+                        "--source",
+                        SYNTHETIC_SHA,
+                        "--incoming",
+                        SYNTHETIC_DIGEST_NEW,
+                    ],
+                )
+
+        for label, bad in (
+            ("empty", ""),
+            ("over_16384", "a" * 16385),
+            ("multiline", "abcd\nef01"),
+            ("trailing_newline", "abcd\n"),
+            ("non_hex_alpha", "abcG"),
+            ("non_hex", "abcd;true"),
+        ):
+            with self.subTest(bad=label):
+                proc, _, info = self._run_after_step(bad)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(info, {})
+                if bad:
+                    self.assertNotIn(bad, proc.stdout + proc.stderr)
+
+        proc, _, info = self._run_after_step("deadbeef", exit_code=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(info["stdin"], "deadbeef\n")
+        self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
+
+    def _run_finalize_revalidation(
+        self,
+        *,
+        source_sha: str = SYNTHETIC_SHA,
+        run_number: str = SYNTHETIC_RUN_NUMBER,
+        commit: str | None = None,
+        source_commit: str | None = None,
+        image_ref: str | None = None,
+        env_image_ref: str | None = None,
+        release_state: str = "rolling",
+        release_digest: str = SYNTHETIC_DIGEST_NEW,
+        accepted_digests: list[str] | None = None,
+        accepted_refs: list[str] | None = None,
+        policy_sequence: object = 84,
+        policy_kind: str = "transitional",
+        policy_plane: str = "gcp",
+        policy_digests: list[str] | None = None,
+        expected_policy_sha: str | None = None,
+        drift_mirror: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        step = _step_by_name(
+            self.jobs["finalize-trust-artifacts"],
+            "Publish only the fully rolled-out digest in source artifacts",
+        )
+        run_script = step["run"]
+        pull_marker = "git pull --rebase origin main\n"
+        write_marker = "python3 tools/write-trust-artifacts.py"
+        pull_idx = run_script.index(pull_marker)
+        write_idx = run_script.index(write_marker)
+        self.assertLess(pull_idx, write_idx)
+        revalidation = "set -euo pipefail\n" + run_script[pull_idx + len(pull_marker) : write_idx]
+
+        short_commit = commit if commit is not None else source_sha[:7]
+        ref = image_ref if image_ref is not None else f"registry.example/enclave:gcp-release-{short_commit}"
+        rel_payload = {
+            "platform": "gcp-confidential-space",
+            "commit": short_commit,
+            "source_commit": source_commit if source_commit is not None else short_commit,
+            "image_reference": ref,
+            "accepted_image_references": (
+                accepted_refs
+                if accepted_refs is not None
+                else ["registry.example/enclave:gcp-release-0000000", ref]
+            ),
+            "image_digest": release_digest,
+            "accepted_image_digests": (
+                accepted_digests
+                if accepted_digests is not None
+                else [SYNTHETIC_DIGEST_OLD, SYNTHETIC_DIGEST_NEW]
+            ),
+            "release_state": release_state,
+        }
+        policy_payload = {
+            "schema": "tr.stage-d-accepted/1",
+            "plane": policy_plane,
+            "sequence": policy_sequence,
+            "kind": policy_kind,
+            "issued_at": "2026-12-13T00:00:00Z",
+            "image_digests": (
+                policy_digests
+                if policy_digests is not None
+                else sorted([SYNTHETIC_DIGEST_OLD, SYNTHETIC_DIGEST_NEW])
+            ),
+        }
+        policy_bytes = (json.dumps(policy_payload, indent=2) + "\n").encode("utf-8")
+        policy_sha = expected_policy_sha or hashlib.sha256(policy_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            shutil.copyfile(STAGE_D_TOOL, root / "tools" / "write-stage-d-policy.py")
+            (root / "trust-page" / "gcp").mkdir(parents=True)
+            (root / "trust-page" / "trust" / "gcp").mkdir(parents=True)
+            rel_bytes = (json.dumps(rel_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            (root / "trust-page" / "gcp-release.json").write_bytes(rel_bytes)
+            (root / "trust-page" / "trust" / "gcp-release.json").write_bytes(
+                rel_bytes + b" " if drift_mirror == "release" else rel_bytes
+            )
+            (root / "trust-page" / "gcp" / "stage-d-accepted.json").write_bytes(policy_bytes)
+            (root / "trust-page" / "trust" / "gcp" / "stage-d-accepted.json").write_bytes(
+                policy_bytes + b" " if drift_mirror == "policy" else policy_bytes
+            )
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "python3").symlink_to(sys.executable)
+            return subprocess.run(
+                ["bash", "-c", revalidation],
+                cwd=root,
+                env={
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": source_sha,
+                    "GITHUB_RUN_NUMBER": run_number,
+                    "IMAGE_REF": (
+                        env_image_ref
+                        if env_image_ref is not None
+                        else f"registry.example/enclave:gcp-release-{short_commit}"
+                    ),
+                    "IMAGE_DIGEST": SYNTHETIC_DIGEST_NEW,
+                    "EXPECTED_POLICY_SHA256": policy_sha,
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+    def test_finalize_trust_artifacts_revalidates_transition_before_writing(self) -> None:
+        step = _step_by_name(
+            self.jobs["finalize-trust-artifacts"],
+            "Publish only the fully rolled-out digest in source artifacts",
+        )
+        self.assertEqual(
+            step["env"]["EXPECTED_POLICY_SHA256"],
+            "${{ needs.build-and-release.outputs.stage_d_policy_sha256 }}",
+        )
+
+        # Positive controls: 7-char, 12-char, and full 40-char published prefixes of GITHUB_SHA.
+        for length in (7, 12, 40):
+            with self.subTest(prefix_length=length):
+                proc = self._run_finalize_revalidation(commit=SYNTHETIC_SHA[:length])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Negative controls: every drift condition must fail closed before writing artifacts.
+        refusals = (
+            ("non_prefix_commit", {"commit": "fffffff"}),
+            ("short_prefix_under_7", {"commit": SYNTHETIC_SHA[:6]}),
+            ("mismatched_source_commit", {"source_commit": "0123456"}),
+            ("mismatched_image_ref", {"image_ref": "registry.example/enclave:gcp-release-other"}),
+            (
+                "mismatched_env_image_ref_tag",
+                {
+                    "image_ref": "registry.example/enclave:gcp-release-other",
+                    "env_image_ref": "registry.example/enclave:gcp-release-other",
+                },
+            ),
+            ("not_rolling", {"release_state": "current"}),
+            ("wrong_release_digest", {"release_digest": SYNTHETIC_DIGEST_OLD}),
+            ("incoming_not_in_accepted_digests", {"accepted_digests": [SYNTHETIC_DIGEST_OLD]}),
+            ("incoming_not_in_accepted_refs", {"accepted_refs": ["registry.example/enclave:gcp-release-0000000"]}),
+            ("wrong_stage_d_sequence", {"policy_sequence": 85}),
+            ("bool_stage_d_sequence", {"policy_sequence": True}),
+            ("stage_d_kind_final", {"policy_kind": "final"}),
+            ("stage_d_plane_wrong", {"policy_plane": "aws"}),
+            ("stage_d_missing_incoming", {"policy_digests": [SYNTHETIC_DIGEST_OLD]}),
+            ("stage_d_sha_mismatch", {"expected_policy_sha": "0" * 64}),
+            ("drifted_release_mirror", {"drift_mirror": "release"}),
+            ("drifted_policy_mirror", {"drift_mirror": "policy"}),
+        )
+        for label, kwargs in refusals:
+            with self.subTest(refusal=label):
+                proc = self._run_finalize_revalidation(**kwargs)
+                self.assertNotEqual(proc.returncode, 0)
+
+    def test_push_paths_and_ci_rehearsal_wiring(self) -> None:
+        paths = self.on["push"]["paths"]
+        for expected in (
+            "tools/release_continuity.py",
+            "tools/deployment_interlock.py",
+            "tools/release_possession.py",
+            "tools/release_custody.py",
+            "tools/sealing_key_check.py",
+            "tools/verify-attestation.py.lock",
+            "tools/test_release_continuity.py",
+            "tools/test_deployment_interlock.py",
+            "tools/test_continuity_workflow.py",
+        ):
+            self.assertIn(expected, paths)
+        self.assertFalse(any(path.startswith("trust-page") for path in paths))
+
+        steps = self.ci["jobs"]["trust-page-validation"]["steps"]
+        rehearsal = next(s for s in steps if s.get("name") == "Rehearse replacement decisions offline")
+        for line in (
+            "python3 -m unittest tools.test_replacement_proof",
+            "python3 -m unittest tools.test_replacement_metadata tools.test_replacement_final",
+            "python3 -m unittest tools.test_replacement_journal",
+            "python3 -m unittest tools.test_replacement_admission",
+            "python3 -m unittest tools.test_replacement_action",
+            "python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow",
+        ):
+            self.assertIn(line, rehearsal["run"])
+
+    def test_stripping_core_continuity_steps_or_gates_breaks_contract(self) -> None:
+        def mutate_jobs(mutator):
+            mutated = copy.deepcopy(self.jobs)
+            mutator(mutated)
+            return mutated
+
+        ordering_mutations = (
+            ("strip_before_job", lambda j: j.pop("continuity-before")),
+            ("strip_after_job", lambda j: j.pop("continuity-after")),
+            ("drop_before_from_rollout", lambda j: j["rollout"]["needs"].remove("continuity-before")),
+            ("drop_after_from_finalize", lambda j: j["finalize-trust-artifacts"]["needs"].remove("continuity-after")),
+            ("drop_before_from_release", lambda j: j["finalize-cloud"]["needs"].remove("continuity-before")),
+            ("drop_after_from_release", lambda j: j["finalize-cloud"]["needs"].remove("continuity-after")),
+            ("advisory_before", lambda j: j["continuity-before"].__setitem__("continue-on-error", True)),
+            ("advisory_after", lambda j: j["continuity-after"].__setitem__("continue-on-error", True)),
+        )
+        for label, mutator in ordering_mutations:
+            with self.subTest(mutation=label), patch.object(self, "jobs", mutate_jobs(mutator)):
+                with self.assertRaises(AssertionError):
+                    self.test_parser_boundaries_and_mandatory_job_ordering()
+
+        def drop_step(job: dict, needle: str) -> None:
+            job["steps"] = [s for s in job["steps"] if needle not in (s.get("name", "") + "\n" + s.get("run", ""))]
+
+        def replace_in_step(job: dict, name: str, old: str, new: str) -> None:
+            step = _step_by_name(job, name)
+            self.assertIn(old, step["run"])
+            step["run"] = step["run"].replace(old, new, 1)
+
+        step_mutations = (
+            ("strip_before_runtime", lambda j: drop_step(j["continuity-before"], "Prepare continuity verifier runtime")),
+            ("strip_after_runtime", lambda j: drop_step(j["continuity-after"], "Prepare continuity verifier runtime")),
+            ("strip_before_asserts", lambda j: drop_step(j["continuity-before"], "tools/cloud-rollout.py assert --cloud gcp")),
+            ("strip_after_asserts", lambda j: drop_step(j["continuity-after"], "tools/cloud-rollout.py assert --cloud gcp")),
+            ("strip_before_proof", lambda j: drop_step(j["continuity-before"], "Verify release continuity before rollout")),
+            ("strip_after_proof", lambda j: drop_step(j["continuity-after"], "Verify release continuity after rollout")),
+            (
+                "fallback_before_runtime",
+                lambda j: replace_in_step(
+                    j["continuity-before"],
+                    "Prepare continuity verifier runtime",
+                    'prepare-runtime "${RUNNER_TEMP}/proof-verifier"',
+                    'prepare-runtime "${RUNNER_TEMP}/proof-verifier" || true',
+                ),
+            ),
+            (
+                "system_python_before_proof",
+                lambda j: replace_in_step(
+                    j["continuity-before"],
+                    "Verify release continuity before rollout",
+                    '"${RUNNER_TEMP}/proof-verifier/bin/python"',
+                    "python3",
+                ),
+            ),
+            (
+                "system_python_after_proof",
+                lambda j: replace_in_step(
+                    j["continuity-after"],
+                    "Verify release continuity after rollout",
+                    '"${RUNNER_TEMP}/proof-verifier/bin/python"',
+                    "python3",
+                ),
+            ),
+        )
+        for label, mutator in step_mutations:
+            with self.subTest(mutation=label), patch.object(self, "jobs", mutate_jobs(mutator)):
+                with self.assertRaises(AssertionError):
+                    self.test_runtime_prep_reservation_checks_and_exact_cli_binding()
+
+
+if __name__ == "__main__":
+    unittest.main()

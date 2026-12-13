@@ -400,6 +400,7 @@ jobs:
           python3 -m unittest tools.test_replacement_journal
           python3 -m unittest tools.test_replacement_admission
           python3 -m unittest tools.test_replacement_action
+          python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow
       - name: Test the sealed batches load harness
         # Loopback only: the stub, a fake gateway, control plane and store.
         timeout-minutes: 10

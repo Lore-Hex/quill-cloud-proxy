@@ -1790,6 +1790,788 @@ class GateTests(unittest.TestCase):
                         mid_del={}, close_del=close_del)
                     assert_outcome(current, record, passed_at, expected_verdict, expected_reason, expected_deletion)
 
+    def _iso(self, seconds):
+        return gate.datetime.fromtimestamp(seconds, gate.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _delete_op(self, target, insert_at, end_at=None, **overrides):
+        project = release.PROJECT
+        base = "https://www.googleapis.com/compute/v1/"
+        end_at = insert_at + 10 if end_at is None else end_at
+        start_at = min(insert_at + 1, end_at) if end_at >= insert_at else insert_at
+        op_name = "op-delete-unit-" + target.vm.instance_id
+        row = {
+            "id": "9000" + target.vm.instance_id,
+            "kind": "compute#operation",
+            "name": op_name,
+            "operationType": "delete",
+            "status": "DONE",
+            "progress": 100,
+            "targetId": target.vm.instance_id,
+            "targetLink": f"{base}projects/{project}/zones/{target.vm.zone}/instances/{target.vm.name}",
+            "zone": f"{base}projects/{project}/zones/{target.vm.zone}",
+            "selfLink": f"{base}projects/{project}/zones/{target.vm.zone}/operations/{op_name}",
+            "insertTime": self._iso(insert_at),
+            "startTime": self._iso(start_at),
+            "endTime": self._iso(end_at),
+        }
+        row.update(overrides)
+        return row
+
+    def _instance_row(self, m, *, keep_ip=True, items=None):
+        row = dict(name=m.vm.name, id=m.vm.instance_id, zone="zones/" + m.vm.zone)
+        if keep_ip and m.vm.ip is not None:
+            row["networkInterfaces"] = [{"accessConfigs": [{"natIP": m.vm.ip}]}]
+        if items is not None:
+            row["metadata"] = {"items": items}
+        elif m.drain is not None:
+            row["metadata"] = {"items": [{"key": gate.DRAIN, "value": m.drain}]}
+        return row
+
+    def _group_listing(self, mapped, targets, *, without_vm=None, stable=True):
+        without_vm = without_vm or {}
+
+        def listing(region, _):
+            group = dict(instanceTemplate=targets[region], status={"isStable": stable})
+            entries = []
+            for m in mapped:
+                if m.region != region:
+                    continue
+                entry = dict(instance=f"zones/{m.vm.zone}/instances/{m.vm.name}", currentAction=m.action)
+                if m.template:
+                    entry["version"] = {"instanceTemplate": m.template}
+                elif m.action != "DELETING":
+                    entry["version"] = {"instanceTemplate": targets[region]}
+                entries.append(entry)
+            for zone, name in without_vm.get(region, ()):
+                entries.append(dict(instance=f"zones/{zone}/instances/{name}", currentAction="CREATING",
+                                    version={"instanceTemplate": targets[region]}))
+            return group, entries
+
+        return listing
+
+    def _cloud_with_ops(self, instance_rows, op_rows, calls=None):
+        def fake_cloud(args, **kwargs):
+            if calls is not None:
+                calls.append(list(args))
+            if args[:2] == ["instances", "list"]:
+                return instance_rows
+            if args[:2] == ["operations", "list"]:
+                if isinstance(op_rows, BaseException):
+                    raise op_rows
+                return op_rows
+            raise AssertionError(f"unexpected cloud args: {args}")
+        return fake_cloud
+
+    def _assert_plain_unmapped(self, fn):
+        with self.assertRaises(ValueError) as ctx:
+            fn()
+        exc = ctx.exception
+        self.assertIs(type(exc), ValueError)
+        self.assertEqual(exc.args, ("unmapped gateway",))
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertEqual(release.observation_error(exc),
+                         dict(error="ValueError", message="unmapped gateway"))
+
+    def _setup_rolled_open_gate(self, *, drain_val="release:42", prev_action="NONE", passed=True,
+                                clock_after=130.0):
+        clock = [60.0]
+
+        def tick_time():
+            clock[0] += 1.0
+            return clock[0]
+
+        a_vm = replace(self.a, drain=drain_val)
+        fresh = member(5, "us-central1", "new")
+        initial = fleet(a_vm, self.b, self.c)
+        rolled = {r: "old" for r in gate.REGIONS} | {"us-central1": "new"}
+        prev_a = replace(a_vm, action=prev_action, template="" if prev_action == "DELETING" else "old")
+        mid_strict = fleet(prev_a, fresh, self.b, self.c, targets=rolled)
+        obs = self.observer()
+        obs.previous = initial
+        self.records.clear()
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            first_answers = (self.answers, "ab" * 32) if passed else ({}, None)
+            with patch.object(gate, "metadata"), patch.object(gate, "inventory", return_value=initial), \
+                    patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=first_answers):
+                obs.tick(job())
+            with patch.object(gate, "inventory", return_value=mid_strict), \
+                    patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=({}, None)):
+                obs.tick(job())
+        if clock_after is not None:
+            clock[0] = clock_after
+        return obs, obs.gates[0], a_vm, fresh, rolled, tick_time, clock
+
+    def test_unmapped_deleting_member_recovers_strict_observation_and_closes(self):
+        for label, drain_val, prev_action, drop_ip in (
+            ("owned_from_none", "release:42", "NONE", False),
+            ("owned_from_deleting_no_ip", "release:42", "DELETING", True),
+            ("preserved_value", "kept by hand", "NONE", False),
+            ("preserved_empty", "", "NONE", False),
+        ):
+            with self.subTest(case=label):
+                obs, current, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+                    drain_val=drain_val, prev_action=prev_action, passed=True, clock_after=130.0)
+                passed_at = current.proofs_collected
+                saved_previous = obs.previous
+                inst_rows = [self._instance_row(a_vm, keep_ip=not drop_ip),
+                             *(self._instance_row(m) for m in (fresh, self.b, self.c))]
+                listing = self._group_listing([fresh, self.b, self.c], rolled)
+                # Direct strict inventory() always raises plain ValueError("unmapped gateway").
+                with patch.object(gate, "cloud", return_value=inst_rows), \
+                        patch.object(gate, "read_group", side_effect=listing):
+                    self._assert_plain_unmapped(gate.inventory)
+                del_at = passed_at + 20
+                op = self._delete_op(a_vm, del_at, del_at + 10)
+                calls = []
+                changes = {r: [60] if r == "us-central1" else [] for r in gate.REGIONS}
+                with patch.object(gate.time, "time", side_effect=tick_time):
+                    with patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [op], calls)), \
+                            patch.object(gate, "read_group", side_effect=listing), \
+                            patch.object(gate, "template_changes", return_value=changes) as tpl_read, \
+                            patch.object(gate, "metadata") as write, \
+                            patch.object(gate, "cleanup") as clean, \
+                            patch.object(obs.reader, "collect") as collect:
+                        obs.tick(job())
+                    write.assert_not_called()
+                    clean.assert_not_called()
+                    collect.assert_not_called()
+                    self.assertEqual(tpl_read.call_count, 1)
+                    self.assertEqual(len([c for c in calls if c[:2] == ["operations", "list"]]), 1)
+                    self.assertTrue(current.passed)
+                    self.assertFalse(current.void)
+                    self.assertEqual(current.first_deletion, del_at)
+                    self.assertEqual(current.deleting, {a_vm.key})
+                    self.assertEqual(current.unresolved_unmapped, set())
+                    self.assertIs(obs.previous, saved_previous)
+                    self.assertNotIn(op["name"], json.dumps(self.records))
+                    self.assertNotIn("by hand", json.dumps(self.records))
+                    # Carry first deletion timing through strict closure even if the closing history read fails.
+                    done = job(status="completed", conclusion="success", complete=True)
+                    with patch.object(gate, "inventory", return_value=fleet(fresh, self.b, self.c, targets=rolled)), \
+                            patch.object(gate, "deletions", side_effect=TimeoutError):
+                        obs.tick(done)
+                self.assertTrue(current.finished)
+                self.assertFalse(current.void)
+                record = self.records[-1]
+                self.assertEqual((record["verdict"], record["passed_at"], record["first_deletion_seen"]),
+                                 ("pass", passed_at, del_at))
+                self.assertEqual(record["surviving_cohort"], [])
+                self.assertTrue(record["action_finished"])
+
+    def test_unmapped_deleting_member_early_deletion_voids_gate_late(self):
+        # Early deletion on a previously passed gate voids with gate_late and carries through closure.
+        for offset in (-5, 0):
+            with self.subTest(state="passed", offset=offset):
+                obs, current, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+                    passed=True, clock_after=130.0)
+                passed_at = current.proofs_collected
+                del_at = passed_at + offset
+                inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+                listing = self._group_listing([fresh, self.b, self.c], rolled)
+                op = self._delete_op(a_vm, del_at, del_at + 5)
+                with patch.object(gate.time, "time", side_effect=tick_time):
+                    with patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [op])), \
+                            patch.object(gate, "read_group", side_effect=listing), \
+                            patch.object(gate, "metadata") as write, \
+                            patch.object(obs.reader, "collect") as collect:
+                        obs.tick(job())
+                    write.assert_not_called()
+                    collect.assert_not_called()
+                    self.assertTrue(current.void)
+                    self.assertEqual(current.first_deletion, del_at)
+                    self.assertIn({"reason": "gate_late"}, current.reasons)
+                    with patch.object(gate, "inventory", return_value=fleet(fresh, self.b, self.c, targets=rolled)), \
+                            patch.object(gate, "deletions", return_value={a_vm.vm.instance_id: del_at}):
+                        obs.tick(job(status="completed", conclusion="success", complete=True))
+                self.assertEqual((self.records[-1]["verdict"], self.records[-1]["first_deletion_seen"]),
+                                 ("void", del_at))
+
+        # Pending non-expired gate voids immediately without collecting proofs or gaining a pass.
+        obs, current, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+            passed=False, clock_after=130.0)
+        inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+        listing = self._group_listing([fresh, self.b, self.c], rolled)
+        op = self._delete_op(a_vm, 60.0, 65.0)
+        with patch.object(gate.time, "time", side_effect=tick_time), \
+                patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [op])), \
+                patch.object(gate, "read_group", side_effect=listing), \
+                patch.object(gate, "metadata") as write, \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)) as collect:
+            obs.tick(job())
+        write.assert_not_called()
+        collect.assert_not_called()
+        self.assertTrue(current.void)
+        self.assertFalse(current.passed)
+        self.assertEqual(current.first_deletion, 60.0)
+        self.assertIn({"reason": "gate_late"}, current.reasons)
+
+        # Early deletion on an ended reconciled tick closes immediately as void without cleanup writes.
+        obs, current, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+            passed=True, clock_after=130.0)
+        del_at = current.proofs_collected - 2
+        inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+        listing = self._group_listing([fresh, self.b, self.c], rolled)
+        op = self._delete_op(a_vm, del_at, del_at + 5)
+        with patch.object(gate.time, "time", side_effect=tick_time), \
+                patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [op])), \
+                patch.object(gate, "read_group", side_effect=listing), \
+                patch.object(gate, "cleanup") as clean, \
+                patch.object(gate, "metadata") as write:
+            obs.tick(job(status="completed", conclusion="success", complete=True))
+        clean.assert_not_called()
+        write.assert_not_called()
+        self.assertTrue(current.void)
+        self.assertTrue(current.finished)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        self.assertEqual(self.records[-1]["first_deletion_seen"], del_at)
+
+    def test_unmapped_gateway_refuses_invalid_deletion_history_evidence(self):
+        project = release.PROJECT
+        base_op = self._delete_op(self.a, 110.0, 120.0)
+        cases = (
+            ("empty", []),
+            ("pending_status", [self._delete_op(self.a, 110.0, 120.0, status="PENDING")]),
+            ("running_status", [self._delete_op(self.a, 110.0, 120.0, status="RUNNING")]),
+            ("missing_status", [{k: v for k, v in base_op.items() if k != "status"}]),
+            ("error_payload", [self._delete_op(self.a, 110.0, 120.0, error={"errors": [{"code": "NOT_FOUND"}]})]),
+            ("empty_error_dict", [self._delete_op(self.a, 110.0, 120.0, error={})]),
+            ("http_error_code", [self._delete_op(self.a, 110.0, 120.0, httpErrorStatusCode=404)]),
+            ("http_error_bool", [self._delete_op(self.a, 110.0, 120.0, httpErrorStatusCode=False)]),
+            ("http_error_message", [self._delete_op(self.a, 110.0, 120.0, httpErrorMessage="NOT FOUND")]),
+            ("incomplete_progress", [self._delete_op(self.a, 110.0, 120.0, progress=50)]),
+            ("wrong_operation_type", [self._delete_op(self.a, 110.0, 120.0, operationType="insert")]),
+            ("missing_operation_type", [{k: v for k, v in base_op.items() if k != "operationType"}]),
+            ("wrong_project_link", [self._delete_op(
+                self.a, 110.0, 120.0,
+                targetLink=f"https://www.googleapis.com/compute/v1/projects/other-project/zones/{self.a.vm.zone}/instances/{self.a.vm.name}")]),
+            ("missing_project_link", [self._delete_op(
+                self.a, 110.0, 120.0, targetLink=f"zones/{self.a.vm.zone}/instances/{self.a.vm.name}")]),
+            ("wrong_zone_link", [self._delete_op(
+                self.a, 110.0, 120.0,
+                targetLink=f"https://www.googleapis.com/compute/v1/projects/{project}/zones/us-central1-b/instances/{self.a.vm.name}")]),
+            ("extra_path_segment", [self._delete_op(
+                self.a, 110.0, 120.0, targetLink=base_op["targetLink"] + "/extra")]),
+            ("wrong_host_link", [self._delete_op(
+                self.a, 110.0, 120.0,
+                targetLink=f"https://example.com/compute/v1/projects/{project}/zones/{self.a.vm.zone}/instances/{self.a.vm.name}")]),
+            ("wrong_zone_field", [self._delete_op(
+                self.a, 110.0, 120.0,
+                zone=f"https://www.googleapis.com/compute/v1/projects/{project}/zones/us-central1-b")]),
+            ("missing_project_zone", [self._delete_op(
+                self.a, 110.0, 120.0, zone=f"zones/{self.a.vm.zone}")]),
+            ("missing_zone_field", [{k: v for k, v in base_op.items() if k != "zone"}]),
+            ("wrong_target_id", [self._delete_op(self.a, 110.0, 120.0, targetId="999")]),
+            ("non_string_target_id", [self._delete_op(self.a, 110.0, 120.0, targetId=int(self.a.vm.instance_id))]),
+            ("malformed_op_id", [self._delete_op(self.a, 110.0, 120.0, id="not-numeric")]),
+            ("missing_op_name", [{k: v for k, v in base_op.items() if k != "name"}]),
+            ("empty_op_name", [self._delete_op(self.a, 110.0, 120.0, name="")]),
+            ("malformed_op_name", [self._delete_op(self.a, 110.0, 120.0, name="../bad")]),
+            ("missing_self_link", [{k: v for k, v in base_op.items() if k != "selfLink"}]),
+            ("wrong_self_link", [self._delete_op(
+                self.a, 110.0, 120.0,
+                selfLink=f"https://www.googleapis.com/compute/v1/projects/other/zones/{self.a.vm.zone}/operations/{base_op['name']}")]),
+            ("mismatched_self_link_name", [self._delete_op(
+                self.a, 110.0, 120.0,
+                selfLink=f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{self.a.vm.zone}/operations/other-op")]),
+            ("regional_field_present", [self._delete_op(self.a, 110.0, 120.0, region="us-central1")]),
+            ("wrong_kind", [self._delete_op(self.a, 110.0, 120.0, kind="compute#instance")]),
+            ("missing_end_time", [{k: v for k, v in base_op.items() if k != "endTime"}]),
+            ("missing_insert_time", [{k: v for k, v in base_op.items() if k != "insertTime"}]),
+            ("naive_insert_time", [self._delete_op(self.a, 110.0, 120.0, insertTime="1970-01-01T00:01:50")]),
+            ("naive_end_time", [self._delete_op(self.a, 110.0, 120.0, endTime="1970-01-01T00:02:00")]),
+            ("end_before_insert", [self._delete_op(self.a, 110.0, 109.0)]),
+            ("start_before_insert", [self._delete_op(self.a, 110.0, 120.0, startTime=self._iso(109.0))]),
+            ("start_after_end", [self._delete_op(self.a, 110.0, 120.0, startTime=self._iso(121.0))]),
+            ("before_action_start", [self._delete_op(self.a, 49.0, 49.0)]),
+            ("future_end_time", [self._delete_op(self.a, 110.0, 150.0)]),
+            ("future_insert_and_end_time", [self._delete_op(self.a, 145.0, 150.0)]),
+            ("duplicate_done_ops", [base_op, self._delete_op(self.a, 112.0, 122.0, name="op-delete-unit-1-b",
+                                                             selfLink=f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{self.a.vm.zone}/operations/op-delete-unit-1-b")]),
+            ("failed_plus_done", [self._delete_op(self.a, 108.0, 109.0, error={"errors": []}), base_op]),
+            ("name_reuse_in_ops", [base_op, self._delete_op(self.a, 111.0, 115.0, targetId="999", name="op-reuse")]),
+            ("truncated_history", [base_op] * 1025),
+            ("history_read_timeout", TimeoutError("cloud read timed out")),
+        )
+        for name, op_rows in cases:
+            with self.subTest(case=name):
+                obs, current, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+                    passed=True, clock_after=130.0)
+                inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+                listing = self._group_listing([fresh, self.b, self.c], rolled)
+                with patch.object(gate.time, "time", side_effect=tick_time), \
+                        patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, op_rows)), \
+                        patch.object(gate, "read_group", side_effect=listing), \
+                        patch.object(gate, "metadata") as write, \
+                        patch.object(obs.reader, "collect") as collect:
+                    self._assert_plain_unmapped(lambda: obs.tick(job()))
+                write.assert_not_called()
+                collect.assert_not_called()
+                self.assertIsNone(current.first_deletion)
+                self.assertIn(a_vm.key, current.unresolved_unmapped)
+
+    def test_unmapped_gateway_refuses_identity_membership_target_and_action_mismatches(self):
+        def run_case(mutate):
+            obs, current, a_vm, fresh, rolled, tick_time, clock = self._setup_rolled_open_gate(
+                passed=True, clock_after=130.0)
+            inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+            mapped = [fresh, self.b, self.c]
+            targets = dict(rolled)
+            without_vm = {}
+            op_rows = [self._delete_op(a_vm, 110.0, 120.0)]
+            changes = {r: [60] if r == "us-central1" else [] for r in gate.REGIONS}
+            state = dict(obs=obs, current=current, a_vm=a_vm, fresh=fresh, inst_rows=inst_rows,
+                         mapped=mapped, targets=targets, without_vm=without_vm, op_rows=op_rows,
+                         changes=changes, progress=job(), time_fn=tick_time, clock=clock)
+            mutate(state)
+            listing = self._group_listing(state["mapped"], state["targets"], without_vm=state["without_vm"])
+            tpl_patch = (patch.object(gate, "template_changes", side_effect=state["changes"])
+                         if isinstance(state["changes"], BaseException)
+                         else patch.object(gate, "template_changes", return_value=state["changes"]))
+            with patch.object(gate.time, "time", side_effect=state["time_fn"]), \
+                    patch.object(gate, "cloud", side_effect=self._cloud_with_ops(state["inst_rows"], state["op_rows"])), \
+                    patch.object(gate, "read_group", side_effect=listing), \
+                    tpl_patch, patch.object(gate, "metadata") as write, \
+                    patch.object(obs.reader, "collect") as collect:
+                self._assert_plain_unmapped(lambda: obs.tick(state["progress"]))
+            write.assert_not_called()
+            collect.assert_not_called()
+            self.assertIsNone(current.first_deletion)
+
+        def unknown_vm(s):
+            stranger = member(9, "us-central1", drain="release:42")
+            s["inst_rows"] = [self._instance_row(m) for m in (stranger, s["fresh"], self.b, self.c)]
+            s["op_rows"] = [self._delete_op(stranger, 110.0, 120.0)]
+
+        def no_previous(s):
+            s["obs"].previous = None
+
+        def gate_finished(s):
+            s["current"].finished = True
+
+        def changed_id(s):
+            s["inst_rows"][0]["id"] = "999"
+
+        def changed_zone(s):
+            s["inst_rows"][0]["zone"] = "zones/us-central1-b"
+
+        def changed_name(s):
+            s["inst_rows"][0]["name"] = "quill-enclave-mig-unit-99"
+
+        def changed_ip(s):
+            s["inst_rows"][0]["networkInterfaces"] = [{"accessConfigs": [{"natIP": "192.0.2.99"}]}]
+
+        def missing_drain(s):
+            s["inst_rows"][0].pop("metadata", None)
+
+        def changed_drain(s):
+            s["inst_rows"][0]["metadata"] = {"items": [{"key": gate.DRAIN, "value": "release:99"}]}
+
+        def duplicate_drain(s):
+            s["inst_rows"][0]["metadata"] = {"items": [{"key": gate.DRAIN, "value": "release:42"},
+                                                        {"key": gate.DRAIN, "value": "release:42"}]}
+
+        def drain_not_confirmed(s):
+            s["current"].drain_set.clear()
+
+        def other_cohort_member_drain_changed(s):
+            other = member(4, "us-central1", "old", drain="release:42")
+            s["current"].members[other.key] = other
+            s["current"].drain_set[other.key] = 63.0
+            s["obs"].previous = fleet(s["a_vm"], other, s["fresh"], self.b, self.c, targets=s["targets"])
+            cleared = replace(other, drain=None)
+            s["inst_rows"].append(self._instance_row(cleared))
+            s["mapped"].append(cleared)
+
+        def target_changed(s):
+            s["targets"]["us-central1"] = "newer"
+
+        def target_restored(s):
+            s["targets"]["us-central1"] = "old"
+
+        def no_known_keep_target_unchanged(s):
+            base_targets = {r: "old" for r in gate.REGIONS}
+            s["targets"] = base_targets
+            s["obs"].previous = fleet(s["a_vm"], self.b, self.c, targets=base_targets)
+            s["inst_rows"] = [self._instance_row(m) for m in (s["a_vm"], self.b, self.c)]
+            s["mapped"] = [self.b, self.c]
+
+        def no_known_keep_target_missing_baseline(s):
+            s["obs"].original_targets["us-central1"] = None
+
+        def unexpected_outgoing_newcomer(s):
+            extra = member(8, "us-central1", "old")
+            s["inst_rows"].append(self._instance_row(extra))
+            s["mapped"].append(extra)
+
+        def unexpected_deleting_newcomer(s):
+            extra = member(8, "us-central1", "new", action="DELETING")
+            s["inst_rows"].append(self._instance_row(extra))
+            s["mapped"].append(extra)
+
+        def name_reuse_in_without_vm(s):
+            s["without_vm"] = {"us-central1": [("us-central1-b", s["a_vm"].vm.name)]}
+
+        def name_reuse_other_zone(s):
+            reused = gate.Member(
+                release.Instance(s["a_vm"].vm.name, "192.0.2.88", "88", "us-central1-b"),
+                "us-central1", "new", "NONE", None)
+            s["inst_rows"].append(self._instance_row(reused))
+            s["mapped"].append(reused)
+
+        def prev_recreating(s):
+            s["obs"].previous = fleet(replace(s["a_vm"], action="RECREATING"), s["fresh"], self.b, self.c,
+                                      targets=s["targets"])
+
+        def superseded_owner(s):
+            s["current"].superseded["us-central1"] = 75.0
+
+        def conflicting_open_gate(s):
+            other = gate.Gate(2, ("us-central1",), "recovery:us-central1", 70.0, {s["fresh"].key: s["fresh"]})
+            other.parent = release.CENTRAL_STEP
+            s["obs"].gates.append(other)
+
+        def expired_pending_owner(s):
+            s["current"].passed = False
+            s["current"].proofs_collected = None
+            s["current"].deadline = time.monotonic() - 1
+
+        def refused_owner(s):
+            s["current"].passed = False
+            s["current"].proofs_collected = None
+            s["current"].expired_reported = True
+            s["current"].refused_at = 80.0
+
+        def void_owner(s):
+            s["current"].void = True
+
+        def passed_owner_without_proof_time(s):
+            s["current"].proofs_collected = None
+
+        def step_status_queued(s):
+            s["progress"] = job(status="queued")
+
+        def step_conclusion_skipped(s):
+            s["progress"] = job(status="completed", conclusion="skipped")
+
+        def step_start_differs_from_owner(s):
+            s["progress"] = dict(status="in_progress", steps=[
+                dict(name=release.CENTRAL_STEP, status="in_progress", started_at="1970-01-01T00:00:55Z")])
+
+        def step_start_missing(s):
+            s["progress"] = dict(status="in_progress", steps=[
+                dict(name=release.CENTRAL_STEP, status="in_progress")])
+
+        def clock_regression_before_previous(s):
+            s["time_fn"] = iter([s["obs"].previous_started - 1.0])
+
+        def clock_regression_before_proof(s):
+            s["obs"].previous_started = None
+            s["time_fn"] = iter([s["current"].proofs_collected - 1.0])
+
+        def clock_regression_before_deletion_read(s):
+            s["time_fn"] = iter([131.0, 132.0, 133.0, 132.5, 134.0])
+
+        def clock_regression_during_deletion_read(s):
+            s["time_fn"] = iter([131.0, 132.0, 133.0, 134.0, 133.5])
+
+        def primary_recovery_step_running(s):
+            s["progress"] = dict(status="in_progress", steps=[
+                dict(name=release.CENTRAL_STEP, status="completed", conclusion="failure",
+                     started_at="1970-01-01T00:00:50Z"),
+                dict(name="Wait for us-central1 MIG to be stable", status="completed", conclusion="skipped"),
+                dict(name=gate.PRIMARY_RECOVERY, status="in_progress", started_at="1970-01-01T00:01:20Z")])
+
+        def primary_recovery_step_seen_completed(s):
+            s["obs"].seen.add(gate.PRIMARY_RECOVERY)
+            s["progress"] = dict(status="in_progress", steps=[
+                dict(name=release.CENTRAL_STEP, status="in_progress", started_at="1970-01-01T00:00:50Z"),
+                dict(name=gate.PRIMARY_RECOVERY, status="completed", conclusion="success",
+                     started_at="1970-01-01T00:01:20Z")])
+
+        def preserved_drain_changed(s):
+            s["current"].drain_kept[s["a_vm"].key] = "kept by hand"
+            s["inst_rows"][0]["metadata"] = {"items": [{"key": gate.DRAIN, "value": "other"}]}
+
+        def unobserved_recovery_overlap(s):
+            s["changes"] = {r: [60, 70] if r == "us-central1" else [] for r in gate.REGIONS}
+
+        def template_history_unavailable(s):
+            s["changes"] = TimeoutError("template read timed out")
+
+        def unseen_new_action_starting(s):
+            s["progress"]["steps"].append(
+                dict(name=release.ROLLOUT_STEPS[1], status="in_progress", started_at="1970-01-01T00:01:30Z"))
+
+        def partial_second_unknown_unmapped(s):
+            stranger = member(9, "us-central1", drain="release:42")
+            s["inst_rows"].append(self._instance_row(stranger))
+            s["op_rows"].append(self._delete_op(stranger, 110.0, 120.0))
+
+        for name, mutate in (
+            ("unknown_vm", unknown_vm), ("no_previous", no_previous), ("gate_finished", gate_finished),
+            ("changed_id", changed_id), ("changed_zone", changed_zone), ("changed_name", changed_name),
+            ("changed_ip", changed_ip), ("missing_drain", missing_drain), ("changed_drain", changed_drain),
+            ("duplicate_drain", duplicate_drain), ("drain_not_confirmed", drain_not_confirmed),
+            ("other_cohort_member_drain_changed", other_cohort_member_drain_changed),
+            ("target_changed", target_changed), ("target_restored", target_restored),
+            ("no_known_keep_target_unchanged", no_known_keep_target_unchanged),
+            ("no_known_keep_target_missing_baseline", no_known_keep_target_missing_baseline),
+            ("unexpected_outgoing_newcomer", unexpected_outgoing_newcomer),
+            ("unexpected_deleting_newcomer", unexpected_deleting_newcomer),
+            ("name_reuse_in_without_vm", name_reuse_in_without_vm),
+            ("name_reuse_other_zone", name_reuse_other_zone),
+            ("prev_recreating", prev_recreating), ("superseded_owner", superseded_owner),
+            ("conflicting_open_gate", conflicting_open_gate),
+            ("expired_pending_owner", expired_pending_owner), ("refused_owner", refused_owner),
+            ("void_owner", void_owner), ("passed_owner_without_proof_time", passed_owner_without_proof_time),
+            ("step_status_queued", step_status_queued), ("step_conclusion_skipped", step_conclusion_skipped),
+            ("step_start_differs_from_owner", step_start_differs_from_owner),
+            ("step_start_missing", step_start_missing),
+            ("clock_regression_before_previous", clock_regression_before_previous),
+            ("clock_regression_before_proof", clock_regression_before_proof),
+            ("clock_regression_before_deletion_read", clock_regression_before_deletion_read),
+            ("clock_regression_during_deletion_read", clock_regression_during_deletion_read),
+            ("primary_recovery_step_running", primary_recovery_step_running),
+            ("primary_recovery_step_seen_completed", primary_recovery_step_seen_completed),
+            ("preserved_drain_changed", preserved_drain_changed),
+            ("unobserved_recovery_overlap", unobserved_recovery_overlap),
+            ("template_history_unavailable", template_history_unavailable),
+            ("unseen_new_action_starting", unseen_new_action_starting),
+            ("partial_second_unknown_unmapped", partial_second_unknown_unmapped),
+        ):
+            with self.subTest(case=name):
+                run_case(mutate)
+
+        # Strict group row/target diagnostics still surface directly before unmapped reconciliation.
+        obs, _, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(passed=True, clock_after=130.0)
+        inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+        op_rows = [self._delete_op(a_vm, 110.0, 120.0)]
+
+        def missing_template_listing(region, _):
+            group = dict(instanceTemplate=rolled[region], status={"isStable": True})
+            if region == "us-central1":
+                return group, [dict(instance=f"zones/{fresh.vm.zone}/instances/{fresh.vm.name}", currentAction="NONE")]
+            return self._group_listing([fresh, self.b, self.c], rolled)(region, _)
+
+        with patch.object(gate.time, "time", side_effect=tick_time), \
+                patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, op_rows)), \
+                patch.object(gate, "read_group", side_effect=missing_template_listing):
+            with self.assertRaisesRegex(ValueError, "missing instance template"):
+                obs.tick(job())
+
+        bad_targets = dict(rolled)
+        bad_targets["us-central1"] = ""
+        with patch.object(gate.time, "time", side_effect=tick_time), \
+                patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, op_rows)), \
+                patch.object(gate, "read_group", side_effect=self._group_listing([fresh, self.b, self.c], bad_targets)):
+            with self.assertRaisesRegex(ValueError, "ambiguous target"):
+                obs.tick(job())
+
+    def test_unmapped_reconciliation_grants_no_outside_credit_proofs_cleanup_or_new_action_use(self):
+        # Reconstructed DELETING member never receives outside holder credit.
+        reconstructed_a = gate.Member(self.a.vm, "us-central1", "", "DELETING", "release:42")
+        passed, _, holders = gate.verdict(
+            {self.b.key: self.b}, {self.a.key: reconstructed_a, self.b.key: self.b, self.c.key: self.c},
+            self.answers, {"us-east4", "us-central1"}, {self.b.key: 90})
+        self.assertFalse(passed)
+        self.assertEqual(holders[EPOCH], [self.c.key])
+
+        # Another pending open gate (properly observed via strict ticks with reflected drain)
+        # does not collect proofs or pass on a reconciled tick.
+        obs, central_gate, a_vm, fresh, rolled, tick_time, clock = self._setup_rolled_open_gate(
+            passed=True, clock_after=None)
+        both_steps = dict(status="in_progress", steps=[
+            dict(name=release.CENTRAL_STEP, status="in_progress", started_at="1970-01-01T00:00:50Z"),
+            dict(name=release.ROLLOUT_STEPS[2], status="in_progress", started_at="1970-01-01T00:00:55Z")])
+        west_drained = replace(self.c, drain="release:42")
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            with patch.object(gate, "metadata"), \
+                    patch.object(gate, "inventory", return_value=fleet(a_vm, fresh, self.b, self.c, targets=rolled)), \
+                    patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=({}, None)):
+                obs.tick(both_steps)
+            with patch.object(gate, "inventory",
+                              return_value=fleet(a_vm, fresh, self.b, west_drained, targets=rolled)), \
+                    patch.object(gate, "deletions", return_value={}), \
+                    patch.object(obs.reader, "collect", return_value=({}, None)):
+                obs.tick(both_steps)
+        west_gate = obs.gates[1]
+        self.assertIn(release.ROLLOUT_STEPS[2], obs.seen)
+        self.assertEqual(west_gate.outcome(), "pending")
+        self.assertFalse(west_gate.void)
+        clock[0] = 130.0
+        inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, west_drained)]
+        listing = self._group_listing([fresh, self.b, west_drained], rolled)
+        op = self._delete_op(a_vm, 110.0, 120.0)
+        with patch.object(gate.time, "time", side_effect=tick_time), \
+                patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [op])), \
+                patch.object(gate, "read_group", side_effect=listing), \
+                patch.object(gate, "metadata") as write, \
+                patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)) as collect:
+            obs.tick(both_steps)
+        write.assert_not_called()
+        collect.assert_not_called()
+        self.assertEqual(west_gate.outcome(), "pending")
+        self.assertFalse(west_gate.void)
+        self.assertEqual(central_gate.first_deletion, 110.0)
+
+        # Reconstructed reads never finalize a pass without a subsequent strict poll to confirm closure,
+        # perform no competing cleanup writes, and leak no reconstructed membership into later recovery.
+        obs, central_gate, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+            passed=True, clock_after=130.0)
+        inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+        listing = self._group_listing([fresh, self.b, self.c], rolled)
+        op = self._delete_op(a_vm, 110.0, 120.0)
+        ended_mid_job = dict(status="in_progress", steps=[
+            dict(name=release.CENTRAL_STEP, status="completed", conclusion="failure",
+                 started_at="1970-01-01T00:00:50Z"),
+            dict(name="Wait for us-central1 MIG to be stable", status="completed", conclusion="skipped")])
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            with patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [op])), \
+                    patch.object(gate, "read_group", side_effect=listing), \
+                    patch.object(gate, "cleanup") as clean, \
+                    patch.object(gate, "metadata") as write:
+                obs.tick(ended_mid_job)
+            clean.assert_not_called()
+            write.assert_not_called()
+            self.assertFalse(central_gate.finished)
+            self.assertFalse(self.records[-1]["action_finished"])
+            self.assertEqual(central_gate.first_deletion, 110.0)
+            # Subsequent strict poll confirms closure and starts PRIMARY_RECOVERY with only strict cohort (fresh).
+            recovery_steps = dict(status="in_progress", steps=[
+                *ended_mid_job["steps"],
+                dict(name=gate.PRIMARY_RECOVERY, status="in_progress", started_at="1970-01-01T00:02:00Z")])
+            strict_after = fleet(fresh, self.b, self.c, targets=rolled)
+            with patch.object(gate, "inventory", return_value=strict_after), \
+                    patch.object(gate, "deletions", return_value={a_vm.vm.instance_id: 110.0}), \
+                    patch.object(gate, "cleanup"), \
+                    patch.object(gate, "metadata") as write, \
+                    patch.object(obs.reader, "collect", return_value=({}, None)):
+                obs.tick(recovery_steps)
+        self.assertTrue(central_gate.finished)
+        self.assertEqual(central_gate.outcome(), "pass")
+        self.assertEqual(central_gate.survivors, [])
+        self.assertEqual(obs.gates[1].step, gate.PRIMARY_RECOVERY)
+        self.assertEqual(set(obs.gates[1].members), {fresh.key})
+        self.assertEqual([c.args for c in write.call_args_list], [(fresh, "release:42")])
+
+        # When the job completes on a reconstructed tick with no subsequent strict poll,
+        # the pass stays unfinished and final_audit voids it explicitly.
+        obs, central_gate, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+            passed=True, clock_after=130.0)
+        done = job(status="completed", conclusion="success", complete=True)
+        with patch.object(gate.time, "time", side_effect=tick_time), \
+                patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [op])), \
+                patch.object(gate, "read_group", side_effect=listing):
+            obs.tick(done)
+        self.assertFalse(central_gate.finished)
+        self.assertFalse(self.records[-1]["action_finished"])
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "possession-01.json").write_text(json.dumps(self.records[-1]))
+            self.records.clear()
+            gate.final_audit(done, directory, self.reporter)
+        self.assertEqual(self.records[0]["verdict"], "void")
+        self.assertEqual(self.records[0]["reasons"], [{"reason": "final_action_result_not_observed"}])
+
+        # Cleanup still uses strict=False inventory unchanged and refuses to clear unmapped VMs.
+        with patch.object(gate, "cloud", return_value=inst_rows), \
+                patch.object(gate, "read_group", side_effect=listing), \
+                patch.object(gate, "metadata") as write:
+            self._assert_plain_unmapped(gate.inventory)
+            gate.cleanup("release:42", self.reporter, phase="final")
+        write.assert_not_called()
+        self.assertEqual(self.records[-1]["uncleared"], [a_vm.vm.name])
+
+    def test_unresolved_unmapped_mismatch_persists_and_refuses_later_pass(self):
+        # Case 1: failed evidence read on unmapped tick cannot later keep a pass via ordinary insertion history.
+        obs, current, a_vm, fresh, rolled, tick_time, _ = self._setup_rolled_open_gate(
+            passed=True, clock_after=130.0)
+        inst_rows = [self._instance_row(m) for m in (a_vm, fresh, self.b, self.c)]
+        listing = self._group_listing([fresh, self.b, self.c], rolled)
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            with patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, TimeoutError("read timed out"))), \
+                    patch.object(gate, "read_group", side_effect=listing):
+                self._assert_plain_unmapped(lambda: obs.tick(job()))
+            self.assertEqual(current.unresolved_unmapped, {a_vm.key})
+            with patch.object(gate, "inventory", return_value=fleet(fresh, self.b, self.c, targets=rolled)), \
+                    patch.object(gate, "deletions", return_value={a_vm.vm.instance_id: 110.0}), \
+                    patch.object(gate, "metadata") as write, \
+                    patch.object(obs.reader, "collect") as collect:
+                obs.tick(job(status="completed", conclusion="success", complete=True))
+        write.assert_not_called()
+        collect.assert_not_called()
+        self.assertTrue(current.void)
+        self.assertTrue(current.finished)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        self.assertEqual(self.records[-1]["first_deletion_seen"], 110.0)
+        self.assertIn({"reason": "unmapped_gateway_unresolved"}, self.records[-1]["reasons"])
+
+        # Case 2: unresolved mismatch is not hidden on repeated unmapped ticks, voids on strict reappearance,
+        # excludes the mismatched VM from cleanup, and withholds stale outside credit from other gates.
+        obs, current, a_vm, fresh, rolled, tick_time, clock = self._setup_rolled_open_gate(
+            passed=True, clock_after=130.0)
+        pending_op = self._delete_op(a_vm, 110.0, 120.0, status="PENDING")
+        done_op = self._delete_op(a_vm, 110.0, 120.0)
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            with patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [pending_op])), \
+                    patch.object(gate, "read_group", side_effect=listing):
+                self._assert_plain_unmapped(lambda: obs.tick(job()))
+            self.assertEqual(current.unresolved_unmapped, {a_vm.key})
+            # Repeated observation cannot hide the earlier unresolved mismatch even with a terminal op.
+            with patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, [done_op])), \
+                    patch.object(gate, "read_group", side_effect=listing):
+                self._assert_plain_unmapped(lambda: obs.tick(job()))
+            self.assertEqual(current.unresolved_unmapped, {a_vm.key})
+            # Strict reappearance while CENTRAL_STEP ends and wave runs: voids central gate,
+            # excludes a_vm from action_end cleanup, and denies stale outside credit to wave gate.
+            reappeared = fleet(a_vm, fresh, replace(self.b, drain="release:42"), self.c, targets=rolled)
+            wave = release.ROLLOUT_STEPS[1]
+            wave_steps = dict(status="in_progress", steps=[
+                dict(name=release.CENTRAL_STEP, status="completed", conclusion="failure",
+                     started_at="1970-01-01T00:00:50Z"),
+                dict(name="Wait for us-central1 MIG to be stable", status="completed", conclusion="skipped"),
+                dict(name=wave, status="in_progress", started_at="1970-01-01T00:02:20Z")])
+            clock[0] = 150.0
+            with patch.object(gate, "inventory", return_value=reappeared), \
+                    patch.object(gate, "deletions", return_value={}), \
+                    patch.object(gate, "metadata"), \
+                    patch.object(gate, "cleanup") as clean, \
+                    patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+                obs.tick(wave_steps)
+        self.assertTrue(current.void)
+        self.assertTrue(current.finished)
+        self.assertIn({"reason": "unmapped_gateway_unresolved"}, current.reasons)
+        self.assertIn(a_vm.key, clean.call_args.kwargs["exclude"])
+        wave_gate = obs.gates[1]
+        self.assertFalse(wave_gate.passed)
+        self.assertEqual(wave_gate.holders[EPOCH], [self.c.key])
+
+        # Case 3: earlier observed deletion timing is preserved through unresolved mismatch and closure.
+        obs, current, a_vm, fresh, rolled, tick_time, clock = self._setup_rolled_open_gate(
+            passed=True, prev_action="DELETING", clock_after=None)
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            with patch.object(gate, "inventory", return_value=obs.previous), \
+                    patch.object(gate, "deletions", return_value={a_vm.vm.instance_id: 85.0}):
+                obs.tick(job())
+            self.assertEqual(current.first_deletion, 85.0)
+            clock[0] = 130.0
+            with patch.object(gate, "cloud", side_effect=self._cloud_with_ops(inst_rows, TimeoutError("read timed out"))), \
+                    patch.object(gate, "read_group", side_effect=listing):
+                self._assert_plain_unmapped(lambda: obs.tick(job()))
+            self.assertEqual(current.first_deletion, 85.0)
+            self.assertEqual(current.unresolved_unmapped, {a_vm.key})
+            with patch.object(gate, "inventory", return_value=fleet(fresh, self.b, self.c, targets=rolled)), \
+                    patch.object(gate, "deletions", side_effect=TimeoutError):
+                obs.tick(job(status="completed", conclusion="success", complete=True))
+        self.assertTrue(current.void)
+        self.assertTrue(current.finished)
+        self.assertEqual(self.records[-1]["verdict"], "void")
+        self.assertEqual(self.records[-1]["first_deletion_seen"], 85.0)
+        self.assertIn({"reason": "unmapped_gateway_unresolved"}, self.records[-1]["reasons"])
+
 
 class ProofTests(unittest.TestCase):
     @classmethod

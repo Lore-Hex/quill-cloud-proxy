@@ -1247,14 +1247,16 @@ Options, which combine:
   hold is not a custody-ready hold: RUNNING precedes secrets, certificates
   and serving. The fleet carries the key across the regional cohorts;
   the rollout plan gives the conditional timing and its limits. A new
-  instance serving traffic is not evidence that it has the key. Today a
-  release does not wait for custody-list admission. If the last holder
-  disappears before any surviving successor imports its epoch, and no
-  acceptable addressed answer remains for a surviving boot, later
-  admission cannot recover it. Admission just before deletion may still
-  leave too little time for list acceptance and hand-off. Required mode
-  closes the admission ordering gap; only the possession gate below
-  protects the epoch inventory against a failed hand-off during rollout.
+  instance serving traffic is not evidence that it has the key. The early
+  advisory custody wait runs after the signed transitional trust check and
+  before the reservation. Blocking admission runs after the reservation in
+  `continuity-before`. If the last holder disappears before any surviving
+  successor imports its epoch, and no acceptable addressed answer remains
+  for a surviving boot, later admission cannot recover it. Admission just
+  before deletion may still leave too little time for list acceptance and
+  hand-off. Entry and exit checks gate rollout start and trust narrowing.
+  Only the synchronous per-action interlock protects the epoch inventory
+  before each cohort replacement.
 - **The first release with custody** finds no holder: its first instances
   make the first epoch after the five-minute wait, and the regions rolled
   later take it from them.
@@ -1333,17 +1335,62 @@ Options, which combine:
   The gate does not cover a second fault: a keeper that stops by itself
   after the gate passed.
   The release keeps donor images on the custody list until the new images
-  hold every epoch, with this gate's evidence, before moving to new-only.
-  Today's finalizer waits for successful regional rollout, but has no such
-  custody evidence.
+  hold every epoch before moving to new-only. `continuity-after` enforces
+  that boundary check before trust narrowing.
+- **Entry and exit continuity checks.** Two mandatory independent jobs
+  gate rollout entry and trust narrowing. `continuity-before` runs after
+  the reservation and before rollout. It requires a strict, settled
+  all-region inventory, a fresh signed challenge response from every
+  instance, no drains, and a nonempty epoch set with at least two distinct
+  holders of each epoch. It also requires the same signed, unexpired
+  custody list on both trust hosts naming all verified donor images and
+  the incoming image. On pass it transfers a trusted baseline through
+  direct job outputs. That baseline is bound to this run, attempt, source
+  commit and incoming image. `continuity-after` runs after a successful
+  rollout and before trust narrowing. It requires every instance to be
+  settled on the exact incoming image. Every instance must prove every
+  epoch in the entry baseline plus any additional verified epochs seen
+  during exit. Both trust hosts must still serve the same signed,
+  unexpired custody list naming the committed incoming image and donor
+  images. A failed job blocks its dependent action and retains the
+  reservation for operator resolution. A missed observation cannot earn
+  permission. The early advisory wait and monitors, including the
+  possession observer, stay advisory. Individual replacement, recovery and
+  cancellation calls are not yet blocked. The per-action interlock code is
+  exercised only in offline tests with synthetic fleet operations. Entry
+  and exit checks can miss an epoch created and lost between them. The
+  strict 240-second per-action limit, single joint wave, existing gates,
+  earlier cleanup and all `held` prerequisites remain in place.
+- **Future boot rules for per-action interlock.** Automatic repairs remain
+  enabled. Enforcing the blocking per-action interlock with automatic
+  repairs enabled requires future boot rules. No new boot behavior runs
+  today. A successor will start with epoch creation and first
+  advertisement held while imports, serving, signed proof and hand-off
+  continue. Any positive clearance binds to the authenticated current
+  release generation, exact machine incarnation and boot, non-replayable
+  fresh signed evidence of required epochs, the reservation and
+  independently settled prior actions. An existing operator drain always
+  vetoes clearance. Missing or stale authority fails closed. A membership
+  change invalidates the action, keeping drains and the reservation until
+  full reconciliation. Repaired, rebooted or autoscaled members keep
+  serving, importing, proving possession and handing off while held.
+  Uncertain metadata writes to reused names cannot prove applied state
+  because clearance binds to machine incarnation and boot and uses fresh
+  signed applied state. Pre-activation migration accounts for older
+  restore images without the hold. Rollback follows the same clearance,
+  drain, reservation, compatibility floor and custody list rules. Disaster
+  cold start bootstrap, when no live holder remains, requires explicit
+  recovery authority and never clears on a timeout or missed observation.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
   can actually fetch and verify is older than three days. If the list does
   expire: clients can no longer verify a sealing key, so no new sealed
   batch can be submitted even though every holder is running; holders keep
   their keys, hand out none and make none; jobs already accepted keep
-  running. A new list ends this. Required mode will make a release wait
-  for its transitional list before replacing instances; today it does not.
+  running. A new list ends this. The early custody wait stays advisory.
+  `continuity-before` blocks rollout entry unless both trust hosts serve
+  the same signed, unexpired custody list naming all verified donor images
+  and the incoming image.
 - **Log lines**: `custody.started`, `custody.list_accepted`,
   `custody.list_refused`, `custody.request_published`,
   `custody.response_sent`, `custody.merged`, `custody.epoch_created`,

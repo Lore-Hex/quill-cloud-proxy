@@ -737,6 +737,29 @@ done < "${mig_dir}/rollout.txt"
                 step["run"] = step["run"].replace(swap[0], swap[1])
         self.assertEqual(replaced, {})
         self.assertEqual(limits, {})
+        # Rollout now also requires the mandatory pre-rollout continuity check
+        # (`continuity-before`) to succeed before draining or replacing VMs.
+        # Pin both the original fixture values and this deliberate stronger
+        # rollout dependency explicitly, then derive the two expected fields on
+        # the fixture side before full job equality.
+        old_needs = [
+            "build-and-release",
+            "grant-batch-image-access",
+            "verify-transition-trust-page",
+            "admit-cloud",
+        ]
+        old_if = (
+            "${{ needs.grant-batch-image-access.result == 'success' "
+            "&& needs.verify-transition-trust-page.result == 'success' }}"
+        )
+        new_needs = [*old_needs[:-1], "continuity-before", old_needs[-1]]
+        new_if = old_if.removesuffix(" }}") + " && needs.continuity-before.result == 'success' }}"
+        self.assertEqual(before["needs"], old_needs)
+        self.assertEqual(before["if"], old_if)
+        self.assertEqual(after["needs"], new_needs)
+        self.assertEqual(after["if"], new_if)
+        before["needs"] = new_needs
+        before["if"] = new_if
         # Every step: name, condition, limit, environment and text. Every gate
         # is a step, so every gate is what it was.
         self.assertEqual(after, before)

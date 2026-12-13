@@ -82,7 +82,13 @@ on:
       - "tools/sealing_key_check.py"
       - "tools/release_custody.py"
       - "tools/release_possession.py"
+      - "tools/release_continuity.py"
+      - "tools/deployment_interlock.py"
+      - "tools/verify-attestation.py.lock"
       - "tools/test_release_custody.py"
+      - "tools/test_release_continuity.py"
+      - "tools/test_deployment_interlock.py"
+      - "tools/test_continuity_workflow.py"
       - ".github/workflows/deploy-enclave-gcp.yml"
       - ".github/workflows/qualify-release-oci.yml"
       - "tools/build-release-oci.sh"
@@ -665,6 +671,93 @@ jobs:
           IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
         run: bash tools/reconcile-gcp-batch-image-access.sh grant "${IMAGE_DIGEST}" gs://quill-cloud-proxy-batch-artifacts
 
+  # Mandatory pre-rollout release-boundary continuity check, outside rollout's
+  # 360-minute budget. Declared before admit-cloud to preserve existing parser
+  # boundaries; runs after reservation, Batch grant and transition verification.
+  continuity-before:
+    needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, admit-cloud]
+    if: ${{ github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.build-and-release.result == 'success' && needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' && needs.admit-cloud.result == 'success' }}
+    runs-on: ubuntu-latest
+    # 9.5 min setup + 4 min runtime + 2x 3 min reservation checks + 26 min check + 1.5 min margin.
+    timeout-minutes: 47
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      baseline: ${{ steps.continuity-before.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authenticate to GCP via WIF
+        timeout-minutes: 2
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        timeout-minutes: 3
+      - name: Install cosign for pre-rollout continuity check
+        id: cosign-install
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        timeout-minutes: 1
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Prepare continuity verifier runtime
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"
+      - name: Verify shared cloud reservation before pre-rollout continuity check
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+          TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.operation }}
+          TR_DEPLOY_MUTEX_CLOUD: gcp
+        run: timeout -s 9 165s python3 tools/cloud-rollout.py assert --cloud gcp
+      - name: Verify release continuity before rollout
+        id: continuity-before
+        timeout-minutes: 26
+        env:
+          INCOMING_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          baseline_file="$(mktemp "${RUNNER_TEMP}/continuity-baseline-XXXXXX")"
+          trap 'rm -f "$baseline_file"' EXIT
+          timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" > "$baseline_file"
+          python3 - "$baseline_file" <<'PY'
+          import os, re, sys
+
+          with open(sys.argv[1], "rb") as handle:
+              raw = handle.read(16386)
+          if len(raw) > 16385:
+              raise SystemExit("continuity baseline exceeds size limit")
+          if raw.endswith(b"\n"):
+              raw = raw[:-1]
+          if not (1 <= len(raw) <= 16384 and re.fullmatch(rb"[0-9a-fA-F]+", raw)):
+              raise SystemExit("continuity baseline must be a single hex line <=16384 chars")
+          with open(os.environ["GITHUB_OUTPUT"], "ab") as output:
+              output.write(b"baseline=" + raw + b"\n")
+          PY
+      - name: Verify shared cloud reservation after pre-rollout continuity check
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+          TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.operation }}
+          TR_DEPLOY_MUTEX_CLOUD: gcp
+        run: timeout -s 9 165s python3 tools/cloud-rollout.py assert --cloud gcp
+
   admit-cloud:
     needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page]
     if: github.repository == 'Lore-Hex/quill-cloud-proxy'
@@ -772,8 +865,8 @@ jobs:
           printf '%s\n' "$fence" >> "$GITHUB_OUTPUT"
 
   rollout:
-    needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, admit-cloud]
-    if: ${{ needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' }}
+    needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, continuity-before, admit-cloud]
+    if: ${{ needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' && needs.continuity-before.result == 'success' }}
     runs-on: ubuntu-latest
     # GitHub ends a hosted job at 360 minutes; set our own limit below it.
     # Every step below has an enforced limit, and a failed step ends the job,
@@ -1399,8 +1492,8 @@ jobs:
   # Observe intermediate boundaries until completion or the reporting limit.
   # The independent final report captures the fleet after even a late recovery.
   custody-report:
-    needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, admit-cloud]
-    if: ${{ needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' }}
+    needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, continuity-before, admit-cloud]
+    if: ${{ needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' && needs.continuity-before.result == 'success' }}
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 360
@@ -1601,13 +1694,86 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Mandatory post-rollout release-boundary continuity check, outside rollout's
+  # 360-minute budget. Runs after rollout succeeds without waiting on reports.
+  continuity-after:
+    needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, admit-cloud, continuity-before, rollout]
+    if: ${{ github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.build-and-release.result == 'success' && needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' && needs.admit-cloud.result == 'success' && needs.continuity-before.result == 'success' && needs.rollout.result == 'success' }}
+    runs-on: ubuntu-latest
+    # 9.5 min setup + 4 min runtime + 2x 3 min reservation checks + 5 min check + 1.5 min margin.
+    timeout-minutes: 26
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authenticate to GCP via WIF
+        timeout-minutes: 2
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        timeout-minutes: 3
+      - name: Install cosign for post-rollout continuity check
+        id: cosign-install
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - if: steps.cosign-install.outcome == 'failure'
+        run: sleep 30
+      - if: steps.cosign-install.outcome == 'failure'
+        timeout-minutes: 1
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Prepare continuity verifier runtime
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"
+      - name: Verify shared cloud reservation before post-rollout continuity check
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+          TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.operation }}
+          TR_DEPLOY_MUTEX_CLOUD: gcp
+        run: timeout -s 9 165s python3 tools/cloud-rollout.py assert --cloud gcp
+      - name: Verify release continuity after rollout
+        timeout-minutes: 5
+        env:
+          INCOMING_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
+          BASELINE: ${{ needs.continuity-before.outputs.baseline }}
+        run: |
+          set -euo pipefail
+          if (( ${#BASELINE} < 1 || ${#BASELINE} > 16384 )) || [[ ! "$BASELINE" =~ ^[0-9a-fA-F]+$ ]]; then
+            echo "missing or invalid continuity baseline" >&2
+            exit 1
+          fi
+          printf '%s\n' "$BASELINE" | timeout -s 9 250s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity after --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"
+      - name: Verify shared cloud reservation after post-rollout continuity check
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ secrets.TRUST_PUSH_TOKEN }}
+          TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.operation }}
+          TR_DEPLOY_MUTEX_CLOUD: gcp
+        run: timeout -s 9 165s python3 tools/cloud-rollout.py assert --cloud gcp
+
   # A failed rollout may leave old and new measured workloads serving in
   # different regions, so its transition allowlist and transitional Stage D
   # document must remain published. Recovery/rollback deliberately has no
   # path to this job: it never publishes a final Stage D document. Collapse
   # to the target digest only after every regional gate succeeds.
   finalize-trust-artifacts:
-    needs: [build-and-release, rollout]
+    needs: [build-and-release, rollout, continuity-after]
+    if: ${{ needs.build-and-release.result == 'success' && needs.rollout.result == 'success' && needs.continuity-after.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       stage_d_policy_sha256: ${{ steps.finalize.outputs.policy_sha256 }}
@@ -1625,10 +1791,82 @@ jobs:
         env:
           IMAGE_REF: ${{ needs.build-and-release.outputs.image_ref }}
           IMAGE_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
+          EXPECTED_POLICY_SHA256: ${{ needs.build-and-release.outputs.stage_d_policy_sha256 }}
           TR_TRUST_PUSH_DEPLOY_KEY: ${{ secrets.TR_TRUST_PUSH_DEPLOY_KEY }}
         run: |
           set -euo pipefail
           git pull --rebase origin main
+          python3 tools/write-stage-d-policy.py --validate trust-page/gcp/stage-d-accepted.json
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+
+          source_sha = os.environ["GITHUB_SHA"]
+          run_number_raw = os.environ["GITHUB_RUN_NUMBER"]
+          image_ref = os.environ["IMAGE_REF"]
+          image_digest = os.environ["IMAGE_DIGEST"]
+          expected_policy_sha256 = os.environ["EXPECTED_POLICY_SHA256"]
+
+          if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+              raise SystemExit("invalid GITHUB_SHA")
+          if not re.fullmatch(r"[1-9][0-9]*", run_number_raw):
+              raise SystemExit("invalid GITHUB_RUN_NUMBER")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+              raise SystemExit("invalid IMAGE_DIGEST")
+          if not re.fullmatch(r"[0-9a-f]{64}", expected_policy_sha256):
+              raise SystemExit("invalid EXPECTED_POLICY_SHA256")
+
+          release_bytes = Path("trust-page/gcp-release.json").read_bytes()
+          if Path("trust-page/trust/gcp-release.json").read_bytes() != release_bytes:
+              raise SystemExit("trust-page/trust/gcp-release.json drifted from trust-page/gcp-release.json")
+          release = json.loads(release_bytes.decode("utf-8"))
+          if not isinstance(release, dict):
+              raise SystemExit("invalid gcp-release.json payload")
+          commit = release.get("commit")
+          source_commit = release.get("source_commit")
+          if (
+              not isinstance(commit, str)
+              or commit != source_commit
+              or not re.fullmatch(r"[0-9a-f]{7,40}", commit)
+              or not source_sha.startswith(commit)
+          ):
+              raise SystemExit("published transition commit does not match GITHUB_SHA")
+          if not image_ref.endswith(f":gcp-release-{commit}"):
+              raise SystemExit("IMAGE_REF tag does not match published transition commit")
+          if release.get("release_state") != "rolling":
+              raise SystemExit("published release_state is not rolling")
+          if release.get("image_reference") != image_ref:
+              raise SystemExit("published image_reference does not match IMAGE_REF")
+          if release.get("image_digest") != image_digest:
+              raise SystemExit("published image_digest does not match IMAGE_DIGEST")
+          accepted_digests = release.get("accepted_image_digests")
+          if not isinstance(accepted_digests, list) or image_digest not in accepted_digests:
+              raise SystemExit("published accepted_image_digests does not list IMAGE_DIGEST")
+          accepted_refs = release.get("accepted_image_references")
+          if not isinstance(accepted_refs, list) or image_ref not in accepted_refs:
+              raise SystemExit("published accepted_image_references does not list IMAGE_REF")
+
+          policy_bytes = Path("trust-page/gcp/stage-d-accepted.json").read_bytes()
+          if Path("trust-page/trust/gcp/stage-d-accepted.json").read_bytes() != policy_bytes:
+              raise SystemExit("trust-page/trust/gcp/stage-d-accepted.json drifted from trust-page/gcp/stage-d-accepted.json")
+          if hashlib.sha256(policy_bytes).hexdigest() != expected_policy_sha256:
+              raise SystemExit("published Stage D policy digest does not match this run")
+          policy = json.loads(policy_bytes.decode("utf-8"))
+          if not isinstance(policy, dict):
+              raise SystemExit("invalid Stage D policy payload")
+          expected_seq = 2 * int(run_number_raw)
+          if (
+              policy.get("schema") != "tr.stage-d-accepted/1"
+              or policy.get("plane") != "gcp"
+              or policy.get("kind") != "transitional"
+              or type(policy.get("sequence")) is not int
+              or policy.get("sequence") != expected_seq
+          ):
+              raise SystemExit("published Stage D policy does not match this run's transition")
+          policy_digests = policy.get("image_digests")
+          if not isinstance(policy_digests, list) or image_digest not in policy_digests:
+              raise SystemExit("published Stage D policy does not list IMAGE_DIGEST")
+          PY
           python3 tools/write-trust-artifacts.py \
             --out-dir trust-page \
             --commit "${IMAGE_REF##*gcp-release-}" \
@@ -1710,7 +1948,7 @@ jobs:
         run: tools/wait-trust-page-set.sh "${EXPECTED_DIGESTS}" "${EXPECTED_REFERENCES}"
 
   finalize-cloud:
-    needs: [admit-cloud, rollout, finalize-trust-artifacts, verify-final-trust-page]
+    needs: [admit-cloud, continuity-before, rollout, continuity-after, finalize-trust-artifacts, verify-final-trust-page]
     if: ${{ always() && github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.admit-cloud.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
