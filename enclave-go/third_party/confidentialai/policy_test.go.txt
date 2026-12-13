@@ -52,7 +52,7 @@ func TestTRPolicy(t *testing.T) {
 	}
 	check := func(v SessionVerdict, mesh, nodes, route string, at time.Time, want bool) {
 		t.Helper()
-		_, err := trSession(&v, mesh, nodes, []byte(route), at)
+		_, err := trSession(&v, mesh, nodes, []byte(route), at, at)
 		if (err == nil) != want {
 			t.Fatalf("accepted: %v, want %v", err == nil, want)
 		}
@@ -61,7 +61,26 @@ func TestTRPolicy(t *testing.T) {
 	check(v, "other", nodesHash, example, now, false)
 	check(v, meshHash, "other", example, now, false)
 	check(v, meshHash, nodesHash, example, now.Add(-time.Minute), false)
-	check(v, meshHash, nodesHash, example, now.Add(24*time.Hour), false)
+	// The manifest can be unchanged through many successful TA polls.
+	// This is a new nonce-bound attestation, not a cached session.
+	check(v, meshHash, nodesHash, example, now.Add(24*time.Hour), true)
+	fresh := now.Add(30 * time.Hour)
+	session := func(v SessionVerdict, started, at time.Time) (TRSession, error) {
+		return trSession(&v, meshHash, nodesHash, []byte(example), started, at)
+	}
+	for _, at := range []time.Time{now.Add(-time.Second), now.Add(time.Minute), now.Add(24 * time.Hour)} {
+		if _, err := session(v, now, at); err == nil {
+			t.Fatal("accepted a stale proof or time reversal")
+		}
+	}
+	if s, err := session(v, fresh, fresh.Add(30*time.Second)); err != nil || !s.Expires.Equal(fresh.Add(time.Minute)) {
+		t.Fatal("session lifetime must include time spent attesting")
+	}
+	shortLeaf := v
+	shortLeaf.LeafNotAfter = fresh.Add(5 * time.Second)
+	if s, err := session(shortLeaf, fresh, fresh); err != nil || !s.Expires.Equal(shortLeaf.LeafNotAfter) {
+		t.Fatal("session must not outlive the attested leaf")
+	}
 	for _, modify := range []func(*SessionVerdict){
 		func(v *SessionVerdict) { v.Partial = true },
 		func(v *SessionVerdict) { v.Warning = "MRTD only" },

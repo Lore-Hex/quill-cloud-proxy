@@ -26,6 +26,9 @@ func TestConfidentialRoutesProviderFamilies(t *testing.T) {
 	}
 	sort.Strings(got)
 	want := []string{"chutes", "maple", "privatemode", "tinfoil"}
+	if wantConfidentialAI {
+		want = []string{"chutes", "confidential-ai", "maple", "privatemode", "tinfoil"}
+	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("confidentialRoutes providers = %v, want %v", got, want)
 	}

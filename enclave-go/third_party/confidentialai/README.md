@@ -1,9 +1,12 @@
 # Confidential.ai gateway verification
 
 **Candidate only.** This changes managed chat transport on direct-network
-multi-provider images. It does not add a permission in confidential_routes.go,
-promote the catalog, or qualify AWS Nitro. No user request can configure a
-trust anchor, target or verifier. Not eligible for the Trusted tier or BYOK.
+multi-provider images. Only the GCP multi-provider build admits the exact
+managed text route for Confidential dispatch. The catalog is separate:
+keep it at ZDR until serving verification, then restrict this route to
+verified GCP gateways. Neither Azure nor AWS Nitro admits it as Confidential.
+No user request can configure a trust anchor, target or verifier.
+Not eligible for the Trusted tier or BYOK.
 
 ## Review inputs
 
@@ -25,12 +28,18 @@ trust anchor, target or verifier. Not eligible for the Trusted tier or BYOK.
   (including the launch-file digest), mesh CA, workload, measured policy
   sequence, current policy and routing table. Hash the exact decoded bytes,
   not reformatted JSON. The only routine renewal accepted without review is
-  a fresh revision with the same raw hosts object, schema and 24-hour TTL.
+  a fresh revision with the same raw hosts object, schema and 24-hour poll limit.
   A process retains the last accepted route revision across refusal; a fresh
   process starts at the compiled floor. The exact attested manifest digest
   and allowlist digest accompany every request.
+- In the [reviewed C8s router](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2/internal/routing/state.go#L104),
+  `notBefore` gates activation. `maxAgeSeconds` runs from the last successful
+  Trust Authority poll, which may return an unchanged manifest. The
+  [handshake gate](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2/internal/cmds/taattest/server.go#L722)
+  refuses stale routing state. Reading the public manifest alone cannot renew
+  a verdict. A fresh nonce-bound attest-lb proof must bind the approved digest.
 - The gateway caches successful bindings for at most one minute from the
-  start of verification, bounded by route and certificate expiry. A failed
+  start of verification, bounded by certificate expiry. A failed
   handshake or 503 invalidates the verdict. Recheck both the original send
   permission and proof after TLS, before writing credentials or a body.
   No request is replayed. Only the exact serving leaf DER over WebPKI TLS 1.3
@@ -55,7 +64,7 @@ trust anchor, target or verifier. Not eligible for the Trusted tier or BYOK.
    and bounded JSON and streaming responses on every targeted fleet. Nitro
    needs a separately reviewed egress path; keep it excluded. Do not grant
    Confidential dispatch globally before all serving paths are covered.
-4. After guarded release and fleet qualification, review the gateway's
+4. After guarded release and fleet qualification, verify the gateway's
    managed-route admission and control-plane eligibility together. Verify
    provider-pinned Credits requests with no fallback, usage, model and actual
    region through production; check wrong pins, BYOK and images fail closed.

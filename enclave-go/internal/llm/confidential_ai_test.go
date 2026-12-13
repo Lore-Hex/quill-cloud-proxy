@@ -200,11 +200,12 @@ func TestConfAITLSDispatch(t *testing.T) {
 					t.Error("unexpected request metadata")
 				}
 				var body struct {
-					Model  string
-					Stream bool
+					Model     string
+					Stream    bool
+					MaxTokens int `json:"max_tokens"`
 				}
-				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != confAINative || !body.Stream {
-					t.Error("wrong model or stream mode")
+				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != confAINative || !body.Stream || body.MaxTokens != 97 {
+					t.Error("wrong model, stream mode or explicit token cap")
 				}
 				if tc.status != 200 {
 					w.Header().Set("Location", "https://api.confidential.ai/v1/chat/completions")
@@ -243,7 +244,10 @@ data: [DONE]
 				return (&net.Dialer{}).DialContext(ctx, network, s.Listener.Addr().String())
 			}
 			req := &qtypes.OpenAIChatRequest{Model: confAIModel}
-			body := &qtypes.AnthropicMessagesRequest{Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "hi"}}}
+			body := &qtypes.AnthropicMessagesRequest{
+				Messages:  []qtypes.AnthropicMessage{{Role: "user", Content: "hi"}},
+				MaxTokens: 97, MaxTokensExplicit: true,
+			}
 			var out bytes.Buffer
 			ctx := t.Context()
 			var connected atomic.Bool

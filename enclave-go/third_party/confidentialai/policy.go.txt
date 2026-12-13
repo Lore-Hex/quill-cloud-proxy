@@ -46,6 +46,7 @@ func trHash(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
 // One fresh attester per process, never shared with another request.
 func (e *EndpointAttester) TRProof(ctx context.Context) (TRSession, error) {
+	started := time.Now()
 	v, err := e.Attest(ctx)
 	if err != nil {
 		return TRSession{}, err
@@ -57,10 +58,10 @@ func (e *EndpointAttester) TRProof(ctx context.Context) (TRSession, error) {
 	if s.ca == nil || state.Routes == nil {
 		return TRSession{}, errTRPolicy
 	}
-	return trSession(v, trHash(s.ca.Raw), trHash([]byte(state.Nodes)), state.Routes.Manifest, time.Now())
+	return trSession(v, trHash(s.ca.Raw), trHash([]byte(state.Nodes)), state.Routes.Manifest, started, time.Now())
 }
 
-func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, now time.Time) (TRSession, error) {
+func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, started, now time.Time) (TRSession, error) {
 	if v == nil || v.Partial || len(v.NotProven) != 0 || v.Warning != "" ||
 		v.TrustMode != TrustSpecificCluster || v.TDXTCBStatus != "UpToDate" ||
 		v.WorkloadName != "c8s-router-db52780d94b5" || v.Stamp == nil ||
@@ -71,7 +72,7 @@ func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, now time.
 		trHash(manifest) != v.RouteDigest {
 		return TRSession{}, errTRPolicy
 	}
-	// Daily timestamp/revision renewals may not change any routing data.
+	// A later revision may not change any routing data.
 	var route struct {
 		Schema        string
 		Revision      uint64
@@ -87,11 +88,14 @@ func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, now time.
 		trHash(route.Hosts) != "1e087f6004cba5f0c4912cb04f0d79cf7d4785d80dbd98ed051d22daae362490" {
 		return TRSession{}, errTRPolicy
 	}
-	expires := route.NotBefore.Add(24 * time.Hour)
+	// C8s checks maxAgeSeconds since the router's last successful TA poll,
+	// not since notBefore. Its measured routesAdmit refuses stale sessions.
+	// Only the fresh nonce-bound attest-lb result can renew our short lease.
+	expires := started.Add(time.Minute)
 	if v.LeafNotAfter.Before(expires) {
 		expires = v.LeafNotAfter
 	}
-	if !now.Before(expires) {
+	if started.IsZero() || now.Before(started) || !now.Before(expires) {
 		return TRSession{}, errTRPolicy
 	}
 	return TRSession{Leaf: hex.EncodeToString(v.LeafSHA256[:]), Route: v.RouteDigest,
