@@ -50,6 +50,7 @@ on:
       - "tools/write-stage-d-policy.py"
       - "tools/wait-stage-d-policy.sh"
       - "tools/tests/test-stage-d-gates.sh"
+      - "tools/test_stage_d_publication.py"
       - "tools/tests/test-enclave-rollout-drains.sh"
       - "tools/testdata/stage-d-evidence-lookup.json"
       - "tools/wait-region-synthetic-up.sh"
