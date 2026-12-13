@@ -1,4 +1,4 @@
-//go:build llm_multi && !cloud_aws
+//go:build llm_multi
 
 package llm
 

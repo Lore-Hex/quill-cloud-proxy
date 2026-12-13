@@ -177,7 +177,7 @@ func TestMultiClientDispatchesPrepaidOpenAICompatibleProviders(t *testing.T) {
 					UsageType:     "Credits",
 				},
 			)
-			if tt.provider == "confidential-ai" && confAIDirect {
+			if tt.provider == "confidential-ai" {
 				// Neither the retired model nor this ordinary HTTP fixture is
 				// eligible. The current model has its own TLS dispatch test.
 				if err != errConfAI || captured != nil || out.Len() != 0 {

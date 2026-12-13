@@ -1,4 +1,4 @@
-//go:build !cloud_gcp || !llm_multi || cloud_aws || cloud_azure
+//go:build !llm_multi || (!cloud_gcp && !cloud_aws && !cloud_azure)
 
 package trustedrouter
 

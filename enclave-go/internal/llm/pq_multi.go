@@ -39,7 +39,7 @@ func strictPool(endpoint string) *http.Client {
 	if c, ok := pqPools.Load(host); ok {
 		return c.(*http.Client)
 	}
-	c, _ := pqPools.LoadOrStore(host, newPQHTTPClient(host, nil, pqProviderDial))
+	c, _ := pqPools.LoadOrStore(host, newPQHTTPClient(host, nil, providerTLSDial))
 	return c.(*http.Client)
 }
 
@@ -94,7 +94,7 @@ func (m *multiClient) strictPQAdapter(path, provider string) Client {
 	if chat {
 		src = m.standardChatAdapter(provider)
 	}
-	if confAIDirect && provider == "confidential-ai" {
+	if provider == "confidential-ai" {
 		// Restrict the actual attested handshake, not the ordinary PQ pool.
 		src := m.direct[provider]
 		if !chat || src == nil || src.httpc == nil || src.httpcGetter != nil ||

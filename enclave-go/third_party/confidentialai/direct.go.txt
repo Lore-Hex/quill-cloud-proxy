@@ -1,0 +1,6 @@
+package main
+
+import "net/http"
+
+// Confidential Space and Azure have direct TLS egress.
+func configureNetwork(_ *http.Client) {}

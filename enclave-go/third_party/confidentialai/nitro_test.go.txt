@@ -1,0 +1,40 @@
+package main
+
+import (
+	"net/http"
+	"testing"
+)
+
+func TestTRNitroDestinations(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		intel  bool
+		port   uint32
+	}{
+		{"api.confidential.ai:443", false, 8085},
+		{"api.trustedservices.intel.com:443", true, 8051},
+		{"certificates.trustedservices.intel.com:443", true, 8102},
+	} {
+		if p, ok := tunnelPort(tc.target, tc.intel); !ok || p != tc.port {
+			t.Fatalf("unexpected tunnel for %s", tc.target)
+		}
+		if _, ok := tunnelPort(tc.target, !tc.intel); ok {
+			t.Fatal("interchanged collateral and attestation tunnels")
+		}
+	}
+	old := http.DefaultClient
+	t.Cleanup(func() { http.DefaultClient = old })
+	client := &http.Client{Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	configureNetwork(client)
+	for _, c := range []*http.Client{client, http.DefaultClient} {
+		tr := c.Transport.(*http.Transport)
+		if tr.Proxy != nil || tr.DialContext == nil || c.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+			t.Fatal("expected fixed network without proxies or redirects")
+		}
+		for _, target := range []string{"api.confidential.ai:80", "api.confidential.ai.example:443", "127.0.0.1:443", "other:443"} {
+			if _, err := tr.DialContext(t.Context(), "tcp", target); err == nil {
+				t.Fatal("unexpected dial")
+			}
+		}
+	}
+}

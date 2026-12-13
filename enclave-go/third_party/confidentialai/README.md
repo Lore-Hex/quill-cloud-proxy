@@ -1,10 +1,8 @@
 # Confidential.ai gateway verification
 
-**Candidate only.** This changes managed chat transport on direct-network
-multi-provider images. Only the GCP multi-provider build admits the exact
-managed text route for Confidential dispatch. The catalog is separate:
-keep it at ZDR until serving verification, then restrict this route to
-verified GCP gateways. Neither Azure nor AWS Nitro admits it as Confidential.
+The GCP, Azure and AWS multi-provider builds admit one exact managed text
+route for Confidential dispatch. The catalog is separate: keep it at ZDR
+until serving verification, then restrict the route to qualified fleets.
 No user request can configure a trust anchor, target or verifier.
 Not eligible for the Trusted tier or BYOK.
 
@@ -61,9 +59,12 @@ Not eligible for the Trusted tier or BYOK.
    DeepSeek V4.1 Flash 1017 is in scope. Confirm no other model depends on
    the direct Confidential.ai client. Keep the catalog at ZDR during rollout.
 3. Verify the packaged helper, user isolation, connectivity, live attestation
-   and bounded JSON and streaming responses on every targeted fleet. Nitro
-   needs a separately reviewed egress path; keep it excluded. Do not grant
-   Confidential dispatch globally before all serving paths are covered.
+   and bounded JSON and streaming responses on every targeted fleet. In Nitro,
+   both the verifier and inference client originate TLS in the enclave via
+   the existing parent vsock tunnels. The verifier may fetch Intel collateral
+   only through ports 8051 and 8102; the provider tunnel is 8085. No prompt
+   or API key enters the verifier. GCP and Azure connect directly.
+   Do not grant Confidential dispatch globally before all serving paths are covered.
 4. After guarded release and fleet qualification, verify the gateway's
    managed-route admission and control-plane eligibility together. Verify
    provider-pinned Credits requests with no fallback, usage, model and actual
@@ -73,6 +74,7 @@ Not eligible for the Trusted tier or BYOK.
 
 Build the helper with `bash third_party/confidentialai/build.sh ARCHIVE ABSOLUTE_OUTPUT`
 from enclave-go, using the pinned source tarball in Dockerfile.enclave.gcp.multi.
+Append `nitro` to build for the AWS parent tunnels instead of direct TCP.
 Policy tests run against the upstream verifier types. The adjacent .ta.json
 is required and checked by hash. The stock gateway test suite is offline.
 Set TR_TEST_CONFAI_VERIFIER to the absolute path to the local reviewed binary

@@ -86,7 +86,7 @@ const (
 
 func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy) error {
 	strict := policy != standardChatStream
-	attestedConfAI := confAIDirect && provider == "confidential-ai"
+	attestedConfAI := provider == "confidential-ai"
 	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)

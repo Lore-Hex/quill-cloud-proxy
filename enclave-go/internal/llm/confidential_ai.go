@@ -241,7 +241,7 @@ func newConfAIClient() *http.Client {
 	return &http.Client{
 		Timeout:       defaultStreamingHTTPTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &confAITransport{cache: &confAISessions, dial: providerDialContext,
+		Transport: &confAITransport{cache: &confAISessions, dial: providerTLSDial,
 			roots: &tls.Config{MinVersion: tls.VersionTLS13, ServerName: confAIHost, NextProtos: []string{"http/1.1"}}},
 	}
 }

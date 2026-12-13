@@ -73,6 +73,9 @@ jobs:
       - name: Check Azure verifier build
         working-directory: enclave-go
         run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave.azure.multi .
+      - name: Check Nitro verifier build and tunnel policy
+        working-directory: enclave-go
+        run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave .
 
   privatemode-client:
     runs-on: ubuntu-latest

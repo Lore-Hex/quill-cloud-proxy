@@ -44,6 +44,7 @@ func main() {
 			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS13},
 		},
 	}
+	configureNetwork(client)
 	attester, err := verifier.NewEndpointAttester("https://api.confidential.ai", client, config.Remote{
 		Mode: config.AttestEndpoint, TAImages: path, OperatorKeys: []string{operator},
 		TDXTCBStatus: []string{"UpToDate"}, WorkloadName: "c8s-router-db52780d94b5",

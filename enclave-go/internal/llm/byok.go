@@ -346,7 +346,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if normalizeDirectProvider(provider) == "maple" {
 		return fmt.Errorf("llm/maple: ordinary HTTP transport is forbidden")
 	}
-	if confAIDirect && normalizeDirectProvider(provider) == "confidential-ai" {
+	if normalizeDirectProvider(provider) == "confidential-ai" {
 		if httpc == nil || baseURL != confAIBase || upstreamModel != confAINative || options.wireModel != "" {
 			return errConfAI
 		}
@@ -451,7 +451,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		return translateOpenAICompletionToAnthropic(resp.Body, out, normalizeDirectProvider(provider))
 	}
 	policy := standardChatStream
-	if req.Model == "deepseek/deepseek-v4.1-flash-1017" || (confAIDirect && provider == "confidential-ai") {
+	if req.Model == "deepseek/deepseek-v4.1-flash-1017" || provider == "confidential-ai" {
 		policy = strictChatStream
 	}
 	return translateChatStream(resp.Body, out, normalizeDirectProvider(provider), policy)

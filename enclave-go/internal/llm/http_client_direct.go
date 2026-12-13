@@ -11,10 +11,8 @@ package llm
 
 import "net/http"
 
-const confAIDirect = true
-
 func defaultHTTPClient() *http.Client {
 	return pooledHTTPClient(defaultStreamingHTTPTimeout)
 }
 
-var pqProviderDial = providerDialContext
+var providerTLSDial = providerDialContext

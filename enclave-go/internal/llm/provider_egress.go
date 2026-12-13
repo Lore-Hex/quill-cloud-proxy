@@ -18,7 +18,7 @@ var providerEgressHosts = func() map[string]struct{} {
 	hosts := map[string]struct{}{}
 	for _, spec := range compiledEgressSpecs() {
 		// These require their dedicated encrypted transports, not ordinary HTTPS.
-		if spec.Provider == "privatemode" || spec.Provider == "maple" || (confAIDirect && spec.Provider == "confidential-ai") {
+		if spec.Provider == "privatemode" || spec.Provider == "maple" || (spec.Provider == "confidential-ai") {
 			continue
 		}
 		u, err := url.Parse(spec.BaseURL)

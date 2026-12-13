@@ -34,7 +34,7 @@ func newOpenAICompatible(provider string, apiKey string) *openAICompatibleClient
 func newOpenAICompatibleAt(provider string, baseURL string, apiKey string) *openAICompatibleClient {
 	provider = normalizeDirectProvider(provider)
 	httpc := defaultHTTPClient()
-	if confAIDirect && provider == "confidential-ai" {
+	if provider == "confidential-ai" {
 		httpc = newConfAIClient()
 	}
 	if provider == "hixtube" {
@@ -118,7 +118,7 @@ func (c *openAICompatibleClient) InvokeStreaming(
 		return c.invokeScaleDown(ctx, req, out, firstOptions(options))
 	}
 	option := firstOptions(options)
-	if confAIDirect && c.provider == "confidential-ai" {
+	if c.provider == "confidential-ai" {
 		if req == nil || c.baseURL != confAIBase || !confAIRoute(option, body) {
 			return errConfAI
 		}
