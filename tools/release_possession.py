@@ -450,8 +450,9 @@ class Gate:
     # Fixed public diagnostics supplement the original gate reasons.
     drain_failures: dict = field(default_factory=dict)
     # Private, bounded by the cohort. A successful read before a member
-    # disappeared may have no timing evidence for that member.
+    # disappeared or finished deleting may have no timing evidence for it.
     absent: set[str] = field(default_factory=set)
+    deleting: set[str] = field(default_factory=set)
     deletion_times: dict[str, float] = field(default_factory=dict)
 
     def outcome(self):
@@ -522,13 +523,13 @@ def late(gate):
 
 
 def covered(gate):
-    """Require a post-verdict read and a deletion time for every observed gap."""
+    """Require a post-verdict read and a deletion time for every observed gap or deletion."""
     at = gate.proofs_collected if gate.passed else gate.refused_at
     return (at is not None and gate.history_read is not None and gate.history_read > at
-            and gate.absent <= gate.deletion_times.keys())
+            and (gate.absent | gate.deleting) <= gate.deletion_times.keys())
 
 
-def observe_deletions(gate, deleted, read_at):
+def observe_deletions(gate, deleted, read_at, *, closing=False):
     """Apply a successful deletion-history read that began at `read_at`."""
     gate.history_read = read_at
     since = {k: deleted[m.vm.instance_id] for k, m in gate.members.items()
@@ -538,7 +539,7 @@ def observe_deletions(gate, deleted, read_at):
             gate.deletion_times[key] = min(gate.deletion_times.get(key, at), at)
         gate.first_deletion = min(gate.deletion_times.values())
         gate.deletion_observed_at = gate.deletion_observed_at or time.time()
-    if not gate.absent <= since.keys():
+    if not gate.absent <= since.keys() or (closing and not gate.deleting <= gate.deletion_times.keys()):
         void(gate, "deletion_time_unavailable")
 
 
@@ -806,6 +807,7 @@ class Observer:
             # A failed read voids nothing by itself; the end of the action
             # below decides whether the history after the verdict was read.
             gate.absent.update(gate.members.keys() - fleet.members.keys())
+            gate.deleting.update(k for k in gate.members if k in fleet.members and fleet.members[k].action == "DELETING")
             if deleted is not None and gate.members:
                 observe_deletions(gate, deleted, read_at)
             expired = time.monotonic() >= gate.deadline and not gate.expired_reported
@@ -856,13 +858,13 @@ class Observer:
                     void(gate, "action_ended_before_verdict")
                 # A verdict stands only once a read made after it has found
                 # no cohort deletion before it. An earlier read also has to
-                # account for each missing member. When evidence is still
-                # missing, the one fresh read shared by closing gates decides.
+                # account for each missing or deleting member. When evidence is
+                # still missing, the one fresh read shared by closing gates decides.
                 if not gate.void and gate.members and not covered(gate):
                     if not fresh:
                         fresh.append(read_deletions())
                     if fresh[0][1] is not None:
-                        observe_deletions(gate, fresh[0][1], fresh[0][0])
+                        observe_deletions(gate, fresh[0][1], fresh[0][0], closing=True)
                         if late(gate):
                             void(gate, "gate_late")
                     if not gate.void and not covered(gate):

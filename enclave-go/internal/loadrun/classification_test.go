@@ -474,3 +474,99 @@ func TestClassificationConcurrent(t *testing.T) {
 	denied(t, <-done)
 	denied(t, <-done)
 }
+
+func TestClassificationTTLAndWorkDeadlineBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		expiry, work   int64
+		advance, calls int
+		want           bool
+	}{
+		{"ttl-before-now", 9, 40, 0, 0, false},
+		{"ttl-at-now", 10, 40, 0, 0, false},
+		{"ttl-after-now", 11, 40, 0, 1, true},
+		{"interval-before-max", 39, 50, 0, 1, true},
+		{"interval-at-max", 40, 50, 0, 1, true},
+		{"interval-after-max", 41, 50, 0, 0, false},
+		{"completion-before-ttl", 15, 40, 4, 1, true},
+		{"completion-at-ttl", 15, 40, 5, 1, false},
+		{"completion-after-ttl", 15, 40, 6, 1, false},
+		{"work-before-ttl", 15, 14, 0, 1, false},
+		{"work-at-ttl", 15, 15, 0, 1, true},
+		{"work-after-ttl", 15, 16, 0, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newClassificationFixture(t)
+			f.boot.ValidUntil = 60
+			f.issuer.ValidFrom, f.issuer.ValidUntil = 5, 60
+			f.edit = func(body string) string {
+				return strings.Replace(body, `"work_deadline":40`, fmt.Sprintf(`"work_deadline":%d`, tc.work), 1)
+			}
+			if tc.advance > 0 {
+				f.after = func(*ClassificationReply) error {
+					d := time.Duration(tc.advance) * time.Second
+					f.now.wall, f.now.elapsed = f.now.wall.Add(d), f.now.elapsed+d
+					return nil
+				}
+			}
+			result, err := f.classifier(t).Create(t.Context(), classificationOwner, tc.expiry)
+			if tc.want {
+				if run, ok := result.Restricted(); err != nil || !ok || run.WorkDeadline != tc.work {
+					t.Fatalf("expected classification, got err=%v ok=%v deadline=%d", err, ok, run.WorkDeadline)
+				}
+			} else {
+				refusedClassification(t, result, err)
+			}
+			if f.calls != tc.calls {
+				t.Fatalf("got %d exchanges, want %d", f.calls, tc.calls)
+			}
+		})
+	}
+}
+
+func TestClassificationResumeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		at, expiry, replyWork int64
+		calls                 int
+		want                  bool
+	}{
+		{"before-work-deadline", 19, 20, 20, 2, true},
+		{"before-work-extended", 19, 20, 21, 2, false},
+		{"before-work-ttl-past-work", 19, 21, 20, 2, false},
+		{"at-work-deadline", 20, 20, 20, 1, false},
+		{"at-work-late-ttl", 20, 21, 20, 2, false},
+		{"at-work-extended", 20, 21, 21, 2, false},
+		{"after-work-deadline", 21, 22, 20, 2, false},
+		{"after-work-extended", 21, 22, 22, 2, false},
+		{"longer-interval-on-resume", 11, 42, 20, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newClassificationFixture(t)
+			f.boot.ValidUntil = 80
+			f.issuer.ValidFrom, f.issuer.ValidUntil = 5, 80
+			workDeadline := int64(20)
+			f.edit = func(body string) string {
+				return strings.Replace(body, `"work_deadline":40`, fmt.Sprintf(`"work_deadline":%d`, workDeadline), 1)
+			}
+			c := f.classifier(t)
+			previous, err := c.Create(t.Context(), classificationOwner, 15)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.now.wall, f.now.elapsed = time.Unix(tc.at, 0).UTC(), time.Duration(tc.at-10)*time.Second
+			workDeadline = tc.replyWork
+			result, err := c.Resume(t.Context(), classificationOwner, tc.expiry, previous)
+			if tc.want {
+				if run, ok := result.Restricted(); err != nil || !ok || run.WorkDeadline != 20 {
+					t.Fatalf("expected resume, got err=%v ok=%v deadline=%d", err, ok, run.WorkDeadline)
+				}
+			} else {
+				refusedClassification(t, result, err)
+			}
+			if f.calls != tc.calls {
+				t.Fatalf("got %d exchanges, want %d", f.calls, tc.calls)
+			}
+		})
+	}
+}

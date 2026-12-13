@@ -442,3 +442,78 @@ func TestOutOfOrderPermission(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkDeadlineBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		delta              time.Duration
+		addPermit, addWork int64
+		want               bool
+	}{
+		{"before-work-deadline", 59 * time.Second, 0, 0, true},
+		{"at-work-deadline", 60 * time.Second, 0, 0, false},
+		{"after-work-deadline", 61 * time.Second, 0, 0, false},
+		{"extend-permission-past-work", 59 * time.Second, 1, 0, false},
+		{"extend-work-deadline", 59 * time.Second, 1, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := example("managed")
+			f.permit.ValidUntil = f.permit.Run.WorkDeadline
+			boot, binding := f.bind(t)
+			f.now.wall, f.now.elapsed = f.now.wall.Add(tc.delta), tc.delta
+			f.permit.Sequence++
+			f.permit.ValidUntil += tc.addPermit
+			f.permit.Run.WorkDeadline += tc.addWork
+			if tc.want {
+				_, bindErr := boot.Bind(f.item.Batch)
+				_, openErr := f.open()
+				if bindErr != nil || openErr != nil || binding.Check(f.item) != nil || boot.Renew() != nil {
+					t.Fatal("work refused before deadline")
+				}
+				return
+			}
+			denied(t, boot.Renew())
+			_, err := boot.Bind(f.item.Batch)
+			denied(t, err)
+			denied(t, binding.Check(f.item))
+			if tc.addWork == 0 {
+				_, err = f.open()
+				denied(t, err)
+			}
+		})
+	}
+}
+
+func TestPermissionTTLBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delta time.Duration
+		want  bool
+	}{
+		{"before-ttl", 19 * time.Second, true},
+		{"at-ttl", 20 * time.Second, false},
+		{"after-ttl", 21 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := example("pool")
+			boot, binding := f.bind(t)
+			f.now.wall, f.now.elapsed = f.now.wall.Add(tc.delta), tc.delta
+			f.permit.Sequence++
+			f.permit.ValidUntil = f.permit.Run.WorkDeadline
+			if !tc.want {
+				denied(t, boot.Renew())
+				denied(t, binding.Check(f.item))
+				return
+			}
+			if err := binding.Check(f.item); err != nil || boot.Renew() != nil {
+				t.Fatal("permission refused before TTL")
+			}
+			f.now.wall, f.now.elapsed = f.now.wall.Add(40*time.Second), f.now.elapsed+40*time.Second
+			if err := binding.Check(f.item); err != nil {
+				t.Fatal(err)
+			}
+			f.now.wall, f.now.elapsed = f.now.wall.Add(time.Second), f.now.elapsed+time.Second
+			denied(t, binding.Check(f.item))
+		})
+	}
+}

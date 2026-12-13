@@ -1620,6 +1620,176 @@ class GateTests(unittest.TestCase):
             # A change before the recovery step began is still an unobserved recovery.
             self.assertEqual([r["action"] for r in self.records], missed)
 
+    def _deleting_running_inventory(self, *, present=True, action="DELETING", status="RUNNING", version=None):
+        vms = [self.a, self.b, self.c] if present else [self.b, self.c]
+        rows = [dict(name=m.vm.name, id=m.vm.instance_id, zone="zones/" + m.vm.zone,
+                     metadata={"items": [{"key": gate.DRAIN, "value": m.drain}]} if m.drain is not None else {})
+                for m in vms]
+        group = dict(instanceTemplate="old", status={"isStable": True})
+
+        def listing(region, _):
+            entries = []
+            for m in vms:
+                if m.region != region:
+                    continue
+                if m.key == self.a.key:
+                    entry = dict(instance=f"zones/{m.vm.zone}/instances/{m.vm.name}",
+                                 currentAction=action, instanceStatus=status)
+                    if version is not None:
+                        entry["version"] = version
+                    elif action != "DELETING":
+                        entry["version"] = {"instanceTemplate": m.template}
+                    entries.append(entry)
+                else:
+                    entries.append(dict(instance=f"zones/{m.vm.zone}/instances/{m.vm.name}",
+                                        currentAction="NONE", instanceStatus="RUNNING",
+                                        version={"instanceTemplate": m.template}))
+            return group, entries
+
+        return rows, listing
+
+    def _run_deleting_closure(self, *, earlier_proof, deleting_rows, close_rows, mid_del, close_del):
+        clock = [60.0]
+
+        def tick_time():
+            clock[0] += 1.0
+            return clock[0]
+
+        obs = self.observer()
+        self.records.clear()
+        done = job(status="completed", conclusion="success", complete=True)
+        with patch.object(gate.time, "time", side_effect=tick_time):
+            with patch.object(gate, "metadata"):
+                obs.start(release.CENTRAL_STEP, ("us-central1",), self.fleet, 50)
+            current = obs.gates[0]
+            if earlier_proof:
+                with patch.object(gate, "inventory", return_value=self.fleet), \
+                        patch.object(gate, "deletions", return_value={}), \
+                        patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+                    obs.tick(job())
+                passed_at = current.proofs_collected
+                self.assertTrue(current.passed)
+                with patch.object(gate, "cloud", return_value=deleting_rows[0]), \
+                        patch.object(gate, "read_group", side_effect=deleting_rows[1]), \
+                        patch.object(gate, "deletions", side_effect=[mid_del]), \
+                        patch.object(obs.reader, "collect") as collect:
+                    obs.tick(job())
+                collect.assert_not_called()
+            else:
+                self.assertEqual(current.outcome(), "pending")
+                with patch.object(gate, "cloud", return_value=deleting_rows[0]), \
+                        patch.object(gate, "read_group", side_effect=deleting_rows[1]), \
+                        patch.object(gate, "deletions", side_effect=[mid_del]), \
+                        patch.object(obs.reader, "collect", return_value=(self.answers, "ab" * 32)):
+                    obs.tick(job())
+                passed_at = current.proofs_collected
+            self.assertTrue(current.passed)
+            self.assertFalse(current.void)
+            self.assertFalse(current.finished)
+            self.assertEqual(self.records[-1]["verdict"], "pass")
+            self.assertFalse(self.records[-1]["action_finished"])
+            closing_calls = close_del(passed_at)
+            with patch.object(gate, "cloud", return_value=close_rows[0]), \
+                    patch.object(gate, "read_group", side_effect=close_rows[1]), \
+                    patch.object(gate, "deletions", side_effect=closing_calls) as read:
+                obs.tick(done)
+        self.assertEqual(read.call_count, len(closing_calls))
+        self.assertEqual(obs.status(), 0)
+        return current, self.records[-1], passed_at
+
+    def test_versionless_deleting_running_pending_cohort_and_closure_evidence(self):
+        rows, listing = self._deleting_running_inventory(present=True)
+        with patch.object(gate, "cloud", return_value=rows), patch.object(gate, "read_group", side_effect=listing):
+            parsed = gate.inventory()
+        deleting_a = parsed.members[self.a.key]
+        self.assertEqual((deleting_a.template, deleting_a.action, deleting_a.drain), ("", "DELETING", self.a.drain))
+        self.assertFalse(parsed.stable[self.a.region])
+        for pending_label, pending_del in (("lag", {}), ("fail", TimeoutError())):
+            for name, present, closing_del, expected_reason in (
+                    ("late_before_pass_still_deleting", True, lambda t: [{self.a.vm.instance_id: t - 1}], "gate_late"),
+                    ("late_equal_pass_absent", False, lambda t: [{self.a.vm.instance_id: t}], "gate_late"),
+                    ("late_via_closing_retry", False, lambda t: [TimeoutError(), {self.a.vm.instance_id: t}], "gate_late"),
+                    ("missing_history_fails_deleting", True, lambda _: [TimeoutError(), TimeoutError()], "deletion_history_unavailable"),
+                    ("missing_history_fails_absent", False, lambda _: [TimeoutError(), TimeoutError()], "deletion_history_unavailable"),
+                    ("missing_time_lags_absent", False, lambda _: [{}], "deletion_time_unavailable"),
+                    ("missing_time_still_deleting", True, lambda _: [{}, {}], "deletion_time_unavailable")):
+                with self.subTest(pending=pending_label, case=name):
+                    current, record, passed_at = self._run_deleting_closure(
+                        earlier_proof=False, deleting_rows=(rows, listing),
+                        close_rows=self._deleting_running_inventory(present=present),
+                        mid_del=pending_del, close_del=closing_del)
+                    self.assertTrue(current.finished)
+                    self.assertTrue(current.void)
+                    self.assertEqual(record["verdict"], "void")
+                    self.assertIn({"reason": expected_reason}, record["reasons"])
+                    if expected_reason == "gate_late":
+                        self.assertLessEqual(record["first_deletion_seen"], passed_at)
+
+    def test_versionless_deleting_running_preserves_valid_earlier_proof(self):
+        deleting = self._deleting_running_inventory(present=True)
+        gone = self._deleting_running_inventory(present=False)
+        for mid_label, mid_del, close_del in (
+                ("lag_then_post_pass", {}, lambda t: [{self.a.vm.instance_id: t + 10}]),
+                ("fail_then_post_pass", TimeoutError(), lambda t: [{self.a.vm.instance_id: t + 10}]),
+                ("fail_then_retry_post_pass", TimeoutError(), lambda t: [TimeoutError(), {self.a.vm.instance_id: t + 10}])):
+            with self.subTest(case=mid_label):
+                current, record, passed_at = self._run_deleting_closure(
+                    earlier_proof=True, deleting_rows=deleting, close_rows=gone,
+                    mid_del=mid_del, close_del=close_del)
+                self.assertTrue(current.finished)
+                self.assertFalse(current.void)
+                self.assertEqual((record["verdict"], record["passed_at"]), ("pass", passed_at))
+                self.assertEqual(record["first_deletion_seen"], passed_at + 10)
+
+    def test_observed_deleting_member_closure_evidence_pairs(self):
+        deleting = self._deleting_running_inventory(present=True)
+        restored = self._deleting_running_inventory(present=True, action="NONE")
+        pairs = (
+            ("missing_after_retry", lambda _: [{}, {}], "void", "deletion_time_unavailable", None),
+            ("before_action_after_retry", lambda _: [{}, {self.a.vm.instance_id: 49}], "void",
+             "deletion_time_unavailable", None),
+            ("late_equal_after_retry", lambda t: [{}, {self.a.vm.instance_id: t}], "void",
+             "gate_late", lambda t: t),
+            ("valid_after_retry", lambda t: [{}, {self.a.vm.instance_id: t + 10}], "pass",
+             None, lambda t: t + 10),
+            ("valid_first_read", lambda t: [{self.a.vm.instance_id: t + 10}], "pass",
+             None, lambda t: t + 10),
+        )
+
+        def assert_outcome(current, record, passed_at, expected_verdict, expected_reason, expected_deletion):
+            self.assertTrue(current.finished)
+            self.assertEqual(current.void, expected_verdict == "void")
+            self.assertEqual(record["verdict"], expected_verdict)
+            if expected_reason is not None:
+                self.assertIn({"reason": expected_reason}, record["reasons"])
+            else:
+                self.assertEqual(record["passed_at"], passed_at)
+                self.assertGreater(record["deletion_history_read_at"], passed_at)
+            expected_time = expected_deletion(passed_at) if expected_deletion else None
+            self.assertEqual(record["first_deletion_seen"], expected_time)
+
+        for earlier_proof in (False, True):
+            for close_label, close_rows in (("still_deleting", deleting), ("back_to_none", restored)):
+                for name, close_del, expected_verdict, expected_reason, expected_deletion in pairs:
+                    with self.subTest(earlier_proof=earlier_proof, close=close_label, case=name):
+                        current, record, passed_at = self._run_deleting_closure(
+                            earlier_proof=earlier_proof, deleting_rows=deleting, close_rows=close_rows,
+                            mid_del={}, close_del=close_del)
+                        assert_outcome(current, record, passed_at, expected_verdict, expected_reason, expected_deletion)
+        # Closure coverage applies irrespective of version or instanceStatus.
+        for status, version in (
+                ("STOPPING", None),
+                ("RUNNING", {}),
+                ("RUNNING", {"instanceTemplate": "old"}),
+                ("STOPPING", {"instanceTemplate": "old"})):
+            variant = self._deleting_running_inventory(present=True, status=status, version=version)
+            for name, close_del, expected_verdict, expected_reason, expected_deletion in pairs[:4]:
+                with self.subTest(status=status, version=version, case=name):
+                    current, record, passed_at = self._run_deleting_closure(
+                        earlier_proof=True, deleting_rows=variant, close_rows=variant,
+                        mid_del={}, close_del=close_del)
+                    assert_outcome(current, record, passed_at, expected_verdict, expected_reason, expected_deletion)
+
 
 class ProofTests(unittest.TestCase):
     @classmethod

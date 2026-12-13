@@ -879,6 +879,59 @@ class CreateTests(unittest.TestCase):
         self.assertEqual(sbf.parse_sealed_create(spaced.encode()).requests,
                          sbf.parse_sealed_create(body.encode()).requests)
 
+    def test_create_body_limit_is_10_mib(self) -> None:
+        limit = 10 * 1024 * 1024
+        self.assertEqual(sbf.MAX_CREATE_BODY_BYTES, limit)
+
+        case = vectors("sealing.json")["cases"][0]
+        base = case["create_body_json"].encode()
+        self.assertTrue(base.endswith(b"}"))
+
+        # Exact limit and one byte over via legal JSON whitespace in parse_sealed_create.
+        exact_spaced = base[:-1] + (b" " * (limit - len(base))) + b"}"
+        self.assertEqual(len(exact_spaced), limit)
+        parsed_spaced = sbf.parse_sealed_create(exact_spaced)
+        self.assertEqual(len(parsed_spaced.requests), len(case["requests"]))
+        del exact_spaced
+
+        over_spaced = base[:-1] + (b" " * (limit - len(base) + 1)) + b"}"
+        self.assertEqual(len(over_spaced), limit + 1)
+        with self.assertRaises(sbf.FormatError) as caught:
+            sbf.parse_sealed_create(over_spaced)
+        self.assertEqual(caught.exception.reason, "create_too_large")
+        del over_spaced
+
+        # Exact limit and one byte over in encode_create_body using a model
+        # length variant so the serialized JSON hits the exact byte boundary.
+        parsed = sbf.parse_sealed_create(base)
+        seal_block = case["seal_block_json"].encode()
+        pool = json.loads(base).get("pool")
+        fixed = list(parsed.requests[:-1])
+        probe = sbf.encode_create_body(
+            endpoint=parsed.endpoint, model=parsed.model, seal_block=seal_block,
+            pool=pool, ciphertexts=fixed + [bytes(18)],
+        )
+        overhead = len(probe) - 24
+        rem = limit - overhead
+        b64_len = (rem // 4) * 4
+        exact_model = parsed.model + ("a" * (rem - b64_len))
+        ct_last = bytes((b64_len // 4) * 3)
+
+        exact_encoded = sbf.encode_create_body(
+            endpoint=parsed.endpoint, model=exact_model, seal_block=seal_block,
+            pool=pool, ciphertexts=fixed + [ct_last],
+        )
+        self.assertEqual(len(exact_encoded), limit)
+        self.assertEqual(len(sbf.parse_sealed_create(exact_encoded).requests), parsed.seal.count)
+        del exact_encoded
+
+        with self.assertRaises(sbf.FormatError) as caught:
+            sbf.encode_create_body(
+                endpoint=parsed.endpoint, model=exact_model + "a", seal_block=seal_block,
+                pool=pool, ciphertexts=fixed + [ct_last],
+            )
+        self.assertEqual(caught.exception.reason, "create_too_large")
+
 
 # ---------------------------------------------------------------------------
 # The client's checks, from the vectors

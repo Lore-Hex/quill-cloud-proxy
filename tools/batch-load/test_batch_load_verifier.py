@@ -261,6 +261,92 @@ class RefusalTests(unittest.TestCase):
         verdict = run(stream(expect), None, resolve=lambda job: None)
         self.assertEqual((verdict["refusal"], verdict["job"]), ("unknown_item", None))
 
+    def test_streamed_item_refusal_captures_valid_status_only_and_never_trusts_order_id(self):
+        pool_expect = expectation("pool", POOL, order_id="order_9")
+        good = [item(pool_expect, n) for n in range(3)]
+        charged = copy.deepcopy(good)
+        charged[0]["response"]["body"]["usage"]["cost"] = 0.01
+
+        # Completed / expired item refusal captures actual terminal status (direct and via resolve), never order_id.
+        for status in ("completed", "expired"):
+            data = stream(pool_expect, charged, status=status)
+            verdict = run(data, pool_expect)
+            self.assertEqual((verdict["refusal"], verdict["status"], verdict["order_id"], verdict["result_sha256"]),
+                             ("nonzero_cost", status, None, None))
+            resolved = run(data, None, resolve=lambda job, _e=pool_expect: _e)
+            self.assertEqual((resolved["refusal"], resolved["status"], resolved["job"], resolved["order_id"]),
+                             ("nonzero_cost", status, "s4", None))
+
+        # Live in_progress item refusal captures non-terminal status and never trusts an order_id before or after.
+        live_data = stream(pool_expect, charged, status="completed", head={"status": "in_progress"})
+        live = run(live_data, pool_expect)
+        self.assertEqual((live["refusal"], live["status"], live["order_id"]), ("nonzero_cost", "in_progress", None))
+
+        # Pool block before results with matching order_id still must never populate verdict["order_id"] on refusal.
+        head_with_pool = {
+            "id": pool_expect.batch_id, "object": "batch", "status": "in_progress",
+            "request_counts": {"total": 3, "completed": 3, "failed": 0},
+            "pool": {"min_privacy": "open", "order_id": "order_9"},
+        }
+        before_results = (json.dumps(head_with_pool, separators=(",", ":"))[:-1]
+                          + ',"results":[' + ",".join(json.dumps(i) for i in charged) + '],"error":null}').encode()
+        live_before = run(before_results, pool_expect)
+        self.assertEqual((live_before["refusal"], live_before["status"], live_before["order_id"]),
+                         ("nonzero_cost", "in_progress", None))
+
+        # Missing or invalid status keeps verdict["status"] as None.
+        for bad_status in (None, "running"):
+            verdict = run(stream(pool_expect, charged, status="completed", head={"status": bad_status}), pool_expect)
+            self.assertEqual((verdict["refusal"], verdict["status"], verdict["order_id"]), ("nonzero_cost", None, None))
+        no_status = stream(pool_expect, charged, status="completed", head={"status": None}).replace(
+            b'"status":null,', b"", 1)
+        missing = run(no_status, pool_expect)
+        self.assertEqual((missing["refusal"], missing["status"], missing["order_id"]),
+                         ("results_before_fields", None, None))
+
+    def test_untrusted_identity_pool_framing_or_incomplete_refusal_never_captures_status(self):
+        pool_expect = expectation("pool", POOL, order_id="order_9")
+        good = [item(pool_expect, n) for n in range(3)]
+        charged = copy.deepcopy(good)
+        charged[0]["response"]["body"]["usage"]["cost"] = 0.01
+
+        # Wrong batch id, foreign item, non-batch object, mismatched pool before results, duplicate key, incomplete.
+        renamed = run(stream(pool_expect, good, head={"id": "batch_pool_" + "ee" * 16}), pool_expect)
+        self.assertEqual((renamed["refusal"], renamed["status"], renamed["order_id"]), ("batch_id", None, None))
+
+        foreign = copy.deepcopy(good)
+        foreign[0]["custom_id"] = fixtures.custom_id("s9", 0)
+        foreign_verdict = run(stream(pool_expect, foreign), pool_expect)
+        self.assertEqual((foreign_verdict["refusal"], foreign_verdict["status"], foreign_verdict["order_id"]),
+                         ("unknown_item", None, None))
+
+        wrong_object = run(stream(pool_expect, charged, head={"object": "other"}), pool_expect)
+        self.assertEqual((wrong_object["refusal"], wrong_object["status"]), ("nonzero_cost", None))
+
+        wrong_pool_head = {
+            "id": pool_expect.batch_id, "object": "batch", "status": "completed",
+            "request_counts": {"total": 3, "completed": 3, "failed": 0},
+            "pool": {"min_privacy": "open", "order_id": "order_wrong"},
+        }
+        wrong_pool_data = (json.dumps(wrong_pool_head, separators=(",", ":"))[:-1]
+                           + ',"results":[' + ",".join(json.dumps(i) for i in charged) + '],"error":null}').encode()
+        wrong_pool = run(wrong_pool_data, pool_expect)
+        self.assertEqual((wrong_pool["refusal"], wrong_pool["status"], wrong_pool["order_id"]),
+                         ("nonzero_cost", None, None))
+
+        wrong_tail_pool = run(stream(pool_expect, good, tail={"pool": {"min_privacy": "open", "order_id": "order_8"}}),
+                              pool_expect)
+        self.assertEqual((wrong_tail_pool["refusal"], wrong_tail_pool["status"], wrong_tail_pool["order_id"]),
+                         ("pool", None, None))
+
+        full = stream(pool_expect, good)
+        truncated = run(full[:len(full) // 2], pool_expect)
+        self.assertEqual((truncated["refusal"], truncated["status"], truncated["order_id"]),
+                         ("incomplete_stream", None, None))
+
+        dup = run(full.replace(b'"status":"completed"', b'"status":"completed","status":"in_progress"', 1), pool_expect)
+        self.assertEqual((dup["refusal"], dup["status"], dup["order_id"]), ("duplicate_key", None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

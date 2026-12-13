@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -948,29 +949,81 @@ func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, aj au
 		if n > 0 && s.auctionWait(ctx, auctionWriteRepeatPause) != nil {
 			return StoredObject{}, auctionJob{}, false
 		}
-		readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
-		stored, err := s.store.Get(readCtx, auctionActiveJobName(id))
-		if errors.Is(err, ErrNotFound) {
-			// A batch that is done by now has moved on.
-			stored, err = s.store.Get(readCtx, auctionTerminalJobName(id))
-		}
-		cancel()
-		if errors.Is(err, ErrNotFound) {
-			return StoredObject{}, auctionJob{}, false
-		}
-		if err != nil {
-			continue
-		}
-		decoded, err := s.loadAuctionJobAs(ctx, stored, "", ShadowCreate)
-		if aj.storage != nil && !sameHeldJob(aj.storage.job, decoded.storage) {
-			return StoredObject{}, auctionJob{}, false
-		}
-		if err == nil && auctionStateIsRegistered(decoded.State) {
+		stored, decoded, retry, ok := s.confirmAuctionRegisteredAttempt(ctx, id, aj)
+		if ok {
 			return stored, decoded, true
 		}
-		return StoredObject{}, auctionJob{}, false
+		if !retry {
+			return StoredObject{}, auctionJob{}, false
+		}
 	}
 	return StoredObject{}, auctionJob{}, false
+}
+
+// confirmAuctionRegisteredAttempt runs one bounded read, decode, and bind
+// confirmation attempt under auctionWriteRepeatLimit, cancelling its context
+// before returning. It reports retry=true only for transient storage Get errors.
+func (s *Service) confirmAuctionRegisteredAttempt(ctx context.Context, id string, aj auctionJob) (StoredObject, auctionJob, bool, bool) {
+	readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
+	defer cancel()
+
+	name := auctionActiveJobName(id)
+	stored, err := s.store.Get(readCtx, name)
+	if errors.Is(err, ErrNotFound) {
+		// A batch that is done by now has moved on.
+		name = auctionTerminalJobName(id)
+		stored, err = s.store.Get(readCtx, name)
+	}
+	if err != nil {
+		return StoredObject{}, auctionJob{}, isTransientAuctionGetError(err), false
+	}
+	if stored.Name != name && (aj.storage != nil || stored.Name != "") {
+		return StoredObject{}, auctionJob{}, false, false
+	}
+	decoded, err := s.loadAuctionJobAs(readCtx, stored, "", ShadowCreate)
+	if err != nil {
+		return StoredObject{}, auctionJob{}, isTransientAuctionLoadError(err), false
+	}
+	if decoded.ID != id {
+		return StoredObject{}, auctionJob{}, false, false
+	}
+	if aj.storage != nil {
+		if !sameHeldJob(aj.storage.job, decoded.storage) {
+			return StoredObject{}, auctionJob{}, false, false
+		}
+	} else if decoded.storage != nil {
+		return StoredObject{}, auctionJob{}, false, false
+	}
+	if auctionStateIsRegistered(decoded.State) {
+		return stored, decoded, false, true
+	}
+	return StoredObject{}, auctionJob{}, false, false
+}
+
+// isTransientAuctionGetError reports whether an error from store.Get is a
+// transient storage read failure rather than object absence or a held refusal.
+func isTransientAuctionGetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, ErrNotFound) &&
+		!errors.Is(err, errHeldKeyUnavailable) &&
+		!errors.Is(err, errHeldNotClear) &&
+		!errors.Is(err, sendcheck.ErrHelperUnavailable)
+}
+
+// isTransientAuctionLoadError reports whether an error from loadAuctionJobAs
+// (with an empty caller) came from a transient manifest or marker store.Get
+// rather than an invalid record/manifest/MAC, newer format, or key/clearance refusal.
+func isTransientAuctionLoadError(err error) bool {
+	if !isTransientAuctionGetError(err) {
+		return false
+	}
+	var check *heldCheckError
+	return !errors.Is(err, errStorageInvalid) &&
+		!errors.Is(err, errFormatNewer) &&
+		!errors.Is(err, errHeldKeyOperation) &&
+		!errors.As(err, &check)
 }
 
 func auctionRegisterStatusAccepted(status string, instant bool) bool {

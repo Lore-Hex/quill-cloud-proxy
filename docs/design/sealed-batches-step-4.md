@@ -83,12 +83,12 @@ calls in their own style (`client.Batches.Create(ctx, ...)`,
 
 | Call | What it does |
 | --- | --- |
-| `create` | Gets and checks the sealing key, makes the result key, builds the header, seals, **writes the job file and the sealed body**, sends the create, checks the receipt, marks the job file as accepted and removes the stored body. Returns the job |
+| `create` | Gets and checks the sealing key, makes the result key, builds the header, seals, **writes the job file and the sealed body**, sends the create, checks the receipt ("What the client does when the gateway says no"), marks the job file as accepted and removes the stored body. Returns the job |
 | `open` | Loads a job file. No network |
-| `refresh` | Reads the job with the two headers of step 3. For a job that is running it returns the status and counts as they come: they are not signed, and are shown as unchecked. It checks the receipt in the answer if the job file holds none yet; one that does not verify is reported, not raised. The job counts as ended only from a summary that verifies; a summary that fails check 1 is an error |
-| `wait` | `refresh` until the job has ended, pausing between reads for the longer of its own pause and the `Retry-After` the server sends |
+| `refresh` | Reads the job with the two headers of step 3. For a job that is running it returns the status and counts as they come: they are not signed, and are shown as unchecked. It checks the receipt in the answer ("What the client does when the gateway says no") if the job file holds none yet; one that does not verify is reported, not raised. The job counts as ended only from a summary that verifies; a summary that fails check 1 is an error |
+| `wait` | `refresh` until the job has ended, pausing between reads for the longer of its own pause and the `Retry-After` the server sends. Verified acceptance evidence for this job (such as transitioning to `accepted` and removing its body file) persists to the job file immediately, including when `wait` times out. For a job with `replaces`, see "Sealing again" |
 | `results` | Reads the finished job, checks the summary and every answer as step 3 says under "What the client checks", opens each answer and yields it. Nothing is yielded before the whole set has passed checks 1 to 3; an answer that then fails to open ends the iteration with an error |
-| `partial_results` | For a job that was given up before it ended: one read with `partial=1` (step 3, "A lost key and a sealed job"), which answers `200` with `{"id":..,"sealed":true,"partial":true,"results":[..]}` and no `final`, where a plain read of the job answers `410 sealing_key_lost` with `"partial":true`. It yields the answers that exist, each checked on its own, as clearly not the whole job. An answer that does not verify is reported, never dropped in silence, and one that verifies makes the job file `accepted` |
+| `partial_results` | For a job that was given up before it ended: one read with `partial=1` (step 3, "A lost key and a sealed job"), which answers `200` with `{"id":..,"sealed":true,"partial":true,"results":[..]}` and no `final`, where a plain read of the job answers `410 sealing_key_lost` with `"partial":true`. It yields verified answers marked as partial and reports rejected entries ("Partial results") |
 | `delete` | Deletes a finished job's answers on our side. The job file stays |
 | `create_unsealed` | An unsealed batch, as today's API has it. No job file. Its results come back as today's `results` do |
 
@@ -97,11 +97,24 @@ whole while it checks the set; it opens and yields one answer at a time.
 Bounding that memory needs a read that streams or pages, which step 3 does
 not have.
 
+**Partial results.** `partial_results` checks every entry returned in
+`results` in order. Each entry that fails parsing, verification, or
+opening is reported with only its original 0-based position in `results`
+and a stable reason. Avoid echoing untrusted item indexes or Pool run
+text from rejected entries. For a Pool job, distinct valid runs for the
+same item index suffice once, producing one output and no error for the
+additional valid runs. Invalid entries are still checked and reported
+with their position and reason even after a valid run for that index has
+already been accepted. Any verified answer marks the job file `accepted`.
+
 **Large inputs.** `create` takes an iterable of requests and seals them one
 after another, so the caller does not need them all in memory twice. The
-32 MiB limit of the create's body still holds: the SDK counts as it seals
-and stops with a clear error before it sends a body the gateway would
-refuse, and says how many requests fit.
+10 MiB full HTTP create-body limit holds (roughly 7.5 MiB of requests
+before base64 minus overhead). The SDK enforces this cap on the complete
+serialized wire bytes, including the JSON envelope, `seal` block,
+optional `pool` block, base64 ciphertexts, and item framing. It stops
+with a clear error before sending an oversized body and reports how many
+requests fit in that complete envelope.
 
 ## The sealed job file
 
@@ -138,12 +151,12 @@ One JSON file, written with permissions that let only its owner read it.
   Appendix C), which the client writes from the `refusal` of the `409`
   body and checks.
 - `state` is `sealed` from the moment the file is written. It becomes
-  `accepted` once something that the epoch signed for this batch has
-  verified: the receipt, a final summary or an answer. It becomes
-  `refused` once a signed refusal has verified and a read of the batch by
-  its id has found none of those. `refused` means that an instance that
-  holds the key refused the body. It is not the last word: a later
-  `refresh` that finds the batch makes the job `accepted`.
+  `accepted` once a receipt, final summary, or answer has verified
+  ("What the client does when the gateway says no"). It becomes `refused`
+  once a signed refusal has verified and a read of the batch by its id
+  has found none of those. `refused` means that an instance that holds
+  the key refused the body. It is not the last word: a later `refresh`
+  that finds the batch makes the job `accepted`.
 - `replaces` is in a job file that was made by sealing the requests of
   another job again ("What the client does when the gateway says no").
   It holds, copied from the file of the job it replaces: the id, the
@@ -168,8 +181,8 @@ One JSON file, written with permissions that let only its owner read it.
   cannot send again and says so; it reads the batch by its id instead. A
   read that finds the batch tells that it was accepted. A read that finds
   nothing tells nothing.
-- The body file holds ciphertext only, up to 32 MiB of it. It needs no
-  more care than the network gets.
+- The body file holds ciphertext only, up to 10 MiB of serialized create
+  body. It needs no more care than the network gets.
 - The file does not hold the requests, the API key, or anything of an
   answer.
 - `body` is present while the state is `sealed` or `refused`, `refusal`
@@ -199,7 +212,8 @@ header's; `result_key` is the header's result key, and `private_seed` gives
 `public_key`; the epoch is one that `key_evidence`'s document names, with
 the same result-signing key and times, and the header's sealing key is
 one of its keys; the state agrees with `body`, `receipt` and `refusal`, and
-a receipt or a refusal verifies; `custom_ids` holds `count` ids; and
+a receipt or a refusal verifies ("What the client does when the gateway
+says no"); `custom_ids` holds `count` ids; and
 `replaces` names a batch whose id is the hash of its own `header` and
 `enc`, not this one. `v` is how a later format is told apart: a file of
 another `v` is refused (as newer when higher), never read as this one. A
@@ -356,16 +370,24 @@ back to an older list. One that keeps none still makes every check above.
 
 ## What the client does when the gateway says no
 
+At the SDK level, an API receipt (`seal` object) or signed refusal
+(`refusal` object) verifies only when its `epoch` label matches the saved
+`epoch.id` byte-for-byte and its signature verifies with the saved
+`epoch.result_signing_key`. A matching label with a missing or invalid
+signature is never proof. A valid signature with a wrong `epoch` label
+fails verification.
+
 A create has three outcomes for the client, and only the first is
 certain:
 
-- **accepted**: the client holds something that the epoch signed for
-  this batch and that verifies: the receipt, a final summary or an
-  answer;
+- **accepted**: the client holds a receipt, final summary, or answer that
+  verifies for this batch;
 - **refused by a holder of the key**: the client holds a signed refusal
   that verifies. One instance refused the body. Whether the batch exists
   all the same is not known from that (step 3, "What an answer proves");
-- **uncertain**: anything else. The batch may exist and may be running.
+- **uncertain**: anything else, including a receipt or refusal with a
+  wrong `epoch` label or a matching label with a missing or invalid
+  signature. The batch may exist and may be running.
 
 | Answer to a create | The client |
 | --- | --- |
@@ -403,10 +425,16 @@ got and checked again, and there is a new `enc`, so a new batch id, a
 new job file and a new body file. The new job file names the job it
 replaces (`replaces`). From then on `refresh` and `wait` of the new job
 also read the replaced batch by its id, with its header and `enc`, and
-check what comes back with the replaced job's `result_signing_key` from
-`replaces`: a receipt, a final summary or an answer. No key and no
-statement is taken from the answer itself. If one of the three verifies,
-the first batch was accepted after all. The SDK reports that, names both
+check what comes back against `replaces.epoch.id` and
+`replaces.epoch.result_signing_key` (applying the same receipt, summary,
+and answer verification rules). No key is taken from the answer itself,
+and a matching label with a missing or invalid signature is never proof.
+If one of the three verifies, the first batch was accepted after all. On
+the same open handle, `refresh` and `wait` retain that first verified
+evidence about the replaced batch across later empty reads, errors, and
+timeout and report it to the caller. The SDK keeps the old job file
+unchanged, adds no new v1 job-file fields, and does not require this
+history to persist across process restarts. The SDK reports that, names both
 job files (the first by the name in `replaces`), and reports the new job
 by its own state, which only its own evidence changes: it says that both
 batches were accepted only when it holds evidence for both. It does
@@ -456,27 +484,48 @@ same; the vectors include the tool's file formats.
   three tools print the same bytes: `create --dry-run` prints
   `{"dry_run":true,"batch_id":..,"count":..,"suite":..,"result_suite":..,"job_file":..,"body_file":..}`,
   `suite` being the create's and `result_suite` the result key's;
-  `results` and `verify` print `{"verified":true,"batch_id":..,"status":..,"count":..}`
+  non-partial `results` and `verify` keep their exact outputs:
+  `{"verified":true,"batch_id":..,"status":..,"count":..}`
   (`results` adds `"written":..` after `count`) or `{"verified":false,"check":..}`,
   `check` being the number of step 3's check that refused, or `null` for a
-  read that is not of step 3's form. Why it refused goes to stderr, in
-  words for a person; stderr is not part of what the tools agree on. The
-  line's strings are spelled as the job file spells text ("The file's
-  bytes"): ASCII, `"` and `\` and the characters outside U+0020 to U+007E
-  escaped, and nothing else, so a name with `&` prints as it is.
+  read that is not of step 3's form. `results --partial` never prints
+  `"verified":true`. It prints
+  `{"partial":true,"verified":false,"batch_id":..,"count":..,"written":..,"refused":[..]}`,
+  where `refused` lists each rejected entry as
+  `{"position":<0-based index in results>,"reason":..}` with no echoed
+  item index or Pool run text ("Partial results"). Why an answer or entry
+  refused goes to stderr, in words for a person; stderr is not part of
+  what the tools agree on. The line's strings are spelled as the job file
+  spells text ("The file's bytes"): ASCII, `"` and `\` and the characters
+  outside U+0020 to U+007E escaped, and nothing else, so a name with `&`
+  prints as it is.
 - `create --dry-run` does everything `create` does up to the send: it
   checks the key, seals, and writes the job file (state `sealed`) and the
   body file. It sends nothing.
-- `results` writes one line for each request, in request order:
-  `{"custom_id":..,"response":{..},"error":null}`: each answer's
-  plaintext as it opened, followed by a line feed. It writes nothing
-  until the set has verified (the same rule as the SDK call), unless
-  `--partial` is given for a job that was given up.
+- `results` writes decrypted answers to a file and never to stdout. When
+  `--out` is omitted, it writes to a default file beside the job file
+  (replacing `.json` with `.answers.jsonl`, or `.partial.answers.jsonl`
+  for `--partial`, and appending that suffix when the name does not end
+  in `.json`). The default output file uses owner-only permissions and
+  exclusive create-only publication (for example linking a private
+  temporary file without replacing an existing destination, or opening
+  with `O_EXCL` after verification) so it fails if the path exists and
+  cannot overwrite another file even across concurrent writers. `--out`
+  writes to the chosen path with owner-only permissions. It writes one
+  line per answer, in request order:
+  `{"custom_id":..,"response":{..},"error":null}`, followed by a line
+  feed. Non-partial `results` writes nothing until the set has verified.
+  `results --partial` writes only verified opened answers (writing
+  distinct valid Pool runs for one index once), reports every rejected
+  entry under "Partial results" in `"refused"` and on stderr, and exits
+  `1` when `refused` is non-empty (`0` when `refused` is empty, still
+  with `"partial":true,"verified":false`).
 - `key` prints the image digest, the list's `issued_at`, the epochs and
   their windows, and each check with its result. It is the tool form of
   the reference check in the gateway repository, and has to agree with it.
-- `verify` repeats checks 1 to 3 of step 3 on a saved response with
-  nothing but the job file. It is what a second party runs.
+- `verify` and `inspect` stay unchanged. `verify` repeats checks 1 to 3
+  of step 3 on a saved response with nothing but the job file. `inspect`
+  prints what is in the job file without secrets.
 - The API key comes from the environment or the tool's existing
   configuration, never from the command line.
 - Exit codes: 0 done; 1 refused by a check; 2 wrong usage; 3 the gateway
@@ -493,11 +542,11 @@ script that fails when the copy is stale.
 | --- | --- |
 | Header and id | inputs and the exact header bytes, header hash and batch id, for managed and Pool, both suites |
 | Sealing | a fixed recipient key pair and fixed sender randomness, the requests, `enc` and every ciphertext |
-| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key); a stored receipt as an instance without the epoch hands it on, also with its members in another order; a signed refusal that verifies, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and ones that must not; the 409 body, the handed-on answer and the `400` body as a client may receive them (not UTF-8, a byte order mark, a member name in another case or with an escape; for the `400` body another order, a member given twice and its size limit); the reply to a create at its 64 KiB and one byte over, a `200` with a `status` and one without (a stored receipt handed on, held to its 4 KiB), and the body of a `400` of another code at its 16,438 bytes and one byte over; a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
-| Answers | a result key pair, stored answers, the summary, a read of the finished job (also with its members in another order, and as a client may receive it: not UTF-8, a byte order mark, a member name in another case or with an escape, integers in another form); the whole set in another order, which is accepted; for each rule of "What the client checks" one set that breaks only that rule; run names at the bound of int64's range; and a read with `partial=1` that holds an answer that does not verify, which is reported |
+| Receipt, refusal, detail | an epoch's signing key pair; a receipt that verifies, and ones that must not (another id, another header, another key, a wrong `epoch` label with a valid signature under the saved key expecting refusal as unverified, and a matching label with a missing or invalid signature expecting refusal as unverified); a stored receipt as an instance without the epoch hands it on, also with its members in another order; a signed refusal that verifies, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and ones that must not (including a wrong `epoch` label with a valid signature under the saved key, expecting refusal as unverified); the 409 body, the handed-on answer and the `400` body as a client may receive them (not UTF-8, a byte order mark, a member name in another case or with an escape; for the `400` body another order, a member given twice and its size limit); the reply to a create at its 64 KiB and one byte over, a `200` with a `status` and one without (a stored receipt handed on, held to its 4 KiB), and the body of a `400` of another code at its 16,438 bytes and one byte over; a validation error's sealed detail with its plaintext, and the same detail under another batch, which must not verify |
+| Answers | a result key pair, stored answers, the summary, a read of the finished job (also with its members in another order, and as a client may receive it: not UTF-8, a byte order mark, a member name in another case or with an escape, integers in another form); the whole set in another order, which is accepted; for each rule of "What the client checks" one set that breaks only that rule; run names at the bound of int64's range; and a read with `partial=1` covering rejected entries (including after a valid Pool run) and distinct valid Pool runs for one index ("Partial results") |
 | Key document | `sealing-document.json`: a document, a token signed by a test issuer, a custody list with a bundle made against a test trust root; and one case for each rule of "Getting and checking the sealing key" that breaks only that rule, with the accepted cases at each boundary |
 | Job file | `job-file.json`: for each suite, a job file in each state with its seed, the key pair derived from it, an answer that opens under it, a file with `external` and one with `replaces`; a file whose seed does not give its public key, which must be refused; a member given twice, whose last value counts; files that break one rule of the reader each; and for each the bytes every writer makes of it |
-| Tool | `tool.json`: input and output files for `create --dry-run` (also with job files whose names hold `&` and characters outside ASCII), `results` and `verify` |
+| Tool | `tool.json`: preserved input and output files for `create --dry-run` (also with job files whose names hold `&` and characters outside ASCII), non-partial `results` and `verify`, plus a `results --partial` case (refused entries with `position` and `reason` only, `"partial":true,"verified":false`, safe non-overwriting default output file) |
 
 Sealing is random by nature. The vectors fix the randomness, so an SDK
 needs a way to seal with given randomness **in its tests only**: an
@@ -600,10 +649,29 @@ and nothing else changes.
 - **Kept checks**: a kept verification is not used past the token's
   expiry, the list's expiry or a newer accepted list, each tested with
   the clock moved between two seals.
-- **Results**: nothing is yielded from a set that fails a check; a
-  partial set is only ever returned by the call that is named for it.
+- **Results, `wait` and create-body limit**: sealing enforces the 10 MiB
+  full serialized wire body (including envelope, `seal`, `pool`, and item
+  framing) and reports the exact fit count before sending. Receipts and
+  refusals with a wrong `epoch` label or a matching label with a missing
+  or invalid signature fail verification. Verified acceptance evidence
+  for that job observed during `wait` persists to its job file even on
+  timeout. For a job with `replaces`, `refresh` and `wait` on the same
+  open handle retain the first verified evidence about the replaced batch
+  across later empty reads, errors, and timeout and report it to the
+  caller, keeping the old job file unchanged, adding no new v1 fields,
+  and requiring no persistence of that history across process restarts.
+  Nothing is yielded from a full set that fails a check, and partial sets
+  come only from `partial_results`. In `partial_results`, rejected
+  entries report only 0-based `position` and stable `reason` with no
+  echoed untrusted index or Pool run text. Invalid entries are diagnosed
+  even after a valid Pool run, and distinct valid Pool runs for one index
+  produce one output with no false invalidity.
 - **The tool**: the same inputs give the same files and exit codes in the
-  three SDKs.
+  three SDKs. `results` writes decrypted answers to a safe non-overwriting
+  default file (safe across concurrent writers) and never to stdout.
+  `results --partial` emits `"partial":true,"verified":false` with
+  `refused` positions and reasons. `verify`, `inspect`, and non-partial
+  `results` vector outputs are preserved.
 - **The seal-with-given-randomness entry** is not reachable from the
   released package.
 

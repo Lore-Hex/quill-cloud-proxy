@@ -2454,8 +2454,9 @@ Under L1 this includes any gateway VM that may have been alive at any
 time from the harness's first create request to the run's end.
 A boot of an earlier digest that was
 deleted before the harness's first create request, and a boot that starts
-after the run's end, are recorded in the ledger but need no closure for
-the run; their facts are production facts.
+after the run's end, are recorded in the ledger and need no closure for
+the run. Their facts remain evaluated as production facts ("Conditions
+for held").
 
 Read lifecycle records through authenticated provider APIs, retaining the
 query scope and pagination evidence. Do not accept a supplied instance list
@@ -2463,8 +2464,9 @@ as a substitute. Retain source records in an archive the workload and
 batch-bucket writers cannot edit or delete. Save the export configuration,
 reconciliations and delivery checkpoints too. A log query with no results is not a completeness
 certificate. Before closing a run, require the lifecycle source's
-reviewed delivery/completeness contract through its end and all pages of
-the queries. A quiet interval or an arbitrary wait is not such a contract.
+reviewed delivery/completeness contract through the run's end and
+post-window closure (keeping external ledger coverage over earlier
+retained boots) and all pages of the queries. A quiet interval or an arbitrary wait is not such a contract.
 Delivery, source retention sufficient to recover delayed exports, archive
 retention for the required lifetime, completeness and process restart
 coverage are open infrastructure prerequisites. The infrastructure owner
@@ -2538,15 +2540,17 @@ sample, not the inventory or the collector's clock.
 
 The offline decision is mechanical:
 
-1. Require the approved rules, a complete lifecycle ledger through the
-   run, only shadow-capable images anywhere during the run, and closure of
-   every participating boot as above. Every participating boot must be a
-   fresh boot of the run's exact digest. In the production fleet, take the
-   participating boots from the ledger as every gateway boot in the
-   production project alive at any time from the harness's first create
-   request to the run's end, and require the ledger to show the last boot
-   of any other digest deleted before that request, allowing for its own
-   uncertainty and the driver's clock margin. Verify
+1. Require the approved rules, a complete lifecycle ledger covering
+   earlier retained boots through the run and post-window closure, only
+   shadow-capable images anywhere during the run, and closure of every
+   participating boot as above. Apply L1's opening-rollout and fresh-boot
+   rules (`sealed-batches-load-test.md`, L1): prior `shadow` digest boots
+   may overlap only before the first create attempt, verified deleted by
+   full inventory and the lifecycle ledger (allowing for uncertainty and
+   the driver's clock margin), and every participating boot must be a
+   fresh boot of the exact digest started wholly inside the run.
+   Earlier-digest boots' facts remain evaluated as production facts
+   ("Conditions for held"). Verify
    step 2 tests and store acceptance from their separate records. Never
    infer these from facts.
 2. OR `disqualified` over all required samples of the participating
@@ -2737,8 +2741,10 @@ lifecycle ledger, closure of every participating boot's interval and
 the harness evidence for the same run. Missing evidence never satisfies
 a condition.
 
-- `shadow` is on in production, no image without this code runs anywhere,
-  and a load run has passed (`sealed-batches-rollout.md`, stage 2b): fresh
+- `shadow` is on in production, only shadow-capable images run anywhere
+  during the run (`sealed-batches-load-test.md`, L1), no image without
+  format 3 code runs anywhere, and a load run has passed
+  (`sealed-batches-rollout.md`, stage 2b): fresh
   boots of an exact image digest running in production in `shadow`, on
   its batch paths, with a stand-in provider, at the sizing target, over
   the operations named for `side_ok` above, for managed and for Pool jobs.
@@ -2810,6 +2816,8 @@ a condition.
 - two things are confirmed at the control plane ("Money"): that it ends
   an authorization that nobody settled, and that it refuses to cancel an
   order for a key hash that does not own it.
+- lost-key charge identification and settlement are resolved under stage
+  2b's reporting constraints ("Money").
 
 ## Order of releases
 

@@ -110,14 +110,14 @@ this plan takes custody back to `off` once `held` has been on.
 | 1c | Proof of possession, the drain state, the deploy gate | 1b | the gate has passed and has refused, each in a real release or a rehearsal of one |
 | 2a | Format 3 code, storage switch off | any time; independent of 1a to 1c | every piece is merged and an image with all of it runs everywhere |
 | 2b | `shadow` | 1a and 2a have ended. The store's acceptance test has passed. "What shadow reports" is built and reviewed under C1, C2, C3 and P1, and complete boot evidence can be collected | a load run of the exact digest that runs in production in `shadow` passes, its fresh boots supplying all twelve operation/kind cells and the zero conditions (below) |
-| 2c | `held` | 2b has ended; every disqualifying fact from `shadow`, in production or in a failed run, investigated and its cause found or recorded as unexplained; `held` ships the last passing run's batch and custody code, apart from the switch, and every participating boot of that run started after the sample that first reported each fact that needs a run (2b, "The code `held` ships"); 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane | does not end: this is the new normal |
+| 2c | `held` | 2b has ended; every disqualifying fact from `shadow`, in production or in a failed run, investigated and its cause found or recorded as unexplained; `held` ships the last passing run's batch and custody code, apart from the switch, and every participating boot of that run started after the sample that first reported each fact that needs a run (2b, "The code `held` ships"); 1c has ended; one real rotation of the epoch has been seen in production with every instance holding, afterwards, every epoch of the pre-rotation inventory and the new one(s); custody-list admission blocks the release; the bucket keeps objects 45 days; the two confirmations at the control plane. Lost-key charge identification and settlement are resolved | does not end: this is the new normal |
 | 2d | The end of the cloud key | no job of the old format is left | the code that calls the cloud key service is gone and its grant is withdrawn |
 | 3a | Step 3's reader | 2c runs everywhere | an image with it runs everywhere |
 | 3b | Deleting: the delete route and the 7 days | 3a has ended | deletions by owners and by age have run in production, and one release has passed with them |
 | 3c | `accept`: sealed creates | 3b has ended; the reference client's vectors pass | does not end |
 | 4 | SDK batch clients and the tool | the vectors exist (with 3a) | the three SDKs are released without the preview label |
-| 5a | Media reader | 3c, 4 | an image with it runs everywhere |
-| 5b | `images`, then `images+videos` | 5a has ended; the open points of step 5 are settled | does not end |
+| 5a | Media reader | 3c, 4. All six open media decisions and undecided Appendix D rules of step 5 are settled | an image with it runs everywhere |
+| 5b | `images`, then `images+videos` | 5a has ended | does not end |
 
 Stages 2a and 4 can run beside the soaks. The code still to be written
 sets the pace ("Calendar").
@@ -346,7 +346,9 @@ their facts through the same channel; those facts are watched for
 diagnosis and do not gate the stage ("Production facts" below).
 
 Under L1 the production fleet takes the load. The release of the exact
-digest opens the run and follows an earlier release in `shadow`. This
+digest opens the run and follows an earlier release in `shadow`. Prior
+`shadow` digest boots may overlap only during this opening rollout,
+before the first create attempt (`sealed-batches-load-test.md`, L1). This
 exercises a release in `shadow`, with boots and jobs
 that carry side fields on both sides of it. Objects that images at `off`
 wrote while `shadow` was turned on stay in the bucket and can still fail
@@ -510,9 +512,12 @@ query is not a completeness certificate.
 Under L1 every gateway boot in the production project that is alive at
 any time from the harness's first create request, accepted or not, to
 the run's end participates. A boot that starts after the end does not
-participate. The lifecycle ledger, allowing for its own uncertainty and
-the driver's clock margin, must show the last boot of any other digest
-deleted before that request. Require a
+participate. Full inventory and the lifecycle ledger must verify deletion
+of the last boot of any other digest before that request, allowing for
+the ledger's uncertainty and the driver's clock margin
+(`sealed-batches-load-test.md`, L1). Keep external lifecycle ledger
+coverage over earlier retained boots and through post-window closure.
+Require a
 final `closed` snapshot for every participating boot that ended in the
 run, and a snapshot whose full clock interval is after the end for every
 one that survived. The sample at the ending hour mark straddles the
@@ -525,7 +530,8 @@ creation do not change this rule. Conflicts or collection limits can
 withhold evidence, never make a gap pass. A new run, with new boots,
 follows the gap and needed repairs. A boot of an earlier digest that the
 release deleted before the first create request is recorded in the
-ledger but needs no closure; its facts are production facts.
+ledger and needs no closure for the run. Its facts remain evaluated as
+production facts ("Production facts" below).
 
 A `disqualified` bit in any required sample of any participating boot
 fails the run, even when set after the end but before the closing sample.
@@ -550,9 +556,11 @@ evidence and requirements.
 
 **It ends** when a load run passes the offline decision in "What shadow
 reports". Storage `shadow` must be on in production with the exact digest
-under test. No image without this code may run anywhere during the run.
-The step 2 tests and the store's acceptance test must pass. Verify their
-records separately. Require all of the following in the run.
+under test. Only `shadow`-capable images may run anywhere during the run,
+under L1's opening-rollout and fresh-boot rules
+(`sealed-batches-load-test.md`, L1). The step 2 tests and the store's
+acceptance test must pass. Verify their records separately. Require all
+of the following in the run.
 
 - The signed archive establishes complete lifecycle evidence, fresh
   participating boots of the exact digest and closure of their intervals.
@@ -699,6 +707,8 @@ its data keys.
 - **The owner:** two things are confirmed at the control plane: it ends an
   authorization that nobody settled, and it refuses to cancel an order for
   a key hash that does not own it.
+- **The owner:** resolve lost-key charge identification and settlement
+  under stage 2b's reporting constraints ("What to watch").
 
 **What changes for customers.** A create while no instance holds a usable
 epoch is answered `503 sealing_key_unavailable` with a time to come back,
@@ -871,9 +881,10 @@ gate is the vectors and the run across SDKs.
 ### 5. Media
 
 `sealed-batches-step-5.md`, "Order of releases": the reader with
-`sealedMediaMode` `off`; then `images`; then `images+videos`. Before the
-reader: the six open points of that document are settled, the storage
-hold among them, which is the owner's to decide.
+`sealedMediaMode` `off`; then `images`; then `images+videos`. Before 5a
+(the reader): all six open media decisions of that document are settled
+(including the storage hold, which is the owner's to decide), together
+with its undecided Appendix D format rules.
 
 ## Calendar
 
@@ -914,13 +925,14 @@ settled, the remaining code work is a reviewed change and a release.
 | When | What |
 | --- | --- |
 | Every release | the two TLS access grants for the exact new gateway image: the cache bucket and wrapping key. `tools/check_gcp_tls_admission.py` stops admission if either is missing; see `docs/runbooks/gcp-tls-cache-cutover.md`. Every release waits for this owner's part |
-| Before shadow | assign and complete [stage 2b's prerequisites](#2b-shadow), including the compiled reporting bucket, create-only pool grant, retention and access checks after release grant and prune, retained archive and holds, lifecycle export and completeness evidence, collector grants and signing trust, the stand-in service and its access controls, the test workspace and its key, and the run's deployment |
+| Before shadow | assign and complete [stage 2b's prerequisites](#2b-shadow), including the compiled reporting bucket, create-only pool grant, retention and access checks after release grant and prune, retained archive and holds, lifecycle export, delivery, source and archive retention, completeness, and process-restart coverage evidence (or measured launcher proof), collector grants and signing trust, the stand-in service and its access controls, the test workspace and its key, and the run's deployment |
 | Before `held` | the bucket's deletion age from 30 to 45 days |
 | Before `held` | the two confirmations at the control plane |
+| Before `held` | resolve lost-key charge identification and settlement under stage 2b's reporting constraints (`batch.key_lost` never leaves an instance) |
 | Before the first sealed batches (3c) | a yes for each paid run on the probe workspace |
 | From 3c on, when charged but undelivered work is established | giving back its charge (step 3, "The hard end"). It should be rare; the evidence and settlement gap in 3c must be resolved first, since its log line never leaves the instance |
 | At 2d | withdrawing the cloud key's grant from the gateway |
-| Before step 5 | the storage hold: its unit, its quota, its price if any |
+| Before 5a (step 5 reader) | settle all six open media decisions of step 5, including the storage hold (its unit, its quota, its price if any) |
 | Any time | the decisions at the ends of the step documents and the decisions for stage 2b. The owner can change each until its part is built |
 
 ## When something goes wrong

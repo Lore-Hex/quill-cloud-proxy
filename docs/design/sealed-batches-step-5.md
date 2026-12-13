@@ -21,7 +21,7 @@ A media batch is not:
 | --- | --- | --- |
 | A request | a few KiB of JSON | JSON plus, for some models, reference images, frames or an input video: up to hundreds of MiB |
 | An answer | up to 64 MiB of JSON, usually a few KiB | one or more files: an image up to 32 MiB, a video up to about 100 MiB with today's providers |
-| The whole batch | fits the 32 MiB create body, answers fit one reply | fits neither |
+| The whole batch | fits the 10 MiB full HTTP create body (roughly 7.5 MiB before base64 minus overhead), answers fit one reply | fits neither |
 | At the provider | one call per item | for video: a job that is started, polled and downloaded, over minutes |
 
 So this step adds three things: **inputs sent in sealed parts**, **outputs
@@ -359,16 +359,36 @@ reply does not carry the files. Each is fetched on its own:
 
     GET /api/beta/batches/{id}/items/{i}/files/{k}
 
-with the two headers. The instance checks the caller as always and makes
-the checks of a read of the job first (step 3, "Reading": the deletion
-marker, and the 7 days where deleting is on). Then it reads the item's
+with the two headers. The instance checks the caller via the two headers
+first (`404` on mismatch) and applies step 3's deletion-marker and 7-day
+expiry checks ("Reading" and "The seven days"). Then it reads the item's
 answer to learn the attempt and the number of parts, and streams the
-stored parts of that attempt in order. The body is exactly the parts
-one after another, each as a 4-byte big-endian length followed by that
-many bytes of the sealed part (the ciphertext with its tag), and nothing
-else; the client knows from the answer's `files` how many parts to
-expect. It needs no epoch for a finished job. `?from=<p>` starts the
-stream at part `p`.
+stored parts of that attempt in order. The body is exactly the parts one
+after another, each as a 4-byte big-endian length followed by that many
+bytes of the sealed part (the ciphertext with its tag), and nothing else;
+the client knows from the answer's `files` how many parts to expect. It
+needs no epoch for a finished job or a given-up job's already-sealed
+answers. `?from=<p>` starts the stream at part `p`.
+
+**Partial media retrieval during the seven days.** When a media batch is
+given up (lost marker, no summary), its input, input parts, and state
+objects are removed as in step 3. Already-sealed item answers and their
+sealed output parts remain retrievable for 7 days from the earlier of the
+lost marker's `at` and its store time (step 3, "The seven days"). Plain
+`GET /api/beta/batches/{id}` with the two headers answers
+`410 sealing_key_lost` with `"partial":true` to the owner, or
+`410 batch_expired` after 7 days with `sealedDeleteMode` `on`.
+`GET /api/beta/batches/{id}?partial=1` returns `200` with
+`{"id":"batch_..","sealed":true,"partial":true,"results":[..]}` and no
+`final`, needing no epoch. The client verifies each answer's signature
+(covering `attempt` and `files`) under the saved `result_signing_key` and
+reports rejected entries under step 4's "Partial results" rules. For each
+verified partial answer, `GET /api/beta/batches/{id}/items/{i}/files/{k}`
+(with optional `?from=<p>`) applies the same owner-first, deletion-marker,
+and 7-day checks without an epoch, answers `409 batch_item_not_finished`
+if item `i` has no stored answer, and streams the sealed parts of that
+answer's `attempt`. The client opens each part and verifies `digest`
+against the signed `files[k]` entry before renaming it into place.
 
 The client opens each part as it arrives with the file key, the part's
 position and whether it is the last. It keeps the SHA-256 of every sealed
@@ -380,11 +400,12 @@ verified: the SDK writes to a temporary name and renames at the end.
 ## Deleting and the seven days
 
 As in step 3. Deleting a job removes its files' parts with everything
-else, and the 7 days apply to them. The parts of inputs are deleted when
-the job ends, with the input. For media this is where most of the storage
-is, so the deletion task takes these jobs first: an ended media job's
-parts are removed as soon as its 7 days are over, before the task goes on
-with its walk.
+else, and the 7 days apply to them (including already-sealed answers and
+output parts of a given-up job). The parts of inputs are deleted when the
+job ends (or at once when given up), with the input. For media this is
+where most of the storage is, so the deletion task takes these jobs
+first: an ended media job's parts are removed as soon as its 7 days are
+over, before the task goes on with its walk.
 
 ## Limits
 
@@ -424,7 +445,8 @@ its price today.
 | A commit with parts missing | `409 batch_parts_missing`, with how many |
 | A commit whose file does not match its declared length or hash | `400 batch_commit_rejected`, with the item and the file in a sealed detail; the job is `failed` and has to be made again |
 | An upload window that ran out | the job is `expired`; a part or a commit is `409 batch_not_uploading` |
-| A file of an item that has not finished | `409 batch_item_not_finished` |
+| A file of an item that has not finished | `409 batch_item_not_finished` (after owner, deletion-marker, and 7-day expiry checks) |
+| A file or `partial=1` read of a given-up media job after 7 days (earlier of lost marker `at` and store time), with `sealedDeleteMode` `on` | `410 batch_expired` to the owner, `404` to others (deletion marker takes precedence with `410 batch_deleted`, no age refusal with `sealedDeleteMode` `off`) |
 
 Log lines, none with a prompt, a file name the customer chose, or a byte
 of media: `batch.media_created` (batch id, kind, items, files, bytes),
@@ -441,19 +463,27 @@ Step 4's clients gain, in each language:
   the job file. For that it needs the parts secret before the create is
   sent, which it has, because the client makes the create's HPKE context
   itself. Then it sends the create, sends the parts from the spool,
-  several at once, and commits. The job file records the spool and which
-  parts were acknowledged.
+  several at once, and commits. The v1 sealed job file
+  (`sealed-batches-step-4.md`) keeps its exact v1 members. Spool location
+  and acknowledged part progress live in a separate versioned companion
+  file named alongside the job file (replacing `.json` with `.spool.json`,
+  or appending `.spool.json` when the name does not end in `.json`). The
+  companion file is compact JSON with `"v":1`, bound to `batch_id`,
+  written with owner-only permissions via temporary file and rename, and
+  holds no `private_seed` and no `parts_secret`.
 - Because the hash and the sealed parts come from the same reading, a
   file that changes on disk meanwhile cannot make them disagree, and no
   place is ever sealed twice with different bytes (rule 4). A stopped
-  upload goes on from the spool in any later process; the parts secret is
-  never stored and is not needed again. The spool is removed when the
-  commit is acknowledged. It takes as much disk as the files themselves,
+  upload goes on from the companion file and spool in any later process;
+  the parts secret is never stored and is not needed again. Both the
+  spool and its companion file are removed when the commit is
+  acknowledged. The spool takes as much disk as the files themselves,
   and the SDK says so before it starts.
-- `results` yields each answer with its files as handles;
+- `results` (and `partial_results` for a given-up media job within its
+  7 days) yields each verified answer with its files as handles;
   `file.save(path)` fetches, opens, checks and renames.
 - The tool: `trustedrouter batch create items.jsonl --files-from dir/`,
-  `trustedrouter batch files job.sealed.json --out dir/`.
+  `trustedrouter batch files job.sealed.json --out dir/ [--partial]`.
 - The vectors gain the parts secret, sealed input parts, a file key,
   sealed output parts, a file digest, a whole file response and one that
   breaks off and is taken up with `?from`, with one case for each way a
@@ -490,7 +520,8 @@ switch of this design.
   part for the same place is refused and the stored one stays; a file
   that does not match at the commit fails the job for good, and no way
   leads from there to a second part under the same key and nonce; the
-  SDK's spool gives the same parts in a later process, also when the
+  SDK's spool and versioned companion file (leaving the v1 job file
+  without new v1 members) give the same parts in a later process, also when the
   file on disk has changed since. What is stored for a part is the sealed
   part as it arrived and nothing beside it; a part sent again is compared
   with what the stored artifact holds after that has been opened, on
@@ -542,10 +573,17 @@ switch of this design.
   whose parts are incomplete does not exist; a rerun writes under a new
   attempt and never over another attempt's parts, and only the parts of
   attempts that the item's answer does not name are removed.
-- **Fetching**: with a keyring that holds no epoch, a finished job's files
-  are served; a broken download goes on from a part; a changed, missing or
-  reordered part is refused by the client and nothing is renamed into
-  place.
+- **Fetching and partial media retrieval**: with a keyring that holds no
+  epoch, a finished job's files are served; a broken download goes on
+  from a part; a changed, missing or reordered part is refused by the
+  client and nothing is renamed into place. For a given-up media job
+  (lost marker, no summary, no epoch) within its 7 days, `partial=1`
+  returns existing sealed media answers and `GET .../files/{k}` (including
+  `?from`) streams their sealed output parts, with `409 batch_item_not_finished`
+  for unfinished items. After 7 days from the earlier of lost marker `at`
+  and store time with `sealedDeleteMode` `on`, both return `410 batch_expired`
+  to the owner and `404` to others (deletion marker takes precedence, no
+  age refusal with `sealedDeleteMode` `off`).
 - **Off**: with `sealedMediaMode` off a media create is today's answer for
   an unknown endpoint, byte for byte.
 - Every refusing test is shown to fail when its check is removed.
@@ -558,7 +596,7 @@ switch of this design.
 | How large inputs travel | sealed parts after the create, any order, any instance | One streamed upload; cannot be resumed and ties the upload to one instance |
 | A wrong part | never corrected; the batch is made again | Replace it; sealing other bytes for the same place repeats a nonce under a key |
 | What is stored for an input part | the sealed part as it arrived, under the held key | The opened part; then a part sent again cannot be compared without a second stored value, which would need a format and a binding of its own |
-| The SDK's spool | every file is read once, sealed into a spool, then sent | Seal while sending; then a file that changes between hashing and sending makes a job that has to be made again, and a resumed upload would need the secret on disk |
+| The SDK's spool | every file is read once, sealed into a spool tracked by a versioned companion file named alongside the v1 job file, then sent | Seal while sending; then a file that changes between hashing and sending makes a job that has to be made again, and a resumed upload would need the secret on disk (or add new members to v1 job files) |
 | An output's parts | under a file key exported from the file's HPKE context, as inputs are | Messages of the HPKE context; then parts open only in order and a broken download starts over |
 | The key of the parts | exported from the create's HPKE context, kept in the manifest | A second HPKE message per part; then every part needs the epoch's private key and its seal window |
 | Outputs in the reply | never; each file is fetched on its own | Inline as base64; does not fit |
@@ -567,9 +605,10 @@ switch of this design.
 
 ## Open points
 
-To settle against the code of the day before this step is built. None
-of 1 to 6 changes the formats above; 7 to 9 are rules of Appendix D that
-are not decided yet.
+To settle against the code of the day before stage 5a (the media reader)
+begins (`sealed-batches-rollout.md`). All six open media decisions (1 to
+6) and the undecided Appendix D rules (7 to 9) must be settled before 5a.
+None of 1 to 6 changes the formats above.
 
 1. **Idempotent submits.** Which video providers accept an idempotency
    key on the submit. For one that does not, a stop between the submit and

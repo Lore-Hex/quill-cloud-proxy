@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -405,4 +406,674 @@ func TestHeldCreateRegistrationClearance(t *testing.T) {
 			}
 		})
 	}
+}
+
+type wrongNameGetStore struct {
+	*fakeTimedStore
+	corrupt func(name string) (string, bool)
+}
+
+func (s *wrongNameGetStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	stored, err := s.fakeTimedStore.Get(ctx, name)
+	if err == nil && s.corrupt != nil {
+		if wrong, ok := s.corrupt(name); ok {
+			stored.Name = wrong
+		}
+	}
+	return stored, err
+}
+
+func clearManifestCache(f *shadowFixture) {
+	p := f.service.storage.protector
+	p.mu.Lock()
+	p.manifests = nil
+	p.mu.Unlock()
+}
+
+type lostRegisterHarness struct {
+	f                *shadowFixture
+	id               string
+	landedGen        int64
+	registeringBytes []byte
+	confirming       bool
+	waits            []time.Duration
+}
+
+func newLostRegisterHarness(t *testing.T, held bool, afterLand func(h *lostRegisterHarness, putName string)) *lostRegisterHarness {
+	t.Helper()
+	var f *shadowFixture
+	if held {
+		f = newHeldCreator(t)
+	} else {
+		f = newShadowFixture(t, StorageModeOff)
+	}
+	h := &lostRegisterHarness{f: f}
+	f.service.auctionSleep = func(ctx context.Context, d time.Duration) error {
+		h.waits = append(h.waits, d)
+		return ctx.Err()
+	}
+	f.orders.registerFn = func(ctx context.Context, r trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+		h.id = r.BatchID
+		h.registeringBytes = bytes.Clone(f.object(t, activeName(h.id)))
+		f.timed.afterPut = func(putName string) error {
+			if putName != activeName(h.id) {
+				return nil
+			}
+			f.timed.afterPut = nil
+			if obj, ok := f.timed.object(putName); ok {
+				h.landedGen = obj.generation
+			}
+			if afterLand != nil {
+				afterLand(h, putName)
+			}
+			h.confirming = true
+			return errors.New("no answer")
+		}
+		expires := f.clock.Now().Add(4 * time.Hour).UTC()
+		if held {
+			m, _ := f.manifestOf(t, h.id)
+			expires = time.Unix(m.DeadlineBound, 0).UTC()
+		}
+		return &trustedrouter.AuctionOrderRegisterResult{
+			OrderID:          r.OrderID,
+			Status:           "new",
+			WorkspaceID:      "buyer",
+			HoldMicrodollars: 50000,
+			ExpiresAt:        expires.Format(time.RFC3339Nano),
+		}, nil
+	}
+	f.orders.cancelFn = func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+		h.confirming = false
+		return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "canceled"}, nil
+	}
+	return h
+}
+
+func assertRefused503(t *testing.T, b *Batch, apiErr *APIError, id string) {
+	t.Helper()
+	if b != nil || apiErr == nil || apiErr.Status != 503 || apiErr.Code != "pool_unavailable" || !strings.Contains(apiErr.Message, id) {
+		t.Fatalf("Create = (%v, %#v), want 503 pool_unavailable naming %s", b, apiErr, id)
+	}
+}
+
+func assertAbandonedUnanswered(t *testing.T, f *shadowFixture, id string, activeGen int64) {
+	t.Helper()
+	if len(f.orders.cancelReqs) != 1 || f.orders.cancelReqs[0].OrderID != auctionOrderIDForBatch(id) {
+		t.Fatalf("cancels = %v, want 1 cancel for %s", f.orders.cancelReqs, id)
+	}
+	wantDeletes := []string{fmt.Sprintf("%s@%d", activeName(id), activeGen+1)}
+	if !slices.Equal(f.timed.deletes, wantDeletes) {
+		t.Fatalf("deletes = %v, want %v", f.timed.deletes, wantDeletes)
+	}
+	if _, ok := f.timed.object(activeName(id)); ok {
+		t.Fatal("active record stayed after abandon")
+	}
+	if _, ok := f.timed.object(inputName(id)); !ok {
+		t.Fatal("input object removed by abandon")
+	}
+	if f.service.createHeld {
+		if _, ok := f.timed.object(auctionManifestObjectName(id)); !ok {
+			t.Fatal("manifest removed by abandon")
+		}
+	}
+	termStored, err := f.timed.Get(t.Context(), finishedName(id))
+	if err != nil {
+		t.Fatalf("terminal copy missing: %v", err)
+	}
+	termJob, err := f.service.loadAuctionJob(t.Context(), termStored, "")
+	if err != nil {
+		t.Fatalf("terminal copy failed to load: %v", err)
+	}
+	errMap, _ := termJob.Error.(map[string]any)
+	if termJob.ID != id || termJob.Status != StatusExpired || termJob.FinalizedAt == nil || errMap["code"] != auctionAbandonReasonCreateUnanswered {
+		t.Fatalf("terminal job = %#v, want expired with %s", termJob, auctionAbandonReasonCreateUnanswered)
+	}
+	if f.service.createHeld && termJob.storage == nil {
+		t.Fatal("held terminal copy lost format3 envelope")
+	}
+}
+
+func assertLoggedInvalidCheck(t *testing.T, f *shadowFixture, check int) {
+	t.Helper()
+	wantCheck := fmt.Sprintf("check=%d", check)
+	for _, line := range f.logLines() {
+		if strings.Contains(line, "batch.custody_invalid") && strings.Contains(line, wantCheck) {
+			return
+		}
+	}
+	t.Fatalf("logs %v missing batch.custody_invalid %s", f.logLines(), wantCheck)
+}
+
+func TestHeldCreateRegistrationConfirmSecondaryIORetryAndContext(t *testing.T) {
+	for _, target := range []string{"manifest", "marker"} {
+		for _, failCount := range []int{1, auctionWriteRepeats} {
+			t.Run(fmt.Sprintf("%s_fail_%d", target, failCount), func(t *testing.T) {
+				h := newLostRegisterHarness(t, true, func(h *lostRegisterHarness, _ string) {
+					if target == "manifest" {
+						clearManifestCache(h.f)
+					}
+				})
+
+				var activeGets, manifestGets, markerGets int
+				var attemptCtxs []context.Context
+				var currentCtx context.Context
+				h.f.timed.beforeGet = func(ctx context.Context, getName string) error {
+					if !h.confirming {
+						return nil
+					}
+					deadline, hasDeadline := ctx.Deadline()
+					if !hasDeadline {
+						t.Errorf("%s: missing deadline on confirmation read", getName)
+					} else if remaining := time.Until(deadline); remaining <= 0 || remaining > auctionWriteRepeatLimit+time.Second {
+						t.Errorf("%s: unexpected deadline remaining %v", getName, remaining)
+					}
+					if ctx.Err() != nil {
+						t.Errorf("%s: confirmation read received cancelled context: %v", getName, ctx.Err())
+					}
+					switch getName {
+					case activeName(h.id):
+						if currentCtx != nil && currentCtx.Err() == nil {
+							t.Errorf("previous attempt context was not cancelled before attempt %d", activeGets+1)
+						}
+						activeGets++
+						currentCtx = ctx
+						attemptCtxs = append(attemptCtxs, ctx)
+					case auctionManifestObjectName(h.id):
+						if ctx != currentCtx {
+							t.Errorf("manifest fetch did not share attempt read context")
+						}
+						manifestGets++
+						if target == "manifest" && manifestGets <= failCount {
+							return errors.New("transient manifest fetch error")
+						}
+					case lostMarkerName(h.id):
+						if ctx != currentCtx {
+							t.Errorf("marker fetch did not share attempt read context")
+						}
+						markerGets++
+						if target == "marker" && markerGets <= failCount {
+							return errors.New("transient marker fetch error")
+						}
+					}
+					return nil
+				}
+
+				b, apiErr := h.f.service.Create(t.Context(), "sk-tr-owner", validPoolCreateBody())
+				for i, actx := range attemptCtxs {
+					if actx.Err() == nil {
+						t.Errorf("attempt %d read context was not promptly cancelled", i+1)
+					}
+				}
+				if failCount < auctionWriteRepeats {
+					if b == nil || apiErr != nil || b.ID != h.id {
+						t.Fatalf("Create = (%v, %#v), want confirmed batch %s", b, apiErr, h.id)
+					}
+					if len(h.f.orders.cancelReqs) != 0 || len(h.f.timed.deletes) != 0 {
+						t.Fatalf("cancels=%d deletes=%v, want none", len(h.f.orders.cancelReqs), h.f.timed.deletes)
+					}
+					wantAttempts := failCount + 1
+					if activeGets != wantAttempts || (target == "manifest" && manifestGets != wantAttempts) || (target == "marker" && markerGets != wantAttempts) {
+						t.Fatalf("gets active=%d manifest=%d marker=%d, want %d", activeGets, manifestGets, markerGets, wantAttempts)
+					}
+					wantWaits := slices.Repeat([]time.Duration{auctionWriteRepeatPause}, 1+failCount)
+					if !slices.Equal(h.waits, wantWaits) {
+						t.Fatalf("waits=%v, want %v", h.waits, wantWaits)
+					}
+					if obj, ok := h.f.timed.object(activeName(h.id)); !ok || obj.generation != h.landedGen {
+						t.Fatalf("stored generation = %d, want %d", obj.generation, h.landedGen)
+					}
+					return
+				}
+
+				// Exhausting all auctionWriteRepeats attempts cancels once; once the transient
+				// error clears, abandonUnansweredAuctionJob expires the valid landed job and
+				// conditionally removes the active record at the expired rewrite generation.
+				assertRefused503(t, b, apiErr, h.id)
+				if activeGets != auctionWriteRepeats || (target == "manifest" && manifestGets != auctionWriteRepeats) || (target == "marker" && markerGets != auctionWriteRepeats) {
+					t.Fatalf("gets active=%d manifest=%d marker=%d, want %d", activeGets, manifestGets, markerGets, auctionWriteRepeats)
+				}
+				wantWaits := slices.Repeat([]time.Duration{auctionWriteRepeatPause}, auctionWriteRepeats)
+				if !slices.Equal(h.waits, wantWaits) {
+					t.Fatalf("waits=%v, want %v", h.waits, wantWaits)
+				}
+				assertAbandonedUnanswered(t, h.f, h.id, h.landedGen)
+			})
+		}
+	}
+
+	// Verify secondary I/O shares the single 5s attempt deadline with no timeout extension
+	// and is promptly cancelled upon completion, using synctest virtual time (no real sleeps).
+	for _, target := range []string{"manifest", "marker"} {
+		t.Run(target+"_shared_deadline_no_extension", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newLostRegisterHarness(t, true, func(h *lostRegisterHarness, _ string) {
+					if target == "manifest" {
+						clearManifestCache(h.f)
+					}
+				})
+
+				const activeDelay = 2 * time.Second
+				var activeGets, secondaryGets int
+				var attempt1Start time.Time
+				var secondaryWaited, attempt1Total time.Duration
+				var attempt1Err error
+				var attempt2Ctx context.Context
+				h.f.timed.beforeGet = func(ctx context.Context, getName string) error {
+					if !h.confirming {
+						return nil
+					}
+					switch getName {
+					case activeName(h.id):
+						activeGets++
+						if activeGets == 1 {
+							attempt1Start = time.Now()
+							timer := time.NewTimer(activeDelay)
+							defer timer.Stop()
+							select {
+							case <-timer.C:
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						} else {
+							attempt2Ctx = ctx
+						}
+					case auctionManifestObjectName(h.id), lostMarkerName(h.id):
+						if (target == "manifest") != (getName == auctionManifestObjectName(h.id)) {
+							return nil
+						}
+						secondaryGets++
+						if secondaryGets == 1 {
+							began := time.Now()
+							<-ctx.Done()
+							secondaryWaited = time.Since(began)
+							attempt1Total = time.Since(attempt1Start)
+							attempt1Err = ctx.Err()
+							return ctx.Err()
+						}
+						if ctx != attempt2Ctx {
+							t.Errorf("attempt 2 %s fetch did not share read context", target)
+						}
+					}
+					return nil
+				}
+
+				b, apiErr := h.f.service.Create(t.Context(), "sk-tr-owner", validPoolCreateBody())
+				if b == nil || apiErr != nil || b.ID != h.id {
+					t.Fatalf("Create = (%v, %#v), want confirmed batch %s", b, apiErr, h.id)
+				}
+				if activeGets != 2 || secondaryGets != 2 || !errors.Is(attempt1Err, context.DeadlineExceeded) {
+					t.Fatalf("activeGets=%d secondaryGets=%d attempt1Err=%v", activeGets, secondaryGets, attempt1Err)
+				}
+				wantSecondaryWait := auctionWriteRepeatLimit - activeDelay
+				if secondaryWaited != wantSecondaryWait || attempt1Total != auctionWriteRepeatLimit {
+					t.Fatalf("secondaryWaited=%v attempt1Total=%v, want %v / %v", secondaryWaited, attempt1Total, wantSecondaryWait, auctionWriteRepeatLimit)
+				}
+				if attempt2Ctx == nil || !errors.Is(attempt2Ctx.Err(), context.Canceled) {
+					t.Fatalf("attempt 2 context err = %v, want Canceled immediately after return", attempt2Ctx.Err())
+				}
+			})
+		})
+	}
+}
+
+func TestHeldCreateRegistrationConfirmImmediateRefusal(t *testing.T) {
+	type postOutcome int
+	const (
+		outcomeCanceledNoDelete postOutcome = iota
+		outcomeRevokedNoSideEffects
+		outcomeCanceledAbandoned
+	)
+	cases := []struct {
+		name         string
+		outcome      postOutcome
+		invalidCheck int
+	}{
+		{"wrong held job different manifest", outcomeCanceledNoDelete, 0},
+		{"wrong held job different epoch", outcomeCanceledNoDelete, 0},
+		{"wrong held job format2 replacement", outcomeCanceledNoDelete, 0},
+		{"invalid MAC", outcomeCanceledNoDelete, 3},
+		{"invalid record data", outcomeCanceledNoDelete, 4},
+		{"missing manifest", outcomeCanceledNoDelete, 0},
+		{"corrupt manifest", outcomeCanceledNoDelete, 2},
+		{"missing marker clearance marker present", outcomeRevokedNoSideEffects, 0},
+		{"missing marker clearance unreadable marker", outcomeCanceledNoDelete, 0},
+		{"missing marker clearance look too old", outcomeRevokedNoSideEffects, 0},
+		{"uncertain identity permission lost", outcomeRevokedNoSideEffects, 0},
+		{"uncertain identity key op failed", outcomeCanceledNoDelete, 0},
+		{"still registering at new generation", outcomeCanceledNoDelete, 0},
+		{"wrong stored name empty", outcomeCanceledAbandoned, 0},
+		{"wrong stored name mismatched", outcomeCanceledAbandoned, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var replacedBytes []byte
+			h := newLostRegisterHarness(t, true, func(h *lostRegisterHarness, putName string) {
+				f, id := h.f, h.id
+				m, hash := f.manifestOf(t, id)
+				switch tc.name {
+				case "wrong held job different manifest":
+					other := m
+					other.CreatedAt++
+					other.DeadlineBound++
+					_, otherJob, err := f.service.storage.protector.sealManifest(other, auctionManifestObjectName(id))
+					if err != nil {
+						t.Fatal(err)
+					}
+					env, _ := format3.ParseEnvelope(f.object(t, putName))
+					otherAJ, err := decodeAuctionJob(env.Record)
+					if err != nil {
+						t.Fatal(err)
+					}
+					otherAJ.CreatedAt = other.CreatedAt
+					plain, err := json.Marshal(otherAJ)
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := f.service.storage.protector.sealRecord(otherJob, putName, plain)
+					if err != nil {
+						t.Fatal(err)
+					}
+					replacedBytes = data
+					f.put(t, putName, data)
+				case "wrong held job different epoch":
+					other := m
+					other.Epoch = heldOtherEpoch
+					foreign := &heldProtector{keys: newFakeHeldKeys(heldOtherEpoch)}
+					_, otherJob, err := foreign.sealManifest(other, auctionManifestObjectName(id))
+					if err != nil {
+						t.Fatal(err)
+					}
+					env, _ := format3.ParseEnvelope(f.object(t, putName))
+					data, err := foreign.sealRecord(otherJob, putName, env.Record)
+					if err != nil {
+						t.Fatal(err)
+					}
+					replacedBytes = data
+					f.put(t, putName, data)
+				case "wrong held job format2 replacement":
+					env, _ := format3.ParseEnvelope(f.object(t, putName))
+					replacedBytes = bytes.Clone(env.Record)
+					f.put(t, putName, replacedBytes)
+				case "invalid MAC":
+					env, _ := format3.ParseEnvelope(f.object(t, putName))
+					env.MAC[0] ^= 1
+					data, err := env.Encode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.put(t, putName, data)
+				case "invalid record data":
+					job := &heldJob{batchID: id, epoch: m.Epoch, manifest: m, manifestHash: hash, owner: m.Owner}
+					data, err := f.service.storage.protector.sealRecord(job, putName, []byte(`{"id":"`+id+`"}`))
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.put(t, putName, data)
+				case "missing manifest":
+					clearManifestCache(f)
+					storedManifest, err := f.timed.Get(t.Context(), auctionManifestObjectName(id))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := f.timed.Delete(t.Context(), storedManifest.Name, storedManifest.Generation); err != nil {
+						t.Fatal(err)
+					}
+					f.timed.deletes = nil
+				case "corrupt manifest":
+					clearManifestCache(f)
+					raw := bytes.Clone(f.object(t, auctionManifestObjectName(id)))
+					raw[len(raw)-2] ^= 1
+					f.put(t, auctionManifestObjectName(id), raw)
+				case "missing marker clearance marker present":
+					markerBytes, err := (format3.Marker{
+						BatchID: id, Epoch: m.Epoch, Owner: m.Owner,
+						Phase: format3.PhaseMarked, At: f.clock.Now().Unix(),
+					}).Encode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.put(t, lostMarkerName(id), markerBytes)
+				case "missing marker clearance unreadable marker":
+					f.put(t, lostMarkerName(id), []byte(`{not-a-marker`))
+				case "still registering at new generation":
+					f.put(t, putName, h.registeringBytes)
+				}
+			})
+			if tc.name == "wrong stored name empty" || tc.name == "wrong stored name mismatched" {
+				wrong := ""
+				if tc.name == "wrong stored name mismatched" {
+					wrong = auctionTerminalJobName("batch_pool_ffffffffffffffffffffffffffffffff")
+				}
+				h.f.service.store = &wrongNameGetStore{
+					fakeTimedStore: h.f.timed,
+					corrupt: func(name string) (string, bool) {
+						return wrong, h.confirming && name == activeName(h.id)
+					},
+				}
+			}
+
+			var confirmActiveGets int
+			var confirmCtx context.Context
+			h.f.timed.beforeGet = func(ctx context.Context, getName string) error {
+				if !h.confirming {
+					return nil
+				}
+				switch getName {
+				case activeName(h.id):
+					confirmActiveGets++
+					confirmCtx = ctx
+					if tc.name == "uncertain identity permission lost" {
+						h.f.clocks.advanceRunning(heldPermissionFor)
+					} else if tc.name == "uncertain identity key op failed" {
+						h.f.keys.macErr = errors.New("mac failed")
+					}
+				case lostMarkerName(h.id):
+					if tc.name == "missing marker clearance look too old" {
+						h.f.clocks.advanceRunning(heldClearFor + time.Second)
+					}
+				}
+				return nil
+			}
+
+			b, apiErr := h.f.service.Create(t.Context(), "sk-tr-owner", validPoolCreateBody())
+			h.confirming = false
+			assertRefused503(t, b, apiErr, h.id)
+			if confirmActiveGets != 1 || len(h.waits) != 1 {
+				t.Fatalf("confirmActiveGets=%d waits=%v, want immediate refusal on 1 attempt", confirmActiveGets, h.waits)
+			}
+			if confirmCtx == nil || confirmCtx.Err() == nil {
+				t.Fatal("confirmation context was not promptly cancelled")
+			}
+			if tc.invalidCheck > 0 {
+				assertLoggedInvalidCheck(t, h.f, tc.invalidCheck)
+			}
+
+			switch tc.outcome {
+			case outcomeCanceledAbandoned:
+				assertAbandonedUnanswered(t, h.f, h.id, h.landedGen)
+			case outcomeRevokedNoSideEffects:
+				// Held clearance/permission was revoked before cancelOrder ran:
+				// storageOrders refuses the cancel send, so abandonment does not run.
+				if len(h.f.orders.cancelReqs) != 0 || len(h.f.timed.deletes) != 0 {
+					t.Fatalf("revoked send had side effects: cancels=%d deletes=%v", len(h.f.orders.cancelReqs), h.f.timed.deletes)
+				}
+				if obj, ok := h.f.timed.object(activeName(h.id)); !ok || obj.generation != h.landedGen {
+					t.Fatalf("active record changed after revoked send: ok=%v gen=%d want %d", ok, obj.generation, h.landedGen)
+				}
+				if _, ok := h.f.timed.object(finishedName(h.id)); ok {
+					t.Fatal("terminal copy written after revoked send")
+				}
+			case outcomeCanceledNoDelete:
+				if len(h.f.orders.cancelReqs) != 1 || h.f.orders.cancelReqs[0].OrderID != auctionOrderIDForBatch(h.id) || len(h.f.timed.deletes) != 0 {
+					t.Fatalf("cancels=%d deletes=%v, want 1 cancel and no deletes", len(h.f.orders.cancelReqs), h.f.timed.deletes)
+				}
+				if _, ok := h.f.timed.object(finishedName(h.id)); ok {
+					t.Fatal("unexpected terminal copy")
+				}
+				if len(replacedBytes) > 0 && !bytes.Equal(h.f.object(t, activeName(h.id)), replacedBytes) {
+					t.Fatal("wrong held job replacement was modified")
+				}
+			}
+		})
+	}
+}
+
+func TestFormat2CreateRegistrationConfirmPreserved(t *testing.T) {
+	t.Run("transient read error then confirmed active and terminal", func(t *testing.T) {
+		for _, movedTerminal := range []bool{false, true} {
+			name := "active"
+			if movedTerminal {
+				name = "terminal"
+			}
+			t.Run(name, func(t *testing.T) {
+				var wantGen int64
+				h := newLostRegisterHarness(t, false, func(h *lostRegisterHarness, putName string) {
+					wantGen = h.landedGen
+					if movedTerminal {
+						obj, _ := h.f.timed.object(putName)
+						h.f.put(t, finishedName(h.id), obj.data)
+						if err := h.f.timed.Delete(t.Context(), putName, obj.generation); err != nil {
+							t.Fatal(err)
+						}
+						h.f.timed.deletes = nil
+						termObj, _ := h.f.timed.object(finishedName(h.id))
+						wantGen = termObj.generation
+					}
+				})
+
+				var getAttempts int
+				var ctxs []context.Context
+				h.f.timed.beforeGet = func(ctx context.Context, getName string) error {
+					if !h.confirming {
+						return nil
+					}
+					if _, ok := ctx.Deadline(); !ok {
+						t.Errorf("%s: missing deadline", getName)
+					}
+					if getName == activeName(h.id) {
+						getAttempts++
+						ctxs = append(ctxs, ctx)
+						if getAttempts == 1 {
+							return errors.New("transient store error")
+						}
+					}
+					return nil
+				}
+
+				b, apiErr := h.f.service.Create(t.Context(), "sk-tr-owner", validPoolCreateBody())
+				if b == nil || apiErr != nil || b.ID != h.id {
+					t.Fatalf("Create = (%v, %#v), want confirmed batch %s", b, apiErr, h.id)
+				}
+				if len(h.f.orders.cancelReqs) != 0 || len(h.f.timed.deletes) != 0 || getAttempts != 2 {
+					t.Fatalf("cancels=%d deletes=%v getAttempts=%d", len(h.f.orders.cancelReqs), h.f.timed.deletes, getAttempts)
+				}
+				if !slices.Equal(h.waits, []time.Duration{auctionWriteRepeatPause, auctionWriteRepeatPause}) {
+					t.Fatalf("waits=%v", h.waits)
+				}
+				for i, c := range ctxs {
+					if c.Err() == nil {
+						t.Errorf("attempt %d context was not cancelled", i+1)
+					}
+				}
+				target := activeName(h.id)
+				if movedTerminal {
+					target = finishedName(h.id)
+				}
+				if obj, ok := h.f.timed.object(target); !ok || obj.generation != wantGen {
+					t.Fatalf("stored generation = %d, want %d", obj.generation, wantGen)
+				}
+			})
+		}
+	})
+
+	t.Run("permanent mismatch refused immediately", func(t *testing.T) {
+		for _, tc := range []string{"invalid json", "still registering", "format3 envelope replacement"} {
+			t.Run(tc, func(t *testing.T) {
+				var replacedGen int64
+				h := newLostRegisterHarness(t, false, func(h *lostRegisterHarness, putName string) {
+					switch tc {
+					case "invalid json":
+						h.f.put(t, putName, []byte(`{bad`))
+					case "still registering":
+						h.f.put(t, putName, h.registeringBytes)
+					case "format3 envelope replacement":
+						aj, err := decodeAuctionJob(h.f.object(t, putName))
+						if err != nil {
+							t.Fatal(err)
+						}
+						m := shadowPoolManifest(aj)
+						m.Epoch = heldTestEpoch
+						manifestBytes, held, err := h.f.service.storage.protector.sealManifest(m, auctionManifestObjectName(h.id))
+						if err != nil {
+							t.Fatal(err)
+						}
+						h.f.put(t, auctionManifestObjectName(h.id), manifestBytes)
+						env, err := h.f.service.storage.protector.sealRecord(held, putName, h.f.object(t, putName))
+						if err != nil {
+							t.Fatal(err)
+						}
+						h.f.put(t, putName, env)
+						obj, _ := h.f.timed.object(putName)
+						replacedGen = obj.generation
+					}
+				})
+
+				var confirmGets int
+				h.f.timed.beforeGet = func(_ context.Context, getName string) error {
+					if h.confirming && getName == activeName(h.id) {
+						confirmGets++
+					}
+					return nil
+				}
+
+				b, apiErr := h.f.service.Create(t.Context(), "sk-tr-owner", validPoolCreateBody())
+				assertRefused503(t, b, apiErr, h.id)
+				if confirmGets != 1 || len(h.waits) != 1 {
+					t.Fatalf("confirmGets=%d waits=%v, want immediate refusal on 1 attempt", confirmGets, h.waits)
+				}
+				switch tc {
+				case "invalid json":
+					assertLoggedInvalidCheck(t, h.f, 1)
+					if len(h.f.orders.cancelReqs) != 1 || len(h.f.timed.deletes) != 0 {
+						t.Fatalf("cancels=%d deletes=%v", len(h.f.orders.cancelReqs), h.f.timed.deletes)
+					}
+				case "still registering":
+					if len(h.f.orders.cancelReqs) != 1 || len(h.f.timed.deletes) != 0 {
+						t.Fatalf("cancels=%d deletes=%v", len(h.f.orders.cancelReqs), h.f.timed.deletes)
+					}
+				case "format3 envelope replacement":
+					assertAbandonedUnanswered(t, h.f, h.id, replacedGen)
+				}
+			})
+		}
+	})
+
+	t.Run("wrong nonempty stored name refused immediately", func(t *testing.T) {
+		h := newLostRegisterHarness(t, false, nil)
+		h.f.service.store = &wrongNameGetStore{
+			fakeTimedStore: h.f.timed,
+			corrupt: func(name string) (string, bool) {
+				return auctionTerminalJobName("batch_pool_ffffffffffffffffffffffffffffffff"), h.confirming && name == activeName(h.id)
+			},
+		}
+		var confirmGets int
+		var confirmCtx context.Context
+		h.f.timed.beforeGet = func(ctx context.Context, getName string) error {
+			if h.confirming && getName == activeName(h.id) {
+				confirmGets++
+				confirmCtx = ctx
+			}
+			return nil
+		}
+
+		b, apiErr := h.f.service.Create(t.Context(), "sk-tr-owner", validPoolCreateBody())
+		assertRefused503(t, b, apiErr, h.id)
+		if confirmGets != 1 || len(h.waits) != 1 {
+			t.Fatalf("confirmGets=%d waits=%v, want immediate refusal on 1 attempt", confirmGets, h.waits)
+		}
+		if confirmCtx == nil || confirmCtx.Err() == nil {
+			t.Fatal("confirmation context was not promptly cancelled")
+		}
+		assertAbandonedUnanswered(t, h.f, h.id, h.landedGen)
+	})
 }
