@@ -212,22 +212,21 @@ region, every instance that is not being replaced holds every epoch
 recorded before the release, as well as any made since. Reports include
 503 states and start-error headers; a missing answer is not a pass.
 
-**Admission.** The wait reports in 1b and must block before 2c. In
-blocking mode, before its first replacement action, the release
-waits for the same verified, unexpired transitional custody list on both
-trust hosts. It must name the incoming image and the images of every
-instance holding an epoch. The release stops otherwise. This check blocks;
-the monitor above still only reports.
+**Admission.** The early advisory custody wait and the monitors above,
+including the possession observer, stay advisory. A missed observation
+cannot earn permission. Blocking admission runs after the reservation and
+before rollout in `continuity-before` (1c).
 
-Today `.github/workflows/deploy-enclave-gcp.yml` waits for ordinary trust
-artifacts and the transitional Stage D policy, not the custody list. The
-custody issuer runs separately, can wait behind an earlier issue/confirm
-run, and can re-issue the old membership on degraded input. Old images
-can hold an epoch while unlisted successors boot and replacement continues.
-If no successor imports it, and no acceptable answer addressed to a
-surviving boot remains when the last holder goes, later admission makes a
-new cold epoch, not the old one. Admission just before deletion can also
-be too late for the hand-off.
+Today `.github/workflows/deploy-enclave-gcp.yml` runs the early advisory
+custody wait after the signed transitional trust check and before the
+reservation. Blocking admission runs after the reservation. The custody
+issuer runs separately, can wait behind an earlier issue/confirm run, and
+can re-issue the old membership on degraded input. Without successful
+admission before rollout, old images can hold an epoch while unlisted
+successors boot and replacement continues. If no successor imports it,
+and no acceptable answer addressed to a surviving boot remains when the
+last holder goes, later admission makes a new cold epoch, not the old
+one. Admission just before deletion can also be too late for the hand-off.
 
 The successful release gives more overlap than one fleet-wide ten-minute
 wait, but no guaranteed spare margin for custody. `tools/deploy-gcp-mig.sh`
@@ -255,9 +254,11 @@ These are conditional lower bounds, not promised durations. The primary
 failure caps, not sleeps that preserve holders; an issued MIG update can
 keep replacing them after failure. Custody confirmation can itself wait
 48m34s plus local work, after issue and scheduling, and fail. There is no
-finite maximum admission delay. The admission check closes this ordering
-gap, but not a failed fetch or hand-off after it passes. Stage 1c protects
-the epoch inventory before deletion; a longer sleep cannot replace it.
+finite maximum admission delay. `continuity-before` closes this entry
+ordering gap after reservation and before rollout, though it cannot see
+a failed fetch or hand-off after it passes. Stage 1c's synchronous
+per-action interlock protects the epoch inventory before deletion. A
+longer sleep cannot replace it.
 
 ### 1c. Proof of possession, the drain state, the deploy gate
 
@@ -278,11 +279,36 @@ gate is made to refuse (a cohort drained while the others are held back
 from the hand-off in a test project, or a dry run against recorded
 answers) shows that it stops the deletion.
 
-Only after the new images hold every epoch may the release move the
-custody list to the new image alone. This gate gives the evidence. Today's
-finalizer already waits for successful regional rollout, but that proves
-instance replacement, not custody transfer. A live old holder is a usable
-donor only while the recipient's accepted list still allows its image.
+**Entry and exit continuity checks.** Two mandatory independent jobs gate
+rollout entry and trust narrowing (`sealed-batches.md`, "Operations").
+`continuity-before` runs after the reservation and before rollout. It
+requires a strict, settled all-region inventory, a fresh signed challenge
+response from every instance, no drains, and a nonempty epoch set with at
+least two distinct holders of each epoch. It also requires the same
+signed, unexpired custody list on both trust hosts naming all verified
+donor images and the incoming image. On pass it writes a trusted baseline
+through direct job outputs. That baseline is bound to this run, attempt,
+source commit and incoming image. `continuity-after` runs after a
+successful rollout and before trust narrowing. It requires every instance
+to be settled on the exact incoming image. Every instance must prove the
+entry baseline epochs plus any verified exit epochs. Both trust hosts must
+still serve the same signed, unexpired custody list naming the committed
+incoming image and donor images. A failed job blocks its dependent action
+and retains the reservation for operator resolution. A missed observation
+cannot earn permission. The early advisory wait and monitors, including
+the possession observer, stay advisory. Individual replacement, recovery
+and cancellation calls are not yet blocked. The per-action interlock code
+is exercised only in offline tests with synthetic fleet operations. Entry
+and exit checks can miss an epoch created and lost between them. The
+strict 240-second per-action limit, single joint wave, existing gates,
+earlier cleanup and all `held` prerequisites remain in place. A live old
+holder is a usable donor only while the recipient's accepted list still
+allows its image.
+
+**Future boot rules for per-action interlock.** Automatic repairs remain
+enabled. Enforcing the blocking per-action interlock with automatic
+repairs enabled requires the future boot rules in `sealed-batches.md`,
+"Operations". No new boot behavior runs today.
 
 **The way back.** Before `held`, each piece is a workflow change or a
 switch, and the gate can be put back to reporting by a reviewed change.
@@ -888,10 +914,10 @@ with its undecided Appendix D format rules.
 
 ## Calendar
 
-The remaining work includes blocking admission and possession checks,
-the load run and its reporting, the `held` create path, step 3 and the
-SDKs. The waits below still apply once that code is ready. Each stage
-requires releases and clean observations.
+The remaining work includes blocking per-action possession checks, the
+load run and its reporting, step 3 and the SDKs. The waits below still
+apply once that code is ready. Each stage requires releases and clean
+observations.
 
 | Gate | What it needs | With releases about every working day |
 | --- | --- | --- |
