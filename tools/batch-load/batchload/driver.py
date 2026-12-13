@@ -69,6 +69,7 @@ LEDGER_PAGE = 1 << 20
 _BATCH_ID = {"managed": re.compile(r"batch_[0-9a-f]{32}"), "pool": re.compile(r"batch_pool_[0-9a-f]{32}")}
 _POOL_ID = re.compile(r"batch_pool_[0-9a-f]{32}")
 LATE_MS = 1000
+MAX_CLEANUP_CANCEL_PASSES = 8
 NATIVE = {"jobs": 0, "items": 0, "reason": "provider-native batches are excluded from the first qualifying"
                                            " harness (L5)"}
 
@@ -200,36 +201,39 @@ class Driver:
         return self._limit_reason(items, reserved=False)
 
     def _limit_reason(self, items: int, *, reserved: bool) -> str | None:
-        state, limits, run = self.state, self.m["limits"], self.m["run"]
         stop = read_stop(self.paths["stop"])
-        now = self.clock.now()
         if stop is not None:
             return stop
-        if state.stop is not None:
-            return state.stop["why"]
-        if now >= run["submit_deadline"]:
-            return "submit_deadline"
-        if state.epoch is not None and now >= state.epoch + limits["max_elapsed_seconds"]:
-            return "max_elapsed_seconds"
-        charged = state.charged_items()
-        if charged + items > limits["max_accepted_items"] or (not reserved and charged >= limits["max_accepted_items"]):
-            return "max_accepted_items"
-        if (charged + items) * limits["cost_per_item_microdollars"] + limits["cleanup_reserve_microdollars"] \
-                > limits["max_cost_microdollars"]:
-            return "max_cost_microdollars"
-        if state.count("ambiguous") > limits["max_ambiguous_creates"]:
-            return "max_ambiguous_creates"
-        if state.count("refused") > limits["max_refused_creates"]:
-            return "max_refused_creates"
-        if state.refusals:
-            return "verifier:" + state.refusals[0]
-        if state.certificate_failures:
-            return "certificate"
-        if state.foreign:
-            return "foreign_batch"
-        if state.anomalies:
-            return "anomalous_create"
-        return None
+        now = self.clock.now()
+        limits, run = self.m["limits"], self.m["run"]
+        with self.journal.lock:
+            state = self.state
+            if state.stop is not None:
+                return state.stop["why"]
+            if now >= run["submit_deadline"]:
+                return "submit_deadline"
+            if state.epoch is not None and now >= state.epoch + limits["max_elapsed_seconds"]:
+                return "max_elapsed_seconds"
+            charged = state.charged_items()
+            if charged + items > limits["max_accepted_items"] \
+                    or (not reserved and charged >= limits["max_accepted_items"]):
+                return "max_accepted_items"
+            if (charged + items) * limits["cost_per_item_microdollars"] + limits["cleanup_reserve_microdollars"] \
+                    > limits["max_cost_microdollars"]:
+                return "max_cost_microdollars"
+            if state.count("ambiguous") > limits["max_ambiguous_creates"]:
+                return "max_ambiguous_creates"
+            if state.count("refused") > limits["max_refused_creates"]:
+                return "max_refused_creates"
+            if state.refusals:
+                return "verifier:" + state.refusals[0]
+            if state.certificate_failures:
+                return "certificate"
+            if state.foreign:
+                return "foreign_batch"
+            if state.anomalies:
+                return "anomalous_create"
+            return None
 
     def _stop(self, why: str):
         with self.journal.lock:
@@ -244,6 +248,10 @@ class Driver:
             raise Refused(QUALIFYING)
         reason = self.limit_reason(0)
         if reason is not None:
+            with self.journal.lock:
+                first_refusal = "verifier:" + self.state.refusals[0] if self.state.refusals else None
+            if first_refusal is not None and first_refusal != reason:
+                raise Refused(f"a limit is reached: {reason} ({first_refusal})")
             raise Refused(f"a limit is reached: {reason}")
         try:
             status = self.admin.status()
@@ -299,27 +307,38 @@ class Driver:
             self._close(why)
 
     def _run(self, schedule: bool, resume: float | None) -> str:
-        limits, polling = self.m["limits"], self.m["polling"]
-        creates = limits["max_inflight_calls"] - polling["max_inflight_polls"]
-        self._create_slots = threading.BoundedSemaphore(creates)
-        self._poll_slots = threading.BoundedSemaphore(polling["max_inflight_polls"])
-        self._creates = ThreadPoolExecutor(max_workers=creates, thread_name_prefix="create")
-        self._polls = ThreadPoolExecutor(max_workers=polling["max_inflight_polls"], thread_name_prefix="poll")
-        self._finish.clear()
-        poller = threading.Thread(target=self._poll_loop, daemon=True)
-        poller.start()
-        for job in list(self.state.jobs.values()):
-            if job.pollable:
-                self._enqueue(job.job, 0.0)
         try:
-            if schedule:
-                self._schedule(resume)
-            return self._drain()
+            if not schedule:
+                with self.journal.lock:
+                    outstanding = self.state.outstanding_jobs > 0
+                if not outstanding:
+                    return "drained"
+                if self.clock.now() >= self.m["run"]["work_deadline"] \
+                        or read_stop(self.paths["stop"]) == "controller:work_deadline":
+                    self._say("the work deadline passed with work outstanding")
+                    return "work_deadline"
+            limits, polling = self.m["limits"], self.m["polling"]
+            creates = limits["max_inflight_calls"] - polling["max_inflight_polls"]
+            self._create_slots = threading.BoundedSemaphore(creates)
+            self._poll_slots = threading.BoundedSemaphore(polling["max_inflight_polls"])
+            self._creates = ThreadPoolExecutor(max_workers=creates, thread_name_prefix="create")
+            self._polls = ThreadPoolExecutor(max_workers=polling["max_inflight_polls"], thread_name_prefix="poll")
+            self._finish.clear()
+            poller = threading.Thread(target=self._poll_loop, daemon=True)
+            poller.start()
+            for job in list(self.state.jobs.values()):
+                if job.pollable:
+                    self._enqueue(job.job, 0.0)
+            try:
+                if schedule:
+                    self._schedule(resume)
+                return self._drain()
+            finally:
+                self._creates.shutdown(wait=True)
+                self._finish.set()
+                poller.join()
+                self._polls.shutdown(wait=True)
         finally:
-            self._creates.shutdown(wait=True)
-            self._finish.set()
-            poller.join()
-            self._polls.shutdown(wait=True)
             try:
                 self.sync_ledger()  # the report reads the stub ledger from this copy
             except (CallError, AnswerError, OSError, ValueError) as error:
@@ -353,26 +372,31 @@ class Driver:
             if reason is not None:
                 self._stop(reason)
                 return
-            self._dispatch(slot.job, slot.kind, slot.phase, None, slot.items, body, due)
+            if not self._dispatch(slot.job, slot.kind, slot.phase, None, slot.items, body, due):
+                return
         self.journal.append({"k": "schedule_end"})
         self._say("schedule ended")
 
     def _wait_until(self, due: float) -> str | None:
         while True:
-            stop = read_stop(self.paths["stop"])
-            if stop is not None:
-                return stop
+            reason = self.limit_reason(0)
+            if reason is not None:
+                return reason
             remaining = due - self.clock.now()
             if remaining <= 0:
                 return None
             self.clock.sleep(min(remaining, 1.0))
 
-    def _dispatch(self, job: str, kind: str, phase: str, case: str | None, items: int, body: bytes, due: float):
+    def _dispatch(self, job: str, kind: str, phase: str, case: str | None, items: int, body: bytes, due: float) -> bool:
         limits = self.m["limits"]
         if len(body) > self.m.body_limit():  # the manifest's check makes this unreachable
             raise Refused(f"{job}: a {len(body)}-byte create body exceeds the gateway's limit")
         record = {"job": job, "kind": kind, "phase": phase, "items": items, "bytes": len(body), "due": due}
         with self.journal.lock:
+            reason = self.limit_reason(items)
+            if reason is not None:
+                self._stop(reason)
+                return False
             jobs, _, size = self.state.outstanding()
             why = None
             if jobs + 1 > limits["max_outstanding_jobs"]:
@@ -385,7 +409,7 @@ class Driver:
                 if case is not None:
                     raise Refused(f"a bound refuses the case job: {why}")
                 self.journal.append({"k": "missed", **record, "why": why})
-                return
+                return True
             intent = self.journal.append({"k": "intent", **record, "case": case,
                                           "late": max(0.0, self.clock.now() - due),
                                           "sha256": hashlib.sha256(body).hexdigest()}, durable=False)
@@ -395,6 +419,7 @@ class Driver:
             self._create_slots.release()
             raise
         self._creates.submit(self._create, job, kind, body)
+        return True
 
     def _create(self, job: str, kind: str, body: bytes):
         try:
@@ -497,13 +522,7 @@ class Driver:
             if verdict is None or verdict["refusal"] == "incomplete_stream":
                 self.journal.append({"k": "poll_error", "job": name, "why": why or "incomplete_stream",
                                      "http": status})
-            elif verdict["refusal"] is None and verdict["status"] not in TERMINAL:
-                if (verdict["status"], verdict["completed"], verdict["failed"]) != \
-                        (job.status, job.completed, job.failed):
-                    self.journal.append({"k": "observe", "job": name, "status": verdict["status"],
-                                         "completed": verdict["completed"], "failed": verdict["failed"]})
-            else:
-                self._terminal(name, verdict)
+            elif self._settle_verdict(name, verdict):
                 return
             self._enqueue(name, None)
         except Exception as error:
@@ -513,13 +532,64 @@ class Driver:
         finally:
             self._poll_slots.release()
 
+    def _observe(self, name: str, verdict: dict):
+        record = None
+        with self.journal.lock:
+            job = self.state.jobs[name]
+            if job.terminal:
+                return
+            new_order = verdict.get("order_id") if job.order_id is None else None
+            if (verdict["status"], verdict["completed"], verdict["failed"]) != \
+                    (job.status, job.completed, job.failed) or new_order is not None:
+                payload = {"k": "observe", "job": name, "status": verdict["status"],
+                           "completed": verdict["completed"], "failed": verdict["failed"]}
+                if new_order is not None:
+                    payload["order_id"] = new_order
+                record = self.journal.append(payload, durable=False)
+        if record is not None:
+            self.journal.flush(record)
+
+    def _refusal(self, name: str, verdict: dict):
+        """Records a definite verifier refusal on a job whose batch is not
+        known to be terminal, and stops new submissions immediately."""
+        record = None
+        with self.journal.lock:
+            job = self.state.jobs[name]
+            if job.refusal is None or (job.refusal_verdict is None and verdict["refusal"] == job.refusal):
+                record = self.journal.append({"k": "verifier_refusal", "job": name, "verdict": verdict},
+                                             durable=False)
+            refusal = job.refusal or verdict["refusal"]
+        if record is not None:
+            self.journal.flush(record)
+            self._say(f"{name} {verdict['status']} ok={verdict['items_ok']} failed={verdict['items_failed']}"
+                      f" refusal={refusal}")
+        self._stop("verifier:" + refusal)
+
     def _terminal(self, name: str, verdict: dict):
-        self.journal.append({"k": "terminal", "job": name, "verdict": verdict})
-        if verdict["refusal"] is not None or self.state.jobs[name].case is not None:
+        with self.journal.lock:
+            if self.state.jobs[name].terminal:
+                return
+            record = self.journal.append({"k": "terminal", "job": name, "verdict": verdict}, durable=False)
+            job = self.state.jobs[name]
+            refusal = job.refusal
+        self.journal.flush(record)
+        if verdict["refusal"] is not None or job.case is not None:
             self._say(f"{name} {verdict['status']} ok={verdict['items_ok']} failed={verdict['items_failed']}"
                       f" refusal={verdict['refusal']}")
-        if verdict["refusal"] is not None:
-            self._stop("verifier:" + verdict["refusal"])
+        if refusal is not None:
+            self._stop("verifier:" + refusal)
+
+    def _settle_verdict(self, name: str, verdict: dict) -> bool:
+        """Applies one definite (non-incomplete) verdict for a known job.
+        Returns True if the job is now terminal."""
+        if verdict["status"] in TERMINAL:
+            self._terminal(name, verdict)
+            return True
+        if verdict["refusal"] is None:
+            self._observe(name, verdict)
+            return False
+        self._refusal(name, verdict)
+        return False
 
     def expectation(self, job: Job, batch_id: str) -> Expectation:
         profile_name, profile = self.m.profile(job.phase)
@@ -632,6 +702,8 @@ class Driver:
                                              "status": verdict["status"]})
                 else:
                     self._foreign(batch_id, None, "no_ambiguous_create_of_its_kind")
+            elif verdict["refusal"] == "batch_id":
+                self._foreign(batch_id, None, "batch_id")
             elif named.batch_id is not None:
                 self._foreign(batch_id, named.job, "second_batch_for_one_job")
             elif named.unresolved:
@@ -650,10 +722,15 @@ class Driver:
             self._created(job, batch_id, evidence, verdict)
 
     def _created(self, job: Job, batch_id: str, evidence: str, verdict: dict, anomaly: str | None = None):
+        refusal = verdict["refusal"]
+        if refusal == "incomplete_stream":
+            refusal = None
         record = {"k": "resolved", "job": job.job, "outcome": "created", "batch_id": batch_id,
-                  "order_id": verdict.get("order_id"), "evidence": evidence}
+                  "order_id": None if refusal is not None else verdict.get("order_id"), "evidence": evidence}
         if anomaly is not None:
             record["anomaly"] = anomaly  # the journal said refused, missed or not created
+        if refusal is not None:
+            record["refusal"] = refusal
         self.journal.append(record)
         if anomaly is not None:
             self._stop("anomalous_create")
@@ -664,9 +741,7 @@ class Driver:
         self._stop("foreign_batch")
 
     def _settle_read(self, name: str, verdict: dict):
-        if verdict["status"] in TERMINAL:
-            self._terminal(name, verdict)
-        else:
+        if not self._settle_verdict(name, verdict):
             self._enqueue(name, 0.0)
 
     def _resolve_markers(self):
@@ -765,7 +840,8 @@ class Driver:
                 unresolved = outstanding and bool(self.state.unresolved())
             if not outstanding:
                 return "drained"
-            if self.clock.now() >= self.m["run"]["work_deadline"]:
+            if self.clock.now() >= self.m["run"]["work_deadline"] \
+                    or read_stop(self.paths["stop"]) == "controller:work_deadline":
                 self._say("the work deadline passed with work outstanding")
                 return "work_deadline"
             now = self.clock.now()
@@ -846,8 +922,8 @@ class Driver:
                 raise Refused("fetch needs a finished job with a known batch")
             status, verdict, why = self.read(job.batch_id, self.expectation(job, job.batch_id), via=via)
             first = (job.verdict or {}).get("result_sha256")
-            same = verdict is not None and verdict["refusal"] is None and verdict["result_sha256"] == first \
-                and first is not None
+            same = job.refusal is None and verdict is not None and verdict["refusal"] is None \
+                and verdict["result_sha256"] == first and first is not None
             self.journal.append({"k": "fetch", "job": name, "via": via, "attested": False, "http": status,
                                  "why": why, "verdict": verdict, "same_as_first": same})
             self._say(f"{name} fetched via {via or 'the public name'}: same_as_first={same}")
@@ -856,6 +932,71 @@ class Driver:
             self._close("fetch")
 
     # Cleanup.
+
+    def _cancellable_pool_orders(self, attempted: set[str]) -> list[Job]:
+        return [job for job in list(self.state.jobs.values())
+                if job.kind == "pool" and job.order_id and not job.terminal
+                and job.order_id not in self.state.cancelled_orders
+                and job.order_id not in attempted]
+
+    def _cancel_pool_orders(self, jobs: list[Job], cancelled: list, attempted: set[str], errors: dict) -> list[Job]:
+        """Cancels each eligible live Pool order once; returns jobs whose
+        cancellation succeeded."""
+        succeeded = []
+        for job in jobs:
+            order_id = job.order_id
+            if not order_id or order_id in self.state.cancelled_orders or order_id in attempted:
+                continue
+            attempted.add(order_id)
+            try:
+                answer = self.control.cancel_order(order_id)
+                result = answer["status"]
+            except (CallError, AnswerError, OSError, CredentialError) as error:
+                result = f"failed:{type(error).__name__}"
+                errors["cancel_order"] = result
+            else:
+                succeeded.append(job)
+            self.journal.append({"k": "cancel_order", "job": job.job, "order_id": order_id, "result": result})
+            cancelled.append({"job": job.job, "order_id": order_id, "result": result})
+        return succeeded
+
+    def _recheck_job(self, job: Job):
+        if job.terminal or job.batch_id is None or self.key is None:
+            return
+        status, verdict, why = self.read(job.batch_id, self.expectation(job, job.batch_id))
+        if verdict is None or verdict["refusal"] == "incomplete_stream":
+            self.journal.append({"k": "poll_error", "job": job.job, "why": why or "incomplete_stream",
+                                 "http": status})
+            return
+        self._settle_verdict(job.job, verdict)
+
+    def _recheck_cancelled_live_orders(self, rechecked: set[str], errors: dict):
+        """Rechecks live Pool jobs whose order cancellation already succeeded
+        (from the initial pass, rediscovery, or an earlier cleanup) without
+        issuing another cancellation."""
+        if self.key is None:
+            return
+        for job in list(self.state.jobs.values()):
+            if job.kind == "pool" and job.batch_id is not None and not job.terminal \
+                    and job.order_id in self.state.cancelled_orders and job.job not in rechecked:
+                rechecked.add(job.job)
+                try:
+                    self._recheck_job(job)
+                except (CallError, AnswerError, OSError, CredentialError, ValueError) as error:
+                    errors["recheck"] = type(error).__name__
+
+    def _reconcile_cleanup(self, earlier: set, errors: dict):
+        try:
+            audit, copied = self.resolve_once()
+        except (CallError, AnswerError, OSError, CredentialError, ValueError) as error:
+            errors["reconcile"] = type(error).__name__
+            return
+        if not copied or audit is None:
+            errors["reconcile"] = "unavailable"
+        else:
+            errors.pop("reconcile", None)
+        if audit is not None:
+            earlier.update((entry["batch_id"], entry["kind"]) for entry in audit["batches"])
 
     def cleanup(self) -> int:
         """The recorded cleanup phase: stop creates, drain until the work
@@ -890,26 +1031,36 @@ class Driver:
             except (CallError, AnswerError, OSError, CredentialError) as error:
                 errors["stop"] = type(error).__name__
             cancelled = []
-            for job in list(state.jobs.values()):
-                if job.kind == "pool" and job.order_id and not job.terminal:
-                    try:
-                        answer = self.control.cancel_order(job.order_id)
-                        result = answer["status"]
-                    except (CallError, AnswerError, OSError, CredentialError) as error:
-                        result = f"failed:{type(error).__name__}"
-                    self.journal.append({"k": "cancel_order", "job": job.job, "order_id": job.order_id,
-                                         "result": result})
-                    cancelled.append({"job": job.job, "order_id": job.order_id, "result": result})
+            attempted: set[str] = set()
+            rechecked_cancelled: set[str] = set()
+            rechecked_missing_order: set[str] = set()
+            self._cancel_pool_orders(self._cancellable_pool_orders(attempted), cancelled, attempted, errors)
+            self._recheck_cancelled_live_orders(rechecked_cancelled, errors)
             earlier = set()
             if self.key is not None:
-                try:
-                    audit, copied = self.resolve_once()
-                    if not copied or audit is None:
-                        errors["reconcile"] = "unavailable"
-                    if audit is not None:
-                        earlier = {(entry["batch_id"], entry["kind"]) for entry in audit["batches"]}
-                except (CallError, AnswerError, OSError, CredentialError, ValueError) as error:
-                    errors["reconcile"] = type(error).__name__
+                for _ in range(MAX_CLEANUP_CANCEL_PASSES):
+                    self._reconcile_cleanup(earlier, errors)
+                    self._recheck_cancelled_live_orders(rechecked_cancelled, errors)
+                    for job in list(state.jobs.values()):
+                        if job.kind == "pool" and job.batch_id is not None and not job.terminal \
+                                and job.order_id is None and job.job not in rechecked_missing_order:
+                            rechecked_missing_order.add(job.job)
+                            try:
+                                self._recheck_job(job)
+                            except (CallError, AnswerError, OSError, CredentialError, ValueError) as error:
+                                errors["recheck"] = type(error).__name__
+                    discovered = self._cancellable_pool_orders(attempted)
+                    if not discovered:
+                        break
+                    succeeded = self._cancel_pool_orders(discovered, cancelled, attempted, errors)
+                    if not succeeded:
+                        break
+                    self._recheck_cancelled_live_orders(rechecked_cancelled, errors)
+                else:
+                    self._reconcile_cleanup(earlier, errors)
+                    self._recheck_cancelled_live_orders(rechecked_cancelled, errors)
+                    if self._cancellable_pool_orders(attempted):
+                        errors["cancel_order"] = "pass_limit"
             try:
                 receipts = self.control.receipts()
             except (CallError, AnswerError, OSError, CredentialError) as error:
@@ -1074,7 +1225,7 @@ def build_report(m: Manifest, state, records: list[dict], ledger: list[dict], no
             cases[case] = _tally(jobs, [], state, epoch)
     unresolved = state.unresolved()
     unfinished = [job.job for job in state.jobs.values() if job.outstanding and not job.unresolved]
-    refused = [job.job for job in state.jobs.values() if job.verdict and job.verdict["refusal"]]
+    refused = [job.job for job in state.jobs.values() if job.refusal is not None]
     why = []
     if unresolved:
         why.append(f"{len(unresolved)} ambiguous creates unresolved")
@@ -1114,7 +1265,7 @@ def _tally(jobs: list[Job], slots: list, state, epoch) -> dict:
     terminal: dict[str, int] = {}
     for job in jobs:
         if job.terminal:
-            key = "refused_by_verifier" if job.verdict["refusal"] else job.status
+            key = "refused_by_verifier" if job.refusal is not None else job.status
             terminal[key] = terminal.get(key, 0) + 1
     recorded = {job.job for job in jobs}
     unsubmitted = [slot for slot in slots if slot.job not in recorded]
@@ -1208,7 +1359,7 @@ def _latency(state, records, ledger) -> dict:
     creates = [record["took"] for record in records
                if record["k"] in ("accepted", "refused", "ambiguous") and type(record.get("took")) is float]
     jobs = [job.terminal_t - job.intent_t for job in state.jobs.values()
-            if job.terminal and job.intent_t is not None and job.verdict and job.verdict["refusal"] is None]
+            if job.terminal and job.intent_t is not None and job.verdict and job.refusal is None]
     arrivals = {record["seq"]: record for record in ledger if record["k"] == "arrive"}
     provider = [record["t"] - arrivals[record["arrive"]]["t"] for record in ledger
                 if record["k"] == "end" and record["arrive"] in arrivals and record["status"] == 200]

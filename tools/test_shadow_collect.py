@@ -616,3 +616,77 @@ class AcquisitionTests(unittest.TestCase):
         result = c.collect(clock=f, inventory=object(), bucket=object(), receipts=f, verifier=f, archive=f)
         self.assertEqual(result, c.Outcome(("incomplete",)))
         self.assertEqual(f.events, ["Opening"])
+
+    def test_slow_collection_closed_snapshot_gates_forced_recovery(self):
+        minute = 60 * SECOND
+        hour = 60 * minute
+        run_start = 41 * hour
+        run_end = run_start + 5 * hour
+        first_create = run_start + 31 * minute
+        all_facts = sf.OK_BITS | sf.SEEN_BITS
+        first_pair = (1 << sf.CELLS) | 1
+        other = all_facts ^ first_pair
+
+        closed = sample((run_start + 95 * minute) // minute, first_pair | sf.CLOSED, boot=1, seed=2)
+        received = run_start + 115 * minute
+        ack = d.Span(received + 120 * SECOND, received + 125 * SECOND)
+        f = Fixture(closed)
+        f.stamp = c.Stamp(received, 2 * SECOND, b"clock")
+        f.ack = ack
+        f.change = lambda v: replace(v, claims=replace(v.claims, machine=d.Machine(1, "example", 1)))
+        f.delay.update(objects=80 * SECOND, read=10 * SECOND, verify=70 * SECOND,
+                       Check=70 * SECOND, Summary=10 * SECOND)
+        self.clean(f)
+        self.assertIsNone(f.rows(c.Check)[0].fresh)
+        self.assertEqual(f.records[-1], c.Summary(230 * SECOND, 10 * SECOND, ()))
+
+        late_check = Fixture(closed)
+        late_check.stamp = f.stamp
+        late_check.ack = ack
+        late_check.change = f.change
+        late_check.delay.update(objects=80 * SECOND, read=10 * SECOND, verify=70 * SECOND, Check=81 * SECOND)
+        self.gap(late_check, "deadline")
+        self.assertEqual(late_check.events[-1], "Check")
+
+        closed_report = f.first[closed.name].report
+        self.assertEqual(closed_report.archived, ack)
+
+        def peer_report(body, at):
+            signed = sf.parse_snapshot(body.raw)
+            claims = d.Attestation(d.Machine(1, "example", 2), IMAGE, signed.binding,
+                                   sha256(signed.token).digest(), at)
+            return d.Report(body.name, body.generation, at, body.raw, claims, 0,
+                            d.Span(at + SECOND, at + SECOND))
+
+        b_mid = peer_report(sample((run_start + 2 * hour) // minute, other, boot=2, seed=4),
+                            run_start + 2 * hour + SECOND)
+        b_tail = peer_report(sample((run_end + hour) // minute, all_facts, boot=2, seed=4),
+                             run_end + hour + SECOND)
+        reports = (closed_report, b_mid, b_tail)
+        pages = (d.ObjectPage(None, None, len(reports), tuple((r.name, r.generation) for r in reports)),)
+        collection = d.Collection(240 * SECOND, 1, f.records[-1].longest_read, 0,
+                                  (d.Page(None, None, 2),), pages, reports)
+        boot_a = d.Boot((1).to_bytes(16, "big"), IMAGE,
+                        d.Span(run_start + minute, run_start + minute),
+                        d.Span(run_start + 95 * minute, run_start + 95 * minute))
+        boot_b = d.Boot((2).to_bytes(16, "big"), IMAGE,
+                        d.Span(run_start + 100 * minute, run_start + 100 * minute), None)
+        exposures = (d.Exposure(d.Machine(1, "example", 1), boot_a.start, boot_a.end, None, (boot_a,)),
+                     d.Exposure(d.Machine(1, "example", 2), boot_b.start, None, None, (boot_b,)))
+        index = b"i" * 32
+        run = d.Run(1, IMAGE, frozenset({IMAGE}), run_start, run_end, first_create, minute)
+        ledger = d.VerifiedLedger(index, run_start, run_end, run_end, exposures)
+        stop = d.Span(run_start + 94 * minute, run_start + 94 * minute)
+
+        def archive_with(recovery):
+            cases = tuple(d.Recovery(kind, boot_a.boot_id, boot_b.boot_id, stop, recovery) for kind in sf.KINDS)
+            return d.VerifiedArchive(index, run, (collection,), cases)
+
+        for bad in (d.Span(run_start + 110 * minute, run_start + 110 * minute),
+                    d.Span(ack.low, ack.high + 1),
+                    d.Span(ack.high, ack.high + 1)):
+            with self.subTest(recovery=bad), self.assertRaisesRegex(d.Gap, "^stop_recovery$"):
+                d.reduce_verified(archive_with(bad), ledger)
+        evidence = d.reduce_verified(archive_with(d.Span(ack.high + 1, ack.high + 2)), ledger)
+        self.assertEqual(len(evidence.witnesses), sf.CELLS)
+        self.assertEqual([item.boot for item in evidence.closures], [boot_a, boot_b])

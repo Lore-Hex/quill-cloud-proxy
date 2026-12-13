@@ -71,19 +71,26 @@ case's job to one VM.
   release must follow an earlier release in `shadow`, so the boots it
   replaces are already in `shadow`, and come well after the release that
   turned `shadow` on (the rollout plan, 2b).
-- **No test work until the fleet is fresh.** The driver submits nothing
-  until the lifecycle ledger and a full inventory show every boot of the
-  earlier digest deleted, and every live gateway boot in the production
-  project a boot of the exact digest that started inside the run. The
-  participating boots are every gateway boot in the production project
-  alive at any time from the driver's first create request, accepted or
-  not, to the run's end. The ledger must show, allowing for its own
-  uncertainty and the driver's clock margin, the last boot of any other
-  digest deleted before that request. Participating boots count from
-  their start: their customer work counts toward the zero conditions too.
-  Boots of the earlier digest, and boots that start after the run's end,
-  do not participate: they are recorded in the ledger but need no closure
-  for the run, and their facts are production facts.
+- **No test work until the fleet is fresh.** Prior `shadow` digest boots
+  may overlap only during this opening rollout, before the driver's first
+  create attempt (accepted or not). Before that attempt, both the
+  lifecycle ledger and a full inventory must verify deletion of every
+  boot of any other digest, allowing for lifecycle uncertainty and the
+  driver's clock margin. Every live gateway boot in the production
+  project must be a fresh boot of the exact digest started wholly inside
+  the run. The participating boots are every gateway boot in the
+  production project alive at any time from the driver's first create
+  attempt to the run's end. Every participating boot must be a fresh boot
+  of the exact digest started wholly inside the run. Participating boots
+  count from their start: their customer work counts toward the zero
+  conditions too. Earlier-digest boots and boots starting after the run's
+  end do not participate and need no closure for the run. Their facts
+  remain evaluated as production facts before `held`. External lifecycle
+  ledger coverage and its delivery and completeness contract stay active
+  for earlier retained boots and through post-window closure, until every
+  surviving participating boot has a verified after-end closing sample.
+  `held` ships the passing run's frozen batch and custody code
+  (`sealed-batches-rollout.md`, stage 2b).
 - **A hold that yields to customers.** Hold other planned releases from
   the run's start until its closing samples are in. Any release, rollback,
   region drain or recovery (`tools/recover-gcp-region.sh`), or group change
@@ -356,7 +363,10 @@ the measured client. Use only the committed name for the request
 authority and TLS verification. Require public destination addresses.
 No alternate host, path, query, proxy or redirect is allowed. Check the
 exact authenticated provider slug before routing and check restricted
-permission again at every send.
+permission again at every send. On HTTP `429` responses, retries use
+client-local bounded backoff only. The adapter does not trust upstream
+`Retry-After` headers and explicitly ignores any `Retry-After` hint from
+the stand-in.
 
 Keep both names and the opening out of public artifacts. Only the owner
 can authorize publication of the blinded commitment itself. Do not add
@@ -389,7 +399,9 @@ The stub has a versioned, seeded response schedule: delay to first byte,
 chunk spacing, total delay, output length, selected HTTP 429/5xx responses,
 connection endings and bounded barriers. The normal capacity plateau uses
 a declared latency distribution and no deliberate errors. Separate phases
-exercise errors and long responses. Barrier release, cancellation and
+exercise errors and long responses. In the `429` phase, the stub fixture
+may send a `Retry-After` hint that the gateway adapter explicitly
+ignores, measuring client-local backoff. Barrier release, cancellation and
 timeouts are recorded. On timeout a barrier ends; it cannot hold work
 forever. Keep an append-only ledger of synthetic markers, attempt numbers,
 arrival and answer times, status, bytes and connection cancellation, and
@@ -426,13 +438,16 @@ following controls.
   validation, which every boot accepts in the production fleet. Bind the
   test key to one run with a hard expiry, so that a later run cannot
   execute an earlier run's leftover jobs; after expiry their items are
-  refused, never sent to a real provider. Add per-run quota
-  enforcement, stopping new authorizations and grants, and continued
-  settlement/cancel access during cleanup. Include cached authorization
-  and already-issued grants in the stop tests; stopping new creates alone
-  does not stop their work. Provide restricted counters and
-  ledger receipts for the run. Test that revoking new work cannot reroute it
-  to a real provider or prevent existing holds from being released.
+  refused, never sent to a real provider. Callers must request TTLs
+  ending no later than the known run cutoff. Late requests may be
+  refused, stopping early. Never extend permission past the cutoff. Add
+  per-run quota enforcement, stopping new authorizations and grants, and
+  continued settlement/cancel access during cleanup. Include cached
+  authorization, TTL-cutoff enforcement and already-issued grants in the
+  stop tests; stopping new creates alone does not stop their work.
+  Provide restricted counters and ledger receipts for the run. Test that
+  revoking new work cannot reroute it to a real provider or prevent
+  existing holds from being released.
 
 Infrastructure still costs money. Zero billing here means no workspace,
 customer or provider-account inference charge. L1 funds the cloud costs.
@@ -583,7 +598,8 @@ a later ending mark. Actual phase times come from
 the manifest. Under Appendix B a sample spans its minute minus five
 minutes through the next minute plus five minutes. An ending-boundary
 sample is insufficient. Leave time for later samples from survivors, or
-close them fully. Samples after the end can close an interval but cannot
+close them fully. Keep external lifecycle ledger coverage active through
+post-window closure (L1). Samples after the end can close an interval but cannot
 earn in-run coverage. If the deadline leaves no valid witness, fail and
 repeat with new boots.
 
@@ -631,18 +647,28 @@ Neither replaces the other.
 4. Check that durable earlier results remain, every pending item reaches its
    expected outcome, counts agree and settlements remain zero. Distinguish
    repeated provider attempts from duplicate kept results; interruption does
-   not promise one provider attempt. Collect in-run `ok[recovery,kind]` and
-   the other cells from fresh boots. The facts cannot tie that cell to
-   this case: it may come from any recovery on a participating boot in
-   the run, including a customer job recovered after the release replaced
-   its VM. This case's own evidence shows that its job was recovered.
+   not promise one provider attempt. **Recovery** evidence counts only
+   after both verified archived closure of the stopped boot and stub
+   barrier release. A bare lease claim does not establish recovery.
+   Recovery requires a different verified fresh boot to take over the
+   unfinished job after ordinary lease release or expiry, preserve
+   pre-stop durable checkpoints, complete interrupted and pending items
+   after barrier release (shown by post-release stub attempts from its
+   address and advancing active-record generations and counts to
+   completion), and reconcile all results with zero settlements. Collect
+   in-run `ok[recovery,kind]` and the other cells from fresh boots. The
+   facts cannot tie that cell to this case: it may come from any recovery
+   on a participating boot in the run, including a customer job recovered
+   after the release replaced its VM. Both this case's recovery evidence
+   and the dated `ok[recovery,kind]` witness are required.
 
 Evidence: barrier arrival/cancel/release receipts, active record generations
 and counts before and after stop, cloud lifecycle records, sole-worker
-assignment or the client-address match, signed closure, replacement
-identity, later lease generations, result reconciliation and dated
-recovery witness. If the binding or unfinished state was lost, repeat the
-case within budget.
+assignment or the client-address match, verified archived closure before
+barrier release, recovering boot identity, post-release stub attempts and
+lease progression through completion, result reconciliation and dated
+recovery witness. If the binding, archived closure before release, or
+unfinished state was lost, repeat the case within budget.
 
 [main.go](../../enclave-go/cmd/enclave/main.go) waits for shadow closure
 on orderly exit. Prove in rehearsal that cancellation can leave stored
@@ -833,15 +859,17 @@ and L1–L9 and the reviewed reporting and lifecycle prerequisites. Missing
 boot inventory, clock evidence, closure or delivery completeness fails
 the entire run.
 In the production fleet it takes the participating boots from the
-lifecycle ledger: every gateway boot in the production project alive at
-any time from the driver's first create request to the run's end. It
-requires every one of them to be a fresh boot of the exact digest, and
-the last boot of any other digest to have been deleted before that
-request, allowing for the ledger's uncertainty and the driver's clock
-margin. An ended participating boot needs closed facts. A boot of an
-earlier digest, or one that starts after the run's end, needs none for
-the run; it is recorded in the ledger, and its facts are production
-facts. Survivors need evidence closing the run interval under the
+lifecycle ledger under L1: every gateway boot in the production project
+alive at any time from the driver's first create attempt to the run's
+end. Every participating boot must be a fresh boot of the exact digest
+started wholly inside the run. Full inventory and the lifecycle ledger
+must verify deletion of the last boot of any other digest before that
+attempt, allowing for ledger uncertainty and the driver's clock margin.
+External lifecycle ledger coverage must span earlier retained boots and
+post-window closure (L1). An ended participating boot needs closed facts.
+Earlier-digest and post-end boots need no closure for the run. They stay
+in the ledger, and earlier-digest facts remain evaluated as production
+facts before `held`. Survivors need evidence closing the run interval under the
 existing clock rule. A disqualifying fact fails; later
 success never removes it. Reused boots, boundary-straddling witnesses and
 first successes after the end supply no coverage. Test all those refusals
@@ -897,10 +925,10 @@ generation conditions and respect bucket retention and holds.
 | Piece and repository | Reviewable result and prerequisite |
 | --- | --- |
 | 1. Owner plan, gateway design and infrastructure configuration | Record the decisions made on 2026-12-12 under the owner's delegation (C1, C2, C3, P1 and L1–L9). Pin budgets, thresholds, scope, retention, the run's release and each group's starting size. Validate lifecycle delivery and restart coverage. No run starts on an unproved source. |
-| 2. Control-plane contract in the owner's repository | Test workspace and key, authenticated classification, run binding and expiry, restricted stand-in model and Pool matching, all-zero billing, quotas, stop and reconcile operations and audit receipts. Contract tests prove refusals for ordinary work, stale runs and wrong workspaces. |
-| 3. Image prerequisites in the gateway repository | Fixed provider spec and bootstrap credential, dispatch guards that refuse the stand-in outside the authenticated test workspace, and the shadow checks, reporting and closed lifecycle required by stage 2b. Unit and store acceptance tests cover races, recovery and shutdown. No load-only image flag. |
+| 2. Control-plane contract in the owner's repository | Test workspace and key, authenticated classification, run binding, hard expiry and TTL-cutoff enforcement (TTLs at or before the known cutoff, late requests refused early), restricted stand-in model and Pool matching, all-zero billing, quotas, stop and reconcile operations and audit receipts. Contract tests prove refusals for ordinary work, stale runs, late TTLs and wrong workspaces. |
+| 3. Image prerequisites in the gateway repository | Fixed provider spec and bootstrap credential, dispatch guards that refuse the stand-in outside the authenticated test workspace, client-local `429` backoff that ignores upstream `Retry-After` hints, and the shadow checks, reporting and closed lifecycle required by stage 2b. Unit and store acceptance tests cover races, recovery, `429` backoff and shutdown. No load-only image flag. |
 | 3a. Paced managed progress; gateway repository | Every write of a managed job's record by its lease at least one second after the previous one, combining completions; throttling answers retried with a bounded, cancellation-aware backoff under the same generation condition. Tests: a job with many fast items keeps one rewrite a second and its final counts are exact; a throttled rewrite does not end the pass; a pass that ends after results are durable but before the combined rewrite recovers exact counts. Ships before capacity steps above the per-object bound, in an eligible digest. |
-| 4. Stub and driver; gateway `tools/batch-load/` | Versioned configuration schema, seeded fixtures, stub barriers/errors, a stub ledger with each request's real client address, paced driver, durable accounting, streamed result verifier, bounded helper, independent stop controller and cleanup. Local contract tests cover accounting after timeout/restart and refusal when limits are reached. |
+| 4. Stub and driver; gateway `tools/batch-load/` | Versioned configuration schema, seeded fixtures, stub barriers/errors (including a `429` `Retry-After` hint ignored by the adapter), a stub ledger with each request's real client address, paced driver, durable accounting, streamed result verifier, bounded helper, independent stop controller and cleanup. Local contract tests cover accounting after timeout/restart and refusal when limits are reached. |
 | 5. Infrastructure in the owner's gateway deployment configuration and cloud resources | Stub DNS, TLS, credential and an ingress allowlist that follows the run's boots, driver identity and secret access, the driver's path to one chosen instance, a drain of one VM from the balancer and DNS (or a region drain instead), collector and archive grants and scoped helper. Demonstrate stand-in-only routing, zero billing, clock and lifecycle evidence, storage conflict attribution and the stop case's binding to one VM at small scale. Rehearsal evidence cannot supply qualifying coverage. |
 | 6. Release through the gateway pipeline and the owner's control-plane deployment | Deploy compatible control-plane support and image prerequisites. The exact eligible digest must run in production in shadow. Its release opens the run and follows an earlier release in shadow. Hold other planned releases until the run's closing samples are in. Any release, rollback, region drain or recovery, or group change that customers need still goes ahead at any time. It fails the run and ends the hold. Autoscalers stay in their steady scale-out-only mode. Keep the digest admitted to custody for its load run. Do not substitute a rebuild. |
 | 7. Run and offline decision; gateway harness and shadow collector | Fresh boots inside the run, rate plateau, forced cases, closure, cleanup, signed record and the twelve-cell matrix. One passing run ends stage 2b. |

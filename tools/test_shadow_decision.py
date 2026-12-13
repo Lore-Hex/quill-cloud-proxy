@@ -500,6 +500,84 @@ class DecisionTests(unittest.TestCase):
         self.cases[0] = replace(self.cases[0], recovery=point(FIRST))
         self.gap("stop_recovery")
 
+    def test_opening_rollout_prior_digest_uncertainty_and_equality(self):
+        opening_old = replace(self.old, end=d.Span(START, START + 5 * M))
+        for driver_error in (M, 2 * M):
+            self.run = replace(RUN, driver_error=driver_error)
+            first = self.run.first_create - driver_error
+            with self.subTest(driver_error=driver_error):
+                for bad_deleted in (point(first), d.Span(first - 5, first)):
+                    self.rows[0] = exposure(7, opening_old, deleted=bad_deleted)
+                    self.gap("prior_image")
+                self.rows[0] = exposure(7, opening_old, deleted=d.Span(first - 5, first - 1))
+                evidence = self.reduce()
+                self.assertEqual([c.boot for c in evidence.closures], [self.a, self.b])
+        self.run = RUN
+        self.rows[0] = exposure(7, replace(self.old, end=point(START), digest="sha256:" + "c" * 64),
+                                deleted=point(FIRST - M - 1))
+        self.gap("image_unknown")
+
+    def test_retained_earlier_and_post_window_boots_need_ledger_not_closure_or_coverage(self):
+        early_prior = boot(7, START - H, START + 20 * M, OLDER)
+        early_current = boot(8, START + M, START + 20 * M, IMAGE)
+        post = self.after
+        self.rows[0] = exposure(7, early_prior, deleted=point(START + 25 * M))
+        self.rows.append(exposure(8, early_current))
+        base_reports = list(self.reports)
+        early_open = report(7, early_prior, START, ALL)
+        post_open = report(3, post, END + H, ALL)
+        self.reports = base_reports + [early_open, post_open]
+        evidence = self.reduce()
+        self.assertEqual([c.boot for c in evidence.closures], [self.a, self.b])
+        self.assertEqual({s.boot for s in evidence.retained}, {self.a, self.b, early_prior, post})
+        saved_rows = list(self.rows)
+        for index in (0, 3):
+            self.rows = [r for i, r in enumerate(saved_rows) if i != index]
+            self.gap("unexplained_card")
+        self.rows = saved_rows
+        no_first_pair = [report(1, self.a, START + H, 0),
+                         report(1, self.a, self.a.end.low, sf.CLOSED),
+                         *base_reports[2:]]
+        for extra in (report(7, early_prior, START + 10 * M, sf.CLOSED | ALL),
+                      report(8, early_current, START + 10 * M, sf.CLOSED | ALL),
+                      post_open,
+                      report(3, post, END + 1, sf.CLOSED | ALL)):
+            with self.subTest(boot=extra.name):
+                self.reports = no_first_pair + [extra]
+                self.gap("coverage")
+        self.reports = base_reports
+        self.rows[-1] = exposure(8, replace(early_current, end=point(FIRST - M)))
+        self.gap("missing_tail")
+        self.rows[-1] = exposure(8, early_current)
+        self.rows[3] = exposure(3, replace(post, start=point(END)))
+        self.gap("prior_image")
+        self.rows[3] = exposure(3, replace(post, start=point(END), digest=IMAGE))
+        self.gap("reused_boot")
+
+    def test_slow_collection_archive_before_recovery_and_lease_eligibility(self):
+        received = START + 115 * M
+        archived = d.Span(received + 3 * sf.NANOS, received + 5 * sf.NANOS)
+        self.reports[1] = replace(
+            report(1, self.a, self.a.end.low, FIRST_PAIR | sf.CLOSED, received=received),
+            receipt_error=2 * sf.NANOS, archived=archived)
+        self.b = replace(self.b, start=point(START + 100 * M))
+        self.rows[2] = exposure(2, self.b)
+        for bad_recovery in (point(START + 110 * M), d.Span(archived.low - 1, archived.high + 1),
+                             d.Span(archived.low, archived.high), point(archived.high),
+                             d.Span(archived.high, archived.high + 1)):
+            with self.subTest(recovery=bad_recovery):
+                self.cases[0] = replace(self.cases[0], recovery=bad_recovery)
+                self.gap("stop_recovery")
+        confirmed = d.Span(archived.high + 1, archived.high + 2)
+        self.cases[0] = replace(self.cases[0], recovery=confirmed)
+        self.reduce()
+        self.rows[2] = exposure(2, replace(self.b, start=point(START + 40 * M)))
+        self.reduce()
+        self.rows[2] = exposure(2, replace(self.b, start=d.Span(archived.high + 1, archived.high + 2)))
+        self.gap("stop_recovery")
+        self.rows[2] = exposure(2, replace(self.b, start=d.Span(archived.high, archived.high + 1)))
+        self.reduce()
+
 
 if __name__ == "__main__":
     unittest.main()

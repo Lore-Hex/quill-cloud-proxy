@@ -185,13 +185,15 @@ class _Source:
         return raw
 
 
-def read_batch(read: Callable[[int], bytes], limits: Limits, on_item: Callable[[dict, dict], None]) -> dict:
+def read_batch(read: Callable[[int], bytes], limits: Limits, on_item: Callable[[dict, dict], None],
+               fields: dict | None = None) -> dict:
     """Reads one batch object. Calls on_item(item, fields_so_far) for each
     result and returns the other fields; "results" is None when the answer
     had none, or the number of items streamed."""
     source = _Source(read, limits.max_stream_bytes)
     source.expect(b"{")
-    fields: dict = {}
+    if fields is None:
+        fields = {}
     while True:
         key = _loads(source.value(MAX_FIELD_BYTES, "field_too_large"))
         if type(key) is not str:
@@ -325,6 +327,36 @@ class _Check:
                 raise Refusal("nonzero_cost", cid)
 
 
+_UNTRUSTED_STATUS_REFUSALS = frozenset({
+    "incomplete_stream", "malformed_json", "duplicate_key", "trailing_data",
+    "batch_id", "unknown_item", "pool", "batch_shape", "results_before_fields",
+    "stream_too_large", "field_too_large",
+})
+
+
+def _refusal_status(fields: dict, check: _Check, refusal: str, complete: bool) -> str | None:
+    """Status from a refused read only when the stream already established
+    valid batch identity and status, never on framing/identity/pool mismatches
+    or incomplete streams."""
+    if refusal in _UNTRUSTED_STATUS_REFUSALS:
+        return None
+    status = fields.get("status")
+    if type(status) is not str or status not in STATUSES or fields.get("object") != "batch":
+        return None
+    expect = check.expect
+    if expect is not None:
+        if fields.get("id") != expect.batch_id:
+            return None
+        if complete and expect.kind == "pool" and "pool" not in fields:
+            return None
+        if "pool" in fields:
+            pool = fields["pool"]
+            if expect.kind != "pool" or type(pool) is not dict or pool.get("min_privacy") != "open" \
+                    or (expect.order_id is not None and pool.get("order_id") != expect.order_id):
+                return None
+    return status
+
+
 def verify(read: Callable[[int], bytes], limits: Limits, expect: Expectation | None = None,
            resolve: Callable[[str], Expectation | None] | None = None) -> dict:
     """Reads and checks one GET answer. With no expectation, the job is
@@ -334,10 +366,11 @@ def verify(read: Callable[[int], bytes], limits: Limits, expect: Expectation | N
     verdict: dict = {"refusal": None, "detail": "", "status": None, "batch_id": None, "total": None,
                      "completed": None, "failed": None, "results": None, "items_ok": 0, "items_failed": 0,
                      "items_missing": None, "errors": {}, "result_sha256": None, "job": None, "order_id": None}
+    fields: dict = {}
+    complete = False
     try:
-        fields = read_batch(read, limits, check.item)
-        if fields.get("status") in STATUSES:  # kept with a refusal too: an ended batch says so
-            verdict["status"] = fields["status"]
+        read_batch(read, limits, check.item, fields)
+        complete = True
         _batch(fields, check)
         verdict.update(status=fields["status"], batch_id=fields["id"], total=fields["request_counts"]["total"],
                        completed=fields["request_counts"]["completed"], failed=fields["request_counts"]["failed"],
@@ -349,7 +382,8 @@ def verify(read: Callable[[int], bytes], limits: Limits, expect: Expectation | N
             verdict.update(items_missing=check.expect.items - len(check.seen) if check.expect else 0,
                            result_sha256=check.digest.hexdigest())
     except Refusal as refusal:
-        verdict.update(refusal=refusal.code, detail=refusal.detail[:200])
+        verdict.update(refusal=refusal.code, detail=refusal.detail[:200],
+                       status=_refusal_status(fields, check, refusal.code, complete))
     verdict.update(items_ok=check.ok, items_failed=check.failed, errors=check.errors,
                    job=check.expect.job if check.expect else None)
     return verdict

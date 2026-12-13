@@ -221,10 +221,11 @@ What the header binds, and why:
 - The owner is not sent: the gateway computes it from the caller's API key
   and builds the same header. A client that sealed under another key's
   hash gets a ciphertext that does not open.
-- Limits: the 32 MiB body and the 50,000 requests of today. Base64 makes
-  the ciphertext a third larger, so about 24 MiB of requests fit. A `pool`
-  block is allowed under the rules of today's Pool batches, and its fields
-  are bound by the header.
+- Limits: the 10 MiB full HTTP create body and the 50,000 requests of
+  today. Base64 makes the ciphertext a third larger, so roughly 7.5 MiB
+  of requests fit before base64, minus envelope and per-item overhead. A
+  `pool` block is allowed under the rules of today's Pool batches, and
+  its fields are bound by the header.
 
 ## What the enclave does with a sealed create
 
@@ -612,11 +613,11 @@ request headers. What an instance does with `GET /api/beta/batches/{id}`:
 | Step | What | Answer if it fails |
 | --- | --- | --- |
 | 1 | The caller is authenticated as today | as today |
-| 2 | With the two headers: the batch id that they hash to is the id asked for, and the header's owner is the hash of the caller's API key | `404`, as for an unknown batch |
-| 3 | The job's deletion marker, with a look at most five minutes old | if there is one: `410 batch_deleted` to the owner, `404` to anyone else. The owner is known by step 2 when the two headers were sent, and by the marker's `owner` when they were not ("Deleting") |
-| 4 | With the two headers: the final summary | if it exists, the **finished-answers branch** below; with `sealedDeleteMode` `on`, `410 batch_expired` instead once the job's 7 days are over |
-| 5 | The job's lost marker, as in step 2 | `410 sealing_key_lost` to the owner, `404` to others; with the two headers see "A lost key and a sealed job" |
-| 6 | The record, by the table of step 2, "Which path a job takes", with the six checks | as in step 2 |
+| 2 | With either of the two headers: both must be present, hash to the id asked for, and name the caller as the owner | `404`, as for an unknown batch, before revealing marker, summary, or record errors |
+| 3 | The job's deletion marker, with a look at most five minutes old (precedes summary, lost marker, expiry, `partial=1`, and record checks) | if there is one: `410 batch_deleted` to the owner, `404` to anyone else. The owner is checked first by step 2 when headers were sent, and by the marker's `owner` when neither header was sent ("Deleting") |
+| 4 | With the two headers: the final summary | if it exists, the **finished-answers branch** below. With `sealedDeleteMode` `on`, `410 batch_expired` after 7 days from the earlier of `ended_at` and store time ("The seven days") |
+| 5 | The job's lost marker, as in step 2 | owner checked first (`404` to non-owners). With `sealedDeleteMode` `on`, `410 batch_expired` to the owner after 7 days from the earlier of marker `at` and store time ("The seven days"). Otherwise `410 sealing_key_lost` to the owner, or with the two headers see "A lost key and a sealed job" |
+| 6 | The record, by the table of step 2, "Which path a job takes", with the six checks | as in step 2. Check 5 (owner) runs before `400 sealed_header_required` and `410 batch_expired` (`404` to non-owners). Finished unsealed jobs of schema 1 and 2 follow "The seven days" |
 
 Without the two headers, steps 2 and 4 are left out and the read is the
 read of step 2. For a sealed job that read ends at check six with
@@ -776,18 +777,25 @@ neither the manifest nor the epoch to know it. The hard end of this
 step's jobs is the manifest's `end_bound`.
 
 Beside that, the store's own time of the object (the summary, the
-finished record, the marker) is an upper bound: when the store says the
-object is 7 days old, the job's answers are over, whatever the object
-says. In an honest run an object's own time is never later than the
-store's time of it. The bound is for a clock that was wrong when the
-object was written.
+finished record, the lost marker) is an upper bound. The 7-day clock runs
+from the **earlier** of the object's own time (`ended_at`, `finalized_at`,
+or the lost marker's `at`) and the store's own time of that object. In an
+honest run an object's own time is never later than the store's time of
+it. The bound is for a clock that was wrong when the object was written.
 
-**Reads stop by themselves.** A read of an ended job compares the job's
-end with step 1's clock and answers `410 batch_expired` once 7 days have
-passed. It does not wait for a marker or for the deletion task to get
-there. The finished-answers branch reads `ended_at` from the summary it
-is about to hand on. A read through the record reads the end from the
-finished record it has verified.
+**Reads stop by themselves.** With `sealedDeleteMode` `on`, a read of any
+ended job compares that earlier time with step 1's clock and answers
+`410 batch_expired` to the owner once 7 days have passed, without waiting
+for a deletion marker or the deletion task. This covers finished sealed
+jobs (the summary), finished unsealed jobs of schema 1 and schema 2 (the
+verified finished record), and given-up jobs with a lost marker, for
+unsealed, sealed plain, and `partial=1` reads alike. Owner checks run
+before revealing `410 batch_deleted`, `410 batch_expired`,
+`410 sealing_key_lost`, `400 sealed_header_required`, or partial read
+errors. A non-owner receives `404`. A deletion marker takes precedence
+over expiry, summaries, and lost markers, answering `410 batch_deleted`
+to the owner and `404` to others, including on `partial=1`. With
+`sealedDeleteMode` `off`, no read is refused for age.
 
 **The deletion task** removes what the reads no longer serve. It is a
 fourth task beside step 2's three, of the same kind: a run of at most
@@ -954,9 +962,14 @@ about: each has a signed `batch_item_not_run` answer.
 **A lost key and a sealed job.** A sealed job whose epoch is lost before
 its summary was written has answers in storage that are complete as far as
 they go: each is sealed to the customer and signed. The customer can still
-have them, for 7 days from the time the job was given up. A plain read
-with the two headers of a job that has a lost marker and no summary
-answers `410 sealing_key_lost` as step 2 says, and adds `"partial":true`.
+have them, for 7 days from the earlier of the lost marker's `at` and its
+store time ("The seven days"). Owner checks run first (`404` to
+non-owners), a deletion marker takes precedence (`410 batch_deleted`),
+and after 7 days with `sealedDeleteMode` `on` both plain and `partial=1`
+reads answer `410 batch_expired`. With `sealedDeleteMode` `off`, no read
+is refused for age. Within the 7 days (or with `sealedDeleteMode` `off`),
+a plain read with the two headers of a job that has a lost marker and no
+summary answers `410 sealing_key_lost` as step 2 says, and adds `"partial":true`.
 A read with the query `partial=1` (no first read is needed) answers `200`
 with the answers that exist, as the finished-answers branch returns them,
 and no summary:
@@ -1047,7 +1060,7 @@ item runs. That is the trust the attestation carries.
 
 | Thing | Limit |
 | --- | --- |
-| Create body | 32 MiB as today; about 24 MiB of requests before base64 |
+| Create body | 10 MiB full serialized HTTP body as today, roughly 7.5 MiB of requests before base64 minus envelope and per-item overhead |
 | Requests per batch | 50,000 as today |
 | Header | 4 KiB |
 | `TR-Sealed-Header` and `TR-Sealed-Enc` together | 8 KiB |
@@ -1080,12 +1093,12 @@ item runs. That is the trust the attestation carries.
 | The same sealed body again | as for a create whose id has a record or a final summary; `410` if it was deleted or given up since |
 | A read of a sealed job without the two headers | `400 sealed_header_required` |
 | The two headers do not hash to the id, or name another owner | `404` |
-| A read or a delete of a job that has a deletion marker | for its owner `410 batch_deleted` (a delete: `200`), also when nothing else of the job is left; for anyone else `404` |
+| A read (including `partial=1`) or a delete of a job that has a deletion marker | precedes expiry, summary, and lost marker. For its owner `410 batch_deleted` (a delete: `200`), also when nothing else of the job is left, and for anyone else `404` |
 | A delete of a job that has not ended, or that is being finished | `409 batch_not_finished` |
 | A delete while `sealedDeleteMode` is `off` | `404`, as an unknown route today |
 | A delete of a job of format 2 | `409 batch_format_old` |
-| A read of an ended job after its 7 days, with `sealedDeleteMode` `on` | `410 batch_expired` |
-| A read of a sealed job given up before it ended | `410 sealing_key_lost` with `"partial":true`; with `partial=1`, `200` with the answers that exist (`"sealed":true,"partial":true`, `results`, no `final`) |
+| A read of an ended job (finished sealed, finished unsealed schema 1 or 2, or given up with a lost marker, plain or `partial=1`) after 7 days from the earlier of object time and store time, with `sealedDeleteMode` `on` | for its owner `410 batch_expired`, and for anyone else `404` (owner checked first, no age refusal with `sealedDeleteMode` `off`) |
+| A read of a sealed job given up before it ended (within 7 days, or with `sealedDeleteMode` `off`) | for its owner `410 sealing_key_lost` with `"partial":true`, or with `partial=1`, `200` with the answers that exist (`"sealed":true,"partial":true`, `results`, no `final`). For anyone else `404` (owner checked first) |
 
 Log lines, none with a request, an answer, a header, a key or a
 `custom_id`: `batch.sealed_created` (batch id, epoch, count, kind),
@@ -1224,13 +1237,21 @@ know schema 2 does nothing with it.
   read is refused for age, the task marks nothing and removes nothing by
   its own decision, and a deletion marker that is there is honoured and
   its job's objects are removed.
-- **The seven days**: a read of an ended job is refused 7 days after its
-  end by the read's own check, with no marker and with the deletion task
-  stopped; a job finished late counts from its hard end, which the
-  finished-answers branch and the task take from the summary's
-  `ended_at`, with a keyring that holds no epoch and no manifest at
-  hand; a given-up job counts from its marker; a summary or a finished
-  record written again with the same bytes, so that the store's time of
+- **The seven days**: a read of an ended job (finished sealed, finished
+  unsealed schema 1 or 2, or given up with a lost marker, including
+  unsealed, sealed plain, and `partial=1`) answers `410 batch_expired` to
+  its owner 7 days after the earlier of the object's time (`ended_at`,
+  `finalized_at`, or lost marker `at`) and its store time, with no
+  deletion marker and the deletion task stopped. Owner checks run before
+  revealing `410 batch_deleted`, `410 batch_expired`,
+  `410 sealing_key_lost`, `400 sealed_header_required`, or partial read
+  errors (`404` to non-owners). A deletion marker takes precedence over
+  expiry, summary, and lost marker (including `partial=1`). With
+  `sealedDeleteMode` `off`, no read is refused for age. A job finished
+  late counts from its hard end, which the finished-answers branch and
+  the task take from the summary's `ended_at`, with a keyring that holds
+  no epoch and no manifest at hand; a summary, finished record, or lost
+  marker written again with the same bytes, so that the store's time of
   it is new, is still refused by its own time, and one whose own time is
   wrong is refused by the store's; the task removes a given-up job's
   input at once and its answers after 7 days; a format 2 record is

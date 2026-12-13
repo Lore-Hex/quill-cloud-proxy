@@ -535,16 +535,23 @@ func TestLoadStubTLS(t *testing.T) {
 }
 
 func TestLoadStubResponses(t *testing.T) {
+	const scheduledLimitBody = `{"error":{"message":"scheduled stand-in error","type":"invalid_request_error","code":"scheduled_error"}}`
+	scheduledLimitReply := fmt.Sprintf(
+		"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: keep-alive\r\nRetry-After: 3\r\nX-Stub-Extra: ignored\r\n\r\n%s",
+		len(scheduledLimitBody), scheduledLimitBody,
+	)
 	for _, tc := range []struct {
-		name, reply string
-		want        int
+		name, reply        string
+		want               int
+		wantType, wantBody string
 	}{
-		{"redirect", "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://other.example/\r\nContent-Length: 0\r\n\r\n", 0},
-		{"upgrade", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n", 0},
-		{"unattributed", stubSuccess, 0},
-		{"limited", "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n", 429},
-		{"unavailable", "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n", 503},
-		{"lost", "", -1},
+		{"redirect", "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://other.example/\r\nContent-Length: 0\r\n\r\n", 0, "", ""},
+		{"upgrade", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n", 0, "", ""},
+		{"unattributed", stubSuccess, 0, "", ""},
+		{"limited", "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n", 429, "", ""},
+		{"scheduled-limit", scheduledLimitReply, 429, "application/json", scheduledLimitBody},
+		{"unavailable", "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n", 503, "", ""},
+		{"lost", "", -1, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newStubPipe(t, loadHost, true, tc.reply)
@@ -553,8 +560,16 @@ func TestLoadStubResponses(t *testing.T) {
 			if tc.name == "unattributed" {
 				ctx = httptrace.WithClientTrace(parent, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { upstreamcert.Reset(parent) }})
 			}
+			if tc.name == "scheduled-limit" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(parent, 2*time.Second)
+				defer cancel()
+			}
 			r, err := exampleStubWork(t, "managed").send(ctx, p.adapter)
+			var body []byte
+			var readErr error
 			if r != nil {
+				body, readErr = io.ReadAll(r)
 				_ = r.Close()
 			}
 			p.close()
@@ -564,6 +579,18 @@ func TestLoadStubResponses(t *testing.T) {
 			if tc.want > 0 {
 				if err != nil || r == nil || r.status != tc.want {
 					t.Fatal("provider status lost")
+				}
+				if readErr != nil || r.contentType != tc.wantType || string(body) != tc.wantBody {
+					t.Fatalf("reply metadata or body changed: read=%v type=%q body=%q", readErr, r.contentType, body)
+				}
+				if tc.name == "scheduled-limit" {
+					var fields []string
+					for i := range reflect.TypeOf(*r).NumField() {
+						fields = append(fields, reflect.TypeOf(*r).Field(i).Name)
+					}
+					if !reflect.DeepEqual(fields, []string{"status", "contentType", "body", "cancel"}) {
+						t.Fatalf("unexpected reply fields %v", fields)
+					}
 				}
 			} else if r != nil || err == nil || tc.want == 0 && !errors.Is(err, loadrun.ErrDenied) {
 				t.Fatal("invalid response accepted")
