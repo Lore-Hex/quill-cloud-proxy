@@ -1,1 +1,1 @@
-us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-1f95b478,us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-ab60d56c
+us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-ab60d56c
