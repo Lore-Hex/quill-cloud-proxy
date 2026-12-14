@@ -26,9 +26,12 @@ const maxRerankResponseBytes = 10 << 20
 
 // The native model is a URL path component. Only reviewed concrete targets
 // may receive the managed key; never construct a URL from a customer model.
+const nemotron35Rerank = "nvidia/Nemotron-3.5-Rerank-8B-BF16"
+
 func DeepInfraRerankModel(model, upstream string) bool {
 	switch upstream {
-	case "Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-8B":
+	case "Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-4B", "Qwen/Qwen3-Reranker-8B",
+		"nvidia/llama-nemotron-rerank-vl-1b-v2", nemotron35Rerank:
 		return model == strings.ToLower(upstream)
 	default:
 		return false
@@ -103,31 +106,44 @@ func invokeRerank(ctx context.Context, httpc *http.Client, provider, baseURL, ap
 	if err != nil || len(raw) > maxRerankResponseBytes {
 		return nil, errors.New("invalid rerank provider response")
 	}
+	if provider == "deepinfra" {
+		return parseDeepInfraRerank(option.UpstreamModel, raw, len(req.Documents))
+	}
 	return parseRerankResponse(provider, raw, len(req.Documents))
+}
+
+func parseDeepInfraRerank(native string, raw []byte, count int) (*qtypes.RerankResponse, error) {
+	invalid := errors.New("invalid rerank provider response")
+	var wire struct {
+		Scores []*float64 `json:"scores"`
+		Input  int        `json:"input_tokens"`
+		Status struct {
+			Tokens int `json:"tokens_input"`
+		} `json:"inference_status"`
+	}
+	if json.Unmarshal(raw, &wire) != nil || count < 1 || len(wire.Scores) != count || wire.Input <= 0 || wire.Status.Tokens != wire.Input {
+		return nil, invalid
+	}
+	r := &qtypes.RerankResponse{Results: make([]qtypes.RerankResult, count), InputTokens: &wire.Input}
+	for i, score := range wire.Scores {
+		if score == nil || math.IsNaN(*score) || math.IsInf(*score, 0) {
+			return nil, invalid
+		}
+		value := *score
+		// Nemotron 3.5 emits raw relevance logits, including for values
+		// inside [0,1]. All other pinned endpoints return bounded scores.
+		if native == nemotron35Rerank {
+			value = 1 / (1 + math.Exp(-value))
+		} else if value < 0 || value > 1 {
+			return nil, invalid
+		}
+		r.Results[i] = qtypes.RerankResult{Index: i, RelevanceScore: value}
+	}
+	return r, nil
 }
 
 func parseRerankResponse(provider string, raw []byte, count int) (*qtypes.RerankResponse, error) {
 	invalid := errors.New("invalid rerank provider response")
-	if provider == "deepinfra" {
-		var wire struct {
-			Scores []*float64 `json:"scores"`
-			Input  int        `json:"input_tokens"`
-			Status struct {
-				Tokens int `json:"tokens_input"`
-			} `json:"inference_status"`
-		}
-		if json.Unmarshal(raw, &wire) != nil || count < 1 || len(wire.Scores) != count || wire.Input <= 0 || wire.Status.Tokens != wire.Input {
-			return nil, invalid
-		}
-		r := &qtypes.RerankResponse{Results: make([]qtypes.RerankResult, count), InputTokens: &wire.Input}
-		for i, score := range wire.Scores {
-			if score == nil || *score < 0 || *score > 1 {
-				return nil, invalid
-			}
-			r.Results[i] = qtypes.RerankResult{Index: i, RelevanceScore: *score}
-		}
-		return r, nil
-	}
 	type row struct {
 		Index *int     `json:"index"`
 		Score *float64 `json:"relevance_score"`

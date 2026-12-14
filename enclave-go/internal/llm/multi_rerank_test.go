@@ -43,9 +43,18 @@ func TestRerankMultiDispatch(t *testing.T) {
 }
 
 func TestDeepInfraRerankWireAndReceipt(t *testing.T) {
-	const native = "Qwen/Qwen3-Reranker-8B"
+	for _, native := range []string{"Qwen/Qwen3-Reranker-8B", "Qwen/Qwen3-Reranker-4B", "nvidia/llama-nemotron-rerank-vl-1b-v2", "nvidia/Nemotron-3.5-Rerank-8B-BF16"} {
+		t.Run(native, func(t *testing.T) { testDeepInfraRerankWire(t, native) })
+	}
+}
+
+func testDeepInfraRerankWire(t *testing.T, native string) {
 	const origin = "https://api.deepinfra.com/v1/openai"
 	calls := 0
+	scores, want := "[0.1,0.99]", 0.99
+	if native == nemotron35Rerank {
+		scores, want = "[-1.381,0]", 0.5
+	}
 	client := &http.Client{Transport: rerankTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		if r.URL.String() != "https://api.deepinfra.com/v1/inference/"+native || r.Header.Get("Authorization") != "Bearer test" {
@@ -55,13 +64,13 @@ func TestDeepInfraRerankWireAndReceipt(t *testing.T) {
 		if json.NewDecoder(r.Body).Decode(&p) != nil || len(p) != 2 || strings.Join(p["queries"], "") != "q" || strings.Join(p["documents"], ",") != "a,b" {
 			t.Fatal("wrong rerank payload")
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"scores":[0.1,0.99],"input_tokens":161,"inference_status":{"tokens_input":161}}`))}, nil
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"scores":` + scores + `,"input_tokens":161,"inference_status":{"tokens_input":161}}`))}, nil
 	})}
 	m := &multiClient{deepinfra: &openAICompatibleClient{provider: "deepinfra", baseURL: origin, apiKey: "test", httpc: client}}
 	req := &qtypes.RerankRequest{Query: "q", Documents: []string{"a", "b"}}
 	o := InvokeOptions{Model: strings.ToLower(native), UpstreamModel: native, Provider: "deepinfra", UsageType: "Credits"}
 	got, err := m.InvokeRerank(t.Context(), req, o)
-	if err != nil || got.InputTokens == nil || *got.InputTokens != 161 || len(got.Results) != 2 || got.Results[1].Index != 1 || got.Results[1].RelevanceScore != 0.99 {
+	if err != nil || got.InputTokens == nil || *got.InputTokens != 161 || len(got.Results) != 2 || got.Results[1].Index != 1 || got.Results[1].RelevanceScore != want || got.Results[0].RelevanceScore < 0 || got.Results[0].RelevanceScore >= want {
 		t.Fatalf("bad receipt: %v", err)
 	}
 	for _, change := range []func(*InvokeOptions){
@@ -89,7 +98,7 @@ func TestDeepInfraRerankRejectsIncompleteUsageOrScores(t *testing.T) {
 		`{"scores":[],"input_tokens":10,"inference_status":{"tokens_input":10}}`,
 		`{"scores":[1.2],"input_tokens":10,"inference_status":{"tokens_input":10}}`,
 	} {
-		if _, err := parseRerankResponse("deepinfra", []byte(raw), 1); err == nil {
+		if _, err := parseDeepInfraRerank("Qwen/Qwen3-Reranker-4B", []byte(raw), 1); err == nil {
 			t.Fatalf("accepted %s", raw)
 		}
 	}

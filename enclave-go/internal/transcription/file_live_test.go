@@ -52,6 +52,31 @@ func TestQualifiedFileProvidersLive(t *testing.T) {
 	}
 }
 
+func TestCohereCandidatesLive(t *testing.T) {
+	stageCohere(t)
+	wav, err := os.ReadFile(os.Getenv("TR_SYNTHETIC_ASR_WAV"))
+	if err != nil {
+		t.Fatal("synthetic qualification recording unavailable")
+	}
+	c := transcription.New(llm.NewProviderHTTPClient(), map[string]string{"cohere": os.Getenv("COHERE_API_KEY")}, nil)
+	for mid := range cohereCandidates {
+		t.Run(mid, func(t *testing.T) {
+			req := &transcription.Request{Model: mid, Audio: wav, AudioFormat: "wav", Format: "json"}
+			if err := transcription.Measure(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.Transcribe(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, _ := out["text"].(string)
+			if !strings.Contains(strings.ToLower(text), "bicycle") || !strings.Contains(strings.ToLower(text), "mailbox") || req.WholeSeconds() != 3 {
+				t.Fatal("synthetic transcript or exact duration mismatch")
+			}
+		})
+	}
+}
+
 func TestQualifiedChirpLive(t *testing.T) {
 	wav, err := os.ReadFile(os.Getenv("TR_SYNTHETIC_ASR_WAV"))
 	if err != nil {

@@ -267,16 +267,31 @@ func riverflowSpec() ModelSpec {
 	}
 }
 
-func falSpec() ModelSpec {
+// Only fixed square requests with a verified inline PNG, safety signal and
+// stable billable unit count. Schnell keeps its original generation settings.
+var falSquares = map[string]struct {
+	upstream string
+	price    int
+	units    float64
+}{
+	"fal/flux-1-schnell":                {"fal-ai/flux/schnell", 3146, 0},
+	"black-forest-labs/flux-1-dev":      {"fal-ai/flux/dev", 25000, 1},
+	"black-forest-labs/flux-2-dev":      {"fal-ai/flux-2", 12000, 1},
+	"black-forest-labs/flux-1-krea-dev": {"fal-ai/flux/krea", 25000, 1},
+	"krea/krea-3":                       {"krea/v3/text-to-image", 30000, 1.2},
+	"qwen/qwen-image":                   {"fal-ai/qwen-image", 20000, 1},
+	"qwen/qwen-image-2512":              {"fal-ai/qwen-image-2512", 20000, 1},
+	"tongyi-mai/z-image-turbo":          {"fal-ai/z-image/turbo", 5000, 1},
+}
+
+func falSpec(id string) ModelSpec {
+	route := falSquares[id]
 	return ModelSpec{
-		ID: "fal/flux-1-schnell", Provider: "fal", UpstreamID: "fal-ai/flux/schnell",
+		ID: id, Provider: "fal", UpstreamID: route.upstream,
 		Pricing: PricingFixed, SupportsStreaming: false, NMin: 1, NMax: 1,
 		Resolutions: []string{"1K"}, AspectRatios: []string{"1:1"},
 		OutputFormats: []string{"png"}, NativeSizes: map[string]string{"1:1": "1024x1024"},
-		// FAL bills this endpoint at $0.003 per decimal megapixel. A
-		// 1024x1024 image costs $0.003145728, rounded upward to the nearest
-		// microdollar so fixed-price authorization cannot under-reserve.
-		FixedOutputPrices: map[string]int{"1k": 3_146},
+		FixedOutputPrices: map[string]int{"1k": route.price},
 	}
 }
 
@@ -344,9 +359,11 @@ var modelSpecs = func() map[string]ModelSpec {
 		byteplusSquareSpec("bytedance-seed/seedream-4.5", "seedream-4-5-251128", 40_000),
 		byteplusSquareSpec("bytedance-seed/seedream-5-0-flash", "dola-seedream-5-0-flash-260915", 18_000),
 		byteplusSquareSpec("bytedance-seed/seedream-5-0-pro", "dola-seedream-5-0-pro-260628", 90_000),
-		falSpec(),
 		riverflowSpec(),
 		decartSpec(),
+	}
+	for id := range falSquares {
+		specs = append(specs, falSpec(id))
 	}
 	result := make(map[string]ModelSpec, len(specs))
 	for _, spec := range specs {

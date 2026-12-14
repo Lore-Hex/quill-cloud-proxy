@@ -111,7 +111,11 @@ func (c *Client) Transcribe(ctx context.Context, req *Request) (map[string]any, 
 	} else {
 		_ = w.WriteField("model", spec.Upstream)
 	}
-	if spec.Provider != "mistral" && spec.Provider != "deepinfra" && spec.Provider != "elevenlabs" && !spec.reportsDuration() {
+	if spec.Provider == "cohere" {
+		// Request duration internally. The public JSON response is text only.
+		_ = w.WriteField("language", "auto")
+		_ = w.WriteField("response_format", "verbose_json")
+	} else if spec.Provider != "mistral" && spec.Provider != "deepinfra" && spec.Provider != "elevenlabs" && !spec.reportsDuration() {
 		_ = w.WriteField("response_format", req.Format)
 	}
 	if req.Language != "" {

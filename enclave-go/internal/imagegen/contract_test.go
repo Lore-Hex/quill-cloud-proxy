@@ -730,6 +730,56 @@ func TestFALReturnsPrivateValidatedImage(t *testing.T) {
 	}
 }
 
+func TestFALSquareMeterAndRoute(t *testing.T) {
+	dataURL := "data:image/png;base64," + testPNG(t, 1024, 1024)
+	for _, tc := range []struct {
+		id, endpoint, meter string
+		price               int
+	}{
+		{"black-forest-labs/flux-1-dev", "fal-ai/flux/dev", "1", 25000},
+		{"black-forest-labs/flux-2-dev", "fal-ai/flux-2", "1", 12000},
+		{"black-forest-labs/flux-1-krea-dev", "fal-ai/flux/krea", "1", 25000},
+		{"krea/krea-3", "krea/v3/text-to-image", "1.2", 30000},
+		{"qwen/qwen-image", "fal-ai/qwen-image", "1", 20000},
+		{"qwen/qwen-image-2512", "fal-ai/qwen-image-2512", "1", 20000},
+		{"tongyi-mai/z-image-turbo", "fal-ai/z-image/turbo", "1", 5000},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			resolved, err := Parse([]byte(`{"model":"` + tc.id + `","prompt":"test"}`))
+			if err != nil || resolved.Spec.FixedOutputPrices["1k"] != tc.price {
+				t.Fatal("unexpected quote", err)
+			}
+			if _, err = Parse([]byte(`{"model":"` + tc.id + `","prompt":"test","n":2}`)); err == nil {
+				t.Fatal("unpriced batch")
+			}
+			meter := tc.meter
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				var body map[string]any
+				if req.URL.String() != "https://fal.run/"+tc.endpoint || req.Header.Get("X-Fal-Store-IO") != "0" || req.Header.Get("X-App-Fal-Disable-Fallback") != "true" || json.NewDecoder(req.Body).Decode(&body) != nil || body["sync_mode"] != true || body["enable_safety_checker"] != true || body["num_inference_steps"] != nil || body["acceleration"] != nil || (body["num_images"] == nil) != (tc.id == "krea/krea-3") {
+					t.Fatal("wrong FAL request")
+				}
+				response := `{"images":[{"width":1024,"height":1024,"content_type":"image/png","url":"` + dataURL + `"}],"has_nsfw_concepts":[false]}`
+				return &http.Response{StatusCode: 200, Header: http.Header{"X-Fal-Billable-Units": {meter}}, Body: io.NopCloser(strings.NewReader(response))}, nil
+			})}
+			r := NewRegistry(ProviderKeys{FAL: "test"}, client)
+			if _, err = r.Generate(t.Context(), resolved, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			for _, meter = range []string{"", "2", "NaN"} {
+				if _, err = r.Generate(t.Context(), resolved, "", ""); err == nil {
+					t.Fatal("accepted bad meter", meter)
+				}
+			}
+			resolved.Spec.UpstreamID = "fal-ai/flux/schnell"
+			if _, err = r.Generate(t.Context(), resolved, "", ""); err == nil || calls != 4 {
+				t.Fatal("accepted wrong model")
+			}
+		})
+	}
+}
+
 func TestFALErrorResponseUsesSmallLimit(t *testing.T) {
 	resolved, err := Parse([]byte(`{"model":"fal/flux-1-schnell","prompt":"cat"}`))
 	if err != nil {
