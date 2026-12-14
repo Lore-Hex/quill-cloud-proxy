@@ -14,7 +14,7 @@ import (
 // constant (docs/design/sealed-batches.md, "What shadow reports"). It is
 // separate from the batch bucket and the collector's archive; the workload
 // may only create objects in it.
-const ReportBucket = "quill-cloud-proxy-shadow-facts-v1"
+const ReportBucket = "quill-cloud-proxy-shadow-facts-v2"
 
 const (
 	// reportPrefix begins the name of every snapshot in the reporting bucket.

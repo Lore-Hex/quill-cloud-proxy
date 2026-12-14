@@ -31,8 +31,11 @@ func newTestReports(t *testing.T, fake *fakeGCS) *Reports {
 }
 
 func TestReportBucketIsCompiled(t *testing.T) {
-	if ReportBucket != "quill-cloud-proxy-shadow-facts-v1" {
-		t.Fatalf("reporting bucket %q", ReportBucket)
+	if ReportBucket == "quill-cloud-proxy-shadow-facts-v1" {
+		t.Fatalf("reporting bucket must not be %q", ReportBucket)
+	}
+	if ReportBucket != "quill-cloud-proxy-shadow-facts-v2" {
+		t.Fatalf("reporting bucket %q, want %q", ReportBucket, "quill-cloud-proxy-shadow-facts-v2")
 	}
 	if ReportBucket == testBucket || !validBucketName(ReportBucket) {
 		t.Fatal("the reporting bucket must be its own, well-formed bucket")
