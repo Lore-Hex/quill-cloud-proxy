@@ -1,0 +1,26 @@
+[package]
+name = "phala-attest"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+aci-verify = { path = ".vendor-sdk/crates/aci-verify" }
+aci-protocol = { path = ".vendor-sdk/crates/aci-protocol" }
+anyhow = "1"
+base64 = "0.23"
+# Upstream #267 replaces unmaintained chrono with time. Use the ring
+# backend for both TDX and X.509, without the legacy Dalek dependency.
+dcap-qvl = { git = "https://github.com/Phala-Network/dcap-qvl.git", rev = "b6a1a29f0e13f584cc3957f6d4e09fc95d791a26", default-features = false, features = ["std", "report", "ring"] }
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt","macros","time"] }
+webpki-roots = "1"
+
+[profile.release]
+strip = true
+panic = "abort"

@@ -183,6 +183,9 @@ func (m *multiClient) InvokeStreaming(
 		return fmt.Errorf("llm: private dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	if provider == "phala" && (option.Model == phalaEmbeddingID || option.UpstreamModel == phalaEmbeddingModel || trustedrouter.ConfidentialOnly(ctx)) {
+		return errPhalaACI
+	}
 	if managedTextProvider(provider) {
 		client := m.direct[provider]
 		if client == nil || req == nil || option.Model == "" || option.EndpointID != option.Model+"@"+provider+"/prepaid" ||
