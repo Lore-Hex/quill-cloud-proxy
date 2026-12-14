@@ -44,6 +44,7 @@ const (
 )
 
 type ProviderKeys struct {
+	AtlasCloud string
 	Alibaba    string
 	Tencent    string
 	BytePlus   string
@@ -110,10 +111,11 @@ func NewRegistry(keys ProviderKeys, client *http.Client) *Registry {
 		falStandby: keys.FALStandby,
 		http:       &clone,
 		keys: map[string]string{
-			"alibaba":  keys.Alibaba,
-			"tencent":  keys.Tencent,
-			"byteplus": keys.BytePlus,
-			"openai":   keys.OpenAI, "grok": keys.XAI, "decart": keys.Decart,
+			"atlas-cloud": keys.AtlasCloud,
+			"alibaba":     keys.Alibaba,
+			"tencent":     keys.Tencent,
+			"byteplus":    keys.BytePlus,
+			"openai":      keys.OpenAI, "grok": keys.XAI, "decart": keys.Decart,
 			"recraft": keys.Recraft, "bfl": keys.BFL, "nscale": keys.Nscale,
 			"krea":      keys.Krea,
 			"fal":       keys.FAL,
@@ -144,6 +146,9 @@ func (r *Registry) Generate(
 		return nil, fmt.Errorf("gemini image generation uses the multimodal provider path")
 	}
 	key := strings.TrimSpace(providerAPIKey)
+	if resolved.Spec.Provider == "atlas-cloud" && key != "" {
+		return nil, fmt.Errorf("Atlas Cloud image generation requires managed credits")
+	}
 	if resolved.Spec.Provider == "tencent" && key != "" {
 		return nil, fmt.Errorf("Tencent image generation requires managed credits")
 	}
@@ -168,6 +173,9 @@ func (r *Registry) Generate(
 	}
 	if resolved.Spec.Provider == "bfl" {
 		return r.generateBFL(ctx, resolved, key, idempotencyKey)
+	}
+	if resolved.Spec.Provider == "atlas-cloud" {
+		return r.generateAtlas(ctx, resolved, key)
 	}
 	if resolved.Spec.Provider == "alibaba" {
 		return r.generateAlibaba(ctx, resolved, key)
@@ -1104,7 +1112,7 @@ func validateOutputShape(resolved *ResolvedRequest, generated *GeneratedImage) e
 		if generated.Width != 2048 || generated.Height != 2048 {
 			return fmt.Errorf("BytePlus image dimensions do not match the quote")
 		}
-	case "alibaba", "tencent":
+	case "alibaba", "tencent", "atlas-cloud":
 		if generated.Width != 1024 || generated.Height != 1024 {
 			return fmt.Errorf("%s image dimensions do not match the quote", resolved.Spec.Provider)
 		}
