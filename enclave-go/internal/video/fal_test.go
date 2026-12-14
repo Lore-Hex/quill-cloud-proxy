@@ -9,6 +9,31 @@ import (
 	"testing"
 )
 
+func TestFALWorkerCapabilities(t *testing.T) {
+	client := NewFALVideoClient("fal-secret", &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unsupported poll reached fal")
+		return nil, nil
+	})})
+	models := NewRegistryWithProviders(client).PollModels()
+	if falMediaAvailable {
+		if len(models) != 1 || models[0] != "sand-ai/magi-2" {
+			t.Fatalf("poll models = %v", models)
+		}
+	} else {
+		if len(models) != 0 {
+			t.Fatalf("no media download: poll models = %v", models)
+		}
+		_, err := client.Retrieve(t.Context(), "sand-ai/magi-2/text-to-video", "job")
+		var httpErr *HTTPError
+		if err == nil || AsHTTPError(err, &httpErr) {
+			t.Fatalf("worker capability is not a provider response: %v", err)
+		}
+	}
+	if len(NewRegistryWithProviders(NewFALVideoClient("", nil)).PollModels()) != 0 {
+		t.Fatal("worker without credentials advertised MAGI")
+	}
+}
+
 func TestFALH3MaxTextQuoteQueueAndInlineResult(t *testing.T) {
 	request := resolvedVideoRequest(t, CreateRequest{
 		Model: "minimax/h3-max", Prompt: "move", Duration: 5,
