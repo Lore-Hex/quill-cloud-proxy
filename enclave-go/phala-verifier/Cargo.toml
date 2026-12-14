@@ -10,7 +10,9 @@ aci-verify = { path = ".vendor-sdk/crates/aci-verify" }
 aci-protocol = { path = ".vendor-sdk/crates/aci-protocol" }
 anyhow = "1"
 base64 = "0.23"
-dcap-qvl = { version = "=0.7.1", default-features = false, features = ["std", "report", "rustcrypto"] }
+# Upstream #267 replaces unmaintained chrono with time. Use the ring
+# backend for both TDX and X.509, without the legacy Dalek dependency.
+dcap-qvl = { git = "https://github.com/Phala-Network/dcap-qvl.git", rev = "b6a1a29f0e13f584cc3957f6d4e09fc95d791a26", default-features = false, features = ["std", "report", "ring"] }
 hex = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

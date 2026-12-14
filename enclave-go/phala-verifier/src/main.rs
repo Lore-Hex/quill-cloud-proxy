@@ -56,7 +56,7 @@ type PccsClient = CollateralClient<DefaultConfig, Pccs>;
 async fn tdx(pccs: &PccsClient, e: &Value, now: u64) -> Result<TDReport10> {
     let raw = quote_bytes(e)?;
     let collateral = pccs.fetch(&raw).await?;
-    let q = dcap_qvl::verify::rustcrypto::verify(&raw, &collateral, now)?;
+    let q = dcap_qvl::verify::ring::verify(&raw, &collateral, now)?;
     ensure!(q.status == "UpToDate");
     let t = match q.report {
         Report::TD10(t) => t,
