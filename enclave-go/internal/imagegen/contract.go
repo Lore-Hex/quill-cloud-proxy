@@ -46,6 +46,7 @@ type ModelSpec struct {
 	MaxInputReferences int
 	AllowedPassthrough []string
 	FixedOutputPrices  map[string]int // provider list-price microdollars
+	FixedPerJob        bool           // one billable job even when n images are returned
 	FixedInputPrice    int
 }
 
@@ -309,6 +310,9 @@ var modelSpecs = func() map[string]ModelSpec {
 		nativeImageShape{AspectRatio: "21:9", Size: "1536x672"},
 	)
 	specs := []ModelSpec{
+		atlasSpec("midjourney/niji-8"),
+		atlasSpec("midjourney/v8.1"),
+		atlasSpec("midjourney/v8.2"),
 		googleSquareSpec("gemini-3.1-flash-lite-image"),
 		googleSquareSpec("gemini-3-pro-image"),
 		googleSpec("google/gemini-3.1-flash-image"),
@@ -416,7 +420,12 @@ func Parse(raw []byte) (*ResolvedRequest, error) {
 	if len(req.Prompt) > MaxPromptBytes {
 		return nil, &RequestError{Message: "prompt is too long", Param: "prompt"}
 	}
-	n := 1
+	if spec.Provider == "atlas-cloud" {
+		if err := validateAtlasPrompt(req.Prompt); err != nil {
+			return nil, err
+		}
+	}
+	n := spec.NMin
 	if req.N != nil {
 		n = *req.N
 	}
@@ -601,7 +610,7 @@ func resolveSize(
 		}
 		return native.Resolution, native.AspectRatio, nil
 	}
-	if spec.Provider == "openai" {
+	if len(spec.NativeSizes) != 0 && (spec.Provider == "openai" || spec.Provider == "atlas-cloud") {
 		ratio := ""
 		for candidate, size := range spec.NativeSizes {
 			if size == value {
@@ -678,7 +687,11 @@ func (r *ResolvedRequest) FixedProviderCostMicrodollars() int {
 	if r.Quality != "" {
 		variant = r.Quality + "_" + variant
 	}
-	return r.Spec.FixedOutputPrices[variant]*r.N + r.Spec.FixedInputPrice*len(r.Request.InputReferences)
+	units := r.N
+	if r.Spec.FixedPerJob {
+		units = 1
+	}
+	return r.Spec.FixedOutputPrices[variant]*units + r.Spec.FixedInputPrice*len(r.Request.InputReferences)
 }
 
 func (r *ResolvedRequest) FixedCustomerCostMicrodollars() int {
