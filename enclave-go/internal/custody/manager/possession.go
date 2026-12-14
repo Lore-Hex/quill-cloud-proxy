@@ -66,6 +66,9 @@ func (m *Manager) rememberProofToken(token []byte, evidence custody.PeerEvidence
 	if evidence.Nonce != m.identity.Binding() || evidence.ImageDigest != m.selfDigest {
 		return
 	}
+	if m.bootHold != nil && (evidence.Zone != m.selfZone || evidence.InstanceID != m.selfInstanceID) {
+		return
+	}
 	m.peerTokenMu.Lock()
 	defer m.peerTokenMu.Unlock()
 	if bytes.Equal(token, m.peerToken) {

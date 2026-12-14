@@ -305,10 +305,15 @@ earlier cleanup and all `held` prerequisites remain in place. A live old
 holder is a usable donor only while the recipient's accepted list still
 allows its image.
 
-**Future boot rules for per-action interlock.** Automatic repairs remain
-enabled. Enforcing the blocking per-action interlock with automatic
-repairs enabled requires the future boot rules in `sealed-batches.md`,
-"Operations". No new boot behavior runs today.
+**Future boot rules for per-action interlock.** Release-boundary checks
+(`continuity-before` and `continuity-after`) are live, while individual
+replacements remain advisory. Automated repairs stay enabled. The opt-in
+paths (`NewWithBootHold`, `NewKeyringWithBootHold`,
+`DeploymentInterlock.protected`, `tools/replacement_hold.py`, and
+`tools/replacement_authority.py`) run offline only. No new boot behavior
+runs in production today. See [Operations](sealed-batches.md#operations)
+for authority mode, boot holds, handoff while held, operator drain vetoes,
+rollback, recovery, and the migration required before activation.
 
 **The way back.** Before `held`, each piece is a workflow change or a
 switch, and the gate can be put back to reporting by a reviewed change.
@@ -986,7 +991,7 @@ As of 2026-12-12. The pull requests and release log are the record.
 | Designs | Steps 1 to 5, this plan and the load test are merged. The step 3 and 4 byte rules and their vectors are merged. Further step 4 vector sets are in review. |
 | 1a | Complete. Two releases preserved the epochs and later releases did too. Custody remains in `dark`. A real epoch rotation is still required before `held`. |
 | 1b | The release reports custody at each boundary. The admission wait reports only. |
-| 1c | The proof route, drain state and reporting gate are in place. Blocking and the refusal rehearsal remain. |
+| 1c | The proof route, drain state, reporting gate, and release-boundary checks (`continuity-before` and `continuity-after`) are in place. Individual replacements remain advisory in the active workflow. Offline interlock and opt-in boot-hold modules (`tools/replacement_hold.py` and `tools/replacement_authority.py`) run offline only. Production authority migration, owner rehearsal, and live per-action blocking across all mutation paths remain. |
 | 2a | Complete. All pieces are merged and image 1 or later runs everywhere. Storage remains `off`. The tagged store acceptance test is written and has yet to run. |
 | 2b | The side fields, facts word, signed hourly and closing snapshots and create-only reporting client are merged. So are paced managed progress and the load tools (stub, driver, verifier, controller and helper). The stand-in adapter, control-plane test workspace, collector and decision tool, infrastructure and rehearsals remain. |
 | 2c | Work on the `held` create path is underway. |

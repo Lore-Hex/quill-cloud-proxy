@@ -31,7 +31,14 @@ from tools import replacement_proof as proof
 
 
 DOMAIN = b"replacement-action-journal-v1\0"
+PROTECTED_DOMAIN = b"replacement-protected-action-journal-v1\0"
+_DECISION_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_MAX_GENERATION = gate.check.MAX_SAFE_INT
 _LIMIT = 2 * 1024 * 1024
+
+
+def _nonzero_hex64(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value)) and any(c != "0" for c in value)
 
 
 def _need(condition):
@@ -77,21 +84,61 @@ class Action:
         return cls(run, attempt, source, reservation_sha256, ordinal, name, tuple(targets),
                    sha256(_line(plan)).hexdigest())
 
-    def header(self):
-        return _line(["begin-v1", astuple(self)])
+    def header(self, *, protected=False):
+        tag = "begin-protected-v1" if protected else "begin-v1"
+        return _line([tag, astuple(self)])
 
 
 class _History:
     """Same event grammar for local appends and the signed audit."""
-    def __init__(self, scope):
+    def __init__(self, scope, *, protected=False):
         self.targets = scope.targets
+        self.protected = bool(protected)
         self.last = {}
         self.requests = set()
-        self.phase = "preparing"
+        self.phase = "awaiting_hold" if self.protected else "preparing"
         self.digest = ""
+        self.hold_receipt_sha256 = ""
+        self.hold_event = None
+        self.rechecked = None
 
     def accept(self, event):
         kind = event[0]
+        if self.protected:
+            if kind == "hold":
+                _need(self.phase == "awaiting_hold" and len(event) == 6)
+                _, receipt_sha, decision_id, generation, floor_sha, authority_sha = event
+                _need(
+                    _nonzero_hex64(receipt_sha)
+                    and isinstance(decision_id, str) and bool(_DECISION_ID.fullmatch(decision_id))
+                    and type(generation) is int and 1 <= generation <= _MAX_GENERATION
+                    and _nonzero_hex64(floor_sha)
+                    and _nonzero_hex64(authority_sha)
+                )
+                self.hold_receipt_sha256 = receipt_sha
+                self.hold_event = (receipt_sha, decision_id, generation, floor_sha, authority_sha)
+                self.phase = "held"
+                return
+            if kind == "proved":
+                _need(self.phase == "held" and len(event) == 2 and _nonzero_hex64(event[1]))
+                self.digest = event[1]
+                self.phase = "proved"
+                return
+            if kind == "rechecked":
+                _need(
+                    self.phase == "proved" and len(event) == 4
+                    and _nonzero_hex64(event[1])
+                    and _nonzero_hex64(event[2])
+                    and _nonzero_hex64(event[3])
+                )
+                self.rechecked = (event[1], event[2], event[3])
+                self.phase = "rechecked"
+                return
+            if kind == "submitted":
+                _need(self.phase == "rechecked" and len(event) == 2 and self.digest == event[1])
+                self.phase = "submitted"
+                return
+            raise proof.Refused("unknown action event")
         if kind in ("proved", "submitted"):
             _need(len(event) == 2 and re.fullmatch("[0-9a-f]{64}", event[1]))
             if kind == "proved":
@@ -126,20 +173,45 @@ class _History:
         self.last[i] = event
 
 
-def verify_audit(scope, raw, signature, signer, expected_sha256):
+def verify_audit(
+    scope,
+    raw,
+    signature,
+    signer,
+    expected_sha256,
+    *,
+    protected=False,
+    expected_hold=None,
+    expected_recheck_sha256=None,
+):
     """Check a complete signed audit against a separately pinned receipt.
 
     The caller owns the expected scope, signer and receipt. Nothing in the
     transferred bytes selects these values. No journal is opened for writing.
     """
     try:
+        _need(type(protected) is bool)
+        if protected is True:
+            _need(type(expected_hold) is tuple and len(expected_hold) == 5)
+            exp_receipt, exp_decision, exp_gen, exp_floor, exp_auth = expected_hold
+            _need(
+                _nonzero_hex64(exp_receipt)
+                and isinstance(exp_decision, str) and bool(_DECISION_ID.fullmatch(exp_decision))
+                and type(exp_gen) is int and 1 <= exp_gen <= _MAX_GENERATION
+                and _nonzero_hex64(exp_floor)
+                and _nonzero_hex64(exp_auth)
+                and _nonzero_hex64(expected_recheck_sha256)
+            )
+        else:
+            _need(expected_hold is None and expected_recheck_sha256 is None)
         _need(type(scope) is Action and type(raw) is bytes and 0 < len(raw) <= _LIMIT)
         _need(type(signature) is bytes and isinstance(signer, Ed25519PublicKey))
         _need(sha256(raw).hexdigest() == expected_sha256)
-        signer.verify(signature, DOMAIN + raw)
-        header = scope.header()
+        domain = PROTECTED_DOMAIN if protected is True else DOMAIN
+        signer.verify(signature, domain + raw)
+        header = scope.header(protected=protected)
         _need(raw.startswith(header) and raw.endswith(b"\n"))
-        history = _History(scope)
+        history = _History(scope, protected=protected)
         prefix = sha256(header)
         for line in raw[len(header):-1].split(b"\n"):
             event = json.loads(line)
@@ -148,6 +220,14 @@ def verify_audit(scope, raw, signature, signer, expected_sha256):
                 _need(len(event) == 3 and event.pop() == prefix.hexdigest())
             history.accept(event)
             prefix.update(line + b"\n")
+        if protected is True:
+            _need(
+                history.hold_event is not None
+                and history.rechecked is not None
+                and type(history.hold_event[2]) is int
+                and history.hold_event == expected_hold
+                and history.rechecked[2] == expected_recheck_sha256
+            )
         return history.phase == "submitted"
     except Exception:
         return False
@@ -161,12 +241,13 @@ def _left(deadline):
 
 class _Journal:
     """Serialize only journal I/O. No worker can call a setter or dispatch."""
-    def __init__(self, directory, scope, started):
+    def __init__(self, directory, scope, started, *, protected=False):
         _need(type(started) in (int, float) and started <= time.monotonic() < started + gate.GATE_SECONDS)
         self.scope = scope
         self.deadline = started + gate.GATE_SECONDS
         self.directory = directory
-        self._history = _History(scope)
+        self._protected = bool(protected)
+        self._history = _History(scope, protected=self._protected)
         self._copy = bytearray()
         self._failed = threading.Event()
         self._worker = ThreadPoolExecutor(max_workers=1)
@@ -212,9 +293,9 @@ class _Journal:
                     if event is None:
                         return sha256(self._copy).hexdigest()
                 if create:
-                    data = self.scope.header()
+                    data = self.scope.header(protected=self._protected)
                 else:
-                    if event[0] == "observe":
+                    if not self._protected and event[0] == "observe":
                         prior = self._history.last.get(event[1], ["new"])
                         event[0] = "seen" if prior[0] == "applied" else "kept"
                     self._history.accept(event)
@@ -254,6 +335,7 @@ class _Journal:
 
     def record(self, attempt, seconds):
         try:
+            _need(not self._protected)
             _need(type(seconds) in (int, float) and 0 < seconds <= gate.READ_SECONDS)
             deadline = time.monotonic() + seconds
             _need(type(attempt) is metadata.Attempt and attempt.owner == f"release:{self.scope.run}")
@@ -266,9 +348,18 @@ class _Journal:
             raise proof.Refused("action record refused") from None
 
     def observe(self, member, deadline):
+        _need(not self._protected)
         vm = member.vm
         i = self._position(vm.zone, vm.name, vm.instance_id)
         self._send(["observe", i, "", "", ""], deadline)
+
+    def record_hold(self, receipt_sha256, decision_id, generation, floor_sha256, authority_key_sha256, deadline):
+        _need(self._protected)
+        self._send(["hold", receipt_sha256, decision_id, generation, floor_sha256, authority_key_sha256], deadline)
+
+    def record_rechecked(self, recheck_nonce_sha256, live_receipt_sha256, recheck_sha256, deadline):
+        _need(self._protected)
+        self._send(["rechecked", recheck_nonce_sha256, live_receipt_sha256, recheck_sha256], deadline)
 
 
 def rehearse(directory, scope, before, keep, replacing, started, *, request, fenced, still_reserved, dispatch):

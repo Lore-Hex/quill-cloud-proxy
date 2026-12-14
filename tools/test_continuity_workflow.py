@@ -922,6 +922,40 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         ):
             self.assertIn(line, rehearsal["run"])
 
+    def test_replacement_hold_and_authority_paths_and_ci_coverage(self) -> None:
+        paths = self.on["push"]["paths"]
+        for expected in (
+            "tools/replacement_action.py",
+            "tools/replacement_admission.py",
+            "tools/replacement_drain.py",
+            "tools/replacement_final.py",
+            "tools/replacement_journal.py",
+            "tools/replacement_metadata.py",
+            "tools/replacement_proof.py",
+            "tools/replacement_hold.py",
+            "tools/replacement_authority.py",
+            "tools/replacement_issuer.py",
+            "tools/test_replacement_hold.py",
+            "tools/test_replacement_authority.py",
+            "tools/test_replacement_issuer.py",
+        ):
+            self.assertIn(expected, paths)
+        self.assertFalse(
+            any(("*" in path or "?" in path) and "replacement_" in path for path in paths)
+        )
+
+        steps = self.ci["jobs"]["trust-page-validation"]["steps"]
+        rehearsal = next(s for s in steps if s.get("name") == "Rehearse replacement decisions offline")
+        run_lines = [line.strip() for line in rehearsal["run"].splitlines() if line.strip()]
+        self.assertIn(
+            "python3 -m unittest tools.test_replacement_hold tools.test_replacement_authority",
+            run_lines,
+        )
+        self.assertIn(
+            "python3 -m unittest tools.test_replacement_issuer",
+            run_lines,
+        )
+
     def test_stripping_core_continuity_steps_or_gates_breaks_contract(self) -> None:
         def mutate_jobs(mutator):
             mutated = copy.deepcopy(self.jobs)

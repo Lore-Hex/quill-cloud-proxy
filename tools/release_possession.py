@@ -493,13 +493,26 @@ def verdict(cohort_members, members, answers, replaced, drain_set):
     return not reasons, reasons, holders
 
 
+def _verified_boot_id(raw):
+    """Extract card.boot_id strictly from bytes already authenticated by check_possession."""
+    if type(raw) is not bytes:
+        raise ValueError("invalid proof bytes")
+    obj = check._loads_strict_object(
+        raw, max_bytes=check.MAX_PROOF_BYTES, too_large_reason="proof_too_large"
+    )
+    card = check._proof_shape(obj.get("card"), {"boot_id", "sign_pub", "kem_pub", "token"})
+    boot_id = card["boot_id"]
+    check._proof_hex(boot_id, check._HEX32_RE)
+    return boot_id
+
+
 class ProofReader:
     """One in-flight request per VM, including reads that outlive a round."""
     def __init__(self):
         self.keys = release.SharedKeys()
         self.locks = {}
 
-    def collect(self, members, nonce, seconds):
+    def collect(self, members, nonce, seconds, *, include_boot_id=False):
         deadline = time.monotonic() + seconds
         lists = release.parallel({h: lambda h=h: release.list_attempt(h) for h in release.TRUST_HOSTS},
                                  min(20, seconds))
@@ -529,12 +542,16 @@ class ProofReader:
                     keys=self.keys, request_interval=(start, end))
                 if (result["instance_id"], result["zone"]) != (member.vm.instance_id, member.vm.zone):
                     return None
+                boot_id = _verified_boot_id(raw) if include_boot_id else None
                 if time.monotonic() >= deadline:
                     return None
                 # No card, token, public key or signature is persisted.
-                return dict(verification="ok", draining=result["draining"], epochs=result["epochs"],
-                            image_digest=result["image_digest"],
-                            answer_sha256=hashlib.sha256(raw).hexdigest(), collected_at=time.time())
+                answer = dict(verification="ok", draining=result["draining"], epochs=result["epochs"],
+                              image_digest=result["image_digest"],
+                              answer_sha256=hashlib.sha256(raw).hexdigest(), collected_at=time.time())
+                if include_boot_id:
+                    answer["boot_id"] = boot_id
+                return answer
             except Exception:
                 return None
             finally:
