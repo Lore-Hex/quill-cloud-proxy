@@ -61,6 +61,9 @@ func TestMagiQueueAndRetrieve(t *testing.T) {
 				}
 				switch r.Method + " " + r.URL.Path {
 				case "POST /" + endpoint:
+					if r.Header.Get("X-Fal-Store-IO") != "0" || r.Header.Get("X-Fal-Object-Lifecycle-Preference") != `{"expiration_duration_seconds":86400}` {
+						t.Fatal("missing MAGI-2 retention controls")
+					}
 					var got map[string]any
 					if json.NewDecoder(r.Body).Decode(&got) != nil || !reflect.DeepEqual(got, want) {
 						t.Fatalf("payload=%v, want %v", got, want)

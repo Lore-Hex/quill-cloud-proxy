@@ -265,6 +265,12 @@ func (c *FALVideoClient) request(ctx context.Context, method, path string, paylo
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+		if method == http.MethodPost && strings.HasPrefix(path, "/"+falMagiID+"/") {
+			// MAGI returns a CDN file, not an inline result. Limit its lifetime
+			// to the download window and opt out of fal's payload history.
+			req.Header.Set("X-Fal-Object-Lifecycle-Preference", `{"expiration_duration_seconds":86400}`)
+			req.Header.Set("X-Fal-Store-IO", "0")
+		}
 	}
 	resp, err := c.httpc.Do(req)
 	if err != nil {
