@@ -641,6 +641,7 @@ func TestManagedDecisionPins(t *testing.T) {
 		{"microsoft/microsoft-decision-1.1", "azure", "tr-decision-1-1"},
 		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max"},
 		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance"},
+		{"nace-ai/drex-max-v2", "deepinfra", "nace-ai/drex-max-v2"},
 		{"upstage/solar-decide", "upstage", "solar-decide"},
 		{"upstage/solar-decide-flash", "upstage", "solar-decide-flash"},
 		{"jaredpalmer/kev-4b", "siliconflow", "Kev-4B"},

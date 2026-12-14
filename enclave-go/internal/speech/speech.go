@@ -64,6 +64,8 @@ var Models = map[string]Spec{
 
 	"hexgrad/kokoro-82m":                {"deepinfra", "hexgrad/Kokoro-82M", []string{"default"}, []string{"wav"}, 256, 1, 1},
 	"sesame/csm-1b":                     {"deepinfra", "sesame/csm-1b", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"resembleai/chatterbox-turbo":       {"deepinfra", "ResembleAI/chatterbox-turbo", []string{"default"}, []string{"wav"}, 256, 1, 1},
+	"inworld-ai/realtime-tts-2":         {"deepinfra", "inworld-ai/realtime-tts-2", []string{"default"}, []string{"wav"}, 256, 1, 1},
 	"canopylabs/orpheus-3b-0.1-ft":      {"deepinfra", "canopylabs/orpheus-3b-0.1-ft", []string{"default"}, []string{"wav"}, 256, 1, 1},
 	"qwen/qwen3-tts":                    {"tinfoil", "qwen3-tts", strings.Fields("aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian"), []string{"wav"}, 4096, 1, 1},
 	"mistralai/voxtral-4b-tts-2603":     {"tinfoil", "voxtral-tts", strings.Fields("neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male"), []string{"wav"}, 4096, 1, 1},

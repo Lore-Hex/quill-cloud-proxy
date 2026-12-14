@@ -12,7 +12,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 )
 
-var drexTestModels = []string{"nace-ai/drex-max", "nace-ai/drex-max-finance"}
+var drexTestModels = []string{"nace-ai/drex-max", "nace-ai/drex-max-finance", "nace-ai/drex-max-v2"}
 
 func TestDrexRetiringModelsExcluded(t *testing.T) {
 	for _, model := range []string{"nace-ai/drex-v2.0", "nace-ai/drex-v1.5", "nace-ai/drex-future"} {
@@ -26,6 +26,7 @@ func TestManagedDecisionDispatch(t *testing.T) {
 	for _, tc := range []struct{ model, host, native, endpoint string }{
 		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max", "https://api.deepinfra.com/v1/decisions"},
 		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance", "https://api.deepinfra.com/v1/decisions"},
+		{"nace-ai/drex-max-v2", "deepinfra", "nace-ai/drex-max-v2", "https://api.deepinfra.com/v1/decisions"},
 		{"upstage/solar-decide", "upstage", "solar-decide", "https://api.upstage.ai/v1/systemone"},
 		{"upstage/solar-decide-flash", "upstage", "solar-decide-flash", "https://api.upstage.ai/v1/systemone"},
 		{"jaredpalmer/kev-4b", "siliconflow", "Kev-4B", "https://api.siliconflow.com/v1/systemone"},
