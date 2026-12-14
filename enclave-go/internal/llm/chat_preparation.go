@@ -60,6 +60,14 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 	}
 	reqBody := buildOpenAICompatibleRequest(provider, upstreamID, req, body, msgs)
+	if managedTextProvider(provider) {
+		// Only the default text tariff is metered. No paid search or priority.
+		if req == nil || (req.ServiceTier != "" && req.ServiceTier != "default" && req.ServiceTier != "auto") ||
+			len(req.Tools) != 0 || len(req.PromptCacheOptions) != 0 || req.PromptCacheKey != "" {
+			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route supports default text chat only"}
+		}
+		reqBody.ServiceTier = ""
+	}
 	if provider == "doubleword" {
 		// Only the organization realtime tariff is advertised. Never forward
 		// client-selected cache lifetimes or request a queued service tier.
@@ -151,16 +159,56 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	if err != nil {
 		return PreparedChatRequest{}, fmt.Errorf("llm/%s: marshal body: %w", provider, err)
 	}
-	if provider == "doubleword" {
+	if provider == "doubleword" || managedTextProvider(provider) {
 		// Cache markers on nested blocks or automatic placement opt the entire
 		// request into a different write tariff. Inspect the actual wire shape,
 		// not user text or just the top-level cache options.
 		var wire any
 		if json.Unmarshal(bodyBytes, &wire) != nil || hasDoublewordCacheMarker(wire) {
-			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Doubleword explicit cache writes are not enabled"}
+			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Explicit cache writes are not enabled on this route"}
+		}
+		if managedTextProvider(provider) && !defaultTextWire(wire, upstreamID) {
+			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Unsupported content or options on text route"}
 		}
 	}
 	return PreparedChatRequest{bodyBytes, path, decisionCompletion, nativeResponses}, nil
+}
+
+// Check the serialized shape as well: translated Messages requests can
+// introduce tools and content blocks not present on the original chat object.
+func defaultTextWire(value any, native string) bool {
+	wire, ok := value.(map[string]any)
+	if !ok || wire["model"] != native {
+		return false
+	}
+	for _, field := range []string{"tools", "web_search_options", "service_tier", "audio", "modalities"} {
+		if wire[field] != nil {
+			return false
+		}
+	}
+	msgs, ok := wire["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return false
+	}
+	for _, raw := range msgs {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		switch content := msg["content"].(type) {
+		case string:
+		case []any:
+			for _, item := range content {
+				block, ok := item.(map[string]any)
+				if !ok || block["type"] != "text" {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func hasDoublewordCacheMarker(value any) bool {

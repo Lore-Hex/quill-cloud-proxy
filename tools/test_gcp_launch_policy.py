@@ -82,6 +82,10 @@ class GcpLaunchPolicyTests(unittest.TestCase):
         for name, resource in (
             ("QUILL_JUICE_SECRET", "trustedrouter-juice-api-key"),
             ("QUILL_PERCEPTRON_INC_SECRET", "trustedrouter-perceptron-inc-api-key"),
+            ("QUILL_PARTICLE_SECRET", "trustedrouter-particle-api-key"),
+            ("QUILL_PRIMALABS_SECRET", "trustedrouter-primalabs-api-key"),
+            ("QUILL_LIQUID_SECRET", "trustedrouter-liquid-api-key"),
+            ("QUILL_INFERENCE_NET_SECRET", "trustedrouter-inference-net-api-key"),
             ("QUILL_DOUBLEWORD_SECRET", "trustedrouter-doubleword-api-key"),
             ("QUILL_NIMBLEWAY_SECRET", "trustedrouter-nimbleway-api-key"),
         ):
