@@ -20,6 +20,20 @@ def wire(entries):
 
 
 class MeasuredMetadataTests(unittest.TestCase):
+    def test_three_qualified_provider_bindings_without_inference_net(self):
+        for region in REGIONS:
+            with self.subTest(region=region):
+                entries = request(region)
+                key = "tee-env-QUILL_INFERENCE_NET_SECRET"
+                entries.pop(key, None)
+                for provider in ("particle", "primalabs", "liquid"):
+                    self.assertEqual(entries[f"tee-env-QUILL_{provider.upper()}_SECRET"],
+                                     f"trustedrouter-{provider}-api-key")
+                compile_metadata(wire(entries), region, DIGEST)
+                entries[key] = "trustedrouter-inference-net-api-key"
+                with self.assertRaises(ValueError):
+                    compile_metadata(wire(entries), region, DIGEST)
+
     def test_disabled_bindings_are_never_accepted_from_metadata(self):
         region = REGIONS[0]
         for key, disabled in DISABLED_INPUTS.items():

@@ -85,7 +85,6 @@ class GcpLaunchPolicyTests(unittest.TestCase):
             ("QUILL_PARTICLE_SECRET", "trustedrouter-particle-api-key"),
             ("QUILL_PRIMALABS_SECRET", "trustedrouter-primalabs-api-key"),
             ("QUILL_LIQUID_SECRET", "trustedrouter-liquid-api-key"),
-            ("QUILL_INFERENCE_NET_SECRET", "trustedrouter-inference-net-api-key"),
             ("QUILL_DOUBLEWORD_SECRET", "trustedrouter-doubleword-api-key"),
             ("QUILL_NIMBLEWAY_SECRET", "trustedrouter-nimbleway-api-key"),
         ):
@@ -95,6 +94,12 @@ class GcpLaunchPolicyTests(unittest.TestCase):
                     if other != primary and other.is_file():
                         self.assertNotIn(resource, other.read_text(), other.name)
                 self.assertIn(f"configure_optional_provider_secret {name} {resource}", deploy)
+
+        self.assertIn('ENV QUILL_INFERENCE_NET_SECRET=""', primary.read_text().splitlines())
+        self.assertFalse(any("QUILL_INFERENCE_NET_SECRET" in line for line in deploy))
+        for image in images.glob("Dockerfile.enclave*"):
+            if image.is_file():
+                self.assertNotIn("trustedrouter-inference-net-api-key", image.read_text(), image.name)
 
 
     def test_settle_outbox_store_and_sweeper_are_on(self) -> None:
