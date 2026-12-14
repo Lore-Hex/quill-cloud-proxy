@@ -237,7 +237,7 @@ func providerDialWith(ctx context.Context, network, address string, resolver IPR
 	if host == "metadata.google.internal" && port == "80" {
 		return dial(ctx, network, address)
 	}
-	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost && host != confAIHost && !bflPollOnlyHost(host)) {
+	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost && host != confAIHost && host != phalaACIHost && !bflPollOnlyHost(host)) {
 		return nil, errProviderEgress
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

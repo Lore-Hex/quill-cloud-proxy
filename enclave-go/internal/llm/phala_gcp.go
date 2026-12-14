@@ -1,0 +1,272 @@
+//go:build llm_multi && cloud_gcp && !cloud_aws && !cloud_azure
+
+package llm
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
+	"golang.org/x/sync/singleflight"
+)
+
+const phalaBase = "https://" + phalaACIHost + "/v1"
+
+type phalaBinding struct {
+	phalaProof
+	expires time.Time
+}
+type phalaCache struct {
+	verify     func(context.Context, []byte) ([]byte, error)
+	mu         sync.Mutex
+	current    phalaBinding
+	retryAfter time.Time
+	flight     singleflight.Group
+}
+
+var phalaSessions = phalaCache{verify: runPhalaVerifier}
+
+func (c *phalaCache) valid(p phalaBinding) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return p == c.current && time.Now().Before(p.expires)
+}
+
+func (c *phalaCache) invalidate(p phalaBinding) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p == c.current {
+		c.current = phalaBinding{}
+	}
+}
+
+// No pools, redirects, environment proxies, caller-chosen authorities or request replays.
+// The TLS pin is independently published and must also bind to the fresh ACI quote.
+func phalaCall(ctx context.Context, path, key string, body []byte, limit int64) ([]byte, string, error) {
+	method := http.MethodGet
+	if body != nil {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, phalaBase+path, bytes.NewReader(body))
+	if err != nil || req.URL.Host != phalaACIHost {
+		return nil, "", errPhalaACI
+	}
+	req.GetBody = nil
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: phalaACIHost, NextProtos: []string{"http/1.1"},
+		VerifyConnection: func(s tls.ConnectionState) error {
+			if len(s.PeerCertificates) == 0 {
+				return errPhalaACI
+			}
+			pin := sha256.Sum256(s.PeerCertificates[0].RawSubjectPublicKeyInfo)
+			if hex.EncodeToString(pin[:]) != phalaFrontSPKISHA256 {
+				return errPhalaACI
+			}
+			return nil
+		}}
+	reg := new(upstreamcert.Registry)
+	tr := upstreamcert.Transport{Registry: reg, Base: &http.Transport{
+		DialTLSContext:  reg.DialTLSContext(providerTLSDial, cfg, 10*time.Second),
+		TLSClientConfig: cfg, DisableKeepAlives: true, DisableCompression: true}}
+	// Receipt lookups must not replace the inference certificate attribution.
+	var res *http.Response
+	if method == http.MethodGet {
+		res, err = (sendcheck.Transport{Base: tr.Base}).RoundTrip(req)
+	} else {
+		res, err = tr.RoundTrip(req)
+	}
+	if err != nil {
+		return nil, "", errPhalaACI
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 || res.ContentLength > limit {
+		return nil, "", errPhalaACI
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil || len(raw) > int(limit) || !json.Valid(raw) {
+		return nil, "", errPhalaACI
+	}
+	return raw, res.Header.Get("X-Receipt-Id"), nil
+}
+
+func (c *phalaCache) refresh(ctx context.Context, start time.Time) (phalaBinding, error) {
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return phalaBinding{}, errPhalaACI
+	}
+	challenge := hex.EncodeToString(nonce[:])
+	report, _, err := phalaCall(ctx, "/aci/attestation?nonce="+challenge, "", nil, 2<<20)
+	if err != nil {
+		return phalaBinding{}, err
+	}
+	list, _, err := phalaCall(ctx, "/aci/sessions?model=qwen%2Fqwen3-embedding-8b", "", nil, 256<<10)
+	var catalog struct {
+		Sessions []struct {
+			ID string `json:"session_id"`
+		} `json:"sessions"`
+	}
+	if err != nil || json.Unmarshal(list, &catalog) != nil || len(catalog.Sessions) != 1 {
+		return phalaBinding{}, errPhalaACI
+	}
+	sid := catalog.Sessions[0].ID
+	if !confAIDigest(sid) {
+		return phalaBinding{}, errPhalaACI
+	}
+	session, _, err := phalaCall(ctx, "/aci/sessions/"+sid, "", nil, 4<<20)
+	if err != nil {
+		return phalaBinding{}, err
+	}
+	evidence, err := json.Marshal(map[string]any{"nonce": challenge, "report": json.RawMessage(report), "session_id": sid, "session": json.RawMessage(session)})
+	if err != nil {
+		return phalaBinding{}, errPhalaACI
+	}
+	raw, err := c.verify(ctx, evidence)
+	var proof phalaProof
+	if err != nil || json.Unmarshal(raw, &proof) != nil || proof.SPKI != phalaFrontSPKISHA256 || proof.Session != sid || proof.KeyID == "" ||
+		!confAIDigest(proof.PublicKey) || !strings.HasPrefix(proof.Digest, "sha256:") || !confAIDigest(proof.Digest[7:]) {
+		return phalaBinding{}, errPhalaACI
+	}
+	end := time.Unix(proof.NotAfter, 0)
+	if limit := start.Add(time.Minute); end.After(limit) {
+		end = limit
+	}
+	if !time.Now().Before(end) || ctx.Err() != nil {
+		return phalaBinding{}, errPhalaACI
+	}
+	return phalaBinding{proof, end}, nil
+}
+
+func (c *phalaCache) get(ctx context.Context) (phalaBinding, error) {
+	flight := c.flight.DoChan(phalaEmbeddingModel, func() (any, error) {
+		c.mu.Lock()
+		start := time.Now()
+		old, blocked := c.current, start.Before(c.retryAfter)
+		c.mu.Unlock()
+		if blocked {
+			return nil, errPhalaACI
+		}
+		if c.valid(old) {
+			return old, nil
+		}
+		deadline, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		p, err := c.refresh(deadline, start)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err != nil {
+			c.retryAfter = time.Now().Add(5 * time.Second)
+			return nil, errPhalaACI
+		}
+		c.current = p
+		return p, nil
+	})
+	select {
+	case <-ctx.Done():
+		return phalaBinding{}, ctx.Err()
+	case r := <-flight:
+		if r.Err != nil {
+			return phalaBinding{}, errPhalaACI
+		}
+		return r.Val.(phalaBinding), nil
+	}
+}
+
+func (m *multiClient) invokePhalaEmbedding(ctx context.Context, req *qtypes.EmbeddingRequest, o InvokeOptions) (*qtypes.EmbeddingResponse, error) {
+	if m.phala == nil || m.phala.provider != "phala" || m.phala.apiKey == "" || req == nil || req.Model != phalaEmbeddingID ||
+		o.Provider != "phala" || o.Model != req.Model || o.UpstreamModel != phalaEmbeddingModel || o.EndpointID != phalaEmbeddingID+"@phala/prepaid" ||
+		o.UsageType != "Credits" || o.ProviderAPIKey != "" || req.Dimensions != nil || req.InputType != "" ||
+		(req.EncodingFormat != "" && req.EncodingFormat != "float") {
+		return nil, errPhalaACI
+	}
+	inputs := req.Inputs()
+	if len(inputs) == 0 || len(inputs) > 256 {
+		return nil, errPhalaACI
+	}
+	switch val := req.Input.(type) {
+	case []any:
+		if len(val) != len(inputs) {
+			return nil, errPhalaACI
+		}
+	case []string:
+		if len(val) != len(inputs) {
+			return nil, errPhalaACI
+		}
+	}
+	p, err := phalaSessions.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(map[string]any{"model": phalaEmbeddingModel, "input": inputs,
+		"provider": map[string]any{"aci_verified": true, "aci_session_ids": []string{p.Session}}})
+	if err != nil {
+		return nil, errPhalaACI
+	}
+	start := time.Now()
+	deadline, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	guard := sendcheck.With(deadline, func() error {
+		if err := sendcheck.Check(ctx); err != nil {
+			return err
+		}
+		if !phalaSessions.valid(p) {
+			return errPhalaACI
+		}
+		return nil
+	})
+	res, rid, err := phalaCall(guard, "/embeddings", m.phala.apiKey, data, 32<<20)
+	if err != nil || !phalaReceiptID.MatchString(rid) {
+		phalaSessions.invalidate(p)
+		return nil, errPhalaACI
+	}
+	receipt, _, err := phalaCall(guard, "/aci/receipts/"+rid, m.phala.apiKey, nil, 64<<10)
+	if err != nil || !p.accepts(receipt, rid, data, res, start, time.Now()) {
+		phalaSessions.invalidate(p)
+		return nil, errPhalaACI
+	}
+	return decodePhalaVectors(res, len(inputs))
+}
+
+func decodePhalaVectors(raw []byte, n int) (*qtypes.EmbeddingResponse, error) {
+	var v struct {
+		Model string `json:"model"`
+		Data  []struct {
+			Index     *int            `json:"index"`
+			Embedding json.RawMessage `json:"embedding"`
+		} `json:"data"`
+		Usage struct {
+			qtypes.EmbeddingUsage
+			Output *int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(raw, &v) != nil || v.Model != phalaEmbeddingModel || len(v.Data) != n || v.Usage.PromptTokens <= 0 ||
+		v.Usage.TotalTokens != v.Usage.PromptTokens || v.Usage.Output == nil || *v.Usage.Output != 0 {
+		return nil, errPhalaACI
+	}
+	out := &qtypes.EmbeddingResponse{Model: phalaEmbeddingID, Object: "list", Usage: v.Usage.EmbeddingUsage}
+	for i, d := range v.Data {
+		var numbers []float64
+		if d.Index == nil || *d.Index != i || bytes.Contains(d.Embedding, []byte("null")) ||
+			json.Unmarshal(d.Embedding, &numbers) != nil || len(numbers) != 4096 {
+			return nil, errPhalaACI
+		}
+		out.Data = append(out.Data, qtypes.EmbeddingData{Object: "embedding", Embedding: d.Embedding, Index: i})
+	}
+	return out, nil
+}
