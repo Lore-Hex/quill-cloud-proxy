@@ -330,6 +330,53 @@ func testVideoQueueDisposition(t *testing.T, status int, fallback bool) {
 	}
 }
 
+func TestVideoPollCapabilityAndUnknownModelDuringRollingUpgrade(t *testing.T) {
+	registry := video.NewRegistryWithProviders(video.NewFALVideoClient("fal-secret", nil))
+	want := strings.Join(registry.PollModels(), ",")
+	const job = `{"id":"job-next","authorization_id":"auth","model":"future","provider":"fal","provider_model":"future/text-to-video","provider_job_id":"queued","status":"pending"}`
+	events := make(chan string, 10)
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/internal/gateway/video/jobs/")
+		events <- path
+		if path != "job-next/update" && r.Header.Get("X-Quill-Video-Poll-Models") != want {
+			t.Errorf("wrong poll capability at %s", path)
+		}
+		switch path {
+		case "claim":
+			_, _ = io.WriteString(w, `{"data":[`+job+`]}`)
+		case "job-next/lookup":
+			_, _ = io.WriteString(w, `{"data":`+job+`}`)
+		case "job-next/update":
+			var body map[string]any
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["status"] != "in_progress" ||
+				body["provider_status"] != "RETRY" || body["lease_owner"] != "worker" || r.Header.Get("X-Quill-Video-Poll-Models") != "" {
+				t.Errorf("expected a retry, not terminal failure: %v", body)
+			}
+			_, _ = io.WriteString(w, `{"data":`+job+`}`)
+		default:
+			t.Errorf("unexpected mutation %s", path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer control.Close()
+	service := &videoService{providers: registry, control: trustedrouter.New(control.URL, "internal", control.Client()), workerID: "worker"}
+	if n, err := service.drain(t.Context()); n != 1 || err != nil {
+		t.Fatalf("drain = %d, %v", n, err)
+	}
+	service.serveStatus(t.Context(), io.Discard, "test", "job-next")
+	service.serveContent(t.Context(), io.Discard, "test", "job-next")
+	for _, expected := range []string{"claim", "job-next/update", "job-next/lookup", "job-next/lookup"} {
+		select {
+		case got := <-events:
+			if got != expected {
+				t.Fatalf("got %s, want %s", got, expected)
+			}
+		default:
+			t.Fatalf("missing %s", expected)
+		}
+	}
+}
+
 func TestCompletedVideoSettlesBeforePublishingCompletedState(t *testing.T) {
 	events := make([]string, 0, 3)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

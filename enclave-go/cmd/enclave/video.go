@@ -102,8 +102,12 @@ func (s *videoService) Start(ctx context.Context) {
 	}()
 }
 
+func (s *videoService) pollContext(ctx context.Context) context.Context {
+	return trustedrouter.WithVideoPollModels(ctx, s.providers.PollModels())
+}
+
 func (s *videoService) drain(ctx context.Context) (int, error) {
-	claimCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	claimCtx, cancel := context.WithTimeout(s.pollContext(ctx), 10*time.Second)
 	jobs, err := s.control.ClaimVideoJobs(claimCtx, s.workerID, 8, 60)
 	cancel()
 	if err != nil {
@@ -617,7 +621,7 @@ func logVideoQueueAttempt(w io.Writer, requestLogID, model string, route authori
 }
 
 func (s *videoService) serveStatus(ctx context.Context, conn io.Writer, bearer, jobID string) {
-	job, err := s.control.LookupVideoJob(ctx, bearer, jobID)
+	job, err := s.control.LookupVideoJob(s.pollContext(ctx), bearer, jobID)
 	if err != nil {
 		writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "video job lookup failed"), "router", retryHeadersFromControlPlaneError(err))
 		return
@@ -633,7 +637,7 @@ func (s *videoService) serveStatus(ctx context.Context, conn io.Writer, bearer, 
 }
 
 func (s *videoService) serveContent(ctx context.Context, conn io.Writer, bearer, jobID string) {
-	job, err := s.control.LookupVideoJob(ctx, bearer, jobID)
+	job, err := s.control.LookupVideoJob(s.pollContext(ctx), bearer, jobID)
 	if err != nil {
 		writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "video job lookup failed"), "router", retryHeadersFromControlPlaneError(err))
 		return

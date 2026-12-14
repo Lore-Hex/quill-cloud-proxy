@@ -1728,6 +1728,12 @@ func (c *Client) postToControlPlaneWithBootAuth(
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(internalTokenHeader, c.internalToken)
+		if strings.HasPrefix(path, "/internal/gateway/video/jobs/") &&
+			(path == "/internal/gateway/video/jobs/claim" || strings.HasSuffix(path, "/lookup")) {
+			if models, _ := ctx.Value(videoPollModelsKey{}).(string); models != "" {
+				req.Header.Set("X-Quill-Video-Poll-Models", models)
+			}
+		}
 		if c.openAISafety && path == "/internal/gateway/authorize" {
 			req.Header.Set("X-TR-OpenAI-Safety", "v1")
 		}
