@@ -270,7 +270,7 @@ func directProviderForModel(modelID string) string {
 		return "google-ai-studio"
 	case "minimax/hailuo-3":
 		return "minimax"
-	case "minimax/h3-max":
+	case falH3MaxModelID, falMagiID:
 		return "fal"
 	case "x-ai/grok-imagine-video":
 		return "grok"
