@@ -116,6 +116,17 @@ func VideoJobID(authorizationID string) string {
 // the logical request body, which older routers include in their fingerprint.
 type videoAllowedProvidersKey struct{}
 
+type videoPollModelsKey struct{}
+
+// WithVideoPollModels carries local polling capabilities, not user input or
+// dispatch authority. Old control planes ignore this internal header.
+func WithVideoPollModels(ctx context.Context, models []string) context.Context {
+	if len(models) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, videoPollModelsKey{}, strings.Join(models, ","))
+}
+
 // WithVideoAllowedProviders restricts fresh video authorization to these provider
 // IDs. The router must enforce the internal header before selecting new routes;
 // callers must filter returned routes against their eligible quotes before

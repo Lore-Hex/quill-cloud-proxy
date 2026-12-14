@@ -147,6 +147,15 @@ func (c *FALVideoClient) QueueResolved(ctx context.Context, request *ResolvedReq
 	return &QueueResult{ProviderModel: providerModel, QueueID: body.RequestID}, nil
 }
 
+// PollModels advertises only models that require explicit worker negotiation.
+// Legacy models continue to use the original claim protocol.
+func (r *Registry) PollModels() []string {
+	if _, enabled := r.Provider("fal"); enabled && falMediaAvailable {
+		return []string{falMagiID}
+	}
+	return nil
+}
+
 func (c *FALVideoClient) Retrieve(ctx context.Context, providerModel string, queueID string) (*PollResult, error) {
 	var root string
 	switch providerModel {
@@ -154,11 +163,13 @@ func (c *FALVideoClient) Retrieve(ctx context.Context, providerModel string, que
 		root = falH3MaxRoot
 	case falMagiID + "/text-to-video", falMagiID + "/image-to-video", falMagiID + "/reference-to-video":
 		if !falMediaAvailable {
-			return nil, falPermanentResultError()
+			return nil, fmt.Errorf("fal video retrieve: media not supported on this worker")
 		}
 		root = falMagiID
 	default:
-		return nil, falPermanentResultError()
+		// A newer worker can own this model. This is not a provider rejection:
+		// a permanent HTTPError would refund and fail the job on every worker.
+		return nil, fmt.Errorf("fal video retrieve: model not supported on this worker")
 	}
 	queueID = strings.TrimSpace(queueID)
 	if !validFALRequestID(queueID) {
