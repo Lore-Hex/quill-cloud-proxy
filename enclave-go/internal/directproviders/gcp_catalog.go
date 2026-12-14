@@ -8,6 +8,10 @@ func GCP() []Spec {
 	return append(All(),
 		Spec{Provider: "juice", BaseURL: JuiceBaseURL, MediaOnly: true, SecretEnv: "QUILL_JUICE_SECRET", SecretName: "trustedrouter-juice-api-key", SecretLabel: "Juice design key"},
 		Spec{Provider: "perceptron-inc", BaseURL: "https://api.perceptron.inc/v1", SecretEnv: "QUILL_PERCEPTRON_INC_SECRET", SecretName: "trustedrouter-perceptron-inc-api-key", SecretLabel: "Perceptron Inc key"},
+		Spec{Provider: "particle", BaseURL: "https://api.particle.ai/v1", SecretEnv: "QUILL_PARTICLE_SECRET", SecretName: "trustedrouter-particle-api-key", SecretLabel: "Particle chat key"},
+		Spec{Provider: "primalabs", BaseURL: "https://api.primalabs.ai/v1", SecretEnv: "QUILL_PRIMALABS_SECRET", SecretName: "trustedrouter-primalabs-api-key", SecretLabel: "PrimaLabs chat key"},
+		Spec{Provider: "liquid", BaseURL: "https://api.liquid.ai/openai/v1", SecretEnv: "QUILL_LIQUID_SECRET", SecretName: "trustedrouter-liquid-api-key", SecretLabel: "Liquid AI chat key"},
+		Spec{Provider: "inference-net", BaseURL: "https://api.inference.net/v1", SecretEnv: "QUILL_INFERENCE_NET_SECRET", SecretName: "trustedrouter-inference-net-api-key", SecretLabel: "Inference.net chat key"},
 		Spec{Provider: "doubleword", BaseURL: "https://api.doubleword.ai/v1", SecretEnv: "QUILL_DOUBLEWORD_SECRET", SecretName: "trustedrouter-doubleword-api-key", SecretLabel: "Doubleword organization realtime key"},
 	)
 }
