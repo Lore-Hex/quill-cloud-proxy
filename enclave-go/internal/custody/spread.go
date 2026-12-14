@@ -8,13 +8,13 @@ package custody
 // advertisedLocked reports whether this instance advertises the epoch for
 // sealing at now, and latches the answer once it is yes. An epoch is
 // advertised only inside its seal window. It starts to be advertised when
-// it has spread and the instance is not draining, and from then on stays
-// advertised whatever is heard later.
-func (k *Keyring) advertisedLocked(epoch *heldEpoch, now int64) bool {
+// it has spread and canAdvertise is true (the instance is neither draining nor
+// under boot hold), and from then on stays advertised whatever is heard later.
+func (k *Keyring) advertisedLocked(epoch *heldEpoch, now int64, canAdvertise bool) bool {
 	if now >= epoch.record.SealNotAfter {
 		return false
 	}
-	if !epoch.advertised && !k.draining && k.spreadLocked(epoch, now) {
+	if !epoch.advertised && canAdvertise && k.spreadLocked(epoch, now) {
 		epoch.advertised = true
 	}
 	return epoch.advertised

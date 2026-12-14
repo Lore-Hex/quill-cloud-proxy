@@ -130,7 +130,7 @@ func buildDocument(keyring *Keyring, lists *ListState, now *time.Time) ([]byte, 
 		}
 		list = lists.latestLocked()
 		if list != nil {
-			held = keyring.publicAt(at)
+			held, at = keyring.publicAt(at)
 		}
 	}()
 	if len(held) == 0 || list == nil {

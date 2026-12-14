@@ -25,6 +25,12 @@ const (
 	// labelShadowFacts: the bytes of a shadow fact snapshot that the
 	// identity key signs (Appendix B).
 	labelShadowFacts = "trustedrouter-sealed-v1/shadow-facts"
+	// labelBootHoldPermit: the bytes of a boot-hold clearance permit signed
+	// by the pinned independent Ed25519 authority.
+	labelBootHoldPermit = "trustedrouter-sealed-v1/boot-hold-permit"
+	// labelBootHoldChallenge: the canonical input hashed to derive a locally
+	// generated single-use boot-hold challenge nonce.
+	labelBootHoldChallenge = "trustedrouter-sealed-v1/boot-hold-challenge"
 )
 
 // HKDF info labels, one for each key derived from an epoch.

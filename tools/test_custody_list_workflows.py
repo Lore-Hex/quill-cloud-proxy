@@ -49,6 +49,7 @@ RELEASE_CUSTODY_LINES = (
     '- "tools/sealing_key_check.py"',
     '- "tools/release_custody.py"',
     '- "tools/release_possession.py"',
+    '- "tools/replacement_proof.py"',
     '- "tools/test_release_custody.py"',
     '- name: Test release custody observations (offline)',
     'python3 -m unittest tools.test_release_custody',
@@ -1148,6 +1149,7 @@ class UntouchedAndDeletedFilesTests(unittest.TestCase):
             "run: aws s3 cp list s3://trust.quill.lorehex.co/gcp/custody-accepted.json",
             "run: gcloud storage cp list gs://trust.trustedrouter.com/gcp/custody-accepted.json",
             'CUSTODY_LIST_BLOCKING: "false"',
+            '- "tools/replacement_proof.py"',
             # The possession tail: step names, evidence paths and warnings.
             "- name: Read the observer's possession evidence",
             "run: gcloud compute instances remove-metadata vm --keys=tr-sealing-drain",

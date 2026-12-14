@@ -97,22 +97,27 @@ type Manager struct {
 	hasEpoch atomic.Bool
 
 	// Draining state remembered before startup and applied once keyring exists.
+	// When bootHold is configured, drainMu also guards bootHold.context so
+	// context updates serialize cleanly with startup publication.
 	drainMu    sync.Mutex
+	drainKnown bool
 	draining   bool
+	bootHold   *managerBootHold
 	keyringRef *custody.Keyring
 	// Run publishes the keyring only after startup completes.
 	keyring atomic.Pointer[custody.Keyring]
 
 	// Core objects created during Run startup.
-	now           func() time.Time
-	rand          *lockedReader
-	wrappedTokens *serializedTokens
-	wrappedLists  *serializedLists
-	identity      *custody.Identity
-	selfDigest    string
-	selfZone      string
-	lists         *custody.ListState
-	handoff       *custody.Handoff
+	now            func() time.Time
+	rand           *lockedReader
+	wrappedTokens  *serializedTokens
+	wrappedLists   *serializedLists
+	identity       *custody.Identity
+	selfDigest     string
+	selfZone       string
+	selfInstanceID string
+	lists          *custody.ListState
+	handoff        *custody.Handoff
 
 	// bootIdentity is the identity of this process, pinned once: by
 	// PinIdentity before Run, or else by the first start attempt that can
@@ -162,8 +167,9 @@ type Manager struct {
 	frozenStartError atomic.Value // string, installed once with CompareAndSwap(nil, ...).
 
 	// Constructor seams let package tests exercise otherwise unreachable failures.
-	newKeyring func(custody.KeyringOptions) (*custody.Keyring, error)
-	newHandoff func(custody.HandoffOptions) (*custody.Handoff, error)
+	newKeyring          func(custody.KeyringOptions) (*custody.Keyring, error)
+	newProtectedKeyring func(custody.KeyringOptions, custody.BootHoldOptions) (*custody.Keyring, error)
+	newHandoff          func(custody.HandoffOptions) (*custody.Handoff, error)
 
 	// Per-loop persistent state (retained across panic restarts; each owned by
 	// its single loop goroutine).
@@ -185,6 +191,10 @@ type Manager struct {
 // New validates options and returns a new Manager without starting any
 // goroutine or performing I/O.
 func New(options Options) (*Manager, error) {
+	return newManager(options)
+}
+
+func newManager(options Options) (*Manager, error) {
 	if options.Store == nil {
 		return nil, errors.New("manager: Store is required")
 	}
@@ -295,6 +305,7 @@ func (m *Manager) AskPeers() {
 func (m *Manager) SetDraining(draining bool) {
 	m.drainMu.Lock()
 	defer m.drainMu.Unlock()
+	m.drainKnown = true
 	m.draining = draining
 	if m.keyringRef != nil {
 		m.keyringRef.SetDraining(draining)
@@ -426,10 +437,36 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		return startRetry
 	}
 
-	// 3. Extract own image digest and zone.
-	digest, zone, _, err := m.opts.SelfClaims(peerToken)
+	// 3. Extract own image digest, zone and instance id, and verify own peer
+	// token once to warm the issuer key cache. In protected mode, verified
+	// current self claims must match before constructing or publishing the
+	// keyring.
+	digest, zone, instanceID, err := m.opts.SelfClaims(peerToken)
 	if ctx.Err() != nil {
 		return startCanceled
+	}
+	var (
+		peerEvidence custody.PeerEvidence
+		verifyErr    error
+	)
+	if err == nil {
+		peerEvidence, verifyErr = wrappedTokens.VerifyToken(ctx, peerToken, custody.AudiencePeer)
+		if verifyErr != nil {
+			if ctx.Err() != nil {
+				return startCanceled
+			}
+			m.counts.recordStartError("verify_self_token")
+			m.logf("custody.error op=verify_self_token")
+			if m.bootHold != nil {
+				return startRetry
+			}
+		}
+		if ctx.Err() != nil {
+			return startCanceled
+		}
+		if m.bootHold != nil && !verifiedSelfClaimsMatch(peerEvidence, identity, digest, zone, instanceID, now()) {
+			err = errSelfClaimsMismatch
+		}
 	}
 	if err != nil {
 		m.counts.recordStartError("self_claims")
@@ -445,13 +482,7 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		return startRetry
 	}
 
-	keyring, err := m.newKeyring(custody.KeyringOptions{
-		Now:        now,
-		Rand:       randReader,
-		SelfDigest: digest,
-		SelfZone:   zone,
-		Lists:      lists,
-	})
+	keyring, initialCtx, err := m.buildStartKeyring(now, randReader, lists, identity, digest, zone, instanceID)
 	if err != nil {
 		m.counts.recordStartError("new_keyring")
 		m.logf("custody.error op=new_keyring")
@@ -473,18 +504,10 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 		return startRetry
 	}
 
-	// 6. Verify own peer token once to warm the issuer key cache before
-	// publishing the keyring or launching loops.
-	peerEvidence, verifyErr := wrappedTokens.VerifyToken(ctx, peerToken, custody.AudiencePeer)
-	if verifyErr != nil {
-		if ctx.Err() != nil {
-			return startCanceled
-		}
-		m.counts.recordStartError("verify_self_token")
-		m.logf("custody.error op=verify_self_token")
-	}
-	if ctx.Err() != nil {
-		return startCanceled
+	if m.bootHold != nil && !verifiedSelfClaimsMatch(peerEvidence, identity, digest, zone, instanceID, now()) {
+		m.counts.countOpError("self_claims")
+		m.logf("custody.error op=self_claims")
+		return startRetry
 	}
 
 	m.now = now
@@ -494,6 +517,9 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	m.identity = identity
 	m.selfDigest = digest
 	m.selfZone = zone
+	if m.bootHold != nil {
+		m.selfInstanceID = instanceID
+	}
 	m.lists = lists
 	m.handoff = handoff
 	m.setPeerToken(peerToken)
@@ -502,12 +528,13 @@ func (m *Manager) runStartAttempt(ctx context.Context) (outcome startOutcome) {
 	}
 	m.tokensState.peerNextDue = mintStart.Add(peerTokenRefreshInterval)
 
-	// Apply any draining state set before startup and publish the keyring.
-	m.drainMu.Lock()
-	keyring.SetDraining(m.draining)
-	m.keyringRef = keyring
-	m.keyring.Store(keyring)
-	m.drainMu.Unlock()
+	// Apply any draining state, context update or revocation recorded before
+	// startup and publish the keyring.
+	if err := m.publishStartKeyring(keyring, initialCtx); err != nil {
+		m.counts.countOpError("new_keyring")
+		m.logf("custody.error op=new_keyring")
+		return startRetry
+	}
 
 	return startDone
 }

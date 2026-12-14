@@ -73,9 +73,11 @@ type Keyring struct {
 	// remembered because heard was full; unheardAt is when.
 	unheard   bool
 	unheardAt int64
-	// draining is the drain state: no epoch is made and none starts to be
-	// advertised.
+	// draining is the operator drain state: no epoch is made and none starts to
+	// be advertised.
 	draining bool
+	// bootHold is non-nil only when constructed via NewKeyringWithBootHold.
+	bootHold *bootHoldState
 }
 
 // heldEpoch is one epoch in the keyring: its record, its seed, the keys
@@ -141,9 +143,13 @@ func (k *Keyring) Create() (EpochRecord, error) {
 		return EpochRecord{}, err
 	}
 	stored := false
+	var keys *epochKeys
 	defer func() {
 		if !stored {
 			seed.destroy()
+			if keys != nil {
+				keys.wipe()
+			}
 		}
 	}()
 
@@ -174,50 +180,92 @@ func (k *Keyring) Create() (EpochRecord, error) {
 	if err := record.validate(); err != nil {
 		return EpochRecord{}, err
 	}
-	keys, err := deriveEpochKeys(seed, record)
+	keys, err = deriveEpochKeys(seed, record)
 	if err != nil {
 		return EpochRecord{}, err
 	}
 
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.sweepLocked(now)
+	commitNow := now
+	var commitSteady time.Duration
+	if k.bootHold != nil {
+		commitNow = k.now().Unix()
+		commitSteady = k.bootHold.readSteady()
+	}
+	k.sweepLocked(commitNow)
 	if k.draining {
 		// Checked under the lock that guards the keyring, so that no epoch
 		// is added once the drain state is set.
-		keys.wipe()
 		return EpochRecord{}, refuse(ReasonDraining)
 	}
+	if k.bootHold != nil {
+		// Revalidate the accepted custody list and record window with commitNow
+		// under the already-held custody and keyring locks so a list or record
+		// that expired during key derivation cannot be committed.
+		commitList, err := k.lists.acceptedLocked(commitNow)
+		if err != nil {
+			return EpochRecord{}, err
+		}
+		if !commitList.Contains(k.self) {
+			return EpochRecord{}, refuse(ReasonSelfNotListed)
+		}
+		if commitNow < record.CreatedAt || commitNow >= record.SealNotAfter || commitNow >= record.OpenNotAfter {
+			return EpochRecord{}, refuse(ReasonEpochExpired)
+		}
+		if !k.bootHoldClearedLocked(commitNow, commitSteady) {
+			if k.bootHold.grant != nil {
+				k.bootHold.grant = nil
+			}
+			return EpochRecord{}, refuse(ReasonBootHold)
+		}
+	}
 	if len(k.epochs) >= maxEpochs {
-		keys.wipe()
 		return EpochRecord{}, refuse(ReasonCapacity)
 	}
 	if _, taken := k.epochs[id]; taken {
-		keys.wipe()
 		return EpochRecord{}, errors.New("custody: the new epoch id is already in use")
 	}
-	k.epochs[id] = &heldEpoch{record: record, seed: seed, keys: keys, heldSince: now, regions: map[string]struct{}{}}
+	k.epochs[id] = &heldEpoch{record: record, seed: seed, keys: keys, heldSince: commitNow, regions: map[string]struct{}{}}
 	stored = true
 	return record, nil
 }
 
-// SetDraining sets or clears the drain state. The deploy puts an instance
-// it is about to delete into it. While draining, an instance makes no epoch
-// and does not start to advertise one: an epoch it already advertises stays
-// advertised, and a pending one stays pending until the state is cleared.
+// SetDraining sets or clears the operator drain state. The deploy puts an
+// instance it is about to delete into it. While draining, an instance makes no
+// epoch and does not start to advertise one: an epoch it already advertises
+// stays advertised, and a pending one stays pending until the state is cleared.
+// On a protected boot-hold keyring, operator drain retains an unconditional
+// veto (including unknown before the first SetDraining call), and setting
+// draining immediately consumes any active clearance grant and pending
+// challenge so old permits or challenges can never clear on later withdrawal.
 // Nothing else changes: it still answers requests, imports, opens, wraps,
 // signs and sweeps. Draining is never an input to who may receive a key.
 func (k *Keyring) SetDraining(draining bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.draining = draining
+	if k.bootHold != nil {
+		wasKnown := k.bootHold.operatorDrainKnown
+		k.bootHold.operatorDrainKnown = true
+		if draining || !wasKnown {
+			k.bootHold.grant = nil
+			k.bootHold.pendingChallenge = nil
+		}
+	}
 }
 
-// Draining reports whether the instance is in the drain state.
+// Draining reports whether the instance is in the effective drain state
+// (operator drain, or an active boot hold on a protected keyring).
 func (k *Keyring) Draining() bool {
+	if k.bootHold == nil {
+		k.mu.RLock()
+		defer k.mu.RUnlock()
+		return k.draining
+	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	return k.draining
+	return k.effectiveDrainingLocked(k.now().Unix(), k.bootHold.readSteady())
 }
 
 // freshEpoch reads an epoch id and then a seed from the randomness source.
@@ -233,7 +281,8 @@ func (k *Keyring) freshEpoch(id *EpochID) (Seed, error) {
 // Public returns every held, unexpired epoch, sorted by created_at and then
 // id. Each is marked as advertised or not, and the preferred one is marked.
 func (k *Keyring) Public() []EpochPublic {
-	return k.publicAt(k.now().Unix())
+	out, _ := k.publicAt(k.now().Unix())
+	return out
 }
 
 // Sealable returns the epochs this instance advertises for sealing: held,
@@ -241,7 +290,7 @@ func (k *Keyring) Public() []EpochPublic {
 // then id. A held epoch inside its seal window that is not in this list is
 // pending.
 func (k *Keyring) Sealable() []EpochPublic {
-	all := k.publicAt(k.now().Unix())
+	all, _ := k.publicAt(k.now().Unix())
 	sealable := all[:0]
 	for _, epoch := range all {
 		if epoch.Advertised {
@@ -254,7 +303,8 @@ func (k *Keyring) Sealable() []EpochPublic {
 // Preferred returns the epoch clients should seal to: the newest advertised
 // epoch inside its seal window, ties broken by the lowest id.
 func (k *Keyring) Preferred() (EpochPublic, bool) {
-	for _, epoch := range k.publicAt(k.now().Unix()) {
+	all, _ := k.publicAt(k.now().Unix())
+	for _, epoch := range all {
 		if epoch.Preferred {
 			return epoch, true
 		}
@@ -365,16 +415,30 @@ func compareRecords(a, b EpochRecord) int {
 }
 
 // publicAt returns the public view of every held epoch that is unexpired at
-// now, sorted, with the advertised and the preferred ones marked. Looking is
-// what starts an epoch being advertised, so this takes the write lock.
-func (k *Keyring) publicAt(now int64) []EpochPublic {
+// the effective evaluation time, sorted, with the advertised and the preferred
+// ones marked, together with the effective time used. Looking is what starts
+// an epoch being advertised, so this takes the write lock. On a protected
+// keyring, fresh time is read under k.mu and used for liveness, advertisement
+// timing and boot-hold gating.
+func (k *Keyring) publicAt(now int64) ([]EpochPublic, int64) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	live := k.liveSortedLocked(now)
+	effectiveNow := now
+	canAdvertise := !k.draining
+	if k.bootHold != nil {
+		commitNow := k.now().Unix()
+		commitSteady := k.bootHold.readSteady()
+		effectiveNow = max(now, commitNow)
+		canAdvertise = !k.effectiveDrainingLocked(effectiveNow, commitSteady)
+		if !canAdvertise && k.bootHold.grant != nil {
+			k.bootHold.grant = nil
+		}
+	}
+	live := k.liveSortedLocked(effectiveNow)
 	advertised := make([]bool, len(live))
 	var preferred *heldEpoch
 	for i, epoch := range live {
-		advertised[i] = k.advertisedLocked(epoch, now)
+		advertised[i] = k.advertisedLocked(epoch, effectiveNow, canAdvertise)
 		if !advertised[i] {
 			continue
 		}
@@ -398,7 +462,7 @@ func (k *Keyring) publicAt(now int64) []EpochPublic {
 			Preferred:        epoch == preferred,
 		})
 	}
-	return out
+	return out, effectiveNow
 }
 
 // heldIDs returns the id of every held epoch unexpired at now, in ascending
@@ -577,12 +641,22 @@ func (k *Keyring) ProvePossession(id EpochID, nonce [32]byte, boot BootID, at in
 
 // possessionProofs signs, at the keyring's own time, the possession message
 // of every held, unexpired epoch, in ascending id order. It returns that
-// time and the drain state at that moment with the proofs.
+// time and the effective drain state at that moment with the proofs. On a
+// protected keyring, boot must match the keyring's pinned boot id.
 func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID) (at int64, draining bool, proofs []possessionProof, err error) {
-	at = k.now().Unix()
+	if k.bootHold == nil {
+		at = k.now().Unix()
+	} else if boot != k.bootHold.bootID {
+		return 0, false, nil, refuse(ReasonBootHoldIdentityMismatch)
+	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	draining = k.draining
+	if k.bootHold == nil {
+		draining = k.draining
+	} else {
+		at = k.now().Unix()
+		draining = k.effectiveDrainingLocked(at, k.bootHold.readSteady())
+	}
 	live := k.liveSortedLocked(at)
 	slices.SortFunc(live, func(a, b *heldEpoch) int { return bytes.Compare(a.record.EpochID[:], b.record.EpochID[:]) })
 	proofs = make([]possessionProof, 0, len(live))

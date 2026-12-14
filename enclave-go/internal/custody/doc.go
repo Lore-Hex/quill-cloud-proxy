@@ -38,5 +38,6 @@
 // identity.go and handoff.go the hand-off; bundle.go the one function that
 // serializes a seed; document.go and possession.go what an instance
 // publishes and proves; shadowfacts.go the signed snapshots of a boot's
-// shadow facts, their names and their sample minutes.
+// shadow facts, their names and their sample minutes; boothold.go the
+// protected per-replacement boot-hold interlock.
 package custody
