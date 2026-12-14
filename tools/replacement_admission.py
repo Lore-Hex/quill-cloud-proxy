@@ -19,9 +19,14 @@ import time
 
 from tools import release_possession as gate
 from tools import replacement_final as final
+from tools import replacement_hold as hold_mod
 from tools import replacement_journal as journal
 from tools import replacement_metadata as metadata
 from tools import replacement_proof as proof
+
+
+class ProofInsufficient(proof.Refused):
+    """Pre-pin proof round did not satisfy draining or outside-holder quorum."""
 
 
 @dataclass(frozen=True, repr=False)
@@ -42,6 +47,7 @@ class Admission:
     issued_at: int
     expires_at: int
     deadline: float
+    hold: hold_mod.HoldBinding | None = None
 
 
 def _require(ok):
@@ -214,3 +220,256 @@ def _with_admission(expected, before, started, *, read_reserved, dispatch, clock
     except Exception:
         raise proof.Refused("custody admission refused") from None
     return dispatch(decision)
+
+
+def _validate_untouched_fleet(before):
+    """Validate strict fleet membership without mutating or synthesizing drains."""
+    _require(not before.without_vm and 0 < len(before.members) <= gate.MAX_INSTANCES
+             and {m.region for m in before.members.values()} == set(gate.REGIONS))
+    seen = set()
+    for member in before.members.values():
+        vm = member.vm
+        _require(metadata._numeric(vm.instance_id) and vm.instance_id not in seen and vm.ip)
+        seen.add(vm.instance_id)
+
+
+def _fresh_challenge(seen_nonces):
+    nonce = secrets.token_hex(32)
+    _require(hold_mod._nonzero_hex(nonce, hold_mod._HEX64))
+    digest = sha256(nonce.encode()).hexdigest()
+    _require(hold_mod._nonzero_hex(digest, hold_mod._HEX64) and digest not in seen_nonces)
+    seen_nonces.add(digest)
+    return nonce, digest
+
+
+def _check_verified_answers(before, expected, floor, results, *, expected_boots=None):
+    """Validate complete verified answers, non-zero boot IDs, and floor images."""
+    answers = {}
+    boots = {}
+    seen_boots = set()
+    donors = set()
+    for key, member in before.members.items():
+        raw_ans = results.get(key)
+        _require(raw_ans and raw_ans.get("verification") == "ok")
+        image = raw_ans.get("image_digest")
+        boot_id = raw_ans.get("boot_id")
+        _require(
+            type(image) is str and bool(gate.release.DIGEST.fullmatch(image))
+            and expected[_template(member.template)] == image
+            and image in floor.digests
+        )
+        _require(hold_mod._nonzero_hex(boot_id, hold_mod._HEX32) and boot_id not in seen_boots)
+        if expected_boots is not None:
+            _require(expected_boots.get(key) == boot_id)
+        seen_boots.add(boot_id)
+        boots[key] = boot_id
+        donors.add(image)
+        answers[key] = raw_ans
+    _require(len(answers) == len(before.members))
+    return answers, boots, donors
+
+
+def _verify_trust_lists(plan, donors, digest, deadline, clock, *, wall_floor):
+    release = gate.release
+    lists = release.parallel({h: lambda h=h: release.list_attempt(h) for h in release.TRUST_HOSTS},
+                             min(gate.READ_SECONDS, _left(deadline)))
+    now = clock.read()
+    required = donors | {image for _, _, image in plan.restoration}
+    _require(not release.decision(lists, plan.transition.incoming, required, []))
+    listing = lists[release.TRUST_HOSTS[0]].parsed
+    _require(listing.sha256_hex == digest and wall_floor <= now < listing.expires_at)
+    return listing
+
+
+def _observe_boots(
+    plan,
+    before,
+    floor,
+    deadline,
+    clock,
+    *,
+    read_reserved,
+    seen_nonces,
+    prior_fleet_epochs=frozenset(),
+):
+    """Authenticate current fleet boots and pre-hold epochs before requesting a hold."""
+    _, selected, expected = _bind(plan, before)
+    _validate_untouched_fleet(before)
+    hold_mod.validate_floor(floor, set(expected.values()))
+    _confirm(read_reserved, plan, before, deadline, clock)
+    proof._unchanged(before, deadline)
+    wall = clock.read()
+    nonce, nonce_sha = _fresh_challenge(seen_nonces)
+    results, digest = gate.ProofReader().collect(
+        before.members, nonce, min(gate.ROUND_SECONDS, _left(deadline)), include_boot_id=True
+    )
+    _require(digest)
+    answers, boots, donors = _check_verified_answers(before, expected, floor, results, expected_boots=None)
+    _verify_trust_lists(plan, donors, digest, deadline, clock, wall_floor=wall)
+    outgoing_boots = tuple(
+        (before.members[k].vm.zone, before.members[k].vm.name, before.members[k].vm.instance_id,
+         boots[k], answers[k]["image_digest"])
+        for k in sorted(selected)
+    )
+    pre_epochs = frozenset(e for k in selected for e in answers[k]["epochs"])
+    pre_fleet_epochs = frozenset(e for a in answers.values() for e in a["epochs"])
+    _require(prior_fleet_epochs.issubset(pre_fleet_epochs))
+    proof._unchanged(before, deadline)
+    _confirm(read_reserved, plan, before, deadline, clock)
+    return nonce_sha, outgoing_boots, boots, pre_epochs, pre_fleet_epochs
+
+
+def _outside_holders(selected, before, answers, excluded, required_epochs):
+    holders = {}
+    for epoch in sorted(required_epochs):
+        eligible = sorted({
+            key for key, answer in answers.items()
+            if key in before.members and key not in selected
+            and before.members[key].region not in excluded
+            and before.members[key].action == "NONE"
+            and epoch in answer["epochs"]
+        })
+        if len(eligible) < 2:
+            raise ProofInsufficient("insufficient outside holders")
+        holders[epoch] = eligible
+    return holders
+
+
+def _admit_protected(
+    plan,
+    before,
+    started,
+    *,
+    floor,
+    verified_hold,
+    pre_nonce_sha256,
+    pre_boots,
+    pre_epochs,
+    pre_fleet_epochs,
+    prior_fleet_epochs=frozenset(),
+    observed_epochs=None,
+    read_reserved,
+    clock,
+    seen_nonces,
+):
+    """Run one post-hold proof round without altering or inventing VM metadata."""
+    _require(type(started) in (int, float) and math.isfinite(started) and 0 <= started <= time.monotonic())
+    deadline = started + gate.GATE_SECONDS
+    keep, selected, expected = _bind(plan, before)
+    _validate_untouched_fleet(before)
+    hold_mod.validate_floor(floor, set(expected.values()))
+    _confirm(read_reserved, plan, before, deadline, clock)
+    proof._unchanged(before, deadline)
+    began, wall = time.monotonic(), clock.read()
+    nonce, nonce_sha = _fresh_challenge(seen_nonces)
+    results, digest = gate.ProofReader().collect(
+        before.members, nonce, min(gate.ROUND_SECONDS, _left(deadline)), include_boot_id=True
+    )
+    _require(digest)
+    answers, boots, donors = _check_verified_answers(before, expected, floor, results, expected_boots=pre_boots)
+    actual_outgoing = tuple(
+        (before.members[k].vm.zone, before.members[k].vm.name, before.members[k].vm.instance_id,
+         boots[k], answers[k]["image_digest"])
+        for k in sorted(selected)
+    )
+    _require(actual_outgoing == verified_hold.outgoing_boots)
+    post_fleet_epochs = frozenset(e for a in answers.values() for e in a["epochs"])
+    if observed_epochs is not None:
+        observed_epochs.update(post_fleet_epochs)
+    _require((pre_fleet_epochs | prior_fleet_epochs).issubset(post_fleet_epochs))
+    for key in selected:
+        if answers[key]["draining"] != 1:
+            raise ProofInsufficient("drain not applied")
+
+    excluded = set(keep) | plan.replacing
+    excluded.update(r for r, stable in before.stable.items() if stable is not True)
+    excluded.update(m.region for m in before.members.values() if m.action != "NONE")
+    required_epochs = set(pre_epochs)
+    for key in selected:
+        required_epochs.update(answers[key]["epochs"])
+    holders = _outside_holders(selected, before, answers, excluded, required_epochs)
+
+    _confirm(read_reserved, plan, before, deadline, clock)
+    listing = _verify_trust_lists(plan, donors, digest, deadline, clock, wall_floor=wall)
+    evidence = proof.Evidence(
+        plan.action.name,
+        tuple(sorted(keep.items())),
+        nonce_sha,
+        digest,
+        tuple(sorted(selected)),
+        tuple((k, answers[k]["image_digest"], answers[k]["answer_sha256"]) for k in sorted(answers)),
+        tuple((epoch, tuple(holders[epoch])) for epoch in sorted(holders)),
+    )
+    binding = hold_mod.HoldBinding(
+        hold=verified_hold,
+        proof_boots=tuple(sorted(boots.items())),
+        pre_nonce_sha256=pre_nonce_sha256,
+        pre_epochs=tuple(sorted(pre_epochs)),
+        fleet_epochs=tuple(sorted(post_fleet_epochs)),
+    )
+    deadline = min(deadline, began + (listing.expires_at - wall))
+    proof._unchanged(before, deadline)
+    _confirm(read_reserved, plan, before, deadline, clock)
+    _require(wall <= clock.read() < listing.expires_at)
+    _left(deadline)
+    return Admission(plan, evidence, listing.issued_at, listing.expires_at, deadline, hold=binding)
+
+
+def _recheck_protected(
+    decision,
+    before,
+    *,
+    floor,
+    prior_fleet_epochs=frozenset(),
+    observed_epochs=None,
+    read_reserved,
+    clock,
+    seen_nonces,
+):
+    """Re-challenge the entire fleet inside preflight after blocking preparation."""
+    plan = decision.reserved
+    binding = decision.hold
+    _require(type(binding) is hold_mod.HoldBinding)
+    deadline = decision.deadline
+    keep, selected, expected = _bind(plan, before)
+    _validate_untouched_fleet(before)
+    expected_boots = dict(binding.proof_boots)
+    wall = clock.read()
+    _require(wall < decision.expires_at)
+    nonce, nonce_sha = _fresh_challenge(seen_nonces)
+    results, digest = gate.ProofReader().collect(
+        before.members, nonce, min(gate.ROUND_SECONDS, _left(deadline)), include_boot_id=True
+    )
+    _require(digest == decision.evidence.custody_list_sha256)
+    answers, boots, donors = _check_verified_answers(before, expected, floor, results, expected_boots=expected_boots)
+    recheck_fleet_epochs = frozenset(e for a in answers.values() for e in a["epochs"])
+    if observed_epochs is not None:
+        observed_epochs.update(recheck_fleet_epochs)
+    _require((frozenset(binding.fleet_epochs) | prior_fleet_epochs).issubset(recheck_fleet_epochs))
+    for key in selected:
+        _require(answers[key]["draining"] == 1)
+
+    excluded = set(keep) | plan.replacing
+    excluded.update(r for r, stable in before.stable.items() if stable is not True)
+    excluded.update(m.region for m in before.members.values() if m.action != "NONE")
+    required_epochs = set(binding.pre_epochs) | {e for e, _ in decision.evidence.holders}
+    for key in selected:
+        required_epochs.update(answers[key]["epochs"])
+    try:
+        holders = _outside_holders(selected, before, answers, excluded, required_epochs)
+    except ProofInsufficient:
+        raise proof.Refused("recheck outside holders lost") from None
+
+    _verify_trust_lists(plan, donors, digest, deadline, clock, wall_floor=wall)
+    proof._unchanged(before, deadline)
+    _confirm(read_reserved, plan, before, deadline, clock)
+    _require(wall <= clock.read() < decision.expires_at)
+    _left(deadline)
+    return hold_mod.RecheckEvidence(
+        nonce_sha256=nonce_sha,
+        custody_list_sha256=digest,
+        proof_boots=tuple(sorted(boots.items())),
+        proofs=tuple((k, answers[k]["image_digest"], answers[k]["answer_sha256"]) for k in sorted(answers)),
+        holders=tuple((epoch, tuple(holders[epoch])) for epoch in sorted(holders)),
+        fleet_epochs=tuple(sorted(recheck_fleet_epochs)),
+    )

@@ -311,3 +311,41 @@ func shadowFactsInput(binding [sha256.Size]byte, token []byte, minute int64, fac
 		bytes(word[:]).
 		encoded()
 }
+
+// bootHoldPermitInput is what the pinned independent Ed25519 authority signs
+// in a boot-hold clearance permit, as is: v u64 (1), generation u64,
+// reservation_sha256 hash, prior_actions_sha256 hash, instance_id text, zone
+// text, image_digest text, boot_id id16, challenge as 32 raw bytes,
+// required_epochs as a list of id16, not_before u64, expires_at u64.
+func bootHoldPermitInput(p BootHoldPermit) ([]byte, error) {
+	required := make([][]byte, 0, len(p.RequiredEpochs))
+	for i := range p.RequiredEpochs {
+		required = append(required, p.RequiredEpochs[i][:])
+	}
+	return newCanonical(labelBootHoldPermit).
+		u64(bootHoldPermitVersion).
+		u64(p.Generation).
+		hash(p.ReservationDigest).
+		hash(p.PriorActionsDigest).
+		text(p.InstanceID).
+		text(p.Zone).
+		text(p.ImageDigest).
+		id16(p.BootID).
+		bytes(p.Challenge[:]).
+		list(required).
+		u64(p.NotBefore).
+		u64(p.ExpiresAt).
+		encoded()
+}
+
+// bootHoldChallengeNonce derives a 32-byte single-use challenge nonce from
+// this instance's boot id, a strictly increasing per-keyring sequence counter,
+// the trusted context generation and 32 fresh random bytes.
+func bootHoldChallengeNonce(boot BootID, seq, generation int64, entropy [possessionNonceSize]byte) ([sha256.Size]byte, error) {
+	return newCanonical(labelBootHoldChallenge).
+		id16(boot).
+		u64(seq).
+		u64(generation).
+		bytes(entropy[:]).
+		digest()
+}

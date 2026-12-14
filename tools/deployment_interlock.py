@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass, replace
 from hashlib import sha256
 import json
 import math
@@ -39,6 +39,7 @@ from tools import release_possession as gate
 from tools import replacement_action as action
 from tools import replacement_admission as admission
 from tools import replacement_final as final
+from tools import replacement_hold as hold_mod
 from tools import replacement_journal as journal
 from tools import replacement_metadata as metadata
 from tools import replacement_proof as proof
@@ -70,6 +71,22 @@ _REQUIRED_ADAPTER_METHODS = (
     "retain_final_coverage",
     "narrow_custody_list",
 )
+_REQUIRED_PROTECTED_ADAPTER_METHODS = (
+    "request_boot_hold",
+    "check_boot_hold",
+    "reserve_action",
+    "read_reserved",
+    "check_control",
+    "retain_audit_prefix",
+    "dispatch_replacement",
+    "fetch_audit_receipt",
+    "read_deletions",
+    "read_template_changes",
+    "check_final_reservation",
+    "retain_final_coverage",
+    "narrow_custody_list",
+)
+ProtectedHostAdapter = hold_mod.ProtectedHostAdapter
 
 
 def _require(condition: object, reason: str = "deployment interlock refused") -> None:
@@ -136,6 +153,9 @@ class MutationScope:
     outgoing: tuple[tuple[str, str, str], ...]
     nonce_sha256: str
     decision_sha256: str
+    hold_receipt_sha256: str | None = None
+    hold_generation: int | None = None
+    outgoing_boots: tuple[tuple[str, str, str, str], ...] = ()
 
 
 @dataclass(frozen=True, repr=False)
@@ -198,6 +218,8 @@ class SubmittedAction:
     outgoing: tuple[str, ...]
     audit_sha256: str
     nonce_sha256: str
+    hold_receipt_sha256: str | None = None
+    hold_generation: int | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -214,6 +236,8 @@ class ConfirmedAction:
     settled: tuple[str, ...]
     audit_sha256: str
     nonce_sha256: str
+    hold_receipt_sha256: str | None = None
+    hold_generation: int | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -356,6 +380,7 @@ class _Inflight:
     kept_in_affected: dict[str, gate.Member]
     action_start_wall: float
     preflight_wall: float
+    verified_hold: hold_mod.VerifiedHold | None = None
 
 
 def _validate_plan(plan: ReleasePlan) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
@@ -535,11 +560,73 @@ class DeploymentInterlock:
         settlement_seconds: float = DEFAULT_SETTLEMENT_SECONDS,
         poll_seconds: float = DEFAULT_POLL_SECONDS,
     ) -> None:
+        self._init_instance(
+            plan=plan,
+            slots_root=slots_root,
+            adapter=adapter,
+            audit_signer=audit_signer,
+            settlement_seconds=settlement_seconds,
+            poll_seconds=poll_seconds,
+            protected=False,
+            hold_authority=None,
+            compatibility_floor=None,
+            predecessor=None,
+        )
+
+    @classmethod
+    def protected(
+        cls,
+        plan: ReleasePlan,
+        slots_root: str | os.PathLike[str],
+        adapter: ProtectedHostAdapter,
+        *,
+        audit_signer: Ed25519PublicKey,
+        hold_authority: Ed25519PublicKey,
+        compatibility_floor: hold_mod.CompatibilityFloor,
+        predecessor: hold_mod.PredecessorEvidence,
+        settlement_seconds: float = DEFAULT_SETTLEMENT_SECONDS,
+        poll_seconds: float = DEFAULT_POLL_SECONDS,
+    ) -> DeploymentInterlock:
+        """Construct a protected interlock backed by independent signed boot holds.
+
+        Never requires or calls metadata_request or fence_identity, never writes
+        or clears operator metadata, and never falls back to the legacy path.
+        """
+        instance = cls.__new__(cls)
+        instance._init_instance(
+            plan=plan,
+            slots_root=slots_root,
+            adapter=adapter,
+            audit_signer=audit_signer,
+            settlement_seconds=settlement_seconds,
+            poll_seconds=poll_seconds,
+            protected=True,
+            hold_authority=hold_authority,
+            compatibility_floor=compatibility_floor,
+            predecessor=predecessor,
+        )
+        return instance
+
+    def _init_instance(
+        self,
+        *,
+        plan: ReleasePlan,
+        slots_root: str | os.PathLike[str],
+        adapter: object,
+        audit_signer: Ed25519PublicKey,
+        settlement_seconds: float,
+        poll_seconds: float,
+        protected: bool,
+        hold_authority: Ed25519PublicKey | None,
+        compatibility_floor: hold_mod.CompatibilityFloor | None,
+        predecessor: hold_mod.PredecessorEvidence | None,
+    ) -> None:
         self._plan = deepcopy(plan)
-        self._targets, self._restoration, _ = _validate_plan(self._plan)
+        self._targets, self._restoration, resolved = _validate_plan(self._plan)
         _require(isinstance(audit_signer, Ed25519PublicKey), "pinned Ed25519 audit signer required")
+        required_methods = _REQUIRED_PROTECTED_ADAPTER_METHODS if protected else _REQUIRED_ADAPTER_METHODS
         _require(
-            all(callable(getattr(adapter, name, None)) for name in _REQUIRED_ADAPTER_METHODS),
+            all(callable(getattr(adapter, name, None)) for name in required_methods),
             "incomplete host adapter",
         )
         _require(
@@ -551,6 +638,35 @@ class DeploymentInterlock:
             "invalid settlement poll interval",
         )
         _require(isinstance(slots_root, (str, os.PathLike)), "invalid slots directory")
+        self._protected = bool(protected)
+        self._hold_authority: Ed25519PublicKey | None = None
+        self._compatibility_floor: hold_mod.CompatibilityFloor | None = None
+        self._predecessor: hold_mod.PredecessorEvidence | None = None
+        self._last_generation = 0
+        if self._protected:
+            t = self._plan.transition
+            _require(
+                hold_mod._int_in_range(t.run, 1, hold_mod.MAX_SAFE_INT)
+                and hold_mod._int_in_range(t.attempt, 1, hold_mod.MAX_SAFE_INT)
+                and hold_mod._nonzero_hex(t.source, hold_mod._HEX40)
+                and hold_mod._nonzero_hex(self._plan.reservation_sha256, hold_mod._HEX64),
+                "invalid protected release identity",
+            )
+            _require(
+                isinstance(hold_authority, Ed25519PublicKey),
+                "pinned Ed25519 hold authority required",
+            )
+            _require(
+                hold_mod.authority_key_digest(hold_authority) != hold_mod.authority_key_digest(audit_signer),
+                "hold authority must be distinct from audit signer",
+            )
+            hold_mod.validate_floor(compatibility_floor, set(resolved.values()))
+            hold_mod.validate_predecessor(predecessor)
+            self._hold_authority = hold_authority
+            self._compatibility_floor = deepcopy(compatibility_floor)
+            self._predecessor = deepcopy(predecessor)
+            self._last_generation = predecessor.generation
+
         self._slots_root = Path(slots_root)
         self._adapter = adapter
         self._audit_signer = audit_signer
@@ -581,23 +697,54 @@ class DeploymentInterlock:
         self._recovery_started: dict[str, float] = {}
         self._expired_recovery_regions: set[str] = set()
         self._seen_nonces: set[str] = set()
+        self._retained_nonces: set[str] = set()
+        self._seen_decisions: set[str] = set()
+        self._seen_holds: set[str] = set()
+        self._seen_live: set[str] = set()
+        self._active_holds: list[hold_mod.VerifiedHold] = []
+        self._pending_refused: tuple[str, tuple[str, ...], hold_mod.VerifiedHold] | None = None
+        self._observed_epochs: set[str] = set()
         self._wall = _Wall()
         self._last_monotonic = 0.0
 
     def _bind_release_root(self) -> tuple[bytes, tuple[int, int]]:
         t = self._plan.transition
-        header = journal._line([
-            "release-interlock-v1",
-            t.run,
-            t.attempt,
-            t.source,
-            self._plan.reservation_sha256,
-            t.incoming,
-            list(t.targets),
-            list(self._plan.restoration),
-            list(self._plan.extra_templates),
-            sorted(t.initial_epochs),
-        ])
+        if self._protected:
+            _require(
+                self._hold_authority is not None
+                and self._compatibility_floor is not None
+                and self._predecessor is not None,
+                "protected release context missing",
+            )
+            header = journal._line([
+                "release-protected-interlock-v1",
+                t.run,
+                t.attempt,
+                t.source,
+                self._plan.reservation_sha256,
+                t.incoming,
+                list(t.targets),
+                list(self._plan.restoration),
+                list(self._plan.extra_templates),
+                sorted(t.initial_epochs),
+                hold_mod.authority_key_digest(self._audit_signer),
+                hold_mod.authority_key_digest(self._hold_authority),
+                self._compatibility_floor.sha256,
+                list(astuple(self._predecessor)),
+            ])
+        else:
+            header = journal._line([
+                "release-interlock-v1",
+                t.run,
+                t.attempt,
+                t.source,
+                self._plan.reservation_sha256,
+                t.incoming,
+                list(t.targets),
+                list(self._plan.restoration),
+                list(self._plan.extra_templates),
+                sorted(t.initial_epochs),
+            ])
         root_fd = _open_private_dir(self._slots_root)
         try:
             fd = os.open(
@@ -739,6 +886,25 @@ class DeploymentInterlock:
         with self._state_lock:
             return tuple(c.evidence.action for c in self._completed_forward)
 
+    @property
+    def protected_mode(self) -> bool:
+        return self._protected
+
+    @property
+    def last_generation(self) -> int:
+        with self._state_lock:
+            return self._last_generation
+
+    @property
+    def active_holds(self) -> tuple[hold_mod.VerifiedHold, ...]:
+        with self._state_lock:
+            return tuple(self._active_holds)
+
+    @property
+    def predecessor(self) -> hold_mod.PredecessorEvidence | None:
+        with self._state_lock:
+            return deepcopy(self._predecessor)
+
     def _enter_exclusive(self) -> None:
         with self._state_lock:
             if self._busy:
@@ -868,6 +1034,443 @@ class DeploymentInterlock:
         done = len(history.last) == len(expected.action.targets)
         return done, done
 
+    def _protected_journal_clean_after_refusal(
+        self,
+        slot_name: str,
+        expected: admission.Reserved,
+        verified_hold: hold_mod.VerifiedHold,
+    ) -> bool:
+        try:
+            raw = self._read_slot_journal(slot_name)
+        except Exception:
+            return False
+        if raw is None:
+            return False
+        header = expected.action.header(protected=True)
+        if not raw.startswith(header) or not raw.endswith(b"\n"):
+            return False
+        try:
+            history = journal._History(expected.action, protected=True)
+            body = raw[len(header) :]
+            if not body:
+                return False
+            for line in body[:-1].split(b"\n"):
+                event = json.loads(line)
+                if type(event) is not list or journal._line(event) != line + b"\n":
+                    return False
+                history.accept(event)
+        except Exception:
+            return False
+        expected_hold = (
+            verified_hold.receipt_sha256,
+            verified_hold.decision_id,
+            verified_hold.generation,
+            verified_hold.floor_sha256,
+            verified_hold.authority_key_sha256,
+        )
+        return history.phase == "held" and history.hold_event == expected_hold
+
+    def _check_live_hold(
+        self,
+        verified_hold: hold_mod.VerifiedHold,
+        boundary: str,
+        deadline: float,
+    ) -> hold_mod.VerifiedHoldLive:
+        _require(self._hold_authority is not None, "missing hold authority")
+        _left(deadline)
+        challenge, _ = admission._fresh_challenge(self._seen_nonces)
+        req = hold_mod.build_live_request(verified_hold, boundary, challenge)
+        wall_before = self._wall.read()
+        receipt = self._adapter.check_boot_hold(req, deadline)
+        wall_after = self._wall.read()
+        _left(deadline)
+        verified = hold_mod.verify_hold_live_receipt(
+            req,
+            receipt,
+            verified_hold,
+            self._hold_authority,
+            wall_before=wall_before,
+            wall_after=wall_after,
+        )
+        _require(verified.receipt_sha256 not in self._seen_live, "replayed live hold receipt")
+        self._seen_live.add(verified.receipt_sha256)
+        return verified
+
+    def _execute_protected_action(
+        self,
+        *,
+        is_forward: bool,
+        action_name: str,
+        affected_regions: tuple[str, ...],
+        before: gate.Fleet,
+        keep: dict[str, str],
+        replacing: frozenset[str],
+        started: float,
+    ) -> SubmittedAction:
+        _require(
+            self._hold_authority is not None
+            and self._compatibility_floor is not None
+            and self._predecessor is not None,
+            "protected release context missing",
+        )
+        deadline = started + gate.GATE_SECONDS
+        _left(deadline)
+        self._verify_release_root()
+        _require(self._ordinal < MAX_ACTIONS, "action count bound reached")
+        self._ordinal += 1
+        ordinal = self._ordinal
+
+        expected = self._build_reserved(ordinal, action_name, before, keep, replacing)
+        _, selected, expected_digests = admission._bind(expected, before)
+        admission._validate_untouched_fleet(before)
+        hold_mod.validate_floor(self._compatibility_floor, set(expected_digests.values()))
+        kept_in_affected = {
+            k: m for k, m in before.members.items() if m.region in affected_regions and k not in selected
+        }
+        action_start_wall = self._wall.read()
+
+        try:
+            _require(self._adapter.check_control(self._plan, deadline) is True, "control unavailable")
+            reserved_ok = self._adapter.reserve_action(expected, deadline)
+            _require(reserved_ok is True, "action reservation refused")
+            _left(deadline)
+            self._wall.read()
+        except Exception:
+            self._poison()
+            raise proof.Refused("action reservation failed") from None
+
+        slot_name, slot_dir = self._allocate_slot(ordinal)
+        owner_thread = threading.current_thread()
+        expected_outgoing_keys = tuple(sorted(selected))
+        expected_kept_templates = tuple(sorted(keep.items()))
+        outgoing_tuples = tuple(
+            (m.vm.zone, m.vm.name, m.vm.instance_id) for _, m in sorted(selected.items())
+        )
+        predecessor_snapshot = deepcopy(self._predecessor)
+
+        hold_uncertain = False
+        control_failed = False
+        reservation_failed = False
+        retain_entered = False
+        dispatch_entered = False
+        dispatched_once = False
+        preflight_wall: float | None = None
+        state_guard = threading.Lock()
+        action_observed_epochs: set[str] = set()
+
+        def guarded_request_hold(req, hold_deadline):
+            nonlocal hold_uncertain
+            bound = min(deadline, hold_deadline)
+            _left(bound)
+            self._wall.read()
+            try:
+                receipt = self._adapter.request_boot_hold(req, bound)
+            except Exception:
+                with state_guard:
+                    hold_uncertain = True
+                raise
+            if type(receipt) is not hold_mod.HoldReceipt:
+                with state_guard:
+                    hold_uncertain = True
+                raise proof.Refused("invalid boot hold receipt")
+            self._wall.read()
+            _left(bound)
+            return receipt
+
+        def guarded_check_hold(req, check_deadline):
+            nonlocal control_failed
+            bound = min(deadline, check_deadline)
+            _left(bound)
+            self._wall.read()
+            try:
+                receipt = self._adapter.check_boot_hold(req, bound)
+            except Exception:
+                with state_guard:
+                    control_failed = True
+                raise
+            if type(receipt) is not hold_mod.HoldLiveReceipt:
+                with state_guard:
+                    control_failed = True
+                raise proof.Refused("invalid live hold receipt")
+            self._wall.read()
+            _left(bound)
+            return receipt
+
+        def guarded_read_reserved(read_deadline):
+            nonlocal reservation_failed
+            bound = min(deadline, read_deadline)
+            _left(bound)
+            self._wall.read()
+            try:
+                current = self._adapter.read_reserved(bound)
+            except Exception:
+                with state_guard:
+                    reservation_failed = True
+                raise
+            if current != expected:
+                with state_guard:
+                    reservation_failed = True
+                raise proof.Refused("reserved plan mismatch")
+            self._wall.read()
+            _left(bound)
+            return current
+
+        def guarded_active(plan, check_deadline):
+            nonlocal control_failed
+            if plan != expected:
+                with state_guard:
+                    control_failed = True
+                return False
+            bound = min(deadline, check_deadline)
+            _left(bound)
+            self._wall.read()
+            try:
+                ok = self._adapter.check_control(expected, bound)
+            except Exception:
+                with state_guard:
+                    control_failed = True
+                raise
+            if ok is not True:
+                with state_guard:
+                    control_failed = True
+                return False
+            self._wall.read()
+            _left(bound)
+            return True
+
+        def guarded_retain(decision, digest, prefix, pin_deadline):
+            nonlocal retain_entered
+            retain_entered = True
+            bound = min(deadline, pin_deadline)
+            _left(bound)
+            now = self._wall.read()
+            _require(now < decision.expires_at, "custody list expired")
+            _require(decision.reserved == expected, "retained plan mismatch")
+            _require(type(decision.hold) is hold_mod.HoldBinding, "missing protected hold binding")
+            _require(decision.evidence.nonce_sha256 not in self._retained_nonces, "replayed challenge")
+            pinned = self._adapter.retain_audit_prefix(decision, digest, prefix, bound)
+            _require(type(pinned) is str and pinned == prefix, "audit prefix pin mismatch")
+            self._retained_nonces.add(decision.evidence.nonce_sha256)
+            return pinned
+
+        def guarded_dispatch(decision, preflight):
+            nonlocal dispatch_entered, dispatched_once, preflight_wall
+            dispatch_entered = True
+            _require(threading.current_thread() is owner_thread, "off-thread dispatch")
+            _require(not dispatched_once, "duplicate dispatch")
+            dispatched_once = True
+            _require(decision.reserved == expected, "dispatched plan mismatch")
+            _require(type(decision.hold) is hold_mod.HoldBinding, "missing protected hold binding")
+            _require(
+                decision.evidence.action == action_name
+                and decision.evidence.outgoing == expected_outgoing_keys
+                and decision.evidence.kept_templates == expected_kept_templates,
+                "dispatched evidence mismatch",
+            )
+            bound = min(deadline, decision.deadline)
+            _left(bound)
+            _require(self._wall.read() < decision.expires_at, "custody list expired")
+            vhold = decision.hold.hold
+
+            scope = MutationScope(
+                run=expected.action.run,
+                attempt=expected.action.attempt,
+                source=expected.action.source,
+                reservation_sha256=expected.action.reservation_sha256,
+                ordinal=expected.action.ordinal,
+                action=action_name,
+                region_targets=expected_kept_templates,
+                outgoing=outgoing_tuples,
+                nonce_sha256=decision.evidence.nonce_sha256,
+                decision_sha256=action._digest(decision),
+                hold_receipt_sha256=vhold.receipt_sha256,
+                hold_generation=vhold.generation,
+                outgoing_boots=tuple((z, n, i, b) for z, n, i, b, _ in vhold.outgoing_boots),
+            )
+
+            preflight_open = True
+            preflight_used = False
+            preflight_ok = False
+            preflight_invalid = threading.Event()
+
+            def checked_preflight() -> None:
+                nonlocal preflight_used, preflight_ok, preflight_wall
+                if not preflight_open or preflight_used or threading.current_thread() is not owner_thread:
+                    preflight_invalid.set()
+                    raise proof.Refused("invalid mutation preflight")
+                preflight_used = True
+                try:
+                    _left(bound)
+                    _require(self._wall.read() < decision.expires_at, "custody list expired")
+                    self._verify_release_root()
+                    _require(self._adapter.read_reserved(bound) == expected, "reservation lost at mutation")
+                    # Runs full attested boot/epoch recheck, live hold confirmation,
+                    # durable recheck journal pin, membership check, and final local
+                    # control/deadline checks with no expensive work following.
+                    preflight()
+                    now = self._wall.read()
+                    _require(now < decision.expires_at, "custody list expired")
+                    _left(bound)
+                    _require(not preflight_invalid.is_set(), "invalid mutation preflight")
+                    preflight_wall = now
+                    preflight_ok = True
+                except BaseException:
+                    preflight_invalid.set()
+                    raise
+
+            try:
+                ack = self._adapter.dispatch_replacement(scope, checked_preflight, bound)
+            finally:
+                preflight_open = False
+
+            _require(
+                preflight_ok and not preflight_invalid.is_set() and ack is True,
+                "mutation dispatch unconfirmed",
+            )
+            _require(self._wall.read() < decision.expires_at, "custody list expired")
+            _left(bound)
+            return True
+
+        def on_hold_verified(verified_hold: hold_mod.VerifiedHold) -> None:
+            self._active_holds.append(verified_hold)
+            self._last_generation = max(self._last_generation, verified_hold.generation)
+
+        try:
+            submitted = action.rehearse_protected(
+                slot_dir,
+                expected,
+                before,
+                started,
+                floor=self._compatibility_floor,
+                predecessor=predecessor_snapshot,
+                authority_signer=self._hold_authority,
+                request_hold=guarded_request_hold,
+                check_hold=guarded_check_hold,
+                read_reserved=guarded_read_reserved,
+                active=guarded_active,
+                retain=guarded_retain,
+                dispatch=guarded_dispatch,
+                seen_nonces=self._seen_nonces,
+                seen_decisions=self._seen_decisions,
+                seen_holds=self._seen_holds,
+                seen_live=self._seen_live,
+                prior_fleet_epochs=frozenset(self._observed_epochs),
+                observed_epochs=action_observed_epochs,
+                clock=self._wall,
+                on_hold_verified=on_hold_verified,
+            )
+        except action.Uncertain:
+            self._observed_epochs.update(action_observed_epochs)
+            self._poison()
+            raise
+        except action.ProtectedRefusal as exc:
+            self._observed_epochs.update(action_observed_epochs)
+            clean = (
+                exc.clean_proof_insufficient
+                and exc.verified_hold is not None
+                and not dispatch_entered
+                and not retain_entered
+                and not hold_uncertain
+                and not control_failed
+                and not reservation_failed
+                and self._protected_journal_clean_after_refusal(slot_name, expected, exc.verified_hold)
+            )
+            if not clean:
+                self._poison()
+            else:
+                self._pending_refused = (action_name, affected_regions, exc.verified_hold)
+                self._predecessor = replace(
+                    self._predecessor,
+                    generation=self._last_generation,
+                    interrupted_hold_sha256=exc.verified_hold.receipt_sha256,
+                )
+                if time.monotonic() >= deadline:
+                    if is_forward:
+                        self._expired_forward_steps.add(action_name)
+                    else:
+                        self._expired_recovery_regions.add(affected_regions[0])
+            raise
+        except BaseException:
+            self._observed_epochs.update(action_observed_epochs)
+            self._poison()
+            raise action.Uncertain("unexpected action failure") from None
+
+        try:
+            _require(
+                type(submitted) is action.Submitted
+                and preflight_wall is not None
+                and type(submitted.decision.hold) is hold_mod.HoldBinding
+                and hold_mod._nonzero_hex(submitted.recheck_sha256, hold_mod._HEX64),
+                "invalid protected submission",
+            )
+            verified_hold = submitted.decision.hold.hold
+            self._observed_epochs.update(action_observed_epochs)
+            _left(deadline)
+            self._wall.read()
+            self._verify_release_root()
+            raw_audit = self._read_slot_journal(slot_name)
+            _require(
+                raw_audit is not None and sha256(raw_audit).hexdigest() == submitted.audit_sha256,
+                "audit journal digest mismatch",
+            )
+            receipt = self._adapter.fetch_audit_receipt(submitted, raw_audit, deadline)
+            _require(
+                type(receipt) is AuditReceipt
+                and type(receipt.raw) is bytes
+                and type(receipt.signature) is bytes
+                and type(receipt.sha256) is str
+                and receipt.raw == raw_audit
+                and receipt.sha256 == submitted.audit_sha256
+                and action.verify_submission(
+                    expected,
+                    submitted.decision,
+                    receipt.raw,
+                    receipt.signature,
+                    self._audit_signer,
+                    submitted.audit_sha256,
+                    protected=True,
+                    expected_recheck_sha256=submitted.recheck_sha256,
+                ),
+                "external audit receipt unverified",
+            )
+            _require(self._adapter.read_reserved(deadline) == expected, "reservation lost after audit")
+            _require(self._adapter.check_control(expected, deadline) is True, "control lost after audit")
+            _left(deadline)
+            self._wall.read()
+        except BaseException:
+            self._poison()
+            raise action.Uncertain("external audit receipt unverified") from None
+
+        self._pending_refused = None
+
+        self._inflight = _Inflight(
+            ordinal=ordinal,
+            slot_name=slot_name,
+            is_forward=is_forward,
+            reserved=expected,
+            submitted=submitted,
+            receipt=receipt,
+            before=deepcopy(before),
+            affected_regions=affected_regions,
+            keep=dict(keep),
+            outgoing=dict(selected),
+            kept_in_affected=kept_in_affected,
+            action_start_wall=action_start_wall,
+            preflight_wall=preflight_wall,
+            verified_hold=verified_hold,
+        )
+        self._committed_regions.update(affected_regions)
+        return SubmittedAction(
+            ordinal=ordinal,
+            action=action_name,
+            regions=affected_regions,
+            outgoing=expected_outgoing_keys,
+            audit_sha256=submitted.audit_sha256,
+            nonce_sha256=submitted.decision.evidence.nonce_sha256,
+            hold_receipt_sha256=verified_hold.receipt_sha256,
+            hold_generation=verified_hold.generation,
+        )
+
     def _execute_action(
         self,
         *,
@@ -879,6 +1482,16 @@ class DeploymentInterlock:
         replacing: frozenset[str],
         started: float,
     ) -> SubmittedAction:
+        if self._protected:
+            return self._execute_protected_action(
+                is_forward=is_forward,
+                action_name=action_name,
+                affected_regions=affected_regions,
+                before=before,
+                keep=keep,
+                replacing=replacing,
+                started=started,
+            )
         deadline = started + gate.GATE_SECONDS
         _left(deadline)
         self._verify_release_root()
@@ -1205,6 +1818,14 @@ class DeploymentInterlock:
             _require(self._next_forward_index < len(final.FORWARD), "all forward waves completed")
             expected_step = final.FORWARD[self._next_forward_index]
             _require(type(step) is str and step == expected_step, "unexpected forward action order")
+            if self._protected and self._pending_refused is not None:
+                prev_action, prev_regions, prev_hold = self._pending_refused
+                _require(
+                    prev_action == step
+                    and prev_regions == gate.ACTIONS[step]
+                    and prev_hold.affected_regions == tuple(sorted(prev_regions)),
+                    "cannot switch action after interrupted hold",
+                )
             _require(step not in self._expired_forward_steps, "forward action budget exhausted")
 
             now = self._fresh_start()
@@ -1267,6 +1888,12 @@ class DeploymentInterlock:
             _require(region not in extra_committed, "recovery region marked externally committed")
             _require(self._recovery_count < MAX_RECOVERIES, "recovery bound reached")
             _require(region not in self._expired_recovery_regions, "recovery action budget exhausted")
+            if self._protected and self._inflight is None and self._pending_refused is not None:
+                prev_action = self._pending_refused[0]
+                _require(
+                    prev_action == name or prev_action in final.FORWARD,
+                    "cannot switch recovery action after interrupted hold",
+                )
 
             now = self._fresh_start()
             started = self._recovery_started.setdefault(region, now)
@@ -1290,6 +1917,49 @@ class DeploymentInterlock:
 
             # Entering recovery permanently prevents successful finalization
             # and forward continuation, including for a same-target no-op.
+            if self._protected and self._inflight is not None:
+                _require(
+                    self._inflight.verified_hold is not None and self._predecessor is not None,
+                    "missing protected hold",
+                )
+                _require(
+                    self._inflight.verified_hold.affected_regions == tuple(sorted(self._inflight.affected_regions)),
+                    "interrupted hold scope mismatch",
+                )
+                try:
+                    self._check_live_hold(self._inflight.verified_hold, "cancellation", deadline)
+                except BaseException:
+                    self._poison()
+                    raise proof.Refused("interrupted hold unverified at cancellation") from None
+                self._predecessor = replace(
+                    self._predecessor,
+                    generation=max(self._predecessor.generation, self._last_generation),
+                    interrupted_hold_sha256=self._inflight.verified_hold.receipt_sha256,
+                )
+            elif self._protected and self._pending_refused is not None:
+                prev_action, prev_regions, prev_hold = self._pending_refused
+                _require(
+                    prev_action == name or prev_action in final.FORWARD,
+                    "cannot switch recovery action after interrupted hold",
+                )
+                _require(
+                    self._predecessor is not None
+                    and prev_hold.affected_regions == tuple(sorted(prev_regions)),
+                    "interrupted hold scope mismatch",
+                )
+                try:
+                    self._check_live_hold(prev_hold, "cancellation", deadline)
+                except BaseException:
+                    self._poison()
+                    raise proof.Refused("interrupted hold unverified at cancellation") from None
+                self._predecessor = replace(
+                    self._predecessor,
+                    generation=max(self._predecessor.generation, self._last_generation),
+                    interrupted_hold_sha256=prev_hold.receipt_sha256,
+                )
+                if prev_action in final.FORWARD:
+                    self._committed_regions.update(prev_regions)
+                    self._pending_refused = None
             self._recovered = True
             self._inflight = None
 
@@ -1341,6 +2011,39 @@ class DeploymentInterlock:
                 replacing=frozenset(excluded),
                 started=started,
             )
+        finally:
+            self._leave_exclusive()
+
+    def confirm_cancellation(self) -> hold_mod.VerifiedHoldLive:
+        """Verify that the active protected boot hold remains live at cancellation.
+
+        Never clears or releases the hold, permanently blocks forward progress
+        and finalization, and poisons the release on any failure or ambiguity.
+        """
+        self._enter_exclusive()
+        try:
+            _require(self._protected, "cancellation hold check requires protected mode")
+            _require(not self._poisoned, "deployment interlock poisoned")
+            _require(not self._finalized, "release already finalized")
+            target_hold = (
+                self._inflight.verified_hold
+                if self._inflight is not None and self._inflight.verified_hold is not None
+                else (self._active_holds[-1] if self._active_holds else None)
+            )
+            _require(target_hold is not None, "no active boot hold to verify at cancellation")
+            started = self._fresh_start()
+            deadline = started + gate.GATE_SECONDS
+            try:
+                self._verify_release_root()
+                _require(self._adapter.check_control(self._plan, deadline) is True, "control unavailable")
+                verified = self._check_live_hold(target_hold, "cancellation", deadline)
+                _left(deadline)
+                self._wall.read()
+            except BaseException:
+                self._poison()
+                raise proof.Refused("boot hold unverified at cancellation") from None
+            self._recovered = True
+            return verified
         finally:
             self._leave_exclusive()
 
@@ -1590,11 +2293,14 @@ class DeploymentInterlock:
                         time.sleep(wait)
                     _left(deadline)
 
-                assert settled_fleet is not None
+                _require(settled_fleet is not None, "settlement unavailable")
                 settled_keys = self._verify_settled_identities(inflight, settled_fleet, watched_regions)
                 new_ops = self._verify_operation_history(
                     inflight, watched_regions, nonparticipant_regions, deadline
                 )
+                if self._protected:
+                    _require(inflight.verified_hold is not None, "missing protected hold")
+                    self._check_live_hold(inflight.verified_hold, "completion", deadline)
 
                 # Confirm control, reservation, and exact settled fleet once more
                 # after history verification before counting completion.
@@ -1617,6 +2323,24 @@ class DeploymentInterlock:
             self._last_settled_fleet = deepcopy(settled_fleet)
             self._retired_instance_ids.update(m.vm.instance_id for m in inflight.outgoing.values())
             self._accepted_ops.update(new_ops)
+            if self._protected:
+                _require(inflight.verified_hold is not None, "missing protected hold")
+                settled_sha = hold_mod.settlement_digest(
+                    ordinal=inflight.ordinal,
+                    action_name=inflight.reserved.action.name,
+                    outgoing=sorted(inflight.outgoing),
+                    settled=settled_keys,
+                    operation_ids=sorted(new_ops),
+                    hold_receipt_sha256=inflight.verified_hold.receipt_sha256,
+                    audit_sha256=inflight.submitted.audit_sha256,
+                )
+                self._predecessor = hold_mod.PredecessorEvidence(
+                    generation=inflight.verified_hold.generation,
+                    settlement_sha256=settled_sha,
+                    audit_sha256=inflight.submitted.audit_sha256,
+                    hold_sha256=inflight.verified_hold.receipt_sha256,
+                    interrupted_hold_sha256="",
+                )
 
             if inflight.is_forward:
                 self._baseline_fleet = deepcopy(settled_fleet)
@@ -1642,6 +2366,8 @@ class DeploymentInterlock:
                 settled=settled_keys,
                 audit_sha256=inflight.submitted.audit_sha256,
                 nonce_sha256=inflight.submitted.decision.evidence.nonce_sha256,
+                hold_receipt_sha256=inflight.verified_hold.receipt_sha256 if inflight.verified_hold else None,
+                hold_generation=inflight.verified_hold.generation if inflight.verified_hold else None,
             )
         finally:
             self._leave_exclusive()
@@ -1687,6 +2413,8 @@ class DeploymentInterlock:
                     receipt.signature,
                     self._audit_signer,
                     submitted.audit_sha256,
+                    protected=self._protected,
+                    expected_recheck_sha256=submitted.recheck_sha256 if self._protected else None,
                 ),
                 "completed wave audit evidence missing or altered",
             )
@@ -1771,12 +2499,20 @@ class DeploymentInterlock:
                 raise proof.Refused("finalization prerequisites unavailable") from None
 
             expected_epochs = set(self._plan.transition.initial_epochs)
+            if self._protected:
+                expected_epochs.update(self._observed_epochs)
             donor_digests: set[str] = set()
             for completed in self._completed_forward:
                 expected_epochs.update(epoch for epoch, _ in completed.evidence.holders)
                 donor_digests.update(digest for _, digest, _ in completed.evidence.proofs)
             restoration_digests = {digest for _, _, digest in self._plan.restoration}
             required_digests = donor_digests | restoration_digests
+            if self._protected:
+                _require(self._compatibility_floor is not None, "missing compatibility floor")
+                hold_mod.validate_floor(
+                    self._compatibility_floor,
+                    required_digests | {self._plan.transition.incoming},
+                )
             _require(bool(expected_epochs), "missing epoch union")
 
             owner_thread = threading.current_thread()

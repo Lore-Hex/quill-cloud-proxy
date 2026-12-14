@@ -176,4 +176,23 @@ const (
 	// five-minute bound, is also the margin a sample's interval has on each
 	// side.
 	shadowFreshBehindSeconds int64 = 66 * 60
+
+	// bootHoldPermitVersion is the only boot-hold permit version this build
+	// reads or writes.
+	bootHoldPermitVersion = 1
+
+	// maxBootHoldPermitBytes bounds the encoded JSON size of a boot-hold
+	// clearance permit (16 KiB). A permit naming maxEpochs (256) epochs and
+	// max-length identity strings is under 10 KiB.
+	maxBootHoldPermitBytes = 16 << 10
+
+	// maxBootHoldPermitSeconds and maxBootHoldPermitDuration strictly bound
+	// both a boot-hold clearance permit window (expires_at - not_before) and
+	// the lifetime of a locally issued challenge to at most 120 seconds.
+	maxBootHoldPermitSeconds  int64 = 120
+	maxBootHoldPermitDuration       = 120 * time.Second
+
+	// maxInstanceIDLength bounds a canonical decimal uint64 GCP VM instance
+	// identifier (len("18446744073709551615") == 20).
+	maxInstanceIDLength = 20
 )

@@ -1361,26 +1361,45 @@ Options, which combine:
   and exit checks can miss an epoch created and lost between them. The
   strict 240-second per-action limit, single joint wave, existing gates,
   earlier cleanup and all `held` prerequisites remain in place.
-- **Future boot rules for per-action interlock.** Automatic repairs remain
-  enabled. Enforcing the blocking per-action interlock with automatic
-  repairs enabled requires future boot rules. No new boot behavior runs
-  today. A successor will start with epoch creation and first
-  advertisement held while imports, serving, signed proof and hand-off
-  continue. Any positive clearance binds to the authenticated current
-  release generation, exact machine incarnation and boot, non-replayable
-  fresh signed evidence of required epochs, the reservation and
-  independently settled prior actions. An existing operator drain always
-  vetoes clearance. Missing or stale authority fails closed. A membership
-  change invalidates the action, keeping drains and the reservation until
-  full reconciliation. Repaired, rebooted or autoscaled members keep
-  serving, importing, proving possession and handing off while held.
-  Uncertain metadata writes to reused names cannot prove applied state
-  because clearance binds to machine incarnation and boot and uses fresh
-  signed applied state. Pre-activation migration accounts for older
-  restore images without the hold. Rollback follows the same clearance,
-  drain, reservation, compatibility floor and custody list rules. Disaster
-  cold start bootstrap, when no live holder remains, requires explicit
-  recovery authority and never clears on a timeout or missed observation.
+- **Future boot rules for per-action interlock.** Release-boundary checks
+  (`continuity-before` and `continuity-after`) are live, while individual
+  replacements remain advisory. Automated repairs stay enabled. Opt-in
+  constructors (`NewWithBootHold`, `NewKeyringWithBootHold`, and
+  `DeploymentInterlock.protected`) and `tools/replacement_hold.py` and
+  `tools/replacement_authority.py` run offline only. No new boot behavior
+  runs today. Under a boot hold, a new instance holds epoch creation and
+  first advertisement while serving, importing, proving, and joining
+  handoff. Repaired, rebooted, and autoscaled members do the same while
+  held. An independent boot authority with a pinned pure Ed25519 key
+  distinct from the audit signer signs clearances without changing key
+  custody. Each clearance binds an immutable generation up to `2^53`, the
+  reservation hash, prior settlement hashes, the exact attested zone,
+  decimal instance ID, image digest, and boot ID. It also binds a locally
+  generated 32-byte single-use challenge, the exact nonempty live epoch
+  set, and fresh possession for an independent challenge. Dual clocks cap
+  clearance lifetime at 120 seconds from the challenge. Context revocation
+  cancels clearance. An unknown drain state or operator drain vetoes
+  clearance, and a workload accepts no permit during local operator drain.
+  The authority commits all leases before signing. It serializes holds
+  (refusal to issue) with issuance for the group and all successors, and
+  accounts for all signed or in-flight clearances before acknowledging a
+  hold. Every affected gateway proves an applied drain with its signed
+  boot identity. Dispatch requires strict proofs from the full fleet and
+  unchanged inventory. Missing or stale authority fails closed. A
+  membership change invalidates the action and keeps drains and the
+  reservation until full reconciliation.
+
+  Authority mode differs from metadata-owner mode. The protected runner
+  writes no metadata and never falls back automatically. Active, incoming,
+  and rollback images must meet the compatible image floor with matching
+  pinned keys. Rollback follows the same clearance, drain, reservation,
+  image floor, and custody list rules. Automated repair, the 240-second
+  limit, no release on ambiguity, independent durable audit, and no trust
+  narrowing stay in force. Cold start recovery needs explicit recovery
+  authority when no live holder remains and never clears on a timeout or
+  missed observation. Existing semantics stay in force until a separate
+  migration deploys the authority and independent store, sets the image
+  floor, runs owner rehearsal, and binds every live workflow mutation.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
   can actually fetch and verify is older than three days. If the list does

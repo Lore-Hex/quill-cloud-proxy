@@ -97,6 +97,36 @@ const (
 	ReasonEpochNotYetValid = "epoch_not_yet_valid"
 	// ReasonEpochUnusable: no key could be derived from an incoming epoch.
 	ReasonEpochUnusable = "epoch_unusable"
+
+	// ReasonBootHold: the instance is under boot hold and makes no epoch.
+	ReasonBootHold = "boot_hold"
+	// ReasonBootHoldContextMismatch: a boot-hold permit or context refresh
+	// does not match or advance the trusted release context.
+	ReasonBootHoldContextMismatch = "boot_hold_context_mismatch"
+	// ReasonBootHoldIdentityMismatch: a boot-hold permit does not match this
+	// instance's verified identity claims or pinned boot id.
+	ReasonBootHoldIdentityMismatch = "boot_hold_identity_mismatch"
+	// ReasonBootHoldChallengeInvalid: no fresh matching local challenge is
+	// pending for the boot-hold permit.
+	ReasonBootHoldChallengeInvalid = "boot_hold_challenge_invalid"
+	// ReasonBootHoldNotYetValid: a boot-hold permit's not_before is in the
+	// future relative to this instance's clock.
+	ReasonBootHoldNotYetValid = "boot_hold_not_yet_valid"
+	// ReasonBootHoldExpired: a boot-hold permit has reached or passed
+	// expires_at.
+	ReasonBootHoldExpired = "boot_hold_expired"
+	// ReasonBootHoldMissingEpoch: at least one required epoch named in a
+	// boot-hold permit is not currently live and held by the keyring.
+	ReasonBootHoldMissingEpoch = "boot_hold_missing_epoch"
+	// ReasonBootHoldEpochMismatch: a boot-hold permit omits one or more live
+	// epochs currently held by the keyring at apply time.
+	ReasonBootHoldEpochMismatch = "boot_hold_epoch_mismatch"
+	// ReasonBootHoldWindow: a boot-hold permit's validity window lies outside
+	// its challenge window.
+	ReasonBootHoldWindow = "boot_hold_window"
+	// ReasonBootHoldRevoked: boot hold was explicitly revoked for the current
+	// trusted generation and requires a strictly higher trusted generation.
+	ReasonBootHoldRevoked = "boot_hold_revoked"
 )
 
 // ErrNothingNew is returned by Answer when every check passed and this
