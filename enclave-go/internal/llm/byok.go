@@ -1375,7 +1375,41 @@ func doublewordChatID(id string) bool {
 	return doublewordID.MatchString(id) && !strings.Contains(strings.ToLower(id), "embed")
 }
 
+func managedTextProvider(provider string) bool {
+	switch provider {
+	case "particle", "primalabs", "liquid", "inference-net":
+		return true
+	}
+	return false
+}
+
+var managedTextName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$`)
+
+// Only use the native identifier supplied by the authorized catalog row.
+func managedTextID(provider, id string) bool {
+	if strings.Contains(id, "..") {
+		return false
+	}
+	switch provider {
+	case "particle":
+		return doublewordID.MatchString(id)
+	case "primalabs":
+		return strings.HasPrefix(id, "primalabs-ai/") && doublewordID.MatchString(id)
+	case "liquid":
+		return strings.HasPrefix(id, "lfm") && managedTextName.MatchString(id)
+	case "inference-net":
+		return managedTextName.MatchString(id) || doublewordID.MatchString(id)
+	}
+	return false
+}
+
 func directModelID(provider, model, upstreamModel string) string {
+	if managedTextProvider(provider) {
+		if managedTextID(provider, upstreamModel) {
+			return upstreamModel
+		}
+		return ""
+	}
 	if provider == "doubleword" {
 		if doublewordChatID(upstreamModel) {
 			return upstreamModel

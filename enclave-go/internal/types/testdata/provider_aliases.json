@@ -8,6 +8,9 @@
   "chatgpt": [
     "openai"
   ],
+  "coreweave": [
+    "wandb"
+  ],
   "gemini": [
     "google-vertex",
     "google-ai-studio"

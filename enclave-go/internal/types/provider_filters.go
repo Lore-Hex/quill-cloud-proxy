@@ -8,6 +8,7 @@ import "strings"
 // in sync when the router changes these tables; dispatch aliases are different.
 func NormalizeProviderFilters(values []string) []string {
 	aliases := map[string]string{
+		"coreweave": "wandb",
 		"google-ai": "google-ai-studio", "ai-studio": "google-ai-studio",
 		"google-vertex-ai": "google-vertex", "vertex": "google-vertex", "vertex-ai": "google-vertex",
 		"chatgpt": "openai", "chat-gpt": "openai",

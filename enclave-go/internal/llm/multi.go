@@ -183,6 +183,15 @@ func (m *multiClient) InvokeStreaming(
 		return fmt.Errorf("llm: private dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	if managedTextProvider(provider) {
+		client := m.direct[provider]
+		if client == nil || req == nil || option.Model == "" || option.EndpointID != option.Model+"@"+provider+"/prepaid" ||
+			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" ||
+			!managedTextID(provider, option.UpstreamModel) {
+			return fmt.Errorf("llm/%s: managed text chat route required", provider)
+		}
+		return client.InvokeStreaming(ctx, req, body, out, options...)
+	}
 	if provider == "doubleword" {
 		client := m.direct[provider]
 		if client == nil || req == nil || !doublewordChatID(option.UpstreamModel) ||

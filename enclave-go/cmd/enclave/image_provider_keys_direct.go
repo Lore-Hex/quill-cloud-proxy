@@ -9,6 +9,7 @@ import (
 
 func imageProviderKeys(boot *types.BootstrapData) imagegen.ProviderKeys {
 	return imagegen.ProviderKeys{
+		AtlasCloud: boot.AtlasCloudAPIKey,
 		Alibaba:    boot.AlibabaAPIKey,
 		Tencent:    boot.ProviderAPIKeys["tencent"],
 		BytePlus:   boot.ProviderAPIKeys["byteplus"],
