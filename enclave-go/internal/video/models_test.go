@@ -32,6 +32,9 @@ func TestVideoModelsIncludeLaunchAndExpansionSet(t *testing.T) {
 		"decart/lucy-vton-3.5":        false,
 		"decart/lucy-restyle-2":       false,
 	}
+	if falMediaAvailable {
+		want["sand-ai/magi-2"] = false
+	}
 	for _, model := range Models() {
 		if _, ok := want[model.ID]; !ok {
 			t.Fatalf("unexpected launch model %q", model.ID)
@@ -330,7 +333,11 @@ func TestModelsJSONIsTruthfulAboutProviderPrivacy(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if len(payload.Data) != 23 {
+	wantCount := 23
+	if falMediaAvailable {
+		wantCount++
+	}
+	if len(payload.Data) != wantCount {
 		t.Fatalf("model count = %d", len(payload.Data))
 	}
 	for _, row := range payload.Data {

@@ -170,6 +170,19 @@ var models = map[string]Model{
 		AllowedAspectRatios:   []string{"16:9", "21:9", "4:3", "1:1", "3:4", "9:16"},
 		ImageUsesSourceAspect: true,
 	},
+	falMagiID: {
+		ID: falMagiID, Name: "Sand AI MAGI-2",
+		Description:     "1080p video from text, first and last frames or reference media, with optional synchronized audio.",
+		DefaultDuration: 5, DefaultResolution: "1080p", DefaultAspectRatio: "16:9",
+		TextProviderModel:      falMagiID + "/text-to-video",
+		ImageProviderModel:     falMagiID + "/image-to-video",
+		ReferenceProviderModel: falMagiID + "/reference-to-video",
+		SupportsAudio:          true, SupportsImage: true, SupportsReferences: true,
+		SupportsAudioReference: true, SupportsVideoReference: true, DirectOnly: true,
+		PromptCharacterLimit: 15_000, MinimumDuration: 4, MaximumDuration: 30,
+		AllowedResolutions:  []string{"1080p"},
+		AllowedAspectRatios: []string{"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"},
+	},
 	"minimax/h3-max": {
 		ID: "minimax/h3-max", Name: "MiniMax H3 Max",
 		Description:     "fal's post-trained MiniMax H3 Max for fast text and image video generation with native audio.",
@@ -386,6 +399,9 @@ func Models() []Model {
 		"google/gemini-omni-flash", "minimax/hailuo-3",
 		"minimax/h3-max",
 	}
+	if falMediaAvailable {
+		order = append(order, falMagiID)
+	}
 	out := make([]Model, 0, len(order))
 	for _, id := range order {
 		out = append(out, models[id])
@@ -398,7 +414,7 @@ func Resolve(req *CreateRequest) (Model, map[string]any, map[string]any, error) 
 		return Model{}, nil, nil, fmt.Errorf("request is required")
 	}
 	model, ok := models[strings.TrimSpace(req.Model)]
-	if !ok {
+	if !ok || (model.ID == falMagiID && !falMediaAvailable) {
 		return Model{}, nil, nil, fmt.Errorf("video model is not supported")
 	}
 	if req.CallbackURL != "" {
@@ -497,6 +513,20 @@ func Resolve(req *CreateRequest) (Model, map[string]any, map[string]any, error) 
 	first, last, references, audioRef, videoRef, err := mediaInputs(req)
 	if err != nil {
 		return Model{}, nil, nil, err
+	}
+	if model.ID == falMagiID {
+		switch {
+		case req.NegativePrompt != "":
+			return Model{}, nil, nil, &UnsupportedError{Field: "negative_prompt"}
+		case req.Seed != nil && (*req.Seed < 0 || *req.Seed > 4294967295):
+			return Model{}, nil, nil, fmt.Errorf("seed must be an unsigned 32-bit integer")
+		case first == "" && last != "":
+			return Model{}, nil, nil, fmt.Errorf("last_frame requires first_frame")
+		case first != "" && (len(references) > 0 || audioRef != "" || videoRef != ""):
+			return Model{}, nil, nil, fmt.Errorf("frame_images and input_references are mutually exclusive")
+		case len(references) > 10:
+			return Model{}, nil, nil, fmt.Errorf("at most ten reference images are supported")
+		}
 	}
 	if model.RequiresVideoReference && videoRef == "" {
 		return Model{}, nil, nil, fmt.Errorf("model requires one video reference")

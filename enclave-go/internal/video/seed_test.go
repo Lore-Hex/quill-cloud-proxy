@@ -67,6 +67,9 @@ func TestVeniceRejectsSeedAndPayloadOmitsIt(t *testing.T) {
 func TestModelsJSONSeedRequiresEnabledCapableRoute(t *testing.T) {
 	all := ProviderKeys{BytePlus: "test", Venice: "test", FAL: "test", Google: "test", MiniMax: "test", AtlasCloud: "test", XAI: "test", Alibaba: "test", LTX: "test", Runway: "test", OpenAI: "test", Kling: "test", Decart: "test"}
 	capable := []string{"bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast", "google/veo-3.1", "google/veo-3.1-fast", "alibaba/wan-2.7", "minimax/h3-max", "decart/lucy-2.5", "decart/lucy-vton-3.5", "decart/lucy-restyle-2"}
+	if falMediaAvailable {
+		capable = append(capable, "sand-ai/magi-2")
+	}
 	for _, tc := range []struct {
 		name     string
 		registry *Registry
