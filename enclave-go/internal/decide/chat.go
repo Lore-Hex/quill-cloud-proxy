@@ -85,7 +85,7 @@ func ManagedDecision(model string) (host, native string) {
 		return "fireworks", "accounts/fireworks/models/rune"
 	case "cloudflare/clef-2", "cloudflare/clef", "cloudflare/clef-omni":
 		return "cloudflare-workers-ai", "@cf/" + model
-	case "nace-ai/drex-max", "nace-ai/drex-max-finance":
+	case "nace-ai/drex-max", "nace-ai/drex-max-finance", "nace-ai/drex-max-v2":
 		return "deepinfra", model
 	case "upstage/solar-decide", "upstage/solar-decide-flash":
 		return "upstage", strings.TrimPrefix(model, "upstage/")

@@ -66,7 +66,7 @@ func (s Spec) basicBatch() bool {
 }
 
 func (s Spec) reportsDuration() bool {
-	return s.Provider == "fish-audio" || s.Provider == "grok" || s.Provider == "meta"
+	return s.Provider == "fish-audio" || s.Provider == "grok" || s.Provider == "meta" || s.Provider == "cohere"
 }
 
 func (r *Request) WholeSeconds() int { return (r.DurationMS + 999) / 1000 }

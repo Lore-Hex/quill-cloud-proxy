@@ -305,17 +305,26 @@ func (r *Registry) generateFAL(
 ) (*Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, falGenerationTimeout)
 	defer cancel()
+	route, ok := falSquares[resolved.Spec.ID]
+	if !ok || route.upstream != resolved.Spec.UpstreamID {
+		return nil, fmt.Errorf("FAL route does not match the qualified image")
+	}
 	payload := map[string]any{
 		"prompt":                resolved.Request.Prompt,
 		"image_size":            map[string]int{"width": 1024, "height": 1024},
 		"num_images":            1,
-		"num_inference_steps":   4,
 		"enable_safety_checker": true,
 		"output_format":         "png",
-		"acceleration":          "none",
 		// Data URIs avoid a second provider-hosted result fetch and avoid
 		// trusting a provider-selected result hostname.
 		"sync_mode": true,
+	}
+	switch resolved.Spec.ID {
+	case "fal/flux-1-schnell":
+		payload["num_inference_steps"] = 4
+		payload["acceleration"] = "none"
+	case "krea/krea-3":
+		delete(payload, "num_images")
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -324,7 +333,7 @@ func (r *Registry) generateFAL(
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		"https://fal.run/fal-ai/flux/schnell",
+		"https://fal.run/"+route.upstream,
 		bytes.NewReader(body),
 	)
 	if err != nil {
@@ -336,11 +345,13 @@ func (r *Registry) generateFAL(
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 	}
-	responseBody, status, err := r.doLimitedByStatus(
-		req,
-		maxInlineImageResponse,
-		maxProviderErrorBytes,
-	)
+	req.Header.Set("X-Fal-Store-IO", "0")
+	req.Header.Set("X-App-Fal-Disable-Fallback", "true")
+	resp, err := r.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call FAL image provider: %w", err)
+	}
+	responseBody, status, err := readLimitedByStatus(resp, maxInlineImageResponse, maxProviderErrorBytes)
 	if status == http.StatusPaymentRequired {
 		return nil, &ProviderError{StatusCode: status, Message: http.StatusText(status)}
 	}
@@ -350,6 +361,12 @@ func (r *Registry) generateFAL(
 	if status < 200 || status > 299 {
 		return nil, decodeProviderError(status, responseBody)
 	}
+	if route.units > 0 {
+		units, err := strconv.ParseFloat(resp.Header.Get("X-Fal-Billable-Units"), 64)
+		if err != nil || len(resp.Header.Values("X-Fal-Billable-Units")) != 1 || units != route.units {
+			return nil, fmt.Errorf("FAL returned an unexpected image meter")
+		}
+	}
 	var response struct {
 		Images []struct {
 			URL         string `json:"url"`
@@ -357,14 +374,14 @@ func (r *Registry) generateFAL(
 			Height      int    `json:"height"`
 			ContentType string `json:"content_type"`
 		} `json:"images"`
-		NSFW []bool `json:"has_nsfw_concepts"`
+		NSFW []*bool `json:"has_nsfw_concepts"`
 	}
 	if err := decodeExactJSON(responseBody, &response); err != nil || len(response.Images) != 1 {
 		return nil, fmt.Errorf("FAL returned an invalid image response")
 	}
 	item := response.Images[0]
 	if item.Width != 1024 || item.Height != 1024 || item.ContentType != "image/png" ||
-		len(response.NSFW) != 1 || response.NSFW[0] {
+		len(response.NSFW) != 1 || response.NSFW[0] == nil || *response.NSFW[0] {
 		return nil, fmt.Errorf("FAL returned an invalid image result")
 	}
 	header, encoded, ok := strings.Cut(strings.TrimSpace(item.URL), ",")
@@ -1051,6 +1068,10 @@ func (r *Registry) doLimitedByStatus(
 	if err != nil {
 		return nil, 0, fmt.Errorf("call image provider: %w", err)
 	}
+	return readLimitedByStatus(resp, successLimit, errorLimit)
+}
+
+func readLimitedByStatus(resp *http.Response, successLimit, errorLimit int) ([]byte, int, error) {
 	defer resp.Body.Close()
 	limit := successLimit
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {

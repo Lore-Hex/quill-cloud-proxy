@@ -55,6 +55,9 @@ func TestGeminiSquareOnly(t *testing.T) {
 
 func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 	want := []string{
+		"black-forest-labs/flux-1-dev",
+		"black-forest-labs/flux-1-krea-dev",
+		"black-forest-labs/flux-2-dev",
 		"black-forest-labs/flux-2-flex",
 		"black-forest-labs/flux-2-klein-4b",
 		"black-forest-labs/flux-2-klein-9b",
@@ -77,6 +80,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"krea/krea-2-large",
 		"krea/krea-2-medium",
 		"krea/krea-2-medium-turbo",
+		"krea/krea-3",
 		"openai/gpt-image-1",
 		"openai/gpt-image-1-mini",
 		"openai/gpt-image-2",
@@ -84,8 +88,10 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"openai/gpt-image-2.5-sunburst",
 		"openai/gpt-image-2.6-flare",
 		"openai/gpt-image-2.6-sunburst",
+		"qwen/qwen-image",
 		"qwen/qwen-image-2.1-pro",
 		"qwen/qwen-image-2.1-turbo",
+		"qwen/qwen-image-2512",
 		"qwen/qwen-image-3",
 		"qwen/qwen-image-3-pro",
 		"recraft/recraft-v4.1-flash-v2",
@@ -99,6 +105,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"recraft/recraftv4_pro",
 		"riverflow/riverflow-2-fast",
 		"tencent/hy-image-v3.5-preview",
+		"tongyi-mai/z-image-turbo",
 		"x-ai/grok-imagine-image-2.0",
 		"x-ai/grok-imagine-image-quality",
 	}
@@ -727,6 +734,56 @@ func TestFALReturnsPrivateValidatedImage(t *testing.T) {
 	if len(result.Images) != 1 || result.Images[0].Width != 1024 ||
 		result.Images[0].Height != 1024 || result.Images[0].MediaType != "image/png" {
 		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestFALSquareMeterAndRoute(t *testing.T) {
+	dataURL := "data:image/png;base64," + testPNG(t, 1024, 1024)
+	for _, tc := range []struct {
+		id, endpoint, meter string
+		price               int
+	}{
+		{"black-forest-labs/flux-1-dev", "fal-ai/flux/dev", "1", 25000},
+		{"black-forest-labs/flux-2-dev", "fal-ai/flux-2", "1", 12000},
+		{"black-forest-labs/flux-1-krea-dev", "fal-ai/flux/krea", "1", 25000},
+		{"krea/krea-3", "krea/v3/text-to-image", "1.2", 30000},
+		{"qwen/qwen-image", "fal-ai/qwen-image", "1", 20000},
+		{"qwen/qwen-image-2512", "fal-ai/qwen-image-2512", "1", 20000},
+		{"tongyi-mai/z-image-turbo", "fal-ai/z-image/turbo", "1", 5000},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			resolved, err := Parse([]byte(`{"model":"` + tc.id + `","prompt":"test"}`))
+			if err != nil || resolved.Spec.FixedOutputPrices["1k"] != tc.price {
+				t.Fatal("unexpected quote", err)
+			}
+			if _, err = Parse([]byte(`{"model":"` + tc.id + `","prompt":"test","n":2}`)); err == nil {
+				t.Fatal("unpriced batch")
+			}
+			meter := tc.meter
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				var body map[string]any
+				if req.URL.String() != "https://fal.run/"+tc.endpoint || req.Header.Get("X-Fal-Store-IO") != "0" || req.Header.Get("X-App-Fal-Disable-Fallback") != "true" || json.NewDecoder(req.Body).Decode(&body) != nil || body["sync_mode"] != true || body["enable_safety_checker"] != true || body["num_inference_steps"] != nil || body["acceleration"] != nil || (body["num_images"] == nil) != (tc.id == "krea/krea-3") {
+					t.Fatal("wrong FAL request")
+				}
+				response := `{"images":[{"width":1024,"height":1024,"content_type":"image/png","url":"` + dataURL + `"}],"has_nsfw_concepts":[false]}`
+				return &http.Response{StatusCode: 200, Header: http.Header{"X-Fal-Billable-Units": {meter}}, Body: io.NopCloser(strings.NewReader(response))}, nil
+			})}
+			r := NewRegistry(ProviderKeys{FAL: "test"}, client)
+			if _, err = r.Generate(t.Context(), resolved, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			for _, meter = range []string{"", "2", "NaN"} {
+				if _, err = r.Generate(t.Context(), resolved, "", ""); err == nil {
+					t.Fatal("accepted bad meter", meter)
+				}
+			}
+			resolved.Spec.UpstreamID = "fal-ai/flux/schnell"
+			if _, err = r.Generate(t.Context(), resolved, "", ""); err == nil || calls != 4 {
+				t.Fatal("accepted wrong model")
+			}
+		})
 	}
 }
 
