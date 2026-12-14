@@ -55,6 +55,9 @@ func TestGeminiSquareOnly(t *testing.T) {
 
 func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 	want := []string{
+		"black-forest-labs/flux-1-dev",
+		"black-forest-labs/flux-1-krea-dev",
+		"black-forest-labs/flux-2-dev",
 		"black-forest-labs/flux-2-flex",
 		"black-forest-labs/flux-2-klein-4b",
 		"black-forest-labs/flux-2-klein-9b",
@@ -77,6 +80,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"krea/krea-2-large",
 		"krea/krea-2-medium",
 		"krea/krea-2-medium-turbo",
+		"krea/krea-3",
 		"openai/gpt-image-1",
 		"openai/gpt-image-1-mini",
 		"openai/gpt-image-2",
@@ -84,8 +88,10 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"openai/gpt-image-2.5-sunburst",
 		"openai/gpt-image-2.6-flare",
 		"openai/gpt-image-2.6-sunburst",
+		"qwen/qwen-image",
 		"qwen/qwen-image-2.1-pro",
 		"qwen/qwen-image-2.1-turbo",
+		"qwen/qwen-image-2512",
 		"qwen/qwen-image-3",
 		"qwen/qwen-image-3-pro",
 		"recraft/recraft-v4.1-flash-v2",
@@ -99,6 +105,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"recraft/recraftv4_pro",
 		"riverflow/riverflow-2-fast",
 		"tencent/hy-image-v3.5-preview",
+		"tongyi-mai/z-image-turbo",
 		"x-ai/grok-imagine-image-2.0",
 		"x-ai/grok-imagine-image-quality",
 	}
