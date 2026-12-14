@@ -11,6 +11,7 @@ IMAGE = Path(__file__).resolve().parents[1] / "enclave-go/Dockerfile.enclave.gcp
 DISABLED_INPUTS = {
     "QUILL_BAIDU_SECRET": "", "QUILL_DARKBLOOM_SECRET": "",
     "QUILL_HUGGING_FACE_SECRET": "", "QUILL_RIVERFLOW_SECRET": "",
+    "QUILL_INFERENCE_NET_SECRET": "",
     "QUILL_VULTR_SECRET": "", "QUILL_SPEND_LEASE_ISSUER_CONFIG_SECRET": "",
     "SPEND_LEASE_LOCAL_ADMISSION": "off",
 }

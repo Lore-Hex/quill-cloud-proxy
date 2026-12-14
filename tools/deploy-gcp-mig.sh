@@ -556,7 +556,7 @@ configure_optional_provider_secret QUILL_PERCEPTRON_INC_SECRET trustedrouter-per
 configure_optional_provider_secret QUILL_PARTICLE_SECRET trustedrouter-particle-api-key
 configure_optional_provider_secret QUILL_PRIMALABS_SECRET trustedrouter-primalabs-api-key
 configure_optional_provider_secret QUILL_LIQUID_SECRET trustedrouter-liquid-api-key
-configure_optional_provider_secret QUILL_INFERENCE_NET_SECRET trustedrouter-inference-net-api-key
+# Inference.net stays disabled in the measured image until its credential is provisioned.
 configure_optional_provider_secret QUILL_DOUBLEWORD_SECRET trustedrouter-doubleword-api-key
 configure_optional_provider_secret QUILL_NIMBLEWAY_SECRET trustedrouter-nimbleway-api-key
 

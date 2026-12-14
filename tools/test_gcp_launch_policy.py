@@ -85,7 +85,6 @@ class GcpLaunchPolicyTests(unittest.TestCase):
             ("QUILL_PARTICLE_SECRET", "trustedrouter-particle-api-key"),
             ("QUILL_PRIMALABS_SECRET", "trustedrouter-primalabs-api-key"),
             ("QUILL_LIQUID_SECRET", "trustedrouter-liquid-api-key"),
-            ("QUILL_INFERENCE_NET_SECRET", "trustedrouter-inference-net-api-key"),
             ("QUILL_DOUBLEWORD_SECRET", "trustedrouter-doubleword-api-key"),
             ("QUILL_NIMBLEWAY_SECRET", "trustedrouter-nimbleway-api-key"),
         ):
@@ -96,6 +95,17 @@ class GcpLaunchPolicyTests(unittest.TestCase):
                         self.assertNotIn(resource, other.read_text(), other.name)
                 self.assertIn(f"configure_optional_provider_secret {name} {resource}", deploy)
 
+    def test_dormant_inference_net_cannot_be_activated_by_inventory_or_metadata(self) -> None:
+        from tools.gcp_serving_metadata import DISABLED_INPUTS, pinned_inputs
+
+        name = "QUILL_INFERENCE_NET_SECRET"
+        resource = "trustedrouter-inference-net-api-key"
+        self.assertEqual(DISABLED_INPUTS[name], "")
+        self.assertNotIn(name, pinned_inputs())
+        self.assertNotIn(name, (REPO_ROOT / "tools" / "deploy-gcp-mig.sh").read_text())
+        for image in (REPO_ROOT / "enclave-go").glob("Dockerfile.enclave*"):
+            if image.is_file():
+                self.assertNotIn(resource, image.read_text(), image.name)
 
     def test_settle_outbox_store_and_sweeper_are_on(self) -> None:
         """The GCP fleet parks undeliverable settles (store) and replays them (sweeper).
