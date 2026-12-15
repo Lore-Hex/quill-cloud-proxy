@@ -30,13 +30,34 @@ Not eligible for the Trusted tier or BYOK.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
-  (including the launch-file digest), mesh CA, workload, measured policy
-  sequence, current policy and routing table. Hash the exact decoded bytes,
-  not reformatted JSON. The only routine renewal accepted without review is
-  a fresh revision with the same raw hosts object, schema and 24-hour poll limit.
-  A process retains the last accepted route revision across refusal; a fresh
-  process starts at the compiled floor. The exact attested manifest digest
-  and allowlist digest accompany every request.
+  (including the launch-file digest), mesh CA, workload and policy history.
+  The compiled floor is C8s sequence 24, hash
+  `fd75c00c1f12875e4a1a97ef34102bda1b49d5159f193f42618bf18c3bed2aa7`.
+  The signed policy list includes a genesis seed before this router's
+  measured journal. Require the reviewed prefix and a journal matching
+  every applied policy, including the allowlist in the fresh mesh stamp.
+  After a refresh or refusal, require the last accepted chain head as an
+  ancestor and keep the revision floor. A new process starts at the compiled
+  floor; this is not a persistent cross-host transparency monitor.
+- Routine rotation trusts the cluster operator's signed C8s transitions,
+  not an unsigned current measurement or an independent reproduction of
+  each new image. Check every suffix entry. Only policy and increasing
+  route revisions are allowed. The two approved gateway slots can overlap
+  or switch in either order. Keep both hosts, root prefix, namespace,
+  workload/address pairing, port 9443 and 24-hour TA poll limit fixed.
+  No operator, TA, node, model or access changes are auto-approved.
+- To reproduce the shape pins from the reviewed entry 24, parse its
+  allowlist with JSON numbers preserved. Remove the gateway workload
+  from the workloads map and hash the remaining policy with Go's compact
+  `json.Marshal` (sorted map keys). In the removed workload, omit only
+  `containers[0].digest`, `image` and the two `env.values` keys
+  `CI_FRAMEWORK_RELEASE` and `CI_FRAMEWORK_RELEASE_BUNDLE_SHA256`, then
+  hash the same way. Both slots must match that template. The image
+  repository is fixed and its reference must contain its exact digest.
+  The original release requires its original bundle and image. A later
+  stable release is authorized by the signed chain, not a new Sigstore
+  check by the serving process. The exact, **unmodified** route and policy
+  digests still accompany every request; shape hashes never go on the wire.
 - In the [reviewed C8s router](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2/internal/routing/state.go#L104),
   `notBefore` gates activation. `maxAgeSeconds` runs from the last successful
   Trust Authority poll, which may return an unchanged manifest. The
@@ -61,8 +82,9 @@ Not eligible for the Trusted tier or BYOK.
    seed, check each measured policy against its signed source, and review
    the GPU admission/runtime boundary. Digest agreement alone is not a
    semantic review. The front-door stamp is CA-vouched, not a per-GPU receipt.
-2. Recheck the selected deployment before shipping. Update pins through
-   review, never by copying untrusted live measurements. Only managed text
+2. Recheck the selected deployment before shipping. Update the floor and
+   trust anchors through review, never by copying untrusted live measurements.
+   Do not relax a refused policy to recover availability. Only managed text
    DeepSeek V4.1 Flash 1017 is in scope. Confirm no other model depends on
    the direct Confidential.ai client. Keep the catalog at ZDR during rollout.
 3. Verify the packaged helper, user isolation, connectivity, live attestation

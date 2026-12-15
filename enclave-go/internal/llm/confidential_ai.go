@@ -26,6 +26,7 @@ const (
 	confAINative      = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 	confAIPolicy      = "f5354be44e8c429c78ce728c66febe89fab8c023237a869091433e2c0c76ead5"
 	confAIMinRevision = 1797272282
+	confAIHead        = "fd75c00c1f12875e4a1a97ef34102bda1b49d5159f193f42618bf18c3bed2aa7"
 )
 
 var errConfAI = errors.New("confidential-ai: attested session unavailable")
@@ -82,6 +83,7 @@ func confAIRoute(o InvokeOptions, body *qtypes.AnthropicMessagesRequest) bool {
 // unpinned connection, even if another goroutine refreshes the cache.
 type confAIProof struct {
 	Leaf, Route, Policy string
+	Head, Previous      string
 	Revision            uint64
 	Expires             time.Time
 }
@@ -92,7 +94,7 @@ func confAIDigest(s string) bool {
 }
 
 type confAICache struct {
-	verify  func(context.Context) ([]byte, error)
+	verify  func(context.Context, string) ([]byte, error)
 	flight  singleflight.Group
 	mu      sync.Mutex
 	last    confAIProof
@@ -115,12 +117,17 @@ func (c *confAICache) get(ctx context.Context) (confAIProof, error) {
 		// No request-scoped values or credentials are passed to the verifier.
 		deadline, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		raw, err := c.verify(deadline)
+		// Pass only the last public chain checkpoint. The isolated verifier
+		// must prove ancestry even across expiry or a rejected request.
+		raw, err := c.verify(deadline, last.Head)
 		var p confAIProof
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if err != nil || len(raw) > 1024 || json.Unmarshal(raw, &p) != nil ||
-			!confAIDigest(p.Leaf) || !confAIDigest(p.Route) || p.Policy != confAIPolicy ||
+			!confAIDigest(p.Leaf) || !confAIDigest(p.Route) || !confAIDigest(p.Policy) ||
+			!confAIDigest(p.Head) || p.Previous != last.Head ||
+			(p.Head == confAIHead && (p.Policy != confAIPolicy || p.Revision != confAIMinRevision)) ||
+			(p.Head == last.Head && (p.Policy != last.Policy || p.Revision != last.Revision)) ||
 			p.Revision < confAIMinRevision || p.Revision < last.Revision ||
 			(p.Revision == last.Revision && p.Route != last.Route) ||
 			!time.Now().Before(p.Expires) || deadline.Err() != nil {
