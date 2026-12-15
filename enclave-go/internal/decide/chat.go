@@ -77,6 +77,8 @@ func IsTinfoilModel(model string) bool {
 	return strings.HasPrefix(model, "tinfoil/") && HostedModels[model]
 }
 
+const NemotronDecisionNative = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+
 // ManagedDecision binds each prepaid, text-only route to its exact wire ID.
 // Catalog publication and metering remain separate control-plane gates.
 func ManagedDecision(model string) (host, native string) {
@@ -87,6 +89,8 @@ func ManagedDecision(model string) (host, native string) {
 		return "cloudflare-workers-ai", "@cf/" + model
 	case "nace-ai/drex-max", "nace-ai/drex-max-finance", "nace-ai/drex-max-v2":
 		return "deepinfra", model
+	case "nvidia/nemotron-3.5-decision-8b":
+		return "deepinfra", NemotronDecisionNative
 	case "upstage/solar-decide", "upstage/solar-decide-flash":
 		return "upstage", strings.TrimPrefix(model, "upstage/")
 	case "jaredpalmer/kev-4b":
