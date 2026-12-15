@@ -70,6 +70,20 @@ func TestErgoCacheIsolation(t *testing.T) {
 	}
 }
 
+func TestFlash1214CacheIsolation(t *testing.T) {
+	root := modelRoot(t, Flash1214Model, "workspace-a")
+	if root != modelRoot(t, Flash1214Model, "workspace-a") ||
+		root == modelRoot(t, Flash1214Model, "workspace-b") ||
+		modelRoot(t, Flash1214Model, "") == modelRoot(t, Flash1214Model, "") {
+		t.Fatal("Flash 1214 cache must only be shared within an identified workspace")
+	}
+	for _, other := range []string{Model, ErgoModel, InklingUncensoredModel} {
+		if root == modelRoot(t, other, "workspace-a") {
+			t.Fatalf("shared Flash 1214 cache with %s", other)
+		}
+	}
+}
+
 func TestInklingUncensoredCacheIsolation(t *testing.T) {
 	const model = InklingUncensoredModel
 	root := modelRoot(t, model, "workspace-a")
