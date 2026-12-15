@@ -314,7 +314,7 @@ func (r *Registry) generateFAL(
 	ctx, cancel := context.WithTimeout(ctx, falGenerationTimeout)
 	defer cancel()
 	route, ok := falSquares[resolved.Spec.ID]
-	if !ok || route.upstream != resolved.Spec.UpstreamID {
+	if !ok || route.upstream != resolved.Spec.UpstreamID || resolved.Format != falSquareFormat(route.upstream) {
 		return nil, fmt.Errorf("FAL route does not match the qualified image")
 	}
 	payload := map[string]any{
@@ -322,7 +322,7 @@ func (r *Registry) generateFAL(
 		"image_size":            map[string]int{"width": 1024, "height": 1024},
 		"num_images":            1,
 		"enable_safety_checker": true,
-		"output_format":         "png",
+		"output_format":         resolved.Format,
 		// Data URIs avoid a second provider-hosted result fetch and avoid
 		// trusting a provider-selected result hostname.
 		"sync_mode": true,
@@ -333,6 +333,13 @@ func (r *Registry) generateFAL(
 		payload["acceleration"] = "none"
 	case "krea/krea-3":
 		delete(payload, "num_images")
+	case "black-forest-labs/flux-1-kontext-pro", "black-forest-labs/flux-1-kontext-max":
+		delete(payload, "image_size")
+		payload["aspect_ratio"] = "1:1"
+		fallthrough
+	case "black-forest-labs/flux-1.1-pro":
+		delete(payload, "enable_safety_checker")
+		payload["safety_tolerance"] = "1" // Strictest level on the Pro API.
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -388,15 +395,16 @@ func (r *Registry) generateFAL(
 		return nil, fmt.Errorf("FAL returned an invalid image response")
 	}
 	item := response.Images[0]
-	if item.Width != 1024 || item.Height != 1024 || item.ContentType != "image/png" ||
+	mediaType := "image/" + resolved.Format
+	if item.Width != 1024 || item.Height != 1024 || item.ContentType != mediaType ||
 		len(response.NSFW) != 1 || response.NSFW[0] == nil || *response.NSFW[0] {
 		return nil, fmt.Errorf("FAL returned an invalid image result")
 	}
 	header, encoded, ok := strings.Cut(strings.TrimSpace(item.URL), ",")
-	if !ok || header != "data:image/png;base64" || encoded == "" {
+	if !ok || header != "data:"+mediaType+";base64" || encoded == "" {
 		return nil, fmt.Errorf("FAL did not return the requested private image payload")
 	}
-	generated, err := ValidateImage(encoded, "png")
+	generated, err := ValidateImage(encoded, resolved.Format)
 	if err != nil {
 		return nil, err
 	}
