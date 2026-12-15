@@ -3,10 +3,12 @@ package maple
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -33,7 +35,15 @@ func TestTunnelRejectsEveryOtherDestination(t *testing.T) {
 }
 
 func TestTunnelRelaysOpaqueBytesAndCancels(t *testing.T) {
+	deploy, err := os.ReadFile("../../../tools/deploy-aws-nitro.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for host, port := range map[string]uint32{"enclave.trymaple.ai:443": 8136, "raw.githubusercontent.com:443": 8146} {
+		unit := fmt.Sprintf("write_vsock_unit %d %s\n", port, strings.TrimSuffix(host, ":443"))
+		if !strings.Contains(string(deploy), unit) {
+			t.Errorf("missing parent tunnel: %s", unit)
+		}
 		t.Run(host, func(t *testing.T) { testTunnel(t, host, port) })
 	}
 }
