@@ -63,6 +63,41 @@ func TestClairicNativeExtractionAndExactUsage(t *testing.T) {
 	}
 }
 
+func TestClairicFlashInputOnlyAndRoutePin(t *testing.T) {
+	native := strings.Replace(strings.Replace(clairicResult, `"clairic"`, `"clairic-flash"`, 1), `"output_tokens":0`, `"output_tokens":14`, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var task clairicTask
+		if r.URL.Path != "/ai/run/"+clairicFlashUpstream || json.NewDecoder(r.Body).Decode(&task) != nil || task.Model != "clairic-flash" {
+			t.Error("wrong Flash route")
+		}
+		fmt.Fprint(w, `{"success":true,"result":`+native+`}`)
+	}))
+	defer server.Close()
+	client := &openAICompatibleClient{provider: "cloudflare-workers-ai", baseURL: server.URL + "/ai/v1", apiKey: "test", httpc: server.Client()}
+	req := clairicRequest(clairicInput)
+	req.Model = clairicFlashModel
+	option := InvokeOptions{Model: clairicFlashModel, UpstreamModel: clairicFlashUpstream, UsageType: "Credits"}
+	var out bytes.Buffer
+	if err := client.InvokeStreaming(t.Context(), req, nil, &out, option); err != nil {
+		t.Fatal(err)
+	}
+	result, err := adapter.CollectAnthropicText(&out)
+	if err != nil || result.Text != native || result.Usage.InputTokens != 308 || result.Usage.OutputTokens != 0 || !InputOnlyModel(clairicFlashModel) {
+		t.Fatal("Flash must preserve native results but bill only input")
+	}
+	for _, bad := range []string{clairicResult, strings.Replace(native, `"output_tokens":14`, `"output_tokens":-1`, 1)} {
+		native = bad
+		out.Reset()
+		if err := client.InvokeStreaming(t.Context(), req, nil, &out, option); err == nil || out.Len() != 0 {
+			t.Error("accepted mismatched Flash response")
+		}
+	}
+	option.UpstreamModel = clairicUpstream
+	if err := client.InvokeStreaming(t.Context(), req, nil, &out, option); err == nil {
+		t.Fatal("accepted mismatched route")
+	}
+}
+
 func TestClairicRejectsInvalidResultsBeforeOutput(t *testing.T) {
 	valid := `{"success":true,"result":` + clairicResult + `}`
 	for _, raw := range []string{

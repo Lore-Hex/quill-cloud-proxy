@@ -18,6 +18,8 @@ import (
 
 const clairicModel = "cloudflare/clairic"
 const clairicUpstream = "@cf/cloudflare/clairic"
+const clairicFlashModel = "cloudflare/clairic-flash"
+const clairicFlashUpstream = "@cf/cloudflare/clairic-flash"
 
 var clairicFieldName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$`)
 
@@ -61,10 +63,14 @@ func clairicPayload(req *qtypes.OpenAIChatRequest) (*clairicTask, error) {
 	if decoder.Decode(new(any)) != io.EOF {
 		return invalid()
 	}
-	if task.Model != "" && task.Model != "clairic" && task.Model != clairicUpstream && task.Model != clairicModel {
+	name := "clairic"
+	if req.Model == clairicFlashModel {
+		name = "clairic-flash"
+	}
+	if task.Model != "" && task.Model != name && task.Model != "@cf/cloudflare/"+name && task.Model != "cloudflare/"+name {
 		return invalid()
 	}
-	task.Model = "clairic"
+	task.Model = name
 	for name, raw := range task.Fields {
 		var field struct {
 			Type  string `json:"type"`
@@ -127,6 +133,16 @@ func (c *openAICompatibleClient) invokeClairic(ctx context.Context, req *qtypes.
 	if err != nil {
 		return err
 	}
+	upstream := clairicUpstream
+	flash := task.Model == "clairic-flash"
+	if flash {
+		upstream = clairicFlashUpstream
+		if option.Model != clairicFlashModel || option.UpstreamModel != upstream || !strings.EqualFold(option.UsageType, "credits") {
+			return fmt.Errorf("llm/cloudflare: managed Clairic Flash route required")
+		}
+	} else if option.UpstreamModel == clairicFlashUpstream || option.Model == clairicFlashModel {
+		return fmt.Errorf("llm/cloudflare: mismatched Clairic route")
+	}
 	if c.apiKey == "" || !strings.HasSuffix(c.baseURL, "/ai/v1") {
 		return fmt.Errorf("llm/cloudflare: Clairic configuration unavailable")
 	}
@@ -134,7 +150,7 @@ func (c *openAICompatibleClient) invokeClairic(ctx context.Context, req *qtypes.
 	if err != nil {
 		return fmt.Errorf("llm/cloudflare: invalid Clairic task")
 	}
-	url := strings.TrimSuffix(c.baseURL, "/v1") + "/run/" + clairicUpstream
+	url := strings.TrimSuffix(c.baseURL, "/v1") + "/run/" + upstream
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
 		return fmt.Errorf("llm/cloudflare: cannot construct Clairic request")
@@ -181,7 +197,12 @@ func (c *openAICompatibleClient) invokeClairic(ctx context.Context, req *qtypes.
 			Output *int `json:"output_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal(envelope.Result, &result) != nil || (result.Model != "clairic" && result.Model != clairicUpstream) || result.Truncated == nil || result.Usage.Input == nil || *result.Usage.Input <= 0 || *result.Usage.Input > 1<<31 || result.Usage.Output == nil || *result.Usage.Output != 0 || len(result.Answers) != len(task.Fields) {
+	// Flash reports decoded output in the native payload, but only the
+	// cumulative input across passes is billable. Retain the original gate on Clairic.
+	if json.Unmarshal(envelope.Result, &result) != nil || (result.Model != task.Model && result.Model != upstream) ||
+		result.Truncated == nil || result.Usage.Input == nil || *result.Usage.Input <= 0 || *result.Usage.Input > 1<<31 ||
+		result.Usage.Output == nil || *result.Usage.Output < 0 || *result.Usage.Output > 1<<31 ||
+		(!flash && *result.Usage.Output != 0) || len(result.Answers) != len(task.Fields) {
 		return fmt.Errorf("llm/cloudflare: invalid Clairic result or token usage")
 	}
 	for name, field := range task.Fields {
