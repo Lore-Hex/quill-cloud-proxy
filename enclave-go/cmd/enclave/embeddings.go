@@ -155,6 +155,13 @@ func serveEmbeddings(
 		}
 		// Provider error bodies can echo customer input; never write them to logs.
 		fmt.Fprintf(os.Stderr, "enclave.embeddings_failed request_log_id=%q model=%q upstream_status=%d error_class=provider_error\n", requestLogID, req.Model, refundStatus)
+		if stage := llm.PhalaEmbeddingFailure(err); stage != "" && !hidesUpstreamIdentity(authorization) {
+			writeErrorWithSourceHeaders(conn, 502, "provider error", "provider", map[string]string{
+				"X-TrustedRouter-Verification-Stage": stage,
+				shouldRetryHeader:                    "false",
+			})
+			return
+		}
 		writeProviderError(conn, 502, "provider error")
 		return
 	}
@@ -176,7 +183,7 @@ func serveEmbeddings(
 			InputTokens:      billedInput,
 			OutputTokens:     0, // embeddings have no completion phase
 			ElapsedSeconds:   maxDurationSeconds(time.Since(requestStarted), 0.001),
-			UsageEstimated:   true,
+			UsageEstimated:   !resp.UsageVerified || resp.Usage.PromptTokens <= 0,
 			FinishReason:     "stop",
 			Streamed:         false,
 			RouteType:        "embeddings",

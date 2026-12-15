@@ -93,15 +93,18 @@ func phalaCall(ctx context.Context, path, key string, body []byte, limit int64) 
 		res, err = tr.RoundTrip(req)
 	}
 	if err != nil {
-		return nil, "", errPhalaACI
+		return nil, "", phalaTransport
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 || res.ContentLength > limit {
-		return nil, "", errPhalaACI
+	if res.StatusCode != 200 {
+		return nil, "", phalaStatus
+	}
+	if res.ContentLength > limit {
+		return nil, "", phalaEnvelope
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil || len(raw) > int(limit) || !json.Valid(raw) {
-		return nil, "", errPhalaACI
+		return nil, "", phalaEnvelope
 	}
 	return raw, res.Header.Get("X-Receipt-Id"), nil
 }
@@ -114,7 +117,7 @@ func (c *phalaCache) refresh(ctx context.Context, start time.Time) (phalaBinding
 	challenge := hex.EncodeToString(nonce[:])
 	report, _, err := phalaCall(ctx, "/aci/attestation?nonce="+challenge, "", nil, 2<<20)
 	if err != nil {
-		return phalaBinding{}, err
+		return phalaBinding{}, phalaReport
 	}
 	list, _, err := phalaCall(ctx, "/aci/sessions?model=qwen%2Fqwen3-embedding-8b", "", nil, 256<<10)
 	var catalog struct {
@@ -123,32 +126,38 @@ func (c *phalaCache) refresh(ctx context.Context, start time.Time) (phalaBinding
 		} `json:"sessions"`
 	}
 	if err != nil || json.Unmarshal(list, &catalog) != nil || len(catalog.Sessions) != 1 {
-		return phalaBinding{}, errPhalaACI
+		return phalaBinding{}, phalaInventory
 	}
 	sid := catalog.Sessions[0].ID
 	if !confAIDigest(sid) {
-		return phalaBinding{}, errPhalaACI
+		return phalaBinding{}, phalaInventory
 	}
 	session, _, err := phalaCall(ctx, "/aci/sessions/"+sid, "", nil, 4<<20)
 	if err != nil {
-		return phalaBinding{}, err
+		return phalaBinding{}, phalaSession
 	}
 	evidence, err := json.Marshal(map[string]any{"nonce": challenge, "report": json.RawMessage(report), "session_id": sid, "session": json.RawMessage(session)})
 	if err != nil {
 		return phalaBinding{}, errPhalaACI
 	}
 	raw, err := c.verify(ctx, evidence)
+	if err == phalaLaunch {
+		return phalaBinding{}, phalaLaunch
+	}
+	if err != nil {
+		return phalaBinding{}, phalaAttestation
+	}
 	var proof phalaProof
-	if err != nil || json.Unmarshal(raw, &proof) != nil || proof.SPKI != phalaFrontSPKISHA256 || proof.Session != sid || proof.KeyID == "" ||
+	if json.Unmarshal(raw, &proof) != nil || proof.SPKI != phalaFrontSPKISHA256 || proof.Session != sid || proof.KeyID == "" ||
 		!confAIDigest(proof.PublicKey) || !strings.HasPrefix(proof.Digest, "sha256:") || !confAIDigest(proof.Digest[7:]) {
-		return phalaBinding{}, errPhalaACI
+		return phalaBinding{}, phalaBindingInvalid
 	}
 	end := time.Unix(proof.NotAfter, 0)
 	if limit := start.Add(time.Minute); end.After(limit) {
 		end = limit
 	}
 	if !time.Now().Before(end) || ctx.Err() != nil {
-		return phalaBinding{}, errPhalaACI
+		return phalaBinding{}, phalaExpired
 	}
 	return phalaBinding{proof, end}, nil
 }
@@ -160,7 +169,7 @@ func (c *phalaCache) get(ctx context.Context) (phalaBinding, error) {
 		old, blocked := c.current, start.Before(c.retryAfter)
 		c.mu.Unlock()
 		if blocked {
-			return nil, errPhalaACI
+			return nil, phalaBackoff
 		}
 		if c.valid(old) {
 			return old, nil
@@ -172,7 +181,7 @@ func (c *phalaCache) get(ctx context.Context) (phalaBinding, error) {
 		defer c.mu.Unlock()
 		if err != nil {
 			c.retryAfter = time.Now().Add(5 * time.Second)
-			return nil, errPhalaACI
+			return nil, err
 		}
 		c.current = p
 		return p, nil
@@ -182,7 +191,7 @@ func (c *phalaCache) get(ctx context.Context) (phalaBinding, error) {
 		return phalaBinding{}, ctx.Err()
 	case r := <-flight:
 		if r.Err != nil {
-			return phalaBinding{}, errPhalaACI
+			return phalaBinding{}, r.Err
 		}
 		return r.Val.(phalaBinding), nil
 	}
@@ -193,7 +202,7 @@ func (m *multiClient) invokePhalaEmbedding(ctx context.Context, req *qtypes.Embe
 		o.Provider != "phala" || o.Model != req.Model || o.UpstreamModel != phalaEmbeddingModel || o.EndpointID != phalaEmbeddingID+"@phala/prepaid" ||
 		o.UsageType != "Credits" || o.ProviderAPIKey != "" || req.Dimensions != nil || req.InputType != "" ||
 		(req.EncodingFormat != "" && req.EncodingFormat != "float") {
-		return nil, errPhalaACI
+		return nil, phalaDispatch
 	}
 	inputs := req.Inputs()
 	if len(inputs) == 0 || len(inputs) > 256 {
@@ -233,14 +242,25 @@ func (m *multiClient) invokePhalaEmbedding(ctx context.Context, req *qtypes.Embe
 	res, rid, err := phalaCall(guard, "/embeddings", m.phala.apiKey, data, 32<<20)
 	if err != nil || !phalaReceiptID.MatchString(rid) {
 		phalaSessions.invalidate(p)
-		return nil, errPhalaACI
+		if err != nil {
+			return nil, err
+		}
+		return nil, phalaMissingReceipt
 	}
 	receipt, _, err := phalaCall(guard, "/aci/receipts/"+rid, m.phala.apiKey, nil, 64<<10)
 	if err != nil || !p.accepts(receipt, rid, data, res, start, time.Now()) {
 		phalaSessions.invalidate(p)
-		return nil, errPhalaACI
+		if err != nil {
+			return nil, phalaReceiptLookup
+		}
+		return nil, phalaReceiptRejected
 	}
-	return decodePhalaVectors(res, len(inputs))
+	result, err := decodePhalaVectors(res, len(inputs))
+	if err != nil {
+		return nil, phalaVector
+	}
+	result.UsageVerified = true
+	return result, nil
 }
 
 func decodePhalaVectors(raw []byte, n int) (*qtypes.EmbeddingResponse, error) {

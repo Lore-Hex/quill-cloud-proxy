@@ -18,15 +18,15 @@ func runPhalaVerifier(ctx context.Context, proof []byte) ([]byte, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65191, Gid: 65191, Groups: []uint32{}}}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, errPhalaACI
+		return nil, phalaLaunch
 	}
 	if err = cmd.Start(); err != nil {
-		return nil, errPhalaACI
+		return nil, phalaLaunch
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(out, 1025))
 	_ = out.Close()
 	if err = cmd.Wait(); err != nil || readErr != nil || len(raw) > 1024 {
-		return nil, errPhalaACI
+		return nil, phalaAttestation
 	}
 	return raw, nil
 }

@@ -46,6 +46,8 @@ type EmbeddingResponse struct {
 	Data   []EmbeddingData `json:"data"`
 	Model  string          `json:"model"`
 	Usage  EmbeddingUsage  `json:"usage"`
+	// Set locally only after the adapter verifies a receipt binding exact usage.
+	UsageVerified bool `json:"-"`
 }
 
 // Inputs normalizes the polymorphic `input` field to a slice of strings.
