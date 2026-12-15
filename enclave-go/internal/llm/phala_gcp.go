@@ -27,6 +27,7 @@ const phalaBase = "https://" + phalaACIHost + "/v1"
 type phalaBinding struct {
 	phalaProof
 	expires time.Time
+	clock   *phalaClock
 }
 type phalaCache struct {
 	verify     func(context.Context, []byte) ([]byte, error)
@@ -41,7 +42,7 @@ var phalaSessions = phalaCache{verify: runPhalaVerifier}
 func (c *phalaCache) valid(p phalaBinding) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return p == c.current && time.Now().Before(p.expires)
+	return p == c.current && p.live(time.Now())
 }
 
 func (c *phalaCache) invalidate(p phalaBinding) {
@@ -159,7 +160,7 @@ func (c *phalaCache) refresh(ctx context.Context, start time.Time) (phalaBinding
 	if !time.Now().Before(end) || ctx.Err() != nil {
 		return phalaBinding{}, phalaExpired
 	}
-	return phalaBinding{proof, end}, nil
+	return phalaBinding{phalaProof: proof, expires: end, clock: newPhalaClock()}, nil
 }
 
 func (c *phalaCache) get(ctx context.Context) (phalaBinding, error) {
@@ -252,13 +253,16 @@ func (m *multiClient) invokePhalaEmbedding(ctx context.Context, req *qtypes.Embe
 		phalaSessions.invalidate(p)
 		return nil, phalaReceiptLookup
 	}
-	if err := p.verifyReceipt(receipt, rid, data, res, start, time.Now()); err != nil {
+	if err := p.verifyExchange(guard, receipt, rid, data, res, start, time.Now()); err != nil {
 		phalaSessions.invalidate(p)
 		return nil, err
 	}
 	result, err := decodePhalaVectors(res, len(inputs))
 	if err != nil {
 		return nil, phalaVector
+	}
+	if guard.Err() != nil || !phalaSessions.valid(p) {
+		return nil, phalaExpired
 	}
 	result.UsageVerified = true
 	return result, nil
