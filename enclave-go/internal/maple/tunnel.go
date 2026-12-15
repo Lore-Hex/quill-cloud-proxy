@@ -10,19 +10,15 @@ import (
 
 // Each parent port has a fixed destination. TLS stays inside the helper;
 // the pinned Maple SDK chooses the production history URL and verifies PCRs.
+var tunnelPorts = map[string]uint32{
+	"enclave.trymaple.ai:443":       8136,
+	"raw.githubusercontent.com:443": 8146,
+}
+
 func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect || r.URL.Host != r.Host || r.RequestURI != r.Host {
-			http.Error(w, "destination denied", http.StatusForbidden)
-			return
-		}
-		var port uint32
-		switch r.Host {
-		case "enclave.trymaple.ai:443":
-			port = 8136
-		case "raw.githubusercontent.com:443":
-			port = 8146
-		default:
+		port, allowed := tunnelPorts[r.Host]
+		if !allowed || r.Method != http.MethodConnect || r.URL.Host != r.Host || r.RequestURI != r.Host {
 			http.Error(w, "destination denied", http.StatusForbidden)
 			return
 		}
