@@ -289,6 +289,10 @@ var falSquares = map[string]struct {
 	"black-forest-labs/flux-2-klein-4b-base": {"fal-ai/flux-2/klein/4b/base", 9000, 1},
 	"black-forest-labs/flux-2-klein-9b-base": {"fal-ai/flux-2/klein/9b/base", 11000, 1},
 	"fal/flux-1-srpo":                        {"fal-ai/flux-1/srpo", 25000, 1},
+	"ideogram/ideogram-v4":                   {"ideogram/v4", 15000, 1.5},
+	"ideogram/ideogram-v4-fast":              {"ideogram/v4/fast", 10500, 1.5},
+	"ideogram/ideogram-v4-instant":           {"ideogram/v4/instant", 7500, 1.5},
+	"tongyi-mai/z-image-turbo-tiling":        {"fal-ai/z-image/turbo/tiling", 20000, 1},
 }
 
 func falSpec(id string) ModelSpec {
