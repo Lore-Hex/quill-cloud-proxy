@@ -10,6 +10,7 @@ pub const MODEL: &str = "deepseek-v4-1-flash-1017-uncensored";
 pub enum ManagedModel {
     #[default]
     DeepSeek,
+    Flash1214,
     Ergo,
     InklingUncensored,
 }
@@ -18,6 +19,7 @@ impl ManagedModel {
     pub fn parse(id: &str) -> Option<Self> {
         match id {
             MODEL => Some(Self::DeepSeek),
+            "deepseek-v4-1-flash-1214" => Some(Self::Flash1214),
             "ergo" => Some(Self::Ergo),
             "inkling-2-small-uncensored" => Some(Self::InklingUncensored),
             _ => None,
@@ -27,6 +29,7 @@ impl ManagedModel {
     pub fn id(self) -> &'static str {
         match self {
             Self::DeepSeek => MODEL,
+            Self::Flash1214 => "deepseek-v4-1-flash-1214",
             Self::Ergo => "ergo",
             Self::InklingUncensored => "inkling-2-small-uncensored",
         }
@@ -76,6 +79,7 @@ mod tests {
         let history = |policy: &str| policy.matches("Url {").count();
         for model in [
             super::ManagedModel::DeepSeek,
+            super::ManagedModel::Flash1214,
             super::ManagedModel::Ergo,
             super::ManagedModel::InklingUncensored,
         ] {
