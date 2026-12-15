@@ -39,6 +39,7 @@ GO_TUNNEL_FILES = [
     ROOT / "enclave-go" / "sidecar" / "vsock_transport.go",
     ROOT / "enclave-go" / "internal" / "privatemode" / "network_aws.go",
     ROOT / "enclave-go" / "internal" / "maple" / "network_aws.go",
+    ROOT / "enclave-go" / "internal" / "maple" / "tunnel.go",
 ]
 
 failures: list[str] = []

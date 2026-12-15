@@ -120,6 +120,7 @@ func TestCloudConfigurationsCoverEverySpec(t *testing.T) {
 	awsClient := read("../llm/http_client_aws.go")
 	awsClient += read("../privatemode/network_aws.go")
 	awsClient += read("../maple/network_aws.go")
+	awsClient += read("../maple/tunnel.go")
 	awsDeploy := read("../../../tools/deploy-aws-nitro.sh")
 
 	parentBlock := regexp.MustCompile(`(?s)_DIRECT_PROVIDER_KEYS:.*?= \((.*?)\)\n\n`).FindStringSubmatch(awsParent)

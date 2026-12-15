@@ -8,8 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"time"
+
+	"github.com/confidential-dot-ai/confidential-kubernetes/pkg/cdschain"
+	"github.com/confidential-dot-ai/confidential-kubernetes/pkg/published"
+	"golang.org/x/mod/semver"
 )
 
 // These are additional restrictions on the verified published chain, not
@@ -20,6 +25,14 @@ const (
 	currentPolicy = "f5354be44e8c429c78ce728c66febe89fab8c023237a869091433e2c0c76ead5"
 	firstRoute    = "bb0a5039f5c0ed3004624351b4c0f67d9b1ffa1ffb72469354225a68896eccbb"
 	firstRevision = 1797272282
+	firstSeq      = 24
+	firstHead     = "fd75c00c1f12875e4a1a97ef34102bda1b49d5159f193f42618bf18c3bed2aa7"
+	// Canonical JSON of the reviewed seq 24 allowlist minus its gateway,
+	// and that gateway minus only the four release fields checked below.
+	baseShape    = "79b61e3a1adaf3d65594e7c8ef7cf3a28cd7d20e327114315bc2ad3799fee35e"
+	gatewayShape = "70acfca1461978a519ceaa714f647e382f59f03d330638e790567e880148bf68"
+	firstImage   = "sha256:e9a0117235519d55cd2376aed166db98704e3725f6277a1c098d7f09e5d5d82c"
+	firstBundle  = "sha256:f74e44d196aae930309f1fb55afdcdc0752710c310a802478dc4aba161135fae"
 )
 
 var history = []string{
@@ -38,6 +51,7 @@ var history = []string{
 
 type TRSession struct {
 	Leaf, Route, Policy string
+	Head, Previous      string
 	Revision            uint64
 	Expires             time.Time
 }
@@ -47,8 +61,39 @@ var errTRPolicy = errors.New("unapproved confidential.ai deployment")
 func trHash(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
 // One fresh attester per process, never shared with another request.
-func (e *EndpointAttester) TRProof(ctx context.Context) (TRSession, error) {
+func (e *EndpointAttester) TRProof(ctx context.Context, previous string) (TRSession, error) {
 	started := time.Now()
+	// Inspect the exact entries fed to the upstream signature verifier,
+	// including any temporary policies between the last head and today.
+	var chain published.Chain
+	rotation := trRotation{slots: []string{"gateway"}, revision: firstRevision}
+	err := chain.Extend(ctx, func(ctx context.Context, url string) ([]byte, error) {
+		raw, err := e.fetch(ctx, url, maxPolicyBytes)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Entries []cdschain.Entry
+		}
+		if json.Unmarshal(raw, &page) != nil {
+			return nil, errTRPolicy
+		}
+		for _, entry := range page.Entries {
+			body, err := entry.Decode()
+			if err != nil || (body.Seq > firstSeq && !rotation.advance(body)) {
+				return nil, errTRPolicy
+			}
+		}
+		return raw, nil
+	}, e.attestURL.Scheme+"://"+e.attestURL.Host)
+	if err != nil {
+		return TRSession{}, err
+	}
+	head, ok := trHead(chain.Hashes, previous)
+	if !ok {
+		return TRSession{}, errTRPolicy
+	}
+	e.published.chain = chain
 	v, err := e.Attest(ctx)
 	if err != nil {
 		return TRSession{}, err
@@ -57,37 +102,195 @@ func (e *EndpointAttester) TRProof(ctx context.Context) (TRSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.chain.State
-	if s.ca == nil || state.Routes == nil {
+	// Attest extends the chain again before checking TA and node evidence.
+	// If the provider rolled mid-proof, no uninspected entry may serve.
+	if s.ca == nil || state == nil || state.Routes == nil || len(s.chain.Hashes) != len(chain.Hashes) {
 		return TRSession{}, errTRPolicy
 	}
-	return trSession(v, trHash(s.ca.Raw), trHash([]byte(state.Nodes)), state.Routes.Manifest, started, time.Now())
+	// Attest has verified genesis, every signed transition, the TA and
+	// the quote. Never derive these inputs from an independent HTTP fetch.
+	slots := trSlots(s.chain.Allowlist, gatewayShape, baseShape)
+	policies := trJournal(s.chain.Policies, s.chain.Allowlist)
+	if len(slots) == 0 || policies == nil {
+		return TRSession{}, errTRPolicy
+	}
+	result, err := trSession(v, trHash(s.ca.Raw), trHash([]byte(state.Nodes)), state.Routes.Manifest,
+		started, time.Now(), policies, slots)
+	if err != nil {
+		return TRSession{}, err
+	}
+	result.Head, result.Previous = head, previous
+	return result, nil
 }
 
-func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, started, now time.Time) (TRSession, error) {
+// The published chain includes the genesis launch seed at index zero.
+// This router's RTMR journal starts with the first applied policy.
+func trJournal(policies []string, allowlist []byte) []string {
+	if len(policies) <= len(history) || !slices.Equal(policies[1:1+len(history)], history) ||
+		published.PolicyDigest(allowlist) != policies[len(policies)-1] {
+		return nil
+	}
+	return policies[1:]
+}
+
+func trHead(hashes []cdschain.Hash, previous string) (string, bool) {
+	if len(hashes) <= firstSeq || hashes[firstSeq].String() != firstHead {
+		return "", false
+	}
+	if previous != "" && !slices.ContainsFunc(hashes[firstSeq:], func(h cdschain.Hash) bool {
+		return h.String() == previous
+	}) {
+		return "", false
+	}
+	return hashes[len(hashes)-1].String(), true
+}
+
+func trShape(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return trHash(b)
+}
+
+var releaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+var releaseDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// Keep the rest of the policy byte-for-byte equivalent after JSON
+// normalization, including commands, mounts, secrets and egress rules.
+func trSlots(raw []byte, gateway, base string) []string {
+	var policy map[string]any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if cdschain.DecodeStrict(raw, new(json.RawMessage)) != nil || d.Decode(&policy) != nil {
+		return nil
+	}
+	workloads, _ := policy["workloads"].(map[string]any)
+	var slots []string
+	for _, slot := range []string{"gateway", "gateway-b"} {
+		w, present := workloads[slot]
+		if !present {
+			continue
+		}
+		workload, _ := w.(map[string]any)
+		containers, _ := workload["containers"].([]any)
+		if len(containers) != 1 {
+			return nil
+		}
+		c, _ := containers[0].(map[string]any)
+		env, _ := c["env"].(map[string]any)
+		values, _ := env["values"].(map[string]any)
+		tag, _ := values["CI_FRAMEWORK_RELEASE"].(string)
+		bundle, _ := values["CI_FRAMEWORK_RELEASE_BUNDLE_SHA256"].(string)
+		image, _ := c["digest"].(string)
+		if !releaseTag.MatchString(tag) || !semver.IsValid(tag) || semver.Compare(tag, "v0.23.7") < 0 ||
+			!releaseDigest.MatchString(bundle) || !releaseDigest.MatchString(image) ||
+			c["image"] != "ghcr.io/confidential-dot-ai/confidential-inference/gateway@"+image ||
+			(tag == "v0.23.7" && (image != firstImage || bundle != firstBundle)) {
+			return nil
+		}
+		delete(c, "digest")
+		delete(c, "image")
+		delete(values, "CI_FRAMEWORK_RELEASE")
+		delete(values, "CI_FRAMEWORK_RELEASE_BUNDLE_SHA256")
+		if trShape(w) != gateway {
+			return nil
+		}
+		delete(workloads, slot)
+		slots = append(slots, slot)
+	}
+	if trShape(policy) != base {
+		return nil
+	}
+	return slots
+}
+
+type trRotation struct {
+	slots    []string
+	revision uint64
+}
+
+func (r *trRotation) advance(body cdschain.Body) bool {
+	switch body.Type {
+	case cdschain.TypePolicy:
+		var p cdschain.Policy
+		if cdschain.DecodeStrict(body.Payload, &p) != nil {
+			return false
+		}
+		r.slots = trSlots(p.Allowlist, gatewayShape, baseShape)
+		return len(r.slots) != 0
+	case cdschain.TypeRoutes:
+		var p cdschain.Routes
+		if cdschain.DecodeStrict(body.Payload, &p) != nil {
+			return false
+		}
+		route, ok := trRoute(p.Manifest, r.slots)
+		if !ok || route.Revision <= r.revision {
+			return false
+		}
+		r.revision = route.Revision
+		return true
+	default:
+		// Node, authority, operator and other changes require review.
+		return false
+	}
+}
+
+type trManifest struct {
+	Schema        string
+	Revision      uint64
+	NotBefore     time.Time
+	MaxAgeSeconds int
+	Hosts         map[string]json.RawMessage
+}
+
+func trRoute(manifest []byte, slots []string) (trManifest, bool) {
+	var m trManifest
+	if cdschain.DecodeStrict(manifest, &m) != nil || m.Schema != "c8s.routes/v1" ||
+		m.NotBefore.IsZero() || m.MaxAgeSeconds != 86400 || len(m.Hosts) != 2 {
+		return m, false
+	}
+	for _, name := range []string{"api.confidential.ai", "c7360ed7-6a99-4ed4-ac74-901f79b287cc.stg.api.confidential.ai"} {
+		if !trHost(m.Hosts[name], slots) {
+			return m, false
+		}
+	}
+	return m, true
+}
+
+func trHost(raw []byte, slots []string) bool {
+	var got map[string]any
+	if json.Unmarshal(raw, &got) != nil {
+		return false
+	}
+	for _, slot := range slots {
+		backend := map[string]string{"workload": slot,
+			"address": "c8s-" + slot + ".confidential-inference-production.svc.cluster.local:9443"}
+		host := map[string]any{"routes": []any{map[string]any{"path": "/", "match": "prefix", "backend": backend}}}
+		if trShape(got) == trShape(host) {
+			return true
+		}
+	}
+	return false
+}
+
+func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, started, now time.Time,
+	policies, slots []string) (TRSession, error) {
 	if v == nil || v.Partial || len(v.NotProven) != 0 || v.Warning != "" ||
 		v.TrustMode != TrustSpecificCluster || v.TDXTCBStatus != "UpToDate" ||
 		v.WorkloadName != "c8s-router-db52780d94b5" || v.Stamp == nil ||
-		hex.EncodeToString(v.Stamp.AllowlistDigest) != currentPolicy ||
-		v.PolicyCheck != PolicyPinned || !slices.Equal(v.MeasuredPolicies, history) ||
+		len(policies) == 0 || "sha256:"+hex.EncodeToString(v.Stamp.AllowlistDigest) != policies[len(policies)-1] ||
+		v.PolicyCheck != PolicyPinned || !slices.Equal(v.MeasuredPolicies, policies) ||
 		v.LeafSHA256 == [32]byte{} || !now.Before(v.LeafNotAfter) ||
 		mesh != meshHash || nodes != nodesHash || v.RouteCheck != RoutePinned ||
 		trHash(manifest) != v.RouteDigest {
 		return TRSession{}, errTRPolicy
 	}
-	// A later revision may not change any routing data.
-	var route struct {
-		Schema        string
-		Revision      uint64
-		NotBefore     time.Time
-		MaxAgeSeconds int
-		Hosts         json.RawMessage
-	}
-	decoder := json.NewDecoder(bytes.NewReader(manifest))
-	decoder.DisallowUnknownFields()
-	if !json.Valid(manifest) || decoder.Decode(&route) != nil || route.Schema != "c8s.routes/v1" ||
+	// Only the two gateway slots in the verified policy may serve this route.
+	route, ok := trRoute(manifest, slots)
+	if !ok ||
 		route.Revision < firstRevision || (route.Revision == firstRevision && v.RouteDigest != firstRoute) ||
-		route.MaxAgeSeconds != 86400 || now.Before(route.NotBefore) ||
-		trHash(route.Hosts) != "fa2d7ef23561a754f8bfd9dbe6fd4cec04a0484fc098eb5cee9fe8107deb1aed" {
+		now.Before(route.NotBefore) {
 		return TRSession{}, errTRPolicy
 	}
 	// C8s checks maxAgeSeconds since the router's last successful TA poll,
@@ -101,5 +304,5 @@ func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, started, 
 		return TRSession{}, errTRPolicy
 	}
 	return TRSession{Leaf: hex.EncodeToString(v.LeafSHA256[:]), Route: v.RouteDigest,
-		Policy: currentPolicy, Revision: route.Revision, Expires: expires}, nil
+		Policy: hex.EncodeToString(v.Stamp.AllowlistDigest), Revision: route.Revision, Expires: expires}, nil
 }

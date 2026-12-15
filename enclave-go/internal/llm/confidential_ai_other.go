@@ -4,4 +4,4 @@ package llm
 
 import "context"
 
-func runConfAIVerifier(context.Context) ([]byte, error) { return nil, errConfAI }
+func runConfAIVerifier(context.Context, string) ([]byte, error) { return nil, errConfAI }

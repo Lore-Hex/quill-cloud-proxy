@@ -29,7 +29,7 @@ import (
 )
 
 func confAITestProof() confAIProof {
-	return confAIProof{Leaf: strings.Repeat("a", 64), Route: strings.Repeat("b", 64), Revision: confAIMinRevision + 1, Policy: confAIPolicy, Expires: time.Now().Add(time.Hour)}
+	return confAIProof{Leaf: strings.Repeat("a", 64), Route: strings.Repeat("b", 64), Revision: confAIMinRevision, Policy: confAIPolicy, Head: confAIHead, Expires: time.Now().Add(time.Hour)}
 }
 
 func confAITestRoute() InvokeOptions {
@@ -49,7 +49,7 @@ func TestConfAIInvalidProofNeverDials(t *testing.T) {
 	} {
 		client := newConfAIClient()
 		tr := client.Transport.(*confAITransport)
-		tr.cache = &confAICache{verify: func(context.Context) ([]byte, error) {
+		tr.cache = &confAICache{verify: func(context.Context, string) ([]byte, error) {
 			p := confAITestProof()
 			change(&p)
 			return json.Marshal(p)
@@ -68,7 +68,7 @@ func TestConfAIInvalidProofNeverDials(t *testing.T) {
 func TestConfAIEndpointBoundary(t *testing.T) {
 	client := newConfAIClient()
 	tr := client.Transport.(*confAITransport)
-	tr.cache = &confAICache{verify: func(context.Context) ([]byte, error) {
+	tr.cache = &confAICache{verify: func(context.Context, string) ([]byte, error) {
 		t.Error("unexpected attestation for unapproved request")
 		return nil, errConfAI
 	}}
@@ -98,7 +98,11 @@ func TestConfAIEndpointBoundary(t *testing.T) {
 func TestConfAICache(t *testing.T) {
 	var calls atomic.Int32
 	p := confAITestProof()
-	c := confAICache{verify: func(context.Context) ([]byte, error) { calls.Add(1); return json.Marshal(p) }}
+	c := confAICache{verify: func(_ context.Context, previous string) ([]byte, error) {
+		calls.Add(1)
+		p.Previous = previous
+		return json.Marshal(p)
+	}}
 	var wg sync.WaitGroup
 	for range 20 {
 		wg.Go(func() {
@@ -113,6 +117,13 @@ func TestConfAICache(t *testing.T) {
 		t.Fatal("concurrent refreshes")
 	}
 	c.invalidate(c.last)
+	p.Head, p.Policy = strings.Repeat("c", 64), strings.Repeat("d", 64)
+	p.Revision++
+	if result, err := c.get(t.Context()); err != nil || result.Previous != confAIHead || result.Policy != p.Policy {
+		t.Fatal("rejecting a verified rotation")
+	}
+	c.invalidate(c.last)
+	p.Head = strings.Repeat("e", 64)
 	p.Revision--
 	if _, err := c.get(t.Context()); err == nil {
 		t.Fatal("accepted rollback after invalidation")
@@ -229,7 +240,7 @@ data: [DONE]
 			tr.roots.RootCAs = x509.NewCertPool()
 			tr.roots.RootCAs.AddCert(s.Certificate())
 			tr.roots.ServerName = "example.com"
-			tr.cache = &confAICache{verify: func(context.Context) ([]byte, error) {
+			tr.cache = &confAICache{verify: func(context.Context, string) ([]byte, error) {
 				p := confAITestProof()
 				if tc.name != "wrong-leaf" {
 					p.Leaf = fmt.Sprintf("%x", sha256.Sum256(s.Certificate().Raw))
@@ -296,8 +307,8 @@ func TestConfAILiveHandshake(t *testing.T) {
 	client := newConfAIClient()
 	tr := client.Transport.(*confAITransport)
 	if path := os.Getenv("TR_TEST_CONFAI_VERIFIER"); path != "" {
-		tr.cache = &confAICache{verify: func(ctx context.Context) ([]byte, error) {
-			cmd := exec.CommandContext(ctx, path)
+		tr.cache = &confAICache{verify: func(ctx context.Context, previous string) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, path, previous)
 			cmd.Env = []string{}
 			return cmd.Output()
 		}}
@@ -333,8 +344,8 @@ func TestConfAILiveInference(t *testing.T) {
 	}
 	client := newConfAIClient()
 	tr := client.Transport.(*confAITransport)
-	tr.cache = &confAICache{verify: func(ctx context.Context) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, path)
+	tr.cache = &confAICache{verify: func(ctx context.Context, previous string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, path, previous)
 		cmd.Env = []string{}
 		return cmd.Output()
 	}}
