@@ -8,10 +8,21 @@ import (
 	"time"
 )
 
-func tunnelHandler(ctx context.Context, dial func() (net.Conn, error)) http.Handler {
+// Each parent port has a fixed destination. TLS stays inside the helper;
+// the pinned Maple SDK chooses the production history URL and verifies PCRs.
+func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect || r.Host != "enclave.trymaple.ai:443" ||
-			r.URL.Host != r.Host || r.URL.User != nil || r.URL.RawQuery != "" || r.URL.Path != "" {
+		if r.Method != http.MethodConnect || r.URL.Host != r.Host || r.RequestURI != r.Host {
+			http.Error(w, "destination denied", http.StatusForbidden)
+			return
+		}
+		var port uint32
+		switch r.Host {
+		case "enclave.trymaple.ai:443":
+			port = 8136
+		case "raw.githubusercontent.com:443":
+			port = 8146
+		default:
 			http.Error(w, "destination denied", http.StatusForbidden)
 			return
 		}
@@ -19,7 +30,7 @@ func tunnelHandler(ctx context.Context, dial func() (net.Conn, error)) http.Hand
 			http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		upstream, err := dial()
+		upstream, err := dial(port)
 		if err != nil {
 			http.Error(w, "tunnel unavailable", http.StatusBadGateway)
 			return

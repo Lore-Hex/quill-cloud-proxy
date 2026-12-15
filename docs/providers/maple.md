@@ -141,7 +141,7 @@ the history with (`history_public_key_der` in `verified-release.json`).
 
 Two properties of the signed history follow from the SDK model:
 
-- On GCP and Azure every signed production measurement is accepted, back to
+- On fleets with the production history connection, every signed production measurement is accepted, back to
   the first entry in April 2025, including the ones our static pin retired.
   Maple revokes a measurement admitted through the history only by removing
   its entry from the file. The SDK's two embedded measurements and our `PCR0`
@@ -170,11 +170,12 @@ What changes and what does not:
   `serving_policy()` when the SDK supports it.
 - The managed-model restriction, Transport V2 encryption, workspace cache
   isolation and the rejection of every other Maple model are unchanged.
-- AWS: the helper reaches Maple only through a parent tunnel limited to
-  `enclave.trymaple.ai:443`, so it cannot fetch the history there; the fetch
-  fails closed in well under a second. The AWS standby therefore accepts only
-  the static set (our `PCR0` plus the SDK's two embedded production
-  measurements) and, unlike GCP and Azure, still fails closed on a rotation.
+- AWS: ship the parent template and measured helper together. The SDK can
+  fetch the same production history via a second fixed CONNECT destination
+  (`raw.githubusercontent.com:443`, vsock 8146). The parent relays opaque
+  bytes; TLS, URL selection and signature checks stay inside the enclave.
+  Older hosts without 8146 can serve only the static set. Verify a non-static
+  signed measurement before counting standby as rotation-ready.
   GCP and Azure connect directly.
 - Availability while the static pin is stale: each request starts its own
   helper, so every request fetches the history (92 KB, about 35 ms extra in a
@@ -1082,9 +1083,9 @@ adds:
   missing scopes use fresh independent roots.
 - A second terminal gate withholding `[DONE]` until the authenticated helper
   stream ends and its process exits successfully.
-- An AWS CONNECT tunnel allowing only `enclave.trymaple.ai:443`, forwarding
-  opaque TLS through parent vsock port 8136. The deployment template includes
-  this tunnel; ports 8132-8135 are reserved by the separate Bedrock
+- AWS CONNECT tunnels allowing only `enclave.trymaple.ai:443` (8136) and
+  `raw.githubusercontent.com:443` (8146) for signed production history.
+  The deployment template includes both; ports 8132-8135 are reserved by the separate Bedrock
   Runtime work. No parent-host decryption is implemented.
 
 The registered LLM adapter rejects BYOK, unpinned model
