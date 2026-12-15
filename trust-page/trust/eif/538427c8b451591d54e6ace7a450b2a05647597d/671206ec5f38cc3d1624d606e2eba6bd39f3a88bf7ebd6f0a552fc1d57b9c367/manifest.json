@@ -1,0 +1,14 @@
+{
+  "builder_image": "330422590279.dkr.ecr.eu-west-1.amazonaws.com/quill-enclave-eif-builder@sha256:e423b97266981b65149bd53e5877d9e67a57ec4a458f890d62fbf04839f4d8ff",
+  "eif_sha256": "671206ec5f38cc3d1624d606e2eba6bd39f3a88bf7ebd6f0a552fc1d57b9c367",
+  "eif_size_bytes": 628891193,
+  "enclave_image_id": "sha256:94454370945943e151699621cf63d0e665f0e922f56f590b1282f724a478e4f3",
+  "measurements": {
+    "PCR0": "f86aa228286cfa5c80a5f28d2a668f49263867eb62720297ada7dd43d517bdc4e7a9242e3f96d95030125bcb345f78f6",
+    "PCR1": "0343b056cd8485ca7890ddd833476d78460aed2aa161548e4e26bedf321726696257d623e8805f3f605946b3d8b0c6aa",
+    "PCR2": "3b4742fbce42e37919cf22fe88bcacc9d33a401a4c2d64bc0ec72c9ded9b4dc9cd0ee3e23989bb5ab998daf39618f9c6"
+  },
+  "nitro_cli_version": "1.5.3",
+  "schema": "trustedrouter.aws-eif.v1",
+  "source_commit": "538427c8b451591d54e6ace7a450b2a05647597d"
+}
