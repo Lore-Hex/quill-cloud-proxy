@@ -123,7 +123,9 @@ func (c *openAICompatibleClient) InvokeStreaming(
 			return errConfAI
 		}
 	}
-	if c.provider == "cloudflare-workers-ai" && (option.UpstreamModel == clairicUpstream || (option.UpstreamModel == "" && req != nil && req.Model == clairicModel)) {
+	if c.provider == "cloudflare-workers-ai" && (option.UpstreamModel == clairicUpstream ||
+		option.UpstreamModel == clairicFlashUpstream || option.Model == clairicFlashModel ||
+		(req != nil && (req.Model == clairicFlashModel || (option.UpstreamModel == "" && req.Model == clairicModel)))) {
 		return c.invokeClairic(ctx, req, out, option)
 	}
 	if handled, err := invokeBYOKStreaming(ctx, req, body, out, firstOptions(options)); handled {
