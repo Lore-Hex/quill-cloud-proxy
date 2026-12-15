@@ -248,12 +248,13 @@ func (m *multiClient) invokePhalaEmbedding(ctx context.Context, req *qtypes.Embe
 		return nil, phalaMissingReceipt
 	}
 	receipt, _, err := phalaCall(guard, "/aci/receipts/"+rid, m.phala.apiKey, nil, 64<<10)
-	if err != nil || !p.accepts(receipt, rid, data, res, start, time.Now()) {
+	if err != nil {
 		phalaSessions.invalidate(p)
-		if err != nil {
-			return nil, phalaReceiptLookup
-		}
-		return nil, phalaReceiptRejected
+		return nil, phalaReceiptLookup
+	}
+	if err := p.verifyReceipt(receipt, rid, data, res, start, time.Now()); err != nil {
+		phalaSessions.invalidate(p)
+		return nil, err
 	}
 	result, err := decodePhalaVectors(res, len(inputs))
 	if err != nil {

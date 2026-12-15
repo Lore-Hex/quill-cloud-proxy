@@ -72,52 +72,80 @@ func phalaJCS(v any) bool {
 	return true
 }
 
-func (p phalaProof) accepts(raw []byte, rid string, req, res []byte, started, now time.Time) bool {
+// Only report a field mismatch after verifying the entire signed document.
+// Never return the mismatching value, a body hash or a signature.
+func (p phalaProof) verifyReceipt(raw []byte, rid string, req, res []byte, started, now time.Time) error {
 	var r map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if !json.Valid(raw) || dec.Decode(&r) != nil || !phalaJCS(r) || !phalaReceiptID.MatchString(rid) {
-		return false
+		return phalaReceiptFormat
 	}
 	sigHex, _ := r["signature"].(string)
 	sig, err := hex.DecodeString(sigHex)
 	if err != nil || len(sig) != ed25519.SignatureSize {
-		return false
+		return phalaReceiptSignature
 	}
 	delete(r, "signature")
 	pub, err := hex.DecodeString(p.PublicKey)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return false
+		return phalaReceiptKey
 	}
 	var canon bytes.Buffer
 	enc := json.NewEncoder(&canon)
 	enc.SetEscapeHTML(false)
 	if enc.Encode(r) != nil || !ed25519.Verify(pub, bytes.TrimSuffix(canon.Bytes(), []byte{'\n'}), sig) {
-		return false
+		return phalaReceiptSignature
 	}
-	if r["key_id"] != p.KeyID || r["workload_keyset_digest"] != p.Digest || r["api_version"] != "aci/1" || r["receipt_id"] != rid ||
-		r["method"] != "POST" || r["endpoint"] != "/v1/embeddings" || r["model"] != phalaEmbeddingModel {
-		return false
+	if r["key_id"] != p.KeyID {
+		return phalaReceiptKey
+	}
+	if r["workload_keyset_digest"] != p.Digest {
+		return phalaReceiptKeyset
+	}
+	if r["api_version"] != "aci/1" || r["receipt_id"] != rid || r["method"] != "POST" || r["endpoint"] != "/v1/embeddings" {
+		return phalaReceiptScope
+	}
+	if r["model"] != phalaEmbeddingModel {
+		return phalaReceiptModel
 	}
 	stamp, _ := r["served_at"].(json.Number)
 	served, err := stamp.Int64()
-	if err != nil || served < started.Unix()-3 || served > now.Unix()+3 || served >= p.NotAfter || now.Unix() >= p.NotAfter {
-		return false
+	switch {
+	case err != nil:
+		return phalaReceiptStamp
+	case served < started.Unix()-3:
+		return phalaReceiptEarly
+	case served > now.Unix()+3:
+		return phalaReceiptLate
+	case served >= p.NotAfter || now.Unix() >= p.NotAfter:
+		return phalaReceiptExpired
 	}
 	events, _ := r["event_log"].([]any)
 	expected := []string{"request.received", "middleware.forwarded", "route.selected", "request.forwarded", "upstream.verified", "response.received", "response.returned"}
 	if len(events) != len(expected) {
-		return false
+		return phalaReceiptEvents
 	}
 	for i, name := range expected {
 		ev, ok := events[i].(map[string]any)
 		if !ok || ev["type"] != name {
-			return false
+			return phalaReceiptEvents
 		}
 	}
 	up := events[4].(map[string]any)
-	return events[0].(map[string]any)["body_hash"] == phalaHash(req) &&
-		events[2].(map[string]any)["target_route_id"] == "phala-434:"+phalaEmbeddingModel &&
-		up["session_id"] == p.Session && up["model_id"] == phalaRevision && up["result"] == "verified" && up["required"] == true &&
-		events[6].(map[string]any)["body_hash"] == phalaHash(res)
+	switch {
+	case events[0].(map[string]any)["body_hash"] != phalaHash(req):
+		return phalaReceiptRequest
+	case events[2].(map[string]any)["target_route_id"] != "phala-434:"+phalaEmbeddingModel:
+		return phalaReceiptRoute
+	case up["session_id"] != p.Session:
+		return phalaReceiptSession
+	case up["model_id"] != phalaRevision:
+		return phalaReceiptRevision
+	case up["result"] != "verified" || up["required"] != true:
+		return phalaReceiptUpstream
+	case events[6].(map[string]any)["body_hash"] != phalaHash(res):
+		return phalaReceiptResponse
+	}
+	return nil
 }
