@@ -14,6 +14,7 @@ func TestDeepInfraSpeechContract(t *testing.T) {
 		{"hexgrad/kokoro-82m", "hexgrad/Kokoro-82M", "text"},
 		{"sesame/csm-1b", "sesame/csm-1b", "text"},
 		{"resembleai/chatterbox-turbo", "ResembleAI/chatterbox-turbo", "text"},
+		{"resembleai/chatterbox-multilingual", "ResembleAI/chatterbox-multilingual", "text"},
 		{"inworld-ai/realtime-tts-2", "inworld-ai/realtime-tts-2", "text"},
 		{"canopylabs/orpheus-3b-0.1-ft", "canopylabs/orpheus-3b-0.1-ft", "input"},
 	} {
