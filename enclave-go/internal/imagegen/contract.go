@@ -275,14 +275,20 @@ var falSquares = map[string]struct {
 	price    int
 	units    float64
 }{
-	"fal/flux-1-schnell":                {"fal-ai/flux/schnell", 3146, 0},
-	"black-forest-labs/flux-1-dev":      {"fal-ai/flux/dev", 25000, 1},
-	"black-forest-labs/flux-2-dev":      {"fal-ai/flux-2", 12000, 1},
-	"black-forest-labs/flux-1-krea-dev": {"fal-ai/flux/krea", 25000, 1},
-	"krea/krea-3":                       {"krea/v3/text-to-image", 30000, 1.2},
-	"qwen/qwen-image":                   {"fal-ai/qwen-image", 20000, 1},
-	"qwen/qwen-image-2512":              {"fal-ai/qwen-image-2512", 20000, 1},
-	"tongyi-mai/z-image-turbo":          {"fal-ai/z-image/turbo", 5000, 1},
+	"fal/flux-1-schnell":                     {"fal-ai/flux/schnell", 3146, 0},
+	"black-forest-labs/flux-1-dev":           {"fal-ai/flux/dev", 25000, 1},
+	"black-forest-labs/flux-2-dev":           {"fal-ai/flux-2", 12000, 1},
+	"black-forest-labs/flux-1-krea-dev":      {"fal-ai/flux/krea", 25000, 1},
+	"krea/krea-3":                            {"krea/v3/text-to-image", 30000, 1.2},
+	"qwen/qwen-image":                        {"fal-ai/qwen-image", 20000, 1},
+	"qwen/qwen-image-2512":                   {"fal-ai/qwen-image-2512", 20000, 1},
+	"tongyi-mai/z-image-turbo":               {"fal-ai/z-image/turbo", 5000, 1},
+	"fal/flux-2-flash":                       {"fal-ai/flux-2/flash", 5000, 1},
+	"fal/flux-2-turbo":                       {"fal-ai/flux-2/turbo", 8000, 1},
+	"krea/krea-2-turbo":                      {"fal-ai/krea-2/turbo", 8000, 1},
+	"black-forest-labs/flux-2-klein-4b-base": {"fal-ai/flux-2/klein/4b/base", 9000, 1},
+	"black-forest-labs/flux-2-klein-9b-base": {"fal-ai/flux-2/klein/9b/base", 11000, 1},
+	"fal/flux-1-srpo":                        {"fal-ai/flux-1/srpo", 25000, 1},
 }
 
 func falSpec(id string) ModelSpec {
