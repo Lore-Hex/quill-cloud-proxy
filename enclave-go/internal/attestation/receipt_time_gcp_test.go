@@ -70,6 +70,20 @@ func TestPhalaTimeChallenge(t *testing.T) {
 		t.Fatal("replayed signed time accepted")
 	}
 	nonce := hex.EncodeToString(previous[:])
+	// A single challenge on the production launcher is a scalar, unlike
+	// the multi-nonce /attestation response. The guest clock lags Google's.
+	claims["eat_nonce"] = nonce
+	if got, err := verifyReceiptTime(sign(), jwks, nonce, stamp.Add(-8*time.Second)); err != nil || !got.Equal(stamp) {
+		t.Fatal("rejected signed single-challenge time on a slow guest")
+	}
+	for _, bad := range []any{nil, "", "wrong", 123, []string{}, []string{"wrong"}, []any{nil},
+		[]any{[]string{nonce}}, []any{nonce, nil}, map[string]any{"nonce": nonce}} {
+		claims["eat_nonce"] = bad
+		if _, err := verifyReceiptTime(sign(), jwks, nonce, stamp); err == nil {
+			t.Errorf("accepted invalid nonce claim of type %T", bad)
+		}
+	}
+	claims["eat_nonce"] = nonce
 	for k, bad := range map[string]any{
 		"iss": "wrong", "aud": "wrong", "nbf": stamp.Unix() + 100, "exp": stamp.Unix(),
 		"swname": "unknown", "hwmodel": "GCP_SHIELDED_VM", "dbgstat": "debug", "submods": nil,

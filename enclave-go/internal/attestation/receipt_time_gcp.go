@@ -110,7 +110,7 @@ func verifyReceiptTime(token, jwks []byte, challenge string, now time.Time) (tim
 	var c struct {
 		Iss, Aud, Swname, Dbgstat, Hwmodel string
 		Iat, Nbf, Exp                      int64
-		Nonces                             []string `json:"eat_nonce"`
+		Nonce                              any      `json:"eat_nonce"`
 		Accounts                           []string `json:"google_service_accounts"`
 		Submods                            struct {
 			GCE struct {
@@ -123,7 +123,7 @@ func verifyReceiptTime(token, jwks []byte, challenge string, now time.Time) (tim
 	}
 	if decide.CheckNoDuplicateKeys(jws.PayloadJSON) != nil || json.Unmarshal(jws.PayloadJSON, &c) != nil ||
 		c.Iss != "https://confidentialcomputing.googleapis.com" || c.Aud != receiptTimeAudience ||
-		len(c.Nonces) != 1 || c.Nonces[0] != challenge || c.Iat <= 0 || c.Nbf > c.Iat ||
+		!matchesReceiptTimeNonce(c.Nonce, challenge) || c.Iat <= 0 || c.Nbf > c.Iat ||
 		c.Exp <= c.Iat || c.Exp <= now.Unix() || c.Swname != "CONFIDENTIAL_SPACE" ||
 		c.Dbgstat != "disabled-since-boot" || c.Hwmodel != "GCP_INTEL_TDX" ||
 		c.Submods.GCE.Project != "44325983244" || !slices.Contains(c.Submods.Space.Support, "STABLE") ||
@@ -131,6 +131,19 @@ func verifyReceiptTime(token, jwks []byte, challenge string, now time.Time) (tim
 		return time.Time{}, errReceiptTime
 	}
 	return time.Unix(c.Iat, 0), nil
+}
+
+// Confidential Space can encode one challenge as a scalar or a singleton
+// array. Only a sole, direct string can bind this time sample to our mint.
+func matchesReceiptTimeNonce(claim any, challenge string) bool {
+	if values, ok := claim.([]any); ok {
+		if len(values) != 1 {
+			return false
+		}
+		claim = values[0]
+	}
+	value, ok := claim.(string)
+	return ok && len(challenge) == 64 && value == challenge
 }
 
 func receiptTimeKey(jwks []byte, kid string) *rsa.PublicKey {
