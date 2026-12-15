@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	confAIHost   = "api.confidential.ai"
-	confAIBase   = "https://" + confAIHost + "/v1"
-	confAIModel  = "deepseek/deepseek-v4.1-flash-1017"
-	confAINative = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-	confAIPolicy = "1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f"
+	confAIHost        = "api.confidential.ai"
+	confAIBase        = "https://" + confAIHost + "/v1"
+	confAIModel       = "deepseek/deepseek-v4.1-flash-1017"
+	confAINative      = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+	confAIPolicy      = "f5354be44e8c429c78ce728c66febe89fab8c023237a869091433e2c0c76ead5"
+	confAIMinRevision = 1797272282
 )
 
 var errConfAI = errors.New("confidential-ai: attested session unavailable")
@@ -120,7 +121,7 @@ func (c *confAICache) get(ctx context.Context) (confAIProof, error) {
 		defer c.mu.Unlock()
 		if err != nil || len(raw) > 1024 || json.Unmarshal(raw, &p) != nil ||
 			!confAIDigest(p.Leaf) || !confAIDigest(p.Route) || p.Policy != confAIPolicy ||
-			p.Revision < 1797017328 || p.Revision < last.Revision ||
+			p.Revision < confAIMinRevision || p.Revision < last.Revision ||
 			(p.Revision == last.Revision && p.Route != last.Route) ||
 			!time.Now().Before(p.Expires) || deadline.Err() != nil {
 			c.backoff = time.Now().Add(5 * time.Second)
