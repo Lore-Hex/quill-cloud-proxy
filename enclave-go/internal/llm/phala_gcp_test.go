@@ -49,29 +49,43 @@ func TestPhalaReceiptBindsExactExchange(t *testing.T) {
 		return raw
 	}
 	good := sign()
-	if !p.accepts(good, "rid", req, res, now, now) {
+	if p.verifyReceipt(good, "rid", req, res, now, now) != nil {
 		t.Fatal("valid receipt rejected")
 	}
-	if p.accepts(good, "other", req, res, now, now) || p.accepts(good, "rid", res, req, now, now) ||
-		p.accepts(good, "rid", req, res, now, now.Add(time.Minute)) ||
-		p.accepts(bytes.Replace(good, []byte("digest\":\"digest"), []byte("digest\":\"wrong"), 1), "rid", req, res, now, now) {
-		t.Fatal("accepted mismatched exchange")
+	if p.verifyReceipt(good, "other", req, res, now, now) != phalaReceiptScope ||
+		p.verifyReceipt(good, "rid", res, req, now, now) != phalaReceiptRequest ||
+		p.verifyReceipt(good, "rid", req, res, now, now.Add(time.Minute)) != phalaReceiptExpired ||
+		p.verifyReceipt(nil, "rid", req, res, now, now) != phalaReceiptFormat ||
+		p.verifyReceipt(bytes.Replace(good, []byte("digest\":\"digest"), []byte("digest\":\"wrong"), 1), "rid", req, res, now, now) != phalaReceiptSignature {
+		t.Fatal("mismatched exchange or tampering not rejected at expected boundary")
 	}
 	for _, tc := range []struct {
 		m     map[string]any
 		field string
 		value any
+		want  phalaFailure
 	}{
-		{r, "model", "other"}, {r, "endpoint", "/v1/chat/completions"}, {r, "served_at", now.Unix() - 30},
-		{r, "key_id", "other"}, {r, "workload_keyset_digest", "other"}, {r, "event_log", events[:6]},
-		{events[0], "body_hash", "other"}, {events[2], "target_route_id", "other"}, {events[3], "type", "request.retried"},
-		{events[4], "session_id", "other"}, {events[4], "model_id", phalaEmbeddingModel},
-		{events[4], "result", "unknown"}, {events[4], "required", false}, {events[6], "body_hash", "other"},
+		{r, "model", "other", phalaReceiptModel},
+		{r, "endpoint", "/v1/chat/completions", phalaReceiptScope},
+		{r, "served_at", now.Unix() - 30, phalaReceiptEarly},
+		{r, "served_at", now.Unix() + 4, phalaReceiptLate},
+		{r, "served_at", "other", phalaReceiptStamp},
+		{r, "key_id", "other", phalaReceiptKey},
+		{r, "workload_keyset_digest", "other", phalaReceiptKeyset},
+		{r, "event_log", events[:6], phalaReceiptEvents},
+		{events[0], "body_hash", "other", phalaReceiptRequest},
+		{events[2], "target_route_id", "other", phalaReceiptRoute},
+		{events[3], "type", "request.retried", phalaReceiptEvents},
+		{events[4], "session_id", "other", phalaReceiptSession},
+		{events[4], "model_id", phalaEmbeddingModel, phalaReceiptRevision},
+		{events[4], "result", "unknown", phalaReceiptUpstream},
+		{events[4], "required", false, phalaReceiptUpstream},
+		{events[6], "body_hash", "other", phalaReceiptResponse},
 	} {
 		old := tc.m[tc.field]
 		tc.m[tc.field] = tc.value
-		if p.accepts(sign(), "rid", req, res, now, now) {
-			t.Errorf("signed mismatch accepted: %s", tc.field)
+		if err := p.verifyReceipt(sign(), "rid", req, res, now, now); err != tc.want {
+			t.Errorf("signed mismatch %s: got %q, want %q", tc.field, PhalaEmbeddingFailure(err), PhalaEmbeddingFailure(tc.want))
 		}
 		tc.m[tc.field] = old
 	}

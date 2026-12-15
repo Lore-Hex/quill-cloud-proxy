@@ -24,7 +24,23 @@ const (
 	phalaEnvelope
 	phalaMissingReceipt
 	phalaReceiptLookup
-	phalaReceiptRejected
+	phalaReceiptFormat
+	phalaReceiptSignature
+	phalaReceiptKey
+	phalaReceiptKeyset
+	phalaReceiptScope
+	phalaReceiptModel
+	phalaReceiptStamp
+	phalaReceiptEarly
+	phalaReceiptLate
+	phalaReceiptExpired
+	phalaReceiptEvents
+	phalaReceiptRequest
+	phalaReceiptRoute
+	phalaReceiptSession
+	phalaReceiptRevision
+	phalaReceiptUpstream
+	phalaReceiptResponse
 	phalaVector
 	phalaBackoff
 )
@@ -39,8 +55,25 @@ func PhalaEmbeddingFailure(err error) string {
 		phalaSession: "session", phalaLaunch: "verifier-start", phalaAttestation: "attestation",
 		phalaBindingInvalid: "binding", phalaExpired: "expired", phalaTransport: "transport",
 		phalaStatus: "upstream-status", phalaEnvelope: "envelope", phalaMissingReceipt: "receipt-id",
-		phalaReceiptLookup: "receipt-lookup", phalaReceiptRejected: "receipt-validation",
-		phalaVector: "vector", phalaBackoff: "backoff",
+		phalaReceiptLookup:    "receipt-lookup",
+		phalaReceiptFormat:    "receipt-format",
+		phalaReceiptSignature: "receipt-signature",
+		phalaReceiptKey:       "receipt-key",
+		phalaReceiptKeyset:    "receipt-keyset",
+		phalaReceiptScope:     "receipt-scope",
+		phalaReceiptModel:     "receipt-model",
+		phalaReceiptStamp:     "receipt-timestamp",
+		phalaReceiptEarly:     "receipt-early",
+		phalaReceiptLate:      "receipt-late",
+		phalaReceiptExpired:   "receipt-expired",
+		phalaReceiptEvents:    "receipt-events",
+		phalaReceiptRequest:   "receipt-request",
+		phalaReceiptRoute:     "receipt-route",
+		phalaReceiptSession:   "receipt-session",
+		phalaReceiptRevision:  "receipt-revision",
+		phalaReceiptUpstream:  "receipt-upstream",
+		phalaReceiptResponse:  "receipt-response",
+		phalaVector:           "vector", phalaBackoff: "backoff",
 	}
 	var failure phalaFailure
 	if errors.As(err, &failure) && int(failure) < len(stages) {
