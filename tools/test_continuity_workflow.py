@@ -935,9 +935,12 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             "tools/replacement_hold.py",
             "tools/replacement_authority.py",
             "tools/replacement_issuer.py",
+            "tools/replacement_dispatch.py",
             "tools/test_replacement_hold.py",
             "tools/test_replacement_authority.py",
             "tools/test_replacement_issuer.py",
+            "tools/test_replacement_reconciliation.py",
+            "tools/test_replacement_dispatch.py",
         ):
             self.assertIn(expected, paths)
         self.assertFalse(
@@ -954,6 +957,12 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         self.assertIn(
             "python3 -m unittest tools.test_replacement_issuer",
             run_lines,
+        )
+        self.assertEqual(
+            run_lines.count(
+                "python3 -m unittest tools.test_replacement_reconciliation tools.test_replacement_dispatch"
+            ),
+            1,
         )
 
     def test_stripping_core_continuity_steps_or_gates_breaks_contract(self) -> None:

@@ -12,10 +12,20 @@ replacement_final without altering existing APIs, executing external commands,
 or branching on environment variables.
 
 Trusted, authenticated backend operations are supplied explicitly through the
-HostAdapter interface. A lost response, partial action, unverified external
-audit receipt, broken settlement history, or loss of exclusive control
-permanently poisons the release: no second attempt, recovery, cleanup, lock
-release, or custody list narrowing is permitted from this interlock.
+HostAdapter interface (or ProtectedHostAdapter in protected mode). In protected
+mode, forward confirmation requires independent reconciliation through
+reconcile_forward(decision_id, deadline) before local state advances, while
+recovery and cancellation remain separate without invoking forward
+reconciliation. Protected confirmation requires exact canonical types for the
+reserved plan and every settling fleet snapshot (including boolean stability
+flags), revalidates the private release root, exact reservation, live exclusive
+control, and monotonic/wall-clock deadlines around both the pre-reconciliation
+and post-reconciliation inventory reads, and performs no further slow work
+after the final control check before advancing local state. A lost response,
+partial action, unverified external audit receipt, failed reconciliation,
+broken settlement history, or loss of exclusive control permanently poisons the
+release: no second attempt, recovery, cleanup, lock release, or custody list
+narrowing is permitted from this interlock.
 """
 from __future__ import annotations
 
@@ -74,6 +84,7 @@ _REQUIRED_ADAPTER_METHODS = (
 _REQUIRED_PROTECTED_ADAPTER_METHODS = (
     "request_boot_hold",
     "check_boot_hold",
+    "reconcile_forward",
     "reserve_action",
     "read_reserved",
     "check_control",
@@ -547,6 +558,104 @@ def _validate_fleet_identities(fleet: gate.Fleet) -> None:
         seen_names.add((member.vm.zone, member.vm.name))
 
 
+def _validate_protected_settling_fleet(fleet: gate.Fleet) -> None:
+    _require(
+        type(fleet) is gate.Fleet
+        and type(fleet.members) is dict
+        and type(fleet.targets) is dict
+        and type(fleet.stable) is dict
+        and type(fleet.without_vm) is dict,
+        "invalid fleet inventory",
+    )
+    _validate_fleet_identities(fleet)
+    _require(
+        all(type(region) is str and type(flag) is bool for region, flag in fleet.stable.items())
+        and all(type(region) is str and type(target) is str for region, target in fleet.targets.items())
+        and all(
+            type(region) is str
+            and type(names) is list
+            and all(type(name) is str for name in names)
+            for region, names in fleet.without_vm.items()
+        )
+        and all(
+            type(key) is str
+            and type(member.region) is str
+            and type(member.template) is str
+            and type(member.action) is str
+            and (member.drain is None or type(member.drain) is str)
+            and type(member.vm.zone) is str
+            and type(member.vm.instance_id) is str
+            and type(member.vm.inventory_status) is str
+            for key, member in fleet.members.items()
+        ),
+        "invalid protected fleet field types",
+    )
+
+
+def _require_exact_reserved(current: object, expected: admission.Reserved) -> None:
+    _require(type(expected) is admission.Reserved and type(current) is admission.Reserved, "reserved plan mismatch")
+    cur_action = current.action
+    exp_action = expected.action
+    _require(type(cur_action) is journal.Action and type(exp_action) is journal.Action, "reserved plan mismatch")
+    _require(
+        type(cur_action.run) is int
+        and type(cur_action.attempt) is int
+        and type(cur_action.source) is str
+        and type(cur_action.reservation_sha256) is str
+        and type(cur_action.ordinal) is int
+        and type(cur_action.name) is str
+        and type(cur_action.targets) is tuple
+        and type(cur_action.plan_sha256) is str
+        and all(
+            type(row) is tuple
+            and len(row) == 4
+            and type(row[0]) is str
+            and type(row[1]) is str
+            and type(row[2]) is str
+            and type(row[3]) is bool
+            for row in cur_action.targets
+        ),
+        "reserved plan mismatch",
+    )
+    cur_trans = current.transition
+    exp_trans = expected.transition
+    _require(type(cur_trans) is final.Transition and type(exp_trans) is final.Transition, "reserved plan mismatch")
+    _require(
+        type(cur_trans.run) is int
+        and type(cur_trans.attempt) is int
+        and type(cur_trans.source) is str
+        and type(cur_trans.incoming) is str
+        and type(cur_trans.targets) is tuple
+        and all(
+            type(row) is tuple and len(row) == 2 and type(row[0]) is str and type(row[1]) is str
+            for row in cur_trans.targets
+        )
+        and type(cur_trans.initial_epochs) is frozenset
+        and all(type(epoch) is str for epoch in cur_trans.initial_epochs),
+        "reserved plan mismatch",
+    )
+    _require(
+        type(current.restoration) is tuple
+        and all(
+            type(row) is tuple
+            and len(row) == 3
+            and type(row[0]) is str
+            and type(row[1]) is str
+            and type(row[2]) is str
+            for row in current.restoration
+        )
+        and type(current.extra_templates) is tuple
+        and all(
+            type(row) is tuple and len(row) == 2 and type(row[0]) is str and type(row[1]) is str
+            for row in current.extra_templates
+        )
+        and type(current.replacing) is frozenset
+        and all(type(region) is str for region in current.replacing),
+        "reserved plan mismatch",
+    )
+    _require(current == expected, "reserved plan mismatch")
+
+
 class DeploymentInterlock:
     """Releasing owner for one complete, non-resumable gateway rollout."""
 
@@ -919,10 +1028,14 @@ class DeploymentInterlock:
         with self._state_lock:
             self._poisoned = True
 
+    def _monotonic_now(self) -> float:
+        now = time.monotonic()
+        _require(_finite_number(now) and now >= 0 and now >= self._last_monotonic, "clock invalid")
+        self._last_monotonic = float(now)
+        return self._last_monotonic
+
     def _fresh_start(self) -> float:
-        started = time.monotonic()
-        _require(_finite_number(started) and started >= 0 and started >= self._last_monotonic, "clock invalid")
-        self._last_monotonic = float(started)
+        started = self._monotonic_now()
         self._wall.read()
         return started
 
@@ -1207,17 +1320,21 @@ class DeploymentInterlock:
                 with state_guard:
                     reservation_failed = True
                 raise
-            if current != expected:
+            try:
+                _require_exact_reserved(current, expected)
+            except proof.Refused:
                 with state_guard:
                     reservation_failed = True
-                raise proof.Refused("reserved plan mismatch")
+                raise
             self._wall.read()
             _left(bound)
             return current
 
         def guarded_active(plan, check_deadline):
             nonlocal control_failed
-            if plan != expected:
+            try:
+                _require_exact_reserved(plan, expected)
+            except proof.Refused:
                 with state_guard:
                     control_failed = True
                 return False
@@ -1245,7 +1362,7 @@ class DeploymentInterlock:
             _left(bound)
             now = self._wall.read()
             _require(now < decision.expires_at, "custody list expired")
-            _require(decision.reserved == expected, "retained plan mismatch")
+            _require_exact_reserved(decision.reserved, expected)
             _require(type(decision.hold) is hold_mod.HoldBinding, "missing protected hold binding")
             _require(decision.evidence.nonce_sha256 not in self._retained_nonces, "replayed challenge")
             pinned = self._adapter.retain_audit_prefix(decision, digest, prefix, bound)
@@ -1259,7 +1376,7 @@ class DeploymentInterlock:
             _require(threading.current_thread() is owner_thread, "off-thread dispatch")
             _require(not dispatched_once, "duplicate dispatch")
             dispatched_once = True
-            _require(decision.reserved == expected, "dispatched plan mismatch")
+            _require_exact_reserved(decision.reserved, expected)
             _require(type(decision.hold) is hold_mod.HoldBinding, "missing protected hold binding")
             _require(
                 decision.evidence.action == action_name
@@ -1303,7 +1420,7 @@ class DeploymentInterlock:
                     _left(bound)
                     _require(self._wall.read() < decision.expires_at, "custody list expired")
                     self._verify_release_root()
-                    _require(self._adapter.read_reserved(bound) == expected, "reservation lost at mutation")
+                    _require_exact_reserved(self._adapter.read_reserved(bound), expected)
                     # Runs full attested boot/epoch recheck, live hold confirmation,
                     # durable recheck journal pin, membership check, and final local
                     # control/deadline checks with no expensive work following.
@@ -1433,7 +1550,7 @@ class DeploymentInterlock:
                 ),
                 "external audit receipt unverified",
             )
-            _require(self._adapter.read_reserved(deadline) == expected, "reservation lost after audit")
+            _require_exact_reserved(self._adapter.read_reserved(deadline), expected)
             _require(self._adapter.check_control(expected, deadline) is True, "control lost after audit")
             _left(deadline)
             self._wall.read()
@@ -2239,6 +2356,137 @@ class DeploymentInterlock:
 
         return new_ops
 
+    def _derive_settled_predecessor(
+        self,
+        inflight: _Inflight,
+        settled_keys: tuple[str, ...],
+        new_ops: dict[str, tuple[str, DeletionRecord | TemplateChangeRecord]],
+    ) -> hold_mod.PredecessorEvidence:
+        _require(inflight.verified_hold is not None, "missing protected hold")
+        settled_sha = hold_mod.settlement_digest(
+            ordinal=inflight.ordinal,
+            action_name=inflight.reserved.action.name,
+            outgoing=sorted(inflight.outgoing),
+            settled=settled_keys,
+            operation_ids=sorted(new_ops),
+            hold_receipt_sha256=inflight.verified_hold.receipt_sha256,
+            audit_sha256=inflight.submitted.audit_sha256,
+        )
+        return hold_mod.PredecessorEvidence(
+            generation=inflight.verified_hold.generation,
+            settlement_sha256=settled_sha,
+            audit_sha256=inflight.submitted.audit_sha256,
+            hold_sha256=inflight.verified_hold.receipt_sha256,
+            interrupted_hold_sha256="",
+        )
+
+    def _verify_protected_control_and_reservation(
+        self,
+        expected: admission.Reserved,
+        deadline: float,
+        *,
+        min_monotonic: float | None = None,
+    ) -> float:
+        started_mono = self._monotonic_now()
+        _require(started_mono < deadline, "interlock deadline")
+        if min_monotonic is not None:
+            _require(started_mono >= min_monotonic, "clock invalid")
+        self._wall.read()
+        self._verify_release_root()
+        _require_exact_reserved(self._adapter.read_reserved(deadline), expected)
+        mid_mono = self._monotonic_now()
+        _require(mid_mono >= started_mono and mid_mono < deadline, "interlock deadline")
+        self._wall.read()
+        _require(self._adapter.check_control(expected, deadline) is True, "control lost")
+        finished_mono = self._monotonic_now()
+        _require(finished_mono >= mid_mono and finished_mono < deadline, "interlock deadline")
+        self._wall.read()
+        return finished_mono
+
+    def _confirm_protected_settled_boundary(
+        self,
+        expected: admission.Reserved,
+        settled_fleet: gate.Fleet,
+        deadline: float,
+        *,
+        min_monotonic: float | None = None,
+    ) -> float:
+        before_mono = self._verify_protected_control_and_reservation(
+            expected,
+            deadline,
+            min_monotonic=min_monotonic,
+        )
+        observed = _read_inventory(deadline)
+        after_read_mono = self._monotonic_now()
+        _require(after_read_mono >= before_mono and after_read_mono < deadline, "interlock deadline")
+        self._wall.read()
+        _validate_protected_settling_fleet(observed)
+        _require(observed == settled_fleet, "fleet drifted during settlement verification")
+        return self._verify_protected_control_and_reservation(
+            expected,
+            deadline,
+            min_monotonic=after_read_mono,
+        )
+
+    def _reconcile_protected_forward(
+        self,
+        *,
+        inflight: _Inflight,
+        expected_predecessor: hold_mod.PredecessorEvidence,
+        settled_fleet: gate.Fleet,
+        deadline: float,
+    ) -> None:
+        _require(inflight.verified_hold is not None, "missing protected hold")
+        decision_id = inflight.verified_hold.decision_id
+        _require(
+            type(decision_id) is str and bool(hold_mod._DECISION_ID.fullmatch(decision_id)),
+            "invalid hold decision id",
+        )
+        hold_mod.validate_predecessor(expected_predecessor)
+
+        reconcile_started = self._monotonic_now()
+        _require(reconcile_started < deadline, "interlock deadline")
+        self._wall.read()
+        reconcile_deadline = float(min(deadline, reconcile_started + gate.READ_SECONDS))
+        _require(_finite_number(reconcile_deadline) and reconcile_deadline > reconcile_started, "interlock deadline")
+
+        committed = self._adapter.reconcile_forward(decision_id, reconcile_deadline)
+
+        reconcile_finished = self._monotonic_now()
+        _require(
+            reconcile_finished >= reconcile_started
+            and reconcile_finished < reconcile_deadline
+            and reconcile_finished < deadline,
+            "reconciliation deadline exceeded",
+        )
+        self._wall.read()
+
+        hold_mod.validate_predecessor(committed)
+        _require(
+            type(committed.generation) is int
+            and committed.generation == expected_predecessor.generation
+            and type(committed.settlement_sha256) is str
+            and committed.settlement_sha256 == expected_predecessor.settlement_sha256
+            and type(committed.audit_sha256) is str
+            and committed.audit_sha256 == expected_predecessor.audit_sha256
+            and type(committed.hold_sha256) is str
+            and committed.hold_sha256 == expected_predecessor.hold_sha256
+            and type(committed.interrupted_hold_sha256) is str
+            and committed.interrupted_hold_sha256 == expected_predecessor.interrupted_hold_sha256
+            and committed == expected_predecessor,
+            "reconciled predecessor mismatch",
+        )
+
+        # Confirm release root, exact reservation, control, unchanged fleet,
+        # and clocks before and after the post-reconciliation inventory read
+        # without re-checking the live hold, which may now be completed remotely.
+        self._confirm_protected_settled_boundary(
+            inflight.reserved,
+            settled_fleet,
+            deadline,
+            min_monotonic=reconcile_finished,
+        )
+
     def confirm_completion(
         self,
         *,
@@ -2274,13 +2522,21 @@ class DeploymentInterlock:
             try:
                 settled_fleet: gate.Fleet | None = None
                 while True:
-                    _left(deadline)
-                    self._wall.read()
-                    self._verify_release_root()
-                    _require(self._adapter.read_reserved(deadline) == inflight.reserved, "reservation lost")
-                    _require(self._adapter.check_control(inflight.reserved, deadline) is True, "control lost")
+                    if self._protected:
+                        poll_mono = self._verify_protected_control_and_reservation(inflight.reserved, deadline)
+                    else:
+                        _left(deadline)
+                        self._wall.read()
+                        self._verify_release_root()
+                        _require(self._adapter.read_reserved(deadline) == inflight.reserved, "reservation lost")
+                        _require(self._adapter.check_control(inflight.reserved, deadline) is True, "control lost")
 
                     current = _read_inventory(deadline)
+                    if self._protected:
+                        after_poll_mono = self._monotonic_now()
+                        _require(after_poll_mono >= poll_mono and after_poll_mono < deadline, "interlock deadline")
+                        self._wall.read()
+                        _validate_protected_settling_fleet(current)
                     self._check_nonparticipants_and_kept(inflight, current, nonparticipant_regions)
                     if self._is_settled(inflight, current):
                         settled_fleet = current
@@ -2298,21 +2554,31 @@ class DeploymentInterlock:
                 new_ops = self._verify_operation_history(
                     inflight, watched_regions, nonparticipant_regions, deadline
                 )
+                next_predecessor: hold_mod.PredecessorEvidence | None = None
                 if self._protected:
                     _require(inflight.verified_hold is not None, "missing protected hold")
                     self._check_live_hold(inflight.verified_hold, "completion", deadline)
-
-                # Confirm control, reservation, and exact settled fleet once more
-                # after history verification before counting completion.
-                _left(deadline)
-                self._wall.read()
-                self._verify_release_root()
-                _require(self._adapter.read_reserved(deadline) == inflight.reserved, "reservation lost after history")
-                _require(self._adapter.check_control(inflight.reserved, deadline) is True, "control lost after history")
-                final_check = _read_inventory(deadline)
-                _require(final_check == settled_fleet, "fleet drifted during settlement verification")
-                _left(deadline)
-                self._wall.read()
+                    next_predecessor = self._derive_settled_predecessor(inflight, settled_keys, new_ops)
+                    self._confirm_protected_settled_boundary(inflight.reserved, settled_fleet, deadline)
+                    if inflight.is_forward:
+                        self._reconcile_protected_forward(
+                            inflight=inflight,
+                            expected_predecessor=next_predecessor,
+                            settled_fleet=settled_fleet,
+                            deadline=deadline,
+                        )
+                else:
+                    # Confirm control, reservation, and exact settled fleet once more
+                    # after history verification before counting completion.
+                    _left(deadline)
+                    self._wall.read()
+                    self._verify_release_root()
+                    _require(self._adapter.read_reserved(deadline) == inflight.reserved, "reservation lost after history")
+                    _require(self._adapter.check_control(inflight.reserved, deadline) is True, "control lost after history")
+                    final_check = _read_inventory(deadline)
+                    _require(final_check == settled_fleet, "fleet drifted during settlement verification")
+                    _left(deadline)
+                    self._wall.read()
             except BaseException:
                 self._poison()
                 raise action.Uncertain("action settlement unconfirmed") from None
@@ -2324,23 +2590,8 @@ class DeploymentInterlock:
             self._retired_instance_ids.update(m.vm.instance_id for m in inflight.outgoing.values())
             self._accepted_ops.update(new_ops)
             if self._protected:
-                _require(inflight.verified_hold is not None, "missing protected hold")
-                settled_sha = hold_mod.settlement_digest(
-                    ordinal=inflight.ordinal,
-                    action_name=inflight.reserved.action.name,
-                    outgoing=sorted(inflight.outgoing),
-                    settled=settled_keys,
-                    operation_ids=sorted(new_ops),
-                    hold_receipt_sha256=inflight.verified_hold.receipt_sha256,
-                    audit_sha256=inflight.submitted.audit_sha256,
-                )
-                self._predecessor = hold_mod.PredecessorEvidence(
-                    generation=inflight.verified_hold.generation,
-                    settlement_sha256=settled_sha,
-                    audit_sha256=inflight.submitted.audit_sha256,
-                    hold_sha256=inflight.verified_hold.receipt_sha256,
-                    interrupted_hold_sha256="",
-                )
+                _require(next_predecessor is not None, "missing protected predecessor")
+                self._predecessor = next_predecessor
 
             if inflight.is_forward:
                 self._baseline_fleet = deepcopy(settled_fleet)

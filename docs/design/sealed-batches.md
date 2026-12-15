@@ -1400,6 +1400,18 @@ Options, which combine:
   missed observation. Existing semantics stay in force until a separate
   migration deploys the authority and independent store, sets the image
   floor, runs owner rehearsal, and binds every live workflow mutation.
+
+  Protected forward confirmation requires one independent, authenticated
+  durable reconciliation by decision ID of the signed hold after fresh
+  proof, history, and control checks. Every predecessor field must match
+  before local advancement. Ambiguity forbids retry or trust narrowing,
+  and recovery and cancellation cannot advance a forward hold. The
+  proposed `setInstanceTemplate` adapter sends only the approved targets
+  after synchronous preflight through a provided host transport and is
+  tested offline. Today the live workflow enforces release-boundary checks
+  only and has no production wiring for protected replacement dispatch.
+  Live use still needs external authority services, verified compatible
+  images, authenticated readers, secure transport, and migration.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
   can actually fetch and verify is older than three days. If the list does
