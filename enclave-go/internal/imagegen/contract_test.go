@@ -82,6 +82,9 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"google/gemini-3.1-flash-image-preview",
 		"google/gemini-3.1-flash-lite-image",
 		"google/gemini-nano-banana-3",
+		"ideogram/ideogram-v4",
+		"ideogram/ideogram-v4-fast",
+		"ideogram/ideogram-v4-instant",
 		"krea/krea-2-large",
 		"krea/krea-2-medium",
 		"krea/krea-2-medium-turbo",
@@ -115,6 +118,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"riverflow/riverflow-2-fast",
 		"tencent/hy-image-v3.5-preview",
 		"tongyi-mai/z-image-turbo",
+		"tongyi-mai/z-image-turbo-tiling",
 		"x-ai/grok-imagine-image-2.0",
 		"x-ai/grok-imagine-image-quality",
 	}
@@ -765,6 +769,10 @@ func TestFALSquareMeterAndRoute(t *testing.T) {
 		{"black-forest-labs/flux-2-klein-4b-base", "fal-ai/flux-2/klein/4b/base", "1", 9000},
 		{"black-forest-labs/flux-2-klein-9b-base", "fal-ai/flux-2/klein/9b/base", "1", 11000},
 		{"fal/flux-1-srpo", "fal-ai/flux-1/srpo", "1", 25000},
+		{"ideogram/ideogram-v4", "ideogram/v4", "1.5", 15000},
+		{"ideogram/ideogram-v4-fast", "ideogram/v4/fast", "1.5", 10500},
+		{"ideogram/ideogram-v4-instant", "ideogram/v4/instant", "1.5", 7500},
+		{"tongyi-mai/z-image-turbo-tiling", "fal-ai/z-image/turbo/tiling", "1", 20000},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			resolved, err := Parse([]byte(`{"model":"` + tc.id + `","prompt":"test"}`))
