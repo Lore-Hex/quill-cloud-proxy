@@ -51,14 +51,15 @@ BYOK or privacy-level expansion is implied.
 
 ## Ergo release qualification (2026-12-02; serving trust 2026-12-04)
 
-Since 2026-12-04 the native `ergo` route trusts Maple's front enclave exactly
+Maple retired `ergo` in December 2026. This is historical qualification,
+not permission to reroute requests to a different worker.
+
+From 2026-12-04 the native `ergo` route trusted Maple's front enclave exactly
 as the DeepSeek route does and as Maple's SDK clients do: `serving_policy()`,
 described under "Serving trust policy" below. Every managed model is served by
 the same front (`enclave.trymaple.ai`), so `ManagedModel::policy()` returns the
-same policy for each, and a unit test keeps it that way. On GCP and Azure a
-Maple front rotation is accepted once Maple signs it, instead of failing closed
-until we re-pin. The AWS standby cannot fetch the signed history, so there it
-still needs the static `PCR0` re-pin (see "Serving trust policy").
+same policy for each, and a unit test keeps it that way. For the AWS
+history tunnel prerequisite, see "Serving trust policy".
 
 Before that, Ergo accepted exactly one reproduced front measurement. Maple's
 2026-12-04 rotation (source `400b1f17994c`) took the route down from about
@@ -155,7 +156,7 @@ Two properties of the signed history follow from the SDK model:
 Why: a single reproduced pin failed closed on every Maple front-enclave
 rotation until a review and a gateway release caught up. The 2026-11-16
 rotation took the route down for about 48 hours on GCP (#849). Under this
-policy, on GCP and Azure, a rotation is accepted once Maple's signed entry is
+policy, a rotation is accepted once Maple's signed entry is
 on `master` and GitHub's raw cache (`max-age=300`) has refreshed.
 
 What changes and what does not:
@@ -206,7 +207,11 @@ What changes and what does not:
   its code is unknown.
 - Qualification: `trustedrouter-maple-pilot attest-serving` checks the serving
   policy live. `attest-history` admits the live enclave only through a signed
-  history entry, because its static pin is deliberately impossible. Neither
+  history entry, because its static pin is deliberately impossible. To test
+  the Nitro proxy locally set `TR_TEST_MAPLE_PILOT` to that binary's absolute
+  path and run `go test -count=1 -run TestMapleSignedHistoryViaTunnel ./internal/maple`
+  from `enclave-go`. This uses TCP in place of parent sockets; it does not
+  qualify an actual Nitro host. Neither
   sends credentials or inference. On 2026-11-18 both passed (the history path
   in 360 ms), and `reject-pin` still refused the impossible pin on its own.
 
@@ -215,8 +220,8 @@ What changes and what does not:
 `Verify Maple release` checks the signed production approval every 30 minutes.
 It does not learn pins from the live server. It maintains the independently
 reproduced static pin; since 2026-11-18 the serving policy additionally accepts
-any measurement in Maple's signed production history on GCP and Azure (see
-above).
+any measurement in Maple's signed production history with the network
+requirements above.
 
 The reviewed baseline is `enclave-go/maple-transport/verified-release.json`.
 Only changes under `apps/`, `docs/`, the root README/license/agent instructions,
@@ -256,10 +261,8 @@ The qualified managed models are `deepseek-v4-1-flash-1017-uncensored` and
 weights publisher, not an upstream API call. Auto models, stock DeepSeek, shared Tinfoil routes and all
 other Maple models remain rejected before the encrypted helper is started.
 Changes to the dedicated worker are security-sensitive even if the model name
-is unchanged. Because GCP and Azure serving accepts Maple-signed measurements,
-a security-sensitive release under review no longer causes an outage there (the
-AWS standby still waits for the pin); the review still gates the reproduced
-static pin.
+is unchanged. When the SDK can verify Maple's signed production history,
+review need not block serving, but still gates the reproduced static pin.
 
 ## Sigstore release statements (2026-12-04)
 
