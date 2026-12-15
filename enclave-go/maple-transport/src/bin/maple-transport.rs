@@ -283,6 +283,7 @@ mod tests {
         assert!(ManagedModel::parse("inkling-2-small").is_none());
         for model in [
             ManagedModel::DeepSeek,
+            ManagedModel::Flash1214,
             ManagedModel::Ergo,
             ManagedModel::InklingUncensored,
         ] {

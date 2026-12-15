@@ -128,6 +128,29 @@ func TestMapleInklingOnlyAdmitsDedicatedManagedWorker(t *testing.T) {
 	}
 }
 
+func TestMapleFlash1214ConfidentialIdentity(t *testing.T) {
+	const model, native = "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1214"
+	noFallback := false
+	for _, tc := range []struct {
+		floor, model, upstream, usage string
+		want                          bool
+	}{
+		{"confidential", model, native, "Credits", true},
+		{"trusted", model, native, "Credits", false},
+		{"confidential", model, native, "BYOK", false},
+		{"confidential", model, "deepseek-v4-1-flash", "Credits", false},
+		{"confidential", model, "deepseek-v4-1-flash-1017-uncensored", "Credits", false},
+		{"confidential", "deepseek/deepseek-v4.1-flash-1017", native, "Credits", false},
+	} {
+		ctx := WithRequestPrivacy(t.Context(), model, nil, &qtypes.ProviderRouting{
+			Only: qtypes.StringList{"maple"}, MinPrivacy: tc.floor, AllowFallbacks: &noFallback,
+		})
+		if got := PrivateDispatchAllowed(ctx, "maple", tc.model, tc.upstream, tc.usage, tc.usage == "BYOK"); got != tc.want {
+			t.Errorf("%+v: dispatch allowed=%v", tc, got)
+		}
+	}
+}
+
 func TestTinfoilInklingSmallManagedIdentity(t *testing.T) {
 	const model, native = "thinkingmachines/inkling-2-small", "inkling-2-small"
 	noFallback := false

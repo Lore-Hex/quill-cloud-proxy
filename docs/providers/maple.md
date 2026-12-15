@@ -1,5 +1,25 @@
 # Maple pilot qualification
 
+## DeepSeek V4.1 Flash 1214: dedicated i03 and i04 (2026-12-15)
+
+The [reviewed front registry](https://github.com/MaplePrivacyLabs/Maple/blob/fb06c74da3202cde46ed5f0dbdb834caf5e88b2c/services/opensecret/src/provider_registry.rs)
+selects only i03 and i04 for `deepseek-v4-1-flash-1214`, never the shared
+1017 route, Auto or i01's uncensored weights. Both [worker pins](https://github.com/MaplePrivacyLabs/Maple/blob/fb06c74da3202cde46ed5f0dbdb834caf5e88b2c/services/opensecret/src/maple_inference.rs#L495-L518)
+match the [v0.2.0 canonical configuration](https://github.com/MaplePrivacyLabs/inference-deepseek/releases/tag/v0.2.0)
+SHA-256 `64f6dac80d8f27e5b04876dcd3efb4176de5eb38761ae6230cc030e12d004b02`
+and name `deepseek-ai/DeepSeek-V4.1-Flash-1214` revision
+`8108c1f477ea07125394e8be834696f6f9b13cfe`. The signed-history policy
+below still applies: the front verifies the workers, not the TR client.
+
+A fresh production front measurement matched the signed PCR history.
+One synthetic call through the locked Transport V2 adapter returned HTTP
+200, the exact native model, PONG, stop, 41 input / 0 cached / 13 output
+tokens and an authenticated stream end. This does not identify which replica
+answered or demonstrate a production TR charge. Admit only the managed
+`deepseek/deepseek-v4.1-flash-1214@maple/prepaid` text route after measured
+rollout and regional checks. No Trusted, BYOK, vision, tool or reasoning
+control qualification is implied.
+
 ## Inkling 2 Small Uncensored: dedicated i02
 
 The [signed front source](https://github.com/MaplePrivacyLabs/Maple/blob/4baf50f58ce4a96bc46d32aafb38a62bf2acfa0a/services/opensecret/src/provider_registry.rs)
