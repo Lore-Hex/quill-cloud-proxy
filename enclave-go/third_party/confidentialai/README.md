@@ -12,14 +12,21 @@ Not eligible for the Trusted tier or BYOK.
   pinned source archive and MIT license. build.sh compiles a separate command
   in that module. The upstream HTTP server, CLI configuration, and automatic
   forwarding retries are not used.
-- [v0.23.6](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.23.6),
+- [v0.23.7](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.23.7),
   release-bundle.json SHA-256
-  `10fbe163c0f6c090e9a23ec7900dfb5d9910a218da6367bd7b1caba61074f2c7`.
+  `f74e44d196aae930309f1fb55afdcdc0752710c310a802478dc4aba161135fae`.
   Verify the Sigstore bundle against GitHub Actions OIDC and the exact
   release-bundle.yml workflow at that tag before deriving TA measurements.
   ta-manifest.json SHA-256
   `5922c3eb8a45c322f3b8962116d5be38d3c3defa76d0996ee39f9aec436a226f`.
   The operator P-256 public key must be confirmed separately from the chain.
+- The signed v0.23.7 release (commit `138eba81ec8564dc1c71222b7bb18c96acc5fbe7`)
+  replaces `gateway-b` with `gateway`, image SHA-256
+  `e9a0117235519d55cd2376aed166db98704e3725f6277a1c098d7f09e5d5d82c`.
+  C8s log entries 21-24 add the replacement, move both routes and retire
+  the previous gateway. Keep the dual-gateway policy in the verified history
+  only. Require the final policy and route revision 1797272282 or later.
+  The TA, mesh and worker pins are unchanged.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
@@ -48,7 +55,7 @@ Not eligible for the Trusted tier or BYOK.
 
 ## Before merge and promotion
 
-1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.23.6/docs/verification.md).
+1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.23.7/docs/verification.md).
    Review the deployed worker.yaml and embedded cds-config.yaml, including
    all TA measurements, operator keys and node ranges. Reproduce the launch
    seed, check each measured policy against its signed source, and review

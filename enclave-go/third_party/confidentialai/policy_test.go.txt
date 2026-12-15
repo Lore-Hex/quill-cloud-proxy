@@ -9,8 +9,8 @@ import (
 
 const example = `{
   "schema": "c8s.routes/v1",
-  "revision": 1797017328,
-  "notBefore": "2026-12-11T19:28:48Z",
+  "revision": 1797272282,
+  "notBefore": "2026-12-14T18:18:02Z",
   "maxAgeSeconds": 86400,
   "hosts": {
     "api.confidential.ai": {
@@ -19,8 +19,8 @@ const example = `{
           "path": "/",
           "match": "prefix",
           "backend": {
-            "address": "c8s-gateway-b.confidential-inference-production.svc.cluster.local:9443",
-            "workload": "gateway-b"
+            "address": "c8s-gateway.confidential-inference-production.svc.cluster.local:9443",
+            "workload": "gateway"
           }
         }
       ]
@@ -31,8 +31,8 @@ const example = `{
           "path": "/",
           "match": "prefix",
           "backend": {
-            "address": "c8s-gateway-b.confidential-inference-production.svc.cluster.local:9443",
-            "workload": "gateway-b"
+            "address": "c8s-gateway.confidential-inference-production.svc.cluster.local:9443",
+            "workload": "gateway"
           }
         }
       ]
@@ -100,13 +100,14 @@ func TestTRPolicy(t *testing.T) {
 		modify(&bad)
 		check(bad, meshHash, nodesHash, example, now, false)
 	}
-	renewal := strings.Replace(example, "1797017328", "1797017329", 1)
+	renewal := strings.Replace(example, "1797272282", "1797272283", 1)
 	v.RouteDigest = trHash([]byte(renewal))
 	check(v, meshHash, nodesHash, renewal, now, true)
 	for _, changed := range []string{
-		strings.Replace(renewal, "gateway-b", "gateway-c", 1),
+		strings.ReplaceAll(renewal, "gateway", "gateway-b"),
+		strings.Replace(renewal, "gateway", "gateway-b", 1),
 		strings.Replace(renewal, "{", `{"newRoutingField":true,`, 1),
-		strings.Replace(renewal, "1797017329", "1797017327", 1),
+		strings.Replace(renewal, "1797272283", "1797272281", 1),
 		strings.Replace(renewal, "86400", "99999", 1),
 	} {
 		v.RouteDigest = trHash([]byte(changed))

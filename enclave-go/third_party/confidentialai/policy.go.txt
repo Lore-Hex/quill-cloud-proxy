@@ -17,9 +17,9 @@ import (
 const (
 	nodesHash     = "0df8b57c87021cc48b435644162c9a8bcee58c6736a543bb603be1bdacb2d39b"
 	meshHash      = "0563a9d17165269041f98c3423c2ec34ce6910ac46557a709c087758f6667bc5"
-	currentPolicy = "1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f"
-	firstRoute    = "0d102c3e356887ea2545bb4da960de9504af00971d7b6b7ba5b678987dfacba0"
-	firstRevision = 1797017328
+	currentPolicy = "f5354be44e8c429c78ce728c66febe89fab8c023237a869091433e2c0c76ead5"
+	firstRoute    = "bb0a5039f5c0ed3004624351b4c0f67d9b1ffa1ffb72469354225a68896eccbb"
+	firstRevision = 1797272282
 )
 
 var history = []string{
@@ -31,6 +31,8 @@ var history = []string{
 	"sha256:e955d571cf581fa6409a97985112d2081738c6fdca254ae3a9894a035e0aef32",
 	"sha256:ec797eab606f311cd9d9efe0d697d6298949378e5ca094fc5f33a6ab9244e3cc",
 	"sha256:61df16c95070c31acfc256215d3e24cc8d122768dc818f7bfd66f896bcc9d6a6",
+	"sha256:1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f",
+	"sha256:a038aa1707523369bd71ab574e2d373d14cae335b6068bd6649f980bd06d5b89",
 	"sha256:" + currentPolicy,
 }
 
@@ -85,7 +87,7 @@ func trSession(v *SessionVerdict, mesh, nodes string, manifest []byte, started, 
 	if !json.Valid(manifest) || decoder.Decode(&route) != nil || route.Schema != "c8s.routes/v1" ||
 		route.Revision < firstRevision || (route.Revision == firstRevision && v.RouteDigest != firstRoute) ||
 		route.MaxAgeSeconds != 86400 || now.Before(route.NotBefore) ||
-		trHash(route.Hosts) != "1e087f6004cba5f0c4912cb04f0d79cf7d4785d80dbd98ed051d22daae362490" {
+		trHash(route.Hosts) != "fa2d7ef23561a754f8bfd9dbe6fd4cec04a0484fc098eb5cee9fe8107deb1aed" {
 		return TRSession{}, errTRPolicy
 	}
 	// C8s checks maxAgeSeconds since the router's last successful TA poll,

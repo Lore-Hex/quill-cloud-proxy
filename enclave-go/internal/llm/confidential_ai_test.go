@@ -29,7 +29,7 @@ import (
 )
 
 func confAITestProof() confAIProof {
-	return confAIProof{Leaf: strings.Repeat("a", 64), Route: strings.Repeat("b", 64), Revision: 1797017329, Policy: confAIPolicy, Expires: time.Now().Add(time.Hour)}
+	return confAIProof{Leaf: strings.Repeat("a", 64), Route: strings.Repeat("b", 64), Revision: confAIMinRevision + 1, Policy: confAIPolicy, Expires: time.Now().Add(time.Hour)}
 }
 
 func confAITestRoute() InvokeOptions {
@@ -42,7 +42,9 @@ func TestConfAIInvalidProofNeverDials(t *testing.T) {
 		func(p *confAIProof) { p.Leaf = "bogus" },
 		func(p *confAIProof) { p.Leaf = strings.Repeat("0", 64) },
 		func(p *confAIProof) { p.Route = "" },
-		func(p *confAIProof) { p.Revision = 1 },
+		func(p *confAIProof) { p.Revision = confAIMinRevision - 1 },
+		func(p *confAIProof) { p.Policy = "1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f" },
+		func(p *confAIProof) { p.Policy = "a038aa1707523369bd71ab574e2d373d14cae335b6068bd6649f980bd06d5b89" },
 		func(p *confAIProof) { p.Policy = strings.Repeat("b", 64) },
 	} {
 		client := newConfAIClient()
