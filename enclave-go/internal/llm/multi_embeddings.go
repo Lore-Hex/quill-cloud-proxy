@@ -10,6 +10,9 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
+const phalaEmbeddingModel = "qwen/qwen3-embedding-8b"
+const phalaEmbeddingID = phalaEmbeddingModel + "-phala"
+
 // InvokeEmbedding implements EmbeddingClient for the multi-provider gateway.
 // It dispatches to the per-provider embeddings client by the provider slug
 // the control plane assigned in the authorization. Only the embedding-capable
@@ -28,6 +31,9 @@ func (m *multiClient) InvokeEmbedding(
 		return nil, fmt.Errorf("llm: private embedding dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	if provider == "phala" {
+		return m.invokePhalaEmbedding(ctx, req, option)
+	}
 	if provider == "doubleword" && (req == nil || option.UsageType != "Credits" || option.ProviderAPIKey != "" ||
 		option.Model != "qwen/qwen3-embedding-8b" || option.EndpointID != option.Model+"@doubleword/prepaid" ||
 		option.UpstreamModel != "Qwen/Qwen3-Embedding-8B") {

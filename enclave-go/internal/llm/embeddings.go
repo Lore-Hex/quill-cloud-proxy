@@ -50,6 +50,9 @@ func (c *openAICompatibleClient) InvokeEmbedding(
 	if option.Provider != "" {
 		provider = normalizeDirectProvider(option.Provider)
 	}
+	if c.provider == "phala" || provider == "phala" {
+		return nil, errPhalaACI
+	}
 	if c.provider == "maple" || provider == "maple" {
 		return nil, fmt.Errorf("llm/maple: embeddings are unsupported")
 	}
@@ -104,6 +107,9 @@ func invokeOpenAICompatibleEmbeddings(
 	req *qtypes.EmbeddingRequest,
 	upstreamModel string,
 ) (*qtypes.EmbeddingResponse, error) {
+	if normalizeDirectProvider(provider) == "phala" {
+		return nil, errPhalaACI
+	}
 	if normalizeDirectProvider(provider) == "maple" {
 		return nil, fmt.Errorf("llm/maple: ordinary HTTP transport is forbidden")
 	}

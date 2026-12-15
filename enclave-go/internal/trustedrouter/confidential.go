@@ -134,11 +134,17 @@ func validateConfidentialAuthorization(ctx context.Context, authorization *Autho
 	return nil
 }
 
+// Embedding-only registrations must not enter the chat auction table.
+var confidentialEmbeddingRoutes = map[[3]string]bool{}
+
 func privateRouteAllowed(ctx context.Context, provider, model, upstream, usage, keyProvider string, hasSecret bool) bool {
 	if TrustedOnly(ctx) && provider != "tinfoil" && provider != "privatemode" {
 		return false
 	}
 	byok, ok := confidentialRoutes[[3]string{provider, model, upstream}]
+	if !ok {
+		byok, ok = confidentialEmbeddingRoutes[[3]string{provider, model, upstream}]
+	}
 	if !ok {
 		return false
 	}
