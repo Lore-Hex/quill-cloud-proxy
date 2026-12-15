@@ -407,6 +407,7 @@ jobs:
           python3 -m unittest tools.test_replacement_hold tools.test_replacement_authority
           python3 -m unittest tools.test_replacement_issuer
           python3 -m unittest tools.test_replacement_reconciliation tools.test_replacement_dispatch
+          python3 -m unittest tools.test_replacement_host tools.test_replacement_host_boundary
           python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow
       - name: Test the sealed batches load harness
         # Loopback only: the stub, a fake gateway, control plane and store.

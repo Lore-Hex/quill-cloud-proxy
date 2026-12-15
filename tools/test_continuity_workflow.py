@@ -936,11 +936,14 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             "tools/replacement_authority.py",
             "tools/replacement_issuer.py",
             "tools/replacement_dispatch.py",
+            "tools/replacement_host.py",
             "tools/test_replacement_hold.py",
             "tools/test_replacement_authority.py",
             "tools/test_replacement_issuer.py",
             "tools/test_replacement_reconciliation.py",
             "tools/test_replacement_dispatch.py",
+            "tools/test_replacement_host.py",
+            "tools/test_replacement_host_boundary.py",
         ):
             self.assertIn(expected, paths)
         self.assertFalse(
@@ -961,6 +964,12 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         self.assertEqual(
             run_lines.count(
                 "python3 -m unittest tools.test_replacement_reconciliation tools.test_replacement_dispatch"
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_lines.count(
+                "python3 -m unittest tools.test_replacement_host tools.test_replacement_host_boundary"
             ),
             1,
         )
