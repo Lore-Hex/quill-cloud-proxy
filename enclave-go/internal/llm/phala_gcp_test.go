@@ -89,6 +89,68 @@ func TestPhalaReceiptBindsExactExchange(t *testing.T) {
 		}
 		tc.m[tc.field] = old
 	}
+	t.Run("signed clock corroborates only matching slow-clock exchanges", func(t *testing.T) {
+		calls := 0
+		before := now.Add(time.Second)
+		after := before.Add(time.Second)
+		stamp := time.Unix(now.Unix()+11, 0)
+		clock := &phalaClock{read: func(context.Context) (time.Time, time.Time, time.Time, error) {
+			calls++
+			return before, after, stamp, nil
+		}}
+		b := phalaBinding{phalaProof: p, expires: now.Add(time.Minute), clock: clock}
+		check := func(want error) {
+			t.Helper()
+			err := b.verifyExchange(t.Context(), sign(), "rid", req, res, now, now.Add(500*time.Millisecond))
+			if err != want {
+				t.Fatalf("got %q, want %q", PhalaEmbeddingFailure(err), PhalaEmbeddingFailure(want))
+			}
+		}
+		check(nil)
+		r["served_at"] = now.Unix() + 10
+		events[6]["body_hash"] = "wrong"
+		check(phalaReceiptResponse)
+		events[6]["body_hash"] = phalaHash(res)
+		if calls != 0 {
+			t.Fatal("mint on ordinary receipt or body mismatch")
+		}
+		check(nil)
+		check(nil)
+		r["served_at"] = now.Unix() + 13
+		check(phalaReceiptLate) // must not include the time spent obtaining the sample
+		r["served_at"] = now.Unix() + 5
+		check(phalaReceiptEarly)
+		r["served_at"] = now.Unix()
+		check(phalaReceiptEarly) // stale even though the guest alone would accept it
+		if calls != 1 {
+			t.Fatal("unexpected extra clock mint")
+		}
+		r["served_at"] = now.Unix() + 10
+		b.NotAfter = now.Unix() + 11
+		if b.live(now.Add(2 * time.Second)) {
+			t.Fatal("expired signed session usable for send")
+		}
+		b.NotAfter = p.NotAfter
+		for _, tc := range []struct {
+			after, issued time.Time
+			err           error
+		}{
+			{after, stamp, errPhalaACI},
+			{after, now, nil},
+			{before.Add(3 * time.Second), stamp, nil},
+			{after, before.Add(16 * time.Second), nil},
+		} {
+			b.clock = &phalaClock{read: func(context.Context) (time.Time, time.Time, time.Time, error) {
+				return before, tc.after, tc.issued, tc.err
+			}}
+			check(phalaReceiptLate)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if b.verifyExchange(ctx, sign(), "rid", req, res, now, now) != phalaExpired {
+			t.Fatal("canceled exchange accepted")
+		}
+	})
 }
 
 func TestPhalaVectorValidation(t *testing.T) {

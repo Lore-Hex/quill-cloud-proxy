@@ -116,8 +116,6 @@ func (p phalaProof) verifyReceipt(raw []byte, rid string, req, res []byte, start
 		return phalaReceiptStamp
 	case served < started.Unix()-3:
 		return phalaReceiptEarly
-	case served > now.Unix()+3:
-		return phalaReceiptLate
 	case served >= p.NotAfter || now.Unix() >= p.NotAfter:
 		return phalaReceiptExpired
 	}
@@ -146,6 +144,9 @@ func (p phalaProof) verifyReceipt(raw []byte, rid string, req, res []byte, start
 		return phalaReceiptUpstream
 	case events[6].(map[string]any)["body_hash"] != phalaHash(res):
 		return phalaReceiptResponse
+	case served > now.Unix()+3:
+		// Only a fully authenticated exchange may trigger a clock check.
+		return phalaReceiptLate
 	}
 	return nil
 }
