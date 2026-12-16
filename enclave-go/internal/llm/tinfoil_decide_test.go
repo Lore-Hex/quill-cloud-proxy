@@ -48,7 +48,7 @@ func TestTinfoilDecisionsVerifiedDispatchAndUsage(t *testing.T) {
 	req, specs := hostedRequest(t)
 	req.Model = "tinfoil/decision-small"
 	multi := &multiClient{tinfoil: tinfoilDecisionClient(t, tinfoilDecisionReply)}
-	response, err := multi.InvokeDecide(t.Context(), req, InvokeOptions{Provider: "tinfoil", UpstreamModel: "decision-small"})
+	response, err := multi.InvokeDecide(t.Context(), req, tinfoilDecisionOptions("small"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,14 +62,25 @@ func TestTinfoilDecisionsVerifiedDispatchAndUsage(t *testing.T) {
 
 func TestTinfoilDecisionsFailClosed(t *testing.T) {
 	req, _ := hostedRequest(t)
-	for _, failure := range []string{"no-client", "no-getter", "nil-client", "verifier-error", "wrong-provider"} {
+	req.Model = "tinfoil/decision-small"
+	for _, failure := range []string{"no-client", "no-getter", "nil-client", "verifier-error", "wrong-provider", "byok", "wrong-upstream", "wrong-endpoint"} {
 		t.Run(failure, func(t *testing.T) {
 			client := newTinfoilAttested("synthetic-key")
 			plain := &http.Client{Transport: byokRoundTripFunc(func(*http.Request) (*http.Response, error) { t.Fatal("unverified transport used"); return nil, nil })}
 			client.httpc = plain
 			client.httpcGetter = func() (*http.Client, error) { return nil, nil }
-			options := InvokeOptions{Provider: "tinfoil", UpstreamModel: "decision-small"}
+			options := tinfoilDecisionOptions("small")
 			switch failure {
+			case "byok", "wrong-upstream", "wrong-endpoint":
+				client.httpcGetter = func() (*http.Client, error) { t.Fatal("invalid dispatch attempted attestation"); return nil, nil }
+				switch failure {
+				case "byok":
+					options.UsageType = "BYOK"
+				case "wrong-upstream":
+					options.UpstreamModel = "decision-medium"
+				case "wrong-endpoint":
+					options.EndpointID = "another-endpoint"
+				}
 			case "no-getter":
 				client.httpcGetter = nil
 			case "verifier-error":
@@ -92,6 +103,7 @@ func TestTinfoilDecisionsFailClosed(t *testing.T) {
 
 func TestTinfoilDecisionsRefuseMalformedAccountingAndAnswers(t *testing.T) {
 	req, specs := hostedRequest(t)
+	req.Model = "tinfoil/decision-small"
 	for _, change := range [][2]string{
 		{`"model":"decision-small"`, `"model":"decision-large"`},
 		{`"input_tokens":307`, `"input_tokens":null`},
@@ -113,7 +125,7 @@ func TestTinfoilDecisionsRefuseMalformedAccountingAndAnswers(t *testing.T) {
 	} {
 		reply := strings.Replace(tinfoilDecisionReply, change[0], change[1], 1)
 		client := tinfoilDecisionClient(t, reply)
-		response, err := client.InvokeDecide(t.Context(), req, InvokeOptions{Provider: "tinfoil", UpstreamModel: "decision-small"})
+		response, err := client.InvokeDecide(t.Context(), req, tinfoilDecisionOptions("small"))
 		if err == nil {
 			_, err = decide.Verify(specs, response.Answers)
 		}

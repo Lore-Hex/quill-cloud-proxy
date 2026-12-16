@@ -69,13 +69,19 @@ func TestTinfoilDecisionChoiceLimitBeforeInference(t *testing.T) {
 			}
 			body, _ := json.Marshal(map[string]any{
 				"model": "tinfoil/decision-" + size, "state": "test",
+				"provider": map[string]any{"only": []string{"tinfoil"}, "allow_fallbacks": false, "min_privacy": "trusted"},
 				"questions": map[string]any{"q": map[string]any{
 					"type": "choice", "instructions": "Choose", "criteria": criteria,
 				}},
 			})
 			client := &fakeDecider{}
-			status, _ := runDecide(t, client, string(body))
-			if count == 27 && (status != 400 || client.seen != nil) {
+			model := "tinfoil/decision-" + size
+			log := &controlPlaneLog{authorizationResponses: []string{fmt.Sprintf(
+				`{"data":{"authorization_id":"a","model":%q,"endpoint_id":%q,"provider":"tinfoil","upstream_model":%q,"usage_type":"Credits"}}`,
+				model, model+"@tinfoil/prepaid", "decision-"+size)}}
+			server := fakeDecideControlPlane(t, log, "tinfoil")
+			status, _ := rawDecide(t.Context(), client, trustedrouter.New(server.URL, "test", server.Client()), string(body))
+			if count == 27 && (status != 400 || client.seen != nil || len(log.authorize) != 0) {
 				t.Fatalf("over-limit request reached inference: %s, %d", size, status)
 			}
 			if count == 26 && client.seen == nil {

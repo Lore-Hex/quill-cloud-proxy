@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -115,12 +116,12 @@ func validateConfidentialAuthorization(ctx context.Context, authorization *Autho
 		if TrustedOnly(ctx) {
 			deny = &ControlPlaneError{StatusCode: 503, Type: "trusted_route_unavailable", Message: "No verified Trusted route is available."}
 		}
-		if authorization == nil || !privateRouteAllowed(ctx, authorization.Provider, authorization.Model, authorization.UpstreamModel, authorization.UsageType, authorization.BYOKProvider,
+		if authorization == nil || !privateRouteAllowed(ctx, authorization.RouteType, authorization.Provider, authorization.Model, authorization.UpstreamModel, authorization.UsageType, authorization.BYOKProvider,
 			authorization.BYOKSecretRef != "" || authorization.BYOKEncryptedSecret != nil || authorization.BYOKCacheKey != "") {
 			return deny
 		}
 		for _, candidate := range authorization.RouteCandidates {
-			if !privateRouteAllowed(ctx, candidate.Provider, candidate.Model, candidate.UpstreamModel, candidate.UsageType, candidate.BYOKProvider,
+			if !privateRouteAllowed(ctx, authorization.RouteType, candidate.Provider, candidate.Model, candidate.UpstreamModel, candidate.UsageType, candidate.BYOKProvider,
 				candidate.BYOKSecretRef != "" || candidate.BYOKEncryptedSecret != nil || candidate.BYOKCacheKey != "") {
 				return deny
 			}
@@ -137,7 +138,12 @@ func validateConfidentialAuthorization(ctx context.Context, authorization *Autho
 // Embedding-only registrations must not enter the chat auction table.
 var confidentialEmbeddingRoutes = map[[3]string]bool{}
 
-func privateRouteAllowed(ctx context.Context, provider, model, upstream, usage, keyProvider string, hasSecret bool) bool {
+func privateRouteAllowed(ctx context.Context, routeType, provider, model, upstream, usage, keyProvider string, hasSecret bool) bool {
+	// RouteType is set locally, not decoded from the control-plane response.
+	if native := decide.TinfoilNative(model); native != "" {
+		return routeType == "decide" && provider == "tinfoil" && upstream == native &&
+			usage == "Credits" && !hasSecret && keyProvider == ""
+	}
 	if TrustedOnly(ctx) && provider != "tinfoil" && provider != "privatemode" {
 		return false
 	}
@@ -165,5 +171,5 @@ func PrivateDispatchAllowed(ctx context.Context, provider, model, upstream, usag
 	if hasKey {
 		keyProvider = provider
 	}
-	return privateRouteAllowed(ctx, provider, model, upstream, usage, keyProvider, hasKey)
+	return privateRouteAllowed(ctx, "", provider, model, upstream, usage, keyProvider, hasKey)
 }
