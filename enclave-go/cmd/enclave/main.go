@@ -1014,6 +1014,9 @@ func serveOneRequest(
 		ctx = trustedrouter.WithConfidentialOnly(ctx)
 	}
 	confidential := trustedrouter.ConfidentialOnly(ctx)
+	if confidential {
+		body = applyHostPrivacyDefault(ctx, method, routePath, body)
+	}
 	var credentialErr error
 	credentialChecked := false
 	if trGateway.Enabled() && bearer != "" && billingBackoffRoute(method, routePath) &&

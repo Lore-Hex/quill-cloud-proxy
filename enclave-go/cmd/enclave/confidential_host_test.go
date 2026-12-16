@@ -68,7 +68,10 @@ func TestConfidentialHostRejectsBeforeAuthorization(t *testing.T) {
 		{"uptime case and port", "API.CONFIDENTIAL.UPTIMEROUTER.COM.:443", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, body := range []string{`{}`, `{"provider":null}`, `{"provider":{}}`, `{"provider":{"min_privacy":"zdr"}}`, `{"provider":{"min_privacy":"any"}}`, `{"provider":{"min_privacy":"e2e"}}`, `{"provider":{"min_privacy":"confidential"},"Provider":null}`} {
+			// A missing min_privacy now takes the hostname's floor
+			// (TestPrivacyHostsDefaultMissingMinPrivacy); explicit lower tiers
+			// and ambiguous spellings are still refused before authorization.
+			for _, body := range []string{`{"Provider":{}}`, `{"provider":{"min_privacy":""}}`, `{"provider":{"min_privacy":"zdr"}}`, `{"provider":{"min_privacy":"any"}}`, `{"provider":{"min_privacy":"e2e"}}`, `{"provider":{"min_privacy":"confidential"},"Provider":null}`} {
 				header := ""
 				if tc.host != "" {
 					header = "Host: " + tc.host + "\r\n"
@@ -135,7 +138,7 @@ func TestConfidentialSNIAcrossRealTLSKeepalive(t *testing.T) {
 	defer conn.Close()
 	for index, request := range []string{
 		"GET /health HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n",
-		"POST /v1/responses HTTP/1.1\r\nHost: api.trustedrouter.com\r\nContent-Length: 2\r\n\r\n{}",
+		"POST /v1/responses HTTP/1.1\r\nHost: api.trustedrouter.com\r\nContent-Length: 34\r\n\r\n{\"provider\":{\"min_privacy\":\"zdr\"}}",
 	} {
 		if _, err := io.WriteString(conn, request); err != nil {
 			t.Fatal(err)
@@ -193,5 +196,109 @@ func TestWebSearchRejectsExplicitPrivacy(t *testing.T) {
 	zdr := true
 	if validateResponsesWebSearchPrivacy(&types.OpenAIChatRequest{Provider: &types.ProviderRouting{ZDR: &zdr}}) == nil {
 		t.Fatal("search bypasses ZDR")
+	}
+}
+
+func TestPrivacyHostsDefaultMissingMinPrivacy(t *testing.T) {
+	gateway := trustedrouter.New("https://control.invalid", "internal", nil)
+	for _, tc := range []struct {
+		ctx   context.Context
+		level string
+	}{
+		{trustedrouter.WithConfidentialOnly(context.Background()), "confidential"},
+		{trustedrouter.WithTrustedOnly(context.Background()), "trusted"},
+	} {
+		for _, body := range []string{
+			`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}]}`,
+			`{}`,
+			` { } `,
+			`{"model":"m","provider":null}`,
+			`{"model":"m","provider":{}}`,
+			`{"model":"m","provider":{"allow_fallbacks":false,"order":["tinfoil"]}}`,
+			`{"provider":{"min_privacy":"open"},"model":"m","provider":{"only":["tinfoil"]}}`,
+		} {
+			for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
+				out := applyHostPrivacyDefault(tc.ctx, "POST", path, []byte(body))
+				if err := validatePrivacyHostRequest(tc.ctx, "POST", path, out, gateway); err != nil {
+					t.Fatalf("%s %s %s: %v (%s)", tc.level, path, body, err.Message, out)
+				}
+				var parsed struct {
+					Model    string          `json:"model"`
+					Messages json.RawMessage `json:"messages"`
+					Provider struct {
+						MinPrivacy     string   `json:"min_privacy"`
+						Only           []string `json:"only"`
+						Order          []string `json:"order"`
+						AllowFallbacks *bool    `json:"allow_fallbacks"`
+					} `json:"provider"`
+				}
+				if err := json.Unmarshal(out, &parsed); err != nil || parsed.Provider.MinPrivacy != tc.level {
+					t.Fatalf("%s %s: min_privacy not applied: %s (%v)", tc.level, body, out, err)
+				}
+				var original map[string]json.RawMessage
+				_ = json.Unmarshal([]byte(body), &original)
+				if m, ok := original["model"]; ok && string(m) != fmt.Sprintf("%q", parsed.Model) {
+					t.Fatalf("model changed: %s", out)
+				}
+				if m, ok := original["messages"]; ok && string(m) != string(parsed.Messages) {
+					t.Fatalf("messages changed: %s", out)
+				}
+			}
+		}
+	}
+	confidential := trustedrouter.WithConfidentialOnly(context.Background())
+	kept := `{"model":"m","provider":{"allow_fallbacks":false,"order":["tinfoil"]}}`
+	out := string(applyHostPrivacyDefault(confidential, "POST", "/v1/chat/completions", []byte(kept)))
+	if out != `{"model":"m","provider":{"min_privacy":"confidential","allow_fallbacks":false,"order":["tinfoil"]}}` {
+		t.Fatalf("only the provider value may change: %s", out)
+	}
+}
+
+func TestPrivacyHostsKeepExplicitOrUnparseableRouting(t *testing.T) {
+	gateway := trustedrouter.New("https://control.invalid", "internal", nil)
+	trusted := trustedrouter.WithTrustedOnly(context.Background())
+	confidential := trustedrouter.WithConfidentialOnly(context.Background())
+	for _, tc := range []struct {
+		ctx  context.Context
+		body string
+		code string
+	}{
+		{trusted, `{"provider":{"min_privacy":"confidential"}}`, "trusted_privacy_required"},
+		{trusted, `{"provider":{"min_privacy":""}}`, "trusted_privacy_required"},
+		{trusted, `{"provider":{"min_privacy":"open"}}`, "trusted_privacy_required"},
+		{confidential, `{"provider":{"min_privacy":"zdr"}}`, "confidential_privacy_required"},
+		{confidential, `{"provider":{"min_privacy":null}}`, "confidential_privacy_required"},
+		{confidential, `{"provider":"confidential"}`, "invalid_request_error"},
+		{confidential, `{"model":"m"} {"provider":{"min_privacy":"confidential"}}`, "invalid_request_error"},
+		{confidential, `[]`, "invalid_request_error"},
+		{confidential, `{"PROVIDER":null}`, "confidential_privacy_required"},
+	} {
+		out := applyHostPrivacyDefault(tc.ctx, "POST", "/v1/chat/completions", []byte(tc.body))
+		if string(out) != tc.body {
+			t.Fatalf("%s rewritten to %s", tc.body, out)
+		}
+		err := validatePrivacyHostRequest(tc.ctx, "POST", "/v1/chat/completions", out, gateway)
+		if err == nil || err.Type != tc.code {
+			t.Fatalf("%s: got %+v, want %s", tc.body, err, tc.code)
+		}
+	}
+	open := context.Background()
+	if out := applyHostPrivacyDefault(open, "POST", "/v1/chat/completions", []byte(`{}`)); string(out) != `{}` {
+		t.Fatalf("api host body rewritten: %s", out)
+	}
+	if out := applyHostPrivacyDefault(confidential, "POST", "/v1/audio/transcriptions", []byte(`{}`)); string(out) != `{}` {
+		t.Fatalf("multipart route rewritten: %s", out)
+	}
+}
+
+func TestTrustedHostAcceptsStandardOpenAIRequest(t *testing.T) {
+	body := `{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"hi"}]}`
+	for _, host := range []string{"api.trusted.trustedrouter.com", "api.confidential.trustedrouter.com"} {
+		raw := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s", host, len(body), body)
+		conn := &confidentialSNIConn{newScriptedConn(raw, nil), host}
+		serveOne(context.Background(), conn, auth.New(nil), nil, nil, nil, nil, nil)
+		if got := conn.writes.String(); strings.Contains(got, "privacy_required") {
+			t.Fatalf("%s refused a standard request: %s", host, got)
+		}
 	}
 }

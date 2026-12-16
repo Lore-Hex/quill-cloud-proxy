@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 
@@ -60,6 +62,107 @@ func validatePrivacyHostRequestWithCustodyMode(ctx context.Context, method, path
 		return &trustedrouter.ControlPlaneError{StatusCode: 503, Type: "confidential_routing_unavailable", Message: "Confidential route authorization is unavailable."}
 	}
 	return nil
+}
+
+// applyHostPrivacyDefault fills in provider.min_privacy from the hostname's
+// floor when a JSON prompt request leaves it out (or sends "provider": null),
+// so a standard OpenAI-style client works on the confidential and trusted
+// hostnames. Any value the caller does send is kept and validated as before,
+// so an explicit lower tier is still refused. Only the provider value is
+// rewritten; every other byte of the body is left as the caller sent it.
+func applyHostPrivacyDefault(ctx context.Context, method, path string, body []byte) []byte {
+	if method != "POST" || !trustedrouter.ConfidentialOnly(ctx) {
+		return body
+	}
+	switch path {
+	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/responses/input_tokens", "/v1/embeddings":
+	default:
+		return body
+	}
+	level := "confidential"
+	if trustedrouter.TrustedOnly(ctx) {
+		level = "trusted"
+	}
+	start, end, found, err := topLevelValueSpan(body, "provider")
+	if err != nil {
+		return body
+	}
+	if !found {
+		open := bytes.IndexByte(body, '{')
+		rest := bytes.TrimSpace(body[open+1:])
+		separator := ","
+		if len(rest) > 0 && rest[0] == '}' {
+			separator = ""
+		}
+		out := make([]byte, 0, len(body)+48)
+		out = append(out, body[:open+1]...)
+		out = append(out, `"provider":{"min_privacy":"`+level+`"}`+separator...)
+		return append(out, body[open+1:]...)
+	}
+	value := body[start:end]
+	var replacement []byte
+	if bytes.Equal(value, []byte("null")) {
+		replacement = []byte(`{"min_privacy":"` + level + `"}`)
+	} else {
+		var provider map[string]json.RawMessage
+		if json.Unmarshal(value, &provider) != nil || provider == nil {
+			return body
+		}
+		if _, ok := provider["min_privacy"]; ok {
+			return body
+		}
+		trimmed := bytes.TrimSpace(value[1:])
+		separator := ","
+		if len(trimmed) > 0 && trimmed[0] == '}' {
+			separator = ""
+		}
+		replacement = append([]byte(`{"min_privacy":"`+level+`"`+separator), value[1:]...)
+	}
+	out := make([]byte, 0, len(body)+len(replacement))
+	out = append(out, body[:start]...)
+	out = append(out, replacement...)
+	return append(out, body[end:]...)
+}
+
+// topLevelValueSpan returns the byte span of the last top-level value for key,
+// matching encoding/json, which keeps the last duplicate key.
+func topLevelValueSpan(body []byte, key string) (start, end int, found bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return 0, 0, false, errors.New("not a JSON object")
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return 0, 0, false, err
+		}
+		name, _ := tok.(string)
+		before := int(dec.InputOffset())
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return 0, 0, false, err
+		}
+		after := int(dec.InputOffset())
+		if name != key && strings.EqualFold(name, key) {
+			// encoding/json matches keys case-insensitively; leave such bodies
+			// to validation rather than guess which spelling a reader uses.
+			return 0, 0, false, errors.New("ambiguous key spelling")
+		}
+		if name == key {
+			offset := bytes.Index(body[before:after], raw)
+			if offset < 0 {
+				return 0, 0, false, errors.New("value not found")
+			}
+			start, end, found = before+offset, before+offset+len(raw), true
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return 0, 0, false, errors.New("unterminated JSON object")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return 0, 0, false, errors.New("trailing data after JSON object")
+	}
+	return start, end, found, nil
 }
 
 func writeConfidentialHostError(w io.Writer, path string, err *trustedrouter.ControlPlaneError) {
