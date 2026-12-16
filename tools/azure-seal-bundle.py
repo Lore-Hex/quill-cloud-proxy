@@ -90,6 +90,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -850,6 +851,25 @@ def _b64url(value: str) -> bytes:
     return base64.urlsafe_b64decode(padded)
 
 
+# Every bundle version is uploaded with an expiry. Key Vault has no vault-level
+# default and a new version inherits nothing from the one before it, so a
+# version uploaded without --expires is non-expiring forever -- which is what
+# the compliance scanner flagged on all six secrets in trquillkv (2026-12).
+#
+# 180 days matches the maximum credential age in soc2/25-key-management.md.
+# The date is a rotation deadline, NOT a kill switch: Key Vault still serves an
+# expired secret (verified against trquillkv on 2026-12-14), so a late rotation
+# fails a compliance check rather than taking an enclave down at cold start.
+SECRET_LIFETIME_DAYS = 180
+
+
+def secret_expiry(now: datetime | None = None) -> str:
+    """The --expires value for a secret version uploaded at `now` (UTC)."""
+    moment = now if now is not None else datetime.now(UTC)
+    expires = moment.astimezone(UTC) + timedelta(days=SECRET_LIFETIME_DAYS)
+    return expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def upload_secret(vault: str, secret_name: str, envelope_text: str) -> str:
     """Store the sealed blob as a Key Vault secret and print the new version.
 
@@ -857,6 +877,7 @@ def upload_secret(vault: str, secret_name: str, envelope_text: str) -> str:
     ciphertext, but a 40 KB blob in the process table is a bad habit to build,
     and `az keyvault secret set --file` is the supported path for one.
     """
+    expires = secret_expiry()
     with tempfile.TemporaryDirectory() as workdir:
         blob = Path(workdir) / "bundle.enc.json"
         blob.write_text(envelope_text, encoding="utf-8")
@@ -876,12 +897,14 @@ def upload_secret(vault: str, secret_name: str, envelope_text: str) -> str:
                 "utf-8",
                 "--content-type",
                 "application/json",
+                "--expires",
+                expires,
             ],
             what=f"upload {secret_name} to {vault}",
         )
     identifier = document.get("id", "") if isinstance(document, dict) else ""
     version = identifier.rsplit("/", 1)[-1] if identifier else "?"
-    print(f"[ok] uploaded {secret_name} to {vault}, version {version}")
+    print(f"[ok] uploaded {secret_name} to {vault}, version {version}, expires {expires}")
     print(
         "\nPin it in the deploy so the CCE policy measures ONE immutable bundle:\n"
         f"  QUILL_AZURE_BUNDLE_VERSION={version}\n"
