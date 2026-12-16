@@ -5,6 +5,7 @@ package llm
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -36,14 +37,16 @@ func TestOntonManagedText(t *testing.T) {
 	var calls int
 	client.httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
-		if r.Method != http.MethodPost || r.URL.String() != directBaseURL("onton")+"/chat/completions" ||
+		if r.Method != http.MethodPost || r.URL.String() != "https://2csff3s6ypgymlqa.ontology.onton.com/v1/chat/completions" ||
 			r.Header.Get("Authorization") != "Bearer test-key" {
-			t.Fatal("wrong managed dispatch")
+			t.Error("wrong managed dispatch")
+			return nil, errors.New("unexpected request")
 		}
 		var wire openAICompatibleRequest
 		if json.NewDecoder(r.Body).Decode(&wire) != nil || wire.Model != ontonNative ||
 			!wire.Stream || wire.StreamOptions == nil || !wire.StreamOptions.IncludeUsage {
-			t.Fatal("unexpected Onton request")
+			t.Error("unexpected Onton request")
+			return nil, errors.New("unexpected wire shape")
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}, nil
 	})}
