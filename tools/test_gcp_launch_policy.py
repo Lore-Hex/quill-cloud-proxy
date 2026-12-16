@@ -86,6 +86,8 @@ class GcpLaunchPolicyTests(unittest.TestCase):
             ("QUILL_PRIMALABS_SECRET", "trustedrouter-primalabs-api-key"),
             ("QUILL_LIQUID_SECRET", "trustedrouter-liquid-api-key"),
             ("QUILL_DOUBLEWORD_SECRET", "trustedrouter-doubleword-api-key"),
+            ("QUILL_HETZNER_SECRET", "trustedrouter-hetzner-api-key"),
+            ("QUILL_LITHOS_SECRET", "trustedrouter-lithosai-api-key"),
             ("QUILL_NIMBLEWAY_SECRET", "trustedrouter-nimbleway-api-key"),
         ):
             with self.subTest(resource=resource):
