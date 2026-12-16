@@ -5,8 +5,11 @@ package llm
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net/http/httptrace"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,9 +34,20 @@ func TestLiveOntonNeural(t *testing.T) {
 		Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "Reply with exactly PONG and no other text."}},
 	}
 	var out bytes.Buffer
-	err := m.InvokeStreaming(ctx, &qtypes.OpenAIChatRequest{Model: ontonNative}, body, &out, opt)
+	var sends atomic.Int32
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { sends.Add(1) },
+	})
+	err := m.InvokeStreaming(ctx, ontonPinnedRequest(), body, &out, opt)
+	var upstream *upstreamHTTPError
+	if errors.As(err, &upstream) {
+		t.Fatalf("Onton HTTP %d after %d sends", upstream.status, sends.Load())
+	}
 	if err != nil {
 		t.Fatalf("Onton gateway check failed (%T)", err)
+	}
+	if sends.Load() != 1 {
+		t.Fatalf("expected one Onton send, got %d", sends.Load())
 	}
 	visible, err := providerWaveVisibleText(out.Bytes())
 	if err != nil || strings.TrimSpace(visible) != "PONG" || !strings.Contains(out.String(), "message_stop") {

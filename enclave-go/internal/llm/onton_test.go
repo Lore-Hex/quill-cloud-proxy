@@ -14,6 +14,16 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
+func ontonPinnedRequest() *qtypes.OpenAIChatRequest {
+	fallbacks := false
+	return &qtypes.OpenAIChatRequest{
+		Model: ontonNative,
+		Provider: &qtypes.ProviderRouting{
+			Only: qtypes.StringList{"onton"}, Usage: "credits", AllowFallbacks: &fallbacks,
+		},
+	}
+}
+
 func TestOntonManagedText(t *testing.T) {
 	const first = `data: {"model":"onton/ontology-neural","choices":[{"delta":{"content":"PONG"},"finish_reason":"stop"}]}` + "\n\n"
 	const trailer = `data: {"model":"onton/ontology-neural","choices":[],"usage":{"prompt_tokens":22,"completion_tokens":3,"total_tokens":25}}` + "\n\n"
@@ -32,7 +42,7 @@ func TestOntonManagedText(t *testing.T) {
 	multi := &multiClient{direct: clients}
 	opt := InvokeOptions{Provider: "onton", UsageType: "Credits", Model: ontonNative, UpstreamModel: ontonNative, EndpointID: ontonNative + "@onton/prepaid"}
 	body := &qtypes.AnthropicMessagesRequest{MaxTokens: 64, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "ping"}}}
-	req := &qtypes.OpenAIChatRequest{Model: ontonNative}
+	req := ontonPinnedRequest()
 	var stream string
 	var calls int
 	client.httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -80,6 +90,8 @@ func TestOntonManagedText(t *testing.T) {
 		})
 	}
 	for _, edit := range []func(*InvokeOptions, *qtypes.OpenAIChatRequest){
+		func(_ *InvokeOptions, r *qtypes.OpenAIChatRequest) { r.Provider.Only = qtypes.StringList{"openai"} },
+		func(_ *InvokeOptions, r *qtypes.OpenAIChatRequest) { r.Provider.MinPrivacy = "confidential" },
 		func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UsageType = "BYOK" },
 		func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UpstreamModel = "onton/ontology" },
 		func(_ *InvokeOptions, r *qtypes.OpenAIChatRequest) { r.ReasoningEffort = "high" },
@@ -95,9 +107,9 @@ func TestOntonManagedText(t *testing.T) {
 		},
 	} {
 		calls = 0
-		o, r := opt, *req
-		edit(&o, &r)
-		if err := multi.InvokeStreaming(t.Context(), &r, body, io.Discard, o); err == nil || calls != 0 {
+		o, r := opt, ontonPinnedRequest()
+		edit(&o, r)
+		if err := multi.InvokeStreaming(t.Context(), r, body, io.Discard, o); err == nil || calls != 0 {
 			t.Fatal("unsupported Onton request reached upstream")
 		}
 	}
