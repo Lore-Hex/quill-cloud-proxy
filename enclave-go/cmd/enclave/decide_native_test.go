@@ -635,6 +635,9 @@ func TestGooglePinnedDecision(t *testing.T) {
 func TestManagedDecisionPins(t *testing.T) {
 	for _, tc := range []struct{ model, host, native string }{
 		{"fireworks/rune", "fireworks", "accounts/fireworks/models/rune"},
+		{"tinfoil/decision-small", "tinfoil", "decision-small"},
+		{"tinfoil/decision-medium", "tinfoil", "decision-medium"},
+		{"tinfoil/decision-large", "tinfoil", "decision-large"},
 		{"cloudflare/clef-2", "cloudflare-workers-ai", "@cf/cloudflare/clef-2"},
 		{"cloudflare/clef", "cloudflare-workers-ai", "@cf/cloudflare/clef"},
 		{"cloudflare/clef-omni", "cloudflare-workers-ai", "@cf/cloudflare/clef-omni"},

@@ -170,6 +170,14 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 	}
 	var apiKey string
 	baseURL := c.baseURL
+	if c.provider == "tinfoil" || provider == "tinfoil" || decide.IsTinfoilModel(req.Model) {
+		native := decide.TinfoilNative(req.Model)
+		if native == "" || option.Model != req.Model || option.UpstreamModel != native ||
+			c.provider != "tinfoil" || option.Provider != "tinfoil" || option.ProviderAPIKey != "" ||
+			option.UsageType != "Credits" || option.EndpointID != req.Model+"@tinfoil/prepaid" || len(req.Images) != 0 {
+			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+		}
+	}
 	host, native := decide.ManagedDecision(req.Model)
 	if (host == "fireworks" || c.provider == "fireworks" || provider == "fireworks") && !fireworksPrepaid(option, fireworksRune) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrConfig}

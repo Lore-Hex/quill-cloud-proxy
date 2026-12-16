@@ -13,6 +13,12 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
+func tinfoilDecisionOptions(size string) InvokeOptions {
+	model := "tinfoil/decision-" + size
+	return InvokeOptions{Provider: "tinfoil", Model: model, UpstreamModel: "decision-" + size,
+		EndpointID: model + "@tinfoil/prepaid", UsageType: "Credits"}
+}
+
 func TestLiveTinfoilDecisions(t *testing.T) {
 	if os.Getenv("TR_LIVE_TINFOIL_DECISIONS") != "1" {
 		t.Skip("set TR_LIVE_TINFOIL_DECISIONS=1 and run the real attest-sidecar")
@@ -29,9 +35,7 @@ func TestLiveTinfoilDecisions(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			started := time.Now()
-			response, err := client.InvokeDecide(ctx, req, InvokeOptions{
-				Provider: "tinfoil", UpstreamModel: "decision-" + size,
-			})
+			response, err := client.InvokeDecide(ctx, req, tinfoilDecisionOptions(size))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -43,8 +43,8 @@ func (m *multiClient) InvokeDecide(ctx context.Context, req *DecideRequest, opti
 		}
 		return m.googleAIStudio.InvokeDecide(ctx, req, options...)
 	}
-	if provider == "tinfoil" {
-		if m.tinfoil == nil {
+	if provider == "tinfoil" || decide.IsTinfoilModel(req.Model) {
+		if provider != "tinfoil" || m.tinfoil == nil {
 			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
 		}
 		return m.tinfoil.InvokeDecide(ctx, req, options...)

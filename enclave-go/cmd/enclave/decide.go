@@ -412,6 +412,9 @@ func exactGoogleDecisionRoute(options []llm.InvokeOptions) bool {
 // These text-only models require exactly one authorized prepaid deployment,
 // including when the caller supplies no provider preferences.
 func prepaidHostedDecisionPin(model string) (host, upstream string) {
+	if native := decide.TinfoilNative(model); native != "" {
+		return "tinfoil", native
+	}
 	if model == "microsoft/microsoft-decision-1.1" {
 		return "azure", "tr-decision-1-1"
 	}
@@ -447,6 +450,9 @@ func pinnedHostedDecision(req *decideRequest, body []byte) bool {
 		return false
 	}
 	for k := range wire.Provider {
+		if k == "min_privacy" && host == "tinfoil" && (p.MinPrivacy == "trusted" || p.MinPrivacy == "confidential") {
+			continue
+		}
 		if k != "only" && k != "allow_fallbacks" && k != "usage" {
 			return false
 		}

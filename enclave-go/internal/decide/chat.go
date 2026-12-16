@@ -45,9 +45,6 @@ var HostedModels = map[string]bool{
 	"microsoft/microsoft-decision-1.1": true,
 	"google/gemini-decision-1":         true,
 	"typesafe-ai/jev":                  true,
-	"tinfoil/decision-small":           true,
-	"tinfoil/decision-medium":          true,
-	"tinfoil/decision-large":           true,
 	// Baseten-hosted System One models (POST {base}/systemone):
 	// https://docs.baseten.co/inference/model-apis/decision-models
 	"decision-models/baseten-elephant-9b-latest": true,
@@ -74,7 +71,7 @@ func CanonicalModel(model string) string {
 }
 
 func IsTinfoilModel(model string) bool {
-	return strings.HasPrefix(model, "tinfoil/") && HostedModels[model]
+	return TinfoilNative(model) != ""
 }
 
 const NemotronDecisionNative = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
@@ -109,7 +106,7 @@ func IsSystem1Model(model string) bool {
 
 func IsHostedModel(model string) bool {
 	host, _ := ManagedDecision(model)
-	return HostedModels[model] || IsSystem1Model(model) || host != ""
+	return HostedModels[model] || IsSystem1Model(model) || IsTinfoilModel(model) || host != ""
 }
 
 // TrustedRouter's named decision models: one short, stable name per tuned
