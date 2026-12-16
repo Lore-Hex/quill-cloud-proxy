@@ -61,11 +61,18 @@ class ProtectedBackend:
         self.dispatch_hook = None
         self.preflight_hook = None
         self.narrow_hook = None
+        self.reconcile_hook = None
         self.reserve_calls: list[admission.Reserved] = []
         self.hold_requests: list[hold_mod.HoldRequest] = []
         self.issued_holds: list[tuple[dict, hold_mod.HoldReceipt]] = []
         self.live_checks: list[hold_mod.HoldLiveRequest] = []
         self.active_holds: dict[str, dict] = {}
+        self.reconcile_calls: list[tuple[str, float]] = []
+        self.reconciled_holds: dict[str, hold_mod.PredecessorEvidence] = {}
+        self._hold_records: dict[str, dict] = {}
+        self._dispatch_by_hold_sha: dict[str, tuple[interlock.MutationScope, float]] = {}
+        self._audit_by_decision: dict[str, str] = {}
+        self._consumed_op_ids: set[str] = set()
         self.dispatches: list[interlock.MutationScope] = []
         self.narrows: list[interlock.NarrowScope] = []
         self.pinned_prefixes: list[tuple[admission.Admission, str, str]] = []
@@ -149,7 +156,18 @@ class ProtectedBackend:
             sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
         receipt = hold_mod.HoldReceipt(raw=raw, signature=sig)
         self.issued_holds.append((payload, receipt))
-        self.active_holds[payload.get("decision_id", decision_id)] = dict(payload)
+        recorded_id = payload.get("decision_id", decision_id)
+        self.active_holds[recorded_id] = dict(payload)
+        self._hold_records[recorded_id] = {
+            "decision_id": recorded_id,
+            "generation": payload.get("generation", gen),
+            "ordinal": req.ordinal,
+            "action_name": req.action_name,
+            "affected_regions": tuple(req.affected_regions),
+            "outgoing_keys": tuple(sorted(f"{z}/{i}" for z, _, i, _, _ in req.outgoing_boots)),
+            "outgoing_tuples": tuple((z, n, i) for z, n, i, _, _ in req.outgoing_boots),
+            "hold_receipt_sha256": sha256(raw).hexdigest(),
+        }
         if self.auto_apply_hold_drain:
             self.h.held_regions.update(req.affected_regions)
         return receipt
@@ -184,6 +202,91 @@ class ProtectedBackend:
         if self.mode == "bad live signature":
             sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
         return hold_mod.HoldLiveReceipt(raw=raw, signature=sig)
+
+    def reconcile_forward(self, decision_id: str, deadline: float) -> hold_mod.PredecessorEvidence:
+        self.reconcile_calls.append((decision_id, deadline))
+        if self.reconcile_hook is not None:
+            return self.reconcile_hook(decision_id, deadline)
+        return self._reconcile_forward_default(decision_id, deadline)
+
+    def _reconcile_forward_default(self, decision_id: str, deadline: float) -> hold_mod.PredecessorEvidence:
+        if decision_id not in self.active_holds or decision_id in self.reconciled_holds:
+            raise proof.Refused("unknown or already reconciled hold")
+        record = self._hold_records.get(decision_id)
+        if record is None or record["action_name"] not in final.FORWARD:
+            raise proof.Refused("non-forward hold cannot reconcile forward")
+        audit_sha = self._audit_by_decision.get(decision_id)
+        dispatch_info = self._dispatch_by_hold_sha.get(record["hold_receipt_sha256"])
+        if audit_sha is None or dispatch_info is None:
+            raise proof.Refused("incomplete forward settlement evidence")
+        scope, dispatch_wall = dispatch_info
+        target_map = dict(scope.region_targets)
+        affected_regions = set(record["affected_regions"])
+        outgoing_keys = set(record["outgoing_keys"])
+        outgoing_tuples = set(record["outgoing_tuples"])
+
+        fleet = self.h.live
+        if not outgoing_keys.isdisjoint(fleet.members.keys()):
+            raise proof.Refused("outgoing member still present")
+        for region in affected_regions:
+            if fleet.targets.get(region) != target_map.get(region) or fleet.stable.get(region) is not True:
+                raise proof.Refused("affected region unsettled")
+        settled = sorted(k for k, m in fleet.members.items() if m.region in affected_regions)
+        if not settled:
+            raise proof.Refused("no settled members")
+
+        del_ops: set[str] = set()
+        accounted_out: set[tuple[str, str, str]] = set()
+        for rec in self.deletions:
+            if rec.operation_id in self._consumed_op_ids or rec.inserted_at < dispatch_wall:
+                continue
+            if rec.status != "DONE" or rec.error is not None:
+                continue
+            ident = (rec.zone, rec.name, rec.instance_id)
+            if ident in outgoing_tuples and ident not in accounted_out:
+                accounted_out.add(ident)
+                del_ops.add(rec.operation_id)
+        if accounted_out != outgoing_tuples:
+            raise proof.Refused("missing deletion records")
+
+        tpl_ops: set[str] = set()
+        accounted_regions: set[str] = set()
+        for rec in self.template_changes:
+            if rec.operation_id in self._consumed_op_ids or rec.inserted_at < dispatch_wall:
+                continue
+            if rec.status != "DONE" or rec.error is not None:
+                continue
+            if (
+                rec.region in affected_regions
+                and rec.template == target_map[rec.region]
+                and rec.region not in accounted_regions
+            ):
+                accounted_regions.add(rec.region)
+                tpl_ops.add(rec.operation_id)
+        if accounted_regions != affected_regions:
+            raise proof.Refused("missing template change records")
+
+        op_ids = sorted(del_ops | tpl_ops)
+        settled_sha = hold_mod.settlement_digest(
+            ordinal=record["ordinal"],
+            action_name=record["action_name"],
+            outgoing=record["outgoing_keys"],
+            settled=settled,
+            operation_ids=op_ids,
+            hold_receipt_sha256=record["hold_receipt_sha256"],
+            audit_sha256=audit_sha,
+        )
+        committed = hold_mod.PredecessorEvidence(
+            generation=record["generation"],
+            settlement_sha256=settled_sha,
+            audit_sha256=audit_sha,
+            hold_sha256=record["hold_receipt_sha256"],
+            interrupted_hold_sha256="",
+        )
+        self.active_holds.pop(decision_id, None)
+        self.reconciled_holds[decision_id] = committed
+        self._consumed_op_ids.update(op_ids)
+        return committed
 
     def reserve_action(self, expected: admission.Reserved, deadline: float) -> bool:
         self.reserve_calls.append(expected)
@@ -232,6 +335,8 @@ class ProtectedBackend:
         else:
             preflight()
         self.dispatches.append(scope)
+        if scope.hold_receipt_sha256 is not None:
+            self._dispatch_by_hold_sha[scope.hold_receipt_sha256] = (scope, self.h.f.wall)
         if self.mode == "lost dispatch ack":
             raise TimeoutError("simulated timeout")
         if self.auto_settle:
@@ -249,6 +354,8 @@ class ProtectedBackend:
         receipt = interlock.AuditReceipt(raw=payload, signature=sig, sha256=digest)
         self.audit_receipts.append(receipt)
         self.submitted_records.append(submitted)
+        if submitted.decision.hold is not None:
+            self._audit_by_decision[submitted.decision.hold.hold.decision_id] = sha256(payload).hexdigest()
         return receipt
 
     def read_deletions(self, since_wall: float, zones: tuple[str, ...], deadline: float):

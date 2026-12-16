@@ -1121,6 +1121,12 @@ class ProtectedInterlockRoundTripTests(unittest.TestCase):
                 self.generation = 10
                 self.deletions: list[interlock.DeletionRecord] = []
                 self.template_changes: list[interlock.TemplateChangeRecord] = []
+                self.active_holds: dict[str, dict] = {}
+                self.reconciled_holds: dict[str, hold.PredecessorEvidence] = {}
+                self.reconcile_calls: list[tuple[str, float]] = []
+                self._dispatch_by_hold_sha: dict[str, dict[str, str]] = {}
+                self._audit_by_decision: dict[str, str] = {}
+                self._consumed_op_ids: set[str] = set()
 
             def request_boot_hold(self, req: hold.HoldRequest, deadline: float) -> hold.HoldReceipt:
                 self.generation = max(self.generation + 1, req.min_generation)
@@ -1151,6 +1157,15 @@ class ProtectedInterlockRoundTripTests(unittest.TestCase):
                 retained["verified_hold"] = hold.verify_hold_receipt(
                     req, rec, hold_pub, wall_before=clock.wall, wall_after=clock.wall,
                 )
+                self.active_holds[payload["decision_id"]] = {
+                    "generation": self.generation,
+                    "ordinal": req.ordinal,
+                    "action_name": req.action_name,
+                    "affected_regions": tuple(req.affected_regions),
+                    "outgoing_keys": tuple(sorted(f"{z}/{i}" for z, _, i, _, _ in req.outgoing_boots)),
+                    "outgoing_tuples": tuple((z, n, i) for z, n, i, _, _ in req.outgoing_boots),
+                    "hold_receipt_sha256": sha256(raw).hexdigest(),
+                }
                 held_regions.update(req.affected_regions)
                 return rec
 
@@ -1169,6 +1184,67 @@ class ProtectedInterlockRoundTripTests(unittest.TestCase):
                         req, rec, retained["verified_hold"], hold_pub, wall_before=clock.wall, wall_after=clock.wall,
                     )
                 return rec
+
+            def reconcile_forward(self, decision_id: str, deadline: float) -> hold.PredecessorEvidence:
+                self.reconcile_calls.append((decision_id, deadline))
+                record = self.active_holds.get(decision_id)
+                if record is None or decision_id in self.reconciled_holds:
+                    raise proof.Refused("unknown or already reconciled hold")
+                if record["action_name"] not in final.FORWARD:
+                    raise proof.Refused("non-forward hold cannot reconcile forward")
+                audit_sha = self._audit_by_decision.get(decision_id)
+                target_map = self._dispatch_by_hold_sha.get(record["hold_receipt_sha256"])
+                if audit_sha is None or target_map is None:
+                    raise proof.Refused("incomplete forward settlement evidence")
+                affected = set(record["affected_regions"])
+                outgoing_keys = set(record["outgoing_keys"])
+                outgoing_tuples = set(record["outgoing_tuples"])
+                if not outgoing_keys.isdisjoint(live_fleet.members.keys()):
+                    raise proof.Refused("outgoing member still present")
+                for region in affected:
+                    if live_fleet.targets.get(region) != target_map.get(region) or live_fleet.stable.get(region) is not True:
+                        raise proof.Refused("affected region unsettled")
+                settled = sorted(k for k, m in live_fleet.members.items() if m.region in affected)
+                del_ops = {
+                    rec.operation_id
+                    for rec in self.deletions
+                    if rec.operation_id not in self._consumed_op_ids
+                    and rec.status == "DONE"
+                    and rec.error is None
+                    and (rec.zone, rec.name, rec.instance_id) in outgoing_tuples
+                }
+                tpl_ops = {
+                    rec.operation_id
+                    for rec in self.template_changes
+                    if rec.operation_id not in self._consumed_op_ids
+                    and rec.status == "DONE"
+                    and rec.error is None
+                    and rec.region in affected
+                    and rec.template == target_map[rec.region]
+                }
+                if len(del_ops) != len(outgoing_tuples) or len(tpl_ops) != len(affected):
+                    raise proof.Refused("incomplete operation history")
+                op_ids = sorted(del_ops | tpl_ops)
+                settled_sha = hold.settlement_digest(
+                    ordinal=record["ordinal"],
+                    action_name=record["action_name"],
+                    outgoing=record["outgoing_keys"],
+                    settled=settled,
+                    operation_ids=op_ids,
+                    hold_receipt_sha256=record["hold_receipt_sha256"],
+                    audit_sha256=audit_sha,
+                )
+                committed = hold.PredecessorEvidence(
+                    generation=record["generation"],
+                    settlement_sha256=settled_sha,
+                    audit_sha256=audit_sha,
+                    hold_sha256=record["hold_receipt_sha256"],
+                    interrupted_hold_sha256="",
+                )
+                self.active_holds.pop(decision_id, None)
+                self.reconciled_holds[decision_id] = committed
+                self._consumed_op_ids.update(op_ids)
+                return committed
 
             def reserve_action(self, expected: admission.Reserved, deadline: float) -> bool:
                 retained["plan"] = expected
@@ -1193,6 +1269,8 @@ class ProtectedInterlockRoundTripTests(unittest.TestCase):
                     f"reconciled:{scope.ordinal}:{scope.decision_sha256}".encode()
                 ).hexdigest()
                 target_map = dict(scope.region_targets)
+                if scope.hold_receipt_sha256 is not None:
+                    self._dispatch_by_hold_sha[scope.hold_receipt_sha256] = dict(target_map)
                 for region, tpl in target_map.items():
                     live_fleet.targets[region] = tpl
                     live_fleet.stable[region] = True
@@ -1237,6 +1315,8 @@ class ProtectedInterlockRoundTripTests(unittest.TestCase):
                 )
                 issued = auth_svc.issue_audit_receipt(slot_id, deadline)
                 issued_receipts.append(issued)
+                if submitted.decision.hold is not None:
+                    self._audit_by_decision[submitted.decision.hold.hold.decision_id] = issued.commitment.audit_sha256
                 return interlock.AuditReceipt(
                     raw=issued.raw, signature=issued.signature, sha256=issued.commitment.audit_sha256,
                 )

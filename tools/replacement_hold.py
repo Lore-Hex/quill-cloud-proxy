@@ -27,6 +27,14 @@ Trusted transport obligations (ProtectedHostAdapter):
   fresh unpredictable challenge and return a signed confirmation that the
   identical authority decision and hold receipt remain active at preflight,
   completion, and cancellation boundaries.
+- Forward settlement reconciliation: reconcile_forward(decision_id, deadline)
+  contacts the independent, pinned authenticated boot authority to derive
+  settlement from its own authoritative sources, perform an atomic durable
+  predecessor transition for exactly one forward hold, and return the committed
+  immutable PredecessorEvidence. The transport must accept only decision_id and
+  an absolute monotonic deadline, never take caller-supplied proposed evidence
+  or raw bytes, never expose generic mutation or clear paths, and never retry
+  (including on a lost response). The authority service is external.
 - Fail-closed retention: never release or clear a boot hold on failure,
   timeout, refusal, abort, or ambiguity. Keep the durable hold through
   deletion with no generic clear path.
@@ -815,6 +823,14 @@ class ProtectedHostAdapter(Protocol):
       from hold_authority that the identical authority decision and hold
       receipt remain active at preflight, completion, and cancellation
       boundaries.
+    - Forward settlement reconciliation: reconcile_forward(decision_id, deadline)
+      invokes the independent, pinned authenticated boot authority, which
+      derives settlement from its own authoritative sources, performs an atomic
+      durable predecessor transition for exactly one forward hold, and returns
+      the committed immutable PredecessorEvidence. The method signature must be
+      strictly (decision_id, deadline) with an absolute monotonic deadline; it
+      must not accept caller-supplied proposed evidence or bytes, expose generic
+      mutation, or retry (including on a lost response).
     - Exclusive lifecycle control, reservation, synchronous checked mutations,
       independent audit signing, and strict reconciled history match HostAdapter.
     """
@@ -822,6 +838,8 @@ class ProtectedHostAdapter(Protocol):
     def request_boot_hold(self, request: HoldRequest, deadline: float) -> HoldReceipt: ...
 
     def check_boot_hold(self, request: HoldLiveRequest, deadline: float) -> HoldLiveReceipt: ...
+
+    def reconcile_forward(self, decision_id: str, deadline: float) -> PredecessorEvidence: ...
 
     def reserve_action(self, expected: object, deadline: float) -> bool: ...
 

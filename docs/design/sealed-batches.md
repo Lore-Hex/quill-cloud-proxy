@@ -1400,6 +1400,28 @@ Options, which combine:
   missed observation. Existing semantics stay in force until a separate
   migration deploys the authority and independent store, sets the image
   floor, runs owner rehearsal, and binds every live workflow mutation.
+
+  Protected forward confirmation requires one independent, authenticated
+  durable reconciliation by decision ID of the signed hold after fresh
+  proof, history, and control checks. Every predecessor field must match
+  before local advancement. Ambiguity forbids retry or trust narrowing,
+  and recovery and cancellation cannot advance a forward hold. The
+  proposed `setInstanceTemplate` adapter sends only the approved targets
+  after synchronous preflight through a provided host transport and is
+  tested offline. An offline synchronous single-release host adapter in
+  `tools/replacement_host.py` composes four distinct collaborators for
+  control, audit, boot authority, and compute transport with explicit
+  role separation and fail-closed poisoning on uncertain mutations. It
+  arms a single-use dispatcher only after exact audit-prefix retention
+  and enforces single-call guarded preflight during custody narrowing.
+  When reading template-change history, it freezes the complete bounded
+  record list without filtering and requires every accepted operation ID
+  from the latest dispatch to match a unique terminal `DONE` record with
+  the expected region, template, and no error. Today the live workflow
+  enforces release-boundary checks only and has no production wiring for
+  protected replacement dispatch. Live use still needs external
+  authority services, verified compatible images, authenticated readers,
+  secure transport, and migration.
 - **Custody list freshness.** The daily re-issue keeps the list from
   expiring. A check alerts when the newest list that clients and instances
   can actually fetch and verify is older than three days. If the list does

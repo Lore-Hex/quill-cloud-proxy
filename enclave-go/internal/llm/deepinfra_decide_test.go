@@ -27,6 +27,7 @@ func TestManagedDecisionDispatch(t *testing.T) {
 		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max", "https://api.deepinfra.com/v1/decisions"},
 		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance", "https://api.deepinfra.com/v1/decisions"},
 		{"nace-ai/drex-max-v2", "deepinfra", "nace-ai/drex-max-v2", "https://api.deepinfra.com/v1/decisions"},
+		{"nvidia/nemotron-3.5-decision-8b", "deepinfra", "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", "https://api.deepinfra.com/v1/decisions"},
 		{"upstage/solar-decide", "upstage", "solar-decide", "https://api.upstage.ai/v1/systemone"},
 		{"upstage/solar-decide-flash", "upstage", "solar-decide-flash", "https://api.upstage.ai/v1/systemone"},
 		{"jaredpalmer/kev-4b", "siliconflow", "Kev-4B", "https://api.siliconflow.com/v1/systemone"},
@@ -47,6 +48,9 @@ func TestManagedDecisionDispatch(t *testing.T) {
 		}
 		calls := 0
 		body := strings.ReplaceAll(basetenDecisionBody, basetenMammoth, tc.native)
+		if tc.native == decide.NemotronDecisionNative {
+			body = strings.Replace(body, `"noul":0.99`, `"noul":0.99,"probabilities":{"yes":0.99,"no":0.01}`, 1)
+		}
 		valid := body
 		client.httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			calls++
@@ -74,6 +78,28 @@ func TestManagedDecisionDispatch(t *testing.T) {
 			body = bad
 			if _, err = m.InvokeDecide(t.Context(), req, opt); DecideErrorClass(err) != DecideErrDecode {
 				t.Fatalf("invalid identity or usage admitted: %v", err)
+			}
+		}
+		if tc.native == decide.NemotronDecisionNative {
+			for _, bad := range []string{
+				strings.Replace(valid, `"noul":0.99`, `"noul":0.01`, 1),
+				strings.Replace(valid, `"no":0.01`, `"no":0.9`, 1),
+				strings.Replace(valid, `"no":0.01`, `"other":0.01`, 1),
+				strings.Replace(valid, `"no":0.01`, `"no":0.01,"maybe":0`, 1),
+				strings.Replace(valid, `"input_tokens":231`, `"input_tokens":131073`, 1),
+			} {
+				body = bad
+				if _, err = m.InvokeDecide(t.Context(), req, opt); DecideErrorClass(err) != DecideErrDecode {
+					t.Fatal("invalid Nemotron distribution or usage accepted")
+				}
+			}
+			body = strings.Replace(valid, `"noul":0.99`, `"noul":0.99,"choice":"yes"`, 1)
+			got, err = m.InvokeDecide(t.Context(), req, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = decide.Verify(specs, got.Answers); decide.ViolationKind(err) != decide.KindType {
+				t.Fatal("contradictory boolean accepted")
 			}
 		}
 		before := calls
