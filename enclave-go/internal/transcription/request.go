@@ -35,6 +35,7 @@ var Models = map[string]Spec{
 	"nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": {"deepinfra", "nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b", "https://api.deepinfra.com/v1/inference/nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b"},
 	"qwen/qwen3-asr-0.6b":                                 {"deepinfra", "Qwen/Qwen3-ASR-0.6B", "https://api.deepinfra.com/v1/inference/Qwen/Qwen3-ASR-0.6B"},
 	"qwen/qwen3-asr-1.7b":                                 {"deepinfra", "Qwen/Qwen3-ASR-1.7B", "https://api.deepinfra.com/v1/inference/Qwen/Qwen3-ASR-1.7B"},
+	"mistralai/voxtral-small-24b-2507":                    {"deepinfra", "mistralai/Voxtral-Small-24B-2507", "https://api.deepinfra.com/v1/inference/mistralai/Voxtral-Small-24B-2507"},
 	"nvidia/nemotron-3.5-transcribe":                      {"deepinfra", "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", "https://api.deepinfra.com/v1/inference/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"},
 	"mistralai/voxtral-small-24b":                         {"tinfoil", "voxtral-small-24b", "https://inference.tinfoil.sh/v1/chat/completions"},
 	"openai/whisper-large-v3-turbo":                       {"tinfoil", "whisper-large-v3-turbo", "https://inference.tinfoil.sh/v1/audio/transcriptions"},

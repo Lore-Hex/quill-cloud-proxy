@@ -268,7 +268,7 @@ func riverflowSpec() ModelSpec {
 	}
 }
 
-// Only fixed square requests with a verified inline PNG, safety signal and
+// Only fixed square requests with a verified inline image, safety signal and
 // stable billable unit count. Schnell keeps its original generation settings.
 var falSquares = map[string]struct {
 	upstream string
@@ -276,6 +276,9 @@ var falSquares = map[string]struct {
 	units    float64
 }{
 	"fal/flux-1-schnell":                     {"fal-ai/flux/schnell", 3146, 0},
+	"black-forest-labs/flux-1.1-pro":         {"fal-ai/flux-pro/v1.1", 40000, 1},
+	"black-forest-labs/flux-1-kontext-pro":   {"fal-ai/flux-pro/kontext/text-to-image", 40000, 1},
+	"black-forest-labs/flux-1-kontext-max":   {"fal-ai/flux-pro/kontext/max/text-to-image", 80000, 1},
 	"black-forest-labs/flux-1-dev":           {"fal-ai/flux/dev", 25000, 1},
 	"black-forest-labs/flux-2-dev":           {"fal-ai/flux-2", 12000, 1},
 	"black-forest-labs/flux-1-krea-dev":      {"fal-ai/flux/krea", 25000, 1},
@@ -295,13 +298,23 @@ var falSquares = map[string]struct {
 	"tongyi-mai/z-image-turbo-tiling":        {"fal-ai/z-image/turbo/tiling", 20000, 1},
 }
 
+// These endpoints return JPEG even when asked for PNG. Advertise only the
+// verified format and check it against both metadata and decoded bytes.
+func falSquareFormat(upstream string) string {
+	switch upstream {
+	case "fal-ai/flux-pro/v1.1", "fal-ai/flux-pro/kontext/text-to-image", "fal-ai/flux-pro/kontext/max/text-to-image":
+		return "jpeg"
+	}
+	return "png"
+}
+
 func falSpec(id string) ModelSpec {
 	route := falSquares[id]
 	return ModelSpec{
 		ID: id, Provider: "fal", UpstreamID: route.upstream,
 		Pricing: PricingFixed, SupportsStreaming: false, NMin: 1, NMax: 1,
 		Resolutions: []string{"1K"}, AspectRatios: []string{"1:1"},
-		OutputFormats: []string{"png"}, NativeSizes: map[string]string{"1:1": "1024x1024"},
+		OutputFormats: []string{falSquareFormat(route.upstream)}, NativeSizes: map[string]string{"1:1": "1024x1024"},
 		FixedOutputPrices: map[string]int{"1k": route.price},
 	}
 }

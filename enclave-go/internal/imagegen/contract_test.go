@@ -56,7 +56,10 @@ func TestGeminiSquareOnly(t *testing.T) {
 func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 	want := []string{
 		"black-forest-labs/flux-1-dev",
+		"black-forest-labs/flux-1-kontext-max",
+		"black-forest-labs/flux-1-kontext-pro",
 		"black-forest-labs/flux-1-krea-dev",
+		"black-forest-labs/flux-1.1-pro",
 		"black-forest-labs/flux-2-dev",
 		"black-forest-labs/flux-2-flex",
 		"black-forest-labs/flux-2-klein-4b",
@@ -747,6 +750,60 @@ func TestFALReturnsPrivateValidatedImage(t *testing.T) {
 	if len(result.Images) != 1 || result.Images[0].Width != 1024 ||
 		result.Images[0].Height != 1024 || result.Images[0].MediaType != "image/png" {
 		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestFALProJPEG(t *testing.T) {
+	valid := base64.StdEncoding.EncodeToString(testJPEGBytes(t, 1024, 1024))
+	pngBytes := testPNG(t, 1024, 1024)
+	for _, tc := range []struct {
+		id, upstream string
+		price        int
+		kontext      bool
+	}{
+		{"black-forest-labs/flux-1.1-pro", "fal-ai/flux-pro/v1.1", 40000, false},
+		{"black-forest-labs/flux-1-kontext-pro", "fal-ai/flux-pro/kontext/text-to-image", 40000, true},
+		{"black-forest-labs/flux-1-kontext-max", "fal-ai/flux-pro/kontext/max/text-to-image", 80000, true},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			prefix := `{"model":"` + tc.id + `","prompt":"test"`
+			resolved, err := Parse([]byte(prefix + "}"))
+			if err != nil || resolved.Format != "jpeg" || resolved.Spec.FixedOutputPrices["1k"] != tc.price {
+				t.Fatal("unexpected JPEG quote", err)
+			}
+			if _, err := Parse([]byte(prefix + `,"output_format":"png"}`)); err == nil {
+				t.Fatal("advertised unsupported PNG")
+			}
+			meter, safety, encoded := "1", "[false]", valid
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var b map[string]any
+				if req.URL.String() != "https://fal.run/"+tc.upstream || json.NewDecoder(req.Body).Decode(&b) != nil ||
+					b["output_format"] != "jpeg" || b["sync_mode"] != true || b["safety_tolerance"] != "1" ||
+					b["enable_safety_checker"] != nil || b["num_images"] != float64(1) {
+					t.Fatal("wrong Pro request")
+				}
+				if tc.kontext {
+					if b["aspect_ratio"] != "1:1" || b["image_size"] != nil {
+						t.Fatal("wrong Kontext shape")
+					}
+				} else if b["aspect_ratio"] != nil || !reflect.DeepEqual(b["image_size"], map[string]any{"width": float64(1024), "height": float64(1024)}) {
+					t.Fatal("wrong Pro shape")
+				}
+				data := `{"images":[{"width":1024,"height":1024,"content_type":"image/jpeg","url":"data:image/jpeg;base64,` + encoded + `"}],"has_nsfw_concepts":` + safety + `}`
+				return &http.Response{StatusCode: 200, Header: http.Header{"X-Fal-Billable-Units": {meter}}, Body: io.NopCloser(strings.NewReader(data))}, nil
+			})}
+			r := NewRegistry(ProviderKeys{FAL: "test"}, client)
+			result, err := r.Generate(t.Context(), resolved, "", "")
+			if err != nil || result.Images[0].MediaType != "image/jpeg" {
+				t.Fatal("expected inline jpeg", err)
+			}
+			for _, bad := range [][3]string{{"2", "[false]", valid}, {"1", "[true]", valid}, {"1", "[]", valid}, {"1", "[false]", pngBytes}} {
+				meter, safety, encoded = bad[0], bad[1], bad[2]
+				if _, err = r.Generate(t.Context(), resolved, "", ""); err == nil {
+					t.Fatal("accepted bad billing, safety or bytes")
+				}
+			}
+		})
 	}
 }
 
