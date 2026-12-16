@@ -11,7 +11,7 @@
 # OpenRouter key on the openrouter variant) — never injected as plaintext
 # VM metadata.
 
-FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
+FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
@@ -34,7 +34,7 @@ RUN go build -trimpath -tags 'cloud_gcp,llm_anthropic' \
       -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 
-FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS rampart
+FROM mirror.gcr.io/library/node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS rampart
 WORKDIR /rampart
 COPY rampart/package.json rampart/package-lock.json ./
 RUN npm ci --ignore-scripts

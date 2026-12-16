@@ -65,13 +65,13 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
             self.assertIn("bash tools/build-aws-eif-image.sh", script)
             self.assertNotIn("--load", script)
         worker = (TOOLS / "build-aws-eif-image.sh").read_text()
-        self.assertRegex(worker, r"moby/buildkit:v[\d.]+@sha256:[0-9a-f]{64}'")
+        self.assertRegex(worker, r"'mirror\.gcr\.io/moby/buildkit:v[\d.]+@sha256:[0-9a-f]{64}'")
         self.assertIn("--driver docker-container", worker)
         self.assertIn("--build-arg SOURCE_DATE_EPOCH=0 --output type=docker,rewrite-timestamp=true", worker)
 
     def test_native_builder_cross_compiles_for_target_architecture(self) -> None:
         dockerfile = (REPO_ROOT / "enclave-go/Dockerfile.enclave").read_text()
-        self.assertRegex(dockerfile, r"(?m)^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS builder$")
+        self.assertRegex(dockerfile, r"(?m)^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS builder$")
         self.assertIn("ARG TARGETARCH=amd64", dockerfile)
         self.assertIn("ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}", dockerfile)
         # Go stages run natively and cross-compile; the Rust and Node helpers
@@ -79,13 +79,13 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
         # runtime must retain Docker's requested target architecture.
         stages = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
         self.assertEqual(len(stages), 6)
-        self.assertRegex(stages[0], r"^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS privatemode$")
-        self.assertRegex(stages[1], r"^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS confai$")
-        self.assertRegex(stages[2], r"^FROM rust:1\.94\.1-alpine@sha256:[0-9a-f]{64} AS maple$")
-        self.assertRegex(stages[3], r"^FROM --platform=\$BUILDPLATFORM golang:[^\s]+ AS builder$")
+        self.assertRegex(stages[0], r"^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS privatemode$")
+        self.assertRegex(stages[1], r"^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS confai$")
+        self.assertRegex(stages[2], r"^FROM mirror\.gcr\.io/library/rust:1\.94\.1-alpine@sha256:[0-9a-f]{64} AS maple$")
+        self.assertRegex(stages[3], r"^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS builder$")
         self.assertEqual(dockerfile.count("ARG TARGETARCH=amd64"), 3)
         self.assertEqual(dockerfile.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}"), 3)
-        self.assertRegex(stages[4], r"^FROM node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$")
+        self.assertRegex(stages[4], r"^FROM mirror\.gcr\.io/library/node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$")
         self.assertEqual(stages[5], "FROM scratch")
         self.assertIn("COPY --from=rampart /rootfs/ /", dockerfile)
         self.assertIn("COPY --from=maple /out/maple-transport /maple-transport", dockerfile)
@@ -102,7 +102,7 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
                 dockerfile = (REPO_ROOT / "enclave-go" / name).read_text()
                 self.assertRegex(
                     dockerfile,
-                    r"(?m)^FROM node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$",
+                    r"(?m)^FROM mirror\.gcr\.io/library/node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$",
                 )
                 self.assertIn("RUN npm ci --ignore-scripts", dockerfile)
                 self.assertIn("RUN node model.mjs && npm test && sh rootfs.sh", dockerfile)
@@ -114,7 +114,7 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
         self.assertNotIn("FROM --platform", dockerfile)
         self.assertNotIn("ADD --checksum", dockerfile)
         go_stages = re.findall(
-            r"^FROM golang:[^\s]+ AS (\w+)\n(.*?)(?=^FROM |\Z)", dockerfile, re.M | re.S,
+            r"^FROM mirror\.gcr\.io/library/golang:[^\s]+ AS (\w+)\n(.*?)(?=^FROM |\Z)", dockerfile, re.M | re.S,
         )
         self.assertEqual([name for name, _ in go_stages], ["privatemode", "confai", "builder"])
         for name, stage in go_stages:
