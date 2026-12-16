@@ -13,8 +13,8 @@ import (
 
 const example = `{
   "schema": "c8s.routes/v1",
-  "revision": 1797272282,
-  "notBefore": "2026-12-14T18:18:02Z",
+  "revision": 1797447116,
+  "notBefore": "2026-12-16T18:51:56Z",
   "maxAgeSeconds": 86400,
   "hosts": {
     "api.confidential.ai": {
@@ -23,8 +23,8 @@ const example = `{
           "path": "/",
           "match": "prefix",
           "backend": {
-            "address": "c8s-gateway.confidential-inference-production.svc.cluster.local:9443",
-            "workload": "gateway"
+            "address": "c8s-gateway-b.confidential-inference-production.svc.cluster.local:9443",
+            "workload": "gateway-b"
           }
         }
       ]
@@ -35,8 +35,8 @@ const example = `{
           "path": "/",
           "match": "prefix",
           "backend": {
-            "address": "c8s-gateway.confidential-inference-production.svc.cluster.local:9443",
-            "workload": "gateway"
+            "address": "c8s-gateway-b.confidential-inference-production.svc.cluster.local:9443",
+            "workload": "gateway-b"
           }
         }
       ]
@@ -56,13 +56,13 @@ func TestTRPolicy(t *testing.T) {
 	}
 	check := func(v SessionVerdict, mesh, nodes, route string, at time.Time, want bool) {
 		t.Helper()
-		_, err := trSession(&v, mesh, nodes, []byte(route), at, at, history, []string{"gateway"})
+		_, err := trSession(&v, mesh, nodes, []byte(route), at, at, history, []string{"gateway-b"})
 		if (err == nil) != want {
 			t.Fatalf("accepted: %v, want %v", err == nil, want)
 		}
 	}
 	check(v, meshHash, nodesHash, example, now, true)
-	updated := strings.ReplaceAll(strings.Replace(example, "1797272282", "1797272283", 1), "gateway", "gateway-b")
+	updated := strings.ReplaceAll(strings.Replace(example, "1797447116", "1797447117", 1), "gateway-b", "gateway")
 	newPolicy := []byte("next reviewed shape")
 	next := v
 	next.RouteDigest = trHash([]byte(updated))
@@ -78,10 +78,10 @@ func TestTRPolicy(t *testing.T) {
 		policies, slots []string
 		want            bool
 	}{
-		{journal, []string{"gateway-b"}, true},
-		{journal, []string{"gateway"}, false},
-		{history, []string{"gateway-b"}, false},
-		{journal[1:], []string{"gateway-b"}, false},
+		{journal, []string{"gateway"}, true},
+		{journal, []string{"gateway-b"}, false},
+		{history, []string{"gateway"}, false},
+		{journal[1:], []string{"gateway"}, false},
 	} {
 		proof, err := trSession(&next, meshHash, nodesHash, []byte(updated), now, now, tc.policies, tc.slots)
 		if (err == nil) != tc.want || (tc.want && (proof.Policy != trHash(newPolicy) || proof.Route != next.RouteDigest)) {
@@ -96,7 +96,7 @@ func TestTRPolicy(t *testing.T) {
 	check(v, meshHash, nodesHash, example, now.Add(24*time.Hour), true)
 	fresh := now.Add(30 * time.Hour)
 	session := func(v SessionVerdict, started, at time.Time) (TRSession, error) {
-		return trSession(&v, meshHash, nodesHash, []byte(example), started, at, history, []string{"gateway"})
+		return trSession(&v, meshHash, nodesHash, []byte(example), started, at, history, []string{"gateway-b"})
 	}
 	for _, at := range []time.Time{now.Add(-time.Second), now.Add(time.Minute), now.Add(24 * time.Hour)} {
 		if _, err := session(v, now, at); err == nil {
@@ -130,14 +130,14 @@ func TestTRPolicy(t *testing.T) {
 		modify(&bad)
 		check(bad, meshHash, nodesHash, example, now, false)
 	}
-	renewal := strings.Replace(example, "1797272282", "1797272283", 1)
+	renewal := strings.Replace(example, "1797447116", "1797447117", 1)
 	v.RouteDigest = trHash([]byte(renewal))
 	check(v, meshHash, nodesHash, renewal, now, true)
 	for _, changed := range []string{
-		strings.ReplaceAll(renewal, "gateway", "gateway-b"),
-		strings.Replace(renewal, "gateway", "gateway-b", 1),
+		strings.ReplaceAll(renewal, "gateway-b", "gateway"),
+		strings.Replace(renewal, "gateway-b", "gateway", 1),
 		strings.Replace(renewal, "{", `{"newRoutingField":true,`, 1),
-		strings.Replace(renewal, "1797272283", "1797272281", 1),
+		strings.Replace(renewal, "1797447117", "1797447115", 1),
 		strings.Replace(renewal, "86400", "99999", 1),
 	} {
 		v.RouteDigest = trHash([]byte(changed))
@@ -167,13 +167,13 @@ func TestTRCheckpoint(t *testing.T) {
 }
 
 func TestTRRotation(t *testing.T) {
-	r := trRotation{slots: []string{"gateway", "gateway-b"}, revision: firstRevision}
+	r := trRotation{slots: []string{"gateway-b", "gateway"}, revision: firstRevision}
 	rotate := func(m string) bool {
 		payload, _ := json.Marshal(cdschain.Routes{Manifest: []byte(m)})
 		return r.advance(cdschain.Body{Type: cdschain.TypeRoutes, Payload: payload})
 	}
 	// Staging can move before production, but only to an admitted slot.
-	staged := strings.Replace(strings.Replace(example, "1797272282", "1797272283", 1), "gateway", "gateway-b", 2)
+	staged := strings.Replace(strings.Replace(example, "1797447116", "1797447117", 1), "gateway-b", "gateway", 2)
 	if !rotate(staged) || rotate(staged) || rotate(example) {
 		t.Fatal("expected a strictly newer revision only")
 	}
@@ -185,19 +185,24 @@ func TestTRRotation(t *testing.T) {
 }
 
 func TestTRReleaseFields(t *testing.T) {
-	const workload = `{"containers":[{"digest":"` + firstImage + `","image":"ghcr.io/confidential-dot-ai/confidential-inference/gateway@` + firstImage + `","env":{"values":{"CI_FRAMEWORK_RELEASE":"v0.23.7","CI_FRAMEWORK_RELEASE_BUNDLE_SHA256":"` + firstBundle + `"}}}],"egress":[]}`
+	const pricing = "https://ci-admin-next-loki.centralus.cloudapp.azure.com/api/gateway/pricing"
+	const workload = `{"containers":[{"digest":"` + firstImage + `","image":"ghcr.io/confidential-dot-ai/confidential-inference/gateway@` + firstImage + `","env":{"values":{"GATEWAY_PRICING_URL":"` + pricing + `","CI_FRAMEWORK_RELEASE":"v0.23.8","CI_FRAMEWORK_RELEASE_BUNDLE_SHA256":"` + firstBundle + `"}}}],"egress":[]}`
 	const raw = `{"workloads":{"gateway":` + workload + `,"gateway-b":` + workload + `}}`
 	accept := func(doc string) bool {
-		gateway := trHash([]byte(`{"containers":[{"env":{"values":{}}}],"egress":[]}`))
+		gateway := trHash([]byte(`{"containers":[{"env":{"values":{"GATEWAY_PRICING_URL":"` + pricing + `"}}}],"egress":[]}`))
 		base := trHash([]byte(`{"workloads":{}}`))
 		return len(trSlots([]byte(doc), gateway, base)) == 2
 	}
-	updated := strings.ReplaceAll(strings.ReplaceAll(raw, "v0.23.7", "v0.23.8"), firstImage, "sha256:"+strings.Repeat("a", 64))
+	updated := strings.ReplaceAll(strings.ReplaceAll(raw, "v0.23.8", "v0.23.9"), firstImage, "sha256:"+strings.Repeat("a", 64))
 	if !accept(raw) || !accept(updated) {
 		t.Fatal("valid release rejected")
 	}
 	for _, bad := range []string{
-		strings.Replace(raw, "v0.23.7", "v0.23.6", 1),
+		strings.Replace(raw, pricing, "https://example.org/api/gateway/pricing", 1),
+		strings.Replace(updated, pricing, pricing+"?other=1", 1),
+		strings.Replace(raw, `"GATEWAY_PRICING_URL":"`+pricing+`",`, "", 1),
+		strings.Replace(raw, `"values":{`, `"values":{"NEW_FIELD":"1",`, 1),
+		strings.Replace(raw, "v0.23.8", "v0.23.7", 1),
 		strings.Replace(raw, firstImage, firstBundle, 1),
 		strings.Replace(raw, firstBundle, firstImage, 1),
 		strings.Replace(updated, "ghcr.io", "other", 1),
