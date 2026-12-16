@@ -66,8 +66,8 @@ func TestSetPoolHeadersWithoutAPriceStillNamesTheGrant(t *testing.T) {
 	}
 }
 
-// The HTTP client refuses to send a request with an invalid header value, and
-// the item would fail as if the provider had failed it.
+// The HTTP client refuses to send a request with an invalid header value, so
+// the item would fail for the sake of a label.
 func TestSetPoolHeadersNeverSetsAGrantIDItCannotSend(t *testing.T) {
 	for _, id := range []string{"grant\nX-Injected: 1", "grant 1", "grant,1", "gränt", strings.Repeat("g", 257)} {
 		grant := validTestAuctionGrant()

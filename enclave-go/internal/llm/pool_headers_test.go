@@ -61,11 +61,15 @@ func TestProviderRequestIsMarkedOnlyWhenItIsPoolWork(t *testing.T) {
 	}
 	pool, spot := send(grantCtx), send(t.Context())
 
-	if got := pool.header.Get("X-TrustedRouter-Pool-Grant"); got != "grant-0000000000000012345-0000001-0123456789abcdef" {
-		t.Fatalf("pool grant header = %q", got)
-	}
-	if got := pool.header.Get("X-TrustedRouter-Pool-Price"); got != "71500000; unit=microdollars-per-billion-weighted-tokens" {
-		t.Fatalf("pool price header = %q", got)
+	// Every value is compared: a second value of either header would be one
+	// nobody checked.
+	for name, want := range map[string]string{
+		"X-TrustedRouter-Pool-Grant": "grant-0000000000000012345-0000001-0123456789abcdef",
+		"X-TrustedRouter-Pool-Price": "71500000; unit=microdollars-per-billion-weighted-tokens",
+	} {
+		if got := pool.header.Values(name); len(got) != 1 || got[0] != want {
+			t.Fatalf("%s = %q, want only %q", name, got, want)
+		}
 	}
 	for name := range spot.header {
 		if strings.HasPrefix(strings.ToLower(name), "x-trustedrouter-") {

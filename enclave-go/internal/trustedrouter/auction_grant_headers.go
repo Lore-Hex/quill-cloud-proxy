@@ -23,9 +23,11 @@ const (
 
 // SetPoolHeaders marks header as Pool work when ctx carries a pool grant, and
 // does nothing for any other request. Nothing about the buyer is in either
-// value. A missing header is never a reason not to run the item: a grant ID
-// that cannot be sent as it stands marks nothing, and a grant without a
-// positive price is marked without one.
+// value, and the buyer knows both (its usage record is named after the grant,
+// its order lists the price), so a provider that quotes one in an error tells
+// it nothing new. A missing header is never a reason not to run the item: a
+// grant ID that cannot be sent as it stands marks nothing, and a grant without
+// a positive price is marked without one.
 func SetPoolHeaders(ctx context.Context, header http.Header) {
 	run := auctionGrantRunFromContext(ctx)
 	if run == nil {
@@ -42,8 +44,8 @@ func SetPoolHeaders(ctx context.Context, header http.Header) {
 }
 
 // sendablePoolGrantID reports whether id is safe to send as a header value.
-// The HTTP client fails a request with an invalid one, which would read as
-// the provider's failure.
+// The HTTP client refuses to send a request with an invalid one, so the item
+// would fail for the sake of a label.
 func sendablePoolGrantID(id string) bool {
 	if id == "" || len(id) > maxPoolGrantHeaderBytes {
 		return false
