@@ -22,17 +22,17 @@ import (
 const (
 	nodesHash     = "0df8b57c87021cc48b435644162c9a8bcee58c6736a543bb603be1bdacb2d39b"
 	meshHash      = "0563a9d17165269041f98c3423c2ec34ce6910ac46557a709c087758f6667bc5"
-	currentPolicy = "f5354be44e8c429c78ce728c66febe89fab8c023237a869091433e2c0c76ead5"
-	firstRoute    = "bb0a5039f5c0ed3004624351b4c0f67d9b1ffa1ffb72469354225a68896eccbb"
-	firstRevision = 1797272282
-	firstSeq      = 24
-	firstHead     = "fd75c00c1f12875e4a1a97ef34102bda1b49d5159f193f42618bf18c3bed2aa7"
-	// Canonical JSON of the reviewed seq 24 allowlist minus its gateway,
+	currentPolicy = "5a74dd0696e6573977989a8672fe1d2699fe2d604be1e9ad4bbfb1c4d9204c0c"
+	firstRoute    = "cfad2ff49ff6f20a9fc2e3423244d743c8c388d9b2c7ff656a457638bfe1a905"
+	firstRevision = 1797447116
+	firstSeq      = 27
+	firstHead     = "9c9731107685ec641348edff1763b8454b722eaf3f9d7e2b86a2fd17f4dcf220"
+	// Canonical JSON of the reviewed seq 27 allowlist minus its gateway,
 	// and that gateway minus only the four release fields checked below.
-	baseShape    = "79b61e3a1adaf3d65594e7c8ef7cf3a28cd7d20e327114315bc2ad3799fee35e"
-	gatewayShape = "70acfca1461978a519ceaa714f647e382f59f03d330638e790567e880148bf68"
-	firstImage   = "sha256:e9a0117235519d55cd2376aed166db98704e3725f6277a1c098d7f09e5d5d82c"
-	firstBundle  = "sha256:f74e44d196aae930309f1fb55afdcdc0752710c310a802478dc4aba161135fae"
+	baseShape    = "5f0a2a8dc90986d11bf1ce1f5edfc2437b3efd844ad1f72c35f7b17ebf5cb32d"
+	gatewayShape = "ae138a2c0c1885fdef615ee8ddbd4c51ff53e42f6b8323c4f4199579a6397445"
+	firstImage   = "sha256:0561bc06b5e2d3cec62d2976e7630b4c297ef3621665982838ee2217f1e17942"
+	firstBundle  = "sha256:92dbce215953a10e3f46cd0cd0a811524c34779741f2544592e8ac13b2c40fc0"
 )
 
 var history = []string{
@@ -46,6 +46,8 @@ var history = []string{
 	"sha256:61df16c95070c31acfc256215d3e24cc8d122768dc818f7bfd66f896bcc9d6a6",
 	"sha256:1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f",
 	"sha256:a038aa1707523369bd71ab574e2d373d14cae335b6068bd6649f980bd06d5b89",
+	"sha256:f5354be44e8c429c78ce728c66febe89fab8c023237a869091433e2c0c76ead5",
+	"sha256:124d4e93482360c042fab294f741bc1a2f8cb392e6f51a3b57567cd5aae4a395",
 	"sha256:" + currentPolicy,
 }
 
@@ -66,7 +68,7 @@ func (e *EndpointAttester) TRProof(ctx context.Context, previous string) (TRSess
 	// Inspect the exact entries fed to the upstream signature verifier,
 	// including any temporary policies between the last head and today.
 	var chain published.Chain
-	rotation := trRotation{slots: []string{"gateway"}, revision: firstRevision}
+	rotation := trRotation{slots: []string{"gateway-b"}, revision: firstRevision}
 	err := chain.Extend(ctx, func(ctx context.Context, url string) ([]byte, error) {
 		raw, err := e.fetch(ctx, url, maxPolicyBytes)
 		if err != nil {
@@ -183,10 +185,10 @@ func trSlots(raw []byte, gateway, base string) []string {
 		tag, _ := values["CI_FRAMEWORK_RELEASE"].(string)
 		bundle, _ := values["CI_FRAMEWORK_RELEASE_BUNDLE_SHA256"].(string)
 		image, _ := c["digest"].(string)
-		if !releaseTag.MatchString(tag) || !semver.IsValid(tag) || semver.Compare(tag, "v0.23.7") < 0 ||
+		if !releaseTag.MatchString(tag) || !semver.IsValid(tag) || semver.Compare(tag, "v0.23.8") < 0 ||
 			!releaseDigest.MatchString(bundle) || !releaseDigest.MatchString(image) ||
 			c["image"] != "ghcr.io/confidential-dot-ai/confidential-inference/gateway@"+image ||
-			(tag == "v0.23.7" && (image != firstImage || bundle != firstBundle)) {
+			(tag == "v0.23.8" && (image != firstImage || bundle != firstBundle)) {
 			return nil
 		}
 		delete(c, "digest")
