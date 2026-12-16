@@ -1,5 +1,24 @@
 # Maple pilot qualification
 
+## DeepSeek V4.1 Flash 1214 Uncensored: i04 (2026-12-16)
+
+The [front registry change](https://github.com/MaplePrivacyLabs/Maple/commit/ef79863d35e5f634429e74bb94c0d719bd868491)
+dedicates i04 to `deepseek-v4-1-flash-1214-uncensored`. Stock 1214 is now
+on i03. The older 1017 uncensored checkpoint remains on i01. Do not use
+the shared alias or another checkpoint as a fallback.
+
+The front's embedded configuration and the [v0.1.0 worker release](https://github.com/MaplePrivacyLabs/inference-deepseek-1214-uncensored/releases/tag/v0.1.0)
+both hash to `2c0e5be7128f29c4d3a815e9f934e74a80e6e231c6f03a9af5da114862848255`.
+The worker names `benthecarman/DeepSeek-V4.1-Flash-1214-uncensored` at
+`3f350fa866b86e1d97dec027dd6573c1be341bee`. The config pins image
+`sha256:10cb41d609842f57d8c5d0867c4c17ccc2ca5a3897c2125e678afb0605fd0f51`;
+GitHub verified its build provenance against the tag's tinfoil-release.yml.
+
+Use the existing signed-history Transport V2 path for managed text only.
+The front verifies the worker. Image provenance is not a live inference
+test: qualify the measured fleet and exact encrypted model response
+before advertising the route. No BYOK or Trusted qualification.
+
 ## DeepSeek V4.1 Flash 1214: dedicated i03 and i04 (2026-12-15)
 
 The [reviewed front registry](https://github.com/MaplePrivacyLabs/Maple/blob/fb06c74da3202cde46ed5f0dbdb834caf5e88b2c/services/opensecret/src/provider_registry.rs)

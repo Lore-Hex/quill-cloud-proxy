@@ -71,16 +71,18 @@ func TestErgoCacheIsolation(t *testing.T) {
 }
 
 func TestFlash1214CacheIsolation(t *testing.T) {
-	root := modelRoot(t, Flash1214Model, "workspace-a")
-	firstAnonymous, secondAnonymous := modelRoot(t, Flash1214Model, ""), modelRoot(t, Flash1214Model, "")
-	if root != modelRoot(t, Flash1214Model, "workspace-a") ||
-		root == modelRoot(t, Flash1214Model, "workspace-b") ||
-		firstAnonymous == secondAnonymous {
-		t.Fatal("Flash 1214 cache must only be shared within an identified workspace")
-	}
-	for _, other := range []string{Model, ErgoModel, InklingUncensoredModel} {
-		if root == modelRoot(t, other, "workspace-a") {
-			t.Fatalf("shared Flash 1214 cache with %s", other)
+	for _, id := range []string{Flash1214Model, Flash1214UncensoredModel} {
+		root := modelRoot(t, id, "workspace-a")
+		firstAnonymous, secondAnonymous := modelRoot(t, id, ""), modelRoot(t, id, "")
+		if root != modelRoot(t, id, "workspace-a") ||
+			root == modelRoot(t, id, "workspace-b") ||
+			firstAnonymous == secondAnonymous {
+			t.Fatalf("%s cache must only be shared within an identified workspace", id)
+		}
+		for _, other := range []string{Model, ErgoModel, InklingUncensoredModel, Flash1214Model, Flash1214UncensoredModel} {
+			if id != other && root == modelRoot(t, other, "workspace-a") {
+				t.Fatalf("%s shared cache with %s", id, other)
+			}
 		}
 	}
 }

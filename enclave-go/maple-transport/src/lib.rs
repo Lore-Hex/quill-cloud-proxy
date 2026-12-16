@@ -11,6 +11,7 @@ pub enum ManagedModel {
     #[default]
     DeepSeek,
     Flash1214,
+    Flash1214Uncensored,
     Ergo,
     InklingUncensored,
 }
@@ -20,6 +21,7 @@ impl ManagedModel {
         match id {
             MODEL => Some(Self::DeepSeek),
             "deepseek-v4-1-flash-1214" => Some(Self::Flash1214),
+            "deepseek-v4-1-flash-1214-uncensored" => Some(Self::Flash1214Uncensored),
             "ergo" => Some(Self::Ergo),
             "inkling-2-small-uncensored" => Some(Self::InklingUncensored),
             _ => None,
@@ -30,6 +32,7 @@ impl ManagedModel {
         match self {
             Self::DeepSeek => MODEL,
             Self::Flash1214 => "deepseek-v4-1-flash-1214",
+            Self::Flash1214Uncensored => "deepseek-v4-1-flash-1214-uncensored",
             Self::Ergo => "ergo",
             Self::InklingUncensored => "inkling-2-small-uncensored",
         }
@@ -80,6 +83,7 @@ mod tests {
         for model in [
             super::ManagedModel::DeepSeek,
             super::ManagedModel::Flash1214,
+            super::ManagedModel::Flash1214Uncensored,
             super::ManagedModel::Ergo,
             super::ManagedModel::InklingUncensored,
         ] {
