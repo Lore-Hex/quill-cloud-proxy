@@ -18,13 +18,13 @@ import (
 // the first only.
 func TestProviderRequestIsMarkedOnlyWhenItIsPoolWork(t *testing.T) {
 	type received struct {
-		path   string
+		uri    string
 		header http.Header
 		body   map[string]any
 	}
 	var got received
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = received{path: r.URL.Path, header: r.Header.Clone()}
+		got = received{uri: r.RequestURI, header: r.Header.Clone()}
 		if err := json.NewDecoder(r.Body).Decode(&got.body); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
@@ -79,7 +79,7 @@ func TestProviderRequestIsMarkedOnlyWhenItIsPoolWork(t *testing.T) {
 	pool.header.Del("X-TrustedRouter-Pool-Grant")
 	pool.header.Del("X-TrustedRouter-Pool-Price")
 	asText := func(r received) string {
-		raw, err := json.Marshal([]any{r.path, r.header, r.body})
+		raw, err := json.Marshal([]any{r.uri, r.header, r.body})
 		if err != nil {
 			t.Fatal(err)
 		}
