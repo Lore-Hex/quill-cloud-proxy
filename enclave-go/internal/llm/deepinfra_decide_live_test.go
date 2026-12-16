@@ -17,6 +17,11 @@ func TestLiveManagedDecisions(t *testing.T) {
 	boot := &qtypes.BootstrapData{}
 	if os.Getenv("TR_LIVE_DREX_DECIDE") == "1" {
 		models = append(models, drexTestModels...)
+	}
+	if os.Getenv("TR_LIVE_NEMOTRON_DECIDE") == "1" {
+		models = append(models, "nvidia/nemotron-3.5-decision-8b")
+	}
+	if len(models) > 0 {
 		boot.DeepInfraAPIKey = os.Getenv("DEEPINFRA_API_KEY")
 	}
 	if os.Getenv("TR_LIVE_SOLAR_DECIDE") == "1" {

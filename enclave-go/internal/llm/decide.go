@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -439,6 +440,10 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	if managedDecisionBase(provider) != "" && (parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
+	nemotron := provider == "deepinfra" && model == decide.NemotronDecisionNative
+	if nemotron && parsed.Usage.InputTokens > 131072 {
+		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+	}
 	cachedInput := 0
 	if provider == "fireworks" {
 		if parsed.Usage.InputTokens > 262144 || *parsed.Usage.OutputTokens != 0 || parsed.Usage.CachedInput == nil || *parsed.Usage.CachedInput < 0 || *parsed.Usage.CachedInput > parsed.Usage.InputTokens {
@@ -462,6 +467,18 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 		translated := decide.Answer{Type: answer.Type, Probability: answer.Noul, Choice: answer.Choice, Score: answer.Score, Probabilities: answer.Probabilities}
 		if answer.Type == typeSafeBoolean {
 			translated.Type = decide.TypeBoolean
+			// DeepInfra's Nemotron repeats noul as a binary distribution.
+			// Collapse only that exact redundancy; Verify still sees any
+			// contradictory choice or score and enforces the requested type.
+			if nemotron && answer.Probabilities != nil {
+				yes, hasYes := answer.Probabilities["yes"]
+				no, hasNo := answer.Probabilities["no"]
+				if len(answer.Probabilities) != 2 || !hasYes || !hasNo || answer.Noul == nil ||
+					yes != *answer.Noul || yes < 0 || yes > 1 || no < 0 || no > 1 || math.Abs(yes+no-1) > 1e-12 {
+					return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+				}
+				translated.Probabilities = nil
+			}
 		}
 		answers[name] = translated
 	}
