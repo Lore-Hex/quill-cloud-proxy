@@ -13,42 +13,47 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-// What a provider receives for a Pool request and for an ordinary one of the
-// same text: the same URL, credential and body, and the two Pool headers on
-// the first only.
+// What a provider receives from one client for an ordinary request, a Pool
+// request and another ordinary one, all of the same text: one request each,
+// with the same URL, credential and body, and the two Pool headers on the
+// second only.
 func TestProviderRequestIsMarkedOnlyWhenItIsPoolWork(t *testing.T) {
 	type received struct {
 		uri    string
 		header http.Header
 		body   map[string]any
 	}
-	var got received
+	var requests []received
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = received{uri: r.RequestURI, header: r.Header.Clone()}
+		got := received{uri: r.RequestURI, header: r.Header.Clone()}
 		if err := json.NewDecoder(r.Body).Decode(&got.body); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
+		requests = append(requests, got)
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, `data: {"id":"x","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer server.Close()
 
 	const model, upstream = "deepseek/deepseek-v4.1-flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+	client := &openAICompatibleClient{provider: "pearl", baseURL: server.URL, apiKey: "operator-key", httpc: server.Client()}
 	send := func(ctx context.Context) received {
 		t.Helper()
-		client := &openAICompatibleClient{provider: "pearl", baseURL: server.URL, apiKey: "operator-key", httpc: server.Client()}
 		req := &qtypes.OpenAIChatRequest{Model: model}
 		body := &qtypes.AnthropicMessagesRequest{
 			Messages:  []qtypes.AnthropicMessage{{Role: "user", Content: "hello"}},
 			MaxTokens: 32,
 		}
-		got = received{}
+		before := len(requests)
 		if err := client.InvokeStreaming(ctx, req, body, io.Discard, InvokeOptions{
 			Provider: "pearl", Model: model, UpstreamModel: upstream, UsageType: "Credits",
 		}); err != nil {
 			t.Fatalf("InvokeStreaming: %v", err)
 		}
-		return got
+		if len(requests) != before+1 {
+			t.Fatalf("the provider received %d requests, want 1", len(requests)-before)
+		}
+		return requests[before]
 	}
 
 	grantCtx, _, err := trustedrouter.WithAuctionGrant(t.Context(), trustedrouter.AuctionGrant{
@@ -59,7 +64,7 @@ func TestProviderRequestIsMarkedOnlyWhenItIsPoolWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WithAuctionGrant: %v", err)
 	}
-	pool, spot := send(grantCtx), send(t.Context())
+	spot, pool, spotAfter := send(t.Context()), send(grantCtx), send(t.Context())
 
 	// Every value is compared: a second value of either header would be one
 	// nobody checked.
@@ -71,9 +76,11 @@ func TestProviderRequestIsMarkedOnlyWhenItIsPoolWork(t *testing.T) {
 			t.Fatalf("%s = %q, want only %q", name, got, want)
 		}
 	}
-	for name := range spot.header {
-		if strings.HasPrefix(strings.ToLower(name), "x-trustedrouter-") {
-			t.Fatalf("an ordinary request carries %s", name)
+	for _, ordinary := range []received{spot, spotAfter} {
+		for name := range ordinary.header {
+			if strings.HasPrefix(strings.ToLower(name), "x-trustedrouter-") {
+				t.Fatalf("an ordinary request carries %s", name)
+			}
 		}
 	}
 	pool.header.Del("X-TrustedRouter-Pool-Grant")
@@ -87,6 +94,9 @@ func TestProviderRequestIsMarkedOnlyWhenItIsPoolWork(t *testing.T) {
 	}
 	if asText(pool) != asText(spot) {
 		t.Fatalf("pool and ordinary requests differ beyond the two headers:\npool %s\nspot %s", asText(pool), asText(spot))
+	}
+	if asText(spotAfter) != asText(spot) {
+		t.Fatalf("the ordinary request after a Pool one differs:\nbefore %s\nafter  %s", asText(spot), asText(spotAfter))
 	}
 	if strings.Contains(asText(pool), "_secret") {
 		t.Fatalf("the provider was told the buyer's workspace or order: %s", asText(pool))
