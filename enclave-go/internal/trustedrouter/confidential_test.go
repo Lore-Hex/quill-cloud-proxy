@@ -128,6 +128,36 @@ func TestMapleInklingOnlyAdmitsDedicatedManagedWorker(t *testing.T) {
 	}
 }
 
+func TestFlash1214ExactNativeIdentity(t *testing.T) {
+	const stock = "deepseek/deepseek-v4.1-flash-1214"
+	const uncensored = "benthecarman/deepseek-v4.1-flash-1214-uncensored"
+	const native = "deepseek-v4-1-flash-1214"
+	const uncensoredNative = native + "-uncensored"
+	noFallback := false
+	for _, tc := range []struct {
+		provider, model, upstream, floor, usage string
+		want                                    bool
+	}{
+		{"tinfoil", stock, native, "trusted", "Credits", true},
+		{"tinfoil", stock, native, "confidential", "BYOK", true},
+		{"tinfoil", stock, "deepseek-v4-1-flash", "confidential", "Credits", false},
+		{"tinfoil", stock, uncensoredNative, "trusted", "Credits", false},
+		{"maple", uncensored, uncensoredNative, "confidential", "Credits", true},
+		{"maple", uncensored, uncensoredNative, "trusted", "Credits", false},
+		{"maple", uncensored, uncensoredNative, "confidential", "BYOK", false},
+		{"maple", uncensored, native, "confidential", "Credits", false},
+		{"maple", stock, uncensoredNative, "confidential", "Credits", false},
+		{"maple", uncensored, "deepseek-v4-1-flash-1017-uncensored", "confidential", "Credits", false},
+	} {
+		ctx := WithRequestPrivacy(t.Context(), tc.model, nil, &qtypes.ProviderRouting{
+			Only: qtypes.StringList{tc.provider}, MinPrivacy: tc.floor, AllowFallbacks: &noFallback,
+		})
+		if got := PrivateDispatchAllowed(ctx, tc.provider, tc.model, tc.upstream, tc.usage, tc.usage == "BYOK"); got != tc.want {
+			t.Errorf("%+v: dispatch allowed=%v", tc, got)
+		}
+	}
+}
+
 func TestMapleFlash1214ConfidentialIdentity(t *testing.T) {
 	const model, native = "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1214"
 	noFallback := false

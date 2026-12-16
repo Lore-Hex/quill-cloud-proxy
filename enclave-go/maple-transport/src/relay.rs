@@ -189,8 +189,16 @@ mod tests {
 
     #[test]
     fn each_route_only_accepts_frames_for_its_requested_model() {
-        use crate::ManagedModel::{DeepSeek, Ergo, Flash1214, InklingUncensored};
-        let models = [DeepSeek, Ergo, Flash1214, InklingUncensored];
+        use crate::ManagedModel::{
+            DeepSeek, Ergo, Flash1214, Flash1214Uncensored, InklingUncensored,
+        };
+        let models = [
+            DeepSeek,
+            Ergo,
+            Flash1214,
+            Flash1214Uncensored,
+            InklingUncensored,
+        ];
         for (expected, received) in models.into_iter().flat_map(|a| models.map(|b| (a, b))) {
             let frame = String::from_utf8(event())
                 .unwrap()
@@ -207,7 +215,7 @@ mod tests {
                 assert!(out.is_empty());
             }
         }
-        for expected in [Ergo, InklingUncensored, Flash1214] {
+        for expected in [Ergo, InklingUncensored, Flash1214, Flash1214Uncensored] {
             let mut relay = Relay::for_model(expected);
             let mut out = vec![];
             assert_eq!(
