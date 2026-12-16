@@ -17,7 +17,7 @@ Assumptions and trust boundaries:
     reconcile_forward(decision_id, deadline) only, validated at construction
     to accept exactly two required positional arguments (no defaults, *args,
     **kwargs, keyword-only, or extra parameters).
-  - transport implements tools.replacement_dispatch.ComputeTransport.
+  - transport implements tools.replacement_dispatch.ComputeTransport (request, read_group).
 - Armed single-use dispatch: ProtectedDispatcher is constructed and armed only
   after exact successful retain_audit_prefix, from the verified decision,
   exact digest, transport, and control.check_control. An armed dispatcher is
@@ -92,7 +92,7 @@ _BOOT_METHODS = (
     "check_boot_hold",
     "reconcile_forward",
 )
-_TRANSPORT_METHODS = ("request",)
+_TRANSPORT_METHODS = ("request", "read_group")
 
 
 class ControlCollaborator(Protocol):

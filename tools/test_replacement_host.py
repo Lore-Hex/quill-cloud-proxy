@@ -857,6 +857,39 @@ class ProtectedHostTests(unittest.TestCase):
         self.assertFalse(host_b.armed)
         self.assertEqual(len(host_b.accepted_operations), host_mod.MAX_DISPATCHES)
 
+    def test_transport_missing_or_non_callable_read_group_refused_at_construction(self) -> None:
+        class PostOnlyTransport:
+            def __init__(self) -> None:
+                self.calls: list[tuple] = []
+
+            def request(self, method: str, path: str, body: bytes, seconds: float, limit: int):
+                self.calls.append((method, path))
+                raise AssertionError("transport.request must not be called")
+
+        class NonCallableReadGroupTransport(PostOnlyTransport):
+            read_group = "not-callable"
+
+        for label, transport_cls in (
+            ("post_only", PostOnlyTransport),
+            ("non_callable_read_group", NonCallableReadGroupTransport),
+        ):
+            with self.subTest(transport=label):
+                ctl = FakeControl(self.backend)
+                aud = FakeAudit(self.backend)
+                boot = FakeBoot(self.backend)
+                tr = transport_cls()
+                with self.assertRaisesRegex(proof.Refused, "^protected host refused$"):
+                    host_mod.ProtectedHost(
+                        control=ctl,
+                        audit=aud,
+                        boot=boot,
+                        transport=tr,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctl.calls, [])
+                self.assertEqual(aud.calls, [])
+                self.assertEqual(boot.calls, [])
+                self.assertEqual(tr.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
