@@ -510,13 +510,16 @@ func TestFlux3ImageRejectsUnqualifiedQuoteBeforePolling(t *testing.T) {
 
 func TestBFL31QualityQuote(t *testing.T) {
 	r, err := Parse([]byte(`{"model":"black-forest-labs/flux-3-1-image","prompt":"blue square"}`))
-	if err != nil || r.FixedCustomerCostMicrodollars() != 15825 {
+	if err != nil {
 		t.Fatalf("wrong contract: %v", err)
+	}
+	if got := r.FixedCustomerCostMicrodollars(); got != 31650 {
+		t.Errorf("wrong customer cost: got %d, want 31650", got)
 	}
 	for _, tc := range []struct {
 		quote string
 		valid bool
-	}{{"1.5", true}, {"3", false}, {"0.75", false}, {`"1.5"`, false}, {"null", false}} {
+	}{{"3", true}, {"1.5", false}, {"6", false}, {"0.75", false}, {`"3"`, false}, {"null", false}} {
 		t.Run(tc.quote, func(t *testing.T) {
 			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				var body map[string]any

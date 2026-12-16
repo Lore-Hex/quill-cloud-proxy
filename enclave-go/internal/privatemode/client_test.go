@@ -13,7 +13,7 @@ import (
 
 func TestManifestIsPinnedAndImmutable(t *testing.T) {
 	sum := sha256.Sum256(manifest)
-	if hex.EncodeToString(sum[:]) != "712df4071fa6bda9753a32b22db2211f1d3da99306686efa5d473c3bc0af8089" {
+	if hex.EncodeToString(sum[:]) != "3eff7d793b7a0676c88fc3b85400cf6e0f6191a9046c09b0e404a7ffb0d17587" {
 		t.Fatal("manifest changed without a reviewed deployment pin")
 	}
 	var mf struct {
@@ -23,7 +23,7 @@ func TestManifestIsPinnedAndImmutable(t *testing.T) {
 	if err := json.Unmarshal(manifest, &mf); err != nil {
 		t.Fatal(err)
 	}
-	if len(mf.Policies) != 8 || len(mf.WorkloadOwnerKeyDigests) != 0 {
+	if len(mf.Policies) != 9 || len(mf.WorkloadOwnerKeyDigests) != 0 {
 		t.Fatal("unexpected deployment mutation policy")
 	}
 	coordinators := 0
