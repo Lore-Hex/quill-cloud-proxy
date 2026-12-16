@@ -558,6 +558,8 @@ configure_optional_provider_secret QUILL_PARTICLE_SECRET trustedrouter-particle-
 configure_optional_provider_secret QUILL_PRIMALABS_SECRET trustedrouter-primalabs-api-key
 configure_optional_provider_secret QUILL_LIQUID_SECRET trustedrouter-liquid-api-key
 configure_optional_provider_secret QUILL_DOUBLEWORD_SECRET trustedrouter-doubleword-api-key
+configure_optional_provider_secret QUILL_HETZNER_SECRET trustedrouter-hetzner-api-key
+configure_optional_provider_secret QUILL_LITHOS_SECRET trustedrouter-lithosai-api-key
 configure_optional_provider_secret QUILL_NIMBLEWAY_SECRET trustedrouter-nimbleway-api-key
 
 # Azure Foundry stays dark until its account key exists. An explicitly supplied

@@ -7,6 +7,8 @@ const JuiceBaseURL = "https://api.tryjuice.ai/v1"
 func GCP() []Spec {
 	return append(All(),
 		Spec{Provider: "onton", BaseURL: "https://2csff3s6ypgymlqa.ontology.onton.com/v1", SecretEnv: "QUILL_ONTON_SECRET", SecretName: "trustedrouter-onton-api-key", SecretLabel: "Onton key"},
+		Spec{Provider: "hetzner", BaseURL: "https://inference.hetzner.com/v1", SecretEnv: "QUILL_HETZNER_SECRET", SecretName: "trustedrouter-hetzner-api-key", SecretLabel: "Hetzner inference key"},
+		Spec{Provider: "lithosai", BaseURL: "https://api.lithosai.cloud/v1", SecretEnv: "QUILL_LITHOS_SECRET", SecretName: "trustedrouter-lithosai-api-key", SecretLabel: "LithosAI inference key"},
 		Spec{Provider: "juice", BaseURL: JuiceBaseURL, MediaOnly: true, SecretEnv: "QUILL_JUICE_SECRET", SecretName: "trustedrouter-juice-api-key", SecretLabel: "Juice design key"},
 		Spec{Provider: "perceptron-inc", BaseURL: "https://api.perceptron.inc/v1", SecretEnv: "QUILL_PERCEPTRON_INC_SECRET", SecretName: "trustedrouter-perceptron-inc-api-key", SecretLabel: "Perceptron Inc key"},
 		Spec{Provider: "particle", BaseURL: "https://api.particle.ai/v1", SecretEnv: "QUILL_PARTICLE_SECRET", SecretName: "trustedrouter-particle-api-key", SecretLabel: "Particle chat key"},

@@ -1386,7 +1386,7 @@ const ontonNative = "onton/ontology-neural"
 
 func managedTextProvider(provider string) bool {
 	switch provider {
-	case "particle", "primalabs", "liquid", "inference-net", "onton":
+	case "particle", "primalabs", "liquid", "inference-net", "hetzner", "lithosai", "onton":
 		return true
 	}
 	return false
@@ -1402,6 +1402,19 @@ func managedTextID(provider, id string) bool {
 	switch provider {
 	case "onton":
 		return id == ontonNative
+	case "hetzner":
+		switch id {
+		case "Aleph-Alpha/Bienenelfe-1", "Qwen/Qwen4-35B-A3B", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash":
+			return true
+		}
+	case "lithosai":
+		switch id {
+		case "deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-fast",
+			"deepseek-ai/DeepSeek-V4.1-Flash-ultra", "deepseek-ai/DeepSeek-V4.1-Flash-ultra-chat",
+			"moonshotai/Kimi-K3.1-Pro-ultra", "zai-org/GLM-5.3", "zai-org/GLM-5.3-ultra-chat",
+			"zai-org/GLM-5.3-Flash", "zai-org/GLM-5.3-Flash-ultra", "zai-org/GLM-5.3-Flash-ultra-chat":
+			return true
+		}
 	case "particle":
 		return doublewordID.MatchString(id)
 	case "primalabs":
