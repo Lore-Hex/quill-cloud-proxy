@@ -14,6 +14,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/directproviders"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
@@ -412,6 +413,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		httpReq.Header.Set("Accept", "application/json")
 	}
 	httpReq.Header.Set("User-Agent", "TrustedRouter/1.0")
+	trustedrouter.SetPoolHeaders(ctx, httpReq.Header)
 	if options.friendliTeam != "" {
 		if provider != "friendli" || baseURL != directBaseURL("friendli") {
 			return fmt.Errorf("llm/friendli: unexpected billing destination")
