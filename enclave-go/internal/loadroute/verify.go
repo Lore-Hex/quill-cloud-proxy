@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	// Empty until a reviewed release supplies the raw commitment.
-	sourcePin  = ""
+	// Fixed 32-byte commitment in the measured source.
+	// Verification alone grants no permission.
+	sourcePin  = "\x9c\x4b\xaf\xc9\x7d\x2c\xd5\x5b\x62\x46\xa3\x69\xae\x64\x29\xa9\x5f\x8b\x47\x08\xa3\x0a\xd6\xa8\x98\x0a\xf2\x45\x66\x94\x88\x20"
 	domain     = "tr/l3/provider/v1\x00"
 	maxOpening = 1 + 2 + 253 + 2 + 63 + 32
 )
