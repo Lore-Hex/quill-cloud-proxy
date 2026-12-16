@@ -16,6 +16,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build pinned model and test real local de-identification
         working-directory: enclave-go
+        # These CI builds pull only public images. Do not send a hosted
+        # runner's ambient registry login (actions/runner-images#15549).
+        env: &public-docker
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
         run: docker build --platform linux/amd64 -f rampart/Dockerfile.test -t tr-rampart-test .
       - name: Verify scratch runtime without network access
         run: |
@@ -50,6 +54,7 @@ jobs:
           python3 tools/ci_static_maple.py prepare
       - name: Build static encrypted helper for the measured image
         if: steps.maple-image.outputs.verified_run == ''
+        env: *public-docker
         run: python3 tools/ci_static_maple.py build
       - name: Record fresh static build for later runs
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.maple-image.outputs.verified_run == ''
@@ -69,12 +74,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test pinned TEErminator verifier and deployment policy
         working-directory: enclave-go
+        env: *public-docker
         run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave.gcp.multi .
       - name: Check Azure verifier build
         working-directory: enclave-go
+        env: *public-docker
         run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave.azure.multi .
       - name: Check Nitro verifier build and tunnel policy
         working-directory: enclave-go
+        env: *public-docker
         run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave .
 
   privatemode-client:
@@ -84,9 +92,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build pinned client and run control-plane safety tests
         working-directory: enclave-go
+        env: *public-docker
         run: docker build --platform linux/amd64 --target privatemode -f Dockerfile.enclave.gcp.multi .
       - name: Build Azure-compatible pinned client
         working-directory: enclave-go
+        env: *public-docker
         run: docker build --platform linux/amd64 --target privatemode -f Dockerfile.enclave.azure.multi .
 
   enclave-go:
