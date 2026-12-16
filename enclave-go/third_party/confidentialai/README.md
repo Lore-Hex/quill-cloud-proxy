@@ -12,27 +12,33 @@ Not eligible for the Trusted tier or BYOK.
   pinned source archive and MIT license. build.sh compiles a separate command
   in that module. The upstream HTTP server, CLI configuration, and automatic
   forwarding retries are not used.
-- [v0.23.7](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.23.7),
+- [v0.23.8](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.23.8),
   release-bundle.json SHA-256
-  `f74e44d196aae930309f1fb55afdcdc0752710c310a802478dc4aba161135fae`.
+  `92dbce215953a10e3f46cd0cd0a811524c34779741f2544592e8ac13b2c40fc0`.
   Verify the Sigstore bundle against GitHub Actions OIDC and the exact
   release-bundle.yml workflow at that tag before deriving TA measurements.
   ta-manifest.json SHA-256
   `5922c3eb8a45c322f3b8962116d5be38d3c3defa76d0996ee39f9aec436a226f`.
   The operator P-256 public key must be confirmed separately from the chain.
-- The signed v0.23.7 release (commit `138eba81ec8564dc1c71222b7bb18c96acc5fbe7`)
-  replaces `gateway-b` with `gateway`, image SHA-256
-  `e9a0117235519d55cd2376aed166db98704e3725f6277a1c098d7f09e5d5d82c`.
-  C8s log entries 21-24 add the replacement, move both routes and retire
+- The signed v0.23.8 release (commit `6bc5f7ecc8a5f68812fdc634156d8f6aa3c33fb9`)
+  replaces `gateway` with `gateway-b`, image SHA-256
+  `0561bc06b5e2d3cec62d2976e7630b4c297ef3621665982838ee2217f1e17942`.
+  C8s log entries 25-27 add the replacement, move both routes and retire
   the previous gateway. Keep the dual-gateway policy in the verified history
-  only. Require the final policy and route revision 1797272282 or later.
+  only. Require the final policy and route revision 1797447116 or later.
   The TA, mesh and worker pins are unchanged.
+- Compared to entry 24, the gateway adds only `GATEWAY_PRICING_URL` beyond
+  its four release fields. It polls `/api/gateway/pricing` on the existing
+  admin origin. The entire URL stays inside the gateway shape. The log agent
+  and telemetry collector admit two fixed pricing failure messages; the
+  collector also changes release labels. The base shape pins these changes
+  exactly. Neither logging config nor the pricing URL is a rotation field.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
   (including the launch-file digest), mesh CA, workload and policy history.
-  The compiled floor is C8s sequence 24, hash
-  `fd75c00c1f12875e4a1a97ef34102bda1b49d5159f193f42618bf18c3bed2aa7`.
+  The compiled floor is C8s sequence 27, hash
+  `9c9731107685ec641348edff1763b8454b722eaf3f9d7e2b86a2fd17f4dcf220`.
   The signed policy list includes a genesis seed before this router's
   measured journal. Require the reviewed prefix and a journal matching
   every applied policy, including the allowlist in the fresh mesh stamp.
@@ -46,7 +52,7 @@ Not eligible for the Trusted tier or BYOK.
   or switch in either order. Keep both hosts, root prefix, namespace,
   workload/address pairing, port 9443 and 24-hour TA poll limit fixed.
   No operator, TA, node, model or access changes are auto-approved.
-- To reproduce the shape pins from the reviewed entry 24, parse its
+- To reproduce the shape pins from the reviewed entry 27, parse its
   allowlist with JSON numbers preserved. Remove the gateway workload
   from the workloads map and hash the remaining policy with Go's compact
   `json.Marshal` (sorted map keys). In the removed workload, omit only
@@ -76,7 +82,7 @@ Not eligible for the Trusted tier or BYOK.
 
 ## Before merge and promotion
 
-1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.23.7/docs/verification.md).
+1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.23.8/docs/verification.md).
    Review the deployed worker.yaml and embedded cds-config.yaml, including
    all TA measurements, operator keys and node ranges. Reproduce the launch
    seed, check each measured policy against its signed source, and review
