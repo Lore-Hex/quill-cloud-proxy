@@ -33,11 +33,13 @@ PrivateMode request we recorded was in the 13:00 UTC hour.
   [module list](https://github.com/intel/confidential-computing.tdx.tdx-module#readme)
   gives that value for TDX module 2.0.20, and the existing ab62561a...127f6b for
   1.5.34. MRTD, RTMRs and the TCB evaluation floor match the first entry.
-- **Policies:** nine instead of eight. The new one serves
+- **Policies:** nine instead of eight. All eight existing policy hashes changed;
+  their names and roles match once the namespace is substituted. The new one serves
   `deepseek-v4.1-flash` from `LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4`; its
   disk root matches models.yaml. We did not rebuild that volume. We do not route
   this model, and the operator allowlist does not change.
-- **inference-proxy:** adds a restart endpoint on port 8385 that drains and
+- **inference-proxy:** adds a restart endpoint (port 8385, and 8386 and 8387
+  for the colocated embedding and Voxtral proxies) that drains and
   restarts a workload. It requires a client certificate with the
   `replica-restart` name and returns no request content. Frames are now read in
   bounded steps. The other changes are adapters, metrics and dependencies.
