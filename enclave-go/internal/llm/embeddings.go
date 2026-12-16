@@ -56,6 +56,16 @@ func (c *openAICompatibleClient) InvokeEmbedding(
 	if c.provider == "maple" || provider == "maple" {
 		return nil, fmt.Errorf("llm/maple: embeddings are unsupported")
 	}
+	if c.provider == "lithosai" || provider == "lithosai" {
+		return nil, fmt.Errorf("llm/lithosai: embeddings are unsupported")
+	}
+	if c.provider == "hetzner" || provider == "hetzner" {
+		if c.provider != provider || req == nil || option.UsageType != "Credits" || option.ProviderAPIKey != "" ||
+			option.Model != "baai/bge-m3" || req.Model != option.Model || option.EndpointID != option.Model+"@hetzner/prepaid" ||
+			option.UpstreamModel != "BAAI/bge-m3" || (req.Dimensions != nil && *req.Dimensions != 1024) {
+			return nil, fmt.Errorf("llm/hetzner: managed BGE-M3 embedding route required")
+		}
+	}
 	if (provider == "fireworks" || c.provider == "fireworks") && (req == nil || req.Model != fireworksEmbed || c.provider != provider || c.baseURL != fireworksBase || !fireworksPrepaid(option, fireworksEmbed)) {
 		return nil, fmt.Errorf("llm/fireworks: managed embedding route required")
 	}
@@ -171,6 +181,11 @@ func invokeOpenAICompatibleEmbeddings(
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return nil, fmt.Errorf("llm/%s: decode embeddings response: %w", provider, err)
 	}
+	if provider == "hetzner" && (parsed.Model != upstreamModel || parsed.Usage.PromptTokens <= 0 ||
+		parsed.Usage.TotalTokens != parsed.Usage.PromptTokens || len(parsed.Data) != len(req.Inputs()) ||
+		(parsed.Usage.CompletionTokens != nil && *parsed.Usage.CompletionTokens != 0)) {
+		return nil, fmt.Errorf("llm/hetzner: invalid embedding identity, count or usage")
+	}
 	if provider == "doubleword" && (parsed.Model != upstreamModel || parsed.Usage.PromptTokens <= 0 ||
 		len(parsed.Data) != len(req.Inputs())) {
 		return nil, fmt.Errorf("llm/doubleword: invalid embedding identity, count or usage")
@@ -221,7 +236,7 @@ func openAICompatibleEmbeddingWirePayload(
 	if req.EncodingFormat != "" {
 		payload["encoding_format"] = req.EncodingFormat
 	}
-	if req.Dimensions != nil {
+	if req.Dimensions != nil && provider != "hetzner" {
 		field := "dimensions"
 		if provider == "mistral" {
 			field = "output_dimension"

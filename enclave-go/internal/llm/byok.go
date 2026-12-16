@@ -1384,7 +1384,7 @@ func doublewordChatID(id string) bool {
 
 func managedTextProvider(provider string) bool {
 	switch provider {
-	case "particle", "primalabs", "liquid", "inference-net":
+	case "particle", "primalabs", "liquid", "inference-net", "hetzner", "lithosai":
 		return true
 	}
 	return false
@@ -1398,6 +1398,19 @@ func managedTextID(provider, id string) bool {
 		return false
 	}
 	switch provider {
+	case "hetzner":
+		switch id {
+		case "Aleph-Alpha/Bienenelfe-1", "Qwen/Qwen4-35B-A3B", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash":
+			return true
+		}
+	case "lithosai":
+		switch id {
+		case "deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-fast",
+			"deepseek-ai/DeepSeek-V4.1-Flash-ultra", "deepseek-ai/DeepSeek-V4.1-Flash-ultra-chat",
+			"moonshotai/Kimi-K3.1-Pro-ultra", "zai-org/GLM-5.3", "zai-org/GLM-5.3-ultra-chat",
+			"zai-org/GLM-5.3-Flash", "zai-org/GLM-5.3-Flash-ultra", "zai-org/GLM-5.3-Flash-ultra-chat":
+			return true
+		}
 	case "particle":
 		return doublewordID.MatchString(id)
 	case "primalabs":
