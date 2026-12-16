@@ -144,6 +144,11 @@ plaintext provider to work around a failed verification or unavailable cloud.
 
 ## Pin Updates
 
+### 2026-12-16 v1.68 Deployment Drift
+
+See the [v1.68 review](privatemode-v168-review-2026-12-16.md). It adds a TDX
+host on a different Intel TDX module and a DeepSeek workload we do not route.
+
 ### 2026-12-11 v1.67 Deployment Drift
 
 See the [v1.67 review](privatemode-v167-review-2026-12-11.md) for the
