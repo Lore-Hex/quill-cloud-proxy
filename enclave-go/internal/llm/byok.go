@@ -259,6 +259,7 @@ func invokeOpenAICompatibleBYOKStreamingWithClient(
 }
 
 type openAICompatibleInvocationOptions struct {
+	friendliTeam           string
 	openAISafetyIdentifier string
 	callerSafety           bool
 	providerCacheScope     string
@@ -411,6 +412,12 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		httpReq.Header.Set("Accept", "application/json")
 	}
 	httpReq.Header.Set("User-Agent", "TrustedRouter/1.0")
+	if options.friendliTeam != "" {
+		if provider != "friendli" || baseURL != directBaseURL("friendli") {
+			return fmt.Errorf("llm/friendli: unexpected billing destination")
+		}
+		httpReq.Header.Set("X-Friendli-Team", options.friendliTeam)
+	}
 	if normalizeDirectProvider(provider) == "cloudflare-workers-ai" {
 		cloudflareGatewayHeaders(httpReq.Header)
 	}
