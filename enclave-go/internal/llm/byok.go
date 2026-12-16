@@ -1382,9 +1382,11 @@ func doublewordChatID(id string) bool {
 	return doublewordID.MatchString(id) && !strings.Contains(strings.ToLower(id), "embed")
 }
 
+const ontonNative = "onton/ontology-neural"
+
 func managedTextProvider(provider string) bool {
 	switch provider {
-	case "particle", "primalabs", "liquid", "inference-net":
+	case "particle", "primalabs", "liquid", "inference-net", "onton":
 		return true
 	}
 	return false
@@ -1398,6 +1400,8 @@ func managedTextID(provider, id string) bool {
 		return false
 	}
 	switch provider {
+	case "onton":
+		return id == ontonNative
 	case "particle":
 		return doublewordID.MatchString(id)
 	case "primalabs":
