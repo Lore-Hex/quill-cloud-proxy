@@ -774,7 +774,7 @@ func TestLoadStubResponseMetadata(t *testing.T) {
 func TestLoadStubSource(t *testing.T) {
 	opening := fixture(loadHost, loadProvider)
 	if adapter, err := newLoadStub(opening, "example", exampleInventory(), exampleAssignment); adapter != nil || err != loadrun.ErrDenied {
-		t.Fatal("unconfigured source accepted an opening")
+		t.Fatal("source accepted a mismatched synthetic opening")
 	}
 	for _, tc := range []struct{ id, host, provider string }{
 		{"name", "other." + loadHost, loadProvider},
