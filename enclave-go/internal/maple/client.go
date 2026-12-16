@@ -21,22 +21,24 @@ import (
 )
 
 const (
-	Model                  = "deepseek-v4-1-flash-1017-uncensored"
-	Flash1214Model         = "deepseek-v4-1-flash-1214"
-	ErgoModel              = "ergo"
-	InklingUncensoredModel = "inkling-2-small-uncensored"
-	requestLimit           = 16 * 1024 * 1024
-	responseLimit          = 64 * 1024 * 1024
-	lineLimit              = 1024 * 1024
-	concurrency            = 32
-	childUID               = 65200
+	Model                    = "deepseek-v4-1-flash-1017-uncensored"
+	Flash1214Model           = "deepseek-v4-1-flash-1214"
+	Flash1214UncensoredModel = "deepseek-v4-1-flash-1214-uncensored"
+	ErgoModel                = "ergo"
+	InklingUncensoredModel   = "inkling-2-small-uncensored"
+	requestLimit             = 16 * 1024 * 1024
+	responseLimit            = 64 * 1024 * 1024
+	lineLimit                = 1024 * 1024
+	concurrency              = 32
+	childUID                 = 65200
 )
 
 var slots = make(chan uint32, concurrency)
 
 // ManagedModel accepts only native IDs with a model-specific encrypted path.
 func ManagedModel(id string) bool {
-	return id == Model || id == Flash1214Model || id == ErgoModel || id == InklingUncensoredModel
+	return id == Model || id == Flash1214Model || id == Flash1214UncensoredModel ||
+		id == ErgoModel || id == InklingUncensoredModel
 }
 
 // Start's failures before the helper answers. Each is a fixed string with no
@@ -280,6 +282,8 @@ func encodeInput(key, scope string, body []byte) ([]byte, error) {
 		switch model {
 		case Flash1214Model:
 			domain = "maple-deepseek-v4-1-flash-1214-cache-v1\x00"
+		case Flash1214UncensoredModel:
+			domain = "maple-deepseek-v4-1-flash-1214-uncensored-cache-v1\x00"
 		case ErgoModel:
 			domain = "maple-ergo-cache-v1\x00"
 		case InklingUncensoredModel:

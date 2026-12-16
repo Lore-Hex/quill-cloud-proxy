@@ -284,6 +284,7 @@ mod tests {
         for model in [
             ManagedModel::DeepSeek,
             ManagedModel::Flash1214,
+            ManagedModel::Flash1214Uncensored,
             ManagedModel::Ergo,
             ManagedModel::InklingUncensored,
         ] {
