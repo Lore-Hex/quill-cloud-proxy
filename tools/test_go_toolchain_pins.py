@@ -35,8 +35,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "1.26.12"
 BUILDERS = {
-    "builder": "golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff",
-    "privatemode": "golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f",
+    "builder": "mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff",
+    "privatemode": "mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f",
 }
 # Location is part of each pin: another file cannot supply a missing stage.
 STAGE_PINS = {
@@ -75,7 +75,7 @@ TOOLCHAIN_LITERALS = [
     ("enclave-go/internal/trustedrouter/testdata/async_live_main/source.txt", "GOTOOLCHAIN=go1.24.13"),
 ]
 IMAGE_LITERALS = [
-    (name, image) for (name, stage), image in STAGE_PINS.items()
+    (name, image.rsplit("/", 1)[-1]) for (name, stage), image in STAGE_PINS.items()
 ] + [
     ("enclave-go/Dockerfile.enclave", "golang:1.26-bookworm"),
     ("enclave-go/Dockerfile.enclave", "golang:1.26-bookworm"),

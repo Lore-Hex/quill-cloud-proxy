@@ -11,7 +11,7 @@ esac
 [[ "$(docker info --format '{{.OSType}}/{{.Architecture}}')" == linux/x86_64 ]]
 mkdir "$out"
 out=$(cd "$out" && pwd)
-engine='moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c'
+engine='mirror.gcr.io/moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c'
 builder=$(docker buildx create --driver docker-container --driver-opt "image=$engine")
 trap 'docker buildx rm "$builder" >&2' EXIT
 git archive "${revision}:enclave-go" | docker buildx build --builder "$builder" \
