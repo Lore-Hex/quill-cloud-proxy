@@ -45,16 +45,136 @@ def _parse_set_template_path(path: str) -> tuple[str, str, str]:
     return region, group, suffix
 
 
+def _parse_beta_group_path(path: str) -> tuple[str, str]:
+    prefix = f"/compute/beta/projects/{release.PROJECT}/regions/"
+    assert path.startswith(prefix), path
+    rest = path[len(prefix):]
+    region, sep, group = rest.partition("/instanceGroupManagers/")
+    assert sep and "/" not in group and "?" not in group, path
+    return region, group
+
+
 class FakeComputeTransport:
     """In-memory ComputeTransport recording requests with zero fleet side effects."""
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.read_calls: list[dict] = []
         self.op_seq = 100
+        self.group_id_seq = 1000000
+        self._group_ids: dict[tuple[str, str], str] = {}
         self.origins = ("https://www.googleapis.com", "https://compute.googleapis.com")
         self.status_seq = ("PENDING", "RUNNING", "DONE")
         self.handler = None
         self.responses: list = []
+        self.read_handler = None
+        self.read_responses: list = []
+
+    def _group_id_for(self, region: str, group: str) -> str:
+        key = (region, group)
+        if key not in self._group_ids:
+            self.group_id_seq += 1
+            self._group_ids[key] = str(self.group_id_seq)
+        return self._group_ids[key]
+
+    def make_group(
+        self,
+        region: str,
+        group: str,
+        template: str,
+        target_size: int = 1,
+        *,
+        origin: str | None = None,
+        group_id: str | None = None,
+        template_api_version: str = "beta",
+        version_template: str | None = None,
+        max_surge: int = 3,
+        min_ready_sec: int = dispatch_mod.REQUIRED_MIN_READY_SEC,
+        include_empty_autohealing: bool = False,
+    ) -> dict:
+        if group_id is None:
+            group_id = self._group_id_for(region, group)
+        if origin is None:
+            origin = self.origins[(len(self.read_calls) - 1) % len(self.origins)]
+        beta_region_path = f"/compute/beta/projects/{release.PROJECT}/regions/{region}"
+        beta_manager_path = f"{beta_region_path}/instanceGroupManagers/{group}"
+        tpl_url = template.replace("/compute/v1/", f"/compute/{template_api_version}/", 1)
+        ver_tpl_url = tpl_url if version_template is None else version_template
+        row: dict = {
+            "id": group_id,
+            "kind": "compute#instanceGroupManager",
+            "name": group,
+            "region": origin + beta_region_path,
+            "selfLink": origin + beta_manager_path,
+            "targetSize": target_size,
+            "instanceTemplate": tpl_url,
+            "versions": [
+                {
+                    "instanceTemplate": ver_tpl_url,
+                    "targetSize": {"calculated": target_size},
+                }
+            ],
+            "status": {
+                "isStable": True,
+                "versionTarget": {"isReached": True},
+            },
+            "currentActions": {
+                "abandoning": 0,
+                "creating": 0,
+                "creatingWithoutRetries": 0,
+                "deleting": 0,
+                "none": target_size,
+                "recreating": 0,
+                "refreshing": 0,
+                "restarting": 0,
+                "resuming": 0,
+                "starting": 0,
+                "stopping": 0,
+                "suspending": 0,
+                "verifying": 0,
+            },
+            "updatePolicy": {
+                "type": "PROACTIVE",
+                "minimalAction": "REPLACE",
+                "replacementMethod": "SUBSTITUTE",
+                "instanceRedistributionType": "NONE",
+                "minReadySec": min_ready_sec,
+                "maxUnavailable": {"fixed": 0, "calculated": 0},
+                "maxSurge": {"fixed": max_surge, "calculated": max_surge},
+            },
+        }
+        if include_empty_autohealing:
+            row["autoHealingPolicies"] = []
+        return row
+
+    def read_group(
+        self,
+        request: dispatch_mod.GroupReadRequest,
+        seconds: float,
+        limit: int,
+    ) -> tuple[int, bytes]:
+        rec = {
+            "method": "GET",
+            "path": request.path,
+            "request": request,
+            "seconds": seconds,
+            "limit": limit,
+            "thread": threading.current_thread(),
+        }
+        self.read_calls.append(rec)
+        if self.read_responses:
+            nxt = self.read_responses.pop(0)
+            return nxt(rec) if callable(nxt) else nxt
+        if self.read_handler is not None:
+            return self.read_handler(rec)
+        region, group = _parse_beta_group_path(request.path)
+        row = self.make_group(
+            region,
+            group,
+            request.expected_template,
+            request.expected_target_size,
+        )
+        return 200, json.dumps(row, separators=(",", ":")).encode("utf-8")
 
     def make_operation(
         self,
@@ -1065,6 +1185,800 @@ class ProtectedDispatchTests(unittest.TestCase):
         self.assertTrue(main_outcome is True or isinstance(main_outcome, proof.Refused))
         self.assertLessEqual(len(tr_cc.calls), 1)
         self.assertTrue(disp_cc.consumed)
+
+    def test_group_read_order_forward_recovery_and_accepted_variants(self) -> None:
+        # Joint 2-region forward wave: read all targets before preflight, then fresh read before each control+send.
+        decision_w, digest_w, scope_w, deadline_w, _ = self._capture_retained(step=WAVE, run_central_first=True)
+        r0, r1 = sorted(WAVE_REGIONS)
+        events: list[str] = []
+        phase = {"after_preflight": False}
+        tr = FakeComputeTransport()
+
+        def record_read(rec: dict) -> tuple[int, bytes]:
+            req = rec["request"]
+            self.assertIsInstance(req, dispatch_mod.GroupReadRequest)
+            reg, grp = _parse_beta_group_path(req.path)
+            self.assertEqual((reg, grp), (req.region, req.group))
+            self.assertEqual(req.expected_template, self.h.f.names[reg])
+            self.assertEqual(req.expected_target_size, 1)
+            self.assertEqual(rec["limit"], dispatch_mod.MAX_RESPONSE_BYTES)
+            self.assertGreater(rec["seconds"], 0)
+            self.assertLessEqual(rec["seconds"], dispatch_mod.MAX_REQUEST_SECONDS)
+            self.assertIs(rec["thread"], threading.current_thread())
+            self.assertNotIn(req.expected_template, repr(req))
+            tag = "send" if phase["after_preflight"] else "pre"
+            events.append(f"read:{tag}:{reg}")
+            row = tr.make_group(reg, grp, req.expected_template, req.expected_target_size)
+            return 200, json.dumps(row, separators=(",", ":")).encode("utf-8")
+
+        def record_send(rec: dict) -> tuple[int, bytes]:
+            reg, grp, req_id = _parse_set_template_path(rec["path"])
+            events.append(f"send:{reg}")
+            return 200, json.dumps(tr.make_operation(reg, grp, req_id)).encode("utf-8")
+
+        def record_preflight() -> None:
+            phase["after_preflight"] = True
+            events.append("preflight")
+
+        def record_control(reserved: admission.Reserved, ctl_deadline: float) -> bool:
+            events.append(f"control:{len([e for e in events if e.startswith('control:')]) + 1}")
+            return True
+
+        tr.read_handler = record_read
+        tr.handler = record_send
+        disp = dispatch_mod.ProtectedDispatcher(decision_w, digest_w, tr, record_control)
+        self.assertTrue(disp.dispatch_replacement(scope_w, record_preflight, deadline_w))
+        self.assertEqual(
+            events,
+            [
+                f"read:pre:{r0}",
+                f"read:pre:{r1}",
+                "preflight",
+                f"read:send:{r0}",
+                "control:1",
+                f"send:{r0}",
+                f"read:send:{r1}",
+                "control:2",
+                f"send:{r1}",
+            ],
+        )
+        self.assertEqual(len(tr.read_calls), 4)
+        self.assertEqual(len(tr.calls), 2)
+        with self.assertRaises(AttributeError):
+            tr.read_calls[0]["request"].path = "/other"  # type: ignore[misc]
+
+        # Accepted schema variants: both canonical origins, v1/beta templates, empty/omitted autoHealingPolicies, zone=None, maxSurge=1.
+        decision1, digest1, scope1, deadline1, _ = self._capture_retained(step=CENTRAL)
+        variant_cases = [
+            ("www_beta_beta_omitted_ah", "https://www.googleapis.com", "beta", "beta", False, False, 3),
+            ("compute_v1_v1_empty_ah", "https://compute.googleapis.com", "v1", "v1", True, True, 1),
+            ("www_beta_v1_mixed", "https://www.googleapis.com", "beta", "v1", True, False, 2),
+            ("compute_v1_beta_mixed", "https://compute.googleapis.com", "v1", "beta", False, True, 4),
+        ]
+        for label, origin, grp_ver, ver_ver, empty_ah, include_none_zone, surge in variant_cases:
+            with self.subTest(accepted_variant=label):
+                tr_v = FakeComputeTransport()
+                def make_variant(
+                    rec: dict,
+                    transport=tr_v,
+                    o=origin,
+                    gv=grp_ver,
+                    vv=ver_ver,
+                    ah=empty_ah,
+                    nz=include_none_zone,
+                    ms=surge,
+                ) -> tuple[int, bytes]:
+                    req = rec["request"]
+                    ver_tpl = req.expected_template.replace("/compute/v1/", f"/compute/{vv}/", 1)
+                    row = transport.make_group(
+                        req.region,
+                        req.group,
+                        req.expected_template,
+                        req.expected_target_size,
+                        origin=o,
+                        template_api_version=gv,
+                        version_template=ver_tpl,
+                        max_surge=ms,
+                        include_empty_autohealing=ah,
+                    )
+                    if nz:
+                        row["zone"] = None
+                    return 200, json.dumps(row, separators=(",", ":")).encode("utf-8")
+                tr_v.read_handler = make_variant
+                disp_v = dispatch_mod.ProtectedDispatcher(decision1, digest1, tr_v, lambda r, d: True)
+                self.assertTrue(disp_v.dispatch_replacement(scope1, lambda: None, deadline1))
+                self.assertEqual(len(tr_v.read_calls), 2)
+                self.assertEqual(len(tr_v.calls), 1)
+
+        # Primary and regional recovery: read expects forward transition template (beta or v1), POSTs restoration template.
+        for rec_region in ("us-central1", r0):
+            for tpl_ver in ("beta", "v1"):
+                with self.subTest(recovery_region=rec_region, tpl_ver=tpl_ver):
+                    dec_r, dig_r, sc_r, dl_r, _ = self._capture_retained(recovery_region=rec_region)
+                    tr_r = FakeComputeTransport()
+                    def recovery_read(rec: dict, transport=tr_r, tv=tpl_ver, reg=rec_region) -> tuple[int, bytes]:
+                        req = rec["request"]
+                        self.assertEqual(req.expected_template, self.h.f.targets[reg])
+                        row = transport.make_group(
+                            req.region,
+                            req.group,
+                            req.expected_template,
+                            req.expected_target_size,
+                            template_api_version=tv,
+                        )
+                        return 200, json.dumps(row, separators=(",", ":")).encode("utf-8")
+                    tr_r.read_handler = recovery_read
+                    disp_r = dispatch_mod.ProtectedDispatcher(dec_r, dig_r, tr_r, lambda r, d: True)
+                    self.assertTrue(disp_r.dispatch_replacement(sc_r, lambda: None, dl_r))
+                    self.assertEqual(len(tr_r.read_calls), 2)
+                    self.assertEqual(len(tr_r.calls), 1)
+                    self.assertEqual(json.loads(tr_r.calls[0]["body"]), {"instanceTemplate": self.h.f.names[rec_region]})
+
+        # Multi-instance region: targetSize must match exact outgoing count (2 accepted, 1 refused).
+        self.reset_harness(auto_settle=False)
+        extra_vm = hold_tests.member(11, "us-central1", self.h.f.names["us-central1"])
+        self.h.live.members[extra_vm.key] = extra_vm
+        self.h.f.images[extra_vm.key] = self.h.f.fixture.digest
+        self.h.sync_documents()
+        self.backend.capture_only = True
+        with self.assertRaises(action.Uncertain):
+            self.h.interlock.submit_forward(CENTRAL)
+        dec2, dig2, _ = self.backend.pinned_prefixes[-1]
+        _, sc2, _, dl2 = self.backend.captured_handoffs[-1]
+        self.assertEqual(len(sc2.outgoing), 2)
+
+        tr_mismatch = FakeComputeTransport()
+        tr_mismatch.read_handler = lambda rec: (
+            200,
+            json.dumps(
+                tr_mismatch.make_group(rec["request"].region, rec["request"].group, rec["request"].expected_template, 1)
+            ).encode("utf-8"),
+        )
+        disp_mm = dispatch_mod.ProtectedDispatcher(dec2, dig2, tr_mismatch, lambda r, d: True)
+        with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+            disp_mm.dispatch_replacement(sc2, lambda: None, dl2)
+        self.assertEqual(len(tr_mismatch.read_calls), 1)
+        self.assertEqual(tr_mismatch.calls, [])
+
+        disp_ok2, tr_ok2 = self._fresh_dispatcher(dec2, dig2)
+        self.assertTrue(disp_ok2.dispatch_replacement(sc2, lambda: None, dl2))
+        self.assertEqual(len(tr_ok2.read_calls), 2)
+        self.assertEqual(tr_ok2.read_calls[0]["request"].expected_target_size, 2)
+        self.assertEqual(len(tr_ok2.calls), 1)
+
+    def test_joint_wave_second_region_invalid_and_between_read_changes(self) -> None:
+        decision_w, digest_w, scope_w, deadline_w, _ = self._capture_retained(step=WAVE, run_central_first=True)
+        r0, r1 = sorted(WAVE_REGIONS)
+
+        # Joint wave: first region valid, second region invalid on pre-preflight read -> zero preflights, zero controls, zero POSTs.
+        tr_second_bad = FakeComputeTransport()
+        def second_invalid(rec: dict) -> tuple[int, bytes]:
+            req = rec["request"]
+            row = tr_second_bad.make_group(req.region, req.group, req.expected_template, req.expected_target_size)
+            if req.region == r1:
+                row["updatePolicy"]["minReadySec"] = 300
+            return 200, json.dumps(row).encode("utf-8")
+        tr_second_bad.read_handler = second_invalid
+        preflight_calls = 0
+        control_calls = 0
+        def count_preflight() -> None:
+            nonlocal preflight_calls
+            preflight_calls += 1
+        def count_control(reserved: admission.Reserved, dl: float) -> bool:
+            nonlocal control_calls
+            control_calls += 1
+            return True
+        disp_bad2 = dispatch_mod.ProtectedDispatcher(decision_w, digest_w, tr_second_bad, count_control)
+        with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+            disp_bad2.dispatch_replacement(scope_w, count_preflight, deadline_w)
+        self.assertEqual(len(tr_second_bad.read_calls), 2)
+        self.assertEqual(preflight_calls, 0)
+        self.assertEqual(control_calls, 0)
+        self.assertEqual(tr_second_bad.calls, [])
+        self.assertTrue(disp_bad2.consumed)
+
+        # Real DeploymentInterlock: joint wave second region invalid -> zero POSTs for wave and release poisoned.
+        self.reset_harness(auto_settle=True)
+        self.h.interlock.run_forward(CENTRAL)
+        self.backend.auto_settle = False
+        calls_before = len(self.backend.transport.calls)
+        def second_recreate(rec: dict) -> tuple[int, bytes]:
+            req = rec["request"]
+            row = self.backend.transport.make_group(
+                req.region, req.group, req.expected_template, req.expected_target_size
+            )
+            if req.region == r1:
+                row["updatePolicy"]["replacementMethod"] = "RECREATE"
+            return 200, json.dumps(row).encode("utf-8")
+        self.backend.transport.read_handler = second_recreate
+        with self.assertRaises(action.Uncertain):
+            self.h.interlock.submit_forward(WAVE)
+        self.assertEqual(len(self.backend.transport.calls), calls_before)
+        self.assertTrue(self.h.interlock.poisoned)
+
+        # Changes between pre-preflight read and per-send read on first target -> Refused, 0 controls, 0 POSTs.
+        def _mutate_max_surge(row: dict, req: dispatch_mod.GroupReadRequest) -> None:
+            row["updatePolicy"]["maxSurge"] = {"fixed": 4, "calculated": 4}
+        def _mutate_extra_policy(row: dict, req: dispatch_mod.GroupReadRequest) -> None:
+            row["updatePolicy"]["mostDisruptiveAllowedAction"] = "REPLACE"
+        def _mutate_min_ready(row: dict, req: dispatch_mod.GroupReadRequest) -> None:
+            row["updatePolicy"]["minReadySec"] = 0
+        def _mutate_group_id(row: dict, req: dispatch_mod.GroupReadRequest) -> None:
+            row["id"] = "9999999"
+        def _mutate_unstable(row: dict, req: dispatch_mod.GroupReadRequest) -> None:
+            row["status"]["isStable"] = False
+        def _mutate_template(row: dict, req: dispatch_mod.GroupReadRequest) -> None:
+            drifted = self.h.f.targets[req.region].replace("/compute/v1/", "/compute/beta/", 1)
+            row["instanceTemplate"] = drifted
+            row["versions"][0]["instanceTemplate"] = drifted
+
+        for label, mut in (
+            ("policy_max_surge_changed", _mutate_max_surge),
+            ("policy_extra_field_added", _mutate_extra_policy),
+            ("policy_min_ready_changed", _mutate_min_ready),
+            ("group_id_changed", _mutate_group_id),
+            ("became_unstable", _mutate_unstable),
+            ("template_drifted", _mutate_template),
+        ):
+            with self.subTest(drift_before_first_send=label):
+                tr_d1 = FakeComputeTransport()
+                seen_r0 = {"n": 0}
+                def drift_first(rec: dict, transport=tr_d1, fn=mut, cnt=seen_r0) -> tuple[int, bytes]:
+                    req = rec["request"]
+                    row = transport.make_group(req.region, req.group, req.expected_template, req.expected_target_size)
+                    if req.region == r0:
+                        cnt["n"] += 1
+                        if cnt["n"] == 2:
+                            fn(row, req)
+                    return 200, json.dumps(row).encode("utf-8")
+                tr_d1.read_handler = drift_first
+                pf_n, ctl_n = 0, 0
+                def pf1() -> None:
+                    nonlocal pf_n
+                    pf_n += 1
+                def ctl1(reserved: admission.Reserved, dl: float) -> bool:
+                    nonlocal ctl_n
+                    ctl_n += 1
+                    return True
+                disp_d1 = dispatch_mod.ProtectedDispatcher(decision_w, digest_w, tr_d1, ctl1)
+                with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                    disp_d1.dispatch_replacement(scope_w, pf1, deadline_w)
+                self.assertEqual(pf_n, 1)
+                self.assertEqual(ctl_n, 0)
+                self.assertEqual(len(tr_d1.read_calls), 3)
+                self.assertEqual(tr_d1.calls, [])
+                self.assertTrue(disp_d1.consumed)
+                with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                    disp_d1.dispatch_replacement(scope_w, pf1, deadline_w)
+                self.assertEqual(tr_d1.calls, [])
+
+        # Changes between reads on second target after first POST -> Uncertain, 1 POST only, no 2nd control, no resume.
+        def _mutate_autohealing(row: dict, req: dispatch_mod.GroupReadRequest) -> None:
+            row["autoHealingPolicies"] = [{"healthCheck": "hc-1"}]
+
+        for label, mut in (
+            ("policy_max_surge_changed", _mutate_max_surge),
+            ("policy_extra_field_added", _mutate_extra_policy),
+            ("group_id_changed", _mutate_group_id),
+            ("autohealing_added", _mutate_autohealing),
+        ):
+            with self.subTest(drift_after_first_send=label):
+                tr_d2 = FakeComputeTransport()
+                seen_r1 = {"n": 0}
+                def drift_second(rec: dict, transport=tr_d2, fn=mut, cnt=seen_r1) -> tuple[int, bytes]:
+                    req = rec["request"]
+                    row = transport.make_group(req.region, req.group, req.expected_template, req.expected_target_size)
+                    if req.region == r1:
+                        cnt["n"] += 1
+                        if cnt["n"] == 2:
+                            fn(row, req)
+                    return 200, json.dumps(row).encode("utf-8")
+                tr_d2.read_handler = drift_second
+                ctl_n2 = 0
+                def ctl2(reserved: admission.Reserved, dl: float) -> bool:
+                    nonlocal ctl_n2
+                    ctl_n2 += 1
+                    return True
+                disp_d2 = dispatch_mod.ProtectedDispatcher(decision_w, digest_w, tr_d2, ctl2)
+                with self.assertRaisesRegex(action.Uncertain, "^replacement dispatch unconfirmed$"):
+                    disp_d2.dispatch_replacement(scope_w, lambda: None, deadline_w)
+                self.assertEqual(len(tr_d2.read_calls), 4)
+                self.assertEqual(ctl_n2, 1)
+                self.assertEqual(len(tr_d2.calls), 1)
+                self.assertEqual(len(disp_d2.accepted_operations), 1)
+                self.assertEqual(disp_d2.accepted_operations[0].region, r0)
+                self.assertTrue(disp_d2.consumed)
+                with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                    disp_d2.dispatch_replacement(scope_w, lambda: None, deadline_w)
+                self.assertEqual(len(tr_d2.calls), 1)
+
+        # Same post-first-send policy drift inside real DeploymentInterlock -> 1 POST only, release poisoned.
+        self.reset_harness(auto_settle=True)
+        self.h.interlock.run_forward(CENTRAL)
+        self.backend.auto_settle = False
+        calls_before = len(self.backend.transport.calls)
+        r1_reads = {"n": 0}
+        def interlock_drift_r1(rec: dict) -> tuple[int, bytes]:
+            req = rec["request"]
+            row = self.backend.transport.make_group(
+                req.region, req.group, req.expected_template, req.expected_target_size
+            )
+            if req.region == r1:
+                r1_reads["n"] += 1
+                if r1_reads["n"] == 2:
+                    row["updatePolicy"]["maxSurge"] = {"fixed": 5, "calculated": 5}
+            return 200, json.dumps(row).encode("utf-8")
+        self.backend.transport.read_handler = interlock_drift_r1
+        with self.assertRaises(action.Uncertain):
+            self.h.interlock.submit_forward(WAVE)
+        self.assertEqual(len(self.backend.transport.calls), calls_before + 1)
+        self.assertTrue(self.h.interlock.poisoned)
+        with self.assertRaises(proof.Refused):
+            self.h.interlock.submit_forward(WAVE)
+        with self.assertRaises(proof.Refused):
+            self.h.interlock.finalize()
+        self.assertEqual(len(self.backend.transport.calls), calls_before + 1)
+
+    def test_group_read_missing_method_clock_thread_and_size_bounds(self) -> None:
+        decision, digest, scope, deadline, _ = self._capture_retained(step=CENTRAL)
+        base_wall_c, base_tick_c = self.h.f.wall, self.h.f.tick
+        decision_w, digest_w, scope_w, deadline_w, _ = self._capture_retained(step=WAVE, run_central_first=True)
+        base_wall, base_tick = self.h.f.wall, self.h.f.tick
+        r0, _ = sorted(WAVE_REGIONS)
+
+        # Missing or non-callable read_group fails closed at construction.
+        self.h.f.wall, self.h.f.tick = base_wall_c, base_tick_c
+        class PostOnlyTransport:
+            def request(self, method: str, path: str, body: bytes, seconds: float, limit: int) -> tuple[int, bytes]:
+                return 200, b"{}"
+
+        class NullReadTransport(PostOnlyTransport):
+            read_group = None
+
+        class NonCallableReadTransport(PostOnlyTransport):
+            read_group = "GET"
+
+        for bad_tr in (PostOnlyTransport(), NullReadTransport(), NonCallableReadTransport()):
+            with self.subTest(missing_read_method=type(bad_tr).__name__):
+                with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                    dispatch_mod.ProtectedDispatcher(decision, digest, bad_tr, lambda r, d: True)
+
+        # Removing read_group after construction fails closed before preflight with 0 POSTs.
+        tr_removed = FakeComputeTransport()
+        disp_removed = dispatch_mod.ProtectedDispatcher(decision, digest, tr_removed, lambda r, d: True)
+        tr_removed.read_group = None  # type: ignore[method-assign]
+        pf_called = False
+        def mark_pf() -> None:
+            nonlocal pf_called
+            pf_called = True
+        with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+            disp_removed.dispatch_replacement(scope, mark_pf, deadline)
+        self.assertFalse(pf_called)
+        self.assertEqual(tr_removed.calls, [])
+        self.assertTrue(disp_removed.consumed)
+
+        # Off-thread dispatch is refused before any read_group or POST call.
+        disp_off, tr_off = self._fresh_dispatcher(decision, digest)
+        off_err: list[BaseException] = []
+        def call_off() -> None:
+            try:
+                disp_off.dispatch_replacement(scope, lambda: None, deadline)
+            except BaseException as exc:
+                off_err.append(exc)
+        worker = threading.Thread(target=call_off)
+        worker.start()
+        worker.join(timeout=3)
+        self.assertEqual(len(off_err), 1)
+        self.assertIsInstance(off_err[0], proof.Refused)
+        self.assertEqual(tr_off.read_calls, [])
+        self.assertEqual(tr_off.calls, [])
+        self.assertTrue(disp_off.consumed)
+
+        # Tighter caller deadline bounds read_group seconds.
+        self.h.f.wall, self.h.f.tick = base_wall, base_tick
+        disp_tight, tr_tight = self._fresh_dispatcher(decision_w, digest_w)
+        self.assertTrue(disp_tight.dispatch_replacement(scope_w, lambda: None, base_tick + 6.5))
+        self.assertEqual(tr_tight.read_calls[0]["seconds"], 6.5)
+
+        # Pre-preflight read clock overrun, regression, and expiry -> Refused, 1 read, 0 preflights, 0 POSTs.
+        def _exp_wall() -> None:
+            self.h.f.wall = decision_w.expires_at
+        def _exp_tick() -> None:
+            self.h.f.tick = deadline_w
+        def _reg_tick() -> None:
+            self.h.f.tick -= 1
+        def _reg_wall() -> None:
+            self.h.f.wall -= 1
+
+        read_clock_cases = [
+            ("mono_exact_cap", lambda: setattr(self.h.f, "tick", self.h.f.tick + 5)),
+            ("mono_over_cap", lambda: setattr(self.h.f, "tick", self.h.f.tick + 6)),
+            ("wall_exact_cap", lambda: setattr(self.h.f, "wall", self.h.f.wall + 5)),
+            ("wall_over_cap", lambda: setattr(self.h.f, "wall", self.h.f.wall + 6)),
+            ("wall_expired", _exp_wall),
+            ("deadline_expired", _exp_tick),
+            ("mono_regressed", _reg_tick),
+            ("wall_regressed", _reg_wall),
+        ]
+        for label, mut in read_clock_cases:
+            with self.subTest(pre_read_clock=label):
+                self.h.f.wall, self.h.f.tick = base_wall, base_tick
+                tr_c = FakeComputeTransport()
+                def late_read(rec: dict, fn=mut, transport=tr_c) -> tuple[int, bytes]:
+                    req = rec["request"]
+                    fn()
+                    row = transport.make_group(req.region, req.group, req.expected_template, req.expected_target_size)
+                    return 200, json.dumps(row).encode("utf-8")
+                tr_c.read_handler = late_read
+                pf_n = 0
+                def inc_pf() -> None:
+                    nonlocal pf_n
+                    pf_n += 1
+                with patch.object(dispatch_mod, "MAX_REQUEST_SECONDS", 5):
+                    disp_c = dispatch_mod.ProtectedDispatcher(decision_w, digest_w, tr_c, lambda r, d: True)
+                    with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                        disp_c.dispatch_replacement(scope_w, inc_pf, deadline_w)
+                self.assertEqual(len(tr_c.read_calls), 1)
+                self.assertEqual(pf_n, 0)
+                self.assertEqual(tr_c.calls, [])
+                self.assertTrue(disp_c.consumed)
+
+        # Pre-preflight read post-parse overrun -> Refused, 1 read, 0 preflights, 0 POSTs.
+        orig_loads = gate.check._loads_strict_object
+        for label, dt, dw in (("read_parse_mono_over", 1, 0), ("read_parse_wall_over", 0, 1)):
+            with self.subTest(pre_read_post_parse=label):
+                self.h.f.wall, self.h.f.tick = base_wall, base_tick
+                tr_p = FakeComputeTransport()
+                def almost_late_read(rec: dict, transport=tr_p) -> tuple[int, bytes]:
+                    req = rec["request"]
+                    self.h.f.tick += 4
+                    self.h.f.wall += 4
+                    row = transport.make_group(req.region, req.group, req.expected_template, req.expected_target_size)
+                    return 200, json.dumps(row).encode("utf-8")
+                tr_p.read_handler = almost_late_read
+                def slow_read_loads(raw, *args, d_t=dt, d_w=dw, **kwargs):
+                    self.h.f.tick += d_t
+                    self.h.f.wall += d_w
+                    return orig_loads(raw, *args, **kwargs)
+                with (
+                    patch.object(dispatch_mod, "MAX_REQUEST_SECONDS", 5),
+                    patch.object(gate.check, "_loads_strict_object", side_effect=slow_read_loads),
+                ):
+                    disp_p = dispatch_mod.ProtectedDispatcher(decision_w, digest_w, tr_p, lambda r, d: True)
+                    with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                        disp_p.dispatch_replacement(scope_w, lambda: None, deadline_w)
+                self.assertEqual(len(tr_p.read_calls), 1)
+                self.assertEqual(tr_p.calls, [])
+
+        # Per-send read 2 overrun/regression after region 1 POST -> Uncertain, 1 POST only, no 2nd control.
+        for label, dt2, dw2 in (
+            ("second_read_mono_over", 5, 0),
+            ("second_read_wall_over", 0, 5),
+            ("second_read_mono_regress", -1, 0),
+        ):
+            with self.subTest(post_send1_read_clock=label):
+                self.h.f.wall, self.h.f.tick = base_wall, base_tick
+                tr_c2 = FakeComputeTransport()
+                def late_read4(rec: dict, d_t=dt2, d_w=dw2, transport=tr_c2) -> tuple[int, bytes]:
+                    req = rec["request"]
+                    if len(transport.read_calls) == 4:
+                        self.h.f.tick += d_t
+                        self.h.f.wall += d_w
+                    row = transport.make_group(req.region, req.group, req.expected_template, req.expected_target_size)
+                    return 200, json.dumps(row).encode("utf-8")
+                tr_c2.read_handler = late_read4
+                ctl_count = 0
+                def inc_ctl(reserved: admission.Reserved, dl: float) -> bool:
+                    nonlocal ctl_count
+                    ctl_count += 1
+                    return True
+                with patch.object(dispatch_mod, "MAX_REQUEST_SECONDS", 5):
+                    disp_c2 = dispatch_mod.ProtectedDispatcher(decision_w, digest_w, tr_c2, inc_ctl)
+                    with self.assertRaisesRegex(action.Uncertain, "^replacement dispatch unconfirmed$"):
+                        disp_c2.dispatch_replacement(scope_w, lambda: None, deadline_w)
+                self.assertEqual(len(tr_c2.read_calls), 4)
+                self.assertEqual(ctl_count, 1)
+                self.assertEqual(len(tr_c2.calls), 1)
+                self.assertEqual(len(disp_c2.accepted_operations), 1)
+                self.assertEqual(disp_c2.accepted_operations[0].region, r0)
+                self.assertTrue(disp_c2.consumed)
+
+        # Transport errors, status codes, response size bounds, malformed JSON, and duplicate keys -> Refused, 1 read, 0 POSTs.
+        self.h.f.wall, self.h.f.tick = base_wall_c, base_tick_c
+        valid_group = FakeComputeTransport().make_group(
+            "us-central1", gate.REGIONS["us-central1"], self.h.f.names["us-central1"], 1
+        )
+        valid_raw = json.dumps(valid_group, separators=(",", ":"))
+        dup_top_raw = ('{"id":"1000001",' + valid_raw[1:]).encode("utf-8")
+        dup_policy_raw = valid_raw.replace('"minReadySec":600', '"minReadySec":0,"minReadySec":600', 1).encode("utf-8")
+        self.assertNotEqual(dup_policy_raw, valid_raw.encode("utf-8"))
+
+        bad_read_replies = [
+            ("transport_timeout", lambda rec: (_ for _ in ()).throw(TimeoutError("secret-read-timeout"))),
+            ("transport_oserror", lambda rec: (_ for _ in ()).throw(OSError("secret-read-sock"))),
+            ("status_500", lambda rec: (500, valid_raw.encode("utf-8"))),
+            ("status_503", lambda rec: (503, valid_raw.encode("utf-8"))),
+            ("status_404", lambda rec: (404, valid_raw.encode("utf-8"))),
+            ("status_302_redirect", lambda rec: (302, valid_raw.encode("utf-8"))),
+            ("status_204", lambda rec: (204, valid_raw.encode("utf-8"))),
+            ("bool_status", lambda rec: (True, valid_raw.encode("utf-8"))),
+            ("float_status", lambda rec: (200.0, valid_raw.encode("utf-8"))),
+            ("str_status", lambda rec: ("200", valid_raw.encode("utf-8"))),
+            ("not_tuple", lambda rec: "bad"),
+            ("wrong_tuple_len", lambda rec: (200, valid_raw.encode("utf-8"), None)),
+            ("str_body", lambda rec: (200, valid_raw)),
+            ("empty_body", lambda rec: (200, b"")),
+            ("oversized_body", lambda rec: (200, b" " * (dispatch_mod.MAX_RESPONSE_BYTES + 1))),
+            ("invalid_utf8", lambda rec: (200, b"\xff\xfe")),
+            ("truncated_json", lambda rec: (200, b'{"id":"1000001"')),
+            ("json_array", lambda rec: (200, b"[]")),
+            ("nan_constant", lambda rec: (200, b'{"id":"1000001","x":NaN}')),
+            ("duplicate_top_key", lambda rec: (200, dup_top_raw)),
+            ("duplicate_nested_policy_key", lambda rec: (200, dup_policy_raw)),
+        ]
+        for label, handler in bad_read_replies:
+            with self.subTest(bad_read_reply=label):
+                tr_br = FakeComputeTransport()
+                tr_br.read_handler = handler
+                disp_br = dispatch_mod.ProtectedDispatcher(decision, digest, tr_br, lambda r, d: True)
+                with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$") as caught:
+                    disp_br.dispatch_replacement(scope, lambda: None, deadline)
+                self.assertNotIn("secret-", str(caught.exception))
+                self.assertEqual(len(tr_br.read_calls), 1)
+                self.assertEqual(tr_br.calls, [])
+                self.assertTrue(disp_br.consumed)
+
+    def test_group_read_validation_fields_roles_templates_and_policy(self) -> None:
+        decision, digest, scope, deadline, _ = self._capture_retained(step=CENTRAL)
+        r0 = "us-central1"
+        g0 = gate.REGIONS[r0]
+        new_tpl = self.h.f.targets[r0].replace("/compute/v1/", "/compute/beta/", 1)
+        other_region_tpl = self.h.f.names["us-west1"].replace("/compute/v1/", "/compute/beta/", 1)
+
+        def _drop(key: str):
+            return lambda row: row.pop(key, None)
+
+        def _set(key: str, val):
+            return lambda row: row.__setitem__(key, val)
+
+        def _set_status(key: str, val):
+            return lambda row: row["status"].__setitem__(key, val)
+
+        def _drop_status(key: str):
+            return lambda row: row["status"].pop(key, None)
+
+        def _set_action(key: str, val):
+            return lambda row: row["currentActions"].__setitem__(key, val)
+
+        def _set_policy(key: str, val):
+            return lambda row: row["updatePolicy"].__setitem__(key, val)
+
+        def _drop_policy(key: str):
+            return lambda row: row["updatePolicy"].pop(key, None)
+
+        def _set_both_templates(url: str):
+            def _mut(row: dict) -> None:
+                row["instanceTemplate"] = url
+                row["versions"][0]["instanceTemplate"] = url
+            return _mut
+
+        def _set_target_size_consistent(n: int):
+            def _mut(row: dict) -> None:
+                row["targetSize"] = n
+                row["currentActions"]["none"] = n
+                row["versions"][0]["targetSize"]["calculated"] = n
+            return _mut
+
+        field_cases = [
+            # Error fields
+            ("error_dict", _set("error", {"errors": [{"code": "FAILED"}]})),
+            ("error_none", _set("error", None)),
+            ("errors_empty_list", _set("errors", [])),
+            ("http_error_code_zero", _set("httpErrorStatusCode", 0)),
+            ("http_error_msg", _set("httpErrorMessage", "")),
+            # Identity, kind, group name, region, selfLink, zone
+            ("missing_id", _drop("id")),
+            ("zero_id", _set("id", "0")),
+            ("non_numeric_id", _set("id", "mig-1")),
+            ("int_id", _set("id", 1000001)),
+            ("overflow_id", _set("id", str(1 << 64))),
+            ("none_id", _set("id", None)),
+            ("missing_kind", _drop("kind")),
+            ("wrong_kind", _set("kind", "compute#instanceGroup")),
+            ("missing_name", _drop("name")),
+            ("wrong_name", _set("name", g0 + "-other")),
+            ("missing_region", _drop("region")),
+            ("wrong_region", _set("region", f"https://compute.googleapis.com/compute/beta/projects/{release.PROJECT}/regions/us-west1")),
+            ("v1_region_route", _set("region", f"https://compute.googleapis.com/compute/v1/projects/{release.PROJECT}/regions/{r0}")),
+            ("http_region", _set("region", f"http://compute.googleapis.com/compute/beta/projects/{release.PROJECT}/regions/{r0}")),
+            ("other_host_region", _set("region", f"https://example.com/compute/beta/projects/{release.PROJECT}/regions/{r0}")),
+            ("relative_region", _set("region", f"projects/{release.PROJECT}/regions/{r0}")),
+            ("wrong_project_region", _set("region", f"https://compute.googleapis.com/compute/beta/projects/other-proj-123/regions/{r0}")),
+            ("missing_self_link", _drop("selfLink")),
+            ("wrong_group_self_link", _set("selfLink", f"https://compute.googleapis.com/compute/beta/projects/{release.PROJECT}/regions/{r0}/instanceGroupManagers/{g0}-other")),
+            ("v1_self_link", _set("selfLink", f"https://compute.googleapis.com/compute/v1/projects/{release.PROJECT}/regions/{r0}/instanceGroupManagers/{g0}")),
+            ("http_self_link", _set("selfLink", f"http://compute.googleapis.com/compute/beta/projects/{release.PROJECT}/regions/{r0}/instanceGroupManagers/{g0}")),
+            ("other_host_self_link", _set("selfLink", f"https://example.com/compute/beta/projects/{release.PROJECT}/regions/{r0}/instanceGroupManagers/{g0}")),
+            ("relative_self_link", _set("selfLink", f"projects/{release.PROJECT}/regions/{r0}/instanceGroupManagers/{g0}")),
+            ("wrong_project_self_link", _set("selfLink", f"https://compute.googleapis.com/compute/beta/projects/other-proj-123/regions/{r0}/instanceGroupManagers/{g0}")),
+            ("unexpected_zone", _set("zone", f"https://compute.googleapis.com/compute/beta/projects/{release.PROJECT}/zones/{r0}-a")),
+            # Target size
+            ("missing_target_size", _drop("targetSize")),
+            ("zero_target_size", _set_target_size_consistent(0)),
+            ("negative_target_size", _set("targetSize", -1)),
+            ("bool_target_size", _set("targetSize", True)),
+            ("float_target_size", _set("targetSize", 1.0)),
+            ("str_target_size", _set("targetSize", "1")),
+            ("wrong_target_size", _set_target_size_consistent(2)),
+            # Status
+            ("missing_status", _drop("status")),
+            ("status_none", _set("status", None)),
+            ("not_stable", _set_status("isStable", False)),
+            ("int_stable", _set_status("isStable", 1)),
+            ("missing_is_stable", _drop_status("isStable")),
+            ("missing_version_target", _drop_status("versionTarget")),
+            ("version_target_not_reached", lambda row: row["status"]["versionTarget"].__setitem__("isReached", False)),
+            ("int_version_target_reached", lambda row: row["status"]["versionTarget"].__setitem__("isReached", 1)),
+            ("missing_is_reached", lambda row: row["status"]["versionTarget"].pop("isReached", None)),
+            # Autohealing policies
+            ("nonempty_autohealing", _set("autoHealingPolicies", [{"healthCheck": "hc"}])),
+            ("none_autohealing", _set("autoHealingPolicies", None)),
+            ("dict_autohealing", _set("autoHealingPolicies", {})),
+            # Current actions
+            ("missing_current_actions", _drop("currentActions")),
+            ("missing_none_action", lambda row: row["currentActions"].pop("none", None)),
+            ("none_action_zero", _set_action("none", 0)),
+            ("none_action_bool", _set_action("none", True)),
+            ("none_action_mismatch", _set_action("none", 2)),
+            ("deleting_nonzero", _set_action("deleting", 1)),
+            ("creating_nonzero", _set_action("creating", 1)),
+            ("recreating_nonzero", _set_action("recreating", 1)),
+            ("refreshing_nonzero", _set_action("refreshing", 1)),
+            ("restarting_nonzero", _set_action("restarting", 1)),
+            ("creating_bool_false", _set_action("creating", False)),
+            ("deleting_float_zero", _set_action("deleting", 0.0)),
+            ("unknown_action_nonzero", _set_action("customAction", 1)),
+            ("verifying_none", _set_action("verifying", None)),
+            # Templates and versions (forward role & no-op overwrite)
+            ("missing_group_template", _drop("instanceTemplate")),
+            ("noop_overwrite_forward", _set_both_templates(new_tpl)),
+            ("group_new_version_old", _set("instanceTemplate", new_tpl)),
+            ("group_old_version_new", lambda row: row["versions"][0].__setitem__("instanceTemplate", new_tpl)),
+            ("wrong_region_template", _set_both_templates(other_region_tpl)),
+            ("alpha_template_route", _set_both_templates(self.h.f.names[r0].replace("/compute/v1/", "/compute/alpha/", 1))),
+            ("http_template", _set_both_templates(self.h.f.names[r0].replace("https://", "http://", 1))),
+            ("other_host_template", _set_both_templates(self.h.f.names[r0].replace("googleapis.com", "example.com", 1))),
+            ("wrong_project_template", _set_both_templates(self.h.f.names[r0].replace(f"/projects/{release.PROJECT}/", "/projects/other-proj-123/", 1))),
+            ("regional_template_path", _set_both_templates(self.h.f.names[r0].replace("/global/instanceTemplates/", f"/regions/{r0}/instanceTemplates/", 1))),
+            ("missing_versions", _drop("versions")),
+            ("empty_versions", _set("versions", [])),
+            ("two_versions", lambda row: row["versions"].append(dict(row["versions"][0]))),
+            ("non_dict_version", _set("versions", ["bad"])),
+            ("missing_version_template", lambda row: row["versions"][0].pop("instanceTemplate", None)),
+            ("missing_version_target_size", lambda row: row["versions"][0].pop("targetSize", None)),
+            ("missing_version_calculated", lambda row: row["versions"][0]["targetSize"].pop("calculated", None)),
+            ("bool_version_calculated", lambda row: row["versions"][0]["targetSize"].__setitem__("calculated", True)),
+            ("mismatch_version_calculated", lambda row: row["versions"][0]["targetSize"].__setitem__("calculated", 2)),
+            ("zero_version_calculated", lambda row: row["versions"][0]["targetSize"].__setitem__("calculated", 0)),
+            # Update policy and bool/int strictness
+            ("missing_policy", _drop("updatePolicy")),
+            ("non_dict_policy", _set("updatePolicy", [])),
+            ("missing_policy_type", _drop_policy("type")),
+            ("opportunistic_policy", _set_policy("type", "OPPORTUNISTIC")),
+            ("missing_minimal_action", _drop_policy("minimalAction")),
+            ("refresh_minimal_action", _set_policy("minimalAction", "REFRESH")),
+            ("restart_minimal_action", _set_policy("minimalAction", "RESTART")),
+            ("none_minimal_action", _set_policy("minimalAction", "NONE")),
+            ("missing_replacement_method", _drop_policy("replacementMethod")),
+            ("recreate_replacement_method", _set_policy("replacementMethod", "RECREATE")),
+            ("missing_redistribution", _drop_policy("instanceRedistributionType")),
+            ("proactive_redistribution", _set_policy("instanceRedistributionType", "PROACTIVE")),
+            ("missing_min_ready", _drop_policy("minReadySec")),
+            ("min_ready_zero", _set_policy("minReadySec", 0)),
+            ("min_ready_599", _set_policy("minReadySec", 599)),
+            ("min_ready_601", _set_policy("minReadySec", 601)),
+            ("min_ready_float", _set_policy("minReadySec", 600.0)),
+            ("min_ready_str", _set_policy("minReadySec", "600")),
+            ("min_ready_bool", _set_policy("minReadySec", True)),
+            ("missing_max_unavailable", _drop_policy("maxUnavailable")),
+            ("max_unavailable_fixed_1", _set_policy("maxUnavailable", {"fixed": 1, "calculated": 0})),
+            ("max_unavailable_calc_1", _set_policy("maxUnavailable", {"fixed": 0, "calculated": 1})),
+            ("max_unavailable_fixed_bool", _set_policy("maxUnavailable", {"fixed": False, "calculated": 0})),
+            ("max_unavailable_calc_bool", _set_policy("maxUnavailable", {"fixed": 0, "calculated": False})),
+            ("max_unavailable_fixed_float", _set_policy("maxUnavailable", {"fixed": 0.0, "calculated": 0})),
+            ("max_unavailable_missing_fixed", _set_policy("maxUnavailable", {"calculated": 0})),
+            ("max_unavailable_missing_calc", _set_policy("maxUnavailable", {"fixed": 0})),
+            ("max_unavailable_percent_zero", _set_policy("maxUnavailable", {"fixed": 0, "calculated": 0, "percent": 0})),
+            ("max_unavailable_percent_10", _set_policy("maxUnavailable", {"fixed": 0, "calculated": 0, "percent": 10})),
+            ("max_unavailable_percent_none", _set_policy("maxUnavailable", {"fixed": 0, "calculated": 0, "percent": None})),
+            ("missing_max_surge", _drop_policy("maxSurge")),
+            ("max_surge_fixed_0", _set_policy("maxSurge", {"fixed": 0, "calculated": 0})),
+            ("max_surge_fixed_neg", _set_policy("maxSurge", {"fixed": -1, "calculated": -1})),
+            ("max_surge_fixed_bool", _set_policy("maxSurge", {"fixed": True, "calculated": 1})),
+            ("max_surge_calc_bool", _set_policy("maxSurge", {"fixed": 1, "calculated": True})),
+            ("max_surge_calc_mismatch", _set_policy("maxSurge", {"fixed": 2, "calculated": 3})),
+            ("max_surge_float", _set_policy("maxSurge", {"fixed": 1.0, "calculated": 1.0})),
+            ("max_surge_missing_fixed", _set_policy("maxSurge", {"calculated": 1})),
+            ("max_surge_missing_calc", _set_policy("maxSurge", {"fixed": 1})),
+            ("max_surge_percent_zero", _set_policy("maxSurge", {"fixed": 1, "calculated": 1, "percent": 0})),
+            ("max_surge_percent_50", _set_policy("maxSurge", {"fixed": 1, "calculated": 1, "percent": 50})),
+            ("max_surge_percent_none", _set_policy("maxSurge", {"fixed": 1, "calculated": 1, "percent": None})),
+        ]
+        for label, mut in field_cases:
+            with self.subTest(group_field_case=label):
+                tr = FakeComputeTransport()
+                def make_invalid(rec: dict, fn=mut, transport=tr) -> tuple[int, bytes]:
+                    req = rec["request"]
+                    row = transport.make_group(req.region, req.group, req.expected_template, req.expected_target_size)
+                    fn(row)
+                    return 200, json.dumps(row).encode("utf-8")
+                tr.read_handler = make_invalid
+                disp = dispatch_mod.ProtectedDispatcher(decision, digest, tr, lambda r, d: True)
+                with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                    disp.dispatch_replacement(scope, lambda: None, deadline)
+                self.assertEqual(len(tr.read_calls), 1)
+                self.assertEqual(tr.calls, [])
+                self.assertTrue(disp.consumed)
+
+        # Recovery role rejections (both primary and regional): already on restoration template (no-op) or wrong template.
+        for rec_region in ("us-central1", sorted(WAVE_REGIONS)[0]):
+            dec_r, dig_r, sc_r, dl_r, _ = self._capture_retained(recovery_region=rec_region)
+            for label, bad_tpl in (
+                ("noop_overwrite_recovery", self.h.f.names[rec_region]),
+                ("unrelated_template_recovery", signed.PREFIX + "third"),
+            ):
+                with self.subTest(recovery_region=rec_region, case=label):
+                    tr_r = FakeComputeTransport()
+                    tr_r.read_handler = lambda rec, transport=tr_r, tpl=bad_tpl: (
+                        200,
+                        json.dumps(
+                            transport.make_group(rec["request"].region, rec["request"].group, tpl, 1)
+                        ).encode("utf-8"),
+                    )
+                    disp_r = dispatch_mod.ProtectedDispatcher(dec_r, dig_r, tr_r, lambda r, d: True)
+                    with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+                        disp_r.dispatch_replacement(sc_r, lambda: None, dl_r)
+                    self.assertEqual(len(tr_r.read_calls), 1)
+                    self.assertEqual(tr_r.calls, [])
+
+        # Construction-time no-op overwrite: same template name across distinct canonical origins refused.
+        tgt_url = dict(decision.reserved.transition.targets)[r0]
+        alt_origin_tpl = (
+            tgt_url.replace("https://www.googleapis.com/", "https://compute.googleapis.com/", 1)
+            if tgt_url.startswith("https://www.googleapis.com/")
+            else tgt_url.replace("https://compute.googleapis.com/", "https://www.googleapis.com/", 1)
+        )
+        self.assertNotEqual(alt_origin_tpl, tgt_url)
+        noop_restoration = tuple(
+            (r, alt_origin_tpl if r == r0 else t, img) for r, t, img in decision.reserved.restoration
+        )
+        noop_res = replace(decision.reserved, restoration=noop_restoration)
+        noop_hold = replace(
+            decision.hold,
+            hold=replace(decision.hold.hold, transition_sha256=hold_mod.transition_digest(noop_res)),
+        )
+        noop_dec = replace(decision, reserved=noop_res, hold=noop_hold)
+        with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+            dispatch_mod.ProtectedDispatcher(noop_dec, action._digest(noop_dec), FakeComputeTransport(), lambda r, d: True)
+
+        # Current controls remain enforced after valid pre-preflight and per-send group reads.
+        decision_w, digest_w, scope_w, deadline_w, _ = self._capture_retained(step=WAVE, run_central_first=True)
+        disp_c1, tr_c1 = self._fresh_dispatcher(decision_w, digest_w, check_control=lambda r, d: False)
+        with self.assertRaisesRegex(proof.Refused, "^replacement dispatch refused$"):
+            disp_c1.dispatch_replacement(scope_w, lambda: None, deadline_w)
+        self.assertEqual(len(tr_c1.read_calls), 3)
+        self.assertEqual(tr_c1.calls, [])
+
+        ctl_seen = {"n": 0}
+        def ctl_only_first(reserved: admission.Reserved, dl: float) -> bool:
+            ctl_seen["n"] += 1
+            return ctl_seen["n"] == 1
+        disp_c2, tr_c2 = self._fresh_dispatcher(decision_w, digest_w, check_control=ctl_only_first)
+        with self.assertRaisesRegex(action.Uncertain, "^replacement dispatch unconfirmed$"):
+            disp_c2.dispatch_replacement(scope_w, lambda: None, deadline_w)
+        self.assertEqual(len(tr_c2.read_calls), 4)
+        self.assertEqual(len(tr_c2.calls), 1)
+        self.assertEqual(len(disp_c2.accepted_operations), 1)
 
 
 if __name__ == "__main__":

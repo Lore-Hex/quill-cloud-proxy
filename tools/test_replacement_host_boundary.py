@@ -167,6 +167,9 @@ class _StubBoot:
 
 
 class _StubTransport:
+    def read_group(self, request, seconds, limit):
+        raise AssertionError("unexpected transport.read_group")
+
     def request(self, method, path, body, seconds, limit):
         raise AssertionError("unexpected transport.request")
 

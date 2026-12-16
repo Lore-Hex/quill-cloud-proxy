@@ -13,32 +13,54 @@ Assumptions and boundaries:
 - Single use, same thread: Consumed atomically on first dispatch_replacement
   (including refusal, error, or concurrent access) and executed synchronously
   on the constructing thread with no queues or retries.
-- Narrow scope: Issues only POST setInstanceTemplate for approved regional
-  managed instance groups derived from repository constants. Performs no CLI
-  handling, network clients, logging, credentials, metadata writes, resizing,
-  update-policy changes, custody narrowing, or permission release.
+- Narrow scope: Not a production controller. Performs bounded regional MIG
+  reads (GET) and issues only POST setInstanceTemplate for stable, existing
+  approved regional managed instance groups derived from repository constants,
+  covering whole-group switches only and scoped to groups enforcing the
+  repository deploy script's required readiness hold (minReadySec == 600).
+  Mixed-version, unstable, or already-restored groups fail closed for
+  independent reconciliation. Performs no CLI handling, network clients,
+  logging, credentials, metadata writes, resizing, update-policy writes,
+  workflow changes, custody narrowing, or permission release.
+- Defense in depth, not atomic compare-and-set: Every target regional group is
+  read and verified before preflight and read again immediately before each
+  target's per-send control check, refusing drift between reads. Because API
+  reads and setInstanceTemplate are not an atomic compare-and-set, the existing
+  exclusive controller still owns fencing, effective update policy, independent
+  lifecycle, and automatic repair coverage. Requiring autoHealingPolicies to be
+  omitted or empty checks only optional application health-check autohealing
+  and does not disable underlying platform repairs.
 - Submission vs. settlement: A validated 200 Operation reply (PENDING, RUNNING,
   or DONE) confirms API submission acceptance only; completed settlement
   remains owned by deployment_interlock.confirm_completion and reconciled
   operation history.
 
 Trusted transport and host obligations:
-- Group readiness: Each target MIG is already verified stable with the required
-  proactive update policy and no prior policy change or broad action.
-- Pinned authenticated transport: transport.request performs one authenticated
+- Pinned authenticated reads: transport.read_group(request, seconds, limit)
+  performs one uncached, no-retry, no-redirect, bounded authenticated HTTPS GET
+  to https://compute.googleapis.com using ONLY request.path
+  (/compute/beta/projects/{project}/regions/{region}/instanceGroupManagers/{group}),
+  obeying the per-request seconds timeout and limit byte bound, with no ambient
+  proxies or logging. Non-path fields on GroupReadRequest are immutable reviewed
+  expectations for synthetic test transports only and must be ignored by live
+  transports.
+- Pinned authenticated writes: transport.request performs one authenticated
   HTTPS call to https://compute.googleapis.com using the exact method, relative
   path, and JSON body, obeying the per-request seconds timeout and limit byte
   bound, with no redirects, automatic retries, ambient proxies, or logging.
-- Per-request finish cutoff: Each send pins monotonic and wall finish cutoffs
-  from MAX_REQUEST_SECONDS, remaining caller/decision monotonic deadline, and
-  decision wall expiry, and enforces them with non-regression checks at
-  transport return and after reply parsing. Any overrun, clock regression, or
-  expiry after a send starts fails closed with action.Uncertain without
-  starting further sends or accepting the late reply.
-- Atomic control and fencing: The host holds exclusive release/lifecycle
-  control and enforces request checks and local fencing atomically at send.
-  On refusal, control loss, or ambiguity (including partial wave failure), the
-  host never retries, resumes, clears holds, releases locks, or narrows.
+- Per-request finish cutoff: Each read and send pins monotonic and wall finish
+  cutoffs from MAX_REQUEST_SECONDS, remaining caller/decision monotonic
+  deadline, and decision wall expiry, and enforces them with non-regression
+  checks at transport return and after reply parsing. Any overrun, clock
+  regression, or expiry fails closed (proof.Refused before any send starts,
+  action.Uncertain once any send has started) without starting further sends or
+  accepting a late reply.
+- Atomic control and fencing: The existing exclusive controller holds release
+  and lifecycle ownership (fencing, effective policy, independent lifecycle,
+  and automatic repair coverage) and enforces request checks and local fencing
+  atomically at send. On refusal, control loss, or ambiguity (including partial
+  wave failure), the host never retries, resumes, clears holds, releases locks,
+  or narrows.
 """
 from __future__ import annotations
 
@@ -67,6 +89,7 @@ from tools import replacement_proof as proof
 
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_REQUEST_SECONDS = gate.READ_SECONDS
+REQUIRED_MIN_READY_SEC = 600
 
 _REFUSED = "replacement dispatch refused"
 _UNCERTAIN = "replacement dispatch unconfirmed"
@@ -76,12 +99,38 @@ _CANONICAL_ORIGINS = ("https://www.googleapis.com", "https://compute.googleapis.
 _PROJECT_RE = re.compile(r"\A[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
 _MIG_NAME_RE = re.compile(r"\Aquill-enclave-mig-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _VM_NAME_RE = re.compile(r"\Aquill-enclave-mig-[a-z0-9-]*[a-z0-9]\Z")
+_TEMPLATE_NAME_RE = re.compile(r"\A[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 _OP_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _UUID4_RE = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 
 
+@dataclass(frozen=True, repr=False)
+class GroupReadRequest:
+    """Immutable descriptor for one regional MIG read.
+
+    Trusted transport obligation: perform one uncached, no-retry, no-redirect,
+    bounded authenticated HTTPS GET to https://compute.googleapis.com using
+    ONLY ``path``. Other fields carry immutable reviewed expectations solely so
+    synthetic in-memory test transports can build valid responses without
+    callbacks; a live transport must ignore them.
+    """
+
+    path: str
+    region: str
+    group: str
+    expected_template: str
+    expected_target_size: int
+
+
 class ComputeTransport(Protocol):
-    """Narrow trusted transport for one bounded regional Compute Engine POST."""
+    """Narrow trusted transport for bounded regional Compute Engine reads and POST."""
+
+    def read_group(
+        self,
+        request: GroupReadRequest,
+        seconds: float,
+        limit: int,
+    ) -> tuple[int, bytes]: ...
 
     def request(
         self,
@@ -113,11 +162,21 @@ class _PreparedRequest:
     region: str
     group: str
     template: str
+    dest_template_name: str
+    expected_old_template_name: str
     request_id: str
     region_path: str
     manager_path: str
     post_path: str
+    beta_region_path: str
+    read_request: GroupReadRequest
     body: bytes
+
+
+@dataclass(frozen=True, repr=False)
+class _VerifiedGroupState:
+    group_id: str
+    update_policy: dict[str, object]
 
 
 def _require(condition: object) -> None:
@@ -139,6 +198,29 @@ def _nonzero_hex(value: object, pattern: re.Pattern[str]) -> bool:
 
 def _numeric_id(value: object) -> bool:
     return type(value) is str and metadata._numeric(value)
+
+
+def _template_name(reference: object, project: str, *, allow_beta: bool) -> str:
+    _require(type(reference) is str and type(project) is str and bool(_PROJECT_RE.fullmatch(project)))
+    api_versions = ("v1", "beta") if allow_beta else ("v1",)
+    for origin in _CANONICAL_ORIGINS:
+        for api_ver in api_versions:
+            prefix = f"{origin}/compute/{api_ver}/projects/{project}/global/instanceTemplates/"
+            if reference.startswith(prefix):
+                name = reference[len(prefix):]
+                _require(bool(_TEMPLATE_NAME_RE.fullmatch(name)))
+                return name
+    raise proof.Refused(_REFUSED)
+
+
+def _json_exact_equal(a: object, b: object) -> bool:
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(_json_exact_equal(a[k], b[k]) for k in a)
+    if type(a) is list:
+        return len(a) == len(b) and all(_json_exact_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def _str_tuples_equal(actual: object, expected: tuple[tuple[str, ...], ...], width: int) -> bool:
@@ -226,7 +308,9 @@ def _validate_decision(
             and type(tpl) is str and type(img) is str and bool(release.DIGEST.fullmatch(img))
             and tpl != target_map[region]
         )
-        known_tpls.add(admission._template(tpl))
+        restore_name = admission._template(tpl)
+        _require(restore_name != admission._template(target_map[region]))
+        known_tpls.add(restore_name)
         restoration_map[region] = tpl
 
     _require(type(plan.extra_templates) is tuple)
@@ -367,8 +451,26 @@ class ProtectedDispatcher:
         check_control: Callable[[admission.Reserved, float], bool],
     ) -> None:
         try:
-            _require(callable(getattr(transport, "request", None)) and callable(check_control))
+            _require(
+                callable(getattr(transport, "request", None))
+                and callable(getattr(transport, "read_group", None))
+                and callable(check_control)
+            )
             snap, computed, project, groups, expected_scope = _validate_decision(decision, digest)
+            if expected_scope.action in final.FORWARD:
+                expected_old_templates = {
+                    r: tpl for r, tpl, _ in snap.reserved.restoration if r in groups
+                }
+            elif (
+                expected_scope.action == gate.PRIMARY_RECOVERY
+                or expected_scope.action.startswith("recovery:")
+            ):
+                expected_old_templates = {
+                    r: tpl for r, tpl in snap.reserved.transition.targets if r in groups
+                }
+            else:
+                raise proof.Refused(_REFUSED)
+            _require(expected_old_templates.keys() == groups.keys())
             mono, wall = time.monotonic(), time.time()
             _require(
                 _exact_finite(mono) and mono >= 0
@@ -384,6 +486,7 @@ class ProtectedDispatcher:
         self._digest = computed
         self._project = project
         self._groups = groups
+        self._expected_old_templates = expected_old_templates
         self._expected_scope = expected_scope
         self._expires_at = snap.expires_at
         self._decision_deadline = float(snap.deadline)
@@ -440,26 +543,202 @@ class ProtectedDispatcher:
             and action._digest(self._decision) == self._digest
         )
 
+    def _call_window(self, bound: float) -> tuple[float, float, float]:
+        _require(threading.current_thread() is self._owner_thread)
+        remaining = self._check_time(bound)
+        _require(_exact_finite(MAX_REQUEST_SECONDS) and MAX_REQUEST_SECONDS > 0)
+        wall_remaining = float(self._expires_at - self._last_wall)
+        seconds = min(float(MAX_REQUEST_SECONDS), remaining, wall_remaining)
+        _require(_exact_finite(seconds) and 0 < seconds <= gate.GATE_SECONDS + 1e-6)
+        req_mono_bound = min(bound, self._last_mono + seconds)
+        req_wall_bound = min(float(self._expires_at), self._last_wall + seconds)
+        _require(
+            _exact_finite(req_mono_bound) and self._last_mono < req_mono_bound
+            and _exact_finite(req_wall_bound) and self._last_wall < req_wall_bound
+        )
+        return seconds, req_mono_bound, req_wall_bound
+
     def _prepare_requests(self) -> tuple[_PreparedRequest, ...]:
         _require(type(release.PROJECT) is str and release.PROJECT == self._project)
+        _require(0 < len(self._expected_scope.outgoing) <= gate.MAX_INSTANCES)
+        region_counts: dict[str, int] = {}
+        for zone, _, _ in self._expected_scope.outgoing:
+            reg = zone.rsplit("-", 1)[0]
+            _require(reg in self._groups)
+            region_counts[reg] = region_counts.get(reg, 0) + 1
+        _require(
+            region_counts.keys() == self._groups.keys()
+            and all(_exact_int(count, 1, gate.MAX_INSTANCES) for count in region_counts.values())
+        )
         prepared: list[_PreparedRequest] = []
         seen_req_ids: set[str] = set()
         for region, template in self._expected_scope.region_targets:
             group = gate.REGIONS.get(region)
             _require(type(group) is str and group == self._groups[region])
-            admission._template(template)
+            dest_template_name = _template_name(template, self._project, allow_beta=False)
+            _require(admission._template(template) == dest_template_name)
+            old_template = self._expected_old_templates[region]
+            expected_old_template_name = _template_name(old_template, self._project, allow_beta=False)
+            _require(admission._template(old_template) == expected_old_template_name)
+            _require(expected_old_template_name != dest_template_name)
+            expected_target_size = region_counts[region]
             request_id = str(uuid.uuid4())
             _require(bool(_UUID4_RE.fullmatch(request_id)) and request_id not in seen_req_ids)
             seen_req_ids.add(request_id)
             region_path = f"/compute/v1/projects/{self._project}/regions/{region}"
             manager_path = f"{region_path}/instanceGroupManagers/{group}"
             post_path = f"{manager_path}/setInstanceTemplate?requestId={request_id}"
+            beta_region_path = f"/compute/beta/projects/{self._project}/regions/{region}"
+            beta_manager_path = f"{beta_region_path}/instanceGroupManagers/{group}"
+            read_request = GroupReadRequest(
+                path=beta_manager_path,
+                region=region,
+                group=group,
+                expected_template=old_template,
+                expected_target_size=expected_target_size,
+            )
             body = json.dumps({"instanceTemplate": template}, allow_nan=False, separators=(",", ":")).encode("utf-8")
             _require(0 < len(body) <= MAX_RESPONSE_BYTES)
             prepared.append(
-                _PreparedRequest(region, group, template, request_id, region_path, manager_path, post_path, body)
+                _PreparedRequest(
+                    region,
+                    group,
+                    template,
+                    dest_template_name,
+                    expected_old_template_name,
+                    request_id,
+                    region_path,
+                    manager_path,
+                    post_path,
+                    beta_region_path,
+                    read_request,
+                    body,
+                )
             )
         return tuple(prepared)
+
+    def _verify_group(
+        self,
+        req: _PreparedRequest,
+        result: object,
+        baseline: _VerifiedGroupState | None,
+    ) -> _VerifiedGroupState:
+        _require(type(result) is tuple and len(result) == 2)
+        status_code, raw = result
+        _require(
+            type(status_code) is int and status_code == 200
+            and type(raw) is bytes and 0 < len(raw) <= MAX_RESPONSE_BYTES
+        )
+        row = gate.check._loads_strict_object(
+            raw, max_bytes=MAX_RESPONSE_BYTES, too_large_reason="response_too_large"
+        )
+        _require(type(row) is dict and not any(k in row for k in _ERROR_FIELDS))
+
+        group_id = row.get("id")
+        kind = row.get("kind")
+        name = row.get("name")
+        region_link = row.get("region")
+        self_link = row.get("selfLink")
+        _require(
+            _numeric_id(group_id)
+            and type(kind) is str and kind == "compute#instanceGroupManager"
+            and type(name) is str and name == req.group
+            and type(region_link) is str and metadata._matches(region_link, req.beta_region_path)
+            and type(self_link) is str and metadata._matches(self_link, req.read_request.path)
+        )
+        if "zone" in row:
+            _require(row["zone"] is None)
+
+        target_size = row.get("targetSize")
+        _require(
+            _exact_int(target_size, 1, gate.MAX_INSTANCES)
+            and target_size == req.read_request.expected_target_size
+        )
+
+        status = row.get("status")
+        _require(type(status) is dict and status.get("isStable") is True)
+        version_target = status.get("versionTarget")
+        _require(type(version_target) is dict and version_target.get("isReached") is True)
+
+        if "autoHealingPolicies" in row:
+            auto_healing = row["autoHealingPolicies"]
+            _require(type(auto_healing) is list and len(auto_healing) == 0)
+
+        actions = row.get("currentActions")
+        _require(type(actions) is dict and "none" in actions)
+        _require(_exact_int(actions["none"], 1, gate.MAX_INSTANCES) and actions["none"] == target_size)
+        for act_key, act_val in actions.items():
+            _require(type(act_key) is str and bool(act_key))
+            if act_key != "none":
+                _require(type(act_val) is int and act_val == 0)
+
+        group_tpl_name = _template_name(row.get("instanceTemplate"), self._project, allow_beta=True)
+        _require(group_tpl_name == req.expected_old_template_name and group_tpl_name != req.dest_template_name)
+
+        versions = row.get("versions")
+        _require(type(versions) is list and len(versions) == 1 and type(versions[0]) is dict)
+        ver = versions[0]
+        ver_tpl_name = _template_name(ver.get("instanceTemplate"), self._project, allow_beta=True)
+        _require(
+            ver_tpl_name == req.expected_old_template_name
+            and ver_tpl_name == group_tpl_name
+            and ver_tpl_name != req.dest_template_name
+        )
+        ver_target_size = ver.get("targetSize")
+        _require(
+            type(ver_target_size) is dict
+            and _exact_int(ver_target_size.get("calculated"), 1, gate.MAX_INSTANCES)
+            and ver_target_size["calculated"] == target_size
+        )
+
+        policy = row.get("updatePolicy")
+        _require(type(policy) is dict)
+        _require(
+            type(policy.get("type")) is str and policy["type"] == "PROACTIVE"
+            and type(policy.get("minimalAction")) is str and policy["minimalAction"] == "REPLACE"
+            and type(policy.get("replacementMethod")) is str and policy["replacementMethod"] == "SUBSTITUTE"
+            and type(policy.get("instanceRedistributionType")) is str
+            and policy["instanceRedistributionType"] == "NONE"
+            and type(policy.get("minReadySec")) is int and policy["minReadySec"] == REQUIRED_MIN_READY_SEC
+        )
+        max_unavail = policy.get("maxUnavailable")
+        _require(
+            type(max_unavail) is dict
+            and "percent" not in max_unavail
+            and type(max_unavail.get("fixed")) is int and max_unavail["fixed"] == 0
+            and type(max_unavail.get("calculated")) is int and max_unavail["calculated"] == 0
+        )
+        max_surge = policy.get("maxSurge")
+        _require(
+            type(max_surge) is dict
+            and "percent" not in max_surge
+            and _exact_int(max_surge.get("fixed"), 1, hold_mod.MAX_SAFE_INT)
+            and type(max_surge.get("calculated")) is int and max_surge["calculated"] == max_surge["fixed"]
+        )
+
+        state = _VerifiedGroupState(group_id=group_id, update_policy=deepcopy(policy))
+        if baseline is not None:
+            _require(
+                state.group_id == baseline.group_id
+                and _json_exact_equal(state.update_policy, baseline.update_policy)
+            )
+        return state
+
+    def _read_and_verify_group(
+        self,
+        req: _PreparedRequest,
+        bound: float,
+        baseline: _VerifiedGroupState | None = None,
+    ) -> _VerifiedGroupState:
+        _require(callable(getattr(self._transport, "read_group", None)))
+        seconds, req_mono_bound, req_wall_bound = self._call_window(bound)
+        result = self._transport.read_group(req.read_request, seconds, MAX_RESPONSE_BYTES)
+        _require(threading.current_thread() is self._owner_thread)
+        self._check_time(req_mono_bound, req_wall_bound)
+        state = self._verify_group(req, result, baseline)
+        _require(threading.current_thread() is self._owner_thread)
+        self._check_time(req_mono_bound, req_wall_bound)
+        return state
 
     def _verify_reply(self, req: _PreparedRequest, result: object, seen_op_ids: set[str]) -> AcceptedOperation:
         _require(type(result) is tuple and len(result) == 2)
@@ -513,7 +792,7 @@ class ProtectedDispatcher:
         preflight: Callable[[], None],
         deadline: float,
     ) -> bool:
-        """Validate scope, run preflight once, and send setInstanceTemplate POST(s)."""
+        """Validate scope, verify target groups, run preflight once, and send POST(s)."""
         with self._lock:
             if self._consumed:
                 raise proof.Refused(_REFUSED)
@@ -530,6 +809,11 @@ class ProtectedDispatcher:
             self._verify_scope(scope)
             prepared = self._prepare_requests()
             self._check_time(bound)
+            initial_groups: dict[str, _VerifiedGroupState] = {}
+            for req in prepared:
+                initial_groups[req.region] = self._read_and_verify_group(req, bound)
+            _require(len(initial_groups) == len(prepared))
+            self._check_time(bound)
             preflight()
             _require(threading.current_thread() is self._owner_thread)
             self._check_time(bound)
@@ -542,18 +826,11 @@ class ProtectedDispatcher:
             try:
                 _require(threading.current_thread() is self._owner_thread)
                 self._check_time(bound)
+                self._read_and_verify_group(req, bound, baseline=initial_groups[req.region])
+                _require(threading.current_thread() is self._owner_thread)
+                self._check_time(bound)
                 _require(self._check_control(self._reserved, bound) is True)
-                remaining = self._check_time(bound)
-                _require(_exact_finite(MAX_REQUEST_SECONDS) and MAX_REQUEST_SECONDS > 0)
-                wall_remaining = float(self._expires_at - self._last_wall)
-                seconds = min(float(MAX_REQUEST_SECONDS), remaining, wall_remaining)
-                _require(_exact_finite(seconds) and 0 < seconds <= gate.GATE_SECONDS + 1e-6)
-                req_mono_bound = min(bound, self._last_mono + seconds)
-                req_wall_bound = min(float(self._expires_at), self._last_wall + seconds)
-                _require(
-                    _exact_finite(req_mono_bound) and self._last_mono < req_mono_bound
-                    and _exact_finite(req_wall_bound) and self._last_wall < req_wall_bound
-                )
+                seconds, req_mono_bound, req_wall_bound = self._call_window(bound)
             except Exception:
                 if any_sent:
                     raise action.Uncertain(_UNCERTAIN) from None
