@@ -2,9 +2,11 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/orderedkey"
@@ -101,6 +103,25 @@ func (c *openAICompatibleClient) managedKey(option InvokeOptions) (string, error
 	return orderedkey.Select(c.provider, c.apiKey, c.standbyKey, option.ManagedKeyGeneration)
 }
 
+var friendliTeamID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// Older installations use a bare token and the account default. Never fall
+// back to that default if a team-scoped secret is malformed.
+func friendliCredentials(raw string) (string, string, error) {
+	if !strings.HasPrefix(raw, "{") {
+		return raw, "", nil
+	}
+	var cfg struct {
+		Key  string `json:"api_key"`
+		Team string `json:"team_id"`
+	}
+	if json.Unmarshal([]byte(raw), &cfg) != nil || !friendliTeamID.MatchString(cfg.Team) ||
+		cfg.Key == "" || strings.ContainsAny(cfg.Key, " \t\r\n") {
+		return "", "", fmt.Errorf("llm/friendli: invalid billing configuration")
+	}
+	return cfg.Key, cfg.Team, nil
+}
+
 func (c *openAICompatibleClient) InvokeStreaming(
 	ctx context.Context,
 	req *qtypes.OpenAIChatRequest,
@@ -149,6 +170,21 @@ func (c *openAICompatibleClient) InvokeStreaming(
 	if err != nil {
 		return err
 	}
+	var team string
+	if c.provider == "friendli" {
+		if provider != c.provider || strings.EqualFold(option.UsageType, "BYOK") {
+			return fmt.Errorf("llm/friendli: invalid billing route")
+		}
+		key, team, err = friendliCredentials(key)
+		if err != nil {
+			return err
+		}
+		if team != "" {
+			scoped := *httpc
+			scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			httpc = &scoped
+		}
+	}
 	return invokeOpenAICompatibleStreamingWithClientOptions(
 		ctx,
 		httpc,
@@ -160,6 +196,7 @@ func (c *openAICompatibleClient) InvokeStreaming(
 		out,
 		option.UpstreamModel,
 		openAICompatibleInvocationOptions{
+			friendliTeam:           team,
 			providerCacheScope:     option.ProviderCacheScope,
 			openAISafetyIdentifier: safetyIdentifier,
 			callerSafety:           safetyIdentifier != "" && option.OpenAICallerSafety,

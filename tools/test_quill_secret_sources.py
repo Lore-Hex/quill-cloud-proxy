@@ -23,6 +23,27 @@ SPEC.loader.exec_module(MODULE)
 
 
 class QuillSecretSourcesTests(unittest.TestCase):
+    def test_friendli_team_is_optional_and_scoped_to_operator_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            keys, secrets = root / "keys", root / "secrets"
+            secrets.mkdir()
+            name = "trustedrouter-friendli-api-key"
+
+            def resolved():
+                return MODULE.resolve([name], keys_file=keys, secrets_dir=secrets)[0][name]
+
+            keys.write_text("FRIENDLI_API_KEY=example\n")
+            self.assertEqual(resolved(), "example")
+            keys.write_text("FRIENDLI_API_KEY=example\nFRIENDLI_TEAM_ID=test-team\n")
+            self.assertEqual(json.loads(resolved()), {"api_key": "example", "team_id": "test-team"})
+            for invalid in ("", "bad value"):
+                keys.write_text(f"FRIENDLI_API_KEY=example\nFRIENDLI_TEAM_ID={invalid}\n")
+                with self.assertRaisesRegex(ValueError, "Invalid FRIENDLI_TEAM_ID"):
+                    resolved()
+            (secrets / name).write_text("explicit")
+            self.assertEqual(resolved(), "explicit")
+
     def test_every_direct_provider_secret_has_an_operator_key_source(self) -> None:
         registry = (
             SCRIPT.parents[1]

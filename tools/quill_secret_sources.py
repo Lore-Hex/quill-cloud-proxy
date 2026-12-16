@@ -278,7 +278,13 @@ def resolve(
             values[name] = dir_values[name]
             provenance[name] = f"dir:{secrets_dir.name}"
         elif from_env.get(name, "").strip():
-            values[name] = from_env[name]
+            value = from_env[name]
+            if name == "trustedrouter-friendli-api-key" and "FRIENDLI_TEAM_ID" in env_values:
+                team = env_values["FRIENDLI_TEAM_ID"]
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", team):
+                    raise ValueError("Invalid FRIENDLI_TEAM_ID")
+                value = json.dumps({"api_key": value, "team_id": team}, separators=(",", ":"))
+            values[name] = value
             provenance[name] = f"env:{keys_file.name}"
         else:
             missing.append(name)
