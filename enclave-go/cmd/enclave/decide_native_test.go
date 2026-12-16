@@ -642,6 +642,7 @@ func TestManagedDecisionPins(t *testing.T) {
 		{"nace-ai/drex-max", "deepinfra", "nace-ai/drex-max"},
 		{"nace-ai/drex-max-finance", "deepinfra", "nace-ai/drex-max-finance"},
 		{"nace-ai/drex-max-v2", "deepinfra", "nace-ai/drex-max-v2"},
+		{"nvidia/nemotron-3.5-decision-8b", "deepinfra", "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"},
 		{"upstage/solar-decide", "upstage", "solar-decide"},
 		{"upstage/solar-decide-flash", "upstage", "solar-decide-flash"},
 		{"jaredpalmer/kev-4b", "siliconflow", "Kev-4B"},
