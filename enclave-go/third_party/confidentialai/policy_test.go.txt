@@ -187,17 +187,34 @@ func TestTRRotation(t *testing.T) {
 func TestTRReleaseFields(t *testing.T) {
 	const pricing = "https://ci-admin-next-loki.centralus.cloudapp.azure.com/api/gateway/pricing"
 	const workload = `{"containers":[{"digest":"` + firstImage + `","image":"ghcr.io/confidential-dot-ai/confidential-inference/gateway@` + firstImage + `","env":{"values":{"GATEWAY_PRICING_URL":"` + pricing + `","CI_FRAMEWORK_RELEASE":"v0.23.8","CI_FRAMEWORK_RELEASE_BUNDLE_SHA256":"` + firstBundle + `"}}}],"egress":[]}`
-	const raw = `{"workloads":{"gateway":` + workload + `,"gateway-b":` + workload + `}}`
+	// The real collector configuration is a single argument. Even a release
+	// with no logging changes writes the deployment ID three times and the
+	// framework version once inside this string.
+	const arg = `--config=yaml:{"deployment_name":"production-c6ea2a56ecd4","attributes":[{"key":"k8s.cluster.name","value":"production-c6ea2a56ecd4"}],"log_statements":["set(log.cache[\"b\"][\"deployment\"], \"production-c6ea2a56ecd4\") where log.cache[\"keep\"] == true","set(log.cache[\"b\"][\"framework_release\"], \"v0.23.8\") where log.cache[\"keep\"] == true"]}`
+	quoted, _ := json.Marshal(arg)
+	collector := `"telemetry-collector":{"containers":[{"args":{"argv":[` + string(quoted) + `]}}]}`
+	raw := `{"workloads":{"gateway":` + workload + `,"gateway-b":` + workload + `,` + collector + `}}`
 	accept := func(doc string) bool {
 		gateway := trHash([]byte(`{"containers":[{"env":{"values":{"GATEWAY_PRICING_URL":"` + pricing + `"}}}],"egress":[]}`))
-		base := trHash([]byte(`{"workloads":{}}`))
+		base := trHash([]byte(`{"workloads":{` + collector + `}}`))
 		return len(trSlots([]byte(doc), gateway, base)) == 2
 	}
-	updated := strings.ReplaceAll(strings.ReplaceAll(raw, "v0.23.8", "v0.23.9"), firstImage, "sha256:"+strings.Repeat("a", 64))
-	if !accept(raw) || !accept(updated) {
+	next := strings.ReplaceAll(strings.ReplaceAll(workload, "v0.23.8", "v0.23.9"), firstImage, "sha256:"+strings.Repeat("a", 64))
+	nextLabel := strings.NewReplacer("production-c6ea2a56ecd4", "production-0123456789af", "v0.23.8", "v0.23.9")
+	overlap := strings.Replace(raw, workload, next, 1)
+	updated := strings.ReplaceAll(nextLabel.Replace(raw), firstImage, "sha256:"+strings.Repeat("a", 64))
+	if !accept(raw) || !accept(updated) || !accept(overlap) || !accept(strings.Replace(overlap, collector, nextLabel.Replace(collector), 1)) {
 		t.Fatal("valid release rejected")
 	}
 	for _, bad := range []string{
+		strings.Replace(updated, "production-0123456789af", "production-0123456789ab", 1),
+		strings.ReplaceAll(updated, "production-0123456789af", "development-0123456789af"),
+		strings.ReplaceAll(updated, "production-0123456789af", "production-0123456789ax"),
+		strings.Replace(updated, nextLabel.Replace(collector), collector, 1),
+		strings.Replace(updated, "== true", "== false", 1),
+		strings.Replace(updated, "framework_release", "other", 1),
+		strings.Replace(updated, "telemetry-collector", "other", 1),
+		strings.Replace(updated, "--config=yaml:", "--different=", 1),
 		strings.Replace(raw, pricing, "https://example.org/api/gateway/pricing", 1),
 		strings.Replace(updated, pricing, pricing+"?other=1", 1),
 		strings.Replace(raw, `"GATEWAY_PRICING_URL":"`+pricing+`",`, "", 1),
