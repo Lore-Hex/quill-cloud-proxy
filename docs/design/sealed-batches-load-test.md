@@ -314,12 +314,14 @@ stub. The control plane must enforce the same restriction. Missing
 credentials mean refusal, never selection of a real provider. This is a
 release prerequisite, not a modification to the digest during a run.
 
-**Proposed clarification of L3.** On approval this supersedes only the
-requirement to put both names literally in the gateway source. “Fix both
-in the gateway source” means the measured source pins the exact DNS name
-and provider slug together with one immutable commitment. Changing either
-name or the commitment requires another reviewed release. No runtime
-override is permitted. All other L3 and L4 requirements remain in force.
+**Clarification of L3.** Accepted. This supersedes only the requirement to
+put literal identities in the public gateway source. “Fix both in the
+gateway source” means the measured source pins the exact DNS name and
+provider slug together with one immutable blinded commitment. The source
+now pins that commitment, and verification alone confers no dispatch
+authority. Changing either name or the commitment requires another reviewed
+release. No runtime override is permitted. All other L3 and L4 requirements
+remain in force.
 
 The private opening has the following binary format, in order. Lengths
 count bytes. Each length occupies two unsigned big-endian bytes.

@@ -61,10 +61,11 @@ func refuse(t *testing.T, opening []byte, pin string) {
 
 func TestUnavailable(t *testing.T) {
 	b := fixture("unit.example", "test-one")
-	if sourcePin != "" {
-		t.Fatal("expected an unconfigured source")
+	if !nonzero32([]byte(sourcePin)) || hex.EncodeToString([]byte(sourcePin)) != "9c4bafc97d2cd55b6246a369ae6429a95f8b4708a30ad6a8980af24566948820" {
+		t.Fatal("unexpected source commitment")
 	}
 	unavailable(t, Verify(b))
+	refuse(t, b, "")
 	// Independent SHA-256 of the 57-byte example with its domain separator.
 	pin := fixturePin(b)
 	if len(b) != 57 || hex.EncodeToString([]byte(pin)) != "8a82fa2895db0fb0151bde04d00095f6a20794caefff7cdb25368cf38f29f995" {
