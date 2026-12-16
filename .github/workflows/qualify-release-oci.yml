@@ -47,6 +47,9 @@ jobs:
       - name: Rebuild on an independent machine without cloud credentials
         env:
           PLANE: ${{ matrix.plane }}
+          # Only public build inputs here. Never inherit a hosted runner's
+          # Docker Hub login; authenticated staging runs in a separate job.
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
         run: |
           set -euo pipefail
           [[ "$SOURCE" =~ ^[a-f0-9]{40}$ ]]
