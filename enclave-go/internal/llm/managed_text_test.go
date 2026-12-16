@@ -27,12 +27,86 @@ func TestManagedTextWire(t *testing.T) {
 	}
 }
 
+func TestManagedCatalogIdentities(t *testing.T) {
+	for provider, native := range map[string][]string{
+		"hetzner": {"Aleph-Alpha/Bienenelfe-1", "Qwen/Qwen4-35B-A3B", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"},
+		"lithosai": {
+			"deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-fast",
+			"deepseek-ai/DeepSeek-V4.1-Flash-ultra", "deepseek-ai/DeepSeek-V4.1-Flash-ultra-chat",
+			"moonshotai/Kimi-K3.1-Pro-ultra", "zai-org/GLM-5.3", "zai-org/GLM-5.3-ultra-chat",
+			"zai-org/GLM-5.3-Flash", "zai-org/GLM-5.3-Flash-ultra", "zai-org/GLM-5.3-Flash-ultra-chat",
+		},
+	} {
+		for _, id := range native {
+			if directModelID(provider, "ignored", id) != id || managedTextID(provider, strings.ToLower(id)) {
+				t.Errorf("%s: wrong native model identity %q", provider, id)
+			}
+		}
+		for _, id := range []string{"BAAI/bge-m3", "Aleph-Alpha/Kolibri-1", "zai-org/GLM-5.3:free", "other/model"} {
+			if directModelID(provider, "ignored", id) != "" {
+				t.Errorf("%s: unexpected chat ID %q", provider, id)
+			}
+		}
+	}
+}
+
+func TestHetznerManagedEmbeddings(t *testing.T) {
+	clients := newBootstrapDirectClients(map[string]string{"hetzner": "fixture-h", "lithosai": "fixture-l"})
+	m := &multiClient{direct: clients}
+	req := &qtypes.EmbeddingRequest{Model: "baai/bge-m3", Input: "PONG"}
+	opt := InvokeOptions{Provider: "hetzner", UsageType: "Credits", UpstreamModel: "BAAI/bge-m3",
+		Model: req.Model, EndpointID: req.Model + "@hetzner/prepaid"}
+	if !approvedProviderHost("inference.hetzner.com") {
+		if _, err := m.InvokeEmbedding(t.Context(), req, opt); err == nil {
+			t.Fatal("unexpected egress")
+		}
+		return
+	}
+	calls := 0
+	const valid = `{"model":"BAAI/bge-m3","data":[{"embedding":[0.1],"index":0}],"usage":{"prompt_tokens":4,"total_tokens":4}}`
+	reply := valid
+	hc := &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		var wire map[string]any
+		if r.URL.String() != "https://inference.hetzner.com/v1/embeddings" || r.Header.Get("Authorization") != "Bearer fixture-h" ||
+			json.NewDecoder(r.Body).Decode(&wire) != nil || wire["model"] != opt.UpstreamModel || wire["service_tier"] != nil {
+			t.Fatal("unexpected embedding request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})}
+	clients["hetzner"].httpc, clients["lithosai"].httpc = hc, hc
+	for _, mutate := range []func(*InvokeOptions){
+		func(o *InvokeOptions) { o.ProviderAPIKey = "override" },
+		func(o *InvokeOptions) { o.UsageType = "BYOK" },
+		func(o *InvokeOptions) { o.EndpointID = "" },
+		func(o *InvokeOptions) { o.UpstreamModel = "baai/bge-m3" },
+		func(o *InvokeOptions) { o.Provider = "lithosai" },
+	} {
+		bad := opt
+		mutate(&bad)
+		if _, err := m.InvokeEmbedding(t.Context(), req, bad); err == nil || calls != 0 {
+			t.Fatal("invalid route reached upstream")
+		}
+	}
+	if out, err := m.InvokeEmbedding(t.Context(), req, opt); err != nil || out.Usage.PromptTokens != 4 {
+		t.Fatalf("expected billable embedding: %v", err)
+	}
+	for _, field := range []string{"prompt_tokens", "total_tokens", opt.UpstreamModel} {
+		reply = strings.Replace(valid, field, "missing", 1)
+		if _, err := m.InvokeEmbedding(t.Context(), req, opt); err == nil {
+			t.Fatalf("accepted invalid %s", field)
+		}
+	}
+}
+
 func TestManagedTextDispatch(t *testing.T) {
 	for _, tc := range []struct{ slug, host, path, native string }{
 		{"particle", "api.particle.ai", "/v1", "deepseek-ai/deepseek-v41-flash-1017"},
 		{"primalabs", "api.primalabs.ai", "/v1", "primalabs-ai/Kimi-K3.1-Pro"},
 		{"liquid", "api.liquid.ai", "/openai/v1", "lfm3-1.7b"},
 		{"inference-net", "api.inference.net", "/v1", "ergo-1.0"},
+		{"hetzner", "inference.hetzner.com", "/v1", "Aleph-Alpha/Bienenelfe-1"},
+		{"lithosai", "api.lithosai.cloud", "/v1", "deepseek-ai/DeepSeek-V4.1-Flash-ultra-chat"},
 	} {
 		t.Run(tc.slug, func(t *testing.T) {
 			key := "fixture-" + tc.slug
