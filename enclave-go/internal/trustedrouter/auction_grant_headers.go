@@ -28,6 +28,10 @@ const (
 // it nothing new. A missing header is never a reason not to run the item: a
 // grant ID that cannot be sent as it stands marks nothing, and a grant without
 // a positive price is marked without one.
+//
+// The request builder that OpenAI-compatible providers share calls it. A
+// provider with an adapter of its own (Chutes, Maple, Anthropic, Bedrock,
+// Google) is sent neither header.
 func SetPoolHeaders(ctx context.Context, header http.Header) {
 	run := auctionGrantRunFromContext(ctx)
 	if run == nil {
