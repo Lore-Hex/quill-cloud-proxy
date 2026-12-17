@@ -314,13 +314,30 @@ four things more.
    Entry finds such a machine by what every confidential machine is
    told when it starts, the image to run: it lists the machines of the
    project that are told one, and compares the image of each machine
-   that the inventory does not hold with the list. A digest is compared
-   as it stands, and a tag as the registry resolves it, which is right
-   for a tag that is written once, as a release's is. A listing that
-   does not show every machine of the inventory is not trusted to show
-   the others. In the first release that carries this rule it reports
-   and refuses nothing, so that its first judgement of the real project
-   costs no release. The change after that one makes it refuse.
+   that the inventory does not hold with the list. A reference that
+   carries a digest is compared as it stands. A release's own tag is
+   resolved by the registry, as the release resolves the tags of the
+   running templates when it makes its list: the release workflow
+   writes such a tag once and never moves it. No other reference is
+   resolved, so a machine that is told one counts as listed. The
+   listing is whole or it is not used: one that could not reach a zone
+   fails, and one that does not show every machine of the inventory is
+   not trusted to show the others.
+   The rule takes three things as given. What a machine is told is what
+   it runs: a machine whose instruction was changed or taken away after
+   it started is not found this way. The listing is of one moment: a
+   machine made after it was read is not in it. And a release's tag
+   still names what it named when the machine started: the registry
+   itself does not keep a tag from being moved, only the release
+   workflow does. Each of the three is undone only by an act of an
+   operator inside the project and not by a release, and the interlock
+   answers for what a release does.
+   In the first release that carries this rule it reports and refuses
+   nothing. The machines are read after the entry has passed and its
+   result is written, so the rule's first judgement of the real project
+   can cost no release and delay no other check. The change after that
+   one makes it refuse. It is then judged inside the round, after
+   everything but the last question about the list's freshness.
 4. **Every epoch has two holders in the region that rolls last.**
 
 Call the epochs that exist then E0. If no instance holds any epoch, E0

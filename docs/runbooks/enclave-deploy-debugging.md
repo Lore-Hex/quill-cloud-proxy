@@ -301,16 +301,18 @@ rolled.
 
 ### 11. Release entry or exit: `continuity-before` or `continuity-after` refused
 
-Symptom: the `continuity-before` job fails with
-`release continuity refused (<reason>)`. Nothing of the fleet was
-replaced. The cloud is admitted by then, so the reservation is retained
-as after any failed rollout.
-
-The job is the entry of the release interlock
-(`tools/release_continuity.py before`, design:
+Symptom: one of the two jobs fails with
+`release continuity refused (<reason>)`. They are the entry and the exit
+of the release interlock (`tools/release_continuity.py`, design:
 `docs/design/sealed-batches-first-launch.md`, "The release interlock").
-It asks every instance for a fresh signed answer and reads the custody
-list on both trust hosts, for at most twenty-five minutes.
+Each asks in rounds until one round passes or its time is over, and
+prints the reason of its last round.
+
+**Entry, `continuity-before`.** Nothing of the fleet was replaced. The
+cloud is admitted by then, so the reservation is retained as after any
+failed rollout. The job asks every instance for a fresh signed answer
+and reads the custody list on both trust hosts, for at most twenty-five
+minutes.
 
 - **`list_single_image`**: the list names one image only. That is a
   release of the image that is already the only one listed, and it is
@@ -323,35 +325,88 @@ list on both trust hosts, for at most twenty-five minutes.
 - **`list_not_adopted`**: an instance's attested document does not name
   the release's list yet. Instances fetch the list on their own
   schedule; one that never adopts it is the fault to look for.
-- **`insufficient_holders`**: fewer than two settled instances prove some
-  epoch.
-- **`insufficient_last_wave_holders`**: fewer than two settled instances
-  of US West prove some epoch.
+- **`insufficient_holders`**: fewer than two instances prove some epoch.
+- **`insufficient_last_wave_holders`**: fewer than two instances of US
+  West prove some epoch.
 - **`proof_incomplete`**: an instance gave no complete signed answer, or
-  two instances described one epoch differently. The second kind ends
-  the check at once.
-- **`invalid_fleet`**, **`fleet_changed`**: a group was not settled, the
-  inventory could not be read whole, or it moved under every round.
-- **`list_unavailable`**, **`list_mismatch`**, **`list_expired`**: the two
-  trust hosts did not serve one valid list, or the policy it was issued
-  from could not be read.
+  one is draining. Or two answers described one epoch differently, or
+  the end of an epoch's open window changed from one round to the next:
+  either ends the check at once.
+- **`invalid_fleet`**: a group was not settled, or the inventory could
+  not be read whole.
+- **`fleet_changed`**: the inventory at the end of a round could not be
+  read, or was not the one of its start.
+- **`list_unavailable`**, **`list_expired`**: the two trust hosts did not
+  serve one valid list, or the policy it was issued from could not be
+  read.
+- **`list_mismatch`**: the two hosts serve different lists, or lists
+  signed at different commits; or the list lacks the release's image or
+  the image of a running instance.
+- **`deadline_exceeded`**: the time ended inside a read. The reason of
+  the round before it is not printed: read the reads in the job's log.
 
-A warning
-`release continuity: a rule that does not block yet would have refused (outside_inventory)`
-on a job that passed means: a machine of the project is told a workload
-image, is in none of the inventoried groups, and its image is one the
-list names or could not be resolved to a digest. Such a machine could
-hold a key that no check sees. Remove it, or take its group into the
-inventory, before the change that makes this rule refuse.
-`(invalid_fleet)` in the same warning means the listing of machines
-could not be read whole.
+`list_not_adopted` and the two `insufficient_` reasons are judged only
+while an epoch is live. Any other reason (`invalid_arguments`,
+`clock_error`, `nonce_reused`, `envelope_too_large`, `internal_error`)
+is a fault of the job or its runner, not of the fleet.
 
-`continuity-after` is the exit of the interlock, after every region is
-rolled. It waits at most four minutes. Besides the reasons above:
+**The warning about a machine outside the inventory.** A job that passed
+may carry
+`release continuity: a rule that does not block yet would have refused (outside_inventory)`.
+A machine of the project is told a workload image and is in none of the
+inventoried groups, and one of these holds. Find out which before
+anything is removed:
+
+- its image is one the list names;
+- its image is named by a reference that is neither a digest nor a
+  release's own tag, so it cannot be told;
+- the registry did not resolve its release tag, or not in the thirty
+  seconds one judgement has;
+- more than four release tags outside the inventory would have had to
+  be resolved.
+
+In each case the rule counts the image as listed, because such a
+machine could hold a key that no check sees. List the machines that are
+told a workload image, as the check does:
+
+```
+gcloud compute instances list --flatten='metadata.items[]' \
+  --filter='metadata.items.key=tee-image-reference' \
+  --format='table(name,zone.basename(),metadata.items.value)'
+```
+
+and compare them with the groups of `tools/gcp-enclave-migs.txt`.
+A machine that has no reason to run is removed by its owner. A group
+that has to stay cannot simply be written into the inventory: the
+inventory takes one group for a region and only names of the gateway's
+form (`tools/gcp_enclave_inventory.py`), so taking a second group in is
+a planned change of the inventory and of everything that reads it. Do
+either before the change that makes this rule refuse.
+
+`(invalid_fleet)` in the same warning means the listing itself could
+not be trusted: a zone was not reached, the read failed or was slow, or
+the listing did not show every machine of the inventory. Read it again
+by hand before concluding anything about the machines.
+`(internal_error)` means the rule's own code failed: that is a fault to
+fix before the rule is made to refuse, and it says nothing about the
+machines.
+
+**Exit, `continuity-after`.** Every region is rolled. The job reads the
+baseline that the entry wrote and waits at most four minutes. It can end
+with `proof_incomplete`, `invalid_fleet`, `fleet_changed`,
+`list_unavailable`, `list_mismatch`, `list_expired` and
+`deadline_exceeded` as above, and with two reasons of its own:
 
 - **`image_mismatch`**: an instance does not run the release's image.
 - **`coverage_incomplete`**: an instance does not hold every epoch that
-  was live at the release's entry and has not expired since.
+  counts. Those are the epochs that were live at the release's entry
+  and every epoch that any instance proved to the exit itself, each
+  until its open window ends. An epoch that appeared during the release
+  counts too, also when the entry found none.
+
+`invalid_binding` or `binding_mismatch` at the exit means the baseline
+handed to the job is not the one its entry wrote: a fault of the
+workflow.
 
 Read who holds what with `tools/sealing_key_check.py monitor`
 (read-only). Do not re-run the failed run. Once the cause is gone and

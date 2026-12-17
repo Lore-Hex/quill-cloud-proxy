@@ -567,97 +567,176 @@ class GateTests(unittest.TestCase):
                     gate.final_template_changes(50, 30)
                 self.assertEqual(read.call_count, expected)
 
-    def test_workload_machines_are_read_once_bounded_and_by_the_one_key(self):
-        def row(zone, identity, value="registry.example/quill/gateway:1", key=gate.IMAGE_KEY):
-            return dict(name="any-name", id=identity, zone="zones/" + zone,
-                        metadata={"items": {"key": key, "value": value}})
-        rows = [row("us-central1-b", "11"), row("us-west1-a", 12, "registry.example/other@sha256:" + "a" * 64)]
-        with patch.object(gate, "cloud", return_value=rows) as cloud:
-            self.assertEqual(gate.workload_machines(), {
-                "us-central1-b/11": "registry.example/quill/gateway:1",
-                "us-west1-a/12": "registry.example/other@sha256:" + "a" * 64,
-            })
-        # One read of the whole project: no name filter, one row for each
-        # metadata item, and only the items of the one key.
-        cloud.assert_called_once_with([
-            "instances", "list", "--flatten=metadata.items[]",
-            "--filter=metadata.items.key=tee-image-reference", "--limit=257"])
-        with patch.object(gate, "cloud", return_value=[]):
-            self.assertEqual(gate.workload_machines(), {})
-        full = [row("us-central1-b", str(n)) for n in range(1, 258)]
-        with patch.object(gate, "cloud", return_value=full[:256]):
-            self.assertEqual(len(gate.workload_machines()), 256)
-        bad = {
-            "inventory bound": (full, None, {}, "rows"),
-            "duplicate VM": ([rows[0], dict(rows[0])],),
-            "inventory identity": (
-                [row("us-central1", "11")], [row("us-central1-b", "x1")], [row("us-central1-b", "")],
-                # The whole list of items, as an unflattened listing has it.
-                [dict(rows[0], metadata={"items": [{"key": gate.IMAGE_KEY, "value": "r"}]})],
-                [row("us-central1-b", "11", key="tee-env-x")], [row("us-central1-b", "11", value=None)],
-                [row("us-central1-b", "11", value=["r"])], [row("us-central1-b", "11", value=b"r")],
-            ),
-        }
-        for message, cases in bad.items():
-            for answer in cases:
-                with self.subTest(message=message, answer=str(answer)[:60]), \
-                        patch.object(gate, "cloud", return_value=answer), \
-                        self.assertRaisesRegex(ValueError, message):
-                    gate.workload_machines()
-        for answer in ([{}], [dict(rows[0], metadata={})], [dict(name="n", id="1", zone="zones/us-central1-b")]):
-            with self.subTest(answer=answer), patch.object(gate, "cloud", return_value=answer), \
-                    self.assertRaises(KeyError):
-                gate.workload_machines()
+    def test_the_reads_about_other_machines_are_whole_bounded_and_leave_no_file(self):
+        args = ["compute", "instances", "list", "--limit=3"]
 
-    def test_image_digest_is_the_references_own_or_the_registrys_and_nothing_else(self):
-        digest = "sha256:" + "b" * 64
-        tag = "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-0a1B2c3d"
-
-        def registry(answer):
-            def run(command, *, stdout, stderr, timeout, check):
-                self.assertEqual(command, [
-                    "gcloud", "artifacts", "docker", "images", "describe", tag,
-                    "--project=quill-cloud-proxy", "--format=json", "--quiet"])
+        def gcloud(answer, seen):
+            def run(command, *, stdout, stderr, timeout, check, env):
+                self.assertEqual(command, ["gcloud", *args, "--project=quill-cloud-proxy", "--quiet"])
                 self.assertEqual((stderr, timeout, check), (subprocess.DEVNULL, gate.READ_SECONDS, True))
+                seen.append(env)
                 if isinstance(answer, Exception):
                     raise answer
                 stdout.write(answer)
             return patch.object(gate.subprocess, "run", side_effect=run)
 
-        # A reference that names its digest is not asked about.
-        with patch.object(gate.subprocess, "run", side_effect=AssertionError("unexpected command")):
-            self.assertEqual(gate.image_digest("registry.example/quill/gateway@" + digest), digest)
-            self.assertEqual(gate.image_digest("registry.example/quill/gateway:tag@" + digest), digest)
-            for reference in (
-                    None, b"registry.example/quill:tag", "", "-registry.example/quill:tag",
-                    "--project=other", "registry.example/quill:tag --flag", "registry.example/quill:tag\n",
-                    "registry.example/quill@sha256:" + "b" * 63, "registry.example/quill@sha256:" + "B" * 64,
-                    "registry.example/quill@" + digest + "@" + digest, "registry.example/quill@md5:" + "b" * 32,
-                    "r" * 256 + ":tag", "registry.example/quill:tag;true", "registry.example/quill:$(true)"):
-                with self.subTest(reference=reference):
-                    self.assertIsNone(gate.image_digest(reference))
-        good = json.dumps({"image_summary": {"digest": digest, "repository": "quill"}}).encode()
-        with registry(good) as run:
-            self.assertEqual(gate.image_digest(tag), digest)
-            self.assertEqual(run.call_count, 1)
+        # Whatever the job's environment says, a listing that cannot reach a
+        # zone fails, and gcloud writes no file of what it read. Nothing else
+        # of the environment is changed.
+        for said in ({}, {"CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "true", "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "false"}):
+            seen = []
+            with self.subTest(said=said), patch.dict(os.environ, {"KEPT": "as it is", **said}, clear=True), \
+                    gcloud(b"[]\n", seen) as run:
+                self.assertEqual(gate._observe(args), b"[]\n")
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(seen, [{
+                    "KEPT": "as it is",
+                    "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
+                    "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
+                }])
+        self.assertEqual(gate.OBSERVER_SETTINGS, {
+            "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
+            "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
+        })
         # An answer may fill the bound, and not pass it by one byte.
-        with registry(good + b" " * (gate.MAX_BYTES - len(good))):
+        with gcloud(b"x" * gate.MAX_BYTES, []):
+            self.assertEqual(len(gate._observe(args)), gate.MAX_BYTES)
+        with gcloud(b"x" * (gate.MAX_BYTES + 1), []), self.assertRaisesRegex(ValueError, "cloud response bound"):
+            gate._observe(args)
+        # A read that fails is a failure, not an empty answer.
+        for failure in (subprocess.CalledProcessError(1, "gcloud"),
+                        subprocess.TimeoutExpired("gcloud", gate.READ_SECONDS), OSError("no gcloud")):
+            with self.subTest(failure=failure), gcloud(failure, []), self.assertRaises(type(failure)):
+                gate._observe(args)
+
+    def test_workload_machines_are_read_once_whole_and_by_the_one_key(self):
+        def row(zone, identity, value="registry.example/quill/gateway:1", key=gate.IMAGE_KEY):
+            return dict(id=identity, zone="https://compute.example/zones/" + zone,
+                        metadata={"items": {"key": key, "value": value}})
+
+        def listing(rows):
+            answer = rows if isinstance(rows, (bytes, Exception)) else json.dumps(rows).encode()
+            return patch.object(gate, "_observe", side_effect=[answer])
+
+        rows = [row("us-central1-b", "11"), row("us-west1-a", 12, "registry.example/other@sha256:" + "a" * 64),
+                # A region's number may have two digits, and an id fills 64 bits.
+                row("europe-west10-a", str(2 ** 64 - 1))]
+        with listing(rows) as read:
+            self.assertEqual(gate.workload_machines(), {
+                "us-central1-b/11": "registry.example/quill/gateway:1",
+                "us-west1-a/12": "registry.example/other@sha256:" + "a" * 64,
+                f"europe-west10-a/{2 ** 64 - 1}": "registry.example/quill/gateway:1",
+            })
+        # One read of the whole project: no name filter, one row for each
+        # metadata item, only the items of the one key, and of each machine
+        # only its zone, its number and that item.
+        read.assert_called_once_with([
+            "compute", "instances", "list", "--flatten=metadata.items[]",
+            "--filter=metadata.items.key=tee-image-reference",
+            "--format=json(zone,id,metadata.items.key,metadata.items.value)", "--limit=257"])
+        with listing([]):
+            self.assertEqual(gate.workload_machines(), {})
+        full = [row("us-central1-b", str(n)) for n in range(1, 258)]
+        with listing(full[:256]):
+            self.assertEqual(len(gate.workload_machines()), 256)
+        bad = {
+            "inventory bound": (full, None, {}, "rows", b"", b"null"),
+            "duplicate VM": ([rows[0], dict(rows[0])], [row("us-central1-b", "11"), row("us-central1-b", 11)]),
+            "inventory identity": (
+                [row("us-central1", "11")], [row("us-central1-b", "x1")], [row("us-central1-b", "")],
+                [row("US-central1-b", "11")], [row("us-central-b", "11")], [row("us-central1-bb", "11")],
+                # A number is a decimal of ASCII digits without a leading
+                # zero, above zero and inside 64 bits.
+                [row("us-central1-b", "0")], [row("us-central1-b", "011")], [row("us-central1-b", "١١")],
+                [row("us-central1-b", "-1")], [row("us-central1-b", "1.0")], [row("us-central1-b", 1.0)],
+                [row("us-central1-b", True)], [row("us-central1-b", str(2 ** 64))],
+                [row("us-central1-b", "1" * 21)], [row("us-central1-b", "11\n")],
+                # The whole list of items, as an unflattened listing has it.
+                [dict(rows[0], metadata={"items": [{"key": gate.IMAGE_KEY, "value": "r"}]})],
+                [row("us-central1-b", "11", key="tee-env-x")], [row("us-central1-b", "11", value=None)],
+                [row("us-central1-b", "11", value=["r"])], [row("us-central1-b", "11", value=7)],
+            ),
+        }
+        for message, cases in bad.items():
+            for answer in cases:
+                with self.subTest(message=message, answer=str(answer)[:60]), listing(answer), \
+                        self.assertRaisesRegex(ValueError, message):
+                    gate.workload_machines()
+        for answer in ([{}], [dict(rows[0], metadata={})], [dict(id="1", zone="zones/us-central1-b")]):
+            with self.subTest(answer=answer), listing(answer), self.assertRaises(KeyError):
+                gate.workload_machines()
+        # What is no JSON, and a read that failed, are failures of the listing.
+        for answer, error in ((b"not json", ValueError), (b"[" + b" " * 10, ValueError),
+                              (subprocess.CalledProcessError(1, "gcloud"), subprocess.CalledProcessError),
+                              (subprocess.TimeoutExpired("gcloud", gate.READ_SECONDS), subprocess.TimeoutExpired),
+                              (ValueError("cloud response bound"), ValueError)):
+            with self.subTest(answer=str(answer)[:40]), listing(answer), self.assertRaises(error):
+                gate.workload_machines()
+
+    def test_a_reference_carries_its_digest_or_none(self):
+        digest = "sha256:" + "b" * 64
+        for reference in ("registry.example/quill/gateway@" + digest, "registry.example/quill/gateway:tag@" + digest,
+                          "r" * 255 + "@" + digest):
+            with self.subTest(reference=reference[:60]):
+                self.assertEqual(gate.pinned_digest(reference), digest)
+        for reference in (
+                None, b"registry.example/quill@" + digest.encode(), "", "registry.example/quill:tag",
+                "-registry.example/quill@" + digest, "--project=other@" + digest,
+                "registry.example/quill@" + digest + "\n", "registry.example/quill @" + digest,
+                "registry.example/quill@sha256:" + "b" * 63, "registry.example/quill@sha256:" + "B" * 64,
+                "registry.example/quill@sha256:" + "b" * 65, "registry.example/quill@sha256:" + "٩" * 64,
+                "registry.example/quill@" + digest + "@" + digest, "registry.example/quill@md5:" + "b" * 32,
+                "@" + digest, digest, "r" * 256 + "@" + digest):
+            with self.subTest(reference=str(reference)[:60]):
+                self.assertIsNone(gate.pinned_digest(reference))
+
+    def test_image_digest_asks_the_registry_about_a_releases_tag_and_about_nothing_else(self):
+        digest = "sha256:" + "b" * 64
+        image = "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi"
+        tag = image + ":gcp-release-0a1b2c3d"
+
+        def registry(answer):
+            return patch.object(gate, "_observe", side_effect=[answer])
+
+        # Only a release's own tag is asked about. Nothing else reaches a
+        # command: not another tag, another image or another registry, not a
+        # reference with a digest, and nothing that is no reference.
+        with patch.object(gate, "_observe") as read:
+            for reference in (
+                    None, tag.encode(), "", image, image + ":latest", image + ":gcp-release-",
+                    image + ":gcp-release-0a1b2c", image + ":gcp-release-0A1B2C3D", image + ":gcp-release-0a1b2c3g",
+                    image + ":gcp-release-" + "a" * 41, tag + "\n", tag + " ", " " + tag, "-" + tag,
+                    tag + " --flag", tag + ";true", tag + "$(true)", "x" + tag, "https://" + tag,
+                    tag + "@" + digest, image + "@" + digest,
+                    tag.replace("quill-cloud-proxy", "another-project"),
+                    tag.replace("us-central1", "europe-west4"), tag.replace("pkg.dev", "pkgxdev"),
+                    tag.replace("/quill/", "/another/"), tag.replace("enclave-multi", "another-image"),
+                    "registry.example/quill/gateway:gcp-release-0a1b2c3d", "--project=other"):
+                with self.subTest(reference=str(reference)[:90]):
+                    self.assertIsNone(gate.image_digest(reference))
+            read.assert_not_called()
+        for reference in (tag, image + ":gcp-release-0a1b2c3", image + ":gcp-release-" + "a" * 40):
+            with self.subTest(reference=reference), registry(digest.encode() + b"\n") as read:
+                self.assertEqual(gate.image_digest(reference), digest)
+                # One read, of the digest alone.
+                read.assert_called_once_with([
+                    "artifacts", "docker", "images", "describe", reference,
+                    "--format=value(image_summary.digest)"])
+        with registry(digest.encode()):
             self.assertEqual(gate.image_digest(tag), digest)
         unresolved = [
             subprocess.CalledProcessError(1, "gcloud"), subprocess.TimeoutExpired("gcloud", gate.READ_SECONDS),
-            OSError("no gcloud"), b"", b"null", b"[]", b"{}", b"not json",
-            json.dumps({"image_summary": {}}).encode(),
-            json.dumps({"image_summary": {"digest": None}}).encode(),
-            json.dumps({"image_summary": {"digest": [digest]}}).encode(),
-            json.dumps({"image_summary": {"digest": digest[:-1]}}).encode(),
-            json.dumps({"image_summary": {"digest": digest + "\n"}}).encode(),
-            json.dumps({"image_summary": {"digest": digest.upper()}}).encode(),
-            json.dumps({"digest": digest}).encode(),
-            good + b" " * (gate.MAX_BYTES + 1 - len(good)),
+            OSError("no gcloud"), ValueError("cloud response bound"),
+            b"", b"\n", b"null", b"not a digest", digest.encode() + b"\n\n", b"\n" + digest.encode(),
+            b" " + digest.encode(), digest.encode() + b" \n", digest.encode() + b"\r\n",
+            digest.encode() + b"\n" + digest.encode() + b"\n", digest[:-1].encode() + b"\n",
+            digest.upper().encode() + b"\n", ("sha256:" + "٩" * 64).encode() + b"\n",
+            b"sha256:" + b"\xff" * 64, json.dumps({"image_summary": {"digest": digest}}).encode(),
         ]
         for answer in unresolved:
-            with self.subTest(answer=str(answer)[:60], size=len(answer) if isinstance(answer, bytes) else None), registry(answer):
+            with self.subTest(answer=str(answer)[:60]), registry(answer) as read:
                 self.assertIsNone(gate.image_digest(tag))
+                self.assertEqual(read.call_count, 1)
 
     def test_inventory_refuses_duplicate_vm_rows_before_joining(self):
         row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a")

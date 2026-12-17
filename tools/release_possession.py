@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -49,9 +50,23 @@ RELEASE_VALUE = re.compile(r"release:[0-9]+")
 # which workload image to start: every gateway has it, and so has any other
 # machine that could run a gateway's image.
 IMAGE_KEY = "tee-image-reference"
-# A reference as it may be handed to a command: a registry path with a tag,
-# a digest or both, and nothing that could be read as an option.
-IMAGE_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}(?:@sha256:[0-9a-f]{64})?\Z")
+# A reference that carries the digest of what it starts. This pattern and
+# the next are matched against the whole of a reference.
+PINNED_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}@(sha256:[0-9a-f]{64})")
+# A release's own tag, as the release workflow forms it. That workflow never
+# moves one to another image, and it resolves the tags of the running
+# templates in the same registry when it makes a release's list. No other
+# reference without a digest is resolved.
+RELEASE_REFERENCE = re.compile(
+    r"us-central1-docker\.pkg\.dev/" + re.escape(release.PROJECT)
+    + r"/quill/enclave-multi:gcp-release-[0-9a-f]{7,40}")
+# What gcloud is told for the reads about machines outside the inventory: a
+# listing that cannot reach a zone fails instead of leaving that zone out, and
+# gcloud keeps no file of what it read.
+OBSERVER_SETTINGS = {
+    "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
+    "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
+}
 
 
 def read_groups(path, source):
@@ -292,24 +307,42 @@ def inventory(*, strict=True):
     return Fleet(members, targets, stable, without_vm)
 
 
+def _observe(args):
+    """One bounded read under OBSERVER_SETTINGS; stderr never enters the answer."""
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(["gcloud", *args, f"--project={release.PROJECT}", "--quiet"],
+                       stdout=output, stderr=subprocess.DEVNULL, timeout=READ_SECONDS, check=True,
+                       env={**os.environ, **OBSERVER_SETTINGS})
+        output.seek(0)
+        raw = output.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("cloud response bound")
+    return raw
+
+
 def workload_machines():
     """Every VM of the project that is told a workload image, as
     {zone/id: image reference}: one read, bounded as the inventory's is.
 
-    The listing is flattened to one row for each metadata item and filtered to
-    the one key, so that nothing else of any machine's metadata is read here.
-    A caller that needs the listing to be whole checks that it shows every
-    machine of the inventory.
+    The listing is flattened to one row for each metadata item, filtered to
+    the one key, and printed as the zone, the number and that one item, so
+    that nothing else of any machine leaves gcloud. It is whole or it fails
+    (OBSERVER_SETTINGS). A caller checks besides that it shows every machine
+    of the inventory.
     """
-    rows = cloud(["instances", "list", "--flatten=metadata.items[]",
-                  f"--filter=metadata.items.key={IMAGE_KEY}", f"--limit={MAX_INSTANCES + 1}"])
+    rows = json.loads(_observe([
+        "compute", "instances", "list", "--flatten=metadata.items[]",
+        f"--filter=metadata.items.key={IMAGE_KEY}",
+        "--format=json(zone,id,metadata.items.key,metadata.items.value)",
+        f"--limit={MAX_INSTANCES + 1}"]) or b"null")
     if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
         raise ValueError("inventory bound")
     machines = {}
     for row in rows:
         zone, identity = row["zone"].rsplit("/", 1)[-1], str(row["id"])
         item = row["metadata"]["items"]
-        if (not re.fullmatch(r"[a-z]+-[a-z]+[0-9]-[a-z]", zone) or not identity.isdecimal()
+        if (not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-[a-z]", zone)
+                or not re.fullmatch(r"[1-9][0-9]{0,19}", identity) or int(identity) >= 2 ** 64
                 or not isinstance(item, dict) or item.get("key") != IMAGE_KEY
                 or type(item.get("value")) is not str):
             raise ValueError("inventory identity")
@@ -320,27 +353,26 @@ def workload_machines():
     return machines
 
 
+def pinned_digest(reference):
+    """The digest that an image reference carries, or None."""
+    found = PINNED_REFERENCE.fullmatch(reference) if type(reference) is str else None
+    return found.group(1) if found else None
+
+
 def image_digest(reference):
-    """The digest that an image reference names: its own, or the one the
-    registry gives for its tag. None when that cannot be told, for whatever
-    reason; stderr never enters the answer."""
-    if type(reference) is not str or not IMAGE_REFERENCE.fullmatch(reference):
+    """The digest that a release's tag names in the registry. None when the
+    reference is not a release's tag, and when the registry does not say,
+    for whatever reason."""
+    if type(reference) is not str or not RELEASE_REFERENCE.fullmatch(reference):
         return None
-    if "@" in reference:
-        return reference.rsplit("@", 1)[1]
     try:
-        with tempfile.TemporaryFile() as output:
-            subprocess.run(["gcloud", "artifacts", "docker", "images", "describe", reference,
-                            f"--project={release.PROJECT}", "--format=json", "--quiet"],
-                           stdout=output, stderr=subprocess.DEVNULL, timeout=READ_SECONDS, check=True)
-            output.seek(0)
-            raw = output.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            return None
-        digest = json.loads(raw)["image_summary"]["digest"]
+        raw = _observe(["artifacts", "docker", "images", "describe", reference,
+                        "--format=value(image_summary.digest)"])
+        digest = raw.decode("ascii")
     except Exception:
         return None
-    return digest if type(digest) is str and release.DIGEST.fullmatch(digest) else None
+    digest = digest[:-1] if digest.endswith("\n") else digest
+    return digest if release.DIGEST.fullmatch(digest) else None
 
 
 def current_drain(member):
