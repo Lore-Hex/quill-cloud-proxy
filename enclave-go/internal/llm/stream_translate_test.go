@@ -191,6 +191,10 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"named error":                        {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare, "data: [DONE]"},
 		"named response.failed":              {"data: " + text, "data: " + stop, "event: response.failed\ndata: " + cloudflare, "data: [DONE]"},
 		"error name after the data":          {"data: " + text, "data: " + stop, "data: " + cloudflare + "\nevent: error", "data: [DONE]"},
+		"carriage return in the payload":     data(text, stop, change(`"usage":`, "\"usage\"\r:")),
+		"lower than a partial total":         data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":156}}`, 1), cloudflare),
+		"partial orchestration output":       data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"completion_tokens_details":{"orchestration_output_tokens":50}}}`, 1), cloudflare),
+		"more cached than a total implies":   data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"total_tokens":56,"prompt_tokens_details":{"cached_tokens":1}`, 1), cloudflare),
 		"finish in the same event":           {"data: " + text, "data: " + stop + "\ndata: " + cloudflare, "data: [DONE]"},
 		"hidden error name":                  {"data: " + text, "data: " + stop, "data: " + cloudflare + "\n: comment\revent: error", "data: [DONE]"},
 		"end marker in the same event":       {"data: " + text, "data: " + stop, "data: " + cloudflare + "\ndata: [DONE]"},
@@ -207,6 +211,7 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 	}
 	for name, lines := range map[string][]string{
 		"error event without data":  {"data: " + text, "data: " + stop, "event: error", "data: " + cloudflare, "data: [DONE]"},
+		"windows line endings":      {"data: " + text + "\r", "data: " + stop + "\r\n\r\ndata: " + cloudflare + "\r\n\r", "data: [DONE]"},
 		"comment between events":    {"data: " + text, "data: " + stop, ": ping", "data: " + cloudflare, ": ping", "data: [DONE]"},
 		"input counted first":       data(`{"id":"one","choices":[],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37}}`, text, stop, cloudflare),
 		"tier in other case":        data(strings.Replace(text, `{`, `{"service_tier":" STANDARD ",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),

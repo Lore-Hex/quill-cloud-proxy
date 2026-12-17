@@ -407,19 +407,23 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	return writeAnthropicStop(w, stopReason, usage, citations, searchResults, decision)
 }
 
-type billedUsage struct{ input, output, cached, uncached int }
+type billedUsage struct{ input, output, total, cached, uncached int }
 
 func (b *billedUsage) add(usage *openAIStreamUsage) {
 	b.input = max(b.input, usage.inputTokens())
 	b.cached = max(b.cached, usage.cachedTokens())
-	if usage.PromptTokens <= 0 { // A partial report; its total may hide the input.
+	b.total = max(b.total, usage.TotalTokens)
+	if usage.PromptTokens <= 0 { // A partial report; its total may include input.
 		b.output = max(b.output, usage.CompletionTokens)
+		if usage.CompletionTokensDetails != nil {
+			b.output = max(b.output, usage.CompletionTokens+usage.CompletionTokensDetails.OrchestrationOutputTokens)
+		}
 		return
 	}
 	b.output = max(b.output, usage.outputTokens())
 	// Cloudflare first reports the input alone, before it knows the cache hits.
 	// Once a report has both counts, a later one may not discount more input.
-	if usage.CompletionTokens > 0 {
+	if usage.outputTokens() > 0 {
 		b.uncached = max(b.uncached, usage.inputTokens()-usage.cachedTokens())
 	}
 }
@@ -438,7 +442,9 @@ func standardTier(tier string) string {
 // (or a zero token detail), so nothing is dropped silently. The counters must
 // agree with each other and may not lower what earlier chunks would have billed.
 func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *openAIStreamUsage, peak billedUsage) bool {
-	if usage == nil || (provider != "cloudflare-workers-ai" && provider != "neurometric") {
+	// A bare CR also ends an SSE line, so it could hide the rest of the payload.
+	if usage == nil || strings.Contains(payload, "\r") ||
+		(provider != "cloudflare-workers-ai" && provider != "neurometric") {
 		return false
 	}
 	var top, choice, delta, counts, input, output map[string]json.RawMessage
@@ -491,6 +497,7 @@ func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *open
 		usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens &&
 		cached >= 0 && cached <= usage.PromptTokens-created && reasoning >= 0 && reasoning <= usage.CompletionTokens &&
 		usage.PromptTokens >= peak.input && usage.CompletionTokens >= peak.output && cached >= peak.cached &&
+		usage.TotalTokens >= peak.total &&
 		usage.PromptTokens-cached >= peak.uncached
 }
 
