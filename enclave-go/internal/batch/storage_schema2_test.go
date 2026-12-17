@@ -1535,3 +1535,66 @@ func TestFinishingRepairsAndKeepsARecordOfItsOwnSchema(t *testing.T) {
 		})
 	}
 }
+
+// Check 4 reads the copy of end_bound as it is spelt, and the decoder reads
+// -0 as 0. So under a bound of zero, which a manifest may hold, a stored
+// record can be the job's record as a JSON value and decode to the same job
+// as the record finishing writes, and still fail check 4: its last copy of
+// end_bound, in another case, is -0. Finishing replaces it, so that what is
+// kept passes the check every reader makes.
+func TestFinishingReplacesARecordThatOnlyCheck4Refuses(t *testing.T) {
+	f := newSchema2StorageFixtureWith(t, false, true, func(m *sealedfmt.Manifest) { m.EndBound = 0 })
+	stored, err := f.store.Get(t.Context(), f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, _, err := f.service.openRecord(t.Context(), stored, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op.job.schema != sealedfmt.RecordSchema || !op.job.sealed || op.job.endBound != 0 {
+		t.Fatalf("the job is not a sealed job of schema 2 with a bound of zero: %+v", op.job)
+	}
+	f.managed.Status = StatusCompleted
+	data, _ := json.Marshal(f.managed)
+	if !bytes.Contains(data, []byte(`"end_bound":0`)) {
+		t.Fatalf("the job's record has no bound of zero: %s", data)
+	}
+	body := data[:len(data)-1]
+	finishing := append(append([]byte{}, body...), `,"END_BOUND":-0,"end_bound":0}`...)
+	incumbent := append(append([]byte{}, body...), `,"end_bound":0,"END_BOUND":-0}`...)
+	if !validRecordFor(op, finishing) || validRecordFor(op, incumbent) {
+		t.Fatalf("check 4 does not tell the two apart:\n%s\n%s", finishing, incumbent)
+	}
+	var a, b any
+	if decodeExactJSON(incumbent, &a) != nil || decodeExactJSON(finishing, &b) != nil || !reflect.DeepEqual(a, b) {
+		t.Fatalf("the incumbent is not the job's record as a JSON value: %s", incumbent)
+	}
+	x, errX := decodeJob(incumbent)
+	y, errY := decodeJob(finishing)
+	if errX != nil || errY != nil || !reflect.DeepEqual(x, y) {
+		t.Fatalf("the two records do not decode alike: %v %v", errX, errY)
+	}
+	ctx := storageContext(t.Context(), op)
+	finished := terminalJobName(f.id)
+	envelope, err := f.writer.sealRecord(f.held, finished, incumbent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.put(t, finished, envelope)
+	before, _ := f.store.Get(ctx, finished)
+	if err := f.service.finishStoredRecord(ctx, finished, finishing); err != nil {
+		t.Fatalf("finishStoredRecord = %v, want the repair", err)
+	}
+	after, err := f.store.Get(ctx, finished)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Generation == before.Generation {
+		t.Fatal("a record that check 4 refuses was kept")
+	}
+	h, plain, err := f.service.openRecord(ctx, after, "")
+	if err != nil || h == nil || !validRecordFor(h, plain) {
+		t.Fatalf("what finishing left does not pass check 4: %v %s", err, plain)
+	}
+}
