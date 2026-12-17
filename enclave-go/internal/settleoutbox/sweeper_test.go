@@ -1297,6 +1297,29 @@ func TestSweepWaitsForStoreMinAge(t *testing.T) {
 			t.Fatal("object not filed under done at 120s")
 		}
 	})
+	t.Run("waits_from_the_stores_time_when_its_clock_is_ahead", func(t *testing.T) {
+		clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+		store := newSweepStore()
+		store.now = func() time.Time { return clock.Now().Add(3 * time.Second) }
+		park(t, store, settleTerminal(bodyFor("auth_ahead")), testSigner(t))
+		replay := &recordingReplayer{}
+		sweeper := newTestSweeper(store, replay, clock, nil, "sweeper_a")
+		for _, step := range []struct {
+			after time.Duration
+			want  Report
+		}{
+			{2*time.Minute + 3*time.Second - time.Millisecond, Report{Listed: 1, Skipped: 1}},
+			{time.Millisecond, Report{Listed: 1, Claimed: 1, Settled: 1}},
+		} {
+			clock.Advance(step.after)
+			if report, err := sweeper.Sweep(t.Context()); err != nil || report != step.want {
+				t.Fatalf("after %s more: %+v, %v; want %+v", step.after, report, err, step.want)
+			}
+		}
+		if replay.count() != 1 {
+			t.Fatalf("%d replays, want 1", replay.count())
+		}
+	})
 	t.Run("replays_at_two_minutes_even_when_written_at_is_in_future", func(t *testing.T) {
 		clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 		store := newSweepStore()

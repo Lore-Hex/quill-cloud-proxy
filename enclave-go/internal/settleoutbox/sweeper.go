@@ -53,11 +53,13 @@ const (
 	// A gateway may park a terminal while the router still runs the original,
 	// and while its own retry queue still tries it (after the 23 s hold of an
 	// abandoned settle, for up to the 28 s settle budget). A replay then would
-	// race the original for the same rows. Two minutes is past the original
-	// and a first retry that starts on time; a retry that waits behind others
-	// can still come later, and the router then keeps the first writer. A
-	// gateway that parks at the first failure must run only where every
-	// sweeper waits like this, so the sweepers ship first.
+	// race the original for the same rows. Two minutes is past an original
+	// that runs normally and a first retry that starts on time. It is no
+	// guarantee: an original can wait for a worker thread at the router, which
+	// nothing bounds, and a retry can wait behind others. The router then
+	// keeps the first writer. An object the store gives no readable time for
+	// does not wait. A gateway that parks at the first failure must run only
+	// where every sweeper waits like this, so the sweepers ship first.
 	DefaultMinAge = 2 * time.Minute
 	// defaultReplayTimeout bounds one replay: a pinned settle retries
 	// inside the client's 28 s budget, a refund has its own 10 s deadline.

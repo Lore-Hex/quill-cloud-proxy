@@ -276,9 +276,11 @@ func (s *GCSStore) List(
 	var decoded struct {
 		NextPageToken string `json:"nextPageToken"`
 		Items         []struct {
-			Name        string `json:"name"`
-			Generation  string `json:"generation"`
-			TimeCreated string `json:"timeCreated"`
+			Name       string `json:"name"`
+			Generation string `json:"generation"`
+			// Raw, so that a time of any shape costs its entry the time and
+			// the page nothing.
+			TimeCreated json.RawMessage `json:"timeCreated"`
 		} `json:"items"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&decoded); err != nil {
@@ -290,8 +292,8 @@ func (s *GCSStore) List(
 		if err != nil || generation <= 0 || item.Name == "" {
 			continue
 		}
-		created, err := time.Parse(time.RFC3339Nano, item.TimeCreated)
-		if err != nil {
+		var created time.Time
+		if json.Unmarshal(item.TimeCreated, &created) != nil {
 			created = time.Time{}
 		}
 		out = append(out, ObjectMeta{Name: item.Name, Generation: generation, Created: created})

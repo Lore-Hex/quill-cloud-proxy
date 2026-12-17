@@ -76,7 +76,9 @@ func TestGCSStoreListsObjectsAndMapsConditionalFailures(t *testing.T) {
 			}
 			return jsonResponse(200, `{"nextPageToken":"more","items":[`+
 				`{"name":"a","generation":"2","timeCreated":"2026-12-09T09:59:59.123456Z"},{"name":"bad","generation":"nope"},`+
-				`{"name":"b","generation":"3"},{"name":"c","generation":"4","timeCreated":"soon"}]}`), nil
+				`{"name":"b","generation":"3"},{"name":"c","generation":"4","timeCreated":"soon"},`+
+				`{"name":"d","generation":"5","timeCreated":1800000000},{"name":"e","generation":"6","timeCreated":{}},`+
+				`{"name":"f","generation":"7","timeCreated":null}]}`), nil
 		}
 		return jsonResponse(http.StatusPreconditionFailed, `{}`), nil
 	})}
@@ -86,7 +88,8 @@ func TestGCSStoreListsObjectsAndMapsConditionalFailures(t *testing.T) {
 	// listed, its time zero, and neither costs the page its token.
 	want := []ObjectMeta{
 		{Name: "a", Generation: 2, Created: time.Date(2026, 12, 9, 9, 59, 59, 123456000, time.UTC)},
-		{Name: "b", Generation: 3}, {Name: "c", Generation: 4},
+		{Name: "b", Generation: 3}, {Name: "c", Generation: 4}, {Name: "d", Generation: 5}, {Name: "e", Generation: 6},
+		{Name: "f", Generation: 7},
 	}
 	if err != nil || !slices.Equal(objects, want) {
 		t.Fatalf("List = %#v, %v", objects, err)
