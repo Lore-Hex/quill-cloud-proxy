@@ -6,9 +6,13 @@
 # release's entry, and every epoch one of those instances holds, is proven by
 # two instances outside the region. It reads, and changes nothing.
 #
-#   last-wave-continuity.sh mark    prints where the step stands as it starts
-#   last-wave-continuity.sh check   runs the check, with that line in
-#                                   LAST_WAVE_MARK and the baseline in BASELINE
+#   last-wave-continuity.sh mark                 prints where the step stands
+#                                                as it starts
+#   last-wave-continuity.sh check <region>...    runs the check, with that line
+#                                                in LAST_WAVE_MARK and the
+#                                                baseline in BASELINE; the
+#                                                regions are the ones its step
+#                                                rolled
 #
 # The rollout job runs it at the end of the step that rolls the regions before
 # the last one: they are promoted, nothing of the last region is touched yet,
@@ -21,12 +25,13 @@
 # step whose regions were promoted at its forward deadline, the minutes after
 # it, and what its regions held from the job's hold budget. A wave is done
 # well before that. The check ends where that count ends, and after ten
-# minutes at most: every part below has a limit of its own, and no limit
-# reaches past that end. So this script also brings what the two continuity
-# jobs get from steps of their own, the pinned cosign and the verifier's
-# runtime. The whole takes well under a minute when nothing has to be waited
-# for. It ends with 0 when the check passed and with 1 otherwise, also when
-# its step left it no time. What a refusal costs is the step's to say.
+# minutes at most: every part below has a limit of its own, and no limit and
+# no wait reaches past that end. So this script also brings what the two
+# continuity jobs get from steps of their own, the pinned cosign and the
+# verifier's runtime. The whole takes well under a minute when nothing has to
+# be waited for. It ends with 0 when the check passed and with 1 otherwise,
+# also when its step left it no time. What a refusal costs is the step's to
+# say.
 set -euo pipefail
 
 # What tools/test_gate_hold.py counts after a region's forward deadline, in
@@ -39,28 +44,53 @@ MAX_SECONDS=600
 # shellcheck source=tools/gate-hold-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/gate-hold-lib.sh"
 
-# The seconds all gates of the job have held so far (tools/gate-hold-lib.sh).
-held_so_far() {
-  local held=0
+usage() {
+  echo "usage: $0 mark | check <region>..." >&2
+  exit 2
+}
+
+# The seconds the job's hold budget has spent so far, by the records of all
+# its gates (tools/gate-hold-lib.sh).
+spent_so_far() {
+  local spent=0
   if [[ -n "${TR_CP_HOLD_STATE_DIR:-}" ]]; then
-    held="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"
+    spent="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"
   fi
-  [[ "$held" =~ ^[0-9]{1,9}$ ]] || held=0
-  printf '%s\n' "$held"
+  [[ "$spent" =~ ^[0-9]{1,9}$ ]] || spent=0
+  printf '%s\n' "$spent"
+}
+
+# held_by <region>...: the seconds these regions held. A region holds under
+# its own name, and under the names of the step's regions nothing holds
+# before their step (tools/test_gate_hold.py).
+held_by() {
+  local total=0 region seconds
+  if [[ -n "${TR_CP_HOLD_STATE_DIR:-}" ]]; then
+    for region in "$@"; do
+      seconds="$(gate_hold_region_spent "${TR_CP_HOLD_STATE_DIR}" "$region")"
+      [[ "$seconds" =~ ^[0-9]{1,9}$ ]] || seconds=0
+      total="$(( total + seconds ))"
+    done
+  fi
+  printf '%s\n' "$total"
 }
 
 case "${1:-}" in
   mark)
-    [[ "$#" -eq 1 ]] || exit 2
-    printf '%s %s\n' "$(date +%s)" "$(held_so_far)"
+    [[ "$#" -eq 1 ]] || usage
+    printf '%s %s\n' "$(date +%s)" "$(spent_so_far)"
     exit 0
     ;;
   check)
-    [[ "$#" -eq 1 ]] || exit 2
+    shift
+    [[ "$#" -ge 1 ]] || usage
+    for region in "$@"; do
+      [[ "$region" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || usage
+    done
+    regions=("$@")
     ;;
   *)
-    echo "usage: $0 mark|check" >&2
-    exit 2
+    usage
     ;;
 esac
 
@@ -77,14 +107,16 @@ unset BASELINE
 
 # Where the check has to end: where the count of its step ends. The step's
 # forward deadline runs from its start, and grows by what its regions held
-# since, never by more than the job's whole hold budget
-# (tools/roll-secondary-region.sh has the same bound).
+# (tools/roll-secondary-region.sh). The job's worst case counts the hold
+# budget once, so the step has no more of it than was left when it started:
+# what the records of an earlier region say, also one that was never closed
+# and still grows, was spent before, and is not counted here a second time.
 if [[ ! "${LAST_WAVE_MARK:-}" =~ ^([0-9]{1,12})\ ([0-9]{1,9})$ ]]; then
   echo "last-wave check: the start of its step is not known" >&2
   exit 1
 fi
 started="${BASH_REMATCH[1]}"
-held_before="${BASH_REMATCH[2]}"
+spent_before="${BASH_REMATCH[2]}"
 forward="${TR_SECONDARY_WORKER_TIMEOUT:-}"
 if [[ ! "$forward" =~ ^[0-9]{1,6}$ ]]; then
   echo "last-wave check: the forward deadline of its step is not known" >&2
@@ -92,9 +124,10 @@ if [[ ! "$forward" =~ ^[0-9]{1,6}$ ]]; then
 fi
 budget="${TR_CP_HOLD_BUDGET_SECONDS:-1200}"
 [[ "$budget" =~ ^[0-9]{1,6}$ ]] || budget=1200
-held="$(( $(held_so_far) - held_before ))"
-if (( held < 0 )); then held=0; fi
-if (( held > budget )); then held="$budget"; fi
+unspent="$(( budget - spent_before ))"
+if (( unspent < 0 )); then unspent=0; fi
+held="$(held_by "${regions[@]}")"
+if (( held > unspent )); then held="$unspent"; fi
 now="$(date +%s)"
 deadline="$(( started + forward + TAIL_SECONDS + held - MARGIN_SECONDS ))"
 if (( deadline > now + MAX_SECONDS )); then
@@ -119,6 +152,20 @@ bounded() {
     limit="$remaining"
   fi
   timeout -s 9 "${limit}s" "$@"
+}
+
+# pause <seconds>: the wait before another try, cut to what is left. With
+# nothing left there is no other try.
+pause() {
+  local seconds="$1" remaining
+  remaining="$(left)"
+  if (( remaining < 1 )); then
+    return 1
+  fi
+  if (( remaining < seconds )); then
+    seconds="$remaining"
+  fi
+  sleep "$seconds"
 }
 
 # fail <what>: the reason the check did not run to its end, on one line.
@@ -149,7 +196,10 @@ if [[ "$(uname -s)/$(uname -m)" != "Linux/x86_64" ]]; then
   exit 1
 fi
 ready=""
-for _ in 1 2 3; do
+for try in 1 2 3; do
+  if (( try > 1 )) && ! pause 2; then
+    break
+  fi
   if bounded 25 curl -fsSL --connect-timeout 10 -o "${work}/cosign.download" \
       "https://github.com/sigstore/cosign/releases/download/${COSIGN_RELEASE}/cosign-linux-amd64" \
       && echo "${COSIGN_SHA256}  ${work}/cosign.download" | bounded 10 sha256sum --check --strict --quiet -; then
@@ -158,10 +208,6 @@ for _ in 1 2 3; do
   fi
   # What was fetched and is not the pinned file does not stay.
   rm -f "${work}/cosign.download"
-  if (( $(left) < 1 )); then
-    break
-  fi
-  sleep 2
 done
 if [[ -z "$ready" ]]; then
   fail "no cosign with the pinned checksum"
@@ -173,14 +219,13 @@ mv -f "${work}/cosign.download" "${work}/cosign"
 # A second try starts in a directory of its own.
 runtime=""
 for try in 1 2; do
+  if (( try > 1 )) && ! pause 2; then
+    break
+  fi
   if bounded 90 python3 tools/release_possession.py prepare-runtime "${work}/proof-verifier-${try}"; then
     runtime="${work}/proof-verifier-${try}"
     break
   fi
-  if (( $(left) < 1 )); then
-    break
-  fi
-  sleep 2
 done
 if [[ -z "$runtime" ]]; then
   fail "the verifier's runtime could not be prepared"

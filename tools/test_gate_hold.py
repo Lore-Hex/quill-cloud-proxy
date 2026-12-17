@@ -1159,10 +1159,11 @@ class Wiring(unittest.TestCase):
         """The worst case above has no term for the check before the last wave
         (tools/last-wave-continuity.sh). It needs none: the check runs at the
         end of the wave's step, and ends where the count of a promoted wave
-        ends, which is that step's forward deadline, the tail, and what was
-        held from the job's budget meanwhile. tools/test_continuity_workflow.py
-        runs the script against a clock; here its numbers are held to the ones
-        the worst case is counted with."""
+        ends, which is that step's forward deadline, the tail, and what its
+        regions held from what the job's budget had left. The worst case has
+        the budget once, so no second of it is counted in two places.
+        tools/test_continuity_workflow.py runs the script against a clock;
+        here its numbers are held to the ones the worst case is counted with."""
         script = (ROOT / "tools/last-wave-continuity.sh").read_text()
         numbers = {name: int(value) for name, value in
                    re.findall(r"(?m)^([A-Z]+_SECONDS)=([0-9]+)$", script)}
@@ -1173,12 +1174,21 @@ class Wiring(unittest.TestCase):
         self.assertEqual(
             re.findall(r"(?m)^deadline=.*$", script),
             ['deadline="$(( started + forward + TAIL_SECONDS + held - MARGIN_SECONDS ))"'])
-        # The forward deadline is the one the worst case reads from the step,
-        # and what was held is bounded as a region's own deadline is.
+        # The forward deadline is the one the worst case reads from the step.
         self.assertIn('forward="${TR_SECONDARY_WORKER_TIMEOUT:-}"\n', script)
+        # What was held is what the step's regions held, read as a region's
+        # own deadline reads it, and never more than the job's budget had
+        # left when the step started: the mark has what all gates had spent.
+        region_script = (ROOT / "tools/roll-secondary-region.sh").read_text()
+        self.assertIn('held="$(gate_hold_region_spent "${TR_CP_HOLD_STATE_DIR}" "${region}")"\n', region_script)
+        self.assertIn('seconds="$(gate_hold_region_spent "${TR_CP_HOLD_STATE_DIR}" "$region")"\n', script)
+        self.assertIn('held="$(held_by "${regions[@]}")"\n', script)
+        self.assertIn('spent="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"\n', script)
         self.assertIn('budget="${TR_CP_HOLD_BUDGET_SECONDS:-1200}"\n', script)
-        self.assertIn('if (( held > budget )); then held="$budget"; fi\n', script)
-        self.assertIn('held="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"\n', script)
+        self.assertIn('unspent="$(( budget - spent_before ))"\n', script)
+        self.assertIn('if (( unspent < 0 )); then unspent=0; fi\n', script)
+        self.assertIn('if (( held > unspent )); then held="$unspent"; fi\n', script)
+        self.assertEqual(len(re.findall(r"\bgate_hold_\w+", script)), 2)
         job = yaml.safe_load(WORKFLOW)["jobs"]["rollout"]
         wave_name = "Roll Europe and US East GCP MIGs in parallel"
         callers = [s.get("name") for s in job["steps"] if "last-wave-continuity.sh" in s.get("run", "")]
@@ -1192,8 +1202,32 @@ class Wiring(unittest.TestCase):
         # check is the step's last command.
         mark = 'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""'
         self.assertLess(lines.index(mark), lines.index("bash tools/roll-secondary-wave.sh \\"))
-        self.assertIn('LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check', lines[-1])
+        # The check is told the regions the wave is given, and each of them
+        # holds under its own name (tools/roll-secondary-region.sh).
+        rolled = [lines[at + 1].removesuffix(" \\") for at, line in enumerate(lines) if line == "-- \\"]
+        self.assertEqual(rolled, ["europe-west4", "us-east4"])
+        self.assertIn(
+            f'LAST_WAVE_MARK="${{last_wave_mark}}" bash tools/last-wave-continuity.sh check {" ".join(rolled)} || ',
+            lines[-1])
         self.assertEqual(sum("last-wave-continuity.sh" in line for line in lines), 2)
+        self.assertEqual(
+            re.findall(r"(?m)^\s*(?:rollout_step )?gate_hold \S+ (\S+)", region_script),
+            ['"${region}"'] * 3)
+        self.assertIn('\nregion="$1"\n', region_script)
+        # Under those names nothing holds before the step: the gates before
+        # it are the first region's, and no step before it rolls a region
+        # with the script that holds under the region's own name.
+        steps = job["steps"]
+        before = steps[: [s.get("name") for s in steps].index(wave_name)]
+        earlier = [label for s in before
+                   for label in re.findall(r"(?m)^\s*gate_hold \S+ (\S+)", s.get("run", ""))]
+        self.assertEqual(earlier, ["us-central1"] * 3)
+        self.assertFalse(set(earlier) & set(rolled))
+        for s in before:
+            commands = "\n".join(line for line in s.get("run", "").splitlines()
+                                 if not line.lstrip().startswith("#"))
+            self.assertNotIn("roll-secondary", commands, s.get("name"))
+            self.assertNotIn("gate_hold_open", commands, s.get("name"))
 
     def test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet(self) -> None:
         """A pass over 32 VMs can take three minutes (#1023). Some steps also

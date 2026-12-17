@@ -193,6 +193,13 @@ type auctionJob struct {
 	// price. By then the batch's grants are settled, its order is ended and
 	// no more of its work is under a grant.
 	SpotStarted bool `json:"spot_started,omitempty"`
+	// Schema 2 members, which check 4 compares with the manifest as it does
+	// for a managed record (docs/design/sealed-batches-first-launch.md, "The
+	// storage reader"). Under schema 1 both are zero, so every existing
+	// record keeps its exact bytes, and no image writes a Pool record of
+	// schema 2.
+	Sealed   bool  `json:"sealed,omitempty"`
+	EndBound int64 `json:"end_bound,omitempty"`
 }
 
 func (j auctionJob) storedPoolInfo() *PoolInfo {

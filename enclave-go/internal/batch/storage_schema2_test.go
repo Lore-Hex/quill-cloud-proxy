@@ -73,6 +73,8 @@ func newSchema2StorageFixture(t *testing.T, pool, sealed bool) *storageFixture {
 		m.Model = req.Model
 		m.DeadlineBound = m.CreatedAt + int64(req.pool.LifetimeSeconds) + 3600
 		m.EndBound = m.DeadlineBound + 86400
+		f.pool.Sealed = sealed
+		f.pool.EndBound = m.EndBound
 		m.Pool = &format3.PoolTerms{OrderID: f.pool.OrderID, Grade: f.pool.Grade, LimitBPS: int64(f.pool.LimitBPS), LifetimeSeconds: int64(f.pool.LifetimeSeconds), OnDeadline: f.pool.OnDeadline, MinPrivacy: f.pool.MinPrivacy, MaxPrice: f.pool.MaxPrice, FinishWithin: f.pool.FinishWithin}
 		f.record, _ = json.Marshal(f.pool)
 		input, _ = json.Marshal(auctionEncryptedPayload{APIKeyLookupHash: owner, Requests: req.Requests})
@@ -284,6 +286,63 @@ func TestJobJSONSchema2Fields(t *testing.T) {
 	}
 }
 
+// The Pool record has the two members that check 4 compares. A record that
+// carries neither is written as it was before it had them: nothing is added
+// to the record of any Pool job that exists.
+func TestPoolRecordJSONSchema2Fields(t *testing.T) {
+	f := newStorageFixture(t, true)
+	rawZero, err := json.Marshal(f.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rawZero, f.record) {
+		t.Fatalf("the fixture's record is not its Pool record: %s", f.record)
+	}
+	for _, field := range []string{`"sealed"`, `"end_bound"`} {
+		if bytes.Contains(rawZero, []byte(field)) {
+			t.Errorf("a Pool record without the members contains %s: %s", field, rawZero)
+		}
+	}
+	decodedZero, err := decodeAuctionJob(rawZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decodedZero.Sealed || decodedZero.EndBound != 0 {
+		t.Errorf("decoded Pool record: sealed=%v end_bound=%d, want false and 0", decodedZero.Sealed, decodedZero.EndBound)
+	}
+
+	withFields := f.pool
+	withFields.Sealed = true
+	withFields.EndBound = f.pool.ExpiresAt + 3600
+	rawSet, err := json.Marshal(withFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"sealed":true`, fmt.Sprintf(`"end_bound":%d`, withFields.EndBound)} {
+		if !bytes.Contains(rawSet, []byte(field)) {
+			t.Errorf("a Pool record with the members lacks %s: %s", field, rawSet)
+		}
+	}
+	decodedSet, err := decodeAuctionJob(rawSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !decodedSet.Sealed || decodedSet.EndBound != withFields.EndBound {
+		t.Errorf("decoded Pool record: sealed=%v end_bound=%d, want true and %d", decodedSet.Sealed, decodedSet.EndBound, withFields.EndBound)
+	}
+
+	// The public Batch object carries neither member.
+	rawBatch, err := json.Marshal(withFields.Batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"sealed"`, `"end_bound"`} {
+		if bytes.Contains(rawBatch, []byte(field)) {
+			t.Errorf("public Batch JSON contains %s: %s", field, rawBatch)
+		}
+	}
+}
+
 func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 	kinds := []struct {
 		name   string
@@ -369,18 +428,20 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 		name   string
 		check  int
 		change func(*testing.T, *storageFixture)
+		pool   bool
+		sealed bool
 	}{
-		{"check 2 manifest", 2, func(t *testing.T, f *storageFixture) {
+		{name: "check 2 manifest", check: 2, sealed: true, change: func(t *testing.T, f *storageFixture) {
 			f.put(t, f.manifestName, []byte(`{}`))
 		}},
-		{"check 3 MAC", 3, func(t *testing.T, f *storageFixture) {
+		{name: "check 3 MAC", check: 3, sealed: true, change: func(t *testing.T, f *storageFixture) {
 			o, _ := f.store.Get(t.Context(), f.name)
 			e, _ := format3.ParseEnvelope(o.Data)
 			e.MAC[0] ^= 1
 			b, _ := e.Encode()
 			f.put(t, f.name, b)
 		}},
-		{"check 4 sealed copy is false", 4, func(t *testing.T, f *storageFixture) {
+		{name: "check 4 sealed copy is false", check: 4, sealed: true, change: func(t *testing.T, f *storageFixture) {
 			bad := f.managed
 			bad.Sealed = false
 			b, err := json.Marshal(bad)
@@ -389,7 +450,7 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 			}
 			f.writeRecord(t, b)
 		}},
-		{"check 4 end_bound differs", 4, func(t *testing.T, f *storageFixture) {
+		{name: "check 4 end_bound differs", check: 4, sealed: true, change: func(t *testing.T, f *storageFixture) {
 			bad := f.managed
 			bad.EndBound++
 			b, err := json.Marshal(bad)
@@ -398,10 +459,24 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 			}
 			f.writeRecord(t, b)
 		}},
+		// A Pool record's copies are compared in the same way, before the
+		// job is passed over.
+		{name: "pool check 4 sealed copy is false", check: 4, pool: true, sealed: true, change: func(t *testing.T, f *storageFixture) {
+			writePoolRecord(t, f, func(j *auctionJob) { j.Sealed = false })
+		}},
+		{name: "pool check 4 sealed copy is true", check: 4, pool: true, sealed: false, change: func(t *testing.T, f *storageFixture) {
+			writePoolRecord(t, f, func(j *auctionJob) { j.Sealed = true })
+		}},
+		{name: "pool check 4 end_bound differs", check: 4, pool: true, sealed: true, change: func(t *testing.T, f *storageFixture) {
+			writePoolRecord(t, f, func(j *auctionJob) { j.EndBound++ })
+		}},
+		{name: "pool check 4 end_bound left out", check: 4, pool: true, sealed: false, change: func(t *testing.T, f *storageFixture) {
+			writePoolRecord(t, f, func(j *auctionJob) { j.EndBound = 0 })
+		}},
 	}
 	for _, tc := range checkCases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newSchema2StorageFixture(t, false, true)
+			f := newSchema2StorageFixture(t, tc.pool, tc.sealed)
 			var lines []string
 			f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 			tc.change(t, f)
@@ -413,8 +488,30 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 			if len(lines) != 1 || lines[0] != wantLine {
 				t.Errorf("invalid lines = %q, want %q", lines, wantLine)
 			}
+			// A worker meets the same check, not the pass-over.
+			var failed *heldCheckError
+			if _, err := f.load(t); !errors.As(err, &failed) || failed.check != tc.check {
+				t.Errorf("worker load = %v, want a failure of check %d", err, tc.check)
+			}
 		})
 	}
+}
+
+// writePoolRecord writes the fixture's Pool record with one change, under the
+// record's own authentication.
+func writePoolRecord(t *testing.T, f *storageFixture, change func(*auctionJob)) []byte {
+	t.Helper()
+	bad := f.pool
+	change(&bad)
+	b, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(b, f.record) {
+		t.Fatal("the record did not change")
+	}
+	f.writeRecord(t, b)
+	return b
 }
 
 func TestStorageSchema2EpochNotUsable(t *testing.T) {
@@ -653,41 +750,65 @@ func TestWorkerPassesSchema2OverBeforeItLooksForAMarker(t *testing.T) {
 // every read, and for schema 1 the context's are false and none: a schema 1
 // record that carries either is not this job's record.
 func TestSchema1RecordWithSchema2FieldsFailsCheck4(t *testing.T) {
-	changes := map[string]func(*job){
-		"end_bound": func(j *job) { j.EndBound = j.ExpiresAt + 3600 },
-		"sealed":    func(j *job) { j.Sealed = true },
-	}
-	for name, change := range changes {
-		t.Run(name, func(t *testing.T) {
-			f := newStorageFixture(t, false)
-			var lines []string
-			f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-			bad := f.managed
-			change(&bad)
-			b, err := json.Marshal(bad)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if bytes.Equal(b, f.record) {
-				t.Fatal("the record did not change")
-			}
-			f.writeRecord(t, b)
-			_, apiErr := f.service.PrepareGet(t.Context(), "owner", f.id)
-			if apiErr == nil || apiErr.Status != 500 || apiErr.Code != "batch_state_invalid" {
-				t.Fatalf("got %+v, want 500 batch_state_invalid", apiErr)
-			}
-			wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", f.id, heldTestEpoch.String())
-			if len(lines) != 1 || lines[0] != wantLine {
-				t.Errorf("invalid lines = %q, want %q", lines, wantLine)
-			}
-			stored, err := f.store.Get(t.Context(), f.name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.service.loadJob(t.Context(), stored, ""); err == nil {
-				t.Fatal("a worker loaded the record")
-			}
-		})
+	for _, pool := range []bool{false, true} {
+		for _, name := range []string{"end_bound", "sealed"} {
+			t.Run(fmt.Sprintf("pool=%v/%s", pool, name), func(t *testing.T) {
+				f := newStorageFixture(t, pool)
+				var lines []string
+				f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+				// The record as it is passes, for a reader and for a rewrite.
+				op := &storageOperation{job: f.held, protector: f.service.storage.protector}
+				if !validRecordFor(op, f.record) {
+					t.Fatal("the unchanged record is not valid for a rewrite")
+				}
+				if _, err := f.load(t); err != nil {
+					t.Fatalf("the unchanged record did not load: %v", err)
+				}
+				var b []byte
+				if pool {
+					b = writePoolRecord(t, f, func(j *auctionJob) {
+						if name == "sealed" {
+							j.Sealed = true
+						} else {
+							j.EndBound = j.ExpiresAt + 3600
+						}
+					})
+				} else {
+					bad := f.managed
+					if name == "sealed" {
+						bad.Sealed = true
+					} else {
+						bad.EndBound = bad.ExpiresAt + 3600
+					}
+					var err error
+					if b, err = json.Marshal(bad); err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Equal(b, f.record) {
+						t.Fatal("the record did not change")
+					}
+					f.writeRecord(t, b)
+				}
+				if !bytes.Contains(b, []byte(`"`+name+`":`)) {
+					t.Fatalf("the record does not carry %s: %s", name, b)
+				}
+				_, apiErr := f.service.PrepareGet(t.Context(), "owner", f.id)
+				if apiErr == nil || apiErr.Status != 500 || apiErr.Code != "batch_state_invalid" {
+					t.Fatalf("got %+v, want 500 batch_state_invalid", apiErr)
+				}
+				wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", f.id, heldTestEpoch.String())
+				if len(lines) != 1 || lines[0] != wantLine {
+					t.Errorf("invalid lines = %q, want %q", lines, wantLine)
+				}
+				var failed *heldCheckError
+				if _, err := f.load(t); !errors.As(err, &failed) || failed.check != 4 {
+					t.Fatalf("worker load = %v, want a failure of check 4", err)
+				}
+				if validRecordFor(op, b) {
+					t.Error("the record is valid for a rewrite")
+				}
+			})
+		}
 	}
 }
 
@@ -850,4 +971,129 @@ func TestFinishingPassesOverARecordOfAnotherSchema(t *testing.T) {
 			t.Fatalf("the schema 1 record changed (%v)", err)
 		}
 	})
+}
+
+// The guard of the finishing write is for a record of another schema, and
+// for nothing else. A record without an envelope and a record of the job's
+// own schema are met as they were before the guard: what does not pass its
+// checks is repaired, and the job's own finished record is kept as it is.
+func TestFinishingRepairsAndKeepsARecordOfItsOwnSchema(t *testing.T) {
+	fixtures := map[string]func(*testing.T) (*storageFixture, *storageOperation, string, []byte){
+		"schema 1 managed": func(t *testing.T) (*storageFixture, *storageOperation, string, []byte) {
+			f := newStorageFixture(t, false)
+			op, err := f.load(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.managed.Status = StatusCompleted
+			data, _ := json.Marshal(f.managed)
+			return f, op, terminalJobName(f.id), data
+		},
+		"schema 1 pool": func(t *testing.T) (*storageFixture, *storageOperation, string, []byte) {
+			f := newStorageFixture(t, true)
+			op, err := f.load(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.pool.Status = StatusCompleted
+			f.pool.State = auctionStateRegistered
+			f.pool.WorkspaceID = "fixture"
+			data, _ := json.Marshal(f.pool)
+			return f, op, auctionTerminalJobName(f.id), data
+		},
+		"schema 2 sealed managed": func(t *testing.T) (*storageFixture, *storageOperation, string, []byte) {
+			f := newSchema2StorageFixture(t, false, true)
+			stored, err := f.store.Get(t.Context(), f.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op, _, err := f.service.openRecord(t.Context(), stored, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.managed.Status = StatusCompleted
+			f.managed.EndedAt = f.managed.EndBound - 10
+			data, _ := json.Marshal(f.managed)
+			return f, op, terminalJobName(f.id), data
+		},
+	}
+	for name, make := range fixtures {
+		// holdsTheJobsRecord reads the finished name as any reader does.
+		holdsTheJobsRecord := func(t *testing.T, f *storageFixture, op *storageOperation, finished string, data []byte) StoredObject {
+			t.Helper()
+			after, err := f.store.Get(t.Context(), finished)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, ok := format3.ParseEnvelope(after.Data)
+			if !ok || e.Schema != op.job.schema {
+				t.Fatalf("finished envelope = %+v, %v, want schema %d", e.Schema, ok, op.job.schema)
+			}
+			h, plain, err := f.service.openRecord(t.Context(), after, "")
+			if err != nil || h == nil || h.job.manifestHash != op.job.manifestHash {
+				t.Fatalf("the finished record does not open as the job's: %v", err)
+			}
+			var a, b any
+			if decodeExactJSON(plain, &a) != nil || decodeExactJSON(data, &b) != nil || !reflect.DeepEqual(a, b) {
+				t.Fatalf("the finished record is not the job's: %s", plain)
+			}
+			return after
+		}
+		for _, incumbent := range []string{"the record without an envelope", "bytes that are no record"} {
+			t.Run(name+"/"+incumbent, func(t *testing.T) {
+				f, op, finished, data := make(t)
+				ctx := storageContext(t.Context(), op)
+				raw := data
+				if incumbent == "bytes that are no record" {
+					raw = []byte(`{}`)
+				}
+				if _, ok := format3.ParseEnvelope(raw); ok {
+					t.Fatal("the incumbent has an envelope")
+				}
+				f.put(t, finished, raw)
+				before, _ := f.store.Get(ctx, finished)
+				if err := f.service.finishStoredRecord(ctx, finished, data); err != nil {
+					t.Fatalf("finishStoredRecord = %v, want the repair", err)
+				}
+				if after := holdsTheJobsRecord(t, f, op, finished, data); after.Generation == before.Generation {
+					t.Fatal("the incumbent was not replaced")
+				}
+			})
+		}
+		t.Run(name+"/a record of its own schema that fails its check", func(t *testing.T) {
+			f, op, finished, data := make(t)
+			ctx := storageContext(t.Context(), op)
+			// An envelope made for the active name has the wrong MAC here.
+			wrong, err := f.writer.sealRecord(f.held, f.name, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e, ok := format3.ParseEnvelope(wrong); !ok || e.Schema != op.job.schema {
+				t.Fatalf("incumbent envelope = %+v, %v", e.Schema, ok)
+			}
+			f.put(t, finished, wrong)
+			before, _ := f.store.Get(ctx, finished)
+			if err := f.service.finishStoredRecord(ctx, finished, data); err != nil {
+				t.Fatalf("finishStoredRecord = %v, want the repair", err)
+			}
+			if after := holdsTheJobsRecord(t, f, op, finished, data); after.Generation == before.Generation {
+				t.Fatal("the incumbent was not replaced")
+			}
+		})
+		t.Run(name+"/its own finished record", func(t *testing.T) {
+			f, op, finished, data := make(t)
+			ctx := storageContext(t.Context(), op)
+			if err := f.service.finishStoredRecord(ctx, finished, data); err != nil {
+				t.Fatalf("the first finishing write = %v", err)
+			}
+			before := holdsTheJobsRecord(t, f, op, finished, data)
+			if err := f.service.finishStoredRecord(ctx, finished, data); err != nil {
+				t.Fatalf("finishStoredRecord = %v over the job's own record", err)
+			}
+			after, err := f.store.Get(ctx, finished)
+			if err != nil || after.Generation != before.Generation || !bytes.Equal(after.Data, before.Data) {
+				t.Fatalf("the job's own finished record changed (%v)", err)
+			}
+		})
+	}
 }

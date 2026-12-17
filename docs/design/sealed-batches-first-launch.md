@@ -205,8 +205,8 @@ storage. What S and D leave open for it is settled here.
   `end_bound`, and on a finished record `ended_at`. In the record,
   `sealed` left out reads as false. Check 4 adds one comparison: the
   record's `sealed` and `end_bound` equal the manifest's (for schema 1,
-  false and none). It does not judge the value of `end_bound` (S,
-  "Schema 2").
+  false and none). It is made for a managed record and for a Pool record
+  alike. It does not judge the value of `end_bound` (S, "Schema 2").
 - **Without the epoch every schema 2 job is alike.** Nothing is opened, so
   whether a job is sealed is not known: a read answers
   `503 sealing_key_unavailable`, as for schema 1.

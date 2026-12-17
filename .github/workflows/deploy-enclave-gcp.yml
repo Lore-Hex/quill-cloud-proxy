@@ -1392,7 +1392,7 @@ jobs:
           # outside it, before anything there is replaced. In the first
           # release that carries the check, it reports and does not block.
           # The change after this one makes a refusal end the step here.
-          BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check || echo "::warning::The check before the last wave did not pass. It does not block yet."
+          BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check europe-west4 us-east4 || echo "::warning::The check before the last wave did not pass. It does not block yet."
 
       - name: Refresh AWS credentials for US West backup-domain DNS
         timeout-minutes: 2

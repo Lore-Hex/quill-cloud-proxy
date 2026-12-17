@@ -276,10 +276,12 @@ rolled.
   being created or recreated, that is not on its group's template, or that
   is draining does not count.
 - **`proof_incomplete`**: a US West instance gave no complete signed answer
-  within five minutes; or two instances described one epoch differently
-  (the end of its open window, or its possession key), in one round or
-  from one round to the next, or differently from the release's entry.
-  The second kind ends the check at once and is not asked again.
+  within five minutes; or the signed answers did not agree about one epoch.
+  Within one round that is its possession key or the end of its open
+  window. From one round to the next, and against the release's entry, it
+  is the end of its open window alone: a possession key is not compared
+  across rounds. A disagreement ends the check at once and is not asked
+  again.
 - **`invalid_fleet`**, **`fleet_changed`**: the US West group was not
   settled, the inventory could not be read whole (a gateway machine in no
   group, a group with two versions), or it moved under every round of the
@@ -290,9 +292,12 @@ rolled.
   be prepared`: the check's own tools could not be fetched. Nothing was
   asked of the fleet.
 - `its step left it no time`: the check ends where the count of its step
-  ends (the wave's forward deadline, four minutes, and what the wave held
-  from the job's hold budget), and after ten minutes at most. A wave that
-  took all of that leaves it nothing, or too little to finish.
+  ends (the wave's forward deadline, four minutes, and what the wave's two
+  regions held from what the job's hold budget had left when the wave
+  started), and after ten minutes at most. A wave that took all of that
+  leaves it nothing, or too little to finish. What the gates before the
+  wave held is not the wave's: it counts as spent, and so does a hold of
+  theirs whose record was never closed.
 - `the start of its step is not known`, `the forward deadline of its step
   is not known`: the step did not hand the check what it counts with.
   That is a fault of the workflow, not of the fleet.

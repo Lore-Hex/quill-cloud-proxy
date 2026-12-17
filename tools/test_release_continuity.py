@@ -2053,6 +2053,36 @@ class LastWaveTests(ContinuityOfflineBase):
         self.answers({self.outside[2].key: rest, self.west[1].key: rest})
         self.assertEqual(self.check(), self.PASSED)
 
+    def test_an_epoch_the_wave_held_in_an_earlier_round_stays_required(self):
+        rest = self.all_epochs[:-1]
+        self.at_last_wave(baseline_epochs=rest)
+        # The last epoch was not there at the release's entry. In the first
+        # round one instance of the wave proves it, and nobody outside. In
+        # the round after it no answer has the epoch any more. Its open
+        # window has not ended, and nothing shows that two instances outside
+        # hold what the wave held: the epoch is still asked for.
+        without = {vm.key: rest for vm in (*self.west, *self.outside)}
+        once = {key: held for key, held in without.items() if key != self.west[1].key}
+        self.answers(once, number=2)
+        self.answers(without, number=3)
+        started = self.tick
+        self.assertEqual(self.check(budget=8), self.refused("insufficient_outside_holders"))
+        self.assertEqual((len(self.challenges), self.tick - started), (3, 8))
+
+        # The second round is judged like any other: with two holders outside
+        # the wave by then, it passes.
+        first, second, third = self.outside
+        self.answers(once, number=4)
+        self.answers({**without, first.key: self.all_epochs, second.key: self.all_epochs}, number=5)
+        self.assertEqual(self.check(budget=8), self.PASSED)
+        self.assertEqual(len(self.challenges), 5)
+
+        # And a check that never saw the wave hold the epoch does not ask for
+        # it: its one round is the second round above.
+        self.answers(without)
+        self.assertEqual(self.check(budget=8), self.PASSED)
+        self.assertEqual(len(self.challenges), 6)
+
     def test_an_epoch_held_only_outside_the_wave_is_not_required(self):
         rest = self.all_epochs[:-1]
         self.at_last_wave(baseline_epochs=rest)

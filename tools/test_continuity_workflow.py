@@ -25,6 +25,8 @@ WORKFLOW = ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 STAGE_D_TOOL = ROOT / "tools" / "write-stage-d-policy.py"
 LAST_WAVE_SCRIPT = ROOT / "tools" / "last-wave-continuity.sh"
+# The regions of the step that runs the check before the last wave.
+LAST_WAVE_ROLLED = gate.ACTIONS[release.ROLLOUT_STEPS[1]]
 COSIGN_ACTION = ROOT / ".github" / "actions" / "cosign-install" / "action.yml"
 
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
@@ -968,7 +970,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         runtimes: tuple[str, ...] = ("ok",),
         exit_code: int = 0,
         without: tuple[str, ...] = (),
-        mode: tuple[str, ...] = ("check",),
+        mode: tuple[str, ...] = ("check", *LAST_WAVE_ROLLED),
         mark: str | None = "1000 0",
         forward: str | None = "3300",
         now: int = 3700,
@@ -1244,7 +1246,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         no_start = "last-wave check: the start of its step is not known\n"
         no_forward = "last-wave check: the forward deadline of its step is not known\n"
         no_time = "last-wave check: its step left it no time\n"
-        usage = f"usage: {LAST_WAVE_SCRIPT} mark|check\n"
+        usage = f"usage: {LAST_WAVE_SCRIPT} mark | check <region>...\n"
         said = {
             "no mark": (dict(mark=None), 1, no_start),
             "an empty mark": (dict(mark=""), 1, no_start),
@@ -1266,7 +1268,16 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             "long after its time": (dict(now=1000 + 86400), 1, no_time),
             "no mode": (dict(mode=()), 2, usage),
             "another mode": (dict(mode=("run",)), 2, usage),
-            "two modes": (dict(mode=("check", "check")), 2, ""),
+            # The check is of a step, and is told that step's regions. Their
+            # names are parts of the names of the records it reads.
+            "no region": (dict(mode=("check",)), 2, usage),
+            "a mode where a region belongs": (dict(mode=("check", "check")), 2, usage),
+            "a region and something else": (dict(mode=("check", "europe-west4", "../us-east4")), 2, usage),
+            "a region that is a pattern": (dict(mode=("check", "us-*")), 2, usage),
+            "an empty region": (dict(mode=("check", "")), 2, usage),
+            "a region in capitals": (dict(mode=("check", "US-EAST4")), 2, usage),
+            "a zone": (dict(mode=("check", "us-east4-a")), 2, usage),
+            "a mark with something after it": (dict(mode=("mark", "us-east4")), 2, usage),
         }
         for label, (arguments, code, stderr) in said.items():
             with self.subTest(case=label):
@@ -1294,13 +1305,14 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         self.assertEqual(info["cosign_bytes"], "cosign stand-in 2")
 
         # Three tries and no more. Nothing unchecked is left to run, and the
-        # checker never starts.
+        # checker never starts. A wait comes before another try, so none
+        # follows the last one.
         for label, plan, each_try in (
-            ("never fetched", dict(downloads=("fail",) * 4), ["25s", "2"]),
+            ("never fetched", dict(downloads=("fail",) * 4), ["25s"]),
             (
                 "never the pinned bytes",
                 dict(downloads=("ok",) * 4, checksums=("bad",) * 4),
-                ["25s", "10s", "2"],
+                ["25s", "10s"],
             ),
         ):
             with self.subTest(case=label):
@@ -1311,7 +1323,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(info, {})
                 # The script ends there, by its own word. Nothing after the
                 # third try runs, not even to fail.
-                self.assertEqual(waits(log), each_try * 3)
+                self.assertEqual(waits(log), each_try + ["2"] + each_try + ["2"] + each_try)
                 self.assertEqual(
                     proc.stderr, "last-wave check: no cosign with the pinned checksum\n"
                 )
@@ -1333,7 +1345,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(names(log).count("python3"), 2)
         self.assertEqual(info, {})
-        self.assertEqual(waits(log), ["25s", "10s", "90s", "2", "90s", "2"])
+        self.assertEqual(waits(log), ["25s", "10s", "90s", "2", "90s"])
         self.assertEqual(
             proc.stderr, "last-wave check: the verifier's runtime could not be prepared\n"
         )
@@ -1376,7 +1388,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 ["25s", "10s", "80s", "50s"],
             ),
             "one second left": (dict(now=end - 1), ["1s", "1s", "1s", "1s"]),
-            # What the step's regions held since it started is theirs on top
+            # What the step's regions held is theirs on top
             # (tools/roll-secondary-region.sh): finished holds and an open one.
             "held since the start": (
                 dict(now=end + 250, held={"held-europe-west4": "200\n100\n"}),
@@ -1399,9 +1411,55 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 dict(now=end + 550, held={"held-europe-west4": "5000\n"}, budget="600"),
                 ["25s", "10s", "50s", "50s"],
             ),
-            # Bookkeeping that went backwards takes nothing away either.
-            "less held than at the start": (
-                dict(now=end - 100, mark="1000 300", held={"held-europe-west4": "100\n"}),
+            # The job has one budget. Of what its regions held, the step has
+            # what the budget had left when the step started, and no more.
+            "held more than the budget had left": (
+                dict(now=end + 250, mark="1000 900", held={"held-europe-west4": "5000\n"}),
+                ["25s", "10s", "50s", "50s"],
+            ),
+            "held in both regions, more than the budget had left": (
+                dict(
+                    now=end + 250,
+                    mark="1000 900",
+                    held={"held-europe-west4": "200\n", "holding-us-east4": f"{end + 250 - 200}\n"},
+                ),
+                ["25s", "10s", "50s", "50s"],
+            ),
+            # The records of a region that was rolled before the step are not
+            # the step's, whatever they say, and take nothing from what its
+            # own regions held.
+            "an earlier region held as well": (
+                dict(
+                    now=end + 150,
+                    mark="1000 500",
+                    held={"held-us-central1": "500\n", "held-europe-west4": "200\n"},
+                ),
+                ["25s", "10s", "50s", "50s"],
+            ),
+            "an earlier region's hold was never closed, and its record grows": (
+                dict(
+                    now=end + 150,
+                    mark="1000 300",
+                    held={"holding-us-central1": "700\n", "held-us-east4": "200\n"},
+                ),
+                ["25s", "10s", "50s", "50s"],
+            ),
+            # A record that cannot be, an open hold that starts after now,
+            # takes nothing away either.
+            "an open record from after now": (
+                dict(now=end - 50, held={"holding-us-east4": f"{end + 100}\n"}),
+                ["25s", "10s", "50s", "50s"],
+            ),
+            "more spent before the step than the budget takes nothing away": (
+                dict(now=end - 100, mark="1000 5000", held={"held-europe-west4": "500\n"}),
+                ["25s", "10s", "90s", "100s"],
+            ),
+            "an earlier region's open record gives nothing": (
+                dict(
+                    now=end - 100,
+                    mark="1000 1200",
+                    held={"held-us-central1": "900\n", "holding-us-central1": "700\n"},
+                ),
                 ["25s", "10s", "90s", "100s"],
             ),
             "a budget that is no number counts as the usual one": (
@@ -1416,10 +1474,39 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(limits(log), expected)
                 self.assertEqual(info["stdin"], "deadbeef\n")
 
-        # What was held before the step started is not this step's.
+        # What a region held that the step did not roll is not this step's,
+        # and the budget is not spent a second time.
         refused = {
             "held before the step": dict(
-                now=end, mark="1000 300", held={"held-europe-west4": "300\n"}
+                now=end, mark="1000 300", held={"held-us-central1": "300\n"}
+            ),
+            "held by the region that is rolled after the step": dict(
+                now=end, held={"held-us-west1": "300\n"}
+            ),
+            "an earlier region's hold was never closed, and its record grows": dict(
+                now=end, mark="1000 300", held={"holding-us-central1": "700\n"}
+            ),
+            # Such a record had the whole budget spent when the step started.
+            "the whole budget was spent before the step": dict(
+                now=end,
+                mark="1000 1200",
+                held={"held-us-central1": "900\n", "holding-us-central1": "700\n"},
+            ),
+            "and what the step's own regions held changes nothing of that": dict(
+                now=end,
+                mark="1000 1200",
+                held={
+                    "held-us-central1": "900\n",
+                    "holding-us-central1": "700\n",
+                    "held-europe-west4": "500\n",
+                    "holding-us-east4": "4000\n",
+                },
+            ),
+            "more spent before the step than the budget": dict(
+                now=end, mark="1000 5000", held={"held-europe-west4": "500\n"}
+            ),
+            "the rest of the budget and not a second more": dict(
+                now=end + 300, mark="1000 900", held={"held-europe-west4": "5000\n"}
             ),
             "holds of a second ago do not reach": dict(
                 now=end + 300, held={"held-europe-west4": "200\n100\n"}
@@ -1464,6 +1551,56 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(info, {})
                 self.assertEqual(proc.stderr, "last-wave check: its step left it no time\n")
 
+        # The wait before another try is cut to what is left as well, and a
+        # try with no second to run in is not started.
+        def waits(log):
+            return [entry["argv"][0] for entry in log if entry["name"] in ("timeout", "sleep")]
+
+        cut = {
+            "a failed download with one second left": (
+                dict(now=end - 1, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep"],
+                ["1s", "1"],
+            ),
+            "a failed runtime with one second left": (
+                dict(now=end - 1, runtimes=("fail", "ok")),
+                ["timeout", "curl", "timeout", "sha256sum", "timeout", "python3", "sleep"],
+                ["1s", "1s", "1s", "1"],
+            ),
+            "one second after a failed download": (
+                dict(now=end - 11, costs={"curl": 10}, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep"],
+                ["11s", "1"],
+            ),
+            "two seconds after a failed download": (
+                dict(now=end - 12, costs={"curl": 10}, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep"],
+                ["12s", "2"],
+            ),
+            "three seconds after a failed download": (
+                dict(now=end - 13, costs={"curl": 10}, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep", "timeout", "curl"],
+                ["13s", "2", "1s"],
+            ),
+            "one second after a download of other bytes": (
+                dict(now=end - 11, costs={"sha256sum": 10}, checksums=("bad", "ok")),
+                ["timeout", "curl", "timeout", "sha256sum", "sleep"],
+                ["11s", "10s", "1"],
+            ),
+            "one second after a failed runtime": (
+                dict(now=end - 11, costs={"python3": 10}, runtimes=("fail", "ok")),
+                ["timeout", "curl", "timeout", "sha256sum", "timeout", "python3", "sleep"],
+                ["11s", "10s", "11s", "1"],
+            ),
+        }
+        for label, (arguments, called, waited) in cut.items():
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave("deadbeef", **arguments)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual((names(log), waits(log)), (called, waited))
+                self.assertEqual(info, {})
+                self.assertEqual(proc.stderr, "last-wave check: its step left it no time\n")
+
         # The numbers are the ones the job's worst case is counted with.
         text = LAST_WAVE_SCRIPT.read_text(encoding="utf-8")
         constants = dict(re.findall(r"(?m)^([A-Z]+_SECONDS)=([0-9]+)$", text))
@@ -1473,6 +1610,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         # One place starts a program under a limit, and every program that
         # reaches out or waits is started there.
         self.assertEqual(re.findall(r"(?m)^\s*timeout\b.*$", text), ['  timeout -s 9 "${limit}s" "$@"'])
+        # And one place waits.
+        self.assertEqual(re.findall(r"(?m)^.*\bsleep\b.*$", text), ['  sleep "$seconds"'])
         for program in ("curl", "sha256sum", "python3", "env"):
             starts = re.findall(rf"(?m)^.*\b{program} -.*$|^.*\b{program} tools/.*$", text)
             self.assertEqual(len(starts), 1, program)
@@ -1492,6 +1631,11 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 "12345 42\n",
             ),
             "no bookkeeping": (dict(now=5, without=nothing_else["without"] + ("TR_CP_HOLD_STATE_DIR",)), "5 0\n"),
+            # The line is two numbers whatever the records say.
+            "an open record from after now": (
+                dict(now=12345, held={"holding-us-east4": "12400\n"}),
+                "12345 0\n",
+            ),
         }
         for label, (arguments, expected) in marks.items():
             with self.subTest(case=label):
@@ -1536,10 +1680,17 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         )
         # In its first release the check reports: a refusal is a warning and
         # the release goes on. The change after that one ends the step instead.
+        # It is told the regions of its step: the ones the wave is given,
+        # which are the step's in the table of the release's actions.
+        rolled = tuple(
+            commands[at + 1].removesuffix(" \\") for at, line in enumerate(commands) if line == "-- \\"
+        )
+        self.assertEqual(rolled, gate.ACTIONS[wave_name])
+        self.assertEqual(rolled, LAST_WAVE_ROLLED)
         self.assertEqual(
             commands[-1],
             'BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" '
-            "bash tools/last-wave-continuity.sh check || echo "
+            f"bash tools/last-wave-continuity.sh check {' '.join(rolled)} || echo "
             '"::warning::The check before the last wave did not pass. It does not block yet."',
         )
         # Between the mark and the check is one command, the wave: every line

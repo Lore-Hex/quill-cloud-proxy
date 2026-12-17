@@ -2673,6 +2673,15 @@ class ProofTests(unittest.TestCase):
         def another_key(document):
             document["pending"][0]["possession_key"] = dict(doc_obj["open_only"][0]["possession_key"])
 
+        def exchanged(change=None):
+            """What is pending in one document only opens in the other: an
+            epoch is one epoch whichever list of a document has it."""
+            def apply(document):
+                document["pending"], document["open_only"] = document["open_only"], document["pending"]
+                if change is not None:
+                    change(document)
+            return apply
+
         def run_collect(other, **options):
             reader = gate.ProofReader()
             reader.keys = f.keys
@@ -2689,14 +2698,29 @@ class ProofTests(unittest.TestCase):
                     return gate.EpochConflict, asked
 
         # Two documents that agree: the member whose answer it is has one.
-        answers, _ = run_collect(others(), custody=True)
-        self.assertEqual(answers[m1.key]["verification"], "ok")
+        # They agree as well when each has an epoch in another list.
+        for label, same in (("the same lists", None), ("exchanged lists", exchanged())):
+            with self.subTest(agree=label):
+                other = others(same)
+                answers, _ = run_collect(other, custody=True)
+                self.assertEqual(answers[m1.key]["verification"], "ok")
+        self.assertNotEqual(json.loads(f.document)["pending"][0]["epoch_id"],
+                            json.loads(f.document)["open_only"][0]["epoch_id"])
 
         changes = {
             "open window of an epoch": later("epochs"),
             "open window of a pending epoch": later("pending"),
             "open window of an epoch that only opens": later("open_only"),
             "possession key": another_key,
+            # The same, where the two documents have the epoch in two lists.
+            "open window of an epoch that is pending in the other document": exchanged(later("open_only")),
+            "open window of an epoch that only opens in the other document": exchanged(later("pending")),
+            "possession key of an epoch that is pending in the other document": exchanged(
+                lambda document: document["open_only"][0].update(
+                    possession_key=dict(doc_obj["open_only"][0]["possession_key"]))),
+            "possession key of an epoch that only opens in the other document": exchanged(
+                lambda document: document["pending"][0].update(
+                    possession_key=dict(doc_obj["pending"][0]["possession_key"]))),
         }
         for label, change in changes.items():
             with self.subTest(differs=label):

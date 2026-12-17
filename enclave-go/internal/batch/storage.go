@@ -422,8 +422,7 @@ func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, cal
 		}
 		return j, nil
 	}
-	m := op.job.manifest
-	if !matchesPool(j, m) {
+	if !matchesPoolJob(j, op.job) {
 		return auctionJob{}, s.invalidRecord(stored.Name, op, 4)
 	}
 	if err := s.bindOperation(ctx, op, caller); err != nil {
@@ -700,6 +699,9 @@ func matchesPool(j auctionJob, m format3.Manifest) bool {
 	terms := format3.PoolTerms{OrderID: j.OrderID, Grade: j.Grade, LimitBPS: int64(j.LimitBPS), LifetimeSeconds: int64(j.LifetimeSeconds), OnDeadline: j.OnDeadline, MinPrivacy: j.MinPrivacy, MaxPrice: j.MaxPrice, FinishWithin: j.FinishWithin, Instant: j.Instant}
 	return m.Kind == format3.KindPool && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && m.Pool != nil && *m.Pool == terms
 }
+func matchesPoolJob(j auctionJob, h *heldJob) bool {
+	return matchesPool(j, h.manifest) && j.Sealed == h.sealed && j.EndBound == h.endBound
+}
 
 // shadowRecordAgrees decodes a record of today's format of a shadow job and
 // compares its copies of the manifest's fields with the manifest, as check 4
@@ -719,7 +721,7 @@ func validRecordFor(op *storageOperation, data []byte) bool {
 			return false
 		}
 		j, err := decodeAuctionJob(data)
-		return err == nil && matchesPool(j, op.job.manifest)
+		return err == nil && matchesPoolJob(j, op.job)
 	}
 	j, err := decodeJob(data)
 	return err == nil && matchesManagedJob(j, op.job)
