@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 )
 
 // This file and the other held_*.go files are the format 3 half of the batch
@@ -61,9 +62,10 @@ var (
 	// today's decoder to accept as a format 2 record or to refuse.
 	errNotFormat3 = errors.New("batch: the record is not a format 3 envelope")
 
-	// errFormatNewer: the record is a format 3 envelope whose schema this
-	// image does not know. The job is passed over: not worked on, not
-	// rewritten, not finished, not given up.
+	// errFormatNewer: the record is a format 3 envelope of a schema this
+	// image does not know, or of a known schema whose kind of job this
+	// image does not serve. The job is passed over: not worked on, not
+	// rewritten, not finished, and for an unknown schema not given up.
 	errFormatNewer = errors.New("batch: the record has a schema this image does not know")
 
 	// errHeldKeyUnavailable: this instance may not use the job's epoch now.
@@ -82,6 +84,11 @@ var (
 	// promises. Nothing is concluded about the job from it.
 	errHeldKeyOperation = errors.New("batch: an operation with the job's sealing key failed")
 )
+
+// knownSchema reports whether this image knows the given record schema.
+func knownSchema(schema int64) bool {
+	return schema == format3.RecordSchema || schema == sealedfmt.RecordSchema
+}
 
 // manifestObjectName and auctionManifestObjectName are where a format 3
 // job's manifest is stored: beside the job's other artifacts.
@@ -118,12 +125,20 @@ func (e *heldCheckError) Error() string {
 // objects takes it, and none takes these things from the record again.
 type heldJob struct {
 	batchID string
+	// schema is the schema of the job's record envelope, for its whole life.
+	schema int64
 	// epoch is the job's epoch, for its whole life.
 	epoch format3.EpochID
-	// manifest is the job's manifest, opened under the epoch.
+	// manifest holds the common fields of the job's manifest, opened under
+	// the epoch, for both schema 1 and schema 2.
 	manifest format3.Manifest
 	// manifestHash is the SHA-256 of the manifest's plaintext.
 	manifestHash [format3.HashSize]byte
+	// sealed, endBound and seal are the manifest's sealed, end_bound and
+	// seal for schema 2; false, 0 and nil for schema 1.
+	sealed   bool
+	endBound int64
+	seal     *sealedfmt.ManifestSeal
 	// owner is the key hash that the job's content keys are wrapped and
 	// unwrapped under: in a worker the manifest's owner, on a read the hash
 	// of the caller's own API key. So a content key does not unwrap for a
@@ -139,6 +154,7 @@ type heldJob struct {
 func (j *heldJob) forCaller(callerHash string) (*heldJob, bool) {
 	read := *j
 	read.manifest = copyManifest(j.manifest)
+	read.seal = copyManifestSeal(j.seal)
 	read.owner = callerHash
 	return &read, callerHash == j.manifest.Owner
 }

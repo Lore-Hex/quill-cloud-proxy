@@ -2637,6 +2637,133 @@ class ProofTests(unittest.TestCase):
         self.assertIsNone(results[m.key])
         fetch.assert_not_called()
 
+    def test_custody_collection_ends_when_verified_documents_disagree_about_an_epoch(self):
+        f = self.fixture
+        parsed_list = gate.check.parse_custody_list(f.list_bytes)
+        listing = release.VerifiedList(f.list_bytes, f.now, parsed_list)
+        claims = f.verified.claims
+        m1 = gate.Member(
+            release.Instance("quill-enclave-mig-proof-1", "192.0.2.1", claims.instance_id, claims.zone),
+            "us-central1",
+            "old",
+        )
+        m2 = gate.Member(
+            release.Instance("quill-enclave-mig-proof-2", "192.0.2.2", "9999", claims.zone),
+            "us-central1",
+            "old",
+        )
+        obj = json.loads(f.answer)
+        obj["card"]["token"] = f.token()
+        raw = f.encoded(obj)
+        doc_obj = json.loads(f.document)
+        doc_obj["custody_list"] = {"issued_at": parsed_list.issued_at, "sha256": parsed_list.sha256_hex}
+        own = f.envelope_for(f.encoded(doc_obj))
+
+        def others(change=None):
+            changed = json.loads(json.dumps(doc_obj))
+            if change is not None:
+                change(changed)
+            return f.envelope_for(f.encoded(changed), instance_id="9999")
+
+        def later(group):
+            def change(document):
+                document[group][0]["open_not_after"] += 1
+            return change
+
+        def another_key(document):
+            document["pending"][0]["possession_key"] = dict(doc_obj["open_only"][0]["possession_key"])
+
+        def exchanged(change=None):
+            """What is pending in one document only opens in the other: an
+            epoch is one epoch whichever list of a document has it."""
+            def apply(document):
+                document["pending"], document["open_only"] = document["open_only"], document["pending"]
+                if change is not None:
+                    change(document)
+            return apply
+
+        def advertised_as_pending(change=None):
+            """What one document advertises is pending in the other: the
+            comparison does not ask which list of a document an epoch is in,
+            the list of advertised epochs included."""
+            def apply(document):
+                advertised = document["epochs"].pop(0)
+                document["pending"].insert(0, {name: advertised[name] for name in
+                                               ("epoch_id", "open_not_after", "possession_key")})
+                if change is not None:
+                    change(document)
+            return apply
+
+        def run_collect(other, **options):
+            reader = gate.ProofReader()
+            reader.keys = f.keys
+            documents = {m1.vm.ip: own, m2.vm.ip: other}
+            with patch.object(release, "list_attempt", return_value=listing), \
+                    patch.object(gate.check, "fetch_sealing_key",
+                                 side_effect=lambda ip, host: gate.check.FetchResponse(200, documents[ip])), \
+                    patch.object(gate.check, "fetch_possession",
+                                 side_effect=lambda ip, host, nonce: gate.check.FetchResponse(200, raw)) as asked, \
+                    patch.object(gate.time, "time", return_value=f.now):
+                try:
+                    return reader.collect({m1.key: m1, m2.key: m2}, f.nonce, 3, **options)[0], asked
+                except gate.EpochConflict:
+                    return gate.EpochConflict, asked
+
+        # Two documents that agree: the member whose answer it is has one.
+        # They agree as well when each has an epoch in another list.
+        for label, same in (("the same lists", None), ("exchanged lists", exchanged()),
+                            ("an advertised epoch that is pending in the other document",
+                             advertised_as_pending())):
+            with self.subTest(agree=label):
+                other = others(same)
+                answers, _ = run_collect(other, custody=True)
+                self.assertEqual(answers[m1.key]["verification"], "ok")
+        # The epoch that is moved is one the first document advertises, and
+        # the other document has it in its pending list after the move.
+        moved = json.loads(json.dumps(doc_obj))
+        advertised_as_pending()(moved)
+        self.assertEqual(moved["pending"][0]["epoch_id"], doc_obj["epochs"][0]["epoch_id"])
+        self.assertNotIn(moved["pending"][0]["epoch_id"], [entry["epoch_id"] for entry in moved["epochs"]])
+        self.assertNotEqual(json.loads(f.document)["pending"][0]["epoch_id"],
+                            json.loads(f.document)["open_only"][0]["epoch_id"])
+
+        changes = {
+            "open window of an epoch": later("epochs"),
+            "open window of a pending epoch": later("pending"),
+            "open window of an epoch that only opens": later("open_only"),
+            "possession key": another_key,
+            # The same, where the two documents have the epoch in two lists.
+            "open window of an epoch that is pending in the other document": exchanged(later("open_only")),
+            "open window of an epoch that only opens in the other document": exchanged(later("pending")),
+            "possession key of an epoch that is pending in the other document": exchanged(
+                lambda document: document["open_only"][0].update(
+                    possession_key=dict(doc_obj["open_only"][0]["possession_key"]))),
+            "possession key of an epoch that only opens in the other document": exchanged(
+                lambda document: document["pending"][0].update(
+                    possession_key=dict(doc_obj["pending"][0]["possession_key"]))),
+            # The same, where one document advertises the epoch and the other
+            # has it pending.
+            "open window of an epoch that the other document advertises": advertised_as_pending(later("pending")),
+            "possession key of an epoch that the other document advertises": advertised_as_pending(
+                lambda document: document["pending"][0].update(
+                    possession_key=dict(doc_obj["open_only"][0]["possession_key"]))),
+        }
+        for label, change in changes.items():
+            with self.subTest(differs=label):
+                other = others(change)
+                # The other document alone is a document like any other.
+                gate.check.check_envelope(other, custody_list=f.list_bytes,
+                                          custody_list_integrated_time=f.now, keys=f.keys, clock=lambda: f.now)
+                outcome, asked = run_collect(other, custody=True)
+                self.assertIs(outcome, gate.EpochConflict)
+                # It is found before any instance is asked for an answer.
+                asked.assert_not_called()
+                # Without the custody fields nothing is raised: the verifier
+                # refuses each answer, as it did.
+                answers, asked = run_collect(other)
+                self.assertEqual(answers, {m1.key: None, m2.key: None})
+                self.assertEqual(asked.call_count, 2)
+
     def test_collect_custody_fields_and_default_omission(self):
         default_answer, _ = self.collect()
         self.assertEqual(default_answer["verification"], "ok")

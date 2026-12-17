@@ -275,7 +275,7 @@ func (s *heldJobSearch) visit(ctx context.Context, prefix string, object ObjectM
 	if seen.shadow {
 		return s.visitShadow(ctx, id, object.Name, generation, seen)
 	}
-	if seen.schema != format3.RecordSchema || seen.closed || s.keyring.Has(seen.epoch) {
+	if !knownSchema(seen.schema) || seen.closed || s.keyring.Has(seen.epoch) {
 		return true
 	}
 	// A judgement that is kept or that somebody is making costs the run

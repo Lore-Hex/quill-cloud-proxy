@@ -803,7 +803,7 @@ func TestHeldCreateRegistrationConfirmImmediateRefusal(t *testing.T) {
 					}
 					f.put(t, putName, data)
 				case "invalid record data":
-					job := &heldJob{batchID: id, epoch: m.Epoch, manifest: m, manifestHash: hash, owner: m.Owner}
+					job := &heldJob{batchID: id, schema: format3.RecordSchema, epoch: m.Epoch, manifest: m, manifestHash: hash, owner: m.Owner}
 					data, err := f.service.storage.protector.sealRecord(job, putName, []byte(`{"id":"`+id+`"}`))
 					if err != nil {
 						t.Fatal(err)

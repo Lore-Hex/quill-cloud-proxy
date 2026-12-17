@@ -49,13 +49,19 @@ var heldAllowedOutside = map[string]string{
 	"ErrPrecondition":       "the store's error value for a write whose condition did not hold",
 }
 
-const heldFormat3Path = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+const (
+	heldFormat3Path   = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	heldSealedfmtPath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+)
 
 // heldAllowedImports is every package a held file may import.
 var heldAllowedImports = map[string]bool{
 	"bytes": true, "context": true, "crypto/hmac": true, "crypto/rand": true, "crypto/sha256": true, "encoding/json": true,
 	"errors": true, "fmt": true, "io": true, "strings": true, "sync": true, "time": true,
 	heldFormat3Path: true,
+	// sealedfmt is a package of formats only, which a test of its own
+	// keeps from naming the cloud key service or the batch service.
+	heldSealedfmtPath: true,
 }
 
 // todaysProtector is what the held files must never reach: today's

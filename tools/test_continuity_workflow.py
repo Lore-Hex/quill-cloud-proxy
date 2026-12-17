@@ -17,11 +17,15 @@ from unittest.mock import patch
 import yaml
 
 from tools import release_continuity as continuity
+from tools import release_custody as release
+from tools import release_possession as gate
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 STAGE_D_TOOL = ROOT / "tools" / "write-stage-d-policy.py"
+LAST_WAVE_SCRIPT = ROOT / "tools" / "last-wave-continuity.sh"
+COSIGN_ACTION = ROOT / ".github" / "actions" / "cosign-install" / "action.yml"
 
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 SYNTHETIC_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
@@ -666,6 +670,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             ("newline_only", b"\n", 0),
             ("over_65536", ("a" * (STEP_BASELINE_CHARS + 1) + "\n").encode("ascii"), 0),
             ("over_65536_no_newline", ("a" * (STEP_BASELINE_CHARS + 1)).encode("ascii"), 0),
+            ("more_after_the_newline_at_the_limit", (max_hex + "\nx").encode("ascii"), 0),
+            ("a_second_newline_at_the_limit", (max_hex + "\n\n").encode("ascii"), 0),
             ("two_lines", b"abcd\nef01\n", 0),
             ("extra_blank_line", b"abcd\n\n", 0),
             ("carriage_return", b"abcd\r\n", 0),
@@ -942,10 +948,741 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 proc = self._run_finalize_revalidation(**kwargs)
                 self.assertNotEqual(proc.returncode, 0)
 
+    # What the rollout job holds and the last-wave checker must not get.
+    _JOB_ONLY = (
+        "GH_TOKEN",
+        "STAGE_D_PROBE_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    )
+
+    def _run_last_wave(
+        self,
+        baseline: str | None,
+        *,
+        head: str = SYNTHETIC_SHA,
+        machine: tuple[str, str] = ("Linux", "x86_64"),
+        downloads: tuple[str, ...] = ("ok",),
+        checksums: tuple[str, ...] = ("ok",),
+        runtimes: tuple[str, ...] = ("ok",),
+        exit_code: int = 0,
+        without: tuple[str, ...] = (),
+        mode: tuple[str, ...] = ("check",),
+        mark: str | None = "1000",
+        forward: str | None = "3300",
+        now: int = 3700,
+        costs: dict[str, int] | None = None,
+        held: dict[str, str] | None = None,
+        budget: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict], dict]:
+        """Run the real script with every program it starts replaced by a
+        stand-in that records its call. A plan names the outcome of each call
+        in turn; a call past the end of its plan fails. The clock is a file:
+        ``date`` reads it, and a stand-in that is given a cost moves it on by
+        that many seconds, as ``sleep`` does by its argument. ``held`` is what
+        the job's hold bookkeeping holds, by file name, which the script never
+        reads."""
+        stand_in = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+log = Path(os.environ["CALLS"])
+calls = [json.loads(line) for line in log.read_text().splitlines()]
+plan = os.environ.get("PLAN_" + name.upper(), "").split(",")
+turn = sum(1 for call in calls if call["name"] == name)
+outcome = plan[turn] if turn < len(plan) and plan[turn] else "fail"
+entry = {{"name": name, "argv": sys.argv[1:], "outcome": outcome}}
+if name == "curl":
+    if outcome == "ok":
+        Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"cosign stand-in %d" % turn)
+elif name == "sha256sum":
+    entry["stdin"] = sys.stdin.read()
+elif name == "python3":
+    if outcome == "ok":
+        target = Path(sys.argv[-1]) / "bin"
+        target.mkdir(parents=True)
+        (target / "python").write_text(Path(os.environ["CHECKER"]).read_text())
+        (target / "python").chmod(0o755)
+cost = int(json.loads(os.environ["COSTS"]).get(name, 0))
+if cost:
+    clock = Path(os.environ["CLOCK"])
+    clock.write_text(str(int(clock.read_text()) + cost))
+with log.open("a") as handle:
+    handle.write(json.dumps(entry) + "\\n")
+raise SystemExit(0 if outcome == "ok" else 1)
+"""
+        checker = f"""#!{sys.executable}
+import json, os, shutil, sys
+from pathlib import Path
+cosign = shutil.which("cosign")
+Path(os.environ["CAPTURED"]).write_text(json.dumps({{
+    "argv": sys.argv[1:],
+    "stdin": sys.stdin.read(),
+    "cwd": os.getcwd(),
+    "held": sorted(k for k in {self._JOB_ONLY + ("BASELINE",)!r} if k in os.environ),
+    "cosign": cosign,
+    "cosign_bytes": Path(cosign).read_text() if cosign else None,
+    "cosign_runs": bool(cosign) and os.access(cosign, os.X_OK),
+    "runtime": str(Path(sys.argv[0]).parent.parent),
+}}))
+raise SystemExit(int(os.environ["STUB_EXIT"]))
+"""
+        shell_stand_ins = {
+            "git": '[ "$*" = "rev-parse HEAD" ] || exit 97\nprintf "%s\\n" "$STUB_HEAD"\n',
+            "uname": 'case "$*" in -s) echo "$STUB_SYSTEM";; -m) echo "$STUB_MACHINE";; *) exit 97;; esac\n',
+            "sleep": (
+                'printf \'{"name": "sleep", "argv": ["%s"]}\\n\' "$1" >> "$CALLS"\n'
+                'echo "$(( $(cat "$CLOCK") + $1 ))" > "$CLOCK"\n'
+            ),
+            "date": '[ "$*" = "+%s" ] || exit 96\ncat "$CLOCK"\n',
+            "timeout": (
+                '[ "$1" = "-s" ] && [ "$2" = "9" ] || exit 99\n'
+                'printf \'{"name": "timeout", "argv": ["%s"]}\\n\' "$3" >> "$CALLS"\n'
+                'shift 3\nexec "$@"\n'
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name in ("curl", "sha256sum", "python3"):
+                (bin_dir / name).write_text(stand_in)
+            for name, body in shell_stand_ins.items():
+                (bin_dir / name).write_text("#!/bin/bash\n" + body)
+            for path in bin_dir.iterdir():
+                path.chmod(0o755)
+            (root / "checker").write_text(checker)
+            calls, captured = root / "calls.jsonl", root / "captured.json"
+            calls.touch()
+            runner_temp = root / "runner temp"
+            runner_temp.mkdir()
+            clock = root / "clock"
+            clock.write_text(f"{now}\n")
+            hold_state = root / "hold state"
+            hold_state.mkdir()
+            for file_name, content in (held or {}).items():
+                (hold_state / file_name).write_text(content)
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_RUN_ID": SYNTHETIC_RUN_ID,
+                "GITHUB_RUN_ATTEMPT": SYNTHETIC_ATTEMPT,
+                "GITHUB_SHA": SYNTHETIC_SHA,
+                "IMAGE_DIGEST": SYNTHETIC_DIGEST_NEW,
+                **{name: "held-by-the-job" for name in self._JOB_ONLY},
+                "STUB_HEAD": head,
+                "STUB_SYSTEM": machine[0],
+                "STUB_MACHINE": machine[1],
+                "PLAN_CURL": ",".join(downloads),
+                "PLAN_SHA256SUM": ",".join(checksums),
+                "PLAN_PYTHON3": ",".join(runtimes),
+                "STUB_EXIT": str(exit_code),
+                "CALLS": str(calls),
+                "CAPTURED": str(captured),
+                "CHECKER": str(root / "checker"),
+                "CLOCK": str(clock),
+                "COSTS": json.dumps(costs or {}),
+                "TR_CP_HOLD_STATE_DIR": str(hold_state),
+            }
+            if baseline is not None:
+                env["BASELINE"] = baseline
+            if mark is not None:
+                env["LAST_WAVE_MARK"] = mark
+            if forward is not None:
+                env["TR_SECONDARY_WORKER_TIMEOUT"] = forward
+            if budget is not None:
+                env["TR_CP_HOLD_BUDGET_SECONDS"] = budget
+            for name in without:
+                del env[name]
+            proc = subprocess.run(
+                ["bash", str(LAST_WAVE_SCRIPT), *mode],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            log = [json.loads(line) for line in calls.read_text().splitlines()]
+            info = json.loads(captured.read_text()) if captured.exists() else {}
+            for entry in log:
+                entry["argv"] = [arg.replace(str(runner_temp), "<temp>") for arg in entry["argv"]]
+                if "stdin" in entry:
+                    entry["stdin"] = entry["stdin"].replace(str(runner_temp), "<temp>")
+            for key in ("cosign", "runtime"):
+                if info.get(key):
+                    info[key] = info[key].replace(str(runner_temp), "<temp>")
+            self.assertFalse((runner_temp / "last-wave-continuity" / "cosign.download").exists())
+            return proc, log, info
+
+    def _cosign_pin(self) -> tuple[str, str]:
+        text = LAST_WAVE_SCRIPT.read_text(encoding="utf-8")
+        releases = re.findall(r"(?m)^COSIGN_RELEASE=(\S+)$", text)
+        checksums = re.findall(r"(?m)^COSIGN_SHA256=([0-9a-f]{64})$", text)
+        self.assertEqual((len(releases), len(checksums)), (1, 1))
+        return releases[0], checksums[0]
+
+    def test_last_wave_script_checks_with_the_pinned_tools_and_none_of_the_jobs_own(self) -> None:
+        cosign_release, checksum = self._cosign_pin()
+        work = "<temp>/last-wave-continuity"
+        tool_max = "ab" * (continuity.MAX_ENVELOPE_CHARS // 2)
+        for label, value in (
+            ("short_hex", "0123456789abcdef"),
+            ("upper_hex", "0123456789ABCDEF"),
+            ("max_65536", "cd" * (STEP_BASELINE_CHARS // 2)),
+            ("tool_max", tool_max),
+        ):
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave(value)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(value, proc.stdout + proc.stderr)
+                self.assertEqual(
+                    info["argv"],
+                    [
+                        "-m",
+                        "tools.release_continuity",
+                        "last-wave",
+                        "--run",
+                        SYNTHETIC_RUN_ID,
+                        "--attempt",
+                        SYNTHETIC_ATTEMPT,
+                        "--source",
+                        SYNTHETIC_SHA,
+                        "--incoming",
+                        SYNTHETIC_DIGEST_NEW,
+                    ],
+                )
+                self.assertEqual(info["stdin"], value + "\n")
+                # It runs from the checkout, with the release's cosign first on
+                # its path and nothing of what the job holds.
+                self.assertEqual(info["cwd"], str(ROOT))
+                self.assertEqual(info["held"], [])
+                self.assertEqual(info["cosign"], work + "/cosign")
+                self.assertEqual(info["cosign_bytes"], "cosign stand-in 0")
+                self.assertIs(info["cosign_runs"], True)
+                self.assertEqual(info["runtime"], work + "/proof-verifier-1")
+                self.assertEqual(
+                    [(entry["name"], entry["argv"]) for entry in log],
+                    [
+                        ("timeout", ["25s"]),
+                        (
+                            "curl",
+                            [
+                                "-fsSL",
+                                "--connect-timeout",
+                                "10",
+                                "-o",
+                                work + "/cosign.download",
+                                "https://github.com/sigstore/cosign/releases/download/"
+                                f"{cosign_release}/cosign-linux-amd64",
+                            ],
+                        ),
+                        ("timeout", ["10s"]),
+                        ("sha256sum", ["--check", "--strict", "--quiet", "-"]),
+                        ("timeout", ["90s"]),
+                        (
+                            "python3",
+                            ["tools/release_possession.py", "prepare-runtime", work + "/proof-verifier-1"],
+                        ),
+                        ("timeout", ["320s"]),
+                    ],
+                )
+                # The file that was fetched is checked against the pin, and
+                # nothing else is.
+                self.assertEqual(log[3]["name"], "sha256sum")
+                self.assertEqual(log[3]["stdin"], f"{checksum}  {work}/cosign.download\n")
+
+    def test_last_wave_script_pins_the_cosign_that_the_release_installs(self) -> None:
+        cosign_release, checksum = self._cosign_pin()
+        table = dict(
+            re.findall(
+                r"(?m)^\s+(v[0-9.]+/[a-z0-9]+)\) sha256=([0-9a-f]{64}) ;;$",
+                COSIGN_ACTION.read_text(encoding="utf-8"),
+            )
+        )
+        self.assertEqual(table[cosign_release + "/amd64"], checksum)
+        asked = {
+            str((step.get("with") or {}).get("cosign-release"))
+            for job in self.jobs.values()
+            for step in job.get("steps", [])
+            if "/cosign-install@" in str(step.get("uses", ""))
+        }
+        self.assertEqual(asked, {cosign_release})
+        # The time its waits may take is the tool's budget and a margin.
+        self.assertEqual(continuity.LAST_WAVE_SECONDS + 20, 320)
+
+    def test_last_wave_script_refuses_before_it_fetches_anything(self) -> None:
+        good = "deadbeef"
+        refusals = {
+            "no baseline": dict(baseline=None),
+            "an empty baseline": dict(baseline=""),
+            "a baseline over the limit": dict(baseline="a" * (STEP_BASELINE_CHARS + 1)),
+            "a baseline of two lines": dict(baseline="abcd\nef01"),
+            "a baseline with a newline": dict(baseline="abcd\n"),
+            "a baseline that is not hex": dict(baseline="abcG"),
+            "a baseline with a command": dict(baseline="abcd;true"),
+            "another commit checked out": dict(baseline=good, head="b" * 40),
+            "another architecture": dict(baseline=good, machine=("Linux", "aarch64")),
+            "another system": dict(baseline=good, machine=("Darwin", "x86_64")),
+            "no image": dict(baseline=good, without=("IMAGE_DIGEST",)),
+            "no run": dict(baseline=good, without=("GITHUB_RUN_ID",)),
+            "no attempt": dict(baseline=good, without=("GITHUB_RUN_ATTEMPT",)),
+            "no commit": dict(baseline=good, without=("GITHUB_SHA",)),
+            "no place to work": dict(baseline=good, without=("RUNNER_TEMP",)),
+        }
+        for label, arguments in refusals.items():
+            with self.subTest(case=label):
+                baseline = arguments.pop("baseline")
+                proc, log, info = self._run_last_wave(baseline, **arguments)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(log, [])
+                self.assertEqual(info, {})
+                if baseline:
+                    self.assertNotIn(baseline, proc.stdout + proc.stderr)
+
+        # Nor without knowing where its step started and how long that step is
+        # counted, nor when asked for anything but the check.
+        no_start = "last-wave check: the start of its step is not known\n"
+        no_forward = "last-wave check: the forward deadline of its step is not known\n"
+        no_time = "last-wave check: its step left it no time\n"
+        usage = f"usage: {LAST_WAVE_SCRIPT} mark | check\n"
+        said = {
+            "no mark": (dict(mark=None), 1, no_start),
+            "an empty mark": (dict(mark=""), 1, no_start),
+            # The mark of an earlier version of this script, with what the
+            # job's gates had spent: the check reads no such number.
+            "a mark of two numbers": (dict(mark="1000 0"), 1, no_start),
+            "a mark with a sign": (dict(mark="-1000"), 1, no_start),
+            "a mark with a space before it": (dict(mark=" 1000"), 1, no_start),
+            "a mark with a space after it": (dict(mark="1000 "), 1, no_start),
+            "a mark with a newline": (dict(mark="1000\n"), 1, no_start),
+            "a mark with a command": (dict(mark="1000;true"), 1, no_start),
+            "a mark that is too long": (dict(mark="1" * 13), 1, no_start),
+            "no forward deadline": (dict(forward=None), 1, no_forward),
+            "an empty forward deadline": (dict(forward=""), 1, no_forward),
+            "a forward deadline that is no number": (dict(forward="55m"), 1, no_forward),
+            "a forward deadline with a sign": (dict(forward="-3300"), 1, no_forward),
+            "a forward deadline that is too long": (dict(forward="1" * 7), 1, no_forward),
+            "no time left": (dict(now=1000 + 3300 + 240 - 30), 1, no_time),
+            "long after its time": (dict(now=1000 + 86400), 1, no_time),
+            "no mode": (dict(mode=()), 2, usage),
+            "another mode": (dict(mode=("run",)), 2, usage),
+            # Neither mode takes anything after it: the check is told no
+            # regions, since it reads nothing of theirs.
+            "a check told regions": (dict(mode=("check", "europe-west4", "us-east4")), 2, usage),
+            "a check told something": (dict(mode=("check", "")), 2, usage),
+            "a mark with something after it": (dict(mode=("mark", "us-east4")), 2, usage),
+        }
+        for label, (arguments, code, stderr) in said.items():
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave(good, **arguments)
+                self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (code, "", stderr))
+                self.assertEqual((log, info), ([], {}))
+
+    def test_last_wave_script_retries_its_fetches_within_bounds(self) -> None:
+        def names(log):
+            return [entry["name"] for entry in log if entry["name"] not in ("timeout", "sleep")]
+
+        def waits(log):
+            return [entry["argv"][0] for entry in log if entry["name"] in ("timeout", "sleep")]
+
+        # A download that fails, then one whose bytes are not the pinned ones,
+        # then the right one: the third is installed.
+        proc, log, info = self._run_last_wave(
+            "deadbeef", downloads=("fail", "ok", "ok"), checksums=("bad", "ok")
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(names(log), ["curl", "curl", "sha256sum", "curl", "sha256sum", "python3"])
+        self.assertEqual(
+            waits(log), ["25s", "2", "25s", "10s", "2", "25s", "10s", "90s", "320s"]
+        )
+        self.assertEqual(info["cosign_bytes"], "cosign stand-in 2")
+
+        # Three tries and no more. Nothing unchecked is left to run, and the
+        # checker never starts. A wait comes before another try, so none
+        # follows the last one.
+        for label, plan, each_try in (
+            ("never fetched", dict(downloads=("fail",) * 4), ["25s"]),
+            (
+                "never the pinned bytes",
+                dict(downloads=("ok",) * 4, checksums=("bad",) * 4),
+                ["25s", "10s"],
+            ),
+        ):
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave("deadbeef", **plan)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(names(log).count("curl"), 3)
+                self.assertNotIn("python3", names(log))
+                self.assertEqual(info, {})
+                # The script ends there, by its own word. Nothing after the
+                # third try runs, not even to fail.
+                self.assertEqual(waits(log), each_try + ["2"] + each_try + ["2"] + each_try)
+                self.assertEqual(
+                    proc.stderr, "last-wave check: no cosign with the pinned checksum\n"
+                )
+
+        # The runtime gets a second try, in a directory of its own.
+        proc, log, info = self._run_last_wave("deadbeef", runtimes=("fail", "ok"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(names(log), ["curl", "sha256sum", "python3", "python3"])
+        self.assertEqual(waits(log), ["25s", "10s", "90s", "2", "90s", "320s"])
+        self.assertEqual(info["runtime"], "<temp>/last-wave-continuity/proof-verifier-2")
+        self.assertEqual(
+            [entry["argv"][-1] for entry in log if entry["name"] == "python3"],
+            ["<temp>/last-wave-continuity/proof-verifier-1", "<temp>/last-wave-continuity/proof-verifier-2"],
+        )
+
+        # Two tries and no more. A runtime that was not prepared whole is not
+        # used: the checker is never started.
+        proc, log, info = self._run_last_wave("deadbeef", runtimes=("fail",) * 3)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(names(log).count("python3"), 2)
+        self.assertEqual(info, {})
+        self.assertEqual(waits(log), ["25s", "10s", "90s", "2", "90s"])
+        self.assertEqual(
+            proc.stderr, "last-wave check: the verifier's runtime could not be prepared\n"
+        )
+
+    def test_last_wave_script_fails_when_the_check_refuses(self) -> None:
+        for code in (1, 2, 137):
+            with self.subTest(exit_code=code):
+                proc, _, info = self._run_last_wave("deadbeef", exit_code=code)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(info["stdin"], "deadbeef\n")
+                self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, "last-wave check: did not pass\n")
+                # What a refusal costs is the step's to say, not the script's.
+                self.assertNotIn("::", proc.stdout + proc.stderr)
+
+    def test_last_wave_script_ends_where_the_count_of_its_step_ends(self) -> None:
+        def limits(log):
+            return [entry["argv"][0] for entry in log if entry["name"] == "timeout"]
+
+        # A step that started at 1000 with a forward deadline of 3300 seconds
+        # is counted until 1000 + 3300 + 240 (tools/test_gate_hold.py). The
+        # script keeps thirty seconds of that for its own lines.
+        end = 1000 + 3300 + 240 - 30
+        whole = ["25s", "10s", "90s", "320s"]
+        passing = {
+            "a wave that was done early": (dict(now=end - 2000), whole),
+            # However early: ten minutes and no more. After 300 seconds of
+            # them the checker gets the other 300, not its own 320.
+            "ten minutes at most": (
+                dict(now=end - 2000, costs={"curl": 150, "python3": 150}),
+                ["25s", "10s", "90s", "300s"],
+            ),
+            "exactly ten minutes left": (
+                dict(now=end - 600, costs={"curl": 150, "python3": 150}),
+                ["25s", "10s", "90s", "300s"],
+            ),
+            "a hundred seconds left": (dict(now=end - 100), ["25s", "10s", "90s", "100s"]),
+            "each part gets what is left when it starts": (
+                dict(now=end - 100, costs={"curl": 20, "python3": 30}),
+                ["25s", "10s", "80s", "50s"],
+            ),
+            "one second left": (dict(now=end - 1), ["1s", "1s", "1s", "1s"]),
+            # Whatever the job's hold records say, and however they say it:
+            # the check reads none of them, nor the hold budget.
+            "a wave that held, with its records": (
+                dict(now=end - 100, held={"held-europe-west4": "200\n100\n", "holding-us-east4": f"{end - 170}\n"}),
+                ["25s", "10s", "90s", "100s"],
+            ),
+            "records that cannot be read": (
+                dict(
+                    now=end - 100,
+                    held={"held-europe-west4": "1200\n18446744073709551000\n", "holding-us-east4": "176"},
+                ),
+                ["25s", "10s", "90s", "100s"],
+            ),
+            "records that say all of the budget is spent": (
+                dict(now=end - 100, held={"held-us-central1": "999999999\n"}, budget="0"),
+                ["25s", "10s", "90s", "100s"],
+            ),
+        }
+        for label, (arguments, expected) in passing.items():
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave("deadbeef", **arguments)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(limits(log), expected)
+                self.assertEqual(info["stdin"], "deadbeef\n")
+
+        # What the step's regions held gives the check no time: a step that
+        # ran past its forward deadline into its hold time leaves it less, or
+        # none, whatever the records say.
+        refused = {
+            "a wave that held past its forward deadline": dict(
+                now=end + 250, held={"held-europe-west4": "200\n100\n"}
+            ),
+            "a wave holding now, past its forward deadline": dict(
+                now=end + 20, held={"holding-us-east4": f"{end + 20 - 70}\n"}
+            ),
+            "at its end, with all of the budget unspent": dict(now=end, budget="1200"),
+        }
+        for label, arguments in refused.items():
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave("deadbeef", **arguments)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual((log, info), ([], {}))
+                self.assertEqual(proc.stderr, "last-wave check: its step left it no time\n")
+
+        # Time that runs out on the way ends the script where it stands. No
+        # part is started without a second to run in, nothing is waited for,
+        # and the reason is the time, whichever part was next.
+        def names(log):
+            return [entry["name"] for entry in log]
+
+        ends = {
+            "during the download": (dict(costs={"curl": 10}), ["timeout", "curl"]),
+            "during the runtime": (
+                dict(costs={"python3": 10}),
+                ["timeout", "curl", "timeout", "sha256sum", "timeout", "python3"],
+            ),
+            "during a failed download": (
+                dict(costs={"curl": 10}, downloads=("fail", "ok")),
+                ["timeout", "curl"],
+            ),
+            "during a failed runtime": (
+                dict(costs={"python3": 10}, runtimes=("fail", "ok")),
+                ["timeout", "curl", "timeout", "sha256sum", "timeout", "python3"],
+            ),
+        }
+        for label, (arguments, expected) in ends.items():
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave("deadbeef", now=end - 10, **arguments)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(names(log), expected)
+                self.assertEqual(info, {})
+                self.assertEqual(proc.stderr, "last-wave check: its step left it no time\n")
+
+        # The wait before another try is cut to what is left as well, and a
+        # try with no second to run in is not started.
+        def waits(log):
+            return [entry["argv"][0] for entry in log if entry["name"] in ("timeout", "sleep")]
+
+        cut = {
+            "a failed download with one second left": (
+                dict(now=end - 1, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep"],
+                ["1s", "1"],
+            ),
+            "a failed runtime with one second left": (
+                dict(now=end - 1, runtimes=("fail", "ok")),
+                ["timeout", "curl", "timeout", "sha256sum", "timeout", "python3", "sleep"],
+                ["1s", "1s", "1s", "1"],
+            ),
+            "one second after a failed download": (
+                dict(now=end - 11, costs={"curl": 10}, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep"],
+                ["11s", "1"],
+            ),
+            "two seconds after a failed download": (
+                dict(now=end - 12, costs={"curl": 10}, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep"],
+                ["12s", "2"],
+            ),
+            "three seconds after a failed download": (
+                dict(now=end - 13, costs={"curl": 10}, downloads=("fail", "ok")),
+                ["timeout", "curl", "sleep", "timeout", "curl"],
+                ["13s", "2", "1s"],
+            ),
+            "one second after a download of other bytes": (
+                dict(now=end - 11, costs={"sha256sum": 10}, checksums=("bad", "ok")),
+                ["timeout", "curl", "timeout", "sha256sum", "sleep"],
+                ["11s", "10s", "1"],
+            ),
+            "one second after a failed runtime": (
+                dict(now=end - 11, costs={"python3": 10}, runtimes=("fail", "ok")),
+                ["timeout", "curl", "timeout", "sha256sum", "timeout", "python3", "sleep"],
+                ["11s", "10s", "11s", "1"],
+            ),
+        }
+        for label, (arguments, called, waited) in cut.items():
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave("deadbeef", **arguments)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual((names(log), waits(log)), (called, waited))
+                self.assertEqual(info, {})
+                self.assertEqual(proc.stderr, "last-wave check: its step left it no time\n")
+
+        # The numbers are the ones the job's worst case is counted with.
+        text = LAST_WAVE_SCRIPT.read_text(encoding="utf-8")
+        constants = dict(re.findall(r"(?m)^([A-Z]+_SECONDS)=([0-9]+)$", text))
+        self.assertEqual(
+            constants, {"TAIL_SECONDS": "240", "MARGIN_SECONDS": "30", "MAX_SECONDS": "600"}
+        )
+        # One place starts a program under a limit, and every program that
+        # reaches out or waits is started there.
+        self.assertEqual(re.findall(r"(?m)^\s*timeout\b.*$", text), ['  timeout -s 9 "${limit}s" "$@"'])
+        # And one place waits.
+        self.assertEqual(re.findall(r"(?m)^.*\bsleep\b.*$", text), ['  sleep "$seconds"'])
+        for program in ("curl", "sha256sum", "python3", "env"):
+            starts = re.findall(rf"(?m)^.*\b{program} -.*$|^.*\b{program} tools/.*$", text)
+            self.assertEqual(len(starts), 1, program)
+            self.assertRegex(starts[0], rf"\bbounded [0-9]+ {program}\b", program)
+
+    def test_last_wave_script_marks_where_its_step_starts(self) -> None:
+        nothing_else = dict(
+            baseline=None,
+            mark=None,
+            forward=None,
+            without=("RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "IMAGE_DIGEST"),
+        )
+        # The mark is the time and nothing else, whatever the job's hold
+        # records say, and whether there are any.
+        marks = {
+            "nothing held": (dict(now=12345), "12345\n"),
+            "finished holds and an open one": (
+                dict(now=12345, held={"held-europe-west4": "7\n30\n", "holding-us-east4": "12340\n"}),
+                "12345\n",
+            ),
+            "no bookkeeping": (dict(now=5, without=nothing_else["without"] + ("TR_CP_HOLD_STATE_DIR",)), "5\n"),
+            "records that cannot be read": (
+                dict(now=12345, held={"held-us-central1": "1200", "holding-us-central1": "176\n"}),
+                "12345\n",
+            ),
+        }
+        for label, (arguments, expected) in marks.items():
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave(mode=("mark",), **{**nothing_else, **arguments})
+                self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, expected, ""))
+                self.assertEqual((log, info), ([], {}))
+                # What it prints is what the check takes.
+                proc, log, info = self._run_last_wave(
+                    "deadbeef", mark=expected[:-1], now=int(expected[:-1]) + 60
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+        # A clock that cannot be read gives a mark the check does not take.
+        proc, log, info = self._run_last_wave(mode=("mark",), **{**nothing_else, "now": "soon"})
+        self.assertEqual((proc.returncode, proc.stdout, log), (0, "soon\n", []))
+        proc, log, info = self._run_last_wave("deadbeef", mark=proc.stdout[:-1])
+        self.assertEqual((proc.returncode, proc.stderr), (1, "last-wave check: the start of its step is not known\n"))
+        self.assertEqual((log, info), ([], {}))
+        proc, log, info = self._run_last_wave(mode=("mark", "again"), **nothing_else)
+        self.assertEqual((proc.returncode, proc.stdout, log), (2, "", []))
+
+    def test_last_wave_check_runs_after_the_wave_before_it_and_before_the_last_regions_step(self) -> None:
+        rollout = self.jobs["rollout"]
+        names = [s.get("name") for s in rollout["steps"]]
+        _, wave_name, last = release.ROLLOUT_STEPS
+        wave = _step_by_name(rollout, wave_name)
+        # The last wave is the one the tool calls so: one region, rolled by
+        # the last of the rollout's steps. The step before it rolls the others.
+        self.assertEqual(continuity.LAST_WAVE_REGIONS, frozenset(gate.ACTIONS[last]))
+        (region,) = continuity.LAST_WAVE_REGIONS
+        self.assertNotIn(region, gate.ACTIONS[wave_name])
+
+        def commands_of(step):
+            return [
+                line.strip()
+                for line in step["run"].splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+
+        commands = commands_of(wave)
+        self.assertEqual(
+            commands[:4],
+            [
+                'baseline="${BASELINE}"',
+                "unset BASELINE",
+                'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""',
+                "bash tools/roll-secondary-wave.sh \\",
+            ],
+        )
+        # The wave is given the regions of its step in the table of the
+        # release's actions.
+        rolled = tuple(
+            commands[at + 1].removesuffix(" \\") for at, line in enumerate(commands) if line == "-- \\"
+        )
+        self.assertEqual(rolled, gate.ACTIONS[wave_name])
+        # In its first release the check reports: a refusal is a warning and
+        # the release goes on. The change after that one ends the step instead.
+        self.assertEqual(
+            commands[-1],
+            'BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" '
+            "bash tools/last-wave-continuity.sh check || echo "
+            '"::warning::The check before the last wave did not pass. It does not block yet."',
+        )
+        # Between the mark and the check is one command, the wave: every line
+        # of it continues but its last, and it is the only thing that rolls.
+        self.assertTrue(all(line.endswith(" \\") for line in commands[3:-2]))
+        self.assertEqual(commands[-2], '"${US_EAST4_PREV_DRAIN_ORIGIN}"')
+        self.assertEqual(sum("last-wave-continuity.sh" in line for line in commands), 2)
+        self.assertEqual(sum("BASELINE" in line for line in commands), 3)
+        self.assertNotIn(region, wave["run"])
+        # The step runs under the default shell, which ends it at the first
+        # command that fails: a wave that failed is not followed by the check.
+        self.assertNotIn("shell", wave)
+        self.assertNotIn("shell", (rollout.get("defaults") or {}).get("run") or {})
+        self.assertNotIn("set +e", wave["run"])
+        self.assertNotIn("continue-on-error", wave)
+        self.assertNotIn("if", wave)
+        self.assertEqual(wave["env"]["BASELINE"], "${{ needs.continuity-before.outputs.baseline }}")
+        self.assertEqual(
+            wave["env"]["IMAGE_DIGEST"], "${{ needs.build-and-release.outputs.image_digest }}"
+        )
+        # What the script counts with is this step's.
+        self.assertEqual(wave["env"]["TR_SECONDARY_WORKER_TIMEOUT"], "3300")
+        self.assertIn("continuity-before", _need_list(rollout))
+        self.assertIn("needs.continuity-before.result == 'success'", rollout["if"])
+        # The job checks out the release's commit: the script and the checker
+        # it starts are that commit's.
+        checkout = rollout["steps"][0]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+
+        # Between the check and the last region's step, the job only renews
+        # the other cloud's credentials: they are as new for that step as
+        # they were without the check.
+        at = names.index(wave_name)
+        self.assertEqual(names[at + 2], last)
+        renewal = rollout["steps"][at + 1]
+        self.assertIn("/.github/actions/aws-credentials@", renewal["uses"])
+        self.assertNotIn("run", renewal)
+        # The last region's step holds no baseline and starts no check. Its
+        # forward deadline runs from its own start.
+        west = _step_by_name(rollout, last)
+        self.assertNotIn("BASELINE", west["env"])
+        self.assertNotIn("last-wave", west["run"])
+        self.assertEqual(
+            commands_of(west)[:4],
+            [
+                'TR_SECONDARY_DEADLINE="$(( $(date +%s) + TR_US_WEST_FORWARD_SECONDS ))"',
+                "export TR_SECONDARY_DEADLINE",
+                "bash tools/roll-secondary-region.sh \\",
+                region + " \\",
+            ],
+        )
+
+        # Nothing else in the release starts the script or is handed the
+        # baseline, but the exit check.
+        holders, callers = [], []
+        for job_name, job in self.jobs.items():
+            for other in job.get("steps", []):
+                if "BASELINE" in (other.get("env") or {}):
+                    holders.append((job_name, other.get("name")))
+                if "last-wave-continuity.sh" in str(other.get("run", "")):
+                    callers.append((job_name, other.get("name")))
+            self.assertNotIn("BASELINE", job.get("env") or {})
+        self.assertEqual(callers, [("rollout", wave_name)])
+        self.assertEqual(
+            holders,
+            [("rollout", wave_name), ("continuity-after", "Verify release continuity after rollout")],
+        )
+        # No step after the last region's replaces anything of another region.
+        for later in rollout["steps"][names.index(last) + 1:]:
+            body = str(later.get("run", ""))
+            self.assertNotIn("roll-secondary-region.sh", body)
+            self.assertNotIn("roll-secondary-wave.sh", body)
+            self.assertNotIn("rolling-action", body)
+            self.assertNotIn("set-instance-template", body)
+
+
     def test_push_paths_and_ci_rehearsal_wiring(self) -> None:
         paths = self.on["push"]["paths"]
         for expected in (
             "tools/release_continuity.py",
+            "tools/last-wave-continuity.sh",
             "tools/deployment_interlock.py",
             "tools/release_possession.py",
             "tools/release_custody.py",

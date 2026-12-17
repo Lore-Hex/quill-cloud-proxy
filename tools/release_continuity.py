@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only blocking continuity interlock for GCP enclave rollout boundaries.
 
-Two phases run at the edges of a rollout:
+Two phases run at the edges of a rollout, and one before its last wave:
 - ``before`` (after reservation, before rollout): captures a verified baseline
   across the full settled fleet, requiring a fresh signed custody list on both
   trust hosts carrying the same signer commit whose policy file matches
@@ -13,6 +13,17 @@ Two phases run at the edges of a rollout:
   On success, stdout emits only a single opaque alphanumeric binding envelope
   (lowercase hex, under 64 KiB) carrying hashed live epochs and their
   ``open_not_after`` expiries.
+- ``last-wave`` (inside the rollout, before anything of the last wave is
+  replaced): reads that exact baseline envelope from bounded stdin and proves
+  in one fresh signed round that every instance of the last wave's regions
+  gives a complete signed answer, and that every unexpired initial epoch, and
+  every epoch one of those instances holds, is proven by at least two settled
+  instances outside those regions that are not draining. An instance of the
+  last wave that carries a drain value already is asked all the same. Regions
+  outside the last wave need not be settled as a whole; an instance there
+  that is not settled counts as no holder. A round in which two verified
+  documents describe one epoch differently ends the phase, as an expiry that
+  changes from one round to the next does.
 - ``after`` (after successful rollout, before trust narrowing): reads that
   exact baseline envelope from bounded stdin and proves in one fresh signed
   round that every current instance is settled on the incoming image digest,
@@ -22,14 +33,14 @@ Two phases run at the edges of a rollout:
   passes.
 
 Prerequisites:
-- The ``before`` stdout envelope must travel to ``after`` solely through
+- The ``before`` stdout envelope must travel to ``last-wave`` and ``after`` solely through
   trusted direct workflow job outputs (protected ``needs`` channel), never
   supplied or edited by operators.
 - Separate rollout reservation checks and concurrency ownership remain
   prerequisites. This check never writes instance metadata, touches the
   reservation itself, or authorizes individual template setters, and is
   independent of the separate simultaneous per-action possession gate.
-- ``after`` never accepts input data as permission; the envelope only binds
+- Neither later phase accepts input data as permission; the envelope only binds
   release identity, committed donors, prior challenge hash, and hashed initial
   epochs with their expiries for fresh verification.
 """
@@ -64,13 +75,20 @@ CHECKSUM_DOMAIN = b"tr.release-continuity/2/binding\x00"
 LAST_WAVE_REGIONS = frozenset(gate.ACTIONS[release.ROLLOUT_STEPS[-1]])
 
 ENTRY_SECONDS = 25 * 60
+# Spent from what the step before the last wave is counted at and did not
+# use (tools/last-wave-continuity.sh), and only while something is waited
+# for: a round that finds everything in place takes seconds.
+LAST_WAVE_SECONDS = 5 * 60
 EXIT_SECONDS = 4 * 60
 POLL_SECONDS = 5
 INVENTORY_SECONDS = gate.READ_SECONDS * 3
 COLLECT_MARGIN_SECONDS = 2
-# Room for a full keyring. The gateway holds at most 256 epochs and a custody
+# Room for a full keyring. One instance holds at most 256 epochs and a custody
 # list names at most 64 images: a baseline of that many epochs and donors,
-# with the largest numbers its fields allow, takes 53,400 characters.
+# with the largest numbers its fields allow, takes 53,400 characters. That
+# bounds one keyring, not a fleet: instances whose keyrings differ could hold
+# more live epochs between them. Such a baseline is refused by name
+# (envelope_too_large), never cut short.
 MAX_ENVELOPE_CHARS = 64 * 1024 - 1
 
 SUCCESS_OUTPUT = "release continuity verified"
@@ -91,6 +109,7 @@ REASONS = frozenset((
     "proof_incomplete",
     "insufficient_holders",
     "insufficient_last_wave_holders",
+    "insufficient_outside_holders",
     "image_mismatch",
     "coverage_incomplete",
     "nonce_reused",
@@ -433,11 +452,28 @@ def _bounded(call, seconds: float) -> tuple[bool, object]:
     return outcome
 
 
-def _validate_fleet(fleet) -> tuple[bool, str | None]:
+def _settled(member, targets) -> bool:
+    """Whether nothing is creating, replacing or draining this instance."""
+    target = targets.get(member.region)
+    return bool(
+        target
+        and member.template
+        and member.template == target
+        and member.action == "NONE"
+        and member.drain is None
+    )
+
+
+def _validate_fleet(fleet, *, leaving: frozenset[str] | None = None) -> tuple[bool, str | None]:
     """Check strict fleet shape, unique identities, targets, stability, and drains.
 
     Structural and identity violations refuse immediately. Unsettled operational
     states return ``(False, reason)`` so the caller can retry within deadline.
+
+    With ``leaving``, the regions of the wave that is about to be replaced,
+    only those regions have to be settled, and an instance of them may carry
+    a drain value. What an instance outside them is worth as a holder is
+    judged for each one by ``_settled``.
     """
     expected_regions = set(gate.REGIONS)
     if not expected_regions:
@@ -496,26 +532,28 @@ def _validate_fleet(fleet) -> tuple[bool, str | None]:
             if canonical_ip in seen_ips:
                 raise Refused("invalid_fleet")
             seen_ips.add(canonical_ip)
-        else:
-            unsettled = True
         member_regions.add(member.region)
+        if leaving is not None and member.region not in leaving:
+            continue
         target = fleet.targets[member.region]
         if (
-            not target
+            vm.ip is None
+            or not target
             or not member.template
             or member.template != target
             or member.action != "NONE"
-            or member.drain is not None
+            or (leaving is None and member.drain is not None)
         ):
             unsettled = True
 
+    required = expected_regions if leaving is None else set(leaving)
     if (
         unsettled
         or not fleet.members
-        or member_regions != expected_regions
-        or any(fleet.without_vm.values())
-        or any(fleet.stable[r] is not True for r in expected_regions)
-        or any(not fleet.targets[r] for r in expected_regions)
+        or not required <= member_regions
+        or any(fleet.without_vm.get(r) for r in required)
+        or any(fleet.stable[r] is not True for r in required)
+        or any(not fleet.targets[r] for r in required)
     ):
         return False, "invalid_fleet"
     return True, None
@@ -705,16 +743,18 @@ def _run_phase(
         used_nonce_hashes: set[str] = set()
         observed_epochs: dict[str, int] = {}
         required_epochs: dict[str, int] = {}
+        seen_expiries: dict[str, int] = {}
         committed_donors: set[str] = set()
-    elif phase == "after":
+    elif phase in ("last-wave", "after"):
         if policy_sha256 is not None:
             raise Refused("invalid_arguments")
         if type(baseline) is not Baseline or baseline.identity != identity:
             raise Refused("binding_mismatch")
-        budget = EXIT_SECONDS
+        budget = LAST_WAVE_SECONDS if phase == "last-wave" else EXIT_SECONDS
         used_nonce_hashes = {baseline.nonce_sha256}
         observed_epochs = {}
         required_epochs = dict(zip(baseline.epoch_hashes, baseline.epoch_expiries))
+        seen_expiries = dict(required_epochs)
         committed_donors = set(baseline.donor_digests)
     else:
         raise Refused("invalid_arguments")
@@ -750,7 +790,10 @@ def _run_phase(
                 break
             continue
 
-        ready, reason = _validate_fleet(fleet_before)
+        ready, reason = _validate_fleet(
+            fleet_before,
+            leaving=last_wave_regions if phase == "last-wave" else None,
+        )
         if not ready:
             last_reason = reason or "invalid_fleet"
             if not _pause_for_retry(mono):
@@ -792,8 +835,11 @@ def _run_phase(
 
         # Retain every verified epoch observed on any attempt; never carry over
         # partial proofs across rounds. Refuse if any epoch reports two
-        # different open_not_after values.
-        for answer in verified.values():
+        # different open_not_after values. Before the last wave an epoch joins
+        # the required ones only when an instance of that wave holds it: the
+        # wave can take nothing else away.
+        for key, answer in verified.items():
+            joins = phase != "last-wave" or fleet_before.members[key].region in last_wave_regions
             for epoch_id, expiry in answer["open_not_after"].items():
                 if phase == "before":
                     prev = observed_epochs.get(epoch_id)
@@ -802,10 +848,12 @@ def _run_phase(
                     observed_epochs[epoch_id] = expiry
                 else:
                     eh = _epoch_hash(epoch_id)
-                    prev = required_epochs.get(eh)
+                    prev = seen_expiries.get(eh)
                     if prev is not None and prev != expiry:
                         raise Refused("proof_incomplete")
-                    required_epochs[eh] = expiry
+                    seen_expiries[eh] = expiry
+                    if joins:
+                        required_epochs[eh] = expiry
 
         if not has_list_hash:
             last_reason = "list_unavailable"
@@ -813,9 +861,19 @@ def _run_phase(
                 break
             continue
 
-        if verified.keys() != fleet_before.members.keys() or any(
-            a["draining"] != 0 for a in verified.values()
-        ):
+        if phase == "last-wave":
+            # Every instance of the wave answers, draining or not. Outside it
+            # an instance without an answer is no holder, and nothing more.
+            complete = all(
+                key in verified
+                for key, member in fleet_before.members.items()
+                if member.region in last_wave_regions
+            )
+        else:
+            complete = verified.keys() == fleet_before.members.keys() and all(
+                a["draining"] == 0 for a in verified.values()
+            )
+        if not complete:
             last_reason = "proof_incomplete"
             if not _pause_for_retry(mono):
                 break
@@ -829,6 +887,27 @@ def _run_phase(
                 if now_wall < expiry
             }
             required_list_donors = donors
+        elif phase == "last-wave":
+            live_required = {
+                eh for eh, expiry in required_epochs.items() if now_wall < expiry
+            }
+            outside_holders = [
+                {_epoch_hash(e) for e in verified[key]["epochs"]}
+                for key, member in fleet_before.members.items()
+                if member.region not in last_wave_regions
+                and key in verified
+                and verified[key]["draining"] == 0
+                and _settled(member, fleet_before.targets)
+            ]
+            if any(
+                sum(1 for held in outside_holders if eh in held) < 2
+                for eh in live_required
+            ):
+                last_reason = "insufficient_outside_holders"
+                if not _pause_for_retry(mono):
+                    break
+                continue
+            required_list_donors = committed_donors
         else:
             if any(a["image_digest"] != identity.incoming for a in verified.values()):
                 last_reason = "image_mismatch"
@@ -963,6 +1042,12 @@ def run_before(identity: ReleaseIdentity, policy_sha256: str) -> str:
     return _run_phase("before", identity, policy_sha256=policy_sha256)
 
 
+def run_last_wave(identity: ReleaseIdentity, raw_envelope: str) -> str:
+    """Verify, before the last wave is replaced, that its epochs are held outside it."""
+    baseline = decode_binding(raw_envelope, identity)
+    return _run_phase("last-wave", identity, baseline=baseline)
+
+
 def run_after(identity: ReleaseIdentity, raw_envelope: str) -> str:
     """Verify post-rollout epoch coverage against the pre-rollout baseline."""
     baseline = decode_binding(raw_envelope, identity)
@@ -972,7 +1057,7 @@ def run_after(identity: ReleaseIdentity, raw_envelope: str) -> str:
 def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity, str | None]:
     """Parse strict CLI arguments."""
     parser = _QuietParser(prog="release_continuity", add_help=False, allow_abbrev=False)
-    parser.add_argument("phase", choices=("before", "after"))
+    parser.add_argument("phase", choices=("before", "last-wave", "after"))
     parser.add_argument("--run", required=True, action=_OnceAction, default=None)
     parser.add_argument("--attempt", required=True, action=_OnceAction, default=None)
     parser.add_argument("--source", required=True, action=_OnceAction, default=None)
@@ -1014,6 +1099,9 @@ def main(
         if phase == "before":
             assert policy_sha256 is not None
             output = run_before(identity, policy_sha256)
+        elif phase == "last-wave":
+            raw_envelope = _read_bounded_stdin(in_stream)
+            output = run_last_wave(identity, raw_envelope)
         else:
             raw_envelope = _read_bounded_stdin(in_stream)
             output = run_after(identity, raw_envelope)

@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -275,7 +277,7 @@ func (s *Service) openRecord(ctx context.Context, stored StoredObject, caller st
 	if !ok {
 		return nil, stored.Data, nil
 	}
-	if envelope.Schema != format3.RecordSchema {
+	if !knownSchema(envelope.Schema) {
 		return nil, nil, errFormatNewer
 	}
 	id, ok := recordBatchID(stored.Name)
@@ -296,13 +298,20 @@ func (s *Service) openRecord(ctx context.Context, stored StoredObject, caller st
 	})
 	if errors.Is(err, errHeldKeyUnavailable) {
 		s.requestMissingEpoch(envelope.Epoch)
-		if !s.heldKeyring.Has(envelope.Epoch) && caller != "" {
+		finished := strings.HasPrefix(stored.Name, terminalPrefix) || strings.HasPrefix(stored.Name, auctionTerminalPrefix)
+		// A finished record of schema 2 is never given up: what a finished
+		// sealed job left is read without the epoch, so a marker would take
+		// a whole job from its owner (docs/design/sealed-batches-first-launch.md,
+		// "The storage reader"). Such a read ends as it does while the key is
+		// not usable. A marker that exists already is seen before any record
+		// is read, as for every job.
+		if !s.heldKeyring.Has(envelope.Epoch) && caller != "" && (!finished || envelope.Schema == format3.RecordSchema) {
 			verdict, _ := s.storage.judge.verdict(ctx, envelope.Epoch)
 			facts := readRecordFacts(stored.Data)
 			if verdict == heldLost && markable(id, facts) {
 				var look heldMarkerLook
 				var markErr error
-				if strings.HasPrefix(stored.Name, terminalPrefix) || strings.HasPrefix(stored.Name, auctionTerminalPrefix) {
+				if finished {
 					if facts.owner != caller {
 						return nil, nil, errStorageOwner
 					}
@@ -377,8 +386,7 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 		}
 		return j, nil
 	}
-	m := op.job.manifest
-	if !matchesManaged(j, m) {
+	if !matchesManagedJob(j, data, op.job) {
 		return job{}, s.invalidRecord(stored.Name, op, 4)
 	}
 	if err := s.bindOperation(ctx, op, caller); err != nil {
@@ -415,8 +423,7 @@ func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, cal
 		}
 		return j, nil
 	}
-	m := op.job.manifest
-	if !matchesPool(j, m) {
+	if !matchesPoolJob(j, data, op.job) {
 		return auctionJob{}, s.invalidRecord(stored.Name, op, 4)
 	}
 	if err := s.bindOperation(ctx, op, caller); err != nil {
@@ -425,14 +432,31 @@ func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, cal
 	j.storage = op
 	return j, nil
 }
+
+// servesHeldJob reports whether this image serves the job of a verified
+// context. A schema 2 job that is unsealed or a Pool job is reserved for a
+// later program and is passed over; a sealed managed job is passed over by
+// an image that does not have its operations yet (lines 6 and 7 of the order
+// of work in docs/design/sealed-batches-first-launch.md), and "How far back"
+// keeps such an image from running once a sealed job can exist.
+func servesHeldJob(job *heldJob) bool {
+	return job.schema == format3.RecordSchema
+}
+
 func (s *Service) bindOperation(ctx context.Context, op *storageOperation, caller string) error {
 	if caller != "" {
 		read, owner := op.job.forCaller(caller)
 		if !owner {
 			return errStorageOwner
 		}
+		if !servesHeldJob(read) {
+			return errFormatNewer
+		}
 		op.job = read
 	} else {
+		if !servesHeldJob(op.job) {
+			return errFormatNewer
+		}
 		op.clear = s.looks.clearance(op.job.batchID)
 		if err := op.clear.look(ctx); err != nil {
 			return err
@@ -584,8 +608,9 @@ func (s *Service) deleteObject(ctx context.Context, name string, generation int6
 	return s.store.Delete(ctx, name, generation)
 }
 
-// finishStoredRecord verifies an existing finished record before preserving it.
-// A different or invalid record is replaced only at the generation just read.
+// finishStoredRecord verifies an existing finished record, its envelope and
+// check 4, before preserving it. A different or invalid record is replaced
+// only at the generation just read, and only when it is of this job's schema.
 func (s *Service) finishStoredRecord(ctx context.Context, name string, data []byte) error {
 	_, err := s.putObject(ctx, name, data, PutCondition{Generation: 0})
 	if !errors.Is(err, ErrPrecondition) {
@@ -599,6 +624,15 @@ func (s *Service) finishStoredRecord(ctx context.Context, name string, data []by
 	if err != nil {
 		return err
 	}
+	// The finished name is the one name a job writes without having read and
+	// bound what is there. A record of another schema under it is passed
+	// over like every job of a schema this code does not write: it is not
+	// replaced and not repaired, whether or not it would pass its checks, and
+	// nothing of it is opened (docs/design/sealed-batches-first-launch.md,
+	// "The storage reader").
+	if envelope, ok := format3.ParseEnvelope(existing.Data); ok && envelope.Schema != op.job.schema {
+		return errFormatNewer
+	}
 	h, plain, verifyErr := s.openRecord(ctx, existing, "")
 	if verifyErr != nil {
 		var check *heldCheckError
@@ -609,7 +643,14 @@ func (s *Service) finishStoredRecord(ctx context.Context, name string, data []by
 	if envelope, ok := format3.ParseEnvelope(data); ok {
 		data = envelope.Record
 	}
-	if verifyErr == nil && h != nil && h.job.manifestHash == op.job.manifestHash && h.job.epoch == op.job.epoch {
+	// The record kept is one every reader can read, and reads as the job's:
+	// it passes check 4 as well as its envelope's, and it decodes, as every
+	// reader decodes it, to the record this write would store. Two records
+	// can be equal as JSON values and still decode differently (a member
+	// repeated in another case or with another type before its last copy),
+	// with check 4 passing or failing on either.
+	if verifyErr == nil && h != nil && h.job.manifestHash == op.job.manifestHash && h.job.epoch == op.job.epoch &&
+		validRecordFor(h, plain) && sameDecodedRecord(h, plain, data) {
 		var a, b any
 		if decodeExactJSON(plain, &a) == nil && decodeExactJSON(data, &b) == nil && reflect.DeepEqual(a, b) {
 			return op.check()
@@ -659,9 +700,59 @@ func (r *storageRuntime) searchMarkers(ctx context.Context) {
 func matchesManaged(j job, m format3.Manifest) bool {
 	return m.Kind == format3.KindManaged && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && j.ExpiresAt == m.DeadlineBound
 }
+
+// matchesManagedJob is check 4 for a managed record: j is the record that
+// data decoded to, and both are compared with the verified context.
+func matchesManagedJob(j job, data []byte, h *heldJob) bool {
+	return matchesManaged(j, h.manifest) && matchesSchema2Copies(data, h)
+}
 func matchesPool(j auctionJob, m format3.Manifest) bool {
 	terms := format3.PoolTerms{OrderID: j.OrderID, Grade: j.Grade, LimitBPS: int64(j.LimitBPS), LifetimeSeconds: int64(j.LifetimeSeconds), OnDeadline: j.OnDeadline, MinPrivacy: j.MinPrivacy, MaxPrice: j.MaxPrice, FinishWithin: j.FinishWithin, Instant: j.Instant}
 	return m.Kind == format3.KindPool && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && m.Pool != nil && *m.Pool == terms
+}
+
+// matchesPoolJob is check 4 for a Pool record, as matchesManagedJob is for a
+// managed one.
+func matchesPoolJob(j auctionJob, data []byte, h *heldJob) bool {
+	return matchesPool(j, h.manifest) && matchesSchema2Copies(data, h)
+}
+
+// recordSchema2Copies is how a record spells the two members that only a
+// record of schema 2 has. A decoded struct cannot tell a member that is left
+// out from one that is null or zero, and check 4 has to.
+type recordSchema2Copies struct {
+	Sealed   json.RawMessage `json:"sealed"`
+	EndBound json.RawMessage `json:"end_bound"`
+}
+
+// matchesSchema2Copies is check 4's comparison of a record's sealed and
+// end_bound with the verified context
+// (docs/design/sealed-batches-first-launch.md, "The storage reader"), made
+// on the record's own JSON. sealed is true or false and equals the
+// manifest's; left out it reads as false. end_bound is there under schema
+// 2, as the manifest's integer whatever its value, and is not there under
+// schema 1.
+func matchesSchema2Copies(data []byte, h *heldJob) bool {
+	// Decoding into a struct takes null for an object with no members; a
+	// record is an object.
+	if value := bytes.TrimLeft(data, " \t\r\n"); len(value) == 0 || value[0] != '{' {
+		return false
+	}
+	var copies recordSchema2Copies
+	if err := json.Unmarshal(data, &copies); err != nil {
+		return false
+	}
+	sealed := "false"
+	if copies.Sealed != nil {
+		sealed = string(copies.Sealed)
+	}
+	if sealed != strconv.FormatBool(h.sealed) {
+		return false
+	}
+	if h.schema != sealedfmt.RecordSchema {
+		return copies.EndBound == nil
+	}
+	return string(copies.EndBound) == strconv.FormatInt(h.endBound, 10)
 }
 
 // shadowRecordAgrees decodes a record of today's format of a shadow job and
@@ -678,11 +769,28 @@ func shadowRecordAgrees(data []byte, m format3.Manifest) bool {
 
 func validRecordFor(op *storageOperation, data []byte) bool {
 	if op.job.manifest.Kind == format3.KindPool {
+		if op.job.schema == sealedfmt.RecordSchema {
+			return false
+		}
 		j, err := decodeAuctionJob(data)
-		return err == nil && matchesPool(j, op.job.manifest)
+		return err == nil && matchesPoolJob(j, data, op.job)
 	}
 	j, err := decodeJob(data)
-	return err == nil && matchesManaged(j, op.job.manifest)
+	return err == nil && matchesManagedJob(j, data, op.job)
+}
+
+// sameDecodedRecord reports whether two records of the operation's job
+// decode, with the decoder of the job's kind that its readers use, to equal
+// records.
+func sameDecodedRecord(op *storageOperation, a, b []byte) bool {
+	if op.job.manifest.Kind == format3.KindPool {
+		x, errX := decodeAuctionJob(a)
+		y, errY := decodeAuctionJob(b)
+		return errX == nil && errY == nil && reflect.DeepEqual(x, y)
+	}
+	x, errX := decodeJob(a)
+	y, errY := decodeJob(b)
+	return errX == nil && errY == nil && reflect.DeepEqual(x, y)
 }
 
 func decodeExactJSON(data []byte, out *any) error {

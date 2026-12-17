@@ -84,6 +84,10 @@ const (
 	// ciphertext hold at least one byte and the 16-byte tag.
 	MinSealedCiphertextBytes = 17
 
+	// RecordSchema is the schema of a record envelope whose manifest is this
+	// package's ("v":2).
+	RecordSchema = 2
+
 	// maxTermBytes bounds each Pool term of the header, as the manifest
 	// bounds the texts of an order's terms.
 	maxTermBytes = 128

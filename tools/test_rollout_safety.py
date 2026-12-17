@@ -1101,7 +1101,20 @@ gcloud() {
         # arguments are the US East worker's in the Europe and US East wave,
         # with the region renamed.
         wave = step("Roll Europe and US East GCP MIGs in parallel")
-        east_args = wave[wave.index("            us-east4 \\\n"):].splitlines()
+        east = wave[wave.index("            us-east4 \\\n"):].splitlines()
+        # The wave's step goes on after its last worker's arguments: it ends
+        # with the check before the last wave, whose text and place
+        # tools/test_continuity_workflow.py holds. The last region's step has
+        # no such tail, so the comparison ends where the arguments end.
+        last_argument = '            "${US_EAST4_PREV_DRAIN_ORIGIN}"'
+        self.assertEqual(east.count(last_argument), 1)
+        east_args = east[: east.index(last_argument) + 1]
+        tail = [
+            line for line in east[len(east_args):] if not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(len(tail), 1)
+        self.assertIn(" bash tools/last-wave-continuity.sh check", tail[0])
+        self.assertNotIn("tools/last-wave-continuity.sh", "\n".join(west))
         renamed = [
             line.replace("us-east4", "us-west1")
             .replace("useast4", "uswest1")

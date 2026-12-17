@@ -83,6 +83,27 @@ type Manifest struct {
 	Pool *format3.PoolTerms
 }
 
+// Common returns the fields that step 2's manifest also carries, with a copy
+// of Pool that shares nothing with the receiver's.
+func (m Manifest) Common() format3.Manifest {
+	common := format3.Manifest{
+		BatchID:       m.BatchID,
+		Kind:          m.Kind,
+		Owner:         m.Owner,
+		Endpoint:      m.Endpoint,
+		Model:         m.Model,
+		Count:         m.Count,
+		CreatedAt:     m.CreatedAt,
+		DeadlineBound: m.DeadlineBound,
+		Epoch:         m.Epoch,
+	}
+	if m.Pool != nil {
+		terms := *m.Pool
+		common.Pool = &terms
+	}
+	return common
+}
+
 func (m Manifest) valid() bool {
 	if !format3.ValidBatchID(m.Kind, m.BatchID) || !format3.ValidOwner(m.Owner) ||
 		!validText(m.Endpoint, format3.MaxEndpointBytes) || !validText(m.Model, format3.MaxModelBytes) ||

@@ -100,13 +100,13 @@ func newHeldGivingUp(store ObjectStore, judge *heldJudge, releaser heldReleaser,
 	}
 }
 
-// markable reports whether an active job with this id in its name and these
+// markable reports whether a job with this id in its name and these
 // facts in its stored record can get a marker at all: the record is a
-// format 3 envelope of the schema this image knows, the id inside it is the
+// format 3 envelope of a schema this image knows, the id inside it is the
 // name's and is well formed, and the owner hash has a form. What is not an
-// envelope has no schema, and so not the one this image knows.
+// envelope has no schema, and so not one this image knows.
 func markable(batchID string, facts heldRecordFacts) bool {
-	if facts.schema != format3.RecordSchema || facts.id != batchID || !format3.ValidOwner(facts.owner) {
+	if !knownSchema(facts.schema) || facts.id != batchID || !format3.ValidOwner(facts.owner) {
 		return false
 	}
 	_, wellFormed := format3.KindOfBatchID(batchID)
