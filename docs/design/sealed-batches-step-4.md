@@ -1,5 +1,8 @@
 # Sealed batches, step 4: SDK batch clients and the command-line tool
 
+**Amended on 2026-12-17 by [the first launch](sealed-batches-first-launch.md).**
+Where the two disagree, that document is right until this text is corrected.
+
 Status: design, not built. It stands on step 3
 (`sealed-batches-step-3.md`), whose Appendix C fixes every byte a client
 produces and checks, and on `sealed-batches.md` for the sealing key and
