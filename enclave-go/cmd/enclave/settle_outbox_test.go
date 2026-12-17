@@ -272,10 +272,10 @@ func TestRetryExhaustionWithoutAnOutboxIsALogLineAsBefore(t *testing.T) {
 func TestEvictedJobIsParked(t *testing.T) {
 	gateway, _ := frozenRetryGateway(t, nil)
 	store := newOutboxTestStore()
-	// Capacity one and no worker: both jobs park on first failure; the second
-	// enqueue evicts the first without parking it again.
+	// Capacity one and no worker: the second enqueue evicts the first. The
+	// writer starts after that, so the first has no copy.
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 3}
-	writer := outboxTestWriter(t, store, nil)
+	writer := settleoutbox.NewWriter(store, nil, nil)
 	q.SetOutbox(writer)
 
 	first := outboxSettleJob(gateway)
@@ -285,19 +285,15 @@ func TestEvictedJobIsParked(t *testing.T) {
 	if !q.Enqueue(first) || !q.Enqueue(second) {
 		t.Fatal("Enqueue refused")
 	}
-	flushCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if err := writer.Flush(flushCtx); err != nil {
+	writer.Start(t.Context())
+	if err := writer.Flush(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	objects := store.parked(t, 2)
-	if objects[0].Reason != "first_failure" || objects[0].Attempts != 1 || !bytes.Contains(objects[0].Body, []byte(`"actual_output_tokens":1`)) {
-		t.Fatalf("first parked object = %+v body = %s", objects[0], objects[0].Body)
+	objects := store.parked(t, 1)
+	if objects[0].Reason != "evicted" || objects[0].Attempts != 1 || !bytes.Contains(objects[0].Body, []byte(`"actual_output_tokens":1`)) {
+		t.Fatalf("parked object = %+v body = %s", objects[0], objects[0].Body)
 	}
-	if objects[1].Reason != "first_failure" || objects[1].Attempts != 1 || !bytes.Contains(objects[1].Body, []byte(`"actual_output_tokens":2`)) {
-		t.Fatalf("second parked object = %+v body = %s", objects[1], objects[1].Body)
-	}
-	if objects[0].BootAuth != "" || store.puts() != 2 {
+	if objects[0].BootAuth != "" || store.puts() != 1 {
 		t.Fatalf("boot auth = %q puts = %d", objects[0].BootAuth, store.puts())
 	}
 	if len(q.jobs) != 1 {
@@ -324,7 +320,7 @@ func TestShutdownFlushParksWhatIsStillQueued(t *testing.T) {
 	// Never started: nothing drains the queue, as when the worker is stuck
 	// on a slow router at exit.
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 3}
-	writer := outboxTestWriter(t, store, nil)
+	writer := settleoutbox.NewWriter(store, nil, nil)
 	q.SetOutbox(writer)
 	for i := 1; i <= 3; i++ {
 		job := outboxSettleJob(gateway)
@@ -336,14 +332,13 @@ func TestShutdownFlushParksWhatIsStillQueued(t *testing.T) {
 	expired, cancel := context.WithCancel(t.Context())
 	cancel()
 	q.Flush(expired)
-	flushCtx, stopFlush := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stopFlush()
-	if err := writer.Flush(flushCtx); err != nil {
+	writer.Start(t.Context()) // only now, so none of the three has a copy
+	if err := writer.Flush(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	objects := store.parked(t, 3)
 	for i, object := range objects {
-		if object.Reason != "first_failure" || object.Attempts != 1 || !bytes.Contains(object.Body, []byte(`"actual_output_tokens":`+string(rune('0'+i+1)))) {
+		if object.Reason != "shutdown" || object.Attempts != 1 || !bytes.Contains(object.Body, []byte(`"actual_output_tokens":`+string(rune('0'+i+1)))) {
 			t.Fatalf("object %d = %+v body = %s", i, object, object.Body)
 		}
 	}

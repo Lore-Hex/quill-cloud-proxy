@@ -624,8 +624,9 @@ func main() {
 	// After the registration paths above have chosen this boot's key, so
 	// parked terminals carry a replay signature the control plane can tie
 	// to a registered boot (none when this boot registers nowhere), and
-	// before serving starts, so the first settle that fails is parked too.
-	// Off unless QUILL_SETTLE_OUTBOX_BUCKET is set.
+	// before serving starts, so no retry can be lost unparked. A Batch item
+	// that failed before this has no copy while it is retried. Off unless
+	// QUILL_SETTLE_OUTBOX_BUCKET is set.
 	var settleOutbox *settleoutbox.Writer
 	if trGateway.Enabled() {
 		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, trGateway.RegisteredBootSigner())

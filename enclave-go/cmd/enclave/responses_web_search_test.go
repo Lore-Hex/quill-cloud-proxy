@@ -484,7 +484,7 @@ func TestServeOneResponsesWebSearchEndToEnd(t *testing.T) {
 	requestBody := []byte(`{"model":"test/model","input":"What changed?","tools":[{"type":"web_search","search_context_size":"low"}],"tool_choice":"required","include":["web_search_call.action.sources"],"store":false}`)
 	if _, err := fmt.Fprintf(
 		client,
-		"POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		"POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer test-key\r\nIdempotency-Key: order-4711\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 		len(requestBody), requestBody,
 	); err != nil {
 		t.Fatal(err)
@@ -534,6 +534,41 @@ func TestServeOneResponsesWebSearchEndToEnd(t *testing.T) {
 	if v := recorder.settle[1]["additional_cost_microdollars"]; v != nil && v != float64(0) {
 		t.Fatalf("search billed again on final model settlement: %v", v)
 	}
+	requireCallersKeyOnlyInAuthorize(t, recorder.authorize, recorder.settle)
+}
+
+// requireCallersKeyOnlyInAuthorize checks the two calls of a web search whose
+// caller sent the idempotency key order-4711. The router needs it to find a
+// repeat of the request; a settle's request id goes into logs and the settle
+// outbox's bucket, and carries its digest instead.
+func requireCallersKeyOnlyInAuthorize(t *testing.T, authorize, settle []map[string]any) {
+	t.Helper()
+	for i, stage := range []string{":web-search:planner", ":web-search:final"} {
+		if got := authorize[i]["idempotency_key"]; got != "order-4711"+stage {
+			t.Errorf("authorize %d: idempotency_key = %v", i, got)
+		}
+		if got := settle[i]["request_id"]; got != "173d0ddbff034193face7ce60d3f58b416940a4c29306f9af512e4e8f2bf61e3"+stage {
+			t.Errorf("settle %d: request_id = %v", i, got)
+		}
+		if strings.Contains(fmt.Sprint(settle[i]), "order-4711") {
+			t.Errorf("settle %d carries the caller's key: %v", i, settle[i])
+		}
+	}
+}
+
+func TestOpaqueRequestID(t *testing.T) {
+	const digest = "173d0ddbff034193face7ce60d3f58b416940a4c29306f9af512e4e8f2bf61e3" // of order-4711
+	for _, tc := range []struct{ callerKey, key, want string }{
+		{"order-4711", "order-4711:web-search:final:rescue", digest + ":web-search:final:rescue"},
+		{" order-4711 ", "order-4711", digest},
+		{"order-4711", "chatcmpl-1:final", "chatcmpl-1:final"},
+		{"", "chatcmpl-1:final", "chatcmpl-1:final"},
+		{"  ", "chatcmpl-1", "chatcmpl-1"},
+	} {
+		if got := opaqueRequestID(tc.callerKey, tc.key); got != tc.want {
+			t.Errorf("opaqueRequestID(%q, %q) = %q, want %q", tc.callerKey, tc.key, got, tc.want)
+		}
+	}
 }
 
 func TestServeOneChatWebSearchEndToEnd(t *testing.T) {
@@ -575,7 +610,7 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 	}`, tool, stream))
 	if _, err := fmt.Fprintf(
 		client,
-		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-key\r\nIdempotency-Key: order-4711\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 		len(requestBody), requestBody,
 	); err != nil {
 		t.Fatal(err)
@@ -644,6 +679,9 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 		plannerSettle["additional_cost_microdollars"] != float64(7_385) {
 		t.Fatalf("planner settle = %#v", plannerSettle)
 	}
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	requireCallersKeyOnlyInAuthorize(t, recorder.authorize, recorder.settle)
 }
 
 func TestChatWebSearchStreamingCompletesWithCitationsAndUsage(t *testing.T) {

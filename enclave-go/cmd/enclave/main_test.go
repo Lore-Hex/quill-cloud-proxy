@@ -9643,7 +9643,7 @@ func TestEverySettlementRetryEnqueueSiteCarriesRequestLogIDAndClientContext(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	sites := 0
+	sites, inflightSites := 0, 0
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -9678,16 +9678,18 @@ func TestEverySettlementRetryEnqueueSiteCarriesRequestLogIDAndClientContext(t *t
 			// cause must name the failing error variable; a literal nil would
 			// compile and silently send every abandoned settle's retry at once.
 			// In-flight settles tracked before Client.Settle have no error yet.
-			if !inflight {
+			if inflight {
+				inflightSites++
+			} else {
+				sites++
 				if match := retryCauseField.FindStringSubmatch(literal); match == nil || match[1] == "nil" {
 					t.Errorf("%s: settlementRetryJob literal at byte %d does not pass its error as cause", name, start)
 				}
 			}
-			sites++
 			offset = start + end
 		}
 	}
-	if sites < 5 {
-		t.Fatalf("found %d settlementRetryJob enqueue sites, want at least 5", sites)
+	if sites < 5 || inflightSites != 2 {
+		t.Fatalf("found %d settlementRetryJob enqueue sites and %d in flight, want at least 5, and 2", sites, inflightSites)
 	}
 }

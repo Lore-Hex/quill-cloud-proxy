@@ -72,9 +72,8 @@ type settlementRetryJob struct {
 	frozenErr error
 	frozenSet bool
 	// parked is this job's copy with the outbox writer, nil when it has none.
-	// process settles it when a retry gets an answer; park keeps it when the
-	// queue lets go of the job.
-	parked *settleoutbox.Parked
+	// process drops it when a retry gets an answer.
+	parked *settleoutbox.Copy
 }
 
 type settlementRetryQueue struct {
@@ -97,11 +96,11 @@ type settlementRetryQueue struct {
 	release   chan struct{}
 	released  bool
 	// outbox, when set, gets a copy of each job's frozen terminal at its first
-	// failure, before its first retry, and keeps the copy of each one this
-	// queue lets go of: retries exhausted, a drop when the queue is full or
-	// disabled, and jobs and settles still under way when the shutdown flush
-	// ends. The copies of jobs still being retried number at most twice the
-	// queue's size (queued, and held until due) and the one being sent, and
+	// failure, before its first retry, and the terminal of each job this queue
+	// lets go of with no copy in the bucket yet: retries exhausted, a drop when
+	// the queue is full or disabled, and jobs and settles still under way when
+	// the shutdown flush ends. The copies not yet written number at most twice
+	// the queue's size (queued, and held until due) and the one being sent, and
 	// those of callers now inside Enqueue.
 	// nil until SetOutbox; nil means the loss stays a log line, as before.
 	outbox atomic.Pointer[settleoutbox.Writer]
@@ -112,7 +111,8 @@ type settlementRetryQueue struct {
 }
 
 // SetOutbox attaches the durable settle outbox. Call it before serving
-// starts; nothing is enqueued before then.
+// starts, with a writer that has been started. A job enqueued before then has
+// no copy while it is retried, and is parked like any other when it is let go.
 func (q *settlementRetryQueue) SetOutbox(outbox *settleoutbox.Writer) {
 	if q == nil {
 		return
@@ -120,22 +120,21 @@ func (q *settlementRetryQueue) SetOutbox(outbox *settleoutbox.Writer) {
 	q.outbox.Store(outbox)
 }
 
-// park gives the outbox a copy of job, and returns the job with it. Any reason
-// but the first failure means that this queue is letting go of the job: the
-// writer then keeps the copy it has, and gets a new one if it has none any
-// more. It never blocks: the outbox queues the write. A job with nothing to
-// send (a refund without an authorization) or whose terminal could not be
-// frozen is not parked.
-func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) settlementRetryJob {
+// park hands a job the queue is giving up on to the outbox, unless its copy is
+// in the bucket already. A copy still on its way is dropped, so that the job
+// gets a write of its own from here. It never blocks: the outbox queues the
+// write. A job with nothing to send (a refund without an authorization) or
+// whose terminal could not be frozen is not parked.
+func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) {
 	if q == nil {
-		return job
+		return
 	}
 	outbox := q.outbox.Load()
 	if outbox == nil {
-		return job
+		return
 	}
-	if reason != settleoutbox.ReasonFirstFailure && job.parked.Keep() {
-		return job
+	if job.parked.Drop() {
+		return
 	}
 	job = compactSettlementRetryJob(job)
 	if job.attempt <= 0 {
@@ -146,19 +145,18 @@ func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) settl
 		fmt.Fprintf(os.Stderr,
 			"enclave.settle_outbox_skip request_log_id=%q auth_id=%q reason=%q cause=%q\n",
 			job.requestLogID, authorizationID(job.authorization), reason, errorClass(job.frozenErr))
-		return job
+		return
 	case job.frozen == nil:
-		return job
+		return
 	}
 	kind := job.kind
 	if kind == "" {
 		kind = settleoutbox.KindSettle
 	}
-	job.parked = outbox.Offer(settleoutbox.Entry{Terminal: *job.frozen, Reason: reason, Attempts: job.attempt})
+	accepted := outbox.Offer(settleoutbox.Entry{Terminal: *job.frozen, Reason: reason, Attempts: job.attempt})
 	fmt.Fprintf(os.Stderr,
 		"enclave.settle_outbox_parked request_log_id=%q request_id=%q auth_id=%q kind=%q reason=%q attempts=%d accepted=%t\n",
-		job.requestLogID, job.usage.RequestID, authorizationID(job.authorization), kind, reason, job.attempt, job.parked != nil)
-	return job
+		job.requestLogID, job.usage.RequestID, authorizationID(job.authorization), kind, reason, job.attempt, accepted)
 }
 
 // trackInflight calls fn, a request-path settle of job, and has Flush park job
@@ -317,7 +315,9 @@ func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 	job = compactSettlementRetryJob(job)
 	if job.enqueuedAt.IsZero() {
 		job.enqueuedAt = time.Now()
-		job = q.park(job, settleoutbox.ReasonFirstFailure)
+		if outbox := q.outbox.Load(); outbox != nil && job.frozen != nil {
+			job.parked = outbox.Copy(*job.frozen, job.attempt)
+		}
 	}
 	if q.deferUntilDue(job) {
 		return true
@@ -504,7 +504,7 @@ func (q *settlementRetryQueue) process(ctx context.Context, job settlementRetryJ
 		result, err = job.trGateway.PostFrozenTerminal(ctx, *job.frozen)
 	}
 	if err == nil {
-		job.parked.Settled()
+		job.parked.Drop()
 		if job.kind != "refund" && job.reportedCost != nil && result.HasCost() && *job.reportedCost != result.CostMicrodollars {
 			logUsageCostMismatch(job.authorization, job.usage, *job.reportedCost, result.CostMicrodollars)
 		}
@@ -555,6 +555,9 @@ func (q *settlementRetryQueue) process(ctx context.Context, job settlementRetryJ
 // usage while dropping prompt-adjacent data and provider secrets. A control-
 // plane outage may fill this queue, so a count bound alone is not sufficient.
 func compactSettlementRetryJob(job settlementRetryJob) settlementRetryJob {
+	if job.frozenSet {
+		return job // compacted already
+	}
 	if job.reportedCost != nil {
 		cost := *job.reportedCost
 		job.reportedCost = &cost
@@ -584,10 +587,8 @@ func compactSettlementRetryJob(job settlementRetryJob) settlementRetryJob {
 	job.usage.AppCategories = nil
 	job.refundMetadata = nil
 	job.cause = nil
-	if !job.frozenSet {
-		job.frozen, job.frozenErr = freezeSettlementRetry(job)
-		job.frozenSet = true
-	}
+	job.frozen, job.frozenErr = freezeSettlementRetry(job)
+	job.frozenSet = true
 	return job
 }
 

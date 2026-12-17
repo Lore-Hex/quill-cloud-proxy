@@ -423,7 +423,7 @@ func preparePolyphemus(ctx context.Context, req *types.OpenAIChatRequest, gatewa
 	}
 	usage := trustedrouter.Usage{
 		InputTokens: selectorInputTokens, UsageEstimated: true,
-		RequestID: rootID, SelectedModel: polyphemusModel, SelectedEndpoint: auth.EndpointID,
+		RequestID: opaqueRequestID(req.IdempotencyKey, rootID), SelectedModel: polyphemusModel, SelectedEndpoint: auth.EndpointID,
 		RouteType: polyphemusSelectRoute, FinishReason: "stop", ElapsedSeconds: time.Since(started).Seconds(),
 		User: req.User, SessionID: req.SessionID, Trace: req.Trace, Metadata: req.Metadata,
 	}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1293,6 +1294,19 @@ func newRequestID() string {
 	var buf [16]byte
 	_, _ = rand.Read(buf[:])
 	return "chatcmpl-" + hex.EncodeToString(buf[:])
+}
+
+// opaqueRequestID is the request id of the settle authorized under key. A
+// request id goes into logs and the settle outbox's bucket, so where key starts
+// with the caller's own idempotency key, a digest takes that key's place.
+func opaqueRequestID(callerKey, key string) string {
+	callerKey = strings.TrimSpace(callerKey)
+	rest, found := strings.CutPrefix(key, callerKey)
+	if callerKey == "" || !found {
+		return key
+	}
+	digest := sha256.Sum256([]byte(callerKey))
+	return hex.EncodeToString(digest[:]) + rest
 }
 
 func newMessageID() string {

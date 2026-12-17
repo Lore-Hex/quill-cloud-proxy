@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type timedOutboxStore struct {
 	now       func() time.Time
 	beforePut func(name string, call int)
 	failPut   func(name string, call int) error
+	// stallPut has a Put wait until its context ends.
+	stallPut func(name string, call int) bool
 }
 
 func newTimedOutboxStore(now func() time.Time) *timedOutboxStore {
@@ -51,7 +54,7 @@ func newTimedOutboxStore(now func() time.Time) *timedOutboxStore {
 	}
 }
 
-func (s *timedOutboxStore) Put(_ context.Context, name string, data []byte, condition batch.PutCondition) (batch.StoredObject, error) {
+func (s *timedOutboxStore) Put(ctx context.Context, name string, data []byte, condition batch.PutCondition) (batch.StoredObject, error) {
 	s.mu.Lock()
 	s.putCalls++
 	s.puts[name]++
@@ -61,6 +64,12 @@ func (s *timedOutboxStore) Put(_ context.Context, name string, data []byte, cond
 	s.mu.Unlock()
 	if before != nil {
 		before(name, call)
+	}
+	if s.stallPut != nil && s.stallPut(name, call) {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return batch.StoredObject{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -614,552 +623,213 @@ func TestLostFirstFailureWriteReparksOnTerminalStep(t *testing.T) {
 	})
 }
 
-func TestFullWriterQueueReparksOnGiveUp(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		store := newTimedOutboxStore(time.Now)
-		putEntered := make(chan struct{})
-		releasePut := make(chan struct{})
-		var releasePutOnce sync.Once
-		unblockPut := func() { releasePutOnce.Do(func() { close(releasePut) }) }
-		defer unblockPut()
-		blockerPrefix := settleoutbox.ObjectPrefix + "settle/auth_blocker/"
-		store.beforePut = func(name string, _ int) {
-			if strings.HasPrefix(name, blockerPrefix) {
-				close(putEntered)
-				<-releasePut
-			}
-		}
-		var dropLogs atomic.Int32
-		writer := settleoutbox.NewWriter(store, nil, func(format string, _ ...any) {
-			if strings.HasPrefix(format, "settle_outbox.drop ") {
-				dropLogs.Add(1)
-			}
-		})
-		writer.Start(ctx)
-
-		blocker := settleoutbox.Entry{
-			Terminal: trustedrouter.FrozenTerminal{
-				Path:    "/internal/gateway/settle",
-				Body:    []byte(`{"authorization_id":"auth_blocker"}`),
-				BaseURL: "https://trustedrouter.com",
-			},
-			Reason:   "retry_exhausted",
-			Attempts: 1,
-		}
-		if writer.Offer(blocker) == nil {
-			t.Fatal("blocker refused")
-		}
-		<-putEntered
-
-		// First-failure entries do not count against the 4,096 kept-entry limit;
-		// given-up entries (retry_exhausted, shutdown, etc.) do.
-		filler := settleoutbox.Entry{
-			Terminal: trustedrouter.FrozenTerminal{
-				Path:    "/internal/gateway/settle",
-				Body:    []byte(`{"authorization_id":"auth_filler"}`),
-				BaseURL: "https://trustedrouter.com",
-			},
-			Reason:   "retry_exhausted",
-			Attempts: 1,
-		}
-		var fillers []*settleoutbox.Parked
-		for {
-			p := writer.Offer(filler)
-			if p == nil {
-				break
-			}
-			fillers = append(fillers, p)
-			if len(fillers) > 5000 {
-				t.Fatal("writer kept queue did not fill")
-			}
-		}
-		if len(fillers) != 4096 || writer.Pending() != 4097 || dropLogs.Load() != 1 {
-			t.Fatalf("filled=%d pending=%d dropLogs=%d, want 4096/4097/1", len(fillers), writer.Pending(), dropLogs.Load())
-		}
-
-		gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-			return jsonResponse(r, http.StatusBadRequest, `{"error":{"message":"bad"}}`), nil
-		})
-		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1}
-		q.SetOutbox(writer)
-		q.Start(ctx)
-
-		// While the kept line is full, a first-failure offer is accepted into
-		// the uncounted retrying line. When its retry exhausts while kept is
-		// still full, Keep drops and removes it once (not twice).
-		if !q.Enqueue(inMemorySettleJob(gateway, "auth_dropped_on_keep")) {
-			t.Fatal("Enqueue refused")
-		}
-		if err := q.WaitForIdle(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if writer.Pending() != 4097 || dropLogs.Load() != 2 {
-			t.Fatalf("after dropped Keep: pending=%d dropLogs=%d, want 4097/2", writer.Pending(), dropLogs.Load())
-		}
-
-		// A settle parked by Flush at shutdown counts against the 4,096 kept limit.
-		inflightEntered := make(chan struct{})
-		releaseInflight := make(chan struct{})
-		var releaseInflightOnce sync.Once
-		unblockInflight := func() { releaseInflightOnce.Do(func() { close(releaseInflight) }) }
-		defer unblockInflight()
-		inflightGateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-			close(inflightEntered)
-			<-releaseInflight
-			return jsonResponse(r, http.StatusOK, `{"data":{"settled":true}}`), nil
-		})
-		inflightDone := make(chan struct{})
-		go func() {
-			defer close(inflightDone)
-			_, _ = q.trackInflight(inMemorySettleJob(inflightGateway, "auth_inflight_full"), func() (*trustedrouter.SettleResult, error) {
-				return inflightGateway.Settle(ctx, inMemorySettleJob(inflightGateway, "auth_inflight_full").authorization, frozenRetryPrivateUsage())
-			})
-		}()
-		<-inflightEntered
-		q.Flush(ctx)
-		if writer.Pending() != 4097 || dropLogs.Load() != 3 {
-			t.Fatalf("after inflight shutdown drop: pending=%d dropLogs=%d, want 4097/3", writer.Pending(), dropLogs.Load())
-		}
-		unblockInflight()
-		<-inflightDone
-
-		// Another first-failure entry enters the retrying line beside the 4,096 kept ones.
-		idleQ := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
-		idleQ.SetOutbox(writer)
-		if !idleQ.Enqueue(inMemorySettleJob(gateway, "auth_retrying_beside_full")) {
-			t.Fatal("idleQ Enqueue refused")
-		}
-		if writer.Pending() != 4098 {
-			t.Fatalf("pending with retrying beside full kept = %d, want 4098", writer.Pending())
-		}
-
-		// Clear the 4,096 fillers and verify a job with no Parked handle
-		// (as after a refused first-failure offer) is offered and written ahead
-		// of the retrying entry.
-		for _, p := range fillers {
-			p.Settled()
-		}
-		if writer.Pending() != 2 {
-			t.Fatalf("pending after settling fillers = %d, want 2", writer.Pending())
-		}
-		unparked := inMemorySettleJob(gateway, "auth_after_refusal")
-		unparked.attempt = 2
-		idleQ.park(unparked, "retry_exhausted")
-
-		unblockPut()
-		if err := writer.Flush(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if store.totalPuts() != 3 {
-			t.Fatalf("total puts = %d, want 3", store.totalPuts())
-		}
-		order := store.order()
-		if !strings.HasPrefix(order[0], blockerPrefix) ||
-			!strings.HasPrefix(order[1], settleoutbox.ObjectPrefix+"settle/auth_after_refusal/") ||
-			!strings.HasPrefix(order[2], settleoutbox.ObjectPrefix+"settle/auth_retrying_beside_full/") {
-			t.Fatalf("put order = %v", order)
-		}
-		decoded := store.decodeAll(t, settleoutbox.ObjectPrefix)
-		if obj := decoded[order[1]]; obj.Reason != "retry_exhausted" || obj.Attempts != 2 {
-			t.Fatalf("after refusal object = %+v, want retry_exhausted attempt 2", obj)
-		}
-		if obj := decoded[order[2]]; obj.Reason != "first_failure" || obj.Attempts != 1 {
-			t.Fatalf("retrying object = %+v, want first_failure attempt 1", obj)
-		}
-	})
+func authOfObject(name string) string {
+	return strings.Split(strings.TrimPrefix(name, settleoutbox.ObjectPrefix), "/")[1]
 }
 
-func TestKeepAndWriteFailureOrdering(t *testing.T) {
-	for _, trigger := range []string{"retry_exhausted", "evicted", "queue_full"} {
-		for _, order := range []string{"while_second_put_pending", "write_fails_first"} {
-			t.Run(trigger+"/"+order, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					ctx, cancel := context.WithCancel(t.Context())
-					defer cancel()
-					targetID := "auth_ord_" + trigger + "_" + order
-					targetPrefix := settleoutbox.ObjectPrefix + "settle/" + targetID + "/"
-
-					store := newTimedOutboxStore(time.Now)
-					put2Entered := make(chan struct{})
-					releasePut2 := make(chan struct{})
-					var releasePut2Once sync.Once
-					unblockPut2 := func() { releasePut2Once.Do(func() { close(releasePut2) }) }
-					defer unblockPut2()
-
-					if order == "while_second_put_pending" {
-						store.beforePut = func(name string, call int) {
-							if strings.HasPrefix(name, targetPrefix) && call == 2 {
-								close(put2Entered)
-								<-releasePut2
-							}
-						}
-						store.failPut = func(name string, call int) error {
-							if strings.HasPrefix(name, targetPrefix) && call < 6 {
-								return errors.New("gcs put status 503")
-							}
-							return nil
-						}
-					} else {
-						store.failPut = func(name string, call int) error {
-							if strings.HasPrefix(name, targetPrefix) && call <= 3 {
-								return errors.New("gcs put status 503")
-							}
-							return nil
-						}
+// A bucket write that stalls for one job never costs another job its charge, nor
+// its own job a fresh write at shutdown. "paid" has been answered, "at_router"
+// is waiting for the router's answer, and "queued" waits behind it, unpaid, when
+// the gateway stops with the time it gives each flush (run in main.go).
+func TestAStalledCopyLosesNoCharge(t *testing.T) {
+	for _, tc := range []struct {
+		stalled    string
+		wantReason string
+		wantPuts   map[string]int
+		// wantFlush is how long the two flushes take.
+		wantFlush time.Duration
+		wantLeft  int
+	}{
+		{"paid", "first_failure", map[string]int{"paid": 1, "at_router": 1, "queued": 1}, 3 * time.Second, 0},
+		{"at_router", "shutdown", map[string]int{"paid": 1, "at_router": 1, "queued": 1}, 8 * time.Second, 1},
+		{"queued", "shutdown", map[string]int{"paid": 1, "at_router": 1, "queued": 2}, 3 * time.Second, 0},
+	} {
+		t.Run(tc.stalled, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				store := newTimedOutboxStore(time.Now)
+				store.stallPut = func(name string, call int) bool { return authOfObject(name) == tc.stalled && call == 1 }
+				writer := settleoutbox.NewWriter(store, nil, nil)
+				writer.Start(ctx)
+				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
 					}
-
-					var lostLogs atomic.Int32
-					writer := settleoutbox.NewWriter(store, nil, func(format string, _ ...any) {
-						if strings.HasPrefix(format, "settle_outbox.lost") {
-							lostLogs.Add(1)
-						}
-					})
-					writer.Start(ctx)
-
-					routerEntered := make(chan struct{})
-					releaseRouter := make(chan struct{})
-					var releaseRouterOnce sync.Once
-					unblockRouter := func() { releaseRouterOnce.Do(func() { close(releaseRouter) }) }
-					defer unblockRouter()
-					var blockRouterOnce sync.Once
-					gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-						if trigger == "queue_full" {
-							blockRouterOnce.Do(func() {
-								close(routerEntered)
-								<-releaseRouter
-							})
-						}
-						return jsonResponse(r, http.StatusBadRequest, `{"error":{"message":"fail"}}`), nil
-					})
-
-					var q *settlementRetryQueue
-					switch trigger {
-					case "retry_exhausted":
-						q = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2, baseDelay: time.Second, maxDelay: time.Second}
-					case "evicted":
-						q = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 3}
-					case "queue_full":
-						// Unbuffered channel: the first Enqueue hands off to the idle
-						// worker; while the worker is inside process, the retry's
-						// Enqueue sees no receiver and takes the queue_full path.
-						q = &settlementRetryQueue{jobs: make(chan settlementRetryJob), maxAttempts: 2}
-						q.SetOutbox(writer)
-						q.Start(ctx)
-						synctest.Wait()
+					if bytes.Contains(body, []byte(`"authorization_id":"at_router"`)) {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
 					}
-					q.SetOutbox(writer)
-
-					if !q.Enqueue(inMemorySettleJob(gateway, targetID)) {
-						t.Fatal("initial Enqueue refused")
-					}
-					if trigger == "queue_full" {
-						<-routerEntered
-					}
-
-					if order == "while_second_put_pending" {
-						<-put2Entered
-						if got := store.putsForPrefix(targetPrefix); got != 2 {
-							t.Fatalf("puts when second try blocked = %d, want 2", got)
-						}
-					} else {
-						if err := writer.Flush(ctx); err != nil {
-							t.Fatal(err)
-						}
-						if got := store.putsForPrefix(targetPrefix); got != 3 || lostLogs.Load() != 1 || len(store.names(targetPrefix)) != 0 {
-							t.Fatalf("after first write gave up: puts=%d lost=%d objects=%d, want 3/1/0", got, lostLogs.Load(), len(store.names(targetPrefix)))
-						}
-					}
-
-					wantReason := trigger
-					wantAttempts := 1
-					wantTotalPuts := 4
-					wantTargetPuts := 4
-					wantLost := int32(1)
-					if order == "while_second_put_pending" {
-						wantReason = "first_failure"
-						wantAttempts = 1
-						wantTotalPuts = 6
-						wantTargetPuts = 6
-						wantLost = 0
-					}
-
-					switch trigger {
-					case "retry_exhausted":
-						q.Start(ctx)
-						if err := q.WaitForIdle(ctx); err != nil {
-							t.Fatal(err)
-						}
-						if order == "write_fails_first" {
-							wantAttempts = 2
-						}
-					case "evicted":
-						if !q.Enqueue(inMemorySettleJob(gateway, "auth_evictor_"+order)) {
-							t.Fatal("evictor Enqueue refused")
-						}
-						wantTotalPuts++
-					case "queue_full":
-						unblockRouter()
-						if err := q.WaitForIdle(ctx); err != nil {
-							t.Fatal(err)
-						}
-						if order == "write_fails_first" {
-							wantAttempts = 2
-						}
-					}
-
-					if order == "while_second_put_pending" {
-						if got := store.putsForPrefix(targetPrefix); got != 2 {
-							t.Fatalf("puts before releasing second try = %d, want 2", got)
-						}
-						unblockPut2()
-					}
-					if err := writer.Flush(ctx); err != nil {
-						t.Fatal(err)
-					}
-					if got := store.putsForPrefix(targetPrefix); got != wantTargetPuts {
-						t.Fatalf("target puts = %d, want %d", got, wantTargetPuts)
-					}
-					if got := store.totalPuts(); got != wantTotalPuts {
-						t.Fatalf("total puts = %d, want %d", got, wantTotalPuts)
-					}
-					if got := lostLogs.Load(); got != wantLost {
-						t.Fatalf("lost logs = %d, want %d", got, wantLost)
-					}
-					objects := store.decodeAll(t, targetPrefix)
-					if len(objects) != 1 {
-						t.Fatalf("target objects = %d, want 1", len(objects))
-					}
-					for _, obj := range objects {
-						if obj.Reason != wantReason || obj.Attempts != wantAttempts {
-							t.Fatalf("target object = %+v, want reason=%q attempts=%d", obj, wantReason, wantAttempts)
-						}
-					}
+					return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
 				})
+				q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
+				q.SetOutbox(writer)
+				for _, id := range []string{"paid", "at_router", "queued"} {
+					if !q.Enqueue(inMemorySettleJob(gateway, id)) {
+						t.Fatalf("Enqueue %s refused", id)
+					}
+					synctest.Wait()
+					q.Start(ctx) // after the first copy is on its way
+					synctest.Wait()
+				}
+				time.Sleep(12 * time.Second)
+
+				began := time.Now()
+				flush, stopFlush := context.WithTimeout(ctx, 3*time.Second)
+				defer stopFlush()
+				q.Flush(flush)
+				outboxFlush, stopOutboxFlush := context.WithTimeout(ctx, 5*time.Second)
+				defer stopOutboxFlush()
+				if err := writer.Flush(outboxFlush); (err != nil) != (tc.wantLeft > 0) {
+					t.Fatalf("outbox flush = %v, want %d left", err, tc.wantLeft)
+				}
+				if took := time.Since(began); took != tc.wantFlush || writer.Pending() != tc.wantLeft {
+					t.Errorf("flushes took %s and left %d, want %s and %d", took, writer.Pending(), tc.wantFlush, tc.wantLeft)
+				}
+				var saved bool
+				for _, object := range store.decodeAll(t, settleoutbox.ObjectPrefix) {
+					if object.AuthorizationID == "queued" {
+						saved = object.Reason == tc.wantReason && object.Attempts == 1
+					}
+				}
+				if !saved {
+					t.Errorf("the queued job's charge is not in the bucket with reason %s: %+v", tc.wantReason, store.decodeAll(t, settleoutbox.ObjectPrefix))
+				}
+				for id, want := range tc.wantPuts {
+					if got := store.putsForPrefix(settleoutbox.ObjectPrefix + "settle/" + id + "/"); got != want {
+						t.Errorf("puts of %s = %d, want %d", id, got, want)
+					}
+				}
 			})
-		}
+		})
 	}
 }
 
-func TestSettledCopiesRemovedBeforeUnpaidShutdown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		store := newTimedOutboxStore(time.Now)
-		blockerEntered := make(chan struct{})
-		releaseBlocker := make(chan struct{})
-		var releaseOnce sync.Once
-		unblock := func() { releaseOnce.Do(func() { close(releaseBlocker) }) }
-		defer unblock()
-		blockerPrefix := settleoutbox.ObjectPrefix + "settle/auth_blocker/"
-		store.beforePut = func(name string, _ int) {
-			if strings.HasPrefix(name, blockerPrefix) {
-				close(blockerEntered)
-				<-releaseBlocker
-			}
-		}
-		writer := settleoutbox.NewWriter(store, nil, nil)
-		writer.Start(ctx)
-
-		gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-			return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
-		})
-		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 64), maxAttempts: 2}
-		q.SetOutbox(writer)
-
-		blocker := inMemorySettleJob(gateway, "auth_blocker")
-		if writer.Offer(settleoutbox.Entry{Terminal: *compactSettlementRetryJob(blocker).frozen, Reason: "first_failure", Attempts: 1}) == nil {
-			t.Fatal("blocker refused")
-		}
-		<-blockerEntered
-
-		for i := range 50 {
-			if !q.Enqueue(inMemorySettleJob(gateway, fmt.Sprintf("auth_paid_%02d", i))) {
-				t.Fatalf("Enqueue paid %d refused", i)
-			}
-		}
-		if writer.Pending() != 51 {
-			t.Fatalf("pending before retries = %d, want 51", writer.Pending())
-		}
-
-		qCtx, cancelQ := context.WithCancel(ctx)
-		q.Start(qCtx)
-		if err := q.WaitForIdle(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if writer.Pending() != 1 {
-			t.Fatalf("pending after 50 settled retries = %d, want 1", writer.Pending())
-		}
-		cancelQ()
-		synctest.Wait()
-
-		if !q.Enqueue(inMemorySettleJob(gateway, "auth_unpaid")) {
-			t.Fatal("Enqueue unpaid refused")
-		}
-		expired, stopExpired := context.WithCancel(ctx)
-		stopExpired()
-		q.Flush(expired)
-
-		unblock()
-		if err := writer.Flush(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if store.totalPuts() != 2 {
-			t.Fatalf("total puts = %d, want 2", store.totalPuts())
-		}
-		order := store.order()
-		if len(order) != 2 ||
-			!strings.HasPrefix(order[0], blockerPrefix) ||
-			!strings.HasPrefix(order[1], settleoutbox.ObjectPrefix+"settle/auth_unpaid/") {
-			t.Fatalf("put order = %v, want blocker then auth_unpaid", order)
-		}
-	})
-}
-
-func TestKeptJobMovesAheadOfStillRetryingJobs(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		store := newTimedOutboxStore(time.Now)
-		blockerEntered := make(chan struct{})
-		releaseBlocker := make(chan struct{})
-		var releaseOnce sync.Once
-		unblock := func() { releaseOnce.Do(func() { close(releaseBlocker) }) }
-		defer unblock()
-		blockerPrefix := settleoutbox.ObjectPrefix + "settle/auth_blocker/"
-		store.beforePut = func(name string, _ int) {
-			if strings.HasPrefix(name, blockerPrefix) {
-				close(blockerEntered)
-				<-releaseBlocker
-			}
-		}
-		writer := settleoutbox.NewWriter(store, nil, nil)
-		writer.Start(ctx)
-		gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-			return jsonResponse(r, http.StatusOK, `{"data":{"settled":true}}`), nil
-		})
-
-		blocker := compactSettlementRetryJob(inMemorySettleJob(gateway, "auth_blocker"))
-		writer.Offer(settleoutbox.Entry{Terminal: *blocker.frozen, Reason: "first_failure", Attempts: 1})
-		<-blockerEntered
-
-		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
-		q.SetOutbox(writer)
-		q.Enqueue(inMemorySettleJob(gateway, "auth_retry_1"))
-		q.Enqueue(inMemorySettleJob(gateway, "auth_retry_2"))
-
-		evictQ := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 2}
-		evictQ.SetOutbox(writer)
-		evictQ.Enqueue(inMemorySettleJob(gateway, "auth_kept_evicted"))
-		evictQ.Enqueue(inMemorySettleJob(gateway, "auth_retry_3"))
-
-		unblock()
-		if err := writer.Flush(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if store.totalPuts() != 5 {
-			t.Fatalf("total puts = %d, want 5", store.totalPuts())
-		}
-		want := []string{
-			blockerPrefix,
-			settleoutbox.ObjectPrefix + "settle/auth_kept_evicted/",
-			settleoutbox.ObjectPrefix + "settle/auth_retry_1/",
-			settleoutbox.ObjectPrefix + "settle/auth_retry_2/",
-			settleoutbox.ObjectPrefix + "settle/auth_retry_3/",
-		}
-		order := store.order()
-		for i, prefix := range want {
-			if !strings.HasPrefix(order[i], prefix) {
-				t.Fatalf("put order[%d] = %s, want prefix %s (all: %v)", i, order[i], prefix, order)
-			}
-		}
-	})
-}
-
-func TestSettledCalledOnAllRetryAnswers(t *testing.T) {
+// Each way the queue lets go of a job whose copy is still being written drops
+// that copy and gives the job a write of its own.
+func TestLettingGoOfAJobStartsAFreshWrite(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		kind     string
-		response string
-		empty    bool
-	}{
-		{
-			name:     "success",
-			response: `{"data":{"settled":true,"cost_microdollars":10}}`,
-		},
-		{
-			name:     "settle_lost_disposition",
-			response: `{"data":{"disposition":"reaped_snapshot"}}`,
-		},
-		{
-			name:     "refund_lost_disposition",
-			kind:     "refund",
-			response: `{"data":{"disposition":"reaped_snapshot"}}`,
-		},
-		{
-			name:  "nothing_to_send",
-			empty: true,
-		},
+		reason   string
+		attempts int
+	}{{"retry_exhausted", 2}, {"evicted", 1}, {"queue_full", 2}, {"shutdown", 1}} {
+		t.Run(tc.reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				store := newTimedOutboxStore(time.Now)
+				store.stallPut = func(name string, call int) bool { return authOfObject(name) == "target" && call == 1 }
+				var logMu sync.Mutex
+				var events []string
+				writer := settleoutbox.NewWriter(store, nil, func(format string, _ ...any) {
+					logMu.Lock()
+					defer logMu.Unlock()
+					events = append(events, strings.SplitN(format, " ", 2)[0])
+				})
+				writer.Start(ctx)
+				refuse := make(chan struct{})
+				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+					<-refuse
+					return jsonResponse(r, http.StatusBadRequest, `{"error":{"message":"fail"}}`), nil
+				})
+				q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 2}
+				if tc.reason == "queue_full" {
+					// With no room at all, a job goes straight to the idle worker,
+					// and its second try finds the worker busy with itself.
+					q.jobs = make(chan settlementRetryJob)
+				}
+				q.SetOutbox(writer)
+				if tc.reason == "retry_exhausted" || tc.reason == "queue_full" {
+					q.Start(ctx)
+					synctest.Wait()
+				}
+				if !q.Enqueue(inMemorySettleJob(gateway, "target")) {
+					t.Fatal("Enqueue refused")
+				}
+				synctest.Wait()
+				if store.totalPuts() != 1 || len(store.names(settleoutbox.ObjectPrefix)) != 0 {
+					t.Fatalf("puts = %d, objects = %v, want one write under way", store.totalPuts(), store.names(settleoutbox.ObjectPrefix))
+				}
+				began := time.Now()
+				close(refuse)
+				wantPuts, wantEvents := 2, 1
+				switch tc.reason {
+				case "retry_exhausted", "queue_full":
+					if err := q.WaitForIdle(ctx); err != nil {
+						t.Fatal(err)
+					}
+				case "evicted":
+					if !q.Enqueue(inMemorySettleJob(gateway, "evictor")) {
+						t.Fatal("Enqueue refused")
+					}
+					wantPuts, wantEvents = 3, 2
+				case "shutdown":
+					expired, stop := context.WithCancel(ctx)
+					stop()
+					q.Flush(expired)
+				}
+				if err := writer.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if took := time.Since(began); took != 0 || store.totalPuts() != wantPuts {
+					t.Errorf("took %s and %d puts, want 0s and %d", took, store.totalPuts(), wantPuts)
+				}
+				logMu.Lock()
+				defer logMu.Unlock()
+				if len(events) != wantEvents || slices.ContainsFunc(events, func(event string) bool { return event != "settle_outbox.written" }) {
+					t.Errorf("events = %q, want %d of settle_outbox.written alone", events, wantEvents)
+				}
+				found := false
+				for _, object := range store.decodeAll(t, settleoutbox.ObjectPrefix) {
+					if object.AuthorizationID == "target" {
+						found = object.Reason == tc.reason && object.Attempts == tc.attempts
+					}
+				}
+				if !found {
+					t.Errorf("no object of the target with reason %s after %d attempts: %+v", tc.reason, tc.attempts, store.decodeAll(t, settleoutbox.ObjectPrefix))
+				}
+			})
+		})
+	}
+}
+
+// Every answer to a retry ends the job's copy, whatever it says.
+func TestAnAnsweredRetryDropsItsCopy(t *testing.T) {
+	for _, tc := range []struct{ name, kind, response string }{
+		{"settled", "", `{"data":{"settled":true,"cost_microdollars":10}}`},
+		{"settle_lost", "", `{"data":{"disposition":"reaped_snapshot"}}`},
+		{"refund_lost", "refund", `{"data":{"disposition":"reaped_snapshot"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				store := newTimedOutboxStore(time.Now)
-				blockerEntered := make(chan struct{})
-				releaseBlocker := make(chan struct{})
-				var releaseOnce sync.Once
-				unblock := func() { releaseOnce.Do(func() { close(releaseBlocker) }) }
-				defer unblock()
-				blockerPrefix := settleoutbox.ObjectPrefix + "settle/auth_blocker/"
-				store.beforePut = func(name string, _ int) {
-					if strings.HasPrefix(name, blockerPrefix) {
-						close(blockerEntered)
-						<-releaseBlocker
-					}
-				}
-				writer := settleoutbox.NewWriter(store, nil, nil)
+				store.stallPut = func(string, int) bool { return true }
+				writer := settleoutbox.NewWriter(store, nil, func(format string, args ...any) { t.Errorf(format, args...) })
 				writer.Start(ctx)
 				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
 					return jsonResponse(r, http.StatusOK, tc.response), nil
 				})
-				blocker := compactSettlementRetryJob(inMemorySettleJob(gateway, "auth_blocker"))
-				writer.Offer(settleoutbox.Entry{Terminal: *blocker.frozen, Reason: "first_failure", Attempts: 1})
-				<-blockerEntered
-
 				q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
 				q.SetOutbox(writer)
-				if tc.empty {
-					dummy := compactSettlementRetryJob(inMemorySettleJob(gateway, "auth_empty"))
-					parked := writer.Offer(settleoutbox.Entry{Terminal: *dummy.frozen, Reason: "first_failure", Attempts: 1})
-					if writer.Pending() != 2 {
-						t.Fatalf("pending before process = %d, want 2", writer.Pending())
-					}
-					q.process(ctx, settlementRetryJob{attempt: 1, frozenSet: true, frozen: nil, parked: parked})
-				} else {
-					job := inMemorySettleJob(gateway, "auth_ans_"+tc.name)
-					job.kind = tc.kind
-					if !q.Enqueue(job) {
-						t.Fatal("Enqueue refused")
-					}
-					if writer.Pending() != 2 {
-						t.Fatalf("pending before retry = %d, want 2", writer.Pending())
-					}
-					q.Start(ctx)
-					if err := q.WaitForIdle(ctx); err != nil {
-						t.Fatal(err)
-					}
+				job := inMemorySettleJob(gateway, "answered")
+				job.kind = tc.kind
+				if !q.Enqueue(job) {
+					t.Fatal("Enqueue refused")
 				}
-				if writer.Pending() != 1 {
-					t.Fatalf("pending after %s = %d, want 1", tc.name, writer.Pending())
+				synctest.Wait()
+				if store.totalPuts() != 1 || writer.Pending() != 1 {
+					t.Fatalf("before the retry: puts = %d, pending = %d, want 1, 1", store.totalPuts(), writer.Pending())
 				}
-				unblock()
-				if err := writer.Flush(ctx); err != nil {
+				began := time.Now()
+				q.Start(ctx)
+				if err := q.WaitForIdle(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if store.totalPuts() != 1 {
-					t.Fatalf("total puts = %d, want 1", store.totalPuts())
+				synctest.Wait()
+				if took := time.Since(began); took != 0 || store.totalPuts() != 1 || writer.Pending() != 0 {
+					t.Fatalf("after the answer: %s, puts = %d, pending = %d, want 0s, 1, 0", took, store.totalPuts(), writer.Pending())
 				}
 			})
 		})
@@ -1203,14 +873,18 @@ func TestNoBucketBehavesAsToday(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var calls atomic.Int32
+		var q *settlementRetryQueue
 		gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
 			n := calls.Add(1)
 			if n == 1 {
+				if got := len(inflightSnapshot(q)); got != 0 {
+					t.Errorf("in flight during a settle without an outbox = %d, want 0", got)
+				}
 				return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":5}}`), nil
 			}
 			return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":7}}`), nil
 		})
-		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 2, baseDelay: 500 * time.Millisecond, maxDelay: time.Second, abandonedDelay: abandonedSettleRetryDelay}
+		q = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 2, baseDelay: 500 * time.Millisecond, maxDelay: time.Second, abandonedDelay: abandonedSettleRetryDelay}
 		defer q.ReleaseDeferred()
 		q.Start(ctx)
 		original := settlementRetries
@@ -1219,9 +893,6 @@ func TestNoBucketBehavesAsToday(t *testing.T) {
 
 		if _, err := settleAndBroadcast(ctx, gateway, frozenRetryPrivateAuthorization(0, true), nil, frozenRetryPrivateUsage(), &types.OpenAIChatRequest{}, nil, "ok"); err != nil {
 			t.Fatal(err)
-		}
-		if got := len(inflightSnapshot(q)); got != 0 {
-			t.Fatalf("inflight without outbox = %d, want 0", got)
 		}
 
 		held := inMemorySettleJob(gateway, "auth_nobucket_held")
@@ -1402,6 +1073,9 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 
 			if !q.Enqueue(inMemorySettleJob(gateway, "auth_queued")) {
 				t.Fatal("Enqueue refused")
+			}
+			if err := writer.Flush(ctx); err != nil { // its copy is in the bucket
+				t.Fatal(err)
 			}
 			auth := frozenRetryPrivateAuthorization(0, true)
 			auth.AuthorizationID = "auth_inflight_busy"
@@ -1611,7 +1285,11 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 				if !strings.Contains(string(obj.Body), `"gateway_request_id":"`+frozenRetryRequestLogID+`"`) || !strings.Contains(string(obj.Body), `"route_type":"responses.polyphemus.select"`) {
 					t.Fatalf("body = %s", obj.Body)
 				}
-				for _, private := range []string{"user-private", "session-private", "metadata-private", "ws-private"} {
+				// The request id is the digest of the caller's idempotency key, same-root.
+				if !strings.Contains(string(obj.Body), `"request_id":"32de7d5e7593fa4f8e752523816f44850e4c2298cb7289645fc2a3d906130ac1"`) {
+					t.Fatalf("body = %s", obj.Body)
+				}
+				for _, private := range []string{"same-root", "user-private", "session-private", "metadata-private", "ws-private"} {
 					if bytes.Contains(obj.Body, []byte(private)) {
 						t.Fatalf("polyphemus body carries uncompacted %q: %s", private, obj.Body)
 					}

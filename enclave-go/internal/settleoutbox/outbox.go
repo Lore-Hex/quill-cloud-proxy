@@ -12,7 +12,6 @@
 package settleoutbox
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,6 +21,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
@@ -39,8 +39,7 @@ const (
 	KindSettle = "settle"
 	KindRefund = "refund"
 
-	// ReasonFirstFailure is the reason of a copy offered while the retry queue
-	// still holds its job (see Parked).
+	// ReasonFirstFailure is the reason of a Copy.
 	ReasonFirstFailure = "first_failure"
 
 	defaultQueueSize    = 4096
@@ -58,92 +57,12 @@ type ObjectStore interface {
 // Entry is one terminal to park, and why.
 type Entry struct {
 	Terminal trustedrouter.FrozenTerminal
-	// Reason names why the entry was offered: first_failure, retry_exhausted,
-	// queue_full, evicted, queue_disabled or shutdown. The sweeper logs it.
-	// The writer reads one thing from it: a first failure is of a job the
-	// retry queue still holds (see Parked).
+	// Reason names the failure path: first_failure, retry_exhausted,
+	// queue_full, evicted, queue_disabled or shutdown. It is metadata for the
+	// writer's logs.
 	Reason string
 	// Attempts is how many deliveries the enclave tried before parking.
 	Attempts int
-}
-
-// Parked is one entry's place with the writer, for a job that the retry queue
-// still holds. Its methods never wait for the store, and a nil one is inert.
-type Parked struct {
-	writer *Writer
-	entry  Entry
-	// settled is closed by Settled.
-	settled chan struct{}
-
-	// Guarded by writer.mu.
-	line    *list.List // the line it waits in, nil once it has left it
-	elem    *list.Element
-	kept    bool // the retry queue has let go of the job, or never had it
-	again   bool // Keep asked for one more round of tries
-	written bool
-	lost    bool // the writer has let go of it unwritten
-}
-
-// Settled says that the terminal has its answer and needs no copy. One still
-// in line leaves it; one being written has its current try, and no more.
-func (p *Parked) Settled() {
-	if p == nil {
-		return
-	}
-	p.writer.mu.Lock()
-	defer p.writer.mu.Unlock()
-	if p.isSettled() {
-		return
-	}
-	close(p.settled)
-	if p.line != nil {
-		p.writer.leave(p)
-		p.writer.finished()
-	}
-}
-
-func (p *Parked) isSettled() bool {
-	select {
-	case <-p.settled:
-		return true
-	default:
-		return false
-	}
-}
-
-// Keep says that the retry queue is letting go of the job, so the copy is all
-// that is left of it. It reports whether the writer has the copy in the store
-// or will go on trying: one in line moves ahead of every job still being
-// retried, and one being written gets one more round of tries if this one
-// fails. False means that the writer holds it no longer, since it gave up or
-// its line is full, and the caller offers the entry again.
-func (p *Parked) Keep() bool {
-	if p == nil {
-		return false
-	}
-	w := p.writer
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	switch {
-	case p.written:
-		return true
-	case p.lost || p.isSettled():
-		return false
-	case p.kept:
-		return true
-	case p.line == nil:
-		p.kept, p.again = true, true
-		return true
-	}
-	w.leave(p)
-	if w.kept.Len() >= w.limit {
-		p.lost = true
-		w.finished()
-		return false
-	}
-	p.kept = true
-	w.enter(p, &w.kept)
-	return true
 }
 
 // Object is the envelope written to the store.
@@ -282,13 +201,10 @@ type Result struct {
 	AlreadyDurable bool
 }
 
-// Writer parks terminals in an object store. Writes are done by one goroutine,
-// so no request or retry path waits on GCS.
-//
-// Its line is in two parts. The copies of jobs the retry queue has let go of
-// (kept) are written first, and their number is limited. The copies of jobs
-// it is still retrying come after them and have no limit here: the retry
-// queue bounds how many jobs it holds (see settlementRetryQueue.outbox).
+// Writer parks terminals in an object store. Writes are queued and done by
+// one goroutine so no request or retry path waits on GCS. The copies of jobs
+// still being retried (Copy) are written one at a time beside it, so they
+// never hold up an entry that is all there is left of its job.
 type Writer struct {
 	store  ObjectStore
 	signer spendlease.DigestSigner
@@ -297,19 +213,19 @@ type Writer struct {
 
 	writeTimeout time.Duration
 	retryDelay   time.Duration
-	limit        int
 
 	startOnce sync.Once
-	notify    chan struct{}
+	queue     chan Entry
+	// pending counts entries offered and not yet written, so Flush can wait
+	// for the one the goroutine holds as well as the ones in queue.
+	pendingMu sync.Mutex
+	pending   int
+	drained   *sync.Cond
+	dropped   int
 
-	mu       sync.Mutex
-	kept     list.List
-	retrying list.List
-	// pending counts the entries in line and the one being written, so that
-	// Flush waits for them all.
-	pending int
-	drained *sync.Cond
-	dropped int
+	// ctx is Start's. Copies are made under it, and wait for the one slot.
+	ctx  context.Context
+	slot chan struct{}
 }
 
 // NewWriter returns a writer over store. signer may be nil (no boot auth in
@@ -325,10 +241,10 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 		now:          time.Now,
 		writeTimeout: defaultWriteTimeout,
 		retryDelay:   writeRetryDelay,
-		limit:        defaultQueueSize,
-		notify:       make(chan struct{}, 1),
+		queue:        make(chan Entry, defaultQueueSize),
+		slot:         make(chan struct{}, 1),
 	}
-	w.drained = sync.NewCond(&w.mu)
+	w.drained = sync.NewCond(&w.pendingMu)
 	return w
 }
 
@@ -357,166 +273,167 @@ func (w *Writer) Start(ctx context.Context) {
 	if w == nil {
 		return
 	}
-	w.startOnce.Do(func() { go w.run(ctx) })
+	w.startOnce.Do(func() {
+		w.ctx = ctx
+		go w.run(ctx)
+	})
 }
 
-// Offer takes entry without waiting for the store. It returns nil, and logs,
-// when the line of kept entries is full: the terminal is then lost as it was
-// before the outbox. A first failure is always taken.
-func (w *Writer) Offer(entry Entry) *Parked {
-	if w == nil {
+// Copy is the copy of a terminal that its caller goes on retrying. A nil one
+// is inert.
+type Copy struct {
+	drop    context.CancelFunc
+	written atomic.Bool
+}
+
+// Copy writes terminal without blocking, for a caller that still has the job.
+// The caller drops the copy once the terminal has its answer, and offers an
+// entry of its own when it gives the job up before the copy is written. Call
+// Start first.
+func (w *Writer) Copy(terminal trustedrouter.FrozenTerminal, attempts int) *Copy {
+	if w == nil || w.ctx == nil {
 		return nil
 	}
-	p := &Parked{writer: w, entry: entry, settled: make(chan struct{}), kept: entry.Reason != ReasonFirstFailure}
-	line := &w.retrying
-	w.mu.Lock()
-	if p.kept {
-		if w.kept.Len() >= w.limit {
-			w.dropped++
-			w.mu.Unlock()
-			w.logf("settle_outbox.drop auth_id=%q kind=%q reason=%q queue_full=true", authorizationID(entry.Terminal.Body), kindOf(entry.Terminal.Path), entry.Reason)
-			return nil
-		}
-		line = &w.kept
-	}
+	ctx, drop := context.WithCancel(w.ctx)
+	c := &Copy{drop: drop}
+	w.pendingMu.Lock()
 	w.pending++
-	w.enter(p, line)
-	w.mu.Unlock()
+	w.pendingMu.Unlock()
+	go func() {
+		defer drop()
+		select {
+		case w.slot <- struct{}{}:
+			if ctx.Err() == nil {
+				c.written.Store(w.writeWithRetry(ctx, Entry{Terminal: terminal, Reason: ReasonFirstFailure, Attempts: attempts}))
+			}
+			<-w.slot
+		case <-ctx.Done():
+		}
+		w.finished()
+	}()
+	return c
+}
+
+// Drop says that the copy is not needed, or no longer relied on: one that
+// waits is not written, and a write under way is cut short. It does not wait
+// for the store. It reports whether the copy is known to be there already.
+func (c *Copy) Drop() bool {
+	if c == nil {
+		return false
+	}
+	c.drop()
+	return c.written.Load()
+}
+
+// Offer queues entry without blocking. It reports false, and logs, when the
+// queue is full: the terminal is then lost as it was before the outbox.
+func (w *Writer) Offer(entry Entry) bool {
+	if w == nil {
+		return false
+	}
+	w.pendingMu.Lock()
+	w.pending++
+	w.pendingMu.Unlock()
 	select {
-	case w.notify <- struct{}{}:
+	case w.queue <- entry:
+		return true
 	default:
 	}
-	return p
-}
-
-// enter, leave and finished are called with w.mu held.
-func (w *Writer) enter(p *Parked, line *list.List) {
-	p.line, p.elem = line, line.PushBack(p)
-}
-
-func (w *Writer) leave(p *Parked) {
-	p.line.Remove(p.elem)
-	p.line, p.elem = nil, nil
-}
-
-func (w *Writer) finished() {
+	w.pendingMu.Lock()
 	w.pending--
-	w.drained.Broadcast()
+	w.dropped++
+	w.pendingMu.Unlock()
+	w.logf("settle_outbox.drop auth_id=%q kind=%q reason=%q queue_full=true", authorizationID(entry.Terminal.Body), kindOf(entry.Terminal.Path), entry.Reason)
+	return false
 }
 
-// Flush waits until every entry in line and the one being written are done
-// with, or until ctx ends. Call it at shutdown after the retry queue has
-// drained.
+// Flush waits until every offered entry has been written or given up on, or
+// until ctx ends. Call it at shutdown after the retry queue has drained.
 func (w *Writer) Flush(ctx context.Context) error {
 	if w == nil {
 		return nil
 	}
-	w.mu.Lock()
-	if w.pending == 0 {
-		w.mu.Unlock()
-		return nil
-	}
-	stop := context.AfterFunc(ctx, func() {
-		w.mu.Lock()
-		w.drained.Broadcast()
-		w.mu.Unlock()
-	})
-	defer stop()
-	defer w.mu.Unlock()
-	for w.pending > 0 {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("settleoutbox: %d entries still pending: %w", w.pending, err)
+	done := make(chan struct{})
+	go func() {
+		w.pendingMu.Lock()
+		for w.pending > 0 {
+			w.drained.Wait()
 		}
-		w.drained.Wait()
+		w.pendingMu.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		w.pendingMu.Lock()
+		left := w.pending
+		w.pendingMu.Unlock()
+		return fmt.Errorf("settleoutbox: %d entries still pending: %w", left, ctx.Err())
 	}
-	return nil
 }
 
-// Pending reports the entries in line and the one being written.
+// Pending reports entries and copies offered and not yet written.
 func (w *Writer) Pending() int {
 	if w == nil {
 		return 0
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
 	return w.pending
 }
 
-// next takes the first entry out of line, nil when there is none.
-func (w *Writer) next() *Parked {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	first := w.kept.Front()
-	if first == nil {
-		first = w.retrying.Front()
-	}
-	if first == nil {
-		return nil
-	}
-	p := first.Value.(*Parked)
-	w.leave(p)
-	return p
-}
-
 func (w *Writer) run(ctx context.Context) {
-	for ctx.Err() == nil {
-		p := w.next()
-		if p == nil {
-			select {
-			case <-ctx.Done():
-			case <-w.notify:
-			}
-			continue
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case entry := <-w.queue:
+			w.writeWithRetry(ctx, entry)
+			w.finished()
 		}
-		for !w.writeWithRetry(ctx, p) {
-		}
-		w.mu.Lock()
-		w.finished()
-		w.mu.Unlock()
 	}
 }
 
-// writeWithRetry makes one round of tries to write p, and reports whether the
-// writer is done with it: it is in the store, or needs no copy, or is given
-// up. It is not done when Keep asked for another round meanwhile.
-func (w *Writer) writeWithRetry(ctx context.Context, p *Parked) bool {
-	entry := p.entry
+func (w *Writer) finished() {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	w.pending--
+	w.drained.Broadcast()
+}
+
+// writeWithRetry reports whether entry is in the store. A copy whose ctx has
+// ended was dropped, which is no failure to log.
+func (w *Writer) writeWithRetry(ctx context.Context, entry Entry) bool {
 	authID := authorizationID(entry.Terminal.Body)
 	kind := kindOf(entry.Terminal.Path)
-	for attempt := 1; attempt <= writeAttempts && ctx.Err() == nil && !p.isSettled(); attempt++ {
+	for attempt := 1; attempt <= writeAttempts; attempt++ {
 		writeCtx, cancel := context.WithTimeout(ctx, w.writeTimeout)
 		result, err := w.Write(writeCtx, entry)
 		cancel()
 		if err == nil {
-			w.mu.Lock()
-			p.written = true
-			w.mu.Unlock()
 			w.logf("settle_outbox.written object=%q auth_id=%q kind=%q reason=%q attempts=%d already_durable=%t",
 				result.Name, authID, kind, entry.Reason, entry.Attempts, result.AlreadyDurable)
 			return true
 		}
+		if entry.Reason == ReasonFirstFailure && ctx.Err() != nil {
+			return false
+		}
 		w.logf("settle_outbox.write_failed auth_id=%q kind=%q reason=%q write_attempt=%d err=%q",
 			authID, kind, entry.Reason, attempt, err.Error())
-		if attempt == writeAttempts {
+		if attempt == writeAttempts || ctx.Err() != nil {
 			break
 		}
 		timer := time.NewTimer(w.retryDelay * time.Duration(attempt))
 		select {
 		case <-ctx.Done():
-		case <-p.settled:
+			timer.Stop()
+			return false
 		case <-timer.C:
 		}
-		timer.Stop()
 	}
-	w.mu.Lock()
-	settled, again := p.isSettled(), p.again && ctx.Err() == nil
-	p.again = false
-	p.lost = !settled && !again
-	w.mu.Unlock()
-	if !settled && !again {
-		w.logf("settle_outbox.lost auth_id=%q kind=%q reason=%q", authID, kind, entry.Reason)
-	}
-	return settled || !again
+	w.logf("settle_outbox.lost auth_id=%q kind=%q reason=%q", authID, kind, entry.Reason)
+	return false
 }
 
 func kindOf(path string) string {
