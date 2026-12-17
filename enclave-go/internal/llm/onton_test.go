@@ -25,6 +25,11 @@ func ontonPinnedRequest() *qtypes.OpenAIChatRequest {
 }
 
 func TestOntonManagedText(t *testing.T) {
+	t.Run("native", func(t *testing.T) { testManagedTextRoute(t, false) })
+	t.Run("preview", func(t *testing.T) { testManagedTextRoute(t, true) })
+}
+
+func testManagedTextRoute(t *testing.T, preview bool) {
 	const first = `data: {"model":"onton/ontology-neural","choices":[{"delta":{"content":"PONG"},"finish_reason":"stop"}]}` + "\n\n"
 	const trailer = `data: {"model":"onton/ontology-neural","choices":[],"usage":{"prompt_tokens":22,"completion_tokens":3,"total_tokens":25}}` + "\n\n"
 	const done = "data: [DONE]\n\n"
@@ -42,7 +47,21 @@ func TestOntonManagedText(t *testing.T) {
 	multi := &multiClient{direct: clients}
 	opt := InvokeOptions{Provider: "onton", UsageType: "Credits", Model: ontonNative, UpstreamModel: ontonNative, EndpointID: ontonNative + "@onton/prepaid"}
 	body := &qtypes.AnthropicMessagesRequest{MaxTokens: 64, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "ping"}}}
-	req := ontonPinnedRequest()
+	request := func() *qtypes.OpenAIChatRequest {
+		r := ontonPinnedRequest()
+		if preview {
+			r.Model = redDolphin
+			r.Provider.Only = qtypes.StringList{"stealth"}
+		}
+		return r
+	}
+	if preview {
+		opt = InvokeOptions{Provider: "stealth", UsageType: "Credits", Model: redDolphin, UpstreamModel: redDolphin, EndpointID: redDolphin + "@stealth/prepaid"}
+		if !multi.prepaidChatReady("stealth") {
+			t.Fatal("missing preview provider")
+		}
+	}
+	req := request()
 	var stream string
 	var calls int
 	client.httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -58,6 +77,9 @@ func TestOntonManagedText(t *testing.T) {
 			t.Error("unexpected Onton request")
 			return nil, errors.New("unexpected wire shape")
 		}
+		if stream == "error" {
+			return &http.Response{StatusCode: 429, Header: http.Header{"X-Request-Id": {"onton-private"}}, Body: io.NopCloser(strings.NewReader(ontonNative))}, nil
+		}
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}, nil
 	})}
 
@@ -72,11 +94,23 @@ func TestOntonManagedText(t *testing.T) {
 		{"missing usage", first + done},
 		{"wrong total", first + strings.ReplaceAll(trailer, ":25", ":26") + done},
 		{"truncated", first + trailer},
+		{"rate limited", "error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls, stream = 0, tc.data
+			if preview && tc.name == "ok" {
+				stream = strings.Replace(stream, `"choices"`, `"citations":["https://onton.com"],"service_tier":"onton","choices"`, 1)
+			}
 			var out bytes.Buffer
 			err := multi.InvokeStreaming(t.Context(), req, body, &out, opt)
+			if preview && (strings.Contains(out.String(), "onton") || (err != nil && strings.Contains(err.Error(), "onton")) || req.Model != redDolphin) {
+				t.Fatal("leaked native metadata or changed caller request")
+			}
+			if tc.name == "rate limited" {
+				if status, ok := HTTPStatusFromError(err); !ok || status != 429 {
+					t.Fatal("lost upstream status")
+				}
+			}
 			wantOK := tc.name == "ok"
 			if calls != 1 || (err == nil) != wantOK || strings.Contains(out.String(), "message_stop") != wantOK {
 				t.Fatalf("calls=%d, error=%v", calls, err)
@@ -93,6 +127,8 @@ func TestOntonManagedText(t *testing.T) {
 		func(_ *InvokeOptions, r *qtypes.OpenAIChatRequest) { r.Provider.Only = qtypes.StringList{"openai"} },
 		func(_ *InvokeOptions, r *qtypes.OpenAIChatRequest) { r.Provider.MinPrivacy = "confidential" },
 		func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UsageType = "BYOK" },
+		func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.ProviderAPIKey = "byok" },
+		func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.EndpointID = "wrong" },
 		func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UpstreamModel = "onton/ontology" },
 		func(_ *InvokeOptions, r *qtypes.OpenAIChatRequest) { r.ReasoningEffort = "high" },
 		func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) {
@@ -107,10 +143,25 @@ func TestOntonManagedText(t *testing.T) {
 		},
 	} {
 		calls = 0
-		o, r := opt, ontonPinnedRequest()
+		o, r := opt, request()
 		edit(&o, r)
 		if err := multi.InvokeStreaming(t.Context(), r, body, io.Discard, o); err == nil || calls != 0 {
 			t.Fatal("unsupported Onton request reached upstream")
+		}
+	}
+	if preview {
+		for _, edit := range []func(*InvokeOptions, *qtypes.ProviderRouting){
+			func(o *InvokeOptions, _ *qtypes.ProviderRouting) { o.UpstreamModel = ontonNative },
+			func(_ *InvokeOptions, p *qtypes.ProviderRouting) { p.Only = qtypes.StringList{"onton"} },
+			func(_ *InvokeOptions, p *qtypes.ProviderRouting) { p.Ignore = qtypes.StringList{"onton"} },
+			func(_ *InvokeOptions, p *qtypes.ProviderRouting) { p.MinPrivacy = "zdr" },
+			func(_ *InvokeOptions, p *qtypes.ProviderRouting) { deny := true; p.ZDR = &deny },
+		} {
+			o, r := opt, request()
+			edit(&o, r.Provider)
+			if multi.InvokeStreaming(t.Context(), r, body, io.Discard, o) == nil || calls != 0 {
+				t.Fatal("preview bypassed provider, model or privacy restrictions")
+			}
 		}
 	}
 }

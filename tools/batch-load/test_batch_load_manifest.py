@@ -156,9 +156,21 @@ class SchemaTests(unittest.TestCase):
         value = document()
         value["run"]["work_deadline"] = value["run"]["submit_deadline"]
         self.refused(value, "start_not_before < start_not_after")
+        work = 1_800_000_000 + 6 * fakes.WEEK
+        for expires in (1_800_000_000 + 5 * fakes.WEEK, work - 1):  # both after the submit deadline
+            value = document()
+            value["stub"]["expires_at"] = fakes.utc(expires)
+            self.refused(value, "stub.expires_at")
+        value["stub"]["expires_at"] = fakes.utc(work)
+        load(value)
+
+    def test_a_schedule_that_starts_last_must_end_by_the_submit_deadline(self):
+        start = 1_800_000_000 + 2 * fakes.WEEK
         value = document()
-        value["stub"]["expires_at"] = fakes.utc(1_800_000_000 + 7000)
-        self.refused(value, "stub.expires_at")
+        value["run"]["submit_deadline"] = fakes.utc(start + 120)  # the schedule's two minutes
+        load(value)
+        value["run"]["submit_deadline"] = fakes.utc(start + 119)
+        self.refused(value, "before the end of a schedule that starts at start_not_after")
 
     def test_limits_must_cover_the_schedule_and_reserve_cleanup_within_the_ceiling(self):
         value = document()
@@ -171,7 +183,7 @@ class SchemaTests(unittest.TestCase):
         value["limits"]["max_elapsed_seconds"] = 119
         self.refused(value, "shorter than the schedule")
         value = document()
-        value["polling"]["max_inflight_polls"] = 6
+        value["polling"]["max_inflight_polls"] = value["limits"]["max_inflight_calls"]
         self.refused(value, "max_inflight_calls")
 
     def test_create_bodies_must_fit_the_gateway(self):
@@ -245,7 +257,7 @@ class CommandLineTests(unittest.TestCase):
 
     def run_command(self, *arguments):
         return subprocess.run([sys.executable, os.path.join(HERE, "batch_load.py"), *arguments],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=fakes.GUARD)
 
     def test_check_prints_the_hash_and_totals_without_any_network(self):
         with tempfile.TemporaryDirectory() as directory:
