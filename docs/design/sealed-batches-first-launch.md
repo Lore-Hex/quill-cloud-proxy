@@ -338,6 +338,21 @@ does. This is today's reporting gate made blocking for the one wave that
 needs it, without its drain: during a release the rule above already
 keeps every instance from making an epoch.
 
+An instance outside the region counts as a holder only while nothing is
+replacing it: it runs its group's template, no action is pending on it,
+and neither the inventory nor its own answer says it is draining. The
+regions outside need not be settled beyond that, but the inventory has
+to be read whole: a gateway machine that belongs to no group, or a group
+with two versions, makes the check ask again. The instances of the last
+region may be draining already, because the reporting gate marks them as
+their step starts. The check is the first thing that step does. It waits
+at most five minutes, out of the step's forward deadline, and each time
+it asks every instance again.
+
+In the first release that carries it the check reports and does not
+block, so that its first judgement of a rollout in flight costs no
+release. The change after that one makes it block.
+
 **Why one check is enough.** Take any epoch of E0, for as long as it has
 not expired. Two instances of the last region hold it at entry (4). The
 waves before the last replace nothing in that region, and neither does a

@@ -84,6 +84,7 @@ on:
       - "tools/release_custody.py"
       - "tools/release_possession.py"
       - "tools/release_continuity.py"
+      - "tools/last-wave-continuity.sh"
       - "tools/deployment_interlock.py"
       - "tools/replacement_action.py"
       - "tools/replacement_admission.py"
@@ -1406,11 +1407,21 @@ jobs:
           TR_ROLLOUT_STATE_DIR: ${{ runner.temp }}/tr-rollout-state
           TR_CP_HOLD_STATE_DIR: ${{ runner.temp }}/tr-cp-hold
           TR_US_WEST_FORWARD_SECONDS: "3300"
+          # For the check before the last wave, and for nothing after it.
+          BASELINE: ${{ needs.continuity-before.outputs.baseline }}
         run: |
           # roll-secondary-region.sh stops forward steps at this deadline and
           # then recovers; recovery is never bounded by it.
           TR_SECONDARY_DEADLINE="$(( $(date +%s) + TR_US_WEST_FORWARD_SECONDS ))"
           export TR_SECONDARY_DEADLINE
+          # The check before the last wave: every epoch this region holds is
+          # proven by two instances outside it, before anything here is
+          # replaced. It runs inside the forward deadline set above, because
+          # this job has no minutes left for a step of its own. In the first
+          # release that carries it, it reports and does not block. The
+          # change after this one makes a refusal end the step here.
+          bash tools/last-wave-continuity.sh || echo "::warning::The check before the last wave did not pass. It does not block yet."
+          unset BASELINE
           bash tools/roll-secondary-region.sh \
             us-west1 \
             quill-enclave-mig-uswest1 \

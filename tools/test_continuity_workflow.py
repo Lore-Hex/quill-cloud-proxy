@@ -17,11 +17,15 @@ from unittest.mock import patch
 import yaml
 
 from tools import release_continuity as continuity
+from tools import release_custody as release
+from tools import release_possession as gate
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 STAGE_D_TOOL = ROOT / "tools" / "write-stage-d-policy.py"
+LAST_WAVE_SCRIPT = ROOT / "tools" / "last-wave-continuity.sh"
+COSIGN_ACTION = ROOT / ".github" / "actions" / "cosign-install" / "action.yml"
 
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 SYNTHETIC_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
@@ -666,6 +670,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             ("newline_only", b"\n", 0),
             ("over_65536", ("a" * (STEP_BASELINE_CHARS + 1) + "\n").encode("ascii"), 0),
             ("over_65536_no_newline", ("a" * (STEP_BASELINE_CHARS + 1)).encode("ascii"), 0),
+            ("more_after_the_newline_at_the_limit", (max_hex + "\nx").encode("ascii"), 0),
+            ("a_second_newline_at_the_limit", (max_hex + "\n\n").encode("ascii"), 0),
             ("two_lines", b"abcd\nef01\n", 0),
             ("extra_blank_line", b"abcd\n\n", 0),
             ("carriage_return", b"abcd\r\n", 0),
@@ -942,10 +948,400 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 proc = self._run_finalize_revalidation(**kwargs)
                 self.assertNotEqual(proc.returncode, 0)
 
+    # What the rollout job holds and the last-wave checker must not get.
+    _JOB_ONLY = (
+        "GH_TOKEN",
+        "STAGE_D_PROBE_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    )
+
+    def _run_last_wave(
+        self,
+        baseline: str | None,
+        *,
+        head: str = SYNTHETIC_SHA,
+        machine: tuple[str, str] = ("Linux", "x86_64"),
+        downloads: tuple[str, ...] = ("ok",),
+        checksums: tuple[str, ...] = ("ok",),
+        runtimes: tuple[str, ...] = ("ok",),
+        exit_code: int = 0,
+        without: tuple[str, ...] = (),
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict], dict]:
+        """Run the real script with every program it starts replaced by a
+        stand-in that records its call. A plan names the outcome of each call
+        in turn; a call past the end of its plan fails."""
+        stand_in = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+log = Path(os.environ["CALLS"])
+calls = [json.loads(line) for line in log.read_text().splitlines()]
+plan = os.environ.get("PLAN_" + name.upper(), "").split(",")
+turn = sum(1 for call in calls if call["name"] == name)
+outcome = plan[turn] if turn < len(plan) and plan[turn] else "fail"
+entry = {{"name": name, "argv": sys.argv[1:], "outcome": outcome}}
+if name == "curl":
+    if outcome == "ok":
+        Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"cosign stand-in %d" % turn)
+elif name == "sha256sum":
+    entry["stdin"] = sys.stdin.read()
+elif name == "python3":
+    if outcome == "ok":
+        target = Path(sys.argv[-1]) / "bin"
+        target.mkdir(parents=True)
+        (target / "python").write_text(Path(os.environ["CHECKER"]).read_text())
+        (target / "python").chmod(0o755)
+with log.open("a") as handle:
+    handle.write(json.dumps(entry) + "\\n")
+raise SystemExit(0 if outcome == "ok" else 1)
+"""
+        checker = f"""#!{sys.executable}
+import json, os, shutil, sys
+from pathlib import Path
+cosign = shutil.which("cosign")
+Path(os.environ["CAPTURED"]).write_text(json.dumps({{
+    "argv": sys.argv[1:],
+    "stdin": sys.stdin.read(),
+    "cwd": os.getcwd(),
+    "held": sorted(k for k in {self._JOB_ONLY + ("BASELINE",)!r} if k in os.environ),
+    "cosign": cosign,
+    "cosign_bytes": Path(cosign).read_text() if cosign else None,
+    "cosign_runs": bool(cosign) and os.access(cosign, os.X_OK),
+    "runtime": str(Path(sys.argv[0]).parent.parent),
+}}))
+raise SystemExit(int(os.environ["STUB_EXIT"]))
+"""
+        shell_stand_ins = {
+            "git": '[ "$*" = "rev-parse HEAD" ] || exit 97\nprintf "%s\\n" "$STUB_HEAD"\n',
+            "uname": 'case "$*" in -s) echo "$STUB_SYSTEM";; -m) echo "$STUB_MACHINE";; *) exit 97;; esac\n',
+            "sleep": 'printf \'{"name": "sleep", "argv": ["%s"]}\\n\' "$1" >> "$CALLS"\n',
+            "timeout": (
+                '[ "$1" = "-s" ] && [ "$2" = "9" ] || exit 99\n'
+                'printf \'{"name": "timeout", "argv": ["%s"]}\\n\' "$3" >> "$CALLS"\n'
+                'shift 3\nexec "$@"\n'
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name in ("curl", "sha256sum", "python3"):
+                (bin_dir / name).write_text(stand_in)
+            for name, body in shell_stand_ins.items():
+                (bin_dir / name).write_text("#!/bin/bash\n" + body)
+            for path in bin_dir.iterdir():
+                path.chmod(0o755)
+            (root / "checker").write_text(checker)
+            calls, captured = root / "calls.jsonl", root / "captured.json"
+            calls.touch()
+            runner_temp = root / "runner temp"
+            runner_temp.mkdir()
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_RUN_ID": SYNTHETIC_RUN_ID,
+                "GITHUB_RUN_ATTEMPT": SYNTHETIC_ATTEMPT,
+                "GITHUB_SHA": SYNTHETIC_SHA,
+                "IMAGE_DIGEST": SYNTHETIC_DIGEST_NEW,
+                **{name: "held-by-the-job" for name in self._JOB_ONLY},
+                "STUB_HEAD": head,
+                "STUB_SYSTEM": machine[0],
+                "STUB_MACHINE": machine[1],
+                "PLAN_CURL": ",".join(downloads),
+                "PLAN_SHA256SUM": ",".join(checksums),
+                "PLAN_PYTHON3": ",".join(runtimes),
+                "STUB_EXIT": str(exit_code),
+                "CALLS": str(calls),
+                "CAPTURED": str(captured),
+                "CHECKER": str(root / "checker"),
+            }
+            if baseline is not None:
+                env["BASELINE"] = baseline
+            for name in without:
+                del env[name]
+            proc = subprocess.run(
+                ["bash", str(LAST_WAVE_SCRIPT)],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            log = [json.loads(line) for line in calls.read_text().splitlines()]
+            info = json.loads(captured.read_text()) if captured.exists() else {}
+            for entry in log:
+                entry["argv"] = [arg.replace(str(runner_temp), "<temp>") for arg in entry["argv"]]
+                if "stdin" in entry:
+                    entry["stdin"] = entry["stdin"].replace(str(runner_temp), "<temp>")
+            for key in ("cosign", "runtime"):
+                if info.get(key):
+                    info[key] = info[key].replace(str(runner_temp), "<temp>")
+            self.assertFalse((runner_temp / "last-wave-continuity" / "cosign.download").exists())
+            return proc, log, info
+
+    def _cosign_pin(self) -> tuple[str, str]:
+        text = LAST_WAVE_SCRIPT.read_text(encoding="utf-8")
+        releases = re.findall(r"(?m)^COSIGN_RELEASE=(\S+)$", text)
+        checksums = re.findall(r"(?m)^COSIGN_SHA256=([0-9a-f]{64})$", text)
+        self.assertEqual((len(releases), len(checksums)), (1, 1))
+        return releases[0], checksums[0]
+
+    def test_last_wave_script_checks_with_the_pinned_tools_and_none_of_the_jobs_own(self) -> None:
+        cosign_release, checksum = self._cosign_pin()
+        work = "<temp>/last-wave-continuity"
+        tool_max = "ab" * (continuity.MAX_ENVELOPE_CHARS // 2)
+        for label, value in (
+            ("short_hex", "0123456789abcdef"),
+            ("upper_hex", "0123456789ABCDEF"),
+            ("max_65536", "cd" * (STEP_BASELINE_CHARS // 2)),
+            ("tool_max", tool_max),
+        ):
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave(value)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(value, proc.stdout + proc.stderr)
+                self.assertEqual(
+                    info["argv"],
+                    [
+                        "-m",
+                        "tools.release_continuity",
+                        "last-wave",
+                        "--run",
+                        SYNTHETIC_RUN_ID,
+                        "--attempt",
+                        SYNTHETIC_ATTEMPT,
+                        "--source",
+                        SYNTHETIC_SHA,
+                        "--incoming",
+                        SYNTHETIC_DIGEST_NEW,
+                    ],
+                )
+                self.assertEqual(info["stdin"], value + "\n")
+                # It runs from the checkout, with the release's cosign first on
+                # its path and nothing of what the job holds.
+                self.assertEqual(info["cwd"], str(ROOT))
+                self.assertEqual(info["held"], [])
+                self.assertEqual(info["cosign"], work + "/cosign")
+                self.assertEqual(info["cosign_bytes"], "cosign stand-in 0")
+                self.assertIs(info["cosign_runs"], True)
+                self.assertEqual(info["runtime"], work + "/proof-verifier-1")
+                self.assertEqual(
+                    [(entry["name"], entry["argv"]) for entry in log],
+                    [
+                        ("timeout", ["25s"]),
+                        (
+                            "curl",
+                            [
+                                "-fsSL",
+                                "--connect-timeout",
+                                "10",
+                                "-o",
+                                work + "/cosign.download",
+                                "https://github.com/sigstore/cosign/releases/download/"
+                                f"{cosign_release}/cosign-linux-amd64",
+                            ],
+                        ),
+                        ("sha256sum", ["--check", "--strict", "--quiet", "-"]),
+                        ("timeout", ["90s"]),
+                        (
+                            "python3",
+                            ["tools/release_possession.py", "prepare-runtime", work + "/proof-verifier-1"],
+                        ),
+                        ("timeout", ["320s"]),
+                    ],
+                )
+                # The file that was fetched is checked against the pin, and
+                # nothing else is.
+                self.assertEqual(log[2]["stdin"], f"{checksum}  {work}/cosign.download\n")
+
+    def test_last_wave_script_pins_the_cosign_that_the_release_installs(self) -> None:
+        cosign_release, checksum = self._cosign_pin()
+        table = dict(
+            re.findall(
+                r"(?m)^\s+(v[0-9.]+/[a-z0-9]+)\) sha256=([0-9a-f]{64}) ;;$",
+                COSIGN_ACTION.read_text(encoding="utf-8"),
+            )
+        )
+        self.assertEqual(table[cosign_release + "/amd64"], checksum)
+        asked = {
+            str((step.get("with") or {}).get("cosign-release"))
+            for job in self.jobs.values()
+            for step in job.get("steps", [])
+            if "/cosign-install@" in str(step.get("uses", ""))
+        }
+        self.assertEqual(asked, {cosign_release})
+        # The time its waits may take is the tool's budget and a margin.
+        self.assertEqual(continuity.LAST_WAVE_SECONDS + 20, 320)
+
+    def test_last_wave_script_refuses_before_it_fetches_anything(self) -> None:
+        good = "deadbeef"
+        refusals = {
+            "no baseline": dict(baseline=None),
+            "an empty baseline": dict(baseline=""),
+            "a baseline over the limit": dict(baseline="a" * (STEP_BASELINE_CHARS + 1)),
+            "a baseline of two lines": dict(baseline="abcd\nef01"),
+            "a baseline with a newline": dict(baseline="abcd\n"),
+            "a baseline that is not hex": dict(baseline="abcG"),
+            "a baseline with a command": dict(baseline="abcd;true"),
+            "another commit checked out": dict(baseline=good, head="b" * 40),
+            "another architecture": dict(baseline=good, machine=("Linux", "aarch64")),
+            "another system": dict(baseline=good, machine=("Darwin", "x86_64")),
+            "no image": dict(baseline=good, without=("IMAGE_DIGEST",)),
+            "no run": dict(baseline=good, without=("GITHUB_RUN_ID",)),
+            "no attempt": dict(baseline=good, without=("GITHUB_RUN_ATTEMPT",)),
+            "no commit": dict(baseline=good, without=("GITHUB_SHA",)),
+            "no place to work": dict(baseline=good, without=("RUNNER_TEMP",)),
+        }
+        for label, arguments in refusals.items():
+            with self.subTest(case=label):
+                baseline = arguments.pop("baseline")
+                proc, log, info = self._run_last_wave(baseline, **arguments)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(log, [])
+                self.assertEqual(info, {})
+                if baseline:
+                    self.assertNotIn(baseline, proc.stdout + proc.stderr)
+
+    def test_last_wave_script_retries_its_fetches_within_bounds(self) -> None:
+        def names(log):
+            return [entry["name"] for entry in log if entry["name"] not in ("timeout", "sleep")]
+
+        def waits(log):
+            return [entry["argv"][0] for entry in log if entry["name"] in ("timeout", "sleep")]
+
+        # A download that fails, then one whose bytes are not the pinned ones,
+        # then the right one: the third is installed.
+        proc, log, info = self._run_last_wave(
+            "deadbeef", downloads=("fail", "ok", "ok"), checksums=("bad", "ok")
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(names(log), ["curl", "curl", "sha256sum", "curl", "sha256sum", "python3"])
+        self.assertEqual(waits(log), ["25s", "2", "25s", "2", "25s", "90s", "320s"])
+        self.assertEqual(info["cosign_bytes"], "cosign stand-in 2")
+
+        # Three tries and no more. Nothing unchecked is left to run, and the
+        # checker never starts.
+        for label, plan in (
+            ("never fetched", dict(downloads=("fail",) * 4)),
+            ("never the pinned bytes", dict(downloads=("ok",) * 4, checksums=("bad",) * 4)),
+        ):
+            with self.subTest(case=label):
+                proc, log, info = self._run_last_wave("deadbeef", **plan)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(names(log).count("curl"), 3)
+                self.assertNotIn("python3", names(log))
+                self.assertEqual(info, {})
+                # The script ends there, by its own word. Nothing after the
+                # third try runs, not even to fail.
+                self.assertEqual(waits(log), ["25s", "2"] * 3)
+                self.assertEqual(
+                    proc.stderr, "last-wave check: no cosign with the pinned checksum\n"
+                )
+
+        # The runtime gets a second try, in a directory of its own.
+        proc, log, info = self._run_last_wave("deadbeef", runtimes=("fail", "ok"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(names(log), ["curl", "sha256sum", "python3", "python3"])
+        self.assertEqual(waits(log), ["25s", "90s", "2", "90s", "320s"])
+        self.assertEqual(info["runtime"], "<temp>/last-wave-continuity/proof-verifier-2")
+        self.assertEqual(
+            [entry["argv"][-1] for entry in log if entry["name"] == "python3"],
+            ["<temp>/last-wave-continuity/proof-verifier-1", "<temp>/last-wave-continuity/proof-verifier-2"],
+        )
+
+        # Two tries and no more. A runtime that was not prepared whole is not
+        # used: the checker is never started.
+        proc, log, info = self._run_last_wave("deadbeef", runtimes=("fail",) * 3)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(names(log).count("python3"), 2)
+        self.assertEqual(info, {})
+        self.assertEqual(waits(log), ["25s", "90s", "2", "90s", "2"])
+        self.assertEqual(
+            proc.stderr, "last-wave check: the verifier's runtime could not be prepared\n"
+        )
+
+    def test_last_wave_script_fails_when_the_check_refuses(self) -> None:
+        for code in (1, 2, 137):
+            with self.subTest(exit_code=code):
+                proc, _, info = self._run_last_wave("deadbeef", exit_code=code)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(info["stdin"], "deadbeef\n")
+                self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
+                self.assertEqual(proc.stderr, "last-wave check: did not pass\n")
+                # What a refusal costs is the step's to say, not the script's.
+                self.assertNotIn("::", proc.stdout + proc.stderr)
+
+    def test_last_wave_check_runs_in_the_last_regions_step_before_anything_is_replaced(self) -> None:
+        rollout = self.jobs["rollout"]
+        last = release.ROLLOUT_STEPS[-1]
+        step = _step_by_name(rollout, last)
+        # The step is the one the tool calls the last wave, and it rolls that
+        # wave's one region.
+        self.assertEqual(continuity.LAST_WAVE_REGIONS, frozenset(gate.ACTIONS[last]))
+        (region,) = continuity.LAST_WAVE_REGIONS
+        commands = [
+            line.strip()
+            for line in step["run"].splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        # In its first release the check reports: a refusal is a warning and
+        # the wave goes on. The change after that one ends the step instead.
+        self.assertEqual(
+            commands[:6],
+            [
+                'TR_SECONDARY_DEADLINE="$(( $(date +%s) + TR_US_WEST_FORWARD_SECONDS ))"',
+                "export TR_SECONDARY_DEADLINE",
+                "bash tools/last-wave-continuity.sh || echo "
+                '"::warning::The check before the last wave did not pass. It does not block yet."',
+                "unset BASELINE",
+                "bash tools/roll-secondary-region.sh \\",
+                region + " \\",
+            ],
+        )
+        self.assertEqual(step["env"]["BASELINE"], "${{ needs.continuity-before.outputs.baseline }}")
+        self.assertEqual(
+            step["env"]["IMAGE_DIGEST"], "${{ needs.build-and-release.outputs.image_digest }}"
+        )
+        self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("if", step)
+        self.assertIn("continuity-before", _need_list(rollout))
+        self.assertIn("needs.continuity-before.result == 'success'", rollout["if"])
+        # The job checks out the release's commit: the script and the checker
+        # it starts are that commit's.
+        checkout = rollout["steps"][0]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        # Nothing else in the release starts the script or is handed the
+        # baseline, but the exit check.
+        holders, callers = [], []
+        for job_name, job in self.jobs.items():
+            for other in job.get("steps", []):
+                if "BASELINE" in (other.get("env") or {}):
+                    holders.append((job_name, other.get("name")))
+                if "last-wave-continuity.sh" in str(other.get("run", "")):
+                    callers.append((job_name, other.get("name")))
+            self.assertNotIn("BASELINE", job.get("env") or {})
+        self.assertEqual(callers, [("rollout", last)])
+        self.assertEqual(
+            holders,
+            [("rollout", last), ("continuity-after", "Verify release continuity after rollout")],
+        )
+        # No step after it replaces anything of another region.
+        names = [s.get("name") for s in rollout["steps"]]
+        for later in rollout["steps"][names.index(last) + 1:]:
+            body = str(later.get("run", ""))
+            self.assertNotIn("roll-secondary-region.sh", body)
+            self.assertNotIn("rolling-action", body)
+            self.assertNotIn("set-instance-template", body)
+
+
     def test_push_paths_and_ci_rehearsal_wiring(self) -> None:
         paths = self.on["push"]["paths"]
         for expected in (
             "tools/release_continuity.py",
+            "tools/last-wave-continuity.sh",
             "tools/deployment_interlock.py",
             "tools/release_possession.py",
             "tools/release_custody.py",
