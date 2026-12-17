@@ -131,8 +131,9 @@ func NewKeyring(options KeyringOptions) (*Keyring, error) {
 // Create refuses, with a *Refusal, when there is no accepted list
 // (no_accepted_list), when that list has expired (list_expired), when the
 // list does not name this instance's own digest at that moment
-// (self_not_listed), while the instance is draining (draining), and when
-// the keyring is at capacity (capacity).
+// (self_not_listed), when the list names any other image besides this
+// instance's own (list_transitional), while the instance is draining
+// (draining), and when the keyring is at capacity (capacity).
 func (k *Keyring) Create() (EpochRecord, error) {
 	// Draw the epoch id and seed before taking the custody lock so the
 	// caller's randomness source never runs under it. Destroy the seed on
@@ -165,6 +166,9 @@ func (k *Keyring) Create() (EpochRecord, error) {
 	}
 	if !list.Contains(k.self) {
 		return EpochRecord{}, refuse(ReasonSelfNotListed)
+	}
+	if !list.NamesOnly(k.self) {
+		return EpochRecord{}, refuse(ReasonListTransitional)
 	}
 
 	record := EpochRecord{
@@ -209,6 +213,9 @@ func (k *Keyring) Create() (EpochRecord, error) {
 		}
 		if !commitList.Contains(k.self) {
 			return EpochRecord{}, refuse(ReasonSelfNotListed)
+		}
+		if !commitList.NamesOnly(k.self) {
+			return EpochRecord{}, refuse(ReasonListTransitional)
 		}
 		if commitNow < record.CreatedAt || commitNow >= record.SealNotAfter || commitNow >= record.OpenNotAfter {
 			return EpochRecord{}, refuse(ReasonEpochExpired)

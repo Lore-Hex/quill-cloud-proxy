@@ -1921,3 +1921,147 @@ func TestBootHoldPossessionAnswerRequiresPinnedBootID(t *testing.T) {
 		t.Fatalf("legacy proof mismatch: boot=%s proofs=%d", legacyWire.Card.BootID, len(legacyWire.Proofs))
 	}
 }
+
+func TestBootHoldCreateCommitRefusesTransitionalList(t *testing.T) {
+	fleet := newTestFleet(t)
+	steady := newFakeClock()
+	priv, auth := testAuthorityKey(t, 0x66)
+	ctx := testContext(t, 1, 0x11, 0x22)
+	singleDoc, singleBundle := fleet.publish(testDigest("a"))
+	transDoc, _ := fleet.publishAt(fleet.clock.Unix()+1, testDigest("a"), testDigest("b"))
+	transList, err := ParseCustodyList(transDoc)
+	if err != nil {
+		t.Fatalf("ParseCustodyList: %v", err)
+	}
+	donor := fleet.startWith("donor", testDigest("a"), "europe-west4-b", singleDoc, singleBundle)
+	e1 := donor.mustCreate()
+
+	var (
+		stepMu    sync.Mutex
+		armSwap   bool
+		stepCount int
+		lists     *ListState
+	)
+	stepNow := func() time.Time {
+		stepMu.Lock()
+		shouldSwap := false
+		if armSwap {
+			stepCount++
+			if stepCount == 2 {
+				shouldSwap = true
+			}
+		}
+		stepMu.Unlock()
+		if shouldSwap {
+			// The calling goroutine already holds lists.mu inside Keyring.Create.
+			lists.list = transList
+		}
+		return fleet.clock.Now()
+	}
+
+	randSrc := newTestRand("commit-reval-transitional")
+	identity, err := NewIdentity(randSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists, err = NewListState(testDigest("a"), fleet.signer, stepNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lists.Offer(context.Background(), singleDoc, singleBundle); err != nil {
+		t.Fatal(err)
+	}
+	kr, err := NewKeyringWithBootHold(
+		KeyringOptions{
+			Now:        stepNow,
+			Rand:       randSrc,
+			SelfDigest: testDigest("a"),
+			SelfZone:   "us-central1-a",
+			Lists:      lists,
+		},
+		BootHoldOptions{
+			Authority:      auth,
+			Context:        ctx,
+			SelfInstanceID: "1000000000000000008",
+			BootID:         identity.BootID(),
+			SteadyNow:      steady.Now,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff, err := NewHandoff(HandoffOptions{
+		Identity: identity,
+		Keyring:  kr,
+		Lists:    lists,
+		Tokens:   fleet.launcher,
+		Now:      stepNow,
+		Rand:     randSrc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prot := &testInstance{
+		fleet:    fleet,
+		name:     "prot",
+		digest:   testDigest("a"),
+		zone:     "us-central1-a",
+		identity: identity,
+		lists:    lists,
+		keyring:  kr,
+		handoff:  handoff,
+	}
+	prot.take(donor)
+	kr.SetDraining(false)
+
+	ch, err := kr.IssueBootHoldChallenge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	permit := BootHoldPermit{
+		Generation:         1,
+		ReservationDigest:  ctx.ReservationDigest(),
+		PriorActionsDigest: ctx.PriorActionsDigest(),
+		InstanceID:         "1000000000000000008",
+		Zone:               "us-central1-a",
+		ImageDigest:        testDigest("a"),
+		BootID:             identity.BootID(),
+		Challenge:          ch.Nonce,
+		RequiredEpochs:     ids(e1.EpochID),
+		NotBefore:          ch.IssuedAt,
+		ExpiresAt:          ch.IssuedAt + 120,
+	}
+	input, err := BootHoldPermitSigningInput(permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := EncodeBootHoldPermit(permit, ed25519.Sign(priv, input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kr.ApplyBootHoldPermit(wire); err != nil {
+		t.Fatalf("ApplyBootHoldPermit: %v", err)
+	}
+
+	stepMu.Lock()
+	stepCount = 0
+	armSwap = true
+	stepMu.Unlock()
+
+	_, createErr := kr.Create()
+
+	stepMu.Lock()
+	armSwap = false
+	gotSteps := stepCount
+	stepMu.Unlock()
+
+	if gotSteps != 2 {
+		t.Fatalf("clock read %d times during Create, want 2", gotSteps)
+	}
+	if RefusalReason(createErr) != ReasonListTransitional {
+		t.Fatalf("Create commit revalidation under transitional list: err = %v, want %s", createErr, ReasonListTransitional)
+	}
+	if got := prot.epochIDs(); !slices.Equal(got, ids(e1.EpochID)) {
+		t.Fatalf("refused Create mutated keyring: %v", got)
+	}
+}

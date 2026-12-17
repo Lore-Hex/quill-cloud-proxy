@@ -1,5 +1,8 @@
 # Sealed batches: an encrypted Batch API
 
+**Amended on 2026-12-17 by [the first launch](sealed-batches-first-launch.md).**
+Where the two disagree, that document is right until this text is corrected.
+
 Status: design. Step 1 (key custody) and step 2 (storage) are specified in
 full in this document. Steps 3 to 5 each have a document of their own, and
 so has the order in which everything ships. `docs/design/batch-api.md`
@@ -12,6 +15,7 @@ describes batches as they run today.
 | `sealed-batches-step-4.md` | the SDK batch clients and the command-line tool: what a client checks and keeps, the calls, the job file, the test vectors |
 | `sealed-batches-step-5.md` | image and video batches: inputs and outputs in sealed parts; its byte formats (Appendix D) |
 | `sealed-batches-rollout.md` | the rollout plan: every switch and stage, what each waits for, the owner's part, what is watched, when to stop and how to go back |
+| `sealed-batches-first-launch.md` | the first launch: sealed managed jobs without the move of unsealed storage, the release interlock, qualification, compensation and what is deferred. It amends the others |
 
 ## Goal
 
@@ -1068,7 +1072,11 @@ requester's hand-off key. A response is bound to one request hash.
   and reads its answers, checks again, and only then makes the next epoch
   under the lock.
 - Making an epoch needs an accepted, unexpired list that names the
-  instance's own image, and room in the keyring.
+  instance's own image and no other, and room in the keyring. A list
+  that names a second image is a release's transitional list: while an
+  instance has accepted one it makes no epoch, by either rule above, and
+  everything else it does stays as it is. The final list of a release
+  names one image again.
 
 ## Budgets
 

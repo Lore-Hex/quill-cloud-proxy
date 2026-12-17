@@ -286,11 +286,13 @@ func TestAcceptNeedsAnAcceptedUnexpiredList(t *testing.T) {
 	// The requester's list expires between its request and the response.
 	fleet := newTestFleet(t)
 	now := fleet.clock.Unix()
+	holderOnly, holderOnlyBundle := fleet.publishAt(now-20, testDigest("h"))
 	long, longBundle := fleet.publishAt(now-10, testDigest("h"), testDigest("r"))
 	short := listDocument(now, now+60, testDigest("h"), testDigest("r"))
 	shortBundle := fleet.signer.sign(gcpWorkflow, short, now)
-	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", long, longBundle)
+	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", holderOnly, holderOnlyBundle)
 	holder.mustCreate()
+	holder.mustAccept(long, longBundle)
 	requester := fleet.startWith("r", testDigest("r"), "europe-west4-b", short, shortBundle)
 	d := &duo{fleet: fleet, holder: holder, requester: requester}
 
@@ -302,8 +304,9 @@ func TestAcceptNeedsAnAcceptedUnexpiredList(t *testing.T) {
 	}
 	// Start over without the epoch, to see that nothing is merged.
 	fleet2 := newTestFleet(t)
-	holder2 := fleet2.startWith("h", testDigest("h"), "us-central1-a", long, fleet2.signer.sign(gcpWorkflow, long, now-10))
+	holder2 := fleet2.startWith("h", testDigest("h"), "us-central1-a", holderOnly, fleet2.signer.sign(gcpWorkflow, holderOnly, now-20))
 	holder2.mustCreate()
+	holder2.mustAccept(long, fleet2.signer.sign(gcpWorkflow, long, now-10))
 	requester2 := fleet2.startWith("r", testDigest("r"), "europe-west4-b", short, fleet2.signer.sign(gcpWorkflow, short, now))
 	d2 := &duo{fleet: fleet2, holder: holder2, requester: requester2}
 	request, _ = requester2.mustRequest()
@@ -329,9 +332,11 @@ func TestAcceptRefusesAnUnlistedSender(t *testing.T) {
 	fleet.clock.Advance(minute)
 	// The holder runs under a newer list that names both; the requester has
 	// not seen it and its own list does not name the holder's image.
+	holderOnly, holderOnlyBundle := fleet.publishAt(fleet.clock.Unix()-1, testDigest("h"))
 	newer, newerBundle := fleet.publish(testDigest("h"), testDigest("r"))
-	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", newer, newerBundle)
+	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", holderOnly, holderOnlyBundle)
 	holder.mustCreate()
+	holder.mustAccept(newer, newerBundle)
 	d := &duo{fleet: fleet, holder: holder, requester: requester}
 
 	_, response := d.exchange(t)
@@ -550,10 +555,12 @@ func TestAcceptChecksTheBundlesListBeforeItMergesAnything(t *testing.T) {
 	t.Run("the requester's list expires while the bundle is checked", func(t *testing.T) {
 		fleet := newTestFleet(t)
 		now := fleet.clock.Unix()
+		holderOnly, holderOnlyBundle := fleet.publishAt(now-1, testDigest("h"))
 		short := listDocument(now, now+60, both...)
 		shortBundle := fleet.signer.sign(gcpWorkflow, short, now)
-		holder := fleet.startWith("h", testDigest("h"), "us-central1-a", short, shortBundle)
+		holder := fleet.startWith("h", testDigest("h"), "us-central1-a", holderOnly, holderOnlyBundle)
 		holder.mustCreate()
+		holder.mustAccept(short, shortBundle)
 		requester := fleet.startWith("r", testDigest("r"), "europe-west4-b", short, shortBundle)
 		d := &duo{fleet: fleet, holder: holder, requester: requester, document: short, bundle: shortBundle}
 		_, response := d.exchange(t)

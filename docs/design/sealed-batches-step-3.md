@@ -1,5 +1,8 @@
 # Sealed batches, step 3: sealed requests and answers
 
+**Amended on 2026-12-17 by [the first launch](sealed-batches-first-launch.md).**
+Where the two disagree, that document is right until this text is corrected.
+
 Status: design, not built. It stands on step 1 (key custody) and step 2
 (storage), which `sealed-batches.md` specifies in full, and it replaces that
 document's outline of step 3. Terms, the epoch, the custody list, format 3,

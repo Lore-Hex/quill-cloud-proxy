@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -26,6 +27,12 @@ except ModuleNotFoundError:
 PROJECT = "quill-cloud-proxy"
 HOST = "api.trustedrouter.com"
 TRUST_HOSTS = ("https://trust.trustedrouter.com", "https://trust.quill.lorehex.co")
+POLICY_API = (
+    "repos/Lore-Hex/quill-cloud-proxy/contents/"
+    "trust-page/gcp/stage-d-accepted.json?ref={commit}"
+)
+MAX_POLICY_BYTES = 64 * 1024
+POLICY_READ_SECONDS = 8
 REPORT_SECONDS = 30
 WAIT_SECONDS = 300
 POLL_SECONDS = 15
@@ -64,6 +71,7 @@ MAX_EVIDENCE_INSTANCES = 256
 BOUNDARIES = frozenset(("report", "before_reservation", "start", "after_us_central1",
                         "after_europe_us_east", "after_us_west", "rollout_finished"))
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}\Z", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -85,6 +93,7 @@ class VerifiedList:
     raw: bytes
     integrated_time: int
     parsed: check.CustodyList
+    signer_commit: str | None = None
 
 
 def emit(event: str, **fields) -> None:
@@ -153,26 +162,54 @@ def fetch(url: str, limit: int) -> bytes:
     return data
 
 
-def load_list(host: str) -> VerifiedList:
+def read_policy(commit: str) -> bytes:
+    # Through the authenticated API. An anonymous read of repository content
+    # shares its address, and that address's limit, with every other tenant of
+    # a hosted runner. gh takes its credential from the job; none passes here.
+    proc = subprocess.run(
+        ["gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+         POLICY_API.format(commit=commit)],
+        capture_output=True, timeout=POLICY_READ_SECONDS, check=False,
+    )
+    if proc.returncode != 0 or not 0 < len(proc.stdout) <= MAX_POLICY_BYTES:
+        raise HostUnavailable("policy unavailable")
+    return proc.stdout
+
+
+def policy_sha256_at(commit: str) -> str:
+    if not isinstance(commit, str) or COMMIT_SHA.fullmatch(commit) is None:
+        raise ValueError("invalid commit")
+    return hashlib.sha256(read_policy(commit)).hexdigest()
+
+
+def load_list(host: str, *, signer: bool = False) -> VerifiedList:
     base = host + "/gcp/custody-accepted.json"
     suffix = "?release=" + str(time.time_ns())
+    commit: str | None = None
     with tempfile.TemporaryDirectory(prefix="release-custody-") as directory:
         payload = Path(directory) / "list.json"
         bundle = Path(directory) / "list.bundle"
         payload.write_bytes(fetch(base + suffix, check.MAX_CUSTODY_LIST_BYTES))
-        bundle.write_bytes(fetch(base + ".bundle" + suffix, check.MAX_CUSTODY_BUNDLE_BYTES))
-        raw, integrated = check.verify_custody_list_files(payload, bundle)
+        bundle_bytes = fetch(base + ".bundle" + suffix, check.MAX_CUSTODY_BUNDLE_BYTES)
+        bundle.write_bytes(bundle_bytes)
+        if signer:
+            commit = check.custody_list_signer_commit(bundle_bytes)
+            raw, integrated = check.verify_custody_list_files(
+                payload, bundle, signer_commit=commit
+            )
+        else:
+            raw, integrated = check.verify_custody_list_files(payload, bundle)
     parsed = check.parse_custody_list(raw)
     now = int(time.time())
     if (now >= parsed.expires_at or parsed.issued_at > now + 300
             or parsed.issued_at > integrated + 300):
         raise ValueError("list time")
-    return VerifiedList(raw, integrated, parsed)
+    return VerifiedList(raw, integrated, parsed, commit)
 
 
-def list_attempt(host: str) -> VerifiedList | ListFailure:
+def list_attempt(host: str, *, signer: bool = False) -> VerifiedList | ListFailure:
     try:
-        return load_list(host)
+        return load_list(host, signer=signer) if signer else load_list(host)
     except (check.CheckError, ValueError):
         return ListFailure("verification_failed")
     except Exception:

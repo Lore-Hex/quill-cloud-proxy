@@ -250,11 +250,15 @@ func TestClockPanicReleasesLocksAndHasNoEffect(t *testing.T) {
 		setup := func(t *testing.T) (holder, requester *testInstance, clk *panicAtReadClock, reqBytes, holderTok []byte) {
 			t.Helper()
 			fleet := newTestFleet(t)
+			// The holder makes its epoch under a list of its own image
+			// alone, and only then accepts the list that names both.
+			only, onlyBun := fleet.publishAt(fleet.clock.Unix()-1, testDigest("h"))
 			doc, bun := fleet.publish(testDigest("h"), testDigest("r"))
 			clk = newPanicAtReadClock(fleet.clock)
 			holder = startWithClock(t, fleet, "ans-holder", testDigest("h"), "us-central1-a", clk.Now)
-			holder.mustAccept(doc, bun)
+			holder.mustAccept(only, onlyBun)
 			holder.mustCreate()
+			holder.mustAccept(doc, bun)
 			requester = fleet.startWith("ans-requester", testDigest("r"), "europe-west4-b", doc, bun)
 			reqBytes, _ = requester.mustRequest()
 			holderTok = holder.token()
@@ -373,10 +377,13 @@ func TestClockPanicReleasesLocksAndHasNoEffect(t *testing.T) {
 		setup := func(t *testing.T) (requester *testInstance, clk *panicAtReadClock, respBytes []byte, newerIssuedAt int64, epochID EpochID) {
 			t.Helper()
 			fleet := newTestFleet(t)
+			// As above: the epoch is made before the list names both.
+			only, onlyBun := fleet.publishAt(fleet.clock.Unix()-1, testDigest("h"))
 			doc1, bun1 := fleet.publish(testDigest("h"), testDigest("r"))
 			clk = newPanicAtReadClock(fleet.clock)
-			holder := fleet.startWith("acc-holder", testDigest("h"), "us-central1-a", doc1, bun1)
+			holder := fleet.startWith("acc-holder", testDigest("h"), "us-central1-a", only, onlyBun)
 			rec := holder.mustCreate()
+			holder.mustAccept(doc1, bun1)
 			requester = startWithClock(t, fleet, "acc-requester", testDigest("r"), "europe-west4-b", clk.Now)
 			requester.mustAccept(doc1, bun1)
 			reqBytes, _ := requester.mustRequest()

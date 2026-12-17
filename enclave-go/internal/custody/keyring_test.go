@@ -142,7 +142,7 @@ func TestCreateNeedsAnAcceptedUnexpiredListThatNamesThisInstance(t *testing.T) {
 	// A list that names it again lets it make one; once that list has
 	// expired it authorizes nothing.
 	fleet.clock.Advance(hour)
-	document, bundle = fleet.publish(testDigest("a"), testDigest("b"))
+	document, bundle = fleet.publish(testDigest("a"))
 	a.mustAccept(document, bundle)
 	a.mustCreate()
 	fleet.clock.Advance(14*day - time.Second)
@@ -815,5 +815,112 @@ func TestMergeSweepsFirst(t *testing.T) {
 	}
 	if destroyed := a.keyring.Sweep(); !slices.Equal(destroyed, []EpochID{old.EpochID}) {
 		t.Fatalf("the epoch destroyed by the merge was not reported: %v", destroyed)
+	}
+}
+
+func TestCreateTransitionalListAndPrecedence(t *testing.T) {
+	self := testDigest("a")
+	other := testDigest("b")
+	third := testDigest("c")
+
+	cases := []struct {
+		name       string
+		digests    []string
+		wantReason string
+		wantEpochs int
+	}{
+		{
+			name:       "single image naming this instance",
+			digests:    []string{self},
+			wantReason: "",
+			wantEpochs: 1,
+		},
+		{
+			name:       "transitional list naming this instance and another",
+			digests:    []string{self, other},
+			wantReason: ReasonListTransitional,
+			wantEpochs: 0,
+		},
+		{
+			name:       "single image naming another instance",
+			digests:    []string{other},
+			wantReason: ReasonSelfNotListed,
+			wantEpochs: 0,
+		},
+		{
+			name:       "several images none naming this instance",
+			digests:    []string{other, third},
+			wantReason: ReasonSelfNotListed,
+			wantEpochs: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fleet := newTestFleet(t)
+			initial, initialBundle := fleet.publish(self)
+			a := fleet.startWith("a", self, "us-central1-a", initial, initialBundle)
+
+			fleet.clock.Advance(minute)
+			document, bundle := fleet.publish(tc.digests...)
+			a.mustAccept(document, bundle)
+
+			record, err := a.keyring.Create()
+			if tc.wantReason == "" {
+				if err != nil {
+					t.Fatalf("Create: unexpected error %v", err)
+				}
+				if !a.keyring.Has(record.EpochID) {
+					t.Fatalf("keyring does not hold created epoch %s", record.EpochID)
+				}
+			} else if RefusalReason(err) != tc.wantReason {
+				t.Fatalf("Create: err = %v, want %s", err, tc.wantReason)
+			}
+			if got := len(a.keyring.Public()); got != tc.wantEpochs {
+				t.Fatalf("keyring holds %d epochs, want %d", got, tc.wantEpochs)
+			}
+		})
+	}
+}
+
+func TestCreateSequenceAcrossTransitionalList(t *testing.T) {
+	fleet := newTestFleet(t)
+	self := testDigest("a")
+	other := testDigest("b")
+
+	singleDoc, singleBundle := fleet.publish(self)
+	a := fleet.startWith("a", self, "us-central1-a", singleDoc, singleBundle)
+
+	first, err := a.keyring.Create()
+	if err != nil {
+		t.Fatalf("Create under single-image list: %v", err)
+	}
+	if !slices.Equal(a.epochIDs(), ids(first.EpochID)) {
+		t.Fatalf("epochs after first Create = %v, want [%s]", a.epochIDs(), first.EpochID)
+	}
+
+	// Accepting a transitional list naming a second image refuses Create and
+	// leaves the keyring unchanged.
+	fleet.clock.Advance(minute)
+	transDoc, transBundle := fleet.publish(self, other)
+	a.mustAccept(transDoc, transBundle)
+	if _, err := a.keyring.Create(); RefusalReason(err) != ReasonListTransitional {
+		t.Fatalf("Create under transitional list: err = %v, want %s", err, ReasonListTransitional)
+	}
+	if !slices.Equal(a.epochIDs(), ids(first.EpochID)) {
+		t.Fatalf("epochs after refused Create = %v, want [%s]", a.epochIDs(), first.EpochID)
+	}
+
+	// Accepting a newer single-image list naming only this instance allows
+	// Create again.
+	fleet.clock.Advance(minute)
+	finalDoc, finalBundle := fleet.publish(self)
+	a.mustAccept(finalDoc, finalBundle)
+	second, err := a.keyring.Create()
+	if err != nil {
+		t.Fatalf("Create under final single-image list: %v", err)
+	}
+	if !a.keyring.Has(first.EpochID) || !a.keyring.Has(second.EpochID) || len(a.keyring.Public()) != 2 {
+		t.Fatalf("epochs after final Create = %v, want %s and %s", a.epochIDs(), first.EpochID, second.EpochID)
 	}
 }

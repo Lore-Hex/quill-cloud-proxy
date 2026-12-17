@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/confidential-dot-ai/confidential-kubernetes/pkg/cdschain"
@@ -157,6 +158,39 @@ func trShape(v any) string {
 
 var releaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 var releaseDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+var deploymentName = regexp.MustCompile(`"deployment_name":"(production-[a-f0-9]{12})"`)
+
+// Only normalize labels in the decoded copy used for the shape hash. Keep the
+// exact collector argument (including all log filters) pinned everywhere else.
+// Both gateway slots can be live while the collector changes release labels.
+func trCollector(workloads map[string]any, releases []string) bool {
+	w, _ := workloads["telemetry-collector"].(map[string]any)
+	containers, _ := w["containers"].([]any)
+	if len(containers) != 1 {
+		return false
+	}
+	c, _ := containers[0].(map[string]any)
+	args, _ := c["args"].(map[string]any)
+	argv, _ := args["argv"].([]any)
+	if len(argv) != 1 {
+		return false
+	}
+	config, _ := argv[0].(string)
+	name := deploymentName.FindStringSubmatch(config)
+	if name == nil || strings.Count(config, name[1]) != 3 {
+		return false
+	}
+	const prefix = `[\"framework_release\"], \"`
+	for _, release := range releases {
+		label := prefix + release + `\")`
+		if strings.Contains(config, label) {
+			config = strings.ReplaceAll(config, name[1], "production-c6ea2a56ecd4")
+			argv[0] = strings.Replace(config, label, prefix+`v0.23.8\")`, 1)
+			return true
+		}
+	}
+	return false
+}
 
 // Keep the rest of the policy byte-for-byte equivalent after JSON
 // normalization, including commands, mounts, secrets and egress rules.
@@ -168,7 +202,7 @@ func trSlots(raw []byte, gateway, base string) []string {
 		return nil
 	}
 	workloads, _ := policy["workloads"].(map[string]any)
-	var slots []string
+	var slots, releases []string
 	for _, slot := range []string{"gateway", "gateway-b"} {
 		w, present := workloads[slot]
 		if !present {
@@ -200,8 +234,9 @@ func trSlots(raw []byte, gateway, base string) []string {
 		}
 		delete(workloads, slot)
 		slots = append(slots, slot)
+		releases = append(releases, tag)
 	}
-	if trShape(policy) != base {
+	if !trCollector(workloads, releases) || trShape(policy) != base {
 		return nil
 	}
 	return slots

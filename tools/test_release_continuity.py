@@ -5,6 +5,7 @@ import ast
 import base64
 import copy
 from dataclasses import replace
+import datetime
 from hashlib import sha256
 import io
 import json
@@ -15,6 +16,10 @@ import time as real_time
 import types
 import unittest
 from unittest.mock import patch
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.x509.oid import NameOID
 
 from tools import release_continuity as continuity
 from tools import release_custody as release
@@ -32,6 +37,10 @@ WEST = admission_fixtures.WEST
 SOURCE = "a" * 40
 OTHER_SOURCE = "b" * 40
 OTHER_INCOMING = "sha256:" + "7" * 64
+OWN_COMMIT = "c" * 40
+OTHER_COMMIT = "d" * 40
+OWN_POLICY = b'{"schema":"tr.stage-d-accepted/1","kind":"transitional","own":true}\n'
+OTHER_POLICY = b'{"schema":"tr.stage-d-accepted/1","kind":"transitional","own":false}\n'
 
 
 class ContinuityOfflineBase(unittest.TestCase):
@@ -50,10 +59,14 @@ class ContinuityOfflineBase(unittest.TestCase):
         self.before_vms = [
             member(i, r, self.prior_templates[r])
             for i, r in enumerate(gate.REGIONS, 1)
+        ] + [
+            member(len(gate.REGIONS) + 1, WEST, self.prior_templates[WEST])
         ]
         self.after_vms = [
             member(i + 10, r, self.next_templates[r])
             for i, r in enumerate(gate.REGIONS, 1)
+        ] + [
+            member(len(gate.REGIONS) + 11, WEST, self.next_templates[WEST])
         ]
         self.before_images = {
             vm.key: THIRD if vm.region == WEST else f.digest
@@ -66,6 +79,11 @@ class ContinuityOfflineBase(unittest.TestCase):
         self.inventory = self.enterContext(
             patch.object(gate, "inventory", return_value=self.before_fleet)
         )
+        self.own_policy = OWN_POLICY
+        self.own_policy_sha256 = sha256(self.own_policy).hexdigest()
+        self.policies = {OWN_COMMIT: self.own_policy, OTHER_COMMIT: OTHER_POLICY}
+        self.policy_failures = {}
+        self.policy_reads = {}
         self.raw = self.list_bytes()
         self.default_pair = self.signed(self.raw)
         self.pair_overrides = {}
@@ -85,6 +103,7 @@ class ContinuityOfflineBase(unittest.TestCase):
         self.enterContext(patch.object(gate, "cloud", side_effect=AssertionError("unexpected cloud call")))
         self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("unexpected command")))
         self.enterContext(patch.object(release, "fetch", side_effect=self.fetch))
+        self.enterContext(patch.object(release, "read_policy", side_effect=self.read_policy))
         self.enterContext(patch.object(release, "SharedKeys", return_value=f.keys))
         self.enterContext(patch.object(gate.check, "fetch_sealing_key", side_effect=self.sealing_key))
         self.enterContext(patch.object(gate.check, "fetch_possession", side_effect=self.answer))
@@ -93,6 +112,34 @@ class ContinuityOfflineBase(unittest.TestCase):
         )
 
     signer = admission_fixtures.RequiredList.signer
+    _cert_cache: dict[str, str] = {}
+
+    @classmethod
+    def cert_b64_for(cls, commit: str) -> str:
+        cached = cls._cert_cache.get(commit)
+        if cached is not None:
+            return cached
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "continuity-test")])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(cls.signer.public_key())
+            .serial_number(1)
+            .not_valid_before(datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc))
+            .not_valid_after(datetime.datetime(2035, 1, 1, tzinfo=datetime.timezone.utc))
+            .add_extension(
+                x509.UnrecognizedExtension(
+                    x509.ObjectIdentifier(gate.check.CUSTODY_LIST_SIGNER_COMMIT_OID),
+                    commit.encode("ascii"),
+                ),
+                critical=False,
+            )
+            .sign(private_key=cls.signer, algorithm=None)
+        )
+        encoded = base64.b64encode(cert.public_bytes(serialization.Encoding.DER)).decode("ascii")
+        cls._cert_cache[commit] = encoded
+        return encoded
 
     def advance(self, seconds):
         self.tick += seconds
@@ -105,27 +152,47 @@ class ContinuityOfflineBase(unittest.TestCase):
             expires_at=self.wall + expires,
         )
 
-    def signed(self, raw, *, integrated_at=None):
+    def signed(self, raw, *, integrated_at=None, commit=OWN_COMMIT):
         signature = base64.b64encode(self.signer.sign(raw)).decode()
         at = self.wall if integrated_at is None else integrated_at
         bundle = dict(
             mediaType=gate.check.SIGSTORE_BUNDLE_MEDIA_TYPE,
             messageSignature=dict(signature=signature),
-            verificationMaterial=dict(tlogEntries=[dict(integratedTime=str(at))]),
+            verificationMaterial=dict(
+                certificate=dict(rawBytes=self.cert_b64_for(commit)),
+                tlogEntries=[dict(integratedTime=str(at))],
+            ),
         )
         return raw, json.dumps(bundle).encode()
 
-    def set_list(self, raw, *, integrated_at=None):
+    def set_list(self, raw, *, integrated_at=None, commit=OWN_COMMIT):
         self.raw = raw
-        self.default_pair = self.signed(raw, integrated_at=integrated_at)
+        self.default_pair = self.signed(raw, integrated_at=integrated_at, commit=commit)
 
-    def verify_pair(self, bundle, payload, *, bundle_bytes, **kwargs):
+    def verify_pair(self, bundle, payload, *, bundle_bytes, signer_commit=None, **kwargs):
         self.assertEqual(bundle.read_bytes(), bundle_bytes)
+        if signer_commit is not None:
+            self.assertEqual(
+                signer_commit, gate.check.custody_list_signer_commit(bundle_bytes)
+            )
         signature = json.loads(bundle_bytes)["messageSignature"]["signature"]
         self.signer.public_key().verify(
             base64.b64decode(signature, validate=True),
             payload.read_bytes(),
         )
+
+    def read_policy(self, commit):
+        self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        self.policy_reads[commit] = self.policy_reads.get(commit, 0) + 1
+        remaining_failures = self.policy_failures.get(commit, 0)
+        if remaining_failures is None:
+            raise release.HostUnavailable("policy unavailable")
+        if remaining_failures > 0:
+            self.policy_failures[commit] = remaining_failures - 1
+            raise release.HostUnavailable("policy unavailable")
+        if commit not in self.policies or self.policies[commit] is None:
+            raise release.HostUnavailable("policy unavailable")
+        return self.policies[commit]
 
     def fetch(self, url, limit):
         host, path = url.split("/gcp/")
@@ -160,6 +227,8 @@ class ContinuityOfflineBase(unittest.TestCase):
         number=1,
         identity=None,
         at=None,
+        custody_list_raw=None,
+        epoch_expiries=None,
     ):
         f = self.fixture
         f.nonce = f.obj["nonce"] = f"{number:064x}"
@@ -181,11 +250,36 @@ class ContinuityOfflineBase(unittest.TestCase):
         finally:
             f.obj["proofs"] = copy.deepcopy(self.all_proofs)
         self.proofs[vm.vm.ip, f.nonce] = raw
-        if not empty:
+        if empty:
+            self.documents.pop(vm.vm.ip, None)
+        else:
             document = base64.b64decode(json.loads(verify.call_args.args[0])["document"])
+            doc_obj = json.loads(document)
+            list_raw = self.raw if custody_list_raw is None else custody_list_raw
+            parsed_list = gate.check.parse_custody_list(list_raw)
+            doc_obj["custody_list"] = {
+                "issued_at": parsed_list.issued_at,
+                "sha256": parsed_list.sha256_hex,
+            }
+            if epoch_expiries is not None:
+                for group in ("epochs", "pending", "open_only"):
+                    for entry in doc_obj[group]:
+                        if entry["epoch_id"] in epoch_expiries:
+                            entry["open_not_after"] = epoch_expiries[entry["epoch_id"]]
+            document = f.encoded(doc_obj)
             self.documents[vm.vm.ip] = f.envelope_for(document, **fields)
 
-    def record_all(self, vms, images, *, epochs=None, draining=0, number=1):
+    def record_all(
+        self,
+        vms,
+        images,
+        *,
+        epochs=None,
+        draining=0,
+        number=1,
+        custody_list_raw=None,
+        epoch_expiries=None,
+    ):
         for vm in vms:
             self.record(
                 vm,
@@ -193,6 +287,8 @@ class ContinuityOfflineBase(unittest.TestCase):
                 epochs=epochs,
                 draining=draining,
                 number=number,
+                custody_list_raw=custody_list_raw,
+                epoch_expiries=epoch_expiries,
             )
 
     def sealing_key(self, ip, host):
@@ -209,14 +305,31 @@ class ContinuityOfflineBase(unittest.TestCase):
             return gate.check.FetchResponse(503)
         return gate.check.FetchResponse(200, raw)
 
-    def cli_args(self, phase, *, run="42", attempt="1", source=SOURCE, incoming=INCOMING):
-        return [
+    def cli_args(
+        self,
+        phase,
+        *,
+        run="42",
+        attempt="1",
+        source=SOURCE,
+        incoming=INCOMING,
+        policy_sha256=None,
+    ):
+        args = [
             phase,
             "--run", run,
             "--attempt", attempt,
             "--source", source,
             "--incoming", incoming,
         ]
+        if phase == "before":
+            args.extend([
+                "--policy-sha256",
+                self.own_policy_sha256 if policy_sha256 is None else policy_sha256,
+            ])
+        elif policy_sha256 is not None:
+            args.extend(["--policy-sha256", policy_sha256])
+        return args
 
     def invoke(self, argv, *, stdin_text=""):
         out, err = io.StringIO(), io.StringIO()
@@ -294,14 +407,15 @@ class SignedContinuityTests(ContinuityOfflineBase):
         self.assertEqual(out, "")
         self.assertEqual(err, "release continuity refused (insufficient_holders)\n")
 
-        # Empty epoch set across all instances must also fail.
+        # Empty epoch set across all instances now succeeds with an empty baseline.
         self.challenges.clear()
         self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
-        with patch.object(continuity, "ENTRY_SECONDS", 5):
-            code, out, err = self.invoke(self.cli_args("before"))
-        self.assertEqual(code, 1)
-        self.assertEqual(out, "")
-        self.assertEqual(err, "release continuity refused (insufficient_holders)\n")
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        decoded = json.loads(bytes.fromhex(out[:-1]).decode("ascii"))
+        self.assertEqual(decoded["epoch_hashes"], [])
+        self.assertEqual(decoded["epoch_expiries"], [])
 
     def test_partial_proofs_never_combine_across_rounds(self):
         # Round 1: only first two VMs answer. Round 2: only last two VMs answer.
@@ -322,9 +436,21 @@ class SignedContinuityTests(ContinuityOfflineBase):
         old_list = self.list_bytes(images=[self.fixture.digest, THIRD], issued=-40)
         for h in release.TRUST_HOSTS:
             for n in (1, 2):
-                self.pair_overrides[(h, n)] = self.signed(old_list)
+                self.pair_overrides[(h, n)] = self.signed(old_list, commit=OTHER_COMMIT)
+        self.record_all(
+            self.before_vms, self.before_images, number=1, custody_list_raw=old_list
+        )
+        old_docs = dict(self.documents)
         self.record_all(self.before_vms, self.before_images, number=2)
-        code, out, err = self.invoke(self.cli_args("before"))
+        new_docs = dict(self.documents)
+
+        def round_docs(ip, host):
+            self.assertEqual(host, release.HOST)
+            docs = old_docs if len(self.challenges) <= 1 else new_docs
+            return gate.check.FetchResponse(200, docs[ip])
+
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=round_docs):
+            code, out, err = self.invoke(self.cli_args("before"))
         self.assertEqual(code, 0, err)
         self.assertEqual(err, "")
         self.assertRegex(out[:-1], r"^[0-9a-f]+$")
@@ -451,6 +577,7 @@ class SignedContinuityTests(ContinuityOfflineBase):
         # Host disagreement on repeated list read.
         self.inventory.side_effect = None
         self.set_list(self.list_bytes())
+        self.record_all(self.before_vms, self.before_images, number=1)
         self.reads = {h: 0 for h in release.TRUST_HOSTS}
         self.pair_overrides = {
             (release.TRUST_HOSTS[1], 2): self.signed(self.list_bytes(issued=-10)),
@@ -575,7 +702,8 @@ class SignedContinuityTests(ContinuityOfflineBase):
                                     *self.before_vms[1:], targets=dict(self.prior_templates))),
             ("drain_empty", fleet(replace(self.before_vms[0], drain=""),
                                   *self.before_vms[1:], targets=dict(self.prior_templates))),
-            ("missing_region", fleet(*self.before_vms[:-1], targets=dict(self.prior_templates))),
+            ("missing_region", fleet(*(vm for vm in self.before_vms if vm.region != WEST),
+                                     targets=dict(self.prior_templates))),
             ("missing_ip", fleet(replace(self.before_vms[0], vm=replace(self.before_vms[0].vm, ip=None)),
                                  *self.before_vms[1:], targets=dict(self.prior_templates))),
         ]
@@ -648,6 +776,15 @@ class SignedContinuityTests(ContinuityOfflineBase):
                 obj["checksum"] = continuity._binding_checksum(body)
             return self.make_envelope(obj)
 
+        hashes, expiries = base_obj["epoch_hashes"], base_obj["epoch_expiries"]
+        self.assertGreaterEqual(len(hashes), 2)
+        # A raw epoch id in the place of one hash, and one hash twice. Both
+        # lists stay in order and keep one expiry for each entry, so that
+        # nothing but the form of a hash, or the repeat, is at fault.
+        with_raw_id = sorted([self.all_epochs[0], *hashes[1:]])
+        with_repeat = sorted([hashes[0], *hashes])
+        self.assertEqual(with_raw_id, sorted(set(with_raw_id)))
+        self.assertEqual(len(with_raw_id), len(expiries))
         malformed_inputs = [
             ("empty", ""),
             ("newline_only", "\n"),
@@ -659,18 +796,23 @@ class SignedContinuityTests(ContinuityOfflineBase):
             ("uppercase_hex", envelope.upper()),
             ("odd_hex", envelope[:-1]),
             ("non_hex", "z" * 16),
-            ("oversized", "a" * (16 * 1024)),
+            ("oversized", "a" * (continuity.MAX_ENVELOPE_CHARS + 1)),
             ("not_json", b"{bad".hex()),
             ("duplicate_json_key", b'{"schema":"x","schema":"x"}'.hex()),
             ("non_canonical_spaces", json.dumps(base_obj, sort_keys=True).encode("ascii").hex()),
-            ("wrong_schema", rebuild({**base_obj, "schema": "tr.release-continuity/2"})),
+            ("wrong_schema", rebuild({**base_obj, "schema": "tr.release-continuity/1"})),
+            ("future_schema", rebuild({**base_obj, "schema": "tr.release-continuity/3"})),
             ("wrong_phase", rebuild({**base_obj, "phase": "after"})),
             ("extra_field", rebuild({**base_obj, "extra": 1})),
             ("missing_field", rebuild({k: v for k, v in base_obj.items() if k != "nonce_sha256"})),
             ("empty_epochs", rebuild({**base_obj, "epoch_hashes": []})),
-            ("raw_epoch_id", rebuild({**base_obj, "epoch_hashes": [self.all_epochs[0]]})),
+            ("raw_epoch_id", rebuild({**base_obj, "epoch_hashes": with_raw_id})),
             ("unsorted_epochs", rebuild({**base_obj, "epoch_hashes": list(reversed(base_obj["epoch_hashes"]))})),
-            ("duplicate_epochs", rebuild({**base_obj, "epoch_hashes": [base_obj["epoch_hashes"][0]] * 2})),
+            ("duplicate_epochs", rebuild({
+                **base_obj,
+                "epoch_hashes": with_repeat,
+                "epoch_expiries": [expiries[0], *expiries],
+            })),
             ("empty_donors", rebuild({**base_obj, "donor_digests": []})),
             ("unsorted_donors", rebuild({**base_obj, "donor_digests": list(reversed(base_obj["donor_digests"]))})),
             ("bool_run", rebuild({**base_obj, "run": True})),
@@ -705,13 +847,13 @@ class SignedContinuityTests(ContinuityOfflineBase):
         bad_argvs = [
             [],
             ["invalid-phase", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING],
-            ["before", "--run", "0", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING],
-            ["before", "--run", "01", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING],
-            ["before", "--run", "42", "--attempt", "-1", "--source", SOURCE, "--incoming", INCOMING],
-            ["before", "--run", "42", "--attempt", "1", "--source", SOURCE.upper(), "--incoming", INCOMING],
-            ["before", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", sentinel],
-            ["before", "--run", "42", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING],
-            ["before", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING, "--extra", sentinel],
+            ["before", "--run", "0", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING, "--policy-sha256", self.own_policy_sha256],
+            ["before", "--run", "01", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING, "--policy-sha256", self.own_policy_sha256],
+            ["before", "--run", "42", "--attempt", "-1", "--source", SOURCE, "--incoming", INCOMING, "--policy-sha256", self.own_policy_sha256],
+            ["before", "--run", "42", "--attempt", "1", "--source", SOURCE.upper(), "--incoming", INCOMING, "--policy-sha256", self.own_policy_sha256],
+            ["before", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", sentinel, "--policy-sha256", self.own_policy_sha256],
+            ["before", "--run", "42", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING, "--policy-sha256", self.own_policy_sha256],
+            ["before", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING, "--policy-sha256", self.own_policy_sha256, "--extra", sentinel],
             ["before", "--help"],
         ]
         for argv in bad_argvs:
@@ -788,11 +930,11 @@ class SignedContinuityTests(ContinuityOfflineBase):
         blocker = threading.Event()
         finished = threading.Event()
 
-        def stalled_collect(members, nonce, seconds):
+        def stalled_collect(members, nonce, seconds, *, custody=False):
             collect_calls.append((nonce, seconds))
             if len(collect_calls) == 1:
                 try:
-                    result = stalled_orig(members, nonce, 5.0)
+                    result = stalled_orig(members, nonce, 5.0, custody=custody)
                     observed_new_epoch.append(
                         self.all_epochs[-1] in result[0][self.after_vms[0].key]["epochs"]
                     )
@@ -800,7 +942,7 @@ class SignedContinuityTests(ContinuityOfflineBase):
                     return result
                 finally:
                     finished.set()
-            return stalled_orig(members, nonce, 5.0)
+            return stalled_orig(members, nonce, 5.0, custody=custody)
 
         started = real_time.monotonic()
         try:
@@ -829,11 +971,11 @@ class SignedContinuityTests(ContinuityOfflineBase):
         exc_orig = exc_reader.collect
         exc_calls = []
 
-        def failing_collect(members, nonce, seconds):
+        def failing_collect(members, nonce, seconds, *, custody=False):
             exc_calls.append((nonce, seconds))
             if len(exc_calls) == 1:
                 raise RuntimeError("private collect detail")
-            return exc_orig(members, nonce, 5.0)
+            return exc_orig(members, nonce, 5.0, custody=custody)
 
         with patch.object(gate, "ProofReader", return_value=exc_reader), \
                 patch.object(exc_reader, "collect", side_effect=failing_collect), \
@@ -858,9 +1000,9 @@ class SignedContinuityTests(ContinuityOfflineBase):
             partial_orig = partial_reader.collect
             seen = []
 
-            def slow_partial(members, nonce, seconds):
+            def slow_partial(members, nonce, seconds, *, custody=False):
                 seen.append((nonce, seconds))
-                result = partial_orig(members, nonce, 5.0)
+                result = partial_orig(members, nonce, 5.0, custody=custody)
                 if len(seen) == 1:
                     real_time.sleep(0.06)
                 return result
@@ -929,7 +1071,7 @@ class SignedContinuityTests(ContinuityOfflineBase):
             ("cr", env_bytes + b"\r"),
             ("utf8_non_ascii", env_bytes + "\u00e9".encode("utf-8")),
             ("invalid_utf8", env_bytes + b"\xff"),
-            ("oversized", b"a" * (16 * 1024)),
+            ("oversized", b"a" * (continuity.MAX_ENVELOPE_CHARS + 1)),
         ):
             with self.subTest(sys_stdin=label):
                 out, err = io.StringIO(), io.StringIO()
@@ -980,6 +1122,667 @@ class SignedContinuityTests(ContinuityOfflineBase):
                 self.assertNotEqual(node.module.split(".")[0], "os")
         self.assertNotIn("environ", source)
         self.assertNotIn("getenv", source)
+
+    def test_entry_succeeds_with_own_two_image_list_and_encodes_epoch_expiries(self):
+        two_image_list = self.list_bytes(images=[self.fixture.digest, INCOMING])
+        self.set_list(two_image_list, commit=OWN_COMMIT)
+        images = {vm.key: self.fixture.digest for vm in self.before_vms}
+        self.record_all(self.before_vms, images, number=1)
+
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        decoded = json.loads(bytes.fromhex(out[:-1]).decode("ascii"))
+        self.assertEqual(decoded["schema"], "tr.release-continuity/2")
+        doc = self.fixture.verified.document
+        expected = {
+            continuity._epoch_hash(e.epoch_id): e.open_not_after
+            for e in (*doc.epochs, *doc.pending, *doc.open_only)
+        }
+        ordered = sorted(expected)
+        self.assertEqual(decoded["epoch_hashes"], ordered)
+        self.assertEqual(decoded["epoch_expiries"], [expected[h] for h in ordered])
+        identity = continuity.ReleaseIdentity(42, 1, SOURCE, INCOMING)
+        baseline = continuity.decode_binding(out, identity)
+        self.assertEqual(baseline.epoch_hashes, tuple(ordered))
+        self.assertEqual(baseline.epoch_expiries, tuple(expected[h] for h in ordered))
+
+    def test_list_not_own_waits_then_succeeds_and_refuses_after_budget(self):
+        # Plain refusal after the whole budget when the list's commit names another policy.
+        self.set_list(self.raw, commit=OTHER_COMMIT)
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_not_own)\n")
+
+        # Waits on round 1 (other commit) and succeeds on round 2 (own commit).
+        self.challenges.clear()
+        self.reads = {h: 0 for h in release.TRUST_HOSTS}
+        self.policy_reads.clear()
+        self.tick = 1.0
+        self.set_list(self.raw, commit=OWN_COMMIT)
+        self.pair_overrides = {
+            (h, n): self.signed(self.raw, commit=OTHER_COMMIT)
+            for h in release.TRUST_HOSTS
+            for n in (1, 2)
+        }
+        self.record_all(self.before_vms, self.before_images, number=1)
+        self.record_all(self.before_vms, self.before_images, number=2)
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+
+    def test_policy_read_failure_retries_and_successful_read_is_cached_per_commit(self):
+        # Transient policy read failure retries with list_unavailable and succeeds once readable.
+        self.policy_failures[OWN_COMMIT] = 1
+        self.record_all(self.before_vms, self.before_images, number=2)
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.policy_reads[OWN_COMMIT], 2)
+
+        # Persistent policy read failure refuses with list_unavailable.
+        self.challenges.clear()
+        self.policy_reads.clear()
+        self.policy_failures[OWN_COMMIT] = None
+        self.tick = 1.0
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_unavailable)\n")
+        self.assertEqual(self.policy_reads[OWN_COMMIT], 1)
+
+        # Successful read is remembered per commit across multiple rounds.
+        self.challenges.clear()
+        self.policy_reads.clear()
+        self.policy_failures.clear()
+        self.tick = 1.0
+        self.set_list(self.raw, commit=OTHER_COMMIT)
+        for n in (1, 2, 3):
+            self.record_all(self.before_vms, self.before_images, number=n)
+        with patch.object(continuity, "ENTRY_SECONDS", 12):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_not_own)\n")
+        self.assertEqual(len(self.challenges), 3)
+        self.assertEqual(self.policy_reads[OTHER_COMMIT], 1)
+
+    def test_list_single_image_refused_immediately_without_wait(self):
+        single = self.list_bytes(images=[INCOMING])
+        self.set_list(single, commit=OWN_COMMIT)
+        images = {vm.key: INCOMING for vm in self.before_vms}
+        self.record_all(self.before_vms, images, number=1)
+
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_single_image)\n")
+        self.assertEqual(len(self.challenges), 1)
+        self.assertEqual(self.tick, 1.0)
+
+    def test_different_signer_commits_across_hosts_refused_as_list_mismatch(self):
+        self.pair_overrides = {
+            (release.TRUST_HOSTS[1], 2): self.signed(self.raw, commit=OTHER_COMMIT),
+        }
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_mismatch)\n")
+
+    def test_list_not_adopted_older_document_waits_and_succeeds_once_adopted(self):
+        older = self.list_bytes(issued=-60)
+        target_vm = self.before_vms[0]
+        self.record(
+            target_vm,
+            image=self.before_images[target_vm.key],
+            number=1,
+            custody_list_raw=older,
+        )
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_not_adopted)\n")
+
+        # Round 1 serves the older document; round 2 serves the adopted document.
+        self.challenges.clear()
+        self.tick = 1.0
+        older_doc = self.documents[target_vm.vm.ip]
+        self.record_all(self.before_vms, self.before_images, number=2)
+        adopted_doc = self.documents[target_vm.vm.ip]
+
+        def evolving_doc(ip, host):
+            self.assertEqual(host, release.HOST)
+            if ip == target_vm.vm.ip and len(self.challenges) <= 1:
+                return gate.check.FetchResponse(200, older_doc)
+            if ip == target_vm.vm.ip:
+                return gate.check.FetchResponse(200, adopted_doc)
+            return gate.check.FetchResponse(200, self.documents[ip])
+
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=evolving_doc):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+
+    def test_list_not_adopted_when_one_member_holds_no_epoch_while_others_do(self):
+        non_west = next(vm for vm in self.before_vms if vm.region != WEST)
+        self.record(
+            non_west,
+            image=self.before_images[non_west.key],
+            epochs=[],
+            number=1,
+        )
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_not_adopted)\n")
+
+    def test_insufficient_last_wave_holders_refused_and_passing_counterpart(self):
+        west_vms = [vm for vm in self.before_vms if vm.region == WEST]
+        self.assertEqual(len(west_vms), 2)
+        # Every epoch has >= 2 holders overall, but the last epoch has only 1 holder in WEST.
+        self.record(
+            west_vms[0],
+            image=self.before_images[west_vms[0].key],
+            epochs=self.all_epochs[:-1],
+            number=1,
+        )
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (insufficient_last_wave_holders)\n")
+
+        # Passing counterpart: both WEST members hold every epoch (even when non-WEST
+        # members do not hold the last epoch).
+        self.challenges.clear()
+        self.tick = 1.0
+        for vm in self.before_vms:
+            subset = self.all_epochs if vm.region == WEST else self.all_epochs[:-1]
+            self.record(vm, image=self.before_images[vm.key], epochs=subset, number=1)
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+
+    def test_empty_fleet_entry_and_exit_and_single_instance_new_epoch_at_exit(self):
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        baseline = self.capture_baseline()
+        decoded = json.loads(bytes.fromhex(baseline[:-1]).decode("ascii"))
+        self.assertEqual(decoded["epoch_hashes"], [])
+        self.assertEqual(decoded["epoch_expiries"], [])
+
+        # Exit with empty baseline and empty answers succeeds.
+        self.switch_to_after(number=2, epochs=[])
+        code, out, err = self.invoke(self.cli_args("after"), stdin_text=baseline)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, continuity.SUCCESS_OUTPUT + "\n")
+        self.assertEqual(err, "")
+
+        # Exit where one instance proves an epoch the others do not is refused.
+        self.record_all(self.after_vms, self.after_images, epochs=[], number=3)
+        self.record(
+            self.after_vms[0],
+            image=INCOMING,
+            epochs=[self.all_epochs[0]],
+            number=3,
+        )
+        with patch.object(continuity, "EXIT_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("after"), stdin_text=baseline)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (coverage_incomplete)\n")
+
+    def test_expiry_at_exit_boundary(self):
+        expiring = json.loads(self.fixture.document)["open_only"][0]["epoch_id"]
+        remaining = [e for e in self.all_epochs if e != expiring]
+        expiry_at = self.wall + 100
+        self.record_all(
+            self.before_vms,
+            self.before_images,
+            number=1,
+            epoch_expiries={expiring: expiry_at},
+        )
+        baseline = self.capture_baseline()
+
+        # One second before open_not_after, the epoch is still required.
+        self.wall = expiry_at - 1
+        self.switch_to_after(number=2, epochs=remaining)
+        with patch.object(continuity, "EXIT_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("after"), stdin_text=baseline)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (coverage_incomplete)\n")
+
+        # At open_not_after, the epoch has expired and is no longer required.
+        self.wall = expiry_at
+        self.record_all(self.after_vms, self.after_images, epochs=remaining, number=3)
+        code, out, err = self.invoke(self.cli_args("after"), stdin_text=baseline)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, continuity.SUCCESS_OUTPUT + "\n")
+        self.assertEqual(err, "")
+
+    def test_conflicting_epoch_expiry_at_exit_refused(self):
+        # An epoch's open_not_after never changes. An answer at exit that gives a
+        # baseline epoch another expiry is refused at once and is not waited on.
+        epoch = self.all_epochs[0]
+        self.record_all(
+            self.before_vms,
+            self.before_images,
+            number=1,
+            epoch_expiries={epoch: self.wall + 1000},
+        )
+        baseline = self.capture_baseline()
+        entry_challenges = len(self.challenges)
+
+        # The same expiry at exit passes.
+        self.switch_to_after(number=2)
+        self.record_all(
+            self.after_vms,
+            self.after_images,
+            number=2,
+            epoch_expiries={epoch: self.wall + 1000},
+        )
+        code, out, err = self.invoke(self.cli_args("after"), stdin_text=baseline)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, continuity.SUCCESS_OUTPUT + "\n")
+        self.assertEqual(len(self.challenges), entry_challenges + 1)
+
+        # Another expiry for the same epoch does not.
+        self.record_all(
+            self.after_vms,
+            self.after_images,
+            number=3,
+            epoch_expiries={epoch: self.wall + 2000},
+        )
+        code, out, err = self.invoke(self.cli_args("after"), stdin_text=baseline)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (proof_incomplete)\n")
+        self.assertEqual(len(self.challenges), entry_challenges + 2)
+
+    def test_epoch_that_expires_during_entry_is_passed_over(self):
+        expiry_at = self.entry_across_an_expiry(3)
+        self.assertGreater(self.wall, expiry_at)
+
+    def test_epoch_is_passed_over_from_the_second_of_its_expiry(self):
+        # The wait ends in the very second of open_not_after. From that
+        # second on the epoch does not count: entry succeeds on that round.
+        expiry_at = self.entry_across_an_expiry(continuity.POLL_SECONDS)
+        self.assertEqual(self.wall, expiry_at)
+
+    def entry_across_an_expiry(self, seconds_ahead):
+        expiring = json.loads(self.fixture.document)["open_only"][0]["epoch_id"]
+        remaining = [e for e in self.all_epochs if e != expiring]
+        self.assertEqual(len(remaining), len(self.all_epochs) - 1)
+        expiry_at = self.wall + seconds_ahead
+        waiting = next(vm for vm in self.before_vms if vm.region != WEST)
+
+        # Round 1: every member proves every epoch, and one document still names
+        # an older list, so entry waits. The wait carries the wall clock past
+        # the epoch's open_not_after.
+        self.record_all(
+            self.before_vms,
+            self.before_images,
+            number=1,
+            epoch_expiries={expiring: expiry_at},
+        )
+        self.record(
+            waiting,
+            image=self.before_images[waiting.key],
+            number=1,
+            custody_list_raw=self.list_bytes(issued=-60),
+            epoch_expiries={expiring: expiry_at},
+        )
+        first_docs = dict(self.documents)
+        # Round 2: nobody proves the expired epoch any more.
+        self.record_all(
+            self.before_vms,
+            self.before_images,
+            epochs=remaining,
+            number=2,
+            epoch_expiries={expiring: expiry_at},
+        )
+        second_docs = dict(self.documents)
+
+        def round_docs(ip, host):
+            self.assertEqual(host, release.HOST)
+            docs = first_docs if len(self.challenges) <= 1 else second_docs
+            return gate.check.FetchResponse(200, docs[ip])
+
+        def sleep(seconds):
+            self.advance(seconds)
+            self.wall += seconds
+
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=round_docs), \
+                patch.object(self.clock, "sleep", sleep):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+        self.assertGreaterEqual(self.wall, expiry_at)
+        decoded = json.loads(bytes.fromhex(out[:-1]).decode("ascii"))
+        self.assertEqual(
+            decoded["epoch_hashes"], sorted(continuity._epoch_hash(e) for e in remaining)
+        )
+        self.assertNotIn(continuity._epoch_hash(expiring), decoded["epoch_hashes"])
+        self.assertNotIn(expiry_at, decoded["epoch_expiries"])
+        return expiry_at
+
+    def test_entry_waits_while_own_list_of_two_images_lacks_the_incoming_image(self):
+        # A list issued from the release's own policy that names two images,
+        # the donors', and not the incoming one. Entry waits for the
+        # publication that names the incoming image, and refuses if none comes.
+        without_incoming = self.list_bytes(images=[self.fixture.digest, THIRD], issued=-40)
+        self.record_all(
+            self.before_vms, self.before_images, number=1, custody_list_raw=without_incoming
+        )
+        old_docs = dict(self.documents)
+        self.set_list(without_incoming, commit=OWN_COMMIT)
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_mismatch)\n")
+        self.assertEqual(self.policy_reads, {})
+
+        self.challenges.clear()
+        self.reads = {h: 0 for h in release.TRUST_HOSTS}
+        self.tick = 1.0
+        self.set_list(self.list_bytes(), commit=OWN_COMMIT)
+        for h in release.TRUST_HOSTS:
+            for n in (1, 2):
+                self.pair_overrides[(h, n)] = self.signed(without_incoming, commit=OWN_COMMIT)
+        self.record_all(self.before_vms, self.before_images, number=2)
+        new_docs = dict(self.documents)
+
+        def round_docs(ip, host):
+            self.assertEqual(host, release.HOST)
+            docs = old_docs if len(self.challenges) <= 1 else new_docs
+            return gate.check.FetchResponse(200, docs[ip])
+
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=round_docs):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.policy_reads, {OWN_COMMIT: 1})
+
+    def test_own_list_of_one_image_is_refused_at_once_while_a_document_lags(self):
+        # Whose list it is and how many images it names are settled before
+        # adoption is waited for: no wait, one round, one policy read.
+        single = self.list_bytes(images=[INCOMING])
+        self.set_list(single, commit=OWN_COMMIT)
+        images = {vm.key: INCOMING for vm in self.before_vms}
+        self.record_all(self.before_vms, images, number=1)
+        lagging = self.before_vms[0]
+        self.record(
+            lagging,
+            image=INCOMING,
+            number=1,
+            custody_list_raw=self.list_bytes(images=[self.fixture.digest, INCOMING], issued=-60),
+        )
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_single_image)\n")
+        self.assertEqual(len(self.challenges), 1)
+        self.assertEqual(self.tick, 1.0)
+        self.assertEqual(self.policy_reads, {OWN_COMMIT: 1})
+
+    def test_policy_read_made_while_a_document_lags_is_remembered(self):
+        # Round 1: the list is the release's own and one document still names
+        # an older list. The policy can be read then, and no longer once the
+        # documents have caught up. The first read serves.
+        target_vm = self.before_vms[0]
+        self.record(
+            target_vm,
+            image=self.before_images[target_vm.key],
+            number=1,
+            custody_list_raw=self.list_bytes(issued=-60),
+        )
+        older_doc = self.documents[target_vm.vm.ip]
+        self.record_all(self.before_vms, self.before_images, number=2)
+        adopted_doc = self.documents[target_vm.vm.ip]
+
+        def evolving_doc(ip, host):
+            self.assertEqual(host, release.HOST)
+            if ip == target_vm.vm.ip and len(self.challenges) <= 1:
+                return gate.check.FetchResponse(200, older_doc)
+            if ip == target_vm.vm.ip:
+                return gate.check.FetchResponse(200, adopted_doc)
+            return gate.check.FetchResponse(200, self.documents[ip])
+
+        def readable_in_round_one(commit):
+            self.policy_reads[commit] = self.policy_reads.get(commit, 0) + 1
+            if len(self.challenges) > 1:
+                raise release.HostUnavailable("policy unavailable")
+            return self.policies[commit]
+
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=evolving_doc), \
+                patch.object(release, "read_policy", side_effect=readable_in_round_one):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.policy_reads, {OWN_COMMIT: 1})
+
+    def test_empty_fleet_entry_refuses_a_list_of_another_policy(self):
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        self.set_list(self.raw, commit=OTHER_COMMIT)
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_not_own)\n")
+
+    def test_empty_fleet_entry_refuses_an_own_list_of_one_image(self):
+        self.set_list(self.list_bytes(images=[INCOMING]), commit=OWN_COMMIT)
+        images = {vm.key: INCOMING for vm in self.before_vms}
+        self.record_all(self.before_vms, images, epochs=[], number=1)
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_single_image)\n")
+        self.assertEqual(len(self.challenges), 1)
+        self.assertEqual(self.tick, 1.0)
+
+    def test_empty_fleet_entry_needs_an_answer_from_every_instance(self):
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        silent = self.before_vms[0]
+        del self.proofs[silent.vm.ip, f"{1:064x}"]
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (proof_incomplete)\n")
+
+    def test_baseline_envelope_holds_a_full_keyring(self):
+        # The most the gateway can hold and the most a custody list can name.
+        limits = Path(__file__).resolve().parents[1] / "enclave-go/internal/custody/limits.go"
+        self.assertRegex(limits.read_text(encoding="utf-8"), r"(?m)^\tmaxEpochs = 256$")
+        self.assertEqual(gate.check.MAX_CUSTODY_LIST_DIGESTS, 64)
+        identity = continuity.ReleaseIdentity((1 << 63) - 1, (1 << 63) - 1, SOURCE, INCOMING)
+        donors = tuple(sorted("sha256:" + sha256(b"donor %d" % i).hexdigest() for i in range(64)))
+        hashes = tuple(sorted(sha256(b"epoch %d" % i).hexdigest() for i in range(256)))
+        full = continuity.Baseline(
+            identity, donors, hashes, (gate.check.MAX_SAFE_INT,) * 256, "f" * 64
+        )
+        envelope = continuity.encode_binding(full)
+        self.assertEqual(len(envelope), 53400)
+        self.assertLessEqual(len(envelope), continuity.MAX_ENVELOPE_CHARS)
+        self.assertEqual(continuity.decode_binding(envelope + "\n", identity), full)
+        # It also passes the bounded reader of the exit step, as text and as bytes.
+        for stream in (io.StringIO(envelope + "\n"), io.BytesIO(envelope.encode("ascii") + b"\n")):
+            self.assertEqual(
+                continuity.decode_binding(continuity._read_bounded_stdin(stream), identity), full
+            )
+        # One character less room and the same baseline is refused, by name.
+        with patch.object(continuity, "MAX_ENVELOPE_CHARS", len(envelope) - 1):
+            with self.assertRaises(continuity.Refused) as refused:
+                continuity.encode_binding(full)
+        self.assertEqual(refused.exception.reason, "envelope_too_large")
+
+    def test_envelope_epoch_expiries_shapes_and_old_schema_refused(self):
+        baseline_line = self.capture_baseline()
+        base_obj = json.loads(bytes.fromhex(baseline_line[:-1]).decode("ascii"))
+        self.inventory.reset_mock()
+
+        def rebuild(mutated):
+            obj = copy.deepcopy(mutated)
+            body = {k: v for k, v in obj.items() if k != "checksum"}
+            obj["checksum"] = continuity._binding_checksum(body)
+            return self.make_envelope(obj)
+
+        expiries = base_obj["epoch_expiries"]
+        v1_body = {
+            k: v for k, v in base_obj.items() if k not in ("checksum", "epoch_expiries")
+        }
+        v1_body["schema"] = "tr.release-continuity/1"
+        v1_checksum = sha256(
+            b"tr.release-continuity/1/binding\x00" + continuity._canonical_json(v1_body)
+        ).hexdigest()
+        v1_envelope = self.make_envelope({**v1_body, "checksum": v1_checksum})
+
+        bad_envelopes = [
+            ("missing_expiries", rebuild({k: v for k, v in base_obj.items() if k != "epoch_expiries"})),
+            ("too_few_expiries", rebuild({**base_obj, "epoch_expiries": expiries[:-1]})),
+            ("too_many_expiries", rebuild({**base_obj, "epoch_expiries": expiries + [1]})),
+            ("bool_expiry", rebuild({**base_obj, "epoch_expiries": [True, *expiries[1:]]})),
+            ("float_expiry", rebuild({**base_obj, "epoch_expiries": [1.5, *expiries[1:]]})),
+            ("zero_expiry", rebuild({**base_obj, "epoch_expiries": [0, *expiries[1:]]})),
+            ("negative_expiry", rebuild({**base_obj, "epoch_expiries": [-1, *expiries[1:]]})),
+            ("string_expiry", rebuild({**base_obj, "epoch_expiries": ["100", *expiries[1:]]})),
+            ("oversized_expiry", rebuild({**base_obj, "epoch_expiries": [gate.check.MAX_SAFE_INT + 1, *expiries[1:]]})),
+            ("non_list_expiry", rebuild({**base_obj, "epoch_expiries": None})),
+            ("old_schema_v1", v1_envelope),
+            ("old_schema_with_expiries", rebuild({**base_obj, "schema": "tr.release-continuity/1"})),
+        ]
+        for label, bad in bad_envelopes:
+            with self.subTest(case=label):
+                code, out, err = self.invoke(self.cli_args("after"), stdin_text=bad)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "release continuity refused (invalid_binding)\n")
+        self.inventory.assert_not_called()
+
+    def test_policy_sha256_cli_argument_validation(self):
+        base_before = ["before", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING]
+        base_after = ["after", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING]
+        bad_argvs = [
+            ("before_missing", base_before),
+            ("before_empty", [*base_before, "--policy-sha256", ""]),
+            ("before_short", [*base_before, "--policy-sha256", "a" * 63]),
+            ("before_long", [*base_before, "--policy-sha256", "a" * 65]),
+            ("before_upper", [*base_before, "--policy-sha256", "A" * 64]),
+            ("before_non_hex", [*base_before, "--policy-sha256", "g" * 64]),
+            (
+                "before_duplicate",
+                [*base_before, "--policy-sha256", self.own_policy_sha256, "--policy-sha256", self.own_policy_sha256],
+            ),
+            ("after_with_valid", [*base_after, "--policy-sha256", self.own_policy_sha256]),
+            ("after_with_empty", [*base_after, "--policy-sha256", ""]),
+        ]
+        for label, argv in bad_argvs:
+            with self.subTest(case=label):
+                code, out, err = self.invoke(argv)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "release continuity refused (invalid_arguments)\n")
+        self.inventory.assert_not_called()
+
+    def test_verified_answers_validates_names_list_and_open_not_after(self):
+        vm = self.before_vms[0]
+        epoch_a = self.all_epochs[0]
+        epoch_b = self.all_epochs[1]
+        valid = {
+            "verification": "ok",
+            "epochs": [epoch_a],
+            "image_digest": self.fixture.digest,
+            "draining": 0,
+            "names_list": True,
+            "open_not_after": {epoch_a: self.wall + 100},
+        }
+        self.assertEqual(
+            continuity._verified_answers({vm.key: valid}, self.before_fleet),
+            {vm.key: valid},
+        )
+
+        bad_cases = [
+            ("names_list_missing", {k: v for k, v in valid.items() if k != "names_list"}),
+            ("names_list_int_1", {**valid, "names_list": 1}),
+            ("names_list_int_0", {**valid, "names_list": 0}),
+            ("names_list_str", {**valid, "names_list": "true"}),
+            ("names_list_none", {**valid, "names_list": None}),
+            ("expiries_missing", {k: v for k, v in valid.items() if k != "open_not_after"}),
+            ("expiries_none", {**valid, "open_not_after": None}),
+            ("expiries_list", {**valid, "open_not_after": [self.wall + 100]}),
+            ("expiries_missing_key", {**valid, "open_not_after": {}}),
+            ("expiries_extra_key", {**valid, "open_not_after": {epoch_a: self.wall + 100, epoch_b: self.wall + 100}}),
+            ("expiries_bool_true", {**valid, "open_not_after": {epoch_a: True}}),
+            ("expiries_bool_false", {**valid, "open_not_after": {epoch_a: False}}),
+            ("expiries_zero", {**valid, "open_not_after": {epoch_a: 0}}),
+            ("expiries_negative", {**valid, "open_not_after": {epoch_a: -1}}),
+            ("expiries_float", {**valid, "open_not_after": {epoch_a: 1.5}}),
+            ("expiries_str", {**valid, "open_not_after": {epoch_a: "100"}}),
+            ("expiries_too_large", {**valid, "open_not_after": {epoch_a: gate.check.MAX_SAFE_INT + 1}}),
+        ]
+        for label, bad in bad_cases:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    continuity._verified_answers({vm.key: bad}, self.before_fleet),
+                    {},
+                )
+
+    def test_conflicting_epoch_expiry_and_invalid_last_wave_regions_refused(self):
+        # Conflicting open_not_after across answers raises proof_incomplete immediately.
+        epoch_a = self.all_epochs[0]
+        fake_answers = {
+            vm.key: {
+                "verification": "ok",
+                "epochs": [epoch_a],
+                "image_digest": self.before_images[vm.key],
+                "draining": 0,
+                "names_list": True,
+                "open_not_after": {epoch_a: self.wall + (100 if i == 0 else 200)},
+            }
+            for i, vm in enumerate(self.before_vms)
+        }
+        reader = gate.ProofReader()
+        with patch.object(gate, "ProofReader", return_value=reader), \
+                patch.object(
+                    reader,
+                    "collect",
+                    return_value=(fake_answers, sha256(self.raw).hexdigest()),
+                ):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (proof_incomplete)\n")
+        self.assertEqual(len(self.challenges), 1)
+
+        # Invalid LAST_WAVE_REGIONS refuses at start of phase without reading inventory.
+        self.inventory.reset_mock()
+        for bad_wave in (
+            frozenset(),
+            frozenset(gate.REGIONS),
+            frozenset({"unknown-region"}),
+        ):
+            with self.subTest(bad_wave=bad_wave), patch.object(
+                continuity, "LAST_WAVE_REGIONS", bad_wave
+            ):
+                code, out, err = self.invoke(self.cli_args("before"))
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "release continuity refused (invalid_fleet)\n")
+        self.inventory.assert_not_called()
 
 
 if __name__ == "__main__":

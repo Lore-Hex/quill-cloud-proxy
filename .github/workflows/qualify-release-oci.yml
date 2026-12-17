@@ -28,8 +28,8 @@ on:
 permissions:
   contents: read
 env:
-  # Initial qualification uses the source actually deployed in both clouds.
-  SOURCE: ${{ inputs.source || 'efea558310ea66c74e6ea1c9748fd05dc6359fe7' }}
+  # Pull requests qualify the checked-out PR merge SHA; non-PR callers supply an explicit source SHA.
+  SOURCE: ${{ github.event_name == 'pull_request' && github.sha || inputs.source }}
 jobs:
   build:
     runs-on: ubuntu-26.04
@@ -37,13 +37,35 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plane: ${{ inputs.gcp_only && fromJSON('["gcp"]') || fromJSON('["gcp","azure"]') }}
+        plane: ${{ github.event_name != 'pull_request' && inputs.gcp_only && fromJSON('["gcp"]') || fromJSON('["gcp","azure"]') }}
         replica: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Verify pull request merge revision against origin/main
+        if: github.event_name == 'pull_request'
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$PR_BASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$SOURCE" == "$EXPECTED_SHA" ]]
+          [[ "$(git rev-parse --verify HEAD)" == "$SOURCE" ]]
+          git merge-base --is-ancestor "$PR_BASE_SHA" origin/main
+          git merge-base --is-ancestor "$PR_BASE_SHA" "$SOURCE"
+      - name: Verify requested source revision is on origin/main
+        if: github.event_name != 'pull_request'
+        env:
+          INPUT_SOURCE: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_SOURCE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$SOURCE" == "$INPUT_SOURCE" ]]
+          git merge-base --is-ancestor "$SOURCE" origin/main
       - name: Rebuild on an independent machine without cloud credentials
         env:
           PLANE: ${{ matrix.plane }}
@@ -53,7 +75,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE" =~ ^[a-f0-9]{40}$ ]]
-          git merge-base --is-ancestor "$SOURCE" origin/main
           bash tools/build-release-oci.sh "$PLANE" "$SOURCE" "$RUNNER_TEMP/image"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -61,7 +82,7 @@ jobs:
           path: ${{ runner.temp }}/image/record.json
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.replica == 1 && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && matrix.replica == 1 && github.ref == 'refs/heads/main'
         with:
           name: oci-image-${{ matrix.plane }}
           path: ${{ runner.temp }}/image/image.tar
@@ -81,9 +102,10 @@ jobs:
       - id: digests
         name: Compare full verified manifest digests for each cloud
         env:
-          GCP_ONLY: ${{ inputs.gcp_only }}
+          GCP_ONLY: ${{ github.event_name != 'pull_request' && inputs.gcp_only || false }}
         run: |
           set -euo pipefail
+          [[ "$SOURCE" =~ ^[a-f0-9]{40}$ ]]
           planes=(gcp azure)
           if [[ "$GCP_ONLY" == true ]]; then planes=(gcp); fi
           for plane in "${planes[@]}"; do

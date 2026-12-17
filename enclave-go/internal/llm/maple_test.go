@@ -72,7 +72,7 @@ func checkMapleToolStop(t *testing.T, model string) {
 }
 
 func TestMapleEncryptedAdapterPreservesUsage(t *testing.T) {
-	for _, native := range []string{maple.Model, maple.ErgoModel, maple.InklingUncensoredModel, maple.Flash1214Model} {
+	for _, native := range []string{maple.Model, maple.ErgoModel, maple.InklingUncensoredModel, maple.Flash1214Model, maple.Flash1214UncensoredModel} {
 		t.Run(native, func(t *testing.T) { checkMapleEncryptedUsage(t, native) })
 	}
 }
@@ -109,6 +109,8 @@ func TestMapleRefusesUnpinnedAndBYOKBeforeSend(t *testing.T) {
 	for _, option := range []InvokeOptions{
 		{Provider: "maple", UpstreamModel: maple.ErgoModel, ProviderAPIKey: "byok"},
 		{Provider: "maple", UpstreamModel: maple.Flash1214Model, ProviderAPIKey: "byok"},
+		{Provider: "maple", UpstreamModel: maple.Flash1214UncensoredModel, ProviderAPIKey: "byok"},
+		{Provider: "maple", UpstreamModel: "benthecarman/deepseek-v4.1-flash-1214-uncensored"},
 		{Provider: "maple", UpstreamModel: "deepseek/deepseek-v4.1-flash-1214"},
 		{Provider: "maple", UpstreamModel: maple.InklingUncensoredModel, ProviderAPIKey: "byok"},
 		{Provider: "maple", UpstreamModel: "inkling-2-small"},

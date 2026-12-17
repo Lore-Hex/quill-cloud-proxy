@@ -32,7 +32,7 @@ Not eligible for the Trusted tier or BYOK.
   admin origin. The entire URL stays inside the gateway shape. The log agent
   and telemetry collector admit two fixed pricing failure messages; the
   collector also changes release labels. The base shape pins these changes
-  exactly. Neither logging config nor the pricing URL is a rotation field.
+  exactly. Neither the logging rules nor the pricing URL is a rotation field.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
@@ -54,7 +54,13 @@ Not eligible for the Trusted tier or BYOK.
   No operator, TA, node, model or access changes are auto-approved.
 - To reproduce the shape pins from the reviewed entry 27, parse its
   allowlist with JSON numbers preserved. Remove the gateway workload
-  from the workloads map and hash the remaining policy with Go's compact
+  from the workloads map. In the telemetry collector's sole configuration
+  argument, normalize just the three matching production deployment labels
+  (`production-` plus 12 lowercase hex digits) to `production-c6ea2a56ecd4`
+  and the framework release label to `v0.23.8`. The latter must match a
+  gateway tag in this same signed policy, including during slot overlap.
+  Compare every other byte of the argument, including its filter expressions,
+  as part of the original shape. Hash the remaining policy with Go's compact
   `json.Marshal` (sorted map keys). In the removed workload, omit only
   `containers[0].digest`, `image` and the two `env.values` keys
   `CI_FRAMEWORK_RELEASE` and `CI_FRAMEWORK_RELEASE_BUNDLE_SHA256`, then

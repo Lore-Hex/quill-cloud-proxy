@@ -3697,6 +3697,185 @@ class CustodyBundleFilesTests(unittest.TestCase):
             info2 = json.loads(record_path.read_text(encoding="utf-8"))
             self.assertFalse(Path(info2["dir_path"]).exists())
 
+    def _make_cert_der(self, commit_bytes: bytes | None) -> bytes:
+        import datetime
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.x509.oid import NameOID
+
+        key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "custody-test")])
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(1)
+            .not_valid_before(datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc))
+            .not_valid_after(datetime.datetime(2035, 1, 1, tzinfo=datetime.timezone.utc))
+        )
+        if commit_bytes is not None:
+            builder = builder.add_extension(
+                x509.UnrecognizedExtension(
+                    x509.ObjectIdentifier(skc.CUSTODY_LIST_SIGNER_COMMIT_OID),
+                    commit_bytes,
+                ),
+                critical=False,
+            )
+        cert = builder.sign(private_key=key, algorithm=None)
+        return cert.public_bytes(serialization.Encoding.DER)
+
+    def test_custody_list_signer_commit_reads_both_bundle_forms_and_refuses_invalid(
+        self,
+    ) -> None:
+        self.assertEqual(skc.CUSTODY_LIST_SIGNER_COMMIT_OID, "1.3.6.1.4.1.57264.1.3")
+        commit = "0123456789abcdef" * 2 + "01234567"
+        valid_der = self._make_cert_der(commit.encode("ascii"))
+
+        for use_chain in (False, True):
+            with self.subTest(use_cert_chain=use_chain):
+                bundle_bytes = json.dumps(
+                    self._valid_bundle_dict(
+                        cert_der=valid_der, use_cert_chain=use_chain
+                    )
+                ).encode("utf-8")
+                self.assertEqual(
+                    skc.custody_list_signer_commit(bundle_bytes), commit
+                )
+
+        # Missing extension, wrong lengths, uppercase hex, non-ASCII, unparseable DER.
+        bad_ders = [
+            ("no_extension", self._make_cert_der(None)),
+            ("short_39", self._make_cert_der(commit[:-1].encode("ascii"))),
+            ("long_41", self._make_cert_der((commit + "a").encode("ascii"))),
+            ("uppercase_hex", self._make_cert_der(commit.upper().encode("ascii"))),
+            ("non_hex", self._make_cert_der(b"g" * 40)),
+            ("non_ascii", self._make_cert_der(b"\xff" * 40)),
+            ("unparseable_cert", b"not-a-der-cert-SECRET-CERT-DATA"),
+        ]
+        for label, bad_der in bad_ders:
+            with self.subTest(der_case=label):
+                bundle_bytes = json.dumps(
+                    self._valid_bundle_dict(cert_der=bad_der)
+                ).encode("utf-8")
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.custody_list_signer_commit(bundle_bytes)
+                self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+                self.assertNotIn("SECRET-CERT-DATA", ctx.exception.detail)
+
+        # Bare public key and second certificate form are refused.
+        bare_key_bundle = self._valid_bundle_dict(cert_der=valid_der)
+        bare_key_bundle["verificationMaterial"]["publicKey"] = {"hint": "bare"}
+        both_forms_bundle = self._valid_bundle_dict(cert_der=valid_der)
+        both_forms_bundle["verificationMaterial"]["x509CertificateChain"] = {
+            "certificates": [{"rawBytes": _b64_encode(valid_der)}]
+        }
+        no_media_bundle = self._valid_bundle_dict(cert_der=valid_der)
+        del no_media_bundle["mediaType"]
+        for label, bundle_bytes in (
+            ("bare_public_key", json.dumps(bare_key_bundle).encode("utf-8")),
+            ("both_cert_forms", json.dumps(both_forms_bundle).encode("utf-8")),
+            ("missing_media_type", json.dumps(no_media_bundle).encode("utf-8")),
+            ("not_json", b"{bad-json"),
+        ):
+            with self.subTest(bundle_case=label):
+                with self.assertRaises(skc.CheckError) as ctx:
+                    skc.custody_list_signer_commit(bundle_bytes)
+                self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+
+    def test_verify_custody_list_files_passes_signer_commit_and_refuses_malformed(
+        self,
+    ) -> None:
+        commit = "0123456789abcdef" * 2 + "01234567"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cosign_record = root / "cosign-record.json"
+            list_path = root / "custody-accepted.json"
+            bundle_path = root / "custody-accepted.json.bundle"
+            list_bytes = _make_custody_list_bytes()
+            list_path.write_bytes(list_bytes)
+            bundle_path.write_text(
+                json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+            )
+            self._write_fake_tool(
+                bin_dir,
+                "openssl",
+                "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+            )
+            self._write_fake_tool(
+                bin_dir,
+                "cosign",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({str(cosign_record)!r}, 'w', encoding='utf-8') as f:\n"
+                    "    json.dump({'argv': sys.argv[1:]}, f)\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                got_bytes, got_time = skc.verify_custody_list_files(
+                    list_path, bundle_path, signer_commit=commit
+                )
+            self.assertEqual(got_bytes, list_bytes)
+            self.assertEqual(got_time, NOW - 590)
+
+            cosign_args = json.loads(cosign_record.read_text(encoding="utf-8"))["argv"]
+            self.assertEqual(len(cosign_args), 11)
+            seen_bundle = cosign_args[3]
+            seen_list = cosign_args[10]
+            self.assertEqual(
+                cosign_args,
+                [
+                    "verify-blob",
+                    "--new-bundle-format",
+                    "--bundle",
+                    seen_bundle,
+                    "--certificate-identity",
+                    skc.CUSTODY_LIST_SIGNER_IDENTITY,
+                    "--certificate-oidc-issuer",
+                    skc.CUSTODY_LIST_SIGNER_ISSUER,
+                    "--certificate-github-workflow-sha",
+                    commit,
+                    seen_list,
+                ],
+            )
+            self.assertFalse(Path(seen_bundle).parent.exists())
+
+        # Malformed signer_commit is refused before openssl or cosign runs.
+        for bad_commit in ("", commit[:-1], commit + "a", commit.upper(), "g" * 40, 123):
+            with self.subTest(bad_commit=bad_commit), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                openssl_marker, cosign_marker = self._install_marker_doubles(bin_dir, root)
+                list_path = root / "custody-accepted.json"
+                bundle_path = root / "custody-accepted.json.bundle"
+                list_path.write_bytes(_make_custody_list_bytes())
+                bundle_path.write_text(
+                    json.dumps(self._valid_bundle_dict()), encoding="utf-8"
+                )
+                with patch.dict(os.environ, {"PATH": str(bin_dir)}):
+                    with self.assertRaises(skc.CheckError) as ctx:
+                        skc.verify_custody_list_files(
+                            list_path,
+                            bundle_path,
+                            signer_commit=bad_commit,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(ctx.exception.reason, "custody_list_signature_invalid")
+                    with self.assertRaises(skc.CheckError) as ctx2:
+                        skc._verify_custody_list_signature(
+                            bundle_path,
+                            list_path,
+                            signer_commit=bad_commit,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(ctx2.exception.reason, "custody_list_signature_invalid")
+                self.assertFalse(openssl_marker.exists())
+                self.assertFalse(cosign_marker.exists())
+
 
 # ---------------------------------------------------------------------------
 # Tests: Single monotonic HTTP deadline (real http.client response parser)

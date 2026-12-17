@@ -16,7 +16,10 @@ python3 -m tools.aws_eif_manifest verify --manifest "$tmp/approved.json" \
   --signature "$tmp/approved.bundle" --expected-source "$source_commit"
 jq -e --arg hash "$legacy_eif" '.eif_sha256 == $hash' "$tmp/approved.json" >/dev/null
 tag="quill-enclave:eif-$source_commit"
-bash tools/build-aws-eif-image.sh --platform linux/amd64 --file enclave-go/Dockerfile.enclave \
+# Pull the historical fixture's base images through the pinned mirror and verify the exact transformed recipe before building.
+sed -E 's#^(FROM (--platform=[$]BUILDPLATFORM )?)(golang|rust|node):#\1mirror.gcr.io/library/\3:#' enclave-go/Dockerfile.enclave > "$tmp/Dockerfile.fixture"
+printf '%s  %s\n' 03b082f1948f2f3eb50ca9ed53b030cfda0ffe7cf2eba572fb51829c81b7273f "$tmp/Dockerfile.fixture" | sha256sum -c -
+bash "$root/tools/build-aws-eif-image.sh" --platform linux/amd64 --file "$tmp/Dockerfile.fixture" \
   --build-arg "SOURCE_REVISION=$source_commit" --build-arg BUILD_TAGS=cloud_aws,llm_multi \
   --build-arg QUILL_TLS_MODE=acme --build-arg QUILL_API_HOST=api-aws.trustedrouter.com \
   --build-arg QUILL_ACME_DNS_GCP_PROJECT=quill-cloud-proxy \

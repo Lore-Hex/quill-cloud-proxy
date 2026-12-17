@@ -160,18 +160,38 @@ func newNineFleetConfigured(t *testing.T, size, regions int, configure func(*nin
 	return f
 }
 
+// The lists follow the publisher. A release begins with a list that names
+// the listed images and its own (issue(true)) and ends with a list that names
+// its own alone (finish). A daily re-issue (issue(false)) names what the list
+// before it named. While a list names more than one image no instance makes
+// an epoch, so every scenario that expects one to be made ends its release.
 func (f *nineFleet) issue(addImage bool) {
 	if addImage {
 		digest := testDigest(fmt.Sprintf("nine-image-%d", len(f.added)))
 		f.digests = append(f.digests, digest)
 		f.added[digest] = time.Now()
 	}
-	// The requested fourteen-day digest retention means none leaves in this
-	// nine-day scenario. The current publisher design instead finalizes to a
-	// single digest; this test models the requested rollout policy explicitly.
-	f.digests = slices.DeleteFunc(f.digests, func(d string) bool { return time.Since(f.added[d]) >= 14*nineDay })
-	f.lists.publish(f.digests...)
-	f.issued = time.Now()
+	f.publish()
+}
+
+// finish is a release's last step: the list is narrowed to the image the
+// release brought.
+func (f *nineFleet) finish() {
+	f.digests = f.digests[len(f.digests)-1:]
+	f.publish()
+	f.releases++
+}
+
+// Lists are ordered by their second of issue. A scenario may issue two at
+// one instant, so the later is dated one second after the earlier, well
+// inside the five minutes an instance allows.
+func (f *nineFleet) publish() {
+	at := time.Now().Unix()
+	if !f.issued.IsZero() && at <= f.issued.Unix() {
+		at = f.issued.Unix() + 1
+	}
+	f.lists.publishAt(at, f.digests...)
+	f.issued = time.Unix(at, 0)
 }
 
 func (f *nineFleet) startNode(zone int) *nineNode {
@@ -562,20 +582,23 @@ func TestCustodyNineDays(t *testing.T) {
 			}
 			// Eight releases at day 1..8 + 6h. Keeping rollouts away from day-six
 			// rotation gives its global preference deadline an unchanged fleet.
+			// Each ends ten minutes after its last replacement, when its list
+			// is narrowed: the rotation of day six needs a list of one image.
 			day, within := minute/(24*60), minute%(24*60)
-			if day >= 1 && day <= 8 && within >= 6*60 && within <= 6*60+30 && (within-6*60)%10 == 0 {
+			if day >= 1 && day <= 8 && within >= 6*60 && within <= 6*60+40 && (within-6*60)%10 == 0 {
 				step := (within - 6*60) / 10
 				if step == 0 {
 					f.issue(true)
 				}
-				f.replace([]int{step * 3, step*3 + 1, step*3 + 2})
-				if step == 3 {
-					f.releases++
+				if step < 4 {
+					f.replace([]int{step * 3, step*3 + 1, step*3 + 2})
+				} else {
+					f.finish()
 				}
 			}
 		}
-		if f.releases != 8 || len(f.digests) != 9 {
-			t.Fatalf("releases=%d retained digests=%d, want 8 and 9", f.releases, len(f.digests))
+		if f.releases != 8 || len(f.added) != 9 || len(f.digests) != 1 {
+			t.Fatalf("releases=%d images=%d listed=%d, want 8, 9 and 1", f.releases, len(f.added), len(f.digests))
 		}
 		if err := nineCheckCreations(f.epochs, f.start); err != nil {
 			t.Error(err)
@@ -636,7 +659,9 @@ func TestCustodyReleaseThatIsTooFast(t *testing.T) {
 		recipient.node.stop()
 		recipient.stopped = true
 		f.replace([]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
-		f.releases++
+		// The release ends at once, and narrows the list: without that the new
+		// fleet would make no epoch at all, however long it waited.
+		f.finish()
 		coldBase := time.Now()
 		// Old request/response ciphertext remains in the same drop. New boots
 		// have different identity and hand-off keys and cannot recover it.
@@ -699,7 +724,9 @@ func TestCustodyOneRegionAtATime(t *testing.T) {
 				}
 			}
 		}
-		f.releases++
+		// With the list narrowed every instance may make an epoch again. That
+		// none does in the hour after is the hand-off's doing, not the list's.
+		f.finish()
 		for i := 0; i < 60; i++ {
 			f.minute()
 			f.inspect(false, f.start)
