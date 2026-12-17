@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1338,6 +1339,256 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 		t.Fatal("a made no epoch under the list that names its image alone")
 	}
 	t.Logf("epochs made while the workers ran: a=%d b=%d c=%d", madeBy[0].Load(), madeBy[1].Load(), madeBy[2].Load())
+
+	// A second boot of image a, for what the three nodes above cannot show
+	// once L3 is accepted. L3 names image a alone, so an epoch that a made
+	// while the workers ran could go to no other instance. Here both boots
+	// make epochs under L3, one at a time, and each new epoch must reach
+	// the other boot while the other five operations run on all four nodes.
+	// b and c ask, answer and try to make epochs throughout: nobody answers
+	// them, nothing is taken in from them, and they make nothing.
+	a2 := startNode("a2", imgA, "us-east4-c")
+	if adopted, err := a2.lists.Offer(ctx, l3Doc, l3Bundle); err != nil || !adopted {
+		t.Fatalf("a2: Offer L3: adopted=%v err=%v", adopted, err)
+	}
+	nodes = append(nodes, a2)
+	for _, n := range nodes {
+		if latest := n.lists.latest(); latest == nil || latest.IssuedAt() != testStart+2 {
+			t.Fatalf("%s has not accepted L3 before the second boot's phase", n.name)
+		}
+	}
+	bootsCtx, bootsCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer bootsCancel()
+	const (
+		perBoot = 8
+		// A boot of image a asks b and c this many times each. Each such
+		// answer is one more request that b or c remembers, and the clock
+		// of this test does not move, so the number is kept small.
+		asksOfDropped = 10
+	)
+	var (
+		others, makers sync.WaitGroup
+		stop           = make(chan struct{})
+		offers         = make([]atomic.Int64, len(nodes))
+		documents      = make([]atomic.Int64, len(nodes))
+		asks           = make([]atomic.Int64, len(nodes))
+		handed         atomic.Int64
+	)
+	failed := func() bool {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return firstErr != nil
+	}
+	running := func() bool {
+		select {
+		case <-stop:
+			return false
+		default:
+			return bootsCtx.Err() == nil
+		}
+	}
+	// until waits for a condition that the workers bring about. It gives up
+	// when a worker has reported an error or the time limit has passed.
+	until := func(cond func() bool) bool {
+		for !cond() {
+			if bootsCtx.Err() != nil || failed() {
+				return false
+			}
+			time.Sleep(200 * time.Microsecond)
+		}
+		return true
+	}
+	// passed says whether every worker of every node has finished a round
+	// since the counts in since were read.
+	counts := func() [][3]int64 {
+		out := make([][3]int64, len(nodes))
+		for i := range nodes {
+			out[i] = [3]int64{offers[i].Load(), documents[i].Load(), asks[i].Load()}
+		}
+		return out
+	}
+	passed := func(since [][3]int64) bool {
+		for i, now := range counts() {
+			for k := range now {
+				if now[k] <= since[i][k] {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	otherBoot := func(n *node) *node {
+		if n == a {
+			return a2
+		}
+		return a
+	}
+
+	for idx, n := range nodes {
+		// Offer: the three lists again and again. None is newer than L3.
+		others.Add(1)
+		go func(idx int, n *node) {
+			defer others.Done()
+			lists := [][2][]byte{{l1Doc, l1Bundle}, {l2Doc, l2Bundle}, {l3Doc, l3Bundle}}
+			for i := 0; running(); i++ {
+				adopted, err := n.lists.Offer(bootsCtx, lists[i%len(lists)][0], lists[i%len(lists)][1])
+				if bootsCtx.Err() != nil {
+					return
+				}
+				if adopted || (err != nil && RefusalReason(err) != ReasonListStale) {
+					recordErr("%s Offer beside the second boot: adopted=%v err=%v", n.name, adopted, err)
+					return
+				}
+				offers[idx].Add(1)
+				runtime.Gosched()
+			}
+		}(idx, n)
+
+		// BuildDocument.
+		others.Add(1)
+		go func(idx int, n *node) {
+			defer others.Done()
+			for running() {
+				raw, err := BuildDocument(n.keyring, n.lists)
+				if err != nil && !errors.Is(err, ErrNothingToPublish) {
+					recordErr("%s BuildDocument beside the second boot: %v", n.name, err)
+					return
+				}
+				if err == nil {
+					var read readDocument
+					if err := json.Unmarshal(raw, &read); err != nil {
+						recordErr("%s unmarshal document beside the second boot: %v", n.name, err)
+						return
+					}
+					for _, ep := range read.Epochs {
+						if ep.GenesisListIssuedAt > read.CustodyList.IssuedAt {
+							recordErr("%s document shows epoch genesis_list_issued_at=%d > custody_list.issued_at=%d",
+								n.name, ep.GenesisListIssuedAt, read.CustodyList.IssuedAt)
+							return
+						}
+					}
+				}
+				documents[idx].Add(1)
+				runtime.Gosched()
+			}
+		}(idx, n)
+
+		// BuildRequest, another node's Answer, and Accept. A boot of image a
+		// asks the other boot, and b and c a few times. b and c ask every
+		// other node in turn, and try to make an epoch.
+		others.Add(1)
+		go func(idx int, n *node) {
+			defer others.Done()
+			for i := 0; running(); i++ {
+				runtime.Gosched()
+				var p *node
+				switch {
+				case n.digest != imgA:
+					p = nodes[(idx+1+i%(len(nodes)-1))%len(nodes)]
+				case i < 4*asksOfDropped:
+					p = []*node{otherBoot(n), b, otherBoot(n), c}[i%4]
+				default:
+					p = otherBoot(n)
+				}
+				msg, _, err := n.handoff.BuildRequest(n.token)
+				if err != nil {
+					recordErr("%s BuildRequest beside the second boot: %v", n.name, err)
+					return
+				}
+				resp, _, err := p.handoff.Answer(bootsCtx, msg, p.token)
+				if bootsCtx.Err() != nil {
+					return
+				}
+				if n.digest != imgA {
+					if RefusalReason(err) != ReasonDigestNotListed {
+						recordErr("%s asked %s under L3, which does not name its image: err=%v, want digest_not_listed", n.name, p.name, err)
+						return
+					}
+					if _, err := n.keyring.Create(); RefusalReason(err) != ReasonSelfNotListed {
+						recordErr("%s Create under L3, which does not name its image: err=%v, want self_not_listed", n.name, err)
+						return
+					}
+					asks[idx].Add(1)
+					continue
+				}
+				if errors.Is(err, ErrNothingNew) {
+					asks[idx].Add(1)
+					continue
+				}
+				if err != nil {
+					recordErr("%s did not answer %s under L3: %v", p.name, n.name, err)
+					return
+				}
+				merged, err := n.handoff.Accept(bootsCtx, resp)
+				if bootsCtx.Err() != nil {
+					return
+				}
+				if p.digest != imgA {
+					if RefusalReason(err) != ReasonDigestNotListed || len(merged.NewEpochs) != 0 {
+						recordErr("%s took the response of %s under L3, which does not name its image: new=%d err=%v",
+							n.name, p.name, len(merged.NewEpochs), err)
+						return
+					}
+					asks[idx].Add(1)
+					continue
+				}
+				if err != nil {
+					recordErr("%s did not accept the response of %s under L3: %v", n.name, p.name, err)
+					return
+				}
+				handed.Add(int64(len(merged.NewEpochs)))
+				asks[idx].Add(1)
+			}
+		}(idx, n)
+	}
+
+	// The other five operations are running on every node before the first
+	// epoch is made, and they stop only after the last one has been handed
+	// over.
+	started := until(func() bool { return passed(make([][3]int64, len(nodes))) })
+	var made [2]atomic.Int32
+	if started {
+		for k, n := range []*node{a, a2} {
+			makers.Add(1)
+			go func(k int, n *node) {
+				defer makers.Done()
+				for range perBoot {
+					since := counts()
+					rec, err := n.keyring.Create()
+					if err != nil || rec.GenesisListIssuedAt != testStart+2 {
+						recordErr("%s Create under L3, which names its image alone: list=%d err=%v", n.name, rec.GenesisListIssuedAt, err)
+						return
+					}
+					// The other boot takes the new epoch, and every worker
+					// of every node finishes a round that was not over when
+					// the epoch was made.
+					other := otherBoot(n)
+					if !until(func() bool {
+						return slices.Contains(other.keyring.heldIDs(clock.Now().Unix()), rec.EpochID) && passed(since)
+					}) {
+						recordErr("%s made epoch %s under L3 and %s did not take it while the other operations ran", n.name, rec.EpochID, other.name)
+						return
+					}
+					made[k].Add(1)
+				}
+			}(k, n)
+		}
+		makers.Wait()
+	}
+	close(stop)
+	others.Wait()
+	if !started {
+		recordErr("the other five operations did not all run beside the second boot")
+	}
+	if firstErr != nil {
+		t.Fatal(firstErr)
+	}
+	// Every epoch made here went from one boot to the other through Accept.
+	if made[0].Load() != perBoot || made[1].Load() != perBoot || handed.Load() < 2*perBoot {
+		t.Fatalf("beside the second boot: a made %d, a2 made %d, %d epochs were handed over; want %d, %d and at least %d",
+			made[0].Load(), made[1].Load(), handed.Load(), perBoot, perBoot, 2*perBoot)
+	}
+	t.Logf("beside the second boot: %d epochs handed over; rounds of offers, documents and requests on a: %v", handed.Load(), counts()[0])
 
 	// Final invariant checks on every node:
 	//  1. Every held epoch's genesis_list_issued_at <= holder's accepted list's issued_at.

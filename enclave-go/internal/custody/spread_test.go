@@ -472,22 +472,35 @@ func TestADrainThatBeginsWhileAnEpochIsBeingMadeStopsIt(t *testing.T) {
 // A draining instance still hands out what it holds, takes in what others
 // hold, proves and publishes. It only makes nothing.
 func TestADrainingInstanceStillAnswersAndImports(t *testing.T) {
+	// Two images, as in a release. Each instance makes its epoch under a
+	// list of its own image alone. There the drain state is the one thing
+	// that refuses a creation. Then both accept the list that names both,
+	// and the epochs go from one image to the other.
 	fleet := newTestFleet(t)
-	document, bundle := fleet.publish(testDigest("a"))
-	holder := fleet.startWith("h", testDigest("a"), "us-central1-a", document, bundle)
-	requester := fleet.startWith("r", testDigest("a"), "europe-west4-b", document, bundle)
+	holderOnly, holderOnlyBundle := fleet.publishAt(fleet.clock.Unix()-2, testDigest("h"))
+	requesterOnly, requesterOnlyBundle := fleet.publishAt(fleet.clock.Unix()-1, testDigest("r"))
+	document, bundle := fleet.publish(testDigest("h"), testDigest("r"))
+	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", holderOnly, holderOnlyBundle)
+	requester := fleet.startWith("r", testDigest("r"), "europe-west4-b", requesterOnly, requesterOnlyBundle)
 	epoch := holder.mustCreate()
+	made := requester.mustCreate()
 	holder.keyring.SetDraining(true)
+	if _, err := holder.keyring.Create(); RefusalReason(err) != ReasonDraining {
+		t.Fatalf("Create while draining: err = %v, want draining", err)
+	}
+	holder.mustAccept(document, bundle)
+	requester.mustAccept(document, bundle)
 
 	if result := requester.take(holder); !slices.Equal(result.NewEpochs, ids(epoch.EpochID)) {
 		t.Fatalf("a draining holder did not hand its epoch over: %+v", result)
 	}
-	made := requester.mustCreate()
 	if result := holder.take(requester); !slices.Equal(result.NewEpochs, ids(made.EpochID)) {
 		t.Fatalf("a draining instance did not take an epoch in: %+v", result)
 	}
-	if _, err := holder.keyring.Create(); RefusalReason(err) != ReasonDraining {
-		t.Fatalf("Create while draining: err = %v, want draining", err)
+	// Under the list of both images the list refuses first: it is judged
+	// before the drain state.
+	if _, err := holder.keyring.Create(); RefusalReason(err) != ReasonListTransitional {
+		t.Fatalf("Create while draining under a list of two images: err = %v, want list_transitional", err)
 	}
 	if _, err := BuildDocument(holder.keyring, holder.lists); err != nil {
 		t.Fatalf("BuildDocument while draining: %v", err)

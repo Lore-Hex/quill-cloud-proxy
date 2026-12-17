@@ -274,6 +274,13 @@ func TestStatusReplayListAdoption(t *testing.T) {
 					if !valid {
 						request = brokenDiagnosticSignature(t, request)
 					}
+					if creation {
+						// The trust hosts serve nothing from here on. The
+						// holder's list does not name the peer's image, and a
+						// fetch it makes for that reason must not bring the
+						// newer list: only the replayed request can.
+						lists.setPairs()
+					}
 					time.Sleep(3 * time.Second)
 					store.plant(lockCreateObject, []byte("planted lock"), time.Now(), 0)
 					seedDiagnosticHistory(m)

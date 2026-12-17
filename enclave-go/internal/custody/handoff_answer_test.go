@@ -924,7 +924,7 @@ func TestBuildRequest(t *testing.T) {
 	for range 5 {
 		d.holder.mustCreate()
 	}
-	message, _, _ = d.holder.handoff.BuildRequest(d.holder.token())
+	message, first, _ := d.holder.handoff.BuildRequest(d.holder.token())
 	if err := decodeStrict(message, maxRequestBytes, &wire); err != nil {
 		t.Fatal(err)
 	}
@@ -932,9 +932,10 @@ func TestBuildRequest(t *testing.T) {
 		t.Fatalf("have: %v", wire.Have)
 	}
 
-	// Two requests have different ids.
+	// Two requests have different ids, also when they are made in the same
+	// second: the clock does not move between these two.
 	_, second, _ := d.holder.handoff.BuildRequest(d.holder.token())
-	if second == id {
+	if second == first || second == id || first == id {
 		t.Fatalf("two requests share an id")
 	}
 	for _, token := range [][]byte{nil, []byte("a b"), bytes.Repeat([]byte("a"), maxTokenBytes+1)} {
