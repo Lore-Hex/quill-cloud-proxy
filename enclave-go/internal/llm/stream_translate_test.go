@@ -69,6 +69,10 @@ func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
 	}
 }
 
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 // Cloudflare Workers AI and Neurometric send the usage trailer with one empty
 // choice. Both shapes were captured on December 17.
 func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
@@ -157,6 +161,13 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"orchestration output": change(`"neurons":3.08`, `"completion_tokens_details":{"orchestration_output_tokens":1000}`),
 		"orchestration input":  change(`"cached_tokens":5`, `"cached_tokens":5,"orchestration_input_tokens":1000`),
 		"usage error":          change(`"neurons":3.08`, `"error":"failed"`),
+		"null usage":           stop[:strings.Index(stop, `"stop"`)] + `null}],"usage":null}`,
+		"null usage only":      `{"choices":[{"delta":{}}],"usage":null}`,
+		"invalid neurons":      change(`"neurons":3.08`, `"neurons":{"error":"failed"}`),
+		"negative creation":    change(`"cached_tokens":5`, `"cached_tokens":5,"created_cache_tokens":-1`),
+		"cached in other case": change(`"cached_tokens":5`, `"cached_tokens":5,"Cached_Tokens":0`),
+		"index in other case":  change(`"index":0`, `"index":1,"Index":0`),
+		"unknown zero field":   change(`"model":"m"`, `"model":"m","extra":0`),
 		"zero output":          change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`),
 		"overflowing counters": change(`"prompt_tokens":37,"completion_tokens":19,"total_tokens":56`, `"prompt_tokens":9223372036854775807,"completion_tokens":1,"total_tokens":-9223372036854775808`),
 		"repeated delta":       change(`"delta":{}`, `"delta":{"content":"late"},"delta":{}`),
@@ -179,8 +190,7 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"fewer cached tokens":          data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":1,"total_tokens":38,"prompt_tokens_details":{"cached_tokens":30}`, 1), cloudflare),
 		"named error":                  {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare, "data: [DONE]"},
 		"named response.failed":        {"data: " + text, "data: " + stop, "event: response.failed\ndata: " + cloudflare, "data: [DONE]"},
-		"error name after the data":    {"data: " + text, "data: " + stop, "data: " + cloudflare + "\nevent: error", "data: [DONE]"},
-		"error name on the end marker": {"data: " + text, "data: " + stop, "data: " + cloudflare, "data: [DONE]\nevent: error"},
+		"changed service tier":         data(strings.Replace(text, `{`, `{"service_tier":"default",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"priority"`)),
 	} {
 		t.Run("reject "+name, func(t *testing.T) {
 			if out, err := run("cloudflare-workers-ai", strictChatStream, lines...); err == nil || strings.Contains(out, "event: message_stop") {
@@ -207,6 +217,25 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantUsage(t, out, 37, 0, 5)
+	})
+	t.Run("reject filtered without a count", func(t *testing.T) {
+		for _, missing := range []string{`"completion_tokens":null,"total_tokens":37`, `"total_tokens":37`} {
+			if _, err := run("cloudflare-workers-ai", strictChatStream, data(strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+				change(`"completion_tokens":19,"total_tokens":56`, missing))...); err == nil {
+				t.Fatalf("accepted %s", missing)
+			}
+		}
+	})
+	t.Run("returns at the end marker", func(t *testing.T) {
+		// The reader fails the test if it is read again after [DONE].
+		body := strings.Join(data(text, stop, cloudflare), "\n\n") + "\n"
+		reader := io.MultiReader(strings.NewReader(body), readerFunc(func([]byte) (int, error) {
+			t.Error("read past the end marker")
+			return 0, io.EOF
+		}))
+		if err := translateChatStream(reader, io.Discard, "cloudflare-workers-ai", strictChatStream); err != nil {
+			t.Fatal(err)
+		}
 	})
 	// No other strict stream gets the exception.
 	for _, tc := range []struct {

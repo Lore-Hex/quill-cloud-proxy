@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -105,7 +106,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	var decision map[string]any
 	var errorTail string
 	var completionID string
-	var sawVisible, sawTrailer, eventHasData bool
+	var sawVisible, sawTrailer bool
 	var eventName, finishReason string
 	var peak billedUsage // Highest billed counts so far; strict streams only.
 	invalid := func() error {
@@ -115,14 +116,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") || (!strict && !strings.HasPrefix(line, "data: ")) {
 			if line == "" { // Only a blank line ends the SSE event.
-				errorTail = ""
-				if strict && eventHasData && failedEventName(eventName) {
-					return invalid()
-				}
-				if sawDone {
-					break
-				}
-				eventName, eventHasData = "", false
+				errorTail, eventName = "", ""
 			}
 			if name, ok := strings.CutPrefix(line, "event:"); ok {
 				eventName = strings.TrimSpace(name)
@@ -130,15 +124,8 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			continue
 		}
 		payload := strings.TrimPrefix(line[len("data:"):], " ")
-		if strict && sawDone {
-			return invalid()
-		}
-		eventHasData = true
 		if payload == "[DONE]" {
 			sawDone = true
-			if strict { // The event's name may still follow its data.
-				continue
-			}
 			break
 		}
 
@@ -187,9 +174,6 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 				return &upstreamHTTPError{status: http.StatusBadGateway, body: "Tencent TokenHub stream failed"}
 			}
 			return err
-		}
-		if strict && failedEventName(eventName) {
-			return invalid()
 		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			if strict {
@@ -244,7 +228,9 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			// After the finish reason nothing may be added to the answer.
 			if sawFinish && len(chunk.Choices) == 1 {
-				if !emptyChoiceUsageTrailer(provider, payload, finishReason, chunk.Usage, peak) {
+				if (eventName != "" && eventName != "message") ||
+					(chunk.ServiceTier != "" && chunk.ServiceTier != serviceTier) ||
+					!emptyChoiceUsageTrailer(provider, payload, finishReason, chunk.Usage, peak) {
 					return invalid()
 				}
 				sawTrailer = true
@@ -379,7 +365,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		return fmt.Errorf("llm/openai-stream: scan: %w", err)
 	}
 	if strict {
-		if (eventHasData && failedEventName(eventName)) || !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
+		if !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
 			(stopReason == "tool_use" && len(toolCalls) == 0) {
 			return invalid()
 		}
@@ -419,20 +405,18 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 
 type billedUsage struct{ input, output, cached int }
 
-func failedEventName(name string) bool { return name == "error" || name == "response.failed" }
-
 // emptyChoiceUsageTrailer reports whether payload is the final usage chunk that
 // Cloudflare Workers AI and Neurometric send with one empty choice instead of
 // no choice. Keys must be unique and any field that is not listed must be null
-// or zero, so nothing is dropped silently. The counters must agree with each
-// other and may not lower what earlier chunks would have billed.
+// (or a zero token detail), so nothing is dropped silently. The counters must
+// agree with each other and may not lower what earlier chunks would have billed.
 func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *openAIStreamUsage, peak billedUsage) bool {
-	if provider != "cloudflare-workers-ai" && provider != "neurometric" {
+	if usage == nil || (provider != "cloudflare-workers-ai" && provider != "neurometric") {
 		return false
 	}
 	var top, choice, delta, counts, input, output map[string]json.RawMessage
 	var choices []map[string]json.RawMessage
-	if !uniqueJSONKeys(json.NewDecoder(strings.NewReader(payload))) || json.Unmarshal([]byte(payload), &top) != nil ||
+	if !plainUniqueKeys(json.NewDecoder(strings.NewReader(payload))) || json.Unmarshal([]byte(payload), &top) != nil ||
 		json.Unmarshal(top["choices"], &choices) != nil || len(choices) != 1 {
 		return false
 	}
@@ -442,10 +426,27 @@ func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *open
 		(counts["completion_tokens_details"] != nil && json.Unmarshal(counts["completion_tokens_details"], &output) != nil) {
 		return false
 	}
-	if !emptyExcept(top, "p", "id", "object", "created", "model", "system_fingerprint", "service_tier", "choices", "usage") ||
-		!emptyExcept(choice, "index", "delta") || !emptyExcept(delta) ||
-		!emptyExcept(counts, "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details", "neurons") ||
-		!emptyExcept(input, "cached_tokens", "created_cache_tokens") || !emptyExcept(output, "reasoning_tokens") {
+	for _, required := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
+		if value := counts[required]; len(value) == 0 || string(value) == "null" {
+			return false
+		}
+	}
+	for _, details := range []map[string]json.RawMessage{input, output} {
+		maps.DeleteFunc(details, func(_ string, value json.RawMessage) bool { return string(value) == "0" })
+	}
+	if !nullExcept(top, "p", "id", "object", "created", "model", "system_fingerprint", "service_tier", "choices", "usage") ||
+		!nullExcept(choice, "index", "delta") || !nullExcept(delta) ||
+		!nullExcept(counts, "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details", "neurons") ||
+		!nullExcept(input, "cached_tokens", "created_cache_tokens") || !nullExcept(output, "reasoning_tokens") {
+		return false
+	}
+	// Neurons are Cloudflare's own billing unit. Settlement reads neither them
+	// nor created_cache_tokens, on this or any other stream.
+	var neurons float64
+	var created int
+	if (counts["neurons"] != nil && json.Unmarshal(counts["neurons"], &neurons) != nil) || neurons < 0 ||
+		(input["created_cache_tokens"] != nil && json.Unmarshal(input["created_cache_tokens"], &created) != nil) ||
+		created < 0 || created > usage.PromptTokens {
 		return false
 	}
 	const limit = 1 << 30 // Far above any context window, and safe to add.
@@ -465,18 +466,20 @@ func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *open
 		usage.PromptTokens >= peak.input && usage.CompletionTokens >= peak.output && cached >= peak.cached
 }
 
-func emptyExcept(fields map[string]json.RawMessage, allowed ...string) bool {
+func nullExcept(fields map[string]json.RawMessage, allowed ...string) bool {
 	for name, value := range fields {
-		if string(value) != "null" && string(value) != "0" && !slices.Contains(allowed, name) {
+		if string(value) != "null" && !slices.Contains(allowed, name) {
 			return false
 		}
 	}
 	return true
 }
 
-// uniqueJSONKeys reads one JSON value and reports whether no object in it
-// repeats a key. Go's decoders resolve repeats differently for maps and structs.
-func uniqueJSONKeys(decoder *json.Decoder) bool {
+// plainUniqueKeys reads one JSON value and reports whether every object key in
+// it is lower-case ASCII and used once. Go matches struct fields without regard
+// to case and keeps parts of repeated objects, so other keys could change what
+// the typed decoder saw.
+func plainUniqueKeys(decoder *json.Decoder) bool {
 	token, err := decoder.Token()
 	if err != nil {
 		return false
@@ -490,12 +493,12 @@ func uniqueJSONKeys(decoder *json.Decoder) bool {
 		if open == '{' {
 			token, err := decoder.Token()
 			key, ok := token.(string)
-			if err != nil || !ok || seen[key] {
+			if err != nil || !ok || seen[key] || strings.Trim(key, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
 				return false
 			}
 			seen[key] = true
 		}
-		if !uniqueJSONKeys(decoder) {
+		if !plainUniqueKeys(decoder) {
 			return false
 		}
 	}
