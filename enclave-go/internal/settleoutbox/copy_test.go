@@ -250,6 +250,18 @@ func TestCopiesEndWithTheWriter(t *testing.T) {
 	})
 }
 
+// The slot is free and the writer's context has ended: both are ready, and which
+// one a copy sees first is chance, so this asks often enough.
+func TestNoCopyStartsOnceTheWriterHasEnded(t *testing.T) {
+	withCopies(t, stallFor(""), func(t *testing.T, f *copyFixture, stop func()) {
+		stop()
+		for range 100 {
+			f.Copy(terminalOf("a"), 1)
+		}
+		f.expect(t, "a hundred copies", 0, 0, map[string]int{"a": 0})
+	})
+}
+
 func TestNoWriterMakesNoCopy(t *testing.T) {
 	var none *Writer
 	for name, writer := range map[string]*Writer{"nil": none, "not started": NewWriter(newMemoryStore(), nil, nil)} {
