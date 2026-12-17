@@ -14,8 +14,8 @@ import (
 
 // AuctionGrant identifies one pre-matched route allocated to an auction batch
 // item. Unless Open is true, the route requires the confidential privacy floor.
-// It carries only slugs and IDs: provider endpoints, credentials, and pricing
-// remain enclave-owned or settled in aggregate.
+// It carries slugs, IDs and the grant's price. Provider endpoints and
+// credentials remain enclave-owned, and charges are settled in aggregate.
 type AuctionGrant struct {
 	GrantID        string
 	OrderID        string
@@ -26,6 +26,10 @@ type AuctionGrant struct {
 	EndpointID     string
 	RevealProvider bool
 	Open           bool
+	// Price is what the buyer pays, in microdollars per billion weighted
+	// tokens. It is only told to the provider (SetPoolHeaders): nothing is
+	// charged from it here, and it may be zero when it is not known.
+	Price int64
 }
 
 // AuctionGrantOutcome is a snapshot of one granted item's execution record.
@@ -150,6 +154,7 @@ func WithAuctionGrant(ctx context.Context, grant AuctionGrant) (context.Context,
 		EndpointID:     strings.TrimSpace(grant.EndpointID),
 		RevealProvider: grant.RevealProvider,
 		Open:           grant.Open,
+		Price:          grant.Price,
 	}
 	for _, field := range []struct {
 		name  string

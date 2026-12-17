@@ -1279,6 +1279,7 @@ func (s *Service) runAuctionGrant(
 		EndpointID:     model + "@" + provider + "/prepaid",
 		RevealProvider: grant.RevealProvider,
 		Open:           open,
+		Price:          grant.Price,
 	}
 
 	stopDispatch := make(chan struct{})

@@ -411,6 +411,7 @@ func TestAuctionResumePreservesOpenGrantUpstreamModel(t *testing.T) {
 		GrantID:        "grant_open_resumed",
 		OrderID:        orderID,
 		Quantity:       2,
+		Price:          71_500_000,
 		Model:          "openai/gpt-4o",
 		UpstreamModel:  "gpt-4o-2026",
 		Provider:       "openai",
@@ -493,8 +494,8 @@ func TestAuctionResumePreservesOpenGrantUpstreamModel(t *testing.T) {
 	for i, call := range grantExec.calls {
 		if !call.grant.Open || call.grant.Provider != "openai" || call.grant.Model != "openai/gpt-4o" ||
 			call.grant.UpstreamModel != "gpt-4o-2026" || call.grant.EndpointID != "openai/gpt-4o@openai/prepaid" ||
-			!call.grant.RevealProvider {
-			t.Fatalf("call[%d].grant = %#v, want open grant with upstream gpt-4o-2026", i, call.grant)
+			!call.grant.RevealProvider || call.grant.Price != openGrant.Price {
+			t.Fatalf("call[%d].grant = %#v, want open grant with upstream gpt-4o-2026 at price %d", i, call.grant, openGrant.Price)
 		}
 	}
 	if len(grants.settleReqs) != 1 || grants.settleReqs[0].GrantID != openGrant.GrantID || grants.settleReqs[0].DeliveredQuantity != 2 {

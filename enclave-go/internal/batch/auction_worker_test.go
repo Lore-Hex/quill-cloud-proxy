@@ -827,6 +827,7 @@ func TestAuctionWorkerT3OneGrantTwoItems(t *testing.T) {
 			UpstreamModel:  "moonshotai/Kimi-K3-TEE",
 			EndpointID:     "moonshotai/kimi-k3@chutes/prepaid",
 			RevealProvider: false,
+			Price:          987654,
 		}
 		if grant != wantGrant {
 			t.Errorf("grant = %#v, want %#v", grant, wantGrant)
@@ -1210,6 +1211,7 @@ func TestAuctionWorkerOpenGrantRouting(t *testing.T) {
 						UpstreamModel:  "gpt-4o-2026",
 						Provider:       "openai",
 						RevealProvider: true,
+						Price:          71_500_000,
 					},
 				},
 			}, nil
@@ -1230,6 +1232,7 @@ func TestAuctionWorkerOpenGrantRouting(t *testing.T) {
 			EndpointID:     "openai/gpt-4o@openai/prepaid",
 			RevealProvider: true,
 			Open:           true,
+			Price:          71_500_000,
 		}
 		for i, call := range h.grantExec.calls {
 			if call.grant != wantGrant {
