@@ -77,9 +77,11 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 					call := len(minted)
 					minted = append(minted, time.Since(boot))
 					mu.Unlock()
-					if call >= len(tc.mints) {
-						t.Errorf("call %d to the launcher after %s", call+1, time.Since(boot))
-						return nil, errors.New("one too many")
+					// Answered at once: the caller may hold a lock that another waits
+					// for, which would stop the bubble's clock.
+					if call >= len(tc.mints) || time.Since(boot) != tc.wantMints[call] {
+						t.Errorf("call %d to the launcher after %s, want them after %v", call+1, time.Since(boot), tc.wantMints)
+						return nil, errors.New("not expected")
 					}
 					select {
 					case launcher <- struct{}{}:
