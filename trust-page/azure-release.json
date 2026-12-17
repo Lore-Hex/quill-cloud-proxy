@@ -1,7 +1,7 @@
 {
   "accepted_hostdata": [
-    "1ff52c7ee632f90cacf46082332b4bc1a6eb2e74427e41ab9132cf8af75ce1aa",
-    "fa492a034b6ae27ad211dd883f1413ee1ec77d57ce5c7a601d66c902174f0a1d"
+    "0486d2b57cf7608cabcd49eff470649bd3243f5ea8338b49d89eae786e901e34",
+    "56624798b9a8fed7d0d5fa022c83ce042c8c90114fddca9541bf2418926c2566"
   ],
   "api_base_url": "https://api-azure.trustedrouter.com/v1",
   "attestation_format": "microsoft-azure-attestation-jwt",
@@ -17,7 +17,7 @@
     "prompt_output_storage": false
   },
   "evidence_note": "MAA re-attests the SEV-SNP report; verifiers see Microsoft's assertion, not the raw hardware report or the AMD certificate chain.",
-  "hostdata": "1ff52c7ee632f90cacf46082332b4bc1a6eb2e74427e41ab9132cf8af75ce1aa",
+  "hostdata": "0486d2b57cf7608cabcd49eff470649bd3243f5ea8338b49d89eae786e901e34",
   "measurement_type": "sev-snp-hostdata-sha256",
   "platform": "azure-confidential-containers-sev-snp",
   "regions": [
@@ -26,28 +26,28 @@
       "attestation_url": "https://api-azure.trustedrouter.com/attestation",
       "bundle_version": "8d45fbfbca0f456fb125360b5ce0d820",
       "compliance_status": "azure-compliant-uvm",
-      "hostdata": "1ff52c7ee632f90cacf46082332b4bc1a6eb2e74427e41ab9132cf8af75ce1aa",
-      "image_build_commit": "9d99ae11623280fb123c274f318bdea1ea3d9299",
-      "image_digest": "sha256:ca4718703c9465575548598ee02dca8bcb0f6c9e0aa3f4dff57d0e2add006d71",
+      "hostdata": "0486d2b57cf7608cabcd49eff470649bd3243f5ea8338b49d89eae786e901e34",
+      "image_build_commit": "f6d470411913754d1fe6033ec96406969f5bd351",
+      "image_digest": "sha256:bc3b658929135a11419537e32153d391d95853c6ca6b812b283e0f5cb4ed16a0",
       "launch_measurement": "dc3f5a934489232a9b1818f12a0a88d2324ced00f8ab370f40451a76b7880bc3e211849a0739642d3d6c3b2b4bfb9866",
       "origin_hostname": "quill-enclave-uaenorth.uaenorth.azurecontainer.io",
-      "source_commit": "9d99ae11623280fb123c274f318bdea1ea3d9299"
+      "source_commit": "f6d470411913754d1fe6033ec96406969f5bd351"
     },
     {
       "attestation_issuer": "https://trquillsyd.eau.attest.azure.net",
       "attestation_url": "https://api-azure-syd.trustedrouter.com/attestation",
       "bundle_version": "8d45fbfbca0f456fb125360b5ce0d820",
       "compliance_status": "azure-compliant-uvm",
-      "hostdata": "fa492a034b6ae27ad211dd883f1413ee1ec77d57ce5c7a601d66c902174f0a1d",
-      "image_build_commit": "9d99ae11623280fb123c274f318bdea1ea3d9299",
-      "image_digest": "sha256:ca4718703c9465575548598ee02dca8bcb0f6c9e0aa3f4dff57d0e2add006d71",
+      "hostdata": "56624798b9a8fed7d0d5fa022c83ce042c8c90114fddca9541bf2418926c2566",
+      "image_build_commit": "f6d470411913754d1fe6033ec96406969f5bd351",
+      "image_digest": "sha256:bc3b658929135a11419537e32153d391d95853c6ca6b812b283e0f5cb4ed16a0",
       "launch_measurement": "dc3f5a934489232a9b1818f12a0a88d2324ced00f8ab370f40451a76b7880bc3e211849a0739642d3d6c3b2b4bfb9866",
       "origin_hostname": "quill-enclave-australiaeast.australiaeast.azurecontainer.io",
-      "source_commit": "9d99ae11623280fb123c274f318bdea1ea3d9299"
+      "source_commit": "f6d470411913754d1fe6033ec96406969f5bd351"
     }
   ],
   "release_state": "multi-region",
-  "source_commit": "9d99ae11623280fb123c274f318bdea1ea3d9299",
+  "source_commit": "f6d470411913754d1fe6033ec96406969f5bd351",
   "source_commit_provenance": "operator-asserted",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
   "tls": {

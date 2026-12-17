@@ -1,6 +1,6 @@
 {
   "accepted_pcr0s": [
-    "8e8868f286b4d11ff777783e646fbcb40a792b1277647df4404bc169bc4314bbeb4506d31ba2d4e0781286192bb6d3fb"
+    "69fa69241372e84b3e4652916f15a54f94f27f6deb985e3fb466e828a72d3dba521fe4e8a536a96312a3fb544feed14b"
   ],
   "api_base_url": "https://api-aws.trustedrouter.com/v1",
   "attestation_format": "cose-sign1-nitro-attestation-document",
@@ -12,12 +12,12 @@
     "prompt_output_storage": false
   },
   "measurement_type": "nitro-pcr0-sha384",
-  "observed_module_id": "i-02012903022975bf6-enc01a280de2bb43f7c",
-  "pcr0": "8e8868f286b4d11ff777783e646fbcb40a792b1277647df4404bc169bc4314bbeb4506d31ba2d4e0781286192bb6d3fb",
+  "observed_module_id": "i-05158cbd9d52830d8-enc01a28308e88ebdfd",
+  "pcr0": "69fa69241372e84b3e4652916f15a54f94f27f6deb985e3fb466e828a72d3dba521fe4e8a536a96312a3fb544feed14b",
   "platform": "aws-nitro-enclaves",
   "release_state": "current",
   "reproduce": "tools/verify-pcr0.sh",
-  "source_commit": "a956007a3b4c5e00e90b832111469b812602f32c",
+  "source_commit": "f6d470411913754d1fe6033ec96406969f5bd351",
   "source_commit_provenance": "operator-asserted",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
   "tls": {
