@@ -110,8 +110,9 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	// providers send it. Nothing else can then belong to its event.
 	var sawVisible, sawUsageOnly, sawTrailer, trailerOpen bool
 	afterBlank := true
+	var sawText bool
 	var finishReason string
-	var peak billedUsage // Highest billed counts so far; strict streams only.
+	var earlier usageHistory
 	invalid := func() error {
 		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
 	}
@@ -234,15 +235,16 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			// After the finish reason nothing may be added to the answer.
 			if sawFinish && len(chunk.Choices) == 1 {
-				if !startsEvent || sawUsageOnly || (serviceTier != "" && chunk.ServiceTier != "" && standardTier(chunk.ServiceTier) != standardTier(serviceTier)) ||
-					!emptyChoiceUsageTrailer(provider, payload, finishReason, chunk.Usage, peak) {
+				noOutput := finishReason == "content_filter" && !sawText && !thinkingStarted && len(toolCalls) == 0
+				if !sendsEmptyChoiceTrailer(provider) || !startsEvent || sawUsageOnly || (serviceTier != "" && chunk.ServiceTier != "" && standardTier(chunk.ServiceTier) != standardTier(serviceTier)) ||
+					!emptyChoiceUsageTrailer(payload, noOutput, earlier) {
 					return invalid()
 				}
 				sawTrailer, trailerOpen = true, true
 			}
-			if chunk.Usage != nil {
-				sawUsageOnly = sawUsageOnly || (sawFinish && len(chunk.Choices) == 0)
-				peak.add(chunk.Usage)
+			sawUsageOnly = sawUsageOnly || (sawFinish && len(chunk.Choices) == 0 && chunk.Usage != nil)
+			if sendsEmptyChoiceTrailer(provider) {
+				earlier.add(payload)
 			}
 		}
 		if provider == "tencent" {
@@ -315,6 +317,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 		}
 		if content != "" {
+			sawText = true
 			if strict && !sawVisible {
 				sawVisible = strings.TrimSpace(content) != ""
 			}
@@ -407,52 +410,87 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	return writeAnthropicStop(w, stopReason, usage, citations, searchResults, decision)
 }
 
-// maxStreamTokens is far above any context window, and safe to add.
-const maxStreamTokens = 1 << 30
-
-// billedUsage holds the highest counts that a stream has reported so far.
-type billedUsage struct {
-	input, output, total, cached, uncached int
-	// unclear: a report had impossible counts, or orchestration counts that the
-	// providers below never send. No trailer can be compared with it safely.
+// usageHistory holds the highest counts that a stream from one of the providers
+// with an empty-choice trailer has reported so far.
+type usageHistory struct {
+	input, output, cached, uncached int
+	// unclear: a chunk was ambiguous or a report did not add up, so no trailer
+	// can be compared with it safely.
 	unclear bool
 }
 
-func (b *billedUsage) add(usage *openAIStreamUsage) {
-	cached, reasoning := usage.baseCachedTokens(), 0
-	counts := []int{usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, usage.CachedTokensTop, usage.PromptCacheHitTokens}
-	if d := usage.PromptTokensDetails; d != nil {
-		counts = append(counts, d.CachedTokens)
-		b.unclear = b.unclear || d.OrchestrationInputTokens != 0 || d.OrchestrationInputCachedTokens != 0
-	}
-	if d := usage.CompletionTokensDetails; d != nil {
-		reasoning = d.ReasoningTokens
-		counts = append(counts, reasoning)
-		b.unclear = b.unclear || d.OrchestrationOutputTokens != 0
-	}
-	for _, count := range counts {
-		b.unclear = b.unclear || count < 0 || count > maxStreamTokens
-	}
-	// A missing total is zero. Any other must cover the counts beside it.
-	b.unclear = b.unclear || cached > usage.PromptTokens ||
-		(usage.TotalTokens != 0 && usage.TotalTokens < usage.PromptTokens+max(usage.CompletionTokens, reasoning))
-	if b.unclear {
+func sendsEmptyChoiceTrailer(provider string) bool {
+	return provider == "cloudflare-workers-ai" || provider == "neurometric"
+}
+
+func (h *usageHistory) add(payload string) {
+	var top map[string]json.RawMessage
+	if !plainUniqueKeys(json.NewDecoder(strings.NewReader(payload))) || json.Unmarshal([]byte(payload), &top) != nil {
+		h.unclear = true
 		return
 	}
-	b.input = max(b.input, usage.PromptTokens)
-	b.cached = max(b.cached, cached)
-	b.total = max(b.total, usage.TotalTokens)
-	if usage.PromptTokens == 0 { // A partial report; its total may include input.
-		b.output = max(b.output, usage.CompletionTokens, reasoning)
+	if raw := top["usage"]; len(raw) == 0 || string(raw) == "null" {
 		return
 	}
-	output := max(usage.outputTokens(), reasoning)
-	b.output = max(b.output, output)
+	report, ok := parseStrictUsage(top["usage"])
+	if !ok {
+		h.unclear = true
+		return
+	}
+	h.input = max(h.input, report.prompt)
+	h.output = max(h.output, report.completion)
+	h.cached = max(h.cached, report.cached)
 	// Cloudflare first reports the input alone, before it knows the cache hits.
 	// Once a report has both counts, a later one may not discount more input.
-	if output > 0 {
-		b.uncached = max(b.uncached, usage.PromptTokens-cached)
+	if report.completion > 0 {
+		h.uncached = max(h.uncached, report.prompt-report.cached)
 	}
+}
+
+type strictUsage struct{ prompt, completion, cached int }
+
+// parseStrictUsage reads a usage object whose keys are already known to be
+// unique. Every field that is not read here must be null (or a zero token
+// detail), and the counts must agree with each other.
+func parseStrictUsage(raw json.RawMessage) (strictUsage, bool) {
+	var counts, input, output map[string]json.RawMessage
+	if json.Unmarshal(raw, &counts) != nil ||
+		(counts["prompt_tokens_details"] != nil && json.Unmarshal(counts["prompt_tokens_details"], &input) != nil) ||
+		(counts["completion_tokens_details"] != nil && json.Unmarshal(counts["completion_tokens_details"], &output) != nil) {
+		return strictUsage{}, false
+	}
+	ok := true
+	count := func(fields map[string]json.RawMessage, name string, required bool) int {
+		value := fields[name]
+		if len(value) == 0 || string(value) == "null" {
+			ok = ok && !required
+			return 0
+		}
+		var n int
+		// The limit is far above any context window, and safe to add.
+		if json.Unmarshal(value, &n) != nil || n < 0 || n > 1<<30 {
+			ok = false
+			return 0
+		}
+		return n
+	}
+	prompt, completion := count(counts, "prompt_tokens", true), count(counts, "completion_tokens", true)
+	total := count(counts, "total_tokens", true)
+	cached, created := count(input, "cached_tokens", false), count(input, "created_cache_tokens", false)
+	reasoning := count(output, "reasoning_tokens", false)
+	// Neurons are Cloudflare's own billing unit. Settlement reads neither them
+	// nor created_cache_tokens, on this or any other stream.
+	var neurons float64
+	if counts["neurons"] != nil && json.Unmarshal(counts["neurons"], &neurons) != nil {
+		return strictUsage{}, false
+	}
+	for _, details := range []map[string]json.RawMessage{input, output} {
+		maps.DeleteFunc(details, func(_ string, value json.RawMessage) bool { return string(value) == "0" })
+	}
+	return strictUsage{prompt, completion, cached}, ok && neurons >= 0 &&
+		total == prompt+completion && cached+created <= prompt && reasoning <= completion &&
+		nullExcept(counts, "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details", "neurons") &&
+		nullExcept(input, "cached_tokens", "created_cache_tokens") && nullExcept(output, "reasoning_tokens")
 }
 
 func standardTier(tier string) string {
@@ -465,66 +503,26 @@ func standardTier(tier string) string {
 
 // emptyChoiceUsageTrailer reports whether payload is the final usage chunk that
 // Cloudflare Workers AI and Neurometric send with one empty choice instead of
-// no choice. Keys must be unique and any field that is not listed must be null
-// (or a zero token detail), so nothing is dropped silently. The counters must
-// agree with each other and may not lower what earlier chunks would have billed.
-func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *openAIStreamUsage, peak billedUsage) bool {
+// no choice. Any field that is not listed must be null, so nothing is dropped
+// silently, and the counts may not lower what earlier chunks would have billed.
+// Output may be zero only if the stream had none.
+func emptyChoiceUsageTrailer(payload string, noOutput bool, earlier usageHistory) bool {
 	// A bare CR also ends an SSE line, so it could hide the rest of the payload.
-	if usage == nil || strings.Contains(payload, "\r") ||
-		(provider != "cloudflare-workers-ai" && provider != "neurometric") {
+	if earlier.unclear || strings.Contains(payload, "\r") || !plainUniqueKeys(json.NewDecoder(strings.NewReader(payload))) {
 		return false
 	}
-	var top, choice, delta, counts, input, output map[string]json.RawMessage
+	var top, delta map[string]json.RawMessage
 	var choices []map[string]json.RawMessage
-	if !plainUniqueKeys(json.NewDecoder(strings.NewReader(payload))) || json.Unmarshal([]byte(payload), &top) != nil ||
-		json.Unmarshal(top["choices"], &choices) != nil || len(choices) != 1 {
+	if json.Unmarshal([]byte(payload), &top) != nil || json.Unmarshal(top["choices"], &choices) != nil ||
+		len(choices) != 1 || json.Unmarshal(choices[0]["delta"], &delta) != nil ||
+		!nullExcept(top, "p", "id", "object", "created", "model", "system_fingerprint", "service_tier", "choices", "usage") ||
+		!nullExcept(choices[0], "index", "delta") || !nullExcept(delta) {
 		return false
 	}
-	choice = choices[0]
-	if json.Unmarshal(choice["delta"], &delta) != nil || json.Unmarshal(top["usage"], &counts) != nil ||
-		(counts["prompt_tokens_details"] != nil && json.Unmarshal(counts["prompt_tokens_details"], &input) != nil) ||
-		(counts["completion_tokens_details"] != nil && json.Unmarshal(counts["completion_tokens_details"], &output) != nil) {
-		return false
-	}
-	for _, required := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
-		if value := counts[required]; len(value) == 0 || string(value) == "null" {
-			return false
-		}
-	}
-	for _, details := range []map[string]json.RawMessage{input, output} {
-		maps.DeleteFunc(details, func(_ string, value json.RawMessage) bool { return string(value) == "0" })
-	}
-	if !nullExcept(top, "p", "id", "object", "created", "model", "system_fingerprint", "service_tier", "choices", "usage") ||
-		!nullExcept(choice, "index", "delta") || !nullExcept(delta) ||
-		!nullExcept(counts, "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details", "neurons") ||
-		!nullExcept(input, "cached_tokens", "created_cache_tokens") || !nullExcept(output, "reasoning_tokens") {
-		return false
-	}
-	// Neurons are Cloudflare's own billing unit. Settlement reads neither them
-	// nor created_cache_tokens, on this or any other stream.
-	var neurons float64
-	var created int
-	if (counts["neurons"] != nil && json.Unmarshal(counts["neurons"], &neurons) != nil) || neurons < 0 ||
-		(input["created_cache_tokens"] != nil && json.Unmarshal(input["created_cache_tokens"], &created) != nil) ||
-		created < 0 || created > usage.PromptTokens {
-		return false
-	}
-	cached, reasoning := 0, 0
-	if usage.PromptTokensDetails != nil {
-		cached = usage.PromptTokensDetails.CachedTokens
-	}
-	if usage.CompletionTokensDetails != nil {
-		reasoning = usage.CompletionTokensDetails.ReasoningTokens
-	}
-	// Only a filtered answer can finish without any output.
-	return !peak.unclear && usage.PromptTokens > 0 && usage.PromptTokens <= maxStreamTokens &&
-		usage.CompletionTokens >= 0 && usage.CompletionTokens <= maxStreamTokens &&
-		(usage.CompletionTokens > 0 || finishReason == "content_filter") &&
-		usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens &&
-		cached >= 0 && cached <= usage.PromptTokens-created && reasoning >= 0 && reasoning <= usage.CompletionTokens &&
-		usage.PromptTokens >= peak.input && usage.CompletionTokens >= peak.output && cached >= peak.cached &&
-		usage.TotalTokens >= peak.total &&
-		usage.PromptTokens-cached >= peak.uncached
+	usage, ok := parseStrictUsage(top["usage"])
+	return ok && usage.prompt > 0 && (usage.completion > 0 || noOutput) &&
+		usage.prompt >= earlier.input && usage.completion >= earlier.output &&
+		usage.cached >= earlier.cached && usage.prompt-usage.cached >= earlier.uncached
 }
 
 func nullExcept(fields map[string]json.RawMessage, allowed ...string) bool {

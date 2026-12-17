@@ -204,6 +204,18 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"earlier negative cached_tokens":     data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":37,"cached_tokens":-1}}`, 1), cloudflare),
 		"earlier negative cache hits":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":37,"prompt_cache_hit_tokens":-1}}`, 1), cloudflare),
 		"earlier total below the input":      data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":1}}`, 1), cloudflare),
+		"earlier missing prompt count":       data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":41}}`, 1), cloudflare),
+		"earlier zero total":                 data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":0}}`, 1), cloudflare),
+		"earlier masked cache hits":          data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_cache_hit_tokens":38,"prompt_tokens_details":{"cached_tokens":5}}}`, 1), cloudflare),
+		"earlier negative creation":          data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"created_cache_tokens":-1}}}`, 1), cloudflare),
+		"earlier cached plus created":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"cached_tokens":5,"created_cache_tokens":33}}}`, 1), cloudflare),
+		"earlier repeated orchestration":     data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":4,"total_tokens":4,"completion_tokens_details":{"orchestration_output_tokens":100,"orchestration_output_tokens":0}}}`, 1), cloudflare),
+		"earlier count in other case":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":100,"Completion_Tokens":1,"total_tokens":100}}`, 1), cloudflare),
+		"earlier report in other case":       data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":100,"total_tokens":100},"Usage":null}`, 1), cloudflare),
+		"filtered text without output": data(text, strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+			change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`)),
+		"filtered space without output": data(strings.Replace(text, "hello", " ", 1), strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+			change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`)),
 		"finish in the same event":           {"data: " + text, "data: " + stop + "\ndata: " + cloudflare, "data: [DONE]"},
 		"hidden error name":                  {"data: " + text, "data: " + stop, "data: " + cloudflare + "\n: comment\revent: error", "data: [DONE]"},
 		"end marker in the same event":       {"data: " + text, "data: " + stop, "data: " + cloudflare + "\ndata: [DONE]"},
@@ -226,8 +238,6 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"tier in other case":        data(strings.Replace(text, `{`, `{"service_tier":" STANDARD ",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
 		"first tier on the trailer": data(text, stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
 		"equivalent tier":           data(strings.Replace(text, `{`, `{"service_tier":"standard",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
-		"partial reasoning":         data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":4,"completion_tokens_details":{"reasoning_tokens":3}}}`, 1), cloudflare),
-		"partial counts":            data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":41}}`, 1), cloudflare),
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := run("cloudflare-workers-ai", strictChatStream, lines...)
