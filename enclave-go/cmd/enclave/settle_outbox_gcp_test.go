@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -25,13 +26,22 @@ func TestSettleOutboxStoreIsAvailableOnGCP(t *testing.T) {
 	if err != nil || stores.Store == nil || stores.copies == nil || stores.keepToken == nil {
 		t.Fatalf("newSettleOutboxStores = %+v, %v", stores, err)
 	}
+	// Each of the two has connections of its own, so that a copy stuck on one
+	// cannot hold a charge up. A client with no transport set has the shared one.
+	transport := func(store any) reflect.Value {
+		return reflect.ValueOf(store).Elem().FieldByName("httpc").Elem().FieldByName("Transport")
+	}
+	entries, copies := transport(stores.Store), transport(stores.copies)
+	if entries.IsNil() || copies.IsNil() || entries.Elem().Pointer() == copies.Elem().Pointer() {
+		t.Errorf("the entries' and the copies' transports are %v and %v, want each its own", entries, copies)
+	}
 }
 
 // When the gateway stops, the charge of a queued job is saved with the token
 // there is, whatever has become of the next one. Only a boot that has no token
 // fetches one then, for the charge and not for a copy: the launcher answers one
 // call at a time, and the job at the router, whose copy has to wait, would
-// otherwise have its token fetched first.
+// otherwise have its token fetched first. One already on its way is used.
 func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 	const (
 		mint     = 4200 * time.Millisecond
@@ -53,6 +63,8 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 			[]time.Duration{0, 3000 * time.Second}, 3*time.Second + write},
 		{"no token yet", []time.Duration{0, mint}, 10 * time.Second,
 			[]time.Duration{0, 13 * time.Second}, 3*time.Second + mint + exchange + write},
+		{"the first one under way", []time.Duration{0, mint, mint}, 28 * time.Second,
+			[]time.Duration{0, 30 * time.Second, 31 * time.Second}, 2*time.Second + mint + exchange + write},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

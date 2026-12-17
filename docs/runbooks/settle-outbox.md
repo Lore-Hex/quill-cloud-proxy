@@ -23,12 +23,12 @@ A settle or refund that enters the retry queue gets a copy, with the reason
 `first_failure`. Its write is asked for before the first retry, which does not
 wait for it: the copy is usually in the bucket before that retry, not always.
 Copies are written one at a time, and at shutdown the gateway waits for them
-within the five seconds it gives the outbox. If a retry gets an answer, a copy not yet
-written is dropped without a log line. One already in the bucket stays: the
-sweeper replays it, the router answers that it has the settle already, and the
-object moves to `v1/done/`. If the copy cannot be written (`settle_outbox.lost`
-with the reason `first_failure`), nothing is lost yet, since the job is still
-being retried.
+within the five seconds it gives the outbox. If a retry settles the request, a
+copy not yet written is dropped without a log line. One already in the bucket
+stays: the sweeper replays it, the router answers that it has the settle
+already, and the object moves to `v1/done/`. If the copy cannot be written
+(`settle_outbox.lost` with the reason `first_failure`), nothing is lost yet,
+since the job is still being retried.
 
 When the retry queue lets go of a job whose copy is not in the bucket, the copy
 is dropped and the job is written afresh, with the reason the queue let go:
@@ -43,7 +43,8 @@ Both kinds of write use one Cloud Storage token. The gateway fetches it when it
 starts and then a new one ten minutes before each ends, so that a write at
 shutdown needs none fetched. While it cannot, it logs
 `enclave.settle_outbox_token_failed` and tries again every 30 seconds. With no
-token left, copies wait for one, and a write in the line fetches its own.
+token left, copies wait for one, and a write in the line fetches its own, or
+takes the gateway's if that comes first.
 
 **Rolling back:** a gateway that parks a settle at its first failure must not
 run beside a sweeper from before this wait. Roll back the writer first, in

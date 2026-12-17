@@ -247,6 +247,38 @@ func TestTokenDoesNotWaitForKeep(t *testing.T) {
 	})
 }
 
+// With no token at hand, Token takes Keep's if that comes first, and ends its
+// own fetch.
+func TestTokenTakesTheOneThatKeepWasFetching(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var ended time.Duration
+		source := keptSource(t, time.Hour, func(ctx context.Context, call int) error {
+			if call == 1 {
+				time.Sleep(5 * time.Second)
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+			}
+			ended = time.Since(start)
+			return ctx.Err()
+		})
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go source.Keep(ctx, func(err error) { t.Errorf("failed: %v", err) })
+		time.Sleep(4 * time.Second)
+		if token, err := source.Token(t.Context()); err != nil || token != "token 1" || time.Since(start) != 5*time.Second {
+			t.Errorf("Token = %q, %v after %s, want token 1 after 5s", token, err, time.Since(start))
+		}
+		synctest.Wait()
+		if ended != 5*time.Second {
+			t.Errorf("its own fetch ended after %s, want 5s", ended)
+		}
+	})
+}
+
 // A fetch that Keep's own end cuts short is no failure.
 func TestKeepEndsQuietly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -261,40 +293,44 @@ func TestKeepEndsQuietly(t *testing.T) {
 
 // Callers of Token that find none at hand fetch one between them.
 func TestCallersOfTokenShareOneFetch(t *testing.T) {
-	calls := 0
-	source := keptSource(t, 2*time.Minute, func(_ context.Context, call int) error {
-		calls = call
-		return nil
-	})
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
-	source.Now = func() time.Time { return now }
-	if token, err := source.Token(t.Context()); err != nil || token != "token 1" {
-		t.Fatalf("Token = %q, %v", token, err)
-	}
-	// That one has ended. One caller is fetching the next when another finds
-	// none at hand.
-	looked := make(chan struct{}, 1)
-	source.Now = func() time.Time {
-		select {
-		case looked <- struct{}{}:
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		source := keptSource(t, 2*time.Minute, func(_ context.Context, call int) error {
+			calls = call
+			return nil
+		})
+		now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+		source.Now = func() time.Time { return now }
+		if token, err := source.Token(t.Context()); err != nil || token != "token 1" {
+			t.Fatalf("Token = %q, %v", token, err)
 		}
-		return now.Add(2 * time.Minute)
-	}
-	source.fetching.Lock()
-	got := make(chan string, 1)
-	go func() {
-		token, err := source.Token(t.Context())
-		got <- fmt.Sprint(token, " ", err)
-	}()
-	<-looked
-	if _, err := source.fetch(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	source.fetching.Unlock()
-	if token := <-got; token != "token 2 <nil>" || calls != 2 {
-		t.Errorf("the other got %q with %d fetched in all, want token 2 and 2", token, calls)
-	}
+		// That one has ended. One caller is fetching the next when another finds
+		// none at hand.
+		looked := make(chan struct{}, 1)
+		source.Now = func() time.Time {
+			select {
+			case looked <- struct{}{}:
+			default:
+			}
+			return now.Add(2 * time.Minute)
+		}
+		source.fetching.Lock()
+		got := make(chan string, 1)
+		go func() {
+			token, err := source.Token(t.Context())
+			got <- fmt.Sprint(token, " ", err)
+		}()
+		<-looked
+		if _, err := source.fetch(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		source.fetching.Unlock()
+		token := <-got
+		synctest.Wait()
+		if token != "token 2 <nil>" || calls != 2 {
+			t.Errorf("the other got %q with %d fetched in all, want token 2 and 2", token, calls)
+		}
+	})
 }
 
 // Kept's token is one that another call has fetched. It waits for that as long

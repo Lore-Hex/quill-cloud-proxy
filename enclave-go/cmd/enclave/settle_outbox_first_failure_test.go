@@ -1750,7 +1750,7 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 					StreamOptions:  &types.ChatStreamOptions{IncludeUsage: true},
 				}
 
-				// First check Client.Settle directly for DeadlineExceeded and no older-wire post.
+				// First check Client.Settle directly for DeadlineExceeded and the older wire.
 				directAuth, err := gateway.AuthorizeWithRoute(ctx, "key", req, "chat.completions")
 				if err != nil {
 					t.Fatal(err)

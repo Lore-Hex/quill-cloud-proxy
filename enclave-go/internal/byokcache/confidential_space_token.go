@@ -67,19 +67,43 @@ func NewConfidentialSpaceTokenSource(providerAudience string, httpc *http.Client
 	}, nil
 }
 
+// Token returns the token at hand. With none, it fetches one, and returns the
+// first that comes: its own, or one that Keep or another caller was fetching.
 func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("confidential identity: nil token source")
 	}
-	if token, _ := s.atHand(); token != "" {
+	token, arrived := s.atHand()
+	if token != "" {
 		return token, nil
 	}
-	s.fetching.Lock()
-	defer s.fetching.Unlock()
-	if token, _ := s.atHand(); token != "" {
-		return token, nil
+	ctx, cancel := context.WithCancel(ctx) // ends a fetch that is no longer needed
+	defer cancel()
+	type result struct {
+		token string
+		err   error
 	}
-	return s.fetch(ctx)
+	own := make(chan result, 1)
+	go func() {
+		s.fetching.Lock()
+		defer s.fetching.Unlock()
+		token, _ := s.atHand()
+		var err error
+		if token == "" {
+			token, err = s.fetch(ctx)
+		}
+		own <- result{token, err}
+	}()
+	for {
+		select {
+		case <-arrived:
+			if token, arrived = s.atHand(); token != "" {
+				return token, nil
+			}
+		case got := <-own:
+			return got.token, got.err
+		}
+	}
 }
 
 // atHand returns the token there is, or "" and a channel that closes when the
@@ -98,8 +122,8 @@ func (s *ConfidentialSpaceTokenSource) atHand() (string, <-chan struct{}) {
 
 // Keep keeps a token at hand until ctx ends: it fetches one now, and each next
 // one long before the last one ends. Token then has one to return at once, and
-// fetches its own only while Keep has none yet, without waiting for it. failed
-// is told why a token could not be fetched.
+// fetches its own only while Keep has none yet. failed is told why a token
+// could not be fetched.
 func (s *ConfidentialSpaceTokenSource) Keep(ctx context.Context, failed func(error)) {
 	for {
 		wait := refreshRetry
