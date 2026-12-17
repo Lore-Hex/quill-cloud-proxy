@@ -1460,6 +1460,64 @@ func TestFinishingRepairsAndKeepsARecordOfItsOwnSchema(t *testing.T) {
 				}
 			})
 		}
+		// An incumbent that opens, passes check 4 and is the job's record as
+		// a JSON value, but decodes to another record, is replaced as well:
+		// kept, it would be the job's only record, and its readers would read
+		// another job than the one finishing wrote. The two differ only in
+		// which copy of a member repeated in another case comes last, which a
+		// JSON value does not see and the decoder takes.
+		t.Run(name+"/a record equal as JSON that passes check 4 and decodes otherwise", func(t *testing.T) {
+			f, op, finished, data := make(t)
+			ctx := storageContext(t.Context(), op)
+			body := data[:len(data)-1]
+			last, first := `"next_attempt_at":2`, `"NEXT_ATTEMPT_AT":1`
+			if op.job.manifest.Kind == format3.KindPool {
+				last, first = `"kept_results":[{"run":"1-1","items":"0"}]`, `"KEPT_RESULTS":[]`
+			}
+			finishing := append(append([]byte{}, body...), ","+first+","+last+"}"...)
+			incumbent := append(append([]byte{}, body...), ","+last+","+first+"}"...)
+			if !validRecordFor(op, finishing) || !validRecordFor(op, incumbent) {
+				t.Fatalf("a record fails check 4:\n%s\n%s", finishing, incumbent)
+			}
+			var a, b any
+			if decodeExactJSON(incumbent, &a) != nil || decodeExactJSON(finishing, &b) != nil || !reflect.DeepEqual(a, b) {
+				t.Fatalf("the incumbent is not the job's record as a JSON value: %s", incumbent)
+			}
+			// As a reader decodes them, the two are different jobs.
+			decodedAlike := func() bool {
+				if op.job.manifest.Kind == format3.KindPool {
+					x, errX := decodeAuctionJob(incumbent)
+					y, errY := decodeAuctionJob(finishing)
+					return errX != nil || errY != nil || reflect.DeepEqual(x, y) || len(x.KeptResults) == len(y.KeptResults)
+				}
+				x, errX := decodeJob(incumbent)
+				y, errY := decodeJob(finishing)
+				return errX != nil || errY != nil || reflect.DeepEqual(x, y) || x.NextAttemptAt == y.NextAttemptAt
+			}
+			if decodedAlike() {
+				t.Fatalf("the two records decode alike: %s", incumbent)
+			}
+			envelope, err := f.writer.sealRecord(f.held, finished, incumbent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.put(t, finished, envelope)
+			before, _ := f.store.Get(ctx, finished)
+			if err := f.service.finishStoredRecord(ctx, finished, finishing); err != nil {
+				t.Fatalf("finishStoredRecord = %v, want the repair", err)
+			}
+			after := holdsTheJobsRecord(t, f, op, finished, finishing)
+			if after.Generation == before.Generation {
+				t.Fatal("an incumbent that decodes to another record was kept")
+			}
+			// The same record again is kept: what decides is how it decodes.
+			if err := f.service.finishStoredRecord(ctx, finished, finishing); err != nil {
+				t.Fatalf("finishing again = %v", err)
+			}
+			if again, _ := f.store.Get(ctx, finished); again.Generation != after.Generation {
+				t.Fatal("the job's own record was replaced")
+			}
+		})
 		t.Run(name+"/its own finished record", func(t *testing.T) {
 			f, op, finished, data := make(t)
 			ctx := storageContext(t.Context(), op)

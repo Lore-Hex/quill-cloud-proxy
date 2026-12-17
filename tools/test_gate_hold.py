@@ -826,131 +826,6 @@ class Library(unittest.TestCase):
         done, _ = self.run_lib(f'gate_hold_region_spent "{self.hold}" r')
         self.assertIn(int(done.stdout.strip()), (15, 16))
 
-    def test_an_open_hold_recorded_after_now_takes_nothing_back(self) -> None:
-        """An open hold adds the seconds since it started. One whose record
-        starts after now has held none, and takes none from what the other
-        records say was spent: of the job, or of its own region."""
-        self.hold.mkdir()
-        (self.hold / "held-r").write_text("1200\n")
-        (self.hold / "held-other").write_text("100\n")
-        for errexit in (False, True):
-            for label, opening, of_region, of_job in (
-                ("no open hold", None, 1200, 1300),
-                ("an open hold that starts now", 0, 1200, 1300),
-                ("an open hold that starts after now", 300, 1200, 1300),
-                ("an open hold that starts far after now", 10**12, 1200, 1300),
-            ):
-                with self.subTest(case=label, errexit=errexit):
-                    record = self.hold / "holding-r"
-                    record.unlink(missing_ok=True)
-                    if opening is not None:
-                        record.write_text(f"{int(time.time()) + opening}\n")
-                    done, _ = self.run_lib(
-                        f'gate_hold_region_spent "{self.hold}" r; gate_hold_spent "{self.hold}"; echo "rc=$?"',
-                        errexit=errexit)
-                    # A second may pass between the record and the read.
-                    region, job, status = done.stdout.split()
-                    self.assertIn(int(region) - of_region, (0, 1) if opening == 0 else (0,), done.stdout)
-                    self.assertIn(int(job) - of_job, (0, 1) if opening == 0 else (0,), done.stdout)
-                    self.assertEqual((status, done.stderr), ("rc=0", ""))
-        # One that started before now adds what it held, as it did.
-        (self.hold / "holding-r").write_text(f"{int(time.time()) - 40}\n")
-        done, _ = self.run_lib(f'gate_hold_region_spent "{self.hold}" r; gate_hold_spent "{self.hold}"')
-        region, job = (int(value) for value in done.stdout.split())
-        self.assertIn(region, (1240, 1241))
-        self.assertIn(job, (1340, 1341))
-
-    def test_hold_records_that_cannot_be_relied_on_spend_the_budget_and_lengthen_nothing(self) -> None:
-        """Every record is read whole before any of it is added. Records that
-        are not all finished lines of digits make the job's total say that
-        all of any budget is spent, and make a region's own spend, which only
-        ever lengthens a deadline, say that the region held nothing. Another
-        region's records are read as they are."""
-        now = int(time.time())
-        cases = {
-            "a finished hold whose write did not finish": {"held-r": "1200"},
-            "a finished hold that would wrap the sum": {"held-r": "1200\n18446744073709550416\n"},
-            "a finished hold of ten digits": {"held-r": "1000000000\n"},
-            "a finished hold below zero": {"held-r": "-5\n"},
-            "an empty line among finished holds": {"held-r": "5\n\n7\n"},
-            "a finished hold whose write did not finish, beside an open hold": {
-                "held-r": "1200", "holding-r": f"{now - 40}\n"},
-            "an open hold whose write did not finish": {"held-r": "5\n", "holding-r": f"{now - 40}"},
-            "an open hold of two lines": {"holding-r": f"{now - 40}\n{now - 40}\n"},
-            "an open hold of nineteen digits": {"holding-r": "1000000000000000000\n"},
-            "an open hold that is empty": {"holding-r": ""},
-        }
-
-        def write(files: dict[str, str]) -> None:
-            shutil.rmtree(self.hold, ignore_errors=True)
-            self.hold.mkdir()
-            (self.hold / "held-other").write_text("100\n")
-            for name, text in files.items():
-                (self.hold / name).write_text(text)
-
-        for errexit in (False, True):
-            for label, files in cases.items():
-                with self.subTest(case=label, errexit=errexit):
-                    write(files)
-                    done, _ = self.run_lib(
-                        f'gate_hold_region_spent "{self.hold}" r; gate_hold_region_spent "{self.hold}" other; '
-                        f'gate_hold_spent "{self.hold}"; echo "rc=$?"', errexit=errexit)
-                    self.assertEqual((done.stdout.split(), done.stderr), (["0", "100", "999999999", "rc=0"], ""))
-        # Finished lines are read as they always were; a sum is bounded, not
-        # wrapped, and a region's sum that no job can have held gives nothing.
-        for label, files, of_region, of_job in (
-            ("leading zeros", {"held-r": "0012\n08\n"}, 20, 120),
-            ("nine digits", {"held-r": "999999999\n"}, 0, 999999999),
-            ("nine digits twice", {"held-r": "999999999\n999999999\n"}, 0, 999999999),
-            ("an open hold far after now", {"held-r": "1200\n", "holding-r": f"{now + 10**12}\n"}, 1200, 1300),
-        ):
-            with self.subTest(case=label):
-                write(files)
-                done, _ = self.run_lib(f'gate_hold_region_spent "{self.hold}" r; gate_hold_spent "{self.hold}"')
-                self.assertEqual(done.stdout.split(), [str(of_region), str(of_job)], done.stderr)
-
-    def test_reopening_a_region_keeps_a_hold_that_could_not_be_closed(self) -> None:
-        """A gate that passes goes on when its hold cannot be closed, and the
-        hold stays open. The region's next hold closes it first, so what it
-        held stays counted, for the job and for the region."""
-        self.hold.mkdir()
-        record = self.hold / "held-r"
-        script = (f'gate_hold_open "{self.hold}" r; echo "open=$?"\n'
-                  "sleep 2\n"
-                  f'mkdir "{record}"\n'  # the finished holds cannot be written
-                  f'gate_hold_close "{self.hold}" r 2>/dev/null; echo "close=$?"\n'
-                  f'rmdir "{record}"\n'
-                  f'gate_hold_open "{self.hold}" r; echo "reopen=$?"\n'
-                  f'gate_hold_close "{self.hold}" r; echo "close=$?"\n'
-                  f'gate_hold_spent "{self.hold}"; gate_hold_region_spent "{self.hold}" r')
-        done, _ = self.run_lib(script)
-        lines = done.stdout.split()
-        self.assertEqual(lines[:4], ["open=0", "close=1", "reopen=0", "close=0"], done.stderr)
-        held = [int(value) for value in record.read_text().split()]
-        self.assertEqual(len(held), 2, held)
-        self.assertGreaterEqual(held[0], 2)  # the hold that could not be closed
-        self.assertGreaterEqual(int(lines[4]), 2)
-        self.assertGreaterEqual(int(lines[5]), 2)
-        self.assertFalse((self.hold / "holding-r").exists())
-
-    def test_an_open_hold_whose_start_cannot_be_read_is_kept_and_fails_the_next_open(self) -> None:
-        """A start that cannot be read is not closed: it stays, and still says
-        to the job's total that the budget is spent. The region's next hold
-        cannot account for it, so the open fails, and the gate with it. A
-        start after now is closed as a hold of nothing."""
-        self.hold.mkdir()
-        (self.hold / "holding-r").write_text("17650")  # its write did not finish
-        done, _ = self.run_lib(f'gate_hold_close "{self.hold}" r; echo "close=$?"; '
-                               f'gate_hold_open "{self.hold}" r; echo "open=$?"; gate_hold_spent "{self.hold}"')
-        self.assertEqual(done.stdout.split(), ["close=1", "open=1", "999999999"], done.stderr)
-        self.assertEqual((self.hold / "holding-r").read_text(), "17650")
-        self.assertFalse((self.hold / "held-r").exists())
-        (self.hold / "holding-r").write_text(f"{int(time.time()) + 300}\n")
-        done, _ = self.run_lib(f'gate_hold_close "{self.hold}" r; echo "close=$?"; gate_hold_spent "{self.hold}"')
-        self.assertEqual(done.stdout.split(), ["close=0", "0"], done.stderr)
-        self.assertEqual((self.hold / "held-r").read_text(), "0\n")
-        self.assertFalse((self.hold / "holding-r").exists())
-
     def test_the_hold_clock_is_per_gate(self) -> None:
         """An earlier gate's hold does not eat into a later gate's bound."""
         # The pause between the gates outlasts the bound, so a clock shared by
@@ -1283,12 +1158,12 @@ class Wiring(unittest.TestCase):
     def test_the_check_before_the_last_wave_is_inside_what_its_step_is_counted_at(self) -> None:
         """The worst case above has no term for the check before the last wave
         (tools/last-wave-continuity.sh). It needs none: the check runs at the
-        end of the wave's step, and ends where the count of a promoted wave
-        ends, which is that step's forward deadline, the tail, and what its
-        regions held from what the job's budget had left. The worst case has
-        the budget once, so no second of it is counted in two places.
-        tools/test_continuity_workflow.py runs the script against a clock;
-        here its numbers are held to the ones the worst case is counted with."""
+        end of the wave's step, and ends at that step's forward deadline and
+        the tail, which the count of a promoted wave ends after. It takes none
+        of the job's hold budget, so it reads no hold records, which the
+        regions' gates write while it runs. tools/test_continuity_workflow.py
+        runs the script against a clock; here its numbers are held to the ones
+        the worst case is counted with."""
         script = (ROOT / "tools/last-wave-continuity.sh").read_text()
         numbers = {name: int(value) for name, value in
                    re.findall(r"(?m)^([A-Z]+_SECONDS)=([0-9]+)$", script)}
@@ -1298,61 +1173,27 @@ class Wiring(unittest.TestCase):
         self.assertLessEqual(numbers["MAX_SECONDS"], 600)
         self.assertEqual(
             re.findall(r"(?m)^deadline=.*$", script),
-            ['deadline="$(( started + forward + TAIL_SECONDS + held - MARGIN_SECONDS ))"'])
+            ['deadline="$(( started + forward + TAIL_SECONDS - MARGIN_SECONDS ))"'])
         # The forward deadline is the one the worst case reads from the step.
         self.assertIn('forward="${TR_SECONDARY_WORKER_TIMEOUT:-}"\n', script)
-        # What was held is what the step's regions held, read as a region's
-        # own deadline reads it, and never more than the job's budget had
-        # left when the step started: the mark has what all gates had spent.
-        region_script = (ROOT / "tools/roll-secondary-region.sh").read_text()
-        self.assertIn('held="$(gate_hold_region_spent "${TR_CP_HOLD_STATE_DIR}" "${region}")"\n', region_script)
-        self.assertIn('seconds="$(gate_hold_region_spent "${TR_CP_HOLD_STATE_DIR}" "$region")"\n', script)
-        self.assertIn('held="$(held_by "${regions[@]}")"\n', script)
-        self.assertIn('spent="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"\n', script)
-        self.assertIn('budget="${TR_CP_HOLD_BUDGET_SECONDS:-1200}"\n', script)
-        self.assertIn('unspent="$(( budget - spent_before ))"\n', script)
-        self.assertIn('if (( unspent < 0 )); then unspent=0; fi\n', script)
-        self.assertIn('if (( held > unspent )); then held="$unspent"; fi\n', script)
-        self.assertEqual(len(re.findall(r"\bgate_hold_\w+", script)), 2)
+        # Nothing of the hold bookkeeping: no record, no library, no budget.
+        self.assertEqual(re.findall(r"\bgate_hold_\w+", script), [])
+        for word in ("gate-hold-lib", "TR_CP_HOLD", "held-", "holding-"):
+            self.assertNotIn(word, script)
         job = yaml.safe_load(WORKFLOW)["jobs"]["rollout"]
         wave_name = "Roll Europe and US East GCP MIGs in parallel"
         callers = [s.get("name") for s in job["steps"] if "last-wave-continuity.sh" in s.get("run", "")]
         self.assertEqual(callers, [wave_name])
         wave = next(s for s in job["steps"] if s.get("name") == wave_name)
         self.assertIn("TR_SECONDARY_WORKER_TIMEOUT", wave["env"])
-        self.assertIn("TR_CP_HOLD_STATE_DIR", wave["env"])
         lines = [line.strip() for line in wave["run"].splitlines()
                  if line.strip() and not line.strip().startswith("#")]
         # The start is noted before the wave, by the script itself, and the
         # check is the step's last command.
         mark = 'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""'
         self.assertLess(lines.index(mark), lines.index("bash tools/roll-secondary-wave.sh \\"))
-        # The check is told the regions the wave is given, and each of them
-        # holds under its own name (tools/roll-secondary-region.sh).
-        rolled = [lines[at + 1].removesuffix(" \\") for at, line in enumerate(lines) if line == "-- \\"]
-        self.assertEqual(rolled, ["europe-west4", "us-east4"])
-        self.assertIn(
-            f'LAST_WAVE_MARK="${{last_wave_mark}}" bash tools/last-wave-continuity.sh check {" ".join(rolled)} || ',
-            lines[-1])
+        self.assertIn('LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check || ', lines[-1])
         self.assertEqual(sum("last-wave-continuity.sh" in line for line in lines), 2)
-        self.assertEqual(
-            re.findall(r"(?m)^\s*(?:rollout_step )?gate_hold \S+ (\S+)", region_script),
-            ['"${region}"'] * 3)
-        self.assertIn('\nregion="$1"\n', region_script)
-        # Under those names nothing holds before the step: the gates before
-        # it are the first region's, and no step before it rolls a region
-        # with the script that holds under the region's own name.
-        steps = job["steps"]
-        before = steps[: [s.get("name") for s in steps].index(wave_name)]
-        earlier = [label for s in before
-                   for label in re.findall(r"(?m)^\s*gate_hold \S+ (\S+)", s.get("run", ""))]
-        self.assertEqual(earlier, ["us-central1"] * 3)
-        self.assertFalse(set(earlier) & set(rolled))
-        for s in before:
-            commands = "\n".join(line for line in s.get("run", "").splitlines()
-                                 if not line.lstrip().startswith("#"))
-            self.assertNotIn("roll-secondary", commands, s.get("name"))
-            self.assertNotIn("gate_hold_open", commands, s.get("name"))
 
     def test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet(self) -> None:
         """A pass over 32 VMs can take three minutes (#1023). Some steps also

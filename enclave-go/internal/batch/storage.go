@@ -643,11 +643,14 @@ func (s *Service) finishStoredRecord(ctx context.Context, name string, data []by
 	if envelope, ok := format3.ParseEnvelope(data); ok {
 		data = envelope.Record
 	}
-	// The record kept is one every reader can read: it passes check 4 as
-	// well as its envelope's, since two records can be equal as JSON values
-	// and still decode differently (a member repeated in another case or
-	// with another type before its last copy).
-	if verifyErr == nil && h != nil && h.job.manifestHash == op.job.manifestHash && h.job.epoch == op.job.epoch && validRecordFor(h, plain) {
+	// The record kept is one every reader can read, and reads as the job's:
+	// it passes check 4 as well as its envelope's, and it decodes, as every
+	// reader decodes it, to the record this write would store. Two records
+	// can be equal as JSON values and still decode differently (a member
+	// repeated in another case or with another type before its last copy),
+	// with check 4 passing or failing on either.
+	if verifyErr == nil && h != nil && h.job.manifestHash == op.job.manifestHash && h.job.epoch == op.job.epoch &&
+		validRecordFor(h, plain) && sameDecodedRecord(h, plain, data) {
 		var a, b any
 		if decodeExactJSON(plain, &a) == nil && decodeExactJSON(data, &b) == nil && reflect.DeepEqual(a, b) {
 			return op.check()
@@ -774,6 +777,20 @@ func validRecordFor(op *storageOperation, data []byte) bool {
 	}
 	j, err := decodeJob(data)
 	return err == nil && matchesManagedJob(j, data, op.job)
+}
+
+// sameDecodedRecord reports whether two records of the operation's job
+// decode, with the decoder of the job's kind that its readers use, to equal
+// records.
+func sameDecodedRecord(op *storageOperation, a, b []byte) bool {
+	if op.job.manifest.Kind == format3.KindPool {
+		x, errX := decodeAuctionJob(a)
+		y, errY := decodeAuctionJob(b)
+		return errX == nil && errY == nil && reflect.DeepEqual(x, y)
+	}
+	x, errX := decodeJob(a)
+	y, errY := decodeJob(b)
+	return errX == nil && errY == nil && reflect.DeepEqual(x, y)
 }
 
 func decodeExactJSON(data []byte, out *any) error {

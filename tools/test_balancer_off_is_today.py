@@ -746,7 +746,7 @@ done < "${mig_dir}/rollout.txt"
             "# release that carries the check, it reports and does not block.\n"
             "# The change after this one makes a refusal end the step here.\n"
             'BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" '
-            'bash tools/last-wave-continuity.sh check europe-west4 us-east4 || echo "::warning::'
+            'bash tools/last-wave-continuity.sh check || echo "::warning::'
             'The check before the last wave did not pass. It does not block yet."\n'
         )
         wave_seen = 0

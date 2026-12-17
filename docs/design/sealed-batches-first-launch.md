@@ -365,8 +365,8 @@ that live for an hour and are renewed just before it, and a check at its
 head would bring the step's last change that much nearer to their end.
 The rollout job has no minutes for a step of its own either. So the
 check takes its time from what the step before is counted at and did
-not use: its forward deadline, the minutes after it, and what its
-regions held from the job's hold budget. It ends where that ends, and
+not use: its forward deadline and the minutes after it. It takes none
+of the job's hold budget, and reads no hold records. It ends there, and
 after ten minutes at most. A wave that used all of it leaves the check
 none, and the check has then not passed. Of this time it waits at most
 five minutes for holders, and each time it asks every instance again.

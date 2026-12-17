@@ -25,8 +25,6 @@ WORKFLOW = ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 STAGE_D_TOOL = ROOT / "tools" / "write-stage-d-policy.py"
 LAST_WAVE_SCRIPT = ROOT / "tools" / "last-wave-continuity.sh"
-# The regions of the step that runs the check before the last wave.
-LAST_WAVE_ROLLED = gate.ACTIONS[release.ROLLOUT_STEPS[1]]
 COSIGN_ACTION = ROOT / ".github" / "actions" / "cosign-install" / "action.yml"
 
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
@@ -970,8 +968,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         runtimes: tuple[str, ...] = ("ok",),
         exit_code: int = 0,
         without: tuple[str, ...] = (),
-        mode: tuple[str, ...] = ("check", *LAST_WAVE_ROLLED),
-        mark: str | None = "1000 0",
+        mode: tuple[str, ...] = ("check",),
+        mark: str | None = "1000",
         forward: str | None = "3300",
         now: int = 3700,
         costs: dict[str, int] | None = None,
@@ -983,7 +981,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         in turn; a call past the end of its plan fails. The clock is a file:
         ``date`` reads it, and a stand-in that is given a cost moves it on by
         that many seconds, as ``sleep`` does by its argument. ``held`` is what
-        the job's hold bookkeeping holds, by file name."""
+        the job's hold bookkeeping holds, by file name, which the script never
+        reads."""
         stand_in = f"""#!{sys.executable}
 import json, os, sys
 from pathlib import Path
@@ -1246,19 +1245,19 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         no_start = "last-wave check: the start of its step is not known\n"
         no_forward = "last-wave check: the forward deadline of its step is not known\n"
         no_time = "last-wave check: its step left it no time\n"
-        usage = f"usage: {LAST_WAVE_SCRIPT} mark | check <region>...\n"
+        usage = f"usage: {LAST_WAVE_SCRIPT} mark | check\n"
         said = {
             "no mark": (dict(mark=None), 1, no_start),
             "an empty mark": (dict(mark=""), 1, no_start),
-            "a mark of one number": (dict(mark="1000"), 1, no_start),
-            "a mark of three numbers": (dict(mark="1000 0 0"), 1, no_start),
-            "a mark with a sign": (dict(mark="-1000 0"), 1, no_start),
-            "a mark with a space before it": (dict(mark=" 1000 0"), 1, no_start),
-            "a mark with two spaces": (dict(mark="1000  0"), 1, no_start),
-            "a mark with a newline": (dict(mark="1000 0\n"), 1, no_start),
-            "a mark with a command": (dict(mark="1000 0;true"), 1, no_start),
-            "a mark that is too long": (dict(mark="1" * 13 + " 0"), 1, no_start),
-            "a mark that holds too much": (dict(mark="1000 " + "1" * 10), 1, no_start),
+            # The mark of an earlier version of this script, with what the
+            # job's gates had spent: the check reads no such number.
+            "a mark of two numbers": (dict(mark="1000 0"), 1, no_start),
+            "a mark with a sign": (dict(mark="-1000"), 1, no_start),
+            "a mark with a space before it": (dict(mark=" 1000"), 1, no_start),
+            "a mark with a space after it": (dict(mark="1000 "), 1, no_start),
+            "a mark with a newline": (dict(mark="1000\n"), 1, no_start),
+            "a mark with a command": (dict(mark="1000;true"), 1, no_start),
+            "a mark that is too long": (dict(mark="1" * 13), 1, no_start),
             "no forward deadline": (dict(forward=None), 1, no_forward),
             "an empty forward deadline": (dict(forward=""), 1, no_forward),
             "a forward deadline that is no number": (dict(forward="55m"), 1, no_forward),
@@ -1268,15 +1267,10 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             "long after its time": (dict(now=1000 + 86400), 1, no_time),
             "no mode": (dict(mode=()), 2, usage),
             "another mode": (dict(mode=("run",)), 2, usage),
-            # The check is of a step, and is told that step's regions. Their
-            # names are parts of the names of the records it reads.
-            "no region": (dict(mode=("check",)), 2, usage),
-            "a mode where a region belongs": (dict(mode=("check", "check")), 2, usage),
-            "a region and something else": (dict(mode=("check", "europe-west4", "../us-east4")), 2, usage),
-            "a region that is a pattern": (dict(mode=("check", "us-*")), 2, usage),
-            "an empty region": (dict(mode=("check", "")), 2, usage),
-            "a region in capitals": (dict(mode=("check", "US-EAST4")), 2, usage),
-            "a zone": (dict(mode=("check", "us-east4-a")), 2, usage),
+            # Neither mode takes anything after it: the check is told no
+            # regions, since it reads nothing of theirs.
+            "a check told regions": (dict(mode=("check", "europe-west4", "us-east4")), 2, usage),
+            "a check told something": (dict(mode=("check", "")), 2, usage),
             "a mark with something after it": (dict(mode=("mark", "us-east4")), 2, usage),
         }
         for label, (arguments, code, stderr) in said.items():
@@ -1388,112 +1382,22 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 ["25s", "10s", "80s", "50s"],
             ),
             "one second left": (dict(now=end - 1), ["1s", "1s", "1s", "1s"]),
-            # What the step's regions held is theirs on top
-            # (tools/roll-secondary-region.sh): finished holds and an open one.
-            "held since the start": (
-                dict(now=end + 250, held={"held-europe-west4": "200\n100\n"}),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "holding now": (
-                dict(now=end + 20, held={"holding-us-east4": f"{end + 20 - 70}\n"}),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "held in both regions": (
-                dict(now=end + 250, held={"held-europe-west4": "200\n", "held-us-east4": "100\n"}),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            # Never more than the job's whole budget, whatever the files say.
-            "held more than the budget": (
-                dict(now=end + 1150, held={"held-europe-west4": "5000\n"}),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "held more than a smaller budget": (
-                dict(now=end + 550, held={"held-europe-west4": "5000\n"}, budget="600"),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            # The job has one budget. Of what its regions held, the step has
-            # what the budget had left when the step started, and no more.
-            "held more than the budget had left": (
-                dict(now=end + 250, mark="1000 900", held={"held-europe-west4": "5000\n"}),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "held in both regions, more than the budget had left": (
-                dict(
-                    now=end + 250,
-                    mark="1000 900",
-                    held={"held-europe-west4": "200\n", "holding-us-east4": f"{end + 250 - 200}\n"},
-                ),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            # The records of a region that was rolled before the step are not
-            # the step's, whatever they say, and take nothing from what its
-            # own regions held.
-            "an earlier region held as well": (
-                dict(
-                    now=end + 150,
-                    mark="1000 500",
-                    held={"held-us-central1": "500\n", "held-europe-west4": "200\n"},
-                ),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "an earlier region's hold was never closed, and its record grows": (
-                dict(
-                    now=end + 150,
-                    mark="1000 300",
-                    held={"holding-us-central1": "700\n", "held-us-east4": "200\n"},
-                ),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            # A record that cannot be, an open hold that starts after now,
-            # takes nothing away either.
-            "an open record from after now": (
-                dict(now=end - 50, held={"holding-us-east4": f"{end + 100}\n"}),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "more spent before the step than the budget takes nothing away": (
-                dict(now=end - 100, mark="1000 5000", held={"held-europe-west4": "500\n"}),
+            # Whatever the job's hold records say, and however they say it:
+            # the check reads none of them, nor the hold budget.
+            "a wave that held, with its records": (
+                dict(now=end - 100, held={"held-europe-west4": "200\n100\n", "holding-us-east4": f"{end - 170}\n"}),
                 ["25s", "10s", "90s", "100s"],
             ),
-            "an earlier region's open record gives nothing": (
+            "records that cannot be read": (
                 dict(
                     now=end - 100,
-                    mark="1000 1200",
-                    held={"held-us-central1": "900\n", "holding-us-central1": "700\n"},
+                    held={"held-europe-west4": "1200\n18446744073709551000\n", "holding-us-east4": "176"},
                 ),
                 ["25s", "10s", "90s", "100s"],
             ),
-            # With three hundred seconds of the budget left when the step
-            # started, the same hundred seconds are the step's.
-            # The same clock with records that can be: the step's hundred
-            # seconds are counted.
-            "a late clock": (
-                dict(
-                    now=1765000000 + (end - 1000) + 50,
-                    mark="1765000000 0",
-                    held={"held-us-east4": "100\n"},
-                ),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "a hundred seconds held with some of the budget left": (
-                dict(
-                    now=end + 30,
-                    mark="1000 900",
-                    held={"held-us-central1": "900\n", "held-us-east4": "100\n"},
-                ),
-                ["25s", "10s", "70s", "70s"],
-            ),
-            # A finished hold of the step's regions counts beside an open
-            # record of theirs from after now, which adds nothing.
-            "a finished hold beside an open record from after now": (
-                dict(
-                    now=end + 50,
-                    held={"held-us-east4": "100\n", "holding-us-east4": f"{end + 400}\n"},
-                ),
-                ["25s", "10s", "50s", "50s"],
-            ),
-            "a budget that is no number counts as the usual one": (
-                dict(now=end + 1150, held={"held-europe-west4": "5000\n"}, budget="plenty"),
-                ["25s", "10s", "50s", "50s"],
+            "records that say all of the budget is spent": (
+                dict(now=end - 100, held={"held-us-central1": "999999999\n"}, budget="0"),
+                ["25s", "10s", "90s", "100s"],
             ),
         }
         for label, (arguments, expected) in passing.items():
@@ -1503,74 +1407,17 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(limits(log), expected)
                 self.assertEqual(info["stdin"], "deadbeef\n")
 
-        # What a region held that the step did not roll is not this step's,
-        # and the budget is not spent a second time.
+        # What the step's regions held gives the check no time: a step that
+        # ran past its forward deadline into its hold time leaves it less, or
+        # none, whatever the records say.
         refused = {
-            "held before the step": dict(
-                now=end, mark="1000 300", held={"held-us-central1": "300\n"}
+            "a wave that held past its forward deadline": dict(
+                now=end + 250, held={"held-europe-west4": "200\n100\n"}
             ),
-            "held by the region that is rolled after the step": dict(
-                now=end, held={"held-us-west1": "300\n"}
+            "a wave holding now, past its forward deadline": dict(
+                now=end + 20, held={"holding-us-east4": f"{end + 20 - 70}\n"}
             ),
-            "an earlier region's hold was never closed, and its record grows": dict(
-                now=end, mark="1000 300", held={"holding-us-central1": "700\n"}
-            ),
-            # Such a record had the whole budget spent when the step started.
-            "the whole budget was spent before the step": dict(
-                now=end,
-                mark="1000 1200",
-                held={"held-us-central1": "900\n", "holding-us-central1": "700\n"},
-            ),
-            "and what the step's own regions held changes nothing of that": dict(
-                now=end,
-                mark="1000 1200",
-                held={
-                    "held-us-central1": "900\n",
-                    "holding-us-central1": "700\n",
-                    "held-europe-west4": "500\n",
-                    "holding-us-east4": "4000\n",
-                },
-            ),
-            "more spent before the step than the budget": dict(
-                now=end, mark="1000 5000", held={"held-europe-west4": "500\n"}
-            ),
-            "the rest of the budget and not a second more": dict(
-                now=end + 300, mark="1000 900", held={"held-europe-west4": "5000\n"}
-            ),
-            "holds of a second ago do not reach": dict(
-                now=end + 300, held={"held-europe-west4": "200\n100\n"}
-            ),
-            "a budget of nothing": dict(
-                now=end, held={"held-europe-west4": "5000\n"}, budget="0"
-            ),
-            # An earlier region whose open record is from after now spent what
-            # its finished holds say, and the mark said so. What a region of
-            # the step held then adds nothing.
-            "an earlier region's open record from after now gives nothing back": dict(
-                now=end + 30,
-                mark="1000 1200",
-                held={
-                    "held-us-central1": "1200\n",
-                    "holding-us-central1": f"{end + 330}\n",
-                    "held-us-east4": "100\n",
-                },
-            ),
-            "a mark that says all of the budget is spent": dict(
-                now=end, mark="1000 999999999", held={"held-europe-west4": "500\n"}
-            ),
-            # A region of the step whose records give no number of seconds a
-            # job can have held, here by an opening that lost its last digits,
-            # adds nothing: the check gets less time for it, not more.
-            "a region of the step whose open record is no time": dict(
-                now=1765000000 + (end - 1000) + 50,
-                mark="1765000000 0",
-                held={"held-us-east4": "100\n", "holding-us-east4": "176\n"},
-            ),
-            # Nor does one whose finished holds are not all lines of digits,
-            # here a line that would wrap the sum to some 584 seconds.
-            "a region of the step whose finished holds would wrap": dict(
-                now=end + 250, held={"held-europe-west4": "1200\n18446744073709551000\n"}
-            ),
+            "at its end, with all of the budget unspent": dict(now=end, budget="1200"),
         }
         for label, arguments in refused.items():
             with self.subTest(case=label):
@@ -1681,48 +1528,18 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             forward=None,
             without=("RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "IMAGE_DIGEST"),
         )
+        # The mark is the time and nothing else, whatever the job's hold
+        # records say, and whether there are any.
         marks = {
-            "nothing held": (dict(now=12345), "12345 0\n"),
+            "nothing held": (dict(now=12345), "12345\n"),
             "finished holds and an open one": (
                 dict(now=12345, held={"held-europe-west4": "7\n30\n", "holding-us-east4": "12340\n"}),
-                "12345 42\n",
+                "12345\n",
             ),
-            "no bookkeeping": (dict(now=5, without=nothing_else["without"] + ("TR_CP_HOLD_STATE_DIR",)), "5 0\n"),
-            # The line is two numbers whatever the records say.
-            "an open record from after now": (
-                dict(now=12345, held={"holding-us-east4": "12400\n"}),
-                "12345 0\n",
-            ),
-            # And a record that cannot be gives nothing of the budget back.
-            # An open hold from after now takes nothing from what was spent.
-            "an open record from after now beside what was spent": (
-                dict(now=10000, held={"held-us-central1": "1200\n", "holding-us-central1": "10300\n"}),
-                "10000 1200\n",
-            ),
-            # A total that no job can have held, here by an opening that lost
-            # its last digits, says that all of it is spent.
-            "an open record that is no time": (
-                dict(now=1765000000, held={"held-us-central1": "100\n", "holding-us-central1": "176\n"}),
-                "1765000000 999999999\n",
-            ),
-            "finished holds that are no seconds of a job": (
-                dict(now=12345, held={"held-us-central1": "999999999\n1\n"}),
-                "12345 999999999\n",
-            ),
-            # Records that are not all finished lines of digits cannot be
-            # relied on either: one whose write did not finish, and one that
-            # would wrap the sum to nothing.
-            "a finished hold whose write did not finish": (
-                dict(now=1765000000, held={"held-us-central1": "1200"}),
-                "1765000000 999999999\n",
-            ),
-            "a finished hold that would wrap the sum": (
-                dict(now=1765000000, held={"held-us-central1": "1200\n18446744073709550416\n"}),
-                "1765000000 999999999\n",
-            ),
-            "the most that is still a number of seconds": (
-                dict(now=12345, held={"held-us-central1": "999999997\n1\n"}),
-                "12345 999999998\n",
+            "no bookkeeping": (dict(now=5, without=nothing_else["without"] + ("TR_CP_HOLD_STATE_DIR",)), "5\n"),
+            "records that cannot be read": (
+                dict(now=12345, held={"held-us-central1": "1200", "holding-us-central1": "176\n"}),
+                "12345\n",
             ),
         }
         for label, (arguments, expected) in marks.items():
@@ -1732,9 +1549,15 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual((log, info), ([], {}))
                 # What it prints is what the check takes.
                 proc, log, info = self._run_last_wave(
-                    "deadbeef", mark=expected[:-1], now=int(expected.split()[0]) + 60
+                    "deadbeef", mark=expected[:-1], now=int(expected[:-1]) + 60
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+        # A clock that cannot be read gives a mark the check does not take.
+        proc, log, info = self._run_last_wave(mode=("mark",), **{**nothing_else, "now": "soon"})
+        self.assertEqual((proc.returncode, proc.stdout, log), (0, "soon\n", []))
+        proc, log, info = self._run_last_wave("deadbeef", mark=proc.stdout[:-1])
+        self.assertEqual((proc.returncode, proc.stderr), (1, "last-wave check: the start of its step is not known\n"))
+        self.assertEqual((log, info), ([], {}))
         proc, log, info = self._run_last_wave(mode=("mark", "again"), **nothing_else)
         self.assertEqual((proc.returncode, proc.stdout, log), (2, "", []))
 
@@ -1766,19 +1589,18 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 "bash tools/roll-secondary-wave.sh \\",
             ],
         )
-        # In its first release the check reports: a refusal is a warning and
-        # the release goes on. The change after that one ends the step instead.
-        # It is told the regions of its step: the ones the wave is given,
-        # which are the step's in the table of the release's actions.
+        # The wave is given the regions of its step in the table of the
+        # release's actions.
         rolled = tuple(
             commands[at + 1].removesuffix(" \\") for at, line in enumerate(commands) if line == "-- \\"
         )
         self.assertEqual(rolled, gate.ACTIONS[wave_name])
-        self.assertEqual(rolled, LAST_WAVE_ROLLED)
+        # In its first release the check reports: a refusal is a warning and
+        # the release goes on. The change after that one ends the step instead.
         self.assertEqual(
             commands[-1],
             'BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" '
-            f"bash tools/last-wave-continuity.sh check {' '.join(rolled)} || echo "
+            "bash tools/last-wave-continuity.sh check || echo "
             '"::warning::The check before the last wave did not pass. It does not block yet."',
         )
         # Between the mark and the check is one command, the wave: every line
@@ -1799,10 +1621,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         self.assertEqual(
             wave["env"]["IMAGE_DIGEST"], "${{ needs.build-and-release.outputs.image_digest }}"
         )
-        # What the script counts with is this step's and this job's.
+        # What the script counts with is this step's.
         self.assertEqual(wave["env"]["TR_SECONDARY_WORKER_TIMEOUT"], "3300")
-        self.assertEqual(wave["env"]["TR_CP_HOLD_STATE_DIR"], "${{ runner.temp }}/tr-cp-hold")
-        self.assertEqual(rollout["env"]["TR_CP_HOLD_BUDGET_SECONDS"], "1200")
         self.assertIn("continuity-before", _need_list(rollout))
         self.assertIn("needs.continuity-before.result == 'success'", rollout["if"])
         # The job checks out the release's commit: the script and the checker

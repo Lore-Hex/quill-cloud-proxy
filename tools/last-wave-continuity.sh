@@ -6,13 +6,10 @@
 # release's entry, and every epoch one of those instances holds, is proven by
 # two instances outside the region. It reads, and changes nothing.
 #
-#   last-wave-continuity.sh mark                 prints where the step stands
-#                                                as it starts
-#   last-wave-continuity.sh check <region>...    runs the check, with that line
-#                                                in LAST_WAVE_MARK and the
-#                                                baseline in BASELINE; the
-#                                                regions are the ones its step
-#                                                rolled
+#   last-wave-continuity.sh mark     prints the time its step starts
+#   last-wave-continuity.sh check    runs the check, with that time in
+#                                    LAST_WAVE_MARK and the baseline in
+#                                    BASELINE
 #
 # The rollout job runs it at the end of the step that rolls the regions before
 # the last one: they are promoted, nothing of the last region is touched yet,
@@ -24,14 +21,15 @@
 # recomputes its worst case against the limit of a hosted job, and counts a
 # step whose regions were promoted at its forward deadline, the minutes after
 # it, and what its regions held from the job's hold budget. A wave is done
-# well before that. The check ends where that count ends, and after ten
-# minutes at most: every part below has a limit of its own, and no limit and
-# no wait reaches past that end. So this script also brings what the two
-# continuity jobs get from steps of their own, the pinned cosign and the
-# verifier's runtime. The whole takes well under a minute when nothing has to
-# be waited for. It ends with 0 when the check passed and with 1 otherwise,
-# also when its step left it no time. What a refusal costs is the step's to
-# say.
+# well before that. The check ends at that forward deadline and the minutes
+# after it, and after ten minutes at most: every part below has a limit of
+# its own, and no limit and no wait reaches past that end. So this script
+# also brings what the two continuity jobs get from steps of their own, the
+# pinned cosign and the verifier's runtime. It takes none of the hold budget,
+# and reads no hold records. The whole takes well under a minute when nothing
+# has to be waited for. It ends with 0 when the check passed and with 1
+# otherwise, also when its step left it no time. What a refusal costs is the
+# step's to say.
 set -euo pipefail
 
 # What tools/test_gate_hold.py counts after a region's forward deadline, in
@@ -41,59 +39,19 @@ TAIL_SECONDS=240
 MARGIN_SECONDS=30
 MAX_SECONDS=600
 
-# shellcheck source=tools/gate-hold-lib.sh
-source "$(dirname "${BASH_SOURCE[0]}")/gate-hold-lib.sh"
-
 usage() {
-  echo "usage: $0 mark | check <region>..." >&2
+  echo "usage: $0 mark | check" >&2
   exit 2
-}
-
-# What is printed for a hold budget that is all spent, whatever its size.
-SPENT_ALL=999999999
-
-# The seconds the job's hold budget has spent so far, by the records of all
-# its gates (tools/gate-hold-lib.sh). A total that is no number of seconds a
-# job can have held says the records are not to be relied on, and then
-# nothing of the budget is taken to be left: the step gets no time from it.
-spent_so_far() {
-  local spent=0
-  if [[ -n "${TR_CP_HOLD_STATE_DIR:-}" ]]; then
-    spent="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"
-  fi
-  [[ "$spent" =~ ^[0-9]{1,9}$ ]] || spent="$SPENT_ALL"
-  printf '%s\n' "$spent"
-}
-
-# held_by <region>...: the seconds these regions held. A region holds under
-# its own name, and under the names of the step's regions nothing holds
-# before their step (tools/test_gate_hold.py). A region whose records give no
-# such number adds nothing, which leaves the check less time and not more.
-held_by() {
-  local total=0 region seconds
-  if [[ -n "${TR_CP_HOLD_STATE_DIR:-}" ]]; then
-    for region in "$@"; do
-      seconds="$(gate_hold_region_spent "${TR_CP_HOLD_STATE_DIR}" "$region")"
-      [[ "$seconds" =~ ^[0-9]{1,9}$ ]] || seconds=0
-      total="$(( total + seconds ))"
-    done
-  fi
-  printf '%s\n' "$total"
 }
 
 case "${1:-}" in
   mark)
     [[ "$#" -eq 1 ]] || usage
-    printf '%s %s\n' "$(date +%s)" "$(spent_so_far)"
+    printf '%s\n' "$(date +%s)"
     exit 0
     ;;
   check)
-    shift
-    [[ "$#" -ge 1 ]] || usage
-    for region in "$@"; do
-      [[ "$region" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || usage
-    done
-    regions=("$@")
+    [[ "$#" -eq 1 ]] || usage
     ;;
   *)
     usage
@@ -111,31 +69,24 @@ fi
 # it in its environment.
 unset BASELINE
 
-# Where the check has to end: where the count of its step ends. The step's
-# forward deadline runs from its start, and grows by what its regions held
-# (tools/roll-secondary-region.sh). The job's worst case counts the hold
-# budget once, so the step has no more of it than was left when it started:
-# what the records of an earlier region say, also one that was never closed
-# and still grows, was spent before, and is not counted here a second time.
-if [[ ! "${LAST_WAVE_MARK:-}" =~ ^([0-9]{1,12})\ ([0-9]{1,9})$ ]]; then
+# Where the check has to end: at its step's forward deadline and the minutes
+# the job's worst case counts after it. That forward deadline runs from the
+# step's start. It grows by what the step's regions held
+# (tools/roll-secondary-region.sh), and the worst case counts that time from
+# the job's hold budget; the check takes none of it. A step that ran into its
+# hold time leaves the check less time, or none.
+if [[ ! "${LAST_WAVE_MARK:-}" =~ ^([0-9]{1,12})$ ]]; then
   echo "last-wave check: the start of its step is not known" >&2
   exit 1
 fi
 started="${BASH_REMATCH[1]}"
-spent_before="${BASH_REMATCH[2]}"
 forward="${TR_SECONDARY_WORKER_TIMEOUT:-}"
 if [[ ! "$forward" =~ ^[0-9]{1,6}$ ]]; then
   echo "last-wave check: the forward deadline of its step is not known" >&2
   exit 1
 fi
-budget="${TR_CP_HOLD_BUDGET_SECONDS:-1200}"
-[[ "$budget" =~ ^[0-9]{1,6}$ ]] || budget=1200
-unspent="$(( budget - spent_before ))"
-if (( unspent < 0 )); then unspent=0; fi
-held="$(held_by "${regions[@]}")"
-if (( held > unspent )); then held="$unspent"; fi
 now="$(date +%s)"
-deadline="$(( started + forward + TAIL_SECONDS + held - MARGIN_SECONDS ))"
+deadline="$(( started + forward + TAIL_SECONDS - MARGIN_SECONDS ))"
 if (( deadline > now + MAX_SECONDS )); then
   deadline="$(( now + MAX_SECONDS ))"
 fi
