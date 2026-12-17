@@ -87,18 +87,26 @@ Consequences, each of which S or R said otherwise:
 - **The rotation constant stays at 24 hours.** S changes it to 72 for the
   longest Pool orders; a managed job never needs it (S, "Epochs").
 - **A sealed job that is given up** answers its owner `410
-  sealing_key_lost`. No `partial=1` branch is served, and the answers it
-  had sealed are removed with its other objects. Public text says so
+  sealing_key_lost`. No `partial=1` branch is served: the answer does not
+  say `"partial":true`, and a read with `partial=1` is answered as one
+  without it. Nothing else of S changes for such a job. Its input and its
+  state objects are removed when it is given up, and the answers it had
+  sealed stay for the 7 days, until their age or the owner's deletion
+  removes them (S, "A lost key and a sealed job"). Public text says so
   before the launch: a job lost with its key is submitted again, and what
   it was charged is given back ("Compensation").
-- **A job whose final summary exists is finished, whatever else is still
-  stored.** If its epoch is lost after the summary was written and before
-  its active record was removed, giving it up removes its input and its
-  state objects and nothing else. Its answers and its summary are served
-  and kept for the 7 days, and only an owner's deletion or their age
-  removes them, exactly as S says ("Finishing a sealed job"; "Reading",
-  where the summary is looked for before the lost marker). Whatever
-  removes a given-up job's answers looks for the summary first.
+- **A job whose final summary exists is finished, whatever else is
+  stored.** A holder that comes back can finish a job while another
+  instance gives it up: D lets it work for up to 90 seconds after the
+  marker ("Giving a job up"), and S's "its summary is never written" does
+  not hold for it. Such a job has a lost marker and a summary. The read,
+  the delete and the task look for the summary before the lost marker
+  (S, "Reading"), so the summary decides: the job is served whole, for
+  the 7 days from the summary's `ended_at`. That is safe because nothing
+  removes an answer for any other reason than its age or its owner's
+  deletion. Every answer a summary counts was stored before the summary
+  was signed, and giving a job up removes its input and its state
+  objects, which a finished job no longer has either.
 - **Every charge a sealed item can make names its item.** The item's
   idempotency key is `tr-batch:<batch id>:<index>`. A path is open to a
   sealed item only if every authorization and settlement it makes carries
@@ -188,9 +196,9 @@ answers hand-off requests and advertises as before.
 
 Nothing new carries this rule. The list is signed, an instance that has
 accepted none makes no epoch anyway, no instance goes back to an older
-list, and a hand-off carries the sender's list, which the receiver
-adopts if it is newer or else refuses the hand-off. A list is narrowed
-only by the last step of a release, and releases do not overlap. A
+list, and after an import an instance's list is never older than the one
+its sender exported under (D, "Hand-off"). The list is narrowed only
+after the last step of a release, and releases do not overlap. A
 release whose runner stops leaves the list as it is, so the rule holds
 until a later release ends.
 
@@ -204,11 +212,24 @@ every instance, two holders of every epoch, and on both trust hosts one
 list that names the incoming image and every running one. It requires
 four things more.
 
-1. **The list names at least two images.** A release of the image that is
-   already the only one listed would replace instances while each of them
-   may still make an epoch. It is refused at entry. Machines of that
-   image are replaced by the guarded removal by name (below), or with
-   the next image.
+1. **The list is this release's own, and it names at least two images.**
+   It was issued after the release wrote its transitional policy. Lists
+   are issued one at a time, each from the accepted-image policy that
+   `main` holds at that moment, and an issue takes an image off the list
+   only when that policy is a final one. From the moment a release has
+   written its transitional policy until its own last step, the policy
+   is transitional, so no issue that reads it narrows the list. An issue
+   that read the policy of before can narrow the list to that policy's
+   one image, and it comes before every issue that reads the new one. So
+   a list that was issued after the release wrote its policy and names
+   two images is followed, until the release's last step, only by lists
+   that name them too. A list issued earlier gives no such assurance:
+   the narrowing that the release before asked for may still be on its
+   way to the trust hosts. And a release of the image that is already
+   the only one listed leaves the list naming one image, under which
+   every instance may still make an epoch. It is refused at entry.
+   Machines of that image are replaced by the guarded removal by name
+   (below), or with the next image.
 2. **Every instance's attested document names that list**, by its time of
    issue and its hash.
 3. **No machine that could hold a key is outside the inventory.** A
@@ -217,15 +238,18 @@ four things more.
    until it is removed or taken into the inventory. That its traffic is
    kept apart does not keep it apart from custody. A reference that
    cannot be resolved to a digest counts as one the list names.
-4. **Two instances of the region that rolls last hold every epoch.**
+4. **Every epoch has two holders in the region that rolls last.**
 
 Call the epochs that exist then E0. If no instance holds any epoch, E0
-is empty and there is nothing to protect ("What it costs").
+is empty ("What it costs"). An epoch of E0 counts for as long as it has
+not reached its `open_not_after`. From then on its holders destroy it,
+as D requires, and no check asks for it.
 
 **Why no epoch joins E0 during the release.** An instance that holds an
-epoch of E0 after entry has accepted the release's list or a newer one:
-it was in the inventory at entry, or it imported the epoch, and an
-import adopts the sender's list or is refused. So it makes none.
+epoch of E0 after entry has the release's list or a newer one: it was in
+the inventory at entry (2), or it imported the epoch, and after an
+import its list is never older than its sender's. Until the release's
+last step every such list names two images (1). So it makes none.
 
 That leaves an instance that started after entry and has imported
 nothing. It has no rotation to make. The cold-start rule lets it make an
@@ -235,53 +259,56 @@ answered in between. Under the rule above it then also needs a list that
 names only its own image, which is a list older than the release's. An
 instance fetches the list from both trust hosts every two minutes, the
 shorter of the hosts' cache lifetimes is one minute, and any import
-brings the sender's list. So the instance has the release's list long
-before the five minutes are over, unless its fetches and every import
-fail for that long: a fault of its own, which the interlock does not
-claim to cover. An epoch made that way is not advertised for thirty
-minutes, and not before a holder of it is known in every region the
-instance has heard from.
+leaves it with a list at least as new as its sender's. So the instance
+has the release's list long before the five minutes are over, unless its
+fetches and every import fail for that long: a fault of its own, which
+the interlock does not claim to cover. An epoch made that way is not
+advertised for thirty minutes, and not before a holder of it is known in
+every region the instance has heard from.
 
 **Before the last wave**, in the rollout job itself and before anything
 of that wave is replaced, a read-only check: every instance of the last
-region gives a complete signed answer, and every epoch of E0, and every
-epoch any of them holds, is proven by two instances outside that region.
+region gives a complete signed answer, and every epoch of E0 that has
+not expired, and every epoch any of them holds, is proven by two
+instances outside that region.
 The wave does not start otherwise, and the release fails as any release
 does. This is today's reporting gate made blocking for the one wave that
 needs it, without its drain: during a release the rule above already
 keeps every instance from making an epoch.
 
-**Why one check is enough.** Take any epoch of E0. Two instances of the
-last region hold it at entry (4). The waves before the last replace
-nothing in that region, and neither does a recovery of one of them. The
-last wave starts only after two instances outside it have proven the
-epoch, and its recovery replaces nothing outside it. A check before
-every wave would let entry ask for less (two holders anywhere, as
-today). It is not built, for a reason of the workflow: the rollout job
-runs within minutes of the six hours a hosted job may take, and only the
-last wave has time to spare. The reporting gate goes on observing every
-wave, as today.
+**Why one check is enough.** Take any epoch of E0, for as long as it has
+not expired. Two instances of the last region hold it at entry (4). The
+waves before the last replace nothing in that region, and neither does a
+recovery of one of them. The last wave starts only after two instances
+outside it have proven the epoch, and its recovery replaces nothing
+outside it. A check before every wave would let entry ask for less (two
+holders anywhere, as today). It is not built, for a reason of the
+workflow: the rollout job runs within minutes of the six hours a hosted
+job may take, and only the last wave has time to spare. The reporting
+gate goes on observing every wave, as today.
 
 **Recoveries and rollbacks need no check of their own.** A recovery or
 rollback inside a release removes instances only of the wave in flight.
 So at every moment of a release, whatever fails and whatever the
 platform goes on doing after a runner has stopped, instances that
-nothing is replacing hold every epoch of E0 twice: before the last wave
-those of the last region, and from its check on those outside it.
+nothing is replacing hold every unexpired epoch of E0 twice: before the
+last wave those of the last region, and from its check on those outside
+it.
 
 **At exit**, `continuity-after` as today: every instance is settled on
-the incoming image and proves every epoch. Only then is the list
-narrowed, and with that instances may make epochs again.
+the incoming image and proves every epoch, those of E0 that have not
+expired among them. Only then is the list narrowed, and with that
+instances may make epochs again.
 
 **Removals outside a release** are by name, one operation at a time: the
 tool that moves a group out of a zone without capacity, and what a
-runbook tells a person to do. Each takes the shared reservation, puts the named
-instances into the drain state, requires their signed `draining` answers
-and two holders of every epoch they hold outside them, and only then
-removes them, by name. A removal that lets the platform choose is not
-used. The runbooks' direct commands are replaced by this procedure, and
-a source test fails when a script holds a call that removes or replaces
-gateways outside the guarded places.
+runbook tells a person to do. Each takes the shared reservation, puts
+the named instances into the drain state, requires their signed
+`draining` answers and two holders of every epoch they hold outside
+them, and only then removes them, by name. A removal that lets the
+platform choose is not used. The runbooks' direct commands are replaced
+by this procedure, and a source test fails when a script holds a call
+that removes or replaces gateways outside the guarded places.
 
 **What has to be true first.** Every image that runs or can be rolled
 back to applies the rule. So the rule ships, then one more release, and
@@ -293,17 +320,36 @@ epoch's seal window is seven days, and its successor is made during the
 last of them. If the list names more than one image through all of that
 day, there is no epoch to seal to from the window's end until a release
 ends: sealed creates are refused, and nothing is lost. Releases that
-follow one another without a failure leave time between them, since
-each ends with a list of one image before the next has built its own.
-An alert fires when the newest epoch has less than twelve hours of seal
-window left.
+follow one another without a failure normally leave time between them:
+each ends with a list of one image, and the next builds its image before
+it writes a policy of its own. An alert fires when the newest epoch has
+less than twelve hours of seal window left.
 
 If that state lasted until every epoch had expired, five weeks after
 the last seal window closed, no instance would hold anything and no
-instance could make anything. The continuity checks then pass on signed
-answers from every instance that hold no epoch: nothing can be lost, the
-release ends, its final list names one image, and the first instance
-makes an epoch again. They pass on an empty E0 in no other case.
+instance could make anything. A release has to be able to enter all the
+same, or the list would never be narrowed. In that case, and in no
+other, entry and exit pass without an epoch:
+
+- Every instance gives a complete signed possession answer that proves
+  no epoch. An instance without an epoch has no document. Its identity
+  and its image are taken from the attested card of that answer, which
+  the answer's check verifies already.
+- The list (1) and the inventory (3) are required as always.
+  Requirement 2 needs a document and requirement 4 an epoch, and there
+  is neither.
+- At exit every instance is on the incoming image, gives a complete
+  signed answer, and proves every epoch that any of them proves by then.
+
+Nothing sealed exists when such a release starts: no key was inside its
+seal window for five weeks, and a sealed job lives at most 25 hours and
+its answers 7 days more. What such a release lacks is requirement 2, so
+the stop is not shown for it: an instance that has not accepted the
+release's list could make an epoch while the release runs. Such an
+epoch is not advertised before an instance has held it for thirty
+minutes and knows a holder of it in every region it hears from, the last
+region among them. From then on the check before the last wave covers
+it like any other, and the exit check requires it of every instance.
 
 **What this gives up.** D's authority design signed each boot's
 clearance with a key in separately administered hands and kept an
@@ -362,12 +408,13 @@ toolchain. A change of behaviour in any of it needs the run again.
 
 - An image with every capability of "How far back" runs everywhere.
 - The interlock counts ("What has to be true first"), its checks block,
-  and each has refused in a test with a fleet of its own: a list that
-  names one image, an instance that does not name the release's list, a
-  listed image outside the inventory, a last region that does not hold
-  every epoch twice, a last wave whose epochs are not proven outside it,
-  a named removal without two outside holders. Custody-list admission
-  blocks every release.
+  and each has refused in a test with a fleet of its own: a list from
+  before the release, a list that names one image, an instance that does
+  not name the release's list, a listed image outside the inventory, a
+  last region that does not hold every epoch twice, a last wave whose
+  epochs are not proven outside it, a named removal without two outside
+  holders. The custody-list admission of R, 1b, stays a report: entry
+  requires the same list on both hosts, and more, and it blocks.
 - The store's acceptance test has passed against the production store.
 - Test admission is authenticated, test jobs can reach only the stand-in,
   on every fallback, retry and takeover, and ordinary work cannot reach
@@ -401,7 +448,9 @@ text changes and before a preview label comes off:
 - One batch from each SDK, sealed by one and read by another from its job
   file (R, stage 4).
 
-If one of them fails, create goes back to `test`.
+If one of them fails, create goes back to `test`. It goes to `off`, as
+R says (3c, "It has to stop"), if sealed content appeared where it must
+not or a receipt or an answer did not verify.
 
 ## Compensation
 
@@ -447,7 +496,7 @@ can proceed side by side; so can the work at the control plane.
 1. This amendment.
 2. The gateway's rule for making an epoch.
 3. The release's checks: the four at entry, the blocking check before
-   the last wave, list admission made blocking, the empty case, the
+   the last wave, an expired epoch passed over, the empty case, the
    guarded removal by name, the source test, the runbooks, the alert.
 4. The storage reader: schema dispatch, schema kept on every rewrite,
    loss handling for schema 2.
@@ -473,12 +522,14 @@ can proceed side by side; so can the work at the control plane.
 | S, "The switches": the create table and "every new job, sealed or not, is written in schema 2"; the sentence that ties `accept` to `held` | "The switches" |
 | S, "Schema 2", "Finishing a sealed job", "The seven days", "The hard end": what they say of an unsealed job of schema 2, and of a job of schema 1 | "The scope of the first launch" |
 | S, "Epochs": the change from 24 hours to 72 | Deferred with sealed Pool |
-| S, "The hard end", the paragraph "A lost key and a sealed job", and every line of S that offers `partial=1` or `"partial":true`: the partial read, and the answers kept for 7 days | Deferred. The answers are removed when the job is given up, unless its final summary exists ("The scope of the first launch") |
+| S, "The hard end", the paragraph "A lost key and a sealed job", and every line of S that offers `partial=1` or `"partial":true`: the partial read | Deferred. The rest of the paragraph stands: the answers are kept for the 7 days ("The scope of the first launch") |
+| S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |
+| D, "Operations", and R, 1c, "Entry and exit continuity checks": a nonempty epoch set at entry, and at exit every epoch of before | The empty case of "What it costs", and an epoch of E0 is passed over once it has expired |
 | S, every rule for a sealed Pool job: the `pool` block of a sealed create, a Pool answer's run, `kept`, and the Pool rows of "The hard end" | Not reachable in the first launch: the create is refused. The formats keep those members |
 | S, "The hard end", "Money at the hard end" and "What the customer owes"; R, 3c, and the rows of the owner's part about charged work that was not delivered: that it is detected, shown to be rare and settled from the instance's lines | "Compensation": on request. The line `batch.hard_end` stays; nothing is concluded from the absence of one |
 | S, "What a batch says about itself": the meaning of `sealed:false` | An unsealed batch, stored as today |
-| S, "Order of releases"; R, "The switches", "How far back", the stage table from 1c's third piece to 3c, the 45 days; D, "Conditions for held", and R, "2c. `held`", the paragraph "Before", as a gate for sealed creates; the owner's part, the rows "Before `held`" | "The switches", "How far back", "Conditions", "The order of work" |
-| R, 1c, "The way back": before `held` the gate can be put back to reporting; "When something goes wrong", the column "In `dark`": nothing depends on an epoch, and a release is taken back to the image before it | From the first `test` release on, sealed jobs depend on the epochs. The interlock's checks stay blocking, the column "In `held` and after" is the one that applies to sealed jobs, and a release is taken back no further than "How far back" allows |
+| S, "Order of releases"; R, "The switches", "How far back", the stage table from 1c's third piece to 3c, the 45 days; D, "Conditions for held", and R, "2c. `held`", the paragraph "Before", as a gate for sealed creates; the owner's part, the rows "Before `held`" | "The switches", "How far back", "Conditions", "The order of work". Of that paragraph, the custody-list admission of 1b stays a report ("Conditions") |
+| R, 1c, "The way back": before `held` the gate can be put back to reporting; "When something goes wrong", the column "In `dark`": nothing depends on an epoch, and a release is taken back to the image before it | From the first `test` release on, sealed jobs depend on the epochs. The interlock's checks stay blocking, the column "In `held` and after" is the one that applies to sealed jobs, and a release is taken back no further than "How far back" allows. One row of that column changes: if format 3 storage misbehaves, the way back is the current image with create at `off`, and the storage switch stays where it is |
 | R, 3b: "This is for jobs of format 3. A job from before `held` is not touched", and the public text "for batches created under `held`" | Deleting and the 7 days are for sealed jobs. An unsealed job is a format 2 job and is not touched |
 | R, 3c: the Pool batch among the first sealed batches, and the 72-hour constant | Managed only |
 | L as a whole, as the gate of stage 2b | "Qualification". L's stand-in, test workspace and driver limits are used as written; its `shadow` facts are not a condition |
