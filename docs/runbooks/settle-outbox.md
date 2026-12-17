@@ -36,20 +36,19 @@ since the job is still being retried.
 When the retry queue lets go of a job whose copy is not in the bucket, the copy
 is dropped and the job is written afresh, with the reason the queue let go:
 `retry_exhausted`, `evicted`, `queue_full`, `queue_disabled` (the queue's size
-is 0) or `shutdown`. These writes have a line and connections of their own, so
-they wait for no copy of a job still being retried. At most 4,096 wait in the
-line; one more is dropped, with `settle_outbox.drop` in the log. `shutdown` is
-also the reason for a request-path settle that was still under way when the
-gateway stopped.
+is 0) or `shutdown`. These writes have a line of their own, so they wait for no
+copy of a job still being retried. At most 4,096 wait in the line; one more is
+dropped, with `settle_outbox.drop` in the log. `shutdown` is also the reason for
+a request-path settle that was still under way when the gateway stopped.
 
-Both kinds of write use one Cloud Storage token, which lasts an hour. The first
-write that finds none fetches it: an attestation from the launcher, which
-answers one call at a time, and then a token from Google for it. While a copy
-waits for the launcher, a write in the line waits for the same attestation, and
-then asks Google itself. Only if that gives no token does it ask the launcher
-for one of its own. So a copy makes a charge later only when Google or the
-launcher fails the copy, and then by no more than what was left of its call.
-Each write is tried three times, and is then logged as `settle_outbox.lost`.
+Copies take nothing that these writes need. They have connections of their own,
+and use the Cloud Storage token that the Batch worker in the same gateway has at
+hand: it looks at its bucket every five seconds, so it has one within seconds of
+the start and renews it before it ends. A copy never asks for a token. If there
+is none, it is tried three times within two seconds and then logged as
+`settle_outbox.lost`. A gateway without a Batch worker makes no copies, and says
+`copies=false` in its `enclave.settle_outbox_started` line. An entry's write
+fetches its token itself, when the last one has ended.
 
 **Rolling back:** a gateway that parks a settle at its first failure must not
 run beside a sweeper from before this wait. Roll back the writer first, in
@@ -88,7 +87,7 @@ The store is on for the GCP fleet: `tools/deploy-gcp-mig.sh` defaults
    boot registration already declared `capabilities.settle_outbox=true`.
 2. Merging the PR rolls the fleet. Evidence per boot in
    `tools/dx/enclave-logs.sh`: `enclave.settle_outbox_started
-   bucket="quill-cloud-proxy-settle-outbox" boot_signed=true`.
+   bucket="quill-cloud-proxy-settle-outbox" boot_signed=true copies=true`.
    `capabilities.settle_outbox=true` is a field of the boot registration the
    enclave sends to the control plane; read it there. It is not a line that
    `enclave-logs.sh` prints.

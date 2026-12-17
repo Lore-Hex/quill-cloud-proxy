@@ -207,7 +207,7 @@ type Result struct {
 // never hold up an entry that is all there is left of its job.
 type Writer struct {
 	store  ObjectStore
-	copies ObjectStore // store, unless CopyTo named another
+	copies ObjectStore // CopyTo's; nil: no copies are made
 	signer spendlease.DigestSigner
 	logf   func(string, ...any)
 	now    func() time.Time
@@ -217,8 +217,8 @@ type Writer struct {
 
 	startOnce sync.Once
 	queue     chan Entry
-	// pending counts entries offered and not yet written, so Flush can wait
-	// for the one the goroutine holds as well as the ones in queue.
+	// pending counts the entries offered and the copies asked for that are not
+	// yet done with, so Flush can wait for those being written too.
 	pendingMu sync.Mutex
 	pending   int
 	drained   *sync.Cond
@@ -237,7 +237,6 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 	}
 	w := &Writer{
 		store:        store,
-		copies:       store,
 		signer:       signer,
 		logf:         logf,
 		now:          time.Now,
@@ -250,8 +249,9 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 	return w
 }
 
-// CopyTo writes copies through store: the same bucket, by a client whose calls
-// hold up none of the entries' client. Call it before Start.
+// CopyTo has Copy write through store: the same bucket, by a client whose calls
+// hold up none of the entries' client. Without it there are no copies. Call it
+// before Start.
 func (w *Writer) CopyTo(store ObjectStore) { w.copies = store }
 
 // Write parks one entry now. A 412 from the store means the object exists.
@@ -305,7 +305,7 @@ type Copy struct {
 // entry of its own when it gives the job up before the copy is written. Call
 // Start first.
 func (w *Writer) Copy(terminal trustedrouter.FrozenTerminal, attempts int) *Copy {
-	if w == nil || w.ctx == nil {
+	if w == nil || w.ctx == nil || w.copies == nil {
 		return nil
 	}
 	ctx, drop := context.WithCancel(w.ctx)

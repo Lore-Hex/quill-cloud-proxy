@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -70,6 +71,56 @@ func TestConfidentialSpaceTokenSourceExchangesAttestationAndCaches(t *testing.T)
 	if err != nil || third == first || mintCalls != 2 || stsCalls != 2 {
 		t.Fatalf("refreshed token=%q err=%v mint=%d sts=%d", third, err, mintCalls, stsCalls)
 	}
+}
+
+// The held tokens are the source's, for as long as each lasts, whatever the
+// source is waiting for. Nothing is asked for them.
+func TestHeldTokensAreTheSourcesAndFetchNone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const none = "confidential identity: no token at hand"
+		source, err := NewConfidentialSpaceTokenSource(custodyTestProvider, &http.Client{Transport: kmsRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"access_token":"token","expires_in":3600}`))}, nil
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		began, mints := time.Now(), 0
+		source.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
+			mints++
+			if mints == 1 {
+				time.Sleep(2 * time.Second)
+				return []byte("attestation"), nil
+			}
+			<-ctx.Done() // the launcher does not answer any more
+			return nil, ctx.Err()
+		}
+		held := source.Held()
+		expect := func(at time.Duration, want string, wantMints int) {
+			t.Helper()
+			time.Sleep(at - time.Since(began))
+			synctest.Wait()
+			got, err := held.Token(t.Context())
+			if err != nil {
+				got = err.Error()
+			}
+			if time.Since(began) != at || got != want || mints != wantMints {
+				t.Errorf("at %s: %q with %d mints, want %q at %s with %d", time.Since(began), got, mints, want, at, wantMints)
+			}
+		}
+
+		expect(0, none, 0)
+		go source.Token(t.Context())
+		expect(time.Second, none, 1)
+		expect(2*time.Second, "token", 1)
+		// The source looks for the next one half a minute before the end of this.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		time.Sleep(3570*time.Second - time.Since(began))
+		go source.Token(ctx)
+		expect(3571*time.Second, "token", 2)
+		expect(3600*time.Second-time.Nanosecond, "token", 2)
+		expect(3600*time.Second, none, 2)
+	})
 }
 
 func TestNewConfidentialSpaceTokenSourceRejectsNonProviderAudience(t *testing.T) {

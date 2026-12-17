@@ -94,6 +94,7 @@ func withCopies(t *testing.T, script func(id string, try int) error, fn func(t *
 		defer stop()
 		f := &copyFixture{store: newMemoryStore(), script: script, began: time.Now(), tries: map[string]int{}}
 		f.Writer = NewWriter(f, nil, f.logf)
+		f.CopyTo(f)
 		f.Start(ctx)
 		fn(t, f, stop)
 	})
@@ -116,8 +117,10 @@ func TestCopyIsWrittenAndSaysSo(t *testing.T) {
 		}
 		again := f.Copy(terminalOf("a"), 5)
 		f.expect(t, "both", 0, 0, map[string]int{"a": 2}, "written a", "written a")
-		if !first.Drop() || !first.Drop() || !again.Drop() {
-			t.Fatal("Drop of a copy that is in the store = false, want true")
+		for _, c := range []*Copy{first, first, again} {
+			if !c.Drop() {
+				t.Fatal("Drop of a copy that is in the store = false, want true")
+			}
 		}
 		data, _ := f.store.object(ObjectName(KindSettle, "a", terminalOf("a").Body))
 		object, err := Decode(data)
@@ -264,7 +267,11 @@ func TestNoCopyStartsOnceTheWriterHasEnded(t *testing.T) {
 
 func TestNoWriterMakesNoCopy(t *testing.T) {
 	var none *Writer
-	for name, writer := range map[string]*Writer{"nil": none, "not started": NewWriter(newMemoryStore(), nil, nil)} {
+	notStarted := NewWriter(newMemoryStore(), nil, nil)
+	notStarted.CopyTo(newMemoryStore())
+	noStore := NewWriter(newMemoryStore(), nil, nil)
+	noStore.Start(t.Context())
+	for name, writer := range map[string]*Writer{"nil": none, "not started": notStarted, "no store for copies": noStore} {
 		c := writer.Copy(terminalOf("a"), 1)
 		if c != nil || c.Drop() || writer.Pending() != 0 {
 			t.Errorf("%s writer: copy = %v, pending = %d", name, c, writer.Pending())

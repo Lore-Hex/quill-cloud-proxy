@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/settleoutbox"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -128,12 +129,12 @@ func TestMainDeclaresBootCapabilitiesBeforeAnyBootRegistration(t *testing.T) {
 // bucket is set and this build can write to it. A boot that cannot park
 // never claims it.
 func TestStageDBootDeclaresSettleOutboxExactlyWhenItCanPark(t *testing.T) {
-	store := oneStore(newOutboxTestStore())
-	noStore := func(string) (settleOutboxStores, error) { return settleOutboxStores{}, errors.New("unsupported_cloud") }
+	store := func(string) (settleoutbox.Store, error) { return newOutboxTestStore(), nil }
+	noStore := func(string) (settleoutbox.Store, error) { return nil, errors.New("unsupported_cloud") }
 	for _, tc := range []struct {
 		name     string
 		bucket   string
-		newStore func(string) (settleOutboxStores, error)
+		newStore func(string) (settleoutbox.Store, error)
 		declared bool
 	}{
 		{"bucket_and_store", "outbox-bucket", store, true},

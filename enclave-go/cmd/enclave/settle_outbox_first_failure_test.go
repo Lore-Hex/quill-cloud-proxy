@@ -236,6 +236,7 @@ func TestFirstFailureParksBeforeRetryAndDuringHold(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 3, baseDelay: time.Second, maxDelay: time.Second}
 			q.SetOutbox(writer)
@@ -283,6 +284,7 @@ func TestFirstFailureParksBeforeRetryAndDuringHold(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{
 				jobs:           make(chan settlementRetryJob, 4),
@@ -347,6 +349,7 @@ func TestFirstFailureParksBeforeRetryAndDuringHold(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
 			q.SetOutbox(writer)
@@ -404,6 +407,7 @@ func TestAllRetriesFailStillParksOnceWithFirstFailure(t *testing.T) {
 				})
 				store := newTimedOutboxStore(time.Now)
 				writer := settleoutbox.NewWriter(store, nil, nil)
+				writer.CopyTo(store)
 				writer.Start(ctx)
 				q := &settlementRetryQueue{
 					jobs:           make(chan settlementRetryJob, 4),
@@ -471,6 +475,7 @@ func TestLostFirstFailureWriteReparksOnTerminalStep(t *testing.T) {
 					lostLogs.Add(1)
 				}
 			})
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2, baseDelay: 500 * time.Millisecond, maxDelay: time.Second}
 			q.SetOutbox(writer)
@@ -522,6 +527,7 @@ func TestLostFirstFailureWriteReparksOnTerminalStep(t *testing.T) {
 				return nil
 			}
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 3}
 			q.SetOutbox(writer)
@@ -576,6 +582,7 @@ func TestLostFirstFailureWriteReparksOnTerminalStep(t *testing.T) {
 				return nil
 			}
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 3}
 			q.SetOutbox(writer)
@@ -638,6 +645,7 @@ func TestAStalledCopyLosesNoCharge(t *testing.T) {
 				store := newTimedOutboxStore(time.Now)
 				store.stallPut = func(name string, call int) bool { return authOfObject(name) == tc.stalled && call == 1 }
 				writer := settleoutbox.NewWriter(store, nil, nil)
+				writer.CopyTo(store)
 				writer.Start(ctx)
 				answer := make(chan struct{})
 				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
@@ -723,6 +731,7 @@ func TestLettingGoOfAJobStartsAFreshWrite(t *testing.T) {
 					defer logMu.Unlock()
 					events = append(events, strings.SplitN(format, " ", 2)[0])
 				})
+				writer.CopyTo(store)
 				writer.Start(ctx)
 				refuse := make(chan struct{})
 				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
@@ -804,6 +813,7 @@ func TestAnAnsweredRetryDropsItsCopy(t *testing.T) {
 				store := newTimedOutboxStore(time.Now)
 				store.stallPut = func(string, int) bool { return true }
 				writer := settleoutbox.NewWriter(store, nil, func(format string, args ...any) { t.Errorf(format, args...) })
+				writer.CopyTo(store)
 				writer.Start(ctx)
 				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
 					return jsonResponse(r, http.StatusOK, tc.response), nil
@@ -843,6 +853,7 @@ func TestDisabledQueueParksOnceWithQueueDisabled(t *testing.T) {
 		})
 		store := newTimedOutboxStore(time.Now)
 		writer := settleoutbox.NewWriter(store, nil, nil)
+		writer.CopyTo(store)
 		writer.Start(ctx)
 		q := &settlementRetryQueue{}
 		q.SetOutbox(writer)
@@ -967,6 +978,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			// Park the same job through the retry queue to get its exact canonical name and bytes.
 			refStore := newTimedOutboxStore(time.Now)
 			refWriter := settleoutbox.NewWriter(refStore, nil, nil)
+			refWriter.CopyTo(refStore)
 			refWriter.Start(ctx)
 			refQ := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 1}
 			refQ.SetOutbox(refWriter)
@@ -987,6 +999,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 1}
 			q.SetOutbox(writer)
@@ -1060,6 +1073,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			// Never started: WaitForIdle fails immediately on the expired context.
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 1}
@@ -1124,6 +1138,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			// Never started, so its job is still there when the flush's time is up.
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 1}
@@ -1182,6 +1197,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{}
 			q.SetOutbox(writer)
@@ -1260,6 +1276,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 1}
 			q.SetOutbox(writer)
@@ -1330,6 +1347,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			})
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 1}
 			q.SetOutbox(writer)
@@ -1379,6 +1397,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 
 			store := newTimedOutboxStore(time.Now)
 			writer := settleoutbox.NewWriter(store, nil, nil)
+			writer.CopyTo(store)
 			writer.Start(ctx)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 1}
 			q.SetOutbox(writer)
@@ -1476,6 +1495,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 		})
 		store := newTimedOutboxStore(time.Now)
 		writer := settleoutbox.NewWriter(store, nil, nil)
+		writer.CopyTo(store)
 		writer.Start(ctx)
 		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1}
 		q.SetOutbox(writer)
@@ -1773,6 +1793,7 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 				// Now drive settleAndBroadcast's caller (serveStreaming) with the real queue, Writer and Sweeper.
 				store := newTimedOutboxStore(time.Now)
 				writer := settleoutbox.NewWriter(store, gateway.RegisteredBootSigner(), nil)
+				writer.CopyTo(store)
 				writer.Start(ctx)
 				q := &settlementRetryQueue{
 					jobs:           make(chan settlementRetryJob, 4),

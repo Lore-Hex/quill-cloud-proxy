@@ -42,15 +42,7 @@ func settleOutboxSweepEnabled() bool {
 // starts, while the writer itself starts later, once the boot's signer exists.
 type settleOutboxPlan struct {
 	bucket string
-	stores settleOutboxStores
-}
-
-// settleOutboxStores is the bucket, as each kind of write reaches it.
-type settleOutboxStores struct {
-	settleoutbox.Store
-	// copies is for the copies of jobs still being retried (Writer.CopyTo), which
-	// must hold up no entry. nil: Store, for both.
-	copies settleoutbox.ObjectStore
+	store  settleoutbox.Store
 }
 
 // Configured reports whether this boot will park terminals: the declaration
@@ -58,36 +50,35 @@ type settleOutboxStores struct {
 func (p *settleOutboxPlan) Configured() bool { return p != nil }
 
 // prepareSettleOutbox resolves the configuration. It contacts nothing.
-func prepareSettleOutbox(bucket string, newStores func(bucket string) (settleOutboxStores, error)) *settleOutboxPlan {
+func prepareSettleOutbox(bucket string, newStore func(bucket string) (settleoutbox.Store, error)) *settleOutboxPlan {
 	if bucket == "" {
 		fmt.Fprintln(os.Stderr, "enclave.settle_outbox_disabled reason=no_bucket")
 		return nil
 	}
-	stores, err := newStores(bucket)
+	store, err := newStore(bucket)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.settle_outbox_disabled reason=%q bucket=%q\n", err.Error(), bucket)
 		return nil
 	}
-	return &settleOutboxPlan{bucket: bucket, stores: stores}
+	return &settleOutboxPlan{bucket: bucket, store: store}
 }
 
 // startSettleOutbox starts the writer for a prepared plan. signer is the boot
 // key the control plane was told about at registration
 // (Client.RegisteredBootSigner); nil means parked objects carry no boot_auth
-// and are unverified. nil plan returns nil, which every caller treats as
+// and are unverified. copies is where jobs still being retried are copied to;
+// nil means they are not. nil plan returns nil, which every caller treats as
 // inert.
-func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, signer spendlease.DigestSigner) *settleoutbox.Writer {
+func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, copies settleoutbox.ObjectStore, signer spendlease.DigestSigner) *settleoutbox.Writer {
 	if plan == nil {
 		return nil
 	}
-	writer := settleoutbox.NewWriter(plan.stores, signer, func(format string, args ...any) {
+	writer := settleoutbox.NewWriter(plan.store, signer, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	})
-	if plan.stores.copies != nil {
-		writer.CopyTo(plan.stores.copies)
-	}
+	writer.CopyTo(copies)
 	writer.Start(ctx)
-	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_started bucket=%q boot_signed=%t\n", plan.bucket, signer != nil)
+	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_started bucket=%q boot_signed=%t copies=%t\n", plan.bucket, signer != nil, copies != nil)
 	return writer
 }
 
@@ -111,7 +102,7 @@ func startSettleOutboxSweeper(ctx context.Context, plan *settleOutboxPlan, sweep
 		fmt.Fprintln(os.Stderr, "enclave.settle_outbox_sweeper_disabled reason=no_control_plane")
 		return nil
 	}
-	sweeper := settleoutbox.NewSweeper(plan.stores, replay, func(format string, args ...any) {
+	sweeper := settleoutbox.NewSweeper(plan.store, replay, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	})
 	sweeper.Start(ctx)

@@ -350,6 +350,7 @@ func main() {
 		videoGateway.Start(ctx)
 	}
 	var byokSecrets *byokcache.Cache
+	var batchIdentity *byokcache.ConfidentialSpaceTokenSource // the Batch worker's, if it runs
 	if trGateway.Enabled() {
 		byokSecrets = newBYOKSecretCache()
 		settlementRetries.Start(settlementContext)
@@ -405,6 +406,7 @@ func main() {
 					fmt.Fprintf(os.Stderr, "batch.service_start_failed err=%q\n", err.Error())
 					batchGateway = nil
 				} else {
+					batchIdentity = identity
 					fmt.Fprintf(os.Stderr, "batch.service_started bucket=%q\n", batchConfig.Bucket)
 				}
 			}
@@ -598,7 +600,7 @@ func main() {
 	// Before any boot registration starts: every registration path sends it.
 	// The outbox is resolved (not started) here so the declaration says
 	// exactly whether this boot will park terminals.
-	settleOutboxPlan := prepareSettleOutbox(settleOutboxBucket(), newSettleOutboxStores)
+	settleOutboxPlan := prepareSettleOutbox(settleOutboxBucket(), settleOutboxStore)
 	declareStageDBootCapabilities(trGateway, stageDConfig, settleOutboxPlan.Configured())
 	fmt.Fprintf(os.Stderr, "spend_lease.local_admission_flag enabled=%t\n", boot.SpendLeaseLocalAdmission)
 	fmt.Fprintf(os.Stderr, "enclave.stage_d_flags usage_heartbeat=%t terminate_at_cap=%t heartbeat_budget_ms=%d settle_before_terminal_ms=%d\n",
@@ -629,7 +631,7 @@ func main() {
 	// QUILL_SETTLE_OUTBOX_BUCKET is set.
 	var settleOutbox *settleoutbox.Writer
 	if trGateway.Enabled() {
-		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, trGateway.RegisteredBootSigner())
+		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, settleOutboxCopies(settleOutboxBucket(), batchIdentity), trGateway.RegisteredBootSigner())
 		settlementRetries.SetOutbox(settleOutbox)
 		// The sweeper replays what any boot in the pool parked. Off unless
 		// QUILL_SETTLE_OUTBOX_SWEEP=on as well; it stops with the retry
