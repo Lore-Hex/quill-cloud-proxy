@@ -356,12 +356,17 @@ func TestParkSkipsJobsWithNothingToSend(t *testing.T) {
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4)}
 	writer := outboxTestWriter(t, store, nil)
 	q.SetOutbox(writer)
-	// A refund without an authorization freezes to nil: nothing to send.
-	q.park(settlementRetryJob{trGateway: gateway, kind: "refund"}, "retry_exhausted")
-	// A frozen terminal that could not be built has no bytes to park.
-	q.park(settlementRetryJob{trGateway: nil, authorization: frozenRetryPrivateAuthorization(0, true)}, "retry_exhausted")
-	if writer.Pending() != 0 {
-		t.Fatalf("pending = %d", writer.Pending())
+	for name, job := range map[string]settlementRetryJob{
+		"a refund without an authorization": {trGateway: gateway, kind: "refund"},
+		"a terminal that cannot be built":   {trGateway: nil, authorization: frozenRetryPrivateAuthorization(0, true)},
+	} {
+		q.park(job, "retry_exhausted")
+		if !q.Enqueue(job) {
+			t.Fatalf("%s: Enqueue refused", name)
+		}
+		if queued := <-q.jobs; queued.parked != nil || writer.Pending() != 0 {
+			t.Fatalf("%s: copy = %v, pending = %d", name, queued.parked, writer.Pending())
+		}
 	}
 	store.parked(t, 0)
 }

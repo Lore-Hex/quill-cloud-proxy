@@ -303,9 +303,7 @@ func (w *Writer) Copy(terminal trustedrouter.FrozenTerminal, attempts int) *Copy
 		defer drop()
 		select {
 		case w.slot <- struct{}{}:
-			if ctx.Err() == nil {
-				c.written.Store(w.writeWithRetry(ctx, Entry{Terminal: terminal, Reason: ReasonFirstFailure, Attempts: attempts}))
-			}
+			c.written.Store(w.writeWithRetry(ctx, Entry{Terminal: terminal, Reason: ReasonFirstFailure, Attempts: attempts}))
 			<-w.slot
 		case <-ctx.Done():
 		}
