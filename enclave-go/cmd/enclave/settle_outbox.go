@@ -43,6 +43,9 @@ func settleOutboxSweepEnabled() bool {
 type settleOutboxPlan struct {
 	bucket string
 	store  settleoutbox.Store
+	// copies is the same bucket through a client with a token of its own, for
+	// the copies of jobs still being retried (Writer.CopyTo).
+	copies settleoutbox.Store
 }
 
 // Configured reports whether this boot will park terminals: the declaration
@@ -56,11 +59,15 @@ func prepareSettleOutbox(bucket string, newStore func(bucket string) (settleoutb
 		return nil
 	}
 	store, err := newStore(bucket)
+	var copies settleoutbox.Store
+	if err == nil {
+		copies, err = newStore(bucket)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.settle_outbox_disabled reason=%q bucket=%q\n", err.Error(), bucket)
 		return nil
 	}
-	return &settleOutboxPlan{bucket: bucket, store: store}
+	return &settleOutboxPlan{bucket: bucket, store: store, copies: copies}
 }
 
 // startSettleOutbox starts the writer for a prepared plan. signer is the boot
@@ -75,6 +82,7 @@ func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, signer spend
 	writer := settleoutbox.NewWriter(plan.store, signer, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	})
+	writer.CopyTo(plan.copies)
 	writer.Start(ctx)
 	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_started bucket=%q boot_signed=%t\n", plan.bucket, signer != nil)
 	return writer

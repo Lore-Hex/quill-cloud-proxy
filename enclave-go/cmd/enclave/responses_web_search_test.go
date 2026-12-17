@@ -562,6 +562,7 @@ func TestOpaqueRequestID(t *testing.T) {
 		{"order-4711", "order-4711:web-search:final:rescue", digest + ":web-search:final:rescue"},
 		{" order-4711 ", "order-4711", digest},
 		{"order-4711", "chatcmpl-1:final", "chatcmpl-1:final"},
+		{"chatcmpl-", "chatcmpl-1:final", "chatcmpl-1:final"},
 		{"", "chatcmpl-1:final", "chatcmpl-1:final"},
 		{"  ", "chatcmpl-1", "chatcmpl-1"},
 	} {

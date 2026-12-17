@@ -652,14 +652,18 @@ func TestAStalledCopyLosesNoCharge(t *testing.T) {
 				store.stallPut = func(name string, call int) bool { return authOfObject(name) == tc.stalled && call == 1 }
 				writer := settleoutbox.NewWriter(store, nil, nil)
 				writer.Start(ctx)
+				answer := make(chan struct{})
 				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
 					body, err := io.ReadAll(r.Body)
 					if err != nil {
 						return nil, err
 					}
 					if bytes.Contains(body, []byte(`"authorization_id":"at_router"`)) {
-						<-r.Context().Done()
-						return nil, r.Context().Err()
+						select {
+						case <-answer:
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
 					}
 					return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
 				})
@@ -701,9 +705,96 @@ func TestAStalledCopyLosesNoCharge(t *testing.T) {
 						t.Errorf("puts of %s = %d, want %d", id, got, want)
 					}
 				}
+				// The process would be gone by now. Here the answer ends the last job
+				// and its copy, and with them a flush that ran out of time.
+				close(answer)
+				if err := writer.Flush(ctx); err != nil {
+					t.Error(err)
+				}
 			})
 		})
 	}
+}
+
+// tokenStore gets a token before each Put, one call at a time, as the GCS
+// client does: a token that stalls holds up every other call of that client.
+type tokenStore struct {
+	*timedOutboxStore
+	token chan struct{} // holds one; a mutex would stop the bubble's clock
+	calls *atomic.Int32 // of every client's tokens; the first one stalls
+}
+
+func (s *tokenStore) Put(ctx context.Context, name string, data []byte, condition batch.PutCondition) (batch.StoredObject, error) {
+	s.token <- struct{}{}
+	if s.calls.Add(1) == 1 {
+		<-ctx.Done()
+	}
+	<-s.token
+	return s.timedOutboxStore.Put(ctx, name, data, condition)
+}
+
+// A copy of a job still waiting for the router's answer may be stuck getting its
+// token when the gateway stops. Another job's charge is saved at once all the
+// same, since the entries' client gets its own.
+func TestACopysStalledTokenLosesNoCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		store := newTimedOutboxStore(time.Now)
+		var calls atomic.Int32
+		plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) {
+			return &tokenStore{timedOutboxStore: store, token: make(chan struct{}, 1), calls: &calls}, nil
+		})
+		writer := startSettleOutbox(ctx, plan, nil)
+		answer := make(chan struct{})
+		gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-answer:
+				return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})
+		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
+		q.SetOutbox(writer)
+		for _, id := range []string{"at_router", "queued"} {
+			if !q.Enqueue(inMemorySettleJob(gateway, id)) {
+				t.Fatalf("Enqueue %s refused", id)
+			}
+			synctest.Wait()
+			q.Start(ctx)
+			synctest.Wait()
+		}
+
+		// The process stops, with the time it gives each flush (run in main.go).
+		began := time.Now()
+		flush, stopFlush := context.WithTimeout(ctx, 3*time.Second)
+		defer stopFlush()
+		q.Flush(flush)
+		outboxFlush, stopOutboxFlush := context.WithTimeout(ctx, 5*time.Second)
+		defer stopOutboxFlush()
+		if err := writer.Flush(outboxFlush); err == nil || writer.Pending() != 1 || time.Since(began) != 8*time.Second {
+			t.Errorf("outbox flush = %v after %s, %d left, want 1 left after 8s", err, time.Since(began), writer.Pending())
+		}
+		names := store.names(settleoutbox.ObjectPrefix)
+		if len(names) != 1 || authOfObject(names[0]) != "queued" {
+			t.Fatalf("bucket = %v, want the queued job's charge alone", names)
+		}
+		object := store.decodeAll(t, settleoutbox.ObjectPrefix)[names[0]]
+		if object.Reason != "shutdown" || object.Attempts != 1 {
+			t.Errorf("object = %+v, want shutdown after 1 attempt", object)
+		}
+		store.mu.Lock()
+		if saved := store.stored[names[0]].Sub(began); saved != 3*time.Second {
+			t.Errorf("saved after %s, want 3s", saved)
+		}
+		store.mu.Unlock()
+		// The process would be gone by now. Here the answer ends the last job.
+		close(answer)
+		if err := writer.Flush(ctx); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // Each way the queue lets go of a job whose copy is still being written drops
@@ -1232,7 +1323,19 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(releaseSettle) }) }
 			defer release()
+			// What each call carries of the caller's idempotency key, same-root.
+			sent := make(chan string, 2)
 			gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost {
+					var body struct {
+						IdempotencyKey string `json:"idempotency_key"`
+						RequestID      string `json:"request_id"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						return nil, err
+					}
+					sent <- r.URL.Path + " " + body.IdempotencyKey + body.RequestID
+				}
 				switch r.URL.Path {
 				case "/v1/models", "/models":
 					return jsonResponse(r, http.StatusOK, selectionTestCatalog), nil
@@ -1299,6 +1402,12 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			release()
 			if err := <-done; err != nil {
 				t.Fatal(err)
+			}
+			const digest = "32de7d5e7593fa4f8e752523816f44850e4c2298cb7289645fc2a3d906130ac1" // of same-root
+			for _, want := range []string{"/internal/gateway/authorize polyphemus-select:" + digest, "/internal/gateway/settle " + digest} {
+				if got := <-sent; got != want {
+					t.Errorf("sent %q, want %q", got, want)
+				}
 			}
 			if got := len(inflightSnapshot(q)); got != 0 {
 				t.Fatalf("inflight after return = %d, want 0", got)
@@ -1544,8 +1653,10 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 		}
 		errName := wantName("auth_race_err")
 		errObj, ok := pending[errName]
-		if !ok || (errObj.Reason != "shutdown" && errObj.Reason != "first_failure") || errObj.Attempts != 1 {
-			t.Fatalf("error object %s = (%+v, %t), want present shutdown or first_failure attempt 1", errName, errObj, ok)
+		// Parked in flight, by its copy, or when its one retry was refused before
+		// the copy was written: whichever came first.
+		if !ok || !slices.Contains([]string{"shutdown", "first_failure", "retry_exhausted"}, errObj.Reason) || errObj.Attempts != 1 {
+			t.Fatalf("error object %s = (%+v, %t), want it there after 1 attempt", errName, errObj, ok)
 		}
 		allowed := map[string]bool{blockedName: true, errName: true}
 		for i := range workers {
@@ -1631,22 +1742,23 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 	signer := outboxTestSigner(t)
 
 	for _, tc := range []struct {
-		name              string
-		stallThirdBody    bool
-		wantSyncCalls     int
-		wantExpiredLegacy int
+		name           string
+		stallThirdBody bool
+		wantSyncCalls  int
+		// wantOlder is when each post on the older wire is made, after the settle
+		// began: only once the budget is spent, so none reaches the router.
+		wantOlder []time.Duration
 	}{
 		{
-			name:              "sync_held_until_budget_spent",
-			stallThirdBody:    false,
-			wantSyncCalls:     1,
-			wantExpiredLegacy: 0,
+			name:           "sync_held_until_budget_spent",
+			stallThirdBody: false,
+			wantSyncCalls:  1,
 		},
 		{
-			name:              "third_sync_body_stalls_until_budget_spent",
-			stallThirdBody:    true,
-			wantSyncCalls:     3,
-			wantExpiredLegacy: 1,
+			name:           "third_sync_body_stalls_until_budget_spent",
+			stallThirdBody: true,
+			wantSyncCalls:  3,
+			wantOlder:      []time.Duration{28 * time.Second},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1664,17 +1776,18 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 
 				var mu sync.Mutex
 				syncCalls := 0
-				legacyRouterPosts := 0
-				expiredLegacyAttempts := 0
+				var began time.Time // of the settle, which tries async-v1 first
+				var older []time.Duration
 				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/internal/gateway/settle" && r.Header.Get("X-TR-Settlement-Mode") == "" {
+						mu.Lock()
+						older = append(older, time.Since(began))
+						mu.Unlock()
+						// The budget ends at this instant: its context may be about to.
+						<-r.Context().Done()
+					}
 					if err := r.Context().Err(); err != nil {
-						// Matches net/http.Transport, which stops before sending when ctx is already done.
-						if r.URL.Path == "/internal/gateway/settle" && r.Header.Get("X-TR-Settlement-Mode") == "" {
-							mu.Lock()
-							expiredLegacyAttempts++
-							mu.Unlock()
-						}
-						return nil, err
+						return nil, err // as net/http.Transport, which sends nothing then
 					}
 					switch {
 					case r.URL.Path == "/internal/gateway/authorize":
@@ -1682,6 +1795,9 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 					case r.URL.Path != "/internal/gateway/settle":
 						return nil, errors.New("unexpected path: " + r.URL.Path)
 					case r.Header.Get("X-TR-Settlement-Mode") == "async-v1":
+						mu.Lock()
+						began = time.Now()
+						mu.Unlock()
 						return jsonResponse(r, http.StatusOK, `{"data":{"acceptance":{"status":"sync_required"},"reason":"admission_stale"}}`), nil
 					case r.Header.Get("X-TR-Settlement-Mode") == "sync":
 						mu.Lock()
@@ -1702,10 +1818,7 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 						<-r.Context().Done()
 						return nil, r.Context().Err()
 					default:
-						mu.Lock()
-						legacyRouterPosts++
-						mu.Unlock()
-						return jsonResponse(r, http.StatusServiceUnavailable, `{"error":{"message":"unavailable"}}`), nil
+						return nil, errors.New("unexpected settlement mode: " + r.Header.Get("X-TR-Settlement-Mode"))
 					}
 				})
 				gateway.ConfigureStageDBoot(signer)
@@ -1743,11 +1856,11 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 					t.Fatalf("Client.Settle elapsed = %s, want 28s", elapsed)
 				}
 				mu.Lock()
-				gotSync, gotLegacy, gotExpired := syncCalls, legacyRouterPosts, expiredLegacyAttempts
-				syncCalls, legacyRouterPosts, expiredLegacyAttempts = 0, 0, 0
+				gotSync, gotOlder := syncCalls, older
+				syncCalls, older = 0, nil
 				mu.Unlock()
-				if gotSync != tc.wantSyncCalls || gotLegacy != 0 || gotExpired != tc.wantExpiredLegacy {
-					t.Fatalf("direct Settle: sync=%d legacy=%d expiredLegacy=%d, want %d/0/%d", gotSync, gotLegacy, gotExpired, tc.wantSyncCalls, tc.wantExpiredLegacy)
+				if gotSync != tc.wantSyncCalls || !slices.Equal(gotOlder, tc.wantOlder) {
+					t.Fatalf("direct Settle: sync=%d older wire at %v, want %d and %v", gotSync, gotOlder, tc.wantSyncCalls, tc.wantOlder)
 				}
 
 				// Now drive settleAndBroadcast's caller (serveStreaming) with the real queue, Writer and Sweeper.
@@ -1787,10 +1900,10 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 					t.Fatal(err)
 				}
 				mu.Lock()
-				gotSync, gotLegacy, gotExpired = syncCalls, legacyRouterPosts, expiredLegacyAttempts
+				gotSync, gotOlder = syncCalls, older
 				mu.Unlock()
-				if gotSync != tc.wantSyncCalls || gotLegacy != 0 || gotExpired != tc.wantExpiredLegacy {
-					t.Fatalf("serveStreaming: sync=%d legacy=%d expiredLegacy=%d, want %d/0/%d", gotSync, gotLegacy, gotExpired, tc.wantSyncCalls, tc.wantExpiredLegacy)
+				if gotSync != tc.wantSyncCalls || !slices.Equal(gotOlder, tc.wantOlder) {
+					t.Fatalf("serveStreaming: sync=%d older wire at %v, want %d and %v", gotSync, gotOlder, tc.wantSyncCalls, tc.wantOlder)
 				}
 				if q.deferred.Load() != 1 || len(q.jobs) != 0 {
 					t.Fatalf("deferred=%d queued=%d, want 1/0", q.deferred.Load(), len(q.jobs))

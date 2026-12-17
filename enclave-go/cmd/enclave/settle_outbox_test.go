@@ -383,6 +383,15 @@ func TestPrepareSettleOutboxIsOffWithoutABucketOrAStore(t *testing.T) {
 	}); plan.Configured() {
 		t.Fatal("plan built without a store")
 	}
+	built := 0
+	if plan := prepareSettleOutbox("bucket", func(string) (settleoutbox.Store, error) {
+		if built++; built == 2 {
+			return nil, errors.New("no identity")
+		}
+		return newOutboxTestStore(), nil
+	}); plan.Configured() || built != 2 {
+		t.Fatalf("plan built without a client for the copies, after %d", built)
+	}
 	if writer := startSettleOutbox(t.Context(), nil, nil); writer != nil {
 		t.Fatal("writer started from a nil plan")
 	}

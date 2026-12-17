@@ -20,9 +20,10 @@ that does not parse, does not wait.
 ## When a copy is parked
 
 A settle or refund that enters the retry queue gets a copy, with the reason
-`first_failure`. Its write is asked for before the first retry, but nothing
-waits for it: the copy is usually in the bucket before that retry, not always.
-Copies are written one at a time. If a retry gets an answer, a copy not yet
+`first_failure`. Its write is asked for before the first retry, which does not
+wait for it: the copy is usually in the bucket before that retry, not always.
+Copies are written one at a time, and at shutdown the gateway waits for them
+within the five seconds it gives the outbox. If a retry gets an answer, a copy not yet
 written is dropped without a log line. One already in the bucket stays: the
 sweeper replays it, the router answers that it has the settle already, and the
 object moves to `v1/done/`. If the copy cannot be written (`settle_outbox.lost`
@@ -32,8 +33,10 @@ being retried.
 When the retry queue lets go of a job whose copy is not in the bucket, the copy
 is dropped and the job is written afresh, with the reason the queue let go:
 `retry_exhausted`, `evicted`, `queue_full`, `queue_disabled` (the queue's size
-is 0) or `shutdown`. These writes have a line of their own, so the copies of
-jobs still being retried never delay them. At most 4,096 wait in it; one more
+is 0) or `shutdown`. These writes have a line and a Cloud Storage client of
+their own, with its own token, so they wait for no copy of a job still being
+retried. Only the attestation the two clients get their tokens with comes from
+one place, the launcher, which answers one call at a time. At most 4,096 wait in it; one more
 is dropped, with `settle_outbox.drop` in the log. `shutdown` is also the reason
 for a request-path settle that was still under way when the gateway stopped.
 

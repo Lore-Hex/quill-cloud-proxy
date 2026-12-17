@@ -1297,12 +1297,13 @@ func newRequestID() string {
 }
 
 // opaqueRequestID is the request id of the settle authorized under key. A
-// request id goes into logs and the settle outbox's bucket, so where key starts
-// with the caller's own idempotency key, a digest takes that key's place.
+// request id goes into logs and the settle outbox's bucket, so where key is the
+// caller's own idempotency key, or that and the call's stage after a colon, a
+// digest takes the caller's key's place.
 func opaqueRequestID(callerKey, key string) string {
 	callerKey = strings.TrimSpace(callerKey)
 	rest, found := strings.CutPrefix(key, callerKey)
-	if callerKey == "" || !found {
+	if callerKey == "" || !found || (rest != "" && rest[0] != ':') {
 		return key
 	}
 	digest := sha256.Sum256([]byte(callerKey))
