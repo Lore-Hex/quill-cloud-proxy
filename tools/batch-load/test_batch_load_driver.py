@@ -1374,6 +1374,41 @@ class LatenessTests(DriverCase):
                 self.assertEqual(missed["why"], "inflight_calls")
                 self.assertAlmostEqual(missed["t"], self.epoch + slot.offset, places=3)
 
+    def test_the_last_create_is_reconciled_at_once(self):
+        """On a clock that only the driver's own waits move: a create still under
+        way when the last one is sent, and then uncertain, is looked up at once
+        and again after the poll interval, and the run ends one wait later."""
+        *others, last = self.harness.manifest.slots
+        missing = "batch_pool_" + "0" * 32
+        under_way = []
+
+        class Clock(fakes.FixedClock):
+            def sleep(self, seconds: float):
+                super().sleep(seconds)
+                if under_way:
+                    driver.journal.append({"k": "ambiguous", "job": under_way.pop(), "why": "http_503", "http": 503,
+                                           "candidate": missing, "took": 0.0})
+
+        clock = Clock(self.harness.clock.now())
+        driver, epoch = Driver(self.harness.manifest, clock, self.out), clock.now()
+        free = iter([False] * len(others) + [True])  # all but the last are missed
+
+        def pool(max_workers, thread_name_prefix):
+            if thread_name_prefix == "create":
+                driver._create_slots = mock.Mock(acquire=lambda blocking: next(free))
+            return mock.Mock(submit=lambda _call, job, _kind, _body: under_way.append(job))
+        driver._poll_loop = lambda: None
+        with mock.patch("batchload.driver.ThreadPoolExecutor", pool):
+            self.assertEqual(driver.submit(), 0)
+        self.assertEqual((last.kind, list(self.by_job("intent"))), ("pool", [last.job]))
+        (absent,), (resolved,) = self.records("absent"), self.records("resolved")
+        self.assertEqual((absent["job"], absent["batch_id"]), (last.job, missing))
+        self.assertEqual((resolved["job"], resolved["outcome"]), (last.job, "not_created"))
+        sent = epoch + last.offset
+        self.assertAlmostEqual(absent["t"], sent + 1, places=3)
+        self.assertAlmostEqual(resolved["t"], sent + 7, places=3)
+        self.assertAlmostEqual(clock.now(), sent + 8, places=3)
+
     def test_late_dispatches_are_counted_by_minute(self):
         driver = self.driver()
         dispatch = driver._dispatch
