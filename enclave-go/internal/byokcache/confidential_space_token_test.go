@@ -27,17 +27,17 @@ func TestConfidentialSpaceTokenSourceExchangesAttestationAndCaches(t *testing.T)
 		stsCalls++
 		body, err := io.ReadAll(request.Body)
 		if err != nil {
-			t.Fatalf("read body: %v", err)
+			return nil, err
 		}
 		values, err := url.ParseQuery(string(body))
 		if err != nil {
-			t.Fatalf("parse body: %v", err)
+			return nil, err
 		}
 		if values.Get("subject_token") != "attestation-jwt" || values.Get("audience") != "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/trusted/providers/confidential-space" {
-			t.Fatalf("STS values = %#v", values)
+			return nil, fmt.Errorf("STS values = %#v", values)
 		}
 		if values.Get("scope") != cloudPlatformScope || request.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
-			t.Fatalf("STS request scope/header = %q / %q", values.Get("scope"), request.Header.Get("Content-Type"))
+			return nil, fmt.Errorf("STS request scope/header = %q / %q", values.Get("scope"), request.Header.Get("Content-Type"))
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -57,7 +57,7 @@ func TestConfidentialSpaceTokenSourceExchangesAttestationAndCaches(t *testing.T)
 	source.MintToken = func(_ context.Context, audience string) ([]byte, error) {
 		mintCalls++
 		if audience != confidentialSpaceSTSAudience {
-			t.Fatalf("mint audience = %q", audience)
+			return nil, fmt.Errorf("mint audience = %q", audience)
 		}
 		return []byte("attestation-jwt"), nil
 	}
@@ -293,16 +293,43 @@ func TestTokenTakesTheOneThatKeepWasFetching(t *testing.T) {
 	})
 }
 
-// A fetch that Keep's own end cuts short is no failure.
-func TestKeepEndsQuietly(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, stop := context.WithCancel(t.Context())
-		source := keptSource(t, time.Hour, func(ctx context.Context, _ int) error {
-			stop()
-			return ctx.Err()
+// Once its context has ended, Keep fetches no other token. The one it is
+// fetching still comes, or is told to have failed.
+func TestKeepEndsWithTheFetchUnderWay(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fails %t", fails), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				start, calls := time.Now(), 0
+				source := keptSource(t, time.Hour, func(ctx context.Context, call int) error {
+					calls = call
+					stop()
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(5 * time.Second):
+					}
+					if fails {
+						return errors.New("launcher unavailable")
+					}
+					return nil
+				})
+				var failures []string
+				source.Keep(ctx, func(err error) { failures = append(failures, err.Error()) })
+				if calls != 1 || time.Since(start) != 5*time.Second {
+					t.Errorf("Keep ended after %s and %d fetches, want 5s and 1", time.Since(start), calls)
+				}
+				token, _ := source.atHand()
+				if fails {
+					if want := []string{"confidential identity: mint attestation token: launcher unavailable"}; token != "" || !slices.Equal(failures, want) {
+						t.Errorf("token %q, failures %q, want none and %q", token, failures, want)
+					}
+				} else if token != "token 1" || failures != nil {
+					t.Errorf("token %q, failures %q, want token 1 and none", token, failures)
+				}
+			})
 		})
-		source.Keep(ctx, func(err error) { t.Errorf("failed: %v", err) })
-	})
+	}
 }
 
 // Callers of Token that find none at hand fetch one between them.

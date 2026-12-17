@@ -122,24 +122,23 @@ func (s *ConfidentialSpaceTokenSource) atHand() (string, <-chan struct{}) {
 
 // Keep keeps a token at hand until ctx ends: it fetches one now, and each next
 // one long before the last one ends. Token then has one to return at once, and
-// fetches its own only while Keep has none yet. failed is told why a token
-// could not be fetched.
+// fetches its own only while Keep has none yet. A fetch under way when ctx ends
+// goes on. failed is told why a token could not be fetched.
 func (s *ConfidentialSpaceTokenSource) Keep(ctx context.Context, failed func(error)) {
-	for {
+	for ctx.Err() == nil {
 		wait := refreshRetry
-		if _, err := s.fetch(ctx); err == nil {
+		if _, err := s.fetch(context.WithoutCancel(ctx)); err == nil {
 			s.mu.Lock()
 			lasts := s.expiresAt.Sub(s.Now())
 			s.mu.Unlock()
 			wait = max(wait, lasts/2, lasts-refreshBefore)
-		} else if ctx.Err() == nil {
+		} else {
 			failed(err)
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return
 		case <-timer.C:
 		}
 	}

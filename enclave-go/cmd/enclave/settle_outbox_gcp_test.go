@@ -39,9 +39,10 @@ func TestSettleOutboxStoreIsAvailableOnGCP(t *testing.T) {
 
 // When the gateway stops, the charge of a queued job is saved with the token
 // there is, whatever has become of the next one. Only a boot that has no token
-// fetches one then, for the charge and not for a copy: the launcher answers one
-// call at a time, and the job at the router, whose copy has to wait, would
-// otherwise have its token fetched first. One already on its way is used.
+// fetches one then, for the charge and for nothing else: the launcher answers
+// one call at a time, and would otherwise be busy with a token for the copy of
+// the job at the router, or with the next try of a boot whose last one failed.
+// One already on its way is used.
 func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 	const (
 		mint     = 4200 * time.Millisecond
@@ -52,19 +53,23 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 		name string
 		// mints says how long each call to the launcher takes; one of 0 fails.
 		mints []time.Duration
-		stops time.Duration // after the boot
+		// exchanges is when Google begins to take the launcher's answers.
+		exchanges time.Duration
+		stops     time.Duration // after the boot
 		// wantMints is when each call is made, and wantSaved when the charge is
 		// there, after the gateway began to stop.
 		wantMints []time.Duration
 		wantSaved time.Duration
 	}{
-		{"a token at hand", []time.Duration{mint}, time.Minute, []time.Duration{0}, 3*time.Second + write},
-		{"its next one slow to come", []time.Duration{mint, time.Hour}, 3001 * time.Second,
+		{"a token at hand", []time.Duration{mint}, 0, time.Minute, []time.Duration{0}, 3*time.Second + write},
+		{"its next one slow to come", []time.Duration{mint, time.Hour}, 0, 3001 * time.Second,
 			[]time.Duration{0, 3000 * time.Second}, 3*time.Second + write},
-		{"no token yet", []time.Duration{0, mint}, 10 * time.Second,
-			[]time.Duration{0, 13 * time.Second}, 3*time.Second + mint + exchange + write},
-		{"the first one under way", []time.Duration{0, mint, mint}, 28 * time.Second,
-			[]time.Duration{0, 30 * time.Second, 31 * time.Second}, 2*time.Second + mint + exchange + write},
+		{"no token yet", []time.Duration{0, mint}, 0, 28 * time.Second,
+			[]time.Duration{0, 31 * time.Second}, 3*time.Second + mint + exchange + write},
+		{"the first one under way", []time.Duration{0, mint, mint}, 0, 31 * time.Second,
+			[]time.Duration{0, 30 * time.Second, 34 * time.Second}, 3*time.Second + 300*time.Millisecond + write},
+		{"none is given yet", []time.Duration{mint, mint}, 39 * time.Second, 32 * time.Second,
+			[]time.Duration{0, 35 * time.Second}, 3*time.Second + mint + exchange + write},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -78,12 +83,15 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 					"//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/trusted/providers/confidential-space",
 					&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 						time.Sleep(exchange)
+						if time.Since(boot) < tc.exchanges {
+							return jsonResponse(r, http.StatusServiceUnavailable, `{}`), nil
+						}
 						return jsonResponse(r, http.StatusOK, `{"access_token":"token","expires_in":3600}`), nil
 					})})
 				if err != nil {
 					t.Fatal(err)
 				}
-				launcher := make(chan struct{}, 1)
+				launcher, over := make(chan struct{}, 1), ctx.Done()
 				identity.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
 					mu.Lock()
 					call := len(minted)
@@ -109,6 +117,8 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 						return []byte("attestation"), nil
 					case <-ctx.Done():
 						return nil, ctx.Err()
+					case <-over: // the test, and Keep's fetch goes on until then
+						return nil, errors.New("over")
 					}
 				}
 				// The bucket takes charges, and no copies: the jobs have none to
@@ -139,6 +149,8 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 						return batch.NewGCSStoreForTest("outbox-bucket", &http.Client{Transport: bucket}, tokens)
 					}), nil
 				})
+				tokenContext, stopToken := context.WithCancel(ctx)
+				plan.keepToken(tokenContext)
 				writer := startSettleOutbox(ctx, plan, nil)
 				time.Sleep(tc.stops)
 
@@ -162,15 +174,10 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 					synctest.Wait()
 				}
 
-				// The process stops, with the time it gives each flush (run in main.go).
 				began := time.Now()
-				flush, stopFlush := context.WithTimeout(ctx, 3*time.Second)
-				defer stopFlush()
-				q.Flush(flush)
-				outboxFlush, stopOutboxFlush := context.WithTimeout(ctx, 5*time.Second)
-				defer stopOutboxFlush()
-				if err := writer.Flush(outboxFlush); err == nil || writer.Pending() != 1 || time.Since(began) != 8*time.Second {
-					t.Errorf("outbox flush = %v after %s, %d left, want 1 left after 8s", err, time.Since(began), writer.Pending())
+				flushSettlements(q, writer, stopToken)
+				if writer.Pending() != 1 || time.Since(began) != 8*time.Second {
+					t.Errorf("flushed after %s, %d left, want 1 left after 8s", time.Since(began), writer.Pending())
 				}
 				mu.Lock()
 				if len(saved) != 1 || saved["queued"].Sub(began) != tc.wantSaved {

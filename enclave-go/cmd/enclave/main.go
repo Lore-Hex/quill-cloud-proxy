@@ -628,7 +628,10 @@ func main() {
 	// that failed before this has no copy while it is retried. Off unless
 	// QUILL_SETTLE_OUTBOX_BUCKET is set.
 	var settleOutbox *settleoutbox.Writer
+	outboxTokenContext, stopOutboxToken := context.WithCancel(settlementContext)
+	defer stopOutboxToken()
 	if trGateway.Enabled() {
+		settleOutboxPlan.keepToken(outboxTokenContext)
 		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, trGateway.RegisteredBootSigner())
 		settlementRetries.SetOutbox(settleOutbox)
 		// The sweeper replays what any boot in the pool parked. Off unless
@@ -670,18 +673,7 @@ func main() {
 	err = servingErr
 	if trGateway.Enabled() {
 		flushStarted := time.Now()
-		flushContext, stopFlush := context.WithTimeout(context.Background(), 3*time.Second)
-		settlementRetries.Flush(flushContext)
-		stopFlush()
-		if settleOutbox != nil {
-			// Its own budget: the retry flush above can spend all of its 3 s
-			// before it parks what is left.
-			outboxContext, stopOutbox := context.WithTimeout(context.Background(), 5*time.Second)
-			if flushErr := settleOutbox.Flush(outboxContext); flushErr != nil {
-				fmt.Fprintf(os.Stderr, "enclave.shutdown_settle_outbox_pending err=%q\n", flushErr.Error())
-			}
-			stopOutbox()
-		}
+		flushSettlements(settlementRetries, settleOutbox, stopOutboxToken)
 		startupHarness.RecordShutdownWait(flushStarted, time.Now())
 	}
 	// In shadow, the closure of this boot's facts: begun at the signal, it

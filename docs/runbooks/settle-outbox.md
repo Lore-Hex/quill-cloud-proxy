@@ -22,6 +22,8 @@ that does not parse, does not wait.
 A settle or refund that enters the retry queue gets a copy, with the reason
 `first_failure`. Its write is asked for before the first retry, which does not
 wait for it: the copy is usually in the bucket before that retry, not always.
+A Batch item that fails while the gateway is still starting, before the outbox
+is ready, gets no copy.
 Copies are written one at a time, and at shutdown the gateway waits for them
 within the five seconds it gives the outbox. If a retry settles the request, a
 copy not yet written is dropped without a log line. One already in the bucket
@@ -42,7 +44,8 @@ gateway stopped.
 Both kinds of write use one Cloud Storage token. The gateway fetches it when it
 starts and then a new one ten minutes before each ends, so that a write at
 shutdown needs none fetched. While it cannot, it logs
-`enclave.settle_outbox_token_failed` and tries again every 30 seconds. With no
+`enclave.settle_outbox_token_failed` and tries again every 30 seconds, until it
+begins to save what is left at shutdown. With no
 token left, copies wait for one, and a write in the line fetches its own, or
 takes the gateway's if that comes first.
 
