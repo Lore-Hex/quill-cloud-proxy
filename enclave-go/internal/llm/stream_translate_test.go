@@ -22,8 +22,6 @@ func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
 	const stop = `{"id":"one","choices":[{"delta":{},"finish_reason":"stop"}]}`
 	const tools = `{"id":"one","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`
 	const usage = `{"id":"one","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}`
-	// Cloudflare Workers AI's usage trailer, as captured on December 17.
-	const emptyTrailer = `{"id":"one","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`
 	for _, tc := range []struct {
 		name   string
 		frames []string
@@ -39,17 +37,6 @@ func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
 		{"changed completion", []string{text, strings.Replace(text, `"one"`, `"two"`, 1), stop, "[DONE]"}, false},
 		{"wrong choice", []string{strings.Replace(text, `"index":0`, `"index":1`, 1), stop, "[DONE]"}, false},
 		{"late content", []string{text, stop, text, "[DONE]"}, false},
-		{"usage trailer with an empty choice", []string{thought, text, stop, emptyTrailer, "[DONE]"}, true},
-		{"usage trailer with a null-filled choice", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"content":null,"function_call":null,"role":null,"tool_calls":null}`, 1), "[DONE]"}, true}, // Neurometric
-		{"tool call and empty trailer", []string{tool, rest, tools, emptyTrailer, "[DONE]"}, true},
-		{"empty trailer without usage", []string{text, stop, `{"id":"one","choices":[{"index":0,"delta":{},"finish_reason":null}]}`, "[DONE]"}, false},
-		{"trailer with content", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"content":"more"}`, 1), "[DONE]"}, false},
-		{"trailer with reasoning_content", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"reasoning_content":"more"}`, 1), "[DONE]"}, false},
-		{"trailer with reasoning", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"reasoning":"more"}`, 1), "[DONE]"}, false},
-		{"trailer with a tool call", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}}]}`, 1), "[DONE]"}, false},
-		{"trailer with a second finish", []string{text, stop, strings.Replace(emptyTrailer, `"finish_reason":null`, `"finish_reason":"stop"`, 1), "[DONE]"}, false},
-		{"trailer for another choice", []string{text, stop, strings.Replace(emptyTrailer, `"index":0`, `"index":1`, 1), "[DONE]"}, false},
-		{"trailer before any finish", []string{text, emptyTrailer, "[DONE]"}, false},
 		{"malformed", []string{text, `{"choices":`, stop, "[DONE]"}, false},
 		{"missing stop", []string{text, usage, "[DONE]"}, false},
 		{"truncated", []string{text, stop}, false},
@@ -77,6 +64,120 @@ func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
 			}
 			if tc.name == "text" && (!strings.Contains(out.String(), `"text":"hello"`) || strings.Contains(out.String(), `"text":"planning"`)) {
 				t.Fatal("visible content and reasoning not separated")
+			}
+		})
+	}
+}
+
+// Cloudflare Workers AI and Neurometric send the usage trailer with one empty
+// choice. Both shapes were captured on December 17.
+func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
+	const text = `{"id":"one","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	const stop = `{"id":"one","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+	const tool = `{"id":"one","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}}]}}]}`
+	const tools = `{"id":"one","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`
+	const cloudflare = `{"p":"81","id":"one","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":37,"completion_tokens":19,"total_tokens":56,"prompt_tokens_details":{"cached_tokens":5},"neurons":3.08}}`
+	const neurometric = `{"id":"one","choices":[{"delta":{"content":null,"function_call":null,"refusal":null,"role":null,"tool_calls":null},"finish_reason":null,"index":0,"logprobs":null}],"created":1,"model":"m","object":"chat.completion.chunk","moderation":null,"service_tier":null,"system_fingerprint":null,"usage":{"completion_tokens":19,"prompt_tokens":37,"total_tokens":56,"completion_tokens_details":{"audio_tokens":null,"reasoning_tokens":12},"prompt_tokens_details":{"cached_tokens":5}}}`
+	// Cloudflare's earlier chunks carry partial counts, not cumulative ones.
+	early := strings.Replace(text, `}}]}`, `}}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37}}`, 1)
+	late := strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":4,"total_tokens":4}}`, 1)
+	change := func(old, replacement string) string {
+		if strings.Count(cloudflare, old) != 1 {
+			t.Fatalf("bad replacement %q", old)
+		}
+		return strings.Replace(cloudflare, old, replacement, 1)
+	}
+	run := func(provider string, policy chatStreamPolicy, lines ...string) (string, error) {
+		var out bytes.Buffer
+		err := translateChatStream(strings.NewReader(strings.Join(lines, "\n\n")+"\n\n"), &out, provider, policy)
+		return out.String(), err
+	}
+	data := func(frames ...string) []string {
+		lines := make([]string, 0, len(frames)+1)
+		for _, frame := range append(frames, "[DONE]") {
+			lines = append(lines, "data: "+frame)
+		}
+		return lines
+	}
+	for name, tc := range map[string]struct {
+		provider string
+		frames   []string
+	}{
+		"cloudflare":            {"cloudflare-workers-ai", []string{early, late, cloudflare}},
+		"cloudflare tool call":  {"cloudflare-workers-ai", []string{tool, tools, cloudflare}},
+		"neurometric":           {"neurometric", []string{text, stop, neurometric}},
+		"neurometric tool call": {"neurometric", []string{tool, tools, neurometric}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := run(tc.provider, strictChatStream, data(tc.frames...)...)
+			if err != nil || !strings.Contains(out, "event: message_stop") {
+				t.Fatalf("rejected a complete answer: %v", err)
+			}
+			for _, want := range []string{`"input_tokens":37`, `"output_tokens":19`, `"cache_read_input_tokens":5`} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("missing %s in %s", want, out)
+				}
+			}
+		})
+	}
+	for name, trailer := range map[string]string{
+		"content":              change(`"delta":{}`, `"delta":{"content":"more"}`),
+		"reasoning_content":    change(`"delta":{}`, `"delta":{"reasoning_content":"more"}`),
+		"reasoning":            change(`"delta":{}`, `"delta":{"reasoning":"more"}`),
+		"tool call":            change(`"delta":{}`, `"delta":{"tool_calls":[{"index":0,"id":"call_a"}]}`),
+		"function call":        change(`"delta":{}`, `"delta":{"function_call":{"name":"weather"}}`),
+		"refusal":              change(`"delta":{}`, `"delta":{"refusal":"no"}`),
+		"message":              change(`"delta":{}`, `"delta":{},"message":{"content":"more"}`),
+		"search results":       change(`"model":"m"`, `"model":"m","search_results":[{"url":"https://example.com"}]`),
+		"decision":             change(`"model":"m"`, `"model":"m","decision":{"a":1}`),
+		"second finish":        change(`"finish_reason":null`, `"finish_reason":"stop"`),
+		"other choice":         change(`"index":0`, `"index":1`),
+		"no usage":             stop[:strings.Index(stop, `"stop"`)] + `null}]}`,
+		"empty usage":          change(`"prompt_tokens":37,"completion_tokens":19,"total_tokens":56,`, ``),
+		"total only":           change(`"prompt_tokens":37,"completion_tokens":19,`, ``),
+		"wrong total":          change(`"total_tokens":56`, `"total_tokens":57`),
+		"negative output":      change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":-1,"total_tokens":36`),
+		"cached exceeds input": change(`"cached_tokens":5`, `"cached_tokens":38`),
+	} {
+		t.Run("reject "+name, func(t *testing.T) {
+			out, err := run("cloudflare-workers-ai", strictChatStream, data(text, stop, trailer)...)
+			if status, ok := HTTPStatusFromError(err); !ok || status != 502 || strings.Contains(out, "event: message_stop") {
+				t.Fatalf("status=%d error=%v", status, err)
+			}
+		})
+	}
+	higher := strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}`, 1)
+	for name, lines := range map[string][]string{
+		"lower than an earlier report": data(text, higher, cloudflare),
+		"chunk after the trailer":      data(text, stop, cloudflare, `{"id":"one","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`),
+		"trailer before any finish":    data(text, cloudflare),
+		"named error":                  {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare, "data: [DONE]"},
+		"error name after the data":    {"data: " + text, "data: " + stop, "data: " + cloudflare + "\nevent: error", "data: [DONE]"},
+	} {
+		t.Run("reject "+name, func(t *testing.T) {
+			if out, err := run("cloudflare-workers-ai", strictChatStream, lines...); err == nil || strings.Contains(out, "event: message_stop") {
+				t.Fatal("accepted an invalid stream")
+			}
+		})
+	}
+	// No other strict stream gets the exception.
+	for _, tc := range []struct {
+		provider, model string
+		policy          chatStreamPolicy
+	}{
+		{"wafer", "m", strictChatStream}, {"confidential-ai", confAINative, strictChatStream},
+		{"onton", ontonNative, standardChatStream}, {"maple", "m", mapleToolStream},
+	} {
+		t.Run("reject for "+tc.provider, func(t *testing.T) {
+			start := strings.Replace(text, `{`, `{"model":"`+tc.model+`",`, 1)
+			end := strings.Replace(stop, `{`, `{"model":"`+tc.model+`",`, 1)
+			trailer := change(`"model":"m"`, `"model":"`+tc.model+`"`)
+			usage := strings.Replace(trailer, `[{"index":0,"delta":{},"finish_reason":null}]`, `[]`, 1)
+			if _, err := run(tc.provider, tc.policy, data(start, end, usage)...); err != nil {
+				t.Fatalf("rejected the ordinary trailer: %v", err)
+			}
+			if out, err := run(tc.provider, tc.policy, data(start, end, trailer)...); err == nil || strings.Contains(out, "event: message_stop") {
+				t.Fatal("accepted the empty-choice trailer")
 			}
 		})
 	}

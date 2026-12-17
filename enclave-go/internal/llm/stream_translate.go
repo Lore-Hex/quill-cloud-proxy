@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -104,7 +105,8 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	var decision map[string]any
 	var errorTail string
 	var completionID string
-	var sawVisible bool
+	var sawVisible, sawTrailer, sawErrorEvent bool
+	var peakUsage openAIStreamUsage // Highest counters so far; strict streams only.
 	invalid := func() error {
 		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
 	}
@@ -113,6 +115,9 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		if !strings.HasPrefix(line, "data:") || (!strict && !strings.HasPrefix(line, "data: ")) {
 			if line == "" { // Only a blank line ends the SSE event.
 				errorTail = ""
+			}
+			if name, ok := strings.CutPrefix(line, "event:"); ok && strings.TrimSpace(name) == "error" {
+				sawErrorEvent = true
 			}
 			continue
 		}
@@ -168,6 +173,9 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			return err
 		}
+		if strict && sawErrorEvent {
+			return invalid()
+		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			if strict {
 				return invalid()
@@ -216,17 +224,19 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 				((len(chunk.Choices[0].Index) != 0 && string(chunk.Choices[0].Index) != "0") || chunk.Choices[0].Delta.Error != nil)) {
 				return invalid()
 			}
+			if sawTrailer {
+				return invalid()
+			}
 			// After the finish reason nothing may be added to the answer.
-			// Cloudflare Workers AI sends its usage trailer with an empty
-			// choice instead of no choice, so accept exactly that shape.
 			if sawFinish && len(chunk.Choices) == 1 {
-				trailer := chunk.Choices[0]
-				text, thinking, err := openAIStreamContent(trailer.Delta.Content)
-				if err != nil || chunk.Usage == nil || trailer.FinishReason != nil ||
-					text != "" || thinking != "" || trailer.Delta.ReasoningContent != "" ||
-					trailer.Delta.Reasoning != "" || len(trailer.Delta.ToolCalls) != 0 {
+				if !emptyChoiceUsageTrailer(provider, payload, chunk.Usage, peakUsage) {
 					return invalid()
 				}
+				sawTrailer = true
+			}
+			if chunk.Usage != nil {
+				peakUsage.PromptTokens = max(peakUsage.PromptTokens, chunk.Usage.PromptTokens)
+				peakUsage.CompletionTokens = max(peakUsage.CompletionTokens, chunk.Usage.CompletionTokens)
 			}
 		}
 		if provider == "tencent" {
@@ -352,7 +362,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		return fmt.Errorf("llm/openai-stream: scan: %w", err)
 	}
 	if strict {
-		if !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
+		if sawErrorEvent || !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
 			(stopReason == "tool_use" && len(toolCalls) == 0) {
 			return invalid()
 		}
@@ -388,6 +398,43 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		}
 	}
 	return writeAnthropicStop(w, stopReason, usage, citations, searchResults, decision)
+}
+
+// emptyChoiceUsageTrailer reports whether payload is the final usage chunk that
+// Cloudflare Workers AI and Neurometric send with one empty choice instead of
+// no choice. Any field that is not listed must be null, so nothing is dropped
+// silently, and the counters must agree with each other and with peak.
+func emptyChoiceUsageTrailer(provider, payload string, usage *openAIStreamUsage, peak openAIStreamUsage) bool {
+	if provider != "cloudflare-workers-ai" && provider != "neurometric" {
+		return false
+	}
+	var chunk struct {
+		Choices []map[string]json.RawMessage `json:"choices"`
+	}
+	var top, delta map[string]json.RawMessage
+	if json.Unmarshal([]byte(payload), &top) != nil || json.Unmarshal([]byte(payload), &chunk) != nil ||
+		len(chunk.Choices) != 1 || json.Unmarshal(chunk.Choices[0]["delta"], &delta) != nil ||
+		!onlyNullExcept(top, "p", "id", "object", "created", "model", "system_fingerprint", "service_tier", "choices", "usage") ||
+		!onlyNullExcept(chunk.Choices[0], "index", "delta") || !onlyNullExcept(delta) {
+		return false
+	}
+	if usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens <= 0 ||
+		usage.TotalTokens != usage.PromptTokens+usage.CompletionTokens ||
+		usage.PromptTokens < peak.PromptTokens || usage.CompletionTokens < peak.CompletionTokens ||
+		usage.baseCachedTokens() > usage.PromptTokens {
+		return false
+	}
+	details := usage.CompletionTokensDetails
+	return details == nil || (details.ReasoningTokens >= 0 && details.ReasoningTokens <= usage.CompletionTokens)
+}
+
+func onlyNullExcept(fields map[string]json.RawMessage, allowed ...string) bool {
+	for name, value := range fields {
+		if string(value) != "null" && !slices.Contains(allowed, name) {
+			return false
+		}
+	}
+	return true
 }
 
 // Mistral uses thinking blocks; Databricks uses reasoning/summary blocks.
