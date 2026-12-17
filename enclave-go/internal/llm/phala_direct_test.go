@@ -4,6 +4,7 @@ package llm
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -24,8 +25,8 @@ func TestPhalaDirectRoutesAreNotConfidential(t *testing.T) {
 		}
 		err := m.InvokeStreaming(ctx, &qtypes.OpenAIChatRequest{Model: model}, nil, new(bytes.Buffer),
 			InvokeOptions{Provider: "phala", Model: model, UpstreamModel: native, UsageType: "Credits", EndpointID: model + "@phala/prepaid"})
-		if err == nil {
-			t.Errorf("%s: Confidential request dispatched (%v)", model, err)
+		if err == nil || (err.Error() != "llm: private dispatch not approved" && !errors.Is(err, errPhalaACI)) {
+			t.Errorf("%s: Confidential request not refused by the Confidential guard: %v", model, err)
 		}
 	}
 }

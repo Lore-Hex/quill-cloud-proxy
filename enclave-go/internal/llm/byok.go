@@ -599,6 +599,8 @@ func buildOpenAICompatibleRequest(
 		// its opt-out tariff; ordinary engine caching and free reads remain on.
 		reqBody.PromptCacheRetention = "off"
 	}
+	// Set here so every caller pins Phala direct routes (phalaDirectRoutes).
+	reqBody.Provider = phalaDirectConstraint(provider, upstreamID)
 	return reqBody
 }
 

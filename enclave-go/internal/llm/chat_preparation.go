@@ -60,7 +60,6 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 	}
 	reqBody := buildOpenAICompatibleRequest(provider, upstreamID, req, body, msgs)
-	reqBody.Provider = phalaDirectConstraint(provider, upstreamID)
 	if managedTextProvider(provider) {
 		// Only the default text tariff is metered. No paid search or priority.
 		if req == nil || (req.ServiceTier != "" && req.ServiceTier != "default" && req.ServiceTier != "auto") ||
