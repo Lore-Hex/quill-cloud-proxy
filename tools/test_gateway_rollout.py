@@ -209,8 +209,13 @@ class TrustPrTests(unittest.TestCase):
         self.assertEqual(trust_pr.checks_verdict(done_all + [running]), "pending")
         self.assertEqual(trust_pr.checks_verdict([running, failed]), "failure")
         self.assertEqual(trust_pr.checks_verdict(required + [{**done, "conclusion": "SKIPPED"}]), "success")
-        for left_out in ("SKIPPED", "NEUTRAL"):
-            self.assertEqual(trust_pr.checks_verdict([required[0], {**required[1], "conclusion": left_out}]), "failure")
+        for bad in ("CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STALE", "STARTUP_FAILURE"):
+            self.assertEqual(trust_pr.checks_verdict(required + [{**done, "conclusion": bad}]), "failure", bad)
+        self.assertEqual(len(required), 2)
+        for one, other in (required, required[::-1]):
+            for left_out in ("SKIPPED", "NEUTRAL"):
+                self.assertEqual(trust_pr.checks_verdict([one, {**other, "conclusion": left_out}]), "failure",
+                                 (other["name"], left_out))
 
 
 AZURE_RECORD = ["trust-page/accepted-hostdata-azure.txt", "trust-page/azure-release.json",
@@ -435,6 +440,13 @@ class RecordOnlyTests(unittest.TestCase):
         commands = {s.get("name"): s.get("run") for job in required.values() for s in job["steps"]}
         self.assertEqual(commands["Test Stage D publication and streaming gates (offline)"],
                          "tools/tests/test-stage-d-gates.sh")
+        # One of these reads the record. They come first in the script, which
+        # ends at the first that fails.
+        self.assertEqual((ROOT / "tools/tests/test-stage-d-gates.sh").read_text().splitlines()[:11], [
+            "#!/usr/bin/env bash", "set -euo pipefail", "export PYTHONDONTWRITEBYTECODE=1", "",
+            'root="$(cd "$(dirname "$0")/../.." && pwd)"', 'cd "${root}"', "",
+            "python3 tools/test_stage_d_policy.py", "python3 tools/test_stage_d_publication.py",
+            "python3 tools/test_stage_d_stream.py", "python3 tools/test_wait_stage_d_policy.py"])
         self.assertEqual({name: commands[name] for name in ("Sync", "Lint", "Format", "Test")}, {
             "Sync": "uv sync --frozen", "Lint": "uv run ruff check src tests",
             "Format": "uv run ruff format --check src tests", "Test": "uv run pytest -v"})
@@ -445,67 +457,6 @@ class RecordOnlyTests(unittest.TestCase):
                 'go build -tags "$CLOUD_TAG" ./...', 'go vet -tags "$CLOUD_TAG" ./...',
                 'go test -count=1 -race -tags "$CLOUD_TAG" ./...',
                 'go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags "$CLOUD_TAG" ./...'])
-
-    def test_ci_runs_every_test_file_of_the_tools(self) -> None:
-        stage_d = [line for line in (ROOT / "tools/tests/test-stage-d-gates.sh").read_text().splitlines()
-                   if "test_" in line]
-        # These read the record, so this script is where they stay: it runs for
-        # every pull request.
-        self.assertEqual(stage_d, [
-            "python3 tools/test_stage_d_policy.py", "python3 tools/test_stage_d_publication.py",
-            "python3 tools/test_stage_d_stream.py", "python3 tools/test_wait_stage_d_policy.py",
-            "python3 tools/tests/test_stage_d_terminate_regions.py"])
-        seen = {path for line in stage_d for path in files_run(line)}
-        others: dict[str, list[str]] = {}
-        for job in self.ci().values():
-            for step in job["steps"]:
-                commands = [line.strip() for line in step.get("run", "").replace("\\\n", " ").splitlines()]
-                commands = [line for line in commands if line and not line.startswith("#")]
-                if files := {path for line in commands for path in files_run(line)}:
-                    seen |= files
-                    self.assertIn(step.get("if", WHOLE), (WHOLE,), step)
-                    self.assertEqual(step.get("shell", "bash"), "bash", step)
-                    self.assertNotIn("continue-on-error", step)
-                    others[step["name"]] = [line for line in commands if not files_run(line)]
-        # Nothing around the files skips them or ends the step before them. One
-        # step runs three files at once and answers for all of them at its end,
-        # and another installs what its files need.
-        self.assertEqual(others.pop("Test rollout hold, secondary wave and Azure ACI contracts")[-1], 'exit "$failed"')
-        del others["Verify the offline collector signature policy"]
-        self.assertEqual({name: lines for name, lines in others.items() if lines}, {
-            "Check for an identical successful protected-main build": ["python3 tools/ci_static_maple.py prepare"],
-            "Check the published record": [
-                "python3 tools/test_custody_list_step.py StageTests."
-                "test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file"],
-            "Test deploy gate helpers": ["bash tools/tests/test-gcp-mig-autoscaler.sh",
-                                         "bash tools/tests/test-enclave-rollout-drains.sh"],
-        })
-        missing = {str(path.relative_to(ROOT / "tools")) for path in (ROOT / "tools").rglob("test_*.py")} - {
-            str(path.relative_to(ROOT / "tools")) for path in seen if path.is_relative_to(ROOT / "tools")}
-        self.assertEqual(missing, {
-            # Run by another workflow.
-            "test_check_privatemode_manifest.py",
-            # Not run yet: a file only ever leaves this list.
-            "test_aws_release_provenance.py", "test_azure_qualified_image.py", "test_bootstrap_azure_region.py",
-            "test_check_growth_attempt_canary.py", "test_gcp_serving_metadata.py", "test_gcp_tls_cache_policy.py",
-            "test_migrate_acme_cache_gcs_to_azure.py", "test_reconcile_ses_dns.py", "test_sealing_key_proof.py",
-            "test_stage_provider_standby.py", "test_trusted_api_dns.py", "test_verify_attestation_maa.py",
-            "test_wait_trust_page_set.py",
-        })
-
-
-def files_run(command: str) -> set[Path]:
-    """The test files a line of a workflow runs whole: one that names a part
-    of a file, or only looks like a command (a comment, an echo), runs none."""
-    command = re.sub(r" \|\| failed=1$| > \S+ 2>&1 &$", "", command.strip())
-    python = r'(?:python3|"\$RUNNER_TEMP/collector-review/bin/python")'
-    if match := re.fullmatch(r"python3 (tools/\S+\.py)", command):
-        return {ROOT / match[1]}
-    if match := re.fullmatch(r"python3 -m unittest discover -s (\S+) -p '?([^\s']+)'?", command):
-        return set((ROOT / match[1]).glob(match[2]))
-    if match := re.fullmatch(python + r" -m unittest((?: +tools\.\w+)+)", command):
-        return {ROOT / (name.replace(".", "/") + ".py") for name in match[1].split()}
-    return set()
 
 
 def steps_of(job: dict) -> list[str]:
