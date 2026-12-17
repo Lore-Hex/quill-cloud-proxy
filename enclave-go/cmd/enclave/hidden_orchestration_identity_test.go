@@ -107,6 +107,7 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 				}
 				if byok {
 					data["usage_type"] = "BYOK"
+					data["byok_encrypted_secret"] = map[string]any{"algorithm": "TR-BYOK-ENVELOPE-AES-256-GCM-V2"}
 					data["endpoint_id"] = hiddenOrchBacking + "@" + hiddenOrchProvider + "/" + hiddenOrchEndpoint
 				}
 			}

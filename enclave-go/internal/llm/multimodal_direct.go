@@ -23,7 +23,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -93,29 +92,13 @@ func safeImageDialContext(ctx context.Context, network, address string) (net.Con
 		return nil, fmt.Errorf("llm/image: resolve failed")
 	}
 	for _, ip := range ips {
-		if !allowedImageIP(ip) {
+		if ip.Zone() != "" || !allowedPublicIP(ip) {
 			continue
 		}
 		var dialer net.Dialer
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 	}
 	return nil, fmt.Errorf("llm/image: image host resolves to a private address")
-}
-
-func allowedImageIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
-		return false
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	if ip.Is4() {
-		as4 := ip.As4()
-		if as4[0] == 169 && as4[1] == 254 {
-			return false
-		}
-	}
-	return true
 }
 
 func readLimited(r io.Reader) ([]byte, error) {

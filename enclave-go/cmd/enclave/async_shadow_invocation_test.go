@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -54,7 +55,10 @@ func invocationProjection(t *testing.T, route, model, provider, upstream string,
 		response["additional_cost_reservation_microdollars"] = 63300
 	}
 	response["route_candidates"] = []any{
-		map[string]any{"endpoint_id": "authorized-primary", "provider": "cohere", "model": model, "usage_type": "BYOK", "byok_secret_ref": "byok://missing"},
+		// A recognized envelope with no cache is temporarily unavailable.
+		// A bare reference instead invalidates the entire authorization.
+		map[string]any{"endpoint_id": "authorized-primary", "provider": "cohere", "model": model, "usage_type": "BYOK",
+			"byok_encrypted_secret": byokcache.EncryptedSecretEnvelope{Algorithm: byokcache.AlgorithmV2}},
 		map[string]any{"endpoint_id": "invoked-fallback", "provider": provider, "model": model, "upstream_model": upstream, "usage_type": "Credits"},
 	}
 	return response
