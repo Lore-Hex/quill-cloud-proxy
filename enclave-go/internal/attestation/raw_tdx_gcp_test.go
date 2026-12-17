@@ -93,7 +93,7 @@ func TestRawTDXEvidence(t *testing.T) {
 		{"vTPM only", `{"quote":{"tpmQuote":{"quote":"AA=="}}}`, 200, false, true},
 		{"launcher failure", "failed to attest: boom", 500, false, false},
 		{"redirect", "", 302, false, false},
-		{"token instead of evidence", "eyJhbGciOiJSUzI1NiJ9.e30.sig", 200, false, false},
+		{"token instead of evidence", "eyJhbGciOiJSUzI1NiJ9.e30.sig", 200, false, false}, // gitleaks:allow fake JWT ({"alg":"RS256"}.{}), not a credential
 		{"empty", "", 200, false, false},
 		{"no quote", `{"label":"AA=="}`, 200, false, false},
 		{"other session", launcherEvidenceJSON(testTDQuote(4, make([]byte, 64))), 200, false, false},
