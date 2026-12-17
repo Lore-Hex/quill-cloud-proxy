@@ -217,6 +217,8 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"filtered space without output": data(strings.Replace(text, "hello", " ", 1), strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
 			change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`)),
 		"created tokens turned into hits":    data(text, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"cached_tokens":5,"created_cache_tokens":32}}}`, 1), change(`"cached_tokens":5`, `"cached_tokens":37`)),
+		"more hits than an input report":     data(text, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"cached_tokens":5}}}`, 1), change(`"cached_tokens":5`, `"cached_tokens":37`)),
+		"less reasoning than before":         data(text, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":12,"total_tokens":12,"completion_tokens_details":{"reasoning_tokens":12}}}`, 1), cloudflare),
 		"finish in the same event":           {"data: " + text, "data: " + stop + "\ndata: " + cloudflare, "data: [DONE]"},
 		"hidden error name":                  {"data: " + text, "data: " + stop, "data: " + cloudflare + "\n: comment\revent: error", "data: [DONE]"},
 		"end marker in the same event":       {"data: " + text, "data: " + stop, "data: " + cloudflare + "\ndata: [DONE]"},

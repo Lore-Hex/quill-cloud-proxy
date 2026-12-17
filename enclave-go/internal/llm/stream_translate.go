@@ -413,7 +413,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 // usageHistory holds the highest counts that a stream from one of the providers
 // with an empty-choice trailer has reported so far.
 type usageHistory struct {
-	input, output, cached, uncached int
+	input, output, reasoning, cached, uncached int
 	// unclear: a chunk was ambiguous or a report did not add up, so no trailer
 	// can be compared with it safely.
 	unclear bool
@@ -439,16 +439,17 @@ func (h *usageHistory) add(payload string) {
 	}
 	h.input = max(h.input, report.prompt)
 	h.output = max(h.output, report.completion)
+	h.reasoning = max(h.reasoning, report.reasoning)
 	h.cached = max(h.cached, report.cached)
 	h.uncached = max(h.uncached, report.created) // Written to the cache, so not read from it.
-	// Cloudflare first reports the input alone, before it knows the cache hits.
-	// Once a report has both counts, a later one may not discount more input.
-	if report.completion > 0 {
+	// Cloudflare first reports the input alone with zero hits, before it knows
+	// them. After any output or hits, a later report may not discount more input.
+	if report.completion > 0 || report.cached > 0 {
 		h.uncached = max(h.uncached, report.prompt-report.cached)
 	}
 }
 
-type strictUsage struct{ prompt, completion, cached, created int }
+type strictUsage struct{ prompt, completion, reasoning, cached, created int }
 
 // parseStrictUsage reads a usage object whose keys are already known to be
 // unique. Every field that is not read here must be null (or a zero token
@@ -488,7 +489,7 @@ func parseStrictUsage(raw json.RawMessage) (strictUsage, bool) {
 	for _, details := range []map[string]json.RawMessage{input, output} {
 		maps.DeleteFunc(details, func(_ string, value json.RawMessage) bool { return string(value) == "0" })
 	}
-	return strictUsage{prompt, completion, cached, created}, ok && neurons >= 0 &&
+	return strictUsage{prompt, completion, reasoning, cached, created}, ok && neurons >= 0 &&
 		total == prompt+completion && cached+created <= prompt && reasoning <= completion &&
 		nullExcept(counts, "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details", "neurons") &&
 		nullExcept(input, "cached_tokens", "created_cache_tokens") && nullExcept(output, "reasoning_tokens")
@@ -522,7 +523,7 @@ func emptyChoiceUsageTrailer(payload string, noOutput bool, earlier usageHistory
 	}
 	usage, ok := parseStrictUsage(top["usage"])
 	return ok && usage.prompt > 0 && (usage.completion > 0 || noOutput) &&
-		usage.prompt >= earlier.input && usage.completion >= earlier.output &&
+		usage.prompt >= earlier.input && usage.completion >= earlier.output && usage.reasoning >= earlier.reasoning &&
 		usage.cached >= earlier.cached && usage.prompt-usage.cached >= earlier.uncached
 }
 
