@@ -574,21 +574,25 @@ func TestOpaqueRequestID(t *testing.T) {
 }
 
 func TestServeOneChatWebSearchEndToEnd(t *testing.T) {
-	for _, tool := range []struct{ name, definition string }{
-		{"openrouter", `{"type":"openrouter:web_search","parameters":{"engine":"exa","max_results":3,"max_uses":1}}`},
-		{"web_search", `{"type":"web_search","filters":{"allowed_domains":["example.com"]}}`},
-		{"web_search_preview", `{"type":"web_search_preview"}`},
+	for _, tool := range []struct{ name, definition, key string }{
+		{"openrouter", `{"type":"openrouter:web_search","parameters":{"engine":"exa","max_results":3,"max_uses":1}}`, "order-4711"},
+		{"web_search", `{"type":"web_search","filters":{"allowed_domains":["example.com"]}}`, "order-4711"},
+		{"web_search_preview", `{"type":"web_search_preview"}`, ""},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tool.name, stream), func(t *testing.T) {
-				testServeOneChatWebSearch(t, tool.definition, stream)
+				testServeOneChatWebSearch(t, tool.definition, tool.key, stream)
 			})
 		}
 	}
 }
 
-func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
+func testServeOneChatWebSearch(t *testing.T, tool, key string, stream bool) {
 	t.Helper()
+	keyHeader := ""
+	if key != "" {
+		keyHeader = "Idempotency-Key: " + key + "\r\n"
+	}
 	previousSearcher := enclaveWebSearchClient
 	enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{
 		CostMicrodollars: 7_000,
@@ -612,8 +616,8 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 	}`, tool, stream))
 	if _, err := fmt.Fprintf(
 		client,
-		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-key\r\nIdempotency-Key: order-4711\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-		len(requestBody), requestBody,
+		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-key\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		keyHeader, len(requestBody), requestBody,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -683,7 +687,20 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 	}
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
-	requireCallersKeyOnlyInAuthorize(t, recorder.authorize, recorder.settle)
+	if key != "" {
+		requireCallersKeyOnlyInAuthorize(t, recorder.authorize, recorder.settle)
+		return
+	}
+	// Without a key of the caller's, both calls have the gateway's own id.
+	root, _ := strings.CutSuffix(fmt.Sprint(recorder.settle[0]["request_id"]), ":web-search:planner")
+	if !strings.HasPrefix(root, "chatcmpl-") {
+		t.Errorf("planner settle: request_id = %v", recorder.settle[0]["request_id"])
+	}
+	for i, stage := range []string{":web-search:planner", ":web-search:final"} {
+		if authorized, settled := recorder.authorize[i]["idempotency_key"], recorder.settle[i]["request_id"]; authorized != root+stage || settled != root+stage {
+			t.Errorf("call %d: idempotency_key = %v, request_id = %v, want %s", i, authorized, settled, root+stage)
+		}
+	}
 }
 
 func TestChatWebSearchStreamingCompletesWithCitationsAndUsage(t *testing.T) {

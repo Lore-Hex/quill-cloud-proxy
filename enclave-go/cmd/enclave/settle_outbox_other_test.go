@@ -31,7 +31,7 @@ func TestSettleOutboxSweeperStaysOffOutsideGCP(t *testing.T) {
 	t.Setenv(settleOutboxSweepEnv, "on")
 	plan := prepareSettleOutbox(settleOutboxBucket(), settleOutboxStore)
 	gateway := trustedrouter.New("http://127.0.0.1:18080", "internal", &http.Client{})
-	if sweeper := startSettleOutboxSweeper(t.Context(), plan, settleOutboxSweepEnabled(), gateway); sweeper != nil {
+	if sweeper := startSettleOutboxSweeper(t.Context(), plan, nil, settleOutboxSweepEnabled(), gateway); sweeper != nil {
 		t.Fatal("sweeper started outside GCP")
 	}
 }

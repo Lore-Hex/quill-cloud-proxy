@@ -631,12 +631,14 @@ func main() {
 	// QUILL_SETTLE_OUTBOX_BUCKET is set.
 	var settleOutbox *settleoutbox.Writer
 	if trGateway.Enabled() {
-		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, settleOutboxCopies(settleOutboxBucket(), batchIdentity), trGateway.RegisteredBootSigner())
+		copies := settleOutboxCopies(settleOutboxBucket(), batchIdentity)
+		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, copies, trGateway.RegisteredBootSigner())
 		settlementRetries.SetOutbox(settleOutbox)
-		// The sweeper replays what any boot in the pool parked. Off unless
+		// The sweeper replays what any boot in the pool parked, and the one
+		// beside it the copies of a boot that died. Off unless
 		// QUILL_SETTLE_OUTBOX_SWEEP=on as well; it stops with the retry
 		// queue's context and never runs on a request path.
-		startSettleOutboxSweeper(settlementContext, settleOutboxPlan, settleOutboxSweepEnabled(), trGateway)
+		startSettleOutboxSweeper(settlementContext, settleOutboxPlan, copies, settleOutboxSweepEnabled(), trGateway)
 	}
 	if err := initializeSpeculation(ctx, trGateway, speculationMode); err != nil {
 		fmt.Fprintln(os.Stderr, err)

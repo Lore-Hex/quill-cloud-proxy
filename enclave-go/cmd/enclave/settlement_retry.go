@@ -71,9 +71,10 @@ type settlementRetryJob struct {
 	frozen    *trustedrouter.FrozenTerminal
 	frozenErr error
 	frozenSet bool
-	// parked is this job's copy with the outbox writer, nil when it has none.
-	// process drops it when a retry gets an answer.
-	parked *settleoutbox.Copy
+	// copied is this job's copy in the outbox's bucket, nil when it has none.
+	// process drops it when a retry gets an answer, and the writer when it has
+	// parked the job.
+	copied *settleoutbox.Copy
 }
 
 type settlementRetryQueue struct {
@@ -95,13 +96,11 @@ type settlementRetryQueue struct {
 	releaseMu sync.Mutex
 	release   chan struct{}
 	released  bool
-	// outbox, when set, gets a copy of each job's frozen terminal at its first
-	// failure, before its first retry, and the terminal of each job this queue
-	// lets go of with no copy in the bucket yet: retries exhausted, a drop when
-	// the queue is full or disabled, and jobs and settles still under way when
-	// the shutdown flush ends. The copies not yet written number at most twice
-	// the queue's size (queued, and held until due) and the one being sent, and
-	// those of callers now inside Enqueue.
+	// outbox, when set, parks the frozen terminal of every job this queue
+	// would otherwise lose: retries exhausted, a drop when the queue is
+	// full or disabled, and jobs and settles still under way when the shutdown
+	// flush ends. It also keeps a copy of each job's from its first failure
+	// until then, or until a retry gets an answer, in case the gateway dies.
 	// nil until SetOutbox; nil means the loss stays a log line, as before.
 	outbox atomic.Pointer[settleoutbox.Writer]
 	// inflight has the job of each request-path settle now inside
@@ -120,20 +119,15 @@ func (q *settlementRetryQueue) SetOutbox(outbox *settleoutbox.Writer) {
 	q.outbox.Store(outbox)
 }
 
-// park hands a job the queue is giving up on to the outbox, unless its copy is
-// in the bucket already. A copy still on its way is dropped, so that the job
-// gets a write of its own from here. It never blocks: the outbox queues the
-// write. A job with nothing to send (a refund without an authorization) or
-// whose terminal could not be frozen is not parked.
+// park hands a job the queue is giving up on to the outbox. It never blocks:
+// the outbox queues the write. A job with nothing to send (a refund without
+// an authorization) or whose terminal could not be frozen is not parked.
 func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) {
 	if q == nil {
 		return
 	}
 	outbox := q.outbox.Load()
 	if outbox == nil {
-		return
-	}
-	if job.parked.Drop() {
 		return
 	}
 	job = compactSettlementRetryJob(job)
@@ -153,7 +147,7 @@ func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) {
 	if kind == "" {
 		kind = settleoutbox.KindSettle
 	}
-	accepted := outbox.Offer(settleoutbox.Entry{Terminal: *job.frozen, Reason: reason, Attempts: job.attempt})
+	accepted := outbox.Offer(settleoutbox.Entry{Terminal: *job.frozen, Reason: reason, Attempts: job.attempt, Copy: job.copied})
 	fmt.Fprintf(os.Stderr,
 		"enclave.settle_outbox_parked request_log_id=%q request_id=%q auth_id=%q kind=%q reason=%q attempts=%d accepted=%t\n",
 		job.requestLogID, job.usage.RequestID, authorizationID(job.authorization), kind, reason, job.attempt, accepted)
@@ -316,7 +310,7 @@ func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 	if job.enqueuedAt.IsZero() {
 		job.enqueuedAt = time.Now()
 		if outbox := q.outbox.Load(); outbox != nil && job.frozen != nil {
-			job.parked = outbox.Copy(*job.frozen, job.attempt)
+			job.copied = outbox.Copy(*job.frozen, job.attempt)
 		}
 	}
 	if q.deferUntilDue(job) {
@@ -504,7 +498,7 @@ func (q *settlementRetryQueue) process(ctx context.Context, job settlementRetryJ
 		result, err = job.trGateway.PostFrozenTerminal(ctx, *job.frozen)
 	}
 	if err == nil {
-		job.parked.Drop()
+		job.copied.Drop()
 		if job.kind != "refund" && job.reportedCost != nil && result.HasCost() && *job.reportedCost != result.CostMicrodollars {
 			logUsageCostMismatch(job.authorization, job.usage, *job.reportedCost, result.CostMicrodollars)
 		}

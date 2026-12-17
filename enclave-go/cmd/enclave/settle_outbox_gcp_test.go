@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -47,8 +48,9 @@ func TestCopiesHaveConnectionsOfTheirOwn(t *testing.T) {
 	}
 }
 
-// Copies reach the bucket with the token that the Batch worker has. Without one
-// they are given up, and nobody is asked for one. Entries go to their own store.
+// Copies and their sweeper reach the bucket with the token that the Batch worker
+// has. Without one they do without, and nobody is asked for one. Entries and
+// their sweeper have a client of their own.
 func TestCopiesUseTheBatchWorkersToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -60,6 +62,16 @@ func TestCopiesUseTheBatchWorkersToken(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			asked = append(asked, time.Since(began).String()+" "+what)
+		}
+		expect := func(step string, want ...string) {
+			t.Helper()
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(asked, want) {
+				t.Errorf("%s: asked\n got %q\nwant %q", step, asked, want)
+			}
+			asked = nil
 		}
 		worker, err := byokcache.NewConfidentialSpaceTokenSource(
 			"//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/trusted/providers/confidential-space",
@@ -75,14 +87,28 @@ func TestCopiesUseTheBatchWorkersToken(t *testing.T) {
 		}
 		bucket := http.DefaultTransport
 		http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			note(authOfObject(r.URL.Query().Get("name")) + " with " + r.Header.Get("Authorization") + " to " + r.URL.Path)
+			query := r.URL.Query()
+			what := query.Get("prefix") // of a list
+			if name := query.Get("name"); name != "" {
+				what = strings.Join(strings.Split(name, "/")[2:5], "/")
+			} else if r.Method == http.MethodDelete {
+				what = strings.Join(strings.Split(r.URL.Path, "/")[8:11], "/")
+			}
+			if r.Header.Get("Authorization") != "Bearer workers" || !strings.Contains(r.URL.Path, "/storage/v1/b/outbox-bucket/o") {
+				t.Errorf("%s %s with %q", r.Method, r.URL, r.Header.Get("Authorization"))
+			}
+			note(r.Method + " " + what)
+			if r.Method == http.MethodDelete {
+				return jsonResponse(r, http.StatusNoContent, ""), nil
+			}
 			return jsonResponse(r, http.StatusOK, `{"generation":"1"}`), nil
 		})
 		defer func() { http.DefaultTransport = bucket }()
 
-		store := newOutboxTestStore()
+		store := newTimedOutboxStore(time.Now)
 		plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) { return store, nil })
-		writer := startSettleOutbox(ctx, plan, settleOutboxCopies("outbox-bucket", worker), nil)
+		copies := settleOutboxCopies("outbox-bucket", worker)
+		writer := startSettleOutbox(ctx, plan, copies, nil)
 		terminal := func(id string) trustedrouter.FrozenTerminal {
 			return trustedrouter.FrozenTerminal{
 				Path: "/internal/gateway/settle", BaseURL: "https://trustedrouter.com",
@@ -90,29 +116,29 @@ func TestCopiesUseTheBatchWorkersToken(t *testing.T) {
 			}
 		}
 		early := writer.Copy(terminal("early"), 1)
+		startSettleOutboxSweeper(ctx, plan, copies, true, inMemoryGateway(nil))
 		time.Sleep(time.Minute)
-		if early.Drop() {
-			t.Error("a copy was written without a token")
-		}
+		early.Drop()
+		expect("no token")
 		if _, err := worker.Token(ctx); err != nil {
 			t.Fatal(err)
 		}
 		late := writer.Copy(terminal("late"), 1)
 		writer.Offer(settleoutbox.Entry{Terminal: terminal("entry"), Reason: "shutdown", Attempts: 1})
-		if err := writer.Flush(ctx); err != nil {
-			t.Fatal(err)
+		expect("a token", "1m0s launcher", "1m0s POST copies/settle/late")
+		late.Drop()
+		expect("answered", "1m0s DELETE copies/settle/late")
+		time.Sleep(time.Minute)
+		expect("a sweep",
+			"2m0s GET trustedrouter-settle-outbox/v1/copies/",
+			"2m0s GET trustedrouter-settle-outbox/v1/copy-lease/")
+		for _, object := range store.decodeAll(t, settleoutbox.ObjectPrefix) {
+			if object.AuthorizationID != "entry" {
+				t.Errorf("the entries' client has %+v", object)
+			}
 		}
-		if !late.Drop() {
-			t.Error("the copy with a token was not written")
-		}
-		if objects := store.parked(t, 1); objects[0].AuthorizationID != "entry" {
-			t.Errorf("the entries' store has %+v", objects)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		want := []string{"1m0s launcher", "1m0s late with Bearer workers to /upload/storage/v1/b/outbox-bucket/o"}
-		if !slices.Equal(asked, want) {
-			t.Errorf("asked %q, want %q", asked, want)
+		if names := store.names(outboxPrefix); len(names) != 1 {
+			t.Errorf("the entries' client has %q, want one entry", names)
 		}
 	})
 }

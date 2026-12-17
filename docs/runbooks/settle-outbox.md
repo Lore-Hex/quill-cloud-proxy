@@ -17,43 +17,48 @@ can wait behind others. Either can then meet a replay, and the router keeps
 the first writer of the two. An object listed with no creation time, or one
 that does not parse, does not wait.
 
-## When a copy is parked
+## Copies of settles still being retried
 
-A settle or refund that enters the retry queue gets a copy, with the reason
-`first_failure`. Its write is asked for before the first retry, which does not
-wait for it. Unless the original may still be running at the router, that retry
-comes at once, and can be over before the copy is in the bucket.
-A Batch item that fails while the gateway is still starting, before the outbox
-is ready, gets no copy.
-Copies are written one at a time, and at shutdown the gateway waits for them
-within the five seconds it gives the outbox. If a retry settles the request, a
-copy not yet written is dropped without a log line. One already in the bucket
-stays: the sweeper replays it, the router answers that it has the settle
-already, and the object moves to `v1/done/`. If the copy cannot be written
-(`settle_outbox.lost` with the reason `first_failure`), nothing is lost yet,
-since the job is still being retried.
-
-When the retry queue lets go of a job whose copy is not in the bucket, the copy
-is dropped and the job is written afresh, with the reason the queue let go:
+An object is parked when the retry queue lets go of a job. Its reason says why:
 `retry_exhausted`, `evicted`, `queue_full`, `queue_disabled` (the queue's size
-is 0) or `shutdown`. These writes have a line of their own, so they wait for no
-copy of a job still being retried. At most 4,096 wait in the line; one more is
-dropped, with `settle_outbox.drop` in the log. `shutdown` is also the reason for
-a request-path settle that was still under way when the gateway stopped.
+is 0) or `shutdown`, which is also the reason for a request-path settle that was
+still under way when the gateway stopped.
 
-Copies take nothing that these writes need. They have connections of their own,
-and use the Cloud Storage token that the Batch worker in the same gateway has at
-hand: it looks at its bucket every five seconds, so it has one within seconds of
-the start and renews it before it ends. A copy never asks for a token. If there
-is none, it is tried three times within two seconds and then logged as
-`settle_outbox.lost`. A gateway without a Batch worker makes no copies, and says
-`copies=false` in its `enclave.settle_outbox_started` line. An entry's write
-fetches its token itself, when the last one has ended.
+Until then, or until a retry gets an answer, only the gateway's memory has the
+job. So a settle or refund that enters the queue is also copied to
+`v1/copies/`, with the reason `first_failure`, in case the gateway dies. The
+write is asked for before the first retry, which does not wait for it. When the
+job has its answer, or its object is in `v1/pending/`, the gateway deletes the
+copy. What is left there for long is therefore the charge of a gateway that
+died, or a copy whose deletion failed (`settle_outbox.copy_left`) or was cut
+short by a stop.
 
-**Rolling back:** a gateway that parks a settle at its first failure must not
-run beside a sweeper from before this wait. Roll back the writer first, in
-every gateway, before going to a release older than the one that added
-`DefaultMinAge`.
+Each gateway runs a second sweeper for the copies. It works as the first one
+does, with leases under `v1/copy-lease/` and up to 1,000 objects a minute, most
+of which it skips as too young. It files what it replays in the same
+`v1/done/`, `v1/dead/` and `v1/quarantine/`, and its log lines have an `owner`
+that starts with `copy_sweeper_`. The router answers the copy of a charge it has
+already with that charge.
+
+Copies take nothing that parked objects need: no flush waits for one, and they
+have connections of their own. They use the Cloud Storage token that the Batch
+worker in the same gateway has at hand, and never ask for one. That worker looks
+at its bucket every five seconds while it is idle, and less often while it runs
+jobs, so now and then there is no token for some seconds. A copy is tried three
+times within a second of its turn, or 16 seconds if the store does not answer,
+and then logged as `settle_outbox.lost` with the reason `first_failure`. Nothing
+is lost yet: the job is still being retried. A sweep without a token is logged
+as `settle_outbox.sweep_failed`, and the next one comes a minute later.
+
+There are no copies in a gateway without a Batch worker (`copies=false` in its
+`enclave.settle_outbox_started` and `enclave.settle_outbox_sweeper_started`
+lines), nor of a Batch item that fails while the gateway is still starting,
+before the outbox is ready.
+
+**Rolling back** to a release without copies leaves what is in `v1/copies/`
+there: nothing lists it any more. Wait until no gateway writes copies, then move
+what is left to `v1/pending/` under the same names, where the older sweeper
+replays it.
 
 ## Flags
 

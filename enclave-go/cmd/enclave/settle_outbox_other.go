@@ -15,6 +15,6 @@ func settleOutboxStore(string) (settleoutbox.Store, error) {
 	return nil, errors.New("unsupported_cloud")
 }
 
-func settleOutboxCopies(string, *byokcache.ConfidentialSpaceTokenSource) settleoutbox.ObjectStore {
+func settleOutboxCopies(string, *byokcache.ConfidentialSpaceTokenSource) settleoutbox.Store {
 	return nil
 }
