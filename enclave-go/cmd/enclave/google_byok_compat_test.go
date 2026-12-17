@@ -75,6 +75,24 @@ func TestLegacyGeminiProviderIdentityDecryptsForAIStudioRoute(t *testing.T) {
 	}
 }
 
+func TestBYOKRejectsEnvironmentAliasEvenWithCreditsFallback(t *testing.T) {
+	t.Setenv("TEST_OPERATOR_CREDENTIAL", "not-a-workspace-key")
+	route := trustedrouter.RouteCandidate{
+		UsageType: "BYOK", Provider: "cerebras", BYOKSecretRef: "env://TEST_OPERATOR_CREDENTIAL",
+	}
+	if key, err := providerAPIKeyForRoute(t.Context(), nil, "ws", route); key != "" || err == nil {
+		t.Fatal("environment reference resolved without a workspace envelope")
+	}
+	auth := &trustedrouter.Authorization{
+		WorkspaceID: "ws", RouteCandidates: []trustedrouter.RouteCandidate{
+			route, {UsageType: "Credits", Provider: "cerebras"},
+		},
+	}
+	if options, err := invokeOptionsForAuthorization(t.Context(), nil, auth); err == nil || len(options) > 0 {
+		t.Fatal("accepted bare BYOK reference or silently switched billing")
+	}
+}
+
 func TestRetiredBYOKEnvelopeDoesNotFallThroughToCredits(t *testing.T) {
 	envelope := byokcache.EncryptedSecretEnvelope{
 		Algorithm: "TR-BYOK-ENVELOPE-AES-256-GCM-V1",
