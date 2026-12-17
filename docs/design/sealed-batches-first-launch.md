@@ -331,18 +331,24 @@ made. A release that fails leaves it so until a later release ends. An
 epoch's seal window is seven days, and its successor is made during the
 last of them. If the list names more than one image through all of that
 day, no client can seal to an epoch after the window's end, until an
-instance has accepted a list of one image and made the next. A create
-that was sealed in time is still accepted for two minutes (S,
-"Epochs"); after that sealed creates are refused, and nothing is lost.
+instance has accepted a list of one image, made the next epoch and
+advertised it. A create that was sealed in time is still accepted for
+two minutes (S, "Epochs"); after that sealed creates are refused, and
+nothing is lost.
 
 A release does not end with a list of one image. It ends by writing a
-final policy. The list is issued from that by the list's own workflow,
-minutes later, and an instance accepts it within two minutes more. The
-next release writes a policy of its own only after it has built and
-qualified its image, which normally leaves that time. When it does not,
-the list goes on naming more than one image through that release too.
-An alert fires when the newest epoch has less than twelve hours of seal
-window left.
+final policy. The list of one image is issued from that policy by the
+list's own workflow and published to the trust hosts, and an instance
+accepts it on a fetch after that: minutes in all, and no fixed number
+of them. The next release writes a policy of its own only after it has
+built and qualified its image, which normally leaves that time, and an
+issue of one image that had begun can still appear after that policy is
+written. When none does, the list goes on naming more than one image
+through that release too. An epoch that is made is not sealed to at
+once either: an instance advertises it after it has held it for thirty
+minutes and the epoch has spread (D, "The keyring"), and when its
+document names it. An alert fires when the newest epoch has less than
+twelve hours of seal window left.
 
 If that state lasted until every epoch had expired, five weeks after
 the last seal window closed, no instance would hold anything and no
@@ -360,17 +366,19 @@ other, entry and exit pass without an epoch:
 - At exit every instance is on the incoming image, gives a complete
   signed answer, and proves every epoch that any of them proves by then.
 
-Nothing sealed exists when such a release starts: no key was inside its
-seal window for five weeks, and nothing sealed stays in storage for
-more than 30 days. What such a release lacks is requirement 2, so the
-stop is not shown for it: an instance that has not accepted the
-release's list could make an epoch while the release runs. The checks
-cover such an epoch only where they see it: the check before the last
-wave if an instance of the last region holds it then, and the exit
-check if any instance proves it then. One that is made and lost between
-them is not covered. No client seals to it before an instance has held
-it for thirty minutes and knows a holder of it in every region it has
-heard from in that time, which need not include the last region.
+Nothing that is stored when such a release starts depends on an epoch.
+No key was inside its seal window for five weeks. A job that was not
+finished while its epoch lasted is given up, as D says, and what a
+finished job left is read without an epoch (S, "Reading"). What such a
+release lacks is requirement 2, so the stop is not shown for it: an
+instance that has not accepted the release's list could make an epoch
+while the release runs. The checks cover such an epoch only where they
+see it: the check before the last wave if an instance of the last
+region holds it then, and the exit check if any instance proves it
+then. One that is made and lost between them is not covered. No client
+seals to it before an instance has held it for thirty minutes and knows
+a holder of it in every region it has heard from in that time, which
+need not include the last region.
 
 **What this gives up.** D's authority design signed each boot's
 clearance with a key in separately administered hands and kept an
