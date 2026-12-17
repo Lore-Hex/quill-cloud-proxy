@@ -1545,38 +1545,59 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 	// The other five operations are running on every node before the first
 	// epoch is made, and they stop only after the last one has been handed
 	// over.
-	started := until(func() bool { return passed(make([][3]int64, len(nodes))) })
-	var made [2]atomic.Int32
-	if started {
-		for k, n := range []*node{a, a2} {
-			makers.Add(1)
-			go func(k int, n *node) {
-				defer makers.Done()
-				for range perBoot {
-					since := counts()
-					rec, err := n.keyring.Create()
-					if err != nil || rec.GenesisListIssuedAt != testStart+2 {
-						recordErr("%s Create under L3, which names its image alone: list=%d err=%v", n.name, rec.GenesisListIssuedAt, err)
-						return
+	var (
+		started   bool
+		made      [2]atomic.Int32
+		bootsDone = make(chan struct{})
+	)
+	go func() {
+		defer close(bootsDone)
+		started = until(func() bool { return passed(make([][3]int64, len(nodes))) })
+		if started {
+			for k, n := range []*node{a, a2} {
+				makers.Add(1)
+				go func(k int, n *node) {
+					defer makers.Done()
+					for range perBoot {
+						rec, err := n.keyring.Create()
+						if err != nil || rec.GenesisListIssuedAt != testStart+2 {
+							recordErr("%s Create under L3, which names its image alone: list=%d err=%v", n.name, rec.GenesisListIssuedAt, err)
+							return
+						}
+						// Read once the epoch is stored: a round counted from
+						// here on ends after the epoch was made.
+						since := counts()
+						// The other boot takes the new epoch, and every worker
+						// of every node finishes a round that was not over when
+						// the epoch was made.
+						other := otherBoot(n)
+						if !until(func() bool {
+							return slices.Contains(other.keyring.heldIDs(clock.Now().Unix()), rec.EpochID) && passed(since)
+						}) {
+							recordErr("%s made epoch %s under L3 and %s did not take it while the other operations ran", n.name, rec.EpochID, other.name)
+							return
+						}
+						made[k].Add(1)
 					}
-					// The other boot takes the new epoch, and every worker
-					// of every node finishes a round that was not over when
-					// the epoch was made.
-					other := otherBoot(n)
-					if !until(func() bool {
-						return slices.Contains(other.keyring.heldIDs(clock.Now().Unix()), rec.EpochID) && passed(since)
-					}) {
-						recordErr("%s made epoch %s under L3 and %s did not take it while the other operations ran", n.name, rec.EpochID, other.name)
-						return
-					}
-					made[k].Add(1)
-				}
-			}(k, n)
+				}(k, n)
+			}
+			makers.Wait()
 		}
-		makers.Wait()
+		close(stop)
+		others.Wait()
+	}()
+	// A worker that never returns shows as this time limit, not as the
+	// package's. When the limit passes the workers stop by themselves and
+	// report what they were waiting for: that report is given a moment.
+	select {
+	case <-bootsDone:
+	case <-bootsCtx.Done():
+		select {
+		case <-bootsDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the second boot's phase did not finish within the time limit")
+		}
 	}
-	close(stop)
-	others.Wait()
 	if !started {
 		recordErr("the other five operations did not all run beside the second boot")
 	}
