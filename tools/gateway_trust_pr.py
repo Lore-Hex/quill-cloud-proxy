@@ -12,6 +12,10 @@ before the plane's signing workflow does.
                      open a PR, keep it current with main (main's protection is
                      strict and GCP's bot commits land often), wait for every
                      check, squash-merge, and print the merge commit.
+    record-only      for ci.yml: whether HEAD changes nothing since --base but
+                     one plane's record, as the pull requests above do. Their
+                     region is out of service until they merge, so they run
+                     only the checks that read the record.
     wait-signed      wait for the plane's signing workflow run on a commit at
                      or after the merge to succeed.
     probe-token      for a rehearsal: ask GitHub whether the token may open a
@@ -104,6 +108,20 @@ def require_only_plane_changes(plane: str, paths: list[str]) -> None:
         raise SystemExit(f"refusing: {plane} trust PR would change other files: {stray}")
     if not paths:
         raise SystemExit("refusing: no trust-record change to propose")
+
+
+def record_only(base: str, repo: Path = Path(".")) -> bool:
+    """Whether HEAD changes since base only one plane's record, as plain files."""
+    raw = subprocess.run(["git", "diff", "--raw", "-z", "--no-renames", base, "HEAD"],
+                         cwd=repo, check=True, capture_output=True, timeout=60).stdout
+    fields = os.fsdecode(raw).split("\0")[:-1]
+    paths = []
+    for change, path in zip(fields[::2], fields[1::2], strict=True):
+        # ":<old mode> <new mode> ...": a file added, changed or removed.
+        if not {change[1:7], change[8:14]} <= {"000000", "100644"}:
+            return False
+        paths.append(path)
+    return bool(paths) and any(all(allowed(plane, path) for path in paths) for plane in PLANE_PATHS)
 
 
 def pr_state(number: int) -> dict:
@@ -325,6 +343,8 @@ def main() -> None:
     pr.add_argument("--title", required=True)
     pr.add_argument("--body-file", type=Path, required=True)
     pr.add_argument("--timeout", type=int, default=4500)
+    only = sub.add_parser("record-only")
+    only.add_argument("--base", required=True)
     signed = sub.add_parser("wait-signed")
     signed.add_argument("--plane", choices=sorted(PLANE_PATHS), required=True)
     signed.add_argument("--merge-sha", required=True)
@@ -340,6 +360,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "wait-public":
         wait_public(args.plane, args.record, args.timeout)
+        return
+    if args.command == "record-only":
+        print("true" if record_only(args.base) else "false")
         return
     if not os.environ.get("GH_TOKEN"):
         raise SystemExit("GH_TOKEN is required")

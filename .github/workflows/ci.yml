@@ -6,8 +6,39 @@ on:
   pull_request:
     branches: [main]
 
+# A gateway rollout publishes its new measurement through a pull request, and
+# its region is out of service until that merges. Such a pull request changes
+# data alone, so it runs only the checks that read that data: a failure of
+# anything else (a flaky suite, a vulnerability published that day) would keep
+# the region out for nothing. Main's own run after the merge is always whole.
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      record_only: ${{ steps.scope.outputs.record_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # the pull request's merge commit and its base
+      - &scope
+        name: See whether only a gateway's published record changes
+        id: scope
+        shell: bash
+        working-directory: .
+        run: |
+          only=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            only="$(python3 tools/gateway_trust_pr.py record-only --base HEAD^1)"
+          fi
+          echo "record_only=$only" >> "$GITHUB_OUTPUT"
+
   rampart:
+    needs: scope
+    # Runs too when the scope is not known.
+    if: &unless-record-only ${{ !cancelled() && needs.scope.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -29,6 +60,8 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   maple-pilot:
+    needs: scope
+    if: *unless-record-only
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -66,6 +99,8 @@ jobs:
           retention-days: 1
 
   confidential-ai-verifier:
+    needs: scope
+    if: *unless-record-only
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -86,6 +121,8 @@ jobs:
         run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave .
 
   privatemode-client:
+    needs: scope
+    if: *unless-record-only
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -100,6 +137,8 @@ jobs:
         run: docker build --platform linux/amd64 --target privatemode -f Dockerfile.enclave.azure.multi .
 
   enclave-go:
+    needs: scope
+    if: *unless-record-only
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -203,6 +242,9 @@ jobs:
   parent:
     # These short host-side suites share one runner, leaving two slots free
     # for the slower enclave builds. Keep the protected check name unchanged.
+    # A required check that is skipped counts as passed, so this one and
+    # trust-page-validation never wait for another job: they see the scope
+    # themselves.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -212,20 +254,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: host-checkout
+        with:
+          fetch-depth: 2 # the pull request's merge commit and its base
+      - *scope
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        if: &whole steps.scope.outputs.record_only != 'true'
       - name: Sync
+        if: *whole
         run: uv sync --frozen
       - name: Lint
+        if: *whole
         run: uv run ruff check src tests
       - name: Format
+        if: *whole
         run: uv run ruff format --check src tests
       - name: Typecheck (mypy --strict, py3.11)
+        if: *whole
         run: uv run mypy --strict --python-version 3.11 src tests
       - name: Test
+        if: *whole
         run: uv run pytest -v
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         id: sidecar-go
-        if: ${{ !cancelled() && steps.host-checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.scope.outcome == 'success' && steps.scope.outputs.record_only != 'true' }}
         with:
           go-version: "1.26.12"
           cache-dependency-path: enclave-go/sidecar/go.sum
@@ -262,7 +313,9 @@ jobs:
           # published enclave. A shallow checkout makes older release commits
           # appear invalid even when they are ancestors of main.
           fetch-depth: 0
+      - *scope
       - name: Validate import and signer policies with mocked AWS
+        if: *whole
         working-directory: tools/aws-secrets
         timeout-minutes: 10
         env:
@@ -298,7 +351,22 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/trust-validation/bin/python" 'PyYAML==6.0.3'
           echo "$RUNNER_TEMP/trust-validation/bin" >> "$GITHUB_PATH"
           echo "PYTHONNOUSERSITE=1" >> "$GITHUB_ENV"
+      - name: Check the published record
+        # Every check of this job that reads a file under trust-page, with the
+        # Stage D gates and the assertions about the page below. The last one
+        # runs again with the rest of its file.
+        run: |
+          python3 tools/test_write_trust_artifacts.py
+          python3 tools/test_capture_plane_measurements.py
+          python3 tools/test_check_trust_copies.py
+          python3 tools/test_check_trust_signatures.py
+          python3 tools/test_cosign_sign_blob_retry.py
+          python3 tools/test_verify_pcr0_build_args.py
+          python3 tools/test_go_toolchain_pins.py
+          python3 tools/test_mirror_independence.py
+          python3 tools/test_custody_list_step.py StageTests.test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file
       - name: Test rollout hold, secondary wave and Azure ACI contracts
+        if: *whole
         id: rollout-contracts
         shell: bash
         run: |
@@ -319,6 +387,7 @@ jobs:
           echo "::endgroup::"
           exit "$failed"
       - name: Test deploy gate helpers
+        if: *whole
         run: |
           python3 tools/test_synthetic_gate_status.py
           python3 tools/test_provider_probe_status.py
@@ -326,12 +395,7 @@ jobs:
           python3 tools/test_verify_attestation.py
           python3 tools/test_check_public_tls.py
           python3 tools/test_vsock_port_map.py
-          python3 tools/test_write_trust_artifacts.py
-          python3 tools/test_capture_plane_measurements.py
           python3 tools/test_aws_fargate_pins.py
-          python3 tools/test_check_trust_copies.py
-          python3 tools/test_check_trust_signatures.py
-          python3 tools/test_cosign_sign_blob_retry.py
           python3 tools/test_workflow_action_policy.py
           python3 tools/test_wait_stage_d_policy.py
           python3 tools/test_reconcile_enclave_dns.py
@@ -357,7 +421,6 @@ jobs:
           bash tools/tests/test-gcp-mig-autoscaler.sh
           bash tools/tests/test-enclave-rollout-drains.sh
           python3 -m unittest tools.test_gcp_launch_policy tools.test_gcp_deploy_admission
-          python3 tools/test_verify_pcr0_build_args.py
           python3 tools/test_aws_iam_cmk_scope.py
           python3 tools/test_settle_outbox_alert_filter.py
           python3 -m unittest discover -s tools -p test_check_gcp_outbox_monitor.py
@@ -383,10 +446,8 @@ jobs:
           python3 -m unittest tools.test_shadow_facts
           python3 -m unittest tools.test_shadow_decision
           python3 -m unittest tools.test_shadow_collect tools.test_shadow_receipt
-          python3 tools/test_go_toolchain_pins.py
           python3 tools/test_secret_scan_workflow.py
           python3 tools/test_nitro_root_pin.py
-          python3 tools/test_mirror_independence.py
           python3 tools/test_signing_identity_matches_docs.py
           python3 tools/test_encode_ec2_user_data.py
           python3 tools/test_validate_control_plane_endpoints.py
@@ -401,6 +462,7 @@ jobs:
         timeout-minutes: 5
         run: tools/tests/test-stage-d-gates.sh
       - name: Test custody list publisher
+        if: *whole
         timeout-minutes: 10
         run: |
           python3 tools/test_custody_list.py
@@ -408,6 +470,7 @@ jobs:
           python3 tools/test_custody_list_workflows.py
           python3 -m unittest tools.test_release_custody tools.test_release_possession
       - name: Rehearse replacement decisions offline
+        if: *whole
         timeout-minutes: 10
         run: |
           python3 -m unittest tools.test_replacement_proof
@@ -421,6 +484,7 @@ jobs:
           python3 -m unittest tools.test_replacement_host tools.test_replacement_host_boundary
           python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow
       - name: Test the sealed batches load harness
+        if: *whole
         # Loopback only: the stub, a fake gateway, control plane and store.
         timeout-minutes: 10
         run: |
@@ -432,6 +496,7 @@ jobs:
           python3 -m unittest discover -s tools/batch-load -p 'test_batch_load_halt.py'
           python3 tools/batch-load/test_batch_load_helper.py
       - name: Verify the offline collector signature policy
+        if: *whole
         timeout-minutes: 5
         run: |
           uv venv --python 3.12 "$RUNNER_TEMP/collector-review"
@@ -442,6 +507,7 @@ jobs:
           "$RUNNER_TEMP/collector-review/bin/python" -m unittest \
             tools.test_shadow_signature tools.test_shadow_index tools.test_shadow_stream tools.test_shadow_review tools.test_shadow_inventory
       - name: Verify the attestation dependency lock
+        if: *whole
         run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags
         run: |

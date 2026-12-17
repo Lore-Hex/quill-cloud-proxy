@@ -205,6 +205,177 @@ class TrustPrTests(unittest.TestCase):
         self.assertEqual(trust_pr.checks_verdict([running, failed]), "failure")
 
 
+AZURE_RECORD = ["trust-page/accepted-hostdata-azure.txt", "trust-page/azure-release.json",
+                "trust-page/hostdata-azure.txt", "trust-page/trust/accepted-hostdata-azure.txt",
+                "trust-page/trust/azure-release.json", "trust-page/trust/hostdata-azure.txt"]
+AWS_RECORD = ["trust-page/accepted-pcr0s-aws.txt", "trust-page/aws-release.json", "trust-page/pcr0-aws.txt",
+              "trust-page/pcr0.txt", "trust-page/trust/accepted-pcr0s-aws.txt",
+              "trust-page/trust/aws-release.json", "trust-page/trust/pcr0-aws.txt"]
+OLD_EIF = "trust-page/trust/eif/old/manifest.json"
+WHOLE = "steps.scope.outputs.record_only != 'true'"
+
+
+class RecordOnlyTests(unittest.TestCase):
+    """A pull request that only publishes one plane's measurement, whose region
+    is out of service until it merges, runs only the checks that read it."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        self.git("init", "-q", "-b", "main")
+        for path in [*AZURE_RECORD, *AWS_RECORD, OLD_EIF, "trust-page/index.html", "trust-page/gcp-release.json"]:
+            self.write(path, "old\n")
+        (self.repo / OLD_EIF).with_name("run.sh").write_text("old\n")
+        (self.repo / OLD_EIF).with_name("run.sh").chmod(0o755)
+        tool = self.repo / "tools/gateway_trust_pr.py"
+        tool.parent.mkdir()
+        tool.write_bytes((ROOT / "tools/gateway_trust_pr.py").read_bytes())
+        self.commit()
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null",
+                        "-c", "commit.gpgsign=false", *args], cwd=self.repo, check=True, capture_output=True, timeout=60)
+
+    def write(self, path: str, text: str) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    def commit(self) -> None:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "c")
+
+    def merge(self, change) -> None:
+        """HEAD is the merge of a branch with the change into a main that has
+        moved on, as a pull request's checkout is."""
+        self.git("checkout", "-q", "-B", "topic", "main")
+        change()
+        self.commit()
+        self.git("checkout", "-q", "-B", "merged", "main")
+        self.write("enclave-go/main.go", "package main\n")
+        self.commit()
+        self.git("merge", "-q", "--no-ff", "-m", "m", "topic")
+
+    def test_only_one_planes_plain_record_files_count(self) -> None:
+        witness = "trust-page/trust/azure-builds/" + "a" * 64 + ".json"
+
+        def writes(*paths: str):
+            return lambda: [self.write(path, "new\n") for path in paths]
+
+        def executable() -> None:
+            (self.repo / AZURE_RECORD[0]).chmod(0o755)
+
+        def no_longer_executable() -> None:
+            (self.repo / OLD_EIF).with_name("run.sh").chmod(0o644)
+
+        def link() -> None:
+            (self.repo / AZURE_RECORD[0]).unlink()
+            (self.repo / AZURE_RECORD[0]).symlink_to("index.html")
+
+        def moved_out() -> None:
+            (self.repo / OLD_EIF).rename(self.repo / "tools/manifest.json")
+
+        def retired() -> None:
+            (self.repo / OLD_EIF).unlink()
+            self.write("trust-page/trust/eif/new/manifest.json", "new\n")
+
+        for name, change, want in (
+            ("Azure's record and its build witness", writes(*AZURE_RECORD, witness, witness + ".bundle"), True),
+            ("one file", writes(AZURE_RECORD[1]), True),
+            ("AWS's record", writes(*AWS_RECORD), True),
+            ("an image added and one removed", retired, True),
+            ("nothing", lambda: None, False),
+            ("both planes", writes(*AZURE_RECORD, *AWS_RECORD), False),
+            ("the record and a tool", writes(*AZURE_RECORD, "tools/x.py"), False),
+            ("a tool", writes("tools/x.py"), False),
+            ("the page", writes(AZURE_RECORD[0], "trust-page/index.html"), False),
+            ("GCP's record", writes("trust-page/gcp-release.json"), False),
+            ("a witness that is not one", writes("trust-page/trust/azure-builds/x.json"), False),
+            ("a file made executable", executable, False),
+            ("a file no longer executable", no_longer_executable, False),
+            ("a file made a link", link, False),
+            ("a file moved out of the record", moved_out, False),
+        ):
+            with self.subTest(name):
+                self.merge(change)
+                self.assertIs(trust_pr.record_only("HEAD^1", self.repo), want)
+        with self.assertRaises(subprocess.CalledProcessError):
+            trust_pr.record_only("no-such-commit", self.repo)
+
+    def test_ci_asks_about_pull_requests_alone_and_fails_without_an_answer(self) -> None:
+        step = next(s for s in self.ci()["scope"]["steps"] if s.get("id") == "scope")
+        output = self.repo / "output"
+
+        def ask(event: str) -> tuple[int, str]:
+            output.write_text("")
+            done = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=self.repo, timeout=60,
+                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)}, capture_output=True)
+            return done.returncode, output.read_text()
+
+        self.merge(lambda: self.write(AZURE_RECORD[0], "new\n"))
+        self.assertEqual(ask("pull_request"), (0, "record_only=true\n"))
+        self.assertEqual(ask("push"), (0, "record_only=false\n"))
+        self.merge(lambda: self.write("tools/x.py", "new\n"))
+        self.assertEqual(ask("pull_request"), (0, "record_only=false\n"))
+        (self.repo / "tools/gateway_trust_pr.py").write_text("raise SystemExit(3)\n")
+        code, said = ask("pull_request")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(said, "")
+
+    def ci(self) -> dict:
+        return yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+
+    def test_ci_leaves_out_only_what_does_not_read_the_record(self) -> None:
+        jobs = self.ci()
+        required = {name: jobs.pop(name) for name in trust_pr.REQUIRED_CHECKS}
+        scope = jobs.pop("scope")
+        self.assertEqual(scope["outputs"], {"record_only": "${{ steps.scope.outputs.record_only }}"})
+        self.assertNotIn("if", scope)
+        self.assertGreater(len(jobs), 0)
+        for name, job in jobs.items():
+            # These run as well when the scope job failed.
+            self.assertEqual((name, job["needs"], job["if"]), (
+                name, "scope", "${{ !cancelled() && needs.scope.outputs.record_only != 'true' }}"))
+        ask = scope["steps"][1]
+        for job in (scope, *required.values()):
+            self.assertNotEqual(job["steps"][0].get("with", {}).get("fetch-depth", 1), 1)
+            self.assertEqual(job["steps"][1], ask)
+            self.assertNotIn("if", ask)
+        always = {}
+        for name, job in required.items():
+            # GitHub counts a required job that is skipped as passed.
+            self.assertFalse({"if", "needs", "continue-on-error"} & set(job), name)
+            always[name] = [s.get("name") or s["uses"].split("@")[0] for s in job["steps"] if "if" not in s]
+            for step in job["steps"]:
+                self.assertNotIn("continue-on-error", step)
+                if step.get("id") != "sidecar-go" and step.get("working-directory") != "enclave-go/sidecar":
+                    self.assertIn(step.get("if", WHOLE), (WHOLE,))
+        go = next(s for s in required["parent"]["steps"] if s.get("id") == "sidecar-go")
+        self.assertEqual(go["if"], "${{ !cancelled() && steps.scope.outcome == 'success' && " + WHOLE + " }}")
+        self.assertEqual(always["parent"], ["actions/checkout", ask["name"]])
+        self.assertEqual(always["trust-page-validation"], [
+            "actions/checkout", ask["name"], "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv",
+            "Install locked attestation dependencies in isolation", "Check the published record",
+            "Test Stage D publication and streaming gates (offline)",
+            "Assert trust page contains no <script> tags", "Assert trust page declares its canonical host",
+            "Assert trust page contains no third-party fetches"])
+        record = next(s for s in required["trust-page-validation"]["steps"] if s.get("name") == "Check the published record")
+        self.assertEqual(record["run"].splitlines(), [
+            "python3 tools/test_write_trust_artifacts.py",
+            "python3 tools/test_capture_plane_measurements.py",
+            "python3 tools/test_check_trust_copies.py",
+            "python3 tools/test_check_trust_signatures.py",
+            "python3 tools/test_cosign_sign_blob_retry.py",
+            "python3 tools/test_verify_pcr0_build_args.py",
+            "python3 tools/test_go_toolchain_pins.py",
+            "python3 tools/test_mirror_independence.py",
+            "python3 tools/test_custody_list_step.py StageTests."
+            "test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file",
+        ])
+
+
 def steps_of(job: dict) -> list[str]:
     return [step.get("name") or step.get("uses", "") for step in job["steps"]]
 
