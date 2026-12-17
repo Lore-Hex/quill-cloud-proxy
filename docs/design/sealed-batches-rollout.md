@@ -1,5 +1,8 @@
 # Sealed batches: rollout plan
 
+**Amended on 2026-12-17 by [the first launch](sealed-batches-first-launch.md).**
+Where the two disagree, that document is right until this text is corrected.
+
 How the five steps of sealed batches reach production: in which order, on
 what condition each stage begins, who has to do what, what is watched, what
 stops a stage, and how to go back. The designs are `sealed-batches.md`
@@ -984,16 +987,16 @@ again as it was.
 
 ## Status
 
-As of 2026-12-12. The pull requests and release log are the record.
+As of 2026-12-17. The pull requests and release log are the record.
 
 | Stage | State |
 | --- | --- |
 | Designs | Steps 1 to 5, this plan and the load test are merged. The step 3 and 4 byte rules and their vectors are merged. Further step 4 vector sets are in review. |
-| 1a | Complete. Two releases preserved the epochs and later releases did too. Custody remains in `dark`. A real epoch rotation is still required before `held`. |
+| 1a | Complete. Two releases preserved the epochs and later releases did too. Custody remains in `dark`. A real epoch rotation was seen on 2026-12-17: afterwards every instance proved the earlier epoch and the new one. |
 | 1b | The release reports custody at each boundary. The admission wait reports only. |
-| 1c | The proof route, drain state, reporting gate, and release-boundary checks (`continuity-before` and `continuity-after`) are in place. Individual replacements remain advisory in the active workflow. Offline interlock and opt-in boot-hold modules (`tools/replacement_hold.py` and `tools/replacement_authority.py`) run offline only. Production authority migration, owner rehearsal, and live per-action blocking across all mutation paths remain. |
+| 1c | The proof route, drain state, reporting gate, and release-boundary checks (`continuity-before` and `continuity-after`) are in place. Individual replacements remain advisory in the active workflow. The authority design is not pursued: [the first launch](sealed-batches-first-launch.md#the-release-interlock) replaces it with one rule in the gateway and blocking checks in the release, which remain to be built. The offline interlock and boot-hold modules stay offline. |
 | 2a | Complete. All pieces are merged and image 1 or later runs everywhere. Storage remains `off`. The tagged store acceptance test is written and has yet to run. |
 | 2b | The side fields, facts word, signed hourly and closing snapshots and create-only reporting client are merged. So are paced managed progress and the load tools (stub, driver, verifier, controller and helper). The stand-in adapter, control-plane test workspace, collector and decision tool, infrastructure and rehearsals remain. |
-| 2c | Work on the `held` create path is underway. |
-| 3 | The formats package and vectors are merged. The reader remains to be built. |
-| 4 | The Python client is merged as an unreleased preview. The Go client is in review. Work on the JavaScript client has yet to start. |
+| 2b, 2c, 2d | Deferred to a later program by [the first launch](sealed-batches-first-launch.md): sealed creates do not wait for them, and the storage switch stays `off`. What is merged for them stays merged. |
+| 3 | The formats package and vectors are merged. The gateway's side remains to be built, in the order the first launch gives. |
+| 4 | Sealed batch client code is merged in the Python, Go and JavaScript SDK repositories. No package with it is released. |
