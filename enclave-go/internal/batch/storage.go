@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -275,7 +276,7 @@ func (s *Service) openRecord(ctx context.Context, stored StoredObject, caller st
 	if !ok {
 		return nil, stored.Data, nil
 	}
-	if envelope.Schema != format3.RecordSchema {
+	if !knownSchema(envelope.Schema) {
 		return nil, nil, errFormatNewer
 	}
 	id, ok := recordBatchID(stored.Name)
@@ -296,13 +297,20 @@ func (s *Service) openRecord(ctx context.Context, stored StoredObject, caller st
 	})
 	if errors.Is(err, errHeldKeyUnavailable) {
 		s.requestMissingEpoch(envelope.Epoch)
-		if !s.heldKeyring.Has(envelope.Epoch) && caller != "" {
+		finished := strings.HasPrefix(stored.Name, terminalPrefix) || strings.HasPrefix(stored.Name, auctionTerminalPrefix)
+		// A finished record of schema 2 is never given up: what a finished
+		// sealed job left is read without the epoch, so a marker would take
+		// a whole job from its owner (docs/design/sealed-batches-first-launch.md,
+		// "The storage reader"). Such a read ends as it does while the key is
+		// not usable. A marker that exists already is seen before any record
+		// is read, as for every job.
+		if !s.heldKeyring.Has(envelope.Epoch) && caller != "" && (!finished || envelope.Schema == format3.RecordSchema) {
 			verdict, _ := s.storage.judge.verdict(ctx, envelope.Epoch)
 			facts := readRecordFacts(stored.Data)
 			if verdict == heldLost && markable(id, facts) {
 				var look heldMarkerLook
 				var markErr error
-				if strings.HasPrefix(stored.Name, terminalPrefix) || strings.HasPrefix(stored.Name, auctionTerminalPrefix) {
+				if finished {
 					if facts.owner != caller {
 						return nil, nil, errStorageOwner
 					}
@@ -377,8 +385,7 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 		}
 		return j, nil
 	}
-	m := op.job.manifest
-	if !matchesManaged(j, m) {
+	if !matchesManagedJob(j, op.job) {
 		return job{}, s.invalidRecord(stored.Name, op, 4)
 	}
 	if err := s.bindOperation(ctx, op, caller); err != nil {
@@ -425,14 +432,31 @@ func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, cal
 	j.storage = op
 	return j, nil
 }
+
+// servesHeldJob reports whether this image serves the job of a verified
+// context. A schema 2 job that is unsealed or a Pool job is reserved for a
+// later program and is passed over; a sealed managed job is passed over by
+// an image that does not have its operations yet (lines 6 and 7 of the order
+// of work in docs/design/sealed-batches-first-launch.md), and "How far back"
+// keeps such an image from running once a sealed job can exist.
+func servesHeldJob(job *heldJob) bool {
+	return job.schema == format3.RecordSchema
+}
+
 func (s *Service) bindOperation(ctx context.Context, op *storageOperation, caller string) error {
 	if caller != "" {
 		read, owner := op.job.forCaller(caller)
 		if !owner {
 			return errStorageOwner
 		}
+		if !servesHeldJob(read) {
+			return errFormatNewer
+		}
 		op.job = read
 	} else {
+		if !servesHeldJob(op.job) {
+			return errFormatNewer
+		}
 		op.clear = s.looks.clearance(op.job.batchID)
 		if err := op.clear.look(ctx); err != nil {
 			return err
@@ -659,6 +683,9 @@ func (r *storageRuntime) searchMarkers(ctx context.Context) {
 func matchesManaged(j job, m format3.Manifest) bool {
 	return m.Kind == format3.KindManaged && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && j.ExpiresAt == m.DeadlineBound
 }
+func matchesManagedJob(j job, h *heldJob) bool {
+	return matchesManaged(j, h.manifest) && j.Sealed == h.sealed && j.EndBound == h.endBound
+}
 func matchesPool(j auctionJob, m format3.Manifest) bool {
 	terms := format3.PoolTerms{OrderID: j.OrderID, Grade: j.Grade, LimitBPS: int64(j.LimitBPS), LifetimeSeconds: int64(j.LifetimeSeconds), OnDeadline: j.OnDeadline, MinPrivacy: j.MinPrivacy, MaxPrice: j.MaxPrice, FinishWithin: j.FinishWithin, Instant: j.Instant}
 	return m.Kind == format3.KindPool && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && m.Pool != nil && *m.Pool == terms
@@ -678,11 +705,14 @@ func shadowRecordAgrees(data []byte, m format3.Manifest) bool {
 
 func validRecordFor(op *storageOperation, data []byte) bool {
 	if op.job.manifest.Kind == format3.KindPool {
+		if op.job.schema == sealedfmt.RecordSchema {
+			return false
+		}
 		j, err := decodeAuctionJob(data)
 		return err == nil && matchesPool(j, op.job.manifest)
 	}
 	j, err := decodeJob(data)
-	return err == nil && matchesManaged(j, op.job.manifest)
+	return err == nil && matchesManagedJob(j, op.job)
 }
 
 func decodeExactJSON(data []byte, out *any) error {

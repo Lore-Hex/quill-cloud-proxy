@@ -242,6 +242,64 @@ func TestManifestOfSchema2(t *testing.T) {
 	}
 }
 
+func TestManifestCommonCopiesCommonFieldsAndPoolTerms(t *testing.T) {
+	epoch := format3.EpochID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	managed := Manifest{
+		BatchID: testManagedID, Kind: format3.KindManaged, Sealed: true, Owner: testOwnerHash,
+		Endpoint: "/v1/chat/completions", Model: "openai/gpt-4o-mini", Count: 2,
+		CreatedAt: 1800000000, DeadlineBound: 1800086400, Epoch: epoch, EndBound: 1800090000,
+		Seal: &ManifestSeal{ResultSuite: SuiteX25519, ResultKey: bytes.Repeat([]byte{9}, 32)},
+	}
+	wantManaged := format3.Manifest{
+		BatchID: testManagedID, Kind: format3.KindManaged, Owner: testOwnerHash,
+		Endpoint: "/v1/chat/completions", Model: "openai/gpt-4o-mini", Count: 2,
+		CreatedAt: 1800000000, DeadlineBound: 1800086400, Epoch: epoch,
+	}
+	if got := managed.Common(); got != wantManaged {
+		t.Errorf("managed Common = %+v, want %+v", got, wantManaged)
+	}
+
+	terms := &format3.PoolTerms{
+		OrderID: "pool_x", Grade: "efficient", LimitBPS: 2500, LifetimeSeconds: 60,
+		OnDeadline: "spot", MinPrivacy: "confidential", MaxPrice: "25%", FinishWithin: "60s", Instant: true,
+	}
+	pool := Manifest{
+		BatchID: testPoolID, Kind: format3.KindPool, Owner: testOwnerHash,
+		Endpoint: "/v1/responses", Model: "trustedrouter/efficient", Count: 3,
+		CreatedAt: 1800000000, DeadlineBound: 1800003660, Epoch: epoch, EndBound: 1800090060,
+		Pool: terms,
+	}
+	gotPool := pool.Common()
+	if gotPool.Pool == nil {
+		t.Fatal("Pool Common returned nil Pool")
+	}
+	if gotPool.Pool == pool.Pool {
+		t.Fatal("Pool Common shares Pool pointer with receiver")
+	}
+	if *gotPool.Pool != *terms {
+		t.Errorf("Pool Common terms = %+v, want %+v", *gotPool.Pool, *terms)
+	}
+	wantPool := format3.Manifest{
+		BatchID: testPoolID, Kind: format3.KindPool, Owner: testOwnerHash,
+		Endpoint: "/v1/responses", Model: "trustedrouter/efficient", Count: 3,
+		CreatedAt: 1800000000, DeadlineBound: 1800003660, Epoch: epoch,
+	}
+	gotNoPool := gotPool
+	gotNoPool.Pool = nil
+	if gotNoPool != wantPool {
+		t.Errorf("Pool Common = %+v, want %+v", gotNoPool, wantPool)
+	}
+	gotPool.Pool.MinPrivacy = "open"
+	gotPool.Pool.LimitBPS = 1
+	if pool.Pool.MinPrivacy != "confidential" || pool.Pool.LimitBPS != 2500 {
+		t.Errorf("changing Common's Pool changed receiver: %+v", pool.Pool)
+	}
+	pool.Pool.OnDeadline = "cancel"
+	if gotPool.Pool.OnDeadline != "spot" {
+		t.Errorf("changing receiver's Pool changed Common: %+v", gotPool.Pool)
+	}
+}
+
 func TestDeletionMarkerKeepsItsRules(t *testing.T) {
 	m := DeletionMarker{BatchID: testManagedID, Owner: ZeroOwner, By: ByAge, At: 1}
 	raw := must[[]byte](t)(m.Encode())

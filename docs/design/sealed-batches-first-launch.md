@@ -186,6 +186,52 @@ before writers, as R says. The same holds for deleting: the image that
 starts a deletion ships after the image that completes one runs
 everywhere.
 
+## The storage reader
+
+The fourth line of the order of work is an image that knows schema 2 in
+storage. What S and D leave open for it is settled here.
+
+- **Two schemas are known**: 1, as step 2 wrote it, and 2. One function
+  says so, and every place that asks uses it: the read, the open, a
+  rewrite, the search for jobs and the marker's step. Any other number is
+  passed over as before.
+- **A record's schema and its manifest's `v` are the same number.** An
+  envelope of schema 2 beside a manifest with `v` 1, or the reverse, fails
+  check 2. A manifest kept in memory is kept with its `v`.
+- **The verified context holds the schema**, and for schema 2 the
+  manifest's `sealed`, `end_bound` and `seal`. A rewrite of the record
+  writes the context's schema. No code writes a schema of its own choice.
+- **The record of schema 2** is today's record with `sealed` and
+  `end_bound`, and on a finished record `ended_at`. In the record,
+  `sealed` left out reads as false. Check 4 adds one comparison: the
+  record's `sealed` and `end_bound` equal the manifest's (for schema 1,
+  false and none). It does not judge the value of `end_bound` (S,
+  "Schema 2").
+- **Without the epoch every schema 2 job is alike.** Nothing is opened, so
+  whether a job is sealed is not known: a read answers
+  `503 sealing_key_unavailable`, as for schema 1.
+- **With the epoch**, after the checks and, on a read, after the owner
+  check, a schema 2 job that is unsealed or a Pool job is passed over:
+  `503 batch_format_newer`, no work, no rewrite, no finishing. An image
+  that does not have every operation of a sealed managed job (lines 6 and
+  7 of the order of work) passes that job over in the same way, and "How
+  far back" keeps such an image from running once a sealed job can exist.
+- **An active job of schema 2 whose epoch is lost is given up as step 2
+  says**, whatever its record says of `sealed`: giving up opens nothing
+  and cannot tell.
+- **A finished record of schema 2 is never given up.** Step 2 writes a
+  closed marker when the owner reads a finished job whose epoch is lost,
+  because nothing of that job can be opened again. What a finished sealed
+  job left is read without the epoch (S, "Reading"), so a marker would
+  take a whole job from its owner. A read that reaches such a record
+  without the epoch answers `503 sealing_key_unavailable`; the read path
+  of line 7 serves a finished sealed job before any record is opened.
+- **Giving up removes nothing here.** The input and the state objects of
+  a job that was given up are removed by the deletion task (S, "The
+  seven days"), which is line 8.
+- **The side field of shadow is as it was.** It knows schema 1, and the
+  first launch never turns shadow on.
+
 ## The release interlock
 
 This replaces stage 1c's third piece and the "future boot rules" of D,

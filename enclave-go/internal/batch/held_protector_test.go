@@ -298,7 +298,7 @@ func TestOpenJobTakesTheRecordsPath(t *testing.T) {
 		t.Fatal("the fixture's record is not an envelope")
 	}
 	newer := envelope
-	newer.Schema = format3.RecordSchema + 1
+	newer.Schema = unknownSchema
 	newerStored, err := newer.Encode()
 	if err != nil {
 		t.Fatal(err)

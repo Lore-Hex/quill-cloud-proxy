@@ -342,7 +342,7 @@ func TestLookingForJobsGivesUpTheJobsOfALostEpoch(t *testing.T) {
 	putObject(t, f.store, activeJobName(managedID(3)), record(managedID(3), unknown))
 	putObject(t, f.store, activeJobName(managedID(4)), record(managedID(4), heldHere))
 	putObject(t, f.store, activeJobName(managedID(5)), []byte(recordInside(managedID(5), heldTestOwner))) // today's record
-	newer := format3.Envelope{Schema: format3.RecordSchema + 1, Epoch: lost, Record: []byte(recordInside(managedID(6), heldTestOwner))}
+	newer := format3.Envelope{Schema: unknownSchema, Epoch: lost, Record: []byte(recordInside(managedID(6), heldTestOwner))}
 	newerStored, err := newer.Encode()
 	if err != nil {
 		t.Fatal(err)

@@ -264,6 +264,12 @@ type job struct {
 	NextAttemptAt   int64  `json:"next_attempt_at,omitempty"`
 	ExpiryAttempts  int    `json:"expiry_attempts,omitempty"`
 	ExpiresAt       int64  `json:"expires_at"`
+	// Schema 2 members, kept on every rewrite because they live on the
+	// struct and omitted when zero so every existing record keeps its exact
+	// bytes. Sealed left out reads as false.
+	Sealed   bool  `json:"sealed,omitempty"`
+	EndBound int64 `json:"end_bound,omitempty"`
+	EndedAt  int64 `json:"ended_at,omitempty"`
 }
 
 type jobMetadata = job

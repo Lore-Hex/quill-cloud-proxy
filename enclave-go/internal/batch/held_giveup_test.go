@@ -180,7 +180,7 @@ func TestAnActiveJobIsMarkedAfterASecondJudgement(t *testing.T) {
 	other := readRecordFacts(storedRecord(t, heldTestEpoch, recordInside(heldOtherID, heldTestOwner)))
 	noOwner := readRecordFacts(storedRecord(t, heldTestEpoch, recordInside(heldTestID, "nobody")))
 	newer := facts
-	newer.schema = format3.RecordSchema + 1
+	newer.schema = unknownSchema
 	for label, tc := range map[string]struct {
 		id    string
 		facts heldRecordFacts

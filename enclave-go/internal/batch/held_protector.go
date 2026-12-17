@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 )
 
 const (
@@ -99,8 +100,19 @@ type heldManifestName struct {
 	hash    [format3.HashSize]byte
 }
 
-type heldManifestEntry struct {
+// heldOpenedManifest is a manifest opened under a known schema: its schema,
+// the fields shared with step 2's manifest, and for schema 2 the manifest's
+// sealed flag, hard end and seal.
+type heldOpenedManifest struct {
+	schema   int64
 	manifest format3.Manifest
+	sealed   bool
+	endBound int64
+	seal     *sealedfmt.ManifestSeal
+}
+
+type heldManifestEntry struct {
+	opened   heldOpenedManifest
 	lastUsed uint64
 }
 
@@ -134,6 +146,7 @@ func (p *heldProtector) sealManifest(manifest format3.Manifest, name string) ([]
 	}
 	job := &heldJob{
 		batchID:      manifest.BatchID,
+		schema:       format3.RecordSchema,
 		epoch:        manifest.Epoch,
 		manifest:     manifest,
 		manifestHash: format3.ManifestHash(plaintext),
@@ -214,13 +227,9 @@ func (p *heldProtector) decrypt(epoch format3.EpochID, dek []byte, artifact form
 	return format3.DecryptContent(dek, artifact.Nonce, batchID, name, artifact.Ciphertext)
 }
 
-// manifestFor returns the manifest of the job that a format 3 record names:
-// the batch id that was asked for, the envelope's epoch and the envelope's
-// manifest hash. This is check 2. A kept manifest is used only if it was
-// kept under all three. Otherwise fetch reads the stored manifest (its error
-// is returned as it is: a storage error is not a failed check), and the
-// manifest counts only if it opens under the epoch, its plaintext has that
-// hash, and it names that batch id and that epoch, as its own artifact does.
+// manifestFor returns the schema 1 manifest of the job that a format 3
+// record or shadow side field names. It is a thin wrapper around
+// manifestForSchema for schema 1.
 func (p *heldProtector) manifestFor(
 	ctx context.Context,
 	batchID, name string,
@@ -228,32 +237,60 @@ func (p *heldProtector) manifestFor(
 	hash [format3.HashSize]byte,
 	fetch func(context.Context) ([]byte, error),
 ) (format3.Manifest, error) {
-	if err := p.usable(epoch); err != nil {
-		return format3.Manifest{}, err
-	}
-	kept, ok, err := p.keptManifest(heldManifestName{batchID: batchID, epoch: epoch, hash: hash})
+	opened, err := p.manifestForSchema(ctx, batchID, name, format3.RecordSchema, epoch, hash, fetch)
 	if err != nil {
 		return format3.Manifest{}, err
 	}
+	return opened.manifest, nil
+}
+
+// manifestForSchema returns the manifest of the job that a format 3 record
+// names, opened as the given schema: the batch id that was asked for, the
+// envelope's schema, epoch and manifest hash. This is check 2. A kept
+// manifest is used only if it was kept under the batch id, epoch and hash
+// and opened as the same schema; a kept manifest of another schema fails
+// check 2 without reading the store again. Otherwise fetch reads the stored
+// manifest (its error is returned as it is: a storage error is not a failed
+// check), and the manifest counts only if it opens under the epoch, its
+// plaintext has that hash, it parses as that schema's manifest version, and
+// it names that batch id and that epoch, as its own artifact does.
+func (p *heldProtector) manifestForSchema(
+	ctx context.Context,
+	batchID, name string,
+	schema int64,
+	epoch format3.EpochID,
+	hash [format3.HashSize]byte,
+	fetch func(context.Context) ([]byte, error),
+) (heldOpenedManifest, error) {
+	if err := p.usable(epoch); err != nil {
+		return heldOpenedManifest{}, err
+	}
+	failed := &heldCheckError{check: 2}
+	kept, ok, err := p.keptManifestFor(heldManifestName{batchID: batchID, epoch: epoch, hash: hash})
+	if err != nil {
+		return heldOpenedManifest{}, err
+	}
 	if ok {
+		if kept.schema != schema {
+			return heldOpenedManifest{}, failed
+		}
 		return kept, nil
 	}
 	stored, err := fetch(ctx)
 	if err != nil {
-		return format3.Manifest{}, err
+		return heldOpenedManifest{}, err
 	}
 	// The store was waited for.
 	if err := p.usable(epoch); err != nil {
-		return format3.Manifest{}, err
+		return heldOpenedManifest{}, err
 	}
-	failed := &heldCheckError{check: 2}
 	artifact, err := format3.ParseArtifact(stored)
 	if err != nil || artifact.Epoch != epoch {
-		return format3.Manifest{}, failed
+		return heldOpenedManifest{}, failed
 	}
 	aad, err := format3.ManifestKeyAAD(batchID)
 	if err != nil {
-		return format3.Manifest{}, failed
+		return heldOpenedManifest{}, failed
 	}
 	dek, err := p.keys.UnwrapDEK(epoch, artifact.WrappedDEK[:], aad)
 	if err != nil {
@@ -261,27 +298,55 @@ func (p *heldProtector) manifestFor(
 		// might not use the epoch at that moment. Anything else: the wrapped
 		// bytes are not this manifest's key.
 		if errors.Is(err, errHeldKeyUnavailable) {
-			return format3.Manifest{}, errHeldKeyUnavailable
+			return heldOpenedManifest{}, errHeldKeyUnavailable
 		}
-		return format3.Manifest{}, failed
+		return heldOpenedManifest{}, failed
 	}
 	defer clear(dek)
 	if len(dek) != format3.DEKSize {
-		return format3.Manifest{}, errHeldKeyOperation
+		return heldOpenedManifest{}, errHeldKeyOperation
 	}
 	plaintext, err := p.decrypt(epoch, dek, artifact, batchID, name)
 	if errors.Is(err, errHeldKeyUnavailable) {
-		return format3.Manifest{}, errHeldKeyUnavailable
+		return heldOpenedManifest{}, errHeldKeyUnavailable
 	}
 	if err != nil || format3.ManifestHash(plaintext) != hash {
-		return format3.Manifest{}, failed
+		return heldOpenedManifest{}, failed
 	}
-	manifest, err := format3.ParseManifest(plaintext)
-	if err != nil || manifest.BatchID != batchID || manifest.Epoch != epoch {
-		return format3.Manifest{}, failed
+	var opened heldOpenedManifest
+	switch schema {
+	case format3.RecordSchema:
+		manifest, err := format3.ParseManifest(plaintext)
+		if err != nil || manifest.BatchID != batchID || manifest.Epoch != epoch {
+			return heldOpenedManifest{}, failed
+		}
+		opened = heldOpenedManifest{schema: schema, manifest: manifest}
+	case sealedfmt.RecordSchema:
+		manifest, err := sealedfmt.ParseManifest(plaintext)
+		if err != nil || manifest.BatchID != batchID || manifest.Epoch != epoch {
+			return heldOpenedManifest{}, failed
+		}
+		opened = heldOpenedManifest{
+			schema:   schema,
+			manifest: manifest.Common(),
+			sealed:   manifest.Sealed,
+			endBound: manifest.EndBound,
+			seal:     copyManifestSeal(manifest.Seal),
+		}
+	default:
+		return heldOpenedManifest{}, failed
 	}
-	p.keepManifest(&heldJob{batchID: batchID, epoch: epoch, manifest: manifest, manifestHash: hash})
-	return manifest, nil
+	p.keepManifest(&heldJob{
+		batchID:      batchID,
+		schema:       opened.schema,
+		epoch:        epoch,
+		manifest:     opened.manifest,
+		manifestHash: hash,
+		sealed:       opened.sealed,
+		endBound:     opened.endBound,
+		seal:         opened.seal,
+	})
+	return opened, nil
 }
 
 // openJob opens a job from its stored record, read under name, for the batch
@@ -310,12 +375,12 @@ func (p *heldProtector) openJob(
 	if !ok {
 		return nil, nil, errNotFormat3
 	}
-	if envelope.Schema != format3.RecordSchema {
+	if !knownSchema(envelope.Schema) {
 		return nil, nil, errFormatNewer
 	}
-	// manifestFor asks first whether the instance may use the epoch now,
-	// before it looks in memory or reads anything.
-	manifest, err := p.manifestFor(ctx, batchID, manifestName, envelope.Epoch, envelope.Manifest, fetchManifest)
+	// manifestForSchema asks first whether the instance may use the epoch
+	// now, before it looks in memory or reads anything.
+	opened, err := p.manifestForSchema(ctx, batchID, manifestName, envelope.Schema, envelope.Epoch, envelope.Manifest, fetchManifest)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -324,10 +389,14 @@ func (p *heldProtector) openJob(
 	}
 	job := &heldJob{
 		batchID:      batchID,
+		schema:       opened.schema,
 		epoch:        envelope.Epoch,
-		manifest:     manifest,
+		manifest:     opened.manifest,
 		manifestHash: envelope.Manifest,
-		owner:        manifest.Owner,
+		sealed:       opened.sealed,
+		endBound:     opened.endBound,
+		seal:         opened.seal,
+		owner:        opened.manifest.Owner,
 	}
 	return job, envelope.Record, nil
 }
@@ -357,14 +426,19 @@ func (p *heldProtector) checkRecordMAC(name string, envelope format3.Envelope) e
 }
 
 // sealRecord wraps a job's record JSON in an envelope for the object stored
-// under name, with the MAC for exactly that name. A record moved to another
-// name needs a new envelope.
+// under name, with the job's schema and the MAC for exactly that name. A
+// record moved to another name needs a new envelope. A context whose schema
+// is not known is refused so no code path writes a schema of its own choice
+// or a zero.
 func (p *heldProtector) sealRecord(job *heldJob, name string, record []byte) ([]byte, error) {
 	if err := p.usable(job.epoch); err != nil {
 		return nil, err
 	}
+	if !knownSchema(job.schema) {
+		return nil, errHeldKeyOperation
+	}
 	envelope := format3.Envelope{
-		Schema:   format3.RecordSchema,
+		Schema:   job.schema,
 		Epoch:    job.epoch,
 		Manifest: job.manifestHash,
 		Record:   record,
@@ -578,15 +652,28 @@ func (p *heldProtector) dropLocked(name heldDEKName) {
 }
 
 // keepManifest remembers an opened manifest under its batch id, its epoch
-// and its hash.
+// and its hash, together with the schema it was opened as.
 func (p *heldProtector) keepManifest(job *heldJob) {
 	name := heldManifestName{batchID: job.batchID, epoch: job.epoch, hash: job.manifestHash}
+	// A context that names no schema was not opened from a record: shadow
+	// builds one for the manifest it has just made, which is step 2's.
+	schema := job.schema
+	if schema == 0 {
+		schema = format3.RecordSchema
+	}
+	opened := copyOpenedManifest(heldOpenedManifest{
+		schema:   schema,
+		manifest: job.manifest,
+		sealed:   job.sealed,
+		endBound: job.endBound,
+		seal:     job.seal,
+	})
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.manifests == nil {
 		p.manifests = make(map[heldManifestName]*heldManifestEntry)
 	}
-	entry := &heldManifestEntry{manifest: copyManifest(job.manifest)}
+	entry := &heldManifestEntry{opened: opened}
 	p.touchLocked(&entry.lastUsed)
 	p.manifests[name] = entry
 	for len(p.manifests) > heldManifestCacheEntries {
@@ -608,22 +695,50 @@ func (p *heldProtector) keepManifest(job *heldJob) {
 	}
 }
 
-// keptManifest finds a remembered manifest. It asks with the lock held,
-// before it looks: however long the call waited for the lock, nothing is
-// taken from memory, and nothing is read from the store afterwards, on an
-// answer from before the wait.
+// keptManifest finds a remembered manifest's common fields.
 func (p *heldProtector) keptManifest(name heldManifestName) (format3.Manifest, bool, error) {
+	opened, ok, err := p.keptManifestFor(name)
+	if err != nil || !ok {
+		return format3.Manifest{}, false, err
+	}
+	return opened.manifest, true, nil
+}
+
+// keptManifestFor finds a remembered manifest with its schema and schema 2
+// fields. It asks with the lock held, before it looks: however long the call
+// waited for the lock, nothing is taken from memory, and nothing is read
+// from the store afterwards, on an answer from before the wait.
+func (p *heldProtector) keptManifestFor(name heldManifestName) (heldOpenedManifest, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.usable(name.epoch); err != nil {
-		return format3.Manifest{}, false, err
+		return heldOpenedManifest{}, false, err
 	}
 	entry := p.manifests[name]
 	if entry == nil {
-		return format3.Manifest{}, false, nil
+		return heldOpenedManifest{}, false, nil
 	}
 	p.touchLocked(&entry.lastUsed)
-	return copyManifest(entry.manifest), true, nil
+	return copyOpenedManifest(entry.opened), true, nil
+}
+
+// copyOpenedManifest returns an opened manifest that shares nothing with the
+// one given.
+func copyOpenedManifest(opened heldOpenedManifest) heldOpenedManifest {
+	opened.manifest = copyManifest(opened.manifest)
+	opened.seal = copyManifestSeal(opened.seal)
+	return opened
+}
+
+// copyManifestSeal returns a manifest seal that shares nothing with the one
+// given, including the result key's bytes.
+func copyManifestSeal(seal *sealedfmt.ManifestSeal) *sealedfmt.ManifestSeal {
+	if seal == nil {
+		return nil
+	}
+	copied := *seal
+	copied.ResultKey = bytes.Clone(copied.ResultKey)
+	return &copied
 }
 
 // copyManifest returns a manifest that shares nothing with the one given.
