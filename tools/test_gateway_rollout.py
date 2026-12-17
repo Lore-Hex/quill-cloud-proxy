@@ -334,7 +334,8 @@ class RecordOnlyTests(unittest.TestCase):
 
     def test_ci_asks_about_pull_requests_alone_and_fails_without_an_answer(self) -> None:
         step = next(s for s in self.ci()["scope"]["steps"] if s.get("id") == "scope")
-        output = self.repo / "output"
+        # Where git does not see it: in the tree it would join the next change.
+        output = self.repo / ".git/output"
 
         def ask(event: str) -> tuple[int, str]:
             output.write_text("")
@@ -374,6 +375,10 @@ class RecordOnlyTests(unittest.TestCase):
             self.assertEqual((name, job["needs"], job["if"]), (
                 name, "scope", "${{ !cancelled() && needs.scope.outputs.record_only != 'true' }}"))
         ask = scope["steps"][1]
+        # The bash that stops at a failure, at the root although a job may
+        # default to another folder: as the test above runs it.
+        self.assertEqual({key: value for key, value in ask.items() if key not in ("name", "run")},
+                         {"id": "scope", "shell": "bash", "working-directory": "."})
         for name, job in self.ci().items():
             # Each job tests what the question is asked about: the merge with
             # main, never the branch's own last commit.
@@ -442,18 +447,39 @@ class RecordOnlyTests(unittest.TestCase):
                 'go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags "$CLOUD_TAG" ./...'])
 
     def test_ci_runs_every_test_file_of_the_tools(self) -> None:
-        # Each whole: a command that names a part of a file does not count.
-        runs = "\n".join(s.get("run", "") for job in self.ci().values() for s in job["steps"])
-        runs += "\n" + (ROOT / "tools/tests/test-stage-d-gates.sh").read_text()
-        seen: set[Path] = set()
-        for line in runs.replace("\\\n", " ").splitlines():
-            line = re.sub(r" \|\| failed=1$| > \S+ 2>&1 &$", "", line.strip())
-            if match := re.fullmatch(r"python3 (tools/\S+\.py)", line):
-                seen.add(ROOT / match[1])
-            elif match := re.fullmatch(r"python3 -m unittest discover -s (\S+) -p '?([^\s']+)'?", line):
-                seen.update((ROOT / match[1]).glob(match[2]))
-            elif match := re.fullmatch(r"\S+ -m unittest((?: +tools\.\w+)+)", line):
-                seen.update(ROOT / (name.replace(".", "/") + ".py") for name in match[1].split())
+        stage_d = [line for line in (ROOT / "tools/tests/test-stage-d-gates.sh").read_text().splitlines()
+                   if "test_" in line]
+        # These read the record, so this script is where they stay: it runs for
+        # every pull request.
+        self.assertEqual(stage_d, [
+            "python3 tools/test_stage_d_policy.py", "python3 tools/test_stage_d_publication.py",
+            "python3 tools/test_stage_d_stream.py", "python3 tools/test_wait_stage_d_policy.py",
+            "python3 tools/tests/test_stage_d_terminate_regions.py"])
+        seen = {path for line in stage_d for path in files_run(line)}
+        others: dict[str, list[str]] = {}
+        for job in self.ci().values():
+            for step in job["steps"]:
+                commands = [line.strip() for line in step.get("run", "").replace("\\\n", " ").splitlines()]
+                commands = [line for line in commands if line and not line.startswith("#")]
+                if files := {path for line in commands for path in files_run(line)}:
+                    seen |= files
+                    self.assertIn(step.get("if", WHOLE), (WHOLE,), step)
+                    self.assertEqual(step.get("shell", "bash"), "bash", step)
+                    self.assertNotIn("continue-on-error", step)
+                    others[step["name"]] = [line for line in commands if not files_run(line)]
+        # Nothing around the files skips them or ends the step before them. One
+        # step runs three files at once and answers for all of them at its end,
+        # and another installs what its files need.
+        self.assertEqual(others.pop("Test rollout hold, secondary wave and Azure ACI contracts")[-1], 'exit "$failed"')
+        del others["Verify the offline collector signature policy"]
+        self.assertEqual({name: lines for name, lines in others.items() if lines}, {
+            "Check for an identical successful protected-main build": ["python3 tools/ci_static_maple.py prepare"],
+            "Check the published record": [
+                "python3 tools/test_custody_list_step.py StageTests."
+                "test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file"],
+            "Test deploy gate helpers": ["bash tools/tests/test-gcp-mig-autoscaler.sh",
+                                         "bash tools/tests/test-enclave-rollout-drains.sh"],
+        })
         missing = {str(path.relative_to(ROOT / "tools")) for path in (ROOT / "tools").rglob("test_*.py")} - {
             str(path.relative_to(ROOT / "tools")) for path in seen if path.is_relative_to(ROOT / "tools")}
         self.assertEqual(missing, {
@@ -466,6 +492,20 @@ class RecordOnlyTests(unittest.TestCase):
             "test_stage_provider_standby.py", "test_trusted_api_dns.py", "test_verify_attestation_maa.py",
             "test_wait_trust_page_set.py",
         })
+
+
+def files_run(command: str) -> set[Path]:
+    """The test files a line of a workflow runs whole: one that names a part
+    of a file, or only looks like a command (a comment, an echo), runs none."""
+    command = re.sub(r" \|\| failed=1$| > \S+ 2>&1 &$", "", command.strip())
+    python = r'(?:python3|"\$RUNNER_TEMP/collector-review/bin/python")'
+    if match := re.fullmatch(r"python3 (tools/\S+\.py)", command):
+        return {ROOT / match[1]}
+    if match := re.fullmatch(r"python3 -m unittest discover -s (\S+) -p '?([^\s']+)'?", command):
+        return set((ROOT / match[1]).glob(match[2]))
+    if match := re.fullmatch(python + r" -m unittest((?: +tools\.\w+)+)", command):
+        return {ROOT / (name.replace(".", "/") + ".py") for name in match[1].split()}
+    return set()
 
 
 def steps_of(job: dict) -> list[str]:

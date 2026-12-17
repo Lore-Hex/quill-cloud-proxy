@@ -32,6 +32,13 @@ class IAMScopeTests(unittest.TestCase):
             for target in ("FuzzBundleParser", "FuzzCMSParser")
         ])
 
+    def test_the_suite_that_lists_every_test_file_runs_whole_in_required_ci(self):
+        # It notices any other suite that leaves the workflow, never itself.
+        jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+        step = next(item for item in jobs["trust-page-validation"]["steps"]
+                    if item.get("name") == "Test deploy gate helpers")
+        self.assertIn("python3 -m unittest tools.test_gateway_rollout", step["run"].splitlines())
+
     def test_mock_policy_checks_are_enforced_by_required_ci(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
         required = jobs["trust-page-validation"]
