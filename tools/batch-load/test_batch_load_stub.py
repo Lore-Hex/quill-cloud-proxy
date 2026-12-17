@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,7 +45,7 @@ class StubCase(unittest.TestCase):
         document.update(changes)
         return json.dumps(document).encode()
 
-    def post(self, body: bytes, headers=None, credential=None, path=PROVIDER_PATH, timeout=10):
+    def post(self, body: bytes, headers=None, credential=None, path=PROVIDER_PATH, timeout=fakes.GUARD):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             sent = {"Authorization": "Bearer " + (credential or self.harness.provider_key),
@@ -59,7 +58,7 @@ class StubCase(unittest.TestCase):
             connection.close()
 
     def admin(self, method, path, document=None, credential=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.admin_port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.admin_port, timeout=fakes.GUARD)
         try:
             body = None if document is None else json.dumps(document).encode()
             connection.request(method, path, body, {"Authorization": "Bearer " + (credential or
@@ -78,13 +77,11 @@ class StubCase(unittest.TestCase):
     def records(self, kind):
         return [record for record in self.harness.ledger() if record["k"] == kind]
 
-    def wait_for(self, predicate, seconds=5.0):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if predicate():
-                return
-            time.sleep(0.01)
-        self.fail("condition not met in time")
+    def wait_for(self, predicate, seconds=fakes.GUARD):
+        fakes.wait_for(predicate, seconds, interval=0.01)
+
+    def join(self, thread: threading.Thread, seconds=fakes.GUARD):
+        fakes.join(thread, seconds)
 
 
 class AnswerTests(StubCase):
@@ -178,7 +175,7 @@ class RefusalTests(StubCase):
     def test_a_wrong_or_missing_credential_is_refused_before_the_body_is_read(self):
         self.assertEqual(self.post(self.body(), credential="wrong")[0], 401)
         self.assertEqual(self.post(self.body(), credential=self.harness.admin_key)[0], 401)
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=fakes.GUARD)
         connection.request("POST", PROVIDER_PATH, self.body())
         self.assertEqual(connection.getresponse().status, 401)
         connection.close()
@@ -200,7 +197,7 @@ class RefusalTests(StubCase):
     def test_other_routes_and_methods_are_refused(self):
         self.assertEqual(self.post(self.body(), path="/v1/completions")[0], 404)
         self.assertEqual(self.post(self.body(), path=PROVIDER_PATH + "?x=1")[0], 404)
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=fakes.GUARD)
         connection.request("GET", PROVIDER_PATH)
         self.assertEqual(connection.getresponse().status, 404)
         connection.close()
@@ -270,7 +267,8 @@ class ScheduleTests(StubCase):
 
 class BarrierTests(StubCase):
     def arm(self, **changes):
-        document = {"name": "hold-s1", "job": "s1", "pass_first_items": 1, "max_hold_seconds": 600, "max_held": 4}
+        document = {"name": "hold-s1", "job": "s1", "pass_first_items": 1,
+                    "max_hold_seconds": fakes.MAX_BARRIER_SECONDS, "max_held": 4}
         document.update(changes)
         return self.admin("POST", "/admin/barrier", document)
 
@@ -282,7 +280,7 @@ class BarrierTests(StubCase):
 
         def run():
             try:
-                result["status"] = self.post(self.body(item=item), timeout=30)[0]
+                result["status"] = self.post(self.body(item=item), timeout=fakes.GUARD)[0]
             except (OSError, http.client.HTTPException) as error:
                 result["error"] = error
         thread = threading.Thread(target=run, daemon=True)
@@ -299,15 +297,18 @@ class BarrierTests(StubCase):
                                                                                          "hold-s1"))
         self.assertEqual(self.post(self.body(item=0))[0], 200)  # a passed item's retry passes
         self.assertEqual(self.admin("POST", "/admin/release", {"name": "hold-s1"})[0], 200)
-        thread.join(10)
+        self.join(thread)
         self.assertEqual(result, {"status": 200})
         self.assertEqual([(r["why"]) for r in self.records("unhold")], ["released"])
         self.assertEqual([r["why"] for r in self.records("barrier_end")], ["released"])
 
     def test_a_barrier_ends_at_its_bound(self):
-        self.assertEqual(self.arm(pass_first_items=0, max_hold_seconds=30)[0], 200)  # half a real second
+        self.assertEqual(self.arm(pass_first_items=0)[0], 200)
+        deadline = self.status()["barriers"][0]["deadline"]
         thread, result = self.background(0)
-        thread.join(10)
+        self.wait_for(lambda: len(self.status()["held"]) == 1)
+        self.harness.clock.pass_when(lambda: True, deadline)
+        self.join(thread)
         self.assertEqual(result, {"status": 503})
         self.assertEqual([r["why"] for r in self.records("unhold")], ["barrier_timeout"])
         self.assertEqual([r["why"] for r in self.records("barrier_end")], ["timeout"])
@@ -315,7 +316,7 @@ class BarrierTests(StubCase):
 
     def test_a_held_request_whose_client_leaves_is_recorded_as_cancelled(self):
         self.assertEqual(self.arm(pass_first_items=0)[0], 200)
-        client = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        client = socket.create_connection(("127.0.0.1", self.port), timeout=fakes.GUARD)
         raw = self.body()
         client.sendall(b"POST " + PROVIDER_PATH.encode() + b" HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
                        + self.harness.provider_key.encode() + b"\r\nContent-Length: " + str(len(raw)).encode()
@@ -328,7 +329,7 @@ class BarrierTests(StubCase):
         self.assertEqual([r["why"] for r in self.records("unhold")], ["cancelled"])
 
     def test_barriers_are_bounded_by_the_manifest(self):
-        self.assertEqual(self.arm(max_hold_seconds=601)[0], 400)
+        self.assertEqual(self.arm(max_hold_seconds=fakes.MAX_BARRIER_SECONDS + 1)[0], 400)
         self.assertEqual(self.arm(max_held=9)[0], 400)
         self.assertEqual(self.arm(job="x1")[0], 400)
         self.assertEqual(self.arm(max_held=1, pass_first_items=0)[0], 200)
@@ -337,7 +338,7 @@ class BarrierTests(StubCase):
         self.wait_for(lambda: len(self.status()["held"]) == 1)
         self.assertEqual(self.post(self.body(item=1))[0], 503)  # beyond max_held
         self.admin("POST", "/admin/release", {"name": "hold-s1"})
-        thread.join(10)
+        self.join(thread)
 
 
 class CapTests(StubCase):
@@ -355,13 +356,13 @@ class CapTests(StubCase):
 
     def test_expiry_ends_held_work_and_refuses_new_work(self):
         self.admin("POST", "/admin/barrier", {"name": "b", "job": "s2", "pass_first_items": 0,
-                                              "max_hold_seconds": 600, "max_held": 2})
+                                              "max_hold_seconds": fakes.MAX_BARRIER_SECONDS, "max_held": 2})
         result = {}
-        thread = threading.Thread(target=lambda: result.update(status=self.post(self.body(job="s2"))[0]))
+        thread = threading.Thread(target=lambda: result.update(status=self.post(self.body(job="s2"))[0]), daemon=True)
         thread.start()
         self.wait_for(lambda: len(json.loads(self.admin("GET", "/admin/status")[1])["held"]) == 1)
         self.assertEqual(self.admin("POST", "/admin/expire", {"reason": "work_deadline"})[0], 200)
-        thread.join(10)
+        self.join(thread)
         self.assertEqual(result["status"], 503)
         self.assertEqual(self.post(self.body())[0], 503)
         self.assertEqual(self.records("refuse")[-1]["reason"], "stub_expired")
@@ -369,21 +370,16 @@ class CapTests(StubCase):
 
 
 class ExpiryTests(StubCase):
-    @staticmethod
-    def change(document):
-        now = time.time()  # the stub's own expiry, about two real seconds away
-        document["run"].update(start_not_before=fakes.utc(now - 60), start_not_after=fakes.utc(now + 1),
-                               submit_deadline=fakes.utc(now + 121), work_deadline=fakes.utc(now + 122))
-        document["stub"]["expires_at"] = fakes.utc(now + 123)
-
     def test_the_stub_expires_on_its_own_at_its_deadline(self):
         self.assertEqual(self.post(self.body())[0], 200)
         self.admin("POST", "/admin/barrier", {"name": "b", "job": "s2", "pass_first_items": 0,
-                                              "max_hold_seconds": 600, "max_held": 2})
+                                              "max_hold_seconds": fakes.MAX_BARRIER_SECONDS, "max_held": 2})
         result = {}
-        thread = threading.Thread(target=lambda: result.update(status=self.post(self.body(job="s2"))[0]))
+        thread = threading.Thread(target=lambda: result.update(status=self.post(self.body(job="s2"))[0]), daemon=True)
         thread.start()
-        thread.join(15)
+        self.wait_for(lambda: len(json.loads(self.admin("GET", "/admin/status")[1])["held"]) == 1)
+        self.harness.clock.pass_when(lambda: True, self.harness.stub.deadline)
+        self.join(thread)
         self.assertEqual(result["status"], 503)
         self.assertEqual(json.loads(self.admin("GET", "/admin/status")[1])["expired"], "expires_at")
         self.assertEqual(self.post(self.body(item=1))[0], 503)
@@ -403,7 +399,7 @@ class AdminTests(StubCase):
     def test_the_ledger_is_read_in_whole_lines(self):
         for item in range(3):
             self.post(self.body(item=item))
-        connection = http.client.HTTPConnection("127.0.0.1", self.admin_port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.admin_port, timeout=fakes.GUARD)
         connection.request("GET", "/admin/ledger?offset=0&limit=65536",
                            headers={"Authorization": "Bearer " + self.harness.admin_key})
         response = connection.getresponse()
@@ -449,9 +445,9 @@ class LifecycleTests(StubCase):
 
     def test_an_armed_barrier_survives_a_restart_with_its_deadline_and_passed_items(self):
         self.admin("POST", "/admin/barrier", {"name": "hold-s1", "job": "s1", "pass_first_items": 2,
-                                              "max_hold_seconds": 600, "max_held": 4})
+                                              "max_hold_seconds": fakes.MAX_BARRIER_SECONDS, "max_held": 4})
         self.admin("POST", "/admin/barrier", {"name": "done", "job": "s2", "pass_first_items": 0,
-                                              "max_hold_seconds": 600, "max_held": 4})
+                                              "max_hold_seconds": fakes.MAX_BARRIER_SECONDS, "max_held": 4})
         self.admin("POST", "/admin/release", {"name": "done"})
         deadline = self.status()["barriers"][0]["deadline"]
         self.assertEqual(self.post(self.body(item=0))[0], 200)
@@ -463,25 +459,25 @@ class LifecycleTests(StubCase):
         self.assertEqual(self.post(self.body(item=0))[0], 200)  # passed before the restart: passes again
         self.assertEqual(self.post(self.body(item=1))[0], 200)  # the second of two let through
         result = {}
-        thread = threading.Thread(target=lambda: result.update(status=self.post(self.body(item=2))[0]))
+        thread = threading.Thread(target=lambda: result.update(status=self.post(self.body(item=2))[0]), daemon=True)
         thread.start()
         self.wait_for(lambda: len(self.status()["held"]) == 1)
         self.assertEqual(self.records("start")[-1]["armed_barriers"], ["hold-s1"])
         self.admin("POST", "/admin/release", {"name": "hold-s1"})
-        thread.join(10)
+        self.join(thread)
         self.assertEqual(result["status"], 200)
 
     def test_an_item_held_when_the_stub_stopped_is_not_restored_as_let_through(self):
         self.admin("POST", "/admin/barrier", {"name": "hold-s1", "job": "s1", "pass_first_items": 1,
-                                              "max_hold_seconds": 600, "max_held": 4})
+                                              "max_hold_seconds": fakes.MAX_BARRIER_SECONDS, "max_held": 4})
         self.assertEqual(self.post(self.body(item=0))[0], 200)
-        thread = threading.Thread(target=lambda: self.post(self.body(item=1)))
+        thread = threading.Thread(target=lambda: self.post(self.body(item=1)), daemon=True)
         thread.start()
         self.wait_for(lambda: any(r["k"] == "hold" for r in self.harness.ledger()))
         path = self.harness.document["stub"]["ledger_file"]
         crashed = read_bytes(path)  # a stub that stopped here: the hold recorded, its end not
         self.harness.stop_stub()
-        thread.join(10)
+        self.join(thread)
         with open(path, "wb") as target:
             target.write(crashed)
         self.harness.start_stub()
@@ -489,11 +485,11 @@ class LifecycleTests(StubCase):
         (barrier,) = self.status()["barriers"]
         self.assertEqual((barrier["state"], barrier["passed"]), ("armed", 1))
         result = {}
-        held = threading.Thread(target=lambda: result.update(status=self.post(self.body(item=1))[0]))
+        held = threading.Thread(target=lambda: result.update(status=self.post(self.body(item=1))[0]), daemon=True)
         held.start()
         self.wait_for(lambda: len(self.status()["held"]) == 1)  # held again, not let through
         self.admin("POST", "/admin/release", {"name": "hold-s1"})
-        held.join(10)
+        self.join(held)
         self.assertEqual(result["status"], 200)
 
     def test_the_request_count_and_refused_bodies_survive_a_restart(self):
@@ -554,7 +550,8 @@ class TLSTests(unittest.TestCase):
         self.cert, key = os.path.join(self.directory, "cert.pem"), os.path.join(self.directory, "key.pem")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                         "-nodes", "-keyout", key, "-out", self.cert, "-days", "2", "-subj", "/CN=localhost",
-                        "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True, timeout=60)
+                        "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True,
+                       timeout=fakes.GUARD)
         os.chmod(key, 0o600)
         self.key = key
 
@@ -566,7 +563,7 @@ class TLSTests(unittest.TestCase):
 
     def test_requests_over_tls_are_answered_and_their_peer_recorded(self):
         context = ssl.create_default_context(cafile=self.cert)
-        connection = http.client.HTTPSConnection("localhost", self.port, context=context, timeout=10)
+        connection = http.client.HTTPSConnection("localhost", self.port, context=context, timeout=fakes.GUARD)
         text = fixtures.item_text("rehearsal-unit", "plateau", "pool", "s2", 0, 96)
         connection.request("POST", PROVIDER_PATH, json.dumps({
             "model": "stand-in-wire-1", "messages": [{"role": "user", "content": text}], "max_tokens": 8}),
@@ -577,18 +574,14 @@ class TLSTests(unittest.TestCase):
         self.assertEqual(arrive[0]["client"], "127.0.0.1")
 
     def test_a_handshake_that_fails_is_recorded(self):
-        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=fakes.GUARD) as raw:
             raw.sendall(b"POST / HTTP/1.1\r\n\r\n")
             try:
                 raw.recv(100)
             except OSError:
                 pass  # the stub may reset a connection that never shook hands
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            refusals = [r for r in self.harness.ledger() if r["k"] == "refuse"]
-            if refusals:
-                break
-            time.sleep(0.02)
+        fakes.wait_for(lambda: any(r["k"] == "refuse" for r in self.harness.ledger()), interval=0.02)
+        refusals = [r for r in self.harness.ledger() if r["k"] == "refuse"]
         self.assertEqual(refusals[0]["reason"], "tls_handshake")
 
     def test_a_private_key_file_others_can_read_is_refused(self):
@@ -601,12 +594,12 @@ class TLSTests(unittest.TestCase):
         self.harness.start_stub()  # the ledger was released: the stub starts again
 
     def test_the_direct_path_keeps_the_tls_name(self):
-        good = Endpoint(f"https://localhost:{self.port}", self.cert, 5)
-        with good.call("GET", PROVIDER_PATH, via="127.0.0.1", timeout=5) as response:
+        good = Endpoint(f"https://localhost:{self.port}", self.cert, fakes.GUARD)
+        with good.call("GET", PROVIDER_PATH, via="127.0.0.1", timeout=fakes.GUARD) as response:
             self.assertEqual(response.status, 404)
-        wrong = Endpoint(f"https://another.example.test:{self.port}", self.cert, 5)
+        wrong = Endpoint(f"https://another.example.test:{self.port}", self.cert, fakes.GUARD)
         with self.assertRaises(CallError) as caught:
-            wrong.call("GET", PROVIDER_PATH, via="127.0.0.1", timeout=5)
+            wrong.call("GET", PROVIDER_PATH, via="127.0.0.1", timeout=fakes.GUARD)
         self.assertTrue(caught.exception.certificate)
         self.assertFalse(caught.exception.sent)
 

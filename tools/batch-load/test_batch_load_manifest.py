@@ -171,7 +171,7 @@ class SchemaTests(unittest.TestCase):
         value["limits"]["max_elapsed_seconds"] = 119
         self.refused(value, "shorter than the schedule")
         value = document()
-        value["polling"]["max_inflight_polls"] = 6
+        value["polling"]["max_inflight_polls"] = value["limits"]["max_inflight_calls"]
         self.refused(value, "max_inflight_calls")
 
     def test_create_bodies_must_fit_the_gateway(self):
@@ -245,7 +245,7 @@ class CommandLineTests(unittest.TestCase):
 
     def run_command(self, *arguments):
         return subprocess.run([sys.executable, os.path.join(HERE, "batch_load.py"), *arguments],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=fakes.GUARD)
 
     def test_check_prints_the_hash_and_totals_without_any_network(self):
         with tempfile.TemporaryDirectory() as directory:

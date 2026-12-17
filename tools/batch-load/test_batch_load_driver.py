@@ -1,6 +1,7 @@
 """The paced driver against the stub and a fake gateway on loopback: exact
 accounting after a timeout and after a restart, refusal at its limits,
 missed arrivals at its bounds, forced-case jobs, re-reads and cleanup."""
+import fcntl
 import http.client
 import io
 import json
@@ -27,31 +28,21 @@ from batchload.journal import JournalError, fold  # noqa: E402
 from batchload.stub import PROVIDER_PATH  # noqa: E402
 
 RESTARTED_DRIVER = """
-import sys
+import sys, threading
 sys.path.insert(0, sys.argv[1])
 from batchload.driver import Driver, ScaledClock
 from batchload.manifest import Manifest
-sys.exit(Driver(Manifest.load(sys.argv[2]), ScaledClock(float(sys.argv[3]), float(sys.argv[4]))).submit())
+driver = Driver(Manifest.load(sys.argv[2]), ScaledClock(float(sys.argv[3]), float(sys.argv[4])))
+if len(sys.argv) > 5 and sys.argv[5]:
+    pause_at = sys.argv[5]
+    dispatch = driver._dispatch
+    def gated(job, *args):
+        if job == pause_at:
+            threading.Event().wait()
+        return dispatch(job, *args)
+    driver._dispatch = gated
+sys.exit(driver.submit())
 """
-
-
-class FixedClock:
-    def __init__(self, moment: float):
-        self.moment = moment
-
-    def now(self) -> float:
-        return self.moment
-
-    def sleep(self, seconds: float):
-        self.moment += seconds
-
-
-def short_deadlines(document):
-    """A work deadline about four real seconds away, for runs that wait for
-    it."""
-    now = time.time()
-    document["run"].update(start_not_after=fakes.utc(now + 60), submit_deadline=fakes.utc(now + 180),
-                           work_deadline=fakes.utc(now + 240))
 
 
 class DriverCase(unittest.TestCase):
@@ -59,11 +50,16 @@ class DriverCase(unittest.TestCase):
 
     def setUp(self):
         self.harness = fakes.Harness(change=self.change)
+        self.addCleanup(self._check_gateway_guard)
         self.addCleanup(self.harness.close)
         self.out = io.StringIO()
 
-    def driver(self) -> Driver:
-        return Driver(self.harness.manifest, self.harness.clock, self.out)
+    def _check_gateway_guard(self):
+        if self.harness.gateway is not None:
+            self.assertEqual(self.harness.gateway.timed_out, [], "held create wait hit hang guard")
+
+    def driver(self, clock=None) -> Driver:
+        return self.harness.attach(Driver(self.harness.manifest, clock or self.harness.clock, self.out))
 
     def records(self, kind: str) -> list[dict]:
         return [record for record in self.harness.journal() if record["k"] == kind]
@@ -71,13 +67,30 @@ class DriverCase(unittest.TestCase):
     def by_job(self, kind: str) -> dict:
         return {record["job"]: record for record in self.records(kind)}
 
-    def wait_for(self, predicate, seconds=20.0):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if predicate():
-                return
-            time.sleep(0.02)
-        self.fail("condition not met in time")
+    def wait_for(self, predicate, seconds=fakes.GUARD):
+        fakes.wait_for(predicate, seconds, interval=0.02)
+
+    def join(self, thread: threading.Thread, seconds=fakes.GUARD):
+        fakes.join(thread, seconds)
+
+    def wait_before_serving(self, job: str):
+        """Holds gateway reads of job until it reaches a terminal status, so
+        faults applied only to finished results run on the first read."""
+        gateway = self.harness.gateway
+        original = gateway.serve_batch
+
+        def serve(handler, batch):
+            if batch["job"] == job:
+                self.wait_for(lambda: gateway.job_finished(job))
+            return original(handler, batch)
+        gateway.serve_batch = serve
+
+    def pass_work_deadline_when(self, condition):
+        self.harness.clock.pass_when(condition, self.harness.manifest["run"]["work_deadline"])
+
+    def others_done(self, state, excluded: str) -> bool:
+        return (state.schedule_end and state.count(None) == 0
+                and all(job.terminal for name, job in state.jobs.items() if name != excluded and job.exists))
 
     def in_thread(self, call):
         result = {}
@@ -140,7 +153,8 @@ class CleanRunTests(DriverCase):
         self.assertEqual(report["stub"]["retries"], 0)
         self.assertEqual((report["latency"]["item_answer_ms"]["n"], report["poll_errors"]), (16, {}))
         self.assertNotIn("DELETE", {method for method, _ in self.harness.gateway.requests})
-        self.assertEqual(self.harness.gateway.creates, [f"s{n}" for n in range(1, 9)])
+        self.assertEqual([r["job"] for r in self.records("intent")], [f"s{n}" for n in range(1, 9)])
+        self.assertEqual(sorted(self.harness.gateway.creates), [f"s{n}" for n in range(1, 9)])
 
     def test_an_interrupted_result_stream_is_read_again_never_accepted(self):
         self.harness.gateway.faults["s1"] = "truncate_once"
@@ -179,10 +193,11 @@ class AmbiguousTests(DriverCase):
     def test_a_timed_out_create_is_charged_never_resent_and_reconciled_from_receipts(self):
         self.harness.gateway.plan["s3"] = "hold"  # the job is made; the answer outlasts the timeout
         thread, result = self.in_thread(self.driver().submit)
-        self.wait_for(lambda: "s3" in self.by_job("ambiguous"))
+        self.wait_for(lambda: "s3" in self.by_job("ambiguous") and self.harness.gateway.has_job("s3"))
         self.assertEqual(self.by_job("ambiguous")["s3"]["why"], "TimeoutError")
+        self.assertEqual(self.harness.held_timeouts, [fakes.CREATE_TIMEOUT])
         self.harness.gateway.release.set()
-        thread.join(60)
+        self.join(thread)
         self.assertEqual(result["value"], 0)
         resolved = self.by_job("resolved")["s3"]
         self.assertEqual((resolved["outcome"], resolved["evidence"]), ("created", "control_plane_receipt"))
@@ -211,11 +226,24 @@ class AmbiguousTests(DriverCase):
 
 
 class UnresolvedTests(DriverCase):
-    change = staticmethod(short_deadlines)
-
     def test_an_ambiguous_create_without_evidence_leaves_the_accounting_incomplete(self):
         self.harness.gateway.plan["s1"] = "drop_before"  # sent in full, then the connection ends; no job
-        self.assertEqual(self.driver().submit(), 0)
+        driver = self.driver()
+        resolves = [0]
+        real_resolve = driver.resolve_once
+
+        def counted():
+            answer = real_resolve()
+            resolves[0] += 1
+            return answer
+        driver.resolve_once = counted
+
+        def done():
+            state = fold(self.harness.journal())
+            return (resolves[0] >= 1 and "s1" in state.jobs and state.jobs["s1"].outcome == "ambiguous"
+                    and self.others_done(state, "s1"))
+        self.pass_work_deadline_when(done)
+        self.assertEqual(driver.submit(), 0)
         self.assertEqual(self.by_job("ambiguous")["s1"]["why"], "RemoteDisconnected")
         self.assertNotIn("s1", self.by_job("resolved"))
         report = self.driver().report()
@@ -232,12 +260,14 @@ class RestartTests(DriverCase):
         gateway.hold_after = 3  # the fourth create on is made and then held unanswered
         process = subprocess.Popen(
             [sys.executable, "-c", RESTARTED_DRIVER, HERE, self.harness.manifest_path, str(fakes.FACTOR),
-             repr(self.harness.origin)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+             repr(self.harness.origin), "s6"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            self.wait_for(lambda: len(gateway.creates) >= 5)
+            self.wait_for(lambda: process.poll() is not None
+                          or (len(gateway.jobs) == 5 and len(self.by_job("accepted")) >= 3))
+            self.assertIsNone(process.poll())
         finally:
             process.terminate()  # the default action: no handler runs, like a crash
-            _, errors = process.communicate(timeout=30)
+            _, errors = process.communicate(timeout=fakes.GUARD)
         self.assertNotEqual(process.returncode, 0, errors)
         first = self.harness.journal()
         unsettled = {r["job"] for r in first if r["k"] == "intent"} - {
@@ -263,8 +293,8 @@ class RestartTests(DriverCase):
 
 
 class LimitTests(DriverCase):
-    def journaled(self, *records):
-        driver = self.driver()
+    def journaled(self, *records, clock=None):
+        driver = self.driver(clock)
         driver.open()
         for record in records:
             driver.journal.append(record)
@@ -275,7 +305,9 @@ class LimitTests(DriverCase):
                 "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64, **extra}
 
     def test_each_limit_stops_submission_when_reached(self):
-        now = self.harness.clock.now()
+        now = float(int(self.harness.clock.now()))
+        clock = fakes.FixedClock(now)
+        max_elapsed = self.harness.manifest["limits"]["max_elapsed_seconds"]
         cases = [
             ("max_accepted_items", [self.intent("s1", 64)], 5),
             ("max_accepted_items", [self.intent("s1", 64), {"k": "ambiguous", "job": "s1", "why": "TimeoutError",
@@ -286,7 +318,7 @@ class LimitTests(DriverCase):
             ("max_refused_creates", [self.intent(f"s{n}", 1) for n in range(1, 6)]
              + [{"k": "refused", "job": f"s{n}", "why": "http_400", "http": 400, "code": None,
                  "certificate": False} for n in range(1, 6)], 1),
-            ("max_elapsed_seconds", [{"k": "start", "epoch": now - 3600}], 1),
+            ("max_elapsed_seconds", [{"k": "start", "epoch": now - max_elapsed}], 1),
             ("verifier:content", [self.intent("s1", 2), {"k": "terminal", "job": "s1", "verdict": {
                 "refusal": "content", "status": "completed", "completed": 2, "failed": 0}}], 1),
             ("certificate", [self.intent("s1", 2), {"k": "refused", "job": "s1", "why": "unsent:x", "http": None,
@@ -294,11 +326,16 @@ class LimitTests(DriverCase):
             ("foreign_batch", [{"k": "foreign", "batch_id": "batch_" + "0" * 32}], 1),
         ]
         journal = os.path.join(self.harness.state, "journal.jsonl")
+        driver = self.journaled({"k": "start", "epoch": now - max_elapsed + 1}, clock=clock)
+        try:
+            self.assertIsNone(driver.limit_reason(1))
+        finally:
+            driver.journal.close()
         for reason, records, items in cases:
             with self.subTest(reason=reason):
                 if os.path.exists(journal):
                     os.unlink(journal)
-                driver = self.journaled(*records)
+                driver = self.journaled(*records, clock=clock)
                 try:
                     self.assertEqual(driver.limit_reason(items), reason)
                     with self.assertRaises(Refused):
@@ -380,7 +417,17 @@ class StopTests(DriverCase):
 
     def test_an_ambiguous_create_beyond_the_maximum_stops_submission(self):
         self.harness.gateway.plan["s2"] = "drop_after"
-        self.assertEqual(self.driver().submit(), 3)
+        driver = self.driver()
+        dispatch = driver._dispatch
+
+        def after_s2(job, *args):
+            ok = dispatch(job, *args)
+            if job == "s2" and ok:
+                self.wait_for(lambda: any(r["k"] in ("accepted", "refused", "ambiguous") and r.get("job") == "s2"
+                                          for r in self.harness.journal()))
+            return ok
+        driver._dispatch = after_s2
+        self.assertEqual(driver.submit(), 3)
         (stop,) = self.records("stop")
         self.assertEqual(stop["why"], "max_ambiguous_creates")
         sent = self.harness.gateway.creates
@@ -408,18 +455,19 @@ class BoundTests(DriverCase):
 
     def test_a_bound_records_missed_arrivals_instead_of_queueing_them(self):
         admin = self.driver().admin
-        admin.arm("hold-s1", "s1", 0, 600, 8)
-        admin.arm("hold-s2", "s2", 0, 600, 8)
+        admin.arm("hold-s1", "s1", 0, fakes.MAX_BARRIER_SECONDS, 8)
+        admin.arm("hold-s2", "s2", 0, fakes.MAX_BARRIER_SECONDS, 8)
         thread, result = self.in_thread(self.driver().submit)
         self.wait_for(lambda: any(r["k"] == "schedule_end" for r in self.harness.journal()))
         admin.release("hold-s1")
         admin.release("hold-s2")
-        thread.join(60)
+        self.join(thread)
         self.assertEqual(result["value"], 0)
         missed = self.by_job("missed")
         self.assertEqual(set(missed), {f"s{n}" for n in range(3, 9)})
         self.assertEqual({record["why"] for record in missed.values()}, {"outstanding_jobs"})
-        self.assertEqual(self.harness.gateway.creates, ["s1", "s2"])
+        self.assertEqual([r["job"] for r in self.records("intent")], ["s1", "s2"])
+        self.assertEqual(sorted(self.harness.gateway.creates), ["s1", "s2"])
         report = self.driver().report()
         self.assertEqual(sum(row[kind]["missed"] for row in report["minutes"] for kind in ("managed", "pool")), 12)
         self.assert_exact(report)
@@ -430,10 +478,11 @@ class CaseTests(DriverCase):
         self.assertEqual(self.driver().submit(), 0)
         admin = self.driver().admin
         with self.assertRaises(Refused):
-            self.driver().case("stop", ["managed", "pool"], {"name": "two", "pass_first": 1, "max_hold": 600,
-                                                             "max_held": 8})
+            self.driver().case("stop", ["managed", "pool"], {"name": "two", "pass_first": 1,
+                                                             "max_hold": fakes.MAX_BARRIER_SECONDS, "max_held": 8})
         self.assertEqual(self.driver().case("stop", ["managed"], {"name": "stop-c1", "pass_first": 1,
-                                                                  "max_hold": 600, "max_held": 8}), 0)
+                                                                  "max_hold": fakes.MAX_BARRIER_SECONDS,
+                                                                  "max_held": 8}), 0)
         self.assertEqual([b["job"] for b in admin.status()["barriers"]], ["c1"])
         self.wait_for(lambda: len(admin.status()["held"]) == 1)
         admin.release("stop-c1")
@@ -466,29 +515,34 @@ class CaseLimitTests(DriverCase):
 
 
 class CleanupTests(DriverCase):
-    change = staticmethod(short_deadlines)
-
     def test_cleanup_cancels_unfinished_pool_orders_and_records_what_remains(self):
         admin = self.driver().admin
         # Exercise explicit cleanup before the stub clock reaches its own
         # cutoff. The stub suite separately checks independent expiry.
-        self.harness.stub.clock = FixedClock(self.harness.clock.now())
+        self.harness.stub.clock = fakes.FixedClock(self.harness.clock.now())
         self.harness.stub.ledger.now = self.harness.stub.clock.now
-        admin.arm("hold-s2", "s2", 0, 600, 8)  # s2 (Pool) cannot finish before the work deadline
-        self.assertEqual(self.driver().submit(), 0)
+        admin.arm("hold-s2", "s2", 0, fakes.MAX_BARRIER_SECONDS, 8)  # s2 stays unfinished before the work deadline
         # Keep s2 deterministically in_progress during the first cleanup even
         # after stub expiry so we verify both sides: unfinished on first cleanup,
         # then terminal on a later cleanup without retrying a successful cancel.
         finish_s2 = threading.Event()
+        s2_timed_out: list[int] = []
         original_execute = self.harness.gateway.execute
 
         def gated_execute(batch, index, request):
             result = original_execute(batch, index, request)
-            if batch["job"] == "s2":
-                finish_s2.wait(30)
+            if batch["job"] == "s2" and not finish_s2.wait(fakes.GUARD):
+                s2_timed_out.append(index)
             return result
         self.harness.gateway.execute = gated_execute
         self.addCleanup(finish_s2.set)
+
+        def done():
+            state = fold(self.harness.journal())
+            return ("s2" in state.jobs and state.jobs["s2"].outcome == "accepted"
+                    and self.others_done(state, "s2"))
+        self.pass_work_deadline_when(done)
+        self.assertEqual(self.driver().submit(), 0)
         self.assertEqual(self.driver().cleanup(), 4)
         with open(os.path.join(self.harness.state, "cleanup.json")) as source:
             record = json.load(source)
@@ -511,6 +565,7 @@ class CleanupTests(DriverCase):
         # it and completes without issuing a duplicate successful cancellation.
         finish_s2.set()
         self.wait_for(self.harness.gateway.finished)
+        self.assertEqual(s2_timed_out, [])
         self.assertEqual(self.driver().cleanup(), 0)
         with open(os.path.join(self.harness.state, "cleanup.json")) as source:
             after = json.load(source)
@@ -527,12 +582,14 @@ class CrashThenResolveTests(DriverCase):
         gateway.hold_after = 3
         process = subprocess.Popen(
             [sys.executable, "-c", RESTARTED_DRIVER, HERE, self.harness.manifest_path, str(fakes.FACTOR),
-             repr(self.harness.origin)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+             repr(self.harness.origin), "s6"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            self.wait_for(lambda: len(gateway.creates) >= 5)
+            self.wait_for(lambda: process.poll() is not None
+                          or (len(gateway.jobs) == 5 and len(self.by_job("accepted")) >= 3))
+            self.assertIsNone(process.poll())
         finally:
             process.terminate()
-            process.communicate(timeout=30)
+            process.communicate(timeout=fakes.GUARD)
         gateway.hold_after = None
         gateway.release.set()
         self.wait_for(gateway.finished)
@@ -554,10 +611,10 @@ class CrashThenResolveTests(DriverCase):
 
 
 class CandidateTests(DriverCase):
-    def journal_ambiguous_pool_create(self, job: str, batch_id: str):
-        driver = self.driver()
+    def journal_ambiguous_pool_create(self, job: str, batch_id: str, clock=None):
+        driver = self.driver(clock)
         driver.open()
-        driver.journal.append({"k": "start", "epoch": self.harness.clock.now()})
+        driver.journal.append({"k": "start", "epoch": driver.clock.now()})
         driver.journal.append({"k": "intent", "job": job, "kind": "pool", "phase": "plateau", "case": None,
                                "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
         driver.journal.append({"k": "ambiguous", "job": job, "why": "http_503", "http": 503, "candidate": batch_id})
@@ -576,10 +633,11 @@ class CandidateTests(DriverCase):
         gateway.serve_batch = serve
         self.harness.control.register = lambda batch_id: None  # and no receipt either
         batch = gateway.make(json.loads(self.harness.manifest.body("plateau", "pool", "s2", 2)), "s2", True)
-        driver = self.journal_ambiguous_pool_create("s2", batch["id"])
+        clock = fakes.FixedClock(int(self.harness.clock.now()))
+        driver = self.journal_ambiguous_pool_create("s2", batch["id"], clock)
         try:
             driver.resolve_once()
-            self.harness.clock.sleep(30)
+            clock.moment += 30
             driver.resolve_once()
         finally:
             driver.journal.close()
@@ -592,6 +650,7 @@ class CandidateTests(DriverCase):
         gateway = self.harness.gateway
         gateway.plan["s2"] = "unconfirmed"
         gateway.ends["s2"] = "expired"  # abandoned: it ends with no result to name its create
+        self.wait_before_serving("s2")
         original, failed = gateway.serve_batch, []
 
         def serve(handler, batch):
@@ -613,6 +672,7 @@ class CandidateTests(DriverCase):
     def test_a_named_batch_read_incompletely_is_not_settled_by_that_read(self):
         self.harness.gateway.plan["s2"] = "unconfirmed"
         self.harness.gateway.faults["s2"] = "truncate_once"  # the first read of its results breaks off
+        self.wait_before_serving("s2")
         self.assertEqual(self.driver().submit(), 0)
         resolved = self.by_job("resolved")["s2"]
         self.assertEqual((resolved["outcome"], resolved["evidence"]), ("created", "control_plane_receipt_and_answer"))
@@ -621,6 +681,7 @@ class CandidateTests(DriverCase):
     def test_a_named_batch_with_refused_results_is_the_create_s_and_stops_the_run(self):
         self.harness.gateway.plan["s2"] = "unconfirmed"
         self.harness.gateway.faults["s2"] = "alter"
+        self.wait_before_serving("s2")
         self.driver().submit()
         self.assertEqual(self.by_job("resolved")["s2"]["outcome"], "created")
         self.assertEqual(self.by_job("terminal")["s2"]["verdict"]["refusal"], "content")
@@ -629,13 +690,19 @@ class CandidateTests(DriverCase):
 
     def test_one_empty_read_is_not_enough_to_say_not_created(self):
         missing = "batch_pool_" + "9" * 32
-        driver = self.journal_ambiguous_pool_create("s2", missing)
+        start = float(int(self.harness.clock.now()))
+        interval = self.harness.manifest["polling"]["interval_seconds"]
+        clock = fakes.FixedClock(start)
+        driver = self.journal_ambiguous_pool_create("s2", missing, clock)
         try:
             driver.resolve_once()
-            driver.resolve_once()  # at once: not a poll interval later
+            driver.resolve_once()  # clock not moved
+            self.assertNotIn("s2", self.by_job("resolved"))
+            clock.moment = start + interval - 0.001  # just under a poll interval later
+            driver.resolve_once()
             self.assertNotIn("s2", self.by_job("resolved"))
             self.harness.control.batches.append({"batch_id": missing, "kind": "pool"})
-            self.harness.clock.sleep(self.harness.manifest["polling"]["interval_seconds"])
+            clock.moment = start + interval  # at the poll interval
             driver.resolve_once()  # the receipts list it: still not settled
             self.assertNotIn("s2", self.by_job("resolved"))
             self.harness.control.batches.clear()
@@ -687,12 +754,21 @@ class AttributionTests(DriverCase):
         self.assertEqual([r["why"] for r in self.records("stop")], ["foreign_batch"])
 
     def test_a_job_made_by_a_create_the_journal_says_was_refused_is_an_anomaly_not_foreign(self):
-        self.harness.gateway.plan["s3"] = "made_then_400"
-        self.harness.gateway.plan["s1"] = "hold"  # an ambiguous create, so the receipts are read
+        gateway = self.harness.gateway
+        gateway.plan["s3"] = "made_then_400"
+        gateway.plan["s1"] = "hold"  # an ambiguous create, so the receipts are read
+        original_make = gateway.make
+
+        def make_and_finish_s3(document, job, pool):
+            batch = original_make(document, job, pool)
+            if job == "s3":
+                self.wait_for(lambda: gateway.job_finished("s3"))
+            return batch
+        gateway.make = make_and_finish_s3
         thread, result = self.in_thread(self.driver().submit)
-        self.wait_for(lambda: "s1" in self.by_job("ambiguous"))
-        self.harness.gateway.release.set()
-        thread.join(60)
+        self.wait_for(lambda: "s1" in self.by_job("ambiguous") and gateway.has_job("s1"))
+        gateway.release.set()
+        self.join(thread)
         self.assertEqual(self.records("foreign"), [])
         resolved = self.by_job("resolved")["s3"]
         self.assertEqual((resolved["outcome"], resolved["anomaly"]), ("created", "refused"))
@@ -758,14 +834,23 @@ class AttributionTests(DriverCase):
 
 
 class UnattributedTests(DriverCase):
-    change = staticmethod(short_deadlines)
-
     def test_a_batch_that_ended_with_no_result_is_unattributed_until_it_can_be_named(self):
         gateway = self.harness.gateway
         gateway.plan["s3"] = "hold"
         gateway.ends["s3"] = "failed"  # no result will ever name its create
-        thread, result = self.in_thread(self.driver().submit)
-        self.wait_for(lambda: "s3" in self.by_job("ambiguous"))
+        submitter = self.driver()
+        passes_after = [0]
+        real_resolve = submitter.resolve_once
+
+        def counted():
+            seen = bool(submitter.state.unattributed)
+            answer = real_resolve()
+            if seen:
+                passes_after[0] += 1
+            return answer
+        submitter.resolve_once = counted
+        thread, result = self.in_thread(submitter.submit)
+        self.wait_for(lambda: "s3" in self.by_job("ambiguous") and gateway.has_job("s3"))
         gateway.release.set()
         self.wait_for(lambda: self.records("unattributed"))
         driver = self.driver()
@@ -773,7 +858,12 @@ class UnattributedTests(DriverCase):
         (record,) = self.records("unattributed")
         made = {batch["job"]: batch_id for batch_id, batch in gateway.jobs.items()}
         self.assertEqual((record["batch_id"], record["status"]), (made["s3"], "failed"))
-        thread.join(60)
+
+        def done():
+            state = fold(self.harness.journal())
+            return passes_after[0] >= 1 and self.others_done(state, "s3")
+        self.pass_work_deadline_when(done)
+        self.join(thread)
         self.assertEqual(len(self.records("unattributed")), 1)  # recorded once, read again each pass
         self.assertEqual(driver.resolve(), 4)
         self.assertIn(f"{made['s3']} unattributed (failed)", self.out.getvalue())
@@ -783,11 +873,16 @@ class UnattributedTests(DriverCase):
 
 
 class ForeignCandidateTests(DriverCase):
-    change = staticmethod(short_deadlines)  # the create stays unresolved until the work deadline
+    def _s2_foreign_done(self) -> bool:
+        state = fold(self.harness.journal())
+        return (bool(state.foreign) and state.stop is not None
+                and "s2" in state.jobs and state.jobs["s2"].resolution == "created_unidentified"
+                and self.others_done(state, "s2"))
 
     def test_a_named_batch_that_answers_as_another_batch_is_foreign(self):
         self.harness.gateway.plan["s2"] = "unconfirmed"
         self.harness.gateway.faults["s2"] = "renamed"  # a read of it answers under another batch's id
+        self.pass_work_deadline_when(self._s2_foreign_done)
         self.assertEqual(self.driver().submit(), 3)
         made = {batch["job"]: batch_id for batch_id, batch in self.harness.gateway.jobs.items()}
         (foreign,) = self.records("foreign")
@@ -799,6 +894,8 @@ class ForeignCandidateTests(DriverCase):
     def test_a_named_batch_whose_results_name_another_job_is_foreign(self):
         self.harness.gateway.plan["s2"] = "unconfirmed"
         self.harness.gateway.faults["s2"] = "foreign_marker"
+        self.wait_before_serving("s2")
+        self.pass_work_deadline_when(self._s2_foreign_done)
         self.assertEqual(self.driver().submit(), 3)
         made = {batch["job"]: batch_id for batch_id, batch in self.harness.gateway.jobs.items()}
         (foreign,) = self.records("foreign")
@@ -810,16 +907,19 @@ class ForeignCandidateTests(DriverCase):
 
 
 class ExpiredWithoutResultsTests(DriverCase):
-    change = staticmethod(short_deadlines)
-
     def test_an_expired_batch_with_no_results_of_an_ambiguous_pool_create_is_unattributed(self):
         gateway = self.harness.gateway
         gateway.plan["s2"] = "hold"  # Pool: made, answered after the create timeout, no batch named
         gateway.ends["s2"] = "expired"  # unfilled: the gateway streams "results":[] for it
         thread, result = self.in_thread(self.driver().submit)
-        self.wait_for(lambda: "s2" in self.by_job("ambiguous"))
+        self.wait_for(lambda: "s2" in self.by_job("ambiguous") and gateway.has_job("s2"))
         gateway.release.set()
-        thread.join(60)
+
+        def done():
+            state = fold(self.harness.journal())
+            return bool(state.unattributed) and self.others_done(state, "s2")
+        self.pass_work_deadline_when(done)
+        self.join(thread)
         self.assertEqual(self.records("foreign"), [])
         self.assertEqual(self.records("stop"), [])
         (record,) = self.records("unattributed")
@@ -831,6 +931,12 @@ class ExpiredWithoutResultsTests(DriverCase):
         gateway.plan["s1"] = "drop_before"  # an ambiguous managed create that made nothing
         gateway.ends["s900"] = "expired"
         stray = gateway.make(json.loads(self.harness.manifest.body("plateau", "pool", "s900", 2)), "s900", True)
+        self.wait_for(gateway.finished)
+
+        def done():
+            state = fold(self.harness.journal())
+            return stray["id"] in state.foreign and state.stop is not None and self.others_done(state, "s1")
+        self.pass_work_deadline_when(done)
         self.assertEqual(self.driver().submit(), 3)  # a foreign batch stops the run
         self.assertEqual(self.records("stop")[0]["why"], "foreign_batch")
         (foreign,) = self.records("foreign")
@@ -839,8 +945,6 @@ class ExpiredWithoutResultsTests(DriverCase):
 
 
 class CleanupForeignTests(DriverCase):
-    change = staticmethod(short_deadlines)
-
     def test_cleanup_lists_foreign_and_unattributed_batches_and_is_not_complete(self):
         self.assertEqual(self.driver().submit(), 0)
         batch = self.harness.gateway.make(json.loads(self.harness.manifest.body("plateau", "managed", "s999", 2)),
@@ -857,7 +961,7 @@ class CleanupForeignTests(DriverCase):
 class LedgerCopyTests(DriverCase):
     def post(self, item: int):
         text = fixtures.item_text("rehearsal-unit", "plateau", "managed", "s1", item, 96)
-        connection = http.client.HTTPConnection("127.0.0.1", self.harness.ports[0], timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.harness.ports[0], timeout=fakes.GUARD)
         connection.request("POST", PROVIDER_PATH, json.dumps({"model": "stand-in-wire-1", "messages": [
             {"role": "user", "content": text}], "max_tokens": 8}).encode(),
             {"Authorization": "Bearer " + self.harness.provider_key})
@@ -913,15 +1017,15 @@ class CaseBoundTests(DriverCase):
                                    "order_id": None, "status": "in_progress", "http": 202, "took": 0.1})
         driver.journal.close()
         with self.assertRaises(Refused) as caught:
-            self.driver().case("stop", ["managed"], {"name": "hold-c1", "pass_first": 1, "max_hold": 600,
-                                                     "max_held": 4})
+            self.driver().case("stop", ["managed"], {"name": "hold-c1", "pass_first": 1,
+                                                     "max_hold": fakes.MAX_BARRIER_SECONDS, "max_held": 4})
         self.assertIn("outstanding bound", str(caught.exception))
         self.assertEqual(self.driver().admin.status()["barriers"], [])
         self.assertEqual(self.harness.gateway.creates, [])
 
 
 SLOW_SYNCER = """
-import sys, time
+import sys
 sys.path.insert(0, sys.argv[1])
 from batchload.driver import Driver
 from batchload.manifest import Manifest
@@ -929,7 +1033,7 @@ driver = Driver(Manifest.load(sys.argv[2]))
 page = driver.admin.ledger_page
 def slow(offset, limit):
     open(sys.argv[3], "w").close()  # the copy is locked and its length read
-    time.sleep(1.5)
+    sys.stdin.read(1)  # wait until the parent releases the lock holder
     return page(offset, limit)
 driver.admin.ledger_page = slow
 driver.sync_ledger()
@@ -940,15 +1044,49 @@ class CopyLockTests(DriverCase):
     def test_a_second_process_waits_while_the_first_syncs_the_copy(self):
         LedgerCopyTests.post(self, 0)
         ready = os.path.join(self.harness.directory, "syncing")
+        copy_path = os.path.join(self.harness.state, "stub-ledger.jsonl")
+        real_flock = fcntl.flock
+        waiting = threading.Event()
+        events: list[str] = []
+
+        def watched_flock(descriptor, operation):
+            try:
+                is_copy = os.fstat(descriptor).st_ino == os.stat(copy_path).st_ino
+            except OSError:
+                is_copy = False
+            if is_copy and not (operation & fcntl.LOCK_NB):
+                waiting.set()
+            result = real_flock(descriptor, operation)
+            if is_copy and not (operation & fcntl.LOCK_NB):
+                events.append("parent_locked")
+            return result
+
         process = subprocess.Popen([sys.executable, "-c", SLOW_SYNCER, HERE, self.harness.manifest_path, ready],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            self.wait_for(lambda: os.path.exists(ready))
+            self.wait_for(lambda: process.poll() is not None or os.path.exists(ready))
+            self.assertIsNone(process.poll())
             LedgerCopyTests.post(self, 1)
-            self.driver().sync_ledger()  # this process's sync waits for the other's lock
+            with open(copy_path, "rb") as probe:
+                with self.assertRaises(BlockingIOError):
+                    real_flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch("batchload.driver.fcntl.flock", watched_flock):
+                thread, _ = self.in_thread(self.driver().sync_ledger)
+                self.wait_for(lambda: waiting.is_set() or not thread.is_alive())
+                self.assertTrue(waiting.is_set())
+                self.assertEqual(events, [])
+                self.assertIsNone(process.poll())
+                events.append("releasing_child")
+                process.stdin.close()
+                process.stdin = None
+                self.join(thread)
         finally:
-            _, errors = process.communicate(timeout=30)
+            if process.stdin is not None:
+                process.stdin.close()
+                process.stdin = None
+            _, errors = process.communicate(timeout=fakes.GUARD)
         self.assertEqual(process.returncode, 0, errors)
+        self.assertEqual(events, ["releasing_child", "parent_locked"])
         self.driver().sync_ledger()
         with open(self.harness.document["stub"]["ledger_file"], "rb") as stub, \
                 open(os.path.join(self.harness.state, "stub-ledger.jsonl"), "rb") as copy:
@@ -968,15 +1106,18 @@ class CrossingLimitTests(DriverCase):
 
 class MoreLimitTests(DriverCase):
     def test_the_submit_deadline_stops_submission(self):
-        late = FixedClock(self.harness.manifest["run"]["submit_deadline"])
-        driver = Driver(self.harness.manifest, late, self.out)
+        deadline = self.harness.manifest["run"]["submit_deadline"]
+        clock = fakes.FixedClock(deadline - 1)
+        driver = Driver(self.harness.manifest, clock, self.out)
         driver.open()
         try:
+            self.assertIsNone(driver.limit_reason(1))
+            clock.moment = deadline
             self.assertEqual(driver.limit_reason(1), "submit_deadline")
         finally:
             driver.journal.close()
         with self.assertRaises(Refused) as caught:
-            Driver(self.harness.manifest, late, self.out).submit()
+            Driver(self.harness.manifest, clock, self.out).submit()
         self.assertIn("submit_deadline", str(caught.exception))
 
     def test_a_recorded_stop_holds_without_the_stop_file(self):
@@ -1020,17 +1161,19 @@ class BytesBoundTests(DriverCase):
 
     def test_the_outstanding_bytes_bound_records_missed_arrivals(self):
         admin = self.driver().admin
-        admin.arm("hold-s1", "s1", 0, 600, 8)
-        admin.arm("hold-s2", "s2", 0, 600, 8)
+        admin.arm("hold-s1", "s1", 0, fakes.MAX_BARRIER_SECONDS, 8)
+        admin.arm("hold-s2", "s2", 0, fakes.MAX_BARRIER_SECONDS, 8)
         thread, result = self.in_thread(self.driver().submit)
         self.wait_for(lambda: any(r["k"] == "schedule_end" for r in self.harness.journal()))
         admin.release("hold-s1")
         admin.release("hold-s2")
-        thread.join(60)
+        self.join(thread)
+        self.assertEqual(result["value"], 0)
         missed = self.by_job("missed")
         self.assertEqual(set(missed), {f"s{n}" for n in range(3, 9)})
         self.assertEqual({record["why"] for record in missed.values()}, {"outstanding_bytes"})
-        self.assertEqual(self.harness.gateway.creates, ["s1", "s2"])
+        self.assertEqual([r["job"] for r in self.records("intent")], ["s1", "s2"])
+        self.assertEqual(sorted(self.harness.gateway.creates), ["s1", "s2"])
 
 
 class InflightBoundTests(DriverCase):
@@ -1040,18 +1183,25 @@ class InflightBoundTests(DriverCase):
         document["limits"]["max_ambiguous_creates"] = 8
 
     def test_creates_beyond_the_calls_in_flight_are_missed_not_queued(self):
-        self.harness.gateway.hold_after = 0  # every create is made and then held past its timeout
+        self.harness.gateway.hold_after = 0  # held until the schedule finishes; does not get the short timeout
         thread, result = self.in_thread(self.driver().submit)
         self.wait_for(lambda: any(r["k"] == "schedule_end" for r in self.harness.journal()))
+        self.assertEqual(self.records("accepted"), [])
+        self.assertEqual(self.records("ambiguous"), [])
+        self.assertEqual(self.records("refused"), [])
         self.harness.gateway.release.set()
-        thread.join(60)
+        self.join(thread)
+        self.assertEqual(result["value"], 0)
         missed = self.by_job("missed")
-        self.assertTrue(missed)
+        self.assertEqual(set(missed), {f"s{n}" for n in range(2, 9)})
         self.assertEqual({record["why"] for record in missed.values()}, {"inflight_calls"})
         sent = self.records("intent")
-        self.assertEqual(len(self.harness.gateway.creates), len(sent))
-        for record in sent:  # each sent on time, none after waiting for a call to end
-            self.assertLess(record["late"], 5.0)
+        self.assertEqual([record["job"] for record in sent], ["s1"])
+        self.assertEqual(self.harness.gateway.creates, ["s1"])
+        journal = self.harness.journal()
+        end_index = next(idx for idx, record in enumerate(journal) if record["k"] == "schedule_end")
+        accepted_index = next(idx for idx, record in enumerate(journal) if record["k"] == "accepted")
+        self.assertLess(end_index, accepted_index)
 
 
 class DurabilityTests(DriverCase):
@@ -1091,7 +1241,8 @@ class DurabilityTests(DriverCase):
         self.harness.gateway.handle_create = arrive
         with mock.patch("os.fsync", watched):
             self.assertEqual(self.driver().submit(), 0)
-        self.assertEqual(checked, [f"s{n}" for n in range(1, 9)])
+        self.assertEqual([r["job"] for r in self.records("intent")], [f"s{n}" for n in range(1, 9)])
+        self.assertEqual(sorted(checked), [f"s{n}" for n in range(1, 9)])
         self.assertEqual(late, [])
 
 
@@ -1101,7 +1252,9 @@ class LatenessTests(DriverCase):
         dispatch = driver._dispatch
 
         def late(*args):
-            self.harness.clock.sleep(1.5)  # a scheduler held up by a second and a half
+            due = args[6]
+            self.harness.clock.pass_when(lambda: True, max(self.harness.clock.now(), due) + 1.6)
+            self.harness.clock.now()
             return dispatch(*args)
         driver._dispatch = late
         self.assertEqual(driver.submit(), 0)
@@ -1339,7 +1492,7 @@ class FirstRefusalTests(DriverCase):
     def test_live_pool_order_refusal_preserves_cancellation_and_first_refusal_across_later_good_read(self):
         # Part 1: named live Pool order sees nonzero_cost while in_progress.
         # Must stop immediately, NOT mark terminal, and remain cancellable in cleanup.
-        self.harness.stub.clock = FixedClock(self.harness.clock.now())
+        self.harness.stub.clock = fakes.FixedClock(self.harness.clock.now())
         self.harness.stub.ledger.now = self.harness.stub.clock.now
         batch = make_live_pool_batch(self.harness, "s2")
         self.harness.control.counters["open_orders"] = 1
@@ -1361,7 +1514,7 @@ class FirstRefusalTests(DriverCase):
         self.assertTrue(rebuilt.jobs["s2"].outstanding)
 
         # Next read is clean in_progress (revealing order_id); cleanup cancels it.
-        past = FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
+        past = fakes.FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
         cleanup_driver = Driver(self.harness.manifest, past, self.out)
         real_cancel = cleanup_driver.control.cancel_order
 
@@ -1447,9 +1600,9 @@ class FirstRefusalTests(DriverCase):
         ]
         for streamed_status, expected_refusal, expected_status in cases:
             with self.subTest(streamed_status=streamed_status):
-                harness = fakes.Harness(change=short_deadlines)
+                harness = fakes.Harness()
                 self.addCleanup(harness.close)
-                harness.stub.clock = FixedClock(harness.clock.now())
+                harness.stub.clock = fakes.FixedClock(harness.clock.now())
                 harness.stub.ledger.now = harness.stub.clock.now
                 batch = make_live_pool_batch(harness, "s2")
                 harness.control.counters["open_orders"] = 1
@@ -1520,7 +1673,7 @@ class FirstRefusalTests(DriverCase):
                 self.assertEqual(rebuilt.refusals, [expected_refusal])
 
                 # Later clean read during cleanup learns real order_id, cancels once, reconciles to success.
-                past = FixedClock(harness.manifest["run"]["work_deadline"] + 1)
+                past = fakes.FixedClock(harness.manifest["run"]["work_deadline"] + 1)
                 cleanup_driver = Driver(harness.manifest, past, out)
                 real_cancel = cleanup_driver.control.cancel_order
 
@@ -1566,10 +1719,11 @@ class FirstRefusalTests(DriverCase):
         self.assertTrue(fold(self.harness.journal()).jobs["s1"].unresolved)
 
     def test_verifier_refusal_enforces_l7_limits_and_independent_stop_checks(self):
-        now = self.harness.clock.now()
+        now = float(int(self.harness.clock.now()))
+        fixed = fakes.FixedClock(now)
         batch = make_live_pool_batch(self.harness, "s2")
         # Simulate crash after durable verifier_refusal before stop record was written.
-        driver = self.driver()
+        driver = self.driver(fixed)
         driver.open()
         driver.journal.append({"k": "start", "epoch": now})
         driver.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
@@ -1584,7 +1738,6 @@ class FirstRefusalTests(DriverCase):
         driver.journal.append({"k": "cancel_order", "job": "s2", "order_id": batch["order_id"], "result": "cancelled"})
         driver.journal.close()
 
-        fixed = FixedClock(now)
         resumed = Driver(self.harness.manifest, fixed, self.out)
         resumed.open()
         try:
@@ -1624,11 +1777,11 @@ class FirstRefusalTests(DriverCase):
         ]
         for kind, job, named, live, expected_evidence in cases:
             with self.subTest(kind=kind, job=job, named=named, live=live):
-                harness = fakes.Harness(change=short_deadlines if live else None)
+                harness = fakes.Harness()
                 self.addCleanup(harness.close)
                 gateway = harness.gateway
                 if live:
-                    harness.stub.clock = FixedClock(harness.clock.now())
+                    harness.stub.clock = fakes.FixedClock(harness.clock.now())
                     harness.stub.ledger.now = harness.stub.clock.now
                     batch = make_live_pool_batch(harness, job)
                     harness.control.counters["open_orders"] = 1
@@ -1759,7 +1912,7 @@ class FirstRefusalTests(DriverCase):
 
                 # A later clean verified read (and Pool cancellation when live) must not erase the original refusal.
                 if live:
-                    past = FixedClock(harness.manifest["run"]["work_deadline"] + 1)
+                    past = fakes.FixedClock(harness.manifest["run"]["work_deadline"] + 1)
                     cleanup_driver = Driver(harness.manifest, past, out)
                     real_cancel = cleanup_driver.control.cancel_order
 
@@ -1821,22 +1974,22 @@ class FirstRefusalTests(DriverCase):
 
 
 class CleanupDiscoveryTests(DriverCase):
-    change = staticmethod(short_deadlines)
-
     def prepare_unresolved_live_pool(self, job: str = "s2"):
-        self.harness.stub.clock = FixedClock(self.harness.clock.now())
-        self.harness.stub.ledger.now = self.harness.stub.clock.now
+        now = float(int(self.harness.clock.now()))
+        fixed = fakes.FixedClock(now)
+        self.harness.stub.clock = fixed
+        self.harness.stub.ledger.now = fixed.now
         batch = make_live_pool_batch(self.harness, job)
         self.harness.control.counters["open_orders"] = 1
-        driver = self.driver()
+        driver = self.driver(fixed)
         driver.open()
-        driver.journal.append({"k": "start", "epoch": self.harness.clock.now()})
+        driver.journal.append({"k": "start", "epoch": now})
         driver.journal.append({"k": "intent", "job": job, "kind": "pool", "phase": "plateau", "case": None,
                                "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
         driver.journal.append({"k": "ambiguous", "job": job, "why": "http_503", "http": 503,
                                "candidate": batch["id"]})
         driver.journal.close()
-        return batch, FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
+        return batch, fakes.FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
 
     def read_cleanup(self) -> dict:
         with open(os.path.join(self.harness.state, "cleanup.json")) as source:
@@ -1945,21 +2098,23 @@ class CleanupDiscoveryTests(DriverCase):
         self.assertLessEqual(receipt_calls[0], 4)  # bounded: pass 0 + post-cancel pass 1 + final audit
 
         # Subtest 2: receipts succeed on pass 0, then become unavailable on post-cancel reconcile.
-        harness2 = fakes.Harness(change=short_deadlines)
+        harness2 = fakes.Harness()
         self.addCleanup(harness2.close)
-        harness2.stub.clock = FixedClock(harness2.clock.now())
-        harness2.stub.ledger.now = harness2.stub.clock.now
+        now2 = float(int(harness2.clock.now()))
+        fixed2 = fakes.FixedClock(now2)
+        harness2.stub.clock = fixed2
+        harness2.stub.ledger.now = fixed2.now
         batch2 = make_live_pool_batch(harness2, "s2")
         harness2.control.counters["open_orders"] = 1
-        setup = Driver(harness2.manifest, harness2.clock, io.StringIO())
+        setup = Driver(harness2.manifest, fixed2, io.StringIO())
         setup.open()
-        setup.journal.append({"k": "start", "epoch": harness2.clock.now()})
+        setup.journal.append({"k": "start", "epoch": now2})
         setup.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
                               "items": 2, "bytes": 10, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
         setup.journal.append({"k": "ambiguous", "job": "s2", "why": "http_503", "http": 503,
                               "candidate": batch2["id"]})
         setup.journal.close()
-        past2 = FixedClock(harness2.manifest["run"]["work_deadline"] + 1)
+        past2 = fakes.FixedClock(harness2.manifest["run"]["work_deadline"] + 1)
         driver2 = Driver(harness2.manifest, past2, io.StringIO())
         real_receipts = driver2.control.receipts
         real_cancel = driver2.control.cancel_order
@@ -2008,16 +2163,17 @@ class CleanupDiscoveryTests(DriverCase):
                          [{"job": "s2", "order_id": batch["order_id"], "result": "cancelled"}])
 
         # Subtest 2: independent controller work_deadline hard stop exits drain immediately and preserves stop file.
-        harness2 = fakes.Harness(change=short_deadlines)
+        harness2 = fakes.Harness()
         self.addCleanup(harness2.close)
-        now = harness2.clock.now()
-        harness2.stub.clock = FixedClock(now)
-        harness2.stub.ledger.now = harness2.stub.clock.now
+        now = float(int(harness2.clock.now()))
+        before_deadline = fakes.FixedClock(now)
+        harness2.stub.clock = before_deadline
+        harness2.stub.ledger.now = before_deadline.now
         batch2 = make_live_pool_batch(harness2, "s2")
         harness2.control.counters["open_orders"] = 1
         stop_path = os.path.join(harness2.state, "stop.json")
         self.assertTrue(write_stop(stop_path, "work_deadline", "controller", now))
-        setup = Driver(harness2.manifest, harness2.clock, io.StringIO())
+        setup = Driver(harness2.manifest, before_deadline, io.StringIO())
         setup.open()
         setup.journal.append({"k": "start", "epoch": now})
         setup.journal.append({"k": "intent", "job": "s2", "kind": "pool", "phase": "plateau", "case": None,
@@ -2025,7 +2181,6 @@ class CleanupDiscoveryTests(DriverCase):
         setup.journal.append({"k": "ambiguous", "job": "s2", "why": "http_503", "http": 503,
                               "candidate": batch2["id"]})
         setup.journal.close()
-        before_deadline = FixedClock(now)
         driver2 = Driver(harness2.manifest, before_deadline, io.StringIO())
         real_cancel2 = driver2.control.cancel_order
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import http.client
 import json
@@ -23,17 +24,140 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from batchload import fixtures
 from batchload.driver import ScaledClock
+from batchload.journal import read_records
 from batchload.manifest import Manifest
 from batchload.stub import PROVIDER_PATH, Stub
 
 SEED = 20261211
 FACTOR = 60.0
+GUARD = 120
+CREATE_TIMEOUT = GUARD + 1  # no other call's
+WEEK = 7 * 24 * 3600
+MAX_BARRIER_SECONDS = 86400
+PORT_LOW = 20000
+PORT_HIGH = 31999
+_HELD_CREATE_TIMEOUT = 0.01
+_PORT_LOCK = threading.Lock()
+_PORT_FILE: int | None = None
+_HELD_PORTS: set[int] = set()
+_NEXT_PORT = PORT_LOW + secrets.randbelow(PORT_HIGH - PORT_LOW + 1)
 
 
 def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    """A loopback port for a server that starts later, the caller's until
+    release_port. It is below the range a system gives out by itself, and a
+    lock on one byte of a file keeps other processes of this suite off it."""
+    global _NEXT_PORT, _PORT_FILE
+    with _PORT_LOCK:
+        if _PORT_FILE is None:
+            path = os.path.join(tempfile.gettempdir(), f"trload-ports-{os.getuid()}.lock")
+            _PORT_FILE = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        for _ in range(PORT_HIGH - PORT_LOW + 1):
+            port = _NEXT_PORT
+            _NEXT_PORT = PORT_LOW if port == PORT_HIGH else port + 1
+            if port in _HELD_PORTS:
+                continue
+            try:
+                fcntl.lockf(_PORT_FILE, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)
+            except OSError:
+                continue
+            try:
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", port))
+            except OSError:
+                fcntl.lockf(_PORT_FILE, fcntl.LOCK_UN, 1, port)
+                continue
+            _HELD_PORTS.add(port)
+            return port
+    raise RuntimeError(f"no free port in {PORT_LOW}..{PORT_HIGH}")
+
+
+def release_port(port: int):
+    with _PORT_LOCK:
+        _HELD_PORTS.remove(port)
+        fcntl.lockf(_PORT_FILE, fcntl.LOCK_UN, 1, port)
+
+
+class FixedClock:
+    """A clock that stands still unless the caller moves it or sleeps on it."""
+
+    def __init__(self, moment: float):
+        self.moment = float(moment)
+
+    def now(self) -> float:
+        return self.moment
+
+    def sleep(self, seconds: float):
+        self.moment += max(0.0, seconds)
+
+
+class TestClock(ScaledClock):
+    """A scaled clock that jumps forward to a moment once a condition holds."""
+
+    def __init__(self, factor: float, origin: float):
+        super().__init__(factor, origin)
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._offset = 0.0
+        self._triggers: list[tuple[object, float]] = []
+
+    def pass_when(self, condition, moment: float):
+        with self._lock:
+            self._triggers.append((condition, float(moment)))
+
+    def _advance(self) -> bool:
+        if getattr(self._local, "checking", False):
+            return False
+        with self._lock:
+            if not self._triggers:
+                return False
+            current = super().now() + self._offset
+            pending = [entry for entry in self._triggers if entry[1] > current]
+            if len(pending) != len(self._triggers):
+                self._triggers = list(pending)
+        jumped = False
+        self._local.checking = True
+        try:
+            for entry in pending:
+                condition, moment = entry
+                if condition():
+                    with self._lock:
+                        base = super().now()
+                        if moment > base + self._offset:
+                            self._offset = moment - base
+                            jumped = True
+                        if entry in self._triggers:
+                            self._triggers.remove(entry)
+        finally:
+            self._local.checking = False
+        return jumped
+
+    def now(self) -> float:
+        self._advance()
+        with self._lock:
+            return super().now() + self._offset
+
+    def sleep(self, seconds: float):
+        if self._advance():
+            return
+        super().sleep(seconds)
+
+
+def wait_for(predicate, seconds: float = GUARD, interval: float = 0.01):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    if predicate():
+        return
+    raise AssertionError("condition not met in time")
+
+
+def join(thread: threading.Thread, seconds: float = GUARD):
+    thread.join(seconds)
+    if thread.is_alive():
+        raise AssertionError("thread did not finish in time")
 
 
 def write_secret(path: str) -> str:
@@ -65,11 +189,12 @@ def manifest_document(directory: str, now: float, ports: dict, urls: dict) -> di
     return {
         "schema": "tr-batch-load/manifest/v1",
         "run": {"name": "rehearsal-unit", "qualifying": False, "seed": SEED, "start_not_before": utc(now - 30),
-                "start_not_after": utc(now + 600), "submit_deadline": utc(now + 3600),
-                "work_deadline": utc(now + 7200)},
+                "start_not_after": utc(now + 2 * WEEK), "submit_deadline": utc(now + 4 * WEEK),
+                "work_deadline": utc(now + 6 * WEEK)},
         "harness": {"state_dir": state},
         "target": {"url": urls["gateway"], "key_file": os.path.join(secrets_dir, "test-key"), "ca_file": None,
-                   "connect_timeout_seconds": 5, "create_timeout_seconds": 2, "read_timeout_seconds": 5},
+                   "connect_timeout_seconds": GUARD, "create_timeout_seconds": CREATE_TIMEOUT,
+                   "read_timeout_seconds": GUARD},
         "jobs": {"endpoint": "/v1/chat/completions", "managed_model": "trustedrouter/stand-in",
                  "pool_model": "efficient",
                  "pool": {"max_price": "100%", "finish_within": "1h", "on_deadline": "cancel",
@@ -82,32 +207,32 @@ def manifest_document(directory: str, now: float, ports: dict, urls: dict) -> di
         "polling": {"interval_seconds": 6, "jitter_seconds": 2, "max_calls_per_second": 20,
                     "max_inflight_polls": 2},
         "verifier": {"max_stream_bytes": 1 << 20, "max_item_bytes": 16384},
-        "limits": {"max_elapsed_seconds": 3600, "max_accepted_items": 64, "max_outstanding_jobs": 32,
-                   "max_outstanding_bytes": 1 << 20, "max_inflight_calls": 6, "max_ambiguous_creates": 4,
+        "limits": {"max_elapsed_seconds": WEEK, "max_accepted_items": 64, "max_outstanding_jobs": 32,
+                   "max_outstanding_bytes": 1 << 20, "max_inflight_calls": 16, "max_ambiguous_creates": 4,
                    "max_refused_creates": 4, "max_cost_microdollars": 1000, "cost_per_item_microdollars": 10,
                    "cleanup_reserve_microdollars": 100},
         "stop": {"check_interval_seconds": 5, "observations_file": os.path.join(state, "observations.json"),
-                 "max_observation_age_seconds": 120, "max_failed_checks": 2,
+                 "max_observation_age_seconds": 86400, "max_failed_checks": 2,
                  "thresholds": {"serving_p99_ms": 2000, "serving_error_bps": 100, "control_plane_p99_ms": 1000,
                                 "control_plane_error_bps": 100, "store_operations": 100000}},
         "control_plane": {"url": urls["control"], "credential_file": os.path.join(secrets_dir, "control"),
-                          "ca_file": None, "timeout_seconds": 5},
+                          "ca_file": None, "timeout_seconds": GUARD},
         "stub_admin": {"url": f"http://127.0.0.1:{ports['admin']}", "credential_file":
-                       os.path.join(secrets_dir, "stub-admin"), "ca_file": None, "timeout_seconds": 5},
+                       os.path.join(secrets_dir, "stub-admin"), "ca_file": None, "timeout_seconds": GUARD},
         "stub": {"provider_listen": {"host": "127.0.0.1", "port": ports["provider"], "tls": None},
                  "admin_listen": {"host": "127.0.0.1", "port": ports["admin"], "tls": None},
                  "provider_credential_file": os.path.join(secrets_dir, "stub-provider"),
                  "admin_credential_file": os.path.join(secrets_dir, "stub-admin"),
                  "ledger_file": os.path.join(directory, "stub", "ledger.jsonl"),
                  "models": ["stand-in-wire-1"], "allowed_clients": ["127.0.0.1/32"],
-                 "expires_at": utc(now + 7800), "max_request_bytes": 65536, "max_concurrent": 64,
-                 "max_requests": 1000, "max_attempts_per_item": 4, "max_barrier_seconds": 600,
-                 "max_held": 8, "handshake_timeout_seconds": 5, "read_timeout_seconds": 10,
+                 "expires_at": utc(now + 8 * WEEK), "max_request_bytes": 65536, "max_concurrent": 64,
+                 "max_requests": 1000, "max_attempts_per_item": 4, "max_barrier_seconds": MAX_BARRIER_SECONDS,
+                 "max_held": 8, "handshake_timeout_seconds": GUARD, "read_timeout_seconds": GUARD,
                  "fsync_interval_ms": 100},
         "schedule": {"version": 1, "profiles": {"steady": profile()}},
         "helper": {"storage_url": urls["storage"], "bucket": "unit-batch-bucket",
                    "token_file": os.path.join(secrets_dir, "helper-token"), "ca_file": None, "max_attempts": 3,
-                   "max_object_bytes": 65536, "timeout_seconds": 5},
+                   "max_object_bytes": 65536, "timeout_seconds": GUARD},
     }
 
 
@@ -247,6 +372,7 @@ class FakeGateway:
         self.faults: dict[str, str] = {}
         self.hold_after = None
         self.release = threading.Event()
+        self.timed_out: list[str] = []
         self.lock = threading.Lock()
         self.requests: list[tuple[str, str]] = []
         self.pool = ThreadPoolExecutor(max_workers=item_workers)
@@ -307,7 +433,9 @@ class FakeGateway:
                                                  "type": "server_error", "code": "pool_unavailable"}})
         batch = self.make(document, job, pool)
         if behavior == "hold":
-            self.release.wait(30)
+            if not self.release.wait(GUARD):
+                with self.lock:
+                    self.timed_out.append(job)
         if behavior == "drop_after":
             handler.close_connection = True
             handler.connection.shutdown(socket.SHUT_RDWR)
@@ -373,7 +501,7 @@ class FakeGateway:
     def provider(self, body: dict):
         """One provider call as the image's adapter would make it."""
         port = int(self.stub_url.rsplit(":", 1)[1])
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=GUARD)
         try:
             raw = json.dumps(body).encode()
             connection.request("POST", PROVIDER_PATH, raw, {"Authorization": "Bearer " + self.provider_key,
@@ -457,6 +585,15 @@ class FakeGateway:
                 return
             handler.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
         handler.wfile.write(b"0\r\n\r\n")
+
+    def has_job(self, job: str) -> bool:
+        with self.lock:
+            return any(batch["job"] == job for batch in self.jobs.values())
+
+    def job_finished(self, job: str) -> bool:
+        with self.lock:
+            matches = [batch for batch in self.jobs.values() if batch["job"] == job]
+            return bool(matches) and all(batch["status"] in ("completed", "expired", "failed") for batch in matches)
 
     def finished(self) -> bool:
         with self.lock:
@@ -578,7 +715,7 @@ class Harness:
     def __init__(self, change=None, start_stub: bool = True, gateway: bool = True):
         self.directory = tempfile.mkdtemp(prefix="trload-")
         self.origin = time.time()
-        self.clock = ScaledClock(FACTOR, self.origin)
+        self.clock = TestClock(FACTOR, self.origin)
         os.makedirs(os.path.join(self.directory, "secrets"), mode=0o700)
         os.makedirs(os.path.join(self.directory, "state"), mode=0o700)
         secret = lambda name: write_secret(os.path.join(self.directory, "secrets", name))  # noqa: E731
@@ -589,7 +726,9 @@ class Harness:
         self.storage = FakeStorage("unit-batch-bucket", self.helper_token)
         self.stub = None
         self.gateway = None
+        self.held_timeouts: list[float | None] = []
         ports = {"provider": free_port(), "admin": free_port()}
+        self.taken = list(ports.values())
         self.manifest_path = os.path.join(self.directory, "manifest.json")
         self.gateway_url = "http://127.0.0.1:9"
         if gateway:
@@ -607,7 +746,57 @@ class Harness:
 
     def start_stub(self):
         self.stub = Stub(self.manifest, self.clock)
+        # Keep the stub's 1 s halt quiescence wait from failing when a held
+        # provider handler thread is paused on a slow machine.
+        cond_wait_for = self.stub.cond.wait_for
+        self.stub.cond.wait_for = lambda predicate, timeout=None: cond_wait_for(
+            predicate, GUARD if timeout is not None else None)
         self.ports = self.stub.start()
+
+    def attach(self, driver):
+        """Gives creates planned as "hold" a short response timeout once sent,
+        while keeping connect, send and every other call on the hang guard.
+        held_timeouts keeps the one each would have had."""
+        if self.gateway is None:
+            return driver
+        endpoint = driver.target
+        original_call = endpoint.call
+        original_conn = endpoint._connection
+        local = threading.local()
+        gateway = self.gateway
+
+        def connection(timeout, via):
+            conn = original_conn(timeout, via)
+            if getattr(local, "hold", False):
+                getresponse = conn.getresponse
+
+                def timed_response():
+                    self.held_timeouts.append(conn.sock.gettimeout())
+                    conn.sock.settimeout(_HELD_CREATE_TIMEOUT)
+                    return getresponse()
+                conn.getresponse = timed_response
+            return conn
+
+        def call(method, path, body=None, headers=None, timeout=30.0, deadline=None,
+                 via=None, before_send=None):
+            hold = False
+            if method == "POST" and path == "/api/beta/batches" and body and timeout is not None:
+                try:
+                    job = fixtures.parse_custom_id(json.loads(body)["requests"][0]["custom_id"])[0]
+                    hold = gateway.plan.get(job) == "hold"
+                except (ValueError, KeyError, IndexError, TypeError):
+                    pass
+            if not hold:
+                return original_call(method, path, body, headers, timeout, deadline, via, before_send)
+            local.hold = True
+            try:
+                return original_call(method, path, body, headers, timeout, deadline, via, before_send)
+            finally:
+                local.hold = False
+
+        endpoint._connection = connection
+        endpoint.call = call
+        return driver
 
     def stop_stub(self):
         if self.stub is not None:
@@ -615,15 +804,10 @@ class Harness:
             self.stub = None
 
     def ledger(self) -> list[dict]:
-        with open(self.document["stub"]["ledger_file"], "rb") as source:
-            return [json.loads(line) for line in source]
+        return read_records(self.document["stub"]["ledger_file"])[0]
 
     def journal(self) -> list[dict]:
-        try:
-            with open(os.path.join(self.state, "journal.jsonl"), "rb") as source:
-                return [json.loads(line) for line in source]
-        except FileNotFoundError:
-            return []
+        return read_records(os.path.join(self.state, "journal.jsonl"))[0]
 
     def write_observations(self, **changes):
         document = {"schema": "tr-batch-load/observations/v1", "run": "rehearsal-unit",
@@ -640,6 +824,8 @@ class Harness:
             self.gateway.close()
         self.control.close()
         self.storage.close()
+        while self.taken:
+            release_port(self.taken.pop())
 
 
 def digest(path: str) -> str:

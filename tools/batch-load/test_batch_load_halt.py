@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import tempfile
-import time
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -241,8 +241,16 @@ class HaltTests(unittest.TestCase):
         self.assertEqual(controller.stop_reason, "missing_evidence:stub")
 
     def cleanup_driver(self):
-        clock = SimpleNamespace(now=self.clock.now, sleep=lambda _: time.sleep(0.001))
+        main = threading.current_thread()
+        clock = SimpleNamespace(now=self.clock.now)
         driver = Driver(self.manifest, clock, io.StringIO())
+
+        def wait_finish(_seconds):
+            if threading.current_thread() is main:
+                self.fail("unexpected sleep in cleanup_driver drain")
+            if not driver._finish.wait(fakes.GUARD):
+                raise AssertionError("poller did not stop in time")
+        clock.sleep = wait_finish
         driver.admin = self.admin
         self.admin.ledger_page = mock.Mock(return_value=(b"", 0, 0))
         driver.control._call = mock.Mock(side_effect=[self.ok, self.receipt, self.receipt])
