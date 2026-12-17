@@ -232,7 +232,7 @@ WHOLE = "steps.scope.outputs.record_only != 'true'"
 
 class RecordOnlyTests(unittest.TestCase):
     """A pull request that only publishes one plane's measurement, which a
-    rollout waits for, runs only the checks of ci.yml that read it."""
+    rollout waits for, runs only the checks of the trust page in ci.yml."""
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()

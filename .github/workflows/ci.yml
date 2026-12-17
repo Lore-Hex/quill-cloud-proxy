@@ -9,7 +9,8 @@ on:
 # A gateway rollout publishes its measurement through a pull request and stops
 # if that does not merge: an Azure rollout with its region out of service, an
 # AWS one part-way, still holding the reservation. Such a pull request changes
-# data alone, so here it runs only the checks that read that data: a failure of
+# data alone, so here it runs only the checks of the trust page: all that read
+# that data, the Stage D gates and those of the page itself. A failure of
 # anything else (a flaky suite, a vulnerability published that day) would stop
 # the rollout for nothing. Main's own run after the merge is always whole.
 jobs:
@@ -22,6 +23,7 @@ jobs:
       record_only: ${{ steps.scope.outputs.record_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2 # the pull request's merge commit and its base
       - &scope

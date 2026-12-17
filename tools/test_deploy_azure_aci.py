@@ -30,7 +30,6 @@ script before the fix and fail again if the fix is reverted.
 from __future__ import annotations
 
 import pathlib
-import re
 import base64
 import json
 import os

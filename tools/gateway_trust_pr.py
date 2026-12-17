@@ -15,7 +15,7 @@ signing workflow does.
     record-only      for ci.yml: whether HEAD changes nothing since --base but
                      one plane's record, as the pull requests above do. A
                      rollout stops if its pull request does not merge, so of
-                     ci.yml they run only the checks that read the record.
+                     ci.yml they run only the checks of the trust page.
     wait-signed      wait for the plane's signing workflow run on a commit at
                      or after the merge to succeed.
     probe-token      for a rehearsal: ask GitHub whether the token may open a

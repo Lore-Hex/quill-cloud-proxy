@@ -181,8 +181,8 @@ measurement through a trust PR it merges on green, `--apply narrow` once the
 record is public, then re-enable the endpoint and verify both regions. A failed
 deploy restores the previous key release policy and leaves the region drained;
 any failure leaves the reservation blocked. Since the region is out of service
-until the trust PR merges, `ci.yml` runs only the checks that read the
-published record on it, in its `trust-page-validation` job; the other workflows
+until the trust PR merges, `ci.yml` runs only the checks of the trust page
+on it, in its `trust-page-validation` job; the other workflows
 (the secret and dependency scans) run as on any pull request, and the merge
 waits for them too. Before any of it, the preflight
 asks GitHub whether the trust token may open a pull request (opening none): a
