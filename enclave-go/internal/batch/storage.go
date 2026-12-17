@@ -608,9 +608,9 @@ func (s *Service) deleteObject(ctx context.Context, name string, generation int6
 	return s.store.Delete(ctx, name, generation)
 }
 
-// finishStoredRecord verifies an existing finished record before preserving it.
-// A different or invalid record is replaced only at the generation just read,
-// and only when it is of this job's schema.
+// finishStoredRecord verifies an existing finished record, its envelope and
+// check 4, before preserving it. A different or invalid record is replaced
+// only at the generation just read, and only when it is of this job's schema.
 func (s *Service) finishStoredRecord(ctx context.Context, name string, data []byte) error {
 	_, err := s.putObject(ctx, name, data, PutCondition{Generation: 0})
 	if !errors.Is(err, ErrPrecondition) {
@@ -643,7 +643,11 @@ func (s *Service) finishStoredRecord(ctx context.Context, name string, data []by
 	if envelope, ok := format3.ParseEnvelope(data); ok {
 		data = envelope.Record
 	}
-	if verifyErr == nil && h != nil && h.job.manifestHash == op.job.manifestHash && h.job.epoch == op.job.epoch {
+	// The record kept is one every reader can read: it passes check 4 as
+	// well as its envelope's, since two records can be equal as JSON values
+	// and still decode differently (a member repeated in another case or
+	// with another type before its last copy).
+	if verifyErr == nil && h != nil && h.job.manifestHash == op.job.manifestHash && h.job.epoch == op.job.epoch && validRecordFor(h, plain) {
 		var a, b any
 		if decodeExactJSON(plain, &a) == nil && decodeExactJSON(data, &b) == nil && reflect.DeepEqual(a, b) {
 			return op.check()
@@ -726,6 +730,11 @@ type recordSchema2Copies struct {
 // 2, as the manifest's integer whatever its value, and is not there under
 // schema 1.
 func matchesSchema2Copies(data []byte, h *heldJob) bool {
+	// Decoding into a struct takes null for an object with no members; a
+	// record is an object.
+	if value := bytes.TrimLeft(data, " \t\r\n"); len(value) == 0 || value[0] != '{' {
+		return false
+	}
 	var copies recordSchema2Copies
 	if err := json.Unmarshal(data, &copies); err != nil {
 		return false

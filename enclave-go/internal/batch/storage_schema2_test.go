@@ -296,9 +296,20 @@ func TestPoolRecordsAreCheckedWhereTheyAreWritten(t *testing.T) {
 	if err != nil || after.Generation == before.Generation {
 		t.Fatalf("a Pool record that agrees with its manifest: write = %v, generation %d then %d", err, before.Generation, after.Generation)
 	}
-	// One that differs from its manifest is not, whichever copy differs.
+	// One that differs from its manifest is not, whichever copy differs. Each
+	// is a record that decodes, so what refuses it is the comparison with
+	// the manifest.
 	for name, change := range map[string]func(*auctionJob){
-		"another limit":        func(j *auctionJob) { j.LimitBPS++ },
+		// The limit's three copies in the record agree with each other
+		// and differ from the manifest's.
+		"another limit": func(j *auctionJob) {
+			j.LimitBPS, j.MaxPrice = 5100, "51%"
+			if j.Pool != nil {
+				pool := *j.Pool
+				pool.MaxPrice = j.MaxPrice
+				j.Pool = &pool
+			}
+		},
 		"sealed":               func(j *auctionJob) { j.Sealed = true },
 		"an end_bound":         func(j *auctionJob) { j.EndBound = endBound(j.ExpiresAt + 3600) },
 		"an end_bound of zero": func(j *auctionJob) { j.EndBound = endBound(0) },
@@ -309,6 +320,9 @@ func TestPoolRecordsAreCheckedWhereTheyAreWritten(t *testing.T) {
 			record, err := json.Marshal(differing)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if _, err := decodeAuctionJob(record); err != nil {
+				t.Fatalf("the record does not decode: %v", err)
 			}
 			refused(t, f, record)
 		})
@@ -1067,7 +1081,7 @@ func TestCheck4ReadsTheRecordsOwnSpelling(t *testing.T) {
 
 	// What is no JSON object has neither member, and matches no context.
 	plain := newStorageFixture(t, false)
-	for _, record := range []string{"", "{", "[]", `"sealed"`, `{"sealed":false,}`} {
+	for _, record := range []string{"", "{", "[]", "null", " null", `"sealed"`, `{"sealed":false,}`} {
 		if matchesSchema2Copies([]byte(record), plain.held) {
 			t.Errorf("%q matches a context of schema 1", record)
 		}
@@ -1091,6 +1105,25 @@ func TestCheck4ReadsTheRecordsOwnSpelling(t *testing.T) {
 	}
 	if !bytes.Contains(again, []byte(`"end_bound":0`)) || !validRecordFor(op, again) {
 		t.Errorf("a rewritten record lost its end_bound of zero or is not valid: %s", again)
+	}
+	// A Pool record's decoding keeps it too. No Pool record of schema 2 is
+	// written, so what is compared is the record's own copies with its
+	// context, not the write's check.
+	pool := fixtures[zeroBound](t, true)
+	decodedPool, err := decodeAuctionJob(pool.record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decodedPool.EndBound == nil || *decodedPool.EndBound != 0 {
+		t.Fatalf("the decoded Pool record's end_bound = %v, want 0", decodedPool.EndBound)
+	}
+	decodedPool.Status = StatusCompleted
+	againPool, err := json.Marshal(decodedPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(againPool, []byte(`"end_bound":0`)) || !matchesSchema2Copies(againPool, pool.held) {
+		t.Errorf("a Pool record decoded and written again lost its end_bound of zero: %s", againPool)
 	}
 }
 
@@ -1358,6 +1391,75 @@ func TestFinishingRepairsAndKeepsARecordOfItsOwnSchema(t *testing.T) {
 				t.Fatal("the incumbent was not replaced")
 			}
 		})
+		// An incumbent that opens, and is the job's record as a JSON value,
+		// but fails check 4 is repaired like any record that fails its
+		// checks: kept, it would be the job's only record and no reader could
+		// read it. Two such records differ only in a member the record
+		// repeats, which a JSON value keeps once.
+		variants := []struct {
+			name string
+			// schema2 is for a variant whose member only a record of
+			// schema 2 has: a record of schema 1 without it would not be
+			// the job's record as a JSON value.
+			schema2 bool
+			make    func(op *storageOperation, data []byte) (finishing, incumbent []byte)
+		}{
+			{name: "sealed repeated in another case, in the other order", make: func(op *storageOperation, data []byte) ([]byte, []byte) {
+				own, other := strconv.FormatBool(op.job.sealed), strconv.FormatBool(!op.job.sealed)
+				body := data[:len(data)-1]
+				finishing := append(append([]byte{}, body...), `,"SEALED":`+other+`,"sealed":`+own+`}`...)
+				incumbent := append(append([]byte{}, body...), `,"sealed":`+own+`,"SEALED":`+other+`}`...)
+				return finishing, incumbent
+			}},
+			{name: "the id with another type before its copy", make: func(_ *storageOperation, data []byte) ([]byte, []byte) {
+				return data, append([]byte(`{"id":0,`), data[1:]...)
+			}},
+			{name: "sealed with another type before its copy", schema2: true, make: func(_ *storageOperation, data []byte) ([]byte, []byte) {
+				return data, append([]byte(`{"sealed":"true",`), data[1:]...)
+			}},
+			{name: "end_bound with another type before its copy", schema2: true, make: func(_ *storageOperation, data []byte) ([]byte, []byte) {
+				return data, append([]byte(`{"end_bound":"0",`), data[1:]...)
+			}},
+		}
+		for _, v := range variants {
+			if v.schema2 && !strings.HasPrefix(name, "schema 2") {
+				continue
+			}
+			t.Run(name+"/a record equal as JSON that fails check 4: "+v.name, func(t *testing.T) {
+				f, op, finished, data := make(t)
+				ctx := storageContext(t.Context(), op)
+				finishing, incumbent := v.make(op, data)
+				if !validRecordFor(op, finishing) {
+					t.Fatalf("the job's record fails check 4: %s", finishing)
+				}
+				if validRecordFor(op, incumbent) {
+					t.Fatalf("the incumbent passes check 4: %s", incumbent)
+				}
+				var a, b any
+				if decodeExactJSON(incumbent, &a) != nil || decodeExactJSON(finishing, &b) != nil || !reflect.DeepEqual(a, b) {
+					t.Fatalf("the incumbent is not the job's record as a JSON value: %s", incumbent)
+				}
+				envelope, err := f.writer.sealRecord(f.held, finished, incumbent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.put(t, finished, envelope)
+				before, _ := f.store.Get(ctx, finished)
+				if h, plain, err := f.service.openRecord(ctx, before, ""); err != nil || h == nil || !bytes.Equal(plain, incumbent) {
+					t.Fatalf("the incumbent does not open as the job's: %v", err)
+				}
+				if err := f.service.finishStoredRecord(ctx, finished, finishing); err != nil {
+					t.Fatalf("finishStoredRecord = %v, want the repair", err)
+				}
+				after := holdsTheJobsRecord(t, f, op, finished, finishing)
+				if after.Generation == before.Generation {
+					t.Fatal("the incumbent that fails check 4 was kept")
+				}
+				if _, plain, err := f.service.openRecord(ctx, after, ""); err != nil || !validRecordFor(op, plain) {
+					t.Fatalf("the finished record fails check 4 (%v): %s", err, plain)
+				}
+			})
+		}
 		t.Run(name+"/its own finished record", func(t *testing.T) {
 			f, op, finished, data := make(t)
 			ctx := storageContext(t.Context(), op)

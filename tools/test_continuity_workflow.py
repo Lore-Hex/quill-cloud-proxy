@@ -1566,6 +1566,11 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 mark="1765000000 0",
                 held={"held-us-east4": "100\n", "holding-us-east4": "176\n"},
             ),
+            # Nor does one whose finished holds are not all lines of digits,
+            # here a line that would wrap the sum to some 584 seconds.
+            "a region of the step whose finished holds would wrap": dict(
+                now=end + 250, held={"held-europe-west4": "1200\n18446744073709551000\n"}
+            ),
         }
         for label, arguments in refused.items():
             with self.subTest(case=label):
@@ -1703,6 +1708,17 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             "finished holds that are no seconds of a job": (
                 dict(now=12345, held={"held-us-central1": "999999999\n1\n"}),
                 "12345 999999999\n",
+            ),
+            # Records that are not all finished lines of digits cannot be
+            # relied on either: one whose write did not finish, and one that
+            # would wrap the sum to nothing.
+            "a finished hold whose write did not finish": (
+                dict(now=1765000000, held={"held-us-central1": "1200"}),
+                "1765000000 999999999\n",
+            ),
+            "a finished hold that would wrap the sum": (
+                dict(now=1765000000, held={"held-us-central1": "1200\n18446744073709550416\n"}),
+                "1765000000 999999999\n",
             ),
             "the most that is still a number of seconds": (
                 dict(now=12345, held={"held-us-central1": "999999997\n1\n"}),

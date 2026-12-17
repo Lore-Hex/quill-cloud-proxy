@@ -176,48 +176,94 @@ gate_hold_min() {
 # gate at a time). Any write that fails makes the caller fail closed. An open
 # hold whose record starts after now has held nothing: it adds nothing, and it
 # takes nothing back from what the other records say was spent.
+#
+# Every record is read whole before any of it is added: a line of digits that
+# its write finished, of at most nine digits for a hold and eighteen for a
+# start, so that no sum wraps, and the job's total is at most
+# GATE_HOLD_SPENT_ALL. Records that are not all such lines cannot be
+# relied on, and each reader then errs its own safe way: the job's total says
+# that all of any budget is spent, and a region's own spend, which only ever
+# lengthens a deadline, says that the region held nothing. So does a region
+# whose sum no job can have held, such as an open hold that lost its last
+# digits.
+GATE_HOLD_SPENT_ALL=999999999
+
+# gate_hold_held <file>: the sum of a held-<region> file; 0 for a file that is
+# not there. Fails for a file with any other line, or whose last line its
+# write did not finish. With lines of nine digits at most, no file of fewer
+# than nine billion lines wraps the sum.
+gate_hold_held() {
+  local file="$1" total=0 value=""
+  [ -e "${file}" ] || { printf '0\n'; return 0; }
+  [ -f "${file}" ] && [ -r "${file}" ] || return 1
+  while IFS= read -r value; do
+    [[ "${value}" =~ ^[0-9]{1,9}$ ]] || return 1
+    total=$(( total + 10#${value} ))
+  done < "${file}"
+  [ -z "${value}" ] || return 1
+  printf '%s\n' "${total}"
+}
+
+# gate_hold_started <file>: the start a holding-<region> file records. Fails
+# unless the file is that one finished line.
+gate_hold_started() {
+  local value="" rest=""
+  { IFS= read -r value && ! IFS= read -r rest && [ -z "${rest}" ]; } 2>/dev/null < "$1" || return 1
+  [[ "${value}" =~ ^[0-9]{1,18}$ ]] || return 1
+  printf '%s\n' "$(( 10#${value} ))"
+}
+
 gate_hold_spent() {
   local dir="$1" now total=0 file value
   now="$(date +%s)"
   for file in "${dir}"/held-*; do
-    [ -f "${file}" ] || continue
-    while IFS= read -r value; do
-      [[ "${value}" =~ ^[0-9]+$ ]] && total=$((total + value))
-    done < "${file}"
+    [ -e "${file}" ] || continue
+    value="$(gate_hold_held "${file}")" || { printf '%s\n' "${GATE_HOLD_SPENT_ALL}"; return 0; }
+    total=$(( total + value ))
   done
   for file in "${dir}"/holding-*; do
-    [ -f "${file}" ] || continue
-    value="$(cat "${file}" 2>/dev/null || true)"
-    [[ "${value}" =~ ^[0-9]+$ ]] && (( now > value )) && total=$((total + now - value))
+    [ -e "${file}" ] || continue
+    value="$(gate_hold_started "${file}")" || { printf '%s\n' "${GATE_HOLD_SPENT_ALL}"; return 0; }
+    if (( now > value )); then total=$(( total + now - value )); fi
   done
+  if (( total > GATE_HOLD_SPENT_ALL )); then total=${GATE_HOLD_SPENT_ALL}; fi
   printf '%s\n' "${total}"
 }
 
 gate_hold_region_spent() {
-  local dir="$1" region="$2" now total=0 value
+  local dir="$1" region="$2" now total value
   now="$(date +%s)"
-  if [ -f "${dir}/held-${region}" ]; then
-    while IFS= read -r value; do
-      [[ "${value}" =~ ^[0-9]+$ ]] && total=$((total + value))
-    done < "${dir}/held-${region}"
+  total="$(gate_hold_held "${dir}/held-${region}")" || { printf '0\n'; return 0; }
+  if [ -e "${dir}/holding-${region}" ]; then
+    value="$(gate_hold_started "${dir}/holding-${region}")" || { printf '0\n'; return 0; }
+    if (( now > value )); then total=$(( total + now - value )); fi
   fi
-  value="$(cat "${dir}/holding-${region}" 2>/dev/null || true)"
-  [[ "${value}" =~ ^[0-9]+$ ]] && (( now > value )) && total=$((total + now - value))
+  if (( total >= GATE_HOLD_SPENT_ALL )); then total=0; fi
   printf '%s\n' "${total}"
 }
 
+# gate_hold_open <dir> <region>: records the start of the region's hold. A hold
+# of an earlier gate of the region that could not be closed is closed first,
+# so what it held stays counted; one that cannot be closed fails the open.
 gate_hold_open() {
   local dir="$1" region="$2"
-  mkdir -p "${dir}" 2>/dev/null && printf '%s\n' "$(date +%s)" > "${dir}/holding-${region}" 2>/dev/null
+  mkdir -p "${dir}" 2>/dev/null || return 1
+  if [ -e "${dir}/holding-${region}" ]; then
+    gate_hold_close "${dir}" "${region}" || return 1
+  fi
+  printf '%s\n' "$(date +%s)" > "${dir}/holding-${region}" 2>/dev/null
 }
 
+# gate_hold_close <dir> <region>: moves the region's open hold to its finished
+# holds. A start that cannot be read is left where it is, where it still says
+# to the job's total that the budget is spent; a start after now held nothing.
 gate_hold_close() {
-  local dir="$1" region="$2" started
-  [ -f "${dir}/holding-${region}" ] || return 0
-  started="$(cat "${dir}/holding-${region}" 2>/dev/null || true)"
-  if [[ "${started}" =~ ^[0-9]+$ ]]; then
-    printf '%s\n' "$(( $(date +%s) - started ))" >> "${dir}/held-${region}" || return 1
-  fi
+  local dir="$1" region="$2" started held
+  [ -e "${dir}/holding-${region}" ] || return 0
+  started="$(gate_hold_started "${dir}/holding-${region}")" || return 1
+  held=$(( $(date +%s) - started ))
+  if (( held < 0 )); then held=0; fi
+  printf '%s\n' "${held}" >> "${dir}/held-${region}" || return 1
   rm -f "${dir}/holding-${region}"
 }
 
