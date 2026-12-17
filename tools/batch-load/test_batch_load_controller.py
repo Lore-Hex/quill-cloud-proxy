@@ -80,8 +80,12 @@ class ObservationTests(ControllerCase):
             with self.subTest(reason=reason):
                 harness.write_observations(**{"observed_at": now, **changes})
                 self.assertEqual(controller._observations(now), [reason])
-        harness.write_observations(observed_at=now - 120)
-        self.assertEqual(controller._observations(now), [])
+        # What observes may run on a clock a little ahead.
+        for observed_at in (now - 120, now + 60):
+            harness.write_observations(observed_at=observed_at)
+            self.assertEqual(controller._observations(now), [])
+        harness.write_observations(observed_at=now + 61)
+        self.assertEqual(controller._observations(now), ["missing_evidence:stale_observations"])
         harness.write_observations(observed_at=now, spend_microdollars=899)
         self.assertEqual(controller._observations(now), [])
 

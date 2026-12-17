@@ -1332,22 +1332,24 @@ class FreeCalls:
 
 class LatenessTests(DriverCase):
     def scheduled(self, free_calls: int) -> tuple[list, dict]:
-        """Runs the schedule on a clock that only its own waits move. Returns
-        what it sent, with the time, and its journal's records of each job."""
+        """Runs submit without its polls on a clock that only its own waits
+        move. Returns what it sent, with the time, and its journal's records of
+        each job."""
         clock = fakes.FixedClock(self.harness.clock.now())
         driver = Driver(self.harness.manifest, clock, self.out)
-        driver.open()
         sent = []
         driver._create_slots = FreeCalls(free_calls)
         driver._creates = mock.Mock()
         driver._creates.submit = lambda _call, job, _kind, _body: sent.append((job, clock.now()))
         self.epoch = clock.now()
-        driver.journal.append({"k": "start", "epoch": self.epoch})
-        try:
-            thread, _ = self.in_thread(lambda: driver._schedule(self.epoch))
-            self.join(thread)
-        finally:
-            driver.journal.close()
+
+        def run(schedule, resume):
+            self.assertTrue(schedule)
+            driver._schedule(resume)
+            return "drained"
+        driver._run = run
+        self.assertEqual(driver.submit(), 0)
+        self.assertEqual([record["epoch"] for record in self.records("start")], [self.epoch])
         return sent, {kind: self.by_job(kind) for kind in ("intent", "missed")}
 
     def test_each_create_is_sent_at_its_time(self):
@@ -1453,10 +1455,58 @@ class PollingTests(DriverCase):
                 driver._polls = mock.Mock(submit=submit)
                 driver._enqueue("s1", delay)
                 with mock.patch.object(driver._random, "uniform", return_value=jitter) as uniform:
-                    driver._poll_loop()
+                    self.poll(driver)
                 self.assertEqual(uniform.mock_calls, [mock.call(-2, 2)] if delay is None else [])
                 self.assertEqual(seen, [("s1", expected)])
                 self.assertEqual(sleeps, expected_sleeps)
+
+    def poll(self, driver):
+        """Runs the poll loop, in a thread: one that waits for what never comes
+        fails at the guard, and then ends."""
+        thread, _ = self.in_thread(driver._poll_loop)
+        try:
+            self.join(thread)
+        finally:
+            driver._finish.set()
+
+    def test_an_accepted_create_is_polled_one_interval_later_and_then_again(self):
+        """The loop takes up what a poll put back a turn later, a second at
+        most: hence 7 between polls of a 6-second interval."""
+        clock = fakes.FixedClock(self.harness.clock.now())
+        driver = Driver(self.harness.manifest, clock, self.out)
+        driver.open()
+        slot = self.harness.manifest.slots[0]
+        body = self.harness.manifest.body(slot.phase, slot.kind, slot.job, slot.items)
+        driver._create_slots, driver._poll_slots = FreeCalls(1), threading.BoundedSemaphore(1)
+        driver._create_slots.release = lambda: None
+        driver._creates = mock.Mock(submit=lambda call, *args: call(*args))
+        driver.read = mock.Mock(return_value=(503, None, "http_503"))
+        polled = []
+
+        def submit(call, job):
+            self.assertEqual(call, driver._poll)
+            polled.append((job, clock.now() - start))
+            call(job)
+            if len(polled) == 3:
+                driver._finish.set()
+
+        def sleep(seconds):
+            if clock.now() - start >= 20 and not driver._finish.is_set():
+                self.fail(f"three polls should have been made by now: {polled}")
+            clock.moment += seconds
+        clock.sleep = sleep
+        driver._polls = mock.Mock(submit=submit)
+        start = clock.now()
+        try:
+            driver.journal.append({"k": "start", "epoch": start})
+            self.assertTrue(driver._dispatch(slot.job, slot.kind, slot.phase, None, slot.items, body, start))
+            self.assertEqual(driver.state.jobs[slot.job].outcome, "accepted")
+            with mock.patch.object(driver._random, "uniform", return_value=0.0):
+                self.poll(driver)
+        finally:
+            driver.journal.close()
+            self.wait_for(self.harness.gateway.finished)
+        self.assertEqual(polled, [(slot.job, 6.0), (slot.job, 13.0), (slot.job, 20.0)])
 
 
 class QualifyingTests(DriverCase):
@@ -2166,7 +2216,7 @@ class FirstRefusalTests(DriverCase):
 
 class CleanupDiscoveryTests(DriverCase):
     def prepare_unresolved_live_pool(self, job: str = "s2"):
-        now = float(int(self.harness.clock.now()))
+        now = self.harness.clock.now()
         fixed = fakes.FixedClock(now)
         self.harness.stub.clock = fixed
         self.harness.stub.ledger.now = fixed.now
@@ -2291,7 +2341,7 @@ class CleanupDiscoveryTests(DriverCase):
         # Subtest 2: receipts succeed on pass 0, then become unavailable on post-cancel reconcile.
         harness2 = fakes.Harness()
         self.addCleanup(harness2.close)
-        now2 = float(int(harness2.clock.now()))
+        now2 = harness2.clock.now()
         fixed2 = fakes.FixedClock(now2)
         harness2.stub.clock = fixed2
         harness2.stub.ledger.now = fixed2.now
@@ -2356,7 +2406,7 @@ class CleanupDiscoveryTests(DriverCase):
         # Subtest 2: independent controller work_deadline hard stop exits drain immediately and preserves stop file.
         harness2 = fakes.Harness()
         self.addCleanup(harness2.close)
-        now = float(int(harness2.clock.now()))
+        now = harness2.clock.now()
         before_deadline = fakes.FixedClock(now)
         harness2.stub.clock = before_deadline
         harness2.stub.ledger.now = before_deadline.now

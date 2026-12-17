@@ -587,6 +587,9 @@ class TLSTests(unittest.TestCase):
     def test_requests_over_tls_are_answered_and_their_peer_recorded(self):
         context = ssl.create_default_context(cafile=self.cert)
         connection = http.client.HTTPSConnection("localhost", self.port, context=context, timeout=fakes.GUARD)
+        # The port is this test's on 127.0.0.1 alone; localhost may be ::1 first.
+        connection.sock = context.wrap_socket(socket.create_connection(("127.0.0.1", self.port), timeout=fakes.GUARD),
+                                              server_hostname="localhost")
         text = fixtures.item_text("rehearsal-unit", "plateau", "pool", "s2", 0, 96)
         connection.request("POST", PROVIDER_PATH, json.dumps({
             "model": "stand-in-wire-1", "messages": [{"role": "user", "content": text}], "max_tokens": 8}),
