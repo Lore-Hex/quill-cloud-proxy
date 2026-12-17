@@ -1,5 +1,8 @@
 # Sealed batches: the stage 2b load test
 
+**Amended on 2026-12-17 by [the first launch](sealed-batches-first-launch.md).**
+Where the two disagree, that document is right until this text is corrected.
+
 This is a design for work to build. It is not a run record or a capacity
 claim. It implements [stage 2b](sealed-batches-rollout.md#2b-shadow) and
 [Shadow](sealed-batches.md#shadow). Those documents own the shadow rules.
