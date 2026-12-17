@@ -113,7 +113,7 @@ func outboxTestSigner(t *testing.T) *receipt.Signer {
 // outboxTestWriter is a started writer over store, flushed at test end.
 func outboxTestWriter(t *testing.T, store *outboxTestStore, signer *receipt.Signer) *settleoutbox.Writer {
 	t.Helper()
-	plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) { return store, nil })
+	plan := prepareSettleOutbox("outbox-bucket", oneStore(store))
 	if !plan.Configured() {
 		t.Fatal("prepareSettleOutbox returned nil for a configured bucket")
 	}
@@ -149,7 +149,7 @@ func TestOutboxSignsOnlyWithARegisteredBootKey(t *testing.T) {
 			client := trustedrouter.New("http://127.0.0.1:18080", "internal", &http.Client{})
 			tc.register(client)
 			store := newOutboxTestStore()
-			plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) { return store, nil })
+			plan := prepareSettleOutbox("outbox-bucket", oneStore(store))
 			writer := startSettleOutbox(t.Context(), plan, client.RegisteredBootSigner())
 			q := &settlementRetryQueue{}
 			q.SetOutbox(writer)
@@ -200,7 +200,7 @@ func TestRetryExhaustionParksTheFrozenTerminal(t *testing.T) {
 		store := newOutboxTestStore()
 		signer := outboxTestSigner(t)
 		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2, baseDelay: time.Millisecond, maxDelay: time.Millisecond}
-		plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) { return store, nil })
+		plan := prepareSettleOutbox("outbox-bucket", oneStore(store))
 		writer := startSettleOutbox(ctx, plan, signer)
 		q.SetOutbox(writer)
 		q.Start(ctx)
@@ -371,26 +371,22 @@ func TestParkSkipsJobsWithNothingToSend(t *testing.T) {
 	store.parked(t, 0)
 }
 
+// oneStore has prepareSettleOutbox write entries and copies through store.
+func oneStore(store settleoutbox.Store) func(string) (settleOutboxStores, error) {
+	return func(string) (settleOutboxStores, error) { return settleOutboxStores{Store: store}, nil }
+}
+
 func TestPrepareSettleOutboxIsOffWithoutABucketOrAStore(t *testing.T) {
-	if plan := prepareSettleOutbox("", func(string) (settleoutbox.Store, error) {
+	if plan := prepareSettleOutbox("", func(string) (settleOutboxStores, error) {
 		t.Fatal("store built without a bucket")
-		return nil, nil
+		return settleOutboxStores{}, nil
 	}); plan.Configured() {
 		t.Fatal("plan built without a bucket")
 	}
-	if plan := prepareSettleOutbox("bucket", func(string) (settleoutbox.Store, error) {
-		return nil, errors.New("unsupported_cloud")
+	if plan := prepareSettleOutbox("bucket", func(string) (settleOutboxStores, error) {
+		return settleOutboxStores{}, errors.New("unsupported_cloud")
 	}); plan.Configured() {
 		t.Fatal("plan built without a store")
-	}
-	built := 0
-	if plan := prepareSettleOutbox("bucket", func(string) (settleoutbox.Store, error) {
-		if built++; built == 2 {
-			return nil, errors.New("no identity")
-		}
-		return newOutboxTestStore(), nil
-	}); plan.Configured() || built != 2 {
-		t.Fatalf("plan built without a client for the copies, after %d", built)
 	}
 	if writer := startSettleOutbox(t.Context(), nil, nil); writer != nil {
 		t.Fatal("writer started from a nil plan")

@@ -2,13 +2,176 @@
 
 package main
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
+)
 
 // A GCP build reaches GCS with the Batch identity: a configured bucket turns
 // the outbox on. Nothing is contacted at construction.
 func TestSettleOutboxStoreIsAvailableOnGCP(t *testing.T) {
-	store, err := settleOutboxStore("outbox-bucket")
-	if err != nil || store == nil {
-		t.Fatalf("settleOutboxStore = %v, %v", store, err)
+	stores, err := newSettleOutboxStores("outbox-bucket")
+	if err != nil || stores.Store == nil || stores.copies == nil || stores.keepToken == nil {
+		t.Fatalf("newSettleOutboxStores = %+v, %v", stores, err)
+	}
+}
+
+// When the gateway stops, the charge of a queued job is saved with the token
+// there is, whatever has become of the next one. Only a boot that has no token
+// fetches one then, for the charge and not for a copy: the launcher answers one
+// call at a time, and the job at the router, whose copy has to wait, would
+// otherwise have its token fetched first.
+func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
+	const (
+		mint     = 4200 * time.Millisecond
+		exchange = 100 * time.Millisecond
+		write    = 200 * time.Millisecond
+	)
+	for _, tc := range []struct {
+		name string
+		// mints says how long each call to the launcher takes; one of 0 fails.
+		mints []time.Duration
+		stops time.Duration // after the boot
+		// wantMints is when each call is made, and wantSaved when the charge is
+		// there, after the gateway began to stop.
+		wantMints []time.Duration
+		wantSaved time.Duration
+	}{
+		{"a token at hand", []time.Duration{mint}, time.Minute, []time.Duration{0}, 3*time.Second + write},
+		{"its next one slow to come", []time.Duration{mint, time.Hour}, 3001 * time.Second,
+			[]time.Duration{0, 3000 * time.Second}, 3*time.Second + write},
+		{"no token yet", []time.Duration{0, mint}, 10 * time.Second,
+			[]time.Duration{0, 13 * time.Second}, 3*time.Second + mint + exchange + write},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				boot := time.Now()
+				var mu sync.Mutex
+				var minted []time.Duration
+				saved := map[string]time.Time{}
+				identity, err := byokcache.NewConfidentialSpaceTokenSource(
+					"//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/trusted/providers/confidential-space",
+					&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						time.Sleep(exchange)
+						return jsonResponse(r, http.StatusOK, `{"access_token":"token","expires_in":3600}`), nil
+					})})
+				if err != nil {
+					t.Fatal(err)
+				}
+				launcher := make(chan struct{}, 1)
+				identity.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
+					mu.Lock()
+					call := len(minted)
+					minted = append(minted, time.Since(boot))
+					mu.Unlock()
+					if call >= len(tc.mints) {
+						t.Errorf("call %d to the launcher after %s", call+1, time.Since(boot))
+						return nil, errors.New("one too many")
+					}
+					select {
+					case launcher <- struct{}{}:
+						defer func() { <-launcher }()
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					if tc.mints[call] == 0 {
+						return nil, errors.New("launcher unavailable")
+					}
+					select {
+					case <-time.After(tc.mints[call]):
+						return []byte("attestation"), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				// The bucket takes charges, and no copies: the jobs have none to
+				// fall back on.
+				bucket := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					if r.Header.Get("Authorization") != "Bearer token" {
+						t.Errorf("sent with %q", r.Header.Get("Authorization"))
+					}
+					if strings.Contains(string(body), `"reason":"first_failure"`) {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					if !strings.Contains(string(body), `"reason":"shutdown"`) {
+						t.Errorf("sent %s", body)
+					}
+					time.Sleep(write)
+					mu.Lock()
+					defer mu.Unlock()
+					saved[authOfObject(r.URL.Query().Get("name"))] = time.Now()
+					return jsonResponse(r, http.StatusOK, `{"generation":"1"}`), nil
+				})
+				plan := prepareSettleOutbox("outbox-bucket", func(string) (settleOutboxStores, error) {
+					return settleOutboxStoresOf(identity, func(tokens batch.AccessTokenSource) *batch.GCSStore {
+						return batch.NewGCSStoreForTest("outbox-bucket", &http.Client{Transport: bucket}, tokens)
+					}), nil
+				})
+				writer := startSettleOutbox(ctx, plan, nil)
+				time.Sleep(tc.stops)
+
+				answer := make(chan struct{})
+				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+					select {
+					case <-answer:
+						return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+				})
+				q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
+				q.SetOutbox(writer)
+				for _, id := range []string{"at_router", "queued"} {
+					if !q.Enqueue(inMemorySettleJob(gateway, id)) {
+						t.Fatalf("Enqueue %s refused", id)
+					}
+					synctest.Wait()
+					q.Start(ctx)
+					synctest.Wait()
+				}
+
+				// The process stops, with the time it gives each flush (run in main.go).
+				began := time.Now()
+				flush, stopFlush := context.WithTimeout(ctx, 3*time.Second)
+				defer stopFlush()
+				q.Flush(flush)
+				outboxFlush, stopOutboxFlush := context.WithTimeout(ctx, 5*time.Second)
+				defer stopOutboxFlush()
+				if err := writer.Flush(outboxFlush); err == nil || writer.Pending() != 1 || time.Since(began) != 8*time.Second {
+					t.Errorf("outbox flush = %v after %s, %d left, want 1 left after 8s", err, time.Since(began), writer.Pending())
+				}
+				mu.Lock()
+				if len(saved) != 1 || saved["queued"].Sub(began) != tc.wantSaved {
+					t.Errorf("saved %v, want the queued job's charge alone, %s after %s", saved, tc.wantSaved, began)
+				}
+				if !slices.Equal(minted, tc.wantMints) {
+					t.Errorf("the launcher was called after %v, want %v", minted, tc.wantMints)
+				}
+				mu.Unlock()
+				// The process would be gone by now. Here the answer ends the last job.
+				close(answer)
+				if err := writer.Flush(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+		})
 	}
 }

@@ -20,6 +20,14 @@ const (
 	confidentialSpaceSTSAudience = "https://sts.googleapis.com"
 	defaultSTSEndpoint           = "https://sts.googleapis.com/v1/token"
 	cloudPlatformScope           = "https://www.googleapis.com/auth/cloud-platform"
+
+	// tokenMargin is how long before its end a token is no longer used.
+	tokenMargin = 30 * time.Second
+	// Keep fetches the next token refreshBefore the end of the one it has, or
+	// halfway for one that does not last twice that, and tries again
+	// refreshRetry after a failure.
+	refreshBefore = 10 * time.Minute
+	refreshRetry  = 30 * time.Second
 )
 
 // ConfidentialSpaceTokenSource exchanges a launcher-minted attestation JWT
@@ -33,9 +41,13 @@ type ConfidentialSpaceTokenSource struct {
 	Now              func() time.Time
 	MintToken        func(context.Context, string) ([]byte, error)
 
-	mu        sync.Mutex
+	// fetching has the callers of Token fetch one token between them.
+	fetching sync.Mutex
+
+	mu        sync.Mutex // guards the rest, and is never held while fetching
 	token     string
 	expiresAt time.Time
+	arrived   chan struct{} // closed when a token is stored; nil with no one waiting
 }
 
 func NewConfidentialSpaceTokenSource(providerAudience string, httpc *http.Client) (*ConfidentialSpaceTokenSource, error) {
@@ -59,12 +71,80 @@ func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error
 	if s == nil {
 		return "", fmt.Errorf("confidential identity: nil token source")
 	}
+	if token, _ := s.atHand(); token != "" {
+		return token, nil
+	}
+	s.fetching.Lock()
+	defer s.fetching.Unlock()
+	if token, _ := s.atHand(); token != "" {
+		return token, nil
+	}
+	return s.fetch(ctx)
+}
+
+// atHand returns the token there is, or "" and a channel that closes when the
+// next one is stored.
+func (s *ConfidentialSpaceTokenSource) atHand() (string, <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.Now()
-	if s.token != "" && now.Before(s.expiresAt.Add(-30*time.Second)) {
+	if s.token != "" && s.Now().Before(s.expiresAt.Add(-tokenMargin)) {
 		return s.token, nil
 	}
+	if s.arrived == nil {
+		s.arrived = make(chan struct{})
+	}
+	return "", s.arrived
+}
+
+// Keep keeps a token at hand until ctx ends: it fetches one now, and each next
+// one long before the last one ends. Token then has one to return at once, and
+// fetches its own only while Keep has none yet, without waiting for it. failed
+// is told why a token could not be fetched.
+func (s *ConfidentialSpaceTokenSource) Keep(ctx context.Context, failed func(error)) {
+	for {
+		wait := refreshRetry
+		if _, err := s.fetch(ctx); err == nil {
+			s.mu.Lock()
+			lasts := s.expiresAt.Sub(s.Now())
+			s.mu.Unlock()
+			wait = max(wait, lasts/2, lasts-refreshBefore)
+		} else if ctx.Err() == nil {
+			failed(err)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// KeptToken is the token that Keep, or a caller of Token, has fetched.
+type KeptToken struct{ source *ConfidentialSpaceTokenSource }
+
+// Kept returns a source of the same token that never fetches one.
+func (s *ConfidentialSpaceTokenSource) Kept() KeptToken { return KeptToken{s} }
+
+// Token waits, as long as ctx allows, until there is a token.
+func (k KeptToken) Token(ctx context.Context) (string, error) {
+	for {
+		token, arrived := k.source.atHand()
+		if token != "" {
+			return token, nil
+		}
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			return "", fmt.Errorf("confidential identity: no token at hand: %w", ctx.Err())
+		}
+	}
+}
+
+// fetch exchanges a new attestation for a token, and stores it.
+func (s *ConfidentialSpaceTokenSource) fetch(ctx context.Context) (string, error) {
+	now := s.Now()
 	attestationToken, err := s.MintToken(ctx, confidentialSpaceSTSAudience)
 	if err != nil {
 		return "", fmt.Errorf("confidential identity: mint attestation token: %w", err)
@@ -109,7 +189,14 @@ func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error
 	if decoded.ExpiresIn <= 0 {
 		decoded.ExpiresIn = 60
 	}
-	s.token = decoded.AccessToken
-	s.expiresAt = now.Add(time.Duration(decoded.ExpiresIn) * time.Second)
-	return s.token, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if expiresAt := now.Add(time.Duration(decoded.ExpiresIn) * time.Second); expiresAt.After(s.expiresAt) {
+		s.token, s.expiresAt = decoded.AccessToken, expiresAt
+	}
+	if s.arrived != nil {
+		close(s.arrived)
+		s.arrived = nil
+	}
+	return decoded.AccessToken, nil
 }

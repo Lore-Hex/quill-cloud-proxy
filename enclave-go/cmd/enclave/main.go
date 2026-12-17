@@ -598,7 +598,7 @@ func main() {
 	// Before any boot registration starts: every registration path sends it.
 	// The outbox is resolved (not started) here so the declaration says
 	// exactly whether this boot will park terminals.
-	settleOutboxPlan := prepareSettleOutbox(settleOutboxBucket(), settleOutboxStore)
+	settleOutboxPlan := prepareSettleOutbox(settleOutboxBucket(), newSettleOutboxStores)
 	declareStageDBootCapabilities(trGateway, stageDConfig, settleOutboxPlan.Configured())
 	fmt.Fprintf(os.Stderr, "spend_lease.local_admission_flag enabled=%t\n", boot.SpendLeaseLocalAdmission)
 	fmt.Fprintf(os.Stderr, "enclave.stage_d_flags usage_heartbeat=%t terminate_at_cap=%t heartbeat_budget_ms=%d settle_before_terminal_ms=%d\n",

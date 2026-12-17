@@ -250,9 +250,8 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 	return w
 }
 
-// CopyTo writes copies through store: the same bucket, by a client of its own.
-// One client's calls can wait for each other, for its token say, and a copy
-// must never hold up an entry. Call it before Start.
+// CopyTo writes copies through store: the same bucket, by a client whose calls
+// hold up none of the entries' client. Call it before Start.
 func (w *Writer) CopyTo(store ObjectStore) { w.copies = store }
 
 // Write parks one entry now. A 412 from the store means the object exists.
@@ -282,7 +281,8 @@ func (w *Writer) writeTo(ctx context.Context, store ObjectStore, entry Entry) (R
 	}
 }
 
-// Start runs the write goroutine until ctx ends.
+// Start runs the write goroutine until ctx ends. Flush before that: an entry
+// still queued then is not written, nor logged as lost.
 func (w *Writer) Start(ctx context.Context) {
 	if w == nil {
 		return

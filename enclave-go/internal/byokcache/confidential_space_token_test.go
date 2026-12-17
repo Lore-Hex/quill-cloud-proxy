@@ -4,11 +4,15 @@ package byokcache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -78,4 +82,183 @@ func TestNewConfidentialSpaceTokenSourceRejectsNonProviderAudience(t *testing.T)
 	if _, err := NewConfidentialSpaceTokenSource("https://attacker.example", nil); err == nil {
 		t.Fatal("accepted invalid provider audience")
 	}
+}
+
+// keptSource is a source whose launcher answers each call as mint says, given
+// its number from 1, and whose tokens are named by the attestation and last for
+// the given time.
+func keptSource(t *testing.T, lasts time.Duration, mint func(ctx context.Context, call int) error) *ConfidentialSpaceTokenSource {
+	t.Helper()
+	source, err := NewConfidentialSpaceTokenSource(
+		"//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/trusted/providers/confidential-space",
+		&http.Client{Transport: kmsRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if err := r.ParseForm(); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
+				fmt.Sprintf(`{"access_token":%q,"expires_in":%d}`, r.PostForm.Get("subject_token"), int(lasts.Seconds()))))}, nil
+		})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := make(chan int, 1)
+	calls <- 0
+	source.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
+		call := <-calls + 1
+		calls <- call
+		if err := mint(ctx, call); err != nil {
+			return nil, err
+		}
+		return fmt.Appendf(nil, "token %d", call), nil
+	}
+	return source
+}
+
+// Keep has the next token long before the last one ends, however long that
+// takes, and no one who asks meanwhile waits or fetches one.
+func TestKeepHasATokenAtHand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var minted []time.Duration
+		source := keptSource(t, time.Hour, func(ctx context.Context, call int) error {
+			minted = append(minted, time.Since(start))
+			switch call {
+			case 1:
+				time.Sleep(2 * time.Second)
+			case 2:
+				return errors.New("launcher unavailable")
+			case 3:
+				time.Sleep(5 * time.Minute)
+			}
+			return nil
+		})
+		ctx, stop := context.WithCancel(t.Context())
+		var failures []string
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			source.Keep(ctx, func(err error) { failures = append(failures, err.Error()) })
+		}()
+		synctest.Wait()
+
+		if token, err := source.Kept().Token(t.Context()); err != nil || token != "token 1" || time.Since(start) != 2*time.Second {
+			t.Fatalf("token = %q, %v after %s, want token 1 after 2s", token, err, time.Since(start))
+		}
+		// The second call fails at 50m0s, and the third takes from 50m30s to 55m30s.
+		for _, ask := range []struct {
+			at   time.Duration
+			want string
+		}{{50 * time.Minute, "token 1"}, {55 * time.Minute, "token 1"}, {55*time.Minute + 31*time.Second, "token 3"}, {100 * time.Minute, "token 3"}} {
+			time.Sleep(ask.at - time.Since(start))
+			synctest.Wait()
+			for _, tokens := range []interface {
+				Token(context.Context) (string, error)
+			}{source, source.Kept()} {
+				if token, err := tokens.Token(t.Context()); err != nil || token != ask.want || time.Since(start) != ask.at {
+					t.Errorf("%T at %s = %q, %v after %s, want %s at once", tokens, ask.at, token, err, time.Since(start)-ask.at, ask.want)
+				}
+			}
+		}
+		// The third token was asked for at 50m30s and lasts an hour from then.
+		time.Sleep(time.Minute)
+		stop()
+		synctest.Wait()
+		select {
+		case <-ended:
+		default:
+			t.Error("Keep goes on after its context has ended")
+		}
+		if want := []time.Duration{0, 50 * time.Minute, 50*time.Minute + 30*time.Second, 100*time.Minute + 30*time.Second}; !slices.Equal(minted, want) {
+			t.Errorf("fetched at %v, want %v", minted, want)
+		}
+		if want := []string{"confidential identity: mint attestation token: launcher unavailable"}; !slices.Equal(failures, want) {
+			t.Errorf("failures = %q, want %q", failures, want)
+		}
+	})
+}
+
+// A token that does not last long is fetched again halfway, and one that hardly
+// lasts at all not without a pause.
+func TestKeepRefreshesInTime(t *testing.T) {
+	for lasts, want := range map[time.Duration]time.Duration{
+		time.Hour: 50 * time.Minute, 20 * time.Minute: 10 * time.Minute, 2 * time.Minute: time.Minute, time.Second: 30 * time.Second,
+	} {
+		t.Run(lasts.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start, second := time.Now(), make(chan time.Duration, 1)
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				source := keptSource(t, lasts, func(_ context.Context, call int) error {
+					if call == 2 {
+						second <- time.Since(start)
+						stop()
+					}
+					return nil
+				})
+				source.Keep(ctx, func(err error) { t.Errorf("failed: %v", err) })
+				if got := <-second; got != want {
+					t.Errorf("the second token was asked for after %s, want %s", got, want)
+				}
+			})
+		})
+	}
+}
+
+// With no token at hand, Token fetches one itself and does not wait for Keep's,
+// which may be slow to come.
+func TestTokenDoesNotWaitForKeep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		source := keptSource(t, time.Hour, func(ctx context.Context, call int) error {
+			if call == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			time.Sleep(time.Second)
+			return nil
+		})
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go source.Keep(ctx, func(err error) { t.Errorf("failed: %v", err) })
+		synctest.Wait()
+		if token, err := source.Token(t.Context()); err != nil || token != "token 2" || time.Since(start) != time.Second {
+			t.Errorf("Token = %q, %v after %s, want token 2 after 1s", token, err, time.Since(start))
+		}
+	})
+}
+
+// Kept's token is one that another call has fetched. It waits for that as long
+// as it may, and again once that token has ended.
+func TestKeptNeverFetchesAToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		source := keptSource(t, 2*time.Minute, func(_ context.Context, call int) error {
+			calls = call
+			return nil
+		})
+		for round, want := range []string{"token 1", "token 2"} {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			token, err := source.Kept().Token(ctx)
+			cancel()
+			if token != "" || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 5*time.Second || calls != round {
+				t.Fatalf("Kept = %q, %v after %s and %d fetched, want nothing after 5s and %d", token, err, time.Since(start), calls, round)
+			}
+			got := make(chan string, 2)
+			for range 2 {
+				go func() {
+					token, err := source.Kept().Token(t.Context())
+					got <- fmt.Sprint(token, " ", err)
+				}()
+			}
+			synctest.Wait()
+			if _, err := source.Token(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if a, b := <-got, <-got; a != want+" <nil>" || b != a || calls != round+1 {
+				t.Fatalf("Kept = %q and %q with %d fetched, want %s twice", a, b, calls, want)
+			}
+			time.Sleep(90 * time.Second) // it ends 30 s before its time
+		}
+	})
 }

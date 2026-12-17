@@ -42,10 +42,19 @@ func settleOutboxSweepEnabled() bool {
 // starts, while the writer itself starts later, once the boot's signer exists.
 type settleOutboxPlan struct {
 	bucket string
-	store  settleoutbox.Store
-	// copies is the same bucket through a client with a token of its own, for
-	// the copies of jobs still being retried (Writer.CopyTo).
-	copies settleoutbox.Store
+	stores settleOutboxStores
+}
+
+// settleOutboxStores is the bucket, as each kind of write reaches it.
+type settleOutboxStores struct {
+	settleoutbox.Store
+	// copies is for the copies of jobs still being retried (Writer.CopyTo). It
+	// uses a token that is there and never fetches one, since one fetch waits
+	// for another and a copy must hold up no entry. nil: Store, for both.
+	copies settleoutbox.ObjectStore
+	// keepToken keeps a token there for both, until its context ends. A charge
+	// parked at shutdown then needs none fetched in the seconds that are left.
+	keepToken func(context.Context)
 }
 
 // Configured reports whether this boot will park terminals: the declaration
@@ -53,21 +62,17 @@ type settleOutboxPlan struct {
 func (p *settleOutboxPlan) Configured() bool { return p != nil }
 
 // prepareSettleOutbox resolves the configuration. It contacts nothing.
-func prepareSettleOutbox(bucket string, newStore func(bucket string) (settleoutbox.Store, error)) *settleOutboxPlan {
+func prepareSettleOutbox(bucket string, newStores func(bucket string) (settleOutboxStores, error)) *settleOutboxPlan {
 	if bucket == "" {
 		fmt.Fprintln(os.Stderr, "enclave.settle_outbox_disabled reason=no_bucket")
 		return nil
 	}
-	store, err := newStore(bucket)
-	var copies settleoutbox.Store
-	if err == nil {
-		copies, err = newStore(bucket)
-	}
+	stores, err := newStores(bucket)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.settle_outbox_disabled reason=%q bucket=%q\n", err.Error(), bucket)
 		return nil
 	}
-	return &settleOutboxPlan{bucket: bucket, store: store, copies: copies}
+	return &settleOutboxPlan{bucket: bucket, stores: stores}
 }
 
 // startSettleOutbox starts the writer for a prepared plan. signer is the boot
@@ -79,10 +84,15 @@ func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, signer spend
 	if plan == nil {
 		return nil
 	}
-	writer := settleoutbox.NewWriter(plan.store, signer, func(format string, args ...any) {
+	writer := settleoutbox.NewWriter(plan.stores, signer, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	})
-	writer.CopyTo(plan.copies)
+	if plan.stores.copies != nil {
+		writer.CopyTo(plan.stores.copies)
+	}
+	if plan.stores.keepToken != nil {
+		go plan.stores.keepToken(ctx)
+	}
 	writer.Start(ctx)
 	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_started bucket=%q boot_signed=%t\n", plan.bucket, signer != nil)
 	return writer
@@ -108,7 +118,7 @@ func startSettleOutboxSweeper(ctx context.Context, plan *settleOutboxPlan, sweep
 		fmt.Fprintln(os.Stderr, "enclave.settle_outbox_sweeper_disabled reason=no_control_plane")
 		return nil
 	}
-	sweeper := settleoutbox.NewSweeper(plan.store, replay, func(format string, args ...any) {
+	sweeper := settleoutbox.NewSweeper(plan.stores, replay, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	})
 	sweeper.Start(ctx)

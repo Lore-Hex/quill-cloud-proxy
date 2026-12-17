@@ -2,14 +2,10 @@
 
 package main
 
-import (
-	"errors"
-
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/settleoutbox"
-)
+import "errors"
 
 // AWS and Azure enclaves have no attested GCS identity; the outbox stays off
 // there even when a bucket is configured.
-func settleOutboxStore(string) (settleoutbox.Store, error) {
-	return nil, errors.New("unsupported_cloud")
+func newSettleOutboxStores(string) (settleOutboxStores, error) {
+	return settleOutboxStores{}, errors.New("unsupported_cloud")
 }

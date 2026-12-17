@@ -33,12 +33,17 @@ being retried.
 When the retry queue lets go of a job whose copy is not in the bucket, the copy
 is dropped and the job is written afresh, with the reason the queue let go:
 `retry_exhausted`, `evicted`, `queue_full`, `queue_disabled` (the queue's size
-is 0) or `shutdown`. These writes have a line and a Cloud Storage client of
-their own, with its own token, so they wait for no copy of a job still being
-retried. Only the attestation the two clients get their tokens with comes from
-one place, the launcher, which answers one call at a time. At most 4,096 wait in it; one more
-is dropped, with `settle_outbox.drop` in the log. `shutdown` is also the reason
-for a request-path settle that was still under way when the gateway stopped.
+is 0) or `shutdown`. These writes have a line and connections of their own, so
+they wait for no copy of a job still being retried. At most 4,096 wait in the
+line; one more is dropped, with `settle_outbox.drop` in the log. `shutdown` is
+also the reason for a request-path settle that was still under way when the
+gateway stopped.
+
+Both kinds of write use one Cloud Storage token. The gateway fetches it when it
+starts and then a new one ten minutes before each ends, so that a write at
+shutdown needs none fetched. While it cannot, it logs
+`enclave.settle_outbox_token_failed` and tries again every 30 seconds. With no
+token left, copies wait for one, and a write in the line fetches its own.
 
 **Rolling back:** a gateway that parks a settle at its first failure must not
 run beside a sweeper from before this wait. Roll back the writer first, in

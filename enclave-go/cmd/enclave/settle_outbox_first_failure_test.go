@@ -716,87 +716,6 @@ func TestAStalledCopyLosesNoCharge(t *testing.T) {
 	}
 }
 
-// tokenStore gets a token before each Put, one call at a time, as the GCS
-// client does: a token that stalls holds up every other call of that client.
-type tokenStore struct {
-	*timedOutboxStore
-	token chan struct{} // holds one; a mutex would stop the bubble's clock
-	calls *atomic.Int32 // of every client's tokens; the first one stalls
-}
-
-func (s *tokenStore) Put(ctx context.Context, name string, data []byte, condition batch.PutCondition) (batch.StoredObject, error) {
-	s.token <- struct{}{}
-	if s.calls.Add(1) == 1 {
-		<-ctx.Done()
-	}
-	<-s.token
-	return s.timedOutboxStore.Put(ctx, name, data, condition)
-}
-
-// A copy of a job still waiting for the router's answer may be stuck getting its
-// token when the gateway stops. Another job's charge is saved at once all the
-// same, since the entries' client gets its own.
-func TestACopysStalledTokenLosesNoCharge(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		store := newTimedOutboxStore(time.Now)
-		var calls atomic.Int32
-		plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) {
-			return &tokenStore{timedOutboxStore: store, token: make(chan struct{}, 1), calls: &calls}, nil
-		})
-		writer := startSettleOutbox(ctx, plan, nil)
-		answer := make(chan struct{})
-		gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-			select {
-			case <-answer:
-				return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
-			case <-r.Context().Done():
-				return nil, r.Context().Err()
-			}
-		})
-		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2}
-		q.SetOutbox(writer)
-		for _, id := range []string{"at_router", "queued"} {
-			if !q.Enqueue(inMemorySettleJob(gateway, id)) {
-				t.Fatalf("Enqueue %s refused", id)
-			}
-			synctest.Wait()
-			q.Start(ctx)
-			synctest.Wait()
-		}
-
-		// The process stops, with the time it gives each flush (run in main.go).
-		began := time.Now()
-		flush, stopFlush := context.WithTimeout(ctx, 3*time.Second)
-		defer stopFlush()
-		q.Flush(flush)
-		outboxFlush, stopOutboxFlush := context.WithTimeout(ctx, 5*time.Second)
-		defer stopOutboxFlush()
-		if err := writer.Flush(outboxFlush); err == nil || writer.Pending() != 1 || time.Since(began) != 8*time.Second {
-			t.Errorf("outbox flush = %v after %s, %d left, want 1 left after 8s", err, time.Since(began), writer.Pending())
-		}
-		names := store.names(settleoutbox.ObjectPrefix)
-		if len(names) != 1 || authOfObject(names[0]) != "queued" {
-			t.Fatalf("bucket = %v, want the queued job's charge alone", names)
-		}
-		object := store.decodeAll(t, settleoutbox.ObjectPrefix)[names[0]]
-		if object.Reason != "shutdown" || object.Attempts != 1 {
-			t.Errorf("object = %+v, want shutdown after 1 attempt", object)
-		}
-		store.mu.Lock()
-		if saved := store.stored[names[0]].Sub(began); saved != 3*time.Second {
-			t.Errorf("saved after %s, want 3s", saved)
-		}
-		store.mu.Unlock()
-		// The process would be gone by now. Here the answer ends the last job.
-		close(answer)
-		if err := writer.Flush(ctx); err != nil {
-			t.Error(err)
-		}
-	})
-}
-
 // Each way the queue lets go of a job whose copy is still being written drops
 // that copy and gives the job a write of its own.
 func TestLettingGoOfAJobStartsAFreshWrite(t *testing.T) {
@@ -1745,8 +1664,8 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 		name           string
 		stallThirdBody bool
 		wantSyncCalls  int
-		// wantOlder is when each post on the older wire is made, after the settle
-		// began: only once the budget is spent, so none reaches the router.
+		// wantOlder is when each post on the older wire is asked of the transport,
+		// after the settle began: not before the budget is spent.
 		wantOlder []time.Duration
 	}{
 		{
@@ -1783,11 +1702,12 @@ func TestSettleBudgetExhaustedRecoversThroughParkedCopy(t *testing.T) {
 						mu.Lock()
 						older = append(older, time.Since(began))
 						mu.Unlock()
-						// The budget ends at this instant: its context may be about to.
+						// The budget ends at this instant, and its context with it or just
+						// after. Nothing is sent once it has.
 						<-r.Context().Done()
 					}
 					if err := r.Context().Err(); err != nil {
-						return nil, err // as net/http.Transport, which sends nothing then
+						return nil, err // as net/http.Transport does
 					}
 					switch {
 					case r.URL.Path == "/internal/gateway/authorize":
