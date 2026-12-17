@@ -1463,7 +1463,7 @@ func directModelID(provider, model, upstreamModel string) string {
 		}
 		return ""
 	}
-	if native, ok := phalaDirectRoutes[model]; ok && provider == "phala" && (upstreamModel == "" || upstreamModel == native) {
+	if native, ok := phalaDirectRoutes[model]; ok && provider == "phala" && upstreamModel == native {
 		return native
 	}
 	if provider == "phala" && model == "z-ai/glm-5.2" && upstreamModel != "" {

@@ -1559,6 +1559,10 @@ func TestPhalaDirectRoutesAreExactAndPinnedToPhalaMachines(t *testing.T) {
 			t.Errorf("%s: pinned an unreviewed upstream ID", model)
 		}
 	}
+	// An existing Phala route that names no upstream keeps its old mapping.
+	if got := directModelID("phala", "qwen/qwen-2.5-7b-instruct", ""); got != "phala/qwen-2.5-7b-instruct" {
+		t.Errorf("qwen/qwen-2.5-7b-instruct without upstream mapped to %q", got)
+	}
 	if got := directModelID("phala", "z-ai/glm-5.3", "phala/glm-5.3"); got != "" {
 		t.Errorf("z-ai/glm-5.3 accepted upstream %q", got)
 	}
