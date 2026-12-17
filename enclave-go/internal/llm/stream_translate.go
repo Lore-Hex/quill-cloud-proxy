@@ -85,7 +85,8 @@ const (
 )
 
 func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy) error {
-	strict := policy != standardChatStream
+	onton := provider == "onton"
+	strict := policy != standardChatStream || onton
 	attestedConfAI := provider == "confidential-ai"
 	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
@@ -179,6 +180,14 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			continue
 		}
+		if onton {
+			// Check every event, including the usage trailer. A different
+			// upstream ID is not an alias just because the text looks valid.
+			var model string
+			if json.Unmarshal(chunk.Model, &model) != nil || model != ontonNative {
+				return invalid()
+			}
+		}
 		if attestedConfAI {
 			if len(chunk.Model) != 0 {
 				var model string
@@ -249,6 +258,9 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			continue
 		}
 		choice := chunk.Choices[0]
+		if onton && len(choice.Delta.ToolCalls) != 0 {
+			return invalid()
+		}
 		content, contentReasoning, err := openAIStreamContent(choice.Delta.Content)
 		if err != nil {
 			return err
@@ -340,6 +352,11 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 				}
 			}
 		}
+	}
+	if onton && (usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens <= 0 ||
+		usage.TotalTokens <= 0 || usage.TotalTokens != usage.PromptTokens+usage.CompletionTokens ||
+		usage.cachedTokens() > usage.PromptTokens) {
+		return invalid()
 	}
 	if (provider == "privatemode" || provider == "maple" || attestedConfAI) && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
