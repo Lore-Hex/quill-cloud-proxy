@@ -226,9 +226,10 @@ func serveImages(
 		return
 	}
 
+	// Image generation is not reversible on disconnect. Keep the provider's
+	// deadline and server cancellation, but settle a valid result before writing.
 	generationCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	clientClosed := cancelOnClientDisconnect(generationCtx, cancel, conn)
 	pr, pw := io.Pipe()
 	selectedRoute := newSelectedRouteTracker()
 	go invokeProviderStream(generationCtx, br, req, anthropicReq, pw, invokeOptions, true, authorization, selectedRoute, requestLogID, true, false)
@@ -236,10 +237,6 @@ func serveImages(
 	if collectErr != nil {
 		cancel()
 		status, message := upstreamErrorResponse(collectErr)
-		if clientClosed.Load() {
-			refundImageGeneration(ctx, trGateway, authorization, 499, "client_closed", started, req.Metadata)
-			return
-		}
 		refundImageGeneration(ctx, trGateway, authorization, status, failureReason(collectErr), started, req.Metadata)
 		fmt.Fprintf(os.Stderr, "enclave.images_failed model=%q err=%v\n", req.Model, errorClass(collectErr))
 		if writeProviderCircuitError(conn, "images", collectErr) {
@@ -273,10 +270,6 @@ func serveImages(
 			imageResult.height,
 		)
 		writeProviderError(conn, 502, "image generation failed")
-		return
-	}
-	if clientClosed.Load() {
-		refundImageGeneration(ctx, trGateway, authorization, 499, "client_closed", started, req.Metadata)
 		return
 	}
 	inputTokens, providerOutputTokens, usageEstimated := realOrEstimatedTokens(
@@ -360,14 +353,12 @@ func serveNativeImageAuthorized(
 		writeProviderError(conn, 502, "image provider catalog mismatch")
 		return
 	}
-	generationCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	clientClosed := cancelOnClientDisconnect(generationCtx, cancel, conn)
+	// As above, the provider's outcome determines settlement, not the socket.
 	authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
 	nativeRequest.OpenAISafetyIdentifier = option.OpenAISafetyIdentifier
 	nativeRequest.ManagedKeyGeneration = option.ManagedKeyGeneration
 	result, err := imageProviderGateway.Generate(
-		generationCtx, nativeRequest, option.ProviderAPIKey, idempotencyKey,
+		ctx, nativeRequest, option.ProviderAPIKey, idempotencyKey,
 	)
 	if err != nil {
 		var providerErr *imagegen.ProviderError
@@ -375,10 +366,6 @@ func serveNativeImageAuthorized(
 			errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusPaymentRequired &&
 			imageProviderGateway.IsPairedFALPrimary(option.ManagedKeyGeneration) {
 			trGateway.ReportFALPrimary402(ctx, authorization, option.EndpointID, option.ManagedKeyGeneration)
-		}
-		if clientClosed.Load() {
-			refundImageGeneration(ctx, trGateway, authorization, 499, "client_closed", started, req.Metadata)
-			return
 		}
 		status := 502
 		providerStatus := 0
@@ -398,10 +385,6 @@ func serveNativeImageAuthorized(
 			fmt.Sprintf("%T", err),
 		)
 		writeProviderError(conn, status, "image generation failed")
-		return
-	}
-	if clientClosed.Load() {
-		refundImageGeneration(ctx, trGateway, authorization, 499, "client_closed", started, req.Metadata)
 		return
 	}
 	if nativeRequest.Spec.Pricing == imagegen.PricingOpenAITokens &&

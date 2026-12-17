@@ -31,6 +31,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/authcache"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -9332,7 +9333,12 @@ func (p *panicStreamingLLM) InvokeStreaming(
 }
 
 func TestServeOneTrustedRouterGatewayAuthorizesBYOKAndSettles(t *testing.T) {
-	t.Setenv("CEREBRAS_TEST_KEY", "csk-live-from-env")
+	dek := []byte("0123456789abcdef0123456789abcdef")
+	cache := byokcache.New(byokcache.Options{Unwrapper: &googleCompatUnwrapper{dek: dek}})
+	envelope, marshalErr := json.Marshal(googleCompatEnvelope(t, dek, "ws_1", "cerebras", "encrypted-test-key"))
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
 	bearer := "test-user-bearer"
 	var authorizeBody string
 	var settleBody string
@@ -9350,7 +9356,7 @@ func TestServeOneTrustedRouterGatewayAuthorizesBYOKAndSettles(t *testing.T) {
 			if strings.Contains(authorizeBody, bearer) || strings.Contains(authorizeBody, "private prompt") {
 				t.Fatalf("authorize leaked secret material: %s", authorizeBody)
 			}
-			_, _ = fmt.Fprint(w, `{"data":{"authorization_id":"auth_1","workspace_id":"ws_1","api_key_hash":"key_1","model":"cerebras/llama3.1-8b","endpoint_id":"cerebras/llama3.1-8b@cerebras/byok","provider":"cerebras","usage_type":"BYOK","limit_usage_type":"BYOK","byok_secret_ref":"env://CEREBRAS_TEST_KEY","byok_cache_key":null,"byok_encrypted_secret":null,"route_candidates":[]}}`)
+			_, _ = fmt.Fprintf(w, `{"data":{"authorization_id":"auth_1","workspace_id":"ws_1","api_key_hash":"key_1","model":"cerebras/llama3.1-8b","endpoint_id":"cerebras/llama3.1-8b@cerebras/byok","provider":"cerebras","usage_type":"BYOK","limit_usage_type":"BYOK","byok_secret_ref":"byok://ws_1/cerebras","byok_cache_key":null,"byok_encrypted_secret":%s,"route_candidates":[]}}`, envelope)
 		case "/internal/gateway/settle":
 			settleBody = string(body)
 			if strings.Contains(settleBody, "Hello") || strings.Contains(settleBody, "private prompt") {
@@ -9369,7 +9375,7 @@ func TestServeOneTrustedRouterGatewayAuthorizesBYOKAndSettles(t *testing.T) {
 	serverConn, client := net.Pipe()
 	defer client.Close()
 
-	go serveOne(context.Background(), serverConn, reg, streamer, nil, nil, trGateway, nil)
+	go serveOne(context.Background(), serverConn, reg, streamer, nil, nil, trGateway, cache)
 
 	requestBody := []byte(`{"model":"cerebras/llama3.1-8b","stream":true,"messages":[{"role":"user","content":"private prompt"}],"max_tokens":32}`)
 	_, err := fmt.Fprintf(
@@ -9400,7 +9406,7 @@ func TestServeOneTrustedRouterGatewayAuthorizesBYOKAndSettles(t *testing.T) {
 	if !strings.Contains(settleBody, `"selected_endpoint":"cerebras/llama3.1-8b@cerebras/byok"`) {
 		t.Fatalf("settle did not include selected endpoint: %s", settleBody)
 	}
-	if len(streamer.options) != 1 || streamer.options[0].ProviderAPIKey != "csk-live-from-env" {
+	if len(streamer.options) != 1 || streamer.options[0].ProviderAPIKey != "encrypted-test-key" {
 		t.Fatalf("provider key option = %#v", streamer.options)
 	}
 }

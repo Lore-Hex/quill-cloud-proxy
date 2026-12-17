@@ -40,7 +40,16 @@ func TestFixedPriceNativeImageRouteRejectsUpstreamModelMismatch(t *testing.T) {
 }
 
 func TestServeNativeXAIImageUsesFixedQuoteAndSettlesBeforeResponse(t *testing.T) {
+	testNativeXAISettlement(t, false)
+}
+
+func TestServeNativeXAIImageSettlesDespiteClosedClient(t *testing.T) {
+	testNativeXAISettlement(t, true)
+}
+
+func testNativeXAISettlement(t *testing.T, disconnected bool) {
 	var mu sync.Mutex
+	var settlements, refunds int
 	var authorize, settle map[string]any
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var body map[string]any
@@ -57,9 +66,11 @@ func TestServeNativeXAIImageUsesFixedQuoteAndSettlesBeforeResponse(t *testing.T)
 			authorize = body
 			_, _ = io.WriteString(w, `{"data":{"authorization_id":"auth_xai_image","workspace_id":"ws_image","api_key_hash":"hash_image","model":"x-ai/grok-imagine-image-2.0","upstream_model":"grok-imagine-image-2.0","endpoint_id":"x-ai/grok-imagine-image-2.0@grok/prepaid","provider":"grok","usage_type":"Credits","additional_cost_reservation_microdollars":63300,"route_candidates":[{"endpoint_id":"x-ai/grok-imagine-image-2.0@grok/prepaid","model":"x-ai/grok-imagine-image-2.0","upstream_model":"grok-imagine-image-2.0","provider":"grok","usage_type":"Credits"}]}}`)
 		case "/internal/gateway/settle":
+			settlements++
 			settle = body
 			_, _ = io.WriteString(w, `{"data":{"generation_id":"gen_xai_image","cost_microdollars":63300,"cost":0.0633,"input_tokens":0,"output_tokens":0,"usage_type":"Credits","model":"x-ai/grok-imagine-image-2.0","provider":"grok","region":"us-central1","settled":true}}`)
 		case "/internal/gateway/refund":
+			refunds++
 			_, _ = io.WriteString(w, `{"data":{"settled":true,"finalization_outcome":"refunded"}}`)
 		default:
 			http.Error(w, "unexpected path", 404)
@@ -101,6 +112,16 @@ func TestServeNativeXAIImageUsesFixedQuoteAndSettlesBeforeResponse(t *testing.T)
 		"POST /v1/images HTTP/1.1\r\nHost: api.trustedrouter.com\r\nAuthorization: Bearer sk-secret\r\nIdempotency-Key: native-xai-one\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 		len(body), body,
 	)
+	if disconnected {
+		writer := &disconnectedImageWriter{}
+		serveImages(t.Context(), writer, &imageTestLLM{}, []byte(body), gateway, "smoke", nil, "native-xai-one", requestAttributionHeaders{}, "req")
+		mu.Lock()
+		defer mu.Unlock()
+		if writer.writes == 0 || settlements != 1 || refunds != 0 || settle["additional_cost_microdollars"] != float64(63_300) {
+			t.Fatalf("writes=%d settled=%d refunds=%d usage=%v", writer.writes, settlements, refunds, settle)
+		}
+		return
+	}
 	conn := newScriptedConn(request, nil)
 	serveOne(context.Background(), conn, auth.New(nil), &imageTestLLM{}, nil, nil, gateway, nil)
 

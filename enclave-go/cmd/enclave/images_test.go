@@ -307,6 +307,34 @@ func TestServeImagesSettlesCompleteValidatedImageWithoutLeakingContent(t *testin
 	}
 }
 
+type disconnectedImageWriter struct {
+	writes int
+}
+
+func (w *disconnectedImageWriter) Write([]byte) (int, error) {
+	w.writes++
+	return 0, io.ErrClosedPipe
+}
+
+func TestImageSettlementIndependentOfClientDelivery(t *testing.T) {
+	for _, success := range []bool{true, false} {
+		t.Run(fmt.Sprintf("upstream_success=%t", success), func(t *testing.T) {
+			control := &imageControlRecorder{}
+			server := httptest.NewServer(control.handler(t))
+			defer server.Close()
+			gateway := trustedrouter.New(server.URL, "internal", server.Client())
+			streamer := &imageTestLLM{stream: completeImageSSE(t, jpegBase64(t, 1376, 768), "image/jpeg", success)}
+			writer := &disconnectedImageWriter{}
+			body := []byte(`{"model":"google/gemini-3.1-flash-image","prompt":"test","resolution":"1K","aspect_ratio":"16:9"}`)
+			serveImages(t.Context(), writer, streamer, body, gateway, "smoke", nil, "image-once", requestAttributionHeaders{}, "req")
+			auths, settled, refunded := control.snapshot()
+			if len(auths) != 1 || writer.writes == 0 || len(settled)+len(refunded) != 1 || (len(settled) == 1) != success {
+				t.Fatalf("authorized=%d writes=%d settled=%d refunded=%d", len(auths), writer.writes, len(settled), len(refunded))
+			}
+		})
+	}
+}
+
 func TestServeImagesStreamsCompletedEventAndDone(t *testing.T) {
 	control := &imageControlRecorder{}
 	server := httptest.NewServer(control.handler(t))
