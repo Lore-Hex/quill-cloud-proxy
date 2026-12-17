@@ -1072,7 +1072,11 @@ requester's hand-off key. A response is bound to one request hash.
   and reads its answers, checks again, and only then makes the next epoch
   under the lock.
 - Making an epoch needs an accepted, unexpired list that names the
-  instance's own image, and room in the keyring.
+  instance's own image and no other, and room in the keyring. A list
+  that names a second image is a release's transitional list: while an
+  instance has accepted one it makes no epoch, by either rule above, and
+  everything else it does stays as it is. The final list of a release
+  names one image again.
 
 ## Budgets
 

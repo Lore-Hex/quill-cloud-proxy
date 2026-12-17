@@ -331,10 +331,10 @@ made. A release that fails leaves it so until a later release ends. An
 epoch's seal window is seven days, and its successor is made during the
 last of them. If the list names more than one image through all of that
 day, no client can seal to an epoch after the window's end, until an
-instance has accepted a list of one image, made the next epoch and
-advertised it. A create that was sealed in time is still accepted for
-two minutes (S, "Epochs"); after that sealed creates are refused, and
-nothing is lost.
+instance has accepted a list of one image and made the next epoch, and
+a holder has advertised it. A create that was sealed in time is still
+accepted for two minutes (S, "Epochs"); after that sealed creates are
+refused, and nothing is lost.
 
 A release does not end with a list of one image. It ends by writing a
 final policy. The list of one image is issued from that policy by the

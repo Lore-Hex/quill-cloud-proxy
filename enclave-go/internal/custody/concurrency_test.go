@@ -557,16 +557,20 @@ func TestInterleaveOfferAndBuildDocument(t *testing.T) {
 //  1. Answer first: response carries only E1, then Create adds E2.
 //  2. Create first: E2 is created, then Answer carries both E1 and E2.
 func TestInterleaveCreateAndAnswer(t *testing.T) {
-	d := newDuo(t)
-	request, _ := d.requester.mustRequest()
-	token := d.holder.token()
+	fleet := newTestFleet(t)
+	document, bundle := fleet.publish(testDigest("a"))
+	holder := fleet.startWith("h", testDigest("a"), "us-central1-a", document, bundle)
+	requester := fleet.startWith("r", testDigest("a"), "europe-west4-b", document, bundle)
+	epoch := holder.mustCreate()
+	request, _ := requester.mustRequest()
+	token := holder.token()
 
-	fn, entered, resume := pauseOnce(d.fleet.clock, func(n int) bool { return n == 2 })
-	d.holder.handoff.now = d.holder.lists.clock.over(fn)
+	fn, entered, resume := pauseOnce(fleet.clock, func(n int) bool { return n == 2 })
+	holder.handoff.now = holder.lists.clock.over(fn)
 
 	respDone := make(chan []byte, 1)
 	go func() {
-		resp, _, err := d.holder.handoff.Answer(t.Context(), request, token)
+		resp, _, err := holder.handoff.Answer(t.Context(), request, token)
 		if err != nil {
 			t.Errorf("Answer: %v", err)
 		}
@@ -576,7 +580,7 @@ func TestInterleaveCreateAndAnswer(t *testing.T) {
 
 	createDone := make(chan EpochRecord, 1)
 	go func() {
-		createDone <- d.holder.mustCreate()
+		createDone <- holder.mustCreate()
 	}()
 
 	select {
@@ -590,11 +594,11 @@ func TestInterleaveCreateAndAnswer(t *testing.T) {
 
 	resp := <-respDone
 	second := <-createDone
-	merged := d.requester.mustMerge(resp)
-	if len(merged.NewEpochs) != 1 || merged.NewEpochs[0] != d.epoch.EpochID {
-		t.Fatalf("Answer exported %v, want only E1 (%s)", merged.NewEpochs, d.epoch.EpochID)
+	merged := requester.mustMerge(resp)
+	if len(merged.NewEpochs) != 1 || merged.NewEpochs[0] != epoch.EpochID {
+		t.Fatalf("Answer exported %v, want only E1 (%s)", merged.NewEpochs, epoch.EpochID)
 	}
-	if d.requester.keyring.Has(second.EpochID) {
+	if requester.keyring.Has(second.EpochID) {
 		t.Fatalf("Answer included E2 created after Answer held the lock")
 	}
 }
@@ -749,16 +753,21 @@ func TestInterleaveCreateAndBuildDocument(t *testing.T) {
 //     with digest_not_listed.
 func TestInterleaveAnswerAndAccept(t *testing.T) {
 	fleet := newTestFleet(t)
+	bOnlyDoc, bOnlyBundle := fleet.publishAt(testStart-1, testDigest("b"))
 	l1Doc, l1Bundle := fleet.publish(testDigest("a"), testDigest("b"), testDigest("c"))
 	a := fleet.startWith("a", testDigest("a"), "us-central1-a", l1Doc, l1Bundle)
-	b := fleet.startWith("b", testDigest("b"), "europe-west4-b", l1Doc, l1Bundle)
+	b := fleet.startWith("b", testDigest("b"), "europe-west4-b", bOnlyDoc, bOnlyBundle)
+	e1 := b.mustCreate()
+	b.mustAccept(l1Doc, l1Bundle)
 	c := fleet.startWith("c", testDigest("c"), "asia-northeast1-c", l1Doc, l1Bundle)
 
-	e1 := b.mustCreate()
-	// A adopts L2 (dropping C), creates E2, and prepares a response to B.
-	l2Doc, l2Bundle := fleet.publishAt(testStart+1, testDigest("a"), testDigest("b"))
-	a.mustAccept(l2Doc, l2Bundle)
+	// A creates E2 under its own single-image list, then adopts L2 (dropping C)
+	// and prepares a response to B.
+	aOnlyDoc, aOnlyBundle := fleet.publishAt(testStart+1, testDigest("a"))
+	a.mustAccept(aOnlyDoc, aOnlyBundle)
 	e2 := a.mustCreate()
+	l2Doc, l2Bundle := fleet.publishAt(testStart+2, testDigest("a"), testDigest("b"))
+	a.mustAccept(l2Doc, l2Bundle)
 	reqFromB, _ := b.mustRequest()
 	respFromA := a.mustAnswer(reqFromB)
 
@@ -924,8 +933,17 @@ func TestInterleaveAcceptAndBuildRequest(t *testing.T) {
 //
 // A document must never name L2 together with only E1, nor L1 with E2.
 func TestInterleaveAcceptAndBuildDocument(t *testing.T) {
-	d := newDuo(t)
-	e1 := d.requester.mustCreate()
+	fleet := newTestFleet(t)
+	hOnlyDoc, hOnlyBundle := fleet.publishAt(testStart-2, testDigest("h"))
+	rOnlyDoc, rOnlyBundle := fleet.publishAt(testStart-1, testDigest("r"))
+	l1Doc, l1Bundle := fleet.publish(testDigest("h"), testDigest("r"))
+	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", hOnlyDoc, hOnlyBundle)
+	epoch := holder.mustCreate()
+	holder.mustAccept(l1Doc, l1Bundle)
+	requester := fleet.startWith("r", testDigest("r"), "europe-west4-b", rOnlyDoc, rOnlyBundle)
+	e1 := requester.mustCreate()
+	requester.mustAccept(l1Doc, l1Bundle)
+	d := &duo{fleet: fleet, holder: holder, requester: requester, epoch: epoch, document: l1Doc, bundle: l1Bundle}
 	l2Doc, l2Bundle := d.fleet.publishAt(testStart+1, d.holder.digest, d.requester.digest)
 	d.holder.mustAccept(l2Doc, l2Bundle)
 	_, response := d.exchange(t)
@@ -1017,12 +1035,19 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if adopted, err := lists.Offer(ctx, l1Doc, l1Bundle); err != nil || !adopted {
-			t.Fatalf("%s: Offer L1: adopted=%v err=%v", name, adopted, err)
+		seedDoc, seedBundle := makeList(testStart-1, digest)
+		if adopted, err := lists.Offer(ctx, seedDoc, seedBundle); err != nil || !adopted {
+			t.Fatalf("%s: Offer seed list: adopted=%v err=%v", name, adopted, err)
 		}
 		kr, err := NewKeyring(KeyringOptions{Now: clock.Now, Rand: rnd, SelfDigest: digest, SelfZone: zone, Lists: lists})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if _, err := kr.Create(); err != nil {
+			t.Fatalf("%s: seed Create: %v", name, err)
+		}
+		if adopted, err := lists.Offer(ctx, l1Doc, l1Bundle); err != nil || !adopted {
+			t.Fatalf("%s: Offer L1: adopted=%v err=%v", name, adopted, err)
 		}
 		ho, err := NewHandoff(HandoffOptions{
 			Identity: id, Keyring: kr, Lists: lists, Tokens: launcher, Now: clock.Now, Rand: rnd,
@@ -1038,13 +1063,6 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 	b := startNode("b", imgB, "europe-west4-b")
 	c := startNode("c", imgC, "asia-northeast1-c")
 	nodes := []*node{a, b, c}
-
-	// Seed each node with one starting epoch under L1.
-	for _, n := range nodes {
-		if _, err := n.keyring.Create(); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	// Shared mailboxes of recent requests and responses so goroutines can
 	// exchange messages concurrently.
@@ -1078,6 +1096,12 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 
 	const roundsPerWorker = 200
 	var wg sync.WaitGroup
+
+	// offered[i] is set when node i's Offer worker has ended, and with it
+	// the node's list is L3. madeBy[i] counts the epochs node i made while
+	// the workers ran.
+	var offered [3]atomic.Bool
+	var madeBy [3]atomic.Int32
 
 	// 3 goroutines running BuildRequest across all nodes.
 	for _, n := range nodes {
@@ -1132,40 +1156,60 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 
 	// 3 goroutines running Create across all nodes (small cap per node so
 	// bundles stay compact while exercising Create heavily against Offer).
-	for _, n := range nodes {
+	// An epoch is made only under a list that names the maker's image
+	// alone, and of the three lists that is L3, for a. So each worker goes
+	// on for as long as its node's lists are still advancing, and makes one
+	// attempt more: a's creations then run against the other five
+	// operations, and b and c make nothing at all.
+	for idx, n := range nodes {
 		wg.Add(1)
-		go func(n *node) {
+		go func(idx int, n *node) {
 			defer wg.Done()
 			made := 0
-			for i := range roundsPerWorker {
-				if made >= 12 && i%25 != 0 {
-					continue
-				}
-				rec, err := n.keyring.Create()
-				if err != nil {
-					reason := RefusalReason(err)
-					if reason != ReasonSelfNotListed && reason != ReasonCapacity {
-						recordErr("%s Create unexpected err: %v", n.name, err)
-						return
+			for i := 0; ctx.Err() == nil; i++ {
+				last := i >= roundsPerWorker && offered[idx].Load()
+				if !last && made >= 12 && (i%25 != 0 || made >= 20) {
+					if i >= roundsPerWorker {
+						runtime.Gosched()
 					}
 					continue
 				}
-				made++
-				if latest := n.lists.latest(); rec.GenesisListIssuedAt > latest.IssuedAt() {
-					recordErr("%s Create made epoch with genesis_list_issued_at=%d > latest=%d",
-						n.name, rec.GenesisListIssuedAt, latest.IssuedAt())
+				rec, err := n.keyring.Create()
+				switch reason := RefusalReason(err); {
+				case err == nil:
+					made++
+					madeBy[idx].Add(1)
+					if latest := n.lists.latest(); rec.GenesisListIssuedAt > latest.IssuedAt() {
+						recordErr("%s Create made epoch with genesis_list_issued_at=%d > latest=%d",
+							n.name, rec.GenesisListIssuedAt, latest.IssuedAt())
+						return
+					}
+					if n != a || rec.GenesisListIssuedAt != testStart+2 {
+						recordErr("%s Create made an epoch under list %d: only a may, under L3",
+							n.name, rec.GenesisListIssuedAt)
+						return
+					}
+				case reason != ReasonSelfNotListed && reason != ReasonListTransitional && reason != ReasonCapacity:
+					recordErr("%s Create unexpected err: %v", n.name, err)
 					return
 				}
+				if last {
+					return
+				}
+				if i >= roundsPerWorker {
+					runtime.Gosched()
+				}
 			}
-		}(n)
+		}(idx, n)
 	}
 
 	// 3 goroutines running Offer across all nodes, advancing lists partway
 	// through the run so L1, L2 and L3 overlap with hand-offs and Create.
-	for _, n := range nodes {
+	for idx, n := range nodes {
 		wg.Add(1)
-		go func(n *node) {
+		go func(idx int, n *node) {
 			defer wg.Done()
+			defer offered[idx].Store(true)
 			for i := range roundsPerWorker {
 				var doc, bundle []byte
 				switch {
@@ -1192,7 +1236,7 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 					}
 				}
 			}
-		}(n)
+		}(idx, n)
 	}
 
 	// 3 goroutines running Answer across all nodes.
@@ -1288,6 +1332,12 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 	if firstErr != nil {
 		t.Fatal(firstErr)
 	}
+	// The create workers ran against the other five: a made epochs under L3.
+	// That b and c made none is checked where an epoch is made.
+	if madeBy[0].Load() == 0 {
+		t.Fatal("a made no epoch under the list that names its image alone")
+	}
+	t.Logf("epochs made while the workers ran: a=%d b=%d c=%d", madeBy[0].Load(), madeBy[1].Load(), madeBy[2].Load())
 
 	// Final invariant checks on every node:
 	//  1. Every held epoch's genesis_list_issued_at <= holder's accepted list's issued_at.
@@ -1487,11 +1537,27 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 	}
 
 	// L0 names A, B and C; L1 drops C; L2 adds C back.
-	// A and B start on L1 while C starts on L0, so C's request carries an
-	// older list that A cannot adopt and A must call RefreshList to fetch L2.
+	// A and B first seed one epoch each under their own single-image lists,
+	// then accept L1 while C starts on L0, so C's request carries an older
+	// list that A cannot adopt and A must call RefreshList to fetch L2.
+	aOnlyDoc, aOnlyBundle := fleet.publishAt(testStart-3, a.digest)
+	bOnlyDoc, bOnlyBundle := fleet.publishAt(testStart-2, b.digest)
 	l0Doc, l0Bundle := fleet.publishAt(testStart-1, a.digest, b.digest, c.digest)
 	l1Doc, l1Bundle := fleet.publish(a.digest, b.digest)
 	l2Doc, l2Bundle := fleet.publishAt(testStart+1, a.digest, b.digest, c.digest)
+	if adopted, err := a.lists.Offer(t.Context(), aOnlyDoc, aOnlyBundle); err != nil || !adopted {
+		t.Fatalf("a Offer single-image list: adopted=%v err=%v", adopted, err)
+	}
+	eA, err := a.keyring.Create()
+	if err != nil {
+		t.Fatalf("a Create: %v", err)
+	}
+	if adopted, err := b.lists.Offer(t.Context(), bOnlyDoc, bOnlyBundle); err != nil || !adopted {
+		t.Fatalf("b Offer single-image list: adopted=%v err=%v", adopted, err)
+	}
+	if _, err := b.keyring.Create(); err != nil {
+		t.Fatalf("b Create: %v", err)
+	}
 	for _, n := range []*checkedNode{a, b} {
 		if adopted, err := n.lists.Offer(t.Context(), l1Doc, l1Bundle); err != nil || !adopted {
 			t.Fatalf("%s Offer L1: adopted=%v err=%v", n.name, adopted, err)
@@ -1499,15 +1565,6 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 	}
 	if adopted, err := c.lists.Offer(t.Context(), l0Doc, l0Bundle); err != nil || !adopted {
 		t.Fatalf("c Offer L0: adopted=%v err=%v", adopted, err)
-	}
-
-	// Create on A and B.
-	eA, err := a.keyring.Create()
-	if err != nil {
-		t.Fatalf("a Create: %v", err)
-	}
-	if _, err := b.keyring.Create(); err != nil {
-		t.Fatalf("b Create: %v", err)
 	}
 
 	// BuildRequest, Answer and Accept between A and B.
@@ -1612,7 +1669,15 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 		}
 	}
 
-	// Refused Create paths (draining, self_not_listed, list_expired).
+	// Refused Create paths (list_transitional, draining, self_not_listed,
+	// list_expired).
+	if _, err := a.keyring.Create(); RefusalReason(err) != ReasonListTransitional {
+		t.Fatalf("a Create under a list of several images: err=%v, want list_transitional", err)
+	}
+	aSingleDoc, aSingleBundle := fleet.publishAt(fleet.clock.Unix(), a.digest)
+	if adopted, err := a.lists.Offer(t.Context(), aSingleDoc, aSingleBundle); err != nil || !adopted {
+		t.Fatalf("a Offer single-image list: adopted=%v err=%v", adopted, err)
+	}
 	a.keyring.SetDraining(true)
 	if _, err := a.keyring.Create(); RefusalReason(err) != ReasonDraining {
 		t.Fatalf("a Create while draining: err=%v, want draining", err)

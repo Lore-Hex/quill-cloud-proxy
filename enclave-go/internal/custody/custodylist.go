@@ -95,6 +95,11 @@ func (l *CustodyList) Contains(digest string) bool {
 	return found
 }
 
+// NamesOnly reports whether the list names digest and no other image.
+func (l *CustodyList) NamesOnly(digest string) bool {
+	return l != nil && len(l.digests) == 1 && l.digests[0] == digest
+}
+
 // Digests returns a copy of the image digests, sorted.
 func (l *CustodyList) Digests() []string { return slices.Clone(l.digests) }
 

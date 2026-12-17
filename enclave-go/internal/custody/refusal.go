@@ -75,6 +75,10 @@ const (
 	// own image digest. The first list an instance accepts must, and so must
 	// its accepted list at the moment it makes an epoch.
 	ReasonSelfNotListed = "self_not_listed"
+	// ReasonListTransitional: the accepted custody list names an image
+	// besides this instance's own, which is the state of the list while a
+	// release replaces instances; no epoch is made under it.
+	ReasonListTransitional = "list_transitional"
 	// ReasonListStale: a custody list's issued_at is below the accepted
 	// list's.
 	ReasonListStale = "list_stale"
