@@ -201,6 +201,11 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			if json.Unmarshal(chunk.Model, &model) != nil || model != ontonNative {
 				return invalid()
 			}
+			// Only chat text and metering are part of the preview contract.
+			chunk.Citations, chunk.SearchResults, chunk.ServiceTier = nil, nil, ""
+			if chunk.Usage != nil {
+				chunk.Usage.ServiceTier = ""
+			}
 		}
 		if attestedConfAI {
 			if len(chunk.Model) != 0 {
