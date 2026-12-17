@@ -1332,23 +1332,22 @@ class FreeCalls:
 
 class LatenessTests(DriverCase):
     def scheduled(self, free_calls: int) -> tuple[list, dict]:
-        """Runs submit without its polls on a clock that only its own waits
-        move. Returns what it sent, with the time, and its journal's records of
-        each job."""
+        """Runs submit, without its calls, polls and drain, on a clock that only
+        its own waits move. Returns what it sent, with the time, and its
+        journal's records of each job."""
         clock = fakes.FixedClock(self.harness.clock.now())
         driver = Driver(self.harness.manifest, clock, self.out)
         sent = []
-        driver._create_slots = FreeCalls(free_calls)
-        driver._creates = mock.Mock()
-        driver._creates.submit = lambda _call, job, _kind, _body: sent.append((job, clock.now()))
         self.epoch = clock.now()
 
-        def run(schedule, resume):
-            self.assertTrue(schedule)
-            driver._schedule(resume)
-            return "drained"
-        driver._run = run
-        self.assertEqual(driver.submit(), 0)
+        def pool(max_workers, thread_name_prefix):
+            if thread_name_prefix == "create":
+                driver._create_slots = FreeCalls(free_calls)
+            return mock.Mock(submit=lambda _call, job, _kind, _body: sent.append((job, clock.now())))
+        driver._poll_loop = lambda: None
+        driver._drain = lambda: "drained"
+        with mock.patch("batchload.driver.ThreadPoolExecutor", pool):
+            self.assertEqual(driver.submit(), 0)
         self.assertEqual([record["epoch"] for record in self.records("start")], [self.epoch])
         return sent, {kind: self.by_job(kind) for kind in ("intent", "missed")}
 
@@ -1488,14 +1487,14 @@ class PollingTests(DriverCase):
 
     def test_an_accepted_create_is_polled_one_interval_later_and_then_again(self):
         """The loop takes up what a poll put back a turn later, a second at
-        most: hence 7 between polls of a 6-second interval."""
+        most: hence 7 between polls of a 6-second interval. The create, once
+        done, has given its call back."""
         clock = fakes.FixedClock(self.harness.clock.now())
         driver = Driver(self.harness.manifest, clock, self.out)
         driver.open()
         slot = self.harness.manifest.slots[0]
         body = self.harness.manifest.body(slot.phase, slot.kind, slot.job, slot.items)
-        driver._create_slots, driver._poll_slots = FreeCalls(1), threading.BoundedSemaphore(1)
-        driver._create_slots.release = lambda: None
+        driver._create_slots, driver._poll_slots = threading.BoundedSemaphore(1), threading.BoundedSemaphore(1)
         driver._finish = FinishEvent(clock)
         driver._creates = mock.Mock(submit=lambda call, *args: call(*args))
         driver.read = mock.Mock(return_value=(503, None, "http_503"))
@@ -1519,6 +1518,7 @@ class PollingTests(DriverCase):
             driver.journal.append({"k": "start", "epoch": start})
             self.assertTrue(driver._dispatch(slot.job, slot.kind, slot.phase, None, slot.items, body, start))
             self.assertEqual(driver.state.jobs[slot.job].outcome, "accepted")
+            self.assertTrue(driver._create_slots.acquire(blocking=False))
             with mock.patch.object(driver._random, "uniform", return_value=0.0):
                 self.poll(driver)
         finally:
