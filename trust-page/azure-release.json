@@ -1,7 +1,8 @@
 {
   "accepted_hostdata": [
-    "333a95ccaa8f71a11683ee177d643a5b57e9609ad608b4ef133e1aeb8fda5885",
+    "1ff52c7ee632f90cacf46082332b4bc1a6eb2e74427e41ab9132cf8af75ce1aa",
     "d5736a3129f12d4d2ddf5ea52848503dd1ce04858bff7781096dad81d69a7231",
+    "333a95ccaa8f71a11683ee177d643a5b57e9609ad608b4ef133e1aeb8fda5885",
     "3a491785ed921ce5ca344f5ea6f4bee0010e88f50ec07243288ee078e697e620"
   ],
   "api_base_url": "https://api-azure.trustedrouter.com/v1",
@@ -18,7 +19,7 @@
     "prompt_output_storage": false
   },
   "evidence_note": "MAA re-attests the SEV-SNP report; verifiers see Microsoft's assertion, not the raw hardware report or the AMD certificate chain.",
-  "hostdata": "333a95ccaa8f71a11683ee177d643a5b57e9609ad608b4ef133e1aeb8fda5885",
+  "hostdata": "1ff52c7ee632f90cacf46082332b4bc1a6eb2e74427e41ab9132cf8af75ce1aa",
   "measurement_type": "sev-snp-hostdata-sha256",
   "platform": "azure-confidential-containers-sev-snp",
   "regions": [
@@ -27,12 +28,12 @@
       "attestation_url": "https://api-azure.trustedrouter.com/attestation",
       "bundle_version": "8d45fbfbca0f456fb125360b5ce0d820",
       "compliance_status": "azure-compliant-uvm",
-      "hostdata": "333a95ccaa8f71a11683ee177d643a5b57e9609ad608b4ef133e1aeb8fda5885",
-      "image_build_commit": "fa58bba9246111654080bd45f3385f0824073920",
-      "image_digest": "sha256:f10af465697caf44442cc1a80050fc1e21e8d355f3c98757e024bde2410e1a9a",
+      "hostdata": "1ff52c7ee632f90cacf46082332b4bc1a6eb2e74427e41ab9132cf8af75ce1aa",
+      "image_build_commit": "9d99ae11623280fb123c274f318bdea1ea3d9299",
+      "image_digest": "sha256:ca4718703c9465575548598ee02dca8bcb0f6c9e0aa3f4dff57d0e2add006d71",
       "launch_measurement": "dc3f5a934489232a9b1818f12a0a88d2324ced00f8ab370f40451a76b7880bc3e211849a0739642d3d6c3b2b4bfb9866",
       "origin_hostname": "quill-enclave-uaenorth.uaenorth.azurecontainer.io",
-      "source_commit": "fa58bba9246111654080bd45f3385f0824073920"
+      "source_commit": "9d99ae11623280fb123c274f318bdea1ea3d9299"
     },
     {
       "attestation_issuer": "https://trquillsyd.eau.attest.azure.net",

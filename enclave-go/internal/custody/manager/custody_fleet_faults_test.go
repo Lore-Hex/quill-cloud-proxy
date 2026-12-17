@@ -115,7 +115,7 @@ func faultStart(f *nineFleet, regions ...int) []*nineNode {
 // Build a protocol peer without starting extra loops. Its older, honestly
 // signed list includes the forbidden digest, so refusal cannot be attributed
 // to a malformed message, missing token or absent initial self-admission.
-func faultPeer(t *testing.T, p *testListPublisher, l *testLauncher, digest string, pair ListPair) (*custody.Handoff, *custody.Keyring, []byte) {
+func faultPeer(t *testing.T, p *testListPublisher, l *testLauncher, digest string, pair ListPair) (*custody.Handoff, *custody.Keyring, *custody.ListState, []byte) {
 	t.Helper()
 	identity, err := custody.NewIdentity(newTestRand("probe-" + digest))
 	if err != nil {
@@ -140,25 +140,43 @@ func faultPeer(t *testing.T, p *testListPublisher, l *testLauncher, digest strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	return h, kr, tok
+	return h, kr, lists, tok
+}
+
+// While the list names more than one image no instance makes an epoch: a
+// release that has not ended holds the epochs it began with and no other.
+func faultNoneMade(f *nineFleet, ids []string) {
+	f.t.Helper()
+	for _, id := range faultInventory(f) {
+		if !slices.Contains(ids, id) {
+			f.t.Fatalf("epoch %s was made under a list that names more than one image", id)
+		}
+	}
 }
 func faultAuthorization(f *nineFleet) {
 	f.t.Helper()
 	donor := f.live[0].node.mgr
 	allowed := f.live[0].node.digest
 	rogue := testDigest("never-in-fleet-list")
+	// An instance makes an epoch only under a list that names its image
+	// alone. The peer makes its epoch under such a list, older still, and
+	// then accepts the one that names both.
+	alone := f.lists.buildPair(f.start.Add(-2*time.Second).Unix(), rogue)
 	old := f.lists.buildPair(f.start.Add(-time.Second).Unix(), allowed, rogue)
 	clean := newTestLauncher()
-	h, kr, tok := faultPeer(f.t, f.lists, clean, rogue, old)
+	h, kr, peerLists, tok := faultPeer(f.t, f.lists, clean, rogue, alone)
+	if _, err := kr.Create(); err != nil {
+		f.t.Fatal(err)
+	}
+	if adopted, err := peerLists.Offer(context.Background(), old.Document, old.Bundle); err != nil || !adopted {
+		f.t.Fatalf("peer did not accept the list that names both: adopted=%v error=%v", adopted, err)
+	}
 	req, _, err := h.BuildRequest(tok)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	if b, _, err := donor.handoff.Answer(context.Background(), req, donor.getPeerToken()); len(b) != 0 || custody.RefusalReason(err) != custody.ReasonDigestNotListed {
 		f.t.Fatalf("unauthorized recipient: bytes=%d error=%v", len(b), err)
-	}
-	if _, err := kr.Create(); err != nil {
-		f.t.Fatal(err)
 	}
 	list, bundle, err := donor.lists.Accepted()
 	if err != nil {
@@ -167,7 +185,7 @@ func faultAuthorization(f *nineFleet) {
 	// Rebuild the exact current list bytes via its canonical publisher pair.
 	current := f.lists.buildPair(list.IssuedAt(), list.Digests()...)
 	current.Bundle = bundle
-	receiver, rkr, rtok := faultPeer(f.t, f.lists, clean, allowed, current)
+	receiver, rkr, _, rtok := faultPeer(f.t, f.lists, clean, allowed, current)
 	req, _, err = receiver.BuildRequest(rtok)
 	if err != nil {
 		f.t.Fatal(err)
@@ -256,6 +274,7 @@ func TestCustodyFleetReleaseOverlap(t *testing.T) {
 					}
 					faultAdvance(f, faultRecovery, ids)
 					faultConverged(f, ids)
+					faultNoneMade(f, ids)
 					faultAuthorization(f)
 					t.Logf("scenario=overlap shape=%s cohorts=%v regional_size=%d zones=%d surge_limit=%d peak_live=%d hold=10m recovery_bound=%s preserved=%d", shape.name, cohorts.regions, shape.size, shape.zones, surge, peakLive, faultRecovery, len(ids))
 				})
@@ -342,6 +361,7 @@ func TestCustodyFleetListTransition(t *testing.T) {
 			f.lists.mu.Unlock()
 			faultAdvance(f, faultRecovery, ids)
 			faultConverged(f, ids)
+			faultNoneMade(f, ids)
 			faultAuthorization(f)
 			t.Logf("scenario=list both_hosts_failed=15m recovery_bound=%s preserved=%d", faultRecovery, len(ids))
 		})
@@ -365,8 +385,22 @@ func TestCustodyFleetListTransition(t *testing.T) {
 			faultStop(f, old)
 			faultAdvance(f, 5*time.Minute, nil)
 			f.lists.publish(f.digests...)
-			// Once admitted, 2m fetch + 5m cold wait + 2m import + 1m sample.
+			// Once admitted, 2m fetch + 5m cold wait + 2m import + 1m sample. The
+			// list still names the image of before, so no epoch is made, however
+			// long the instances have waited.
 			faultAdvance(f, 10*time.Minute, nil)
+			for _, n := range f.live {
+				if l, _, err := n.node.mgr.lists.Accepted(); err != nil || !l.Contains(digest) {
+					t.Fatalf("late admission not accepted on %s: %v", n.node.name, err)
+				}
+			}
+			if made := faultInventory(f); len(made) != 0 {
+				t.Fatalf("epochs %v made under a list that names two images", made)
+			}
+			// The release's last step names the new image alone. 2m fetch + 45s
+			// to the next attempt + 2m import + 1m sample.
+			f.lists.publish(digest)
+			faultAdvance(f, listFetchInterval+requestIntervalNeedsEpoch+ownRequestWatchDuration+time.Minute, nil)
 			for _, id := range ids {
 				for _, n := range f.live {
 					if faultHeld(n, id) {
@@ -379,7 +413,7 @@ func TestCustodyFleetListTransition(t *testing.T) {
 			}
 			faultConverged(f, faultInventory(f))
 			faultAuthorization(f)
-			t.Logf("scenario=list admission=15m deletion=10m old_epochs_lost=%d cold_recovery_bound=10m", len(ids))
+			t.Logf("scenario=list admission=15m deletion=10m old_epochs_lost=%d transitional=10m cold_recovery_bound=%s", len(ids), listFetchInterval+requestIntervalNeedsEpoch+ownRequestWatchDuration+time.Minute)
 		})
 	})
 
@@ -612,8 +646,9 @@ func TestCustodyFleetDropFaults(t *testing.T) {
 		// four 100-delete sweeps even with only one cleaner. 65m allows their
 		// one-hour age, four sweeps and a phase boundary; do not exempt leakage.
 		faultAdvance(f, 65*time.Minute, ids)
-		// Extra cold epochs created during the outage also converge once
-		// existing holders have had their full steady request interval.
+		// A replacement that cannot import during the outage makes no epoch of
+		// its own: the list names two images from the release's start.
+		faultNoneMade(f, ids)
 		faultConverged(f, faultInventory(f))
 		f.drop.mu.Lock()
 		for name, obj := range f.drop.objects {
@@ -746,6 +781,7 @@ func TestCustodyFleetAttestationFaults(t *testing.T) {
 					l.verifyDelay = 0
 					l.mu.Unlock()
 				}
+				faultNoneMade(f, ids)
 				faultAuthorization(f)
 				t.Logf("scenario=attestation mint_delay=1..3s outage=%s replacement_count=3 withdrawn_samples=%d mint_recovery_bound=%s verify_recovery_bound=%s", outage, withdrawn, faultRecovery, faultRecovery+nineSpreadGrace)
 			})
@@ -794,9 +830,23 @@ func TestCustodyFleetClockOffsets(t *testing.T) {
 				}
 				joinIDs := slices.Clone(ids)
 				if offset > 0 {
-					epoch, err := fresh[0].node.mgr.Keyring().Create()
+					// An instance makes an epoch only under a list that names its
+					// image alone. The replacement is given one, makes its epoch,
+					// and then the fleet is given a list that names both images
+					// again, as a release back to the old image would. Each is dated
+					// a second after the one before: no time passes here.
+					creator := fresh[0].node.mgr
+					alone := f.lists.buildPair(time.Now().Unix()+1, fresh[0].node.digest)
+					if adopted, err := creator.lists.Offer(context.Background(), alone.Document, alone.Bundle); err != nil || !adopted {
+						t.Fatalf("list of one image not accepted: adopted=%v error=%v", adopted, err)
+					}
+					epoch, err := creator.Keyring().Create()
 					if err != nil {
 						t.Fatal(err)
+					}
+					both := f.lists.publishAt(time.Now().Unix()+2, f.digests...)
+					if adopted, err := creator.lists.Offer(context.Background(), both.Document, both.Bundle); err != nil || !adopted {
+						t.Fatalf("list of both images not accepted: adopted=%v error=%v", adopted, err)
 					}
 					requester := f.live[0].node.mgr
 					pair := f.lists.pairs[0]
@@ -846,6 +896,7 @@ func TestCustodyFleetClockOffsets(t *testing.T) {
 					faultAdvance(f, nineSpreadGrace, ids)
 				}
 				faultConverged(f, ids)
+				faultNoneMade(f, ids)
 				faultAuthorization(f)
 				t.Logf("scenario=clock offset=%s list_allowance=5m token_future_allowance=60s recovery_bound=%s injected_epoch_spread_bound=%s preserved=%d", offset, bound, nineSpreadGrace, len(ids))
 			})
@@ -997,6 +1048,9 @@ func TestCustodyFleetInterruptedOperations(t *testing.T) {
 					faultAdvance(f, faultRecovery, ids)
 				}
 				faultConverged(f, ids)
+				if point != "lock" {
+					faultNoneMade(f, ids)
+				}
 				faultAuthorization(f)
 				t.Logf("scenario=interruption point=%s stopped=%s preserved=%d recovery_bound=%s lock_recovery_bound=%s", point, stopped.node.name, len(ids), faultRecovery, createLockMaxAge+requestIntervalNeedsEpoch+ownRequestWatchDuration+time.Minute)
 			})
@@ -1049,6 +1103,7 @@ func TestCustodyFleetInterruptedOperations(t *testing.T) {
 			synctest.Wait()
 			faultAdvance(f, faultRecovery, nil)
 			faultConverged(f, ids)
+			faultNoneMade(f, ids)
 			faultAuthorization(f)
 			t.Logf("scenario=interruption answer_after_last_donor preserved=%d recovery_bound=%s", len(ids), faultRecovery)
 		})

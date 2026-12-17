@@ -588,6 +588,10 @@ func (m *Manager) tryCreateEpoch(ctx context.Context, s *requestsOutState) bool 
 		m.logCreateRefusal(custody.ReasonSelfNotListed)
 		return false
 	}
+	if !list.NamesOnly(m.selfDigest) {
+		m.logCreateRefusal(custody.ReasonListTransitional)
+		return false
+	}
 	if m.keyringRef.Draining() {
 		m.logCreateRefusal(custody.ReasonDraining)
 		return false

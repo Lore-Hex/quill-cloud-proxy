@@ -502,12 +502,14 @@ func TestAnswerNeedsAnAcceptedUnexpiredList(t *testing.T) {
 	// the requester's older list is still valid and names both.
 	fleet = newTestFleet(t)
 	now := fleet.clock.Unix()
+	holderOnly, holderOnlyBundle := fleet.publishAt(now-20, testDigest("h"))
 	older := listDocument(now-10, now-10+maxListLifetimeSeconds, testDigest("h"), testDigest("r"))
 	olderBundle := fleet.signer.sign(gcpWorkflow, older, now-10)
 	short := listDocument(now, now+3600, testDigest("h"), testDigest("r"))
 	shortBundle := fleet.signer.sign(gcpWorkflow, short, now)
-	holder = fleet.startWith("h", testDigest("h"), "us-central1-a", short, shortBundle)
+	holder = fleet.startWith("h", testDigest("h"), "us-central1-a", holderOnly, holderOnlyBundle)
 	holder.mustCreate()
+	holder.mustAccept(short, shortBundle)
 	requester = fleet.startWith("r", testDigest("r"), "europe-west4-b", older, olderBundle)
 
 	fleet.clock.Set(now + 3599)
@@ -618,9 +620,11 @@ func TestAnswerRefusesADigestThatIsNotInItsAcceptedList(t *testing.T) {
 
 func TestAnswerFetchesTheListOnceMoreForAnUnknownDigest(t *testing.T) {
 	fleet := newTestFleet(t)
+	holderOnly, holderOnlyBundle := fleet.publishAt(fleet.clock.Unix()-1, testDigest("h"))
 	document, bundle := fleet.publish(testDigest("h"), testDigest("r"))
-	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", document, bundle)
+	holder := fleet.startWith("h", testDigest("h"), "us-central1-a", holderOnly, holderOnlyBundle)
 	holder.mustCreate()
+	holder.mustAccept(document, bundle)
 	requester := fleet.startWith("r", testDigest("r"), "europe-west4-b", document, bundle)
 	// A known digest needs no fetch.
 	requester.take(holder)
@@ -714,7 +718,13 @@ func TestAnswerExportsAnEpochOnlyUnderItsRule(t *testing.T) {
 	}
 
 	// With an epoch that may go out, the response carries that one alone.
+	fleet.clock.Advance(time.Second)
+	holderOnly, holderOnlyBundle := fleet.publish(testDigest("h"))
+	holder.mustAccept(holderOnly, holderOnlyBundle)
 	allowed := holder.mustCreate()
+	fleet.clock.Advance(time.Second)
+	bothDoc, bothBundle := fleet.publish(testDigest("h"), testDigest("r"))
+	holder.mustAccept(bothDoc, bothBundle)
 	response, err := answer()
 	if err != nil {
 		t.Fatalf("Answer: %v", err)
@@ -775,7 +785,13 @@ func TestAnswerWritesNothingWhenThereIsNothingNew(t *testing.T) {
 	}
 	// Its id was not used up: with a new epoch at the holder the same
 	// request is answered.
+	d.fleet.clock.Advance(time.Second)
+	holderOnly, holderOnlyBundle := d.fleet.publish(testDigest("h"))
+	d.holder.mustAccept(holderOnly, holderOnlyBundle)
 	second := d.holder.mustCreate()
+	d.fleet.clock.Advance(time.Second)
+	bothDoc, bothBundle := d.fleet.publish(testDigest("h"), testDigest("r"))
+	d.holder.mustAccept(bothDoc, bothBundle)
 	response, _, err = d.answer(request)
 	if err != nil {
 		t.Fatalf("the same request once the holder has a new epoch: %v", err)
@@ -840,7 +856,13 @@ func TestAnswerNeedsItsOwnToken(t *testing.T) {
 func TestAnswerRefusesARequestWithAChangedByteAnywhere(t *testing.T) {
 	d := newDuo(t)
 	d.requester.take(d.holder)
+	d.fleet.clock.Advance(time.Second)
+	holderOnly, holderOnlyBundle := d.fleet.publish(testDigest("h"))
+	d.holder.mustAccept(holderOnly, holderOnlyBundle)
 	d.holder.mustCreate()
+	d.fleet.clock.Advance(time.Second)
+	bothDoc, bothBundle := d.fleet.publish(testDigest("h"), testDigest("r"))
+	d.holder.mustAccept(bothDoc, bothBundle)
 	request, _ := d.requester.mustRequest()
 	before := takeSnapshot(d.holder)
 	token := d.holder.token()
@@ -896,10 +918,16 @@ func TestBuildRequest(t *testing.T) {
 	}
 
 	// have lists every unexpired epoch in ascending order.
+	d.fleet.clock.Advance(time.Second)
+	holderOnly, holderOnlyBundle := d.fleet.publish(testDigest("h"))
+	d.holder.mustAccept(holderOnly, holderOnlyBundle)
 	for range 5 {
 		d.holder.mustCreate()
 	}
-	message, _, _ = d.holder.handoff.BuildRequest(d.holder.token())
+	message, first, err := d.holder.handoff.BuildRequest(d.holder.token())
+	if err != nil {
+		t.Fatalf("BuildRequest with six epochs: %v", err)
+	}
 	if err := decodeStrict(message, maxRequestBytes, &wire); err != nil {
 		t.Fatal(err)
 	}
@@ -907,9 +935,13 @@ func TestBuildRequest(t *testing.T) {
 		t.Fatalf("have: %v", wire.Have)
 	}
 
-	// Two requests have different ids.
-	_, second, _ := d.holder.handoff.BuildRequest(d.holder.token())
-	if second == id {
+	// Two requests have different ids, also when they are made in the same
+	// second: the clock does not move between these two.
+	_, second, err := d.holder.handoff.BuildRequest(d.holder.token())
+	if err != nil {
+		t.Fatalf("a second BuildRequest in the same second: %v", err)
+	}
+	if second == first || second == id || first == id {
 		t.Fatalf("two requests share an id")
 	}
 	for _, token := range [][]byte{nil, []byte("a b"), bytes.Repeat([]byte("a"), maxTokenBytes+1)} {
