@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 import yaml
 
+from tools import release_continuity as continuity
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -31,6 +33,8 @@ SYNTHETIC_READER = "reader-placeholder"
 SYNTHETIC_RUN_ID = "100042"
 SYNTHETIC_ATTEMPT = "2"
 SYNTHETIC_RUN_NUMBER = "42"
+# The most characters of baseline that the two continuity steps pass on.
+STEP_BASELINE_CHARS = 65536
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -565,6 +569,7 @@ from pathlib import Path
 Path(os.environ["CAPTURED"]).write_text(json.dumps({
     "argv": sys.argv[1:],
     "has_gh_token": "GH_TOKEN" in os.environ,
+    "gh_token_is_the_jobs": os.environ.get("GH_TOKEN") == os.environ["EXPECTED_READER"],
 }), encoding="utf-8")
 sys.stdout.buffer.write(Path(os.environ["PAYLOAD_FILE"]).read_bytes())
 sys.stdout.buffer.flush()
@@ -590,6 +595,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 "INCOMING_DIGEST": SYNTHETIC_DIGEST_NEW,
                 "POLICY_SHA256": SYNTHETIC_POLICY_SHA256,
                 "GH_TOKEN": SYNTHETIC_READER,
+                # For the stub alone: it compares and records only the outcome.
+                "EXPECTED_READER": SYNTHETIC_READER,
                 "GITHUB_OUTPUT": str(gh_output),
                 "TIMEOUT_RECORD": str(timeout_record),
                 "CAPTURED": str(captured),
@@ -611,12 +618,16 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             )
 
     def test_continuity_before_shell_validates_baseline_and_never_logs_it(self) -> None:
-        max_hex = "ab" * 8192
-        self.assertEqual(len(max_hex), 16384)
+        max_hex = "ab" * (STEP_BASELINE_CHARS // 2)
+        self.assertEqual(len(max_hex), 65536)
+        # Whatever the tool can write, the step lets through.
+        self.assertLessEqual(continuity.MAX_ENVELOPE_CHARS, STEP_BASELINE_CHARS)
+        tool_max = "cd" * (continuity.MAX_ENVELOPE_CHARS // 2)
         for label, payload, expected in (
             ("lowercase_newline", b"0123456789abcdef\n", "0123456789abcdef"),
             ("lowercase_no_newline", b"deadbeef", "deadbeef"),
-            ("max_16384", (max_hex + "\n").encode("ascii"), max_hex),
+            ("max_65536", (max_hex + "\n").encode("ascii"), max_hex),
+            ("tool_max", (tool_max + "\n").encode("ascii"), tool_max),
         ):
             with self.subTest(case=label):
                 proc, gh_out, timeout_arg, info = self._run_before_step(payload)
@@ -626,8 +637,10 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn(expected, proc.stdout + proc.stderr)
                 # The entry check holds the job's own token, as its step
-                # declares, and the step prints it nowhere.
+                # declares: the value the step was given, unchanged. The
+                # step prints it nowhere.
                 self.assertTrue(info["has_gh_token"])
+                self.assertIs(info["gh_token_is_the_jobs"], True)
                 self.assertNotIn(SYNTHETIC_READER, proc.stdout + proc.stderr + gh_out)
                 self.assertEqual(
                     info["argv"],
@@ -651,8 +664,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         bad_cases = (
             ("empty", b"", 0),
             ("newline_only", b"\n", 0),
-            ("over_16384", ("a" * 16385 + "\n").encode("ascii"), 0),
-            ("over_16384_no_newline", ("a" * 16385).encode("ascii"), 0),
+            ("over_65536", ("a" * (STEP_BASELINE_CHARS + 1) + "\n").encode("ascii"), 0),
+            ("over_65536_no_newline", ("a" * (STEP_BASELINE_CHARS + 1)).encode("ascii"), 0),
             ("two_lines", b"abcd\nef01\n", 0),
             ("extra_blank_line", b"abcd\n\n", 0),
             ("carriage_return", b"abcd\r\n", 0),
@@ -726,8 +739,13 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             )
 
     def test_continuity_after_shell_pipes_baseline_without_logging(self) -> None:
-        max_hex = "cd" * 8192
-        for label, value in (("short_hex", "0123456789abcdef"), ("max_16384", max_hex)):
+        max_hex = "cd" * (STEP_BASELINE_CHARS // 2)
+        tool_max = "ab" * (continuity.MAX_ENVELOPE_CHARS // 2)
+        for label, value in (
+            ("short_hex", "0123456789abcdef"),
+            ("max_65536", max_hex),
+            ("tool_max", tool_max),
+        ):
             with self.subTest(case=label):
                 proc, timeout_arg, info = self._run_after_step(value)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -754,7 +772,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
 
         for label, bad in (
             ("empty", ""),
-            ("over_16384", "a" * 16385),
+            ("over_65536", "a" * (STEP_BASELINE_CHARS + 1)),
             ("multiline", "abcd\nef01"),
             ("trailing_newline", "abcd\n"),
             ("non_hex_alpha", "abcG"),

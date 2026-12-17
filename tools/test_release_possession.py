@@ -2725,6 +2725,38 @@ class ProofTests(unittest.TestCase):
         self.assertIs(ans_wrong_vm["names_list"], False)
         self.assertEqual(ans_wrong_vm["open_not_after"], expected_expiries)
 
+        # One thing at a time: the list's hash at another issue time, and the
+        # member's instance in another zone. Neither document names the list.
+        def named(issued_at, digest):
+            other = dict(doc_obj, custody_list={"issued_at": issued_at, "sha256": digest})
+            return f.envelope_for(f.encoded(other))
+
+        self.assertNotEqual(claims.zone, "us-central1-f")
+        alone = {
+            "another issue time": named(parsed_list.issued_at - 1, parsed_list.sha256_hex),
+            "another zone": f.envelope_for(f.encoded(doc_obj), zone="us-central1-f"),
+        }
+        for label, envelope in alone.items():
+            with self.subTest(document=label):
+                answer = run_collect(
+                    {m1.key: m1},
+                    lambda ip, host, envelope=envelope: gate.check.FetchResponse(200, envelope),
+                    lambda ip, host, nonce: gate.check.FetchResponse(200, raw),
+                )[m1.key]
+                self.assertIs(answer["names_list"], False)
+                self.assertEqual(answer["open_not_after"], expected_expiries)
+
+        # The list's issue time with another hash is no document at all: the
+        # verifier refuses it, and the member has no answer.
+        conflicting = named(parsed_list.issued_at, "5" * 64)
+        self.assertIsNone(
+            run_collect(
+                {m1.key: m1},
+                lambda ip, host: gate.check.FetchResponse(200, conflicting),
+                lambda ip, host, nonce: gate.check.FetchResponse(200, raw),
+            )[m1.key]
+        )
+
 
 class WorkflowTests(unittest.TestCase):
     def test_follow_dispatches_completed_job_to_gate_observer(self):

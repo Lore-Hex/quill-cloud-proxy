@@ -776,6 +776,15 @@ class SignedContinuityTests(ContinuityOfflineBase):
                 obj["checksum"] = continuity._binding_checksum(body)
             return self.make_envelope(obj)
 
+        hashes, expiries = base_obj["epoch_hashes"], base_obj["epoch_expiries"]
+        self.assertGreaterEqual(len(hashes), 2)
+        # A raw epoch id in the place of one hash, and one hash twice. Both
+        # lists stay in order and keep one expiry for each entry, so that
+        # nothing but the form of a hash, or the repeat, is at fault.
+        with_raw_id = sorted([self.all_epochs[0], *hashes[1:]])
+        with_repeat = sorted([hashes[0], *hashes])
+        self.assertEqual(with_raw_id, sorted(set(with_raw_id)))
+        self.assertEqual(len(with_raw_id), len(expiries))
         malformed_inputs = [
             ("empty", ""),
             ("newline_only", "\n"),
@@ -787,7 +796,7 @@ class SignedContinuityTests(ContinuityOfflineBase):
             ("uppercase_hex", envelope.upper()),
             ("odd_hex", envelope[:-1]),
             ("non_hex", "z" * 16),
-            ("oversized", "a" * (16 * 1024)),
+            ("oversized", "a" * (continuity.MAX_ENVELOPE_CHARS + 1)),
             ("not_json", b"{bad".hex()),
             ("duplicate_json_key", b'{"schema":"x","schema":"x"}'.hex()),
             ("non_canonical_spaces", json.dumps(base_obj, sort_keys=True).encode("ascii").hex()),
@@ -797,9 +806,13 @@ class SignedContinuityTests(ContinuityOfflineBase):
             ("extra_field", rebuild({**base_obj, "extra": 1})),
             ("missing_field", rebuild({k: v for k, v in base_obj.items() if k != "nonce_sha256"})),
             ("empty_epochs", rebuild({**base_obj, "epoch_hashes": []})),
-            ("raw_epoch_id", rebuild({**base_obj, "epoch_hashes": [self.all_epochs[0]]})),
+            ("raw_epoch_id", rebuild({**base_obj, "epoch_hashes": with_raw_id})),
             ("unsorted_epochs", rebuild({**base_obj, "epoch_hashes": list(reversed(base_obj["epoch_hashes"]))})),
-            ("duplicate_epochs", rebuild({**base_obj, "epoch_hashes": [base_obj["epoch_hashes"][0]] * 2})),
+            ("duplicate_epochs", rebuild({
+                **base_obj,
+                "epoch_hashes": with_repeat,
+                "epoch_expiries": [expiries[0], *expiries],
+            })),
             ("empty_donors", rebuild({**base_obj, "donor_digests": []})),
             ("unsorted_donors", rebuild({**base_obj, "donor_digests": list(reversed(base_obj["donor_digests"]))})),
             ("bool_run", rebuild({**base_obj, "run": True})),
@@ -1058,7 +1071,7 @@ class SignedContinuityTests(ContinuityOfflineBase):
             ("cr", env_bytes + b"\r"),
             ("utf8_non_ascii", env_bytes + "\u00e9".encode("utf-8")),
             ("invalid_utf8", env_bytes + b"\xff"),
-            ("oversized", b"a" * (16 * 1024)),
+            ("oversized", b"a" * (continuity.MAX_ENVELOPE_CHARS + 1)),
         ):
             with self.subTest(sys_stdin=label):
                 out, err = io.StringIO(), io.StringIO()
@@ -1396,10 +1409,20 @@ class SignedContinuityTests(ContinuityOfflineBase):
         self.assertEqual(len(self.challenges), entry_challenges + 2)
 
     def test_epoch_that_expires_during_entry_is_passed_over(self):
+        expiry_at = self.entry_across_an_expiry(3)
+        self.assertGreater(self.wall, expiry_at)
+
+    def test_epoch_is_passed_over_from_the_second_of_its_expiry(self):
+        # The wait ends in the very second of open_not_after. From that
+        # second on the epoch does not count: entry succeeds on that round.
+        expiry_at = self.entry_across_an_expiry(continuity.POLL_SECONDS)
+        self.assertEqual(self.wall, expiry_at)
+
+    def entry_across_an_expiry(self, seconds_ahead):
         expiring = json.loads(self.fixture.document)["open_only"][0]["epoch_id"]
         remaining = [e for e in self.all_epochs if e != expiring]
         self.assertEqual(len(remaining), len(self.all_epochs) - 1)
-        expiry_at = self.wall + 3
+        expiry_at = self.wall + seconds_ahead
         waiting = next(vm for vm in self.before_vms if vm.region != WEST)
 
         # Round 1: every member proves every epoch, and one document still names
@@ -1451,6 +1474,161 @@ class SignedContinuityTests(ContinuityOfflineBase):
         )
         self.assertNotIn(continuity._epoch_hash(expiring), decoded["epoch_hashes"])
         self.assertNotIn(expiry_at, decoded["epoch_expiries"])
+        return expiry_at
+
+    def test_entry_waits_while_own_list_of_two_images_lacks_the_incoming_image(self):
+        # A list issued from the release's own policy that names two images,
+        # the donors', and not the incoming one. Entry waits for the
+        # publication that names the incoming image, and refuses if none comes.
+        without_incoming = self.list_bytes(images=[self.fixture.digest, THIRD], issued=-40)
+        self.record_all(
+            self.before_vms, self.before_images, number=1, custody_list_raw=without_incoming
+        )
+        old_docs = dict(self.documents)
+        self.set_list(without_incoming, commit=OWN_COMMIT)
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_mismatch)\n")
+        self.assertEqual(self.policy_reads, {})
+
+        self.challenges.clear()
+        self.reads = {h: 0 for h in release.TRUST_HOSTS}
+        self.tick = 1.0
+        self.set_list(self.list_bytes(), commit=OWN_COMMIT)
+        for h in release.TRUST_HOSTS:
+            for n in (1, 2):
+                self.pair_overrides[(h, n)] = self.signed(without_incoming, commit=OWN_COMMIT)
+        self.record_all(self.before_vms, self.before_images, number=2)
+        new_docs = dict(self.documents)
+
+        def round_docs(ip, host):
+            self.assertEqual(host, release.HOST)
+            docs = old_docs if len(self.challenges) <= 1 else new_docs
+            return gate.check.FetchResponse(200, docs[ip])
+
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=round_docs):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.policy_reads, {OWN_COMMIT: 1})
+
+    def test_own_list_of_one_image_is_refused_at_once_while_a_document_lags(self):
+        # Whose list it is and how many images it names are settled before
+        # adoption is waited for: no wait, one round, one policy read.
+        single = self.list_bytes(images=[INCOMING])
+        self.set_list(single, commit=OWN_COMMIT)
+        images = {vm.key: INCOMING for vm in self.before_vms}
+        self.record_all(self.before_vms, images, number=1)
+        lagging = self.before_vms[0]
+        self.record(
+            lagging,
+            image=INCOMING,
+            number=1,
+            custody_list_raw=self.list_bytes(images=[self.fixture.digest, INCOMING], issued=-60),
+        )
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_single_image)\n")
+        self.assertEqual(len(self.challenges), 1)
+        self.assertEqual(self.tick, 1.0)
+        self.assertEqual(self.policy_reads, {OWN_COMMIT: 1})
+
+    def test_policy_read_made_while_a_document_lags_is_remembered(self):
+        # Round 1: the list is the release's own and one document still names
+        # an older list. The policy can be read then, and no longer once the
+        # documents have caught up. The first read serves.
+        target_vm = self.before_vms[0]
+        self.record(
+            target_vm,
+            image=self.before_images[target_vm.key],
+            number=1,
+            custody_list_raw=self.list_bytes(issued=-60),
+        )
+        older_doc = self.documents[target_vm.vm.ip]
+        self.record_all(self.before_vms, self.before_images, number=2)
+        adopted_doc = self.documents[target_vm.vm.ip]
+
+        def evolving_doc(ip, host):
+            self.assertEqual(host, release.HOST)
+            if ip == target_vm.vm.ip and len(self.challenges) <= 1:
+                return gate.check.FetchResponse(200, older_doc)
+            if ip == target_vm.vm.ip:
+                return gate.check.FetchResponse(200, adopted_doc)
+            return gate.check.FetchResponse(200, self.documents[ip])
+
+        def readable_in_round_one(commit):
+            self.policy_reads[commit] = self.policy_reads.get(commit, 0) + 1
+            if len(self.challenges) > 1:
+                raise release.HostUnavailable("policy unavailable")
+            return self.policies[commit]
+
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=evolving_doc), \
+                patch.object(release, "read_policy", side_effect=readable_in_round_one):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.policy_reads, {OWN_COMMIT: 1})
+
+    def test_empty_fleet_entry_refuses_a_list_of_another_policy(self):
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        self.set_list(self.raw, commit=OTHER_COMMIT)
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_not_own)\n")
+
+    def test_empty_fleet_entry_refuses_an_own_list_of_one_image(self):
+        self.set_list(self.list_bytes(images=[INCOMING]), commit=OWN_COMMIT)
+        images = {vm.key: INCOMING for vm in self.before_vms}
+        self.record_all(self.before_vms, images, epochs=[], number=1)
+        code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (list_single_image)\n")
+        self.assertEqual(len(self.challenges), 1)
+        self.assertEqual(self.tick, 1.0)
+
+    def test_empty_fleet_entry_needs_an_answer_from_every_instance(self):
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        silent = self.before_vms[0]
+        del self.proofs[silent.vm.ip, f"{1:064x}"]
+        with patch.object(continuity, "ENTRY_SECONDS", 5):
+            code, out, err = self.invoke(self.cli_args("before"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "release continuity refused (proof_incomplete)\n")
+
+    def test_baseline_envelope_holds_a_full_keyring(self):
+        # The most the gateway can hold and the most a custody list can name.
+        limits = Path(__file__).resolve().parents[1] / "enclave-go/internal/custody/limits.go"
+        self.assertRegex(limits.read_text(encoding="utf-8"), r"(?m)^\tmaxEpochs = 256$")
+        self.assertEqual(gate.check.MAX_CUSTODY_LIST_DIGESTS, 64)
+        identity = continuity.ReleaseIdentity((1 << 63) - 1, (1 << 63) - 1, SOURCE, INCOMING)
+        donors = tuple(sorted("sha256:" + sha256(b"donor %d" % i).hexdigest() for i in range(64)))
+        hashes = tuple(sorted(sha256(b"epoch %d" % i).hexdigest() for i in range(256)))
+        full = continuity.Baseline(
+            identity, donors, hashes, (gate.check.MAX_SAFE_INT,) * 256, "f" * 64
+        )
+        envelope = continuity.encode_binding(full)
+        self.assertEqual(len(envelope), 53400)
+        self.assertLessEqual(len(envelope), continuity.MAX_ENVELOPE_CHARS)
+        self.assertEqual(continuity.decode_binding(envelope + "\n", identity), full)
+        # It also passes the bounded reader of the exit step, as text and as bytes.
+        for stream in (io.StringIO(envelope + "\n"), io.BytesIO(envelope.encode("ascii") + b"\n")):
+            self.assertEqual(
+                continuity.decode_binding(continuity._read_bounded_stdin(stream), identity), full
+            )
+        # One character less room and the same baseline is refused, by name.
+        with patch.object(continuity, "MAX_ENVELOPE_CHARS", len(envelope) - 1):
+            with self.assertRaises(continuity.Refused) as refused:
+                continuity.encode_binding(full)
+        self.assertEqual(refused.exception.reason, "envelope_too_large")
 
     def test_envelope_epoch_expiries_shapes_and_old_schema_refused(self):
         baseline_line = self.capture_baseline()

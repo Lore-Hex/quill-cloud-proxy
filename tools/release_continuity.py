@@ -11,7 +11,7 @@ Two phases run at the edges of a rollout:
   have at least two independent holders overall and at least two in the last
   rollout wave. When no live epoch is held, the baseline carries no epochs.
   On success, stdout emits only a single opaque alphanumeric binding envelope
-  (lowercase hex, under 16 KiB) carrying hashed live epochs and their
+  (lowercase hex, under 64 KiB) carrying hashed live epochs and their
   ``open_not_after`` expiries.
 - ``after`` (after successful rollout, before trust narrowing): reads that
   exact baseline envelope from bounded stdin and proves in one fresh signed
@@ -68,7 +68,10 @@ EXIT_SECONDS = 4 * 60
 POLL_SECONDS = 5
 INVENTORY_SECONDS = gate.READ_SECONDS * 3
 COLLECT_MARGIN_SECONDS = 2
-MAX_ENVELOPE_CHARS = 16 * 1024 - 1
+# Room for a full keyring. The gateway holds at most 256 epochs and a custody
+# list names at most 64 images: a baseline of that many epochs and donors,
+# with the largest numbers its fields allow, takes 53,400 characters.
+MAX_ENVELOPE_CHARS = 64 * 1024 - 1
 
 SUCCESS_OUTPUT = "release continuity verified"
 
@@ -825,35 +828,6 @@ def _run_phase(
                 for epoch_id, expiry in observed_epochs.items()
                 if now_wall < expiry
             }
-            if live_epochs:
-                if not all(a["names_list"] for a in verified.values()):
-                    last_reason = "list_not_adopted"
-                    if not _pause_for_retry(mono):
-                        break
-                    continue
-                insufficient = any(
-                    sum(1 for a in verified.values() if epoch in a["epochs"]) < 2
-                    for epoch in live_epochs
-                )
-                if insufficient:
-                    last_reason = "insufficient_holders"
-                    if not _pause_for_retry(mono):
-                        break
-                    continue
-                last_wave_answers = [
-                    a
-                    for key, a in verified.items()
-                    if fleet_before.members[key].region in last_wave_regions
-                ]
-                insufficient_last_wave = any(
-                    sum(1 for a in last_wave_answers if epoch in a["epochs"]) < 2
-                    for epoch in live_epochs
-                )
-                if insufficient_last_wave:
-                    last_reason = "insufficient_last_wave_holders"
-                    if not _pause_for_retry(mono):
-                        break
-                    continue
             required_list_donors = donors
         else:
             if any(a["image_digest"] != identity.incoming for a in verified.values()):
@@ -907,6 +881,40 @@ def _run_phase(
             if not _pause_for_retry(mono):
                 break
             continue
+
+        # Whose list it is and how many images it names were settled just
+        # above, before anything here is waited for. A list of the release's
+        # own policy that names one image has been refused at once, and the
+        # policy read is remembered while the documents catch up.
+        if phase == "before" and live_epochs:
+            if not all(a["names_list"] for a in verified.values()):
+                last_reason = "list_not_adopted"
+                if not _pause_for_retry(mono):
+                    break
+                continue
+            insufficient = any(
+                sum(1 for a in verified.values() if epoch in a["epochs"]) < 2
+                for epoch in live_epochs
+            )
+            if insufficient:
+                last_reason = "insufficient_holders"
+                if not _pause_for_retry(mono):
+                    break
+                continue
+            last_wave_answers = [
+                a
+                for key, a in verified.items()
+                if fleet_before.members[key].region in last_wave_regions
+            ]
+            insufficient_last_wave = any(
+                sum(1 for a in last_wave_answers if epoch in a["epochs"]) < 2
+                for epoch in live_epochs
+            )
+            if insufficient_last_wave:
+                last_reason = "insufficient_last_wave_holders"
+                if not _pause_for_retry(mono):
+                    break
+                continue
 
         post_budget = min(INVENTORY_SECONDS, mono.remaining())
         ok, fleet_after = _bounded(

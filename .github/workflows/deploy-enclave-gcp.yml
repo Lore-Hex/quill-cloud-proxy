@@ -764,13 +764,13 @@ jobs:
           import os, re, sys
 
           with open(sys.argv[1], "rb") as handle:
-              raw = handle.read(16386)
-          if len(raw) > 16385:
+              raw = handle.read(65538)
+          if len(raw) > 65537:
               raise SystemExit("continuity baseline exceeds size limit")
           if raw.endswith(b"\n"):
               raw = raw[:-1]
-          if not (1 <= len(raw) <= 16384 and re.fullmatch(rb"[0-9a-fA-F]+", raw)):
-              raise SystemExit("continuity baseline must be a single hex line <=16384 chars")
+          if not (1 <= len(raw) <= 65536 and re.fullmatch(rb"[0-9a-fA-F]+", raw)):
+              raise SystemExit("continuity baseline must be a single hex line <=65536 chars")
           with open(os.environ["GITHUB_OUTPUT"], "ab") as output:
               output.write(b"baseline=" + raw + b"\n")
           PY
@@ -1777,7 +1777,7 @@ jobs:
           BASELINE: ${{ needs.continuity-before.outputs.baseline }}
         run: |
           set -euo pipefail
-          if (( ${#BASELINE} < 1 || ${#BASELINE} > 16384 )) || [[ ! "$BASELINE" =~ ^[0-9a-fA-F]+$ ]]; then
+          if (( ${#BASELINE} < 1 || ${#BASELINE} > 65536 )) || [[ ! "$BASELINE" =~ ^[0-9a-fA-F]+$ ]]; then
             echo "missing or invalid continuity baseline" >&2
             exit 1
           fi
