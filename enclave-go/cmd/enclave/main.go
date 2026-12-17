@@ -624,8 +624,8 @@ func main() {
 	// After the registration paths above have chosen this boot's key, so
 	// parked terminals carry a replay signature the control plane can tie
 	// to a registered boot (none when this boot registers nowhere), and
-	// before serving starts, so no retry can be lost unparked. Off unless
-	// QUILL_SETTLE_OUTBOX_BUCKET is set.
+	// before serving starts, so the first settle that fails is parked too.
+	// Off unless QUILL_SETTLE_OUTBOX_BUCKET is set.
 	var settleOutbox *settleoutbox.Writer
 	if trGateway.Enabled() {
 		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, trGateway.RegisteredBootSigner())
@@ -673,8 +673,8 @@ func main() {
 		settlementRetries.Flush(flushContext)
 		stopFlush()
 		if settleOutbox != nil {
-			// Its own budget: the retry flush above has spent its 3 s when
-			// it parked anything.
+			// Its own budget: the retry flush above can spend all of its 3 s
+			// before it parks what is left.
 			outboxContext, stopOutbox := context.WithTimeout(context.Background(), 5*time.Second)
 			if flushErr := settleOutbox.Flush(outboxContext); flushErr != nil {
 				fmt.Fprintf(os.Stderr, "enclave.shutdown_settle_outbox_pending err=%q\n", flushErr.Error())

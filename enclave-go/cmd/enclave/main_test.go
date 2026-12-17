@@ -9660,7 +9660,12 @@ func TestEverySettlementRetryEnqueueSiteCarriesRequestLogIDAndClientContext(t *t
 				break
 			}
 			start := offset + index
-			end := strings.Index(text[start:], "})")
+			inflight := strings.HasSuffix(text[:start], "trackInflight(")
+			closeToken := "})"
+			if inflight {
+				closeToken = "}"
+			}
+			end := strings.Index(text[start:], closeToken)
 			if end < 0 {
 				t.Fatalf("%s: unterminated settlementRetryJob literal at byte %d", name, start)
 			}
@@ -9672,8 +9677,11 @@ func TestEverySettlementRetryEnqueueSiteCarriesRequestLogIDAndClientContext(t *t
 			}
 			// cause must name the failing error variable; a literal nil would
 			// compile and silently send every abandoned settle's retry at once.
-			if match := retryCauseField.FindStringSubmatch(literal); match == nil || match[1] == "nil" {
-				t.Errorf("%s: settlementRetryJob literal at byte %d does not pass its error as cause", name, start)
+			// In-flight settles tracked before Client.Settle have no error yet.
+			if !inflight {
+				if match := retryCauseField.FindStringSubmatch(literal); match == nil || match[1] == "nil" {
+					t.Errorf("%s: settlementRetryJob literal at byte %d does not pass its error as cause", name, start)
+				}
 			}
 			sites++
 			offset = start + end

@@ -15,7 +15,26 @@ and than a first retry that starts on time. It is no guarantee: an original
 can wait for a worker thread at the router, which nothing bounds, and a retry
 can wait behind others. Either can then meet a replay, and the router keeps
 the first writer of the two. An object listed with no creation time, or one
-that does not parse, is replayed at once.
+that does not parse, does not wait.
+
+## When a copy is parked
+
+A settle that fails, or a refund that is queued, is handed to the gateway's
+bucket writer before its first retry, with the reason `first_failure`. The
+request does not wait for the write, so the copy is usually in the bucket
+before the first retry, not always. If a retry gets an answer, a copy not yet
+written is dropped from the writer's line. One already in the bucket stays: the
+sweeper replays it, the router answers that it has the settle already, and the
+object moves to `v1/done/`.
+
+When the retry queue lets go of a job, the copy is all that is left of it. The
+writer then puts it before the copies of jobs still being retried. If the
+writer had given up on it (`settle_outbox.lost`), it is offered again, with the
+reason the queue let go: `retry_exhausted`, `evicted`, `queue_full`,
+`queue_disabled` (the queue's size is 0) or `shutdown`. At most 4,096 such
+copies wait at a time; one more is dropped, with `settle_outbox.drop` in the
+log. `shutdown` is also the reason for a request-path settle that was still
+under way when the gateway stopped.
 
 **Rolling back:** a gateway that parks a settle at its first failure must not
 run beside a sweeper from before this wait. Roll back the writer first, in

@@ -71,6 +71,10 @@ type settlementRetryJob struct {
 	frozen    *trustedrouter.FrozenTerminal
 	frozenErr error
 	frozenSet bool
+	// parked is this job's copy with the outbox writer, nil when it has none.
+	// process settles it when a retry gets an answer; park keeps it when the
+	// queue lets go of the job.
+	parked *settleoutbox.Parked
 }
 
 type settlementRetryQueue struct {
@@ -92,11 +96,19 @@ type settlementRetryQueue struct {
 	releaseMu sync.Mutex
 	release   chan struct{}
 	released  bool
-	// outbox, when set, parks the frozen terminal of every job this queue
-	// would otherwise lose: retries exhausted, a drop when the queue is
-	// full or disabled, and jobs still queued when the shutdown flush ends.
+	// outbox, when set, gets a copy of each job's frozen terminal at its first
+	// failure, before its first retry, and keeps the copy of each one this
+	// queue lets go of: retries exhausted, a drop when the queue is full or
+	// disabled, and jobs and settles still under way when the shutdown flush
+	// ends. The copies of jobs still being retried number at most twice the
+	// queue's size (queued, and held until due) and the one being sent, and
+	// those of callers now inside Enqueue.
 	// nil until SetOutbox; nil means the loss stays a log line, as before.
 	outbox atomic.Pointer[settleoutbox.Writer]
+	// inflight has the job of each request-path settle now inside
+	// Client.Settle. Flush parks any still there at shutdown.
+	inflightMu sync.Mutex
+	inflight   map[*settlementRetryJob]struct{}
 }
 
 // SetOutbox attaches the durable settle outbox. Call it before serving
@@ -108,16 +120,22 @@ func (q *settlementRetryQueue) SetOutbox(outbox *settleoutbox.Writer) {
 	q.outbox.Store(outbox)
 }
 
-// park hands a job the queue is giving up on to the outbox. It never blocks:
-// the outbox queues the write. A job with nothing to send (a refund without
-// an authorization) or whose terminal could not be frozen is not parked.
-func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) {
+// park gives the outbox a copy of job, and returns the job with it. Any reason
+// but the first failure means that this queue is letting go of the job: the
+// writer then keeps the copy it has, and gets a new one if it has none any
+// more. It never blocks: the outbox queues the write. A job with nothing to
+// send (a refund without an authorization) or whose terminal could not be
+// frozen is not parked.
+func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) settlementRetryJob {
 	if q == nil {
-		return
+		return job
 	}
 	outbox := q.outbox.Load()
 	if outbox == nil {
-		return
+		return job
+	}
+	if reason != settleoutbox.ReasonFirstFailure && job.parked.Keep() {
+		return job
 	}
 	job = compactSettlementRetryJob(job)
 	if job.attempt <= 0 {
@@ -128,18 +146,40 @@ func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) {
 		fmt.Fprintf(os.Stderr,
 			"enclave.settle_outbox_skip request_log_id=%q auth_id=%q reason=%q cause=%q\n",
 			job.requestLogID, authorizationID(job.authorization), reason, errorClass(job.frozenErr))
-		return
+		return job
 	case job.frozen == nil:
-		return
+		return job
 	}
 	kind := job.kind
 	if kind == "" {
 		kind = settleoutbox.KindSettle
 	}
-	accepted := outbox.Offer(settleoutbox.Entry{Terminal: *job.frozen, Reason: reason, Attempts: job.attempt})
+	job.parked = outbox.Offer(settleoutbox.Entry{Terminal: *job.frozen, Reason: reason, Attempts: job.attempt})
 	fmt.Fprintf(os.Stderr,
 		"enclave.settle_outbox_parked request_log_id=%q request_id=%q auth_id=%q kind=%q reason=%q attempts=%d accepted=%t\n",
-		job.requestLogID, job.usage.RequestID, authorizationID(job.authorization), kind, reason, job.attempt, accepted)
+		job.requestLogID, job.usage.RequestID, authorizationID(job.authorization), kind, reason, job.attempt, job.parked != nil)
+	return job
+}
+
+// trackInflight calls fn, a request-path settle of job, and has Flush park job
+// if the process exits before fn returns. A granted auction item settles in the
+// gateway and never at the router, so there is nothing of it to park.
+func (q *settlementRetryQueue) trackInflight(job settlementRetryJob, fn func() (*trustedrouter.SettleResult, error)) (*trustedrouter.SettleResult, error) {
+	if q == nil || q.outbox.Load() == nil || job.authorization.AuctionGranted() {
+		return fn()
+	}
+	q.inflightMu.Lock()
+	if q.inflight == nil {
+		q.inflight = make(map[*settlementRetryJob]struct{})
+	}
+	q.inflight[&job] = struct{}{}
+	q.inflightMu.Unlock()
+	defer func() {
+		q.inflightMu.Lock()
+		delete(q.inflight, &job)
+		q.inflightMu.Unlock()
+	}()
+	return fn()
 }
 
 func newSettlementRetryQueueFromEnv() *settlementRetryQueue {
@@ -206,8 +246,14 @@ func (q *settlementRetryQueue) WaitForIdle(ctx context.Context) error {
 
 // Flush is the shutdown drain: it releases held retries, which would
 // otherwise outlive the process, and waits until the queue is idle or ctx
-// ends. Call it only after request handlers have drained.
+// ends. It then parks what is left in the queue, and every request-path settle
+// still under way. Call it after request handlers have drained, or their time
+// is up, and before flushing the outbox.
 func (q *settlementRetryQueue) Flush(ctx context.Context) {
+	if q == nil {
+		return
+	}
+	defer q.parkInflight()
 	if !q.Enabled() {
 		return
 	}
@@ -236,6 +282,20 @@ func (q *settlementRetryQueue) Flush(ctx context.Context) {
 	}
 }
 
+// parkInflight parks every request-path settle still under way, at shutdown.
+// It holds the lock throughout: a settle that returns meanwhile waits for it,
+// since its caller may then change the authorization that is being read here.
+func (q *settlementRetryQueue) parkInflight() {
+	q.inflightMu.Lock()
+	defer q.inflightMu.Unlock()
+	for job := range q.inflight {
+		q.park(*job, "shutdown")
+	}
+	if parked := len(q.inflight); parked > 0 {
+		fmt.Fprintf(os.Stderr, "enclave.shutdown_settlement_inflight_parked count=%d\n", parked)
+	}
+}
+
 func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 	if !q.Enabled() {
 		fmt.Fprintf(os.Stderr,
@@ -257,6 +317,7 @@ func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 	job = compactSettlementRetryJob(job)
 	if job.enqueuedAt.IsZero() {
 		job.enqueuedAt = time.Now()
+		job = q.park(job, settleoutbox.ReasonFirstFailure)
 	}
 	if q.deferUntilDue(job) {
 		return true
@@ -443,6 +504,7 @@ func (q *settlementRetryQueue) process(ctx context.Context, job settlementRetryJ
 		result, err = job.trGateway.PostFrozenTerminal(ctx, *job.frozen)
 	}
 	if err == nil {
+		job.parked.Settled()
 		if job.kind != "refund" && job.reportedCost != nil && result.HasCost() && *job.reportedCost != result.CostMicrodollars {
 			logUsageCostMismatch(job.authorization, job.usage, *job.reportedCost, result.CostMicrodollars)
 		}

@@ -429,7 +429,17 @@ func preparePolyphemus(ctx context.Context, req *types.OpenAIChatRequest, gatewa
 	}
 	applyUsageAttribution(&usage, req)
 	finalCtx, cancel := finalizeContext(ctx)
-	settlement, err := gateway.Settle(finalCtx, auth, usage)
+	var settlement *trustedrouter.SettleResult
+	if live, ok := gateway.(*trustedrouter.Client); ok && live != nil && live.Enabled() && auth != nil {
+		settlement, err = settlementRetries.trackInflight(settlementRetryJob{
+			trGateway: live, authorization: auth, usage: usage,
+			requestLogID: requestLogID, clientContext: trustedrouter.ClientContextFromContext(ctx),
+		}, func() (*trustedrouter.SettleResult, error) {
+			return gateway.Settle(finalCtx, auth, usage)
+		})
+	} else {
+		settlement, err = gateway.Settle(finalCtx, auth, usage)
+	}
 	cancel()
 	if err != nil {
 		if live, ok := gateway.(*trustedrouter.Client); ok {

@@ -8,11 +8,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
@@ -24,9 +26,10 @@ import (
 
 // outboxTestStore is a create-only object store in memory.
 type outboxTestStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	order   []string
+	mu       sync.Mutex
+	objects  map[string][]byte
+	order    []string
+	putCalls int
 }
 
 func newOutboxTestStore() *outboxTestStore {
@@ -36,6 +39,7 @@ func newOutboxTestStore() *outboxTestStore {
 func (s *outboxTestStore) Put(_ context.Context, name string, data []byte, condition batch.PutCondition) (batch.StoredObject, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.putCalls++
 	if condition.Generation != 0 {
 		return batch.StoredObject{}, errors.New("outbox must create, not overwrite")
 	}
@@ -59,6 +63,12 @@ func (s *outboxTestStore) Delete(context.Context, string, int64) error {
 
 func (s *outboxTestStore) List(context.Context, string, int, string) ([]batch.ObjectMeta, string, error) {
 	return nil, "", errors.New("outboxTestStore: List is not expected here")
+}
+
+func (s *outboxTestStore) puts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.putCalls
 }
 
 // objects waits until want objects exist and returns them decoded, in write
@@ -163,49 +173,83 @@ func outboxSettleJob(gateway *trustedrouter.Client) settlementRetryJob {
 }
 
 func TestRetryExhaustionParksTheFrozenTerminal(t *testing.T) {
-	gateway, captured := frozenRetryGateway(t, func(int) int { return http.StatusServiceUnavailable })
-	store := newOutboxTestStore()
-	signer := outboxTestSigner(t)
-	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2, baseDelay: time.Millisecond, maxDelay: time.Millisecond}
-	q.SetOutbox(outboxTestWriter(t, store, signer))
-	q.Start(t.Context())
-
-	if !q.Enqueue(outboxSettleJob(gateway)) {
-		t.Fatal("Enqueue refused")
-	}
-	objects := store.parked(t, 1)
-	object := objects[0]
-
-	posted := captured()
-	// Each attempt is 3 tries at the pinned authority; two attempts posted.
-	if len(posted) < 2 {
-		t.Fatalf("router saw %d posts", len(posted))
-	}
-	for _, capture := range posted {
-		if capture.path != "/internal/gateway/settle" || capture.body != posted[0].body {
-			t.Fatalf("router posts differ: %+v", posted)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var mu sync.Mutex
+		var posted []frozenRetryCapture
+		gateway := trustedrouter.New("http://127.0.0.1:18080,http://127.0.0.1:18081", "internal-test", &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				endpoint := 0
+				if r.URL.Host == "127.0.0.1:18081" {
+					endpoint = 1
+				}
+				mu.Lock()
+				posted = append(posted, frozenRetryCapture{endpoint: endpoint, path: r.URL.Path, body: string(raw)})
+				mu.Unlock()
+				return jsonResponse(r, http.StatusServiceUnavailable, `{"error":{"message":"fixture"}}`), nil
+			}),
+		})
+		if err := gateway.ConfigurationError(); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if string(object.Body) != posted[0].body {
-		t.Fatalf("parked body differs from what the router received:\n got %s\nwant %s", object.Body, posted[0].body)
-	}
-	if object.Kind != settleoutbox.KindSettle || object.Path != "/internal/gateway/settle" || object.AuthorizationID != "auth_frozen_retry" {
-		t.Fatalf("object = %+v", object)
-	}
-	if object.Reason != "retry_exhausted" || object.Attempts != 2 {
-		t.Fatalf("reason = %q attempts = %d", object.Reason, object.Attempts)
-	}
-	if !strings.HasPrefix(object.BaseURL, "http://127.0.0.1:") {
-		t.Fatalf("base_url = %q, want the pinned authority", object.BaseURL)
-	}
-	if object.BootKID != signer.Kid() || !strings.HasPrefix(object.BootAuth, "kid="+signer.Kid()+",sig=") {
-		t.Fatalf("boot auth = %q kid = %q", object.BootAuth, object.BootKID)
-	}
-	for _, private := range []string{"user-private", "session-private", "trace-value-private", "metadata-value-private", "referer-private", "category-private"} {
-		if bytes.Contains(object.Body, []byte(private)) {
-			t.Fatalf("parked body carries %q", private)
+		store := newOutboxTestStore()
+		signer := outboxTestSigner(t)
+		q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 2, baseDelay: time.Millisecond, maxDelay: time.Millisecond}
+		plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) { return store, nil })
+		writer := startSettleOutbox(ctx, plan, signer)
+		q.SetOutbox(writer)
+		q.Start(ctx)
+
+		if !q.Enqueue(outboxSettleJob(gateway)) {
+			t.Fatal("Enqueue refused")
 		}
-	}
+		if err := q.WaitForIdle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		objects := store.parked(t, 1)
+		object := objects[0]
+
+		mu.Lock()
+		gotPosted := append([]frozenRetryCapture(nil), posted...)
+		mu.Unlock()
+		// Each of the 2 queue attempts makes 3 tries at the pinned authority.
+		if len(gotPosted) != 6 {
+			t.Fatalf("router saw %d posts, want 6", len(gotPosted))
+		}
+		for _, capture := range gotPosted {
+			if capture.endpoint != 0 || capture.path != "/internal/gateway/settle" || capture.body != gotPosted[0].body {
+				t.Fatalf("router posts differ: %+v", gotPosted)
+			}
+		}
+		if string(object.Body) != gotPosted[0].body {
+			t.Fatalf("parked body differs from what the router received:\n got %s\nwant %s", object.Body, gotPosted[0].body)
+		}
+		if object.Kind != settleoutbox.KindSettle || object.Path != "/internal/gateway/settle" || object.AuthorizationID != "auth_frozen_retry" {
+			t.Fatalf("object = %+v", object)
+		}
+		if object.Reason != "first_failure" || object.Attempts != 1 || store.puts() != 1 {
+			t.Fatalf("reason = %q attempts = %d puts = %d", object.Reason, object.Attempts, store.puts())
+		}
+		if object.BaseURL != "http://127.0.0.1:18080" {
+			t.Fatalf("base_url = %q, want http://127.0.0.1:18080", object.BaseURL)
+		}
+		if object.BootKID != signer.Kid() || !strings.HasPrefix(object.BootAuth, "kid="+signer.Kid()+",sig=") {
+			t.Fatalf("boot auth = %q kid = %q", object.BootAuth, object.BootKID)
+		}
+		for _, private := range []string{"user-private", "session-private", "trace-value-private", "metadata-value-private", "referer-private", "category-private"} {
+			if bytes.Contains(object.Body, []byte(private)) {
+				t.Fatalf("parked body carries %q", private)
+			}
+		}
+	})
 }
 
 func TestRetryExhaustionWithoutAnOutboxIsALogLineAsBefore(t *testing.T) {
@@ -228,9 +272,11 @@ func TestRetryExhaustionWithoutAnOutboxIsALogLineAsBefore(t *testing.T) {
 func TestEvictedJobIsParked(t *testing.T) {
 	gateway, _ := frozenRetryGateway(t, nil)
 	store := newOutboxTestStore()
-	// Capacity one and no worker: the second enqueue evicts the first.
+	// Capacity one and no worker: both jobs park on first failure; the second
+	// enqueue evicts the first without parking it again.
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 3}
-	q.SetOutbox(outboxTestWriter(t, store, nil))
+	writer := outboxTestWriter(t, store, nil)
+	q.SetOutbox(writer)
 
 	first := outboxSettleJob(gateway)
 	first.usage.OutputTokens = 1
@@ -239,12 +285,20 @@ func TestEvictedJobIsParked(t *testing.T) {
 	if !q.Enqueue(first) || !q.Enqueue(second) {
 		t.Fatal("Enqueue refused")
 	}
-	objects := store.parked(t, 1)
-	if objects[0].Reason != "evicted" || !bytes.Contains(objects[0].Body, []byte(`"actual_output_tokens":1`)) {
-		t.Fatalf("parked object = %+v body = %s", objects[0], objects[0].Body)
+	flushCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := writer.Flush(flushCtx); err != nil {
+		t.Fatal(err)
 	}
-	if objects[0].BootAuth != "" {
-		t.Fatalf("boot auth = %q without a signer", objects[0].BootAuth)
+	objects := store.parked(t, 2)
+	if objects[0].Reason != "first_failure" || objects[0].Attempts != 1 || !bytes.Contains(objects[0].Body, []byte(`"actual_output_tokens":1`)) {
+		t.Fatalf("first parked object = %+v body = %s", objects[0], objects[0].Body)
+	}
+	if objects[1].Reason != "first_failure" || objects[1].Attempts != 1 || !bytes.Contains(objects[1].Body, []byte(`"actual_output_tokens":2`)) {
+		t.Fatalf("second parked object = %+v body = %s", objects[1], objects[1].Body)
+	}
+	if objects[0].BootAuth != "" || store.puts() != 2 {
+		t.Fatalf("boot auth = %q puts = %d", objects[0].BootAuth, store.puts())
 	}
 	if len(q.jobs) != 1 {
 		t.Fatalf("queued = %d", len(q.jobs))
@@ -270,7 +324,8 @@ func TestShutdownFlushParksWhatIsStillQueued(t *testing.T) {
 	// Never started: nothing drains the queue, as when the worker is stuck
 	// on a slow router at exit.
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 3}
-	q.SetOutbox(outboxTestWriter(t, store, nil))
+	writer := outboxTestWriter(t, store, nil)
+	q.SetOutbox(writer)
 	for i := 1; i <= 3; i++ {
 		job := outboxSettleJob(gateway)
 		job.usage.OutputTokens = i
@@ -281,11 +336,19 @@ func TestShutdownFlushParksWhatIsStillQueued(t *testing.T) {
 	expired, cancel := context.WithCancel(t.Context())
 	cancel()
 	q.Flush(expired)
+	flushCtx, stopFlush := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopFlush()
+	if err := writer.Flush(flushCtx); err != nil {
+		t.Fatal(err)
+	}
 	objects := store.parked(t, 3)
 	for i, object := range objects {
-		if object.Reason != "shutdown" || !bytes.Contains(object.Body, []byte(`"actual_output_tokens":`+string(rune('0'+i+1)))) {
+		if object.Reason != "first_failure" || object.Attempts != 1 || !bytes.Contains(object.Body, []byte(`"actual_output_tokens":`+string(rune('0'+i+1)))) {
 			t.Fatalf("object %d = %+v body = %s", i, object, object.Body)
 		}
+	}
+	if store.puts() != 3 {
+		t.Fatalf("puts = %d, want 3", store.puts())
 	}
 	if len(q.jobs) != 0 {
 		t.Fatalf("queued = %d after flush", len(q.jobs))
