@@ -69,6 +69,237 @@ func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
 	}
 }
 
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// Cloudflare Workers AI and Neurometric send the usage trailer with one empty
+// choice. Both shapes were captured on December 17.
+func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
+	const text = `{"id":"one","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	const stop = `{"id":"one","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+	const tool = `{"id":"one","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}}]}}]}`
+	const tools = `{"id":"one","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`
+	const cloudflare = `{"p":"81","id":"one","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":37,"completion_tokens":19,"total_tokens":56,"prompt_tokens_details":{"cached_tokens":5},"neurons":3.08}}`
+	const neurometric = `{"id":"one","choices":[{"delta":{"content":null,"function_call":null,"refusal":null,"role":null,"tool_calls":null},"finish_reason":null,"index":0,"logprobs":null}],"created":1,"model":"m","object":"chat.completion.chunk","moderation":null,"service_tier":null,"system_fingerprint":null,"usage":{"completion_tokens":19,"prompt_tokens":37,"total_tokens":56,"completion_tokens_details":{"audio_tokens":null,"reasoning_tokens":12},"prompt_tokens_details":{"cached_tokens":5}}}`
+	// Cloudflare's earlier chunks carry partial counts, not cumulative ones.
+	early := strings.Replace(text, `}}]}`, `}}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37}}`, 1)
+	late := strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":4,"total_tokens":4}}`, 1)
+	change := func(old, replacement string) string {
+		if strings.Count(cloudflare, old) != 1 {
+			t.Fatalf("bad replacement %q", old)
+		}
+		return strings.Replace(cloudflare, old, replacement, 1)
+	}
+	run := func(provider string, policy chatStreamPolicy, lines ...string) (string, error) {
+		var out bytes.Buffer
+		err := translateChatStream(strings.NewReader(strings.Join(lines, "\n\n")+"\n\n"), &out, provider, policy)
+		return out.String(), err
+	}
+	data := func(frames ...string) []string {
+		lines := make([]string, 0, len(frames)+1)
+		for _, frame := range append(frames, "[DONE]") {
+			lines = append(lines, "data: "+frame)
+		}
+		return lines
+	}
+	wantUsage := func(t *testing.T, out string, input, output, cached int) {
+		t.Helper()
+		var got struct {
+			Usage struct {
+				Input  int `json:"input_tokens"`
+				Output int `json:"output_tokens"`
+				Cached int `json:"cache_read_input_tokens"`
+			} `json:"usage"`
+		}
+		_, tail, _ := strings.Cut(out, "event: message_delta\ndata: ")
+		line, _, _ := strings.Cut(tail, "\n")
+		if err := json.Unmarshal([]byte(line), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Usage.Input != input || got.Usage.Output != output || got.Usage.Cached != cached {
+			t.Fatalf("billed %+v, want %d/%d/%d", got.Usage, input, output, cached)
+		}
+	}
+	for name, tc := range map[string]struct {
+		provider string
+		frames   []string
+	}{
+		"cloudflare":            {"cloudflare-workers-ai", []string{early, late, cloudflare}},
+		"cloudflare tool call":  {"cloudflare-workers-ai", []string{tool, tools, cloudflare}},
+		"neurometric":           {"neurometric", []string{text, stop, neurometric}},
+		"neurometric tool call": {"neurometric", []string{tool, tools, neurometric}},
+		"zero extra counters":   {"neurometric", []string{text, stop, strings.Replace(neurometric, `"audio_tokens":null`, `"audio_tokens":0`, 1)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := run(tc.provider, strictChatStream, data(tc.frames...)...)
+			if err != nil || !strings.Contains(out, "event: message_stop") {
+				t.Fatalf("rejected a complete answer: %v", err)
+			}
+			wantUsage(t, out, 37, 19, 5)
+		})
+	}
+	for name, trailer := range map[string]string{
+		"content":              change(`"delta":{}`, `"delta":{"content":"more"}`),
+		"reasoning_content":    change(`"delta":{}`, `"delta":{"reasoning_content":"more"}`),
+		"reasoning":            change(`"delta":{}`, `"delta":{"reasoning":"more"}`),
+		"tool call":            change(`"delta":{}`, `"delta":{"tool_calls":[{"index":0,"id":"call_a"}]}`),
+		"function call":        change(`"delta":{}`, `"delta":{"function_call":{"name":"weather"}}`),
+		"refusal":              change(`"delta":{}`, `"delta":{"refusal":"no"}`),
+		"message":              change(`"delta":{}`, `"delta":{},"message":{"content":"more"}`),
+		"search results":       change(`"model":"m"`, `"model":"m","search_results":[{"url":"https://example.com"}]`),
+		"decision":             change(`"model":"m"`, `"model":"m","decision":{"a":1}`),
+		"second finish":        change(`"finish_reason":null`, `"finish_reason":"stop"`),
+		"other choice":         change(`"index":0`, `"index":1`),
+		"no usage":             stop[:strings.Index(stop, `"stop"`)] + `null}]}`,
+		"empty usage":          change(`"prompt_tokens":37,"completion_tokens":19,"total_tokens":56,`, ``),
+		"total only":           change(`"prompt_tokens":37,"completion_tokens":19,`, ``),
+		"wrong total":          change(`"total_tokens":56`, `"total_tokens":57`),
+		"negative output":      change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":-1,"total_tokens":36`),
+		"cached exceeds input": change(`"cached_tokens":5`, `"cached_tokens":38`),
+		"negative cached":      change(`"cached_tokens":5`, `"cached_tokens":-1`),
+		"orchestration output": change(`"neurons":3.08`, `"completion_tokens_details":{"orchestration_output_tokens":1000}`),
+		"orchestration input":  change(`"cached_tokens":5`, `"cached_tokens":5,"orchestration_input_tokens":1000`),
+		"usage error":          change(`"neurons":3.08`, `"error":"failed"`),
+		"null usage":           stop[:strings.Index(stop, `"stop"`)] + `null}],"usage":null}`,
+		"null usage only":      `{"choices":[{"delta":{}}],"usage":null}`,
+		"invalid neurons":      change(`"neurons":3.08`, `"neurons":{"error":"failed"}`),
+		"negative creation":    change(`"cached_tokens":5`, `"cached_tokens":5,"created_cache_tokens":-1`),
+		"cached in other case": change(`"cached_tokens":5`, `"cached_tokens":5,"Cached_Tokens":0`),
+		"index in other case":  change(`"index":0`, `"index":1,"Index":0`),
+		"unknown zero field":   change(`"model":"m"`, `"model":"m","extra":0`),
+		"zero output":          change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`),
+		"overflowing counters": change(`"prompt_tokens":37,"completion_tokens":19,"total_tokens":56`, `"prompt_tokens":9223372036854775807,"completion_tokens":1,"total_tokens":-9223372036854775808`),
+		"repeated delta":       change(`"delta":{}`, `"delta":{"content":"late"},"delta":{}`),
+		"repeated delta tool":  change(`"delta":{}`, `"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}}]},"delta":{}`),
+		"key in other case":    change(`"delta":{}`, `"delta":{"Content":"late"}`),
+	} {
+		t.Run("reject "+name, func(t *testing.T) {
+			out, err := run("cloudflare-workers-ai", strictChatStream, data(text, stop, trailer)...)
+			if status, ok := HTTPStatusFromError(err); !ok || status != 502 || strings.Contains(out, "event: message_stop") {
+				t.Fatalf("status=%d error=%v", status, err)
+			}
+		})
+	}
+	higher := strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}`, 1)
+	for name, lines := range map[string][]string{
+		"lower than an earlier report":       data(text, higher, cloudflare),
+		"chunk after the trailer":            data(text, stop, cloudflare, `{"id":"one","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`),
+		"trailer before any finish":          data(text, cloudflare),
+		"lower than an earlier total":        data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":19,"total_tokens":156`, 1), cloudflare),
+		"fewer cached tokens":                data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":1,"total_tokens":38,"prompt_tokens_details":{"cached_tokens":30}`, 1), cloudflare),
+		"named error":                        {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare, "data: [DONE]"},
+		"named response.failed":              {"data: " + text, "data: " + stop, "event: response.failed\ndata: " + cloudflare, "data: [DONE]"},
+		"error name after the data":          {"data: " + text, "data: " + stop, "data: " + cloudflare + "\nevent: error", "data: [DONE]"},
+		"carriage return in the payload":     data(text, stop, change(`"usage":`, "\"usage\"\r:")),
+		"lower than a partial total":         data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":156}}`, 1), cloudflare),
+		"partial orchestration output":       data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"completion_tokens_details":{"orchestration_output_tokens":50}}}`, 1), cloudflare),
+		"more cached than a total implies":   data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"total_tokens":56,"prompt_tokens_details":{"cached_tokens":1}`, 1), cloudflare),
+		"earlier orchestration input":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":19,"total_tokens":56,"prompt_tokens_details":{"orchestration_input_tokens":37}}}`, 1), cloudflare),
+		"earlier overflowing output":         data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"completion_tokens_details":{"orchestration_output_tokens":9223372036854775807}}}`, 1), cloudflare),
+		"earlier negative count":             data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":-4,"total_tokens":33}}`, 1), cloudflare),
+		"earlier reasoning above the output": data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"total_tokens":50,"completion_tokens_details":{"reasoning_tokens":30}}}`, 1), cloudflare),
+		"earlier reasoning without a total":  data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens_details":{"reasoning_tokens":30}}}`, 1), cloudflare),
+		"earlier reasoning above its total":  data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"total_tokens":10,"completion_tokens_details":{"reasoning_tokens":15}}}`, 1), cloudflare),
+		"earlier negative cached_tokens":     data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":37,"cached_tokens":-1}}`, 1), cloudflare),
+		"earlier negative cache hits":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":37,"prompt_cache_hit_tokens":-1}}`, 1), cloudflare),
+		"earlier total below the input":      data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":1}}`, 1), cloudflare),
+		"earlier missing prompt count":       data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":41}}`, 1), cloudflare),
+		"earlier zero total":                 data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":0}}`, 1), cloudflare),
+		"earlier masked cache hits":          data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_cache_hit_tokens":38,"prompt_tokens_details":{"cached_tokens":5}}}`, 1), cloudflare),
+		"earlier negative creation":          data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"created_cache_tokens":-1}}}`, 1), cloudflare),
+		"earlier cached plus created":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"cached_tokens":5,"created_cache_tokens":33}}}`, 1), cloudflare),
+		"earlier repeated orchestration":     data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":4,"total_tokens":4,"completion_tokens_details":{"orchestration_output_tokens":100,"orchestration_output_tokens":0}}}`, 1), cloudflare),
+		"earlier count in other case":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":100,"Completion_Tokens":1,"total_tokens":100}}`, 1), cloudflare),
+		"earlier report in other case":       data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":100,"total_tokens":100},"Usage":null}`, 1), cloudflare),
+		"filtered text without output": data(text, strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+			change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`)),
+		"filtered space without output": data(strings.Replace(text, "hello", " ", 1), strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+			change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`)),
+		"created tokens turned into hits":    data(text, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"cached_tokens":5,"created_cache_tokens":32}}}`, 1), change(`"cached_tokens":5`, `"cached_tokens":37`)),
+		"more hits than an input report":     data(text, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37,"prompt_tokens_details":{"cached_tokens":5}}}`, 1), change(`"cached_tokens":5`, `"cached_tokens":37`)),
+		"less reasoning than before":         data(text, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":12,"total_tokens":12,"completion_tokens_details":{"reasoning_tokens":12}}}`, 1), cloudflare),
+		"finish in the same event":           {"data: " + text, "data: " + stop + "\ndata: " + cloudflare, "data: [DONE]"},
+		"hidden error name":                  {"data: " + text, "data: " + stop, "data: " + cloudflare + "\n: comment\revent: error", "data: [DONE]"},
+		"end marker in the same event":       {"data: " + text, "data: " + stop, "data: " + cloudflare + "\ndata: [DONE]"},
+		"more cached than a complete report": data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":19,"total_tokens":56`, 1), cloudflare),
+		"after an ordinary trailer":          data(text, stop, change(`[{"index":0,"delta":{},"finish_reason":null}]`, `[]`), cloudflare),
+		"cached plus created":                data(text, stop, change(`"cached_tokens":5`, `"cached_tokens":5,"created_cache_tokens":33`)),
+		"changed service tier":               data(strings.Replace(text, `{`, `{"service_tier":"default",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"priority"`)),
+	} {
+		t.Run("reject "+name, func(t *testing.T) {
+			if out, err := run("cloudflare-workers-ai", strictChatStream, lines...); err == nil || strings.Contains(out, "event: message_stop") {
+				t.Fatal("accepted an invalid stream")
+			}
+		})
+	}
+	for name, lines := range map[string][]string{
+		"error event without data":  {"data: " + text, "data: " + stop, "event: error", "data: " + cloudflare, "data: [DONE]"},
+		"windows line endings":      {"data: " + text + "\r", "data: " + stop + "\r\n\r\ndata: " + cloudflare + "\r\n\r", "data: [DONE]"},
+		"comment between events":    {"data: " + text, "data: " + stop, ": ping", "data: " + cloudflare, ": ping", "data: [DONE]"},
+		"input counted first":       data(`{"id":"one","choices":[],"usage":{"prompt_tokens":37,"completion_tokens":0,"total_tokens":37}}`, text, stop, cloudflare),
+		"tier in other case":        data(strings.Replace(text, `{`, `{"service_tier":" STANDARD ",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
+		"first tier on the trailer": data(text, stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
+		"equivalent tier":           data(strings.Replace(text, `{`, `{"service_tier":"standard",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := run("cloudflare-workers-ai", strictChatStream, lines...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantUsage(t, out, 37, 19, 5)
+		})
+	}
+	t.Run("filtered without output", func(t *testing.T) {
+		out, err := run("cloudflare-workers-ai", strictChatStream, data(strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+			change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantUsage(t, out, 37, 0, 5)
+	})
+	t.Run("reject filtered without a count", func(t *testing.T) {
+		for _, missing := range []string{`"completion_tokens":null,"total_tokens":37`, `"total_tokens":37`} {
+			if _, err := run("cloudflare-workers-ai", strictChatStream, data(strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+				change(`"completion_tokens":19,"total_tokens":56`, missing))...); err == nil {
+				t.Fatalf("accepted %s", missing)
+			}
+		}
+	})
+	t.Run("returns at the end marker", func(t *testing.T) {
+		// The reader fails the test if it is read again after [DONE].
+		body := strings.Join(data(text, stop, cloudflare), "\n\n") + "\n"
+		reader := io.MultiReader(strings.NewReader(body), readerFunc(func([]byte) (int, error) {
+			t.Error("read past the end marker")
+			return 0, io.EOF
+		}))
+		if err := translateChatStream(reader, io.Discard, "cloudflare-workers-ai", strictChatStream); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// No other strict stream gets the exception.
+	for _, tc := range []struct {
+		provider, model string
+		policy          chatStreamPolicy
+	}{
+		{"wafer", "m", strictChatStream}, {"confidential-ai", confAINative, strictChatStream},
+		{"onton", ontonNative, standardChatStream}, {"maple", "m", mapleToolStream},
+	} {
+		t.Run("reject for "+tc.provider, func(t *testing.T) {
+			start := strings.Replace(text, `{`, `{"model":"`+tc.model+`",`, 1)
+			end := strings.Replace(stop, `{`, `{"model":"`+tc.model+`",`, 1)
+			trailer := change(`"model":"m"`, `"model":"`+tc.model+`"`)
+			usage := strings.Replace(trailer, `[{"index":0,"delta":{},"finish_reason":null}]`, `[]`, 1)
+			if _, err := run(tc.provider, tc.policy, data(start, end, usage)...); err != nil {
+				t.Fatalf("rejected the ordinary trailer: %v", err)
+			}
+			if out, err := run(tc.provider, tc.policy, data(start, end, trailer)...); err == nil || strings.Contains(out, "event: message_stop") {
+				t.Fatal("accepted the empty-choice trailer")
+			}
+		})
+	}
+}
+
 // TestTranslateOpenAIStreamRelaysUsage locks in the usage relay: the
 // final stream_options.include_usage chunk (choices: []) from an OpenAI-
 // compatible upstream must land on the synthetic message_delta so the
