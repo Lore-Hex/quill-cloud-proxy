@@ -274,13 +274,12 @@ func TestNativeDecideCountsUpstreamAttemptsAndKeepsTheServedProvider(t *testing.
 }
 
 func TestNativeDecideCountsOnlyCandidatesWithAvailableKeys(t *testing.T) {
-	t.Setenv("DECIDE_TEST_UNAVAILABLE_BYOK_KEY", "")
 	backend := &scriptedLLM{replies: []string{goodNative}}
 	log := &controlPlaneLog{
 		authorizationResponses: []string{`{"data":{"authorization_id":"auth_filtered","workspace_id":"ws_1","api_key_hash":"key_1",
 			"model":"openai/gpt-oss-120b","provider":"cerebras","endpoint_id":"first@cerebras/byok","usage_type":"BYOK","limit_usage_type":"Credits",
 			"route_candidates":[
-				{"model":"openai/gpt-oss-120b","provider":"cerebras","endpoint_id":"first@cerebras/byok","usage_type":"BYOK","byok_secret_ref":"env://DECIDE_TEST_UNAVAILABLE_BYOK_KEY"},
+				{"model":"openai/gpt-oss-120b","provider":"cerebras","endpoint_id":"first@cerebras/byok","usage_type":"BYOK","byok_encrypted_secret":{"algorithm":"TR-BYOK-ENVELOPE-AES-256-GCM-V2"}},
 				{"model":"openai/gpt-oss-120b","provider":"sambanova","endpoint_id":"second@sambanova/prepaid","usage_type":"Credits"}]}}`},
 		settlementResponses: []string{`{"data":{"settled":true}}`},
 	}
