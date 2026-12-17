@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/settleoutbox"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
@@ -49,14 +48,9 @@ type settleOutboxPlan struct {
 // settleOutboxStores is the bucket, as each kind of write reaches it.
 type settleOutboxStores struct {
 	settleoutbox.Store
-	// copies is for the copies of jobs still being retried (Writer.CopyTo). It
-	// uses a token that is there and never fetches one, since one fetch waits
-	// for another and a copy must hold up no entry. nil: Store, for both.
+	// copies is for the copies of jobs still being retried (Writer.CopyTo), which
+	// must hold up no entry. nil: Store, for both.
 	copies settleoutbox.ObjectStore
-	// keepToken keeps a token there for both, and fetches no other once its
-	// context has ended. A charge parked at shutdown then needs none fetched in
-	// the seconds that are left.
-	keepToken func(context.Context)
 }
 
 // Configured reports whether this boot will park terminals: the declaration
@@ -95,34 +89,6 @@ func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, signer spend
 	writer.Start(ctx)
 	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_started bucket=%q boot_signed=%t\n", plan.bucket, signer != nil)
 	return writer
-}
-
-// keepToken has the outbox's token fetched before it is needed, until ctx ends.
-func (p *settleOutboxPlan) keepToken(ctx context.Context) {
-	if p != nil && p.stores.keepToken != nil {
-		go p.stores.keepToken(ctx)
-	}
-}
-
-// flushSettlements is the end of the gateway: it saves the charges not yet
-// settled. The retries get 3 s, and what is left of them is parked. The outbox
-// has 5 s of its own for that, since the retries can spend all of theirs.
-//
-// stopToken ends keepToken first. The launcher answers one call at a time, so a
-// new fetch that then came to nothing would hold up the one a charge needs.
-func flushSettlements(retries *settlementRetryQueue, outbox *settleoutbox.Writer, stopToken context.CancelFunc) {
-	stopToken()
-	flushContext, stopFlush := context.WithTimeout(context.Background(), 3*time.Second)
-	defer stopFlush()
-	retries.Flush(flushContext)
-	if outbox == nil {
-		return
-	}
-	outboxContext, stopOutbox := context.WithTimeout(context.Background(), 5*time.Second)
-	defer stopOutbox()
-	if err := outbox.Flush(outboxContext); err != nil {
-		fmt.Fprintf(os.Stderr, "enclave.shutdown_settle_outbox_pending err=%q\n", err.Error())
-	}
 }
 
 // startSettleOutboxSweeper starts the sweeper for a prepared plan when sweep

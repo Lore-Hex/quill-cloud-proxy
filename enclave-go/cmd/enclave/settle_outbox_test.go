@@ -466,7 +466,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 			name = fun.Sel.Name
 		}
 		switch name {
-		case "prepareSettleOutbox", "declareStageDBootCapabilities", "keepToken", "startSettleOutbox", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup":
+		case "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup":
 			positions[name] = append(positions[name], call.Pos())
 		}
 		if name == "startSettleOutbox" {
@@ -486,7 +486,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 		}
 		return true
 	})
-	for _, name := range []string{"prepareSettleOutbox", "declareStageDBootCapabilities", "keepToken", "startSettleOutbox", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup"} {
+	for _, name := range []string{"prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup"} {
 		if len(positions[name]) != 1 {
 			t.Fatalf("%s called %d times in main, want 1", name, len(positions[name]))
 		}
@@ -494,7 +494,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 	line := func(name string) int { return fset.Position(positions[name][0]).Line }
 	// The plan is resolved before the declaration (which reads it), the
 	// writer starts after the signer and before serving.
-	if !(line("prepareSettleOutbox") < line("declareStageDBootCapabilities") && line("declareStageDBootCapabilities") < line("keepToken") && line("keepToken") < line("serveWithShadowV2Startup") && line("initializeReceiptSignerWithSpendLease") < line("startSettleOutbox") && line("startSettleOutbox") < line("SetOutbox") && line("SetOutbox") < line("serveWithShadowV2Startup")) {
-		t.Fatalf("order: prepare %d, declare %d, keep the token %d, signer %d, start %d, set %d, serve %d", line("prepareSettleOutbox"), line("declareStageDBootCapabilities"), line("keepToken"), line("initializeReceiptSignerWithSpendLease"), line("startSettleOutbox"), line("SetOutbox"), line("serveWithShadowV2Startup"))
+	if !(line("prepareSettleOutbox") < line("declareStageDBootCapabilities") && line("initializeReceiptSignerWithSpendLease") < line("startSettleOutbox") && line("startSettleOutbox") < line("SetOutbox") && line("SetOutbox") < line("serveWithShadowV2Startup")) {
+		t.Fatalf("order: prepare %d, declare %d, signer %d, start %d, set %d, serve %d", line("prepareSettleOutbox"), line("declareStageDBootCapabilities"), line("initializeReceiptSignerWithSpendLease"), line("startSettleOutbox"), line("SetOutbox"), line("serveWithShadowV2Startup"))
 	}
 }

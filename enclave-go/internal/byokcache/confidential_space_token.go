@@ -20,14 +20,6 @@ const (
 	confidentialSpaceSTSAudience = "https://sts.googleapis.com"
 	defaultSTSEndpoint           = "https://sts.googleapis.com/v1/token"
 	cloudPlatformScope           = "https://www.googleapis.com/auth/cloud-platform"
-
-	// tokenMargin is how long before its end a token is no longer used.
-	tokenMargin = 30 * time.Second
-	// Keep fetches the next token refreshBefore the end of the one it has, or
-	// halfway for one that does not last twice that, and tries again
-	// refreshRetry after a failure.
-	refreshBefore = 10 * time.Minute
-	refreshRetry  = 30 * time.Second
 )
 
 // ConfidentialSpaceTokenSource exchanges a launcher-minted attestation JWT
@@ -41,13 +33,9 @@ type ConfidentialSpaceTokenSource struct {
 	Now              func() time.Time
 	MintToken        func(context.Context, string) ([]byte, error)
 
-	// fetching has the callers of Token fetch one token between them.
-	fetching sync.Mutex
-
-	mu        sync.Mutex // guards the rest, and is never held while fetching
-	token     string
-	expiresAt time.Time
-	arrived   chan struct{} // closed when a token is stored; nil with no one waiting
+	mu    sync.Mutex // held while fetching: the callers fetch one token between them
+	held  *heldToken // with the Twin, if it has one
+	twins bool
 }
 
 func NewConfidentialSpaceTokenSource(providerAudience string, httpc *http.Client) (*ConfidentialSpaceTokenSource, error) {
@@ -64,111 +52,30 @@ func NewConfidentialSpaceTokenSource(providerAudience string, httpc *http.Client
 		STSEndpoint:      defaultSTSEndpoint,
 		Now:              time.Now,
 		MintToken:        attestation.MintOIDCToken,
+		held:             &heldToken{},
 	}, nil
 }
 
-// Token returns the token at hand. With none, it fetches one, and returns the
-// first that comes: its own, or one that Keep or another caller was fetching.
 func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("confidential identity: nil token source")
 	}
-	token, arrived := s.atHand()
-	if token != "" {
-		return token, nil
-	}
-	ctx, cancel := context.WithCancel(ctx) // ends a fetch that is no longer needed
-	defer cancel()
-	type result struct {
-		token string
-		err   error
-	}
-	own := make(chan result, 1)
-	go func() {
-		s.fetching.Lock()
-		defer s.fetching.Unlock()
-		token, _ := s.atHand()
-		var err error
-		if token == "" {
-			token, err = s.fetch(ctx)
-		}
-		own <- result{token, err}
-	}()
-	for {
-		select {
-		case <-arrived:
-			if token, arrived = s.atHand(); token != "" {
-				return token, nil
-			}
-		case got := <-own:
-			return got.token, got.err
-		}
-	}
-}
-
-// atHand returns the token there is, or "" and a channel that closes when the
-// next one is stored.
-func (s *ConfidentialSpaceTokenSource) atHand() (string, <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.token != "" && s.Now().Before(s.expiresAt.Add(-tokenMargin)) {
-		return s.token, nil
-	}
-	if s.arrived == nil {
-		s.arrived = make(chan struct{})
-	}
-	return "", s.arrived
-}
-
-// Keep keeps a token at hand until ctx ends: it fetches one now, and each next
-// one long before the last one ends. Token then has one to return at once, and
-// fetches its own only while Keep has none yet. A fetch under way when ctx ends
-// goes on. failed is told why a token could not be fetched.
-func (s *ConfidentialSpaceTokenSource) Keep(ctx context.Context, failed func(error)) {
-	for ctx.Err() == nil {
-		wait := refreshRetry
-		if _, err := s.fetch(context.WithoutCancel(ctx)); err == nil {
-			s.mu.Lock()
-			lasts := s.expiresAt.Sub(s.Now())
-			s.mu.Unlock()
-			wait = max(wait, lasts/2, lasts-refreshBefore)
-		} else {
-			failed(err)
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
-		}
-	}
-}
-
-// KeptToken is the token that Keep, or a caller of Token, has fetched.
-type KeptToken struct{ source *ConfidentialSpaceTokenSource }
-
-// Kept returns a source of the same token that never fetches one.
-func (s *ConfidentialSpaceTokenSource) Kept() KeptToken { return KeptToken{s} }
-
-// Token waits, as long as ctx allows, until there is a token.
-func (k KeptToken) Token(ctx context.Context) (string, error) {
-	for {
-		token, arrived := k.source.atHand()
-		if token != "" {
-			return token, nil
-		}
-		select {
-		case <-arrived:
-		case <-ctx.Done():
-			return "", fmt.Errorf("confidential identity: no token at hand: %w", ctx.Err())
-		}
-	}
-}
-
-// fetch exchanges a new attestation for a token, and stores it.
-func (s *ConfidentialSpaceTokenSource) fetch(ctx context.Context) (string, error) {
 	now := s.Now()
+	if s.twins {
+		return s.tokenBesideTwin(ctx, now)
+	}
+	if token := s.held.at(now); token != "" {
+		return token, nil
+	}
 	attestationToken, err := s.MintToken(ctx, confidentialSpaceSTSAudience)
+	return s.exchange(ctx, now, attestationToken, err)
+}
+
+// exchange has Google give a token for an attestation, and holds it. The token's
+// time runs from now, before Google is asked.
+func (s *ConfidentialSpaceTokenSource) exchange(ctx context.Context, now time.Time, attestationToken []byte, err error) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("confidential identity: mint attestation token: %w", err)
 	}
@@ -212,14 +119,9 @@ func (s *ConfidentialSpaceTokenSource) fetch(ctx context.Context) (string, error
 	if decoded.ExpiresIn <= 0 {
 		decoded.ExpiresIn = 60
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if expiresAt := now.Add(time.Duration(decoded.ExpiresIn) * time.Second); expiresAt.After(s.expiresAt) {
-		s.token, s.expiresAt = decoded.AccessToken, expiresAt
-	}
-	if s.arrived != nil {
-		close(s.arrived)
-		s.arrived = nil
-	}
+	s.held.mu.Lock()
+	defer s.held.mu.Unlock()
+	s.held.token = decoded.AccessToken
+	s.held.expiresAt = now.Add(time.Duration(decoded.ExpiresIn) * time.Second)
 	return decoded.AccessToken, nil
 }

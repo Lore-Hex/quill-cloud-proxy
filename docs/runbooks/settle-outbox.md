@@ -42,16 +42,14 @@ line; one more is dropped, with `settle_outbox.drop` in the log. `shutdown` is
 also the reason for a request-path settle that was still under way when the
 gateway stopped.
 
-Both kinds of write use one Cloud Storage token. The gateway fetches it when it
-starts and then a new one ten minutes before each ends, so that a write at
-shutdown needs none fetched. While it cannot, it logs
-`enclave.settle_outbox_token_failed` and tries again every 30 seconds, until it
-begins to save what is left at shutdown. With no
-token left, copies wait for one, and a write in the line fetches its own, or
-takes the gateway's if that comes first. A write in the line is tried three
-times. After that it has one last try beside the line, which like a copy's waits
-for the gateway's next token, for up to 20 seconds. Only then is it logged as
-`settle_outbox.lost`.
+Both kinds of write use one Cloud Storage token, which lasts an hour. The first
+write that finds none fetches it: an attestation from the launcher, which
+answers one call at a time, and then a token from Google for it. While a copy
+waits for the launcher, a write in the line waits for the same attestation, and
+then asks Google itself. Only if that gives no token does it ask the launcher
+for one of its own. So a copy makes a charge later only when Google or the
+launcher fails the copy, and then by no more than what was left of its call.
+Each write is tried three times, and is then logged as `settle_outbox.lost`.
 
 **Rolling back:** a gateway that parks a settle at its first failure must not
 run beside a sweeper from before this wait. Roll back the writer first, in

@@ -3,10 +3,7 @@
 package main
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"os"
 
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
@@ -32,13 +29,6 @@ func newSettleOutboxStores(bucket string) (settleOutboxStores, error) {
 }
 
 func settleOutboxStoresOf(identity *byokcache.ConfidentialSpaceTokenSource, newStore func(batchapi.AccessTokenSource) *batchapi.GCSStore) settleOutboxStores {
-	return settleOutboxStores{
-		Store:  newStore(identity),
-		copies: newStore(identity.Kept()),
-		keepToken: func(ctx context.Context) {
-			identity.Keep(ctx, func(err error) {
-				fmt.Fprintf(os.Stderr, "enclave.settle_outbox_token_failed err=%q\n", err.Error())
-			})
-		},
-	}
+	copies := identity.Twin() // before identity is used
+	return settleOutboxStores{Store: newStore(identity), copies: newStore(copies)}
 }

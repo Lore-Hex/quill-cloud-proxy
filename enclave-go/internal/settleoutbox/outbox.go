@@ -207,7 +207,7 @@ type Result struct {
 // never hold up an entry that is all there is left of its job.
 type Writer struct {
 	store  ObjectStore
-	copies ObjectStore // nil unless CopyTo named one
+	copies ObjectStore // store, unless CopyTo named another
 	signer spendlease.DigestSigner
 	logf   func(string, ...any)
 	now    func() time.Time
@@ -237,6 +237,7 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 	}
 	w := &Writer{
 		store:        store,
+		copies:       store,
 		signer:       signer,
 		logf:         logf,
 		now:          time.Now,
@@ -250,9 +251,7 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 }
 
 // CopyTo writes copies through store: the same bucket, by a client whose calls
-// hold up none of the entries' client, and which waits for a token that someone
-// else fetches. An entry that has failed for good gets one last try through it.
-// Call it before Start.
+// hold up none of the entries' client. Call it before Start.
 func (w *Writer) CopyTo(store ObjectStore) { w.copies = store }
 
 // Write parks one entry now. A 412 from the store means the object exists.
@@ -309,10 +308,6 @@ func (w *Writer) Copy(terminal trustedrouter.FrozenTerminal, attempts int) *Copy
 	if w == nil || w.ctx == nil {
 		return nil
 	}
-	store := w.copies
-	if store == nil {
-		store = w.store
-	}
 	ctx, drop := context.WithCancel(w.ctx)
 	c := &Copy{drop: drop}
 	w.pendingMu.Lock()
@@ -325,11 +320,7 @@ func (w *Writer) Copy(terminal trustedrouter.FrozenTerminal, attempts int) *Copy
 			// The slot may come free as the copy is dropped, or as the writer's
 			// context ends and before this one, its child, has.
 			if w.ctx.Err() == nil && ctx.Err() == nil {
-				entry := Entry{Terminal: terminal, Reason: ReasonFirstFailure, Attempts: attempts}
-				c.written.Store(w.writeWithRetry(ctx, store, entry))
-				if !c.written.Load() && ctx.Err() == nil {
-					w.lost(entry)
-				}
+				c.written.Store(w.writeWithRetry(ctx, w.copies, Entry{Terminal: terminal, Reason: ReasonFirstFailure, Attempts: attempts}))
 			}
 			<-w.slot
 		case <-ctx.Done():
@@ -415,17 +406,8 @@ func (w *Writer) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case entry := <-w.queue:
-			if w.writeWithRetry(ctx, w.store, entry) {
-				w.finished()
-				continue
-			}
-			// Beside the queue, which waits for nothing more of this entry.
-			go func() {
-				defer w.finished()
-				if w.copies == nil || ctx.Err() != nil || !w.write(ctx, w.copies, entry, writeAttempts+1) {
-					w.lost(entry)
-				}
-			}()
+			w.writeWithRetry(ctx, w.store, entry)
+			w.finished()
 		}
 	}
 }
@@ -437,14 +419,27 @@ func (w *Writer) finished() {
 	w.drained.Broadcast()
 }
 
-// writeWithRetry tries three times, and reports whether entry is in the store.
+// writeWithRetry reports whether entry is in the store. A copy whose ctx has
+// ended was dropped, which is no failure to log.
 func (w *Writer) writeWithRetry(ctx context.Context, store ObjectStore, entry Entry) bool {
-	for attempt := 1; ; attempt++ {
-		if w.write(ctx, store, entry, attempt) {
+	authID := authorizationID(entry.Terminal.Body)
+	kind := kindOf(entry.Terminal.Path)
+	for attempt := 1; attempt <= writeAttempts; attempt++ {
+		writeCtx, cancel := context.WithTimeout(ctx, w.writeTimeout)
+		result, err := w.writeTo(writeCtx, store, entry)
+		cancel()
+		if err == nil {
+			w.logf("settle_outbox.written object=%q auth_id=%q kind=%q reason=%q attempts=%d already_durable=%t",
+				result.Name, authID, kind, entry.Reason, entry.Attempts, result.AlreadyDurable)
 			return true
 		}
-		if attempt == writeAttempts || ctx.Err() != nil {
+		if entry.Reason == ReasonFirstFailure && ctx.Err() != nil {
 			return false
+		}
+		w.logf("settle_outbox.write_failed auth_id=%q kind=%q reason=%q write_attempt=%d err=%q",
+			authID, kind, entry.Reason, attempt, err.Error())
+		if attempt == writeAttempts || ctx.Err() != nil {
+			break
 		}
 		timer := time.NewTimer(w.retryDelay * time.Duration(attempt))
 		select {
@@ -454,31 +449,8 @@ func (w *Writer) writeWithRetry(ctx context.Context, store ObjectStore, entry En
 		case <-timer.C:
 		}
 	}
-}
-
-// write tries once, and reports whether entry is in the store. A copy whose ctx
-// has ended was dropped, which is no failure to log.
-func (w *Writer) write(ctx context.Context, store ObjectStore, entry Entry, attempt int) bool {
-	authID := authorizationID(entry.Terminal.Body)
-	kind := kindOf(entry.Terminal.Path)
-	writeCtx, cancel := context.WithTimeout(ctx, w.writeTimeout)
-	defer cancel()
-	result, err := w.writeTo(writeCtx, store, entry)
-	if err == nil {
-		w.logf("settle_outbox.written object=%q auth_id=%q kind=%q reason=%q attempts=%d already_durable=%t",
-			result.Name, authID, kind, entry.Reason, entry.Attempts, result.AlreadyDurable)
-		return true
-	}
-	if entry.Reason != ReasonFirstFailure || ctx.Err() == nil {
-		w.logf("settle_outbox.write_failed auth_id=%q kind=%q reason=%q write_attempt=%d err=%q",
-			authID, kind, entry.Reason, attempt, err.Error())
-	}
+	w.logf("settle_outbox.lost auth_id=%q kind=%q reason=%q", authID, kind, entry.Reason)
 	return false
-}
-
-func (w *Writer) lost(entry Entry) {
-	w.logf("settle_outbox.lost auth_id=%q kind=%q reason=%q",
-		authorizationID(entry.Terminal.Body), kindOf(entry.Terminal.Path), entry.Reason)
 }
 
 func kindOf(path string) string {
