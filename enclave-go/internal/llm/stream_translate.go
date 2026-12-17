@@ -407,24 +407,44 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	return writeAnthropicStop(w, stopReason, usage, citations, searchResults, decision)
 }
 
-type billedUsage struct{ input, output, total, cached, uncached int }
+// maxStreamTokens is far above any context window, and safe to add.
+const maxStreamTokens = 1 << 30
+
+// billedUsage holds the highest counts that a stream has reported so far.
+type billedUsage struct {
+	input, output, total, cached, uncached int
+	// unclear: a report had impossible counts, or orchestration counts that the
+	// providers below never send. No trailer can be compared with it safely.
+	unclear bool
+}
 
 func (b *billedUsage) add(usage *openAIStreamUsage) {
-	b.input = max(b.input, usage.inputTokens())
-	b.cached = max(b.cached, usage.cachedTokens())
-	b.total = max(b.total, usage.TotalTokens)
-	if usage.PromptTokens <= 0 { // A partial report; its total may include input.
-		b.output = max(b.output, usage.CompletionTokens)
-		if usage.CompletionTokensDetails != nil {
-			b.output = max(b.output, usage.CompletionTokens+usage.CompletionTokensDetails.OrchestrationOutputTokens)
-		}
+	cached := usage.baseCachedTokens()
+	for _, count := range []int{usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, cached} {
+		b.unclear = b.unclear || count < 0 || count > maxStreamTokens
+	}
+	if d := usage.PromptTokensDetails; d != nil {
+		b.unclear = b.unclear || d.CachedTokens < 0 || d.OrchestrationInputTokens != 0 || d.OrchestrationInputCachedTokens != 0
+	}
+	if d := usage.CompletionTokensDetails; d != nil {
+		b.unclear = b.unclear || d.OrchestrationOutputTokens != 0
+	}
+	if b.unclear = b.unclear || cached > usage.PromptTokens; b.unclear {
 		return
 	}
-	b.output = max(b.output, usage.outputTokens())
+	b.input = max(b.input, usage.PromptTokens)
+	b.cached = max(b.cached, cached)
+	b.total = max(b.total, usage.TotalTokens)
+	if usage.PromptTokens == 0 { // A partial report; its total may include input.
+		b.output = max(b.output, usage.CompletionTokens)
+		return
+	}
+	output := usage.outputTokens()
+	b.output = max(b.output, output)
 	// Cloudflare first reports the input alone, before it knows the cache hits.
 	// Once a report has both counts, a later one may not discount more input.
-	if usage.outputTokens() > 0 {
-		b.uncached = max(b.uncached, usage.inputTokens()-usage.cachedTokens())
+	if output > 0 {
+		b.uncached = max(b.uncached, usage.PromptTokens-cached)
 	}
 }
 
@@ -482,7 +502,6 @@ func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *open
 		created < 0 || created > usage.PromptTokens {
 		return false
 	}
-	const limit = 1 << 30 // Far above any context window, and safe to add.
 	cached, reasoning := 0, 0
 	if usage.PromptTokensDetails != nil {
 		cached = usage.PromptTokensDetails.CachedTokens
@@ -491,8 +510,8 @@ func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *open
 		reasoning = usage.CompletionTokensDetails.ReasoningTokens
 	}
 	// Only a filtered answer can finish without any output.
-	return usage.PromptTokens > 0 && usage.PromptTokens <= limit &&
-		usage.CompletionTokens >= 0 && usage.CompletionTokens <= limit &&
+	return !peak.unclear && usage.PromptTokens > 0 && usage.PromptTokens <= maxStreamTokens &&
+		usage.CompletionTokens >= 0 && usage.CompletionTokens <= maxStreamTokens &&
 		(usage.CompletionTokens > 0 || finishReason == "content_filter") &&
 		usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens &&
 		cached >= 0 && cached <= usage.PromptTokens-created && reasoning >= 0 && reasoning <= usage.CompletionTokens &&
