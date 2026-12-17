@@ -45,6 +45,13 @@ RUNTIME_SECONDS = 180
 # The final audit has up to two attempts after the rollout read.
 AUDIT_SECONDS = 30
 RELEASE_VALUE = re.compile(r"release:[0-9]+")
+# The metadata key under which the launcher of a confidential VM is told
+# which workload image to start: every gateway has it, and so has any other
+# machine that could run a gateway's image.
+IMAGE_KEY = "tee-image-reference"
+# A reference as it may be handed to a command: a registry path with a tag,
+# a digest or both, and nothing that could be read as an option.
+IMAGE_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}(?:@sha256:[0-9a-f]{64})?\Z")
 
 
 def read_groups(path, source):
@@ -283,6 +290,57 @@ def inventory(*, strict=True):
                 members[key] = Member(vm, region, "", "UNKNOWN", drain)
                 stable[region], targets[region] = False, ""
     return Fleet(members, targets, stable, without_vm)
+
+
+def workload_machines():
+    """Every VM of the project that is told a workload image, as
+    {zone/id: image reference}: one read, bounded as the inventory's is.
+
+    The listing is flattened to one row for each metadata item and filtered to
+    the one key, so that nothing else of any machine's metadata is read here.
+    A caller that needs the listing to be whole checks that it shows every
+    machine of the inventory.
+    """
+    rows = cloud(["instances", "list", "--flatten=metadata.items[]",
+                  f"--filter=metadata.items.key={IMAGE_KEY}", f"--limit={MAX_INSTANCES + 1}"])
+    if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
+        raise ValueError("inventory bound")
+    machines = {}
+    for row in rows:
+        zone, identity = row["zone"].rsplit("/", 1)[-1], str(row["id"])
+        item = row["metadata"]["items"]
+        if (not re.fullmatch(r"[a-z]+-[a-z]+[0-9]-[a-z]", zone) or not identity.isdecimal()
+                or not isinstance(item, dict) or item.get("key") != IMAGE_KEY
+                or type(item.get("value")) is not str):
+            raise ValueError("inventory identity")
+        key = zone + "/" + identity
+        if key in machines:
+            raise ValueError("duplicate VM")
+        machines[key] = item["value"]
+    return machines
+
+
+def image_digest(reference):
+    """The digest that an image reference names: its own, or the one the
+    registry gives for its tag. None when that cannot be told, for whatever
+    reason; stderr never enters the answer."""
+    if type(reference) is not str or not IMAGE_REFERENCE.fullmatch(reference):
+        return None
+    if "@" in reference:
+        return reference.rsplit("@", 1)[1]
+    try:
+        with tempfile.TemporaryFile() as output:
+            subprocess.run(["gcloud", "artifacts", "docker", "images", "describe", reference,
+                            f"--project={release.PROJECT}", "--format=json", "--quiet"],
+                           stdout=output, stderr=subprocess.DEVNULL, timeout=READ_SECONDS, check=True)
+            output.seek(0)
+            raw = output.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            return None
+        digest = json.loads(raw)["image_summary"]["digest"]
+    except Exception:
+        return None
+    return digest if type(digest) is str and release.DIGEST.fullmatch(digest) else None
 
 
 def current_drain(member):

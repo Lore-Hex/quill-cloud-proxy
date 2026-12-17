@@ -15,7 +15,7 @@ import threading
 import time as real_time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -40,6 +40,13 @@ OTHER_INCOMING = "sha256:" + "7" * 64
 OWN_COMMIT = "c" * 40
 OTHER_COMMIT = "d" * 40
 OWN_POLICY = b'{"schema":"tr.stage-d-accepted/1","kind":"transitional","own":true}\n'
+# Machines beside the inventory's, and what their image references name.
+GATEWAY_REFERENCE = "registry.example/quill/gateway:release-1"
+STRAY = "us-central1-b/900"
+SECOND_STRAY = "europe-west4-a/901"
+STRAY_REFERENCE = "registry.example/quill/gateway:standby"
+SECOND_REFERENCE = "registry.example/quill/gateway:by-hand"
+UNLISTED = "sha256:" + "9" * 64
 OTHER_POLICY = b'{"schema":"tr.stage-d-accepted/1","kind":"transitional","own":false}\n'
 
 
@@ -76,8 +83,31 @@ class ContinuityOfflineBase(unittest.TestCase):
         self.before_fleet = fleet(*self.before_vms, targets=dict(self.prior_templates))
         self.after_fleet = fleet(*self.after_vms, targets=dict(self.next_templates))
 
-        self.inventory = self.enterContext(
-            patch.object(gate, "inventory", return_value=self.before_fleet)
+        # Tests steer `self.inventory`. What it last gave is kept, because the
+        # project's listing of machines shows at least those.
+        self.inventory = Mock(return_value=self.before_fleet)
+        self.last_fleet = None
+
+        def read_inventory(**kwargs):
+            result = self.inventory(**kwargs)
+            if isinstance(result, gate.Fleet):
+                self.last_fleet = result
+            return result
+
+        self.enterContext(patch.object(gate, "inventory", side_effect=read_inventory))
+        # Machines that are told a workload image beside the inventory's own
+        # (`other_machines`), one stand-in for each coming read of that
+        # listing (`listings`: an exception to raise, anything else to
+        # return), and what the registry says of a reference (`registry`:
+        # a digest, None, or an exception).
+        self.other_machines = {}
+        self.listings = []
+        self.registry = {}
+        self.machine_reads = self.enterContext(
+            patch.object(gate, "workload_machines", side_effect=self.machine_listing)
+        )
+        self.digest_reads = self.enterContext(
+            patch.object(gate, "image_digest", side_effect=self.registry_read)
         )
         self.own_policy = OWN_POLICY
         self.own_policy_sha256 = sha256(self.own_policy).hexdigest()
@@ -143,6 +173,23 @@ class ContinuityOfflineBase(unittest.TestCase):
 
     def advance(self, seconds):
         self.tick += seconds
+
+    def machine_listing(self):
+        if self.listings:
+            listing = self.listings.pop(0)
+            if isinstance(listing, Exception):
+                raise listing
+            return listing
+        return {
+            **{key: GATEWAY_REFERENCE for key in self.last_fleet.members},
+            **self.other_machines,
+        }
+
+    def registry_read(self, reference):
+        digest = self.registry[reference]
+        if isinstance(digest, Exception):
+            raise digest
+        return digest
 
     def list_bytes(self, *, images=None, issued=-30, expires=7200):
         digests = [self.fixture.digest, INCOMING, THIRD] if images is None else images
@@ -1925,6 +1972,181 @@ class SignedContinuityTests(ContinuityOfflineBase):
         self.inventory.assert_not_called()
 
 
+class OutsideInventoryTests(ContinuityOfflineBase):
+    """Entry's third requirement: no machine that could hold a key is outside
+    the inventory. Every case is judged as the rule stands in its first
+    release, where it reports, and as it stands once it blocks."""
+
+    NOTE = "::warning::release continuity: a rule that does not block yet would have refused ({})\n"
+
+    def entry(self, blocks, *, seconds=None):
+        self.challenges.clear()
+        self.tick = 1.0
+        self.machine_reads.reset_mock()
+        self.digest_reads.reset_mock()
+        budget = continuity.ENTRY_SECONDS if seconds is None else seconds
+        with patch.object(continuity, "OUTSIDE_INVENTORY_BLOCKS", blocks), \
+                patch.object(continuity, "ENTRY_SECONDS", budget):
+            return self.invoke(self.cli_args("before"))
+
+    def assert_passes(self, blocks):
+        code, out, err = self.entry(blocks)
+        self.assertEqual((code, err), (0, ""))
+        self.assertRegex(out, r"\A[0-9a-f]+\n\Z")
+
+    def assert_would_refuse(self, reason):
+        """Reported while the rule reports, and refused once it blocks."""
+        code, out, err = self.entry(False)
+        self.assertEqual((code, err), (0, self.NOTE.format(reason)))
+        self.assertRegex(out, r"\A[0-9a-f]+\n\Z")
+        # One round, and no time left for another.
+        code, out, err = self.entry(True, seconds=continuity.POLL_SECONDS)
+        self.assertEqual((code, out, err), (1, "", f"release continuity refused ({reason})\n"))
+
+    def test_the_rule_reports_and_does_not_block_yet(self):
+        self.assertIs(continuity.OUTSIDE_INVENTORY_BLOCKS, False)
+        self.assertIn("outside_inventory", continuity.REASONS)
+
+    def test_the_inventorys_own_machines_are_not_outside_it(self):
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                self.assert_passes(blocks)
+                self.assertEqual(self.machine_reads.call_args_list, [call()])
+                self.assertEqual(self.digest_reads.call_args_list, [])
+
+    def test_a_machine_outside_whose_image_the_list_does_not_name_passes(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE, SECOND_STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: UNLISTED}
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                self.assert_passes(blocks)
+                # Two machines with one reference: it is asked for once.
+                self.assertEqual(self.digest_reads.call_args_list, [call(STRAY_REFERENCE)])
+
+    def test_a_machine_outside_with_an_image_the_list_names_refuses(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        for listed in (INCOMING, THIRD, self.fixture.digest):
+            with self.subTest(listed=listed):
+                self.registry = {STRAY_REFERENCE: listed}
+                self.assert_would_refuse("outside_inventory")
+        # One of two is enough, whichever it is.
+        self.other_machines = {STRAY: STRAY_REFERENCE, SECOND_STRAY: SECOND_REFERENCE}
+        for first, second in ((UNLISTED, INCOMING), (INCOMING, UNLISTED)):
+            with self.subTest(first=first, second=second):
+                self.registry = {STRAY_REFERENCE: first, SECOND_REFERENCE: second}
+                self.assert_would_refuse("outside_inventory")
+
+    def test_a_reference_that_cannot_be_resolved_counts_as_listed(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        for answer in (None, OSError("registry"), "sha256:" + "9" * 63, "9" * 64, 7, b"sha256:" + b"9" * 64):
+            with self.subTest(answer=answer):
+                self.registry = {STRAY_REFERENCE: answer}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads.call_args_list, [call(STRAY_REFERENCE)])
+
+    def test_a_listing_that_is_not_read_whole_refuses(self):
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        without_one = dict(list(whole.items())[1:])
+        cases = dict(
+            unread=OSError("listing"),
+            empty={},
+            without_one=without_one,
+            # A stray is shown, and one of the inventory's own is not.
+            without_one_and_a_stray={**without_one, STRAY: STRAY_REFERENCE},
+            not_a_listing=[*whole],
+            no_reference={**whole, STRAY: None},
+            no_key={**whole, 900: STRAY_REFERENCE},
+        )
+        self.registry = {STRAY_REFERENCE: UNLISTED}
+        for name, listing in cases.items():
+            with self.subTest(name):
+                # One for the round that reports, one for the round that refuses.
+                self.listings = [listing]
+                code, out, err = self.entry(False)
+                self.assertEqual((code, err), (0, self.NOTE.format("invalid_fleet")))
+                self.listings = [listing]
+                code, out, err = self.entry(True, seconds=continuity.POLL_SECONDS)
+                self.assertEqual((code, out, err), (1, "", "release continuity refused (invalid_fleet)\n"))
+
+    def test_a_blocking_rule_asks_again_and_passes_once_the_machine_is_gone(self):
+        self.record_all(self.before_vms, self.before_images, number=2)
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        self.listings = [{**whole, STRAY: STRAY_REFERENCE}, whole]
+        code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.tick, 1.0 + continuity.POLL_SECONDS)
+        self.assertEqual(self.machine_reads.call_args_list, [call(), call()])
+        # And the same when it was the listing that could not be read.
+        self.listings = [OSError("listing"), whole]
+        code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), 2)
+
+    def test_a_machine_that_joined_a_group_meanwhile_is_a_changed_fleet(self):
+        # The listing shows a machine that the first inventory did not, with
+        # an image the list names. The second inventory holds it: the fleet
+        # changed, and nothing is said about a machine outside it.
+        joined = member(len(gate.REGIONS) + 2, WEST, self.prior_templates[WEST])
+        grown = fleet(*self.before_vms, joined, targets=dict(self.prior_templates))
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        self.registry = {GATEWAY_REFERENCE: THIRD}
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                self.inventory.side_effect = [self.before_fleet, grown]
+                self.listings = [{**whole, joined.key: GATEWAY_REFERENCE}]
+                code, out, err = self.entry(blocks, seconds=continuity.POLL_SECONDS)
+                self.assertEqual((code, out, err), (1, "", "release continuity refused (fleet_changed)\n"))
+
+    def test_a_resolved_reference_is_remembered_and_another_is_asked_again(self):
+        self.record_all(self.before_vms, self.before_images, number=2)
+        self.other_machines = {STRAY: STRAY_REFERENCE, SECOND_STRAY: SECOND_REFERENCE}
+        answers = {STRAY_REFERENCE: [UNLISTED], SECOND_REFERENCE: [None, UNLISTED]}
+        self.digest_reads.side_effect = lambda reference: answers[reference].pop(0)
+        code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(
+            self.digest_reads.call_args_list,
+            [call(SECOND_REFERENCE), call(STRAY_REFERENCE), call(SECOND_REFERENCE)],
+        )
+
+    def test_the_registry_reads_of_one_round_are_bounded(self):
+        self.assertEqual(continuity.MAX_OUTSIDE_READS, 4)
+        self.record_all(self.before_vms, self.before_images, number=2)
+        references = [f"registry.example/quill/other:{n}" for n in range(6)]
+        self.other_machines = {f"us-central1-b/{950 + n}": r for n, r in enumerate(references)}
+        self.registry = {r: UNLISTED for r in references}
+        code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.digest_reads.call_args_list, [call(r) for r in references])
+        # In the round that reports, the two that were not asked count as listed.
+        code, out, err = self.entry(False)
+        self.assertEqual((code, err), (0, self.NOTE.format("outside_inventory")))
+        self.assertEqual(self.digest_reads.call_args_list, [call(r) for r in references[:4]])
+
+    def test_a_refusal_for_another_reason_reports_nothing(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        self.set_list(self.list_bytes(images=[self.fixture.digest, THIRD], issued=-40))
+        code, out, err = self.entry(False, seconds=continuity.POLL_SECONDS)
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn("warning", err)
+        self.assertRegex(err, r"\Arelease continuity refused \([a-z_]+\)\n\Z")
+
+    def test_only_entry_reads_the_machines(self):
+        envelope = self.capture_baseline()
+        self.assertEqual(self.machine_reads.call_args_list, [call()])
+        self.set_list(self.list_bytes(issued=-10))
+        self.switch_to_after(number=2)
+        code, out, err = self.invoke(self.cli_args("after"), stdin_text=envelope)
+        self.assertEqual((code, out, err), (0, continuity.SUCCESS_OUTPUT + "\n", ""))
+        self.assertEqual(self.machine_reads.call_args_list, [call()])
+        self.assertEqual(self.digest_reads.call_args_list, [])
+
+
 class LastWaveTests(ContinuityOfflineBase):
     """The check before the last wave of a release (``last-wave``)."""
 
@@ -1998,6 +2220,10 @@ class LastWaveTests(ContinuityOfflineBase):
         self.assertEqual(self.check(), self.PASSED)
         # The baseline's challenge, and one round.
         self.assertEqual(len(self.challenges), 2)
+        # Which machines the project shows is entry's question, and was
+        # asked once, for the baseline.
+        self.assertEqual(self.machine_reads.call_args_list, [call()])
+        self.assertEqual(self.digest_reads.call_args_list, [])
 
         # The wave's instances may carry a drain value already. One carries
         # it and says so in its answer, the other only carries it.

@@ -299,6 +299,64 @@ rolled.
   is not known`: the step did not hand the check what it counts with.
   That is a fault of the workflow, not of the fleet.
 
+### 11. Release entry or exit: `continuity-before` or `continuity-after` refused
+
+Symptom: the `continuity-before` job fails with
+`release continuity refused (<reason>)`. Nothing of the fleet was
+replaced. The cloud is admitted by then, so the reservation is retained
+as after any failed rollout.
+
+The job is the entry of the release interlock
+(`tools/release_continuity.py before`, design:
+`docs/design/sealed-batches-first-launch.md`, "The release interlock").
+It asks every instance for a fresh signed answer and reads the custody
+list on both trust hosts, for at most twenty-five minutes.
+
+- **`list_single_image`**: the list names one image only. That is a
+  release of the image that is already the only one listed, and it is
+  refused at once: under such a list nothing keeps an instance from
+  making an epoch during the rollout. Release a new image instead.
+- **`list_not_own`**: the list on the trust hosts was issued from another
+  policy than this release's transitional one. The check waits for the
+  release's own list. When it never came, read the run that issues the
+  list.
+- **`list_not_adopted`**: an instance's attested document does not name
+  the release's list yet. Instances fetch the list on their own
+  schedule; one that never adopts it is the fault to look for.
+- **`insufficient_holders`**: fewer than two settled instances prove some
+  epoch.
+- **`insufficient_last_wave_holders`**: fewer than two settled instances
+  of US West prove some epoch.
+- **`proof_incomplete`**: an instance gave no complete signed answer, or
+  two instances described one epoch differently. The second kind ends
+  the check at once.
+- **`invalid_fleet`**, **`fleet_changed`**: a group was not settled, the
+  inventory could not be read whole, or it moved under every round.
+- **`list_unavailable`**, **`list_mismatch`**, **`list_expired`**: the two
+  trust hosts did not serve one valid list, or the policy it was issued
+  from could not be read.
+
+A warning
+`release continuity: a rule that does not block yet would have refused (outside_inventory)`
+on a job that passed means: a machine of the project is told a workload
+image, is in none of the inventoried groups, and its image is one the
+list names or could not be resolved to a digest. Such a machine could
+hold a key that no check sees. Remove it, or take its group into the
+inventory, before the change that makes this rule refuse.
+`(invalid_fleet)` in the same warning means the listing of machines
+could not be read whole.
+
+`continuity-after` is the exit of the interlock, after every region is
+rolled. It waits at most four minutes. Besides the reasons above:
+
+- **`image_mismatch`**: an instance does not run the release's image.
+- **`coverage_incomplete`**: an instance does not hold every epoch that
+  was live at the release's entry and has not expired since.
+
+Read who holds what with `tools/sealing_key_check.py monitor`
+(read-only). Do not re-run the failed run. Once the cause is gone and
+the reservation is recovered, dispatch a new release.
+
 ## Recovery: rollback without GHA
 
 If you can't get GHA to deploy and you need to ship something now:

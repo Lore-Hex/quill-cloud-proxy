@@ -311,6 +311,16 @@ four things more.
    until it is removed or taken into the inventory. That its traffic is
    kept apart does not keep it apart from custody. A reference that
    cannot be resolved to a digest counts as one the list names.
+   Entry finds such a machine by what every confidential machine is
+   told when it starts, the image to run: it lists the machines of the
+   project that are told one, and compares the image of each machine
+   that the inventory does not hold with the list. A digest is compared
+   as it stands, and a tag as the registry resolves it, which is right
+   for a tag that is written once, as a release's is. A listing that
+   does not show every machine of the inventory is not trusted to show
+   the others. In the first release that carries this rule it reports
+   and refuses nothing, so that its first judgement of the real project
+   costs no release. The change after that one makes it refuse.
 4. **Every epoch has two holders in the region that rolls last.**
 
 Call the epochs that exist then E0. If no instance holds any epoch, E0

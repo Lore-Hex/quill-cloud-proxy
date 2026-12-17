@@ -10,6 +10,11 @@ Two phases run at the edges of a rollout, and one before its last wave:
   held, every instance must have adopted that list, and every live epoch must
   have at least two independent holders overall and at least two in the last
   rollout wave. When no live epoch is held, the baseline carries no epochs.
+  It also reads which machines of the project are told a workload image. One
+  that the inventory does not hold, and whose image the list names or cannot
+  be told, could hold a key that no check sees. In the first release that
+  carries this, it is reported on stderr and refuses nothing
+  (``OUTSIDE_INVENTORY_BLOCKS``).
   On success, stdout emits only a single opaque alphanumeric binding envelope
   (lowercase hex, under 64 KiB) carrying hashed live epochs and their
   ``open_not_after`` expiries.
@@ -90,6 +95,14 @@ COLLECT_MARGIN_SECONDS = 2
 # more live epochs between them. Such a baseline is refused by name
 # (envelope_too_large), never cut short.
 MAX_ENVELOPE_CHARS = 64 * 1024 - 1
+# Entry's rule about a machine outside the inventory reports in the first
+# release that carries it, so that its first judgement of the real project
+# costs no release. The change after that one sets this, and the rule refuses.
+OUTSIDE_INVENTORY_BLOCKS = False
+# Registry reads in one round, for the references of machines outside the
+# inventory. A reference beyond them is not resolved, and so counts as listed.
+MAX_OUTSIDE_READS = 4
+NOTE_OUTPUT = "::warning::release continuity: a rule that does not block yet would have refused ({})"
 
 SUCCESS_OUTPUT = "release continuity verified"
 
@@ -110,6 +123,7 @@ REASONS = frozenset((
     "insufficient_holders",
     "insufficient_last_wave_holders",
     "insufficient_outside_holders",
+    "outside_inventory",
     "image_mismatch",
     "coverage_incomplete",
     "nonce_reused",
@@ -707,6 +721,37 @@ def _list_still_fresh(
     )
 
 
+def _outside_references(machines: dict[str, str] | None, fleet) -> list[str]:
+    """The image references of the machines that the inventory does not hold."""
+    if machines is None:
+        return []
+    return sorted({
+        reference for key, reference in machines.items() if key not in fleet.members
+    })
+
+
+def _outside_reason(
+    machines: dict[str, str] | None,
+    fleet,
+    listed: tuple[str, ...],
+    resolved: dict[str, str],
+) -> str | None:
+    """Why a machine outside the inventory refuses the entry, or None.
+
+    The listing counts only when it shows every machine of the inventory:
+    one that leaves a gateway out may leave another machine out too. A
+    machine outside refuses when the list names its image, and when its image
+    cannot be told.
+    """
+    if machines is None or not set(fleet.members) <= set(machines):
+        return "invalid_fleet"
+    for reference in _outside_references(machines, fleet):
+        digest = resolved.get(reference)
+        if digest is None or digest in listed:
+            return "outside_inventory"
+    return None
+
+
 def _fresh_nonce(used_nonce_hashes: set[str]) -> tuple[str, str]:
     nonce = secrets.token_hex(32)
     if not isinstance(nonce, str) or _HEX64_RE.fullmatch(nonce) is None:
@@ -732,6 +777,7 @@ def _run_phase(
     *,
     baseline: Baseline | None = None,
     policy_sha256: str | None = None,
+    notes: list[str] | None = None,
 ) -> str:
     _validate_identity(identity)
     if phase == "before":
@@ -773,6 +819,7 @@ def _run_phase(
     wall.read()
     reader = gate.ProofReader()
     policy_cache: dict[str, str] = {}
+    resolved_references: dict[str, str] = {}
     last_reason = "deadline_exceeded"
 
     while mono.now() < mono.deadline:
@@ -995,6 +1042,42 @@ def _run_phase(
                     break
                 continue
 
+        # Which machines of the project are told a workload image, and what
+        # the references of those outside the inventory resolve to. Read
+        # here, and judged only once the inventory has been read again and is
+        # the same: a machine that joined a group in between is a changed
+        # fleet, not a machine outside it.
+        machines = None
+        if phase == "before":
+            ok, listed_machines = _bounded(
+                gate.workload_machines, min(gate.READ_SECONDS, mono.remaining())
+            )
+            if mono.now() >= mono.deadline:
+                raise Refused("deadline_exceeded")
+            if (
+                ok
+                and isinstance(listed_machines, dict)
+                and all(
+                    type(key) is str and type(reference) is str
+                    for key, reference in listed_machines.items()
+                )
+            ):
+                machines = listed_machines
+            unresolved = [
+                reference
+                for reference in _outside_references(machines, fleet_before)
+                if reference not in resolved_references
+            ]
+            for reference in unresolved[:MAX_OUTSIDE_READS]:
+                ok, digest = _bounded(
+                    functools.partial(gate.image_digest, reference),
+                    min(gate.READ_SECONDS, mono.remaining()),
+                )
+                if mono.now() >= mono.deadline:
+                    raise Refused("deadline_exceeded")
+                if ok and isinstance(digest, str) and release.DIGEST.fullmatch(digest):
+                    resolved_references[reference] = digest
+
         post_budget = min(INVENTORY_SECONDS, mono.remaining())
         ok, fleet_after = _bounded(
             functools.partial(gate.inventory, strict=True), post_budget
@@ -1018,6 +1101,20 @@ def _run_phase(
             continue
 
         if phase == "before":
+            outside_reason = _outside_reason(
+                machines,
+                fleet_before,
+                listing.parsed.image_digests,
+                resolved_references,
+            )
+            if outside_reason is not None:
+                if OUTSIDE_INVENTORY_BLOCKS:
+                    last_reason = outside_reason
+                    if not _pause_for_retry(mono):
+                        break
+                    continue
+                if notes is not None:
+                    notes.append(outside_reason)
             hashed_epochs = sorted(
                 (_epoch_hash(epoch_id), expiry)
                 for epoch_id, expiry in live_epochs.items()
@@ -1037,9 +1134,15 @@ def _run_phase(
     raise Refused(last_reason)
 
 
-def run_before(identity: ReleaseIdentity, policy_sha256: str) -> str:
-    """Capture and encode the verified pre-rollout continuity baseline."""
-    return _run_phase("before", identity, policy_sha256=policy_sha256)
+def run_before(
+    identity: ReleaseIdentity, policy_sha256: str, notes: list[str] | None = None
+) -> str:
+    """Capture and encode the verified pre-rollout continuity baseline.
+
+    ``notes`` receives the reason of each rule that reports and does not
+    refuse yet, as the round that passed found it.
+    """
+    return _run_phase("before", identity, policy_sha256=policy_sha256, notes=notes)
 
 
 def run_last_wave(identity: ReleaseIdentity, raw_envelope: str) -> str:
@@ -1098,7 +1201,11 @@ def main(
         phase, identity, policy_sha256 = parse_args(argv)
         if phase == "before":
             assert policy_sha256 is not None
-            output = run_before(identity, policy_sha256)
+            notes: list[str] = []
+            output = run_before(identity, policy_sha256, notes)
+            for note in notes:
+                err_stream.write(NOTE_OUTPUT.format(note) + "\n")
+            err_stream.flush()
         elif phase == "last-wave":
             raw_envelope = _read_bounded_stdin(in_stream)
             output = run_last_wave(identity, raw_envelope)
