@@ -38,11 +38,15 @@ class IAMScopeTests(unittest.TestCase):
         self.assertEqual(required["permissions"], {"contents": "read"})
         self.assertNotIn("if", required)
         self.assertFalse(required.get("continue-on-error", False))
-        policy = required["steps"][1]  # Immediately after the full checkout.
+        # Immediately after the full checkout and the question of what changed:
+        # only a pull request of a gateway's published record goes without it.
+        scope, policy = required["steps"][1:3]
+        self.assertEqual(scope["id"], "scope")
+        self.assertNotIn("if", scope)
         self.assertEqual(required["steps"][0]["with"]["fetch-depth"], 0)
         self.assertEqual(policy["working-directory"], "tools/aws-secrets")
         self.assertEqual(policy["timeout-minutes"], 10)
-        self.assertNotIn("if", policy)
+        self.assertEqual(policy["if"], "steps.scope.outputs.record_only != 'true'")
         self.assertFalse(policy.get("continue-on-error", False))
         self.assertEqual(policy["env"]["AWS_CONFIG_FILE"], "/dev/null")
         self.assertEqual(policy["env"]["AWS_SHARED_CREDENTIALS_FILE"], "/dev/null")

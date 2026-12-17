@@ -340,11 +340,20 @@ class CustodyWorkflowContractTests(unittest.TestCase):
             "tools/test_custody_list_step.py",
             "tools/test_custody_list_workflows.py",
         )
+        # The one test of them that copies the repository's own trust page also
+        # runs, by name, among the checks of the published record.
+        of_the_record = (
+            "python3 tools/test_custody_list_step.py StageTests."
+            "test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file"
+        )
         matching_steps: list[dict] = []
         for job in ci_doc["jobs"].values():
             for step in job.get("steps", []):
-                run_text = str(step.get("run", ""))
-                if any(f in run_text for f in custody_files):
+                lines = [line.strip() for line in str(step.get("run", "")).splitlines()]
+                if step.get("name") == "Check the published record":
+                    self.assertEqual(lines.count(of_the_record), 1)
+                    lines.remove(of_the_record)
+                if any(f in line for f in custody_files for line in lines):
                     matching_steps.append(step)
         self.assertEqual(len(matching_steps), 1, f"expected one dedicated custody test step in ci.yml, found {len(matching_steps)}")
         step = matching_steps[0]
