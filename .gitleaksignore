@@ -7,3 +7,7 @@
 # SHA-256 digest PRODUCTION_KEY_SHA256 (since renamed). A digest of a public
 # key, not a credential.
 d244e06ab57a409b81273dbf644b029ef0d4f38e:tools/maple_release_statement.py:generic-api-key:74
+# The first commit of the GCP raw TDX evidence tests used a fake JWT
+# ({"alg":"RS256"}.{}.sig) as a fixture. Not a credential; the line is now
+# marked gitleaks:allow.
+0d154f5e0f5a48d30cf129d4bf4dd1f712682976:enclave-go/internal/attestation/raw_tdx_gcp_test.go:generic-api-key:96
