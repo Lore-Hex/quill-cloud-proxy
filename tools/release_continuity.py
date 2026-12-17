@@ -3,17 +3,23 @@
 
 Two phases run at the edges of a rollout:
 - ``before`` (after reservation, before rollout): captures a verified baseline
-  across the full settled fleet, requiring at least two independent holders
-  per held epoch and a fresh signed custody list on both trust hosts containing
-  all current donor digests plus the incoming digest. On success, stdout emits
-  only a single opaque alphanumeric binding envelope (lowercase hex, under
-  16 KiB).
+  across the full settled fleet, requiring a fresh signed custody list on both
+  trust hosts carrying the same signer commit whose policy file matches
+  ``--policy-sha256``, naming at least two images, and containing all current
+  donor digests plus the incoming digest. When any live (unexpired) epoch is
+  held, every instance must have adopted that list, and every live epoch must
+  have at least two independent holders overall and at least two in the last
+  rollout wave. When no live epoch is held, the baseline carries no epochs.
+  On success, stdout emits only a single opaque alphanumeric binding envelope
+  (lowercase hex, under 16 KiB) carrying hashed live epochs and their
+  ``open_not_after`` expiries.
 - ``after`` (after successful rollout, before trust narrowing): reads that
   exact baseline envelope from bounded stdin and proves in one fresh signed
   round that every current instance is settled on the incoming image digest,
-  not draining, and holds every initial and newly observed epoch while both
-  trust hosts still serve the matching fresh signed list containing all
-  committed donors plus the incoming digest.
+  not draining, and holds every unexpired initial and newly observed epoch
+  while both trust hosts still serve the matching fresh signed list containing
+  all committed donors plus the incoming digest. An empty required epoch set
+  passes.
 
 Prerequisites:
 - The ``before`` stdout envelope must travel to ``after`` solely through
@@ -25,7 +31,7 @@ Prerequisites:
   independent of the separate simultaneous per-action possession gate.
 - ``after`` never accepts input data as permission; the envelope only binds
   release identity, committed donors, prior challenge hash, and hashed initial
-  epochs for fresh verification.
+  epochs with their expiries for fresh verification.
 """
 from __future__ import annotations
 
@@ -51,9 +57,11 @@ except ModuleNotFoundError:
     import release_possession as gate
 
 
-SCHEMA = "tr.release-continuity/1"
-EPOCH_HASH_DOMAIN = b"tr.release-continuity/1/epoch\x00"
-CHECKSUM_DOMAIN = b"tr.release-continuity/1/binding\x00"
+SCHEMA = "tr.release-continuity/2"
+EPOCH_HASH_DOMAIN = b"tr.release-continuity/2/epoch\x00"
+CHECKSUM_DOMAIN = b"tr.release-continuity/2/binding\x00"
+
+LAST_WAVE_REGIONS = frozenset(gate.ACTIONS[release.ROLLOUT_STEPS[-1]])
 
 ENTRY_SECONDS = 25 * 60
 EXIT_SECONDS = 4 * 60
@@ -73,9 +81,13 @@ REASONS = frozenset((
     "list_unavailable",
     "list_mismatch",
     "list_expired",
+    "list_not_own",
+    "list_single_image",
+    "list_not_adopted",
     "clock_error",
     "proof_incomplete",
     "insufficient_holders",
+    "insufficient_last_wave_holders",
     "image_mismatch",
     "coverage_incomplete",
     "nonce_reused",
@@ -93,6 +105,7 @@ _BINDING_KEYS = frozenset((
     "incoming",
     "donor_digests",
     "epoch_hashes",
+    "epoch_expiries",
     "nonce_sha256",
     "checksum",
 ))
@@ -128,6 +141,7 @@ class Baseline:
     identity: ReleaseIdentity
     donor_digests: tuple[str, ...]
     epoch_hashes: tuple[str, ...]
+    epoch_expiries: tuple[int, ...]
     nonce_sha256: str
 
 
@@ -262,16 +276,27 @@ def encode_binding(baseline: Baseline) -> str:
     if type(baseline) is not Baseline:
         raise Refused("internal_error")
     _validate_identity(baseline.identity)
+    if (
+        type(baseline.donor_digests) is not tuple
+        or type(baseline.epoch_hashes) is not tuple
+        or type(baseline.epoch_expiries) is not tuple
+    ):
+        raise Refused("internal_error")
     donors = list(baseline.donor_digests)
     epochs = list(baseline.epoch_hashes)
+    expiries = list(baseline.epoch_expiries)
     if (
         not donors
         or len(donors) > gate.check.MAX_CUSTODY_LIST_DIGESTS
         or any(not isinstance(d, str) or release.DIGEST.fullmatch(d) is None for d in donors)
         or donors != sorted(set(donors))
-        or not epochs
         or any(not isinstance(e, str) or _HEX64_RE.fullmatch(e) is None for e in epochs)
         or epochs != sorted(set(epochs))
+        or len(expiries) != len(epochs)
+        or any(
+            type(x) is not int or not 1 <= x <= gate.check.MAX_SAFE_INT
+            for x in expiries
+        )
         or not isinstance(baseline.nonce_sha256, str)
         or _HEX64_RE.fullmatch(baseline.nonce_sha256) is None
     ):
@@ -285,6 +310,7 @@ def encode_binding(baseline: Baseline) -> str:
         "incoming": baseline.identity.incoming,
         "donor_digests": donors,
         "epoch_hashes": epochs,
+        "epoch_expiries": expiries,
         "nonce_sha256": baseline.nonce_sha256,
     }
     envelope_obj = {**body, "checksum": _binding_checksum(body)}
@@ -326,6 +352,7 @@ def decode_binding(raw_text: str, expected: ReleaseIdentity) -> Baseline:
     run_id, attempt = obj["run"], obj["attempt"]
     source, incoming = obj["source"], obj["incoming"]
     donors, epochs = obj["donor_digests"], obj["epoch_hashes"]
+    expiries = obj["epoch_expiries"]
     nonce_sha256, checksum = obj["nonce_sha256"], obj["checksum"]
     if (
         type(run_id) is not int
@@ -345,9 +372,14 @@ def decode_binding(raw_text: str, expected: ReleaseIdentity) -> Baseline:
         or any(not isinstance(d, str) or release.DIGEST.fullmatch(d) is None for d in donors)
         or donors != sorted(set(donors))
         or type(epochs) is not list
-        or not epochs
         or any(not isinstance(e, str) or _HEX64_RE.fullmatch(e) is None for e in epochs)
         or epochs != sorted(set(epochs))
+        or type(expiries) is not list
+        or len(expiries) != len(epochs)
+        or any(
+            type(x) is not int or not 1 <= x <= gate.check.MAX_SAFE_INT
+            for x in expiries
+        )
     ):
         raise Refused("invalid_binding")
     body = {k: v for k, v in obj.items() if k != "checksum"}
@@ -356,7 +388,7 @@ def decode_binding(raw_text: str, expected: ReleaseIdentity) -> Baseline:
     identity = ReleaseIdentity(run_id, attempt, source, incoming)
     if identity != expected:
         raise Refused("binding_mismatch")
-    return Baseline(identity, tuple(donors), tuple(epochs), nonce_sha256)
+    return Baseline(identity, tuple(donors), tuple(epochs), tuple(expiries), nonce_sha256)
 
 
 def _read_bounded_stdin(stream) -> str:
@@ -498,13 +530,23 @@ def _verified_answers(raw_answers, fleet) -> dict[str, dict]:
         epochs = answer.get("epochs")
         digest = answer.get("image_digest")
         draining = answer.get("draining")
+        names_list = answer.get("names_list")
+        open_not_after = answer.get("open_not_after")
         if (
             type(epochs) is not list
             or any(not isinstance(e, str) or _HEX32_RE.fullmatch(e) is None for e in epochs)
+            or len(set(epochs)) != len(epochs)
             or not isinstance(digest, str)
             or release.DIGEST.fullmatch(digest) is None
             or type(draining) is not int
             or draining not in (0, 1)
+            or type(names_list) is not bool
+            or type(open_not_after) is not dict
+            or set(open_not_after) != set(epochs)
+            or any(
+                type(v) is not int or not 1 <= v <= gate.check.MAX_SAFE_INT
+                for v in open_not_after.values()
+            )
         ):
             continue
         verified[key] = answer
@@ -520,6 +562,9 @@ def _verify_lists(
     mono: _Monotonic,
     round_wall_start: float,
     round_mono_start: float,
+    *,
+    policy_sha256: str | None = None,
+    policy_cache: dict[str, str] | None = None,
 ) -> tuple[release.VerifiedList | None, str | None]:
     """Verify repeated custody list reads from all trust hosts."""
     hosts = release.TRUST_HOSTS
@@ -567,6 +612,39 @@ def _verify_lists(
         or now_mono >= round_mono_start + (reparsed.expires_at - round_wall_start)
     ):
         return None, "list_expired"
+
+    if policy_sha256 is not None:
+        commits = [lists[h].signer_commit for h in hosts]
+        if any(not isinstance(c, str) or _HEX40_RE.fullmatch(c) is None for c in commits):
+            return None, "list_mismatch"
+        if len(set(commits)) != 1:
+            return None, "list_mismatch"
+        commit = commits[0]
+        cached = None if policy_cache is None else policy_cache.get(commit)
+        if cached is None:
+            policy_budget = min(gate.READ_SECONDS, mono.remaining())
+            ok, fetched_sha256 = _bounded(
+                functools.partial(release.policy_sha256_at, commit),
+                policy_budget,
+            )
+            if mono.now() >= mono.deadline:
+                raise Refused("deadline_exceeded")
+            if (
+                not ok
+                or not isinstance(fetched_sha256, str)
+                or _HEX64_RE.fullmatch(fetched_sha256) is None
+            ):
+                return None, "list_unavailable"
+            if policy_cache is not None:
+                policy_cache[commit] = fetched_sha256
+            actual_policy_sha256 = fetched_sha256
+        else:
+            actual_policy_sha256 = cached
+        if not hmac.compare_digest(actual_policy_sha256, policy_sha256):
+            return None, "list_not_own"
+        if len(reparsed.image_digests) < 2:
+            raise Refused("list_single_image")
+
     return listing, None
 
 
@@ -612,28 +690,37 @@ def _run_phase(
     identity: ReleaseIdentity,
     *,
     baseline: Baseline | None = None,
+    policy_sha256: str | None = None,
 ) -> str:
     _validate_identity(identity)
     if phase == "before":
         if baseline is not None:
             raise Refused("invalid_binding")
+        if not isinstance(policy_sha256, str) or _HEX64_RE.fullmatch(policy_sha256) is None:
+            raise Refused("invalid_arguments")
         budget = ENTRY_SECONDS
         used_nonce_hashes: set[str] = set()
-        observed_epochs: set[str] = set()
-        required_epoch_hashes: set[str] = set()
+        observed_epochs: dict[str, int] = {}
+        required_epochs: dict[str, int] = {}
         committed_donors: set[str] = set()
     elif phase == "after":
+        if policy_sha256 is not None:
+            raise Refused("invalid_arguments")
         if type(baseline) is not Baseline or baseline.identity != identity:
             raise Refused("binding_mismatch")
         budget = EXIT_SECONDS
         used_nonce_hashes = {baseline.nonce_sha256}
-        observed_epochs = set()
-        required_epoch_hashes = set(baseline.epoch_hashes)
+        observed_epochs = {}
+        required_epochs = dict(zip(baseline.epoch_hashes, baseline.epoch_expiries))
         committed_donors = set(baseline.donor_digests)
     else:
         raise Refused("invalid_arguments")
 
-    if not gate.REGIONS:
+    expected_regions = set(gate.REGIONS)
+    if not expected_regions:
+        raise Refused("invalid_fleet")
+    last_wave_regions = frozenset(LAST_WAVE_REGIONS)
+    if not last_wave_regions or not last_wave_regions < expected_regions:
         raise Refused("invalid_fleet")
     if len(release.TRUST_HOSTS) < 2 or len(set(release.TRUST_HOSTS)) != len(release.TRUST_HOSTS):
         raise Refused("list_unavailable")
@@ -642,6 +729,7 @@ def _run_phase(
     wall = _Wall()
     wall.read()
     reader = gate.ProofReader()
+    policy_cache: dict[str, str] = {}
     last_reason = "deadline_exceeded"
 
     while mono.now() < mono.deadline:
@@ -678,10 +766,14 @@ def _run_phase(
             wait_budget = remaining
 
         collect_call = functools.partial(
-            reader.collect, dict(fleet_before.members), nonce, round_budget
+            reader.collect,
+            dict(fleet_before.members),
+            nonce,
+            round_budget,
+            custody=True,
         )
         ok, collected = _bounded(collect_call, wait_budget)
-        wall.read()
+        now_wall = wall.read()
         if mono.now() >= mono.deadline:
             raise Refused("deadline_exceeded")
         if not ok or not isinstance(collected, tuple) or len(collected) != 2:
@@ -696,12 +788,21 @@ def _run_phase(
         verified = _verified_answers(raw_answers, fleet_before) if has_list_hash else {}
 
         # Retain every verified epoch observed on any attempt; never carry over
-        # partial proofs across rounds.
+        # partial proofs across rounds. Refuse if any epoch reports two
+        # different open_not_after values.
         for answer in verified.values():
-            if phase == "before":
-                observed_epochs.update(answer["epochs"])
-            else:
-                required_epoch_hashes.update(_epoch_hash(e) for e in answer["epochs"])
+            for epoch_id, expiry in answer["open_not_after"].items():
+                if phase == "before":
+                    prev = observed_epochs.get(epoch_id)
+                    if prev is not None and prev != expiry:
+                        raise Refused("proof_incomplete")
+                    observed_epochs[epoch_id] = expiry
+                else:
+                    eh = _epoch_hash(epoch_id)
+                    prev = required_epochs.get(eh)
+                    if prev is not None and prev != expiry:
+                        raise Refused("proof_incomplete")
+                    required_epochs[eh] = expiry
 
         if not has_list_hash:
             last_reason = "list_unavailable"
@@ -719,20 +820,40 @@ def _run_phase(
 
         if phase == "before":
             donors = {a["image_digest"] for a in verified.values()}
-            if not observed_epochs:
-                last_reason = "insufficient_holders"
-                if not _pause_for_retry(mono):
-                    break
-                continue
-            insufficient = any(
-                sum(1 for a in verified.values() if epoch in a["epochs"]) < 2
-                for epoch in observed_epochs
-            )
-            if insufficient:
-                last_reason = "insufficient_holders"
-                if not _pause_for_retry(mono):
-                    break
-                continue
+            live_epochs = {
+                epoch_id: expiry
+                for epoch_id, expiry in observed_epochs.items()
+                if now_wall < expiry
+            }
+            if live_epochs:
+                if not all(a["names_list"] for a in verified.values()):
+                    last_reason = "list_not_adopted"
+                    if not _pause_for_retry(mono):
+                        break
+                    continue
+                insufficient = any(
+                    sum(1 for a in verified.values() if epoch in a["epochs"]) < 2
+                    for epoch in live_epochs
+                )
+                if insufficient:
+                    last_reason = "insufficient_holders"
+                    if not _pause_for_retry(mono):
+                        break
+                    continue
+                last_wave_answers = [
+                    a
+                    for key, a in verified.items()
+                    if fleet_before.members[key].region in last_wave_regions
+                ]
+                insufficient_last_wave = any(
+                    sum(1 for a in last_wave_answers if epoch in a["epochs"]) < 2
+                    for epoch in live_epochs
+                )
+                if insufficient_last_wave:
+                    last_reason = "insufficient_last_wave_holders"
+                    if not _pause_for_retry(mono):
+                        break
+                    continue
             required_list_donors = donors
         else:
             if any(a["image_digest"] != identity.incoming for a in verified.values()):
@@ -740,11 +861,14 @@ def _run_phase(
                 if not _pause_for_retry(mono):
                     break
                 continue
+            live_required = {
+                eh for eh, expiry in required_epochs.items() if now_wall < expiry
+            }
             covered = all(
-                required_epoch_hashes.issubset({_epoch_hash(e) for e in a["epochs"]})
+                live_required.issubset({_epoch_hash(e) for e in a["epochs"]})
                 for a in verified.values()
             )
-            if not required_epoch_hashes or not covered:
+            if not covered:
                 last_reason = "coverage_incomplete"
                 if not _pause_for_retry(mono):
                     break
@@ -752,10 +876,17 @@ def _run_phase(
             required_list_donors = committed_donors
 
         list_budget = min(gate.READ_SECONDS, mono.remaining())
-        lists = release.parallel(
-            {host: functools.partial(release.list_attempt, host) for host in release.TRUST_HOSTS},
-            list_budget,
-        )
+        if phase == "before":
+            list_calls = {
+                host: functools.partial(release.list_attempt, host, signer=True)
+                for host in release.TRUST_HOSTS
+            }
+        else:
+            list_calls = {
+                host: functools.partial(release.list_attempt, host)
+                for host in release.TRUST_HOSTS
+            }
+        lists = release.parallel(list_calls, list_budget)
         if mono.now() >= mono.deadline:
             raise Refused("deadline_exceeded")
 
@@ -768,6 +899,8 @@ def _run_phase(
             mono,
             round_wall_start,
             round_mono_start,
+            policy_sha256=policy_sha256 if phase == "before" else None,
+            policy_cache=policy_cache if phase == "before" else None,
         )
         if listing is None:
             last_reason = list_reason or "list_unavailable"
@@ -798,17 +931,28 @@ def _run_phase(
             continue
 
         if phase == "before":
-            epoch_hashes = tuple(sorted(_epoch_hash(e) for e in observed_epochs))
-            result = Baseline(identity, tuple(sorted(donors)), epoch_hashes, nonce_sha256)
+            hashed_epochs = sorted(
+                (_epoch_hash(epoch_id), expiry)
+                for epoch_id, expiry in live_epochs.items()
+            )
+            epoch_hashes = tuple(h for h, _ in hashed_epochs)
+            epoch_expiries = tuple(exp for _, exp in hashed_epochs)
+            result = Baseline(
+                identity,
+                tuple(sorted(donors)),
+                epoch_hashes,
+                epoch_expiries,
+                nonce_sha256,
+            )
             return encode_binding(result)
         return SUCCESS_OUTPUT
 
     raise Refused(last_reason)
 
 
-def run_before(identity: ReleaseIdentity) -> str:
+def run_before(identity: ReleaseIdentity, policy_sha256: str) -> str:
     """Capture and encode the verified pre-rollout continuity baseline."""
-    return _run_phase("before", identity)
+    return _run_phase("before", identity, policy_sha256=policy_sha256)
 
 
 def run_after(identity: ReleaseIdentity, raw_envelope: str) -> str:
@@ -817,7 +961,7 @@ def run_after(identity: ReleaseIdentity, raw_envelope: str) -> str:
     return _run_phase("after", identity, baseline=baseline)
 
 
-def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity]:
+def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity, str | None]:
     """Parse strict CLI arguments."""
     parser = _QuietParser(prog="release_continuity", add_help=False, allow_abbrev=False)
     parser.add_argument("phase", choices=("before", "after"))
@@ -825,6 +969,7 @@ def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity]:
     parser.add_argument("--attempt", required=True, action=_OnceAction, default=None)
     parser.add_argument("--source", required=True, action=_OnceAction, default=None)
     parser.add_argument("--incoming", required=True, action=_OnceAction, default=None)
+    parser.add_argument("--policy-sha256", action=_OnceAction, default=None)
     args = parser.parse_args(argv)
     run_id = _parse_positive_int(args.run)
     attempt = _parse_positive_int(args.attempt)
@@ -835,7 +980,14 @@ def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity]:
         or release.DIGEST.fullmatch(args.incoming) is None
     ):
         raise Refused("invalid_arguments")
-    return args.phase, ReleaseIdentity(run_id, attempt, args.source, args.incoming)
+    policy_sha256 = args.policy_sha256
+    if args.phase == "before":
+        if not isinstance(policy_sha256, str) or _HEX64_RE.fullmatch(policy_sha256) is None:
+            raise Refused("invalid_arguments")
+    else:
+        if policy_sha256 is not None:
+            raise Refused("invalid_arguments")
+    return args.phase, ReleaseIdentity(run_id, attempt, args.source, args.incoming), policy_sha256
 
 
 def main(
@@ -850,9 +1002,10 @@ def main(
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
     try:
-        phase, identity = parse_args(argv)
+        phase, identity, policy_sha256 = parse_args(argv)
         if phase == "before":
-            output = run_before(identity)
+            assert policy_sha256 is not None
+            output = run_before(identity, policy_sha256)
         else:
             raw_envelope = _read_bounded_stdin(in_stream)
             output = run_after(identity, raw_envelope)

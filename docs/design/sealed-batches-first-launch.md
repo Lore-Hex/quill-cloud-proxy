@@ -223,9 +223,13 @@ list that names the incoming image and every running one. It requires
 four things more.
 
 1. **The list is this release's own, and it names at least two images.**
-   It was issued after the release's transitional policy was on `main`.
-   The release takes that time once its push has succeeded: the policy's
-   own time of issue is earlier and does not serve. Lists are issued one
+   It was issued from the release's transitional policy. No time is
+   compared for that: the policy's own time of issue is earlier than its
+   arrival on `main` and does not serve. The list's signing certificate
+   names the commit of `main` at which its issue started, and an issue
+   reads the policy from `main` no earlier than that commit. Entry
+   requires that the policy file at that commit is, byte for byte, the
+   release's own transitional policy. Lists are issued one
    at a time, each from the accepted-image policy that `main` holds at
    that moment, and an issue takes an image off the list only when that
    policy is a final one. From the moment a release's transitional
@@ -233,9 +237,9 @@ four things more.
    transitional, so no issue that reads it narrows the list. An issue
    that read the policy of before can narrow the list to that policy's
    one image, and it comes before every issue that reads the new one. So
-   a list that was issued after that moment and names two images is
-   followed, until the release's last step, only by lists that name them
-   too. A list issued earlier gives no such assurance:
+   a list that was issued from the release's policy and names two images
+   is followed, until the release's last step, only by lists that name
+   them too. A list issued earlier gives no such assurance:
    the narrowing that the release before asked for may still be on its
    way to the trust hosts. And a release of the image that is already
    the only one listed leaves the list naming one image, under which

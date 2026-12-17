@@ -1,5 +1,6 @@
 """Offline release wiring, reference verification, deadline and failure tests."""
 import contextlib
+import hashlib
 import io
 import json
 import tempfile
@@ -81,6 +82,80 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(check, "verify_custody_list_files", return_value=(raw, integrated)):
                 with self.assertRaises(ValueError):
                     release.load_list(release.TRUST_HOSTS[0])
+
+    def test_load_list_signer_passes_commit_and_default_passes_none(self):
+        valid = listing()
+        commit = "0123456789abcdef" * 2 + "01234567"
+        self.enterContext(patch.object(release.time, "time", return_value=fixtures.NOW))
+
+        def fake_fetch(url, limit):
+            return b"bundle-fixture" if ".bundle?" in url else b"list-fixture"
+
+        self.enterContext(patch.object(release, "fetch", side_effect=fake_fetch))
+        with patch.object(check, "custody_list_signer_commit", return_value=commit) as extract, \
+                patch.object(check, "verify_custody_list_files", return_value=(valid.raw, valid.integrated_time)) as verify:
+            default_got = release.load_list(release.TRUST_HOSTS[0])
+            self.assertEqual(default_got, valid)
+            self.assertIsNone(default_got.signer_commit)
+            self.assertEqual(verify.call_args.kwargs, {})
+            extract.assert_not_called()
+
+            signer_got = release.load_list(release.TRUST_HOSTS[0], signer=True)
+            self.assertEqual(signer_got, release.VerifiedList(valid.raw, valid.integrated_time, valid.parsed, commit))
+            self.assertEqual(signer_got.signer_commit, commit)
+            extract.assert_called_once_with(b"bundle-fixture")
+            self.assertEqual(verify.call_args.kwargs, {"signer_commit": commit})
+
+            attempt_got = release.list_attempt(release.TRUST_HOSTS[0], signer=True)
+            self.assertEqual(attempt_got, signer_got)
+
+        with patch.object(check, "custody_list_signer_commit", side_effect=check.CheckError("custody_list_signature_invalid")):
+            self.assertEqual(
+                release.list_attempt(release.TRUST_HOSTS[0], signer=True),
+                release.ListFailure("verification_failed"),
+            )
+
+    def test_policy_sha256_at_refuses_bad_commit_and_hashes_the_file_at_that_commit(self):
+        commit = "0123456789abcdef" * 2 + "01234567"
+        for bad in ("", commit[:-1], commit + "a", commit.upper(), "g" * 40, commit + "\n", None):
+            with self.subTest(bad=bad), patch.object(release.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    release.policy_sha256_at(bad)
+                run.assert_not_called()
+
+        policy_bytes = b'{"schema":"tr.stage-d-accepted/1","image_digests":[]}\n'
+        argv = [
+            "gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+            "repos/Lore-Hex/quill-cloud-proxy/contents/"
+            f"trust-page/gcp/stage-d-accepted.json?ref={commit}",
+        ]
+
+        def answer(code, stdout):
+            return release.subprocess.CompletedProcess(argv, code, stdout, b"")
+
+        with patch.object(release.subprocess, "run", return_value=answer(0, policy_bytes)) as run:
+            self.assertEqual(release.read_policy(commit), policy_bytes)
+            self.assertEqual(release.policy_sha256_at(commit), hashlib.sha256(policy_bytes).hexdigest())
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(call.args, (argv,))
+            self.assertEqual(call.kwargs, {"capture_output": True, "timeout": 8, "check": False})
+
+        # A refused read, an empty answer and an answer over the limit are no policy.
+        for label, result in (
+            ("refused", answer(1, policy_bytes)),
+            ("empty", answer(0, b"")),
+            ("too_large", answer(0, b"x" * (release.MAX_POLICY_BYTES + 1))),
+        ):
+            with self.subTest(case=label), patch.object(release.subprocess, "run", return_value=result):
+                with self.assertRaises(release.HostUnavailable):
+                    release.policy_sha256_at(commit)
+        with patch.object(release.subprocess, "run", return_value=answer(0, b"x" * release.MAX_POLICY_BYTES)):
+            self.assertEqual(len(release.read_policy(commit)), release.MAX_POLICY_BYTES)
+        with patch.object(release.subprocess, "run",
+                          side_effect=release.subprocess.TimeoutExpired(argv, 8)):
+            with self.assertRaises(release.subprocess.TimeoutExpired):
+                release.policy_sha256_at(commit)
 
     def test_host_without_answer_is_not_a_verified_list(self):
         with patch.object(release, "fetch", side_effect=TimeoutError):

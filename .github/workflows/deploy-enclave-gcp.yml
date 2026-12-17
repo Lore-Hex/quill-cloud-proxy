@@ -751,11 +751,15 @@ jobs:
         timeout-minutes: 26
         env:
           INCOMING_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
+          POLICY_SHA256: ${{ needs.build-and-release.outputs.stage_d_policy_sha256 }}
+          # The job's own token, which the permissions above limit to reading
+          # this repository: for one read of the policy file at a named commit.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           baseline_file="$(mktemp "${RUNNER_TEMP}/continuity-baseline-XXXXXX")"
           trap 'rm -f "$baseline_file"' EXIT
-          timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" > "$baseline_file"
+          timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" --policy-sha256 "$POLICY_SHA256" > "$baseline_file"
           python3 - "$baseline_file" <<'PY'
           import os, re, sys
 

@@ -2637,6 +2637,94 @@ class ProofTests(unittest.TestCase):
         self.assertIsNone(results[m.key])
         fetch.assert_not_called()
 
+    def test_collect_custody_fields_and_default_omission(self):
+        default_answer, _ = self.collect()
+        self.assertEqual(default_answer["verification"], "ok")
+        self.assertNotIn("names_list", default_answer)
+        self.assertNotIn("open_not_after", default_answer)
+
+        f = self.fixture
+        parsed_list = gate.check.parse_custody_list(f.list_bytes)
+        listing = release.VerifiedList(f.list_bytes, f.now, parsed_list)
+        expected_expiries = {
+            e.epoch_id: e.open_not_after
+            for e in (*f.verified.document.epochs, *f.verified.document.pending, *f.verified.document.open_only)
+        }
+        doc_obj = json.loads(f.document)
+        doc_obj["custody_list"] = {
+            "issued_at": parsed_list.issued_at,
+            "sha256": parsed_list.sha256_hex,
+        }
+        matching_envelope = f.envelope_for(f.encoded(doc_obj))
+        other_vm_envelope = f.envelope_for(f.encoded(doc_obj), instance_id="9999")
+        obj = json.loads(f.answer)
+        obj["card"]["token"] = f.token()
+        raw = f.encoded(obj)
+        claims = f.verified.claims
+        m1 = gate.Member(
+            release.Instance("quill-enclave-mig-proof-1", "192.0.2.1", claims.instance_id, claims.zone),
+            "us-central1",
+            "old",
+        )
+        m2 = gate.Member(
+            release.Instance("quill-enclave-mig-proof-2", "192.0.2.2", "9999", claims.zone),
+            "us-central1",
+            "old",
+        )
+
+        def run_collect(members, doc_fn, proof_fn):
+            reader = gate.ProofReader()
+            reader.keys = f.keys
+            with patch.object(release, "list_attempt", return_value=listing), \
+                    patch.object(gate.check, "fetch_sealing_key", side_effect=doc_fn), \
+                    patch.object(gate.check, "fetch_possession", side_effect=proof_fn), \
+                    patch.object(gate.time, "time", return_value=f.now):
+                return reader.collect(members, f.nonce, 3, custody=True)[0]
+
+        # Document names the verified list -> names_list is True.
+        ans_match = run_collect(
+            {m1.key: m1},
+            lambda ip, host: gate.check.FetchResponse(200, matching_envelope),
+            lambda ip, host, nonce: gate.check.FetchResponse(200, raw),
+        )[m1.key]
+        self.assertIs(ans_match["names_list"], True)
+        self.assertEqual(ans_match["open_not_after"], expected_expiries)
+
+        # Document names an older list -> names_list is False.
+        ans_older = run_collect(
+            {m1.key: m1},
+            lambda ip, host: gate.check.FetchResponse(200, f.envelope),
+            lambda ip, host, nonce: gate.check.FetchResponse(200, raw),
+        )[m1.key]
+        self.assertIs(ans_older["names_list"], False)
+        self.assertEqual(ans_older["open_not_after"], expected_expiries)
+
+        # Member has no document of its own (peer provides epoch keys) -> names_list is False.
+        ans_missing_own = run_collect(
+            {m1.key: m1, m2.key: m2},
+            lambda ip, host: (
+                gate.check.FetchResponse(404)
+                if ip == m1.vm.ip
+                else gate.check.FetchResponse(200, matching_envelope)
+            ),
+            lambda ip, host, nonce: (
+                gate.check.FetchResponse(200, raw)
+                if ip == m1.vm.ip
+                else gate.check.FetchResponse(503)
+            ),
+        )[m1.key]
+        self.assertIs(ans_missing_own["names_list"], False)
+        self.assertEqual(ans_missing_own["open_not_after"], expected_expiries)
+
+        # Member's own document names another VM -> names_list is False.
+        ans_wrong_vm = run_collect(
+            {m1.key: m1},
+            lambda ip, host: gate.check.FetchResponse(200, other_vm_envelope),
+            lambda ip, host, nonce: gate.check.FetchResponse(200, raw),
+        )[m1.key]
+        self.assertIs(ans_wrong_vm["names_list"], False)
+        self.assertEqual(ans_wrong_vm["open_not_after"], expected_expiries)
+
 
 class WorkflowTests(unittest.TestCase):
     def test_follow_dispatches_completed_job_to_gate_observer(self):

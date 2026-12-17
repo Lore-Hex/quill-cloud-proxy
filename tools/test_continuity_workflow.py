@@ -25,6 +25,9 @@ PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$"
 SYNTHETIC_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
 SYNTHETIC_DIGEST_OLD = "sha256:" + "1" * 64
 SYNTHETIC_DIGEST_NEW = "sha256:" + "2" * 64
+SYNTHETIC_POLICY_SHA256 = "c" * 64
+# Stands in for the value of the job's own read-only token in the entry step.
+SYNTHETIC_READER = "reader-placeholder"
 SYNTHETIC_RUN_ID = "100042"
 SYNTHETIC_ATTEMPT = "2"
 SYNTHETIC_RUN_NUMBER = "42"
@@ -317,8 +320,21 @@ class ContinuityWorkflowTests(unittest.TestCase):
 
             verify = steps[verify_idx]
             self.assertNotIn("continue-on-error", verify, job_name)
-            self.assertNotIn("GH_TOKEN", verify.get("env", {}), job_name)
+            # No secret reaches either check. The check before the rollout
+            # holds one token, the job's own, which the job's permissions limit
+            # to reading this repository; the check after it holds none.
             self.assertNotIn("secrets.", json.dumps(verify), job_name)
+            if phase == "before":
+                self.assertEqual(verify["env"]["GH_TOKEN"], "${{ github.token }}", job_name)
+                self.assertEqual(
+                    self.jobs[job_name]["permissions"],
+                    {"contents": "read", "id-token": "write"},
+                    job_name,
+                )
+                self.assertEqual(json.dumps(verify).count("github.token"), 1, job_name)
+            else:
+                self.assertNotIn("GH_TOKEN", verify.get("env", {}), job_name)
+                self.assertNotIn("github.token", json.dumps(verify), job_name)
             self.assertNotIn("${{", verify["run"], job_name)
             expected_cli = (
                 '"${RUNNER_TEMP}/proof-verifier/bin/python" '
@@ -326,13 +342,19 @@ class ContinuityWorkflowTests(unittest.TestCase):
                 '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" '
                 '--source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"'
             )
+            if phase == "before":
+                expected_cli += ' --policy-sha256 "$POLICY_SHA256"'
             self.assertIn(expected_cli, verify["run"], job_name)
 
             if phase == "before":
                 self.assertEqual(verify["id"], "continuity-before")
                 self.assertEqual(
                     verify["env"],
-                    {"INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}"},
+                    {
+                        "INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}",
+                        "POLICY_SHA256": "${{ needs.build-and-release.outputs.stage_d_policy_sha256 }}",
+                        "GH_TOKEN": "${{ github.token }}",
+                    },
                 )
                 self.assertIn("GITHUB_OUTPUT", verify["run"])
             else:
@@ -566,6 +588,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 "GITHUB_RUN_ATTEMPT": SYNTHETIC_ATTEMPT,
                 "GITHUB_SHA": SYNTHETIC_SHA,
                 "INCOMING_DIGEST": SYNTHETIC_DIGEST_NEW,
+                "POLICY_SHA256": SYNTHETIC_POLICY_SHA256,
+                "GH_TOKEN": SYNTHETIC_READER,
                 "GITHUB_OUTPUT": str(gh_output),
                 "TIMEOUT_RECORD": str(timeout_record),
                 "CAPTURED": str(captured),
@@ -601,7 +625,10 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(timeout_arg, "1510s")
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn(expected, proc.stdout + proc.stderr)
-                self.assertFalse(info["has_gh_token"])
+                # The entry check holds the job's own token, as its step
+                # declares, and the step prints it nowhere.
+                self.assertTrue(info["has_gh_token"])
+                self.assertNotIn(SYNTHETIC_READER, proc.stdout + proc.stderr + gh_out)
                 self.assertEqual(
                     info["argv"],
                     [
@@ -616,6 +643,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                         SYNTHETIC_SHA,
                         "--incoming",
                         SYNTHETIC_DIGEST_NEW,
+                        "--policy-sha256",
+                        SYNTHETIC_POLICY_SHA256,
                     ],
                 )
 
@@ -637,6 +666,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             with self.subTest(bad=label):
                 proc, gh_out, _, _ = self._run_before_step(payload, exit_code=rc)
                 self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(SYNTHETIC_READER, proc.stdout + proc.stderr + gh_out)
                 self.assertEqual(gh_out, "")
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
