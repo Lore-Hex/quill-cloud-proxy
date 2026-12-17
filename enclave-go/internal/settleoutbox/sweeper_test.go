@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
@@ -27,6 +28,10 @@ type sweepStore struct {
 	mu      sync.Mutex
 	next    int64
 	objects map[string]batch.StoredObject
+	stored  map[string]time.Time
+	now     func() time.Time
+	puts    map[string]int
+	gets    map[string]int
 	// beforePut runs outside the lock before a Put is applied, so a test can
 	// interleave a sibling's claim into the window between a Get and a Put.
 	beforePut func(name string)
@@ -34,7 +39,14 @@ type sweepStore struct {
 }
 
 func newSweepStore() *sweepStore {
-	return &sweepStore{next: 1, objects: map[string]batch.StoredObject{}, failPut: map[string]error{}}
+	return &sweepStore{
+		next:    1,
+		objects: map[string]batch.StoredObject{},
+		stored:  map[string]time.Time{},
+		puts:    map[string]int{},
+		gets:    map[string]int{},
+		failPut: map[string]error{},
+	}
 }
 
 func TestRefusedSenderMarkerIsBoundedAndContainsNoTerminal(t *testing.T) {
@@ -63,6 +75,7 @@ func TestRefusedSenderMarkerIsBoundedAndContainsNoTerminal(t *testing.T) {
 func (s *sweepStore) Get(_ context.Context, name string) (batch.StoredObject, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gets[name]++
 	object, ok := s.objects[name]
 	if !ok {
 		return batch.StoredObject{}, batch.ErrNotFound
@@ -77,6 +90,7 @@ func (s *sweepStore) Put(_ context.Context, name string, data []byte, condition 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.puts[name]++
 	if err := s.failPut[name]; err != nil {
 		return batch.StoredObject{}, err
 	}
@@ -90,6 +104,11 @@ func (s *sweepStore) Put(_ context.Context, name string, data []byte, condition 
 	object := batch.StoredObject{Name: name, Data: append([]byte(nil), data...), Generation: s.next}
 	s.next++
 	s.objects[name] = object
+	storedAt := time.Unix(1_700_000_000, 0)
+	if s.now != nil {
+		storedAt = s.now()
+	}
+	s.stored[name] = storedAt
 	return object, nil
 }
 
@@ -104,6 +123,7 @@ func (s *sweepStore) Delete(_ context.Context, name string, generation int64) er
 		return batch.ErrPrecondition
 	}
 	delete(s.objects, name)
+	delete(s.stored, name)
 	return nil
 }
 
@@ -131,9 +151,27 @@ func (s *sweepStore) List(_ context.Context, prefix string, limit int, pageToken
 	}
 	out := make([]batch.ObjectMeta, 0, len(names))
 	for _, name := range names {
-		out = append(out, batch.ObjectMeta{Name: name, Generation: s.objects[name].Generation})
+		out = append(out, batch.ObjectMeta{Name: name, Generation: s.objects[name].Generation, Created: s.stored[name]})
 	}
 	return out, nextPageToken, nil
+}
+
+func (s *sweepStore) putCountPrefix(prefix string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for name, n := range s.puts {
+		if strings.HasPrefix(name, prefix) {
+			total += n
+		}
+	}
+	return total
+}
+
+func (s *sweepStore) getCount(name string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gets[name]
 }
 
 // names lists every object under prefix.
@@ -325,7 +363,7 @@ func refundTerminal(body string) trustedrouter.FrozenTerminal {
 
 func TestSweepReplaysASignedObjectAndFilesItUnderDone(t *testing.T) {
 	store := newSweepStore()
-	clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 	logs := &logBuffer{}
 	signer := testSigner(t)
 	name, rest := park(t, store, settleTerminal(awkwardBody), signer)
@@ -388,7 +426,7 @@ func TestSweepFilesEachRouterAnswerWhereTheContractSays(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newSweepStore()
-			clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+			clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 			name, rest := park(t, store, settleTerminal(bodyFor("auth_"+tc.name)), testSigner(t))
 			parked, _ := store.data(name)
 			replay := &recordingReplayer{answer: func(trustedrouter.FrozenTerminal) (*trustedrouter.SettleResult, error) {
@@ -433,7 +471,7 @@ func TestSweepFilesEachRouterAnswerWhereTheContractSays(t *testing.T) {
 // backoff passes, and a later success files it and drops the lease.
 func TestSweepRetriesUnderABackoffBoundedByTheLease(t *testing.T) {
 	store := newSweepStore()
-	clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 	_, rest := park(t, store, settleTerminal(bodyFor("auth_retry")), testSigner(t))
 	var fail atomic.Bool
 	fail.Store(true)
@@ -525,7 +563,7 @@ func TestSweepQuarantinesUnsignedObjectsWithoutReplaying(t *testing.T) {
 			}
 			rest := strings.TrimPrefix(name, ObjectPrefix)
 			replay := &recordingReplayer{}
-			sweeper := newTestSweeper(store, replay, &fakeClock{now: time.Unix(1_700_000_100, 0)}, logs, "sweeper_a")
+			sweeper := newTestSweeper(store, replay, &fakeClock{now: time.Unix(1_700_000_200, 0)}, logs, "sweeper_a")
 			report, err := sweeper.Sweep(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -588,7 +626,7 @@ func TestSweepQuarantinesUndecodableObjectsVerbatim(t *testing.T) {
 				t.Fatal(err)
 			}
 			replay := &recordingReplayer{}
-			sweeper := newTestSweeper(store, replay, &fakeClock{now: time.Unix(1_700_000_100, 0)}, nil, "sweeper_a")
+			sweeper := newTestSweeper(store, replay, &fakeClock{now: time.Unix(1_700_000_200, 0)}, nil, "sweeper_a")
 			report, err := sweeper.Sweep(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -626,7 +664,7 @@ func TestTwoSweepersRacingOneObjectReplayExactlyOnce(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newSweepStore()
-			clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+			clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 			_, rest := park(t, store, settleTerminal(bodyFor("auth_race")), testSigner(t))
 			replayA := &recordingReplayer{}
 			replayB := &recordingReplayer{answer: func(trustedrouter.FrozenTerminal) (*trustedrouter.SettleResult, error) {
@@ -672,11 +710,90 @@ func TestTwoSweepersRacingOneObjectReplayExactlyOnce(t *testing.T) {
 	}
 }
 
+// Sweeper A listed an object old enough; before A takes its lease, B files it
+// and the same terminal is parked again under the same name. A must not replay
+// the new object on the old one's age.
+func TestSweepLeavesAnObjectParkedAgainSinceItWasListed(t *testing.T) {
+	store := newSweepStore()
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	store.now = clock.Now
+	signer := testSigner(t)
+	terminal := settleTerminal(bodyFor("auth_again"))
+	name, rest := park(t, store, terminal, signer)
+	clock.Advance(2 * time.Minute)
+
+	replayA, replayB := &recordingReplayer{}, &recordingReplayer{}
+	a := newTestSweeper(store, replayA, clock, nil, "sweeper_a")
+	b := newTestSweeper(store, replayB, clock, nil, "sweeper_b")
+	var interposed atomic.Bool
+	store.beforePut = func(put string) {
+		if put != leasePrefix+rest || !interposed.CompareAndSwap(false, true) {
+			return
+		}
+		if report, err := b.Sweep(t.Context()); err != nil || report.Settled != 1 {
+			t.Errorf("b's sweep = %+v, %v", report, err)
+		}
+		if again, _ := park(t, store, terminal, signer); again != name {
+			t.Errorf("parked again as %q, want %q", again, name)
+		}
+	}
+	report, err := a.Sweep(t.Context())
+	if err != nil || !interposed.Load() {
+		t.Fatalf("a's sweep: %v, b ran: %t", err, interposed.Load())
+	}
+	if report != (Report{Listed: 1, Claimed: 1, Skipped: 1}) || replayA.count() != 0 || replayB.count() != 1 {
+		t.Fatalf("a's report = %+v, replays a=%d b=%d; want claimed and skipped, 0 and 1", report, replayA.count(), replayB.count())
+	}
+	if _, pending := store.data(name); !pending {
+		t.Fatal("the object parked again is gone")
+	}
+	if _, leased := store.lease(t, rest); leased {
+		t.Fatal("a kept its lease on an object it did not handle")
+	}
+
+	clock.Advance(2*time.Minute - time.Millisecond)
+	if _, err := a.Sweep(t.Context()); err != nil || replayA.count() != 0 {
+		t.Fatalf("replayed %d times before its own two minutes (%v)", replayA.count(), err)
+	}
+	clock.Advance(time.Millisecond)
+	if report, err := a.Sweep(t.Context()); err != nil || report.Settled != 1 || replayA.count() != 1 {
+		t.Fatalf("at its own two minutes: %+v, %d replays, %v", report, replayA.count(), err)
+	}
+}
+
+// An entry the store lists without a time is replayed at once, and holds up
+// neither its neighbours nor the pages behind it.
+func TestSweepReplaysAnObjectListedWithoutATime(t *testing.T) {
+	store := newSweepStore()
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	store.now = clock.Now
+	signer := testSigner(t)
+	for _, auth := range []string{"auth_a", "auth_b", "auth_c"} {
+		park(t, store, settleTerminal(bodyFor(auth)), signer)
+	}
+	names := store.names(ObjectPrefix)
+	clock.Advance(2 * time.Minute)
+	store.mu.Lock()
+	store.stored[names[0]] = time.Time{}
+	store.mu.Unlock()
+	replay := &recordingReplayer{}
+	sweeper := newTestSweeper(store, replay, clock, nil, "sweeper_a")
+	sweeper.pageSize = 2
+	for i, want := range []Report{{Listed: 2, Claimed: 2, Settled: 2}, {Listed: 1, Claimed: 1, Settled: 1}} {
+		if report, err := sweeper.Sweep(t.Context()); err != nil || report != want {
+			t.Fatalf("sweep %d = %+v, %v; want %+v", i+1, report, err, want)
+		}
+	}
+	if replay.count() != 3 {
+		t.Fatalf("%d replays, want 3", replay.count())
+	}
+}
+
 // Many objects, two sweepers in parallel, each sweeping until the prefix is
 // empty: every object is replayed exactly once.
 func TestTwoSweepersInParallelReplayEveryObjectOnce(t *testing.T) {
 	store := newSweepStore()
-	clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 	signer := testSigner(t)
 	const objects = 40
 	for i := 0; i < objects; i++ {
@@ -732,7 +849,7 @@ func TestTwoSweepersInParallelReplayEveryObjectOnce(t *testing.T) {
 // moved and its lease already gone, and tolerates both.
 func TestSweepLeaseExpiryHandsAStalledObjectToASibling(t *testing.T) {
 	store := newSweepStore()
-	clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 	name, rest := park(t, store, settleTerminal(bodyFor("auth_stall")), testSigner(t))
 	parked, _ := store.data(name)
 	started := make(chan struct{})
@@ -807,7 +924,7 @@ func TestSweepStopsAndPausesWhenTheRouterRefusesTheSendersToken(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newSweepStore()
-			clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+			clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 			logs := &logBuffer{}
 			signer := testSigner(t)
 			var rests []string
@@ -881,7 +998,7 @@ func TestSweepStopsAndPausesWhenTheRouterRefusesTheSendersToken(t *testing.T) {
 // pending sweep.
 func TestSweepDropsOrphanLeasesOnceExpired(t *testing.T) {
 	store := newSweepStore()
-	clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 	ctx := context.Background()
 	write := func(rest string, until time.Time) {
 		data, _ := json.Marshal(lease{Owner: "sweeper_dead", Until: until.UnixMilli(), Attempts: 1})
@@ -986,7 +1103,7 @@ func TestSweepPostsTheExactBytesAndBootAuthToTheRouter(t *testing.T) {
 			if err := json.Unmarshal(parked, &object); err != nil {
 				t.Fatal(err)
 			}
-			sweeper := newTestSweeper(store, client, &fakeClock{now: time.Unix(1_700_000_100, 0)}, nil, "sweeper_a")
+			sweeper := newTestSweeper(store, client, &fakeClock{now: time.Unix(1_700_000_200, 0)}, nil, "sweeper_a")
 			report, err := sweeper.Sweep(context.Background())
 			if wantRefused := tc.status == http.StatusForbidden; errors.Is(err, ErrSenderRefused) != wantRefused || report.SenderRefused != wantRefused {
 				t.Fatalf("Sweep = %+v, %v; sender refused wanted %t", report, err, wantRefused)
@@ -1025,7 +1142,7 @@ func TestSweepPostsTheExactBytesAndBootAuthToTheRouter(t *testing.T) {
 // listing and clear everything.
 func TestSweepPagesAcrossSweeps(t *testing.T) {
 	store := newSweepStore()
-	clock := &fakeClock{now: time.Unix(1_700_000_100, 0)}
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 	signer := testSigner(t)
 	for i := 0; i < 5; i++ {
 		park(t, store, settleTerminal(bodyFor(fmt.Sprintf("auth_page_%d", i))), signer)
@@ -1043,29 +1160,46 @@ func TestSweepPagesAcrossSweeps(t *testing.T) {
 	}
 }
 
-// Start sweeps on its interval until the context ends.
+// Start sweeps once every interval, the first time after one interval, until
+// its context ends; the object is replayed on the sweep that finds it two
+// minutes old.
 func TestStartSweepsOnItsInterval(t *testing.T) {
-	store := newSweepStore()
-	_, rest := park(t, store, settleTerminal(bodyFor("auth_loop")), testSigner(t))
-	replay := &recordingReplayer{}
-	sweeper := NewSweeper(store, replay, nil)
-	sweeper.interval = 5 * time.Millisecond
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sweeper.Start(ctx)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, ok := store.data(DonePrefix + rest); ok {
-			break
+	synctest.Test(t, func(t *testing.T) {
+		store := newSweepStore()
+		store.now = time.Now
+		_, rest := park(t, store, settleTerminal(bodyFor("auth_loop")), testSigner(t))
+		replay := &recordingReplayer{}
+		logs := &logBuffer{}
+		sweeper := NewSweeper(store, replay, logs.logf)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sweeper.Start(ctx)
+		sweeps := func() int { return strings.Count(logs.all(), "settle_outbox.sweep owner=") }
+
+		time.Sleep(time.Minute - time.Nanosecond)
+		synctest.Wait()
+		if got := sweeps(); got != 0 {
+			t.Fatalf("%d sweeps before the first interval ended, want 0", got)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the loop never filed the object")
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := sweeps(); got != 1 || replay.count() != 0 {
+			t.Fatalf("at one minute: %d sweeps and %d replays, want 1 and 0", got, replay.count())
 		}
-		time.Sleep(time.Millisecond)
-	}
-	if replay.count() != 1 {
-		t.Fatalf("replays = %d", replay.count())
-	}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if _, filed := store.data(DonePrefix + rest); !filed || replay.count() != 1 {
+			t.Fatalf("at two minutes: filed=%t replays=%d, want true and 1", filed, replay.count())
+		}
+
+		_, after := park(t, store, settleTerminal(bodyFor("auth_after")), testSigner(t))
+		cancel()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if _, pending := store.data(ObjectPrefix + after); !pending || replay.count() != 1 {
+			t.Fatalf("after the context ended: pending=%t replays=%d, want true and 1", pending, replay.count())
+		}
+	})
 }
 
 // Sweeper logs name objects, authorizations, kids and outcomes; never the
@@ -1085,7 +1219,7 @@ func TestSweepLogsNeitherBodyNorBootAuth(t *testing.T) {
 	replay := &recordingReplayer{answer: func(trustedrouter.FrozenTerminal) (*trustedrouter.SettleResult, error) {
 		return nil, controlPlaneStatus(500)
 	}}
-	sweeper := newTestSweeper(store, replay, &fakeClock{now: time.Unix(1_700_000_100, 0)}, logs, "sweeper_a")
+	sweeper := newTestSweeper(store, replay, &fakeClock{now: time.Unix(1_700_000_200, 0)}, logs, "sweeper_a")
 	if _, err := sweeper.Sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1100,5 +1234,169 @@ func TestSweepLogsNeitherBodyNorBootAuth(t *testing.T) {
 	}
 	if !strings.Contains(all, `auth_id="auth_outbox_1"`) || !strings.Contains(all, `kid="`+signer.Kid()+`"`) {
 		t.Fatalf("logs lack the identifiers an operator needs:\n%s", all)
+	}
+}
+
+func TestSweepWaitsForStoreMinAge(t *testing.T) {
+	if DefaultMinAge != 2*time.Minute {
+		t.Fatalf("DefaultMinAge = %s, want 2m", DefaultMinAge)
+	}
+	t.Run("waits_until_two_minutes_even_when_written_at_is_old", func(t *testing.T) {
+		clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+		store := newSweepStore()
+		store.now = clock.Now
+		signer := testSigner(t)
+		// written_at claims the object is an hour old; the store recorded now.
+		name, data, err := Encode(Entry{Terminal: settleTerminal(bodyFor("auth_young")), Reason: "first_failure", Attempts: 1}, signer, clock.Now().Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Put(t.Context(), name, data, batch.PutCondition{Generation: 0}); err != nil {
+			t.Fatal(err)
+		}
+		rest := strings.TrimPrefix(name, ObjectPrefix)
+		replay := &recordingReplayer{}
+		sweeper := newTestSweeper(store, replay, clock, nil, "sweeper_a")
+
+		clock.Advance(2*time.Minute - time.Millisecond)
+		report, err := sweeper.Sweep(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report != (Report{Listed: 1, Skipped: 1}) {
+			t.Fatalf("report at 119.999s = %+v, want Listed=1 Skipped=1", report)
+		}
+		if replay.count() != 0 {
+			t.Fatalf("replays at 119.999s = %d, want 0", replay.count())
+		}
+		if got := store.putCountPrefix(leasePrefix); got != 0 {
+			t.Fatalf("lease puts for young object = %d, want 0", got)
+		}
+		if got := store.getCount(leasePrefix + rest); got != 0 {
+			t.Fatalf("lease gets for young object = %d, want 0", got)
+		}
+		if _, ok := store.lease(t, rest); ok {
+			t.Fatal("lease written for young object")
+		}
+		if len(store.names(ObjectPrefix)) != 1 {
+			t.Fatalf("pending = %v, want 1 object", store.names(ObjectPrefix))
+		}
+
+		clock.Advance(time.Millisecond)
+		report, err = sweeper.Sweep(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report != (Report{Listed: 1, Claimed: 1, Settled: 1}) {
+			t.Fatalf("report at 120s = %+v, want Listed=1 Claimed=1 Settled=1", report)
+		}
+		if replay.count() != 1 {
+			t.Fatalf("replays at 120s = %d, want 1", replay.count())
+		}
+		if _, ok := store.data(DonePrefix + rest); !ok {
+			t.Fatal("object not filed under done at 120s")
+		}
+	})
+	t.Run("waits_from_the_stores_time_when_its_clock_is_ahead", func(t *testing.T) {
+		clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+		store := newSweepStore()
+		store.now = func() time.Time { return clock.Now().Add(3 * time.Second) }
+		park(t, store, settleTerminal(bodyFor("auth_ahead")), testSigner(t))
+		replay := &recordingReplayer{}
+		sweeper := newTestSweeper(store, replay, clock, nil, "sweeper_a")
+		for _, step := range []struct {
+			after time.Duration
+			want  Report
+		}{
+			{2*time.Minute + 3*time.Second - time.Millisecond, Report{Listed: 1, Skipped: 1}},
+			{time.Millisecond, Report{Listed: 1, Claimed: 1, Settled: 1}},
+		} {
+			clock.Advance(step.after)
+			if report, err := sweeper.Sweep(t.Context()); err != nil || report != step.want {
+				t.Fatalf("after %s more: %+v, %v; want %+v", step.after, report, err, step.want)
+			}
+		}
+		if replay.count() != 1 {
+			t.Fatalf("%d replays, want 1", replay.count())
+		}
+	})
+	t.Run("replays_at_two_minutes_even_when_written_at_is_in_future", func(t *testing.T) {
+		clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+		store := newSweepStore()
+		store.now = clock.Now
+		signer := testSigner(t)
+		name, data, err := Encode(Entry{Terminal: settleTerminal(bodyFor("auth_skew")), Reason: "first_failure", Attempts: 1}, signer, clock.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Put(t.Context(), name, data, batch.PutCondition{Generation: 0}); err != nil {
+			t.Fatal(err)
+		}
+		rest := strings.TrimPrefix(name, ObjectPrefix)
+		replay := &recordingReplayer{}
+		sweeper := newTestSweeper(store, replay, clock, nil, "sweeper_a")
+
+		clock.Advance(2 * time.Minute)
+		report, err := sweeper.Sweep(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report != (Report{Listed: 1, Claimed: 1, Settled: 1}) || replay.count() != 1 {
+			t.Fatalf("report = %+v replays = %d, want 1 settled", report, replay.count())
+		}
+		if _, ok := store.data(DonePrefix + rest); !ok {
+			t.Fatal("object not filed under done")
+		}
+	})
+}
+
+func TestSweepPagesPastYoungObjects(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	clock := &fakeClock{now: base}
+	store := newSweepStore()
+	store.now = clock.Now
+	signer := testSigner(t)
+
+	// Store the old object under auth_z so it lands on page 2 after two young objects.
+	_, oldRest := park(t, store, settleTerminal(bodyFor("auth_z")), signer)
+	clock.Advance(2 * time.Minute)
+	_, youngARest := park(t, store, settleTerminal(bodyFor("auth_a")), signer)
+	_, youngBRest := park(t, store, settleTerminal(bodyFor("auth_b")), signer)
+
+	replay := &recordingReplayer{}
+	sweeper := newTestSweeper(store, replay, clock, nil, "sweeper_a")
+	sweeper.pageSize = 2
+
+	first, err := sweeper.Sweep(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != (Report{Listed: 2, Skipped: 2}) || replay.count() != 0 {
+		t.Fatalf("first sweep = %+v replays = %d, want Listed=2 Skipped=2", first, replay.count())
+	}
+	if got := store.putCountPrefix(leasePrefix); got != 0 {
+		t.Fatalf("lease puts on young page = %d, want 0", got)
+	}
+
+	second, err := sweeper.Sweep(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != (Report{Listed: 1, Claimed: 1, Settled: 1}) || replay.count() != 1 {
+		t.Fatalf("second sweep = %+v replays = %d, want Listed=1 Claimed=1 Settled=1", second, replay.count())
+	}
+	if _, ok := store.data(DonePrefix + oldRest); !ok {
+		t.Fatal("old object on page 2 was not replayed")
+	}
+	for _, rest := range []string{youngARest, youngBRest} {
+		if _, ok := store.data(ObjectPrefix + rest); !ok {
+			t.Fatalf("young object %s did not stay pending", rest)
+		}
+		if _, ok := store.lease(t, rest); ok {
+			t.Fatalf("young object %s got a lease", rest)
+		}
+	}
+	if got := store.putCountPrefix(leasePrefix); got != 1 {
+		t.Fatalf("total lease puts = %d, want 1", got)
 	}
 }
