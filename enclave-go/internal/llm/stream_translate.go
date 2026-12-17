@@ -105,8 +105,9 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	var decision map[string]any
 	var errorTail string
 	var completionID string
-	var sawVisible, sawTrailer, sawErrorEvent bool
-	var peakUsage openAIStreamUsage // Highest counters so far; strict streams only.
+	var sawVisible, sawTrailer, eventHasData bool
+	var eventName, finishReason string
+	var peak billedUsage // Highest billed counts so far; strict streams only.
 	invalid := func() error {
 		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
 	}
@@ -115,15 +116,29 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		if !strings.HasPrefix(line, "data:") || (!strict && !strings.HasPrefix(line, "data: ")) {
 			if line == "" { // Only a blank line ends the SSE event.
 				errorTail = ""
+				if strict && eventHasData && failedEventName(eventName) {
+					return invalid()
+				}
+				if sawDone {
+					break
+				}
+				eventName, eventHasData = "", false
 			}
-			if name, ok := strings.CutPrefix(line, "event:"); ok && strings.TrimSpace(name) == "error" {
-				sawErrorEvent = true
+			if name, ok := strings.CutPrefix(line, "event:"); ok {
+				eventName = strings.TrimSpace(name)
 			}
 			continue
 		}
 		payload := strings.TrimPrefix(line[len("data:"):], " ")
+		if strict && sawDone {
+			return invalid()
+		}
+		eventHasData = true
 		if payload == "[DONE]" {
 			sawDone = true
+			if strict { // The event's name may still follow its data.
+				continue
+			}
 			break
 		}
 
@@ -173,7 +188,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			return err
 		}
-		if strict && sawErrorEvent {
+		if strict && failedEventName(eventName) {
 			return invalid()
 		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
@@ -229,14 +244,15 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			// After the finish reason nothing may be added to the answer.
 			if sawFinish && len(chunk.Choices) == 1 {
-				if !emptyChoiceUsageTrailer(provider, payload, chunk.Usage, peakUsage) {
+				if !emptyChoiceUsageTrailer(provider, payload, finishReason, chunk.Usage, peak) {
 					return invalid()
 				}
 				sawTrailer = true
 			}
 			if chunk.Usage != nil {
-				peakUsage.PromptTokens = max(peakUsage.PromptTokens, chunk.Usage.PromptTokens)
-				peakUsage.CompletionTokens = max(peakUsage.CompletionTokens, chunk.Usage.CompletionTokens)
+				peak.input = max(peak.input, chunk.Usage.inputTokens())
+				peak.output = max(peak.output, chunk.Usage.outputTokens())
+				peak.cached = max(peak.cached, chunk.Usage.cachedTokens())
 			}
 		}
 		if provider == "tencent" {
@@ -355,6 +371,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 				}
 			}
 			sawFinish = true
+			finishReason = *choice.FinishReason
 			stopReason = mapOpenAIFinishReason(*choice.FinishReason)
 		}
 	}
@@ -362,7 +379,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		return fmt.Errorf("llm/openai-stream: scan: %w", err)
 	}
 	if strict {
-		if sawErrorEvent || !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
+		if (eventHasData && failedEventName(eventName)) || !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
 			(stopReason == "tool_use" && len(toolCalls) == 0) {
 			return invalid()
 		}
@@ -400,41 +417,90 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	return writeAnthropicStop(w, stopReason, usage, citations, searchResults, decision)
 }
 
+type billedUsage struct{ input, output, cached int }
+
+func failedEventName(name string) bool { return name == "error" || name == "response.failed" }
+
 // emptyChoiceUsageTrailer reports whether payload is the final usage chunk that
 // Cloudflare Workers AI and Neurometric send with one empty choice instead of
-// no choice. Any field that is not listed must be null, so nothing is dropped
-// silently, and the counters must agree with each other and with peak.
-func emptyChoiceUsageTrailer(provider, payload string, usage *openAIStreamUsage, peak openAIStreamUsage) bool {
+// no choice. Keys must be unique and any field that is not listed must be null
+// or zero, so nothing is dropped silently. The counters must agree with each
+// other and may not lower what earlier chunks would have billed.
+func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *openAIStreamUsage, peak billedUsage) bool {
 	if provider != "cloudflare-workers-ai" && provider != "neurometric" {
 		return false
 	}
-	var chunk struct {
-		Choices []map[string]json.RawMessage `json:"choices"`
-	}
-	var top, delta map[string]json.RawMessage
-	if json.Unmarshal([]byte(payload), &top) != nil || json.Unmarshal([]byte(payload), &chunk) != nil ||
-		len(chunk.Choices) != 1 || json.Unmarshal(chunk.Choices[0]["delta"], &delta) != nil ||
-		!onlyNullExcept(top, "p", "id", "object", "created", "model", "system_fingerprint", "service_tier", "choices", "usage") ||
-		!onlyNullExcept(chunk.Choices[0], "index", "delta") || !onlyNullExcept(delta) {
+	var top, choice, delta, counts, input, output map[string]json.RawMessage
+	var choices []map[string]json.RawMessage
+	if !uniqueJSONKeys(json.NewDecoder(strings.NewReader(payload))) || json.Unmarshal([]byte(payload), &top) != nil ||
+		json.Unmarshal(top["choices"], &choices) != nil || len(choices) != 1 {
 		return false
 	}
-	if usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens <= 0 ||
-		usage.TotalTokens != usage.PromptTokens+usage.CompletionTokens ||
-		usage.PromptTokens < peak.PromptTokens || usage.CompletionTokens < peak.CompletionTokens ||
-		usage.baseCachedTokens() > usage.PromptTokens {
+	choice = choices[0]
+	if json.Unmarshal(choice["delta"], &delta) != nil || json.Unmarshal(top["usage"], &counts) != nil ||
+		(counts["prompt_tokens_details"] != nil && json.Unmarshal(counts["prompt_tokens_details"], &input) != nil) ||
+		(counts["completion_tokens_details"] != nil && json.Unmarshal(counts["completion_tokens_details"], &output) != nil) {
 		return false
 	}
-	details := usage.CompletionTokensDetails
-	return details == nil || (details.ReasoningTokens >= 0 && details.ReasoningTokens <= usage.CompletionTokens)
+	if !emptyExcept(top, "p", "id", "object", "created", "model", "system_fingerprint", "service_tier", "choices", "usage") ||
+		!emptyExcept(choice, "index", "delta") || !emptyExcept(delta) ||
+		!emptyExcept(counts, "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details", "neurons") ||
+		!emptyExcept(input, "cached_tokens", "created_cache_tokens") || !emptyExcept(output, "reasoning_tokens") {
+		return false
+	}
+	const limit = 1 << 30 // Far above any context window, and safe to add.
+	cached, reasoning := 0, 0
+	if usage.PromptTokensDetails != nil {
+		cached = usage.PromptTokensDetails.CachedTokens
+	}
+	if usage.CompletionTokensDetails != nil {
+		reasoning = usage.CompletionTokensDetails.ReasoningTokens
+	}
+	// Only a filtered answer can finish without any output.
+	return usage.PromptTokens > 0 && usage.PromptTokens <= limit &&
+		usage.CompletionTokens >= 0 && usage.CompletionTokens <= limit &&
+		(usage.CompletionTokens > 0 || finishReason == "content_filter") &&
+		usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens &&
+		cached >= 0 && cached <= usage.PromptTokens && reasoning >= 0 && reasoning <= usage.CompletionTokens &&
+		usage.PromptTokens >= peak.input && usage.CompletionTokens >= peak.output && cached >= peak.cached
 }
 
-func onlyNullExcept(fields map[string]json.RawMessage, allowed ...string) bool {
+func emptyExcept(fields map[string]json.RawMessage, allowed ...string) bool {
 	for name, value := range fields {
-		if string(value) != "null" && !slices.Contains(allowed, name) {
+		if string(value) != "null" && string(value) != "0" && !slices.Contains(allowed, name) {
 			return false
 		}
 	}
 	return true
+}
+
+// uniqueJSONKeys reads one JSON value and reports whether no object in it
+// repeats a key. Go's decoders resolve repeats differently for maps and structs.
+func uniqueJSONKeys(decoder *json.Decoder) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false
+	}
+	open, nested := token.(json.Delim)
+	if !nested {
+		return true
+	}
+	seen := map[string]bool{}
+	for decoder.More() {
+		if open == '{' {
+			token, err := decoder.Token()
+			key, ok := token.(string)
+			if err != nil || !ok || seen[key] {
+				return false
+			}
+			seen[key] = true
+		}
+		if !uniqueJSONKeys(decoder) {
+			return false
+		}
+	}
+	_, err = decoder.Token()
+	return err == nil
 }
 
 // Mistral uses thinking blocks; Databricks uses reasoning/summary blocks.

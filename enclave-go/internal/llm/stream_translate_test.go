@@ -99,6 +99,24 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		}
 		return lines
 	}
+	wantUsage := func(t *testing.T, out string, input, output, cached int) {
+		t.Helper()
+		var got struct {
+			Usage struct {
+				Input  int `json:"input_tokens"`
+				Output int `json:"output_tokens"`
+				Cached int `json:"cache_read_input_tokens"`
+			} `json:"usage"`
+		}
+		_, tail, _ := strings.Cut(out, "event: message_delta\ndata: ")
+		line, _, _ := strings.Cut(tail, "\n")
+		if err := json.Unmarshal([]byte(line), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Usage.Input != input || got.Usage.Output != output || got.Usage.Cached != cached {
+			t.Fatalf("billed %+v, want %d/%d/%d", got.Usage, input, output, cached)
+		}
+	}
 	for name, tc := range map[string]struct {
 		provider string
 		frames   []string
@@ -107,17 +125,14 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"cloudflare tool call":  {"cloudflare-workers-ai", []string{tool, tools, cloudflare}},
 		"neurometric":           {"neurometric", []string{text, stop, neurometric}},
 		"neurometric tool call": {"neurometric", []string{tool, tools, neurometric}},
+		"zero extra counters":   {"neurometric", []string{text, stop, strings.Replace(neurometric, `"audio_tokens":null`, `"audio_tokens":0`, 1)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := run(tc.provider, strictChatStream, data(tc.frames...)...)
 			if err != nil || !strings.Contains(out, "event: message_stop") {
 				t.Fatalf("rejected a complete answer: %v", err)
 			}
-			for _, want := range []string{`"input_tokens":37`, `"output_tokens":19`, `"cache_read_input_tokens":5`} {
-				if !strings.Contains(out, want) {
-					t.Fatalf("missing %s in %s", want, out)
-				}
-			}
+			wantUsage(t, out, 37, 19, 5)
 		})
 	}
 	for name, trailer := range map[string]string{
@@ -138,6 +153,15 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"wrong total":          change(`"total_tokens":56`, `"total_tokens":57`),
 		"negative output":      change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":-1,"total_tokens":36`),
 		"cached exceeds input": change(`"cached_tokens":5`, `"cached_tokens":38`),
+		"negative cached":      change(`"cached_tokens":5`, `"cached_tokens":-1`),
+		"orchestration output": change(`"neurons":3.08`, `"completion_tokens_details":{"orchestration_output_tokens":1000}`),
+		"orchestration input":  change(`"cached_tokens":5`, `"cached_tokens":5,"orchestration_input_tokens":1000`),
+		"usage error":          change(`"neurons":3.08`, `"error":"failed"`),
+		"zero output":          change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`),
+		"overflowing counters": change(`"prompt_tokens":37,"completion_tokens":19,"total_tokens":56`, `"prompt_tokens":9223372036854775807,"completion_tokens":1,"total_tokens":-9223372036854775808`),
+		"repeated delta":       change(`"delta":{}`, `"delta":{"content":"late"},"delta":{}`),
+		"repeated delta tool":  change(`"delta":{}`, `"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}}]},"delta":{}`),
+		"key in other case":    change(`"delta":{}`, `"delta":{"Content":"late"}`),
 	} {
 		t.Run("reject "+name, func(t *testing.T) {
 			out, err := run("cloudflare-workers-ai", strictChatStream, data(text, stop, trailer)...)
@@ -151,8 +175,12 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"lower than an earlier report": data(text, higher, cloudflare),
 		"chunk after the trailer":      data(text, stop, cloudflare, `{"id":"one","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`),
 		"trailer before any finish":    data(text, cloudflare),
+		"lower than an earlier total":  data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":19,"total_tokens":156`, 1), cloudflare),
+		"fewer cached tokens":          data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":1,"total_tokens":38,"prompt_tokens_details":{"cached_tokens":30}`, 1), cloudflare),
 		"named error":                  {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare, "data: [DONE]"},
+		"named response.failed":        {"data: " + text, "data: " + stop, "event: response.failed\ndata: " + cloudflare, "data: [DONE]"},
 		"error name after the data":    {"data: " + text, "data: " + stop, "data: " + cloudflare + "\nevent: error", "data: [DONE]"},
+		"error name on the end marker": {"data: " + text, "data: " + stop, "data: " + cloudflare, "data: [DONE]\nevent: error"},
 	} {
 		t.Run("reject "+name, func(t *testing.T) {
 			if out, err := run("cloudflare-workers-ai", strictChatStream, lines...); err == nil || strings.Contains(out, "event: message_stop") {
@@ -160,6 +188,26 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 			}
 		})
 	}
+	for name, lines := range map[string][]string{
+		"error event without data": {"data: " + text, "data: " + stop, "event: error", "data: " + cloudflare, "data: [DONE]"},
+		"replaced event name":      {"data: " + text, "data: " + stop, "event: error\nevent: message\ndata: " + cloudflare, "data: [DONE]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := run("cloudflare-workers-ai", strictChatStream, lines...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantUsage(t, out, 37, 19, 5)
+		})
+	}
+	t.Run("filtered without output", func(t *testing.T) {
+		out, err := run("cloudflare-workers-ai", strictChatStream, data(strings.Replace(stop, `"stop"`, `"content_filter"`, 1),
+			change(`"completion_tokens":19,"total_tokens":56`, `"completion_tokens":0,"total_tokens":37`))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantUsage(t, out, 37, 0, 5)
+	})
 	// No other strict stream gets the exception.
 	for _, tc := range []struct {
 		provider, model string
