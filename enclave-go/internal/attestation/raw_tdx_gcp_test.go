@@ -35,6 +35,12 @@ func testTDQuote(version uint16, reportData []byte) []byte {
 	return quote
 }
 
+func withV5BodyType(quote []byte, bodyType byte) []byte {
+	out := append([]byte(nil), quote...)
+	out[48] = bodyType
+	return out
+}
+
 func launcherEvidenceJSON(quote []byte) string {
 	b64 := base64.StdEncoding.EncodeToString
 	return `{"label":"V09SS0xPQURfQVRURVNUQVRJT04=","challenge":"AA==","quote":{"tdxCcelQuote":{"ccelBootEventLog":"` +
@@ -88,6 +94,9 @@ func TestRawTDXEvidence(t *testing.T) {
 	}{
 		{"flag on, quote v4", launcherEvidenceJSON(good), 200, true, false},
 		{"flag on, quote v5", launcherEvidenceJSON(testTDQuote(5, bound)), 200, true, false},
+		{"flag on, quote v5 TDX 1.5 body", launcherEvidenceJSON(withV5BodyType(testTDQuote(5, bound), 3)), 200, true, false},
+		{"quote v5 unknown body type", launcherEvidenceJSON(withV5BodyType(testTDQuote(5, bound), 1)), 200, false, false},
+		{"null vTPM quote", `{"quote":{"tpmQuote":null}}`, 200, false, false},
 		{"flag off", "attestation evidence is disabled", 500, false, true},
 		{"launcher without the endpoint", "404 page not found\n", 404, false, true},
 		{"vTPM only", `{"quote":{"tpmQuote":{"quote":"AA=="}}}`, 200, false, true},
@@ -133,6 +142,8 @@ func TestRawTDXEvidence(t *testing.T) {
 			quote := good
 			if strings.HasSuffix(tc.name, "v5") {
 				quote = testTDQuote(5, bound)
+			} else if strings.HasSuffix(tc.name, "TDX 1.5 body") {
+				quote = withV5BodyType(testTDQuote(5, bound), 3)
 			}
 			if got.Format != "intel-tdx-v1" || !bytes.Equal(got.TDQuote, quote) ||
 				string(got.CCELBootEventLog) != "ccel bytes" || string(got.CELLaunchEventLog) != "cel bytes" {

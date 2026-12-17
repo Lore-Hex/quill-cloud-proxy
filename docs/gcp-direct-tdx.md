@@ -42,20 +42,20 @@ Errors are JSON with `error.code`:
 
 ## REPORTDATA
 
-For each TLS 1.3 session, choose a new random 32-byte challenge. Let `leaf`
+For each TLS 1.3 session, choose a new random 32-byte `nonce` (the `nonce` query parameter). Let `leaf`
 be the DER of the peer leaf certificate and `exporter` the 32-byte TLS
 exporter with label `EXPORTER-Channel-Binding` and no context. The gateway
-gives the launcher this 129-byte challenge:
+gives the launcher this 129-byte launcher challenge:
 
     ASCII("trustedrouter/gcp-tdx/session/v1") || 0x00 ||
-    SHA256(leaf) || challenge || exporter
+    SHA256(leaf) || nonce || exporter
 
 The launcher does not place a caller's bytes in REPORTDATA directly. It sets
 all 64 bytes to
 
-    SHA512(ASCII("WORKLOAD_ATTESTATION") || SHA512(challenge bytes above))
+    SHA512(ASCII("WORKLOAD_ATTESTATION") || SHA512(launcher challenge above))
 
-Test vector: leaf = ASCII `test DER`, challenge = 32 bytes of `03`, exporter =
+Test vector: leaf = ASCII `test DER`, nonce = 32 bytes of `03`, exporter =
 32 bytes of `04` gives REPORTDATA
 `df4c6c19c07451ea84771068049055468578b2523b87dacb09a7c9b9962b40d43eecb27c225e13f66717cca2aaa4dd85d7bd8aa4f5445366bf707de5614649e7`.
 
@@ -63,7 +63,7 @@ Test vector: leaf = ASCII `test DER`, challenge = 32 bytes of `03`, exporter =
 
 The `report_data` object repeats the inputs for diagnosis only. Recompute
 REPORTDATA from the certificate and exporter of the same live TLS connection
-that will carry inference and from your own challenge. Do not follow
+that will carry inference and from your own nonce. Do not follow
 redirects, accept a token here, trust a measurement supplied by the endpoint
 being checked, or send a prompt or credential before verification succeeds.
 

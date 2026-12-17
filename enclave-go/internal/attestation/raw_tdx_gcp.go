@@ -181,7 +181,7 @@ func parseLauncherTDXEvidence(launcherJSON, challenge []byte) (RawTDXEvidence, e
 	}
 	tdx := in.Quote.TDX
 	if tdx == nil {
-		if len(in.Quote.TPM) > 0 {
+		if tpm := bytes.TrimSpace(in.Quote.TPM); len(tpm) > 0 && !bytes.Equal(tpm, []byte("null")) {
 			return RawTDXEvidence{}, ErrRawEvidenceUnsupported
 		}
 		return RawTDXEvidence{}, errors.Join(ErrIssuerUnavailable, errors.New("attestation/gcp: evidence without a TD quote"))
