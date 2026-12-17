@@ -30,6 +30,7 @@ script before the fix and fail again if the fix is reverted.
 from __future__ import annotations
 
 import pathlib
+import re
 import base64
 import json
 import os
@@ -458,9 +459,9 @@ class DeployHarness(unittest.TestCase):
         # decides a result here.
         self.run_as = root / "tools" / SCRIPT.name
         self.run_as.parent.mkdir()
-        published = root / "trust-page/trust/accepted-hostdata-azure.txt"
-        published.parent.mkdir(parents=True)
-        published.write_text("0" * 64 + "\n")
+        self.published = root / "trust-page/trust/accepted-hostdata-azure.txt"
+        self.published.parent.mkdir(parents=True)
+        self.published.write_text("0" * 64 + "\n")
 
         # Stub the RESOLVER too, or phase_verify's DNS-propagation wait queries
         # real DNS for the real API_HOST and waits for production to become the
@@ -2140,6 +2141,26 @@ class TestACrashLoopFailsFast(DeployHarness):
         self.assertIn("MEASUREMENT NOT PUBLISHED", result.stderr)
         self.assertNotIn("restart count could not be verified", result.stderr)
 
+    def test_a_published_measurement_verifies(self) -> None:
+        # The published file beside the script decides, and it alone.
+        self.healthy_deploy()
+        self.allow_gcloud()
+        self.allow_curl()
+        verifier = self.bin / "stub-verify-ok"
+        verifier.write_text("#!/usr/bin/env bash\nexit 0\n")
+        verifier.chmod(0o755)
+        refused = self.run_script("--apply", "verify", VERIFY_ATTESTATION_CMD=str(verifier))
+        self.assertNotEqual(refused.returncode, 0)
+        hostdata = refused.stderr.split("MEASUREMENT NOT PUBLISHED: this region attests hostdata\n", 1)[1].split()
+        hostdata = next(word for word in hostdata if re.fullmatch("[0-9a-f]{64}", word))
+
+        self.published.write_text("0" * 64 + "," + hostdata + "\n")
+        result = self.run_script("--apply", "verify", VERIFY_ATTESTATION_CMD=str(verifier))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("VERIFIED.", result.stderr)
+        self.assertNotIn("MEASUREMENT NOT PUBLISHED", result.stderr)
+
     def test_transient_restart_query_failures_are_retried(self) -> None:
         self.healthy_deploy()
         self.state_file("restart-query-failures").write_text("2")
@@ -2410,10 +2431,9 @@ class TestSharedHostnameForFailover(DeployHarness):
             VERIFY_TIMEOUT_SECONDS="60",
         )
 
-        # The hermetic policy hash is intentionally absent from the repository's
-        # production allowlist, so the final publication gate rejects it after
-        # live verification. The origin assertions below are the behavior under
-        # test.
+        # The policy's hash is not in this test's published file, so the final
+        # publication gate rejects it after live verification. The origin
+        # assertions below are the behavior under test.
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("MEASUREMENT NOT PUBLISHED", result.stderr)
         self.assertIn(f"--resolve api-azure.trustedrouter.com:443:{group_ip}",

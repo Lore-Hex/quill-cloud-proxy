@@ -113,7 +113,8 @@ def require_only_plane_changes(plane: str, paths: list[str]) -> None:
 
 def record_only(base: str, repo: Path = Path(".")) -> bool:
     """Whether HEAD changes since base only one plane's record, as plain files."""
-    raw = subprocess.run(["git", "diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none", base, "HEAD"],
+    raw = subprocess.run(["git", "diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none",
+                          base, "HEAD", "--"],
                          cwd=repo, check=True, capture_output=True, timeout=60).stdout
     fields = os.fsdecode(raw).split("\0")[:-1]
     paths = []

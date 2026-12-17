@@ -322,6 +322,7 @@ class RecordOnlyTests(unittest.TestCase):
             ("a file made a submodule", repository, False),
             ("another file in an image's folder", writes(EIF, EIF.replace("manifest.json", "index.html")), False),
             ("a page beside the images", writes(EIF, "trust-page/trust/eif/readme.html"), False),
+            ("a file named like a commit", writes(AZURE_RECORD[0], "HEAD"), False),
             ("a name that only ends like a record's", writes(AZURE_RECORD[0], "x\n" + AZURE_RECORD[0]), False),
             ("a name that only begins like one", writes(AZURE_RECORD[0], AZURE_RECORD[0] + "\n"), False),
         ):
@@ -345,8 +346,9 @@ class RecordOnlyTests(unittest.TestCase):
         self.merge(lambda: self.write(AZURE_RECORD[0], "new\n"))
         self.assertEqual(ask("pull_request"), (0, "record_only=true\n"))
         self.assertEqual(ask("push"), (0, "record_only=false\n"))
-        self.merge(lambda: self.write("tools/x.py", "new\n"))
-        self.assertEqual(ask("pull_request"), (0, "record_only=false\n"))
+        for paths in (["tools/x.py"], ["enclave-go/other.go"], [AZURE_RECORD[0], "enclave-go/other.go"]):
+            self.merge(lambda paths=paths: [self.write(path, "new\n") for path in paths])
+            self.assertEqual((paths, *ask("pull_request")), (paths, 0, "record_only=false\n"))
         # A change to the tools never answers for itself.
         for path in ("tools/gateway_trust_pr.py", "tools/json.py"):
             self.merge(lambda path=path: self.write(path, "print('true')\n"))
@@ -379,7 +381,7 @@ class RecordOnlyTests(unittest.TestCase):
             self.assertEqual(len(checkouts), 1, name)
             self.assertLessEqual(set(checkouts[0]), {"fetch-depth"}, name)
         for job in (scope, *required.values()):
-            self.assertNotEqual(job["steps"][0].get("with", {}).get("fetch-depth", 1), 1)
+            self.assertNotEqual(int(job["steps"][0].get("with", {}).get("fetch-depth", 1)), 1)
             self.assertEqual(job["steps"][1], ask)
             self.assertNotIn("if", ask)
         always = {}
@@ -403,8 +405,6 @@ class RecordOnlyTests(unittest.TestCase):
             "Test custody list publisher", "Rehearse replacement decisions offline",
             "Test the sealed batches load harness", "Verify the offline collector signature policy",
             "Verify the attestation dependency lock"])
-        self.assertIn("python3 -m unittest tools.test_gateway_rollout",
-                      "\n".join(s.get("run", "") for s in required["trust-page-validation"]["steps"]).split("\n"))
         go = next(s for s in required["parent"]["steps"] if s.get("id") == "sidecar-go")
         self.assertEqual(go["if"], "${{ !cancelled() && steps.scope.outcome == 'success' && " + WHOLE + " }}")
         self.assertEqual(always["parent"], ["actions/checkout", ask["name"]])
@@ -427,6 +427,45 @@ class RecordOnlyTests(unittest.TestCase):
             "python3 tools/test_custody_list_step.py StageTests."
             "test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file",
         ])
+        commands = {s.get("name"): s.get("run") for job in required.values() for s in job["steps"]}
+        self.assertEqual(commands["Test Stage D publication and streaming gates (offline)"],
+                         "tools/tests/test-stage-d-gates.sh")
+        self.assertEqual({name: commands[name] for name in ("Sync", "Lint", "Format", "Test")}, {
+            "Sync": "uv sync --frozen", "Lint": "uv run ruff check src tests",
+            "Format": "uv run ruff format --check src tests", "Test": "uv run pytest -v"})
+        self.assertEqual(commands["Typecheck (mypy --strict, py3.11)"],
+                         "uv run mypy --strict --python-version 3.11 src tests")
+        for cloud in ("AWS", "GCP"):
+            self.assertEqual(commands[f"Build, vet, race-test and scan {cloud} attestation sidecar"].splitlines(), [
+                'go build -tags "$CLOUD_TAG" ./...', 'go vet -tags "$CLOUD_TAG" ./...',
+                'go test -count=1 -race -tags "$CLOUD_TAG" ./...',
+                'go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags "$CLOUD_TAG" ./...'])
+
+    def test_ci_runs_every_test_file_of_the_tools(self) -> None:
+        # Each whole: a command that names a part of a file does not count.
+        runs = "\n".join(s.get("run", "") for job in self.ci().values() for s in job["steps"])
+        runs += "\n" + (ROOT / "tools/tests/test-stage-d-gates.sh").read_text()
+        seen: set[Path] = set()
+        for line in runs.replace("\\\n", " ").splitlines():
+            line = re.sub(r" \|\| failed=1$| > \S+ 2>&1 &$", "", line.strip())
+            if match := re.fullmatch(r"python3 (tools/\S+\.py)", line):
+                seen.add(ROOT / match[1])
+            elif match := re.fullmatch(r"python3 -m unittest discover -s (\S+) -p '?([^\s']+)'?", line):
+                seen.update((ROOT / match[1]).glob(match[2]))
+            elif match := re.fullmatch(r"\S+ -m unittest((?: +tools\.\w+)+)", line):
+                seen.update(ROOT / (name.replace(".", "/") + ".py") for name in match[1].split())
+        missing = {str(path.relative_to(ROOT / "tools")) for path in (ROOT / "tools").rglob("test_*.py")} - {
+            str(path.relative_to(ROOT / "tools")) for path in seen if path.is_relative_to(ROOT / "tools")}
+        self.assertEqual(missing, {
+            # Run by another workflow.
+            "test_check_privatemode_manifest.py",
+            # Not run yet: a file only ever leaves this list.
+            "test_aws_release_provenance.py", "test_azure_qualified_image.py", "test_bootstrap_azure_region.py",
+            "test_check_growth_attempt_canary.py", "test_gcp_serving_metadata.py", "test_gcp_tls_cache_policy.py",
+            "test_migrate_acme_cache_gcs_to_azure.py", "test_reconcile_ses_dns.py", "test_sealing_key_proof.py",
+            "test_stage_provider_standby.py", "test_trusted_api_dns.py", "test_verify_attestation_maa.py",
+            "test_wait_trust_page_set.py",
+        })
 
 
 def steps_of(job: dict) -> list[str]:
