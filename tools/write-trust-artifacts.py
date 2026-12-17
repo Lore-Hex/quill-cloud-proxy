@@ -256,7 +256,7 @@ def trust_html(release: dict[str, Any]) -> str:
           <li><span class="check">OK</span><span>Fetch <code>https://api.trustedrouter.com/attestation</code> over normal public TLS.</span></li>
           <li><span class="check">OK</span><span>Verify the JWT issuer is <code>https://confidentialcomputing.googleapis.com</code>.</span></li>
           <li><span class="check">OK</span><span>Verify the audience is <code>quill-cloud</code>.</span></li>
-          <li><span class="check">OK</span><span>Compare the attested image digest with the accepted measured digests on this page. During a rolling release, the old and new measured workloads are both listed.</span></li>
+          <li><span class="check">OK</span><span>Compare the attested image digest with the accepted measured digests on this page.</span></li>
           <li><span class="check">OK</span><span>Check the TLS certificate fingerprint is bound into the attestation nonce.</span></li>
         </ul>
       </div>
@@ -298,6 +298,7 @@ def trust_html(release: dict[str, Any]) -> str:
     </section>
     <section class="panel">
       <h2>Checking this page rather than believing it</h2>
+      <p>During upgrades, both the outgoing and incoming gateway measurements may be approved to maintain uninterrupted service. The signed release record lists all accepted measurements.</p>
       <p>These files are static so that reading them costs the serving enclaves nothing. The attestation endpoints above are the authority, and they are there for when you want to check a plane deliberately &mdash; not on every page view.</p>
       <p>Every published file carries a <code>.bundle</code> signed with cosign keyless. The signature binds the file to the GitHub Actions identity that produced it and records it in the Sigstore transparency log, so the timing and the immutability come from a third party rather than from us. Verify one without trusting this page:</p>
       <pre>cosign verify-blob \\
@@ -331,7 +332,7 @@ def trust_html(release: dict[str, Any]) -> str:
           <div><a href="{JAVASCRIPT_SDK_REPO}">Lore-Hex/trusted-router-js</a><p>JavaScript SDK repository for browser and Node integrations.</p></div>
         </div>
       </div>
-      <div class="panel"><h2>Fail Closed</h2><p>If attestation, billing authorization, or the gateway contract is unavailable, the prompt path should fail rather than silently downgrade to a non-attested route.</p></div>
+      <div class="panel"><h2>Fail Closed</h2><p>If attestation fails, the request is rejected. There is no fallback to an unverified gateway.</p></div>
     </section>
     <section class="grid">
       <div class="panel"><h2>Legal Packet</h2><p>Procurement teams can review the named entity, draft DPA/BAA terms, subprocessors, and machine-readable checkpoint at <a href="{LEGAL_PACKET_URL}">trustedrouter.com/legal</a>.</p></div>

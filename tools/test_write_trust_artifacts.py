@@ -210,7 +210,10 @@ class TrustArtifactTests(unittest.TestCase):
             )
             self.assertIn("Accepted measured digests", page)
             self.assertIn("Accepted image references", page)
-            self.assertIn("During a rolling release", page)
+            for html in (page, (SCRIPT.parent.parent / "trust-page/index.html").read_text()):
+                self.assertIn("both the outgoing and incoming gateway measurements may be approved", html)
+                self.assertIn("The signed release record lists all accepted measurements.", html)
+                self.assertIn("If attestation fails, the request is rejected. There is no fallback to an unverified gateway.", html)
             self.assertIn(
                 '<a href="https://trustedrouter.com/api/reference">API docs</a>',
                 page,
