@@ -46,6 +46,11 @@ func maybeServeBatchRoute(
 			writeBatchError(conn, &batchapi.APIError{Status: 404, Message: "route not found", Type: "invalid_request_error", Code: "not_found"})
 			return true
 		}
+		if sealedCreateMode != "off" {
+			if serveSealedCreate(ctx, conn, sealedCreateMode, bearer, body) {
+				return true
+			}
+		}
 		created, apiErr := batchGateway.Create(ctx, bearer, body)
 		if apiErr != nil {
 			writeBatchError(conn, apiErr)
@@ -189,4 +194,27 @@ func writeBatchError(w io.Writer, apiErr *batchapi.APIError) {
 		return
 	}
 	writeOpenAIError(w, apiErr.Status, apiErr.Message, apiErr.Type, apiErr.Code, apiErr.Param)
+}
+
+func serveSealedCreate(ctx context.Context, conn io.Writer, mode, bearer string, body []byte) bool {
+	if mode != "accept" || !batchapi.HasSealBlock(body) {
+		return false
+	}
+	status, answer, apiErr := batchGateway.CreateSealed(ctx, bearer, body)
+	writeSealedAnswer(conn, status, answer, apiErr)
+	return true
+}
+
+func writeSealedAnswer(conn io.Writer, status int, body []byte, apiErr *batchapi.APIError) {
+	if apiErr != nil {
+		writeBatchError(conn, apiErr)
+		return
+	}
+	writeJSONResponse(conn, status, body)
+}
+
+// sealedFanOutModel reports a model that main.go hands to a route which fans
+// out to several requests of its own.
+func sealedFanOutModel(model string) bool {
+	return isOrchestrationModel(model) || isGenericAdvisorPrimitive(model)
 }

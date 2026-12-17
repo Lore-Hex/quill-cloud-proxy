@@ -11,8 +11,8 @@ import (
 // stand where this package stores a job's objects: a managed job's answers
 // under its artifact prefix, a Pool job's under the Pool artifact prefix, and
 // the stored receipt, the final summary and the deletion marker beside the
-// active records, the finished records and the lost markers. Nothing in this
-// package uses sealedfmt yet; this test keeps the two layouts the same.
+// active records, the finished records and the lost markers. This test keeps
+// the two layouts of names the same.
 func TestSealedFormatNamesStandWhereThisPackageStores(t *testing.T) {
 	if sealedfmt.ManagedArtifactPrefix != artifactPrefix {
 		t.Errorf("sealedfmt stores a managed job's answers under %q, this package its artifacts under %q",

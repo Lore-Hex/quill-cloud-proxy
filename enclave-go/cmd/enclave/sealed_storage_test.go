@@ -11,14 +11,17 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
 
-// Rows are the projection of "Allowed together" in the rollout plan onto
-// the switches that exist. Add a column to the rows, domains and current
-// values as create, delete and media arrive; do not add separate pair rules.
+// Rows are the projection of "Allowed together" in the first launch design
+// (and the rollout plan's storage rows with create off) onto the switches
+// that exist. Add a column to the rows, domains and current values as
+// delete and media arrive; do not add separate pair rules.
 var sealedSwitchRows = [][]string{
-	{"off", "off"},
-	{"dark", "off"},
-	{"dark", "shadow"},
-	{"dark", "held"},
+	{"off", "off", "off"},
+	{"dark", "off", "off"},
+	{"dark", "off", "test"},
+	{"dark", "off", "accept"},
+	{"dark", "shadow", "off"},
+	{"dark", "held", "off"},
 }
 
 func allowedSealedSwitches(values []string) bool {
@@ -31,11 +34,11 @@ func allowedSealedSwitches(values []string) bool {
 }
 
 func TestSealedStorageSwitchCombinations(t *testing.T) {
-	current := []string{sealedCustodyMode, sealedStorageMode}
+	current := []string{sealedCustodyMode, sealedStorageMode, sealedCreateMode}
 	if !allowedSealedSwitches(current) {
 		t.Fatalf("switches %v are not listed in Allowed together", current)
 	}
-	domains := [][]string{{"off", "dark"}, {"off", "shadow", "held"}}
+	domains := [][]string{{"off", "dark"}, {"off", "shadow", "held"}, {"off", "test", "accept"}}
 	total := 1
 	for _, domain := range domains {
 		total *= len(domain)
@@ -75,7 +78,7 @@ func TestSealedStorageSwitchCombinations(t *testing.T) {
 			t.Errorf("custody off with storage %s", storage)
 		}
 	}
-	if allowedSealedSwitches(nil) || allowedSealedSwitches(append(current, "off")) {
+	if allowedSealedSwitches(nil) || allowedSealedSwitches(current[:2]) || allowedSealedSwitches(append(slices.Clone(current), "off")) {
 		t.Fatal("wrong column count accepted")
 	}
 }
@@ -204,6 +207,95 @@ func requireStorageCustodySymbols(t *testing.T, symbols []nmSymbol, custodyOff b
 			t.Errorf("custody off links %s", symbol.name)
 		}
 	}
+}
+
+func sealedCreateOffSymbol(name string) bool {
+	return strings.Contains(name, "main.serveSealedCreate") ||
+		strings.Contains(name, "internal/batch.(*Service).CreateSealed")
+}
+
+func requireSealedCreateSymbols(t *testing.T, symbols []nmSymbol, absent bool) {
+	t.Helper()
+	if !absent {
+		return
+	}
+	for _, symbol := range symbols {
+		if sealedCreateOffSymbol(symbol.name) {
+			t.Errorf("sealed create off links %s", symbol.name)
+		}
+	}
+}
+
+func TestSealedCreateOffSymbolGuard(t *testing.T) {
+	for _, name := range []string{
+		"main.serveSealedCreate",
+		sealedCustodyModulePath + "/internal/batch.(*Service).CreateSealed",
+	} {
+		if !sealedCreateOffSymbol(name) {
+			t.Errorf("symbol not recognized: %s", name)
+		}
+	}
+	if sealedCreateOffSymbol("main.maybeServeBatchRoute") {
+		t.Fatal("create off guard must allow batch route")
+	}
+}
+
+func TestSealedCreateSourceSeam(t *testing.T) {
+	parsed, err := parser.ParseFile(token.NewFileSet(), "sealed_create_config.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Decls) != 1 {
+		t.Fatalf("sealed_create_config.go has %d declarations, want 1", len(parsed.Decls))
+	}
+	decl, ok := parsed.Decls[0].(*ast.GenDecl)
+	if !ok || decl.Tok != token.CONST || len(decl.Specs) != 1 {
+		t.Fatal("sealed_create_config.go must contain exactly one const declaration")
+	}
+	spec, ok := decl.Specs[0].(*ast.ValueSpec)
+	if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "sealedCreateMode" || spec.Type != nil || len(spec.Values) != 1 {
+		t.Fatal("sealed_create_config.go must declare untyped const sealedCreateMode with one value")
+	}
+	lit, ok := spec.Values[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING || lit.Value != `"off"` {
+		t.Fatalf("sealedCreateMode value = %v, want literal \"off\"", spec.Values[0])
+	}
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "sealedCreateMode", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
+		{name: "sealedCreateMode", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
+		{name: "sealedCreateMode", file: "cmd/enclave/sealed_create_config.go", function: "package level"},
+	}, "sealedCreateMode")
+}
+
+// The code that opens sealed requests is reached from the sealed create alone
+// (step 3 design, "Tests for step 3").
+func TestSealedCreateOpeningChainPinned(t *testing.T) {
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "CreateSealed", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
+		{name: "CreateSealed", file: "internal/batch/storage_create_sealed.go", function: "CreateSealed"},
+		{name: "OpenCreate", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "OpenCreate"},
+		{name: "OpenCreate", file: "internal/batch/held_sealed.go", function: "openCreate"},
+		{name: "OpenCreate", file: "internal/batch/held_sealed.go", function: "package level"},
+		{name: "OpenRequests", file: "internal/batch/sealedfmt/suites.go", function: "OpenRequests"},
+		{name: "OpenRequests", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "openCreate", file: "internal/batch/held_sealed.go", function: "openCreate"},
+		{name: "openCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
+		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
+	}, "serveSealedCreate", "CreateSealed", "OpenRequests", "openCreate", "OpenCreate")
+}
+
+// A sealed create refuses a model that fans out only if the service was
+// handed the rule: a service without one refuses none. main hands it once,
+// by name, and nothing else names the option or the rule.
+func TestSealedCreateFanOutRuleHandedOver(t *testing.T) {
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "SealedFanOutModel", file: "cmd/enclave/main.go", function: "main"},
+		{name: "SealedFanOutModel", file: "internal/batch/service.go", function: "New"},
+		{name: "SealedFanOutModel", file: "internal/batch/service.go", function: "package level"},
+		{name: "sealedFanOutModel", file: "cmd/enclave/batch.go", function: "sealedFanOutModel"},
+		{name: "sealedFanOutModel", file: "cmd/enclave/main.go", function: "main"},
+	}, "SealedFanOutModel", "sealedFanOutModel")
 }
 
 func TestSealedStorageOffSymbolGuard(t *testing.T) {

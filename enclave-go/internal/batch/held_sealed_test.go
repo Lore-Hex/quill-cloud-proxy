@@ -33,6 +33,10 @@ type fakeSealedKeyring struct {
 	openedContexts int
 	openedRequests int
 	signatures     int
+
+	// afterOpenCreate, when set, runs when OpenCreate has made its answer,
+	// before any request of the context is opened.
+	afterOpenCreate func()
 }
 
 func newFakeSealedKeyring(t *testing.T, now int64) *fakeSealedKeyring {
@@ -86,6 +90,15 @@ func (k *fakeSealedKeyring) setWindowClosed(closed bool) {
 	k.windowClosed = closed
 }
 
+// forgetSealingKey makes the keyring answer from now on that the epoch has
+// no sealing key with the id it had, as a keyring that no longer has the key
+// answers.
+func (k *fakeSealedKeyring) forgetSealingKey() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.keyID = ""
+}
+
 func (k *fakeSealedKeyring) setEpoch(change func(*HeldEpoch)) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -112,6 +125,9 @@ func (k *fakeSealedKeyring) EpochOfKey(suite, keyID string) (HeldEpoch, bool) {
 }
 
 func (k *fakeSealedKeyring) OpenCreate(epoch format3.EpochID, keyID string, enc, header []byte) (func(aad, ciphertext []byte) ([]byte, error), error) {
+	if hook := k.afterOpenCreate; hook != nil {
+		defer hook()
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.notHeld || epoch != k.epoch.ID {
@@ -163,7 +179,19 @@ type sealedFixture struct {
 	logs    []string
 }
 
+type sealedFixtureConfig struct {
+	fanOut   func(string) bool
+	noHeld   bool
+	noSealed bool
+	notReady bool
+}
+
 func newSealedFixture(t *testing.T) *sealedFixture {
+	t.Helper()
+	return newSealedFixtureConfigured(t, sealedFixtureConfig{})
+}
+
+func newSealedFixtureConfigured(t *testing.T, cfg sealedFixtureConfig) *sealedFixture {
 	t.Helper()
 	clocks := newFakeClocks()
 	f := &sealedFixture{
@@ -174,28 +202,45 @@ func newSealedFixture(t *testing.T) *sealedFixture {
 	}
 	var err error
 	f.service, err = New(Options{
-		Store:     f.store,
-		Protector: noCloudProtector{t},
-		Keys:      allowKeys{"owner": true, "other": true},
-		Executor:  &fakeOrdinaryExecutor{},
-		Now:       f.clocks.clocks().Custody,
-		Logf:      f.logf,
+		Store:             f.store,
+		Protector:         noCloudProtector{t},
+		Keys:              allowKeys{"owner": true, "other": true},
+		Executor:          &fakeOrdinaryExecutor{},
+		Now:               f.clocks.clocks().Custody,
+		Logf:              f.logf,
+		SealedFanOutModel: cfg.fanOut,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = f.service.ConfigureHeldStorage(HeldRuntime{
+	if cfg.noHeld {
+		return f
+	}
+	rt := HeldRuntime{
 		Mode:     StorageModeOff,
 		Keys:     f.keys,
 		Sealed:   f.sealed,
 		Clocks:   f.clocks.clocks(),
 		AskPeers: func() { f.asks.Add(1) },
-	})
+	}
+	if cfg.noSealed {
+		rt.Sealed = nil
+	}
+	if cfg.notReady {
+		rt.Ready = func() bool { return false }
+	}
+	err = f.service.ConfigureHeldStorage(rt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.service.storage.marks.writeAll(t.Context())
 	return f
+}
+
+func (f *sealedFixture) clearLogs() {
+	f.logMu.Lock()
+	defer f.logMu.Unlock()
+	f.logs = nil
 }
 
 func (f *sealedFixture) logf(format string, args ...any) {

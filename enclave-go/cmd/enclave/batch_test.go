@@ -341,3 +341,137 @@ func TestBatchEnclaveExecutorUsesOrdinaryAuthorizeInvokeAndSettlePath(t *testing
 		t.Fatalf("authorize=%d settle=%d", authorizeCalls, settleCalls)
 	}
 }
+
+func TestMaybeServeBatchRouteSealedOffMatchesTodaysUnknownField(t *testing.T) {
+	if sealedCreateMode != "off" {
+		t.Fatalf("sealedCreateMode = %q, want \"off\"", sealedCreateMode)
+	}
+	previous := batchGateway
+	batchGateway = testBatchGateway(t)
+	t.Cleanup(func() { batchGateway = previous })
+
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"seal first", []byte(`{"seal":{},"endpoint":"/v1/chat/completions","model":"test/model","requests":[]}`)},
+		{"seal middle", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","seal":{},"requests":[]}`)},
+		{"seal last", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[{"custom_id":"one","body":{"messages":[{"role":"user","content":"hello"}]}}],"seal":{}}`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got bytes.Buffer
+			if !maybeServeBatchRoute(t.Context(), &got, http.MethodPost, "/api/beta/batches", tc.body, "owner-key") {
+				t.Fatal("route was not handled")
+			}
+			_, apiErr := batchGateway.Create(t.Context(), "owner-key", tc.body)
+			if apiErr == nil {
+				t.Fatal("Create accepted a body with seal")
+			}
+			var want bytes.Buffer
+			writeBatchError(&want, apiErr)
+			if got.String() != want.String() {
+				t.Fatalf("response mismatch:\n got %q\nwant %q", got.String(), want.String())
+			}
+			respBody := batchHTTPBody(t, got.String())
+			for _, fragment := range []string{`unknown field \"seal\"`, `"param":"seal"`, `"code":"bad_request"`} {
+				if !bytes.Contains(respBody, []byte(fragment)) {
+					t.Errorf("response body %s missing %s", respBody, fragment)
+				}
+			}
+		})
+	}
+}
+
+func TestServeSealedCreateModes(t *testing.T) {
+	previous := batchGateway
+	batchGateway = testBatchGateway(t)
+	t.Cleanup(func() { batchGateway = previous })
+
+	sealedBody := []byte(`{"seal":{}}`)
+	plainBody := []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[]}`)
+
+	for _, tc := range []struct {
+		name string
+		mode string
+		body []byte
+	}{
+		{"off with seal", "off", sealedBody},
+		{"test with seal", "test", sealedBody},
+		{"unknown mode with seal", "unknown", sealedBody},
+		{"accept without seal", "accept", plainBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if serveSealedCreate(t.Context(), &buf, tc.mode, "owner-key", tc.body) {
+				t.Fatalf("serveSealedCreate returned true, wrote %q", buf.String())
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("serveSealedCreate wrote %q while returning false", buf.String())
+			}
+		})
+	}
+
+	t.Run("accept with malformed sealed body uses sealed entry point", func(t *testing.T) {
+		var buf bytes.Buffer
+		if !serveSealedCreate(t.Context(), &buf, "accept", "owner-key", sealedBody) {
+			t.Fatal("serveSealedCreate returned false for accept with seal")
+		}
+		if !strings.HasPrefix(buf.String(), "HTTP/1.1 400 Bad Request\r\n") {
+			t.Fatalf("response = %q, want 400", buf.String())
+		}
+		respBody := batchHTTPBody(t, buf.String())
+		if !bytes.Contains(respBody, []byte(`"code":"bad_request"`)) {
+			t.Fatalf("body = %s, want bad_request", respBody)
+		}
+		if bytes.Contains(respBody, []byte("unknown field")) {
+			t.Fatalf("body = %s, answered by unsealed parser instead of sealed entry point", respBody)
+		}
+	})
+}
+
+func TestWriteSealedAnswer(t *testing.T) {
+	t.Run("raw body with status", func(t *testing.T) {
+		var buf bytes.Buffer
+		wantBody := []byte(`{"id":"batch_0123456789abcdef0123456789abcdef","sealed":true}`)
+		writeSealedAnswer(&buf, http.StatusAccepted, wantBody, nil)
+		if !strings.HasPrefix(buf.String(), "HTTP/1.1 202 Accepted\r\n") {
+			t.Fatalf("response = %q, want 202", buf.String())
+		}
+		if !bytes.Equal(batchHTTPBody(t, buf.String()), wantBody) {
+			t.Fatalf("body = %q, want %q", batchHTTPBody(t, buf.String()), wantBody)
+		}
+	})
+
+	t.Run("error with Retry-After", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeSealedAnswer(&buf, 0, nil, &batchapi.APIError{
+			Status:     http.StatusServiceUnavailable,
+			Message:    "sealing_key_unavailable",
+			Type:       "server_error",
+			Code:       "sealing_key_unavailable",
+			RetryAfter: 5,
+		})
+		if !strings.HasPrefix(buf.String(), "HTTP/1.1 503 Service Unavailable\r\n") {
+			t.Fatalf("response = %q, want 503", buf.String())
+		}
+		if !strings.Contains(buf.String(), "Retry-After: 5\r\n") {
+			t.Fatalf("response = %q, missing Retry-After: 5", buf.String())
+		}
+		if !bytes.Contains(batchHTTPBody(t, buf.String()), []byte(`"code":"sealing_key_unavailable"`)) {
+			t.Fatalf("body = %s, want sealing_key_unavailable", batchHTTPBody(t, buf.String()))
+		}
+	})
+}
+
+func TestSealedFanOutModel(t *testing.T) {
+	if !sealedFanOutModel(polyphemusModel) {
+		t.Errorf("sealedFanOutModel(%q) = false, want true", polyphemusModel)
+	}
+	if !sealedFanOutModel(trustedRouterAdvisorModel) {
+		t.Errorf("sealedFanOutModel(%q) = false, want true", trustedRouterAdvisorModel)
+	}
+	if sealedFanOutModel("openai/gpt-4o-mini") {
+		t.Error("sealedFanOutModel(openai/gpt-4o-mini) = true, want false")
+	}
+}

@@ -400,6 +400,7 @@ func main() {
 					Logf: func(format string, args ...any) {
 						fmt.Fprintf(os.Stderr, format+"\n", args...)
 					},
+					SealedFanOutModel: sealedFanOutModel,
 				})
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "batch.service_start_failed err=%q\n", err.Error())
