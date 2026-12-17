@@ -440,6 +440,7 @@ func (h *usageHistory) add(payload string) {
 	h.input = max(h.input, report.prompt)
 	h.output = max(h.output, report.completion)
 	h.cached = max(h.cached, report.cached)
+	h.uncached = max(h.uncached, report.created) // Written to the cache, so not read from it.
 	// Cloudflare first reports the input alone, before it knows the cache hits.
 	// Once a report has both counts, a later one may not discount more input.
 	if report.completion > 0 {
@@ -447,7 +448,7 @@ func (h *usageHistory) add(payload string) {
 	}
 }
 
-type strictUsage struct{ prompt, completion, cached int }
+type strictUsage struct{ prompt, completion, cached, created int }
 
 // parseStrictUsage reads a usage object whose keys are already known to be
 // unique. Every field that is not read here must be null (or a zero token
@@ -487,7 +488,7 @@ func parseStrictUsage(raw json.RawMessage) (strictUsage, bool) {
 	for _, details := range []map[string]json.RawMessage{input, output} {
 		maps.DeleteFunc(details, func(_ string, value json.RawMessage) bool { return string(value) == "0" })
 	}
-	return strictUsage{prompt, completion, cached}, ok && neurons >= 0 &&
+	return strictUsage{prompt, completion, cached, created}, ok && neurons >= 0 &&
 		total == prompt+completion && cached+created <= prompt && reasoning <= completion &&
 		nullExcept(counts, "prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details", "neurons") &&
 		nullExcept(input, "cached_tokens", "created_cache_tokens") && nullExcept(output, "reasoning_tokens")
