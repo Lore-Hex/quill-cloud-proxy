@@ -453,6 +453,7 @@ DRAIN_STEP = "Drain us-central1 from canonical API DNS"
 RESTORE_STEP = "Restore us-central1 canonical drain state"
 STABLE_STEP = "Wait for us-central1 MIG to be stable"
 CANARY_STEP = "Reconcile DNS before us-central1 canary"
+WEST_STEP = "Roll US West GCP MIG"
 SCENARIOS = {
     "secondary-promoted": lambda h: roll_secondary(h),
     "secondary-first-deployment": lambda h: roll_secondary(h, previous=""),
@@ -720,9 +721,37 @@ done < "${mig_dir}/rollout.txt"
             CANARY_STEP: (4, 3),
             RESTORE_STEP: (6, 5),
         }
+        # The last region's step now starts with the read-only check before
+        # the last wave (tools/last-wave-continuity.sh). It gets the entry
+        # check's baseline, which is taken away again before the roll, and a
+        # refusal is a warning: the roll that follows is the fixture's, with
+        # its deadline set first as before. Pin the whole addition, then take
+        # it out before comparing with the original job.
+        last_wave = (
+            "# The check before the last wave: every epoch this region holds is\n"
+            "# proven by two instances outside it, before anything here is\n"
+            "# replaced. It runs inside the forward deadline set above, because\n"
+            "# this job has no minutes left for a step of its own. In the first\n"
+            "# release that carries it, it reports and does not block. The\n"
+            "# change after this one makes a refusal end the step here.\n"
+            'bash tools/last-wave-continuity.sh || echo "::warning::'
+            'The check before the last wave did not pass. It does not block yet."\n'
+            "unset BASELINE\n"
+        )
+        west_seen = 0
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
         for step in after["steps"]:
+            if step.get("name") == WEST_STEP:
+                west_seen += 1
+                self.assertEqual(step["run"].count(last_wave), 1)
+                deadline, _, roll = step["run"].partition(last_wave)
+                self.assertTrue(deadline.endswith("export TR_SECONDARY_DEADLINE\n"))
+                self.assertTrue(roll.startswith("bash tools/roll-secondary-region.sh \\\n"))
+                step["run"] = deadline + roll
+                self.assertEqual(
+                    step["env"].pop("BASELINE"), "${{ needs.continuity-before.outputs.baseline }}"
+                )
             limit = limits.pop(step.get("name"), None)
             if limit is not None:
                 self.assertEqual(step["timeout-minutes"], limit[0], step["name"])
@@ -737,6 +766,7 @@ done < "${mig_dir}/rollout.txt"
                 step["run"] = step["run"].replace(swap[0], swap[1])
         self.assertEqual(replaced, {})
         self.assertEqual(limits, {})
+        self.assertEqual(west_seen, 1)
         # Rollout now also requires the mandatory pre-rollout continuity check
         # (`continuity-before`) to succeed before draining or replacing VMs.
         # Pin both the original fixture values and this deliberate stronger
