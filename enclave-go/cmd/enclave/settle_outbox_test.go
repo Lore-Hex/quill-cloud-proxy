@@ -57,8 +57,8 @@ func (s *outboxTestStore) Delete(context.Context, string, int64) error {
 	return errors.New("outboxTestStore: Delete is not expected here")
 }
 
-func (s *outboxTestStore) List(context.Context, string, int, string) ([]batch.ObjectMeta, string, error) {
-	return nil, "", errors.New("outboxTestStore: List is not expected here")
+func (s *outboxTestStore) ListTimed(context.Context, string, int, string) ([]batch.TimedObject, string, error) {
+	return nil, "", errors.New("outboxTestStore: ListTimed is not expected here")
 }
 
 // objects waits until want objects exist and returns them decoded, in write

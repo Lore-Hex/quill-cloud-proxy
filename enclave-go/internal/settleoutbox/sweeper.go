@@ -48,6 +48,15 @@ const (
 	// DefaultLease is how long a claim holds. It exceeds the replay timeout,
 	// so a replay that is still running never loses its lease to a sibling.
 	DefaultLease = 2 * time.Minute
+	// DefaultMinAge is how long a pending object must have been in the store,
+	// by the store's own timeCreated, before the sweeper leases or replays it.
+	// A gateway may park a terminal while the router still runs the original,
+	// and while its own retry queue still tries it (after the 23 s hold of an
+	// abandoned settle, for up to the 28 s settle budget). A replay then would
+	// race the original for the same rows; two minutes is past the first of
+	// those retries. A gateway that parks at the first failure must run only
+	// where every sweeper waits like this, so the sweepers ship first.
+	DefaultMinAge = 2 * time.Minute
 	// defaultReplayTimeout bounds one replay: a pinned settle retries
 	// inside the client's 28 s budget, a refund has its own 10 s deadline.
 	defaultReplayTimeout = 45 * time.Second
@@ -79,13 +88,13 @@ const (
 // pause for one lease.
 var ErrSenderRefused = errors.New("settleoutbox: router refused the sweeper's internal token")
 
-// Store is the slice of batch.ObjectStore the sweeper uses. *batch.GCSStore
+// Store is the slice of batch.TimedStore the sweeper uses. *batch.GCSStore
 // satisfies it.
 type Store interface {
 	ObjectStore
 	Get(context.Context, string) (batch.StoredObject, error)
 	Delete(context.Context, string, int64) error
-	List(context.Context, string, int, string) ([]batch.ObjectMeta, string, error)
+	ListTimed(context.Context, string, int, string) ([]batch.TimedObject, string, error)
 }
 
 // Replayer posts a frozen terminal. *trustedrouter.Client satisfies it.
@@ -106,8 +115,9 @@ const (
 	// OutcomeRetry: a 5xx or transport failure; the lease was released with
 	// a backoff and the object stays pending.
 	OutcomeRetry Outcome = "retry"
-	// OutcomeSkipped: another sweeper holds the lease, the object is in its
-	// backoff, or it was moved meanwhile.
+	// OutcomeSkipped: the object is younger than DefaultMinAge, another
+	// sweeper holds the lease, the object is in its backoff, or it was moved
+	// meanwhile.
 	OutcomeSkipped Outcome = "skipped"
 )
 
@@ -134,12 +144,14 @@ type Sweeper struct {
 	interval      time.Duration
 	pageSize      int
 	lease         time.Duration
+	minAge        time.Duration
 	replayTimeout time.Duration
 
 	startOnce sync.Once
 	mu        sync.Mutex
-	// pageToken continues the listing across sweeps so objects in backoff
-	// at the front of the prefix do not starve the ones behind them.
+	// pageToken continues the listing across sweeps so young objects or
+	// objects in backoff at the front of the prefix do not starve the ones
+	// behind them.
 	pageToken string
 	// pausedUntil is set when the router refused the sweeper's own token;
 	// no page is listed before it.
@@ -161,6 +173,7 @@ func NewSweeper(store Store, replay Replayer, logf func(string, ...any)) *Sweepe
 		interval:      DefaultSweepInterval,
 		pageSize:      DefaultSweepPageSize,
 		lease:         DefaultLease,
+		minAge:        DefaultMinAge,
 		replayTimeout: defaultReplayTimeout,
 	}
 }
@@ -236,7 +249,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (Report, error) {
 	if now.Before(paused) {
 		return Report{}, nil
 	}
-	objects, nextPageToken, err := s.store.List(ctx, ObjectPrefix, s.pageSize, pageToken)
+	objects, nextPageToken, err := s.store.ListTimed(ctx, ObjectPrefix, s.pageSize, pageToken)
 	if err != nil {
 		// Page tokens are opaque and go stale under churn; the next sweep
 		// starts from the prefix root (the Batch worker does the same).
@@ -293,7 +306,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (Report, error) {
 // that moved an object and then failed to drop its lease, or died between
 // the two, leaves one behind, and the pending listing never visits it.
 func (s *Sweeper) sweepLeases(ctx context.Context) (int, error) {
-	leases, _, err := s.store.List(ctx, leasePrefix, s.pageSize, "")
+	leases, _, err := s.store.ListTimed(ctx, leasePrefix, s.pageSize, "")
 	if err != nil {
 		return 0, err
 	}
@@ -357,10 +370,14 @@ type objectResult struct {
 	errorType     string
 }
 
-// sweepObject claims, replays and files one pending object.
-func (s *Sweeper) sweepObject(ctx context.Context, meta batch.ObjectMeta) (objectResult, error) {
+// sweepObject skips a pending object until it reaches minAge, then claims,
+// replays and files it.
+func (s *Sweeper) sweepObject(ctx context.Context, meta batch.TimedObject) (objectResult, error) {
 	rest := strings.TrimPrefix(meta.Name, ObjectPrefix)
 	if rest == "" || !strings.HasPrefix(meta.Name, ObjectPrefix) || strings.HasSuffix(rest, "/") {
+		return objectResult{outcome: OutcomeSkipped}, nil
+	}
+	if s.minAge > 0 && s.now().Before(meta.Stored.Add(s.minAge)) {
 		return objectResult{outcome: OutcomeSkipped}, nil
 	}
 	held, ok, err := s.claim(ctx, rest)

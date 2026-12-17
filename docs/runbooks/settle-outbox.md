@@ -6,6 +6,17 @@ under `trustedrouter-settle-outbox/v1/pending/` (quill-router
 `enclave-go/internal/settleoutbox`). A sweeper in a sibling enclave replays
 them. Infra: `infra/gcp/settle-outbox/main.tf`.
 
+The sweeper lists one page of 100 objects a minute. It skips an object until
+the store's own creation time (`timeCreated`, not the writing gateway's clock
+or the object's `written_at`) is at least two minutes old
+(`settleoutbox.DefaultMinAge`), without taking a lease or counting a failure,
+so it does not race the original request or the writing gateway's own retry.
+
+**Rolling back:** a gateway that parks a settle at its first failure must not
+run beside a sweeper from before this wait. Roll back the writer first, in
+every gateway, before going to a release older than the one that added
+`DefaultMinAge`.
+
 ## Flags
 
 - `QUILL_SETTLE_OUTBOX_BUCKET=<bucket>`: the store. Enclaves park; nothing
