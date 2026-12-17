@@ -183,6 +183,9 @@ func (m *multiClient) InvokeStreaming(
 		return fmt.Errorf("llm: private dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	if provider == "stealth" {
+		return m.invokeRedDolphin(ctx, req, body, out, option)
+	}
 	if provider == "phala" && (option.Model == phalaEmbeddingID || option.UpstreamModel == phalaEmbeddingModel || trustedrouter.ConfidentialOnly(ctx)) {
 		return errPhalaACI
 	}
@@ -338,6 +341,9 @@ func (m *multiClient) CanDispatchPrepaid(provider string) bool {
 // TestPrepaidChatReadyNamesTheProvidersInvokeStreamingDispatches keeps the
 // named providers of both the same.
 func (m *multiClient) prepaidChatReady(provider string) bool {
+	if provider == "stealth" {
+		return openAICompatiblePrepaidReady(m.direct["onton"], "onton")
+	}
 	if provider == "amazon-bedrock" {
 		// InvokeStreaming sends us.anthropic.* models to the runtime client
 		// and every other model to the direct one. This answer is for the
