@@ -6,11 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +24,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 type routeBatchStore struct {
@@ -383,6 +389,30 @@ func TestMaybeServeBatchRouteSealedOffMatchesTodaysUnknownField(t *testing.T) {
 	}
 }
 
+// Today's create answers a batch whose embeddings pass their total in the
+// clear, byte for byte as it always has. The request at which the total
+// passed the limit, which the sealed create names in its sealed detail, is
+// in no answer of today's.
+func TestBatchRouteEmbeddingsTotalAnswerIsTodays(t *testing.T) {
+	previous := batchGateway
+	batchGateway = testBatchGateway(t)
+	t.Cleanup(func() { batchGateway = previous })
+
+	inputs := func(n int) string { return `["a"` + strings.Repeat(`,"a"`, n-1) + `]` }
+	body := []byte(`{"endpoint":"/v1/embeddings","model":"test/model","requests":[` +
+		`{"custom_id":"first","body":{"input":` + inputs(50000) + `}},` +
+		`{"custom_id":"second","body":{"input":` + inputs(1) + `}}]}`)
+	var got bytes.Buffer
+	if !maybeServeBatchRoute(t.Context(), &got, http.MethodPost, "/api/beta/batches", body, "owner-key") {
+		t.Fatal("route was not handled")
+	}
+	const want = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 166\r\nConnection: close\r\n\r\n" +
+		`{"error":{"code":"batch_too_large","message":"batch embeddings cannot exceed 50000 total inputs","param":"requests","source":"router","type":"invalid_request_error"}}`
+	if got.String() != want {
+		t.Fatalf("answer = %q, want %q", got.String(), want)
+	}
+}
+
 func TestServeSealedCreateModes(t *testing.T) {
 	previous := batchGateway
 	batchGateway = testBatchGateway(t)
@@ -473,5 +503,55 @@ func TestSealedFanOutModel(t *testing.T) {
 	}
 	if sealedFanOutModel("openai/gpt-4o-mini") {
 		t.Error("sealedFanOutModel(openai/gpt-4o-mini) = true, want false")
+	}
+}
+
+// The request path rewrites a model's alias before it chooses a route, so the
+// create refuses every spelling of a model that the path sends to a route
+// which fans out. deidentifyDirectModels reads the model as that path does,
+// so the two must agree on every spelling of every model the package names.
+func TestSealedFanOutModelReadsEveryAliasAsTheRequestPathDoes(t *testing.T) {
+	fset := token.NewFileSet()
+	packages, err := parser.ParseDir(fset, ".", func(info fs.FileInfo) bool {
+		return !strings.HasSuffix(info.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, pkg := range packages {
+		for _, file := range pkg.Files {
+			ast.Inspect(file, func(n ast.Node) bool {
+				if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if value, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(value, "trustedrouter/") && !strings.ContainsAny(value, " \t\n") {
+						names[value] = true
+					}
+				}
+				return true
+			})
+		}
+	}
+	names[polyphemusModel] = true
+	fanOut := 0
+	for name := range names {
+		rest := strings.TrimPrefix(name, "trustedrouter/")
+		for _, spelling := range []string{name, "nyte/" + rest, strings.ToUpper(name[:1]) + name[1:]} {
+			want := !deidentifyDirectModels(&types.OpenAIChatRequest{Model: spelling})
+			if got := sealedFanOutModel(spelling); got != want {
+				t.Errorf("sealedFanOutModel(%q) = %v, the request path reads it as a route that fans out: %v", spelling, got, want)
+			}
+			if want {
+				fanOut++
+			}
+		}
+	}
+	for _, name := range []string{polyphemusModel, trustedRouterAdvisorModel, trustedRouterSubagentModel, trustedRouterSynthModel} {
+		alias := "nyte/" + strings.TrimPrefix(name, "trustedrouter/")
+		if !sealedFanOutModel(alias) {
+			t.Errorf("sealedFanOutModel(%q) = false, want true", alias)
+		}
+	}
+	if fanOut < 3*4 {
+		t.Fatalf("only %d spellings fan out; the names were not found", fanOut)
 	}
 }

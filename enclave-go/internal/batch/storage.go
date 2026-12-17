@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -355,7 +356,9 @@ func (s *Service) requestEpochs() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.running()
-	if now < r.nextAsk {
+	// A clock that could not be read says nothing about when the peers were
+	// last asked: nothing is asked, and no next time is set from it.
+	if now == runningClockFailed || now < r.nextAsk {
 		return
 	}
 	r.nextAsk = now + 30*time.Second
@@ -413,18 +416,28 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 }
 
 // loadSealedJob opens the record a sealed create found under its id. It
-// makes the checks of a read (2, 3 and 4) and never writes a marker. A
-// record that is not a sealed managed job of schema 2 is
-// errSealedConflict. It does not ask servesHeldJob: the create answers
-// for a sealed managed job before reads and workers serve one. Whoever
-// uses the job's epoch afterwards asks for the permission at that act.
+// makes the checks of a read (1 to 4) and never writes a marker. A record
+// that is a job, but not a sealed managed job of schema 2, is
+// errSealedConflict: a job of today's format, or a record of schema 1 or 2
+// that opens as another kind of job. A record that is not an envelope and
+// does not decode as a job of today's format is not a job at all: that is
+// check 1's failure, as for a read. It does not ask servesHeldJob: the
+// create answers for a sealed managed job before reads and workers serve
+// one. Whoever uses the job's epoch afterwards asks for the permission at
+// that act.
 func (s *Service) loadSealedJob(ctx context.Context, stored StoredObject) (job, error) {
 	op, data, err := s.openRecord(ctx, stored, "")
 	if err != nil {
 		return job{}, err
 	}
+	if op == nil {
+		if _, err := decodeJob(data); err != nil {
+			return job{}, s.invalidRecord(stored.Name, nil, 1)
+		}
+		return job{}, errSealedConflict
+	}
 	// A context is sealed only under schema 2, and a sealed one has its seal.
-	if op == nil || !op.job.sealed || op.job.manifest.Kind != format3.KindManaged {
+	if !op.job.sealed || op.job.manifest.Kind != format3.KindManaged {
 		return job{}, errSealedConflict
 	}
 	j, err := decodeJob(data)
@@ -725,6 +738,10 @@ func (s *Service) recordWriteMatches(ctx context.Context, stored StoredObject, d
 
 // RunningClock is the suspend-aware clock used by held storage.
 func RunningClock() time.Duration { return runningClock() }
+
+// runningClockFailed is what runningClock answers when the clock cannot be
+// read: a time no reading reaches.
+const runningClockFailed = time.Duration(math.MaxInt64)
 
 func (r *storageRuntime) searchJobs(ctx context.Context) {
 	if r.ready() {

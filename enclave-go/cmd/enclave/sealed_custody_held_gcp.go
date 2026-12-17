@@ -168,7 +168,12 @@ func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *ma
 		return service.ConfigureHeldStorage(config)
 	}
 	config.Keys = sealedStorageKeys("dark", mgr)
-	config.Sealed = &sealedCustodyHeldKeyring{manager: mgr}
+	// The sealed key interface is the sealed create's alone: storage and
+	// reads use Keys. With the create off it is not handed over, and the
+	// methods only the create calls are not linked into the gateway.
+	if sealedCreateMode != "off" {
+		config.Sealed = &sealedCustodyHeldKeyring{manager: mgr}
+	}
 	config.Clocks = batch.HeldClocks{
 		Running: batch.RunningClock,
 		Custody: func() time.Time {

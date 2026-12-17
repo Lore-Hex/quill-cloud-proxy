@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,6 +22,10 @@ const (
 	sealedCreateGraceSeconds     int64 = 2 * 60
 	sealedManagedDeadlineSeconds int64 = 24 * 60 * 60
 	sealedManagedEndSeconds      int64 = 25 * 60 * 60
+
+	// maxSealedCreateReplyBytes bounds the reply to a create, 202 or 200
+	// (S, "Limits, answers and log lines").
+	maxSealedCreateReplyBytes = 64 << 10
 )
 
 type sealedRefusalLines struct {
@@ -149,7 +154,10 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 		switch {
 		case errors.Is(err, sealedfmt.ErrResultKeyUnusable):
 			return 0, nil, badRequest("the result key cannot be sealed to", "seal.result_key", "result_key_unusable"), "form"
-		case errors.Is(err, sealedfmt.ErrTooLarge):
+		case errors.Is(err, sealedfmt.ErrTooLarge) && len(raw) > sealedfmt.MaxCreateBytes:
+			// The body is over the create's own limit. Any other limit the
+			// strict reader holds a body to, a seal block's among them, is a
+			// body that is not in its form (S step 2).
 			return 0, nil, sealedTooLargeError(), "form"
 		default:
 			return 0, nil, sealedFormError(), "form"
@@ -168,8 +176,14 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	if s.sealedFanOut != nil && s.sealedFanOut(create.Model) {
 		return 0, nil, badRequest("this model does not take sealed batches", "model", "sealed_model_unavailable"), "clear"
 	}
-
 	owner := trustedrouter.LookupHash(bearer)
+	// The input's limit is answered here, from the clear part alone, and
+	// never after a request is opened: an answer that depended on what the
+	// requests hold would say something about them in the clear.
+	if sealedInputBound(owner, create.Model, create.Requests) > maxBatchPlaintextBytes {
+		return 0, nil, sealedTooLargeError(), "clear"
+	}
+
 	header, err := create.Header(owner)
 	if err != nil {
 		return 0, nil, sealedFormError(), "form"
@@ -184,16 +198,26 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	}
 	id := sealedBatch.ID
 
-	if s.storage == nil || s.storage.sealed == nil || !s.storage.ready() {
+	if s.storage == nil {
 		return 0, nil, sealedKeyUnavailableError(), "key"
 	}
+	keysReady := s.storage.sealed != nil && s.storage.ready()
 
 	// F's order under an id is: the deletion marker, the final summary, the
 	// lost marker. The first two are looked for here, in front of this look,
 	// by the changes that write those objects (lines 8 and 7 of the order of
-	// work).
+	// work). The markers come before the keys (S step 4): a batch that was
+	// given up is answered as such while the keyring is not ready yet too.
+	// Any other look, and a look that fails, leaves a keyring that is not
+	// ready with its own answer, the one it gave before markers were looked
+	// for.
 	kept, err := s.looks.look(ctx, id)
-	if err != nil {
+	switch {
+	case err == nil && kept.look.givenUp():
+		return 0, nil, sealedStorageAPIError(markerError(kept.look, "")), "stored"
+	case !keysReady:
+		return 0, nil, sealedKeyUnavailableError(), "key"
+	case err != nil:
 		return 0, nil, internalAPIError("batch storage unavailable"), "storage"
 	}
 	if err := markerError(kept.look, ""); err != nil {
@@ -279,7 +303,20 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 
 	items := make([]Request, 0, len(opened))
 	bad := -1
+	var framed []byte
 	for i, plain := range opened {
+		// Stored, a request stands two levels down, in the input's object
+		// and in its requests array, and the decoder that reads the input
+		// counts those levels with the request's own. A request is read in
+		// that frame first, so that none is taken that the stored input
+		// could not give back.
+		framed = append(append(append(framed[:0], sealedItemFrameOpen...), plain...), sealedItemFrameClose...)
+		stands := json.Valid(framed)
+		clear(framed)
+		if !stands {
+			bad = i
+			break
+		}
 		item, decodeErr := decodeSealedItem(plain)
 		if decodeErr != nil {
 			bad = i
@@ -305,10 +342,18 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 		if !strings.HasPrefix(valErr.Param, "requests") {
 			return 0, nil, valErr, "clear"
 		}
-		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, sealedRejectedIndex(valErr.Param), valErr.Code, valErr.Message)
+		index := sealedRejectedIndex(valErr.Param)
+		if valErr.indexed {
+			index = int64(valErr.index)
+		}
+		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, index, valErr.Code, valErr.Message)
 	}
 	if bad >= 0 {
-		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, int64(bad), "bad_request", "request is not a valid batch item")
+		// Today's create answers a request that does not decode with the
+		// error of its requests as a whole; its code and text are the
+		// detail's.
+		notItem := requestsNotAnArray()
+		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, int64(bad), notItem.Code, notItem.Message)
 	}
 
 	payload, err := json.Marshal(encryptedPayload{APIKeyLookupHash: owner, Requests: req.Requests})
@@ -317,7 +362,12 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	}
 	defer clear(payload)
 	if batchPlaintextTooLarge(len(payload)) {
-		return 0, nil, sealedTooLargeError(), "clear"
+		// The bound checked before anything was opened keeps every input
+		// under the limit, so this is not reached. Should it be, the
+		// answer is about opened requests, and it is sealed as any other.
+		over := sealedTooLargeError()
+		at := sealedInputPassesAt(owner, req.Requests, maxBatchPlaintextBytes)
+		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, at, over.Code, over.Message)
 	}
 
 	created, wrote, apiErr, stage := s.writeSealedCreate(ctx, id, epoch.ID, header, sealedBatch.HeaderHash, createdAt, req, payload)
@@ -333,12 +383,82 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	return s.sealedAcceptedAnswer(status, created.Batch, epoch.ID, sealedBatch.HeaderHash)
 }
 
+// sealedJobMatchesCreate reports whether a stored job, whose manifest
+// carries the create's header hash, is the create's in all the manifest
+// says: its epoch, owner, endpoint, model and count, and the result suite
+// and key every answer of the job is sealed to.
 func sealedJobMatchesCreate(h *heldJob, epoch format3.EpochID, header sealedfmt.Header) bool {
 	return h.epoch == epoch &&
 		h.manifest.Owner == header.Owner &&
 		h.manifest.Endpoint == header.Endpoint &&
 		h.manifest.Model == header.Model &&
-		h.manifest.Count == header.Count
+		h.manifest.Count == header.Count &&
+		h.seal != nil &&
+		h.seal.ResultSuite == header.ResultSuite &&
+		bytes.Equal(h.seal.ResultKey, header.ResultKey)
+}
+
+// sealedItemFrameOpen and sealedItemFrameClose stand around a request as the
+// stored input's levels do.
+const (
+	sealedItemFrameOpen  = `{"requests":[`
+	sealedItemFrameClose = `]}`
+)
+
+// sealedInputBound is the most bytes the stored input of a sealed create
+// (encryptedPayload, as the create writes it) can take, from the create's
+// clear part alone: the owner's key hash, the model and the length of each
+// sealed request.
+//
+// Go's JSON encoder writes each byte it encodes again as at most six bytes:
+// '<', '>' and '&' as \u003c and its like, and in a string a byte that is
+// not UTF-8 as \ufffd, U+2028 and U+2029 as \u2028 and \u2029, and a
+// control character as \u00XX. Compaction only takes bytes away, and a key
+// given twice is stored once. So a stored request is at most six times its
+// opened bytes, plus the model member that normalizedBody adds to a body
+// that has none (`,"model":` and the model as json.Marshal writes it), plus
+// the members a stored Request writes that the opened one may lack, plus the
+// comma between two requests. A request's opened bytes are fewer than its
+// sealed bytes. The input adds its wrapper around the requests.
+func sealedInputBound(owner, model string, sealed [][]byte) int64 {
+	wrapper, wrapperErr := json.Marshal(encryptedPayload{APIKeyLookupHash: owner, Requests: []Request{}})
+	modelJSON, modelErr := json.Marshal(model)
+	members, membersErr := json.Marshal(Request{})
+	if wrapperErr != nil || modelErr != nil || membersErr != nil {
+		return math.MaxInt64
+	}
+	perRequest := int64(len(`,"model":`) + len(modelJSON) + len(members) + len(","))
+	bound := int64(len(wrapper))
+	for _, ciphertext := range sealed {
+		bound += 6*int64(len(ciphertext)) + perRequest
+	}
+	return bound
+}
+
+// sealedInputPassesAt is the index of the request at which the stored input
+// of requests, written in their order, passes limit bytes, or 0 if it does
+// not.
+func sealedInputPassesAt(owner string, requests []Request, limit int) int64 {
+	wrapper, err := json.Marshal(encryptedPayload{APIKeyLookupHash: owner, Requests: []Request{}})
+	if err != nil {
+		return 0
+	}
+	size := len(wrapper)
+	for i, request := range requests {
+		item, err := json.Marshal(request)
+		if err != nil {
+			return int64(i)
+		}
+		size += len(item)
+		if i > 0 {
+			size += len(",")
+		}
+		clear(item)
+		if size > limit {
+			return int64(i)
+		}
+	}
+	return 0
 }
 
 func decodeSealedItem(plain []byte) (Request, error) {
@@ -422,8 +542,24 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 	if err != nil {
 		return 0, nil, sealedKeyUnavailableError(), "receipt"
 	}
-	batch.Results = nil
-	body, err := json.Marshal(batch)
+	// The batch object is built from what stays visible of a sealed job
+	// (S, step 11 and "What stays visible for a sealed job"): the id, the
+	// header's endpoint and model, and the record's status, counts, times
+	// and totals. Nothing else of a stored record is copied into it: its
+	// results and its error are always null.
+	visible := Batch{
+		ID:               batch.ID,
+		Object:           ObjectType,
+		Endpoint:         batch.Endpoint,
+		Model:            batch.Model,
+		CompletionWindow: CompletionWindow,
+		Status:           batch.Status,
+		CreatedAt:        batch.CreatedAt,
+		FinalizedAt:      batch.FinalizedAt,
+		RequestCounts:    batch.RequestCounts,
+		Usage:            batch.Usage,
+	}
+	body, err := json.Marshal(visible)
 	if err != nil || len(body) < 2 || body[len(body)-1] != '}' {
 		return 0, nil, sealedKeyUnavailableError(), "receipt"
 	}
@@ -432,6 +568,9 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 	out = append(out, `,"sealed":true,"seal":`...)
 	out = append(out, sealBytes...)
 	out = append(out, '}')
+	if len(out) > maxSealedCreateReplyBytes {
+		return 0, nil, storageAPIError(errStorageInvalid), "stored"
+	}
 	return status, out, nil, ""
 }
 
@@ -511,8 +650,11 @@ func (s *Service) writeSealedCreate(
 			}
 			return job{}, false, apiErr, stage
 		}
+		// S step 9: a manifest is adopted only if it carries this header's
+		// hash; one that does not is step 2's failed check. (A job, with its
+		// record, under another header is step 4's conflict.)
 		if h.seal.HeaderHash != headerHash {
-			return job{}, false, sealedIDConflictError(), "stored"
+			return job{}, false, storageAPIError(&heldCheckError{check: 2}), "stored"
 		}
 		if !sealedJobMatchesCreate(h, epoch, header) {
 			return job{}, false, storageAPIError(errStorageInvalid), "stored"

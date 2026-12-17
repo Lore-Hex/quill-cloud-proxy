@@ -1677,6 +1677,34 @@ func TestLoadSealedJob(t *testing.T) {
 		})
 	}
 
+	// A record that is not an envelope and does not decode as a job of
+	// today's format is not a job at all: check 1 fails, as for a read, with
+	// its line, and nothing is written.
+	for _, data := range []string{"{", "{}", `{"id":"batch_0"}`} {
+		t.Run("check 1 failure/"+data, func(t *testing.T) {
+			f := newSchema2StorageFixture(t, false, true)
+			var lines []string
+			f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+			f.store.mu.Lock()
+			before := len(f.store.puts)
+			f.store.mu.Unlock()
+			_, err := f.service.loadSealedJob(t.Context(), StoredObject{Name: f.name, Data: []byte(data)})
+			if !errors.Is(err, errStorageInvalid) || errors.Is(err, errSealedConflict) {
+				t.Fatalf("loadSealedJob = %v, want check 1 failure", err)
+			}
+			wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=unavailable check=1", f.id)
+			if len(lines) != 1 || lines[0] != wantLine {
+				t.Errorf("log lines = %q, want %q", lines, wantLine)
+			}
+			f.store.mu.Lock()
+			after := len(f.store.puts)
+			f.store.mu.Unlock()
+			if after != before {
+				t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+			}
+		})
+	}
+
 	// Check 4 failure answers a check error, writes batch.custody_invalid, and
 	// writes no store object.
 	t.Run("check 4 failure", func(t *testing.T) {
@@ -1826,5 +1854,40 @@ func TestRequestEpochsRateLimit(t *testing.T) {
 	s.requestEpochs()
 	if asks != 4 {
 		t.Fatalf("requestEpochs after shared 30s window asked %d times, want 4", asks)
+	}
+}
+
+// A running clock that cannot be read answers its failure value. Nothing is
+// asked on it, and no next time is set from it: the first reading that works
+// asks at once.
+func TestRequestEpochsOnAFailedClock(t *testing.T) {
+	var reading time.Duration
+	asks := 0
+	s := &Service{store: newFakeTimedStore()}
+	clocks := newFakeClocks().clocks()
+	clocks.Running = func() time.Duration { return reading }
+	if err := s.ConfigureHeldStorage(HeldRuntime{
+		Keys:     newFakeKeyring(heldTestEpoch),
+		Clocks:   clocks,
+		AskPeers: func() { asks++ },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reading = runningClockFailed
+	for range 3 {
+		s.requestEpochs()
+		s.requestMissingEpoch(heldOtherEpoch)
+	}
+	if asks != 0 {
+		t.Fatalf("asked %d times on a failed clock, want 0", asks)
+	}
+	reading = time.Hour
+	s.requestEpochs()
+	if asks != 1 {
+		t.Fatalf("asked %d times on the first reading that works, want 1", asks)
+	}
+	s.requestEpochs()
+	if asks != 1 {
+		t.Fatalf("asked %d times inside 30s of the last ask, want 1", asks)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 var batchGateway *batchapi.Service
@@ -214,7 +215,10 @@ func writeSealedAnswer(conn io.Writer, status int, body []byte, apiErr *batchapi
 }
 
 // sealedFanOutModel reports a model that main.go hands to a route which fans
-// out to several requests of its own.
+// out to several requests of its own. It reads the model as the request path
+// does, after the alias rewrite, so that every spelling main.go sends there
+// is refused.
 func sealedFanOutModel(model string) bool {
+	model = types.CanonicalRouterModelID(strings.TrimSpace(model))
 	return isOrchestrationModel(model) || isGenericAdvisorPrimitive(model)
 }
