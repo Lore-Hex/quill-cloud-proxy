@@ -22,6 +22,8 @@ func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
 	const stop = `{"id":"one","choices":[{"delta":{},"finish_reason":"stop"}]}`
 	const tools = `{"id":"one","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`
 	const usage = `{"id":"one","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}`
+	// Cloudflare Workers AI's usage trailer, as captured on December 17.
+	const emptyTrailer = `{"id":"one","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`
 	for _, tc := range []struct {
 		name   string
 		frames []string
@@ -37,6 +39,17 @@ func TestDeepSeekFlashCompletionIntegrity(t *testing.T) {
 		{"changed completion", []string{text, strings.Replace(text, `"one"`, `"two"`, 1), stop, "[DONE]"}, false},
 		{"wrong choice", []string{strings.Replace(text, `"index":0`, `"index":1`, 1), stop, "[DONE]"}, false},
 		{"late content", []string{text, stop, text, "[DONE]"}, false},
+		{"usage trailer with an empty choice", []string{thought, text, stop, emptyTrailer, "[DONE]"}, true},
+		{"usage trailer with a null-filled choice", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"content":null,"function_call":null,"role":null,"tool_calls":null}`, 1), "[DONE]"}, true}, // Neurometric
+		{"tool call and empty trailer", []string{tool, rest, tools, emptyTrailer, "[DONE]"}, true},
+		{"empty trailer without usage", []string{text, stop, `{"id":"one","choices":[{"index":0,"delta":{},"finish_reason":null}]}`, "[DONE]"}, false},
+		{"trailer with content", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"content":"more"}`, 1), "[DONE]"}, false},
+		{"trailer with reasoning_content", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"reasoning_content":"more"}`, 1), "[DONE]"}, false},
+		{"trailer with reasoning", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"reasoning":"more"}`, 1), "[DONE]"}, false},
+		{"trailer with a tool call", []string{text, stop, strings.Replace(emptyTrailer, `"delta":{}`, `"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}}]}`, 1), "[DONE]"}, false},
+		{"trailer with a second finish", []string{text, stop, strings.Replace(emptyTrailer, `"finish_reason":null`, `"finish_reason":"stop"`, 1), "[DONE]"}, false},
+		{"trailer for another choice", []string{text, stop, strings.Replace(emptyTrailer, `"index":0`, `"index":1`, 1), "[DONE]"}, false},
+		{"trailer before any finish", []string{text, emptyTrailer, "[DONE]"}, false},
 		{"malformed", []string{text, `{"choices":`, stop, "[DONE]"}, false},
 		{"missing stop", []string{text, usage, "[DONE]"}, false},
 		{"truncated", []string{text, stop}, false},

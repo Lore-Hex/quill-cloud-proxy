@@ -213,8 +213,20 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			// This gateway accepts a single choice; usage-only trailers are
 			// valid, but a second choice must never join the first answer.
 			if chunk.Error != nil || len(chunk.Choices) > 1 || (len(chunk.Choices) == 1 &&
-				((len(chunk.Choices[0].Index) != 0 && string(chunk.Choices[0].Index) != "0") || chunk.Choices[0].Delta.Error != nil || sawFinish)) {
+				((len(chunk.Choices[0].Index) != 0 && string(chunk.Choices[0].Index) != "0") || chunk.Choices[0].Delta.Error != nil)) {
 				return invalid()
+			}
+			// After the finish reason nothing may be added to the answer.
+			// Cloudflare Workers AI sends its usage trailer with an empty
+			// choice instead of no choice, so accept exactly that shape.
+			if sawFinish && len(chunk.Choices) == 1 {
+				trailer := chunk.Choices[0]
+				text, thinking, err := openAIStreamContent(trailer.Delta.Content)
+				if err != nil || chunk.Usage == nil || trailer.FinishReason != nil ||
+					text != "" || thinking != "" || trailer.Delta.ReasoningContent != "" ||
+					trailer.Delta.Reasoning != "" || len(trailer.Delta.ToolCalls) != 0 {
+					return invalid()
+				}
 			}
 		}
 		if provider == "tencent" {
