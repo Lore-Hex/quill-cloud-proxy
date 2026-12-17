@@ -18,10 +18,12 @@ Two phases run at the edges of a rollout, and one before its last wave:
   in one fresh signed round that every instance of the last wave's regions
   gives a complete signed answer, and that every unexpired initial epoch, and
   every epoch one of those instances holds, is proven by at least two settled
-  instances outside those regions that are not draining. The instances of the
-  last wave may be draining already: the reporting gate tells them to as the
-  wave's step starts. Regions outside the last wave need not be settled as a
-  whole; an instance there that is not settled counts as no holder.
+  instances outside those regions that are not draining. An instance of the
+  last wave that carries a drain value already is asked all the same. Regions
+  outside the last wave need not be settled as a whole; an instance there
+  that is not settled counts as no holder. A round in which two verified
+  documents describe one epoch differently ends the phase, as an expiry that
+  changes from one round to the next does.
 - ``after`` (after successful rollout, before trust narrowing): reads that
   exact baseline envelope from bounded stdin and proves in one fresh signed
   round that every current instance is settled on the incoming image digest,
@@ -73,8 +75,9 @@ CHECKSUM_DOMAIN = b"tr.release-continuity/2/binding\x00"
 LAST_WAVE_REGIONS = frozenset(gate.ACTIONS[release.ROLLOUT_STEPS[-1]])
 
 ENTRY_SECONDS = 25 * 60
-# Spent from the last wave's forward deadline, and only while something is
-# waited for: a round that finds everything in place takes seconds.
+# Spent from what the step before the last wave is counted at and did not
+# use (tools/last-wave-continuity.sh), and only while something is waited
+# for: a round that finds everything in place takes seconds.
 LAST_WAVE_SECONDS = 5 * 60
 EXIT_SECONDS = 4 * 60
 POLL_SECONDS = 5

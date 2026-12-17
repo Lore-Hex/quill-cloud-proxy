@@ -2637,6 +2637,83 @@ class ProofTests(unittest.TestCase):
         self.assertIsNone(results[m.key])
         fetch.assert_not_called()
 
+    def test_custody_collection_ends_when_verified_documents_disagree_about_an_epoch(self):
+        f = self.fixture
+        parsed_list = gate.check.parse_custody_list(f.list_bytes)
+        listing = release.VerifiedList(f.list_bytes, f.now, parsed_list)
+        claims = f.verified.claims
+        m1 = gate.Member(
+            release.Instance("quill-enclave-mig-proof-1", "192.0.2.1", claims.instance_id, claims.zone),
+            "us-central1",
+            "old",
+        )
+        m2 = gate.Member(
+            release.Instance("quill-enclave-mig-proof-2", "192.0.2.2", "9999", claims.zone),
+            "us-central1",
+            "old",
+        )
+        obj = json.loads(f.answer)
+        obj["card"]["token"] = f.token()
+        raw = f.encoded(obj)
+        doc_obj = json.loads(f.document)
+        doc_obj["custody_list"] = {"issued_at": parsed_list.issued_at, "sha256": parsed_list.sha256_hex}
+        own = f.envelope_for(f.encoded(doc_obj))
+
+        def others(change=None):
+            changed = json.loads(json.dumps(doc_obj))
+            if change is not None:
+                change(changed)
+            return f.envelope_for(f.encoded(changed), instance_id="9999")
+
+        def later(group):
+            def change(document):
+                document[group][0]["open_not_after"] += 1
+            return change
+
+        def another_key(document):
+            document["pending"][0]["possession_key"] = dict(doc_obj["open_only"][0]["possession_key"])
+
+        def run_collect(other, **options):
+            reader = gate.ProofReader()
+            reader.keys = f.keys
+            documents = {m1.vm.ip: own, m2.vm.ip: other}
+            with patch.object(release, "list_attempt", return_value=listing), \
+                    patch.object(gate.check, "fetch_sealing_key",
+                                 side_effect=lambda ip, host: gate.check.FetchResponse(200, documents[ip])), \
+                    patch.object(gate.check, "fetch_possession",
+                                 side_effect=lambda ip, host, nonce: gate.check.FetchResponse(200, raw)) as asked, \
+                    patch.object(gate.time, "time", return_value=f.now):
+                try:
+                    return reader.collect({m1.key: m1, m2.key: m2}, f.nonce, 3, **options)[0], asked
+                except gate.EpochConflict:
+                    return gate.EpochConflict, asked
+
+        # Two documents that agree: the member whose answer it is has one.
+        answers, _ = run_collect(others(), custody=True)
+        self.assertEqual(answers[m1.key]["verification"], "ok")
+
+        changes = {
+            "open window of an epoch": later("epochs"),
+            "open window of a pending epoch": later("pending"),
+            "open window of an epoch that only opens": later("open_only"),
+            "possession key": another_key,
+        }
+        for label, change in changes.items():
+            with self.subTest(differs=label):
+                other = others(change)
+                # The other document alone is a document like any other.
+                gate.check.check_envelope(other, custody_list=f.list_bytes,
+                                          custody_list_integrated_time=f.now, keys=f.keys, clock=lambda: f.now)
+                outcome, asked = run_collect(other, custody=True)
+                self.assertIs(outcome, gate.EpochConflict)
+                # It is found before any instance is asked for an answer.
+                asked.assert_not_called()
+                # Without the custody fields nothing is raised: the verifier
+                # refuses each answer, as it did.
+                answers, asked = run_collect(other)
+                self.assertEqual(answers, {m1.key: None, m2.key: None})
+                self.assertEqual(asked.call_count, 2)
+
     def test_collect_custody_fields_and_default_omission(self):
         default_answer, _ = self.collect()
         self.assertEqual(default_answer["verification"], "ok")

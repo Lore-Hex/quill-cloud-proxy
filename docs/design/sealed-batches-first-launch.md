@@ -216,6 +216,13 @@ storage. What S and D leave open for it is settled here.
   that does not have every operation of a sealed managed job (lines 6 and
   7 of the order of work) passes that job over in the same way, and "How
   far back" keeps such an image from running once a sealed job can exist.
+- **A finished record of another schema is not replaced.** The finished
+  name is the one name a job writes without having read what is there.
+  When that name holds a record of a schema other than the job's own, the
+  write ends as a pass-over: the record is not replaced, not repaired and
+  not opened, and the job's active record stays. No image puts two
+  schemas under one batch id. The rule is for a store that a fault left
+  so.
 - **An active job of schema 2 whose epoch is lost is given up as step 2
   says**, whatever its record says of `sealed`: giving up opens nothing
   and cannot tell.
@@ -343,11 +350,22 @@ replacing it: it runs its group's template, no action is pending on it,
 and neither the inventory nor its own answer says it is draining. The
 regions outside need not be settled beyond that, but the inventory has
 to be read whole: a gateway machine that belongs to no group, or a group
-with two versions, makes the check ask again. The instances of the last
-region may be draining already, because the reporting gate marks them as
-their step starts. The check is the first thing that step does. It waits
-at most five minutes, out of the step's forward deadline, and each time
-it asks every instance again.
+with two versions, makes the check ask again. An instance of the last
+region that carries a drain value already is asked all the same.
+
+The check is the last thing done by the step that rolls the regions
+before the last one: they are promoted, and nothing of the last region
+is touched yet. It is not in the last region's own step. That step
+changes the backup domain's DNS with credentials for the other cloud
+that live for an hour and are renewed just before it, and a check at its
+head would bring the step's last change that much nearer to their end.
+The rollout job has no minutes for a step of its own either. So the
+check takes its time from what the step before is counted at and did
+not use: its forward deadline, the minutes after it, and what its
+regions held from the job's hold budget. It ends where that ends, and
+after ten minutes at most. A wave that used all of it leaves the check
+none, and the check has then not passed. Of this time it waits at most
+five minutes for holders, and each time it asks every instance again.
 
 In the first release that carries it the check reports and does not
 block, so that its first judgement of a rollout in flight costs no
@@ -361,8 +379,9 @@ outside it have proven the epoch, and its recovery replaces nothing
 outside it. A check before every wave would let entry ask for less (two
 holders anywhere, as today). It is not built, for a reason of the
 workflow: the rollout job runs within minutes of the six hours a hosted
-job may take, and only the last wave has time to spare. The reporting
-gate goes on observing every wave, as today.
+job may take, and a check before every wave would need minutes that it
+does not have. The reporting gate goes on observing every wave, as
+today.
 
 **Recoveries and rollbacks need no check of their own.** A recovery or
 rollback inside a release removes instances only of the wave in flight.

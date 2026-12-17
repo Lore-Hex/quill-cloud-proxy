@@ -389,6 +389,15 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 			}
 			f.writeRecord(t, b)
 		}},
+		{"check 4 end_bound differs", 4, func(t *testing.T, f *storageFixture) {
+			bad := f.managed
+			bad.EndBound++
+			b, err := json.Marshal(bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.writeRecord(t, b)
+		}},
 	}
 	for _, tc := range checkCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -542,6 +551,20 @@ func TestStorageFinishedLossDiffersBySchema(t *testing.T) {
 			wantCode:   "sealing_key_lost",
 			wantMarker: true,
 		},
+		{
+			name:       "schema 2 finished pool is never given up",
+			newFixture: func(t *testing.T) *storageFixture { return newSchema2StorageFixture(t, true, false) },
+			wantStatus: 503,
+			wantCode:   "sealing_key_unavailable",
+			wantMarker: false,
+		},
+		{
+			name:       "schema 1 finished pool writes closed marker",
+			newFixture: func(t *testing.T) *storageFixture { return newStorageFixture(t, true) },
+			wantStatus: 410,
+			wantCode:   "sealing_key_lost",
+			wantMarker: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -582,4 +605,249 @@ func TestStorageFinishedLossDiffersBySchema(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A worker's gate comes before its look for a marker: a schema 2 job that a
+// worker meets first costs no read of the marker's name. A schema 1 job in the
+// same place is looked up, which is what makes the first statement mean
+// something.
+func TestWorkerPassesSchema2OverBeforeItLooksForAMarker(t *testing.T) {
+	for _, pool := range []bool{false, true} {
+		for _, schema2 := range []bool{true, false} {
+			t.Run(fmt.Sprintf("pool=%v/schema2=%v", pool, schema2), func(t *testing.T) {
+				f := newStorageFixture(t, pool)
+				if schema2 {
+					f = newSchema2StorageFixture(t, pool, !pool)
+				}
+				stored, err := f.store.Get(t.Context(), f.name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.store.mu.Lock()
+				from := len(f.store.gets)
+				f.store.mu.Unlock()
+				if pool {
+					_, err = f.service.loadAuctionJob(t.Context(), stored, "")
+				} else {
+					_, err = f.service.loadJob(t.Context(), stored, "")
+				}
+				if schema2 != errors.Is(err, errFormatNewer) || (!schema2 && err != nil) {
+					t.Fatalf("worker load = %v", err)
+				}
+				f.store.mu.Lock()
+				gets := append([]string(nil), f.store.gets[from:]...)
+				f.store.mu.Unlock()
+				looked := false
+				for _, name := range gets {
+					looked = looked || name == lostMarkerName(f.id)
+				}
+				if looked == schema2 {
+					t.Fatalf("reads = %q: looked for a marker = %v, want %v", gets, looked, !schema2)
+				}
+			})
+		}
+	}
+}
+
+// Check 4 compares the record's sealed and end_bound with the context's on
+// every read, and for schema 1 the context's are false and none: a schema 1
+// record that carries either is not this job's record.
+func TestSchema1RecordWithSchema2FieldsFailsCheck4(t *testing.T) {
+	changes := map[string]func(*job){
+		"end_bound": func(j *job) { j.EndBound = j.ExpiresAt + 3600 },
+		"sealed":    func(j *job) { j.Sealed = true },
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			f := newStorageFixture(t, false)
+			var lines []string
+			f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+			bad := f.managed
+			change(&bad)
+			b, err := json.Marshal(bad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(b, f.record) {
+				t.Fatal("the record did not change")
+			}
+			f.writeRecord(t, b)
+			_, apiErr := f.service.PrepareGet(t.Context(), "owner", f.id)
+			if apiErr == nil || apiErr.Status != 500 || apiErr.Code != "batch_state_invalid" {
+				t.Fatalf("got %+v, want 500 batch_state_invalid", apiErr)
+			}
+			wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", f.id, heldTestEpoch.String())
+			if len(lines) != 1 || lines[0] != wantLine {
+				t.Errorf("invalid lines = %q, want %q", lines, wantLine)
+			}
+			stored, err := f.store.Get(t.Context(), f.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.service.loadJob(t.Context(), stored, ""); err == nil {
+				t.Fatal("a worker loaded the record")
+			}
+		})
+	}
+}
+
+// A job that finishes writes its finished name without having read and bound
+// what is there. A record of another schema under that name is passed over:
+// it is neither replaced nor repaired, nothing of it is opened, and the job's
+// active record stays.
+func TestFinishingPassesOverARecordOfAnotherSchema(t *testing.T) {
+	incumbents := []string{"schema 2", "schema 2 that fails its check", "unknown schema"}
+	for _, pool := range []bool{false, true} {
+		for _, incumbent := range incumbents {
+			t.Run(fmt.Sprintf("pool=%v/%s", pool, incumbent), func(t *testing.T) {
+				f := newStorageFixture(t, pool)
+				// The worker's load keeps the schema 1 manifest in memory.
+				op, err := f.load(t)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := storageContext(t.Context(), op)
+				finished := terminalJobName(f.id)
+				var data []byte
+				if pool {
+					f.pool.Status = StatusCompleted
+					f.pool.State = auctionStateRegistered
+					f.pool.WorkspaceID = "fixture"
+					data, _ = json.Marshal(f.pool)
+					finished = auctionTerminalJobName(f.id)
+				} else {
+					f.managed.Status = StatusCompleted
+					data, _ = json.Marshal(f.managed)
+				}
+				f.writeRecord(t, data)
+				active, err := f.store.Get(ctx, f.name)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// A job of schema 2 with the same id: its manifest takes the
+				// stored one's place, and its record is under the finished name.
+				m := sealedfmt.Manifest{
+					BatchID: f.id, Kind: op.job.manifest.Kind, Sealed: !pool, Owner: op.job.manifest.Owner,
+					Endpoint: op.job.manifest.Endpoint, Model: op.job.manifest.Model, Count: op.job.manifest.Count,
+					CreatedAt: op.job.manifest.CreatedAt, DeadlineBound: op.job.manifest.DeadlineBound,
+					Epoch: heldTestEpoch, EndBound: op.job.manifest.DeadlineBound + 3600, Pool: op.job.manifest.Pool,
+				}
+				record := data
+				if !pool {
+					var headerHash [sealedfmt.HashSize]byte
+					headerHash[0] = 0x44
+					m.Seal = &sealedfmt.ManifestSeal{HeaderHash: headerHash, ResultSuite: sealedfmt.SuiteX25519, ResultKey: bytes.Repeat([]byte{5}, 32)}
+					other := f.managed
+					other.Sealed, other.EndBound = true, m.EndBound
+					record, _ = json.Marshal(other)
+				}
+				manifest, other := sealSchema2Manifest(t, f.writer, m, f.manifestName)
+				f.put(t, f.manifestName, manifest)
+				sealedFor := finished
+				if incumbent == "schema 2 that fails its check" {
+					// An envelope made for the active name has the wrong MAC here.
+					sealedFor = f.name
+				}
+				stored, err := f.writer.sealRecord(other, sealedFor, record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if incumbent == "unknown schema" {
+					e, ok := format3.ParseEnvelope(stored)
+					if !ok {
+						t.Fatal("envelope")
+					}
+					e.Schema = unknownSchema
+					if stored, err = e.Encode(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.put(t, finished, stored)
+				before, err := f.store.Get(ctx, finished)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if e, ok := format3.ParseEnvelope(before.Data); !ok || e.Schema == format3.RecordSchema {
+					t.Fatalf("incumbent envelope = %+v, %v", e.Schema, ok)
+				}
+				unchanged := func(when string) {
+					t.Helper()
+					after, err := f.store.Get(ctx, finished)
+					if err != nil || after.Generation != before.Generation || !bytes.Equal(after.Data, before.Data) {
+						t.Fatalf("%s: the finished record of another schema changed (%v)", when, err)
+					}
+					still, err := f.store.Get(ctx, f.name)
+					if err != nil || still.Generation != active.Generation {
+						t.Fatalf("%s: the active record did not stay (%v)", when, err)
+					}
+				}
+
+				f.store.mu.Lock()
+				from := len(f.store.gets)
+				f.store.mu.Unlock()
+				if err := f.service.finishStoredRecord(ctx, finished, active.Data); !errors.Is(err, errFormatNewer) {
+					t.Fatalf("finishStoredRecord = %v, want errFormatNewer", err)
+				}
+				// The one read is of the finished name: nothing of the other
+				// job is opened, so its manifest is not fetched.
+				f.store.mu.Lock()
+				gets := append([]string(nil), f.store.gets[from:]...)
+				f.store.mu.Unlock()
+				if !reflect.DeepEqual(gets, []string{finished}) {
+					t.Fatalf("reads = %q, want only %q", gets, finished)
+				}
+				unchanged("after finishStoredRecord")
+
+				// And through the worker that meets the finished active record.
+				if pool {
+					f.service.scanAuctionObject(ctx, ObjectMeta{Name: f.name, Generation: active.Generation})
+					f.service.waitAuctionWorkerIdle()
+				} else if _, _, _, err := f.service.claim(ctx, f.name); !errors.Is(err, errFormatNewer) {
+					t.Fatalf("claim = %v, want errFormatNewer", err)
+				}
+				unchanged("after the worker")
+			})
+		}
+	}
+
+	// The comparison is with the job's own schema, in both directions: a job
+	// of schema 2 does not replace a schema 1 record either.
+	t.Run("schema 1 under a schema 2 job", func(t *testing.T) {
+		f := newSchema2StorageFixture(t, false, true)
+		stored, err := f.store.Get(t.Context(), f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, _, err := f.service.openRecord(t.Context(), stored, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := storageContext(t.Context(), op)
+		finished := terminalJobName(f.id)
+		m := op.job.manifest
+		_, older, err := f.writer.sealManifest(m, f.manifestName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := f.managed
+		plain.Sealed, plain.EndBound = false, 0
+		record, _ := json.Marshal(plain)
+		incumbent, err := f.writer.sealRecord(older, finished, record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.put(t, finished, incumbent)
+		before, _ := f.store.Get(ctx, finished)
+		if e, ok := format3.ParseEnvelope(before.Data); !ok || e.Schema != format3.RecordSchema {
+			t.Fatalf("incumbent envelope = %+v, %v", e.Schema, ok)
+		}
+		if err := f.service.finishStoredRecord(ctx, finished, f.record); !errors.Is(err, errFormatNewer) {
+			t.Fatalf("finishStoredRecord = %v, want errFormatNewer", err)
+		}
+		after, err := f.store.Get(ctx, finished)
+		if err != nil || after.Generation != before.Generation || !bytes.Equal(after.Data, before.Data) {
+			t.Fatalf("the schema 1 record changed (%v)", err)
+		}
+	})
 }

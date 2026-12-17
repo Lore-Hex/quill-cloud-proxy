@@ -655,8 +655,10 @@ func (p *heldProtector) dropLocked(name heldDEKName) {
 // and its hash, together with the schema it was opened as.
 func (p *heldProtector) keepManifest(job *heldJob) {
 	name := heldManifestName{batchID: job.batchID, epoch: job.epoch, hash: job.manifestHash}
-	// A context that names no schema was not opened from a record: shadow
-	// builds one for the manifest it has just made, which is step 2's.
+	// A context that names no schema was not opened from a record and was
+	// not made with a new manifest, which names its own: shadow builds one
+	// when it opens again a manifest that it stored (shadow_fields.go), and
+	// that manifest is step 2's.
 	schema := job.schema
 	if schema == 0 {
 		schema = format3.RecordSchema

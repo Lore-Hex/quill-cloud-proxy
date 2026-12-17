@@ -251,28 +251,35 @@ Symptom: `publish-trust-page` job fails after `rollout` succeeded.
 
 ### 10. Rollout: the check before the last wave did not pass
 
-Symptom: the `Roll US West GCP MIG` step carries the warning
+Symptom: the `Roll Europe and US East GCP MIGs in parallel` step carries
+the warning
 `The check before the last wave did not pass. It does not block yet.`
 The lines above it in the step's log say why:
 `release continuity refused (<reason>)`, or a line that starts with
 `last-wave check:`.
 
-The step starts with a read-only check
+The step ends with a read-only check
 (`tools/last-wave-continuity.sh`, design: `docs/design/sealed-batches-first-launch.md`,
-"The release interlock"). Before any US West instance is replaced, every
-unexpired epoch those instances hold has to be proven by two instances
-outside US West that nothing is replacing. For now the check reports: the
-wave went on, and the release's exit check (`continuity-after`) still
-judges what the fleet holds at the end. A later change makes a refusal end
-the step before anything in US West is replaced.
+"The release interlock"). Europe and US East are promoted by then, and
+nothing in US West is replaced yet. Every epoch that was live at the
+release's entry and has not expired, and every epoch a US West instance
+holds, has to be proven by two instances outside US West that nothing is
+replacing. For now the check reports: the release went on, and its exit
+check (`continuity-after`) still judges what the fleet holds at the end.
+A later change makes a refusal end the step, so that US West is not
+rolled.
 
 - **`insufficient_outside_holders`**: fewer than two settled instances
-  outside US West prove some epoch. Read who holds what with
+  outside US West prove some epoch. That can be an epoch of the release's
+  entry that no US West instance holds any more. Read who holds what with
   `tools/sealing_key_check.py monitor` (read-only). An instance that is
   being created or recreated, that is not on its group's template, or that
   is draining does not count.
 - **`proof_incomplete`**: a US West instance gave no complete signed answer
-  within five minutes, or an epoch's expiry changed between two answers.
+  within five minutes; or two instances described one epoch differently
+  (the end of its open window, or its possession key), in one round or
+  from one round to the next, or differently from the release's entry.
+  The second kind ends the check at once and is not asked again.
 - **`invalid_fleet`**, **`fleet_changed`**: the US West group was not
   settled, the inventory could not be read whole (a gateway machine in no
   group, a group with two versions), or it moved under every round of the
@@ -282,6 +289,13 @@ the step before anything in US West is replaced.
 - `no cosign with the pinned checksum`, `the verifier's runtime could not
   be prepared`: the check's own tools could not be fetched. Nothing was
   asked of the fleet.
+- `its step left it no time`: the check ends where the count of its step
+  ends (the wave's forward deadline, four minutes, and what the wave held
+  from the job's hold budget), and after ten minutes at most. A wave that
+  took all of that leaves it nothing, or too little to finish.
+- `the start of its step is not known`, `the forward deadline of its step
+  is not known`: the step did not hand the check what it counts with.
+  That is a fault of the workflow, not of the fleet.
 
 ## Recovery: rollback without GHA
 

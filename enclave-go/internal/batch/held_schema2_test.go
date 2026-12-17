@@ -152,6 +152,20 @@ func TestOpenJobSchema2SealedManaged(t *testing.T) {
 	if !reflect.DeepEqual(again.seal, m.Seal) {
 		t.Errorf("job seal changed with caller context: %+v", again.seal)
 	}
+
+	// The same holds for a context that came out of memory: a third open
+	// does not see what was done to the second.
+	again.seal.ResultKey[0] ^= 0x55
+	third, _, err := reader.openJob(context.Background(), heldTestID, activeName, manifestName, storedRecord, fetchBytes(storedManifest, &fetches))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fetches != 1 {
+		t.Errorf("third open fetched %d times, want 1", fetches)
+	}
+	if !reflect.DeepEqual(third.seal, m.Seal) {
+		t.Errorf("kept seal changed with the copy a kept manifest gave out: %+v", third.seal)
+	}
 }
 
 func TestOpenJobSchemaAndManifestVersionMustMatch(t *testing.T) {

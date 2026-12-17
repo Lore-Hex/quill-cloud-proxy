@@ -905,6 +905,9 @@ jobs:
     # and the job-wide control-plane hold budget (TR_CP_HOLD_BUDGET_SECONDS,
     # 20 minutes) for the holds before it. A region's forward deadline grows
     # only by the hold time it spent from that budget (tools/gate-hold-lib.sh).
+    # The check before the last wave has no minutes of its own in that sum:
+    # it runs at the end of the wave's step and ends inside what the wave is
+    # counted at (tools/last-wave-continuity.sh).
     # The limit is GitHub's own: a lower self-imposed one would only take time
     # from a recovery. tools/test_gate_hold.py recomputes it.
     timeout-minutes: 360
@@ -1349,7 +1352,19 @@ jobs:
           US_EAST4_PREV_TEMPLATE: ${{ steps.prev.outputs.us_east4_template }}
           US_EAST4_PREV_DRAIN_STATE: ${{ steps.prev.outputs.us_east4_drain_state }}
           US_EAST4_PREV_DRAIN_ORIGIN: ${{ steps.prev.outputs.us_east4_drain_origin }}
+          # For the check before the last wave, and for nothing before it.
+          BASELINE: ${{ needs.continuity-before.outputs.baseline }}
         run: |
+          # The check before the last wave (tools/last-wave-continuity.sh)
+          # runs at the end of this step: these regions are promoted, nothing
+          # of the last region is touched yet, and the credentials for that
+          # region's step are renewed only after it. It takes its time from
+          # what this step is counted at and did not use, so the job's worst
+          # case stays what it was. The baseline is the check's alone: the
+          # wave never has it in its environment.
+          baseline="${BASELINE}"
+          unset BASELINE
+          last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""
           bash tools/roll-secondary-wave.sh \
             -- \
             europe-west4 \
@@ -1373,6 +1388,11 @@ jobs:
             TDX \
             "${US_EAST4_PREV_DRAIN_STATE}" \
             "${US_EAST4_PREV_DRAIN_ORIGIN}"
+          # Every epoch the last region holds is proven by two instances
+          # outside it, before anything there is replaced. In the first
+          # release that carries the check, it reports and does not block.
+          # The change after this one makes a refusal end the step here.
+          BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check || echo "::warning::The check before the last wave did not pass. It does not block yet."
 
       - name: Refresh AWS credentials for US West backup-domain DNS
         timeout-minutes: 2
@@ -1407,21 +1427,11 @@ jobs:
           TR_ROLLOUT_STATE_DIR: ${{ runner.temp }}/tr-rollout-state
           TR_CP_HOLD_STATE_DIR: ${{ runner.temp }}/tr-cp-hold
           TR_US_WEST_FORWARD_SECONDS: "3300"
-          # For the check before the last wave, and for nothing after it.
-          BASELINE: ${{ needs.continuity-before.outputs.baseline }}
         run: |
           # roll-secondary-region.sh stops forward steps at this deadline and
           # then recovers; recovery is never bounded by it.
           TR_SECONDARY_DEADLINE="$(( $(date +%s) + TR_US_WEST_FORWARD_SECONDS ))"
           export TR_SECONDARY_DEADLINE
-          # The check before the last wave: every epoch this region holds is
-          # proven by two instances outside it, before anything here is
-          # replaced. It runs inside the forward deadline set above, because
-          # this job has no minutes left for a step of its own. In the first
-          # release that carries it, it reports and does not block. The
-          # change after this one makes a refusal end the step here.
-          bash tools/last-wave-continuity.sh || echo "::warning::The check before the last wave did not pass. It does not block yet."
-          unset BASELINE
           bash tools/roll-secondary-region.sh \
             us-west1 \
             quill-enclave-mig-uswest1 \

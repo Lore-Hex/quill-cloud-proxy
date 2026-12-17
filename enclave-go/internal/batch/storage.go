@@ -609,7 +609,8 @@ func (s *Service) deleteObject(ctx context.Context, name string, generation int6
 }
 
 // finishStoredRecord verifies an existing finished record before preserving it.
-// A different or invalid record is replaced only at the generation just read.
+// A different or invalid record is replaced only at the generation just read,
+// and only when it is of this job's schema.
 func (s *Service) finishStoredRecord(ctx context.Context, name string, data []byte) error {
 	_, err := s.putObject(ctx, name, data, PutCondition{Generation: 0})
 	if !errors.Is(err, ErrPrecondition) {
@@ -622,6 +623,15 @@ func (s *Service) finishStoredRecord(ctx context.Context, name string, data []by
 	existing, err := s.store.Get(ctx, name)
 	if err != nil {
 		return err
+	}
+	// The finished name is the one name a job writes without having read and
+	// bound what is there. A record of another schema under it is passed
+	// over like every job of a schema this code does not write: it is not
+	// replaced and not repaired, whether or not it would pass its checks, and
+	// nothing of it is opened (docs/design/sealed-batches-first-launch.md,
+	// "The storage reader").
+	if envelope, ok := format3.ParseEnvelope(existing.Data); ok && envelope.Schema != op.job.schema {
+		return errFormatNewer
 	}
 	h, plain, verifyErr := s.openRecord(ctx, existing, "")
 	if verifyErr != nil {

@@ -1096,6 +1096,9 @@ class Wiring(unittest.TestCase):
         self.assertLess(body.index("export TR_SECONDARY_DEADLINE"),
                         body.index("bash tools/roll-secondary-region.sh"))
 
+    # Minutes a promoted region is counted at after its forward deadline.
+    TAIL = 4
+
     def test_the_rollout_job_ends_before_githubs_limit_in_the_worst_case(self) -> None:
         """From enforced limits only: every step's timeout, gate caps, the budget."""
         job = yaml.safe_load(WORKFLOW)["jobs"]["rollout"]
@@ -1126,7 +1129,7 @@ class Wiring(unittest.TestCase):
         # A region that passes just before its forward deadline still re-adds
         # itself and reconciles DNS (with re-attestation and the Route 53 sync)
         # after the last deadline check.
-        tail = 4
+        tail = self.TAIL
 
         def path(until: str, failing: str | None) -> float:
             """Every step up to `until`; `failing` costs its whole limit, the
@@ -1151,6 +1154,46 @@ class Wiring(unittest.TestCase):
         worst = max(primary_fails, wave_fails, west_fails, all_pass)
         # Keep a margin for what the model cannot see (runner start-up, the gaps).
         self.assertLessEqual(worst + 5, limit, (primary_fails, wave_fails, west_fails, all_pass))
+
+    def test_the_check_before_the_last_wave_is_inside_what_its_step_is_counted_at(self) -> None:
+        """The worst case above has no term for the check before the last wave
+        (tools/last-wave-continuity.sh). It needs none: the check runs at the
+        end of the wave's step, and ends where the count of a promoted wave
+        ends, which is that step's forward deadline, the tail, and what was
+        held from the job's budget meanwhile. tools/test_continuity_workflow.py
+        runs the script against a clock; here its numbers are held to the ones
+        the worst case is counted with."""
+        script = (ROOT / "tools/last-wave-continuity.sh").read_text()
+        numbers = {name: int(value) for name, value in
+                   re.findall(r"(?m)^([A-Z]+_SECONDS)=([0-9]+)$", script)}
+        self.assertEqual(numbers["TAIL_SECONDS"], self.TAIL * 60)
+        # It keeps some of that for itself, and never runs longer than this.
+        self.assertGreaterEqual(numbers["MARGIN_SECONDS"], 30)
+        self.assertLessEqual(numbers["MAX_SECONDS"], 600)
+        self.assertEqual(
+            re.findall(r"(?m)^deadline=.*$", script),
+            ['deadline="$(( started + forward + TAIL_SECONDS + held - MARGIN_SECONDS ))"'])
+        # The forward deadline is the one the worst case reads from the step,
+        # and what was held is bounded as a region's own deadline is.
+        self.assertIn('forward="${TR_SECONDARY_WORKER_TIMEOUT:-}"\n', script)
+        self.assertIn('budget="${TR_CP_HOLD_BUDGET_SECONDS:-1200}"\n', script)
+        self.assertIn('if (( held > budget )); then held="$budget"; fi\n', script)
+        self.assertIn('held="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"\n', script)
+        job = yaml.safe_load(WORKFLOW)["jobs"]["rollout"]
+        wave_name = "Roll Europe and US East GCP MIGs in parallel"
+        callers = [s.get("name") for s in job["steps"] if "last-wave-continuity.sh" in s.get("run", "")]
+        self.assertEqual(callers, [wave_name])
+        wave = next(s for s in job["steps"] if s.get("name") == wave_name)
+        self.assertIn("TR_SECONDARY_WORKER_TIMEOUT", wave["env"])
+        self.assertIn("TR_CP_HOLD_STATE_DIR", wave["env"])
+        lines = [line.strip() for line in wave["run"].splitlines()
+                 if line.strip() and not line.strip().startswith("#")]
+        # The start is noted before the wave, by the script itself, and the
+        # check is the step's last command.
+        mark = 'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""'
+        self.assertLess(lines.index(mark), lines.index("bash tools/roll-secondary-wave.sh \\"))
+        self.assertIn('LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check', lines[-1])
+        self.assertEqual(sum("last-wave-continuity.sh" in line for line in lines), 2)
 
     def test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet(self) -> None:
         """A pass over 32 VMs can take three minutes (#1023). Some steps also

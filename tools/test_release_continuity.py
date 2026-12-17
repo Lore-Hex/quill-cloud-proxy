@@ -350,6 +350,31 @@ class ContinuityOfflineBase(unittest.TestCase):
     def make_envelope(self, obj):
         return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii").hex()
 
+    def one_round_of_two_expiries(self, vms, images, odd, epoch, *, number):
+        """Record two rounds of signed answers. In the first, ``odd``'s
+        document gives ``epoch`` another end of its open window than every
+        other document does; in the next, all documents agree. Returns the
+        function that serves the documents of the round being asked."""
+        agreed = {epoch: self.wall + 1000}
+        self.record_all(vms, images, number=number + 1, epoch_expiries=agreed)
+        later = dict(self.documents)
+        self.record_all(vms, images, number=number, epoch_expiries=agreed)
+        self.record(
+            odd,
+            image=images[odd.key],
+            number=number,
+            epoch_expiries={epoch: self.wall + 2000},
+        )
+        first = dict(self.documents)
+        self.assertNotEqual(first[odd.vm.ip], later[odd.vm.ip])
+
+        def by_round(ip, host):
+            self.assertEqual(host, release.HOST)
+            documents = first if len(self.challenges) <= number else later
+            return gate.check.FetchResponse(200, documents[ip])
+
+        return by_round
+
 
 class SignedContinuityTests(ContinuityOfflineBase):
     def test_signed_before_and_after_success_and_opaque_envelope(self):
@@ -1408,6 +1433,43 @@ class SignedContinuityTests(ContinuityOfflineBase):
         self.assertEqual(err, "release continuity refused (proof_incomplete)\n")
         self.assertEqual(len(self.challenges), entry_challenges + 2)
 
+    def two_expiries_in_one_round(self, phase):
+        # Two verified documents of one round give one epoch two ends of its
+        # open window. That is not a round without answers, to be asked again:
+        # the next round, in which every document agrees, is never reached.
+        epoch = self.all_epochs[0]
+        agreed = {epoch: self.wall + 1000}
+        vms, images, stdin, number = self.before_vms, self.before_images, "", 1
+        if phase == "after":
+            self.record_all(vms, images, number=1, epoch_expiries=agreed)
+            stdin = self.capture_baseline()
+            self.inventory.return_value = self.after_fleet
+            vms, images, number = self.after_vms, self.after_images, 2
+        by_round = self.one_round_of_two_expiries(vms, images, vms[-1], epoch, number=number)
+        started = self.tick
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=by_round), \
+                patch.object(gate.check, "fetch_possession", side_effect=self.answer) as asked:
+            code, out, err = self.invoke(self.cli_args(phase), stdin_text=stdin)
+        self.assertEqual(
+            (code, out, err),
+            (1, "", "release continuity refused (proof_incomplete)\n"),
+        )
+        # One round, no wait, and no instance was asked for an answer.
+        self.assertEqual((len(self.challenges), self.tick), (number, started))
+        asked.assert_not_called()
+
+        # The same fleet with documents that agree passes.
+        self.record_all(vms, images, number=number + 1, epoch_expiries=agreed)
+        code, out, err = self.invoke(self.cli_args(phase), stdin_text=stdin)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), number + 1)
+
+    def test_two_expiries_for_one_epoch_in_one_round_are_refused_at_once_at_entry(self):
+        self.two_expiries_in_one_round("before")
+
+    def test_two_expiries_for_one_epoch_in_one_round_are_refused_at_once_at_exit(self):
+        self.two_expiries_in_one_round("after")
+
     def test_epoch_that_expires_during_entry_is_passed_over(self):
         expiry_at = self.entry_across_an_expiry(3)
         self.assertGreater(self.wall, expiry_at)
@@ -1873,8 +1935,8 @@ class LastWaveTests(ContinuityOfflineBase):
         return (1, "", f"release continuity refused ({reason})\n")
 
     def at_last_wave(self, *, baseline_epochs=None, epoch_expiries=None):
-        """Capture a baseline, then stand the fleet where the last wave's step
-        finds it: every other region replaced, the last one not yet."""
+        """Capture a baseline, then stand the fleet where the check before the
+        last wave finds it: every other region replaced, the last one not yet."""
         if baseline_epochs is not None or epoch_expiries is not None:
             self.record_all(
                 self.before_vms,
@@ -1930,16 +1992,18 @@ class LastWaveTests(ContinuityOfflineBase):
 
     def test_passes_with_two_holders_outside_while_the_wave_drains(self):
         self.at_last_wave()
-        self.answers()
+        # Exactly two: the third instance outside the wave holds nothing.
+        two = {self.outside[2].key: []}
+        self.answers(two)
         self.assertEqual(self.check(), self.PASSED)
         # The baseline's challenge, and one round.
         self.assertEqual(len(self.challenges), 2)
 
-        # The reporting gate tells the wave's instances to drain as their step
-        # starts. One carries the value and says so, the other only carries it.
+        # The wave's instances may carry a drain value already. One carries
+        # it and says so in its answer, the other only carries it.
         drained = [replace(vm, drain="release:42") for vm in self.west]
         self.stand(west=drained)
-        self.answers(draining={self.west[0].key: 1})
+        self.answers(two, draining={self.west[0].key: 1})
         self.assertEqual(self.check(), self.PASSED)
 
     def test_an_epoch_with_one_holder_outside_the_wave_is_refused(self):
@@ -2164,6 +2228,42 @@ class LastWaveTests(ContinuityOfflineBase):
         self.answers(holdings, number=5, epoch_expiries={last: self.wall + 5000})
         self.assertEqual(self.check(budget=60), self.PASSED)
         self.assertEqual(len(self.challenges), 5)
+
+    def test_two_expiries_for_one_epoch_in_one_round_are_refused_at_once(self):
+        # As at entry and at exit. Here the document that differs is one of an
+        # instance outside the wave, whose answer the round does not need.
+        epoch = self.all_epochs[0]
+        self.at_last_wave(epoch_expiries={epoch: self.wall + 1000})
+        members = [*self.west, *self.outside]
+        by_round = self.one_round_of_two_expiries(
+            members, self.images, self.outside[-1], epoch, number=2
+        )
+        started = self.tick
+        with patch.object(gate.check, "fetch_sealing_key", side_effect=by_round), \
+                patch.object(gate.check, "fetch_possession", side_effect=self.answer) as asked:
+            result = self.check(budget=60)
+        self.assertEqual(result, self.refused("proof_incomplete"))
+        self.assertEqual((len(self.challenges), self.tick), (2, started))
+        asked.assert_not_called()
+
+        # The same fleet with documents that agree passes.
+        self.answers(epoch_expiries={epoch: self.wall + 1000})
+        self.assertEqual(self.check(budget=60), self.PASSED)
+        self.assertEqual(len(self.challenges), 3)
+
+    def test_a_baseline_epoch_that_nobody_holds_any_more_is_required(self):
+        # The release's entry saw every epoch. Before the last wave no
+        # instance proves the last one, inside the wave or outside it, and its
+        # open window has not ended: the baseline alone asks for it.
+        self.at_last_wave()
+        rest = self.all_epochs[:-1]
+        everyone = {vm.key: rest for vm in (*self.west, *self.outside)}
+        self.answers(everyone)
+        self.assertEqual(self.check(), self.refused("insufficient_outside_holders"))
+
+        # Two holders outside the wave are enough again.
+        self.answers({vm.key: rest for vm in (*self.west, self.outside[0])})
+        self.assertEqual(self.check(), self.PASSED)
 
     def test_a_release_without_an_epoch_needs_only_the_waves_answers(self):
         self.at_last_wave(baseline_epochs=[])
