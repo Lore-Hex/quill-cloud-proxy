@@ -49,20 +49,26 @@ usage() {
   exit 2
 }
 
+# What is printed for a hold budget that is all spent, whatever its size.
+SPENT_ALL=999999999
+
 # The seconds the job's hold budget has spent so far, by the records of all
-# its gates (tools/gate-hold-lib.sh).
+# its gates (tools/gate-hold-lib.sh). A total that is no number of seconds a
+# job can have held says the records are not to be relied on, and then
+# nothing of the budget is taken to be left: the step gets no time from it.
 spent_so_far() {
   local spent=0
   if [[ -n "${TR_CP_HOLD_STATE_DIR:-}" ]]; then
     spent="$(gate_hold_spent "${TR_CP_HOLD_STATE_DIR}")"
   fi
-  [[ "$spent" =~ ^[0-9]{1,9}$ ]] || spent=0
+  [[ "$spent" =~ ^[0-9]{1,9}$ ]] || spent="$SPENT_ALL"
   printf '%s\n' "$spent"
 }
 
 # held_by <region>...: the seconds these regions held. A region holds under
 # its own name, and under the names of the step's regions nothing holds
-# before their step (tools/test_gate_hold.py).
+# before their step (tools/test_gate_hold.py). A region whose records give no
+# such number adds nothing, which leaves the check less time and not more.
 held_by() {
   local total=0 region seconds
   if [[ -n "${TR_CP_HOLD_STATE_DIR:-}" ]]; then

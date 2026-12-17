@@ -826,6 +826,40 @@ class Library(unittest.TestCase):
         done, _ = self.run_lib(f'gate_hold_region_spent "{self.hold}" r')
         self.assertIn(int(done.stdout.strip()), (15, 16))
 
+    def test_an_open_hold_recorded_after_now_takes_nothing_back(self) -> None:
+        """An open hold adds the seconds since it started. One whose record
+        starts after now has held none, and takes none from what the other
+        records say was spent: of the job, or of its own region."""
+        self.hold.mkdir()
+        (self.hold / "held-r").write_text("1200\n")
+        (self.hold / "held-other").write_text("100\n")
+        for errexit in (False, True):
+            for label, opening, of_region, of_job in (
+                ("no open hold", None, 1200, 1300),
+                ("an open hold that starts now", 0, 1200, 1300),
+                ("an open hold that starts after now", 300, 1200, 1300),
+                ("an open hold that starts far after now", 10**12, 1200, 1300),
+            ):
+                with self.subTest(case=label, errexit=errexit):
+                    record = self.hold / "holding-r"
+                    record.unlink(missing_ok=True)
+                    if opening is not None:
+                        record.write_text(f"{int(time.time()) + opening}\n")
+                    done, _ = self.run_lib(
+                        f'gate_hold_region_spent "{self.hold}" r; gate_hold_spent "{self.hold}"; echo "rc=$?"',
+                        errexit=errexit)
+                    # A second may pass between the record and the read.
+                    region, job, status = done.stdout.split()
+                    self.assertIn(int(region) - of_region, (0, 1) if opening == 0 else (0,), done.stdout)
+                    self.assertIn(int(job) - of_job, (0, 1) if opening == 0 else (0,), done.stdout)
+                    self.assertEqual((status, done.stderr), ("rc=0", ""))
+        # One that started before now adds what it held, as it did.
+        (self.hold / "holding-r").write_text(f"{int(time.time()) - 40}\n")
+        done, _ = self.run_lib(f'gate_hold_region_spent "{self.hold}" r; gate_hold_spent "{self.hold}"')
+        region, job = (int(value) for value in done.stdout.split())
+        self.assertIn(region, (1240, 1241))
+        self.assertIn(job, (1340, 1341))
+
     def test_the_hold_clock_is_per_gate(self) -> None:
         """An earlier gate's hold does not eat into a later gate's bound."""
         # The pause between the gates outlasts the bound, so a clock shared by

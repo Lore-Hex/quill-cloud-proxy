@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +16,26 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
+// endBound is a record's end_bound member with the given value.
+func endBound(value int64) *int64 { return &value }
+
+// showEndBound prints a record's end_bound member, or that it has none.
+func showEndBound(value *int64) string {
+	if value == nil {
+		return "none"
+	}
+	return strconv.FormatInt(*value, 10)
+}
+
 func newSchema2StorageFixture(t *testing.T, pool, sealed bool) *storageFixture {
+	t.Helper()
+	return newSchema2StorageFixtureWith(t, pool, sealed, func(*sealedfmt.Manifest) {})
+}
+
+// newSchema2StorageFixtureWith is newSchema2StorageFixture whose manifest is
+// changed before it is stored. The record is written from the manifest as
+// changed.
+func newSchema2StorageFixtureWith(t *testing.T, pool, sealed bool, change func(*sealedfmt.Manifest)) *storageFixture {
 	t.Helper()
 	f := &storageFixture{store: newFakeTimedStore(), clocks: newFakeClocks(), keys: newFakeKeyring(heldTestEpoch), isPool: pool}
 	opts := Options{Store: f.store, Protector: noCloudProtector{t}, Keys: allowKeys{"owner": true, "other": true}, Executor: &fakeOrdinaryExecutor{}, Now: f.clocks.clocks().Custody}
@@ -73,15 +93,17 @@ func newSchema2StorageFixture(t *testing.T, pool, sealed bool) *storageFixture {
 		m.Model = req.Model
 		m.DeadlineBound = m.CreatedAt + int64(req.pool.LifetimeSeconds) + 3600
 		m.EndBound = m.DeadlineBound + 86400
+		change(&m)
 		f.pool.Sealed = sealed
-		f.pool.EndBound = m.EndBound
+		f.pool.EndBound = endBound(m.EndBound)
 		m.Pool = &format3.PoolTerms{OrderID: f.pool.OrderID, Grade: f.pool.Grade, LimitBPS: int64(f.pool.LimitBPS), LifetimeSeconds: int64(f.pool.LifetimeSeconds), OnDeadline: f.pool.OnDeadline, MinPrivacy: f.pool.MinPrivacy, MaxPrice: f.pool.MaxPrice, FinishWithin: f.pool.FinishWithin}
 		f.record, _ = json.Marshal(f.pool)
 		input, _ = json.Marshal(auctionEncryptedPayload{APIKeyLookupHash: owner, Requests: req.Requests})
 	} else {
+		change(&m)
 		f.managed = newJob(f.id, owner, req, f.clocks.clocks().Custody())
 		f.managed.Sealed = sealed
-		f.managed.EndBound = m.EndBound
+		f.managed.EndBound = endBound(m.EndBound)
 		f.record, _ = json.Marshal(f.managed)
 		input, _ = json.Marshal(encryptedPayload{APIKeyLookupHash: owner, Requests: req.Requests})
 	}
@@ -132,7 +154,7 @@ func TestStorageSchema2RewriteAndCheck4(t *testing.T) {
 
 	rewritten := f.managed
 	rewritten.Status = StatusCompleted
-	rewritten.EndedAt = rewritten.EndBound - 10
+	rewritten.EndedAt = *rewritten.EndBound - 10
 	encoded, err := json.Marshal(rewritten)
 	if err != nil {
 		t.Fatal(err)
@@ -158,15 +180,15 @@ func TestStorageSchema2RewriteAndCheck4(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !decoded.Sealed || decoded.EndBound != rewritten.EndBound || decoded.EndedAt != rewritten.EndedAt {
-		t.Errorf("rewritten schema 2 fields: sealed=%v end_bound=%d ended_at=%d; want true, %d, %d",
-			decoded.Sealed, decoded.EndBound, decoded.EndedAt, rewritten.EndBound, rewritten.EndedAt)
+	if !decoded.Sealed || !reflect.DeepEqual(decoded.EndBound, rewritten.EndBound) || decoded.EndedAt != rewritten.EndedAt {
+		t.Errorf("rewritten schema 2 fields: sealed=%v end_bound=%s ended_at=%d; want true, %s, %d",
+			decoded.Sealed, showEndBound(decoded.EndBound), decoded.EndedAt, showEndBound(rewritten.EndBound), rewritten.EndedAt)
 	}
 
 	// Check 4 refuses a schema 2 rewrite when sealed or end_bound differs alone.
 	for name, change := range map[string]func(*job){
 		"sealed differs":    func(j *job) { j.Sealed = false },
-		"end_bound differs": func(j *job) { j.EndBound++ },
+		"end_bound differs": func(j *job) { j.EndBound = endBound(*j.EndBound + 1) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := rewritten
@@ -197,7 +219,7 @@ func TestStorageSchema2RewriteAndCheck4(t *testing.T) {
 	stored1, _ := f1.store.Get(ctx1, f1.name)
 	for name, change := range map[string]func(*job){
 		"schema 1 with sealed true": func(j *job) { j.Sealed = true },
-		"schema 1 with end_bound":   func(j *job) { j.EndBound = j.ExpiresAt + 3600 },
+		"schema 1 with end_bound":   func(j *job) { j.EndBound = endBound(j.ExpiresAt + 3600) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := f1.managed
@@ -230,6 +252,77 @@ func TestStorageSchema2RewriteAndCheck4(t *testing.T) {
 	}
 }
 
+// TestPoolRecordsAreCheckedWhereTheyAreWritten: the write of a Pool record
+// passes the same check as the write of a managed one, at the one place
+// every record is written. A refused write leaves the stored record as it
+// was, bytes and generation.
+func TestPoolRecordsAreCheckedWhereTheyAreWritten(t *testing.T) {
+	write := func(t *testing.T, f *storageFixture, record []byte) (before, after StoredObject, err error) {
+		t.Helper()
+		if before, err = f.store.Get(t.Context(), f.name); err != nil {
+			t.Fatal(err)
+		}
+		op, _, err := f.service.openRecord(t.Context(), before, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, writeErr := f.service.putObject(storageContext(t.Context(), op), f.name, record, PutCondition{Generation: before.Generation})
+		if after, err = f.store.Get(t.Context(), f.name); err != nil {
+			t.Fatal(err)
+		}
+		return before, after, writeErr
+	}
+	refused := func(t *testing.T, f *storageFixture, record []byte) {
+		t.Helper()
+		before, after, err := write(t, f, record)
+		var failed *heldCheckError
+		if !errors.As(err, &failed) || failed.check != 4 {
+			t.Errorf("the write = %v, want a failure of check 4", err)
+		}
+		if after.Generation != before.Generation || !bytes.Equal(after.Data, before.Data) {
+			t.Error("a refused write changed the stored record")
+		}
+	}
+
+	// Schema 1: a record that agrees with its manifest is written.
+	f := newStorageFixture(t, true)
+	agreeing := f.pool
+	agreeing.SpotStarted = true
+	record, err := json.Marshal(agreeing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, after, err := write(t, f, record)
+	if err != nil || after.Generation == before.Generation {
+		t.Fatalf("a Pool record that agrees with its manifest: write = %v, generation %d then %d", err, before.Generation, after.Generation)
+	}
+	// One that differs from its manifest is not, whichever copy differs.
+	for name, change := range map[string]func(*auctionJob){
+		"another limit":        func(j *auctionJob) { j.LimitBPS++ },
+		"sealed":               func(j *auctionJob) { j.Sealed = true },
+		"an end_bound":         func(j *auctionJob) { j.EndBound = endBound(j.ExpiresAt + 3600) },
+		"an end_bound of zero": func(j *auctionJob) { j.EndBound = endBound(0) },
+	} {
+		t.Run("schema 1/"+name, func(t *testing.T) {
+			differing := f.pool
+			change(&differing)
+			record, err := json.Marshal(differing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refused(t, f, record)
+		})
+	}
+
+	// Schema 2: no Pool record is written, the stored one as it is included.
+	for _, sealed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("schema 2/sealed=%v", sealed), func(t *testing.T) {
+			f := newSchema2StorageFixture(t, true, sealed)
+			refused(t, f, f.record)
+		})
+	}
+}
+
 func TestJobJSONSchema2Fields(t *testing.T) {
 	req := CreateRequest{Endpoint: "/v1/chat/completions", Model: "test-model", Requests: []Request{{CustomID: "one", Body: json.RawMessage(`{}`)}}}
 	owner := trustedrouter.LookupHash("owner")
@@ -248,19 +341,19 @@ func TestJobJSONSchema2Fields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decodedZero.Sealed || decodedZero.EndBound != 0 || decodedZero.EndedAt != 0 {
-		t.Errorf("decoded zero job: sealed=%v end_bound=%d ended_at=%d", decodedZero.Sealed, decodedZero.EndBound, decodedZero.EndedAt)
+	if decodedZero.Sealed || decodedZero.EndBound != nil || decodedZero.EndedAt != 0 {
+		t.Errorf("decoded zero job: sealed=%v end_bound=%s ended_at=%d", decodedZero.Sealed, showEndBound(decodedZero.EndBound), decodedZero.EndedAt)
 	}
 
 	withFields := base
 	withFields.Sealed = true
-	withFields.EndBound = base.ExpiresAt + 3600
+	withFields.EndBound = endBound(base.ExpiresAt + 3600)
 	withFields.EndedAt = base.CreatedAt + 1200
 	rawSet, err := json.Marshal(withFields)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"sealed":true`, fmt.Sprintf(`"end_bound":%d`, withFields.EndBound), fmt.Sprintf(`"ended_at":%d`, withFields.EndedAt)} {
+	for _, field := range []string{`"sealed":true`, fmt.Sprintf(`"end_bound":%d`, *withFields.EndBound), fmt.Sprintf(`"ended_at":%d`, withFields.EndedAt)} {
 		if !bytes.Contains(rawSet, []byte(field)) {
 			t.Errorf("schema 2 job JSON missing %s: %s", field, rawSet)
 		}
@@ -269,9 +362,9 @@ func TestJobJSONSchema2Fields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !decodedSet.Sealed || decodedSet.EndBound != withFields.EndBound || decodedSet.EndedAt != withFields.EndedAt {
-		t.Errorf("decoded schema 2 job: sealed=%v end_bound=%d ended_at=%d; want true, %d, %d",
-			decodedSet.Sealed, decodedSet.EndBound, decodedSet.EndedAt, withFields.EndBound, withFields.EndedAt)
+	if !decodedSet.Sealed || !reflect.DeepEqual(decodedSet.EndBound, withFields.EndBound) || decodedSet.EndedAt != withFields.EndedAt {
+		t.Errorf("decoded schema 2 job: sealed=%v end_bound=%s ended_at=%d; want true, %s, %d",
+			decodedSet.Sealed, showEndBound(decodedSet.EndBound), decodedSet.EndedAt, showEndBound(withFields.EndBound), withFields.EndedAt)
 	}
 
 	// The public Batch object carries none of the three storage members.
@@ -307,18 +400,18 @@ func TestPoolRecordJSONSchema2Fields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decodedZero.Sealed || decodedZero.EndBound != 0 {
-		t.Errorf("decoded Pool record: sealed=%v end_bound=%d, want false and 0", decodedZero.Sealed, decodedZero.EndBound)
+	if decodedZero.Sealed || decodedZero.EndBound != nil {
+		t.Errorf("decoded Pool record: sealed=%v end_bound=%s, want false and none", decodedZero.Sealed, showEndBound(decodedZero.EndBound))
 	}
 
 	withFields := f.pool
 	withFields.Sealed = true
-	withFields.EndBound = f.pool.ExpiresAt + 3600
+	withFields.EndBound = endBound(f.pool.ExpiresAt + 3600)
 	rawSet, err := json.Marshal(withFields)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"sealed":true`, fmt.Sprintf(`"end_bound":%d`, withFields.EndBound)} {
+	for _, field := range []string{`"sealed":true`, fmt.Sprintf(`"end_bound":%d`, *withFields.EndBound)} {
 		if !bytes.Contains(rawSet, []byte(field)) {
 			t.Errorf("a Pool record with the members lacks %s: %s", field, rawSet)
 		}
@@ -327,8 +420,8 @@ func TestPoolRecordJSONSchema2Fields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !decodedSet.Sealed || decodedSet.EndBound != withFields.EndBound {
-		t.Errorf("decoded Pool record: sealed=%v end_bound=%d, want true and %d", decodedSet.Sealed, decodedSet.EndBound, withFields.EndBound)
+	if !decodedSet.Sealed || !reflect.DeepEqual(decodedSet.EndBound, withFields.EndBound) {
+		t.Errorf("decoded Pool record: sealed=%v end_bound=%s, want true and %s", decodedSet.Sealed, showEndBound(decodedSet.EndBound), showEndBound(withFields.EndBound))
 	}
 
 	// The public Batch object carries neither member.
@@ -452,7 +545,7 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 		}},
 		{name: "check 4 end_bound differs", check: 4, sealed: true, change: func(t *testing.T, f *storageFixture) {
 			bad := f.managed
-			bad.EndBound++
+			bad.EndBound = endBound(*bad.EndBound + 1)
 			b, err := json.Marshal(bad)
 			if err != nil {
 				t.Fatal(err)
@@ -468,10 +561,10 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 			writePoolRecord(t, f, func(j *auctionJob) { j.Sealed = true })
 		}},
 		{name: "pool check 4 end_bound differs", check: 4, pool: true, sealed: true, change: func(t *testing.T, f *storageFixture) {
-			writePoolRecord(t, f, func(j *auctionJob) { j.EndBound++ })
+			writePoolRecord(t, f, func(j *auctionJob) { j.EndBound = endBound(*j.EndBound + 1) })
 		}},
 		{name: "pool check 4 end_bound left out", check: 4, pool: true, sealed: false, change: func(t *testing.T, f *storageFixture) {
-			writePoolRecord(t, f, func(j *auctionJob) { j.EndBound = 0 })
+			writePoolRecord(t, f, func(j *auctionJob) { j.EndBound = nil })
 		}},
 	}
 	for _, tc := range checkCases {
@@ -770,7 +863,7 @@ func TestSchema1RecordWithSchema2FieldsFailsCheck4(t *testing.T) {
 						if name == "sealed" {
 							j.Sealed = true
 						} else {
-							j.EndBound = j.ExpiresAt + 3600
+							j.EndBound = endBound(j.ExpiresAt + 3600)
 						}
 					})
 				} else {
@@ -778,7 +871,7 @@ func TestSchema1RecordWithSchema2FieldsFailsCheck4(t *testing.T) {
 					if name == "sealed" {
 						bad.Sealed = true
 					} else {
-						bad.EndBound = bad.ExpiresAt + 3600
+						bad.EndBound = endBound(bad.ExpiresAt + 3600)
 					}
 					var err error
 					if b, err = json.Marshal(bad); err != nil {
@@ -816,6 +909,191 @@ func TestSchema1RecordWithSchema2FieldsFailsCheck4(t *testing.T) {
 // what is there. A record of another schema under that name is passed over:
 // it is neither replaced nor repaired, nothing of it is opened, and the job's
 // active record stays.
+// respellRecord returns a record's JSON with one member given another
+// spelling, added when the record does not have it, or taken out when the
+// spelling is empty.
+func respellRecord(t *testing.T, record []byte, member, spelling string) []byte {
+	t.Helper()
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(record, &members); err != nil {
+		t.Fatal(err)
+	}
+	if spelling == "" {
+		if _, there := members[member]; !there {
+			t.Fatalf("the record has no %s to take out", member)
+		}
+		delete(members, member)
+	} else {
+		members[member] = json.RawMessage(spelling)
+	}
+	respelled, err := json.Marshal(members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return respelled
+}
+
+// appendMember returns a record's JSON with one more member written after
+// its last one, whether or not the record already has a member of that name.
+func appendMember(t *testing.T, record []byte, member, spelling string) []byte {
+	t.Helper()
+	body, closed := bytes.CutSuffix(record, []byte("}"))
+	if !closed || len(body) < 2 {
+		t.Fatalf("not a record to append to: %s", record)
+	}
+	appended := fmt.Appendf(bytes.Clone(body), `,"%s":%s}`, member, spelling)
+	if !json.Valid(appended) {
+		t.Fatalf("the appended record is no JSON: %s", appended)
+	}
+	return appended
+}
+
+// TestCheck4ReadsTheRecordsOwnSpelling: check 4 compares the two members of
+// a schema 2 record as the record spells them. A member that is left out,
+// one that is null and one that is zero are three different records, which
+// a decoded struct does not tell apart.
+func TestCheck4ReadsTheRecordsOwnSpelling(t *testing.T) {
+	const schema1, unsealed, sealed, zeroBound = "schema 1", "schema 2 unsealed", "schema 2 sealed", "schema 2 with end_bound 0"
+	fixtures := map[string]func(*testing.T, bool) *storageFixture{
+		schema1:  func(t *testing.T, pool bool) *storageFixture { return newStorageFixture(t, pool) },
+		unsealed: func(t *testing.T, pool bool) *storageFixture { return newSchema2StorageFixture(t, pool, false) },
+		sealed:   func(t *testing.T, pool bool) *storageFixture { return newSchema2StorageFixture(t, pool, true) },
+		zeroBound: func(t *testing.T, pool bool) *storageFixture {
+			return newSchema2StorageFixtureWith(t, pool, false, func(m *sealedfmt.Manifest) { m.EndBound = 0 })
+		},
+	}
+	cases := []struct {
+		fixture, member, spelling string
+		stands                    bool
+	}{
+		// Schema 1 has no end_bound at all, and its sealed is false.
+		{schema1, "", "", true},
+		{schema1, "sealed", "false", true},
+		{schema1, "sealed", "null", false},
+		{schema1, "sealed", "0", false},
+		{schema1, "end_bound", "0", false},
+		{schema1, "end_bound", "null", false},
+		// Schema 2: sealed is a Boolean or left out, end_bound is there.
+		{unsealed, "", "", true},
+		{unsealed, "sealed", "false", true},
+		{unsealed, "sealed", "null", false},
+		{unsealed, "sealed", `"false"`, false},
+		{unsealed, "end_bound", "", false},
+		{unsealed, "end_bound", "null", false},
+		{sealed, "", "", true},
+		{sealed, "sealed", "", false},
+		{sealed, "sealed", "null", false},
+		{sealed, "sealed", "1", false},
+		{sealed, "end_bound", "", false},
+		// The value of end_bound is not judged: zero is a bound like another,
+		// and it has to be in the record like another.
+		{zeroBound, "", "", true},
+		{zeroBound, "end_bound", "", false},
+		{zeroBound, "end_bound", "null", false},
+		{zeroBound, "end_bound", "-0", false},
+		{zeroBound, "end_bound", "1", false},
+		// A member written twice, or under a name the decoder reads as the
+		// same one: the comparison reads the member the decoder reads, which
+		// is the last. ("+" appends the member to the record as it is.)
+		{sealed, "+sealed", "false", false},
+		{sealed, "+SEALED", "false", false},
+		{sealed, "+sealed", "true", true},
+		{sealed, "+end_bound", "1", false},
+		{sealed, "+End_Bound", "1", false},
+		{sealed, "+end_bound", "null", false},
+		{unsealed, "+Sealed", "true", false},
+		{unsealed, "+Sealed", "false", true},
+		{schema1, "+End_Bound", "0", false},
+		{schema1, "+SEALED", "true", false},
+		{schema1, "+SEALED", "null", false},
+	}
+	for _, pool := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("pool=%v/%s/%s=%s", pool, tc.fixture, tc.member, tc.spelling), func(t *testing.T) {
+				f := fixtures[tc.fixture](t, pool)
+				var lines []string
+				f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+				record := f.record
+				if name, appended := strings.CutPrefix(tc.member, "+"); appended {
+					record = appendMember(t, f.record, name, tc.spelling)
+					f.writeRecord(t, record)
+				} else if tc.member != "" {
+					record = respellRecord(t, f.record, tc.member, tc.spelling)
+					f.writeRecord(t, record)
+				}
+				if tc.fixture == zeroBound && tc.member == "" && !bytes.Contains(record, []byte(`"end_bound":0`)) {
+					t.Fatalf("the record does not carry its end_bound of zero: %s", record)
+				}
+				op := &storageOperation{job: f.held, protector: f.service.storage.protector}
+				// A Pool record of schema 2 is never valid for a rewrite.
+				rewritable := tc.stands && !(pool && tc.fixture != schema1)
+				if got := validRecordFor(op, record); got != rewritable {
+					t.Errorf("valid for a rewrite = %v, want %v", got, rewritable)
+				}
+				_, apiErr := f.service.PrepareGet(t.Context(), "owner", f.id)
+				_, loadErr := f.load(t)
+				var failed *heldCheckError
+				switch {
+				case !tc.stands:
+					if apiErr == nil || apiErr.Status != 500 || apiErr.Code != "batch_state_invalid" {
+						t.Errorf("the owner's read = %+v, want 500 batch_state_invalid", apiErr)
+					}
+					if !errors.As(loadErr, &failed) || failed.check != 4 {
+						t.Errorf("worker load = %v, want a failure of check 4", loadErr)
+					}
+					wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", f.id, heldTestEpoch.String())
+					if len(lines) == 0 || lines[0] != wantLine {
+						t.Errorf("invalid lines = %q, want %q first", lines, wantLine)
+					}
+				case tc.fixture == schema1:
+					if apiErr != nil || loadErr != nil {
+						t.Errorf("the owner's read = %+v, worker load = %v; want both to pass", apiErr, loadErr)
+					}
+				default:
+					// Every check passed, and the job is passed over.
+					if apiErr == nil || apiErr.Status != 503 || apiErr.Code != "batch_format_newer" {
+						t.Errorf("the owner's read = %+v, want 503 batch_format_newer", apiErr)
+					}
+					if !errors.Is(loadErr, errFormatNewer) {
+						t.Errorf("worker load = %v, want the pass-over", loadErr)
+					}
+				}
+				if tc.stands && len(lines) != 0 {
+					t.Errorf("lines of a record that stands: %q", lines)
+				}
+			})
+		}
+	}
+
+	// What is no JSON object has neither member, and matches no context.
+	plain := newStorageFixture(t, false)
+	for _, record := range []string{"", "{", "[]", `"sealed"`, `{"sealed":false,}`} {
+		if matchesSchema2Copies([]byte(record), plain.held) {
+			t.Errorf("%q matches a context of schema 1", record)
+		}
+	}
+	if !matchesSchema2Copies([]byte("{}"), plain.held) {
+		t.Error("a record without the two members does not match a context of schema 1")
+	}
+
+	// A rewrite keeps a bound of zero: the record that is decoded and
+	// written again still has the member, and is still valid.
+	f := fixtures[zeroBound](t, false)
+	op := &storageOperation{job: f.held, protector: f.service.storage.protector}
+	decoded, err := decodeJob(f.record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded.Status = StatusCompleted
+	again, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(again, []byte(`"end_bound":0`)) || !validRecordFor(op, again) {
+		t.Errorf("a rewritten record lost its end_bound of zero or is not valid: %s", again)
+	}
+}
+
 func TestFinishingPassesOverARecordOfAnotherSchema(t *testing.T) {
 	incumbents := []string{"schema 2", "schema 2 that fails its check", "unknown schema"}
 	for _, pool := range []bool{false, true} {
@@ -860,7 +1138,7 @@ func TestFinishingPassesOverARecordOfAnotherSchema(t *testing.T) {
 					headerHash[0] = 0x44
 					m.Seal = &sealedfmt.ManifestSeal{HeaderHash: headerHash, ResultSuite: sealedfmt.SuiteX25519, ResultKey: bytes.Repeat([]byte{5}, 32)}
 					other := f.managed
-					other.Sealed, other.EndBound = true, m.EndBound
+					other.Sealed, other.EndBound = true, endBound(m.EndBound)
 					record, _ = json.Marshal(other)
 				}
 				manifest, other := sealSchema2Manifest(t, f.writer, m, f.manifestName)
@@ -952,7 +1230,7 @@ func TestFinishingPassesOverARecordOfAnotherSchema(t *testing.T) {
 			t.Fatal(err)
 		}
 		plain := f.managed
-		plain.Sealed, plain.EndBound = false, 0
+		plain.Sealed, plain.EndBound = false, nil
 		record, _ := json.Marshal(plain)
 		incumbent, err := f.writer.sealRecord(older, finished, record)
 		if err != nil {
@@ -1012,7 +1290,7 @@ func TestFinishingRepairsAndKeepsARecordOfItsOwnSchema(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.managed.Status = StatusCompleted
-			f.managed.EndedAt = f.managed.EndBound - 10
+			f.managed.EndedAt = *f.managed.EndBound - 10
 			data, _ := json.Marshal(f.managed)
 			return f, op, terminalJobName(f.id), data
 		},

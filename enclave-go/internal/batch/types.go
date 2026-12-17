@@ -265,11 +265,14 @@ type job struct {
 	ExpiryAttempts  int    `json:"expiry_attempts,omitempty"`
 	ExpiresAt       int64  `json:"expires_at"`
 	// Schema 2 members, kept on every rewrite because they live on the
-	// struct and omitted when zero so every existing record keeps its exact
-	// bytes. Sealed left out reads as false.
-	Sealed   bool  `json:"sealed,omitempty"`
-	EndBound int64 `json:"end_bound,omitempty"`
-	EndedAt  int64 `json:"ended_at,omitempty"`
+	// struct, and left out when they are not set so every existing record
+	// keeps its exact bytes. Sealed left out reads as false. EndBound is a
+	// pointer because a record of schema 2 has the member whatever its
+	// value, and a record of schema 1 does not have it: check 4 compares
+	// the record's own JSON (matchesSchema2Copies).
+	Sealed   bool   `json:"sealed,omitempty"`
+	EndBound *int64 `json:"end_bound,omitempty"`
+	EndedAt  int64  `json:"ended_at,omitempty"`
 }
 
 type jobMetadata = job

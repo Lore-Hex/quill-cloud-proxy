@@ -173,7 +173,9 @@ gate_hold_min() {
 
 # Job budget bookkeeping. held-<region> lists finished holds in seconds;
 # holding-<region> holds the start of the region's open hold (a region runs one
-# gate at a time). Any write that fails makes the caller fail closed.
+# gate at a time). Any write that fails makes the caller fail closed. An open
+# hold whose record starts after now has held nothing: it adds nothing, and it
+# takes nothing back from what the other records say was spent.
 gate_hold_spent() {
   local dir="$1" now total=0 file value
   now="$(date +%s)"
@@ -186,20 +188,21 @@ gate_hold_spent() {
   for file in "${dir}"/holding-*; do
     [ -f "${file}" ] || continue
     value="$(cat "${file}" 2>/dev/null || true)"
-    [[ "${value}" =~ ^[0-9]+$ ]] && total=$((total + now - value))
+    [[ "${value}" =~ ^[0-9]+$ ]] && (( now > value )) && total=$((total + now - value))
   done
   printf '%s\n' "${total}"
 }
 
 gate_hold_region_spent() {
-  local dir="$1" region="$2" total=0 value
+  local dir="$1" region="$2" now total=0 value
+  now="$(date +%s)"
   if [ -f "${dir}/held-${region}" ]; then
     while IFS= read -r value; do
       [[ "${value}" =~ ^[0-9]+$ ]] && total=$((total + value))
     done < "${dir}/held-${region}"
   fi
   value="$(cat "${dir}/holding-${region}" 2>/dev/null || true)"
-  [[ "${value}" =~ ^[0-9]+$ ]] && total=$((total + $(date +%s) - value))
+  [[ "${value}" =~ ^[0-9]+$ ]] && (( now > value )) && total=$((total + now - value))
   printf '%s\n' "${total}"
 }
 

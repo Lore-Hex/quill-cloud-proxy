@@ -2682,6 +2682,18 @@ class ProofTests(unittest.TestCase):
                     change(document)
             return apply
 
+        def advertised_as_pending(change=None):
+            """What one document advertises is pending in the other: the
+            comparison does not ask which list of a document an epoch is in,
+            the list of advertised epochs included."""
+            def apply(document):
+                advertised = document["epochs"].pop(0)
+                document["pending"].insert(0, {name: advertised[name] for name in
+                                               ("epoch_id", "open_not_after", "possession_key")})
+                if change is not None:
+                    change(document)
+            return apply
+
         def run_collect(other, **options):
             reader = gate.ProofReader()
             reader.keys = f.keys
@@ -2699,11 +2711,19 @@ class ProofTests(unittest.TestCase):
 
         # Two documents that agree: the member whose answer it is has one.
         # They agree as well when each has an epoch in another list.
-        for label, same in (("the same lists", None), ("exchanged lists", exchanged())):
+        for label, same in (("the same lists", None), ("exchanged lists", exchanged()),
+                            ("an advertised epoch that is pending in the other document",
+                             advertised_as_pending())):
             with self.subTest(agree=label):
                 other = others(same)
                 answers, _ = run_collect(other, custody=True)
                 self.assertEqual(answers[m1.key]["verification"], "ok")
+        # The epoch that is moved is one the first document advertises, and
+        # the other document has it in its pending list after the move.
+        moved = json.loads(json.dumps(doc_obj))
+        advertised_as_pending()(moved)
+        self.assertEqual(moved["pending"][0]["epoch_id"], doc_obj["epochs"][0]["epoch_id"])
+        self.assertNotIn(moved["pending"][0]["epoch_id"], [entry["epoch_id"] for entry in moved["epochs"]])
         self.assertNotEqual(json.loads(f.document)["pending"][0]["epoch_id"],
                             json.loads(f.document)["open_only"][0]["epoch_id"])
 
@@ -2721,6 +2741,12 @@ class ProofTests(unittest.TestCase):
             "possession key of an epoch that only opens in the other document": exchanged(
                 lambda document: document["pending"][0].update(
                     possession_key=dict(doc_obj["pending"][0]["possession_key"]))),
+            # The same, where one document advertises the epoch and the other
+            # has it pending.
+            "open window of an epoch that the other document advertises": advertised_as_pending(later("pending")),
+            "possession key of an epoch that the other document advertises": advertised_as_pending(
+                lambda document: document["pending"][0].update(
+                    possession_key=dict(doc_obj["open_only"][0]["possession_key"]))),
         }
         for label, change in changes.items():
             with self.subTest(differs=label):

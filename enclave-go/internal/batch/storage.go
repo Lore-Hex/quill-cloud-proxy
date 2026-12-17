@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -385,7 +386,7 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 		}
 		return j, nil
 	}
-	if !matchesManagedJob(j, op.job) {
+	if !matchesManagedJob(j, data, op.job) {
 		return job{}, s.invalidRecord(stored.Name, op, 4)
 	}
 	if err := s.bindOperation(ctx, op, caller); err != nil {
@@ -422,7 +423,7 @@ func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, cal
 		}
 		return j, nil
 	}
-	if !matchesPoolJob(j, op.job) {
+	if !matchesPoolJob(j, data, op.job) {
 		return auctionJob{}, s.invalidRecord(stored.Name, op, 4)
 	}
 	if err := s.bindOperation(ctx, op, caller); err != nil {
@@ -692,15 +693,54 @@ func (r *storageRuntime) searchMarkers(ctx context.Context) {
 func matchesManaged(j job, m format3.Manifest) bool {
 	return m.Kind == format3.KindManaged && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && j.ExpiresAt == m.DeadlineBound
 }
-func matchesManagedJob(j job, h *heldJob) bool {
-	return matchesManaged(j, h.manifest) && j.Sealed == h.sealed && j.EndBound == h.endBound
+
+// matchesManagedJob is check 4 for a managed record: j is the record that
+// data decoded to, and both are compared with the verified context.
+func matchesManagedJob(j job, data []byte, h *heldJob) bool {
+	return matchesManaged(j, h.manifest) && matchesSchema2Copies(data, h)
 }
 func matchesPool(j auctionJob, m format3.Manifest) bool {
 	terms := format3.PoolTerms{OrderID: j.OrderID, Grade: j.Grade, LimitBPS: int64(j.LimitBPS), LifetimeSeconds: int64(j.LifetimeSeconds), OnDeadline: j.OnDeadline, MinPrivacy: j.MinPrivacy, MaxPrice: j.MaxPrice, FinishWithin: j.FinishWithin, Instant: j.Instant}
 	return m.Kind == format3.KindPool && sameManifest(j.Batch, j.OwnerLookupHash, j.ExpiresAt, m) && m.Pool != nil && *m.Pool == terms
 }
-func matchesPoolJob(j auctionJob, h *heldJob) bool {
-	return matchesPool(j, h.manifest) && j.Sealed == h.sealed && j.EndBound == h.endBound
+
+// matchesPoolJob is check 4 for a Pool record, as matchesManagedJob is for a
+// managed one.
+func matchesPoolJob(j auctionJob, data []byte, h *heldJob) bool {
+	return matchesPool(j, h.manifest) && matchesSchema2Copies(data, h)
+}
+
+// recordSchema2Copies is how a record spells the two members that only a
+// record of schema 2 has. A decoded struct cannot tell a member that is left
+// out from one that is null or zero, and check 4 has to.
+type recordSchema2Copies struct {
+	Sealed   json.RawMessage `json:"sealed"`
+	EndBound json.RawMessage `json:"end_bound"`
+}
+
+// matchesSchema2Copies is check 4's comparison of a record's sealed and
+// end_bound with the verified context
+// (docs/design/sealed-batches-first-launch.md, "The storage reader"), made
+// on the record's own JSON. sealed is true or false and equals the
+// manifest's; left out it reads as false. end_bound is there under schema
+// 2, as the manifest's integer whatever its value, and is not there under
+// schema 1.
+func matchesSchema2Copies(data []byte, h *heldJob) bool {
+	var copies recordSchema2Copies
+	if err := json.Unmarshal(data, &copies); err != nil {
+		return false
+	}
+	sealed := "false"
+	if copies.Sealed != nil {
+		sealed = string(copies.Sealed)
+	}
+	if sealed != strconv.FormatBool(h.sealed) {
+		return false
+	}
+	if h.schema != sealedfmt.RecordSchema {
+		return copies.EndBound == nil
+	}
+	return string(copies.EndBound) == strconv.FormatInt(h.endBound, 10)
 }
 
 // shadowRecordAgrees decodes a record of today's format of a shadow job and
@@ -721,10 +761,10 @@ func validRecordFor(op *storageOperation, data []byte) bool {
 			return false
 		}
 		j, err := decodeAuctionJob(data)
-		return err == nil && matchesPoolJob(j, op.job)
+		return err == nil && matchesPoolJob(j, data, op.job)
 	}
 	j, err := decodeJob(data)
-	return err == nil && matchesManagedJob(j, op.job)
+	return err == nil && matchesManagedJob(j, data, op.job)
 }
 
 func decodeExactJSON(data []byte, out *any) error {

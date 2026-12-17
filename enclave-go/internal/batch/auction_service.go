@@ -195,11 +195,12 @@ type auctionJob struct {
 	SpotStarted bool `json:"spot_started,omitempty"`
 	// Schema 2 members, which check 4 compares with the manifest as it does
 	// for a managed record (docs/design/sealed-batches-first-launch.md, "The
-	// storage reader"). Under schema 1 both are zero, so every existing
+	// storage reader"). Under schema 1 neither is set, so every existing
 	// record keeps its exact bytes, and no image writes a Pool record of
-	// schema 2.
-	Sealed   bool  `json:"sealed,omitempty"`
-	EndBound int64 `json:"end_bound,omitempty"`
+	// schema 2. EndBound is a pointer for the reason given at the managed
+	// record's.
+	Sealed   bool   `json:"sealed,omitempty"`
+	EndBound *int64 `json:"end_bound,omitempty"`
 }
 
 func (j auctionJob) storedPoolInfo() *PoolInfo {

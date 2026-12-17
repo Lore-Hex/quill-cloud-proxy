@@ -297,7 +297,10 @@ rolled.
   started), and after ten minutes at most. A wave that took all of that
   leaves it nothing, or too little to finish. What the gates before the
   wave held is not the wave's: it counts as spent, and so does a hold of
-  theirs whose record was never closed.
+  theirs whose record was never closed. Hold records that cannot be give
+  the check no time either: an open hold dated after now adds nothing and
+  takes nothing back, and a total that is no number of seconds a job can
+  have held counts as a budget that is all spent.
 - `the start of its step is not known`, `the forward deadline of its step
   is not known`: the step did not hand the check what it counts with.
   That is a fault of the workflow, not of the fleet.

@@ -1462,6 +1462,35 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 ),
                 ["25s", "10s", "90s", "100s"],
             ),
+            # With three hundred seconds of the budget left when the step
+            # started, the same hundred seconds are the step's.
+            # The same clock with records that can be: the step's hundred
+            # seconds are counted.
+            "a late clock": (
+                dict(
+                    now=1765000000 + (end - 1000) + 50,
+                    mark="1765000000 0",
+                    held={"held-us-east4": "100\n"},
+                ),
+                ["25s", "10s", "50s", "50s"],
+            ),
+            "a hundred seconds held with some of the budget left": (
+                dict(
+                    now=end + 30,
+                    mark="1000 900",
+                    held={"held-us-central1": "900\n", "held-us-east4": "100\n"},
+                ),
+                ["25s", "10s", "70s", "70s"],
+            ),
+            # A finished hold of the step's regions counts beside an open
+            # record of theirs from after now, which adds nothing.
+            "a finished hold beside an open record from after now": (
+                dict(
+                    now=end + 50,
+                    held={"held-us-east4": "100\n", "holding-us-east4": f"{end + 400}\n"},
+                ),
+                ["25s", "10s", "50s", "50s"],
+            ),
             "a budget that is no number counts as the usual one": (
                 dict(now=end + 1150, held={"held-europe-west4": "5000\n"}, budget="plenty"),
                 ["25s", "10s", "50s", "50s"],
@@ -1513,6 +1542,29 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             ),
             "a budget of nothing": dict(
                 now=end, held={"held-europe-west4": "5000\n"}, budget="0"
+            ),
+            # An earlier region whose open record is from after now spent what
+            # its finished holds say, and the mark said so. What a region of
+            # the step held then adds nothing.
+            "an earlier region's open record from after now gives nothing back": dict(
+                now=end + 30,
+                mark="1000 1200",
+                held={
+                    "held-us-central1": "1200\n",
+                    "holding-us-central1": f"{end + 330}\n",
+                    "held-us-east4": "100\n",
+                },
+            ),
+            "a mark that says all of the budget is spent": dict(
+                now=end, mark="1000 999999999", held={"held-europe-west4": "500\n"}
+            ),
+            # A region of the step whose records give no number of seconds a
+            # job can have held, here by an opening that lost its last digits,
+            # adds nothing: the check gets less time for it, not more.
+            "a region of the step whose open record is no time": dict(
+                now=1765000000 + (end - 1000) + 50,
+                mark="1765000000 0",
+                held={"held-us-east4": "100\n", "holding-us-east4": "176\n"},
             ),
         }
         for label, arguments in refused.items():
@@ -1635,6 +1687,26 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             "an open record from after now": (
                 dict(now=12345, held={"holding-us-east4": "12400\n"}),
                 "12345 0\n",
+            ),
+            # And a record that cannot be gives nothing of the budget back.
+            # An open hold from after now takes nothing from what was spent.
+            "an open record from after now beside what was spent": (
+                dict(now=10000, held={"held-us-central1": "1200\n", "holding-us-central1": "10300\n"}),
+                "10000 1200\n",
+            ),
+            # A total that no job can have held, here by an opening that lost
+            # its last digits, says that all of it is spent.
+            "an open record that is no time": (
+                dict(now=1765000000, held={"held-us-central1": "100\n", "holding-us-central1": "176\n"}),
+                "1765000000 999999999\n",
+            ),
+            "finished holds that are no seconds of a job": (
+                dict(now=12345, held={"held-us-central1": "999999999\n1\n"}),
+                "12345 999999999\n",
+            ),
+            "the most that is still a number of seconds": (
+                dict(now=12345, held={"held-us-central1": "999999997\n1\n"}),
+                "12345 999999998\n",
             ),
         }
         for label, (arguments, expected) in marks.items():
