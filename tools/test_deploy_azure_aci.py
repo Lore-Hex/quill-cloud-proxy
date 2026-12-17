@@ -453,6 +453,15 @@ class DeployHarness(unittest.TestCase):
         self.state = root / "state"
         self.state.mkdir()
 
+        # The script finds the published measurements from the name it is run
+        # by: one in a tree of this test's, so that no real rollout's record
+        # decides a result here.
+        self.run_as = root / "tools" / SCRIPT.name
+        self.run_as.parent.mkdir()
+        published = root / "trust-page/trust/accepted-hostdata-azure.txt"
+        published.parent.mkdir(parents=True)
+        published.write_text("0" * 64 + "\n")
+
         # Stub the RESOLVER too, or phase_verify's DNS-propagation wait queries
         # real DNS for the real API_HOST and waits for production to become the
         # stub's 10.0.0.9. It never does, so the wait burns
@@ -639,10 +648,10 @@ class DeployHarness(unittest.TestCase):
 
     def run_script(self, *args: str, **env_overrides: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["bash", str(SCRIPT), *args],
+            ["bash", "-c", 'source "$REAL_SCRIPT"', str(self.run_as), *args],
             capture_output=True,
             text=True,
-            env=self.script_env(**env_overrides),
+            env={**self.script_env(**env_overrides), "REAL_SCRIPT": str(SCRIPT)},
             timeout=300,
         )
 

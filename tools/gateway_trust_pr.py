@@ -46,11 +46,9 @@ PLANE_PATHS = {
         "trust-page/trust/aws-release.json",
         "trust-page/trust/accepted-pcr0s-aws.txt",
         "trust-page/trust/pcr0-aws.txt",
-        "trust-page/trust/eif/",
         "trust-page/aws-release.json",
         "trust-page/accepted-pcr0s-aws.txt",
         "trust-page/pcr0-aws.txt",
-        "trust-page/eif/",
         "trust-page/pcr0.txt",
     ),
     "azure": (
@@ -61,6 +59,11 @@ PLANE_PATHS = {
         "trust-page/hostdata-azure.txt",
         "trust-page/accepted-hostdata-azure.txt",
     ),
+}
+# The records named after what they describe, with their signatures.
+NAMED_RECORDS = {
+    "aws": re.compile(r"trust-page/(?:trust/)?eif/[0-9a-f]{40}/[0-9a-f]{64}/manifest\.json(?:\.bundle)?"),
+    "azure": re.compile(r"trust-page/trust/azure-builds/[0-9a-f]{64}\.json(?:\.bundle)?"),
 }
 SIGNER = {"aws": "publish-trust-aws.yml", "azure": "publish-trust-azure.yml"}
 BRANCH = re.compile(r"bot/(aws|azure)-trust-[a-z0-9-]{1,80}")
@@ -97,9 +100,7 @@ def changed_paths() -> list[str]:
 
 
 def allowed(plane: str, path: str) -> bool:
-    if plane == "azure" and re.fullmatch(r"trust-page/trust/azure-builds/[a-f0-9]{64}\.json(?:\.bundle)?", path):
-        return True
-    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in PLANE_PATHS[plane])
+    return path in PLANE_PATHS[plane] or NAMED_RECORDS[plane].fullmatch(path) is not None
 
 
 def require_only_plane_changes(plane: str, paths: list[str]) -> None:
@@ -112,7 +113,7 @@ def require_only_plane_changes(plane: str, paths: list[str]) -> None:
 
 def record_only(base: str, repo: Path = Path(".")) -> bool:
     """Whether HEAD changes since base only one plane's record, as plain files."""
-    raw = subprocess.run(["git", "diff", "--raw", "-z", "--no-renames", base, "HEAD"],
+    raw = subprocess.run(["git", "diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none", base, "HEAD"],
                          cwd=repo, check=True, capture_output=True, timeout=60).stdout
     fields = os.fsdecode(raw).split("\0")[:-1]
     paths = []
@@ -134,7 +135,7 @@ def checks_verdict(rollup: list[dict]) -> str:
 
     Success also requires main's required contexts to be present and green:
     the merging token can bypass branch protection, so an all-green rollup
-    that CI has not populated yet must not read as success."""
+    that CI has not populated yet must not read as success, nor one skipped."""
     if not rollup:
         return "pending"
     names = {check.get("name") or check.get("context") for check in rollup}
@@ -150,7 +151,8 @@ def checks_verdict(rollup: list[dict]) -> str:
             continue
         if status != "COMPLETED":
             verdict = "pending"
-        elif conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
+        elif conclusion not in ({"SUCCESS"} if check.get("name") in REQUIRED_CHECKS
+                                else {"SUCCESS", "SKIPPED", "NEUTRAL"}):
             return "failure"
     return verdict
 

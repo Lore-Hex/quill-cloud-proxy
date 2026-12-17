@@ -30,7 +30,8 @@ jobs:
         working-directory: .
         run: |
           only=false
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          # Never for a change to the tools: it could answer for itself.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet HEAD^1 HEAD -- tools; then
             only="$(python3 tools/gateway_trust_pr.py record-only --base HEAD^1)"
           fi
           echo "record_only=$only" >> "$GITHUB_OUTPUT"

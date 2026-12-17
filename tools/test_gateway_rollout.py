@@ -182,8 +182,13 @@ class TrustPrTests(unittest.TestCase):
 
     def test_a_plane_pr_changes_only_that_planes_trust_files(self):
         trust_pr.require_only_plane_changes("aws", ["trust-page/trust/aws-release.json",
-                                                    "trust-page/trust/eif/x/y/manifest.json"])
+                                                    EIF, EIF + ".bundle", OLD_EIF])
         for plane, stray in (("aws", "trust-page/trust/azure-release.json"),
+                             ("aws", "trust-page/trust/eif/readme.html"),
+                             ("aws", "trust-page/trust/eif/a/b/manifest.json"),
+                             ("aws", EIF.replace("manifest.json", "index.html")),
+                             ("aws", EIF + "/x"),
+                             ("azure", EIF),
                              ("azure", "trust-page/trust/aws-release.json"),
                              ("aws", "tools/aws_gateway_rollout.py")):
             with self.assertRaises(SystemExit):
@@ -203,6 +208,9 @@ class TrustPrTests(unittest.TestCase):
         self.assertEqual(trust_pr.checks_verdict(done_all), "success")
         self.assertEqual(trust_pr.checks_verdict(done_all + [running]), "pending")
         self.assertEqual(trust_pr.checks_verdict([running, failed]), "failure")
+        self.assertEqual(trust_pr.checks_verdict(required + [{**done, "conclusion": "SKIPPED"}]), "success")
+        for left_out in ("SKIPPED", "NEUTRAL"):
+            self.assertEqual(trust_pr.checks_verdict([required[0], {**required[1], "conclusion": left_out}]), "failure")
 
 
 AZURE_RECORD = ["trust-page/accepted-hostdata-azure.txt", "trust-page/azure-release.json",
@@ -211,7 +219,8 @@ AZURE_RECORD = ["trust-page/accepted-hostdata-azure.txt", "trust-page/azure-rele
 AWS_RECORD = ["trust-page/accepted-pcr0s-aws.txt", "trust-page/aws-release.json", "trust-page/pcr0-aws.txt",
               "trust-page/pcr0.txt", "trust-page/trust/accepted-pcr0s-aws.txt",
               "trust-page/trust/aws-release.json", "trust-page/trust/pcr0-aws.txt"]
-OLD_EIF = "trust-page/trust/eif/old/manifest.json"
+EIF = "trust-page/trust/eif/" + "a" * 40 + "/" + "b" * 64 + "/manifest.json"
+OLD_EIF = "trust-page/eif/" + "c" * 40 + "/" + "d" * 64 + "/manifest.json"
 WHOLE = "steps.scope.outputs.record_only != 'true'"
 
 
@@ -226,8 +235,8 @@ class RecordOnlyTests(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         for path in [*AZURE_RECORD, *AWS_RECORD, OLD_EIF, "trust-page/index.html", "trust-page/gcp-release.json"]:
             self.write(path, "old\n")
-        (self.repo / OLD_EIF).with_name("run.sh").write_text("old\n")
-        (self.repo / OLD_EIF).with_name("run.sh").chmod(0o755)
+        self.write(OLD_EIF + ".bundle", "old\n")
+        (self.repo / (OLD_EIF + ".bundle")).chmod(0o755)
         tool = self.repo / "tools/gateway_trust_pr.py"
         tool.parent.mkdir()
         tool.write_bytes((ROOT / "tools/gateway_trust_pr.py").read_bytes())
@@ -267,7 +276,7 @@ class RecordOnlyTests(unittest.TestCase):
             (self.repo / AZURE_RECORD[0]).chmod(0o755)
 
         def no_longer_executable() -> None:
-            (self.repo / OLD_EIF).with_name("run.sh").chmod(0o644)
+            (self.repo / (OLD_EIF + ".bundle")).chmod(0o644)
 
         def link() -> None:
             (self.repo / AZURE_RECORD[0]).unlink()
@@ -278,7 +287,20 @@ class RecordOnlyTests(unittest.TestCase):
 
         def retired() -> None:
             (self.repo / OLD_EIF).unlink()
-            self.write("trust-page/trust/eif/new/manifest.json", "new\n")
+            self.write(EIF, "new\n")
+
+        def removed_tool() -> None:
+            writes(*AZURE_RECORD)()
+            (self.repo / "tools/gateway_trust_pr.py").unlink()
+
+        def repository() -> None:
+            # A commit of another repository where a record file was.
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
+                                  text=True, timeout=60).stdout.strip()
+            (self.repo / AZURE_RECORD[0]).unlink()
+            self.git("add", "-A")
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{head},{AZURE_RECORD[0]}")
+            (self.repo / AZURE_RECORD[0]).mkdir()
 
         for name, change, want in (
             ("Azure's record and its build witness", writes(*AZURE_RECORD, witness, witness + ".bundle"), True),
@@ -296,6 +318,12 @@ class RecordOnlyTests(unittest.TestCase):
             ("a file no longer executable", no_longer_executable, False),
             ("a file made a link", link, False),
             ("a file moved out of the record", moved_out, False),
+            ("the record and a file removed", removed_tool, False),
+            ("a file made a submodule", repository, False),
+            ("another file in an image's folder", writes(EIF, EIF.replace("manifest.json", "index.html")), False),
+            ("a page beside the images", writes(EIF, "trust-page/trust/eif/readme.html"), False),
+            ("a name that only ends like a record's", writes(AZURE_RECORD[0], "x\n" + AZURE_RECORD[0]), False),
+            ("a name that only begins like one", writes(AZURE_RECORD[0], AZURE_RECORD[0] + "\n"), False),
         ):
             with self.subTest(name):
                 self.merge(change)
@@ -319,6 +347,11 @@ class RecordOnlyTests(unittest.TestCase):
         self.assertEqual(ask("push"), (0, "record_only=false\n"))
         self.merge(lambda: self.write("tools/x.py", "new\n"))
         self.assertEqual(ask("pull_request"), (0, "record_only=false\n"))
+        # A change to the tools never answers for itself.
+        for path in ("tools/gateway_trust_pr.py", "tools/json.py"):
+            self.merge(lambda path=path: self.write(path, "print('true')\n"))
+            self.assertEqual(ask("pull_request"), (0, "record_only=false\n"))
+        self.merge(lambda: self.write(AZURE_RECORD[0], "new\n"))
         (self.repo / "tools/gateway_trust_pr.py").write_text("raise SystemExit(3)\n")
         code, said = ask("pull_request")
         self.assertNotEqual(code, 0)
@@ -339,6 +372,12 @@ class RecordOnlyTests(unittest.TestCase):
             self.assertEqual((name, job["needs"], job["if"]), (
                 name, "scope", "${{ !cancelled() && needs.scope.outputs.record_only != 'true' }}"))
         ask = scope["steps"][1]
+        for name, job in self.ci().items():
+            # Each job tests what the question is asked about: the merge with
+            # main, never the branch's own last commit.
+            checkouts = [s.get("with", {}) for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+            self.assertEqual(len(checkouts), 1, name)
+            self.assertLessEqual(set(checkouts[0]), {"fetch-depth"}, name)
         for job in (scope, *required.values()):
             self.assertNotEqual(job["steps"][0].get("with", {}).get("fetch-depth", 1), 1)
             self.assertEqual(job["steps"][1], ask)
@@ -352,6 +391,20 @@ class RecordOnlyTests(unittest.TestCase):
                 self.assertNotIn("continue-on-error", step)
                 if step.get("id") != "sidecar-go" and step.get("working-directory") != "enclave-go/sidecar":
                     self.assertIn(step.get("if", WHOLE), (WHOLE,))
+        # What every other pull request runs, in this order.
+        self.assertEqual([s.get("name") or s["uses"].split("@")[0] for s in required["parent"]["steps"]], [
+            "actions/checkout", ask["name"], "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv", "Sync", "Lint",
+            "Format", "Typecheck (mypy --strict, py3.11)", "Test", "actions/setup-go",
+            "Build, vet, race-test and scan AWS attestation sidecar",
+            "Build, vet, race-test and scan GCP attestation sidecar"])
+        self.assertEqual([s["name"] for s in required["trust-page-validation"]["steps"] if s.get("if") == WHOLE], [
+            "Validate import and signer policies with mocked AWS",
+            "Test rollout hold, secondary wave and Azure ACI contracts", "Test deploy gate helpers",
+            "Test custody list publisher", "Rehearse replacement decisions offline",
+            "Test the sealed batches load harness", "Verify the offline collector signature policy",
+            "Verify the attestation dependency lock"])
+        self.assertIn("python3 -m unittest tools.test_gateway_rollout",
+                      "\n".join(s.get("run", "") for s in required["trust-page-validation"]["steps"]).split("\n"))
         go = next(s for s in required["parent"]["steps"] if s.get("id") == "sidecar-go")
         self.assertEqual(go["if"], "${{ !cancelled() && steps.scope.outcome == 'success' && " + WHOLE + " }}")
         self.assertEqual(always["parent"], ["actions/checkout", ask["name"]])
