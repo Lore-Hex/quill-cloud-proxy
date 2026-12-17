@@ -1424,6 +1424,22 @@ class LatenessTests(DriverCase):
                                   "p99": float(expected_ms)})
 
 
+class FinishEvent(threading.Event):
+    """The driver's end, on a clock that only its waits move. A poller may wait
+    for it or sleep on the clock."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+
+    def wait(self, timeout=None) -> bool:
+        if timeout is None:
+            raise AssertionError("the poller waits with no limit")
+        if not self.is_set():
+            self.clock.sleep(timeout)
+        return self.is_set()
+
+
 class PollingTests(DriverCase):
     def test_polls_are_scheduled_within_the_configured_interval_and_jitter(self):
         for delay, jitter, expected, expected_sleeps in ((None, -2.0, 4.0, [1.0] * 4),
@@ -1434,6 +1450,7 @@ class PollingTests(DriverCase):
                 start = float(int(self.harness.clock.now()))
                 clock = fakes.FixedClock(start)
                 driver = Driver(self.harness.manifest, clock, self.out)
+                driver._finish = FinishEvent(clock)
                 driver._poll_slots = threading.BoundedSemaphore(1)
                 sleeps = []
                 seen = []
@@ -1479,6 +1496,7 @@ class PollingTests(DriverCase):
         body = self.harness.manifest.body(slot.phase, slot.kind, slot.job, slot.items)
         driver._create_slots, driver._poll_slots = FreeCalls(1), threading.BoundedSemaphore(1)
         driver._create_slots.release = lambda: None
+        driver._finish = FinishEvent(clock)
         driver._creates = mock.Mock(submit=lambda call, *args: call(*args))
         driver.read = mock.Mock(return_value=(503, None, "http_503"))
         polled = []
