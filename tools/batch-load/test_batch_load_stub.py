@@ -260,8 +260,8 @@ class ScheduleTests(StubCase):
             self.post(self.case_body("finishing"))
         with self.assertRaises((http.client.HTTPException, OSError, ValueError)):
             fakes._assemble(self.post(self.case_body("finishing", stream=True))[2])
-        self.wait_for(lambda: len(self.records("end")) == 4)
-        self.assertEqual([r["outcome"] for r in self.records("end")],
+        ends = sorted(self.records("end"), key=lambda record: record["arrive"])
+        self.assertEqual([r["outcome"] for r in ends],
                          ["error", "ended_before_headers", "ended_mid_body", "ended_mid_body"])
 
 
@@ -303,8 +303,13 @@ class BarrierTests(StubCase):
         self.assertEqual([r["why"] for r in self.records("barrier_end")], ["released"])
 
     def test_a_barrier_ends_at_its_bound(self):
-        self.assertEqual(self.arm(pass_first_items=0)[0], 200)
+        hold = 43200  # half the longest the manifest allows
+        before = self.harness.clock.now()
+        self.assertEqual(self.arm(pass_first_items=0, max_hold_seconds=hold)[0], 200)
+        after = self.harness.clock.now()
         deadline = self.status()["barriers"][0]["deadline"]
+        self.assertLessEqual(before + hold, deadline)
+        self.assertLessEqual(deadline, after + hold)
         thread, result = self.background(0)
         self.wait_for(lambda: len(self.status()["held"]) == 1)
         self.harness.clock.pass_when(lambda: True, deadline)
@@ -399,6 +404,7 @@ class AdminTests(StubCase):
     def test_the_ledger_is_read_in_whole_lines(self):
         for item in range(3):
             self.post(self.body(item=item))
+        self.assertEqual(len(self.records("end")), 3)
         connection = http.client.HTTPConnection("127.0.0.1", self.admin_port, timeout=fakes.GUARD)
         connection.request("GET", "/admin/ledger?offset=0&limit=65536",
                            headers={"Authorization": "Bearer " + self.harness.admin_key})

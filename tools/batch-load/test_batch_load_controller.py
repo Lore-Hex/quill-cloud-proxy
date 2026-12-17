@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 import loopback_fakes as fakes  # noqa: E402
 from loopback_fakes import FixedClock  # noqa: E402
 from batchload.controller import Controller  # noqa: E402
-from batchload.driver import Driver, read_stop, write_stop  # noqa: E402
+from batchload.driver import read_stop, write_stop  # noqa: E402
 from batchload.journal import Journal  # noqa: E402
 from batchload.stub import PROVIDER_PATH  # noqa: E402
 
@@ -208,7 +208,7 @@ class WatchTests(ControllerCase):
 class ObeyTests(ControllerCase):
     def test_the_driver_stops_submitting_when_the_controller_stops_the_run(self):
         self.harness.write_observations()
-        driver = Driver(self.harness.manifest, self.harness.clock, self.out)
+        driver = fakes.GuardedDriver(self.harness.manifest, self.harness.clock, self.out)
         two_sent = threading.Event()
         stopped = threading.Event()
         gate_failed: list[str] = []
@@ -226,7 +226,7 @@ class ObeyTests(ControllerCase):
         driver._dispatch = gated
         self.addCleanup(stopped.set)
         result = {}
-        thread = threading.Thread(target=lambda: result.setdefault("code", driver.submit()), daemon=True)
+        thread = fakes.Caller(lambda: result.setdefault("code", driver.submit()))
         thread.start()
         fakes.wait_for(lambda: two_sent.is_set() or not thread.is_alive())
         self.assertTrue(two_sent.is_set())
@@ -241,7 +241,7 @@ class ObeyTests(ControllerCase):
                          ["controller:threshold:store_operations"])
         self.assertLess(len(self.harness.gateway.creates), 8)
         self.assertEqual(self.stops(), [{"run": "rehearsal-unit", "reason": "threshold:store_operations"}])
-        report = Driver(self.harness.manifest, self.harness.clock, self.out).report()
+        report = fakes.GuardedDriver(self.harness.manifest, self.harness.clock, self.out).report()
         self.assertEqual(report["accounting"]["why_incomplete"], [])  # accepted work still drained
 
 

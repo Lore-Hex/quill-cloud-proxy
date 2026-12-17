@@ -126,15 +126,31 @@ class HaltTests(unittest.TestCase):
         self.service.arm("waiting", "s1", 0, 50, 1, "127.0.0.1")
         self.admin.halt()
         self.assertEqual(self.service.barriers["waiting"].state, "armed")
+        timeouts = []
+
         def check(condition, timeout):
+            timeouts.append(timeout)
             return condition()
         with mock.patch.object(self.service, "active", 1), mock.patch.object(
                 self.service.cond, "wait_for", side_effect=check):
             with self.assertRaises(AnswerError):
                 self.admin.halt("cleanup")
+        self.assertEqual(timeouts, [1])
         self.assertEqual(self.service.barriers["waiting"].state, "expired")
         self.admin.halt("cleanup")
         self.assertEqual(self.service.expired, "admin:cleanup")
+
+    def test_a_barrier_ends_when_its_hold_is_over(self):
+        self.service.arm("waiting", "s1", 0, 50, 1, "127.0.0.1")
+        barrier = self.service.barriers["waiting"]
+        self.assertEqual(barrier.deadline, 1_800_000_050)
+        for self.now, state in ((1_800_000_049.999, "armed"), (1_800_000_050, "timeout")):
+            with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]):
+                self.service._reap()
+            self.assertEqual(barrier.state, state)
+        records, _, _ = read_records(self.manifest["stub"]["ledger_file"])
+        self.assertEqual([(r["name"], r["why"]) for r in records if r["k"] == "barrier_end"],
+                         [("waiting", "timeout")])
 
     def test_work_cutoff_ends_held_work_without_administration(self):
         self.service.arm("waiting", "s1", 0, 50, 1, "127.0.0.1")

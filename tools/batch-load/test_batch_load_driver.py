@@ -22,10 +22,12 @@ from batchload import fixtures  # noqa: E402
 from batchload.clients import AnswerError  # noqa: E402
 from batchload.controller import Controller  # noqa: E402
 from batchload.ownerfiles import CredentialError  # noqa: E402
-from batchload.driver import Driver, Refused, read_stop, write_stop  # noqa: E402
+from batchload.driver import Refused, read_stop, write_stop  # noqa: E402
 from batchload.httpclient import CallError  # noqa: E402
 from batchload.journal import JournalError, fold  # noqa: E402
 from batchload.stub import PROVIDER_PATH  # noqa: E402
+
+Driver = fakes.GuardedDriver
 
 RESTARTED_DRIVER = """
 import sys, threading
@@ -93,8 +95,9 @@ class DriverCase(unittest.TestCase):
                 and all(job.terminal for name, job in state.jobs.items() if name != excluded and job.exists))
 
     def in_thread(self, call):
+        """Runs call in the background; joining the thread raises what it raised."""
         result = {}
-        thread = threading.Thread(target=lambda: result.setdefault("value", call()), daemon=True)
+        thread = fakes.Caller(lambda: result.setdefault("value", call()))
         thread.start()
         return thread, result
 
@@ -223,6 +226,29 @@ class AmbiguousTests(DriverCase):
         self.assertEqual((pool["ambiguous"]["created"]["jobs"], pool["ambiguous"]["not_created"]["jobs"],
                           pool["items_completed"]), (1, 1, 6))
         self.assert_exact(report)
+
+
+class CreateTimeoutTests(DriverCase):
+    @staticmethod
+    def change(document):
+        document["target"]["create_timeout_seconds"] = 2
+
+    def test_a_create_waits_for_its_answer_no_longer_than_configured(self):
+        driver = Driver(self.harness.manifest, self.harness.clock, self.out)
+        driver.open()
+        connection = mock.Mock()
+        connection.getresponse.side_effect = TimeoutError
+        driver.target._connection = mock.Mock(return_value=connection)
+        try:
+            driver.journal.append({"k": "intent", "job": "s1", "kind": "managed", "phase": "plateau", "case": None,
+                                   "items": 2, "bytes": 2, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
+            driver._send_create("s1", "managed", b"{}")
+        finally:
+            driver.journal.close()
+        driver.target._connection.assert_called_once_with(2, None)
+        connection.sock.settimeout.assert_called_once_with(2)
+        connection.getresponse.assert_called_once_with()
+        self.assertEqual(self.by_job("ambiguous")["s1"]["why"], "TimeoutError")
 
 
 class UnresolvedTests(DriverCase):
@@ -420,21 +446,20 @@ class StopTests(DriverCase):
         driver = self.driver()
         dispatch = driver._dispatch
 
-        def after_s2(job, *args):
+        def one_at_a_time(job, *args):
             ok = dispatch(job, *args)
-            if job == "s2" and ok:
-                self.wait_for(lambda: any(r["k"] in ("accepted", "refused", "ambiguous") and r.get("job") == "s2"
+            if ok:
+                self.wait_for(lambda: any(r["k"] in ("accepted", "refused", "ambiguous") and r.get("job") == job
                                           for r in self.harness.journal()))
             return ok
-        driver._dispatch = after_s2
+        driver._dispatch = one_at_a_time
         self.assertEqual(driver.submit(), 3)
         (stop,) = self.records("stop")
         self.assertEqual(stop["why"], "max_ambiguous_creates")
-        sent = self.harness.gateway.creates
-        self.assertLess(len(sent), 8)
+        self.assertEqual(self.harness.gateway.creates, ["s1", "s2"])
         report = self.driver().report()
-        self.assertGreater(report["accounting"]["kinds"]["managed"]["unsubmitted"]["jobs"]
-                           + report["accounting"]["kinds"]["pool"]["unsubmitted"]["jobs"], 0)
+        self.assertEqual(report["accounting"]["kinds"]["managed"]["unsubmitted"]["jobs"]
+                         + report["accounting"]["kinds"]["pool"]["unsubmitted"]["jobs"], 6)
         self.assertEqual(self.by_job("resolved")["s2"]["outcome"], "created")
         self.assert_exact(report)
         with self.assertRaises(Refused):
@@ -1071,7 +1096,7 @@ class CopyLockTests(DriverCase):
                 with self.assertRaises(BlockingIOError):
                     real_flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             with mock.patch("batchload.driver.fcntl.flock", watched_flock):
-                thread, _ = self.in_thread(self.driver().sync_ledger)
+                thread, _ = self.in_thread(self.driver().sync_ledger)  # joining it raises a failed copy
                 self.wait_for(lambda: waiting.is_set() or not thread.is_alive())
                 self.assertTrue(waiting.is_set())
                 self.assertEqual(events, [])
@@ -1246,7 +1271,65 @@ class DurabilityTests(DriverCase):
         self.assertEqual(late, [])
 
 
+class FreeCalls:
+    """So many free calls, none of which ever ends. A create that waits for
+    one fails at once."""
+
+    def __init__(self, free: int):
+        self.free = free
+
+    def acquire(self, blocking=True, timeout=None) -> bool:
+        if self.free > 0:
+            self.free -= 1
+            return True
+        if blocking:
+            raise AssertionError("a create waited for a free call")
+        return False
+
+
 class LatenessTests(DriverCase):
+    def scheduled(self, free_calls: int) -> tuple[list, dict]:
+        """Runs the schedule on a clock that only its own waits move. Returns
+        what it sent, with the time, and its journal's records of each job."""
+        clock = fakes.FixedClock(self.harness.clock.now())
+        driver = Driver(self.harness.manifest, clock, self.out)
+        driver.open()
+        sent = []
+        driver._create_slots = FreeCalls(free_calls)
+        driver._creates = mock.Mock()
+        driver._creates.submit = lambda _call, job, _kind, _body: sent.append((job, clock.now()))
+        self.epoch = clock.now()
+        driver.journal.append({"k": "start", "epoch": self.epoch})
+        try:
+            thread, _ = self.in_thread(lambda: driver._schedule(self.epoch))
+            self.join(thread)
+        finally:
+            driver.journal.close()
+        return sent, {kind: self.by_job(kind) for kind in ("intent", "missed")}
+
+    def test_each_create_is_sent_at_its_time(self):
+        slots = self.harness.manifest.slots
+        sent, records = self.scheduled(len(slots))
+        self.assertEqual([job for job, _ in sent], [slot.job for slot in slots])
+        self.assertEqual(records["missed"], {})
+        for slot, (job, at) in zip(slots, sent):
+            with self.subTest(job=job):
+                self.assertAlmostEqual(at, self.epoch + slot.offset, places=3)
+                self.assertAlmostEqual(records["intent"][job]["due"], self.epoch + slot.offset, places=3)
+                self.assertAlmostEqual(records["intent"][job]["late"], 0.0, places=3)
+
+    def test_a_create_without_a_free_call_is_missed_at_its_time(self):
+        first, *others = self.harness.manifest.slots
+        sent, records = self.scheduled(1)
+        self.assertEqual([job for job, _ in sent], [first.job])
+        self.assertAlmostEqual(records["intent"][first.job]["late"], 0.0, places=3)
+        self.assertEqual(list(records["missed"]), [slot.job for slot in others])
+        for slot in others:
+            with self.subTest(job=slot.job):
+                missed = records["missed"][slot.job]
+                self.assertEqual(missed["why"], "inflight_calls")
+                self.assertAlmostEqual(missed["t"], self.epoch + slot.offset, places=3)
+
     def test_late_dispatches_are_counted_by_minute(self):
         driver = self.driver()
         dispatch = driver._dispatch
@@ -1292,7 +1375,7 @@ def serve_item_cost_once(gateway, target_job: str) -> list[str]:
     def serve(handler, batch):
         if batch["job"] == target_job and batch["status"] in ("completed", "expired") and not served_ids:
             served_ids.append(batch["id"])
-            document = gateway.public(batch, results=True)
+            document = gateway.public(batch)
             items = [json.loads(json.dumps(batch["results"][index])) for index in sorted(batch["results"])]
             items[0]["response"]["body"]["usage"]["cost"] = 0.01
             pool = document.pop("pool", None)
@@ -1325,7 +1408,7 @@ def serve_live_cost_once(gateway, target_job: str) -> list[str]:
     def serve(handler, batch):
         if batch["job"] == target_job and batch["status"] not in ("completed", "expired") and not served_ids:
             served_ids.append(batch["id"])
-            document = gateway.public(batch, results=False)
+            document = gateway.public(batch)
             document["usage"] = {"cost": 0.25}
             return handler.reply(200, document)
         return original(handler, batch)
