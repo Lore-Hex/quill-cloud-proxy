@@ -35,6 +35,8 @@ class HaltTests(unittest.TestCase):
         self.clock = SimpleNamespace(now=lambda: self.now, sleep=self.sleep)
         urls = dict.fromkeys(("gateway", "control", "storage"), "http://127.0.0.1:1")
         document = fakes.manifest_document(root.name, self.now, {"provider": 2, "admin": 3}, urls)
+        document["stub"]["handshake_timeout_seconds"] = 5
+        document["stub"]["read_timeout_seconds"] = 10
         self.manifest = Manifest(json.dumps(document).encode())
         self.due = self.manifest["run"]["work_deadline"]
         self.scope = {"manifest_sha256": self.manifest.sha256, "run": self.manifest.run, "expire": None}
@@ -232,7 +234,16 @@ class HaltTests(unittest.TestCase):
     def test_wake_at_work_deadline(self):
         controller = self.controller()
         self.now = self.due - 1
+        sleeps = []
+
+        def sleep(seconds):
+            self.assertEqual(sleeps, [], f"unexpected sleep of {seconds}s")
+            sleeps.append(seconds)
+            self.sleep(seconds)
+
+        self.clock.sleep = sleep
         self.assertEqual(controller.run(), 0)
+        self.assertEqual(sleeps, [1])
         self.assertEqual(self.now, self.due)
         self.assertEqual(self.order, ["close", "control", "work_deadline"])
 
@@ -553,7 +564,7 @@ class HaltTests(unittest.TestCase):
             handler = self.provider(lambda data: None)
             self.reply(handler, form, end)
             self.assertEqual(end["outcome"], "answered")
-            handler.connection.settimeout.assert_called_with(self.service.config["read_timeout_seconds"])
+            handler.connection.settimeout.assert_called_with(10)
 
     def test_nested_status_cannot_prevent_stop(self):
         controller = self.controller()

@@ -557,6 +557,7 @@ class CaseLimitTests(DriverCase):
         with self.assertRaises(Refused) as caught:
             self.driver().case("rewrite", ["pool"])
         self.assertIn("max_accepted_items", str(caught.exception))
+        self.wait_for(self.harness.gateway.finished)
 
 
 class CleanupTests(DriverCase):
@@ -688,6 +689,7 @@ class CandidateTests(DriverCase):
             driver.resolve_once()
         finally:
             driver.journal.close()
+            self.wait_for(gateway.finished)
         outcomes = {r["outcome"] for r in self.records("resolved") if r["job"] == "s2"}
         self.assertNotIn("not_created", outcomes)
         self.assertLessEqual(outcomes, {"created_unidentified"})  # the stub saw its items; nothing more
@@ -939,6 +941,7 @@ class ForeignCandidateTests(DriverCase):
         self.harness.gateway.plan["s2"] = "unconfirmed"
         self.harness.gateway.faults["s2"] = "renamed"  # a read of it answers under another batch's id
         self.assertEqual(self._s2_foreign_driver().submit(), 3)
+        self.wait_for(self.harness.gateway.finished)
         made = {batch["job"]: batch_id for batch_id, batch in self.harness.gateway.jobs.items()}
         (foreign,) = self.records("foreign")
         self.assertEqual((foreign["batch_id"], foreign["refusal"]), (made["s2"], "batch_id"))
@@ -965,13 +968,18 @@ class ExpiredWithoutResultsTests(DriverCase):
         gateway = self.harness.gateway
         gateway.plan["s2"] = "hold"  # Pool: made, answered after the create timeout, no batch named
         gateway.ends["s2"] = "expired"  # unfilled: the gateway streams "results":[] for it
-        thread, result = self.in_thread(self.driver().submit)
+        driver = self.driver()
+        s2_id: list[str] = []
+        passes = self.count_passes_after(driver, lambda state: bool(s2_id) and s2_id[0] in state.unattributed)
+        thread, result = self.in_thread(driver.submit)
         self.wait_for(lambda: "s2" in self.by_job("ambiguous") and gateway.has_job("s2"))
+        with gateway.lock:
+            s2_id.append(next(batch_id for batch_id, batch in gateway.jobs.items() if batch["job"] == "s2"))
         gateway.release.set()
 
         def done():
             state = fold(self.harness.journal())
-            return bool(state.unattributed) and self.others_done(state, "s2")
+            return passes[0] >= 1 and s2_id[0] in state.unattributed and self.others_done(state, "s2")
         self.pass_work_deadline_when(done)
         self.join(thread)
         self.assertEqual(self.records("foreign"), [])
@@ -1113,10 +1121,10 @@ class CopyLockTests(DriverCase):
                 is_copy = os.fstat(descriptor).st_ino == os.stat(copy_path).st_ino
             except OSError:
                 is_copy = False
-            if is_copy and not (operation & fcntl.LOCK_NB):
+            if is_copy and operation == fcntl.LOCK_EX:
                 waiting.set()
             result = real_flock(descriptor, operation)
-            if is_copy and not (operation & fcntl.LOCK_NB):
+            if is_copy and operation == fcntl.LOCK_EX:
                 events.append("parent_locked")
             return result
 
@@ -1388,24 +1396,67 @@ class LatenessTests(DriverCase):
 
     def test_dispatch_lateness_is_recorded_in_seconds_and_reported_in_milliseconds(self):
         slot = self.harness.manifest.slots[0]
-        epoch = float(int(self.harness.clock.now()))
-        clock = fakes.FixedClock(epoch + 0.25)
-        driver = Driver(self.harness.manifest, clock, self.out)
-        driver.open()
-        driver._create_slots = FreeCalls(1)
-        driver._creates = mock.Mock()
-        driver.journal.append({"k": "start", "epoch": epoch})
-        try:
-            body = self.harness.manifest.body(slot.phase, slot.kind, slot.job, slot.items)
-            self.assertTrue(driver._dispatch(slot.job, slot.kind, slot.phase, None, slot.items, body, epoch))
-        finally:
-            driver.journal.close()
-        self.assertEqual(self.by_job("intent")[slot.job]["late"], 0.25)
-        report = Driver(self.harness.manifest, clock, self.out).report()
-        cell = next(row[slot.kind] for row in report["minutes"] if row["minute"] == slot.minute)
-        self.assertEqual(cell["late_max_ms"], 250)
-        self.assertEqual(cell["late_creates"], 0)
-        self.assertEqual(report["latency"]["dispatch_late_ms"], {"n": 1, "p50": 250.0, "p95": 250.0, "p99": 250.0})
+        body = self.harness.manifest.body(slot.phase, slot.kind, slot.job, slot.items)
+        journal = os.path.join(self.harness.state, "journal.jsonl")
+        for delay, expected_ms, expected_late in ((0.25, 250, 0), (0.999, 999, 0), (1.0, 1000, 1)):
+            with self.subTest(delay=delay):
+                if os.path.exists(journal):
+                    os.unlink(journal)
+                clock = fakes.FixedClock(delay)
+                driver = Driver(self.harness.manifest, clock, self.out)
+                driver.open()
+                driver._create_slots = FreeCalls(1)
+                driver._creates = mock.Mock()
+                driver.journal.append({"k": "start", "epoch": 0.0})
+                try:
+                    self.assertTrue(driver._dispatch(slot.job, slot.kind, slot.phase, None, slot.items, body, 0.0))
+                finally:
+                    driver.journal.close()
+                self.assertEqual(self.by_job("intent")[slot.job]["late"], delay)
+                report = Driver(self.harness.manifest, clock, self.out).report()
+                cell = next(row[slot.kind] for row in report["minutes"] if row["minute"] == slot.minute)
+                self.assertEqual(cell["late_max_ms"], expected_ms)
+                self.assertEqual(cell["late_creates"], expected_late)
+                self.assertEqual(report["latency"]["dispatch_late_ms"],
+                                 {"n": 1, "p50": float(expected_ms), "p95": float(expected_ms),
+                                  "p99": float(expected_ms)})
+
+
+class PollingTests(DriverCase):
+    def test_polls_are_scheduled_within_the_configured_interval_and_jitter(self):
+        for delay, jitter, expected, expected_sleeps in ((None, -2.0, 4.0, [1.0] * 4),
+                                                         (None, 0.25, 6.25, [1.0] * 6 + [0.25]),
+                                                         (None, 2.0, 8.0, [1.0] * 8),
+                                                         (0.0, 2.0, 0.0, [])):  # a resumed job's first poll
+            with self.subTest(delay=delay, jitter=jitter):
+                start = float(int(self.harness.clock.now()))
+                clock = fakes.FixedClock(start)
+                driver = Driver(self.harness.manifest, clock, self.out)
+                driver._poll_slots = threading.BoundedSemaphore(1)
+                sleeps = []
+                seen = []
+
+                def sleep(seconds, _clock=clock, _driver=driver, _sleeps=sleeps):
+                    if not _driver._finish.is_set():
+                        if len(_sleeps) >= 8 or sum(_sleeps) + seconds > 8:
+                            self.fail(f"poller slept past 8s upper bound: {_sleeps + [seconds]}")
+                        _sleeps.append(seconds)
+                    _clock.moment += max(0.0, seconds)
+
+                def submit(fn, job, _clock=clock, _driver=driver, _seen=seen, _start=start):
+                    self.assertEqual(fn, _driver._poll)
+                    _seen.append((job, _clock.now() - _start))
+                    _driver._poll_slots.release()
+                    _driver._finish.set()
+
+                clock.sleep = sleep
+                driver._polls = mock.Mock(submit=submit)
+                driver._enqueue("s1", delay)
+                with mock.patch.object(driver._random, "uniform", return_value=jitter) as uniform:
+                    driver._poll_loop()
+                self.assertEqual(uniform.mock_calls, [mock.call(-2, 2)] if delay is None else [])
+                self.assertEqual(seen, [("s1", expected)])
+                self.assertEqual(sleeps, expected_sleeps)
 
 
 class QualifyingTests(DriverCase):
@@ -1674,7 +1725,7 @@ class FirstRefusalTests(DriverCase):
         self.assertIsNone(after.jobs["s2"].verdict["refusal"])
         self.assertEqual(after.jobs["s2"].refusal, "nonzero_cost")
         self.assertEqual(after.refusals, ["nonzero_cost"])
-        report = self.driver().report()
+        report = self.driver(past).report()
         self.assertFalse(report["accounting"]["complete"])
         self.assertEqual(report["accounting"]["why_incomplete"], ["1 result streams refused"])
         self.assertEqual(report["accounting"]["kinds"]["pool"]["terminal_jobs"], {"refused_by_verifier": 1})
@@ -1834,10 +1885,10 @@ class FirstRefusalTests(DriverCase):
                 self.assertEqual(after.jobs["s2"].refusal, expected_refusal)
                 self.assertEqual(after.refusals, [expected_refusal])
                 with self.assertRaises(Refused) as caught:
-                    Driver(harness.manifest, harness.clock, out).submit()
+                    Driver(harness.manifest, past, out).submit()
                 self.assertIn("verifier:" + expected_refusal, str(caught.exception))
-                self.assertEqual(Driver(harness.manifest, harness.clock, out).fetch("s2", None), 5)
-                report = Driver(harness.manifest, harness.clock, out).report()
+                self.assertEqual(Driver(harness.manifest, past, out).fetch("s2", None), 5)
+                report = Driver(harness.manifest, past, out).report()
                 self.assertFalse(report["accounting"]["complete"])
                 self.assertEqual(report["accounting"]["why_incomplete"], ["1 result streams refused"])
                 self.assertEqual(report["accounting"]["kinds"]["pool"]["terminal_jobs"], {"refused_by_verifier": 1})
@@ -2050,9 +2101,10 @@ class FirstRefusalTests(DriverCase):
                 self.assertIn("1 jobs not finished", prefix_report["accounting"]["why_incomplete"])
 
                 # A later clean verified read (and Pool cancellation when live) must not erase the original refusal.
+                after_clock = harness.clock
                 if live:
-                    past = fakes.FixedClock(harness.manifest["run"]["work_deadline"] + 1)
-                    cleanup_driver = Driver(harness.manifest, past, out)
+                    after_clock = fakes.FixedClock(harness.manifest["run"]["work_deadline"] + 1)
+                    cleanup_driver = Driver(harness.manifest, after_clock, out)
                     real_cancel = cleanup_driver.control.cancel_order
 
                     def cancel_and_end(order_id, _real=real_cancel, _batch=batch, _harness=harness):
@@ -2075,11 +2127,11 @@ class FirstRefusalTests(DriverCase):
                 self.assertEqual(after.refusals, ["nonzero_cost"])
                 self.assertEqual(after.stop["why"], "verifier:nonzero_cost")
                 with self.assertRaises(Refused) as caught_after:
-                    Driver(harness.manifest, harness.clock, out).submit()
+                    Driver(harness.manifest, after_clock, out).submit()
                 self.assertIn("verifier:nonzero_cost", str(caught_after.exception))
                 self.assertEqual(gateway.creates, [])
-                self.assertEqual(Driver(harness.manifest, harness.clock, out).fetch(job, None), 5)
-                after_report = Driver(harness.manifest, harness.clock, out).report()
+                self.assertEqual(Driver(harness.manifest, after_clock, out).fetch(job, None), 5)
+                after_report = Driver(harness.manifest, after_clock, out).report()
                 self.assertFalse(after_report["accounting"]["complete"])
                 self.assertEqual(after_report["accounting"]["why_incomplete"], ["1 result streams refused"])
                 self.assertEqual(after_report["accounting"]["kinds"][kind]["terminal_jobs"],

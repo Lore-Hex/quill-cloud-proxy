@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -321,17 +322,26 @@ class BarrierTests(StubCase):
 
     def test_a_held_request_whose_client_leaves_is_recorded_as_cancelled(self):
         self.assertEqual(self.arm(pass_first_items=0)[0], 200)
-        client = socket.create_connection(("127.0.0.1", self.port), timeout=fakes.GUARD)
-        raw = self.body()
-        client.sendall(b"POST " + PROVIDER_PATH.encode() + b" HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
-                       + self.harness.provider_key.encode() + b"\r\nContent-Length: " + str(len(raw)).encode()
-                       + b"\r\n\r\n" + raw)
-        self.wait_for(lambda: len(self.status()["held"]) == 1)
-        client.close()
-        self.wait_for(lambda: len(self.records("end")) == 1)
+        waits = []
+        real_wait = self.harness.stub.cond.wait
+
+        def record_wait(timeout=None):
+            waits.append(timeout)
+            return real_wait(0.05)
+
+        with mock.patch.object(self.harness.stub.cond, "wait", side_effect=record_wait):
+            client = socket.create_connection(("127.0.0.1", self.port), timeout=fakes.GUARD)
+            raw = self.body()
+            client.sendall(b"POST " + PROVIDER_PATH.encode() + b" HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                           + self.harness.provider_key.encode() + b"\r\nContent-Length: " + str(len(raw)).encode()
+                           + b"\r\n\r\n" + raw)
+            self.wait_for(lambda: len(self.status()["held"]) == 1)
+            client.close()
+            self.wait_for(lambda: len(self.records("end")) == 1)
         (end,) = self.records("end")
         self.assertEqual((end["outcome"], end["cancelled"], end["barrier"]), ("cancelled", True, "hold-s1"))
         self.assertEqual([r["why"] for r in self.records("unhold")], ["cancelled"])
+        self.assertEqual(set(waits), {0.05})
 
     def test_barriers_are_bounded_by_the_manifest(self):
         self.harness.stop_stub()
