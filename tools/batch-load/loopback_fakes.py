@@ -95,16 +95,16 @@ class TestClock(ScaledClock):
     """A scaled clock that jumps forward to a moment once a condition holds.
     It never goes back, whatever happens to the machine's own date."""
 
-    def __init__(self, factor: float, origin: float):
+    def __init__(self, factor: float, origin: float, started: float | None = None):
         super().__init__(factor, origin)
-        self._started = time.monotonic()
+        self.started = time.monotonic() if started is None else started
         self._lock = threading.Lock()
         self._local = threading.local()
         self._offset = 0.0
         self._triggers: list[tuple[object, float]] = []
 
     def _scaled(self) -> float:
-        return self.origin + (time.monotonic() - self._started) * self.factor
+        return self.origin + (time.monotonic() - self.started) * self.factor
 
     def pass_when(self, condition, moment: float):
         with self._lock:

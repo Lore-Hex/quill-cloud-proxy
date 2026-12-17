@@ -334,11 +334,18 @@ class BarrierTests(StubCase):
         self.assertEqual([r["why"] for r in self.records("unhold")], ["cancelled"])
 
     def test_barriers_are_bounded_by_the_manifest(self):
-        self.assertEqual(self.arm(max_hold_seconds=fakes.MAX_BARRIER_SECONDS + 1)[0], 400)
-        self.assertEqual(self.arm(max_held=9)[0], 400)
-        self.assertEqual(self.arm(job="x1")[0], 400)
-        self.assertEqual(self.arm(max_held=1, pass_first_items=0)[0], 200)
-        self.assertEqual(self.arm(name="second")[0], 400)  # one armed barrier per job
+        self.harness.stop_stub()
+        self.harness.document["stub"]["max_barrier_seconds"] = 600
+        self.harness.manifest = fakes.write_manifest(self.harness.manifest_path, self.harness.document)
+        os.unlink(self.harness.document["stub"]["ledger_file"])
+        self.harness.clock = fakes.FixedClock(self.harness.clock.now())
+        self.harness.start_stub()
+        self.port, self.admin_port = self.harness.ports
+        self.assertEqual(self.arm(max_hold_seconds=601)[0], 400)
+        self.assertEqual(self.arm(max_hold_seconds=600, max_held=9)[0], 400)
+        self.assertEqual(self.arm(max_hold_seconds=600, job="x1")[0], 400)
+        self.assertEqual(self.arm(max_hold_seconds=600, max_held=1, pass_first_items=0)[0], 200)
+        self.assertEqual(self.arm(name="second", max_hold_seconds=600)[0], 400)  # one armed barrier per job
         thread, result = self.background(0)
         self.wait_for(lambda: len(self.status()["held"]) == 1)
         self.assertEqual(self.post(self.body(item=1))[0], 503)  # beyond max_held
@@ -421,14 +428,13 @@ class LifecycleTests(StubCase):
     def test_a_restarted_stub_continues_the_attempt_numbers(self):
         self.post(self.body())
         self.post(self.body())
-        self.harness.stop_stub()
-        self.harness.start_stub()
-        self.port, self.admin_port = self.harness.ports
+        self.restart()
         self.post(self.body())
         self.assertEqual([r["attempt"] for r in self.records("arrive")], [1, 2, 3])
         self.assertEqual(len(self.records("start")), 2)
 
     def restart(self):
+        self.harness.ledger()
         self.harness.stop_stub()
         self.harness.start_stub()
         self.port, self.admin_port = self.harness.ports
@@ -516,6 +522,7 @@ class LifecycleTests(StubCase):
 
     def test_a_torn_last_line_is_cut_and_recorded(self):
         self.post(self.body())
+        self.harness.ledger()
         self.harness.stop_stub()
         with open(self.harness.document["stub"]["ledger_file"], "ab") as target:
             target.write(b'{"k":"arrive","seq":99')

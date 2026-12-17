@@ -63,24 +63,26 @@ class ObservationTests(ControllerCase):
         self.assertEqual(read_stop(self.stop_path), "controller:threshold:serving_p99_ms")
 
     def test_every_watched_value_has_its_reason(self):
-        controller = self.controller()
-        now = float(int(self.harness.clock.now()))
-        max_age = self.harness.manifest["stop"]["max_observation_age_seconds"]
+        harness = fakes.Harness(change=lambda doc: doc["stop"].update(max_observation_age_seconds=120),
+                                start_stub=False, gateway=False)
+        self.addCleanup(harness.close)
+        now = float(int(harness.clock.now()))
+        controller = Controller(harness.manifest, FixedClock(now), self.out)
         cases = {"threshold:serving_error_bps": {"serving_error_bps": 101},
                  "threshold:control_plane_p99_ms": {"control_plane_p99_ms": 1001},
                  "threshold:store_operations": {"store_operations": 100001},
                  "spend_ceiling": {"spend_microdollars": 900},
                  "real_provider_route": {"real_provider_routes": 1},
                  "nonzero_charge": {"nonzero_charges": 1},
-                 "missing_evidence:stale_observations": {"observed_at": now - max_age - 1},
+                 "missing_evidence:stale_observations": {"observed_at": now - 121},
                  "missing_evidence:observations": {"run": "another-run"}}
         for reason, changes in cases.items():
             with self.subTest(reason=reason):
-                self.harness.write_observations(**{"observed_at": now, **changes})
+                harness.write_observations(**{"observed_at": now, **changes})
                 self.assertEqual(controller._observations(now), [reason])
-        self.harness.write_observations(observed_at=now - max_age)
+        harness.write_observations(observed_at=now - 120)
         self.assertEqual(controller._observations(now), [])
-        self.harness.write_observations(observed_at=now, spend_microdollars=899)
+        harness.write_observations(observed_at=now, spend_microdollars=899)
         self.assertEqual(controller._observations(now), [])
 
     def test_missing_or_malformed_observations_are_missing_evidence(self):
@@ -150,28 +152,33 @@ class DeadlineTests(ControllerCase):
 
     def test_run_ends_once_the_work_is_ended(self):
         late = FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
+        late.sleep = lambda seconds: self.fail(f"unexpected sleep of {seconds}s")
         controller = Controller(self.harness.manifest, late, self.out)
         self.assertEqual(controller.run(), 0)
 
 
 class WatchTests(ControllerCase):
     def test_it_recounts_the_driver_journal_itself(self):
-        now = float(int(self.harness.clock.now()))
+        harness = fakes.Harness(change=lambda doc: doc["limits"].update(max_elapsed_seconds=3600), gateway=False)
+        self.addCleanup(harness.close)
+        now = float(int(harness.clock.now()))
         fixed = FixedClock(now)
-        self.harness.write_observations(observed_at=now)
-        journal = Journal(os.path.join(self.harness.state, "journal.jsonl"), self.harness.manifest.sha256, fixed)
+        harness.write_observations(observed_at=now)
+        journal = Journal(os.path.join(harness.state, "journal.jsonl"), harness.manifest.sha256, fixed)
         journal.append({"k": "start", "epoch": now})
         journal.append({"k": "intent", "job": "s1", "kind": "managed", "phase": "plateau", "case": None,
                         "items": 65, "bytes": 1, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
-        controller = self.controller(fixed)
+        controller = Controller(harness.manifest, fixed, self.out)
+        controller.open()
+        self.addCleanup(controller.close)
         self.assertEqual(controller._time_and_journal(now), ["max_accepted_items"])
         journal.append({"k": "stop", "why": "max_refused_creates", "source": "driver"})
         journal.close()
         controller.check()
-        self.assertEqual(self.stops(), [{"run": "rehearsal-unit", "reason": "driver:max_refused_creates"}])
-        max_elapsed = self.harness.manifest["limits"]["max_elapsed_seconds"]
-        self.assertNotIn("max_elapsed_seconds", controller._time_and_journal(now + max_elapsed - 1))
-        self.assertIn("max_elapsed_seconds", controller._time_and_journal(now + max_elapsed))
+        self.assertEqual([call[2] for call in harness.control.calls if call[1] == "/cp/stop"],
+                         [{"run": "rehearsal-unit", "reason": "driver:max_refused_creates"}])
+        self.assertNotIn("max_elapsed_seconds", controller._time_and_journal(now + 3599))
+        self.assertIn("max_elapsed_seconds", controller._time_and_journal(now + 3600))
 
     def test_a_request_that_was_not_the_harness_s_at_the_stub_stops_the_run(self):
         self.harness.write_observations()

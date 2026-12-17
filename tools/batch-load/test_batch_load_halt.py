@@ -145,8 +145,9 @@ class HaltTests(unittest.TestCase):
         barrier = self.service.barriers["waiting"]
         self.assertEqual(barrier.deadline, 1_800_000_050)
         for self.now, state in ((1_800_000_049.999, "armed"), (1_800_000_050, "timeout")):
-            with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]):
+            with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]) as wait:
                 self.service._reap()
+            self.assertEqual(wait.call_args_list, [mock.call(0.05), mock.call(0.05)])
             self.assertEqual(barrier.state, state)
         records, _, _ = read_records(self.manifest["stub"]["ledger_file"])
         self.assertEqual([(r["name"], r["why"]) for r in records if r["k"] == "barrier_end"],
@@ -156,8 +157,9 @@ class HaltTests(unittest.TestCase):
         self.service.arm("waiting", "s1", 0, 50, 1, "127.0.0.1")
         self.now = self.due
         self.assertLess(self.now, self.manifest["stub"]["expires_at"])
-        with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]):
+        with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]) as wait:
             self.service._reap()
+        self.assertEqual(wait.call_args_list, [mock.call(0.05), mock.call(0.05)])
         self.assertEqual(self.service.expired, "expires_at")
         self.assertEqual(self.service.barriers["waiting"].state, "expired")
         self.assertEqual(self.service.status()["expires_at"], self.due)

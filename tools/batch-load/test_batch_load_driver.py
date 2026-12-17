@@ -32,11 +32,13 @@ Driver = fakes.GuardedDriver
 RESTARTED_DRIVER = """
 import sys, threading
 sys.path.insert(0, sys.argv[1])
-from batchload.driver import Driver, ScaledClock
+from batchload.driver import Driver
 from batchload.manifest import Manifest
-driver = Driver(Manifest.load(sys.argv[2]), ScaledClock(float(sys.argv[3]), float(sys.argv[4])))
-if len(sys.argv) > 5 and sys.argv[5]:
-    pause_at = sys.argv[5]
+from loopback_fakes import TestClock
+clock = TestClock(float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]))
+driver = Driver(Manifest.load(sys.argv[2]), clock)
+if len(sys.argv) > 6 and sys.argv[6]:
+    pause_at = sys.argv[6]
     dispatch = driver._dispatch
     def gated(job, *args):
         if job == pause_at:
@@ -93,6 +95,20 @@ class DriverCase(unittest.TestCase):
     def others_done(self, state, excluded: str) -> bool:
         return (state.schedule_end and state.count(None) == 0
                 and all(job.terminal for name, job in state.jobs.items() if name != excluded and job.exists))
+
+    def count_passes_after(self, driver: Driver, ready) -> list[int]:
+        """Counts completed resolve_once passes that began with ready(state) true."""
+        passes = [0]
+        real_resolve = driver.resolve_once
+
+        def counted():
+            seen = ready(driver.state)
+            answer = real_resolve()
+            if seen:
+                passes[0] += 1
+            return answer
+        driver.resolve_once = counted
+        return passes
 
     def in_thread(self, call):
         """Runs call in the background; joining the thread raises what it raised."""
@@ -286,7 +302,8 @@ class RestartTests(DriverCase):
         gateway.hold_after = 3  # the fourth create on is made and then held unanswered
         process = subprocess.Popen(
             [sys.executable, "-c", RESTARTED_DRIVER, HERE, self.harness.manifest_path, str(fakes.FACTOR),
-             repr(self.harness.origin), "s6"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+             repr(self.harness.origin), repr(self.harness.clock.started), "s6"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             self.wait_for(lambda: process.poll() is not None
                           or (len(gateway.jobs) == 5 and len(self.by_job("accepted")) >= 3))
@@ -311,7 +328,9 @@ class RestartTests(DriverCase):
         self.assertTrue(report["accounting"]["complete"], report["accounting"]["why_incomplete"])
         self.assert_exact(report)
         journal = self.harness.journal()
-        self.assertEqual([r["k"] for r in journal].count("open"), 2)  # the first run and the restart
+        opens = [r for r in journal if r["k"] == "open"]
+        self.assertEqual(len(opens), 2)  # the first run and the restart
+        self.assertGreaterEqual(opens[1]["t"], first[-1]["t"])
         recorded = {r["job"] for r in journal if r["k"] in ("intent", "missed")}
         self.assertEqual(recorded, {f"s{n}" for n in range(1, 9)})
         for record in self.records("missed"):
@@ -319,6 +338,8 @@ class RestartTests(DriverCase):
 
 
 class LimitTests(DriverCase):
+    change = staticmethod(lambda document: document["limits"].update(max_elapsed_seconds=3600))
+
     def journaled(self, *records, clock=None):
         driver = self.driver(clock)
         driver.open()
@@ -333,7 +354,6 @@ class LimitTests(DriverCase):
     def test_each_limit_stops_submission_when_reached(self):
         now = float(int(self.harness.clock.now()))
         clock = fakes.FixedClock(now)
-        max_elapsed = self.harness.manifest["limits"]["max_elapsed_seconds"]
         cases = [
             ("max_accepted_items", [self.intent("s1", 64)], 5),
             ("max_accepted_items", [self.intent("s1", 64), {"k": "ambiguous", "job": "s1", "why": "TimeoutError",
@@ -344,7 +364,7 @@ class LimitTests(DriverCase):
             ("max_refused_creates", [self.intent(f"s{n}", 1) for n in range(1, 6)]
              + [{"k": "refused", "job": f"s{n}", "why": "http_400", "http": 400, "code": None,
                  "certificate": False} for n in range(1, 6)], 1),
-            ("max_elapsed_seconds", [{"k": "start", "epoch": now - max_elapsed}], 1),
+            ("max_elapsed_seconds", [{"k": "start", "epoch": now - 3600}], 1),
             ("verifier:content", [self.intent("s1", 2), {"k": "terminal", "job": "s1", "verdict": {
                 "refusal": "content", "status": "completed", "completed": 2, "failed": 0}}], 1),
             ("certificate", [self.intent("s1", 2), {"k": "refused", "job": "s1", "why": "unsent:x", "http": None,
@@ -352,7 +372,7 @@ class LimitTests(DriverCase):
             ("foreign_batch", [{"k": "foreign", "batch_id": "batch_" + "0" * 32}], 1),
         ]
         journal = os.path.join(self.harness.state, "journal.jsonl")
-        driver = self.journaled({"k": "start", "epoch": now - max_elapsed + 1}, clock=clock)
+        driver = self.journaled({"k": "start", "epoch": now - 3599}, clock=clock)
         try:
             self.assertIsNone(driver.limit_reason(1))
         finally:
@@ -607,7 +627,8 @@ class CrashThenResolveTests(DriverCase):
         gateway.hold_after = 3
         process = subprocess.Popen(
             [sys.executable, "-c", RESTARTED_DRIVER, HERE, self.harness.manifest_path, str(fakes.FACTOR),
-             repr(self.harness.origin), "s6"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+             repr(self.harness.origin), repr(self.harness.clock.started), "s6"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             self.wait_for(lambda: process.poll() is not None
                           or (len(gateway.jobs) == 5 and len(self.by_job("accepted")) >= 3))
@@ -623,6 +644,7 @@ class CrashThenResolveTests(DriverCase):
             r["job"] for r in first if r["k"] in ("accepted", "refused", "ambiguous")}
         self.assertGreaterEqual(len(in_flight), 2)
         self.assertEqual(self.driver().resolve(), 0, self.out.getvalue())
+        self.assertGreaterEqual(self.records("open")[1]["t"], first[-1]["t"])
         self.assertEqual(self.records("foreign"), [])
         self.assertEqual(self.records("stop"), [])
         self.assertEqual({job for job, r in self.by_job("ambiguous").items() if r["why"] == "restart"}, in_flight)
@@ -898,17 +920,25 @@ class UnattributedTests(DriverCase):
 
 
 class ForeignCandidateTests(DriverCase):
-    def _s2_foreign_done(self) -> bool:
-        state = fold(self.harness.journal())
-        return (bool(state.foreign) and state.stop is not None
-                and "s2" in state.jobs and state.jobs["s2"].resolution == "created_unidentified"
-                and self.others_done(state, "s2"))
+    def _s2_foreign_driver(self) -> Driver:
+        driver = self.driver()
+        passes = self.count_passes_after(
+            driver,
+            lambda state: "s2" in state.jobs and bool(state.jobs["s2"].candidate)
+            and state.jobs["s2"].candidate in state.foreign)
+
+        def done() -> bool:
+            state = fold(self.harness.journal())
+            return (passes[0] >= 1 and bool(state.foreign) and state.stop is not None
+                    and "s2" in state.jobs and state.jobs["s2"].resolution == "created_unidentified"
+                    and self.others_done(state, "s2"))
+        self.pass_work_deadline_when(done)
+        return driver
 
     def test_a_named_batch_that_answers_as_another_batch_is_foreign(self):
         self.harness.gateway.plan["s2"] = "unconfirmed"
         self.harness.gateway.faults["s2"] = "renamed"  # a read of it answers under another batch's id
-        self.pass_work_deadline_when(self._s2_foreign_done)
-        self.assertEqual(self.driver().submit(), 3)
+        self.assertEqual(self._s2_foreign_driver().submit(), 3)
         made = {batch["job"]: batch_id for batch_id, batch in self.harness.gateway.jobs.items()}
         (foreign,) = self.records("foreign")
         self.assertEqual((foreign["batch_id"], foreign["refusal"]), (made["s2"], "batch_id"))
@@ -920,8 +950,7 @@ class ForeignCandidateTests(DriverCase):
         self.harness.gateway.plan["s2"] = "unconfirmed"
         self.harness.gateway.faults["s2"] = "foreign_marker"
         self.wait_before_serving("s2")
-        self.pass_work_deadline_when(self._s2_foreign_done)
-        self.assertEqual(self.driver().submit(), 3)
+        self.assertEqual(self._s2_foreign_driver().submit(), 3)
         made = {batch["job"]: batch_id for batch_id, batch in self.harness.gateway.jobs.items()}
         (foreign,) = self.records("foreign")
         self.assertEqual((foreign["batch_id"], foreign["refusal"]), (made["s2"], "unknown_item"))
@@ -958,11 +987,15 @@ class ExpiredWithoutResultsTests(DriverCase):
         stray = gateway.make(json.loads(self.harness.manifest.body("plateau", "pool", "s900", 2)), "s900", True)
         self.wait_for(gateway.finished)
 
+        driver = self.driver()
+        passes = self.count_passes_after(driver, lambda state: stray["id"] in state.foreign)
+
         def done():
             state = fold(self.harness.journal())
-            return stray["id"] in state.foreign and state.stop is not None and self.others_done(state, "s1")
+            return (passes[0] >= 1 and stray["id"] in state.foreign and state.stop is not None
+                    and self.others_done(state, "s1"))
         self.pass_work_deadline_when(done)
-        self.assertEqual(self.driver().submit(), 3)  # a foreign batch stops the run
+        self.assertEqual(driver.submit(), 3)  # a foreign batch stops the run
         self.assertEqual(self.records("stop")[0]["why"], "foreign_batch")
         (foreign,) = self.records("foreign")
         self.assertEqual((foreign["batch_id"], foreign["refusal"]), (stray["id"], "no_ambiguous_create_of_its_kind"))
@@ -1003,6 +1036,7 @@ class LedgerCopyTests(DriverCase):
         first.sync_ledger()
         with open(os.path.join(self.harness.state, "stub-ledger.jsonl"), "ab") as copy:
             copy.write(b'{"k":"arrive","seq":')  # a syncer that died mid-write
+        self.harness.ledger()
         self.driver().sync_ledger()
         with open(self.harness.document["stub"]["ledger_file"], "rb") as stub, \
                 open(os.path.join(self.harness.state, "stub-ledger.jsonl"), "rb") as copy:
@@ -1112,6 +1146,7 @@ class CopyLockTests(DriverCase):
             _, errors = process.communicate(timeout=fakes.GUARD)
         self.assertEqual(process.returncode, 0, errors)
         self.assertEqual(events, ["releasing_child", "parent_locked"])
+        self.harness.ledger()
         self.driver().sync_ledger()
         with open(self.harness.document["stub"]["ledger_file"], "rb") as stub, \
                 open(os.path.join(self.harness.state, "stub-ledger.jsonl"), "rb") as copy:
@@ -1350,6 +1385,27 @@ class LatenessTests(DriverCase):
         self.assertEqual(len(scheduled), 4)
         self.assertGreaterEqual(min(cell["late_max_ms"] for cell in scheduled), 1500)
         self.assertEqual(report["latency"]["dispatch_late_ms"]["n"], 8)
+
+    def test_dispatch_lateness_is_recorded_in_seconds_and_reported_in_milliseconds(self):
+        slot = self.harness.manifest.slots[0]
+        epoch = float(int(self.harness.clock.now()))
+        clock = fakes.FixedClock(epoch + 0.25)
+        driver = Driver(self.harness.manifest, clock, self.out)
+        driver.open()
+        driver._create_slots = FreeCalls(1)
+        driver._creates = mock.Mock()
+        driver.journal.append({"k": "start", "epoch": epoch})
+        try:
+            body = self.harness.manifest.body(slot.phase, slot.kind, slot.job, slot.items)
+            self.assertTrue(driver._dispatch(slot.job, slot.kind, slot.phase, None, slot.items, body, epoch))
+        finally:
+            driver.journal.close()
+        self.assertEqual(self.by_job("intent")[slot.job]["late"], 0.25)
+        report = Driver(self.harness.manifest, clock, self.out).report()
+        cell = next(row[slot.kind] for row in report["minutes"] if row["minute"] == slot.minute)
+        self.assertEqual(cell["late_max_ms"], 250)
+        self.assertEqual(cell["late_creates"], 0)
+        self.assertEqual(report["latency"]["dispatch_late_ms"], {"n": 1, "p50": 250.0, "p95": 250.0, "p99": 250.0})
 
 
 class QualifyingTests(DriverCase):
