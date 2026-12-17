@@ -40,6 +40,10 @@ type StoredObject struct {
 type ObjectMeta struct {
 	Name       string
 	Generation int64
+	// Created is when the store made this generation (timeCreated), from
+	// List only. It is zero when the store's answer had no time that parses;
+	// ListTimed is for a reader that cannot do without it.
+	Created time.Time
 }
 
 type PutCondition struct {
@@ -250,7 +254,7 @@ func (s *GCSStore) List(
 	values := url.Values{
 		"prefix":     {prefix},
 		"maxResults": {strconv.Itoa(limit)},
-		"fields":     {"items(name,generation),nextPageToken"},
+		"fields":     {"items(name,generation,timeCreated),nextPageToken"},
 	}
 	if pageToken != "" {
 		values.Set("pageToken", pageToken)
@@ -272,8 +276,9 @@ func (s *GCSStore) List(
 	var decoded struct {
 		NextPageToken string `json:"nextPageToken"`
 		Items         []struct {
-			Name       string `json:"name"`
-			Generation string `json:"generation"`
+			Name        string `json:"name"`
+			Generation  string `json:"generation"`
+			TimeCreated string `json:"timeCreated"`
 		} `json:"items"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&decoded); err != nil {
@@ -285,7 +290,11 @@ func (s *GCSStore) List(
 		if err != nil || generation <= 0 || item.Name == "" {
 			continue
 		}
-		out = append(out, ObjectMeta{Name: item.Name, Generation: generation})
+		created, err := time.Parse(time.RFC3339Nano, item.TimeCreated)
+		if err != nil {
+			created = time.Time{}
+		}
+		out = append(out, ObjectMeta{Name: item.Name, Generation: generation, Created: created})
 	}
 	return out, decoded.NextPageToken, nil
 }

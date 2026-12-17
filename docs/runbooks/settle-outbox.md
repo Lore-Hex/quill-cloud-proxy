@@ -9,8 +9,10 @@ them. Infra: `infra/gcp/settle-outbox/main.tf`.
 The sweeper lists one page of 100 objects a minute. It skips an object until
 the store's own creation time (`timeCreated`, not the writing gateway's clock
 or the object's `written_at`) is at least two minutes old
-(`settleoutbox.DefaultMinAge`), without taking a lease or counting a failure,
-so it does not race the original request or the writing gateway's own retry.
+(`settleoutbox.DefaultMinAge`), without taking a lease or counting a failure.
+That is longer than an original request the gateway gave up on can still run,
+and than a first retry that starts on time. A retry held up behind others can
+still meet a replay; the router then keeps the first writer of the two.
 
 **Rolling back:** a gateway that parks a settle at its first failure must not
 run beside a sweeper from before this wait. Roll back the writer first, in

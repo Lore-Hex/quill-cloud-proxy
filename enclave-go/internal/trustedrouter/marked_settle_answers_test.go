@@ -50,6 +50,8 @@ type markedSettleExpect struct {
 	hard               bool
 	retryable          bool
 	syncRequiredReason string
+	// whole is every field of a plain final answer.
+	whole SettleResult
 }
 
 func loadMarkedSettleAnswers(t *testing.T) ([]markedSettleAnswer, map[markedSettleKey]markedSettleAnswer) {
@@ -116,43 +118,55 @@ func TestMarkedSettleGoldenAnswersClassify(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	thisBody := SettleResult{GenerationID: "gen-c7a73498dd8a5d59a705f482070c9e56", CostMicrodollars: 2, CostMicrodollarsKnown: true,
+		Cost: 0.000002, InputTokens: 1, OutputTokens: 1, UsageType: "Credits", Model: "openai/billing-v1", Provider: "openai",
+		Settled: true, FinalizationOutcome: "settled", Disposition: "finalized"}
+	nothingCharged := SettleResult{CostMicrodollarsKnown: true, AlreadySettled: true, FinalizationOutcome: "refunded",
+		Disposition: "already_finalized"}
+	reaped := SettleResult{GenerationID: "gen-c7a73498dd8a5d59a705f482070c9e56", CostMicrodollars: 1, CostMicrodollarsKnown: true,
+		Cost: 0.000001, InputTokens: 1, UsageType: "Credits", Model: "openai/billing-v1", Provider: "openai",
+		Settled: true, AlreadySettled: true, FinalizationOutcome: "reaped_snapshot", Disposition: "reaped_snapshot"}
+	anotherBody := SettleResult{GenerationID: "gen-c7a73498dd8a5d59a705f482070c9e56", CostMicrodollars: 5, CostMicrodollarsKnown: true,
+		Cost: 0.000005, InputTokens: 3, OutputTokens: 2, UsageType: "Credits", Model: "openai/billing-v1", Provider: "openai",
+		Settled: true, AlreadySettled: true, FinalizationOutcome: "settled", Disposition: "already_finalized"}
+
 	// Expectations taken directly from docs/design/fast-admission-terminals.md section 4.2.
 	want := map[markedSettleKey]markedSettleExpect{
 		{"finished_this_body_won", "async_v1", "settled_duplicate"}: {
 			status: 200, final: true, settled: true, alreadySettled: true, outcome: "settled", cost: 2, costKnown: true,
 		},
 		{"finished_this_body_won", "sync", "settled"}: {
-			status: 200, final: true, settled: true, alreadySettled: false, outcome: "settled", cost: 2, costKnown: true,
+			status: 200, final: true, whole: thisBody,
 		},
 		{"finished_this_body_won", "older_wire", "settled"}: {
-			status: 200, final: true, settled: true, alreadySettled: false, outcome: "settled", cost: 2, costKnown: true,
+			status: 200, final: true, whole: thisBody,
 		},
 		{"decided_otherwise", "async_v1", "conflict"}: {
 			status: 409, final: false, retry: false, reason: "conflict",
 		},
 		{"decided_otherwise", "sync", "refunded"}: {
-			status: 200, final: true, settled: false, alreadySettled: true, outcome: "refunded", cost: 0, costKnown: true,
+			status: 200, final: true, whole: nothingCharged,
 		},
 		{"decided_otherwise", "sync", "released"}: {
-			status: 200, final: true, settled: false, alreadySettled: true, outcome: "refunded", cost: 0, costKnown: true,
+			status: 200, final: true, whole: nothingCharged,
 		},
 		{"decided_otherwise", "sync", "reaped_snapshot"}: {
-			status: 200, final: true, settled: true, alreadySettled: true, outcome: "reaped_snapshot", cost: 1, costKnown: true,
+			status: 200, final: true, whole: reaped,
 		},
 		{"decided_otherwise", "sync", "another_body_won"}: {
-			status: 200, final: true, settled: true, alreadySettled: true, outcome: "settled", cost: 5, costKnown: true,
+			status: 200, final: true, whole: anotherBody,
 		},
 		{"decided_otherwise", "older_wire", "refunded"}: {
-			status: 200, final: true, settled: false, alreadySettled: true, outcome: "refunded", cost: 0, costKnown: true,
+			status: 200, final: true, whole: nothingCharged,
 		},
 		{"decided_otherwise", "older_wire", "released"}: {
-			status: 200, final: true, settled: false, alreadySettled: true, outcome: "refunded", cost: 0, costKnown: true,
+			status: 200, final: true, whole: nothingCharged,
 		},
 		{"decided_otherwise", "older_wire", "reaped_snapshot"}: {
-			status: 200, final: true, settled: true, alreadySettled: true, outcome: "reaped_snapshot", cost: 1, costKnown: true,
+			status: 200, final: true, whole: reaped,
 		},
 		{"decided_otherwise", "older_wire", "another_body_won"}: {
-			status: 200, final: true, settled: true, alreadySettled: true, outcome: "settled", cost: 5, costKnown: true,
+			status: 200, final: true, whole: anotherBody,
 		},
 		{"no_durable_decision_yet", "async_v1", "sync_required"}: {
 			status: 200, final: false, retry: false, reason: "sync_required", syncRequiredReason: "admission_stale",
@@ -179,7 +193,7 @@ func TestMarkedSettleGoldenAnswersClassify(t *testing.T) {
 			status: 202, neverGiven: true, final: false, hard: false,
 		},
 		{"pending_never_given", "older_wire", "accepted"}: {
-			status: 202, neverGiven: true, final: true, settled: false, alreadySettled: false, outcome: "", cost: 0, costKnown: false,
+			status: 202, neverGiven: true, final: true,
 		},
 	}
 
@@ -259,10 +273,8 @@ func TestMarkedSettleGoldenAnswersClassify(t *testing.T) {
 					if err != nil || hard || result == nil {
 						t.Fatalf("got result=%+v hard=%t err=%v, want final", result, hard, err)
 					}
-					if result.Settled != exp.settled || result.AlreadySettled != exp.alreadySettled ||
-						result.FinalizationOutcome != exp.outcome || result.HasCost() != exp.costKnown ||
-						result.CostMicrodollars != exp.cost {
-						t.Fatalf("result = %+v, want %+v", result, exp)
+					if *result != exp.whole {
+						t.Fatalf("result = %+v, want %+v", *result, exp.whole)
 					}
 				} else if result != nil || err == nil || hard != exp.hard {
 					t.Fatalf("got result=%+v hard=%t err=%v, want nil hard=%t err!=nil", result, hard, err, exp.hard)
@@ -281,11 +293,8 @@ func TestMarkedSettleGoldenAnswersClassify(t *testing.T) {
 					if err != nil {
 						t.Fatalf("err = %v, want nil", err)
 					}
-					result := decoded.Data
-					if result.Settled != exp.settled || result.AlreadySettled != exp.alreadySettled ||
-						result.FinalizationOutcome != exp.outcome || result.HasCost() != exp.costKnown ||
-						result.CostMicrodollars != exp.cost || result.TrustedRouterSettlement != nil {
-						t.Fatalf("result = %+v, want %+v", result, exp)
+					if decoded.Data != exp.whole {
+						t.Fatalf("result = %+v, want %+v", decoded.Data, exp.whole)
 					}
 				} else {
 					if err == nil {

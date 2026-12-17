@@ -4,8 +4,10 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fixedAccessToken string
@@ -69,17 +71,28 @@ func TestGCSStoreListsObjectsAndMapsConditionalFailures(t *testing.T) {
 			if request.URL.Query().Get("prefix") != activePrefix || request.URL.Query().Get("maxResults") != "25" {
 				t.Fatalf("list query = %s", request.URL.RawQuery)
 			}
-			return jsonResponse(200, `{"items":[{"name":"a","generation":"2"},{"name":"bad","generation":"nope"},{"name":"b","generation":"3"}]}`), nil
+			if got := request.URL.Query().Get("fields"); got != "items(name,generation,timeCreated),nextPageToken" {
+				t.Fatalf("list fields = %s", got)
+			}
+			return jsonResponse(200, `{"nextPageToken":"more","items":[`+
+				`{"name":"a","generation":"2","timeCreated":"2026-12-09T09:59:59.123456Z"},{"name":"bad","generation":"nope"},`+
+				`{"name":"b","generation":"3"},{"name":"c","generation":"4","timeCreated":"soon"}]}`), nil
 		}
 		return jsonResponse(http.StatusPreconditionFailed, `{}`), nil
 	})}
 	store := NewGCSStoreForTest("bucket", client, fixedAccessToken("token"))
 	objects, nextPageToken, err := store.List(t.Context(), activePrefix, 25, "")
-	if err != nil || len(objects) != 2 || objects[0].Generation != 2 || objects[1].Name != "b" {
+	// An entry without a generation is left out; one without a time is
+	// listed, its time zero, and neither costs the page its token.
+	want := []ObjectMeta{
+		{Name: "a", Generation: 2, Created: time.Date(2026, 12, 9, 9, 59, 59, 123456000, time.UTC)},
+		{Name: "b", Generation: 3}, {Name: "c", Generation: 4},
+	}
+	if err != nil || !slices.Equal(objects, want) {
 		t.Fatalf("List = %#v, %v", objects, err)
 	}
-	if nextPageToken != "" {
-		t.Fatalf("next page token = %q, want empty", nextPageToken)
+	if nextPageToken != "more" {
+		t.Fatalf("next page token = %q, want more", nextPageToken)
 	}
 	if _, err := store.Put(t.Context(), "a", nil, PutCondition{Generation: 2}); err != ErrPrecondition {
 		t.Fatalf("Put error = %v", err)
