@@ -6,11 +6,12 @@ on:
   pull_request:
     branches: [main]
 
-# A gateway rollout publishes its new measurement through a pull request, and
-# its region is out of service until that merges. Such a pull request changes
-# data alone, so it runs only the checks that read that data: a failure of
-# anything else (a flaky suite, a vulnerability published that day) would keep
-# the region out for nothing. Main's own run after the merge is always whole.
+# A gateway rollout publishes its measurement through a pull request and stops
+# if that does not merge: an Azure rollout with its region out of service, an
+# AWS one part-way, still holding the reservation. Such a pull request changes
+# data alone, so here it runs only the checks that read that data: a failure of
+# anything else (a flaky suite, a vulnerability published that day) would stop
+# the rollout for nothing. Main's own run after the merge is always whole.
 jobs:
   scope:
     runs-on: ubuntu-latest

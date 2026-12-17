@@ -200,7 +200,9 @@ class TrustPrTests(unittest.TestCase):
         required = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": "SUCCESS"}
                     for n in trust_pr.REQUIRED_CHECKS]
         done = {"__typename": "CheckRun", "name": "other", "status": "COMPLETED", "conclusion": "SUCCESS"}
-        self.assertEqual(trust_pr.checks_verdict([done]), "pending", "required contexts missing")
+        self.assertEqual(len(required), 2)
+        for there in ([], required[:1], required[1:]):
+            self.assertEqual(trust_pr.checks_verdict([*there, done]), "pending", "a required context is missing")
         done_all = required + [done]
         running = {"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}
         failed = {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}
@@ -211,7 +213,6 @@ class TrustPrTests(unittest.TestCase):
         self.assertEqual(trust_pr.checks_verdict(required + [{**done, "conclusion": "SKIPPED"}]), "success")
         for bad in ("CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STALE", "STARTUP_FAILURE"):
             self.assertEqual(trust_pr.checks_verdict(required + [{**done, "conclusion": bad}]), "failure", bad)
-        self.assertEqual(len(required), 2)
         for one, other in (required, required[::-1]):
             for left_out in ("SKIPPED", "NEUTRAL"):
                 self.assertEqual(trust_pr.checks_verdict([one, {**other, "conclusion": left_out}]), "failure",
@@ -230,8 +231,8 @@ WHOLE = "steps.scope.outputs.record_only != 'true'"
 
 
 class RecordOnlyTests(unittest.TestCase):
-    """A pull request that only publishes one plane's measurement, whose region
-    is out of service until it merges, runs only the checks that read it."""
+    """A pull request that only publishes one plane's measurement, which a
+    rollout waits for, runs only the checks of ci.yml that read it."""
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()

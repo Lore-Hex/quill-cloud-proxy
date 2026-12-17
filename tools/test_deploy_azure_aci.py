@@ -2143,7 +2143,7 @@ class TestACrashLoopFailsFast(DeployHarness):
 
     def test_a_published_measurement_verifies(self) -> None:
         # The published file beside the script decides, and it alone.
-        self.healthy_deploy()
+        hostdata = self.healthy_deploy()
         self.allow_gcloud()
         self.allow_curl()
         verifier = self.bin / "stub-verify-ok"
@@ -2151,8 +2151,8 @@ class TestACrashLoopFailsFast(DeployHarness):
         verifier.chmod(0o755)
         refused = self.run_script("--apply", "verify", VERIFY_ATTESTATION_CMD=str(verifier))
         self.assertNotEqual(refused.returncode, 0)
-        hostdata = refused.stderr.split("MEASUREMENT NOT PUBLISHED: this region attests hostdata\n", 1)[1].split()
-        hostdata = next(word for word in hostdata if re.fullmatch("[0-9a-f]{64}", word))
+        unpublished = refused.stderr.split("MEASUREMENT NOT PUBLISHED: this region attests hostdata\n", 1)[1]
+        self.assertEqual(unpublished.split()[1], hostdata)  # after the line's time
 
         self.published.write_text("0" * 64 + "," + hostdata + "\n")
         result = self.run_script("--apply", "verify", VERIFY_ATTESTATION_CMD=str(verifier))

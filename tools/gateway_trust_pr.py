@@ -5,17 +5,17 @@ The AWS and Azure gateway rollout workflows change only their own plane's
 trust-page files. GCP's release workflow pushes its records straight to main
 with TRUST_PUSH_TOKEN; these workflows keep that authority (the same token
 opens and merges the PR) but send the change through main's required checks
-first, so the trust-page validation and the parent suite see the exact tree
-before the plane's signing workflow does.
+first, so the trust-page validation sees the exact tree before the plane's
+signing workflow does.
 
     open-and-merge   commit the named paths on a fresh branch from origin/main,
                      open a PR, keep it current with main (main's protection is
                      strict and GCP's bot commits land often), wait for every
                      check, squash-merge, and print the merge commit.
     record-only      for ci.yml: whether HEAD changes nothing since --base but
-                     one plane's record, as the pull requests above do. Their
-                     region is out of service until they merge, so they run
-                     only the checks that read the record.
+                     one plane's record, as the pull requests above do. A
+                     rollout stops if its pull request does not merge, so of
+                     ci.yml they run only the checks that read the record.
     wait-signed      wait for the plane's signing workflow run on a commit at
                      or after the merge to succeed.
     probe-token      for a rehearsal: ask GitHub whether the token may open a
