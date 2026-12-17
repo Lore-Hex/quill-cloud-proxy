@@ -561,6 +561,7 @@ func TestOpaqueRequestID(t *testing.T) {
 	for _, tc := range []struct{ callerKey, key, want string }{
 		{"order-4711", "order-4711:web-search:final:rescue", digest + ":web-search:final:rescue"},
 		{" order-4711 ", "order-4711", digest},
+		{"order-4711:decide-retry-2", "order-4711:decide-retry-2", "322a9f24bc12be850793638238c00ecad15e94407e0c2cb443e074fa969bd7d5"},
 		{"order-4711", "chatcmpl-1:final", "chatcmpl-1:final"},
 		{"chatcmpl-", "chatcmpl-1:final", "chatcmpl-1:final"},
 		{"", "chatcmpl-1:final", "chatcmpl-1:final"},

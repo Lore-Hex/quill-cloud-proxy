@@ -1299,7 +1299,9 @@ func newRequestID() string {
 // opaqueRequestID is the request id of the settle authorized under key. A
 // request id goes into logs and the settle outbox's bucket, so where key is the
 // caller's own idempotency key, or that and the call's stage after a colon, a
-// digest takes the caller's key's place.
+// digest takes the caller's key's place. The second attempt of a decision is
+// authorized under a key of its own, the caller's and ":decide-retry-2", which
+// is also the callerKey of that attempt: the digest is of all of it.
 func opaqueRequestID(callerKey, key string) string {
 	callerKey = strings.TrimSpace(callerKey)
 	rest, found := strings.CutPrefix(key, callerKey)

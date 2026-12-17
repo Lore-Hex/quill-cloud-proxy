@@ -50,8 +50,8 @@ func testIdentity(t *testing.T, exchange roundTripFunc) *byokcache.ConfidentialS
 }
 
 // The launcher takes five calls at a time and refuses the next. When the fifth
-// is the one for the gateway's own token, a charge that is refused is saved with
-// that token, as early as if it had had the fifth place itself.
+// is the one for the gateway's own token, a charge refused at each of its tries
+// is saved with that token, as early as if it had had the fifth place itself.
 func TestAChargeTheLauncherRefusesUsesTheTokenUnderWay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		boot := time.Now()
@@ -61,7 +61,13 @@ func TestAChargeTheLauncherRefusesUsesTheTokenUnderWay(t *testing.T) {
 		})
 		// As attestation.launcherTokens: one call at a time, four more wait 15 s.
 		places, active := make(chan struct{}, 5), make(chan struct{}, 1)
-		refused := make(chan time.Duration, 1)
+		var mu sync.Mutex
+		var refused, saved []time.Duration
+		after := func(times *[]time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			*times = append(*times, time.Since(boot))
+		}
 		launcher := func(ctx context.Context, _ string) ([]byte, error) {
 			if time.Since(boot) == 0 {
 				return nil, errors.New("launcher unavailable")
@@ -70,7 +76,7 @@ func TestAChargeTheLauncherRefusesUsesTheTokenUnderWay(t *testing.T) {
 			case places <- struct{}{}:
 				defer func() { <-places }()
 			default:
-				refused <- time.Since(boot)
+				after(&refused)
 				return nil, errors.New("queue full")
 			}
 			select {
@@ -85,10 +91,9 @@ func TestAChargeTheLauncherRefusesUsesTheTokenUnderWay(t *testing.T) {
 			return []byte("attestation"), nil
 		}
 		identity.MintToken = launcher
-		saved := make(chan time.Duration, 1)
 		bucket := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			time.Sleep(200 * time.Millisecond)
-			saved <- time.Since(boot)
+			after(&saved)
 			return jsonResponse(r, http.StatusOK, `{"generation":"1"}`), nil
 		})
 		ctx, cancel := context.WithCancel(t.Context())
@@ -115,15 +120,19 @@ func TestAChargeTheLauncherRefusesUsesTheTokenUnderWay(t *testing.T) {
 		q := &settlementRetryQueue{} // takes no job: each is written at once
 		q.SetOutbox(writer)
 		q.Enqueue(inMemorySettleJob(inMemoryGateway(nil), "refused"))
-		if err := writer.Flush(ctx); err != nil {
-			t.Fatal(err)
+		flush, stopFlush := context.WithTimeout(ctx, time.Minute)
+		defer stopFlush()
+		if err := writer.Flush(flush); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if want := []time.Duration{30100 * time.Millisecond, 30600 * time.Millisecond, 31600 * time.Millisecond}; !slices.Equal(refused, want) {
+			t.Errorf("the launcher refused the charge's calls after %v, want %v", refused, want)
 		}
 		// 29.9 s and five calls of 2.5 s, the exchange and the write.
-		if got, want := <-saved, 42700*time.Millisecond; got != want {
-			t.Errorf("the charge was saved after %s, want %s", got, want)
-		}
-		if got, want := <-refused, 30100*time.Millisecond; got != want {
-			t.Errorf("the launcher refused the charge's call after %s, want %s", got, want)
+		if want := []time.Duration{42700 * time.Millisecond}; !slices.Equal(saved, want) {
+			t.Errorf("the charge was saved after %v, want %v", saved, want)
 		}
 	})
 }
@@ -133,7 +142,7 @@ func TestAChargeTheLauncherRefusesUsesTheTokenUnderWay(t *testing.T) {
 // fetches one then, for the charge and for nothing else: the launcher answers
 // one call at a time, and would otherwise be busy with a token for the copy of
 // the job at the router, or with the next try of a boot whose last one failed.
-// One already on its way is used.
+// One already on its way is used, and not waited for.
 func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 	const (
 		mint     = 4200 * time.Millisecond
@@ -144,23 +153,35 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 		name string
 		// mints says how long each call to the launcher takes; one of 0 fails.
 		mints []time.Duration
-		// exchanges is when Google begins to take the launcher's answers.
-		exchanges time.Duration
+		// exchanges says how Google answers what it is asked so long after the
+		// boot: how long that takes, and whether it gives a token. With nil it
+		// gives one after exchange.
+		exchanges func(asked time.Duration) (takes time.Duration, gives bool)
 		stops     time.Duration // after the boot
 		// wantMints is when each call is made, and wantSaved when the charge is
 		// there, after the gateway began to stop.
 		wantMints []time.Duration
 		wantSaved time.Duration
 	}{
-		{"a token at hand", []time.Duration{mint}, 0, time.Minute, []time.Duration{0}, 3*time.Second + write},
-		{"its next one slow to come", []time.Duration{mint, time.Hour}, 0, 3001 * time.Second,
+		{"a token at hand", []time.Duration{mint}, nil, time.Minute, []time.Duration{0}, 3*time.Second + write},
+		{"its next one slow to come", []time.Duration{mint, time.Hour}, nil, 3001 * time.Second,
 			[]time.Duration{0, 3000 * time.Second}, 3*time.Second + write},
-		{"no token yet", []time.Duration{0, mint}, 0, 28 * time.Second,
+		{"no token yet", []time.Duration{0, mint}, nil, 28 * time.Second,
 			[]time.Duration{0, 31 * time.Second}, 3*time.Second + mint + exchange + write},
-		{"the first one under way", []time.Duration{0, mint, mint}, 0, 31 * time.Second,
+		{"the first one under way", []time.Duration{0, mint, mint}, nil, 31 * time.Second,
 			[]time.Duration{0, 30 * time.Second, 34 * time.Second}, 3*time.Second + 300*time.Millisecond + write},
-		{"none is given yet", []time.Duration{mint, mint}, 39 * time.Second, 32 * time.Second,
+		{"none is given yet", []time.Duration{mint, mint}, func(asked time.Duration) (time.Duration, bool) {
+			return exchange, asked >= 39*time.Second
+		}, 32 * time.Second,
 			[]time.Duration{0, 35 * time.Second}, 3*time.Second + mint + exchange + write},
+		{"the one under way is slow, and the charge's first is refused", []time.Duration{0, time.Second, time.Second, time.Second},
+			func(asked time.Duration) (time.Duration, bool) {
+				if asked == 31*time.Second {
+					return 12 * time.Second, true
+				}
+				return exchange, asked >= 37*time.Second
+			}, 32 * time.Second,
+			[]time.Duration{0, 30 * time.Second, 35 * time.Second, 36600 * time.Millisecond}, 4600*time.Millisecond + time.Second + exchange + write},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -170,14 +191,23 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 				var mu sync.Mutex
 				var minted []time.Duration
 				saved := map[string]time.Time{}
+				over := ctx.Done() // the test, and Keep's fetch goes on until then
 				identity := testIdentity(t, func(r *http.Request) (*http.Response, error) {
-					time.Sleep(exchange)
-					if time.Since(boot) < tc.exchanges {
+					takes, gives := exchange, true
+					if tc.exchanges != nil {
+						takes, gives = tc.exchanges(time.Since(boot))
+					}
+					select {
+					case <-time.After(takes):
+					case <-over:
+						return nil, errors.New("over")
+					}
+					if !gives {
 						return jsonResponse(r, http.StatusServiceUnavailable, `{}`), nil
 					}
 					return jsonResponse(r, http.StatusOK, `{"access_token":"token","expires_in":3600}`), nil
 				})
-				launcher, over := make(chan struct{}, 1), ctx.Done()
+				launcher := make(chan struct{}, 1)
 				identity.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
 					mu.Lock()
 					call := len(minted)
@@ -203,7 +233,7 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 						return []byte("attestation"), nil
 					case <-ctx.Done():
 						return nil, ctx.Err()
-					case <-over: // the test, and Keep's fetch goes on until then
+					case <-over:
 						return nil, errors.New("over")
 					}
 				}

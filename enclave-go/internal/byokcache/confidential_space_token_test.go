@@ -293,56 +293,6 @@ func TestTokenTakesTheOneThatKeepWasFetching(t *testing.T) {
 	})
 }
 
-// When its own fetch fails, Token still takes the one that Keep is fetching, and
-// fails only once that has failed as well, or its context has ended.
-func TestTokenWaitsForKeepOnceItsOwnFails(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		keeps     error
-		allows    time.Duration
-		wantToken string
-		wantAfter time.Duration
-	}{
-		{"and takes it", nil, time.Minute, "token 1", 5 * time.Second},
-		{"which fails too", errors.New("launcher unavailable"), time.Minute, "", 5 * time.Second},
-		{"as long as it may", nil, 3 * time.Second, "", 4 * time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				start := time.Now()
-				source := keptSource(t, time.Hour, func(_ context.Context, call int) error {
-					if call > 1 {
-						return errors.New("queue full")
-					}
-					time.Sleep(5 * time.Second)
-					return tc.keeps
-				})
-				ctx, stop := context.WithCancel(t.Context())
-				defer stop()
-				go source.Keep(ctx, func(error) {})
-				time.Sleep(time.Second)
-				ask, cancel := context.WithTimeout(t.Context(), tc.allows)
-				defer cancel()
-				token, err := source.Token(ask)
-				if token != tc.wantToken || time.Since(start) != tc.wantAfter {
-					t.Errorf("Token = %q after %s, want %q after %s", token, time.Since(start), tc.wantToken, tc.wantAfter)
-				}
-				if want := "confidential identity: mint attestation token: queue full"; (tc.wantToken == "") != (err != nil) || err != nil && err.Error() != want {
-					t.Errorf("err = %v, want its own (%s) with no token alone", err, want)
-				}
-				time.Sleep(10 * time.Second) // Keep's fetch ends
-				if token == "" && tc.keeps != nil {
-					// Keep waits for its next turn, and Token for nothing.
-					again := time.Now()
-					if _, err := source.Token(t.Context()); err == nil || time.Since(again) != 0 {
-						t.Errorf("err = %v after %s, want its own at once", err, time.Since(again))
-					}
-				}
-			})
-		})
-	}
-}
-
 // Once its context has ended, Keep fetches no other token. The one it is
 // fetching still comes, or is told to have failed.
 func TestKeepEndsWithTheFetchUnderWay(t *testing.T) {

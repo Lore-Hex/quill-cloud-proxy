@@ -48,7 +48,6 @@ type ConfidentialSpaceTokenSource struct {
 	token     string
 	expiresAt time.Time
 	arrived   chan struct{} // closed when a token is stored; nil with no one waiting
-	kept      chan struct{} // closed when Keep's latest fetch has ended; nil before its first
 }
 
 func NewConfidentialSpaceTokenSource(providerAudience string, httpc *http.Client) (*ConfidentialSpaceTokenSource, error) {
@@ -70,8 +69,6 @@ func NewConfidentialSpaceTokenSource(providerAudience string, httpc *http.Client
 
 // Token returns the token at hand. With none, it fetches one, and returns the
 // first that comes: its own, or one that Keep or another caller was fetching.
-// Its own can fail while Keep's is still to come, since the launcher refuses a
-// call when too many wait. Token then waits for the end of Keep's fetch.
 func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("confidential identity: nil token source")
@@ -97,32 +94,16 @@ func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error
 		}
 		own <- result{token, err}
 	}()
-	var got result
 	for {
 		select {
 		case <-arrived:
 			if token, arrived = s.atHand(); token != "" {
 				return token, nil
 			}
-			continue
-		case got = <-own:
+		case got := <-own:
+			return got.token, got.err
 		}
-		break
 	}
-	s.mu.Lock()
-	kept := s.kept
-	s.mu.Unlock()
-	if got.err == nil || kept == nil {
-		return got.token, got.err
-	}
-	select {
-	case <-kept:
-		if token, _ := s.atHand(); token != "" {
-			return token, nil
-		}
-	case <-ctx.Done():
-	}
-	return "", got.err
 }
 
 // atHand returns the token there is, or "" and a channel that closes when the
@@ -145,13 +126,8 @@ func (s *ConfidentialSpaceTokenSource) atHand() (string, <-chan struct{}) {
 // goes on. failed is told why a token could not be fetched.
 func (s *ConfidentialSpaceTokenSource) Keep(ctx context.Context, failed func(error)) {
 	for ctx.Err() == nil {
-		wait, ended := refreshRetry, make(chan struct{})
-		s.mu.Lock()
-		s.kept = ended
-		s.mu.Unlock()
-		_, err := s.fetch(context.WithoutCancel(ctx))
-		close(ended)
-		if err == nil {
+		wait := refreshRetry
+		if _, err := s.fetch(context.WithoutCancel(ctx)); err == nil {
 			s.mu.Lock()
 			lasts := s.expiresAt.Sub(s.Now())
 			s.mu.Unlock()

@@ -21,7 +21,8 @@ that does not parse, does not wait.
 
 A settle or refund that enters the retry queue gets a copy, with the reason
 `first_failure`. Its write is asked for before the first retry, which does not
-wait for it: the copy is usually in the bucket before that retry, not always.
+wait for it. Unless the original may still be running at the router, that retry
+comes at once, and can be over before the copy is in the bucket.
 A Batch item that fails while the gateway is still starting, before the outbox
 is ready, gets no copy.
 Copies are written one at a time, and at shutdown the gateway waits for them
@@ -47,7 +48,10 @@ shutdown needs none fetched. While it cannot, it logs
 `enclave.settle_outbox_token_failed` and tries again every 30 seconds, until it
 begins to save what is left at shutdown. With no
 token left, copies wait for one, and a write in the line fetches its own, or
-takes the gateway's if that comes first.
+takes the gateway's if that comes first. A write in the line is tried three
+times. After that it has one last try beside the line, which like a copy's waits
+for the gateway's next token, for up to 20 seconds. Only then is it logged as
+`settle_outbox.lost`.
 
 **Rolling back:** a gateway that parks a settle at its first failure must not
 run beside a sweeper from before this wait. Roll back the writer first, in
