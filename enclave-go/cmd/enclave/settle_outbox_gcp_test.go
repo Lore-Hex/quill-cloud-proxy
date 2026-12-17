@@ -37,6 +37,97 @@ func TestSettleOutboxStoreIsAvailableOnGCP(t *testing.T) {
 	}
 }
 
+// testIdentity is the outbox's token source with Google's answers from exchange.
+func testIdentity(t *testing.T, exchange roundTripFunc) *byokcache.ConfidentialSpaceTokenSource {
+	t.Helper()
+	identity, err := byokcache.NewConfidentialSpaceTokenSource(
+		"//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/trusted/providers/confidential-space",
+		&http.Client{Transport: exchange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity
+}
+
+// The launcher takes five calls at a time and refuses the next. When the fifth
+// is the one for the gateway's own token, a charge that is refused is saved with
+// that token, as early as if it had had the fifth place itself.
+func TestAChargeTheLauncherRefusesUsesTheTokenUnderWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		boot := time.Now()
+		identity := testIdentity(t, func(r *http.Request) (*http.Response, error) {
+			time.Sleep(100 * time.Millisecond)
+			return jsonResponse(r, http.StatusOK, `{"access_token":"token","expires_in":3600}`), nil
+		})
+		// As attestation.launcherTokens: one call at a time, four more wait 15 s.
+		places, active := make(chan struct{}, 5), make(chan struct{}, 1)
+		refused := make(chan time.Duration, 1)
+		launcher := func(ctx context.Context, _ string) ([]byte, error) {
+			if time.Since(boot) == 0 {
+				return nil, errors.New("launcher unavailable")
+			}
+			select {
+			case places <- struct{}{}:
+				defer func() { <-places }()
+			default:
+				refused <- time.Since(boot)
+				return nil, errors.New("queue full")
+			}
+			select {
+			case active <- struct{}{}:
+				defer func() { <-active }()
+			case <-time.After(15 * time.Second):
+				return nil, errors.New("queue timeout")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			time.Sleep(2500 * time.Millisecond)
+			return []byte("attestation"), nil
+		}
+		identity.MintToken = launcher
+		saved := make(chan time.Duration, 1)
+		bucket := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			time.Sleep(200 * time.Millisecond)
+			saved <- time.Since(boot)
+			return jsonResponse(r, http.StatusOK, `{"generation":"1"}`), nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		plan := prepareSettleOutbox("outbox-bucket", func(string) (settleOutboxStores, error) {
+			return settleOutboxStoresOf(identity, func(tokens batch.AccessTokenSource) *batch.GCSStore {
+				return batch.NewGCSStoreForTest("outbox-bucket", &http.Client{Transport: bucket}, tokens)
+			}), nil
+		})
+		plan.keepToken(ctx)
+		writer := startSettleOutbox(ctx, plan, nil)
+
+		// Four callers want an attestation just before the gateway's second try.
+		time.Sleep(29900 * time.Millisecond)
+		for range 4 {
+			go func() {
+				if _, err := launcher(ctx, ""); err != nil {
+					t.Errorf("a caller's attestation: %v", err)
+				}
+			}()
+			synctest.Wait()
+		}
+		time.Sleep(200 * time.Millisecond)
+		q := &settlementRetryQueue{} // takes no job: each is written at once
+		q.SetOutbox(writer)
+		q.Enqueue(inMemorySettleJob(inMemoryGateway(nil), "refused"))
+		if err := writer.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// 29.9 s and five calls of 2.5 s, the exchange and the write.
+		if got, want := <-saved, 42700*time.Millisecond; got != want {
+			t.Errorf("the charge was saved after %s, want %s", got, want)
+		}
+		if got, want := <-refused, 30100*time.Millisecond; got != want {
+			t.Errorf("the launcher refused the charge's call after %s, want %s", got, want)
+		}
+	})
+}
+
 // When the gateway stops, the charge of a queued job is saved with the token
 // there is, whatever has become of the next one. Only a boot that has no token
 // fetches one then, for the charge and for nothing else: the launcher answers
@@ -79,18 +170,13 @@ func TestAChargeSavedAtShutdownWaitsForNoCopysToken(t *testing.T) {
 				var mu sync.Mutex
 				var minted []time.Duration
 				saved := map[string]time.Time{}
-				identity, err := byokcache.NewConfidentialSpaceTokenSource(
-					"//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/trusted/providers/confidential-space",
-					&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-						time.Sleep(exchange)
-						if time.Since(boot) < tc.exchanges {
-							return jsonResponse(r, http.StatusServiceUnavailable, `{}`), nil
-						}
-						return jsonResponse(r, http.StatusOK, `{"access_token":"token","expires_in":3600}`), nil
-					})})
-				if err != nil {
-					t.Fatal(err)
-				}
+				identity := testIdentity(t, func(r *http.Request) (*http.Response, error) {
+					time.Sleep(exchange)
+					if time.Since(boot) < tc.exchanges {
+						return jsonResponse(r, http.StatusServiceUnavailable, `{}`), nil
+					}
+					return jsonResponse(r, http.StatusOK, `{"access_token":"token","expires_in":3600}`), nil
+				})
 				launcher, over := make(chan struct{}, 1), ctx.Done()
 				identity.MintToken = func(ctx context.Context, _ string) ([]byte, error) {
 					mu.Lock()

@@ -30,16 +30,14 @@ import (
 )
 
 type timedOutboxStore struct {
-	mu        sync.Mutex
-	next      int64
-	objects   map[string]batch.StoredObject
-	stored    map[string]time.Time
-	puts      map[string]int
-	putOrder  []string
-	putCalls  int
-	now       func() time.Time
-	beforePut func(name string, call int)
-	failPut   func(name string, call int) error
+	mu       sync.Mutex
+	next     int64
+	objects  map[string]batch.StoredObject
+	stored   map[string]time.Time
+	puts     map[string]int
+	putCalls int
+	now      func() time.Time
+	failPut  func(name string, call int) error
 	// stallPut has a Put wait until its context ends.
 	stallPut func(name string, call int) bool
 }
@@ -59,12 +57,7 @@ func (s *timedOutboxStore) Put(ctx context.Context, name string, data []byte, co
 	s.putCalls++
 	s.puts[name]++
 	call := s.puts[name]
-	s.putOrder = append(s.putOrder, name)
-	before := s.beforePut
 	s.mu.Unlock()
-	if before != nil {
-		before(name, call)
-	}
 	if s.stallPut != nil && s.stallPut(name, call) {
 		<-ctx.Done()
 	}
@@ -194,12 +187,6 @@ func (s *timedOutboxStore) putsForPrefix(prefix string) int {
 		}
 	}
 	return total
-}
-
-func (s *timedOutboxStore) order() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.putOrder...)
 }
 
 func inMemoryGateway(rt func(*http.Request) (*http.Response, error)) *trustedrouter.Client {

@@ -380,7 +380,7 @@ func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
 	}
 	served := index(func(text string) bool { return strings.Contains(text, "serveWithShadowV2Startup(") })
 	flushed := index(func(text string) bool {
-		return strings.HasPrefix(text, "if trGateway.Enabled() {") && strings.Contains(text, "settlementRetries.Flush")
+		return strings.HasPrefix(text, "if trGateway.Enabled() {") && strings.Contains(text, "flushSettlements(settlementRetries, settleOutbox, stopOutboxToken)")
 	})
 	awaited := index(func(text string) bool { return text == "awaitSealedShadowClose()" })
 	exited := index(func(text string) bool {
