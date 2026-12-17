@@ -171,16 +171,17 @@ func invokeOptionsForAuthorization(
 		// integrity failure, not ordinary provider unavailability. Do not skip
 		// it and silently serve a later credits route under different key
 		// custody and billing semantics.
-		if strings.EqualFold(candidate.UsageType, "BYOK") && candidate.BYOKEncryptedSecret == nil {
-			return nil, errors.New("BYOK requires a workspace-bound encrypted credential")
-		}
-		if strings.EqualFold(candidate.UsageType, "BYOK") &&
-			candidate.BYOKEncryptedSecret.Algorithm != byokcache.AlgorithmV2 {
-			return nil, fmt.Errorf(
-				"authorized BYOK route %s uses unsupported encrypted secret envelope algorithm %q",
-				candidate.EndpointID,
-				candidate.BYOKEncryptedSecret.Algorithm,
-			)
+		if strings.EqualFold(candidate.UsageType, "BYOK") {
+			if candidate.BYOKEncryptedSecret == nil {
+				return nil, errors.New("BYOK requires a workspace-bound encrypted credential")
+			}
+			if candidate.BYOKEncryptedSecret.Algorithm != byokcache.AlgorithmV2 {
+				return nil, fmt.Errorf(
+					"authorized BYOK route %s uses unsupported encrypted secret envelope algorithm %q",
+					candidate.EndpointID,
+					candidate.BYOKEncryptedSecret.Algorithm,
+				)
+			}
 		}
 		providerKey, err := providerAPIKeyForRoute(ctx, cache, authorization.WorkspaceID, candidate)
 		if err != nil {
