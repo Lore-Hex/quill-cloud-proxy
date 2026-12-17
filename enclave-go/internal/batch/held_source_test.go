@@ -43,7 +43,7 @@ var heldAllowedOutside = map[string]string{
 	"auctionActivePrefix":   "a constant: where the active records of Pool jobs are stored",
 	"ObjectStore":           "the store's interface: named objects read, written, deleted and listed; whoever makes the store decides what is behind it",
 	"StoredObject":          "a value of the store's interface: a name, bytes and a generation",
-	"ObjectMeta":            "a value of the store's interface: a name and a generation",
+	"ObjectMeta":            "a value of the store's interface: a name, a generation and a time",
 	"PutCondition":          "a value of the store's interface: the generation a write is conditional on",
 	"ErrNotFound":           "the store's error value for an object that is not there",
 	"ErrPrecondition":       "the store's error value for a write whose condition did not hold",

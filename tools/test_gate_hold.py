@@ -1333,7 +1333,8 @@ class Wiring(unittest.TestCase):
         steps = ci["jobs"]["trust-page-validation"]["steps"]
         step = next(s for s in steps if s.get("id") == "rollout-contracts")
         self.assertFalse(step.get("continue-on-error", False))
-        self.assertNotIn("if", step)
+        # Only a pull request of a gateway's published record goes without it.
+        self.assertEqual(step["if"], "steps.scope.outputs.record_only != 'true'")
         suites = ["tools/test_gate_hold.py", "tools/test_secondary_wave.py", "tools/test_deploy_azure_aci.py"]
         # Execute the real workflow block, replacing only the suite bodies.
         # The background suite must finish and its failure must reach CI.
