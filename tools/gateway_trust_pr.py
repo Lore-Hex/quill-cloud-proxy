@@ -5,13 +5,17 @@ The AWS and Azure gateway rollout workflows change only their own plane's
 trust-page files. GCP's release workflow pushes its records straight to main
 with TRUST_PUSH_TOKEN; these workflows keep that authority (the same token
 opens and merges the PR) but send the change through main's required checks
-first, so the trust-page validation and the parent suite see the exact tree
-before the plane's signing workflow does.
+first, so the trust-page validation sees the exact tree before the plane's
+signing workflow does.
 
     open-and-merge   commit the named paths on a fresh branch from origin/main,
                      open a PR, keep it current with main (main's protection is
                      strict and GCP's bot commits land often), wait for every
                      check, squash-merge, and print the merge commit.
+    record-only      for ci.yml: whether HEAD changes nothing since --base but
+                     one plane's record, as the pull requests above do. A
+                     rollout stops if its pull request does not merge, so of
+                     ci.yml they run only the checks of the trust page.
     wait-signed      wait for the plane's signing workflow run on a commit at
                      or after the merge to succeed.
     probe-token      for a rehearsal: ask GitHub whether the token may open a
@@ -42,11 +46,9 @@ PLANE_PATHS = {
         "trust-page/trust/aws-release.json",
         "trust-page/trust/accepted-pcr0s-aws.txt",
         "trust-page/trust/pcr0-aws.txt",
-        "trust-page/trust/eif/",
         "trust-page/aws-release.json",
         "trust-page/accepted-pcr0s-aws.txt",
         "trust-page/pcr0-aws.txt",
-        "trust-page/eif/",
         "trust-page/pcr0.txt",
     ),
     "azure": (
@@ -57,6 +59,11 @@ PLANE_PATHS = {
         "trust-page/hostdata-azure.txt",
         "trust-page/accepted-hostdata-azure.txt",
     ),
+}
+# The records named after what they describe, with their signatures.
+NAMED_RECORDS = {
+    "aws": re.compile(r"trust-page/(?:trust/)?eif/[0-9a-f]{40}/[0-9a-f]{64}/manifest\.json(?:\.bundle)?"),
+    "azure": re.compile(r"trust-page/trust/azure-builds/[0-9a-f]{64}\.json(?:\.bundle)?"),
 }
 SIGNER = {"aws": "publish-trust-aws.yml", "azure": "publish-trust-azure.yml"}
 BRANCH = re.compile(r"bot/(aws|azure)-trust-[a-z0-9-]{1,80}")
@@ -93,9 +100,7 @@ def changed_paths() -> list[str]:
 
 
 def allowed(plane: str, path: str) -> bool:
-    if plane == "azure" and re.fullmatch(r"trust-page/trust/azure-builds/[a-f0-9]{64}\.json(?:\.bundle)?", path):
-        return True
-    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in PLANE_PATHS[plane])
+    return path in PLANE_PATHS[plane] or NAMED_RECORDS[plane].fullmatch(path) is not None
 
 
 def require_only_plane_changes(plane: str, paths: list[str]) -> None:
@@ -104,6 +109,21 @@ def require_only_plane_changes(plane: str, paths: list[str]) -> None:
         raise SystemExit(f"refusing: {plane} trust PR would change other files: {stray}")
     if not paths:
         raise SystemExit("refusing: no trust-record change to propose")
+
+
+def record_only(base: str, repo: Path = Path(".")) -> bool:
+    """Whether HEAD changes since base only one plane's record, as plain files."""
+    raw = subprocess.run(["git", "diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none",
+                          base, "HEAD", "--"],
+                         cwd=repo, check=True, capture_output=True, timeout=60).stdout
+    fields = os.fsdecode(raw).split("\0")[:-1]
+    paths = []
+    for change, path in zip(fields[::2], fields[1::2], strict=True):
+        # ":<old mode> <new mode> ...": a file added, changed or removed.
+        if not {change[1:7], change[8:14]} <= {"000000", "100644"}:
+            return False
+        paths.append(path)
+    return bool(paths) and any(all(allowed(plane, path) for path in paths) for plane in PLANE_PATHS)
 
 
 def pr_state(number: int) -> dict:
@@ -116,7 +136,7 @@ def checks_verdict(rollup: list[dict]) -> str:
 
     Success also requires main's required contexts to be present and green:
     the merging token can bypass branch protection, so an all-green rollup
-    that CI has not populated yet must not read as success."""
+    that CI has not populated yet must not read as success, nor one skipped."""
     if not rollup:
         return "pending"
     names = {check.get("name") or check.get("context") for check in rollup}
@@ -132,7 +152,8 @@ def checks_verdict(rollup: list[dict]) -> str:
             continue
         if status != "COMPLETED":
             verdict = "pending"
-        elif conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
+        elif conclusion not in ({"SUCCESS"} if check.get("name") in REQUIRED_CHECKS
+                                else {"SUCCESS", "SKIPPED", "NEUTRAL"}):
             return "failure"
     return verdict
 
@@ -325,6 +346,8 @@ def main() -> None:
     pr.add_argument("--title", required=True)
     pr.add_argument("--body-file", type=Path, required=True)
     pr.add_argument("--timeout", type=int, default=4500)
+    only = sub.add_parser("record-only")
+    only.add_argument("--base", required=True)
     signed = sub.add_parser("wait-signed")
     signed.add_argument("--plane", choices=sorted(PLANE_PATHS), required=True)
     signed.add_argument("--merge-sha", required=True)
@@ -340,6 +363,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "wait-public":
         wait_public(args.plane, args.record, args.timeout)
+        return
+    if args.command == "record-only":
+        print("true" if record_only(args.base) else "false")
         return
     if not os.environ.get("GH_TOKEN"):
         raise SystemExit("GH_TOKEN is required")
