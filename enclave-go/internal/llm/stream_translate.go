@@ -419,27 +419,34 @@ type billedUsage struct {
 }
 
 func (b *billedUsage) add(usage *openAIStreamUsage) {
-	cached := usage.baseCachedTokens()
-	for _, count := range []int{usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, cached} {
-		b.unclear = b.unclear || count < 0 || count > maxStreamTokens
-	}
+	cached, reasoning := usage.baseCachedTokens(), 0
+	counts := []int{usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, usage.CachedTokensTop, usage.PromptCacheHitTokens}
 	if d := usage.PromptTokensDetails; d != nil {
-		b.unclear = b.unclear || d.CachedTokens < 0 || d.OrchestrationInputTokens != 0 || d.OrchestrationInputCachedTokens != 0
+		counts = append(counts, d.CachedTokens)
+		b.unclear = b.unclear || d.OrchestrationInputTokens != 0 || d.OrchestrationInputCachedTokens != 0
 	}
 	if d := usage.CompletionTokensDetails; d != nil {
+		reasoning = d.ReasoningTokens
+		counts = append(counts, reasoning)
 		b.unclear = b.unclear || d.OrchestrationOutputTokens != 0
 	}
-	if b.unclear = b.unclear || cached > usage.PromptTokens; b.unclear {
+	for _, count := range counts {
+		b.unclear = b.unclear || count < 0 || count > maxStreamTokens
+	}
+	// A missing total is zero. Any other must cover the counts beside it.
+	b.unclear = b.unclear || cached > usage.PromptTokens ||
+		(usage.TotalTokens != 0 && usage.TotalTokens < usage.PromptTokens+max(usage.CompletionTokens, reasoning))
+	if b.unclear {
 		return
 	}
 	b.input = max(b.input, usage.PromptTokens)
 	b.cached = max(b.cached, cached)
 	b.total = max(b.total, usage.TotalTokens)
 	if usage.PromptTokens == 0 { // A partial report; its total may include input.
-		b.output = max(b.output, usage.CompletionTokens)
+		b.output = max(b.output, usage.CompletionTokens, reasoning)
 		return
 	}
-	output := usage.outputTokens()
+	output := max(usage.outputTokens(), reasoning)
 	b.output = max(b.output, output)
 	// Cloudflare first reports the input alone, before it knows the cache hits.
 	// Once a report has both counts, a later one may not discount more input.

@@ -198,6 +198,12 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"earlier orchestration input":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":19,"total_tokens":56,"prompt_tokens_details":{"orchestration_input_tokens":37}}}`, 1), cloudflare),
 		"earlier overflowing output":         data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"completion_tokens_details":{"orchestration_output_tokens":9223372036854775807}}}`, 1), cloudflare),
 		"earlier negative count":             data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":-4,"total_tokens":33}}`, 1), cloudflare),
+		"earlier reasoning above the output": data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"total_tokens":50,"completion_tokens_details":{"reasoning_tokens":30}}}`, 1), cloudflare),
+		"earlier reasoning without a total":  data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"completion_tokens_details":{"reasoning_tokens":30}}}`, 1), cloudflare),
+		"earlier reasoning above its total":  data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"total_tokens":10,"completion_tokens_details":{"reasoning_tokens":15}}}`, 1), cloudflare),
+		"earlier negative cached_tokens":     data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":37,"cached_tokens":-1}}`, 1), cloudflare),
+		"earlier negative cache hits":        data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":37,"prompt_cache_hit_tokens":-1}}`, 1), cloudflare),
+		"earlier total below the input":      data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":37,"total_tokens":1}}`, 1), cloudflare),
 		"finish in the same event":           {"data: " + text, "data: " + stop + "\ndata: " + cloudflare, "data: [DONE]"},
 		"hidden error name":                  {"data: " + text, "data: " + stop, "data: " + cloudflare + "\n: comment\revent: error", "data: [DONE]"},
 		"end marker in the same event":       {"data: " + text, "data: " + stop, "data: " + cloudflare + "\ndata: [DONE]"},
@@ -220,6 +226,7 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		"tier in other case":        data(strings.Replace(text, `{`, `{"service_tier":" STANDARD ",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
 		"first tier on the trailer": data(text, stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
 		"equivalent tier":           data(strings.Replace(text, `{`, `{"service_tier":"standard",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
+		"partial reasoning":         data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":4,"completion_tokens_details":{"reasoning_tokens":3}}}`, 1), cloudflare),
 		"partial counts":            data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":41}}`, 1), cloudflare),
 	} {
 		t.Run(name, func(t *testing.T) {
