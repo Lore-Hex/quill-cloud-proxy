@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import tempfile
-import time
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -35,6 +35,8 @@ class HaltTests(unittest.TestCase):
         self.clock = SimpleNamespace(now=lambda: self.now, sleep=self.sleep)
         urls = dict.fromkeys(("gateway", "control", "storage"), "http://127.0.0.1:1")
         document = fakes.manifest_document(root.name, self.now, {"provider": 2, "admin": 3}, urls)
+        document["stub"]["handshake_timeout_seconds"] = 5
+        document["stub"]["read_timeout_seconds"] = 10
         self.manifest = Manifest(json.dumps(document).encode())
         self.due = self.manifest["run"]["work_deadline"]
         self.scope = {"manifest_sha256": self.manifest.sha256, "run": self.manifest.run, "expire": None}
@@ -126,22 +128,40 @@ class HaltTests(unittest.TestCase):
         self.service.arm("waiting", "s1", 0, 50, 1, "127.0.0.1")
         self.admin.halt()
         self.assertEqual(self.service.barriers["waiting"].state, "armed")
+        timeouts = []
+
         def check(condition, timeout):
+            timeouts.append(timeout)
             return condition()
         with mock.patch.object(self.service, "active", 1), mock.patch.object(
                 self.service.cond, "wait_for", side_effect=check):
             with self.assertRaises(AnswerError):
                 self.admin.halt("cleanup")
+        self.assertEqual(timeouts, [1])
         self.assertEqual(self.service.barriers["waiting"].state, "expired")
         self.admin.halt("cleanup")
         self.assertEqual(self.service.expired, "admin:cleanup")
+
+    def test_a_barrier_ends_when_its_hold_is_over(self):
+        self.service.arm("waiting", "s1", 0, 50, 1, "127.0.0.1")
+        barrier = self.service.barriers["waiting"]
+        self.assertEqual(barrier.deadline, 1_800_000_050)
+        for self.now, state in ((1_800_000_049.999, "armed"), (1_800_000_050, "timeout")):
+            with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]) as wait:
+                self.service._reap()
+            self.assertEqual(wait.call_args_list, [mock.call(0.05), mock.call(0.05)])
+            self.assertEqual(barrier.state, state)
+        records, _, _ = read_records(self.manifest["stub"]["ledger_file"])
+        self.assertEqual([(r["name"], r["why"]) for r in records if r["k"] == "barrier_end"],
+                         [("waiting", "timeout")])
 
     def test_work_cutoff_ends_held_work_without_administration(self):
         self.service.arm("waiting", "s1", 0, 50, 1, "127.0.0.1")
         self.now = self.due
         self.assertLess(self.now, self.manifest["stub"]["expires_at"])
-        with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]):
+        with mock.patch.object(self.service._closing, "wait", side_effect=[False, True]) as wait:
             self.service._reap()
+        self.assertEqual(wait.call_args_list, [mock.call(0.05), mock.call(0.05)])
         self.assertEqual(self.service.expired, "expires_at")
         self.assertEqual(self.service.barriers["waiting"].state, "expired")
         self.assertEqual(self.service.status()["expires_at"], self.due)
@@ -214,7 +234,16 @@ class HaltTests(unittest.TestCase):
     def test_wake_at_work_deadline(self):
         controller = self.controller()
         self.now = self.due - 1
+        sleeps = []
+
+        def sleep(seconds):
+            self.assertEqual(sleeps, [], f"unexpected sleep of {seconds}s")
+            sleeps.append(seconds)
+            self.sleep(seconds)
+
+        self.clock.sleep = sleep
         self.assertEqual(controller.run(), 0)
+        self.assertEqual(sleeps, [1])
         self.assertEqual(self.now, self.due)
         self.assertEqual(self.order, ["close", "control", "work_deadline"])
 
@@ -241,8 +270,16 @@ class HaltTests(unittest.TestCase):
         self.assertEqual(controller.stop_reason, "missing_evidence:stub")
 
     def cleanup_driver(self):
-        clock = SimpleNamespace(now=self.clock.now, sleep=lambda _: time.sleep(0.001))
+        main = threading.current_thread()
+        clock = SimpleNamespace(now=self.clock.now)
         driver = Driver(self.manifest, clock, io.StringIO())
+
+        def wait_finish(_seconds):
+            if threading.current_thread() is main:
+                self.fail("unexpected sleep in cleanup_driver drain")
+            if not driver._finish.wait(fakes.GUARD):
+                raise AssertionError("poller did not stop in time")
+        clock.sleep = wait_finish
         driver.admin = self.admin
         self.admin.ledger_page = mock.Mock(return_value=(b"", 0, 0))
         driver.control._call = mock.Mock(side_effect=[self.ok, self.receipt, self.receipt])
@@ -527,7 +564,7 @@ class HaltTests(unittest.TestCase):
             handler = self.provider(lambda data: None)
             self.reply(handler, form, end)
             self.assertEqual(end["outcome"], "answered")
-            handler.connection.settimeout.assert_called_with(self.service.config["read_timeout_seconds"])
+            handler.connection.settimeout.assert_called_with(10)
 
     def test_nested_status_cannot_prevent_stop(self):
         controller = self.controller()

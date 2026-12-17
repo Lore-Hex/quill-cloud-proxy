@@ -7,7 +7,6 @@ import json
 import os
 import sys
 import threading
-import time
 import unittest
 from unittest import mock
 
@@ -15,21 +14,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import loopback_fakes as fakes  # noqa: E402
+from loopback_fakes import FixedClock  # noqa: E402
 from batchload.controller import Controller  # noqa: E402
-from batchload.driver import Driver, read_stop, write_stop  # noqa: E402
+from batchload.driver import read_stop, write_stop  # noqa: E402
 from batchload.journal import Journal  # noqa: E402
 from batchload.stub import PROVIDER_PATH  # noqa: E402
-
-
-class FixedClock:
-    def __init__(self, moment: float):
-        self.moment = moment
-
-    def now(self) -> float:
-        return self.moment
-
-    def sleep(self, seconds: float):
-        self.moment += seconds
 
 
 class ControllerCase(unittest.TestCase):
@@ -74,8 +63,11 @@ class ObservationTests(ControllerCase):
         self.assertEqual(read_stop(self.stop_path), "controller:threshold:serving_p99_ms")
 
     def test_every_watched_value_has_its_reason(self):
-        controller = self.controller()
-        now = self.harness.clock.now()
+        harness = fakes.Harness(change=lambda doc: doc["stop"].update(max_observation_age_seconds=120),
+                                start_stub=False, gateway=False)
+        self.addCleanup(harness.close)
+        now = float(int(harness.clock.now()))
+        controller = Controller(harness.manifest, FixedClock(now), self.out)
         cases = {"threshold:serving_error_bps": {"serving_error_bps": 101},
                  "threshold:control_plane_p99_ms": {"control_plane_p99_ms": 1001},
                  "threshold:store_operations": {"store_operations": 100001},
@@ -86,21 +78,27 @@ class ObservationTests(ControllerCase):
                  "missing_evidence:observations": {"run": "another-run"}}
         for reason, changes in cases.items():
             with self.subTest(reason=reason):
-                self.harness.write_observations(**changes)
+                harness.write_observations(**{"observed_at": now, **changes})
                 self.assertEqual(controller._observations(now), [reason])
-        self.harness.write_observations(spend_microdollars=899)
+        # What observes may run on a clock a little ahead.
+        for observed_at in (now - 120, now + 60):
+            harness.write_observations(observed_at=observed_at)
+            self.assertEqual(controller._observations(now), [])
+        harness.write_observations(observed_at=now + 61)
+        self.assertEqual(controller._observations(now), ["missing_evidence:stale_observations"])
+        harness.write_observations(observed_at=now, spend_microdollars=899)
         self.assertEqual(controller._observations(now), [])
 
     def test_missing_or_malformed_observations_are_missing_evidence(self):
         controller = self.controller()
-        now = self.harness.clock.now()
+        now = float(int(self.harness.clock.now()))
         self.assertEqual(controller._observations(now), ["missing_evidence:observations"])
         path = self.harness.document["stop"]["observations_file"]
         for raw in (b"{}", b"[]", b"not json", b'{"schema": 1}'):
             with open(path, "wb") as target:
                 target.write(raw)
             self.assertEqual(controller._observations(now), ["missing_evidence:observations"])
-        self.harness.write_observations(serving_p99_ms=-1)
+        self.harness.write_observations(observed_at=now, serving_p99_ms=-1)
         self.assertEqual(controller._observations(now), ["missing_evidence:observations"])
 
 
@@ -158,30 +156,37 @@ class DeadlineTests(ControllerCase):
 
     def test_run_ends_once_the_work_is_ended(self):
         late = FixedClock(self.harness.manifest["run"]["work_deadline"] + 1)
+        late.sleep = lambda seconds: self.fail(f"unexpected sleep of {seconds}s")
         controller = Controller(self.harness.manifest, late, self.out)
         self.assertEqual(controller.run(), 0)
 
 
 class WatchTests(ControllerCase):
     def test_it_recounts_the_driver_journal_itself(self):
-        self.harness.write_observations()
-        journal = Journal(os.path.join(self.harness.state, "journal.jsonl"), self.harness.manifest.sha256,
-                          self.harness.clock)
-        journal.append({"k": "start", "epoch": self.harness.clock.now()})
+        harness = fakes.Harness(change=lambda doc: doc["limits"].update(max_elapsed_seconds=3600), gateway=False)
+        self.addCleanup(harness.close)
+        now = float(int(harness.clock.now()))
+        fixed = FixedClock(now)
+        harness.write_observations(observed_at=now)
+        journal = Journal(os.path.join(harness.state, "journal.jsonl"), harness.manifest.sha256, fixed)
+        journal.append({"k": "start", "epoch": now})
         journal.append({"k": "intent", "job": "s1", "kind": "managed", "phase": "plateau", "case": None,
                         "items": 65, "bytes": 1, "due": 0.0, "late": 0.0, "sha256": "0" * 64})
-        controller = self.controller()
-        self.assertEqual(controller._time_and_journal(self.harness.clock.now()), ["max_accepted_items"])
+        controller = Controller(harness.manifest, fixed, self.out)
+        controller.open()
+        self.addCleanup(controller.close)
+        self.assertEqual(controller._time_and_journal(now), ["max_accepted_items"])
         journal.append({"k": "stop", "why": "max_refused_creates", "source": "driver"})
         journal.close()
         controller.check()
-        self.assertEqual(self.stops(), [{"run": "rehearsal-unit", "reason": "driver:max_refused_creates"}])
-        later = self.harness.clock.now() + self.harness.manifest["limits"]["max_elapsed_seconds"]
-        self.assertIn("max_elapsed_seconds", controller._time_and_journal(later))
+        self.assertEqual([call[2] for call in harness.control.calls if call[1] == "/cp/stop"],
+                         [{"run": "rehearsal-unit", "reason": "driver:max_refused_creates"}])
+        self.assertNotIn("max_elapsed_seconds", controller._time_and_journal(now + 3599))
+        self.assertIn("max_elapsed_seconds", controller._time_and_journal(now + 3600))
 
     def test_a_request_that_was_not_the_harness_s_at_the_stub_stops_the_run(self):
         self.harness.write_observations()
-        connection = http.client.HTTPConnection("127.0.0.1", self.harness.ports[0], timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.harness.ports[0], timeout=fakes.GUARD)
         connection.request("POST", PROVIDER_PATH, json.dumps({"model": "stand-in-wire-1", "messages": [
             {"role": "user", "content": "a customer prompt"}]}),
             {"Authorization": "Bearer " + self.harness.provider_key})
@@ -214,23 +219,40 @@ class WatchTests(ControllerCase):
 class ObeyTests(ControllerCase):
     def test_the_driver_stops_submitting_when_the_controller_stops_the_run(self):
         self.harness.write_observations()
-        driver = Driver(self.harness.manifest, self.harness.clock, self.out)
+        driver = fakes.GuardedDriver(self.harness.manifest, self.harness.clock, self.out)
+        two_sent = threading.Event()
+        stopped = threading.Event()
+        gate_failed: list[str] = []
+        dispatch = driver._dispatch
+
+        def gated(job, *args):
+            ok = dispatch(job, *args)
+            if job == "s2" and ok:
+                fakes.wait_for(lambda: len(self.harness.gateway.creates) >= 2)
+                two_sent.set()
+                if not stopped.wait(fakes.GUARD):
+                    gate_failed.append("timeout")
+                    raise AssertionError("controller did not stop in time")
+            return ok
+        driver._dispatch = gated
+        self.addCleanup(stopped.set)
         result = {}
-        thread = threading.Thread(target=lambda: result.setdefault("code", driver.submit()), daemon=True)
+        thread = fakes.Caller(lambda: result.setdefault("code", driver.submit()))
         thread.start()
-        deadline = time.monotonic() + 20
-        while len(self.harness.gateway.creates) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        fakes.wait_for(lambda: two_sent.is_set() or not thread.is_alive())
+        self.assertTrue(two_sent.is_set())
         self.harness.write_observations(store_operations=10 ** 6)
         self.controller().check()
-        thread.join(60)
+        stopped.set()
+        fakes.join(thread)
+        self.assertEqual(gate_failed, [])
         self.assertEqual(result["code"], 3)
         journal = self.harness.journal()
         self.assertEqual([r["why"] for r in journal if r["k"] == "stop"],
                          ["controller:threshold:store_operations"])
         self.assertLess(len(self.harness.gateway.creates), 8)
         self.assertEqual(self.stops(), [{"run": "rehearsal-unit", "reason": "threshold:store_operations"}])
-        report = Driver(self.harness.manifest, self.harness.clock, self.out).report()
+        report = fakes.GuardedDriver(self.harness.manifest, self.harness.clock, self.out).report()
         self.assertEqual(report["accounting"]["why_incomplete"], [])  # accepted work still drained
 
 
