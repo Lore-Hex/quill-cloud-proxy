@@ -95,7 +95,8 @@ func (f *copyFixture) note(event string) {
 }
 
 func (f *copyFixture) logf(format string, args ...any) {
-	if strings.HasPrefix(format, "settle_outbox.lost") || strings.HasPrefix(format, "settle_outbox.copy_left") {
+	if strings.HasPrefix(format, "settle_outbox.lost") || strings.HasPrefix(format, "settle_outbox.copy_left") ||
+		strings.HasPrefix(format, "settle_outbox.copy_skipped") {
 		f.note("log " + fmt.Sprintf(format, args...))
 	}
 }
@@ -208,10 +209,12 @@ func TestDroppingACopyThatIsNotInTheBucketYet(t *testing.T) {
 			"0s copy put a 1: do what is asked, and lose the answer",
 			"200ms copy delete a 1: ok",
 		}},
-		{"stored by a try whose answer was lost", only("put a 1", errLate), time.Second, []string{
+		// Dropped well after a third try would have been made, so that a 412
+		// read as a failure shows as that try, not as a tie with the drop.
+		{"stored by a try whose answer was lost", only("put a 1", errLate), 2 * time.Second, []string{
 			"0s copy put a 1: do what is asked, and lose the answer",
 			"500ms copy put a 2: " + batch.ErrPrecondition.Error(),
-			"1s copy delete a 1: ok",
+			"2s copy delete a 1: ok",
 		}},
 		{"given up after three tries", only("put a", err503), 2 * time.Second, []string{
 			"0s copy put a 1: gcs status 503",
@@ -296,6 +299,50 @@ func TestAParkedJobsCopyIsRemoved(t *testing.T) {
 			}
 			f.expect(t, "the copy goes on", time.Second, []string{"0s copy put c 1: gcs status 503", "500ms copy put c 2: ok"}, []string{"copies c"})
 		})
+	})
+}
+
+// Copies that wait or are written are bounded. Past the bound a job has no copy,
+// and says so. A copy dropped while it waits makes room, and so does one that
+// ends, also when nobody dropped it.
+func TestCopiesAreBounded(t *testing.T) {
+	defer func(limit int) { copyLimit = limit }(copyLimit)
+	copyLimit = 2
+	stall := func(call string) error {
+		if call == "put a 1" || call == "put d 1" {
+			return errStall
+		}
+		return nil
+	}
+	withCopies(t, nil, stall, func(t *testing.T, f *copyFixture) {
+		a := f.Copy(terminalOf("a"), 1)
+		synctest.Wait() // a has the one write at a time
+		b := f.Copy(terminalOf("b"), 1)
+		if c := f.Copy(terminalOf("c"), 1); a == nil || b == nil || c != nil {
+			t.Fatalf("copies %v %v %v, want a and b alone", a, b, c)
+		}
+		f.expect(t, "full", 0, []string{
+			`0s log settle_outbox.copy_skipped auth_id="c" kind="settle" reason="copies_full"`,
+		}, nil)
+		b.Drop()
+		synctest.Wait()
+		if f.Copy(terminalOf("c"), 1) == nil {
+			t.Fatal("no room after a drop")
+		}
+		f.expect(t, "a written", 5500*time.Millisecond, []string{
+			"5s copy put a 1: context deadline exceeded",
+			"5.5s copy put a 2: ok",
+			"5.5s copy put c 1: ok",
+		}, []string{"copies a", "copies c"})
+		d := f.Copy(terminalOf("d"), 1)
+		synctest.Wait()
+		e := f.Copy(terminalOf("e"), 1)
+		if g := f.Copy(terminalOf("g"), 1); d == nil || e == nil || g != nil {
+			t.Fatalf("copies %v %v %v, want d and e alone", d, e, g)
+		}
+		f.expect(t, "full again", 0, []string{
+			`5.5s log settle_outbox.copy_skipped auth_id="g" kind="settle" reason="copies_full"`,
+		}, []string{"copies a", "copies c"})
 	})
 }
 

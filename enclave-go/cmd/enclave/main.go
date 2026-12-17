@@ -674,18 +674,7 @@ func main() {
 	err = servingErr
 	if trGateway.Enabled() {
 		flushStarted := time.Now()
-		flushContext, stopFlush := context.WithTimeout(context.Background(), 3*time.Second)
-		settlementRetries.Flush(flushContext)
-		stopFlush()
-		if settleOutbox != nil {
-			// Its own budget: the retry flush above has spent its 3 s when
-			// it parked anything.
-			outboxContext, stopOutbox := context.WithTimeout(context.Background(), 5*time.Second)
-			if flushErr := settleOutbox.Flush(outboxContext); flushErr != nil {
-				fmt.Fprintf(os.Stderr, "enclave.shutdown_settle_outbox_pending err=%q\n", flushErr.Error())
-			}
-			stopOutbox()
-		}
+		flushSettlements(settlementRetries, settleOutbox, 3*time.Second, 5*time.Second)
 		startupHarness.RecordShutdownWait(flushStarted, time.Now())
 	}
 	// In shadow, the closure of this boot's facts: begun at the signal, it

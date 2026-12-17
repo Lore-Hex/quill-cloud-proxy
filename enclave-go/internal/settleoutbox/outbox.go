@@ -203,11 +203,12 @@ type Result struct {
 // Writer parks terminals in an object store. Writes are queued and done by
 // one goroutine so no request or retry path waits on GCS.
 type Writer struct {
-	store  ObjectStore
-	copies Store // CopyTo's; nil: no copies are made
-	signer spendlease.DigestSigner
-	logf   func(string, ...any)
-	now    func() time.Time
+	store   ObjectStore
+	copies  Store         // CopyTo's; nil: no copies are made
+	copying chan struct{} // a token for each copy that waits or is written
+	signer  spendlease.DigestSigner
+	logf    func(string, ...any)
+	now     func() time.Time
 
 	writeTimeout time.Duration
 	retryDelay   time.Duration

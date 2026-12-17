@@ -410,11 +410,15 @@ func (c entryClient) Put(ctx context.Context, name string, data []byte, conditio
 // client and the router are asked, and when, is the same without any, whatever
 // becomes of them. A copy that spared an entry its write would also take away
 // the time the write gives a job that is still on its way to the router, and the
-// token it fetches for the next.
+// token it fetches for the next. A request-path settle still under way at
+// shutdown, which main does not park, is parked after every entry main parks.
 func TestCopiesChangeNothingForEntries(t *testing.T) {
 	type gatewayUnderTest struct {
-		q        *settlementRetryQueue
-		job      func(id string) settlementRetryJob
+		q   *settlementRetryQueue
+		job func(id string) settlementRetryJob
+		// underWay starts a request-path settle of id, answered after answer,
+		// or never when it is 0.
+		underWay func(id string, answer time.Duration)
 		shutDown func() // as main does, with the time that it gives each flush
 	}
 	for _, scenario := range []struct {
@@ -430,6 +434,30 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 			g.shutDown()
 		}, []string{
 			"0s router a", "3.9s put b", "4s router a", "4.1s stored b true", "4.1s put a", "4.3s stored a true", "4.3s exit",
+		}},
+		{"shutdown with a request under way", func(g gatewayUnderTest) {
+			g.q.Enqueue(g.job("a"))
+			time.Sleep(time.Millisecond)
+			g.q.Enqueue(g.job("b"))
+			time.Sleep(499 * time.Millisecond)
+			g.underWay("i", 0)
+			time.Sleep(400 * time.Millisecond)
+			g.shutDown()
+		}, []string{
+			"0s router a", "500ms router i", "3.9s put b", "4s router a", "4.1s stored b true", "4.1s put a",
+			"4.3s stored a true", "4.3s put i", "4.5s stored i true", "4.5s exit",
+		}},
+		{"shutdown with a request answered during it", func(g gatewayUnderTest) {
+			g.q.Enqueue(g.job("a"))
+			time.Sleep(time.Millisecond)
+			g.q.Enqueue(g.job("b"))
+			time.Sleep(499 * time.Millisecond)
+			g.underWay("i", 3*time.Second)
+			time.Sleep(400 * time.Millisecond)
+			g.shutDown()
+		}, []string{
+			"0s router a", "500ms router i", "3.5s answer i", "3.9s put b", "4s router a", "4.1s stored b true",
+			"4.1s put a", "4.3s stored a true", "4.3s exit",
 		}},
 		{"two jobs given up one after the other", func(g gatewayUnderTest) {
 			g.q.Enqueue(g.job("a"))
@@ -460,6 +488,7 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 				began := time.Now()
 				var mu sync.Mutex
 				exited := false
+				answers := map[string]time.Duration{} // of the requests under way
 				note := func(event string) {
 					mu.Lock()
 					defer mu.Unlock()
@@ -494,20 +523,34 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 						return nil, err
 					}
 					note("router " + body.ID)
+					mu.Lock()
+					answer, underWay := answers[body.ID]
+					mu.Unlock()
+					if underWay {
+						if answer == 0 {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						time.Sleep(answer)
+						note("answer " + body.ID)
+						return jsonResponse(r, http.StatusOK, `{"data":{"settled":true}}`), nil
+					}
 					return jsonResponse(r, http.StatusBadRequest, `{"error":{"message":"fail"}}`), nil
 				})
 				q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2), maxAttempts: 2, baseDelay: 4 * time.Second, maxDelay: 4 * time.Second}
 				q.SetOutbox(writer)
 				q.Start(ctx)
-				scenario.run(gatewayUnderTest{q: q, job: func(id string) settlementRetryJob { return inMemorySettleJob(gateway, id) }, shutDown: func() {
-					flush, stopFlush := context.WithTimeout(ctx, 3*time.Second)
-					defer stopFlush()
-					q.Flush(flush)
-					outboxFlush, stopOutboxFlush := context.WithTimeout(ctx, 5*time.Second)
-					defer stopOutboxFlush()
-					if err := writer.Flush(outboxFlush); err != nil {
-						note(err.Error())
-					}
+				job := func(id string) settlementRetryJob { return inMemorySettleJob(gateway, id) }
+				scenario.run(gatewayUnderTest{q: q, job: job, underWay: func(id string, answer time.Duration) {
+					mu.Lock()
+					answers[id] = answer
+					mu.Unlock()
+					request := job(id)
+					go q.trackInflight(request, func() (*trustedrouter.SettleResult, error) {
+						return gateway.Settle(ctx, request.authorization, request.usage)
+					})
+				}, shutDown: func() {
+					flushSettlements(q, writer, 3*time.Second, 5*time.Second)
 					note("exit")
 					mu.Lock()
 					exited = true
@@ -692,7 +735,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 				t.Fatal("in-flight settle was frozen before Flush")
 			}
 
-			q.Flush(ctx)
+			flushSettlements(q, writer, time.Minute, time.Minute)
 			if err := writer.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -762,9 +805,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			}()
 			<-settleEntered
 
-			expired, stop := context.WithCancel(ctx)
-			stop()
-			q.Flush(expired)
+			flushSettlements(q, writer, 0, time.Minute) // the retry flush's time is up
 			if err := writer.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -820,12 +861,10 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 				settled <- err
 			}()
 			<-entered
-			flushCtx, stop := context.WithTimeout(ctx, 3*time.Second)
-			defer stop()
 			flushed := make(chan struct{})
 			go func() {
 				defer close(flushed)
-				q.Flush(flushCtx)
+				flushSettlements(q, writer, 3*time.Second, time.Minute)
 			}()
 			synctest.Wait()
 			close(release)
@@ -879,7 +918,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			}()
 			<-settleEntered
 
-			q.Flush(ctx)
+			flushSettlements(q, writer, time.Minute, time.Minute)
 			if err := writer.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -961,7 +1000,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			}()
 			<-settleEntered
 
-			q.Flush(ctx)
+			flushSettlements(q, writer, time.Minute, time.Minute)
 			if err := writer.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -1027,7 +1066,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			if got := len(inflightSnapshot(q)); got != 0 {
 				t.Fatalf("inflight after return = %d, want 0", got)
 			}
-			q.Flush(ctx)
+			flushSettlements(q, writer, time.Minute, time.Minute)
 			if err := writer.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -1100,7 +1139,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			if got := len(inflightSnapshot(q)); got != 0 {
 				t.Fatalf("inflight during granted Settle = %d, want 0", got)
 			}
-			q.Flush(ctx)
+			flushSettlements(q, writer, time.Minute, time.Minute)
 			if err := writer.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -1227,7 +1266,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 		flushDone := make(chan struct{})
 		go func() {
 			defer close(flushDone)
-			q.Flush(ctx)
+			flushSettlements(q, writer, time.Minute, time.Minute)
 		}()
 		close(release)
 		<-flushDone

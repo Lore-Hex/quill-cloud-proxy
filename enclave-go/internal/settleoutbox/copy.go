@@ -15,9 +15,10 @@ import (
 // adds to what the Writer and its Sweeper do, and takes nothing from them:
 // copies have a prefix, a client and a sweeper of their own, and no entry, no
 // flush and no sweep of pending objects waits for one. The gateway removes the
-// copy once the job has its answer or its entry is in the store, so a sweeper
-// replays only those of a gateway that died, and the odd one left behind, which
-// the router answers as settled already.
+// copy once the job has its answer or its entry is in the store. So a sweeper
+// replays those of a gateway that died, those of jobs whose entries were refused
+// or lost, and the odd one left behind or replayed while its job is still
+// retried, which the router answers as settled already.
 const (
 	// CopyPrefix is where copies live. Only a NewCopySweeper lists it.
 	CopyPrefix      = "trustedrouter-settle-outbox/v1/copies/"
@@ -32,6 +33,12 @@ const (
 	// the copies of jobs still being retried are on the page too, and skipped.
 	copyPageSize = 1000
 )
+
+// copyLimit is the most copies that wait or are written at once, as many as the
+// retry queue holds by default. Past it a job has no copy, as before copies, and
+// says so: in an outage that goes on, copies do not each keep a goroutine and a
+// terminal while they wait for the one write at a time. The tests' own to change.
+var copyLimit = 1024
 
 // Copy is the copy of a terminal that its caller goes on retrying. A nil one
 // is inert.
@@ -50,13 +57,22 @@ type Copy struct {
 // CopyTo has Copy write through store: the same bucket, by a client whose calls
 // hold up none of the entries' client. Without it there are no copies. Call it
 // before Start.
-func (w *Writer) CopyTo(store Store) { w.copies = store }
+func (w *Writer) CopyTo(store Store) {
+	w.copies, w.copying = store, make(chan struct{}, copyLimit)
+}
 
 // Copy writes terminal without blocking, for a caller that still has the job.
 // The caller drops the copy once the terminal has its answer, or gives it to
 // the entry it offers when it lets the job go. Call Start first.
 func (w *Writer) Copy(terminal trustedrouter.FrozenTerminal, attempts int) *Copy {
 	if w == nil || w.ctx == nil || w.copies == nil {
+		return nil
+	}
+	select {
+	case w.copying <- struct{}{}:
+	default:
+		w.logf("settle_outbox.copy_skipped auth_id=%q kind=%q reason=%q",
+			authorizationID(terminal.Body), kindOf(terminal.Path), "copies_full")
 		return nil
 	}
 	c := &Copy{writer: w, done: make(chan struct{})}
@@ -76,9 +92,10 @@ func (c *Copy) Drop() {
 }
 
 func (c *Copy) write(entry Entry) {
+	w := c.writer
+	defer func() { <-w.copying }()
 	defer close(c.done)
 	defer c.drop()
-	w := c.writer
 	select {
 	case w.slot <- struct{}{}:
 		defer func() { <-w.slot }()

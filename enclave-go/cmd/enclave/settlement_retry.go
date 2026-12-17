@@ -238,14 +238,14 @@ func (q *settlementRetryQueue) WaitForIdle(ctx context.Context) error {
 
 // Flush is the shutdown drain: it releases held retries, which would
 // otherwise outlive the process, and waits until the queue is idle or ctx
-// ends. It then parks what is left in the queue, and every request-path settle
-// still under way. Call it after request handlers have drained, or their time
-// is up, and before flushing the outbox.
+// ends. It then parks what is left in the queue. Call it after request
+// handlers have drained, or their time is up, and before flushing the outbox:
+// flushSettlements does both, and parks the request-path settles still under
+// way after them.
 func (q *settlementRetryQueue) Flush(ctx context.Context) {
 	if q == nil {
 		return
 	}
-	defer q.parkInflight()
 	if !q.Enabled() {
 		return
 	}
@@ -274,18 +274,24 @@ func (q *settlementRetryQueue) Flush(ctx context.Context) {
 	}
 }
 
-// parkInflight parks every request-path settle still under way, at shutdown.
-// It holds the lock throughout: a settle that returns meanwhile waits for it,
-// since its caller may then change the authorization that is being read here.
-func (q *settlementRetryQueue) parkInflight() {
+// parkInflight parks every request-path settle still under way, at shutdown,
+// and says how many. It holds the lock throughout: a settle that returns
+// meanwhile waits for it, since its caller may then change the authorization
+// that is being read here.
+func (q *settlementRetryQueue) parkInflight() int {
+	if q == nil {
+		return 0
+	}
 	q.inflightMu.Lock()
 	defer q.inflightMu.Unlock()
 	for job := range q.inflight {
 		q.park(*job, "shutdown")
 	}
-	if parked := len(q.inflight); parked > 0 {
+	parked := len(q.inflight)
+	if parked > 0 {
 		fmt.Fprintf(os.Stderr, "enclave.shutdown_settlement_inflight_parked count=%d\n", parked)
 	}
+	return parked
 }
 
 func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
