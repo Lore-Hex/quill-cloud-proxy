@@ -106,29 +106,28 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	var decision map[string]any
 	var errorTail string
 	var completionID string
-	// trailerOpen: the event that carries the empty-choice trailer has not ended.
+	// The empty-choice trailer must be one data line between blank lines, as both
+	// providers send it. Nothing else can then belong to its event.
 	var sawVisible, sawUsageOnly, sawTrailer, trailerOpen bool
-	var eventName, finishReason string
+	afterBlank := true
+	var finishReason string
 	var peak billedUsage // Highest billed counts so far; strict streams only.
 	invalid := func() error {
 		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
 	}
 	for scanner.Scan() {
 		line := scanner.Text()
+		if trailerOpen && line != "" {
+			return invalid()
+		}
+		trailerOpen = false
+		startsEvent := afterBlank
+		afterBlank = line == ""
 		if !strings.HasPrefix(line, "data:") || (!strict && !strings.HasPrefix(line, "data: ")) {
 			if line == "" { // Only a blank line ends the SSE event.
-				if trailerOpen && eventName != "" && eventName != "message" {
-					return invalid()
-				}
-				errorTail, eventName, trailerOpen = "", "", false
-			}
-			if name, ok := strings.CutPrefix(line, "event:"); ok {
-				eventName = strings.TrimSpace(name)
+				errorTail = ""
 			}
 			continue
-		}
-		if trailerOpen { // The trailer is one line of data.
-			return invalid()
 		}
 		payload := strings.TrimPrefix(line[len("data:"):], " ")
 		if payload == "[DONE]" {
@@ -235,14 +234,14 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			// After the finish reason nothing may be added to the answer.
 			if sawFinish && len(chunk.Choices) == 1 {
-				if sawUsageOnly || (serviceTier != "" && chunk.ServiceTier != "" && standardTier(chunk.ServiceTier) != standardTier(serviceTier)) ||
+				if !startsEvent || sawUsageOnly || (serviceTier != "" && chunk.ServiceTier != "" && standardTier(chunk.ServiceTier) != standardTier(serviceTier)) ||
 					!emptyChoiceUsageTrailer(provider, payload, finishReason, chunk.Usage, peak) {
 					return invalid()
 				}
 				sawTrailer, trailerOpen = true, true
 			}
 			if chunk.Usage != nil {
-				sawUsageOnly = sawUsageOnly || len(chunk.Choices) == 0
+				sawUsageOnly = sawUsageOnly || (sawFinish && len(chunk.Choices) == 0)
 				peak.add(chunk.Usage)
 			}
 		}
@@ -426,6 +425,7 @@ func (b *billedUsage) add(usage *openAIStreamUsage) {
 }
 
 func standardTier(tier string) string {
+	tier = strings.ToLower(strings.TrimSpace(tier))
 	if tier == "standard" {
 		return "default"
 	}
