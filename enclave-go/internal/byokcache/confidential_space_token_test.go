@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,6 +115,21 @@ func keptSource(t *testing.T, lasts time.Duration, mint func(ctx context.Context
 	return source
 }
 
+// unlocked fails the test if Keep holds a lock while it fetches. That is looked
+// at before the fetch goes on, since a caller blocked on the lock would stop the
+// bubble's clock.
+func unlocked(t *testing.T, locks ...*sync.Mutex) error {
+	t.Helper()
+	for i, lock := range locks {
+		if !lock.TryLock() {
+			t.Errorf("Keep holds lock %d of %d while it fetches", i+1, len(locks))
+			return errors.New("locked")
+		}
+		lock.Unlock()
+	}
+	return nil
+}
+
 // Keep has the next token long before the last one ends, however long that
 // takes, and no one who asks meanwhile waits or fetches one.
 func TestKeepHasATokenAtHand(t *testing.T) {
@@ -123,12 +139,9 @@ func TestKeepHasATokenAtHand(t *testing.T) {
 		var source *ConfidentialSpaceTokenSource
 		source = keptSource(t, time.Hour, func(ctx context.Context, call int) error {
 			minted = append(minted, time.Since(start))
-			// Seen here, since a caller blocked on a lock stops the bubble's clock.
-			if !source.mu.TryLock() {
-				t.Errorf("fetch %d holds the lock that readers take", call)
-				return errors.New("locked")
+			if err := unlocked(t, &source.mu); err != nil {
+				return err
 			}
-			source.mu.Unlock()
 			switch call {
 			case 1:
 				time.Sleep(2 * time.Second)
@@ -221,12 +234,9 @@ func TestTokenDoesNotWaitForKeep(t *testing.T) {
 		var source *ConfidentialSpaceTokenSource
 		source = keptSource(t, time.Hour, func(ctx context.Context, call int) error {
 			if call == 1 {
-				// Seen here, since a caller blocked on a lock stops the bubble's clock.
-				if !source.fetching.TryLock() {
-					t.Error("Keep holds the lock that Token fetches under")
-					return errors.New("locked")
+				if err := unlocked(t, &source.mu, &source.fetching); err != nil {
+					return err
 				}
-				source.fetching.Unlock()
 				time.Sleep(time.Minute)
 			} else {
 				time.Sleep(time.Second)
@@ -253,14 +263,18 @@ func TestTokenTakesTheOneThatKeepWasFetching(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		var ended time.Duration
-		source := keptSource(t, time.Hour, func(ctx context.Context, call int) error {
+		var source *ConfidentialSpaceTokenSource
+		source = keptSource(t, time.Hour, func(ctx context.Context, call int) error {
 			if call == 1 {
+				if err := unlocked(t, &source.mu, &source.fetching); err != nil {
+					return err
+				}
 				time.Sleep(5 * time.Second)
 				return nil
 			}
 			select {
 			case <-ctx.Done():
-			case <-time.After(time.Minute):
+			case <-time.After(10 * time.Second):
 			}
 			ended = time.Since(start)
 			return ctx.Err()
