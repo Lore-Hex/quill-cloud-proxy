@@ -18,6 +18,7 @@ import maple_policy as policy
 REPOSITORY = "Lore-Hex/quill-cloud-proxy"
 FILES = ("image.eif", "pcr.json", "SHA256SUMS", "handoff.json")
 MAX_ARCHIVE = 350 * 1024 * 1024
+CI_JOBS = 12  # of ci.yml, each enclave-go variant a job of its own
 
 
 def gh(*args):
@@ -363,7 +364,7 @@ def merge_after_ci(url: str, head: str) -> None:
                 )
             )["jobs"]
             policy.require(
-                len(jobs) == 11 and all(job["conclusion"] == "success" for job in jobs),
+                len(jobs) == CI_JOBS and all(job["conclusion"] == "success" for job in jobs),
                 "full CI has missing or skipped jobs",
             )
             gh(

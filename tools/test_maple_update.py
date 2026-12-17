@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import math
 import os
 import stat
 import subprocess
@@ -8,6 +9,8 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+
+import yaml
 
 import maple_policy as policy
 import maple_update as update
@@ -134,13 +137,13 @@ class TransportTests(unittest.TestCase):
                         candidate, evidence, Path("missing"), Path("missing")
                     )
 
-    def test_merge_requires_exact_head_and_all_eleven_ci_jobs(self):
+    def test_merge_requires_exact_head_and_every_ci_job(self):
         for conclusion, sha, count, last_job in (
-            ("failure", "a" * 40, 11, "success"),
-            ("success", "b" * 40, 11, "success"),
-            ("success", "a" * 40, 10, "success"),
-            ("success", "a" * 40, 11, "skipped"),
+            ("failure", "a" * 40, 12, "success"),
+            ("success", "b" * 40, 12, "success"),
             ("success", "a" * 40, 11, "success"),
+            ("success", "a" * 40, 12, "skipped"),
+            ("success", "a" * 40, 12, "success"),
         ):
             calls = []
 
@@ -176,7 +179,7 @@ class TransportTests(unittest.TestCase):
             valid = (
                 conclusion == "success"
                 and sha == "a" * 40
-                and count == 11
+                and count == 12
                 and last_job == "success"
             )
             with (
@@ -197,6 +200,15 @@ class TransportTests(unittest.TestCase):
             if valid:
                 self.assertIn("--match-head-commit", merges[0])
                 self.assertNotIn("--admin", merges[0])
+
+    def test_the_number_of_ci_jobs_is_that_of_the_workflow(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+        jobs = 0
+        for job in yaml.safe_load(workflow.read_text())["jobs"].values():
+            matrix = job.get("strategy", {}).get("matrix", {})
+            self.assertFalse({"include", "exclude"} & set(matrix))
+            jobs += math.prod(len(values) for values in matrix.values())
+        self.assertEqual(jobs, update.CI_JOBS)
 
     def test_download_prefers_source_then_final_approval_build(self):
         source, dev, approval = ("a" * 40, "b" * 40, "c" * 40)
