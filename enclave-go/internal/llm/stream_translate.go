@@ -106,7 +106,8 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	var decision map[string]any
 	var errorTail string
 	var completionID string
-	var sawVisible, sawTrailer bool
+	// trailerOpen: the event that carries the empty-choice trailer has not ended.
+	var sawVisible, sawUsageOnly, sawTrailer, trailerOpen bool
 	var eventName, finishReason string
 	var peak billedUsage // Highest billed counts so far; strict streams only.
 	invalid := func() error {
@@ -116,12 +117,18 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") || (!strict && !strings.HasPrefix(line, "data: ")) {
 			if line == "" { // Only a blank line ends the SSE event.
-				errorTail, eventName = "", ""
+				if trailerOpen && eventName != "" && eventName != "message" {
+					return invalid()
+				}
+				errorTail, eventName, trailerOpen = "", "", false
 			}
 			if name, ok := strings.CutPrefix(line, "event:"); ok {
 				eventName = strings.TrimSpace(name)
 			}
 			continue
+		}
+		if trailerOpen { // The trailer is one line of data.
+			return invalid()
 		}
 		payload := strings.TrimPrefix(line[len("data:"):], " ")
 		if payload == "[DONE]" {
@@ -228,17 +235,15 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			// After the finish reason nothing may be added to the answer.
 			if sawFinish && len(chunk.Choices) == 1 {
-				if (eventName != "" && eventName != "message") ||
-					(chunk.ServiceTier != "" && chunk.ServiceTier != serviceTier) ||
+				if sawUsageOnly || (serviceTier != "" && chunk.ServiceTier != "" && standardTier(chunk.ServiceTier) != standardTier(serviceTier)) ||
 					!emptyChoiceUsageTrailer(provider, payload, finishReason, chunk.Usage, peak) {
 					return invalid()
 				}
-				sawTrailer = true
+				sawTrailer, trailerOpen = true, true
 			}
 			if chunk.Usage != nil {
-				peak.input = max(peak.input, chunk.Usage.inputTokens())
-				peak.output = max(peak.output, chunk.Usage.outputTokens())
-				peak.cached = max(peak.cached, chunk.Usage.cachedTokens())
+				sawUsageOnly = sawUsageOnly || len(chunk.Choices) == 0
+				peak.add(chunk.Usage)
 			}
 		}
 		if provider == "tencent" {
@@ -403,7 +408,29 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	return writeAnthropicStop(w, stopReason, usage, citations, searchResults, decision)
 }
 
-type billedUsage struct{ input, output, cached int }
+type billedUsage struct{ input, output, cached, uncached int }
+
+func (b *billedUsage) add(usage *openAIStreamUsage) {
+	b.input = max(b.input, usage.inputTokens())
+	b.cached = max(b.cached, usage.cachedTokens())
+	if usage.PromptTokens <= 0 { // A partial report; its total may hide the input.
+		b.output = max(b.output, usage.CompletionTokens)
+		return
+	}
+	b.output = max(b.output, usage.outputTokens())
+	// Cloudflare first reports the input alone, before it knows the cache hits.
+	// Once a report has both counts, a later one may not discount more input.
+	if usage.CompletionTokens > 0 {
+		b.uncached = max(b.uncached, usage.inputTokens()-usage.cachedTokens())
+	}
+}
+
+func standardTier(tier string) string {
+	if tier == "standard" {
+		return "default"
+	}
+	return tier
+}
 
 // emptyChoiceUsageTrailer reports whether payload is the final usage chunk that
 // Cloudflare Workers AI and Neurometric send with one empty choice instead of
@@ -462,8 +489,9 @@ func emptyChoiceUsageTrailer(provider, payload, finishReason string, usage *open
 		usage.CompletionTokens >= 0 && usage.CompletionTokens <= limit &&
 		(usage.CompletionTokens > 0 || finishReason == "content_filter") &&
 		usage.TotalTokens == usage.PromptTokens+usage.CompletionTokens &&
-		cached >= 0 && cached <= usage.PromptTokens && reasoning >= 0 && reasoning <= usage.CompletionTokens &&
-		usage.PromptTokens >= peak.input && usage.CompletionTokens >= peak.output && cached >= peak.cached
+		cached >= 0 && cached <= usage.PromptTokens-created && reasoning >= 0 && reasoning <= usage.CompletionTokens &&
+		usage.PromptTokens >= peak.input && usage.CompletionTokens >= peak.output && cached >= peak.cached &&
+		usage.PromptTokens-cached >= peak.uncached
 }
 
 func nullExcept(fields map[string]json.RawMessage, allowed ...string) bool {

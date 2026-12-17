@@ -183,14 +183,19 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 	}
 	higher := strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}`, 1)
 	for name, lines := range map[string][]string{
-		"lower than an earlier report": data(text, higher, cloudflare),
-		"chunk after the trailer":      data(text, stop, cloudflare, `{"id":"one","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`),
-		"trailer before any finish":    data(text, cloudflare),
-		"lower than an earlier total":  data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":19,"total_tokens":156`, 1), cloudflare),
-		"fewer cached tokens":          data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":1,"total_tokens":38,"prompt_tokens_details":{"cached_tokens":30}`, 1), cloudflare),
-		"named error":                  {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare, "data: [DONE]"},
-		"named response.failed":        {"data: " + text, "data: " + stop, "event: response.failed\ndata: " + cloudflare, "data: [DONE]"},
-		"changed service tier":         data(strings.Replace(text, `{`, `{"service_tier":"default",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"priority"`)),
+		"lower than an earlier report":       data(text, higher, cloudflare),
+		"chunk after the trailer":            data(text, stop, cloudflare, `{"id":"one","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`),
+		"trailer before any finish":          data(text, cloudflare),
+		"lower than an earlier total":        data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":19,"total_tokens":156`, 1), cloudflare),
+		"fewer cached tokens":                data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":1,"total_tokens":38,"prompt_tokens_details":{"cached_tokens":30}`, 1), cloudflare),
+		"named error":                        {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare, "data: [DONE]"},
+		"named response.failed":              {"data: " + text, "data: " + stop, "event: response.failed\ndata: " + cloudflare, "data: [DONE]"},
+		"error name after the data":          {"data: " + text, "data: " + stop, "data: " + cloudflare + "\nevent: error", "data: [DONE]"},
+		"end marker in the same event":       {"data: " + text, "data: " + stop, "data: " + cloudflare + "\ndata: [DONE]"},
+		"more cached than a complete report": data(text, strings.Replace(higher, `"prompt_tokens":100,"completion_tokens":50,"total_tokens":150`, `"prompt_tokens":37,"completion_tokens":19,"total_tokens":56`, 1), cloudflare),
+		"after an ordinary trailer":          data(text, stop, change(`[{"index":0,"delta":{},"finish_reason":null}]`, `[]`), cloudflare),
+		"cached plus created":                data(text, stop, change(`"cached_tokens":5`, `"cached_tokens":5,"created_cache_tokens":33`)),
+		"changed service tier":               data(strings.Replace(text, `{`, `{"service_tier":"default",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"priority"`)),
 	} {
 		t.Run("reject "+name, func(t *testing.T) {
 			if out, err := run("cloudflare-workers-ai", strictChatStream, lines...); err == nil || strings.Contains(out, "event: message_stop") {
@@ -199,8 +204,12 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		})
 	}
 	for name, lines := range map[string][]string{
-		"error event without data": {"data: " + text, "data: " + stop, "event: error", "data: " + cloudflare, "data: [DONE]"},
-		"replaced event name":      {"data: " + text, "data: " + stop, "event: error\nevent: message\ndata: " + cloudflare, "data: [DONE]"},
+		"error event without data":           {"data: " + text, "data: " + stop, "event: error", "data: " + cloudflare, "data: [DONE]"},
+		"event name replaced after the data": {"data: " + text, "data: " + stop, "event: error\ndata: " + cloudflare + "\nevent: message", "data: [DONE]"},
+		"first tier on the trailer":          data(text, stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
+		"equivalent tier":                    data(strings.Replace(text, `{`, `{"service_tier":"standard",`, 1), stop, change(`"model":"m"`, `"model":"m","service_tier":"default"`)),
+		"partial counts":                     data(early, strings.Replace(stop, `"stop"}]}`, `"stop"}],"usage":{"completion_tokens":4,"total_tokens":41}}`, 1), cloudflare),
+		"replaced event name":                {"data: " + text, "data: " + stop, "event: error\nevent: message\ndata: " + cloudflare, "data: [DONE]"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := run("cloudflare-workers-ai", strictChatStream, lines...)
