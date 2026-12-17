@@ -89,12 +89,15 @@ Consequences, each of which S or R said otherwise:
 - **A sealed job that is given up** answers its owner `410
   sealing_key_lost`. No `partial=1` branch is served: the answer does not
   say `"partial":true`, and a read with `partial=1` is answered as one
-  without it. Nothing else of S changes for such a job. Its input and its
-  state objects are removed when it is given up, and the answers it had
-  sealed stay for the 7 days, until their age or the owner's deletion
-  removes them (S, "A lost key and a sealed job"). Public text says so
-  before the launch: a job lost with its key is submitted again, and what
-  it was charged is given back ("Compensation").
+  without it. Its input and its state objects are removed when it is
+  given up. The answers it had sealed are served to nobody. They stay
+  until the first of three things removes them: the 7 days of S, counted
+  from the marker ("A lost key and a sealed job"), the owner's deletion,
+  or the bucket's 30-day rule. The last can come first, because a loss
+  can be established late (D, "When an epoch counts as lost"), and since
+  nothing is served from them nothing is promised of them. Public text
+  says so before the launch: a job lost with its key is submitted again,
+  and what it was charged is given back ("Compensation").
 - **A job whose final summary exists is finished, whatever else is
   stored.** A holder that comes back can finish a job while another
   instance gives it up: D lets it work for up to 90 seconds after the
@@ -102,11 +105,18 @@ Consequences, each of which S or R said otherwise:
   not hold for it. Such a job has a lost marker and a summary. The read,
   the delete and the task look for the summary before the lost marker
   (S, "Reading"), so the summary decides: the job is served whole, for
-  the 7 days from the summary's `ended_at`. That is safe because nothing
-  removes an answer for any other reason than its age or its owner's
-  deletion. Every answer a summary counts was stored before the summary
-  was signed, and giving a job up removes its input and its state
-  objects, which a finished job no longer has either.
+  the 7 days from the summary's `ended_at`. A create that is sent again
+  follows the same order. S answers it `410 sealing_key_lost` on a lost
+  marker before it looks for a summary ("What the enclave does with a
+  sealed create", step 4). At the first launch it does so only when no
+  final summary is stored, and otherwise goes on as S says for a job
+  that exists. A deletion marker comes before both, as in S. That is
+  safe because within those 7 days nothing removes an answer but its
+  owner's deletion: the task counts the same 7 days, and at their end
+  the oldest answer is little more than eight days old, far from the 30
+  of the bucket's rule. Every answer a summary counts was stored before
+  the summary was signed, and giving a job up removes its input and its
+  state objects, which a finished job no longer has either.
 - **Every charge a sealed item can make names its item.** The item's
   idempotency key is `tr-batch:<batch id>:<index>`. A path is open to a
   sealed item only if every authorization and settlement it makes carries
@@ -213,17 +223,19 @@ list that names the incoming image and every running one. It requires
 four things more.
 
 1. **The list is this release's own, and it names at least two images.**
-   It was issued after the release wrote its transitional policy. Lists
-   are issued one at a time, each from the accepted-image policy that
-   `main` holds at that moment, and an issue takes an image off the list
-   only when that policy is a final one. From the moment a release has
-   written its transitional policy until its own last step, the policy
-   is transitional, so no issue that reads it narrows the list. An issue
+   It was issued after the release's transitional policy was on `main`.
+   The release takes that time once its push has succeeded: the policy's
+   own time of issue is earlier and does not serve. Lists are issued one
+   at a time, each from the accepted-image policy that `main` holds at
+   that moment, and an issue takes an image off the list only when that
+   policy is a final one. From the moment a release's transitional
+   policy is on `main` until its own last step, the policy is
+   transitional, so no issue that reads it narrows the list. An issue
    that read the policy of before can narrow the list to that policy's
    one image, and it comes before every issue that reads the new one. So
-   a list that was issued after the release wrote its policy and names
-   two images is followed, until the release's last step, only by lists
-   that name them too. A list issued earlier gives no such assurance:
+   a list that was issued after that moment and names two images is
+   followed, until the release's last step, only by lists that name them
+   too. A list issued earlier gives no such assurance:
    the narrowing that the release before asked for may still be on its
    way to the trust hosts. And a release of the image that is already
    the only one listed leaves the list naming one image, under which
@@ -318,12 +330,19 @@ only then does the interlock count.
 made. A release that fails leaves it so until a later release ends. An
 epoch's seal window is seven days, and its successor is made during the
 last of them. If the list names more than one image through all of that
-day, there is no epoch to seal to from the window's end until a release
-ends: sealed creates are refused, and nothing is lost. Releases that
-follow one another without a failure normally leave time between them:
-each ends with a list of one image, and the next builds its image before
-it writes a policy of its own. An alert fires when the newest epoch has
-less than twelve hours of seal window left.
+day, no client can seal to an epoch after the window's end, until an
+instance has accepted a list of one image and made the next. A create
+that was sealed in time is still accepted for two minutes (S,
+"Epochs"); after that sealed creates are refused, and nothing is lost.
+
+A release does not end with a list of one image. It ends by writing a
+final policy. The list is issued from that by the list's own workflow,
+minutes later, and an instance accepts it within two minutes more. The
+next release writes a policy of its own only after it has built and
+qualified its image, which normally leaves that time. When it does not,
+the list goes on naming more than one image through that release too.
+An alert fires when the newest epoch has less than twelve hours of seal
+window left.
 
 If that state lasted until every epoch had expired, five weeks after
 the last seal window closed, no instance would hold anything and no
@@ -342,14 +361,16 @@ other, entry and exit pass without an epoch:
   signed answer, and proves every epoch that any of them proves by then.
 
 Nothing sealed exists when such a release starts: no key was inside its
-seal window for five weeks, and a sealed job lives at most 25 hours and
-its answers 7 days more. What such a release lacks is requirement 2, so
-the stop is not shown for it: an instance that has not accepted the
-release's list could make an epoch while the release runs. Such an
-epoch is not advertised before an instance has held it for thirty
-minutes and knows a holder of it in every region it hears from, the last
-region among them. From then on the check before the last wave covers
-it like any other, and the exit check requires it of every instance.
+seal window for five weeks, and nothing sealed stays in storage for
+more than 30 days. What such a release lacks is requirement 2, so the
+stop is not shown for it: an instance that has not accepted the
+release's list could make an epoch while the release runs. The checks
+cover such an epoch only where they see it: the check before the last
+wave if an instance of the last region holds it then, and the exit
+check if any instance proves it then. One that is made and lost between
+them is not covered. No client seals to it before an instance has held
+it for thirty minutes and knows a holder of it in every region it has
+heard from in that time, which need not include the last region.
 
 **What this gives up.** D's authority design signed each boot's
 clearance with a key in separately administered hands and kept an
@@ -524,6 +545,8 @@ can proceed side by side; so can the work at the control plane.
 | S, "Epochs": the change from 24 hours to 72 | Deferred with sealed Pool |
 | S, "The hard end", the paragraph "A lost key and a sealed job", and every line of S that offers `partial=1` or `"partial":true`: the partial read | Deferred. The rest of the paragraph stands: the answers are kept for the 7 days ("The scope of the first launch") |
 | S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |
+| S, "What the enclave does with a sealed create", step 4: a lost marker answers `410 sealing_key_lost` whatever else is stored | The final summary is looked for before the lost marker, as in the read. A deletion marker still comes first |
+| R, 3b, "It has to stop": anything removed that was not 7 days past its end or deleted by its owner | The answers of a given-up job can also go by the bucket's 30-day rule, when the loss was established late. Nothing is served from them |
 | D, "Operations", and R, 1c, "Entry and exit continuity checks": a nonempty epoch set at entry, and at exit every epoch of before | The empty case of "What it costs", and an epoch of E0 is passed over once it has expired |
 | S, every rule for a sealed Pool job: the `pool` block of a sealed create, a Pool answer's run, `kept`, and the Pool rows of "The hard end" | Not reachable in the first launch: the create is refused. The formats keep those members |
 | S, "The hard end", "Money at the hard end" and "What the customer owes"; R, 3c, and the rows of the owner's part about charged work that was not delivered: that it is detected, shown to be rare and settled from the instance's lines | "Compensation": on request. The line `batch.hard_end` stays; nothing is concluded from the absence of one |
