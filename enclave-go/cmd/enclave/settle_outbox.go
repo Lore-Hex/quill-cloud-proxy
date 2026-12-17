@@ -64,18 +64,12 @@ func prepareSettleOutbox(bucket string, newStore func(bucket string) (settleoutb
 	return &settleOutboxPlan{bucket: bucket, store: store}
 }
 
-// startSettleOutbox starts the writer for a prepared plan. signer is the boot
-// key the control plane was told about at registration
-// (Client.RegisteredBootSigner); nil means parked objects carry no boot_auth
-// and are unverified. copies is where jobs still being retried are copied to;
-// nil means they are not. nil plan returns nil, which every caller treats as
-// inert.
 // flushSettlements is the shutdown of settles: the retry queue's flush, within
 // retry, then the outbox's, within its own budget, since the retry flush has
 // spent its time when it parked anything. Request-path settles still under way,
-// which no release before this one parked, are parked only once the outbox has
-// stored everything else, and in what is left of its time: they never delay an
-// entry the queue parks.
+// which no release before this one parked, are parked only once the outbox is
+// done with everything else (each entry stored, or given up on), and in what is
+// left of the same budget: they never delay an entry the queue parks.
 func flushSettlements(q *settlementRetryQueue, outbox *settleoutbox.Writer, retry, budget time.Duration) {
 	retryContext, stopRetry := context.WithTimeout(context.Background(), retry)
 	q.Flush(retryContext)
@@ -94,6 +88,12 @@ func flushSettlements(q *settlementRetryQueue, outbox *settleoutbox.Writer, retr
 	}
 }
 
+// startSettleOutbox starts the writer for a prepared plan. signer is the boot
+// key the control plane was told about at registration
+// (Client.RegisteredBootSigner); nil means parked objects carry no boot_auth
+// and are unverified. copies is where jobs still being retried are copied to;
+// nil means they are not. nil plan returns nil, which every caller treats as
+// inert.
 func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, copies settleoutbox.Store, signer spendlease.DigestSigner) *settleoutbox.Writer {
 	if plan == nil {
 		return nil

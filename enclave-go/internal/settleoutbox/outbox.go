@@ -327,7 +327,7 @@ func (w *Writer) Flush(ctx context.Context) error {
 	}
 }
 
-// Pending reports entries offered and not yet written.
+// Pending reports entries offered and not yet written or given up on.
 func (w *Writer) Pending() int {
 	if w == nil {
 		return 0

@@ -388,16 +388,22 @@ func TestLettingGoOfAJobParksItWhateverItsCopyDoes(t *testing.T) {
 	}
 }
 
-// entryClient is the entries' client: each write takes 200 ms, and is noted.
+// entryClient is the entries' client: each write takes 200 ms, or what took
+// says for its id, and is noted.
 type entryClient struct {
 	*timedOutboxStore
 	note func(string)
+	took map[string]time.Duration
 }
 
 func (c entryClient) Put(ctx context.Context, name string, data []byte, condition batch.PutCondition) (batch.StoredObject, error) {
 	id := authOfObject(name)
 	c.note("put " + id)
-	time.Sleep(200 * time.Millisecond)
+	took, ok := c.took[id]
+	if !ok {
+		took = 200 * time.Millisecond
+	}
+	time.Sleep(took)
 	if err := ctx.Err(); err != nil {
 		return batch.StoredObject{}, err
 	}
@@ -425,6 +431,7 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 		name string
 		run  func(g gatewayUnderTest)
 		want []string
+		took map[string]time.Duration // writes that do not take 200 ms
 	}{
 		{"shutdown with a last retry to come", func(g gatewayUnderTest) {
 			g.q.Enqueue(g.job("a"))
@@ -434,7 +441,7 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 			g.shutDown()
 		}, []string{
 			"0s router a", "3.9s put b", "4s router a", "4.1s stored b true", "4.1s put a", "4.3s stored a true", "4.3s exit",
-		}},
+		}, nil},
 		{"shutdown with a request under way", func(g gatewayUnderTest) {
 			g.q.Enqueue(g.job("a"))
 			time.Sleep(time.Millisecond)
@@ -446,7 +453,7 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 		}, []string{
 			"0s router a", "500ms router i", "3.9s put b", "4s router a", "4.1s stored b true", "4.1s put a",
 			"4.3s stored a true", "4.3s put i", "4.5s stored i true", "4.5s exit",
-		}},
+		}, nil},
 		{"shutdown with a request answered during it", func(g gatewayUnderTest) {
 			g.q.Enqueue(g.job("a"))
 			time.Sleep(time.Millisecond)
@@ -458,7 +465,21 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 		}, []string{
 			"0s router a", "500ms router i", "3.5s answer i", "3.9s put b", "4s router a", "4.1s stored b true",
 			"4.1s put a", "4.3s stored a true", "4.3s exit",
-		}},
+		}, nil},
+		// The entries main writes take four of the outbox's five seconds, and the
+		// request under way would need two more: it has only what is left.
+		{"shutdown whose entries take most of its time", func(g gatewayUnderTest) {
+			g.q.Enqueue(g.job("a"))
+			time.Sleep(time.Millisecond)
+			g.q.Enqueue(g.job("b"))
+			time.Sleep(499 * time.Millisecond)
+			g.underWay("i", 0)
+			time.Sleep(400 * time.Millisecond)
+			g.shutDown()
+		}, []string{
+			"0s router a", "500ms router i", "3.9s put b", "4s router a", "7.8s stored b true", "7.8s put a",
+			"8s stored a true", "8s put i", "8.9s exit",
+		}, map[string]time.Duration{"b": 3900 * time.Millisecond, "i": 2 * time.Second}},
 		{"two jobs given up one after the other", func(g gatewayUnderTest) {
 			g.q.Enqueue(g.job("a"))
 			time.Sleep(6 * time.Second)
@@ -468,7 +489,7 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 		}, []string{
 			"0s router a", "4s router a", "4s put a", "4.2s stored a true",
 			"6s router b", "10s router b", "10s put b", "10.2s stored b true", "12s exit",
-		}},
+		}, nil},
 		{"a full queue, then shutdown", func(g gatewayUnderTest) {
 			for _, id := range []string{"a", "b", "c", "d"} {
 				g.q.Enqueue(g.job(id))
@@ -478,7 +499,7 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 		}, []string{
 			"0s router a", "3ms put b", "203ms stored b true", // b made room for d
 			"3.004s put c", "3.204s stored c true", "3.204s put d", "3.404s stored d true", "3.404s exit",
-		}},
+		}, nil},
 	} {
 		run := func(t *testing.T, copying string) []string {
 			var events []string
@@ -497,7 +518,7 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 					}
 				}
 				bucket := newTimedOutboxStore(time.Now)
-				writer := settleoutbox.NewWriter(entryClient{bucket, note}, nil, nil)
+				writer := settleoutbox.NewWriter(entryClient{bucket, note, scenario.took}, nil, nil)
 				if copying != "" {
 					copies := newTimedOutboxStore(time.Now)
 					copies.stallPut = func(string, int) bool { return copying == "stalled" }
@@ -556,6 +577,10 @@ func TestCopiesChangeNothingForEntries(t *testing.T) {
 					exited = true
 					mu.Unlock()
 				}})
+				// What is still being written when the gateway exits ends, unnoted,
+				// before the bubble does.
+				exit()
+				time.Sleep(time.Minute)
 			})
 			return events
 		}

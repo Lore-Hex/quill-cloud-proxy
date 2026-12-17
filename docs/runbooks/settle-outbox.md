@@ -22,8 +22,9 @@ that does not parse, does not wait.
 An object is parked when the retry queue lets go of a job. Its reason says why:
 `retry_exhausted`, `evicted`, `queue_full`, `queue_disabled` (the queue's size
 is 0) or `shutdown`, which is also the reason for a request-path settle that was
-still under way when the gateway stopped. Those are parked last: once everything
-the queue parked is stored, in what is left of the outbox's five seconds.
+still under way when the gateway stopped. Those are parked last: once the
+outbox is done with everything the queue parked (stored, or given up on after
+three tries), in what is left of its five seconds.
 
 Until then, or until a retry gets an answer, only the gateway's memory has the
 job. So a settle or refund that enters the queue is also copied to
@@ -36,8 +37,9 @@ copy. What is left there for long is therefore one of:
 - a copy whose deletion failed (`settle_outbox.copy_left`) or was cut short by a
   stop;
 - the only copy of a job that the queue let go of, whose own object the writer
-  refused or could not store (`settle_outbox.lost` with the job's reason, not
-  `first_failure`). The sweeper replays it, so the charge is not lost.
+  refused (`settle_outbox.drop`) or could not store (`settle_outbox.lost` with
+  the job's reason, not `first_failure`). The sweeper replays it, so the charge
+  is not lost.
 
 A job still being retried after two minutes has its copy replayed while it goes
 on. The router keeps whichever comes first and answers the other as settled.
@@ -61,7 +63,8 @@ jobs, so now and then there is no token for some seconds. A copy is tried three
 times within a second of its turn, or 16 seconds if the store does not answer,
 and then logged as `settle_outbox.lost` with the reason `first_failure`. The job
 goes on as before copies, and is parked when it is let go of: its charge is lost
-only if that object is lost too. A sweep without a token is logged as
+only if that object is lost too, or if the gateway dies before it parks the
+job, as before copies. A sweep without a token is logged as
 `settle_outbox.sweep_failed`, and the next one comes a minute later.
 
 There are no copies in a gateway without a Batch worker (`copies=false` in its
