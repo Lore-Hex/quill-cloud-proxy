@@ -24,8 +24,12 @@ type HeldRuntime struct {
 	// Mode is the storage switch, the compiled sealedStorageMode: "off" (or
 	// empty), today's creates, or "shadow", today's creates with the side
 	// fields of shadow beside them, or "held", creates in format 3.
-	Mode     string
-	Keys     HeldKeyring
+	Mode string
+	Keys HeldKeyring
+	// Sealed supplies the keys of the sealed create; nil in a build without
+	// custody and wherever no sealed create can be taken.
+	// ConfigureHeldStorage calls no method of it.
+	Sealed   SealedKeyring
 	Clocks   HeldClocks
 	AskPeers func()
 	Ready    func() bool
@@ -36,6 +40,7 @@ type HeldRuntime struct {
 
 type storageRuntime struct {
 	protector *heldProtector
+	sealed    *permittedSealedKeys
 	marks     *heldMarks
 	judge     *heldJudge
 	giving    *heldGivingUp
@@ -88,6 +93,9 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 		jobs:    newHeldJobSearch(store, config.Keys, judge, giving),
 		markers: newHeldMarkerSearch(store, giving), ask: config.AskPeers, running: config.Clocks.Running,
 		custody: config.Clocks.Custody, ready: config.Ready,
+	}
+	if config.Sealed != nil {
+		s.storage.sealed = &permittedSealedKeys{keyring: config.Sealed, keys: &permittedKeys{keyring: config.Keys, permissions: permissions}}
 	}
 	if shadow {
 		runtime := newShadowRuntime(config.Shadow)
@@ -233,6 +241,7 @@ func (o *storageOperation) renew(ctx context.Context) error {
 var errStorageInvalid = errors.New("batch: invalid stored state")
 var errStorageOwner = errors.New("batch: owner does not match")
 var errStorageLost = errors.New("batch: sealing key lost")
+var errSealedConflict = errors.New("batch: the job under this id is not a sealed managed job")
 
 func markerError(look heldMarkerLook, caller string) error {
 	if look.state == markerUnreadable {
@@ -338,11 +347,11 @@ func (s *Service) openRecord(ctx context.Context, stored StoredObject, caller st
 	}
 	return &storageOperation{job: h, protector: p}, data, nil
 }
-func (s *Service) requestMissingEpoch(epoch format3.EpochID) {
-	if s.heldKeyring.Has(epoch) || s.storage.ask == nil {
+func (s *Service) requestEpochs() {
+	r := s.storage
+	if r == nil || r.ask == nil {
 		return
 	}
-	r := s.storage
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.running()
@@ -351,6 +360,13 @@ func (s *Service) requestMissingEpoch(epoch format3.EpochID) {
 	}
 	r.nextAsk = now + 30*time.Second
 	r.ask()
+}
+
+func (s *Service) requestMissingEpoch(epoch format3.EpochID) {
+	if s.heldKeyring == nil || s.heldKeyring.Has(epoch) {
+		return
+	}
+	s.requestEpochs()
 }
 func sameManifest(b Batch, owner string, deadline int64, m format3.Manifest) bool {
 	return b.ID == m.BatchID && owner == m.Owner && b.Endpoint == m.Endpoint && b.Model == m.Model &&
@@ -395,6 +411,30 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 	j.storage = op
 	return j, nil
 }
+
+// loadSealedJob opens the record a sealed create found under its id. It
+// makes the checks of a read (2, 3 and 4) and never writes a marker. A
+// record that is not a sealed managed job of schema 2 is
+// errSealedConflict. It does not ask servesHeldJob: the create answers
+// for a sealed managed job before reads and workers serve one. Whoever
+// uses the job's epoch afterwards asks for the permission at that act.
+func (s *Service) loadSealedJob(ctx context.Context, stored StoredObject) (job, error) {
+	op, data, err := s.openRecord(ctx, stored, "")
+	if err != nil {
+		return job{}, err
+	}
+	// A context is sealed only under schema 2, and a sealed one has its seal.
+	if op == nil || !op.job.sealed || op.job.manifest.Kind != format3.KindManaged {
+		return job{}, errSealedConflict
+	}
+	j, err := decodeJob(data)
+	if err != nil || !matchesManagedJob(j, data, op.job) {
+		return job{}, s.invalidRecord(stored.Name, op, 4)
+	}
+	j.storage = op
+	return j, nil
+}
+
 func (s *Service) loadAuctionJob(ctx context.Context, stored StoredObject, caller string) (auctionJob, error) {
 	return s.loadAuctionJobAs(ctx, stored, caller, shadowLoadOperation(caller))
 }

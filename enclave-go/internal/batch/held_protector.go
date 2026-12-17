@@ -156,6 +156,52 @@ func (p *heldProtector) sealManifest(manifest format3.Manifest, name string) ([]
 	return stored, job, nil
 }
 
+// sealSealedManifest encrypts a sealed managed job's schema 2 manifest as
+// the object stored under name, under a data key of its own. It refuses any
+// manifest that is not a sealed managed manifest with errSealedManifest.
+func (p *heldProtector) sealSealedManifest(manifest sealedfmt.Manifest, name string) ([]byte, *heldJob, error) {
+	if manifest.Kind != format3.KindManaged || !manifest.Sealed || manifest.Seal == nil || manifest.Pool != nil {
+		return nil, nil, errSealedManifest
+	}
+	// Take an independent copy of the seal before anything else: what the
+	// caller does with its manifest afterwards changes nothing sealed or
+	// kept here.
+	manifest.Seal = copyManifestSeal(manifest.Seal)
+	if err := p.usable(manifest.Epoch); err != nil {
+		return nil, nil, err
+	}
+	plaintext, err := manifest.Encode()
+	if err != nil {
+		return nil, nil, err
+	}
+	aad, err := format3.ManifestKeyAAD(manifest.BatchID)
+	if err != nil {
+		return nil, nil, err
+	}
+	dek := make([]byte, format3.DEKSize)
+	defer clear(dek)
+	if err := p.readRandom(dek); err != nil {
+		return nil, nil, fmt.Errorf("batch manifest key: %w", err)
+	}
+	stored, err := p.sealUnder(manifest.Epoch, dek, aad, manifest.BatchID, name, plaintext)
+	if err != nil {
+		return nil, nil, err
+	}
+	job := &heldJob{
+		batchID:      manifest.BatchID,
+		schema:       sealedfmt.RecordSchema,
+		epoch:        manifest.Epoch,
+		manifest:     manifest.Common(),
+		manifestHash: format3.ManifestHash(plaintext),
+		sealed:       manifest.Sealed,
+		endBound:     manifest.EndBound,
+		seal:         manifest.Seal,
+		owner:        manifest.Owner,
+	}
+	p.keepManifest(job)
+	return stored, job, nil
+}
+
 // sealUnder wraps a new data key under the epoch and encrypts plaintext with
 // it as the object stored under name.
 func (p *heldProtector) sealUnder(epoch format3.EpochID, dek, aad []byte, batchID, name string, plaintext []byte) ([]byte, error) {
@@ -227,6 +273,48 @@ func (p *heldProtector) decrypt(epoch format3.EpochID, dek []byte, artifact form
 	return format3.DecryptContent(dek, artifact.Nonce, batchID, name, artifact.Ciphertext)
 }
 
+// openStoredManifest opens the stored bytes of a manifest, read under name,
+// for a batch id and an epoch, and returns the manifest's plaintext. The
+// artifact has to name the epoch, its key has to unwrap under the epoch for
+// that batch id, and its content has to open under that key, batch id and
+// name: anything else fails check 2. It answers errHeldKeyUnavailable when
+// the instance may not use the epoch at that moment, which the held key says
+// itself, and errHeldKeyOperation when the held key returned something that
+// is no key. What the plaintext says is the caller's to compare.
+func (p *heldProtector) openStoredManifest(batchID, name string, epoch format3.EpochID, stored []byte) ([]byte, error) {
+	failed := &heldCheckError{check: 2}
+	artifact, err := format3.ParseArtifact(stored)
+	if err != nil || artifact.Epoch != epoch {
+		return nil, failed
+	}
+	aad, err := format3.ManifestKeyAAD(batchID)
+	if err != nil {
+		return nil, failed
+	}
+	dek, err := p.keys.UnwrapDEK(epoch, artifact.WrappedDEK[:], aad)
+	if err != nil {
+		// The held key says itself whether it refused because the instance
+		// might not use the epoch at that moment. Anything else: the wrapped
+		// bytes are not this manifest's key.
+		if errors.Is(err, errHeldKeyUnavailable) {
+			return nil, errHeldKeyUnavailable
+		}
+		return nil, failed
+	}
+	defer clear(dek)
+	if len(dek) != format3.DEKSize {
+		return nil, errHeldKeyOperation
+	}
+	plaintext, err := p.decrypt(epoch, dek, artifact, batchID, name)
+	if errors.Is(err, errHeldKeyUnavailable) {
+		return nil, errHeldKeyUnavailable
+	}
+	if err != nil {
+		return nil, failed
+	}
+	return plaintext, nil
+}
+
 // manifestFor returns the schema 1 manifest of the job that a format 3
 // record or shadow side field names. It is a thin wrapper around
 // manifestForSchema for schema 1.
@@ -284,33 +372,11 @@ func (p *heldProtector) manifestForSchema(
 	if err := p.usable(epoch); err != nil {
 		return heldOpenedManifest{}, err
 	}
-	artifact, err := format3.ParseArtifact(stored)
-	if err != nil || artifact.Epoch != epoch {
-		return heldOpenedManifest{}, failed
-	}
-	aad, err := format3.ManifestKeyAAD(batchID)
+	plaintext, err := p.openStoredManifest(batchID, name, epoch, stored)
 	if err != nil {
-		return heldOpenedManifest{}, failed
+		return heldOpenedManifest{}, err
 	}
-	dek, err := p.keys.UnwrapDEK(epoch, artifact.WrappedDEK[:], aad)
-	if err != nil {
-		// The held key says itself whether it refused because the instance
-		// might not use the epoch at that moment. Anything else: the wrapped
-		// bytes are not this manifest's key.
-		if errors.Is(err, errHeldKeyUnavailable) {
-			return heldOpenedManifest{}, errHeldKeyUnavailable
-		}
-		return heldOpenedManifest{}, failed
-	}
-	defer clear(dek)
-	if len(dek) != format3.DEKSize {
-		return heldOpenedManifest{}, errHeldKeyOperation
-	}
-	plaintext, err := p.decrypt(epoch, dek, artifact, batchID, name)
-	if errors.Is(err, errHeldKeyUnavailable) {
-		return heldOpenedManifest{}, errHeldKeyUnavailable
-	}
-	if err != nil || format3.ManifestHash(plaintext) != hash {
+	if format3.ManifestHash(plaintext) != hash {
 		return heldOpenedManifest{}, failed
 	}
 	var opened heldOpenedManifest
@@ -347,6 +413,43 @@ func (p *heldProtector) manifestForSchema(
 		seal:         opened.seal,
 	})
 	return opened, nil
+}
+
+// openSealedManifest opens a stored schema 2 manifest of a sealed managed
+// job without a record to name its hash. It checks the epoch, the artifact,
+// the manifest's batch id and epoch, and that it is a sealed managed
+// manifest, keeps it in memory and returns the job's context.
+func (p *heldProtector) openSealedManifest(batchID, name string, epoch format3.EpochID, stored []byte) (*heldJob, error) {
+	// Asked before the stored bytes are looked at: an instance that may not
+	// use the epoch says nothing about what is stored under it.
+	if err := p.usable(epoch); err != nil {
+		return nil, err
+	}
+	plaintext, err := p.openStoredManifest(batchID, name, epoch, stored)
+	if err != nil {
+		return nil, err
+	}
+	// A manifest that parses is sealed exactly when it has a seal, and is
+	// managed exactly when it has no Pool terms.
+	manifest, err := sealedfmt.ParseManifest(plaintext)
+	if err != nil || manifest.BatchID != batchID || manifest.Epoch != epoch ||
+		manifest.Kind != format3.KindManaged || !manifest.Sealed {
+		return nil, &heldCheckError{check: 2}
+	}
+	common := manifest.Common()
+	job := &heldJob{
+		batchID:      batchID,
+		schema:       sealedfmt.RecordSchema,
+		epoch:        epoch,
+		manifest:     common,
+		manifestHash: format3.ManifestHash(plaintext),
+		sealed:       manifest.Sealed,
+		endBound:     manifest.EndBound,
+		seal:         copyManifestSeal(manifest.Seal),
+		owner:        common.Owner,
+	}
+	p.keepManifest(job)
+	return job, nil
 }
 
 // openJob opens a job from its stored record, read under name, for the batch

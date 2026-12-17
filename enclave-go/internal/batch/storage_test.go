@@ -29,16 +29,35 @@ func (k *unusedHeldKeyring) MAC(format3.EpochID, []byte) ([]byte, error) {
 	return nil, nil
 }
 
+type unusedSealedKeyring struct{ t *testing.T }
+
+func (k *unusedSealedKeyring) EpochOfKey(string, string) (HeldEpoch, bool) {
+	k.t.Fatal("configuration called EpochOfKey")
+	return HeldEpoch{}, false
+}
+func (k *unusedSealedKeyring) OpenCreate(format3.EpochID, string, []byte, []byte) (func([]byte, []byte) ([]byte, error), error) {
+	k.t.Fatal("configuration called OpenCreate")
+	return nil, nil
+}
+func (k *unusedSealedKeyring) Sign(format3.EpochID, []byte) ([]byte, error) {
+	k.t.Fatal("configuration called Sign")
+	return nil, nil
+}
+
 func TestHeldStorageConfigurationDoesNoKeyOperations(t *testing.T) {
 	service := &Service{store: newFakeTimedStore()}
 	if service.heldKeyring != nil {
 		t.Fatal("new service has a held keyring")
 	}
 	keyring := &unusedHeldKeyring{t: t}
-	if err := service.ConfigureHeldStorage(HeldRuntime{Keys: keyring, Clocks: newFakeClocks().clocks()}); err != nil {
+	sealed := &unusedSealedKeyring{t: t}
+	if err := service.ConfigureHeldStorage(HeldRuntime{Keys: keyring, Sealed: sealed, Clocks: newFakeClocks().clocks()}); err != nil {
 		t.Fatal(err)
 	}
 	if service.heldKeyring != keyring {
 		t.Fatal("service did not keep the supplied keyring")
+	}
+	if service.storage == nil || service.storage.sealed == nil || service.storage.sealed.keyring != sealed {
+		t.Fatal("service did not keep the supplied sealed keyring")
 	}
 }

@@ -5,6 +5,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/hpke"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -426,4 +429,220 @@ func TestSealedStorageStartupNoManager(t *testing.T) {
 	if (err != nil) != (sealedStorageMode == batch.StorageModeHeld) {
 		t.Fatalf("storage %s without a manager: %v", sealedStorageMode, err)
 	}
+}
+
+func sealToTestKey(t *testing.T, kem hpke.KEM, publicKey, info, aad, plaintext []byte) (enc, ciphertext []byte) {
+	t.Helper()
+	key, err := kem.NewPublicKey(publicKey)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	enc, sender, err := hpke.NewSender(key, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
+	if err != nil {
+		t.Fatalf("NewSender: %v", err)
+	}
+	ciphertext, err = sender.Seal(aad, plaintext)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	return enc, ciphertext
+}
+
+func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newHeldAdapterFixture(t)
+		for _, keys := range []*sealedCustodyHeldKeyring{nil, {}, f.keys} {
+			var sealed batch.SealedKeyring = keys
+			if got, ok := sealed.EpochOfKey(custody.SuiteX25519, "00112233445566778899aabbccddeeff"); ok || got != (batch.HeldEpoch{}) {
+				t.Errorf("unavailable EpochOfKey = %+v, %v", got, ok)
+			}
+			if open, err := sealed.OpenCreate(format3.EpochID{}, "00112233445566778899aabbccddeeff", nil, nil); open != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+				t.Errorf("unavailable OpenCreate = %v, %v; want nil, ErrHeldEpochNotHeld", open != nil, err)
+			}
+			if sig, err := sealed.Sign(format3.EpochID{}, []byte("message")); sig != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+				t.Errorf("unavailable Sign = %x, %v; want nil, ErrHeldEpochNotHeld", sig, err)
+			}
+		}
+
+		record := f.start(t)
+		epoch := format3.EpochID(record.EpochID)
+		ring := f.mgr.Keyring()
+		pub := ring.Public()[0]
+		key := pub.Keys[0]
+
+		wantEpoch := batch.HeldEpoch{
+			ID:           epoch,
+			CreatedAt:    record.CreatedAt,
+			SealNotAfter: record.SealNotAfter,
+			OpenNotAfter: record.OpenNotAfter,
+		}
+		if got, ok := f.keys.EpochOfKey(key.Suite, key.KeyID); !ok || got != wantEpoch {
+			t.Fatalf("EpochOfKey = %+v, %v; want %+v, true", got, ok, wantEpoch)
+		}
+		if _, ok := f.keys.EpochOfKey(custody.SuiteXWing, key.KeyID); ok {
+			t.Fatal("EpochOfKey matched key id under wrong suite")
+		}
+
+		header := []byte("header")
+		aad := []byte("0")
+		plain := []byte("sealed request")
+		enc, ciphertext := sealToTestKey(t, hpke.DHKEM(ecdh.X25519()), key.PublicKey, header, aad, plain)
+
+		open, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header)
+		if err != nil {
+			t.Fatalf("OpenCreate: %v", err)
+		}
+		gotPlain, err := open(aad, ciphertext)
+		if err != nil || !bytes.Equal(gotPlain, plain) {
+			t.Fatalf("open = %q, %v; want %q", gotPlain, err, plain)
+		}
+
+		// Another key id answers ErrSealedKeyUnknown.
+		if _, err := f.keys.OpenCreate(epoch, "00000000000000000000000000000000", enc, header); !errors.Is(err, batch.ErrSealedKeyUnknown) {
+			t.Fatalf("unknown key id: err = %v, want ErrSealedKeyUnknown", err)
+		}
+
+		// A key id belonging to another held epoch answers ErrSealedKeyUnknown.
+		second, err := ring.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var secondKey custody.PublicKeyInfo
+		for _, candidate := range ring.Public() {
+			if candidate.Record.EpochID == second.EpochID {
+				secondKey = candidate.Keys[0]
+				break
+			}
+		}
+		secondEnc, _ := sealToTestKey(t, hpke.DHKEM(ecdh.X25519()), secondKey.PublicKey, header, aad, plain)
+		if _, err := f.keys.OpenCreate(epoch, secondKey.KeyID, secondEnc, header); !errors.Is(err, batch.ErrSealedKeyUnknown) {
+			t.Fatalf("other epoch key id: err = %v, want ErrSealedKeyUnknown", err)
+		}
+
+		// A changed encapsulation answers ErrSealedEncapsulation.
+		if _, err := f.keys.OpenCreate(epoch, key.KeyID, enc[:len(enc)-1], header); !errors.Is(err, batch.ErrSealedEncapsulation) {
+			t.Fatalf("short enc: err = %v, want ErrSealedEncapsulation", err)
+		}
+
+		// A changed ciphertext returns an error that is none of the four named errors.
+		openBad, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badCiphertext := bytes.Clone(ciphertext)
+		badCiphertext[len(badCiphertext)-1] ^= 1
+		if _, err := openBad(aad, badCiphertext); err == nil ||
+			errors.Is(err, batch.ErrHeldEpochNotHeld) ||
+			errors.Is(err, batch.ErrSealedKeyUnknown) ||
+			errors.Is(err, batch.ErrSealedWindowClosed) ||
+			errors.Is(err, batch.ErrSealedEncapsulation) {
+			t.Fatalf("changed ciphertext: err = %v, want unnamed open error", err)
+		}
+
+		// A signature verifies under the epoch's ResultSigningKey.
+		msg := []byte("receipt message")
+		sig, err := f.keys.Sign(epoch, msg)
+		if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub.ResultSigningKey, msg, sig) {
+			t.Fatalf("Sign = len %d, err = %v", len(sig), err)
+		}
+	})
+}
+
+func TestSealedAdapterWindowAndExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newHeldAdapterFixture(t)
+		record := f.start(t)
+		epoch := format3.EpochID(record.EpochID)
+		key := f.mgr.Keyring().Public()[0].Keys[0]
+
+		header := []byte("header")
+		aad := []byte("0")
+		plain := []byte("sealed request")
+		enc, ciphertext := sealToTestKey(t, hpke.DHKEM(ecdh.X25519()), key.PublicKey, header, aad, plain)
+		encLate, ciphertextLate := sealToTestKey(t, hpke.DHKEM(ecdh.X25519()), key.PublicKey, header, aad, plain)
+
+		setTime := func(at int64) {
+			f.offset.Store(int64(time.Duration(at-time.Now().Unix()) * time.Second))
+		}
+
+		// At SealNotAfter + 119, OpenCreate succeeds.
+		setTime(record.SealNotAfter + 119)
+		open, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header)
+		if err != nil {
+			t.Fatalf("at SealNotAfter+119: OpenCreate = %v", err)
+		}
+		if got, err := open(aad, ciphertext); err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("at SealNotAfter+119: open = %q, %v", got, err)
+		}
+		lateOpen, err := f.keys.OpenCreate(epoch, key.KeyID, encLate, header)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// At SealNotAfter + 120, OpenCreate answers ErrSealedWindowClosed while
+		// EpochOfKey still finds the epoch.
+		setTime(record.SealNotAfter + 120)
+		if _, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header); !errors.Is(err, batch.ErrSealedWindowClosed) {
+			t.Fatalf("at SealNotAfter+120: OpenCreate = %v, want ErrSealedWindowClosed", err)
+		}
+		if got, ok := f.keys.EpochOfKey(key.Suite, key.KeyID); !ok || got.ID != epoch {
+			t.Fatalf("at SealNotAfter+120: EpochOfKey = %+v, %v; want %s, true", got, ok, epoch)
+		}
+
+		// At OpenNotAfter, the returned function and Sign answer ErrHeldEpochNotHeld,
+		// and EpochOfKey finds nothing.
+		setTime(record.OpenNotAfter)
+		if _, err := lateOpen(aad, ciphertextLate); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			t.Fatalf("at OpenNotAfter: open = %v, want ErrHeldEpochNotHeld", err)
+		}
+		if _, err := f.keys.Sign(epoch, []byte("msg")); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			t.Fatalf("at OpenNotAfter: Sign = %v, want ErrHeldEpochNotHeld", err)
+		}
+		if _, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			t.Fatalf("at OpenNotAfter: OpenCreate = %v, want ErrHeldEpochNotHeld", err)
+		}
+		if _, ok := f.keys.EpochOfKey(key.Suite, key.KeyID); ok {
+			t.Fatal("at OpenNotAfter: EpochOfKey still found expired epoch")
+		}
+	})
+}
+
+func TestSealedAdapterKeepsAdvertisementDecision(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newHeldAdapterFixture(t)
+		record := f.start(t)
+		ring := f.mgr.Keyring()
+		f.offset.Store(int64(31 * time.Minute))
+
+		for range 100 {
+			if _, ok := f.keys.EpochOfKey(custody.SuiteX25519, "00000000000000000000000000000000"); ok {
+				t.Fatal("unknown key id found")
+			}
+		}
+		ring.SetDraining(true)
+		public := ring.Public()
+		if len(public) != 1 || public[0].Advertised {
+			t.Fatal("EpochOfKey with unknown id changed custody's latch")
+		}
+		key := public[0].Keys[0]
+		want := batch.HeldEpoch{
+			ID:           format3.EpochID(record.EpochID),
+			CreatedAt:    record.CreatedAt,
+			SealNotAfter: record.SealNotAfter,
+			OpenNotAfter: record.OpenNotAfter,
+		}
+		for range 100 {
+			got, ok := f.keys.EpochOfKey(key.Suite, key.KeyID)
+			if !ok || got != want {
+				t.Fatalf("EpochOfKey = %+v, %v; want %+v, true", got, ok, want)
+			}
+		}
+		if public := ring.Public(); len(public) != 1 || public[0].Advertised {
+			t.Fatal("EpochOfKey with real id changed custody's latch")
+		}
+		ring.SetDraining(false)
+		if public := ring.Public(); len(public) != 1 || !public[0].Advertised {
+			t.Fatal("custody did not advertise after drain cleared")
+		}
+	})
 }

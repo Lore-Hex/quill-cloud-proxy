@@ -36,3 +36,20 @@ func (k *Keyring) HeldSnapshot() []EpochHeld {
 	}
 	return out
 }
+
+// EpochOfKey returns the record of the live epoch whose sealing key of
+// the suite has the id. It reads memory and changes nothing: it does not
+// evaluate advertisement, and it does not judge the seal window, which a
+// caller that must answer for a closed window has to see for itself.
+func (k *Keyring) EpochOfKey(suite, keyID string) (EpochRecord, bool) {
+	now := k.now().Unix()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	for _, epoch := range k.liveSortedLocked(now) {
+		if (suite == SuiteX25519 && keyID == epoch.keys.x25519ID) ||
+			(suite == SuiteXWing && keyID == epoch.keys.xwingID) {
+			return epoch.record, true
+		}
+	}
+	return EpochRecord{}, false
+}

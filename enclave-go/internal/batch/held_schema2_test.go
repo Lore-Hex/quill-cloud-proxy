@@ -44,11 +44,20 @@ func schema2ManagedManifest(id, owner string, epoch format3.EpochID, createdAt i
 
 func sealSchema2Manifest(t *testing.T, p *heldProtector, m sealedfmt.Manifest, name string) ([]byte, *heldJob) {
 	t.Helper()
+	return sealSchema2ManifestAs(t, p, m, m.BatchID, m.Epoch, name)
+}
+
+// sealSchema2ManifestAs stores m as the manifest of a batch id and under an
+// epoch that need not be the ones m names itself.
+func sealSchema2ManifestAs(
+	t *testing.T, p *heldProtector, m sealedfmt.Manifest, batchID string, epoch format3.EpochID, name string,
+) ([]byte, *heldJob) {
+	t.Helper()
 	plaintext, err := m.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	aad, err := format3.ManifestKeyAAD(m.BatchID)
+	aad, err := format3.ManifestKeyAAD(batchID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +66,7 @@ func sealSchema2Manifest(t *testing.T, p *heldProtector, m sealedfmt.Manifest, n
 	if err := p.readRandom(dek); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := p.sealUnder(m.Epoch, dek, aad, m.BatchID, name, plaintext)
+	stored, err := p.sealUnder(epoch, dek, aad, batchID, name, plaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,5 +406,244 @@ func TestSchema2RecordEnvelopeNamesItsManifestsVersion(t *testing.T) {
 	}
 	if !bytes.HasPrefix(stored, []byte(`{"format":3,"schema":1,"epoch":"`)) {
 		t.Errorf("a schema 1 record envelope opens with %.36q", stored)
+	}
+}
+
+// unreadRandomness is a random source that nothing may read.
+type unreadRandomness struct{ t *testing.T }
+
+func (r unreadRandomness) Read([]byte) (int, error) {
+	r.t.Error("the random source was read")
+	return 0, errors.New("no randomness")
+}
+
+func TestSealAndOpenSealedManifest(t *testing.T) {
+	keys := newFakeHeldKeys(heldTestEpoch, heldOtherEpoch)
+	writer := &heldProtector{keys: keys}
+	manifestName := manifestObjectName(heldTestID)
+	activeName := activeJobName(heldTestID)
+
+	poolTerms := &format3.PoolTerms{
+		OrderID:         "ord_1",
+		Grade:           "efficient",
+		LimitBPS:        5000,
+		LifetimeSeconds: 3600,
+		OnDeadline:      "spot",
+		MinPrivacy:      "confidential",
+		MaxPrice:        "50%",
+		FinishWithin:    "1h",
+	}
+	poolSealed := schema2ManagedManifest("batch_pool_00112233445566778899aabbccddeeff", heldTestOwner, heldTestEpoch, 1800000000, true)
+	poolSealed.Kind = format3.KindPool
+	poolSealed.DeadlineBound = poolSealed.CreatedAt + poolTerms.LifetimeSeconds + 3600
+	poolSealed.Pool = poolTerms
+
+	sealedWithoutSeal := schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, true)
+	sealedWithoutSeal.Seal = nil
+
+	managedWithPool := schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, true)
+	managedWithPool.Pool = poolTerms
+
+	// Each of these two differs from a sealed managed manifest in the one
+	// member its name says, so that only the clause about that member can
+	// refuse it.
+	poolKindAlone := schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, true)
+	poolKindAlone.Kind = format3.KindPool
+
+	unsealedWithSeal := schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, true)
+	unsealedWithSeal.Sealed = false
+
+	// sealSealedManifest refuses non-sealed-managed manifests without any key operation.
+	refused := []struct {
+		name     string
+		manifest sealedfmt.Manifest
+	}{
+		{"unsealed managed", schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, false)},
+		{"sealed pool", poolSealed},
+		{"sealed without Seal", sealedWithoutSeal},
+		{"managed with Pool", managedWithPool},
+		{"Pool kind without Pool terms", poolKindAlone},
+		{"unsealed with a Seal", unsealedWithSeal},
+	}
+	for _, tc := range refused {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			askedBefore, wrapsBefore, unwrapsBefore, macsBefore := keys.counts()
+			stored, job, err := writer.sealSealedManifest(tc.manifest, manifestName)
+			if !errors.Is(err, errSealedManifest) || stored != nil || job != nil {
+				t.Fatalf("got stored=%v job=%v err=%v; want nil, nil, errSealedManifest", stored != nil, job, err)
+			}
+			asked, wraps, unwraps, macs := keys.counts()
+			if asked != askedBefore || wraps != wrapsBefore || unwraps != unwrapsBefore || macs != macsBefore {
+				t.Errorf("key operations moved: (%d,%d,%d,%d) -> (%d,%d,%d,%d)",
+					askedBefore, wrapsBefore, unwrapsBefore, macsBefore, asked, wraps, unwraps, macs)
+			}
+		})
+	}
+
+	// An epoch that may not be used is answered before the manifest gets a
+	// key: nothing is read from the random source and nothing is wrapped.
+	t.Run("refuse/epoch that may not be used", func(t *testing.T) {
+		keys.setUsable(heldTestEpoch, false)
+		defer keys.setUsable(heldTestEpoch, true)
+		_, wrapsBefore, _, _ := keys.counts()
+		strict := &heldProtector{keys: keys, rand: unreadRandomness{t}}
+		manifest := schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, true)
+		stored, job, err := strict.sealSealedManifest(manifest, manifestName)
+		if !errors.Is(err, errHeldKeyUnavailable) || stored != nil || job != nil {
+			t.Fatalf("got stored=%v job=%v err=%v; want nil, nil, errHeldKeyUnavailable", stored != nil, job, err)
+		}
+		if _, wraps, _, _ := keys.counts(); wraps != wrapsBefore {
+			t.Errorf("wraps moved from %d to %d", wrapsBefore, wraps)
+		}
+	})
+
+	// Round trip: write with sealSealedManifest, open with openSealedManifest
+	// and with openJob, and verify caller/returned/cached independence.
+	m := schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, true)
+	origKey := bytes.Clone(m.Seal.ResultKey)
+	storedManifest, writtenJob, err := writer.sealSealedManifest(m, manifestName)
+	if err != nil {
+		t.Fatalf("sealSealedManifest: %v", err)
+	}
+	// Mutating the caller's manifest changes neither the returned context nor
+	// what the writer kept in memory.
+	m.Seal.ResultKey[0] ^= 0xff
+	if !bytes.Equal(writtenJob.seal.ResultKey, origKey) {
+		t.Fatal("returned context shares result key with caller manifest")
+	}
+
+	record := []byte(`{"id":"` + heldTestID + `","status":"validating","sealed":true,"end_bound":1800090000}`)
+	storedRecord, err := writer.sealRecord(writtenJob, activeName, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open with openSealedManifest on a fresh protector.
+	reader := &heldProtector{keys: keys}
+	openedJob, err := reader.openSealedManifest(heldTestID, manifestName, heldTestEpoch, storedManifest)
+	if err != nil {
+		t.Fatalf("openSealedManifest: %v", err)
+	}
+	if !reflect.DeepEqual(openedJob, writtenJob) {
+		t.Fatalf("openSealedManifest = %+v, want %+v", openedJob, writtenJob)
+	}
+
+	// openJob on a fresh protector yields the same context field by field.
+	freshReader := &heldProtector{keys: keys}
+	jobFromRecord, _, err := freshReader.openJob(context.Background(), heldTestID, activeName, manifestName, storedRecord, fetchBytes(storedManifest, nil))
+	if err != nil {
+		t.Fatalf("openJob: %v", err)
+	}
+	if !reflect.DeepEqual(jobFromRecord, writtenJob) {
+		t.Fatalf("openJob = %+v, want %+v", jobFromRecord, writtenJob)
+	}
+
+	// Mutating the contexts returned by sealSealedManifest and
+	// openSealedManifest does not affect what each protector kept in memory.
+	writtenJob.seal.ResultKey[0] ^= 0xaa
+	writerFetches := 0
+	fromWriterCache, _, err := writer.openJob(context.Background(), heldTestID, activeName, manifestName, storedRecord, fetchBytes(storedManifest, &writerFetches))
+	if err != nil {
+		t.Fatalf("writer cached openJob: %v", err)
+	}
+	if writerFetches != 0 {
+		t.Errorf("writer cached openJob fetched %d times, want 0", writerFetches)
+	}
+	if !bytes.Equal(fromWriterCache.seal.ResultKey, origKey) {
+		t.Fatal("writer cache shares result key with returned context")
+	}
+
+	openedJob.seal.ResultKey[0] ^= 0x55
+	readerFetches := 0
+	fromReaderCache, _, err := reader.openJob(context.Background(), heldTestID, activeName, manifestName, storedRecord, fetchBytes(storedManifest, &readerFetches))
+	if err != nil {
+		t.Fatalf("reader cached openJob: %v", err)
+	}
+	if readerFetches != 0 {
+		t.Errorf("reader cached openJob fetched %d times, want 0", readerFetches)
+	}
+	if !bytes.Equal(fromReaderCache.seal.ResultKey, origKey) {
+		t.Fatal("reader cache shares result key with returned context")
+	}
+
+	// openSealedManifest check 2 refusals.
+	damaged := bytes.Clone(storedManifest)
+	damaged[len(damaged)-8] ^= 1
+
+	v1Stored, _, err := writer.sealManifest(heldTestManifest(heldTestID, heldTestEpoch), manifestName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsealedV2Stored, _ := sealSchema2Manifest(t, writer, schema2ManagedManifest(heldTestID, heldTestOwner, heldTestEpoch, 1800000000, false), manifestName)
+	poolV2Stored, _ := sealSchema2Manifest(t, writer, poolSealed, auctionManifestObjectName(poolSealed.BatchID))
+	// A sealed managed manifest that opens under the batch id and the epoch
+	// asked for, and names another batch id, or another epoch, itself.
+	otherIDStored, _ := sealSchema2ManifestAs(t, writer,
+		schema2ManagedManifest(heldOtherID, heldTestOwner, heldTestEpoch, 1800000000, true), heldTestID, heldTestEpoch, manifestName)
+	otherEpochStored, _ := sealSchema2ManifestAs(t, writer,
+		schema2ManagedManifest(heldTestID, heldTestOwner, heldOtherEpoch, 1800000000, true), heldTestID, heldTestEpoch, manifestName)
+	// The stored manifest with nothing changed but the epoch its artifact
+	// names: its key still unwraps under the epoch asked for.
+	artifact, err := format3.ParseArtifact(storedManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact.Epoch = heldOtherEpoch
+	renamedEpoch, err := artifact.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check2Cases := []struct {
+		name    string
+		batchID string
+		objName string
+		epoch   format3.EpochID
+		stored  []byte
+	}{
+		{"another batch id", heldOtherID, manifestName, heldTestEpoch, storedManifest},
+		{"another epoch", heldTestID, manifestName, heldOtherEpoch, storedManifest},
+		{"changed byte", heldTestID, manifestName, heldTestEpoch, damaged},
+		{"schema 1 manifest", heldTestID, manifestName, heldTestEpoch, v1Stored},
+		{"unsealed schema 2 manifest", heldTestID, manifestName, heldTestEpoch, unsealedV2Stored},
+		{"sealed pool schema 2 manifest", poolSealed.BatchID, auctionManifestObjectName(poolSealed.BatchID), heldTestEpoch, poolV2Stored},
+		{"manifest of another batch id", heldTestID, manifestName, heldTestEpoch, otherIDStored},
+		{"manifest of another epoch", heldTestID, manifestName, heldTestEpoch, otherEpochStored},
+		{"artifact of another epoch", heldTestID, manifestName, heldTestEpoch, renamedEpoch},
+		{"no artifact", heldTestID, manifestName, heldTestEpoch, []byte("{}")},
+	}
+	for _, tc := range check2Cases {
+		t.Run("openRefuse/"+tc.name, func(t *testing.T) {
+			p := &heldProtector{keys: keys}
+			job, err := p.openSealedManifest(tc.batchID, tc.objName, tc.epoch, tc.stored)
+			var failed *heldCheckError
+			if !errors.As(err, &failed) || failed.check != 2 || job != nil {
+				t.Fatalf("got job=%v err=%v; want nil, check 2 failure", job, err)
+			}
+		})
+	}
+
+	// The permission goes while the held key is unwrapping: the answer is
+	// "not usable now", not a failed check.
+	keys.onUnwrap = func() { keys.setUsable(heldTestEpoch, false) }
+	job, err := (&heldProtector{keys: keys}).openSealedManifest(heldTestID, manifestName, heldTestEpoch, storedManifest)
+	keys.onUnwrap = nil
+	if !errors.Is(err, errHeldKeyUnavailable) || job != nil {
+		t.Fatalf("the permission lost at the unwrap: job=%v err=%v; want nil, errHeldKeyUnavailable", job, err)
+	}
+
+	// An epoch that may not be used answers errHeldKeyUnavailable whatever is
+	// stored, and before the held key is asked for anything.
+	keys.setUsable(heldTestEpoch, false)
+	defer keys.setUsable(heldTestEpoch, true)
+	for name, stored := range map[string][]byte{"the manifest": storedManifest, "a changed byte": damaged, "no artifact": []byte("{}")} {
+		_, _, unwrapsBefore, _ := keys.counts()
+		job, err := (&heldProtector{keys: keys}).openSealedManifest(heldTestID, manifestName, heldTestEpoch, stored)
+		if !errors.Is(err, errHeldKeyUnavailable) || job != nil {
+			t.Errorf("unavailable epoch, %s: job=%v err=%v; want nil, errHeldKeyUnavailable", name, job, err)
+		}
+		if _, _, unwraps, _ := keys.counts(); unwraps != unwrapsBefore {
+			t.Errorf("unavailable epoch, %s: unwraps moved from %d to %d", name, unwrapsBefore, unwraps)
+		}
 	}
 }

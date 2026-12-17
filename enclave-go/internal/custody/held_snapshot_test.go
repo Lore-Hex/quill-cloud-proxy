@@ -1,6 +1,7 @@
 package custody
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -130,4 +131,158 @@ func TestHeldSnapshotConcurrentCustody(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+func TestEpochOfKeyLookupAndEdges(t *testing.T) {
+	fleet, a := soloInstance(t)
+	first := a.mustCreate()
+	firstX25519 := a.keyring.epochs[first.EpochID].keys.x25519ID
+	firstXWing := a.keyring.epochs[first.EpochID].keys.xwingID
+
+	cases := []struct {
+		name   string
+		suite  string
+		keyID  string
+		wantOK bool
+	}{
+		{"x25519 id with x25519 suite", SuiteX25519, firstX25519, true},
+		{"xwing id with xwing suite", SuiteXWing, firstXWing, true},
+		{"x25519 id with xwing suite", SuiteXWing, firstX25519, false},
+		{"xwing id with x25519 suite", SuiteX25519, firstXWing, false},
+		{"unknown suite", "x448-hkdf-sha512-aes-256-gcm", firstX25519, false},
+		{"empty id with x25519 suite", SuiteX25519, "", false},
+		{"empty id with xwing suite", SuiteXWing, "", false},
+		{"unknown id", SuiteX25519, "00000000000000000000000000000000", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := a.keyring.EpochOfKey(tc.suite, tc.keyID)
+			if ok != tc.wantOK {
+				t.Fatalf("EpochOfKey(%q, %q) ok = %v, want %v", tc.suite, tc.keyID, ok, tc.wantOK)
+			}
+			if tc.wantOK && got != first {
+				t.Fatalf("EpochOfKey(%q, %q) = %+v, want %+v", tc.suite, tc.keyID, got, first)
+			}
+			if !tc.wantOK && got != (EpochRecord{}) {
+				t.Fatalf("EpochOfKey(%q, %q) = %+v, want zero record", tc.suite, tc.keyID, got)
+			}
+		})
+	}
+
+	// With a second epoch, each key finds its own record.
+	fleet.clock.Advance(time.Second)
+	second := a.mustCreate()
+	secondX25519 := a.keyring.epochs[second.EpochID].keys.x25519ID
+	secondXWing := a.keyring.epochs[second.EpochID].keys.xwingID
+	for _, pair := range []struct {
+		suite string
+		keyID string
+		want  EpochRecord
+	}{
+		{SuiteX25519, firstX25519, first},
+		{SuiteXWing, firstXWing, first},
+		{SuiteX25519, secondX25519, second},
+		{SuiteXWing, secondXWing, second},
+	} {
+		got, ok := a.keyring.EpochOfKey(pair.suite, pair.keyID)
+		if !ok || got != pair.want {
+			t.Fatalf("EpochOfKey(%q, %q) = %+v, %v; want %+v, true", pair.suite, pair.keyID, got, ok, pair.want)
+		}
+	}
+
+	// Seal window closed: EpochOfKey still finds the epoch while NewRecipient
+	// answers ErrSealWindowClosed.
+	fleet.clock.Set(first.SealNotAfter + recipientGraceSeconds)
+	if got, ok := a.keyring.EpochOfKey(SuiteX25519, firstX25519); !ok || got != first {
+		t.Fatalf("at seal grace end: EpochOfKey = %+v, %v; want %+v, true", got, ok, first)
+	}
+	if _, _, err := a.keyring.NewRecipient(firstX25519, nil, nil); !errors.Is(err, ErrSealWindowClosed) {
+		t.Fatalf("at seal grace end: NewRecipient err = %v, want ErrSealWindowClosed", err)
+	}
+
+	// Open expiry edges: found at OpenNotAfter - 1, not found at OpenNotAfter.
+	fleet.clock.Set(first.OpenNotAfter - 1)
+	if got, ok := a.keyring.EpochOfKey(SuiteX25519, firstX25519); !ok || got != first {
+		t.Fatalf("one second before open_not_after: EpochOfKey = %+v, %v; want %+v, true", got, ok, first)
+	}
+	if got, ok := a.keyring.EpochOfKey(SuiteXWing, firstXWing); !ok || got != first {
+		t.Fatalf("one second before open_not_after (xwing): EpochOfKey = %+v, %v; want %+v, true", got, ok, first)
+	}
+	fleet.clock.Set(first.OpenNotAfter)
+	if got, ok := a.keyring.EpochOfKey(SuiteX25519, firstX25519); ok || got != (EpochRecord{}) {
+		t.Fatalf("at open_not_after: EpochOfKey = %+v, %v; want zero, false", got, ok)
+	}
+	if got, ok := a.keyring.EpochOfKey(SuiteXWing, firstXWing); ok || got != (EpochRecord{}) {
+		t.Fatalf("at open_not_after (xwing): EpochOfKey = %+v, %v; want zero, false", got, ok)
+	}
+}
+
+func TestEpochOfKeyKeepsAdvertisementDecision(t *testing.T) {
+	fleet, a := soloInstance(t)
+	record := a.mustCreate()
+	x25519ID := a.keyring.epochs[record.EpochID].keys.x25519ID
+	fleet.clock.Advance(31 * minute)
+	for range 100 {
+		got, ok := a.keyring.EpochOfKey(SuiteX25519, x25519ID)
+		if !ok || got != record {
+			t.Fatalf("EpochOfKey = %+v, %v; want %+v, true", got, ok, record)
+		}
+	}
+	a.keyring.SetDraining(true)
+	if public := a.keyring.Public(); len(public) != 1 || public[0].Advertised {
+		t.Fatal("EpochOfKey changed the advertisement latch")
+	}
+	a.keyring.SetDraining(false)
+	public := a.keyring.Public()
+	if len(public) != 1 || !public[0].Advertised || !public[0].Preferred {
+		t.Fatal("custody did not advertise the eligible epoch")
+	}
+}
+
+func TestEpochOfKeyClockAndExpiry(t *testing.T) {
+	older := EpochRecord{EpochID: EpochID{1}, CreatedAt: 10, SealNotAfter: 70, OpenNotAfter: 90}
+	want := EpochRecord{EpochID: EpochID{2}, CreatedAt: 20, SealNotAfter: 70, OpenNotAfter: 90}
+	const (
+		x25519ID = "00112233445566778899aabbccddeeff"
+		xwingID  = "ffeeddccbbaa99887766554433221100"
+	)
+	k := &Keyring{epochs: map[EpochID]*heldEpoch{
+		older.EpochID: {record: older, keys: &epochKeys{x25519ID: "0f0e0d0c0b0a09080706050403020100", xwingID: "f0e0d0c0b0a090807060504030201000"}},
+		want.EpochID:  {record: want, keys: &epochKeys{x25519ID: x25519ID, xwingID: xwingID}},
+	}}
+	for _, tc := range []struct {
+		name   string
+		now    int64
+		suite  string
+		keyID  string
+		wantOK bool
+	}{
+		{"live x25519 behind an older epoch", 89, SuiteX25519, x25519ID, true},
+		{"live xwing behind an older epoch", 89, SuiteXWing, xwingID, true},
+		{"the x25519 id under the other suite", 89, SuiteXWing, x25519ID, false},
+		{"the xwing id under the other suite", 89, SuiteX25519, xwingID, false},
+		{"an id that no epoch has", 89, SuiteX25519, "", false},
+		{"a suite that does not exist", 89, "", x25519ID, false},
+		{"expired at open_not_after", 90, SuiteX25519, x25519ID, false},
+	} {
+		reads := 0
+		k.now = func() time.Time {
+			reads++
+			if !k.mu.TryLock() {
+				t.Fatal("clock read with keyring locked")
+			}
+			k.mu.Unlock()
+			return time.Unix(tc.now, 0)
+		}
+		got, ok := k.EpochOfKey(tc.suite, tc.keyID)
+		if reads != 1 {
+			t.Fatalf("%s: clock reads = %d, want 1", tc.name, reads)
+		}
+		if ok != tc.wantOK {
+			t.Fatalf("%s: ok = %v, want %v", tc.name, ok, tc.wantOK)
+		}
+		if tc.wantOK && got != want {
+			t.Fatalf("%s: record = %+v, want %+v", tc.name, got, want)
+		}
+	}
 }

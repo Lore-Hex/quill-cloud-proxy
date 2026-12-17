@@ -107,6 +107,59 @@ func (k *sealedCustodyHeldKeyring) MAC(epoch format3.EpochID, message []byte) ([
 	return mac, sealedCustodyHeldError(err)
 }
 
+func (k *sealedCustodyHeldKeyring) EpochOfKey(suite, keyID string) (batch.HeldEpoch, bool) {
+	ring := k.keyring()
+	if ring == nil {
+		return batch.HeldEpoch{}, false
+	}
+	record, ok := ring.EpochOfKey(suite, keyID)
+	if !ok {
+		return batch.HeldEpoch{}, false
+	}
+	return batch.HeldEpoch{
+		ID:           format3.EpochID(record.EpochID),
+		CreatedAt:    record.CreatedAt,
+		SealNotAfter: record.SealNotAfter,
+		OpenNotAfter: record.OpenNotAfter,
+	}, true
+}
+
+func (k *sealedCustodyHeldKeyring) OpenCreate(epoch format3.EpochID, keyID string, enc, header []byte) (func(aad, ciphertext []byte) ([]byte, error), error) {
+	ring, err := k.forEpoch(epoch)
+	if err != nil {
+		return nil, err
+	}
+	recipient, found, err := ring.NewRecipient(keyID, enc, header)
+	if err != nil {
+		switch {
+		case errors.Is(err, custody.ErrUnknownKeyID):
+			return nil, batch.ErrSealedKeyUnknown
+		case errors.Is(err, custody.ErrSealWindowClosed):
+			return nil, batch.ErrSealedWindowClosed
+		default:
+			return nil, batch.ErrSealedEncapsulation
+		}
+	}
+	if format3.EpochID(found) != epoch {
+		return nil, batch.ErrSealedKeyUnknown
+	}
+	return func(aad, ciphertext []byte) ([]byte, error) {
+		plaintext, err := recipient.Open(aad, ciphertext)
+		return plaintext, sealedCustodyHeldError(err)
+	}, nil
+}
+
+// Sign has no look of its own before the act: custody asks whether it holds
+// the epoch before it does anything else with a signature.
+func (k *sealedCustodyHeldKeyring) Sign(epoch format3.EpochID, message []byte) ([]byte, error) {
+	ring := k.keyring()
+	if ring == nil {
+		return nil, batch.ErrHeldEpochNotHeld
+	}
+	sig, err := ring.Sign(custody.EpochID(epoch), message)
+	return sig, sealedCustodyHeldError(err)
+}
+
 func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *manager.Manager) error {
 	// Pass the compiled switch even when custody did not start. In held
 	// the service must refuse creates in that case.
@@ -115,6 +168,7 @@ func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *ma
 		return service.ConfigureHeldStorage(config)
 	}
 	config.Keys = sealedStorageKeys("dark", mgr)
+	config.Sealed = &sealedCustodyHeldKeyring{manager: mgr}
 	config.Clocks = batch.HeldClocks{
 		Running: batch.RunningClock,
 		Custody: func() time.Time {
