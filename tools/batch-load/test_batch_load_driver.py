@@ -1385,12 +1385,20 @@ class LatenessTests(DriverCase):
         class Clock(fakes.FixedClock):
             def sleep(self, seconds: float):
                 super().sleep(seconds)
+                if self.now() > epoch + last.offset + 60:
+                    raise AssertionError(f"the run should have ended by now: {lookups}")
                 if under_way:
                     driver.journal.append({"k": "ambiguous", "job": under_way.pop(), "why": "http_503", "http": 503,
                                            "candidate": missing, "took": 0.0})
 
         clock = Clock(self.harness.clock.now())
         driver, epoch = Driver(self.harness.manifest, clock, self.out), clock.now()
+        real_read, lookups = driver.read, []
+
+        def read(batch_id, expected):
+            lookups.append(batch_id)
+            return real_read(batch_id, expected)
+        driver.read = read
         free = iter([False] * len(others) + [True])  # all but the last are missed
 
         def pool(max_workers, thread_name_prefix):
@@ -1401,6 +1409,7 @@ class LatenessTests(DriverCase):
         with mock.patch("batchload.driver.ThreadPoolExecutor", pool):
             self.assertEqual(driver.submit(), 0)
         self.assertEqual((last.kind, list(self.by_job("intent"))), ("pool", [last.job]))
+        self.assertEqual(lookups, [missing, missing])
         (absent,), (resolved,) = self.records("absent"), self.records("resolved")
         self.assertEqual((absent["job"], absent["batch_id"]), (last.job, missing))
         self.assertEqual((resolved["job"], resolved["outcome"]), (last.job, "not_created"))
@@ -1510,6 +1519,31 @@ class PollingTests(DriverCase):
                 self.assertEqual(uniform.mock_calls, [mock.call(-2, 2)] if delay is None else [])
                 self.assertEqual(seen, [("s1", expected)])
                 self.assertEqual(sleeps, expected_sleeps)
+
+    def test_a_job_that_comes_while_the_poller_is_idle_is_polled_one_interval_later(self):
+        clock = fakes.FixedClock(self.harness.clock.now())
+        start, waits, polled = clock.now(), [], []
+        driver = Driver(self.harness.manifest, clock, self.out)
+        driver._finish = FinishEvent(clock)
+        driver._poll_slots = threading.BoundedSemaphore(1)
+
+        def sleep(seconds):
+            if not driver._finish.is_set():
+                if len(waits) == 7:
+                    self.fail(f"the job should have been polled by now: {waits}")
+                waits.append(seconds)
+            clock.moment += seconds
+            if len(waits) == 1:
+                driver._enqueue("s1", None)
+
+        def submit(_call, job):
+            polled.append((job, clock.now() - start))
+            driver._finish.set()
+        clock.sleep = sleep
+        driver._polls = mock.Mock(submit=submit)
+        with mock.patch.object(driver._random, "uniform", return_value=0.0):
+            self.poll(driver)
+        self.assertEqual((polled, waits), ([("s1", 7.0)], [1.0] * 7))
 
     def poll(self, driver):
         """Runs the poll loop, in a thread: one that waits for what never comes
