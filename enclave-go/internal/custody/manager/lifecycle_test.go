@@ -287,7 +287,7 @@ func TestRollingReplacementPreservesSingleEpoch(t *testing.T) {
 		lists := newTestListPublisher()
 		v1 := testDigest("v1")
 		v2 := testDigest("v2")
-		lists.publish(v1, v2)
+		lists.publish(v1)
 
 		zones := []string{"us-central1-a", "us-central1-b", "us-east1-a", "us-east1-b"}
 		nodes := make([]*testNode, 4)
@@ -316,8 +316,10 @@ func TestRollingReplacementPreservesSingleEpoch(t *testing.T) {
 			}
 		}
 
-		// Replace each instance one by one: start replacement first, let it
+		// Publish the transitional list before starting replacements, then
+		// replace each instance one by one: start replacement first, let it
 		// take the epoch (simulating a rollout window), then stop the old one.
+		lists.publish(v1, v2)
 		for i, z := range zones {
 			replacement := startNode(t, context.Background(), store, launcher, lists, "v2-"+z, v2, z, nil)
 			time.Sleep(2 * time.Minute)
@@ -330,8 +332,10 @@ func TestRollingReplacementPreservesSingleEpoch(t *testing.T) {
 			nodes[i] = replacement
 		}
 
-		// Let the new fleet run another 6 minutes (past cold-start window) to
-		// ensure no second epoch is created and every instance holds the original.
+		// Publish the final single-image list and let the new fleet run another
+		// 6 minutes (past cold-start window) to ensure no second epoch is
+		// created and every instance holds the original.
+		lists.publish(v2)
 		time.Sleep(6 * time.Minute)
 		synctest.Wait()
 

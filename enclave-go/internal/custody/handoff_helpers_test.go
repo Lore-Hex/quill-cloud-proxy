@@ -22,11 +22,13 @@ type duo struct {
 func newDuo(t *testing.T) *duo {
 	t.Helper()
 	fleet := newTestFleet(t)
+	holderOnly, holderOnlyBundle := fleet.publishAt(fleet.clock.Unix()-1, testDigest("h"))
 	document, bundle := fleet.publish(testDigest("h"), testDigest("r"))
 	d := &duo{fleet: fleet, document: document, bundle: bundle}
-	d.holder = fleet.startWith("h", testDigest("h"), "us-central1-a", document, bundle)
-	d.requester = fleet.startWith("r", testDigest("r"), "europe-west4-b", document, bundle)
+	d.holder = fleet.startWith("h", testDigest("h"), "us-central1-a", holderOnly, holderOnlyBundle)
 	d.epoch = d.holder.mustCreate()
+	d.holder.mustAccept(document, bundle)
+	d.requester = fleet.startWith("r", testDigest("r"), "europe-west4-b", document, bundle)
 	return d
 }
 

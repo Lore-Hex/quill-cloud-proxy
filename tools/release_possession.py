@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import math
 from pathlib import Path
@@ -512,7 +513,7 @@ class ProofReader:
         self.keys = release.SharedKeys()
         self.locks = {}
 
-    def collect(self, members, nonce, seconds, *, include_boot_id=False):
+    def collect(self, members, nonce, seconds, *, include_boot_id=False, custody=False):
         deadline = time.monotonic() + seconds
         lists = release.parallel({h: lambda h=h: release.list_attempt(h) for h in release.TRUST_HOSTS},
                                  min(20, seconds))
@@ -526,6 +527,12 @@ class ProofReader:
             keys=self.keys) for k, m in members.items() if m.vm.ip},
             max(0, deadline - time.monotonic()) / 2)
         verified = [d for d in documents.values() if d is not None]
+        known_expiries = {}
+        if custody:
+            for doc_result in verified:
+                doc = doc_result.document
+                for entry in (*doc.epochs, *doc.pending, *doc.open_only):
+                    known_expiries[entry.epoch_id] = entry.open_not_after
 
         def read(key, member):
             lock = self.locks.setdefault(key, threading.Lock())
@@ -542,6 +549,20 @@ class ProofReader:
                     keys=self.keys, request_interval=(start, end))
                 if (result["instance_id"], result["zone"]) != (member.vm.instance_id, member.vm.zone):
                     return None
+                if custody:
+                    expiries = {}
+                    for epoch_id in result["epochs"]:
+                        if epoch_id not in known_expiries:
+                            return None
+                        expiries[epoch_id] = known_expiries[epoch_id]
+                    own = documents.get(key)
+                    names_list = (
+                        own is not None
+                        and (own.claims.instance_id, own.claims.zone)
+                        == (member.vm.instance_id, member.vm.zone)
+                        and own.document.custody_list.issued_at == listing.parsed.issued_at
+                        and hmac.compare_digest(own.document.custody_list.sha256, listing.parsed.sha256)
+                    )
                 boot_id = _verified_boot_id(raw) if include_boot_id else None
                 if time.monotonic() >= deadline:
                     return None
@@ -551,6 +572,9 @@ class ProofReader:
                               answer_sha256=hashlib.sha256(raw).hexdigest(), collected_at=time.time())
                 if include_boot_id:
                     answer["boot_id"] = boot_id
+                if custody:
+                    answer["names_list"] = names_list
+                    answer["open_not_after"] = expiries
                 return answer
             except Exception:
                 return None

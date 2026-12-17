@@ -63,6 +63,8 @@ CUSTODY_LIST_SIGNER_IDENTITY = (
     "custody-list-gcp.yml@refs/heads/main"
 )
 CUSTODY_LIST_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
+# Fulcio OID carrying the GitHub workflow commit SHA as plain ASCII bytes.
+CUSTODY_LIST_SIGNER_COMMIT_OID = "1.3.6.1.4.1.57264.1.3"
 _OPENSSL_TIMEOUT_SECONDS = 30
 _COSIGN_TIMEOUT_SECONDS = 120
 _MAX_COSIGN_ERROR_CHARS = 200
@@ -102,6 +104,7 @@ _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex(
 
 _DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
 _HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z", re.ASCII)
+_HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z", re.ASCII)
 _GOOGLEAPIS_HOST_RE = re.compile(
@@ -2067,28 +2070,14 @@ def _sanitize_cosign_stderr_line(stderr: str | bytes | None) -> str:
     return cleaned[:_MAX_COSIGN_ERROR_CHARS]
 
 
-def _verify_custody_list_signature(
-    bundle_path: Path,
-    list_path: Path,
-    *,
-    bundle_bytes: bytes | None = None,
-    cosign: str = "cosign",
-    openssl: str = "openssl",
-) -> None:
-    """Verify a custody list signature under the dedicated custody-list signer.
-
-    Accepts only new-format Sigstore bundles signed by
-    ``CUSTODY_LIST_SIGNER_IDENTITY`` with OIDC issuer
-    ``CUSTODY_LIST_SIGNER_ISSUER`` (both compared as whole strings).
-    """
-    if bundle_bytes is None:
-        try:
-            bundle_bytes = bundle_path.read_bytes()
-        except OSError as exc:
-            raise CheckError(
-                "custody_list_signature_invalid", "could not read custody bundle"
-            ) from exc
-
+def _parse_bundle_certificate_der(bundle_bytes: bytes) -> bytes:
+    if (
+        not isinstance(bundle_bytes, bytes)
+        or len(bundle_bytes) > MAX_CUSTODY_BUNDLE_BYTES
+    ):
+        raise CheckError(
+            "custody_list_signature_invalid", "bundle bytes are invalid or too large"
+        )
     try:
         bundle_text = bundle_bytes.decode("utf-8")
         content = json.loads(
@@ -2096,10 +2085,10 @@ def _verify_custody_list_signature(
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, CheckError, ValueError, RecursionError) as exc:
+    except (UnicodeDecodeError, CheckError, ValueError, RecursionError):
         raise CheckError(
             "custody_list_signature_invalid", "bundle is not valid JSON"
-        ) from exc
+        ) from None
 
     if not isinstance(content, dict):
         raise CheckError(
@@ -2123,6 +2112,96 @@ def _verify_custody_list_signature(
             "custody_list_signature_invalid",
             "bundle carries no signing certificate",
         )
+    return der
+
+
+def _validate_signer_commit(signer_commit: str | None) -> str | None:
+    if signer_commit is None:
+        return None
+    if (
+        not isinstance(signer_commit, str)
+        or _HEX40_RE.fullmatch(signer_commit) is None
+    ):
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "signer_commit must be 40 lowercase hex characters",
+        )
+    return signer_commit
+
+
+def custody_list_signer_commit(bundle_bytes: bytes) -> str:
+    """Return the 40-hex workflow commit SHA from a custody bundle certificate."""
+    from cryptography import x509
+
+    der = _parse_bundle_certificate_der(bundle_bytes)
+    try:
+        cert = x509.load_der_x509_certificate(der)
+    except Exception:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle signing certificate could not be parsed",
+        ) from None
+    try:
+        ext = cert.extensions.get_extension_for_oid(
+            x509.ObjectIdentifier(CUSTODY_LIST_SIGNER_COMMIT_OID)
+        )
+    except x509.ExtensionNotFound:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle certificate missing signer commit extension",
+        ) from None
+    except Exception:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle certificate extensions could not be read",
+        ) from None
+    if not isinstance(ext.value, x509.UnrecognizedExtension) or not isinstance(
+        ext.value.value, bytes
+    ):
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle certificate signer commit extension has invalid shape",
+        )
+    try:
+        commit = ext.value.value.decode("ascii")
+    except UnicodeDecodeError:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle certificate signer commit is not ASCII",
+        ) from None
+    if _HEX40_RE.fullmatch(commit) is None:
+        raise CheckError(
+            "custody_list_signature_invalid",
+            "bundle certificate signer commit must be 40 lowercase hex characters",
+        )
+    return commit
+
+
+def _verify_custody_list_signature(
+    bundle_path: Path,
+    list_path: Path,
+    *,
+    bundle_bytes: bytes | None = None,
+    signer_commit: str | None = None,
+    cosign: str = "cosign",
+    openssl: str = "openssl",
+) -> None:
+    """Verify a custody list signature under the dedicated custody-list signer.
+
+    Accepts only new-format Sigstore bundles signed by
+    ``CUSTODY_LIST_SIGNER_IDENTITY`` with OIDC issuer
+    ``CUSTODY_LIST_SIGNER_ISSUER`` (both compared as whole strings).
+    """
+    _validate_signer_commit(signer_commit)
+    if bundle_bytes is None:
+        try:
+            bundle_bytes = bundle_path.read_bytes()
+        except OSError as exc:
+            raise CheckError(
+                "custody_list_signature_invalid", "could not read custody bundle"
+            ) from exc
+
+    der = _parse_bundle_certificate_der(bundle_bytes)
 
     try:
         openssl_result = subprocess.run(
@@ -2161,8 +2240,10 @@ def _verify_custody_list_signature(
         CUSTODY_LIST_SIGNER_IDENTITY,
         "--certificate-oidc-issuer",
         CUSTODY_LIST_SIGNER_ISSUER,
-        str(list_path),
     ]
+    if signer_commit is not None:
+        command.extend(["--certificate-github-workflow-sha", signer_commit])
+    command.append(str(list_path))
     try:
         cosign_result = subprocess.run(
             command,
@@ -2199,6 +2280,7 @@ def verify_custody_list_files(
     list_path: Path,
     bundle_path: Path,
     *,
+    signer_commit: str | None = None,
     cosign: str = "cosign",
     openssl: str = "openssl",
 ) -> tuple[bytes, int]:
@@ -2213,6 +2295,7 @@ def verify_custody_list_files(
     ``openssl``, verifies the signature on those copies with ``cosign``, removes
     the temporary directory, and returns the exact list bytes and log time.
     """
+    _validate_signer_commit(signer_commit)
     list_bytes = _read_bounded_file(
         list_path,
         max_bytes=MAX_CUSTODY_LIST_BYTES,
@@ -2233,12 +2316,17 @@ def verify_custody_list_files(
         _write_private_snapshot(snapshot_list, list_bytes)
         _write_private_snapshot(snapshot_bundle, bundle_bytes)
 
+        verify_kwargs: dict[str, Any] = {
+            "bundle_bytes": bundle_bytes,
+            "cosign": cosign,
+            "openssl": openssl,
+        }
+        if signer_commit is not None:
+            verify_kwargs["signer_commit"] = signer_commit
         _verify_custody_list_signature(
             snapshot_bundle,
             snapshot_list,
-            bundle_bytes=bundle_bytes,
-            cosign=cosign,
-            openssl=openssl,
+            **verify_kwargs,
         )
     finally:
         shutil.rmtree(snapshot_dir, ignore_errors=True)

@@ -572,3 +572,58 @@ func TestTheLimitsFitInsideEachOther(t *testing.T) {
 	}
 	t.Logf("a response at every limit is %d bytes of %d", len(response), maxResponseBytes)
 }
+
+func TestCustodyListNamesOnly(t *testing.T) {
+	a := testDigest("a")
+	b := testDigest("b")
+	c := testDigest("c")
+
+	cases := []struct {
+		name    string
+		digests []string
+		query   string
+		want    bool
+	}{
+		{
+			name:    "one image matching the digest",
+			digests: []string{a},
+			query:   a,
+			want:    true,
+		},
+		{
+			name:    "one image of another digest",
+			digests: []string{b},
+			query:   a,
+			want:    false,
+		},
+		{
+			name:    "two images including the digest",
+			digests: []string{a, b},
+			query:   a,
+			want:    false,
+		},
+		{
+			name:    "two images excluding the digest",
+			digests: []string{b, c},
+			query:   a,
+			want:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			list, err := ParseCustodyList(listDocument(testStart, testStart+listLifetime, tc.digests...))
+			if err != nil {
+				t.Fatalf("ParseCustodyList: %v", err)
+			}
+			if got := list.NamesOnly(tc.query); got != tc.want {
+				t.Fatalf("NamesOnly(%q) = %v, want %v", tc.query, got, tc.want)
+			}
+		})
+	}
+
+	var nilList *CustodyList
+	if nilList.NamesOnly(a) {
+		t.Fatalf("nil CustodyList.NamesOnly returned true, want false")
+	}
+}
