@@ -79,7 +79,7 @@ func TestEveryConstructorWrapsItsClock(t *testing.T) {
 	if a.keyring.Has(record.EpochID) {
 		t.Fatalf("the keyring's epoch came back when the platform clock stepped back")
 	}
-	if _, err := a.keyring.Sign(record.EpochID, []byte("m")); err == nil {
+	if _, err := a.keyring.Sign(record.EpochID, lastingPermit, []byte("m")); err == nil {
 		t.Fatalf("the keyring signed with an epoch past its deadline after the clock stepped back")
 	}
 

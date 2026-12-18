@@ -311,6 +311,13 @@ type APIError struct {
 	Type       string
 	Code       string
 	Param      string
+	// index, when indexed, is the request at which an error about the
+	// requests as a whole was found: the one at which the embeddings' total
+	// passed its limit. No answer writes it. The sealed create names that
+	// request in its sealed detail, where today's answer names only
+	// "requests".
+	index   int
+	indexed bool
 }
 
 func (e *APIError) Error() string { return e.Message }

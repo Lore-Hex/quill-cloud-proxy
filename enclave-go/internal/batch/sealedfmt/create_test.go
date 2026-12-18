@@ -6,6 +6,7 @@ import (
 	"crypto/hpke"
 	"encoding/hex"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -441,5 +442,101 @@ func TestNoErrorHoldsAnythingOfTheCreate(t *testing.T) {
 		if strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), hex.EncodeToString([]byte(marker))) {
 			t.Errorf("the error %q holds the marker", err)
 		}
+	}
+}
+
+// A create whose requests are a long list of numbers is refused at the first
+// of them, with the answer it had, and what reading it allocates stays
+// under twice the body's size: the decoder's reading kept every element
+// before it looked at any, and allocated more than a hundred times it. The
+// first request that is not a JSON string refuses the create, before room
+// is made for the requests, as the first past the limit does. A body with an
+// object that repeats a name after its first sixteen stays under it too: the
+// repeat is found where it stands, as the decoder's reading found it, not
+// after every name of the object is kept.
+func TestParseCreateRefusesALongListOfNumbersWithoutKeepingIt(t *testing.T) {
+	h, sealingKey, _ := testHeader(t, SuiteX25519, SuiteX25519, 2)
+	body := string(sealedBody(t, h, sealingKey, nil, [][]byte{[]byte("request zero"), []byte("request one")}))
+	i := strings.Index(body, `"requests":[`) + len(`"requests":[`)
+	var sixteen strings.Builder
+	for k := range 16 {
+		sixteen.WriteString(`"n` + strconv.Itoa(k) + `":0,`)
+	}
+	for _, c := range []struct {
+		name string
+		body []byte
+		want error
+	}{
+		{"a million numbers", []byte(body[:i] + strings.TrimSuffix(strings.Repeat("0,", 1_000_000), ",") + "]}"), ErrRequest},
+		{"as many numbers as requests may be", []byte(body[:i] + strings.TrimSuffix(strings.Repeat("0,", MaxRequests), ",") + "]}"), ErrRequest},
+		{"a name repeated after sixteen", []byte(`{"a":{` + sixteen.String() + strings.TrimSuffix(strings.Repeat(`"":0,`, 1_000_000), ",") + "}}"), ErrDuplicate},
+	} {
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := ParseCreate(c.body)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, c.want) {
+			t.Fatalf("%s: ParseCreate: %v, want %v", c.name, err, c.want)
+		}
+		allocated := after.TotalAlloc - before.TotalAlloc
+		t.Logf("%s, a body of %d bytes: %d bytes allocated", c.name, len(c.body), allocated)
+		if allocated > 2*uint64(len(c.body)) {
+			t.Errorf("%s: reading a body of %d bytes allocated %d bytes, more than twice its size", c.name, len(c.body), allocated)
+		}
+	}
+}
+
+// A create whose pool object has 400,000 names, none of them the pool's, is
+// refused at the first of them, before any name or value of the pool is
+// kept: reading the pool allocates under twice its size, where the
+// decoder's reading kept every name and value, and a map of them, before it
+// looked at any name. The whole-document check for a name given twice comes
+// first, and keeps the names of an object to find a repeat among them; the
+// pool's reading adds under twice the body to what that check allocates.
+func TestParseCreateRefusesAPoolOfManyNamesWithoutKeepingThem(t *testing.T) {
+	h, sealingKey, _ := testHeader(t, SuiteX25519, SuiteX25519, 1)
+	body := string(sealedBody(t, h, sealingKey, nil, [][]byte{[]byte("request zero")}))
+	var object strings.Builder
+	object.WriteString("{")
+	for k := range 400_000 {
+		if k > 0 {
+			object.WriteString(",")
+		}
+		object.WriteString(`"n` + strconv.Itoa(k) + `":0`)
+	}
+	object.WriteString("}")
+	pool := []byte(object.String())
+	i := strings.Index(body, `"requests":[`)
+	withPool := []byte(body[:i] + `"pool":` + string(pool) + "," + body[i:])
+
+	allocated := func(name string, read func() error, want error) uint64 {
+		t.Helper()
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := read()
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, want) {
+			t.Fatalf("%s: %v, want %v", name, err, want)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	reading := allocated("the pool's reading", func() error {
+		_, err := poolTermsOfCheckedCreate(pool)
+		return err
+	}, ErrFields)
+	check := allocated("the check for a name given twice", func() error { return checkNoDuplicates(withPool) }, nil)
+	whole := allocated("ParseCreate", func() error {
+		_, err := ParseCreate(withPool)
+		return err
+	}, ErrFields)
+	t.Logf("a pool of %d bytes in a body of %d: its reading allocated %d bytes; the check for a name given twice %d; ParseCreate %d",
+		len(pool), len(withPool), reading, check, whole)
+	if reading > 2*uint64(len(pool)) {
+		t.Errorf("reading a pool of %d bytes allocated %d bytes, more than twice its size", len(pool), reading)
+	}
+	if whole > check+2*uint64(len(withPool)) {
+		t.Errorf("ParseCreate allocated %d bytes, more than twice the body's %d bytes past the %d of the check for a name given twice", whole, len(withPool), check)
 	}
 }

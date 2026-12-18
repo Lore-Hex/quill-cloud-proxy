@@ -26,6 +26,18 @@ import (
 // with the byte format's own reader and the test keyring, never with the
 // service's own checks, so that a defect in those is seen.
 
+// lastingUntil is the HeldUntil of a key operation that a test asks of a
+// fake keyring itself, to check what the service wrote: it holds through
+// every test.
+var lastingUntil = HeldUntil{
+	Clocks: HeldClocks{
+		Running: func() time.Duration { return 0 },
+		Custody: func() time.Time { return time.Unix(0, 0) },
+	},
+	Custody: time.Unix(1, 0),
+	Running: 1,
+}
+
 // shadowKeyring is the fake keyring with each epoch's record, as the custody
 // keyring hands it over.
 type shadowKeyring struct {
@@ -350,7 +362,7 @@ func (f *shadowFixture) recordField(t *testing.T, name string) (format3.Side, []
 	if err != nil {
 		t.Fatal(err)
 	}
-	mac, err := f.keys.MAC(side.Epoch, input)
+	mac, err := f.keys.MAC(side.Epoch, lastingUntil, input)
 	if err != nil || !hmac.Equal(mac, side.MAC[:]) {
 		t.Fatalf("%s: the MAC does not verify over the stored bytes (%v)", name, err)
 	}
@@ -382,7 +394,7 @@ func (f *shadowFixture) manifestOf(t *testing.T, id string) (format3.Manifest, [
 	if err != nil {
 		t.Fatal(err)
 	}
-	dek, err := f.keys.UnwrapDEK(artifact.Epoch, artifact.WrappedDEK[:], aad)
+	dek, err := f.keys.UnwrapDEK(artifact.Epoch, lastingUntil, artifact.WrappedDEK[:], aad)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +441,7 @@ func (f *shadowFixture) artifactField(t *testing.T, id, name string, manifest [f
 	if err != nil {
 		t.Fatal(err)
 	}
-	dek, err := f.keys.UnwrapDEK(side.Epoch, side.WrappedDEK[:], aad)
+	dek, err := f.keys.UnwrapDEK(side.Epoch, lastingUntil, side.WrappedDEK[:], aad)
 	if err != nil || !bytes.Equal(dek, cloudKey(t, stored)) {
 		t.Fatalf("%s: the epoch's wrap does not give the cloud's data key (%v)", name, err)
 	}

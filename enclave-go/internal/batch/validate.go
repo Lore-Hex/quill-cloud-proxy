@@ -56,7 +56,7 @@ func parseCreate(raw []byte, allowPool bool) (CreateRequest, *APIError) {
 				return CreateRequest{}, badRequest("endpoint and model must appear before requests", "requests", "bad_request")
 			}
 			if err := dec.Decode(&req.Requests); err != nil {
-				return CreateRequest{}, badRequest("requests must be an array", "requests", "bad_request")
+				return CreateRequest{}, requestsNotAnArray()
 			}
 		case "pool":
 			if !allowPool {
@@ -88,6 +88,14 @@ func parseCreate(raw []byte, allowPool bool) (CreateRequest, *APIError) {
 		return CreateRequest{}, err
 	}
 	return req, nil
+}
+
+// requestsNotAnArray is today's answer to requests that do not decode as an
+// array of batch items: one that is not an object, has a member a batch item
+// does not have, or is not JSON. The sealed create gives its code and text,
+// in its sealed detail, for a request that does not decode.
+func requestsNotAnArray() *APIError {
+	return badRequest("requests must be an array", "requests", "bad_request")
 }
 
 func ensureEOF(dec *json.Decoder) error {
@@ -153,11 +161,13 @@ func validateCreate(req *CreateRequest) *APIError {
 		if req.Endpoint == "/v1/embeddings" {
 			embeddingInputs += embeddingInputCount(body)
 			if embeddingInputs > maxBatchRequests {
-				return badRequest(
+				tooMany := badRequest(
 					"batch embeddings cannot exceed 50000 total inputs",
 					"requests",
 					"batch_too_large",
 				)
+				tooMany.index, tooMany.indexed = i, true
+				return tooMany
 			}
 		}
 	}

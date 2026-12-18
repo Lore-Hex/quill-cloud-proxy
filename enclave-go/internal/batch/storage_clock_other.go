@@ -3,8 +3,7 @@
 package batch
 
 import (
-	"math"
 	"time"
 )
 
-func runningClock() time.Duration { return time.Duration(math.MaxInt64) }
+func runningClock() time.Duration { return runningClockFailed }

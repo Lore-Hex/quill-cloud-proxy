@@ -161,10 +161,15 @@ func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
 	goBin := findGoToolBinary(t)
 	moduleRoot := resolveEnclaveModuleRoot(t)
 
+	// The symbols of each build, for the sealed create's check below: the
+	// builds of this tree are its builds with the create off.
+	built := map[string][]nmSymbol{}
 	for _, b := range sealedCustodyGatewayBuilds {
 		t.Run(b.name, func(t *testing.T) {
 			symbols := builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, b.extraArgs)
+			built[b.name] = symbols
 			requireStorageCustodySymbols(t, symbols, !gcp)
+			requireSealedCreateSymbols(t, symbols, sealedCreateMode == "off")
 			report := analyzeBuiltGatewaySymbols(symbols, darkCustodyDataSymbolsOutsideGCP)
 			if report.totalSymbols == 0 || !report.sawMainMain {
 				t.Fatalf("go tool nm output (%s) did not look like a gateway binary (parsed %d symbols, saw main.main=%v)",
@@ -215,6 +220,9 @@ func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
 			}
 		})
 	}
+	t.Run("sealed create", func(t *testing.T) {
+		requireSealedCreateRecognized(t, goBin, moduleRoot, tagSet, built)
+	})
 }
 
 // What a build without custody (any tag set that is not a GCP one) links of

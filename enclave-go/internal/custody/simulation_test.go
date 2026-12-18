@@ -236,12 +236,12 @@ func TestSimulationRollingReplacement(t *testing.T) {
 			newest = record
 		}
 	}
-	wrapped, err := current[0].keyring.WrapDEK(newest.EpochID, make([]byte, dekSize), []byte("job"))
+	wrapped, err := current[0].keyring.WrapDEK(newest.EpochID, lastingPermit, make([]byte, dekSize), []byte("job"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, instance := range current[1:] {
-		if _, err := instance.keyring.UnwrapDEK(newest.EpochID, wrapped, []byte("job")); err != nil {
+		if _, err := instance.keyring.UnwrapDEK(newest.EpochID, lastingPermit, wrapped, []byte("job")); err != nil {
 			t.Fatalf("%s cannot open what another instance wrapped: %v", instance.name, err)
 		}
 	}
@@ -310,12 +310,12 @@ func TestSimulationTwoColdInstancesConverge(t *testing.T) {
 	}
 	// A job sealed to either epoch can be opened by every instance.
 	for _, id := range both {
-		wrapped, err := instances[2].keyring.WrapDEK(id, make([]byte, dekSize), nil)
+		wrapped, err := instances[2].keyring.WrapDEK(id, lastingPermit, make([]byte, dekSize), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, instance := range instances {
-			if _, err := instance.keyring.UnwrapDEK(id, wrapped, nil); err != nil {
+			if _, err := instance.keyring.UnwrapDEK(id, lastingPermit, wrapped, nil); err != nil {
 				t.Fatalf("%s cannot open under epoch %s: %v", instance.name, id, err)
 			}
 		}
@@ -332,7 +332,7 @@ func TestSimulationFullStop(t *testing.T) {
 	}
 	lost := instances[0].mustCreate()
 	fleet.round(t)
-	wrapped, err := instances[1].keyring.WrapDEK(lost.EpochID, make([]byte, dekSize), nil)
+	wrapped, err := instances[1].keyring.WrapDEK(lost.EpochID, lastingPermit, make([]byte, dekSize), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,14 +367,17 @@ func TestSimulationFullStop(t *testing.T) {
 		if !slices.Equal(instance.epochIDs(), ids(made.EpochID)) || instance.keyring.Has(lost.EpochID) {
 			t.Fatalf("%s holds %v", instance.name, instance.epochIDs())
 		}
-		if _, err := instance.keyring.UnwrapDEK(lost.EpochID, wrapped, nil); !errors.Is(err, ErrEpochNotHeld) {
+		if _, err := instance.keyring.UnwrapDEK(lost.EpochID, lastingPermit, wrapped, nil); !errors.Is(err, ErrEpochNotHeld) {
 			t.Fatalf("%s opened something under the lost epoch: %v", instance.name, err)
 		}
-		if _, err := instance.keyring.UnwrapDEK(made.EpochID, wrapped, nil); err == nil {
+		if _, err := instance.keyring.UnwrapDEK(made.EpochID, lastingPermit, wrapped, nil); err == nil {
 			t.Fatalf("%s opened under the new epoch what was wrapped under the lost one", instance.name)
 		}
-		if _, _, err := instance.keyring.NewRecipient(lostKeyID, nil, nil); !errors.Is(err, ErrUnknownKeyID) {
+		if _, err := instance.keyring.NewRecipient(made.EpochID, lostKeyID, lastingPermit, nil, nil); !errors.Is(err, ErrUnknownKeyID) {
 			t.Fatalf("%s knows a key of the lost epoch: %v", instance.name, err)
+		}
+		if _, err := instance.keyring.NewRecipient(lost.EpochID, lostKeyID, lastingPermit, nil, nil); !errors.Is(err, ErrEpochNotHeld) {
+			t.Fatalf("%s opens a recipient under the lost epoch: %v", instance.name, err)
 		}
 	}
 }

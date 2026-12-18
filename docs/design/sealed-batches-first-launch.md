@@ -137,6 +137,19 @@ Consequences, each of which S or R said otherwise:
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in
   format 2 and never under the cloud key service.
+- **No receipt is stored.** The first launch writes no stored receipt and
+  hands none on (S, the create's steps 4 and 10). A client learns that a
+  job was accepted from a receipt that an instance holding the epoch signs
+  after it has written or checked the job. From an instance that may not
+  use the epoch it gets `409 sealing_key_unknown` or
+  `503 sealing_key_unavailable`, which say nothing about the batch, and it
+  sends the same body again. Those two answers come only after the
+  markers, in the order given above for a job whose final summary exists:
+  every instance, whether it may use the epoch or not, answers a deletion
+  marker with `410 batch_deleted`, and a lost marker with
+  `410 sealing_key_lost` when no final summary is stored. A job whose
+  summary is stored is a job that exists, and an instance that may not
+  use the epoch says nothing of it: it gives one of the two answers.
 
 ## The switches
 
@@ -149,6 +162,22 @@ Consequences, each of which S or R said otherwise:
 | `accept` | taken from every caller |
 
 A create without a `seal` block is today's create in every position.
+
+**Where the test binding lives.** A test job is bound to the test
+workspace by its owner: the key hash that the header, the batch id, the
+manifest and the record already carry, and that no later write can change.
+Under `test` the create asks key validation for the caller's
+classification (L, "The stand-in provider") and takes a sealed create only
+from the test workspace. After the create the gateway stores no mark of
+its own. Every send for an item is authorized at the control plane under
+the job's owner, and the answer carries the same authenticated
+classification: the gateway sends an item to the stand-in only when the
+answer says test workspace, and sends an item whose answer says test
+workspace to nothing else, on the first attempt, on every retry and
+fallback and after a takeover. The control plane holds to the same rule on
+its side. A classification is never read from a job's objects, a header, a
+model name or the environment. So no create, item-state or finishing
+format has a member for the binding, and none is reserved.
 
 Allowed together for the first launch, and pinned by the test that
 refuses every other combination:
@@ -603,6 +632,7 @@ not say so.
 | First advertisement only with a recent holder in another region | Evidence per epoch and region with its time. It is about a loss outside any release, which the interlock does not claim |
 | Independent authority for the interlock | A second administrator |
 | Media (step 5) | `accept`, and its own plan for storage |
+| The stored receipt (`accepted/`), its repair, and a receipt handed on by an instance that may not use the epoch (S, the create's steps 4 and 10) | A reason to want it. No guarantee depends on it: a job is accepted from the moment its record is written, and a receipt is signed only by an instance that has just written or just checked the job |
 
 ## The order of work
 
@@ -642,6 +672,7 @@ can proceed side by side; so can the work at the control plane.
 | S, "The hard end", the paragraph "A lost key and a sealed job", and every line of S that offers `partial=1` or `"partial":true`: the partial read | Deferred. The rest of the paragraph stands: the answers are kept for the 7 days ("The scope of the first launch") |
 | S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |
 | S, "What the enclave does with a sealed create", step 4: a lost marker answers `410 sealing_key_lost` whatever else is stored | The final summary is looked for before the lost marker, as in the read. A deletion marker still comes first |
+| S, "What the enclave does with a sealed create", steps 4 and 10; "Running a sealed job" and "Finishing a sealed job", where a worker and the finisher make sure of the stored receipt; "Limits, answers and log lines" and Appendix C: the stored receipt at `accepted/<batch id>.json`, the line `batch.receipt_repaired`, and the `200` that hands a stored receipt on | Not written and not handed on in the first launch. An instance that may not use the epoch answers `409 sealing_key_unknown` or `503 sealing_key_unavailable`, which say nothing about the batch, and the client sends the same body again. Those answers follow the markers in the order of "The scope of the first launch": a deletion marker, and a lost marker when no final summary is stored, are answered first, by every instance. The formats keep the object |
 | R, 3b, "It has to stop": anything removed that was not 7 days past its end or deleted by its owner | The answers of a given-up job can also go by the bucket's 30-day rule, when the loss was established late. Nothing is served from them |
 | D, "Operations", and R, 1c, "Entry and exit continuity checks": a nonempty epoch set at entry, and at exit every epoch of before | The empty case of "What it costs", and an epoch of E0 is passed over once it has expired |
 | S, every rule for a sealed Pool job: the `pool` block of a sealed create, a Pool answer's run, `kept`, and the Pool rows of "The hard end" | Not reachable in the first launch: the create is refused. The formats keep those members |

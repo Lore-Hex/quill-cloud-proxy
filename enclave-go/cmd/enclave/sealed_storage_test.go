@@ -4,6 +4,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -11,14 +13,17 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
 
-// Rows are the projection of "Allowed together" in the rollout plan onto
-// the switches that exist. Add a column to the rows, domains and current
-// values as create, delete and media arrive; do not add separate pair rules.
+// Rows are the projection of "Allowed together" in the first launch design
+// (and the rollout plan's storage rows with create off) onto the switches
+// that exist. Add a column to the rows, domains and current values as
+// delete and media arrive; do not add separate pair rules.
 var sealedSwitchRows = [][]string{
-	{"off", "off"},
-	{"dark", "off"},
-	{"dark", "shadow"},
-	{"dark", "held"},
+	{"off", "off", "off"},
+	{"dark", "off", "off"},
+	{"dark", "off", "test"},
+	{"dark", "off", "accept"},
+	{"dark", "shadow", "off"},
+	{"dark", "held", "off"},
 }
 
 func allowedSealedSwitches(values []string) bool {
@@ -31,11 +36,11 @@ func allowedSealedSwitches(values []string) bool {
 }
 
 func TestSealedStorageSwitchCombinations(t *testing.T) {
-	current := []string{sealedCustodyMode, sealedStorageMode}
+	current := []string{sealedCustodyMode, sealedStorageMode, sealedCreateMode}
 	if !allowedSealedSwitches(current) {
 		t.Fatalf("switches %v are not listed in Allowed together", current)
 	}
-	domains := [][]string{{"off", "dark"}, {"off", "shadow", "held"}}
+	domains := [][]string{{"off", "dark"}, {"off", "shadow", "held"}, {"off", "test", "accept"}}
 	total := 1
 	for _, domain := range domains {
 		total *= len(domain)
@@ -75,7 +80,7 @@ func TestSealedStorageSwitchCombinations(t *testing.T) {
 			t.Errorf("custody off with storage %s", storage)
 		}
 	}
-	if allowedSealedSwitches(nil) || allowedSealedSwitches(append(current, "off")) {
+	if allowedSealedSwitches(nil) || allowedSealedSwitches(current[:2]) || allowedSealedSwitches(append(slices.Clone(current), "off")) {
 		t.Fatal("wrong column count accepted")
 	}
 }
@@ -204,6 +209,548 @@ func requireStorageCustodySymbols(t *testing.T, symbols []nmSymbol, custodyOff b
 			t.Errorf("custody off links %s", symbol.name)
 		}
 	}
+}
+
+// sealedCreateOnlySymbols are what only the sealed create links into the
+// gateway: its route and answers, the opening of its requests, its checks,
+// its lookup and its writer, the signers of its receipts, refusals and
+// rejections, the fan-out rule, the sealed key interface with the methods
+// only the create calls, what of sealedfmt and of custody only the create
+// reaches, and what the compiler makes for these alone. With the create off
+// none of them may be linked, and with it at "accept" every symbol that no
+// build with it off links has to be one of them
+// (requireSealedCreateRecognized). What storage and the reads share with the
+// create stays allowed. An entry matches every symbol whose name holds it;
+// one ending in "." stands for every method of its type.
+var sealedCreateOnlySymbols = []string{
+	"main.serveSealedCreate",
+	"main.writeSealedAnswer",
+	"main.sendSealedAnswer",
+	"main.sealedAnswerBytes",
+	"main.(*sealedAnswerBuffer).",
+	"go:itab.*main.sealedAnswerBuffer,",
+	"main.sealedFanOutModel",
+	"main.(*sealedCustodyHeldKeyring).EpochOfKey",
+	"main.(*sealedCustodyHeldKeyring).OpenCreate",
+	"main.(*sealedCustodyHeldKeyring).Sign",
+	"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedKeyring",
+	sealedCustodyModulePath + "/internal/batch.HasSealBlock",
+	sealedCustodyModulePath + "/internal/batch.(*Service).CreateSealed",
+	sealedCustodyModulePath + "/internal/batch.SealedAnswer.",
+	sealedCustodyModulePath + "/internal/batch.(*Service).createSealed",
+	sealedCustodyModulePath + "/internal/batch.(*Service).writeSealedCreate",
+	sealedCustodyModulePath + "/internal/batch.(*Service).confirmSealedCreate",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedAcceptedAnswer",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusalAnswer",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRejectedAnswer",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusedLine",
+	sealedCustodyModulePath + "/internal/batch.(*heldProtector).sealSealedManifest",
+	sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).",
+	sealedCustodyModulePath + "/internal/batch.(*permittedOpener).",
+	"go:itab.*" + sealedCustodyModulePath + "/internal/batch.permittedOpener,",
+	sealedCustodyModulePath + "/internal/batch.(*sealedRefusalLines).",
+	sealedCustodyModulePath + "/internal/batch.decodeSealedItem",
+	sealedCustodyModulePath + "/internal/batch.sealedInputStands",
+	sealedCustodyModulePath + "/internal/batch.sealedInputBound",
+	sealedCustodyModulePath + "/internal/batch.sealedInputPassesAt",
+	sealedCustodyModulePath + "/internal/batch.sealedRequestInvalidError",
+	sealedCustodyModulePath + "/internal/batch.sealedRejectedIndex",
+	// The create's lookup of what is stored under its id, and its answers.
+	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
+	sealedCustodyModulePath + "/internal/batch.(*heldProtector).openSealedManifest",
+	sealedCustodyModulePath + "/internal/batch.sealedJobMatchesCreate",
+	sealedCustodyModulePath + "/internal/batch.sealedFormError",
+	sealedCustodyModulePath + "/internal/batch.sealedIDConflictError",
+	sealedCustodyModulePath + "/internal/batch.sealedKeyUnavailableError",
+	sealedCustodyModulePath + "/internal/batch.sealedKeyUnknownError",
+	sealedCustodyModulePath + "/internal/batch.sealedStorageAPIError",
+	sealedCustodyModulePath + "/internal/batch.sealedTooLargeError",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.OpenRequests",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseCreate",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseSealBlock",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseSealedRequest",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Create.Header",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.NewBatch",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTermsFromCreate",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SignReceipt",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SignRefusal",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SealDetail",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.RefusalAnswer",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.RejectedAnswer",
+	// The reading of a create, its header and batch id, and the receipt,
+	// refusal and detail the create writes, with what of sealedfmt only
+	// these reach.
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.CheckResultKey",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.HeaderHash",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseHeader",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.Encode",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.valid",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SealBlock.valid",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTerms.block",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTerms.valid",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ItemAAD",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Manifest.Encode",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ReceiptMessage",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.RefusalMessage",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Refusal.Encode",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseRefusal",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SealObject.Encode",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SignFunc.sign",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Detail.Encode",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.DetailInfo",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.DetailSignatureInput",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.EncodeDetailPlaintext",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseDetail",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.(*RequestError).",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.(*canonical).",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.(*openValue).",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.(*reader).fixedBase64",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.appendBase64",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.appendBoolean",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.appendEscaped",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.appendHex",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.appendInteger",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.appendUnquoted",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.batchIDInput",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.batchIDOf",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.checkNoDuplicates",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.createMembers",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.decodeText",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.eachValue",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.escapedLen",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.hex4",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.isPoolTermName",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.isWhiteSpace",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.jsonStringEnd",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.jsonValueEnd",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.nameText",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.newCanonical",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.objectMembers",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.orderedMembers",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.poolTermsOfCheckedCreate",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.sealSingle",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.skipWhiteSpace",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.splitCanonical",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.startsWith",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.suite.publicKey",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.validBatchID",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.validEnc",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.validHex",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.validRefusalReason",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.validRule",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.validSuite",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.wrap",
+	// What of custody only the create reaches: the epoch of a sealing key,
+	// the opening of a create's requests, and the signing of its answers.
+	sealedCustodyModulePath + "/internal/custody.(*Keyring).EpochOfKey",
+	sealedCustodyModulePath + "/internal/custody.(*Keyring).NewRecipient",
+	sealedCustodyModulePath + "/internal/custody.(*Keyring).Sign",
+	sealedCustodyModulePath + "/internal/custody.(*Recipient).Open",
+	// What the compiler makes for the create alone: the method value of
+	// crypto/hpke that custody's recipient keeps, the error interface of a
+	// request's error and the array its Unwrap returns, and the equality of
+	// sealedfmt's types that only the create uses.
+	"crypto/hpke.(*Recipient).Open-fm",
+	"go:itab.*" + sealedCustodyModulePath + "/internal/batch/sealedfmt.RequestError,error",
+	"type:.eq.[2]error",
+	"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTerms",
+	"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.RequestError",
+	"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.nameAt",
+}
+
+// sealedCreateOnlySymbolsOutsideGCP are what, besides sealedCreateOnlySymbols,
+// only the create links on the tag sets without custody: the permitted keys,
+// the ends the permission table hands out and their reading, and the errors
+// of a keyring. On GCP storage links them with the create off; elsewhere
+// storage has no held keys, and only the create reaches them.
+var sealedCreateOnlySymbolsOutsideGCP = []string{
+	sealedCustodyModulePath + "/internal/batch.(*permittedKeys).",
+	sealedCustodyModulePath + "/internal/batch.(*heldPermissions).until",
+	sealedCustodyModulePath + "/internal/batch.HeldUntil.lasts",
+	sealedCustodyModulePath + "/internal/batch.containsEpoch",
+	sealedCustodyModulePath + "/internal/batch.keyringError",
+}
+
+func sealedCreateOffSymbol(name string) bool {
+	return slices.ContainsFunc(sealedCreateOnlySymbols, func(symbol string) bool {
+		return strings.Contains(name, symbol)
+	})
+}
+
+// sealedCreateOffSymbolOn is sealedCreateOffSymbol for a build of tagSet.
+func sealedCreateOffSymbolOn(tagSet, name string) bool {
+	if sealedCreateOffSymbol(name) {
+		return true
+	}
+	return !strings.HasPrefix(tagSet, "cloud_gcp,") && slices.ContainsFunc(sealedCreateOnlySymbolsOutsideGCP, func(symbol string) bool {
+		return strings.Contains(name, symbol)
+	})
+}
+
+func requireSealedCreateSymbols(t *testing.T, symbols []nmSymbol, absent bool) {
+	t.Helper()
+	if !absent {
+		return
+	}
+	for _, symbol := range symbols {
+		if sealedCreateOffSymbol(symbol.name) {
+			t.Errorf("sealed create off links %s", symbol.name)
+		}
+	}
+}
+
+const (
+	sealedCreateSwitchFile   = "sealed_create_config.go"
+	sealedCreateSwitchOff    = `const sealedCreateMode = "off"`
+	sealedCreateSwitchAccept = `const sealedCreateMode = "accept"`
+)
+
+// sealedCreateAllNoInline is a build in which no call of any package is
+// inlined (-gcflags=all=-l), so that every function the create calls, in any
+// package, is in the symbol table under its own name.
+var sealedCreateAllNoInline = gatewayBuild{name: "all_noinline", extraArgs: []string{"-gcflags=all=-l"}}
+
+// gatewayBuild is one way of building the gateway: its name, and what it
+// adds to the go command's arguments.
+type gatewayBuild struct {
+	name      string
+	extraArgs []string
+}
+
+// requireSealedCreateRecognized makes what the create links and the lists
+// above omit a failure. Each of the builds of sealedCustodyGatewayBuilds,
+// and sealedCreateAllNoInline, is made of this tree, whose create switch is
+// "off", and of this tree with that switch at "accept" (the one literal
+// changed, through an overlay). off holds the symbols of the builds of this
+// tree the caller has already made; a build it does not hold, as when this
+// check runs alone, is made here. No symbol of a build with the create off
+// may be recognized as the create's, and every symbol that a build with it
+// at "accept" links and no build with it off does has to be. Every entry has
+// to match one of those where it applies, so that the lists name nothing no
+// build links: sealedCreateOnlySymbols on the GCP tag sets, where the create
+// has its keyring, and sealedCreateOnlySymbolsOutsideGCP on the others.
+func requireSealedCreateRecognized(t *testing.T, goBin, moduleRoot, tagSet string, off map[string][]nmSymbol) {
+	t.Helper()
+	if sealedCreateMode != "off" {
+		t.Fatalf("sealedCreateMode = %q, want \"off\": this tree's builds are the builds with the create off; revisit this check when moving the switch", sealedCreateMode)
+	}
+	accept := switchOverlay(t, sealedCreateSwitchFile, sealedCreateSwitchOff, sealedCreateSwitchAccept)
+	builds := []gatewayBuild{sealedCreateAllNoInline}
+	for _, b := range sealedCustodyGatewayBuilds {
+		builds = append(builds, gatewayBuild{name: b.name, extraArgs: b.extraArgs})
+	}
+	offNames, acceptNames := map[string]bool{}, map[string]bool{}
+	for _, b := range builds {
+		symbols, made := off[b.name]
+		if made {
+			t.Logf("the %s build of this tree: the one made before this check", b.name)
+		} else {
+			t.Logf("the %s build of this tree: made for this check", b.name)
+			symbols = builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, b.extraArgs)
+		}
+		for _, symbol := range symbols {
+			offNames[symbol.name] = true
+			if sealedCreateOffSymbolOn(tagSet, symbol.name) {
+				t.Errorf("with the create off the gateway (%s, tags=%s) links %s", b.name, tagSet, symbol.name)
+			}
+		}
+		args := append([]string{"-overlay", accept}, b.extraArgs...)
+		for _, symbol := range builtGatewaySymbols(t, goBin, moduleRoot, tagSet, "create_accept_"+b.name, args) {
+			acceptNames[symbol.name] = true
+		}
+	}
+	var added []string
+	for name := range acceptNames {
+		if !offNames[name] {
+			added = append(added, name)
+		}
+	}
+	slices.Sort(added)
+	if len(added) == 0 {
+		t.Fatalf("with the create at \"accept\" the gateway (tags=%s) links nothing that it does not link with the create off", tagSet)
+	}
+	for _, name := range added {
+		if !sealedCreateOffSymbolOn(tagSet, name) {
+			t.Errorf("with the create at \"accept\" the gateway (tags=%s) links %s, which no build with the create off links: add it to sealedCreateOnlySymbols, or, if storage links it on GCP, to sealedCreateOnlySymbolsOutsideGCP", tagSet, name)
+		}
+	}
+	entries, list := sealedCreateOnlySymbols, "sealedCreateOnlySymbols"
+	if !strings.HasPrefix(tagSet, "cloud_gcp,") {
+		entries, list = sealedCreateOnlySymbolsOutsideGCP, "sealedCreateOnlySymbolsOutsideGCP"
+	}
+	for _, entry := range entries {
+		if !slices.ContainsFunc(added, func(name string) bool { return strings.Contains(name, entry) }) {
+			t.Errorf("%s matches nothing that only the create links (tags=%s): take it off %s", entry, tagSet, list)
+		}
+	}
+}
+
+func TestSealedCreateOffSymbolGuard(t *testing.T) {
+	for _, name := range []string{
+		"main.serveSealedCreate",
+		"main.writeSealedAnswer",
+		"main.sealedFanOutModel",
+		"main.(*sealedCustodyHeldKeyring).OpenCreate",
+		"main.(*sealedCustodyHeldKeyring).OpenCreate.func1",
+		"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedKeyring",
+		sealedCustodyModulePath + "/internal/batch.HasSealBlock",
+		sealedCustodyModulePath + "/internal/batch.(*Service).CreateSealed",
+		sealedCustodyModulePath + "/internal/batch.(*Service).createSealed.func1",
+		sealedCustodyModulePath + "/internal/batch.(*Service).writeSealedCreate",
+		sealedCustodyModulePath + "/internal/batch.(*Service).confirmSealedCreate",
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusalAnswer.signer.func1",
+		sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).openCreate",
+		sealedCustodyModulePath + "/internal/batch.(*permittedOpener).Open",
+		"go:itab.*" + sealedCustodyModulePath + "/internal/batch.permittedOpener," + sealedCustodyModulePath + "/internal/batch/sealedfmt.Opener",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.OpenRequests",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.SignReceipt",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.SignRefusal",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.SealDetail",
+		sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
+		sealedCustodyModulePath + "/internal/batch.(*heldProtector).openSealedManifest",
+		sealedCustodyModulePath + "/internal/batch.sealedJobMatchesCreate",
+		sealedCustodyModulePath + "/internal/batch.sealedFormError",
+		sealedCustodyModulePath + "/internal/batch.sealedIDConflictError",
+		sealedCustodyModulePath + "/internal/batch.sealedKeyUnavailableError",
+		sealedCustodyModulePath + "/internal/batch.sealedKeyUnknownError",
+		sealedCustodyModulePath + "/internal/batch.sealedStorageAPIError",
+		sealedCustodyModulePath + "/internal/batch.sealedTooLargeError",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.CheckResultKey",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.EncodeDetailPlaintext",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.Manifest.Encode",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseCreate.func1",
+		sealedCustodyModulePath + "/internal/custody.(*Keyring).EpochOfKey",
+		sealedCustodyModulePath + "/internal/custody.(*Keyring).EpochOfKey.deferwrap1",
+		sealedCustodyModulePath + "/internal/custody.(*Keyring).Sign",
+		"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.nameAt",
+	} {
+		if !sealedCreateOffSymbol(name) {
+			t.Errorf("symbol not recognized: %s", name)
+		}
+	}
+	// What storage, reads and custody share with the create stays allowed.
+	for _, name := range []string{
+		"main.maybeServeBatchRoute",
+		"main.configureSealedStorage",
+		"main.(*sealedCustodyHeldKeyring).Has",
+		"main.(*sealedCustodyHeldKeyring).WrapDEK",
+		"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.HeldKeyring",
+		sealedCustodyModulePath + "/internal/batch.(*Service).requestEpochs",
+		sealedCustodyModulePath + "/internal/batch.(*heldProtector).openStoredManifest",
+		sealedCustodyModulePath + "/internal/batch.(*heldProtector).sealManifest",
+		"type:.eq." + sealedCustodyModulePath + "/internal/batch.permittedSealedKeys",
+		sealedCustodyModulePath + "/internal/batch/format3.Manifest.Encode",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseManifest",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.Manifest.valid",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.(*reader).base64",
+		sealedCustodyModulePath + "/internal/custody.(*Keyring).Has",
+		sealedCustodyModulePath + "/internal/custody.(*Keyring).WrapDEK",
+		"crypto/hpke.NewRecipient",
+	} {
+		if sealedCreateOffSymbol(name) {
+			t.Errorf("create off guard must allow %s", name)
+		}
+	}
+	// What only the create reaches where storage has no held keys is the
+	// create's on those tag sets alone.
+	for _, name := range []string{
+		sealedCustodyModulePath + "/internal/batch.(*permittedKeys).MayUse",
+		sealedCustodyModulePath + "/internal/batch.(*permittedKeys).WrapDEK",
+		sealedCustodyModulePath + "/internal/batch.(*heldPermissions).until",
+		sealedCustodyModulePath + "/internal/batch.(*heldPermissions).until.deferwrap1",
+		sealedCustodyModulePath + "/internal/batch.HeldUntil.lasts",
+		sealedCustodyModulePath + "/internal/batch.HeldUntil.lasts-fm",
+		sealedCustodyModulePath + "/internal/batch.containsEpoch",
+		sealedCustodyModulePath + "/internal/batch.keyringError",
+	} {
+		for _, tagSet := range allowedCITagSets {
+			if gcp := strings.HasPrefix(tagSet, "cloud_gcp,"); sealedCreateOffSymbolOn(tagSet, name) == gcp {
+				t.Errorf("on %s the create off guard recognizes %s: %v, want %v", tagSet, name, gcp, !gcp)
+			}
+		}
+	}
+	for _, tagSet := range allowedCITagSets {
+		for _, name := range []string{
+			sealedCustodyModulePath + "/internal/batch.(*heldPermissions).acknowledged",
+			sealedCustodyModulePath + "/internal/batch.(*heldPermissions).sending",
+			"type:.eq." + sealedCustodyModulePath + "/internal/batch.permittedKeys",
+		} {
+			if sealedCreateOffSymbolOn(tagSet, name) {
+				t.Errorf("on %s the create off guard must allow %s", tagSet, name)
+			}
+		}
+		if !sealedCreateOffSymbolOn(tagSet, sealedCustodyModulePath+"/internal/batch.(*Service).CreateSealed") {
+			t.Errorf("on %s the create off guard does not recognize the create", tagSet)
+		}
+	}
+}
+
+// Every name the guard looks for is declared, so that a rename cannot leave
+// it looking for a symbol no build would have.
+func TestSealedCreateOffSymbolsAreDeclared(t *testing.T) {
+	root := resolveEnclaveModuleRoot(t)
+	declared := map[string]bool{}
+	for prefix, dir := range map[string]string{
+		"main.": "cmd/enclave",
+		sealedCustodyModulePath + "/internal/batch.":           "internal/batch",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.": "internal/batch/sealedfmt",
+		sealedCustodyModulePath + "/internal/custody.":         "internal/custody",
+	} {
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+				continue
+			}
+			parsed, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, dir, entry.Name()), nil, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decl := range parsed.Decls {
+				switch decl := decl.(type) {
+				case *ast.FuncDecl:
+					name := decl.Name.Name
+					if decl.Recv != nil && len(decl.Recv.List) == 1 {
+						switch receiver := decl.Recv.List[0].Type.(type) {
+						case *ast.StarExpr:
+							if id, ok := receiver.X.(*ast.Ident); ok {
+								name = "(*" + id.Name + ")." + name
+							}
+						case *ast.Ident:
+							name = receiver.Name + "." + name
+						}
+					}
+					declared[prefix+name] = true
+				case *ast.GenDecl:
+					for _, spec := range decl.Specs {
+						if spec, ok := spec.(*ast.TypeSpec); ok {
+							declared[prefix+spec.Name.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, symbol := range slices.Concat(sealedCreateOnlySymbols, sealedCreateOnlySymbolsOutsideGCP) {
+		var names []string
+		switch {
+		case strings.HasPrefix(symbol, "go:itab.*"):
+			for _, name := range strings.Split(strings.TrimPrefix(symbol, "go:itab.*"), ",") {
+				if name != "" {
+					names = append(names, name)
+				}
+			}
+		case strings.HasPrefix(symbol, "type:.eq."):
+			names = append(names, strings.TrimPrefix(symbol, "type:.eq."))
+		case strings.HasSuffix(symbol, "."):
+			methods := 0
+			for name := range declared {
+				if strings.HasPrefix(name, symbol) {
+					methods++
+				}
+			}
+			if methods == 0 {
+				t.Errorf("no method declared for %s", symbol)
+			}
+		default:
+			names = append(names, symbol)
+		}
+		for _, name := range names {
+			// What the language, the standard library or the compiler
+			// declares (the error interface, an array of errors, a method
+			// value of crypto/hpke) is not in this module's source; the
+			// builds of requireSealedCreateRecognized keep those entries
+			// current.
+			if !strings.HasPrefix(name, "main.") && !strings.HasPrefix(name, sealedCustodyModulePath+"/") {
+				continue
+			}
+			if !declared[name] {
+				t.Errorf("%s is not declared", name)
+			}
+		}
+	}
+}
+
+func TestSealedCreateSourceSeam(t *testing.T) {
+	parsed, err := parser.ParseFile(token.NewFileSet(), "sealed_create_config.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Decls) != 1 {
+		t.Fatalf("sealed_create_config.go has %d declarations, want 1", len(parsed.Decls))
+	}
+	decl, ok := parsed.Decls[0].(*ast.GenDecl)
+	if !ok || decl.Tok != token.CONST || len(decl.Specs) != 1 {
+		t.Fatal("sealed_create_config.go must contain exactly one const declaration")
+	}
+	spec, ok := decl.Specs[0].(*ast.ValueSpec)
+	if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "sealedCreateMode" || spec.Type != nil || len(spec.Values) != 1 {
+		t.Fatal("sealed_create_config.go must declare untyped const sealedCreateMode with one value")
+	}
+	lit, ok := spec.Values[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING || lit.Value != `"off"` {
+		t.Fatalf("sealedCreateMode value = %v, want literal \"off\"", spec.Values[0])
+	}
+	// The switch also decides whether the fan-out rule and the sealed keys
+	// are handed to the service at all: with the create off, neither is
+	// linked.
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "sealedCreateMode", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
+		{name: "sealedCreateMode", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
+		{name: "sealedCreateMode", file: "cmd/enclave/main.go", function: "main"},
+		{name: "sealedCreateMode", file: "cmd/enclave/sealed_create_config.go", function: "package level"},
+		{name: "sealedCreateMode", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "configureSealedStorage"},
+	}, "sealedCreateMode")
+}
+
+// The code that opens sealed requests is reached from the sealed create alone
+// (step 3 design, "Tests for step 3"), and so are its writer, its
+// confirmation and the writing of its answers.
+func TestSealedCreateOpeningChainPinned(t *testing.T) {
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "CreateSealed", file: "internal/batch/storage_create_sealed.go", function: "CreateSealed"},
+		{name: "CreateSealedAnswer", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
+		{name: "CreateSealedAnswer", file: "internal/batch/storage_create_sealed.go", function: "CreateSealed"},
+		{name: "CreateSealedAnswer", file: "internal/batch/storage_create_sealed.go", function: "CreateSealedAnswer"},
+		{name: "confirmSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "confirmSealedCreate"},
+		{name: "confirmSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "writeSealedCreate"},
+		{name: "createSealed", file: "internal/batch/storage_create_sealed.go", function: "CreateSealedAnswer"},
+		{name: "createSealed", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "createSealedPermitted", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "createSealedPermitted", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
+		{name: "sendSealedAnswer", file: "cmd/enclave/batch.go", function: "sendSealedAnswer"},
+		{name: "sendSealedAnswer", file: "cmd/enclave/batch.go", function: "writeSealedAnswer"},
+		{name: "writeSealedAnswer", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
+		{name: "writeSealedAnswer", file: "cmd/enclave/batch.go", function: "writeSealedAnswer"},
+		{name: "writeSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
+		{name: "writeSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "writeSealedCreate"},
+		{name: "OpenCreate", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "OpenCreate"},
+		{name: "OpenCreate", file: "internal/batch/held_sealed.go", function: "openCreate"},
+		{name: "OpenCreate", file: "internal/batch/held_sealed.go", function: "package level"},
+		{name: "OpenRequests", file: "internal/batch/sealedfmt/suites.go", function: "OpenRequests"},
+		{name: "OpenRequests", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
+		{name: "openCreate", file: "internal/batch/held_sealed.go", function: "openCreate"},
+		{name: "openCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
+		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
+		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
+	}, "serveSealedCreate", "CreateSealed", "CreateSealedAnswer", "OpenRequests", "openCreate", "OpenCreate",
+		"createSealed", "createSealedPermitted", "writeSealedCreate", "confirmSealedCreate", "writeSealedAnswer",
+		"sendSealedAnswer")
+}
+
+// A sealed create refuses a model that fans out only if the service was
+// handed the rule: a service without one refuses none. main hands it once,
+// by name, and nothing else names the option or the rule.
+func TestSealedCreateFanOutRuleHandedOver(t *testing.T) {
+	requireAuctionGrantReferences(t, []auctionGrantReference{
+		{name: "SealedFanOutModel", file: "cmd/enclave/main.go", function: "main"},
+		{name: "SealedFanOutModel", file: "internal/batch/service.go", function: "New"},
+		{name: "SealedFanOutModel", file: "internal/batch/service.go", function: "package level"},
+		{name: "sealedFanOutModel", file: "cmd/enclave/batch.go", function: "sealedFanOutModel"},
+		{name: "sealedFanOutModel", file: "cmd/enclave/main.go", function: "main"},
+	}, "SealedFanOutModel", "sealedFanOutModel")
 }
 
 func TestSealedStorageOffSymbolGuard(t *testing.T) {

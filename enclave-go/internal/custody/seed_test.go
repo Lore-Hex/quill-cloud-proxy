@@ -386,9 +386,10 @@ func TestSecretHoldersCannotBePrinted(t *testing.T) {
 
 	// An open recipient context, for a message sealed to the epoch's
 	// X-Wing key.
-	sealingKey := instance.keyring.Public()[0].Keys[1]
+	sealingEpoch := instance.keyring.Public()[0]
+	sealingKey := sealingEpoch.Keys[1]
 	enc, _ := sealTo(t, hpke.MLKEM768X25519(), sealingKey.PublicKey, []byte("info"), []byte("aad"), []byte("message"))
-	recipient, _, err := instance.keyring.NewRecipient(sealingKey.KeyID, enc, []byte("info"))
+	recipient, err := instance.keyring.NewRecipient(sealingEpoch.Record.EpochID, sealingKey.KeyID, lastingPermit, enc, []byte("info"))
 	if err != nil {
 		t.Fatal(err)
 	}

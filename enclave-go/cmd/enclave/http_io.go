@@ -78,7 +78,10 @@ func (c *responseStatsConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if responseWriteTimeout > 0 {
-		_ = c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout))
+		if err := c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout)); err != nil {
+			c.DisableResponseReuse()
+			return 0, err
+		}
 		defer func() {
 			_ = c.Conn.SetWriteDeadline(time.Time{})
 		}()

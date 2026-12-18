@@ -1010,3 +1010,67 @@ func TestAMarkerThatIsAskedAboutStaysRemembered(t *testing.T) {
 		t.Errorf("B, not asked about since it was seen: %+v, %v, %d looks", look, err, f.reads(b))
 	}
 }
+
+// setRunning sets the running clock to a reading, such as the one it gives
+// when it cannot be read.
+func (f *looksFixture) setRunning(reading time.Duration) {
+	f.clocks.mu.Lock()
+	defer f.clocks.mu.Unlock()
+	f.clocks.running = reading
+}
+
+func TestAKeptLookWithNoKnownAgeIsLookedForAgain(t *testing.T) {
+	ctx := context.Background()
+
+	// A look that began while the running clock could not be read found no
+	// marker. Once the clock reads again, that look's age is not known: a
+	// read looks again, however soon it comes, and sees a marker written
+	// since.
+	f := newLooksFixture()
+	working := f.clocks.clocks().Running()
+	f.setRunning(runningClockFailed)
+	if counts, err := f.looks.look(ctx, heldTestID); err != nil || counts.look.state != markerAbsent || counts.began != runningClockFailed {
+		t.Fatalf("a look on the failed clock: %+v, %v", counts, err)
+	}
+	// While the clock still cannot be read, a read does not start on that
+	// look either. It looks again, and its new look begins on the failed
+	// clock too: a look that found no marker and has no age a read can
+	// trust is no look, whoever made it, so the read does not start.
+	if look, err := f.looks.forRead(ctx, heldTestID); !errors.Is(err, errHeldLookTooOld) || f.reads(heldTestID) != 2 {
+		t.Fatalf("a read while the clock still fails: %+v, %v, %d looks, want a new look and %v", look, err, f.reads(heldTestID), errHeldLookTooOld)
+	}
+	f.setRunning(working)
+	f.mark(t, heldTestID, format3.PhaseMarked)
+	if look, err := f.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked || f.reads(heldTestID) != 3 {
+		t.Fatalf("a read just after the clock reads again: %+v, %v, %d looks, want a new look that sees the marker", look, err, f.reads(heldTestID))
+	}
+	// The marker that look saw stays remembered, also while the clock
+	// fails again: the store is not asked.
+	f.setRunning(runningClockFailed)
+	if look, err := f.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked || f.reads(heldTestID) != 3 {
+		t.Errorf("a read on the failed clock after the marker was seen: %+v, %v, %d looks", look, err, f.reads(heldTestID))
+	}
+
+	// A kept look that the clock puts after the moment of the read has no
+	// age a read can trust either.
+	g := newLooksFixture()
+	if _, err := g.looks.forRead(ctx, heldTestID); err != nil {
+		t.Fatal(err)
+	}
+	g.clocks.advanceRunning(-time.Minute)
+	g.mark(t, heldTestID, format3.PhaseMarked)
+	if look, err := g.looks.forRead(ctx, heldTestID); err != nil || look.state != markerMarked || g.reads(heldTestID) != 2 {
+		t.Errorf("a read a minute before the kept look began: %+v, %v, %d looks, want a new look that sees the marker", look, err, g.reads(heldTestID))
+	}
+
+	// A look on a clock that works is kept as before: a read a minute
+	// later starts on it and the store is not asked.
+	h := newLooksFixture()
+	if _, err := h.looks.forRead(ctx, heldTestID); err != nil {
+		t.Fatal(err)
+	}
+	h.clocks.advanceRunning(time.Minute)
+	if look, err := h.looks.forRead(ctx, heldTestID); err != nil || look.state != markerAbsent || h.reads(heldTestID) != 1 {
+		t.Errorf("a read a minute after a look on a clock that works: %+v, %v, %d looks", look, err, h.reads(heldTestID))
+	}
+}

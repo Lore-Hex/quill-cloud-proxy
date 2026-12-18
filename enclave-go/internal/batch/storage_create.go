@@ -57,9 +57,10 @@ type createObjects struct {
 	op                      *storageOperation
 }
 
-// writeHeldCreate is the single path to a new format 3 job. The first two
-// writes can be undone until the active record is attempted. From that
-// moment, only a definite refusal permits cleanup.
+// writeHeldCreate is the single path to a new format 3 job of schema 1; a
+// sealed job is written by the sealed create. The first two writes can be
+// undone until the active record is attempted. From that moment, only a
+// definite refusal permits cleanup.
 func (s *Service) writeHeldCreate(ctx context.Context, m format3.Manifest, payload []byte, record any) (createObjects, *APIError) {
 	defer clear(payload)
 	epoch, ok := s.createEpoch(m.DeadlineBound, nil)

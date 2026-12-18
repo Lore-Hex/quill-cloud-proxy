@@ -74,37 +74,111 @@ func (k *sealedCustodyHeldKeyring) forEpoch(epoch format3.EpochID) (*custody.Key
 }
 
 func sealedCustodyHeldError(err error) error {
-	if errors.Is(err, custody.ErrEpochNotHeld) {
+	if errors.Is(err, custody.ErrEpochNotHeld) || errors.Is(err, custody.ErrPermitEnded) {
 		return batch.ErrHeldEpochNotHeld
 	}
 	return err
 }
 
-func (k *sealedCustodyHeldKeyring) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error) {
+// sealedCustodyPermit hands the ends of the batch permission of an act to
+// custody as values, one per clock, with the running clock to read. The
+// custody end is a time of the keyring's own clock: the service reads its
+// custody clock from the keyring (configureSealedStorage), and every
+// keyring of the manager shares the one clock of the instance's custody
+// state. Custody judges the ends with its own lock held, after any
+// randomness, right before it uses the key, on one reading of its clock and
+// then the running clock, which reads the system and waits for nothing.
+func sealedCustodyPermit(until batch.HeldUntil) custody.Permit {
+	// The keyring supplies its own custody time. Still require the
+	// complete pair of clocks promised by the batch permission.
+	if until.Clocks.Custody == nil || until.Clocks.Running == nil {
+		return custody.Permit{}
+	}
+	return custody.Permit{
+		CustodyEnd: until.Custody,
+		Running:    until.Clocks.Running,
+		RunningEnd: until.Running,
+	}
+}
+
+func (k *sealedCustodyHeldKeyring) WrapDEK(epoch format3.EpochID, until batch.HeldUntil, dek, aad []byte) ([]byte, error) {
 	ring, err := k.forEpoch(epoch)
 	if err != nil {
 		return nil, err
 	}
-	wrapped, err := ring.WrapDEK(custody.EpochID(epoch), dek, aad)
+	wrapped, err := ring.WrapDEK(custody.EpochID(epoch), sealedCustodyPermit(until), dek, aad)
 	return wrapped, sealedCustodyHeldError(err)
 }
 
-func (k *sealedCustodyHeldKeyring) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error) {
+func (k *sealedCustodyHeldKeyring) UnwrapDEK(epoch format3.EpochID, until batch.HeldUntil, wrapped, aad []byte) ([]byte, error) {
 	ring, err := k.forEpoch(epoch)
 	if err != nil {
 		return nil, err
 	}
-	dek, err := ring.UnwrapDEK(custody.EpochID(epoch), wrapped, aad)
+	dek, err := ring.UnwrapDEK(custody.EpochID(epoch), sealedCustodyPermit(until), wrapped, aad)
 	return dek, sealedCustodyHeldError(err)
 }
 
-func (k *sealedCustodyHeldKeyring) MAC(epoch format3.EpochID, message []byte) ([]byte, error) {
+func (k *sealedCustodyHeldKeyring) MAC(epoch format3.EpochID, until batch.HeldUntil, message []byte) ([]byte, error) {
 	ring, err := k.forEpoch(epoch)
 	if err != nil {
 		return nil, err
 	}
-	mac, err := ring.MAC(custody.EpochID(epoch), message)
+	mac, err := ring.MAC(custody.EpochID(epoch), sealedCustodyPermit(until), message)
 	return mac, sealedCustodyHeldError(err)
+}
+
+func (k *sealedCustodyHeldKeyring) EpochOfKey(suite, keyID string) (batch.HeldEpoch, bool) {
+	ring := k.keyring()
+	if ring == nil {
+		return batch.HeldEpoch{}, false
+	}
+	record, ok := ring.EpochOfKey(suite, keyID)
+	if !ok {
+		return batch.HeldEpoch{}, false
+	}
+	return batch.HeldEpoch{
+		ID:           format3.EpochID(record.EpochID),
+		CreatedAt:    record.CreatedAt,
+		SealNotAfter: record.SealNotAfter,
+		OpenNotAfter: record.OpenNotAfter,
+	}, true
+}
+
+func (k *sealedCustodyHeldKeyring) OpenCreate(epoch format3.EpochID, until batch.HeldUntil, keyID string, enc, header []byte) (func(until batch.HeldUntil, aad, ciphertext []byte) ([]byte, error), error) {
+	ring, err := k.forEpoch(epoch)
+	if err != nil {
+		return nil, err
+	}
+	recipient, err := ring.NewRecipient(custody.EpochID(epoch), keyID, sealedCustodyPermit(until), enc, header)
+	if err != nil {
+		switch {
+		case errors.Is(err, custody.ErrEpochNotHeld), errors.Is(err, custody.ErrPermitEnded):
+			return nil, batch.ErrHeldEpochNotHeld
+		case errors.Is(err, custody.ErrUnknownKeyID):
+			return nil, batch.ErrSealedKeyUnknown
+		case errors.Is(err, custody.ErrSealWindowClosed):
+			return nil, batch.ErrSealedWindowClosed
+		default:
+			return nil, batch.ErrSealedEncapsulation
+		}
+	}
+	return func(until batch.HeldUntil, aad, ciphertext []byte) ([]byte, error) {
+		plaintext, err := recipient.Open(sealedCustodyPermit(until), aad, ciphertext)
+		return plaintext, sealedCustodyHeldError(err)
+	}, nil
+}
+
+// Sign has no look of its own before the act: custody asks whether it holds
+// the epoch, and judges the permission's end, before it does anything else
+// with a signature.
+func (k *sealedCustodyHeldKeyring) Sign(epoch format3.EpochID, until batch.HeldUntil, message []byte) ([]byte, error) {
+	ring := k.keyring()
+	if ring == nil {
+		return nil, batch.ErrHeldEpochNotHeld
+	}
+	sig, err := ring.Sign(custody.EpochID(epoch), sealedCustodyPermit(until), message)
+	return sig, sealedCustodyHeldError(err)
 }
 
 func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *manager.Manager) error {
@@ -115,6 +189,12 @@ func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *ma
 		return service.ConfigureHeldStorage(config)
 	}
 	config.Keys = sealedStorageKeys("dark", mgr)
+	// The sealed key interface is the sealed create's alone: storage and
+	// reads use Keys. With the create off it is not handed over, and the
+	// methods only the create calls are not linked into the gateway.
+	if sealedCreateMode != "off" {
+		config.Sealed = &sealedCustodyHeldKeyring{manager: mgr}
+	}
 	config.Clocks = batch.HeldClocks{
 		Running: batch.RunningClock,
 		Custody: func() time.Time {
