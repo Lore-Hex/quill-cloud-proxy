@@ -218,9 +218,9 @@ func writeSealedAnswer(conn io.Writer, answer batchapi.SealedAnswer) {
 // first, after the connection's keep-alive was read; held, the question
 // for the answer's permission, is asked after that, and the bytes it picks
 // are handed to conn at once. So nothing the gateway waits for comes
-// between the answer's last decision and its sending. Below the call, the
-// connection's own write path waits only for other writes to the same
-// connection, under the write deadline the connection sets for each write.
+// between the answer's last decision and its sending. The connection
+// waits for any earlier write to finish before it sets this write's I/O
+// deadline. The deadline does not cover that wait.
 func sendSealedAnswer(conn io.Writer, answer batchapi.SealedAnswer, held func() bool) {
 	keepAlive := responseKeepAlive(conn)
 	wire := sealedAnswerBytes(keepAlive, answer.Status, answer.Body, answer.Err)

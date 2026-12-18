@@ -57,7 +57,7 @@ func TestConfAISendPermissionDuringCacheWait(t *testing.T) {
 			roots.AddCert(server.Certificate())
 			tr := &confAITransport{
 				cache: cache,
-				roots: &tls.Config{RootCAs: roots, ServerName: "example.com"},
+				roots: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "example.com"},
 				dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 				},

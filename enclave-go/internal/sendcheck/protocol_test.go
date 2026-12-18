@@ -16,7 +16,7 @@ func TestProtocolBeforeFinalCheck(t *testing.T) {
 				sends.Add(1)
 				w.WriteHeader(http.StatusNoContent)
 			}))
-			server.TLS = &tls.Config{NextProtos: []string{proto}}
+			server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{proto}}
 			server.StartTLS()
 			defer server.Close()
 
