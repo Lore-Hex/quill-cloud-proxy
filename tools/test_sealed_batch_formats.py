@@ -1772,8 +1772,8 @@ class SealingKeyTests(unittest.TestCase):
 
     def test_the_test_certificates_carry_key_identifiers(self) -> None:
         # sigstore-python's certificate path check needs each leaf's authority key identifier;
-        # the CAs and leaves also carry subject key identifiers, as Fulcio's do. Vectors
-        # regenerated without them fail here.
+        # the CAs and leaves also carry subject key identifiers. Vectors regenerated without
+        # them fail here.
         from cryptography import x509
 
         def certificate(raw: str) -> x509.Certificate:
