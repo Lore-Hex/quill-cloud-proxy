@@ -453,6 +453,7 @@ DRAIN_STEP = "Drain us-central1 from canonical API DNS"
 RESTORE_STEP = "Restore us-central1 canonical drain state"
 STABLE_STEP = "Wait for us-central1 MIG to be stable"
 CANARY_STEP = "Reconcile DNS before us-central1 canary"
+WAVE_STEP = "Roll Europe and US East GCP MIGs in parallel"
 SCENARIOS = {
     "secondary-promoted": lambda h: roll_secondary(h),
     "secondary-first-deployment": lambda h: roll_secondary(h, previous=""),
@@ -720,9 +721,49 @@ done < "${mig_dir}/rollout.txt"
             CANARY_STEP: (4, 3),
             RESTORE_STEP: (6, 5),
         }
+        # The step that rolls the regions before the last one now carries the
+        # read-only check before the last wave (tools/last-wave-continuity.sh).
+        # It is handed the entry check's baseline, takes it out of the
+        # environment and notes where it stands before the wave starts; the
+        # wave is the fixture's; the check runs after it, and a refusal is a
+        # warning. Pin the whole addition, then take it out before comparing
+        # with the original job. The last region's step is the fixture's.
+        wave_head = (
+            "# The check before the last wave (tools/last-wave-continuity.sh)\n"
+            "# runs at the end of this step: these regions are promoted, nothing\n"
+            "# of the last region is touched yet, and the credentials for that\n"
+            "# region's step are renewed only after it. It takes its time from\n"
+            "# what this step is counted at and did not use, so the job's worst\n"
+            "# case stays what it was. The baseline is the check's alone: the\n"
+            "# wave never has it in its environment.\n"
+            'baseline="${BASELINE}"\n'
+            "unset BASELINE\n"
+            'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""\n'
+        )
+        wave_tail = (
+            "# Every epoch the last region holds is proven by two instances\n"
+            "# outside it, before anything there is replaced. In the first\n"
+            "# release that carries the check, it reports and does not block.\n"
+            "# The change after this one makes a refusal end the step here.\n"
+            'BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" '
+            'bash tools/last-wave-continuity.sh check || echo "::warning::'
+            'The check before the last wave did not pass. It does not block yet."\n'
+        )
+        wave_seen = 0
         self.assertEqual([step.get("name") or step.get("uses") for step in after["steps"]],
                          [step.get("name") or step.get("uses") for step in before["steps"]])
         for step in after["steps"]:
+            if step.get("name") == WAVE_STEP:
+                wave_seen += 1
+                run = step["run"]
+                self.assertTrue(run.startswith(wave_head + "bash tools/roll-secondary-wave.sh \\\n"))
+                self.assertTrue(run.endswith('"${US_EAST4_PREV_DRAIN_ORIGIN}"\n' + wave_tail))
+                step["run"] = run[len(wave_head):len(run) - len(wave_tail)]
+                self.assertNotIn("last-wave", step["run"])
+                self.assertNotIn("BASELINE", step["run"])
+                self.assertEqual(
+                    step["env"].pop("BASELINE"), "${{ needs.continuity-before.outputs.baseline }}"
+                )
             limit = limits.pop(step.get("name"), None)
             if limit is not None:
                 self.assertEqual(step["timeout-minutes"], limit[0], step["name"])
@@ -737,6 +778,7 @@ done < "${mig_dir}/rollout.txt"
                 step["run"] = step["run"].replace(swap[0], swap[1])
         self.assertEqual(replaced, {})
         self.assertEqual(limits, {})
+        self.assertEqual(wave_seen, 1)
         # Rollout now also requires the mandatory pre-rollout continuity check
         # (`continuity-before`) to succeed before draining or replacing VMs.
         # Pin both the original fixture values and this deliberate stronger

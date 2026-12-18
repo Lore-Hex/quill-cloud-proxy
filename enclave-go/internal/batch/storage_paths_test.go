@@ -159,7 +159,7 @@ func TestStoragePathsAndChecks(t *testing.T) {
 				{"new schema", "batch_format_newer", func(f *storageFixture) {
 					o, _ := f.store.Get(t.Context(), f.name)
 					e, _ := format3.ParseEnvelope(o.Data)
-					e.Schema++
+					e.Schema = unknownSchema
 					b, _ := e.Encode()
 					f.put(t, f.name, b)
 				}},
@@ -701,7 +701,7 @@ func TestStorageNewerSchemaSurvivesWorkersAndSearches(t *testing.T) {
 		f := newStorageFixture(t, pool)
 		stored, _ := f.store.Get(t.Context(), f.name)
 		e, _ := format3.ParseEnvelope(stored.Data)
-		e.Schema++
+		e.Schema = unknownSchema
 		b, _ := e.Encode()
 		f.put(t, f.name, b)
 		before, _ := f.store.Get(t.Context(), f.name)

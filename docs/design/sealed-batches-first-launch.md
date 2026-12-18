@@ -186,6 +186,63 @@ before writers, as R says. The same holds for deleting: the image that
 starts a deletion ships after the image that completes one runs
 everywhere.
 
+## The storage reader
+
+The fourth line of the order of work is an image that knows schema 2 in
+storage. What S and D leave open for it is settled here.
+
+- **Two schemas are known**: 1, as step 2 wrote it, and 2. One function
+  says so, and every place that asks uses it: the read, the open, a
+  rewrite, the search for jobs and the marker's step. Any other number is
+  passed over as before.
+- **A record's schema and its manifest's `v` are the same number.** An
+  envelope of schema 2 beside a manifest with `v` 1, or the reverse, fails
+  check 2. A manifest kept in memory is kept with its `v`.
+- **The verified context holds the schema**, and for schema 2 the
+  manifest's `sealed`, `end_bound` and `seal`. A rewrite of the record
+  writes the context's schema. No code writes a schema of its own choice.
+- **The record of schema 2** is today's record with `sealed` and
+  `end_bound`, and on a finished record `ended_at`. In the record,
+  `sealed` left out reads as false. Check 4 adds one comparison: the
+  record's `sealed` and `end_bound` equal the manifest's (for schema 1,
+  false and none). It is made for a managed record and for a Pool record
+  alike. It does not judge the value of `end_bound` (S, "Schema 2"). It
+  is made on the record as it is written: `sealed` is `true` or `false`
+  when it is there, a record of schema 2 has `end_bound` whatever its
+  value, zero included, and a record of schema 1 does not have it. A
+  `null` is neither a value nor a member left out.
+- **Without the epoch every schema 2 job is alike.** Nothing is opened, so
+  whether a job is sealed is not known: a read answers
+  `503 sealing_key_unavailable`, as for schema 1.
+- **With the epoch**, after the checks and, on a read, after the owner
+  check, a schema 2 job that is unsealed or a Pool job is passed over:
+  `503 batch_format_newer`, no work, no rewrite, no finishing. An image
+  that does not have every operation of a sealed managed job (lines 6 and
+  7 of the order of work) passes that job over in the same way, and "How
+  far back" keeps such an image from running once a sealed job can exist.
+- **A finished record of another schema is not replaced.** The finished
+  name is the one name a job writes without having read what is there.
+  When that name holds a record of a schema other than the job's own, the
+  write ends as a pass-over: the record is not replaced, not repaired and
+  not opened, and the job's active record stays. No image puts two
+  schemas under one batch id. The rule is for a store that a fault left
+  so.
+- **An active job of schema 2 whose epoch is lost is given up as step 2
+  says**, whatever its record says of `sealed`: giving up opens nothing
+  and cannot tell.
+- **A finished record of schema 2 is never given up.** Step 2 writes a
+  closed marker when the owner reads a finished job whose epoch is lost,
+  because nothing of that job can be opened again. What a finished sealed
+  job left is read without the epoch (S, "Reading"), so a marker would
+  take a whole job from its owner. A read that reaches such a record
+  without the epoch answers `503 sealing_key_unavailable`; the read path
+  of line 7 serves a finished sealed job before any record is opened.
+- **Giving up removes nothing here.** The input and the state objects of
+  a job that was given up are removed by the deletion task (S, "The
+  seven days"), which is line 8.
+- **The side field of shadow is as it was.** It knows schema 1, and the
+  first launch never turns shadow on.
+
 ## The release interlock
 
 This replaces stage 1c's third piece and the "future boot rules" of D,
@@ -292,6 +349,32 @@ does. This is today's reporting gate made blocking for the one wave that
 needs it, without its drain: during a release the rule above already
 keeps every instance from making an epoch.
 
+An instance outside the region counts as a holder only while nothing is
+replacing it: it runs its group's template, no action is pending on it,
+and neither the inventory nor its own answer says it is draining. The
+regions outside need not be settled beyond that, but the inventory has
+to be read whole: a gateway machine that belongs to no group, or a group
+with two versions, makes the check ask again. An instance of the last
+region that carries a drain value already is asked all the same.
+
+The check is the last thing done by the step that rolls the regions
+before the last one: they are promoted, and nothing of the last region
+is touched yet. It is not in the last region's own step. That step
+changes the backup domain's DNS with credentials for the other cloud
+that live for an hour and are renewed just before it, and a check at its
+head would bring the step's last change that much nearer to their end.
+The rollout job has no minutes for a step of its own either. So the
+check takes its time from what the step before is counted at and did
+not use: its forward deadline and the minutes after it. It takes none
+of the job's hold budget, and reads no hold records. It ends there, and
+after ten minutes at most. A wave that used all of it leaves the check
+none, and the check has then not passed. Of this time it waits at most
+five minutes for holders, and each time it asks every instance again.
+
+In the first release that carries it the check reports and does not
+block, so that its first judgement of a rollout in flight costs no
+release. The change after that one makes it block.
+
 **Why one check is enough.** Take any epoch of E0, for as long as it has
 not expired. Two instances of the last region hold it at entry (4). The
 waves before the last replace nothing in that region, and neither does a
@@ -300,8 +383,9 @@ outside it have proven the epoch, and its recovery replaces nothing
 outside it. A check before every wave would let entry ask for less (two
 holders anywhere, as today). It is not built, for a reason of the
 workflow: the rollout job runs within minutes of the six hours a hosted
-job may take, and only the last wave has time to spare. The reporting
-gate goes on observing every wave, as today.
+job may take, and a check before every wave would need minutes that it
+does not have. The reporting gate goes on observing every wave, as
+today.
 
 **Recoveries and rollbacks need no check of their own.** A recovery or
 rollback inside a release removes instances only of the wave in flight.

@@ -507,6 +507,10 @@ def _verified_boot_id(raw):
     return boot_id
 
 
+class EpochConflict(RuntimeError):
+    """Two verified documents of one round describe one epoch differently."""
+
+
 class ProofReader:
     """One in-flight request per VM, including reads that outlive a round."""
     def __init__(self):
@@ -529,9 +533,20 @@ class ProofReader:
         verified = [d for d in documents.values() if d is not None]
         known_expiries = {}
         if custody:
+            # Two verified documents that give one epoch two possession keys
+            # or two ends of its open window are a finding about the fleet,
+            # not a read that failed. The verifier refuses every answer of
+            # such a round, one by one, and a round without answers looks
+            # like one that may be tried again. So it is said here, once and
+            # outside the handler of a single answer, by the verifier's own
+            # comparison.
+            described = {}
             for doc_result in verified:
                 doc = doc_result.document
                 for entry in (*doc.epochs, *doc.pending, *doc.open_only):
+                    value = (entry.possession_key.public_key, entry.open_not_after)
+                    if described.setdefault(entry.epoch_id, value) != value:
+                        raise EpochConflict("verified documents disagree about an epoch")
                     known_expiries[entry.epoch_id] = entry.open_not_after
 
         def read(key, member):
