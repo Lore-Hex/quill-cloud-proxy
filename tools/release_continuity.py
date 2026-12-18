@@ -745,7 +745,7 @@ def _list_still_fresh(
     )
 
 
-def _outside_reason(fleet, listed: tuple[str, ...], phase_end: float) -> str | None:
+def _outside_reason(members, listed: tuple[str, ...], phase_end: float) -> str | None:
     """Why a machine outside the inventory refuses the entry, or None.
 
     One listing of the machines of the project that are told a workload
@@ -773,11 +773,11 @@ def _outside_reason(fleet, listed: tuple[str, ...], phase_end: float) -> str | N
         machines = gate.workload_machines(end)
     except Exception:
         return "invalid_fleet"
-    if not set(fleet.members) <= set(machines):
+    if not set(members) <= set(machines):
         return "invalid_fleet"
     tags = []
     for reference in sorted(
-        {reference for key, reference in machines.items() if key not in fleet.members}
+        {reference for key, reference in machines.items() if key not in members}
     ):
         digest = gate.pinned_digest(reference)
         if digest is None:
@@ -795,6 +795,8 @@ def _outside_reason(fleet, listed: tuple[str, ...], phase_end: float) -> str | N
             digest = None
         if digest is None or digest in listed:
             return "outside_inventory"
+    if not time.monotonic() <= end:
+        return "outside_inventory"
     return None
 
 
@@ -1108,7 +1110,7 @@ def _run_phase(
             # anyway. Only the list's freshness is asked after them: the time
             # they take counts against it.
             outside_reason = _outside_reason(
-                fleet_before,
+                fleet_before.members,
                 listing.parsed.image_digests,
                 mono.deadline,
             )
@@ -1163,6 +1165,54 @@ def run_after(identity: ReleaseIdentity, raw_envelope: str) -> str:
     return _run_phase("after", identity, baseline=baseline)
 
 
+def _report_input(kind):
+    """Return only the member keys or the digests needed by the judgement."""
+    if kind == "inventory":
+        fleet = gate.inventory(strict=True)
+        ready, reason = _validate_fleet(fleet)
+        if not ready:
+            raise Refused(reason or "invalid_fleet")
+        return sorted(fleet.members)
+    if kind != "lists":
+        raise ValueError("unknown report input")
+    hosts = release.TRUST_HOSTS
+    lists = release.parallel(
+        {host: functools.partial(release.list_attempt, host, signer=True) for host in hosts},
+        gate.READ_SECONDS,
+    )
+    if not all(isinstance(lists[host], release.VerifiedList) for host in hosts):
+        raise Refused("list_unavailable")
+    if len({lists[host].raw for host in hosts}) != 1:
+        # There is no common list naming the incoming image.
+        return []
+    return lists[hosts[0]].parsed.image_digests
+
+
+def _read_report_input(kind, deadline):
+    """Own a group for the entire read, including its parallel workers and
+    their commands. End the group even if a worker stalls or finishes early.
+    The worker has the observer settings and no access to the step's stdout.
+    """
+    command = [sys.executable, "-B", "-c",
+               "import json, sys; from tools.release_continuity import _report_input; "
+               "print(json.dumps(_report_input(sys.argv[1])))", kind]
+    return json.loads(gate.read_observer_group(command, deadline))
+
+
+def _report_prerequisite(kind, seconds, mono):
+    end = min(mono.deadline, mono.now() + seconds)
+    try:
+        values = _read_report_input(kind, end)
+    except Exception:
+        values = None
+    now = mono.now()
+    if now >= mono.deadline:
+        raise Refused("deadline_exceeded")
+    if now > end or not isinstance(values, (list, tuple)):
+        return None
+    return values
+
+
 def run_outside(identity: ReleaseIdentity) -> str | None:
     """Judge once, while it does not block, the rule about a machine outside
     the inventory: the reason it would refuse the release's entry for, or
@@ -1180,29 +1230,15 @@ def run_outside(identity: ReleaseIdentity) -> str | None:
     if len(hosts) < 2 or len(set(hosts)) != len(hosts):
         raise Refused("list_unavailable")
     mono = _Monotonic(REPORT_SECONDS)
-    ok, fleet = _bounded(
-        functools.partial(gate.inventory, strict=True),
-        min(INVENTORY_SECONDS, mono.remaining()),
-    )
-    if mono.now() >= mono.deadline:
-        raise Refused("deadline_exceeded")
-    if not ok or fleet is None:
+    members = _report_prerequisite("inventory", INVENTORY_SECONDS, mono)
+    if not members:
         return "invalid_fleet"
-    ready, reason = _validate_fleet(fleet)
-    if not ready:
-        return reason or "invalid_fleet"
-    lists = release.parallel(
-        {host: functools.partial(release.list_attempt, host, signer=True) for host in hosts},
-        min(gate.READ_SECONDS, mono.remaining()),
-    )
-    if mono.now() >= mono.deadline:
-        raise Refused("deadline_exceeded")
-    if not all(isinstance(lists[host], release.VerifiedList) for host in hosts):
+    listed = _report_prerequisite("lists", gate.READ_SECONDS, mono)
+    if listed is None:
         return "list_unavailable"
-    listed = lists[hosts[0]].parsed.image_digests
-    if len({lists[host].raw for host in hosts}) != 1 or identity.incoming not in listed:
+    if identity.incoming not in listed:
         return "list_mismatch"
-    return _outside_reason(fleet, listed, mono.deadline)
+    return _outside_reason(frozenset(members), tuple(listed), mono.deadline)
 
 
 def _report_outside(identity: ReleaseIdentity, out_stream) -> int:

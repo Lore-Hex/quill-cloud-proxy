@@ -327,41 +327,52 @@ def inventory(*, strict=True):
     return Fleet(members, targets, stable, without_vm)
 
 
-def _observe(args, deadline):
-    """One read under OBSERVER_SETTINGS, over by ``deadline`` (a
-    ``time.monotonic()`` value) and never longer than READ_SECONDS; stderr
-    never enters the answer.
+def _observe(args, deadline, parse=None):
+    """One gcloud read. Starting, reading and validating the answer share
+    the earlier of the caller's deadline and this read's own limit."""
+    deadline = min(deadline, time.monotonic() + READ_SECONDS)
+    raw = read_observer_group(["gcloud", *args, f"--project={release.PROJECT}", "--quiet"], deadline)
+    answer = parse(raw) if parse is not None else raw
+    if not time.monotonic() <= deadline:
+        raise subprocess.TimeoutExpired("gcloud", 0)
+    return answer
 
-    What is left is reckoned right before gcloud starts and again before it
+
+def read_observer_group(command, deadline):
+    """One process group under OBSERVER_SETTINGS, over by ``deadline`` (a
+    ``time.monotonic()`` value). Stderr never enters the answer.
+
+    What is left is reckoned right before the command starts and again before it
     is waited for, so that the time it takes to start counts too: with
     nothing left, nothing is started, or what was started is ended. The
     start itself is one call that nothing cuts short: a start that takes
-    longer than what is left ends the read as soon as it returns. gcloud
-    reads nothing on stdin and leads a process group of its own. Once gcloud
+    longer than what is left ends the read as soon as it returns. The child
+    reads nothing on stdin and leads a process group of its own. Once it
     has exited, whatever its status, or its time is over, or anything is
-    raised while it runs, that whole group is ended and gcloud is reaped
-    (``_end_group``), before this returns or raises. A process that has left
+    raised while it runs, the group is signalled and its leader reaped
+    (``_end_group``). An unconfirmed cleanup fails the read. A process that has left
     the group, in the same session or in another, is not ended here: what is
     left of it is the runner's to clear at the end of the job. An answer that
     is whole only after ``deadline`` is refused as one that came too late.
     """
-    deadline = min(deadline, time.monotonic() + READ_SECONDS)
     with tempfile.TemporaryFile() as output:
         if not deadline - time.monotonic() > 0:
-            raise subprocess.TimeoutExpired("gcloud", 0)
-        child = subprocess.Popen(["gcloud", *args, f"--project={release.PROJECT}", "--quiet"],
+            raise subprocess.TimeoutExpired(command[0], 0)
+        child = subprocess.Popen(command,
                                  stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
                                  env={**os.environ, **OBSERVER_SETTINGS}, start_new_session=True)
         try:
             _await_exit(child.pid, deadline)
         finally:
-            _end_group(child)
+            ended = _end_group(child)
+        if not ended:
+            raise OSError("process group cleanup unconfirmed")
         output.seek(0)
         raw = output.read(MAX_BYTES + 1)
     if not time.monotonic() <= deadline:
-        raise subprocess.TimeoutExpired("gcloud", 0)
+        raise subprocess.TimeoutExpired(command[0], 0)
     if child.returncode != 0:
-        raise subprocess.CalledProcessError(child.returncode, "gcloud")
+        raise subprocess.CalledProcessError(child.returncode, command[0])
     if len(raw) > MAX_BYTES:
         raise ValueError("cloud response bound")
     return raw
@@ -383,29 +394,38 @@ def _await_exit(pid, deadline):
 
 
 def _end_group(child):
-    """End every process of the group that ``child`` leads with signal 9,
-    then reap ``child``, waiting REAP_SECONDS for it at most.
+    """Signal the group, retrying once while its leader is still unreaped.
 
-    The group is signalled while ``child`` is not yet reaped, so that its
-    number still names this group and no other. A group that has no
-    process left is done with. A group that cannot be signalled for any
-    other reason is not taken for one that is gone: ``child`` itself is
-    signalled then, by its own number, which names it alone for as long as
-    it is not reaped. A ``child`` that is not reaped in its time raises
-    TimeoutExpired, in place of whatever was being raised: the read fails,
-    and what is left of gcloud is the runner's to clear at the end of the
-    job.
+    Signalling the leader alone may stop a stalled command but says nothing
+    about helpers. Never deliver a signal once the number can be reused.
+    Unconfirmed survivors are left to the runner's cleanup.
     """
-    try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
+    for attempt in range(2):
         try:
-            os.kill(child.pid, signal.SIGKILL)
+            os.killpg(child.pid, signal.SIGKILL)
+            break
+        except ProcessLookupError:
+            break
         except OSError:
-            pass
+            if attempt == 0:
+                try:
+                    os.kill(child.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    else:
+        # Some systems deny the group signal when only the exited leader
+        # remains. After reaping, signal 0 only queries existence. A reused
+        # number can only make us refuse the read.
+        child.wait(timeout=REAP_SECONDS)
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
     child.wait(timeout=REAP_SECONDS)
+    return True
 
 
 def workload_machines(deadline=math.inf):
@@ -423,11 +443,15 @@ def workload_machines(deadline=math.inf):
     and checked only after ``deadline`` is refused as one that came too
     late.
     """
-    rows = json.loads(_observe([
+    return _observe([
         "compute", "instances", "list", "--flatten=metadata.items[]",
         f"--filter=metadata.items.key~^{IMAGE_KEY}$",
         "--format=json(zone,id,metadata.items.key,metadata.items.value)",
-        f"--limit={MAX_INSTANCES + 1}"], deadline) or b"null")
+        f"--limit={MAX_INSTANCES + 1}"], deadline, _parse_machines)
+
+
+def _parse_machines(raw):
+    rows = json.loads(raw or b"null")
     if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
         raise ValueError("inventory bound")
     machines = {}
@@ -443,8 +467,6 @@ def workload_machines(deadline=math.inf):
         if key in machines:
             raise ValueError("duplicate VM")
         machines[key] = item["value"]
-    if not time.monotonic() <= deadline:
-        raise subprocess.TimeoutExpired("gcloud", 0)
     return machines
 
 
@@ -463,14 +485,15 @@ def image_digest(reference, deadline=math.inf):
     if type(reference) is not str or not RELEASE_REFERENCE.fullmatch(reference):
         return None
     try:
-        raw = _observe(["artifacts", "docker", "images", "describe", reference,
-                        "--format=value(image_summary.digest)"], deadline)
-        digest = raw.decode("ascii")
+        return _observe(["artifacts", "docker", "images", "describe", reference,
+                         "--format=value(image_summary.digest)"], deadline, _parse_digest)
     except Exception:
         return None
+
+
+def _parse_digest(raw):
+    digest = raw.decode("ascii")
     digest = digest[:-1] if digest.endswith("\n") else digest
-    if not time.monotonic() <= deadline:
-        return None
     return digest if release.DIGEST.fullmatch(digest) else None
 
 

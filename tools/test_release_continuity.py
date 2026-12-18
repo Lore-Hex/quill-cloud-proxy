@@ -31,7 +31,10 @@ from tools import release_possession as gate
 from tools import test_replacement_admission as admission_fixtures
 from tools import test_sealing_key_check as fixtures
 from tools import test_sealing_key_proof as vectors
-from tools.test_release_possession import assert_the_read_ended_with_all_it_started, fleet, hanging_gcloud, member
+from tools.test_release_possession import (
+    assert_the_group_is_gone, assert_the_read_ended_with_all_it_started, fleet,
+    hanging_gcloud, member,
+)
 
 
 INCOMING = admission_fixtures.INCOMING
@@ -104,6 +107,9 @@ class ContinuityOfflineBase(unittest.TestCase):
             return result
 
         self.enterContext(patch.object(gate, "inventory", side_effect=read_inventory))
+        # Run both report workers with these same signed fixtures and clock.
+        self.enterContext(patch.object(continuity, "_read_report_input",
+                                       side_effect=lambda kind, deadline: continuity._report_input(kind)))
         # The reads about machines outside the inventory go through the one
         # function that starts gcloud for them, and only that is replaced:
         # what it returns is parsed and judged by the real code.
@@ -123,7 +129,7 @@ class ContinuityOfflineBase(unittest.TestCase):
         self.digest_reads = []
         self.read_waits = []
         self.read_threads = set()
-        self.enterContext(patch.object(gate, "_observe", side_effect=self.observe))
+        self.enterContext(patch.object(gate, "read_observer_group", side_effect=self.observe))
         # `observe` reckons the reads' time by the harness's clock. The two
         # functions that parse what a read returns check that time again once
         # they have parsed it, and they do so by the same clock.
@@ -215,11 +221,15 @@ class ContinuityOfflineBase(unittest.TestCase):
             **others,
         }
 
-    def observe(self, args, deadline):
+    def observe(self, command, deadline):
         """The read as it is: it has until ``deadline``, and never more than
         one read may take; with no time left nothing is started, and a read
         that takes longer than its time ends when its time is over."""
-        seconds = min(gate.READ_SECONDS, deadline - self.tick)
+        self.assertEqual(command[0], "gcloud")
+        self.assertEqual(command[-2:], ["--project=quill-cloud-proxy", "--quiet"])
+        args = command[1:-2]
+        seconds = deadline - self.tick
+        self.assertLessEqual(seconds, gate.READ_SECONDS)
         self.read_waits.append(seconds)
         self.read_threads.add(threading.get_ident())
         if not seconds > 0:
@@ -2049,11 +2059,6 @@ class OutsideInventoryTests(ContinuityOfflineBase):
     release, where entry does not judge it and a step of its own reports it,
     and as it stands once it blocks, where entry judges it in its round."""
 
-    """Entry's third requirement: no machine that could hold a key is outside
-    the inventory. Every case is judged as the rule stands in its first
-    release, where entry does not judge it and a step of its own reports it,
-    and as it stands once it blocks, where entry judges it in its round."""
-
     NOTE = "::warning::release continuity: a rule that does not block yet would have refused ({})\n"
     NOTHING = "release continuity: a rule that does not block yet would have refused nothing\n"
 
@@ -2454,7 +2459,7 @@ class OutsideInventoryTests(ContinuityOfflineBase):
             waits.append(min(gate.READ_SECONDS, deadline - self.tick))
             return observe(args, deadline)
 
-        with patch.object(gate, "_observe", side_effect=kept):
+        with patch.object(gate, "read_observer_group", side_effect=kept):
             self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
         self.assertEqual(self.digest_reads, [SECOND_REFERENCE])
         self.assertEqual(waits, [gate.READ_SECONDS, 13, 0] * 2)
@@ -2532,9 +2537,11 @@ class OutsideInventoryTests(ContinuityOfflineBase):
             return judge(fleet_read, listed, phase_end)
 
         reads = dict(self.reads)
-        with patch.object(continuity, "_outside_reason", side_effect=judged):
+        with patch.object(continuity, "_outside_reason", side_effect=judged), \
+                patch.object(continuity, "_validate_fleet", wraps=continuity._validate_fleet) as validate:
             self.assertEqual(self.report(), (0, self.NOTHING, ""))
-        self.assertEqual(handed, [(self.before_fleet, {self.fixture.digest, INCOMING, THIRD},
+        validate.assert_called_once_with(self.before_fleet)
+        self.assertEqual(handed, [(frozenset(self.before_fleet.members), {self.fixture.digest, INCOMING, THIRD},
                                    1.0 + continuity.REPORT_SECONDS)])
         self.assertEqual(self.inventory.call_args, call(strict=True))
         self.assertEqual({h: self.reads[h] - reads[h] for h in release.TRUST_HOSTS},
@@ -2619,7 +2626,7 @@ class OutsideInventoryTests(ContinuityOfflineBase):
         # at 100, with a second left, and starts at 102.
         self.tick = 102.0
         self.machine_reads, self.read_waits = 0, []
-        self.assertEqual(continuity._outside_reason(self.before_fleet, (INCOMING,), 101.0), "invalid_fleet")
+        self.assertEqual(continuity._outside_reason(self.before_fleet.members, (INCOMING,), 101.0), "invalid_fleet")
         self.assertEqual((self.machine_reads, self.read_waits), (0, [-1.0]))
         # So in the round: the time it is called at is past the end of entry's
         # time, and entry ends there, whatever the judgement would have found.
@@ -2645,6 +2652,12 @@ class OutsideInventoryTests(ContinuityOfflineBase):
                 return bytes.decode(self, *args, **kwargs)
 
         whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        # The judgement still has time, but this read's own twenty seconds
+        # end during decoding. The report warns and entry emits no baseline.
+        self.read_seconds = {"listing": 19.99, "registry": 0}
+        self.listings = [Slow(self.listing_bytes({**whole, STRAY: "x@" + UNLISTED}))] * 2
+        self.assert_would_refuse("invalid_fleet", reads_take=20)
+        self.assertEqual(self.machine_reads, 1)
         for early, said in ((0.06, self.NOTHING), (0.01, self.NOTE.format("invalid_fleet"))):
             with self.subTest(listing_early=early):
                 self.read_seconds = {"listing": 10 - early, "registry": 0}
@@ -2653,6 +2666,9 @@ class OutsideInventoryTests(ContinuityOfflineBase):
                 self.assertEqual(self.machine_reads, 1)
         self.other_machines = {STRAY: STRAY_REFERENCE}
         self.registry = {STRAY_REFERENCE: Slow(UNLISTED.encode() + b"\n")}
+        self.read_seconds = {"listing": 1, "registry": 19.99}
+        self.assert_would_refuse("outside_inventory", reads_take=21)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
         for early, said in ((0.06, self.NOTHING), (0.01, self.NOTE.format("outside_inventory"))):
             with self.subTest(registry_early=early):
                 self.read_seconds = {"listing": 0, "registry": 10 - early}
@@ -2666,6 +2682,35 @@ class OutsideInventoryTests(ContinuityOfflineBase):
                 self.assert_passes(blocks)
         self.read_seconds = {"listing": 15.99, "registry": 14.01 - 0.01}
         self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+
+    def test_the_final_digest_check_and_judgement_count_against_the_deadline(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: UNLISTED}
+        self.read_seconds = {"listing": 15, "registry": 14.99}
+        match = release.DIGEST.fullmatch
+
+        def delayed_match(value):
+            if value == UNLISTED:
+                self.advance(0.05)
+            return match(value)
+
+        with patch.object(release, "DIGEST", wraps=release.DIGEST) as pattern:
+            pattern.fullmatch.side_effect = delayed_match
+            self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+
+        # The read itself returned on time. The caller still has to compare
+        # its answer before the entire judgement expires.
+        read = gate.image_digest
+
+        def delayed_return(*args):
+            answer = read(*args)
+            self.advance(0.05)
+            return answer
+
+        with patch.object(gate, "image_digest", side_effect=delayed_return):
+            self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
         self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
 
     def test_the_rule_holds_when_no_epoch_is_live(self):
@@ -2705,7 +2750,7 @@ class OutsideReadsEndTests(unittest.TestCase):
         listing = ContinuityOfflineBase.listing_bytes({own.key: GATEWAY_REFERENCE, STRAY: STRAY_REFERENCE})
         with hanging_gcloud(hangs, seconds, listing) as (marker, started):
             began = real_time.monotonic()
-            reason = continuity._outside_reason(fleet(own), (INCOMING,), began + seconds)
+            reason = continuity._outside_reason(fleet(own).members, (INCOMING,), began + seconds)
             assert_the_read_ended_with_all_it_started(self, marker, started, began, seconds)
         return reason, [child.args[1:3] for child in started]
 
@@ -2718,6 +2763,52 @@ class OutsideReadsEndTests(unittest.TestCase):
         # judgement's time too: it is given room for a slow start.
         reason, started = self.judge("artifacts", 3.0)
         self.assertEqual((reason, started), ("outside_inventory", [["compute", "instances"], ["artifacts", "docker"]]))
+
+    def assert_report(self, reason):
+        out, err = io.StringIO(), io.StringIO()
+        args = ["outside", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING]
+        status = continuity.main(args, stdin=io.StringIO(""), stdout=out, stderr=err)
+        self.assertEqual((status, out.getvalue(), err.getvalue()), (0, OutsideInventoryTests.NOTE.format(reason), ""))
+
+    def test_a_failed_inventory_leaves_no_delayed_helper(self):
+        with hanging_gcloud("compute", 0, fail=True) as (marker, started):
+            began = real_time.monotonic()
+            self.assert_report("invalid_fleet")
+            self.assertTrue(marker.with_name("started").exists())
+            self.assertEqual(len(started), 1)
+            self.assertIsNotNone(started[0].returncode)
+            assert_the_group_is_gone(self, started[0])
+            real_time.sleep(max(0, began + 3.5 - real_time.monotonic()))
+            self.assertFalse(marker.exists())
+
+    def test_the_report_ends_timed_out_inventory_and_list_workers(self):
+        read = gate.read_observer_group
+
+        def worker(command, deadline):
+            # For the list test, supply the settled inventory and let each
+            # real list worker start the hanging stand-in at its first fetch.
+            if command[-1] == "inventory" and kind == "lists":
+                return b'["us-central1-a/1"]'
+            if command[-1] == "lists":
+                command[3] = (
+                    "import subprocess\n"
+                    "from tools import release_custody as release\n"
+                    "release.fetch = lambda *args: subprocess.check_output(['gcloud', 'fetch'])\n"
+                ) + command[3]
+            return read(command, deadline)
+
+        for kind, operation, reason in (("inventory", "compute", "invalid_fleet"),
+                                        ("lists", "fetch", "list_unavailable")):
+            seconds = 1
+            with self.subTest(kind=kind), hanging_gcloud(operation, seconds) as (marker, started), \
+                    patch.object(continuity, "INVENTORY_SECONDS", seconds), \
+                    patch.object(gate, "READ_SECONDS", seconds), \
+                    patch.object(gate, "read_observer_group", side_effect=worker):
+                began = real_time.monotonic()
+                self.assert_report(reason)
+                self.assertTrue(marker.with_name("started").exists())
+                self.assertEqual(len(started), 1)
+                assert_the_read_ended_with_all_it_started(self, marker, started, began, seconds)
 
 
 class LastWaveTests(ContinuityOfflineBase):

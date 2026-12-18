@@ -9,6 +9,10 @@ open beside this runbook. Debugging starts with what the public API
 and direct backend IPs are actually serving, not with the workflow's
 current step name.
 
+Section 11, "Removing or replacing a gateway machine", takes precedence
+over any checklist advice to replace a gateway by hand, roll back or
+follow an emergency procedure, including procedures it links to.
+
 ## Quick triage
 
 ```bash
@@ -473,22 +477,23 @@ limit or its check could not start, it prints the warning
 `release continuity: the report of a rule that does not block yet did not complete`,
 and nothing was judged.
 
-Each read of the rule starts gcloud as the leader of a process group
-of its own, and ends that whole group once gcloud has exited, whatever
-its status, or once the read's time is over, before the read returns.
-A group that cannot be signalled is not taken for one that is gone:
-gcloud itself is then signalled, by its own number, and the read waits
-two seconds at most for it to be reaped. The judgement ends thirty
-seconds after it starts, or when the time of its step ends, whichever
-comes first, and an answer that is read and parsed only after that is
-not taken. Beyond that, a start of gcloud that itself takes longer than
-the read's whole time is not cut short: the read ends as soon as the
-start returns. And two things are left to the runner's own cleanup at
-the end of the job: any process that leaves the group of a read,
-whether in the same session or in one of its own (the check's settings
-turn off gcloud's usage report, the one such process gcloud is known to
-start), and the reads of a check that is ended by force, by its step's
-time limit or a cancelled job.
+The report runs its inventory and its signed list reads in separate
+process groups, each including the parallel workers and their commands.
+The judgement then gives each gcloud command a group of its own. Each
+of these commands has at most twenty seconds, including startup and
+validation. The judgement ends thirty seconds after it starts or when
+the caller's time ends, whichever comes first. Late answers are refused.
+
+On completion, failure or timeout the reader signals the whole group.
+If that fails, it signals the leader and retries the group before
+reaping the leader. It waits at most two seconds for reaping and
+refuses the read if cleanup remains unconfirmed. A process start that
+takes longer than the remaining time can delay cleanup until it returns.
+The runner must clear any survivors at the end of the job, including
+processes that could not be signalled, processes that left the group
+in the same session or another, and reads interrupted by a forced
+step timeout or job cancellation. The observer settings disable
+gcloud's separate usage report.
 
 **Removing or replacing a gateway machine.** A gateway machine may hold
 the key of an epoch. Outside a release, none is removed or replaced
