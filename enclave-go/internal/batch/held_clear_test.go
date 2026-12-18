@@ -1033,9 +1033,11 @@ func TestAKeptLookWithNoKnownAgeIsLookedForAgain(t *testing.T) {
 		t.Fatalf("a look on the failed clock: %+v, %v", counts, err)
 	}
 	// While the clock still cannot be read, a read does not start on that
-	// look either.
-	if look, err := f.looks.forRead(ctx, heldTestID); err != nil || look.state != markerAbsent || f.reads(heldTestID) != 2 {
-		t.Fatalf("a read while the clock still fails: %+v, %v, %d looks, want a new look", look, err, f.reads(heldTestID))
+	// look either. It looks again, and its new look begins on the failed
+	// clock too: a look that found no marker and has no age a read can
+	// trust is no look, whoever made it, so the read does not start.
+	if look, err := f.looks.forRead(ctx, heldTestID); !errors.Is(err, errHeldLookTooOld) || f.reads(heldTestID) != 2 {
+		t.Fatalf("a read while the clock still fails: %+v, %v, %d looks, want a new look and %v", look, err, f.reads(heldTestID), errHeldLookTooOld)
 	}
 	f.setRunning(working)
 	f.mark(t, heldTestID, format3.PhaseMarked)

@@ -239,7 +239,7 @@ func ParseCreate(body []byte) (Create, error) {
 	}
 	requests := values[count-1]
 	if withPool {
-		terms, err := PoolTermsFromCreate(values[3])
+		terms, err := poolTermsOfCheckedCreate(values[3])
 		if err != nil {
 			return Create{}, err
 		}

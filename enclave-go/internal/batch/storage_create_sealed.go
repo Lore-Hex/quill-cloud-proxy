@@ -15,6 +15,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -210,17 +211,20 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	// given up is answered as such while the keyring is not ready yet too.
 	// Any other look, and a look that fails, leaves a keyring that is not
 	// ready with its own answer, the one it gave before markers were looked
-	// for.
-	kept, err := s.looks.look(ctx, id)
+	// for. The look is held to the rule a read's look is held to: the look
+	// that counts after it can be another call's, and one that found no
+	// marker and has no age a read can trust, as one begun while the
+	// running clock could not be read, is as a look that failed.
+	look, err := s.looks.startingLook(ctx, id)
 	switch {
-	case err == nil && kept.look.givenUp():
-		return 0, nil, sealedStorageAPIError(markerError(kept.look, "")), "stored"
+	case err == nil && look.givenUp():
+		return 0, nil, sealedStorageAPIError(markerError(look, "")), "stored"
 	case !keysReady:
 		return 0, nil, sealedKeyUnavailableError(), "key"
 	case err != nil:
 		return 0, nil, internalAPIError("batch storage unavailable"), "storage"
 	}
-	if err := markerError(kept.look, ""); err != nil {
+	if err := markerError(look, ""); err != nil {
 		return 0, nil, sealedStorageAPIError(err), "stored"
 	}
 
@@ -232,6 +236,46 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	if !s.storage.sealed.mayUse(epoch.ID) {
 		return 0, nil, sealedKeyUnavailableError(), "key"
 	}
+
+	// From here on the create acts under the epoch's permission. Every
+	// store request it makes carries the permission's check, and the store
+	// asks it as the request is sent, after any wait for a token: no
+	// request is sent once the permission has ended. The marker reads above
+	// carry no check: they come before the permission on purpose.
+	p := s.storage.protector
+	permitted := sendcheck.With(ctx, func() error { return p.usable(epoch.ID) })
+	status, answer, apiErr, stage := s.createSealedPermitted(permitted, create, header, headerBytes, sealedBatch, epoch, owner)
+	// The one way out of the part that runs under the permission. An
+	// instance whose permission for the epoch has ended by the time it
+	// answers says nothing of the job, whatever it found on the way: a
+	// storage error, a conflict, a damaged record, a write it could not
+	// confirm. Its answer is the key that is unavailable (S step 4), and
+	// its stage the key's, unless the answer found was that already, as
+	// for a receipt that could not be signed. An answer that is signed was
+	// signed while the permission lasted, and stands.
+	if apiErr != nil && !s.storage.sealed.mayUse(epoch.ID) {
+		if apiErr.Code != "sealing_key_unavailable" {
+			stage = "key"
+		}
+		return 0, nil, sealedKeyUnavailableError(), stage
+	}
+	return status, answer, apiErr, stage
+}
+
+// createSealedPermitted is the part of the sealed create that runs once the
+// epoch's permission was given, up to the answer: ctx carries the
+// permission's check. createSealed is its one caller, and the answer it
+// returns passes the one way out there.
+func (s *Service) createSealedPermitted(
+	ctx context.Context,
+	create sealedfmt.Create,
+	header sealedfmt.Header,
+	headerBytes []byte,
+	sealedBatch sealedfmt.Batch,
+	epoch HeldEpoch,
+	owner string,
+) (int, []byte, *APIError, string) {
+	id := sealedBatch.ID
 
 	// A read of the store can outlast the epoch's permission. After each
 	// read, before any answer that rests on what it found, the permission
@@ -806,18 +850,27 @@ func sealedInputStands(p *heldProtector, h *heldJob, inputName string, stored []
 	return payload.APIKeyLookupHash == owner && int64(len(payload.Requests)) == count, nil
 }
 
+// confirmSealedCreate reads back what a record write whose answer was lost
+// left, under the active name and then the finished one. Its reads are not
+// cut short by the create's cancellation, and they keep the context's
+// values: the epoch's permission check goes with each, asked as it is sent.
+// A read or an opening that the permission refused, or a permission that
+// has ended since, ends the confirmation: nothing more is read.
 func (s *Service) confirmSealedCreate(ctx context.Context, id string, epoch format3.EpochID, header sealedfmt.Header, headerHash [sealedfmt.HashSize]byte) (job, bool) {
 	for _, name := range []string{activeJobName(id), terminalJobName(id)} {
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		stored, err := s.store.Get(readCtx, name)
-		if err != nil || stored.Name != name {
-			cancel()
-			continue
+		if err == nil && stored.Name == name {
+			var loaded job
+			loaded, err = s.loadSealedJob(readCtx, stored)
+			if err == nil && loaded.storage.job.seal.HeaderHash == headerHash && sealedJobMatchesCreate(loaded.storage.job, epoch, header) {
+				cancel()
+				return loaded, true
+			}
 		}
-		loaded, err := s.loadSealedJob(readCtx, stored)
 		cancel()
-		if err == nil && loaded.storage.job.seal.HeaderHash == headerHash && sealedJobMatchesCreate(loaded.storage.job, epoch, header) {
-			return loaded, true
+		if errors.Is(err, errHeldKeyUnavailable) || sendcheck.Check(ctx) != nil {
+			return job{}, false
 		}
 	}
 	return job{}, false

@@ -266,6 +266,14 @@ func (c *fakeClocks) advanceCustody(d time.Duration) {
 	c.custody = c.custody.Add(d)
 }
 
+// setRunning sets the running clock to a reading, such as the one it gives
+// when it cannot be read.
+func (c *fakeClocks) setRunning(reading time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.running = reading
+}
+
 // fakeKeyring is a held keyring for tests: the fake held key of the
 // protector tests, with a list of epochs.
 type fakeKeyring struct {

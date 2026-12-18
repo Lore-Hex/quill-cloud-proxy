@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
@@ -2737,6 +2738,16 @@ func TestSealedCreateAnswerCarriesOnlyWhatStaysVisible(t *testing.T) {
 			if bytes.Contains(answer, []byte(marker)) {
 				t.Fatalf("answer %s carries the record's error", answer)
 			}
+			// S's bound for the reply to a create, and its text, which a
+			// client checks before it parses the reply: the reply is looked
+			// at whole, as it was sent, before anything decodes it. A
+			// decoder takes a byte that is not UTF-8 in a string as U+FFFD.
+			if len(answer) > 64<<10 {
+				t.Fatalf("the reply is %d bytes, over 64 KiB", len(answer))
+			}
+			if !utf8.Valid(answer) {
+				t.Fatalf("the reply %q is not UTF-8", answer)
+			}
 			var members map[string]json.RawMessage
 			if err := json.Unmarshal(answer, &members); err != nil {
 				t.Fatal(err)
@@ -2758,11 +2769,6 @@ func TestSealedCreateAnswerCarriesOnlyWhatStaysVisible(t *testing.T) {
 			}
 			if decoded.Model != model {
 				t.Fatalf("answer model = %q, want the header's", decoded.Model)
-			}
-			// S's bound for the reply to a create, which a client checks
-			// before it parses the reply.
-			if len(answer) > 64<<10 {
-				t.Fatalf("the reply is %d bytes, over 64 KiB", len(answer))
 			}
 			if len(model) == format3.MaxModelBytes && len(answer) <= sealedfmt.MaxHandedOnBytes {
 				t.Fatalf("the reply is %d bytes, want one longer than a receipt handed on", len(answer))
@@ -2922,6 +2928,214 @@ func TestSealedCreateLookOnAFailedClockHidesNoLaterMarker(t *testing.T) {
 				t.Fatalf("the read did not look for the marker: gets %v", f.store.gets)
 			}
 		})
+	}
+}
+
+// putSealedJobOfCreate stores, as another writer would, the manifest and
+// the active record of the job that the create of batchInfo made.
+func putSealedJobOfCreate(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+	t.Helper()
+	m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
+	manifestBytes, h := sealManifestFor(t, f, m)
+	putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+	putUnseen(f.store, activeJobName(batchInfo.ID), sealedJobRecord(t, f, h, m, activeJobName(batchInfo.ID), nil))
+}
+
+// lookDelayed has the looks of the fixture's service run then, once, right
+// after the first read of the job's marker has found its answer and before
+// the look that asked has it: a look for the marker that is long in coming.
+func lookDelayed(f *sealedFixture, batchID string, then func()) {
+	markerName := lostMarkerName(batchID)
+	var delayed atomic.Bool
+	f.service.looks.store = &duringGetStore{fakeTimedStore: f.store, after: func(name string) {
+		if name == markerName && delayed.CompareAndSwap(false, true) {
+			then()
+		}
+	}}
+}
+
+// prepareGetAnswer is the answer of an owner's read of the job.
+func prepareGetAnswer(t *testing.T, f *sealedFixture, batchID string) *APIError {
+	t.Helper()
+	prepared, apiErr := f.service.PrepareGet(t.Context(), "owner", batchID)
+	if prepared != nil {
+		prepared.Release()
+	}
+	return apiErr
+}
+
+// A read starts on the look that counts after its own: of two looks for one
+// job that find no marker, the one that began later counts, whichever is
+// answered first. Here the read's own look begins on a running clock that
+// works, and while it is on its way a create looks for the same job on a
+// running clock that cannot be read. By the time the read's look is there,
+// the clock reads six minutes on and the job's marker has been written. The
+// look that counts is the create's, whose age is not known: the read does
+// not start on it, and answers as for a look too old, never as for the job's
+// record. The read after it looks again and sees the marker. Without the
+// create, the read's own look is too old by then, with the same answers.
+func TestAReadDoesNotStartOnAnotherCallsLookWithNoKnownAge(t *testing.T) {
+	for _, overlap := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a create looks on a failed clock meanwhile: %v", overlap), func(t *testing.T) {
+			var ready atomic.Bool
+			f := newSealedFixtureConfigured(t, sealedFixtureConfig{ready: ready.Load})
+			body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+			putSealedJobOfCreate(t, f, batchInfo)
+
+			var created *APIError
+			lookDelayed(f, batchInfo.ID, func() {
+				if overlap {
+					working := f.clocks.clocks().Running()
+					f.clocks.setRunning(runningClockFailed)
+					_, _, created = f.service.CreateSealed(t.Context(), "owner", body)
+					f.clocks.setRunning(working)
+				}
+				putLostMarker(t, f, batchInfo.ID)
+				f.clocks.advance(6 * time.Minute)
+				ready.Store(true)
+			})
+			clearStoreActivity(f.store)
+			apiErr := prepareGetAnswer(t, f, batchInfo.ID)
+			if overlap && (created == nil || created.Status != http.StatusServiceUnavailable || created.Code != "sealing_key_unavailable") {
+				t.Fatalf("the create meanwhile = %#v, want 503 sealing_key_unavailable", created)
+			}
+			if apiErr == nil || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != "sealing_key_unavailable" || apiErr.RetryAfter != 30 {
+				t.Fatalf("PrepareGet = %#v, want 503 sealing_key_unavailable retry=30, as for a look too old", apiErr)
+			}
+			if slices.Contains(f.store.gets, activeJobName(batchInfo.ID)) {
+				t.Fatalf("the read started on the look: gets %v", f.store.gets)
+			}
+			if apiErr := prepareGetAnswer(t, f, batchInfo.ID); apiErr == nil || apiErr.Status != http.StatusGone || apiErr.Code != "sealing_key_lost" {
+				t.Fatalf("PrepareGet again = %#v, want 410 sealing_key_lost", apiErr)
+			}
+		})
+	}
+}
+
+// One look for a marker can be long in coming, as one that spans a
+// suspension of the instance. A read's look that began while the running
+// clock could not be read has no age a read can trust, also when the clock
+// reads again by the time the look is there: the read does not start on it,
+// and the read after it looks again. A look on a clock that works, there at
+// once, is one a read starts on.
+func TestAReadDoesNotStartOnItsOwnLookBegunOnAFailedClock(t *testing.T) {
+	for _, clockFails := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the running clock fails as the look begins: %v", clockFails), func(t *testing.T) {
+			f := newSealedFixture(t)
+			_, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+			putSealedJobOfCreate(t, f, batchInfo)
+
+			working := f.clocks.clocks().Running()
+			if !clockFails {
+				clearStoreActivity(f.store)
+				if apiErr := prepareGetAnswer(t, f, batchInfo.ID); apiErr == nil || apiErr.Code != "batch_format_newer" {
+					t.Fatalf("PrepareGet = %#v, want the answer for the job's record, batch_format_newer", apiErr)
+				}
+				if !slices.Contains(f.store.gets, activeJobName(batchInfo.ID)) {
+					t.Fatalf("the read did not start: gets %v", f.store.gets)
+				}
+				return
+			}
+			lookDelayed(f, batchInfo.ID, func() {
+				f.clocks.setRunning(working)
+				putLostMarker(t, f, batchInfo.ID)
+				f.clocks.advance(6 * time.Minute)
+			})
+			f.clocks.setRunning(runningClockFailed)
+			clearStoreActivity(f.store)
+			apiErr := prepareGetAnswer(t, f, batchInfo.ID)
+			if apiErr == nil || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != "sealing_key_unavailable" || apiErr.RetryAfter != 30 {
+				t.Fatalf("PrepareGet = %#v, want 503 sealing_key_unavailable retry=30, as for a look too old", apiErr)
+			}
+			if slices.Contains(f.store.gets, activeJobName(batchInfo.ID)) {
+				t.Fatalf("the read started on the look: gets %v", f.store.gets)
+			}
+			if apiErr := prepareGetAnswer(t, f, batchInfo.ID); apiErr == nil || apiErr.Status != http.StatusGone || apiErr.Code != "sealing_key_lost" {
+				t.Fatalf("PrepareGet again = %#v, want 410 sealing_key_lost", apiErr)
+			}
+		})
+	}
+}
+
+// The create's look for the markers is held to the rule a read's look is
+// held to. A look that found no marker and has no age a read can trust,
+// the create's own or another call's that counts after it, is as a look
+// that failed: the create answers that the store is unavailable, writes
+// nothing and signs nothing. A create sent again looks again, and sees the
+// marker written meanwhile.
+func TestSealedCreateDoesNotGoOnFromALookWithNoTrustedAge(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// failed: the running clock cannot be read as the create begins.
+		// meanwhile runs once the create's own look has found no marker,
+		// before the create has it; working is the clock's reading before
+		// the create.
+		failed    bool
+		meanwhile func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, working time.Duration)
+	}{
+		{
+			name:   "its own look began on a failed clock",
+			failed: true,
+			meanwhile: func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, working time.Duration) {
+				f.clocks.setRunning(working)
+				putLostMarker(t, f, batchInfo.ID)
+			},
+		},
+		{
+			name: "its own look is there six minutes after it began",
+			meanwhile: func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, working time.Duration) {
+				putLostMarker(t, f, batchInfo.ID)
+				f.clocks.advance(6 * time.Minute)
+			},
+		},
+		{
+			name: "a read's look begun later on a failed clock counts",
+			meanwhile: func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, working time.Duration) {
+				f.clocks.setRunning(runningClockFailed)
+				if apiErr := prepareGetAnswer(t, f, batchInfo.ID); apiErr == nil || apiErr.Code != "sealing_key_unavailable" {
+					t.Errorf("the read meanwhile = %#v, want 503 sealing_key_unavailable", apiErr)
+				}
+				// What the store saw from here on is the create's.
+				clearStoreActivity(f.store)
+				f.clocks.setRunning(working)
+				putLostMarker(t, f, batchInfo.ID)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedFixture(t)
+			body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+			working := f.clocks.clocks().Running()
+			lookDelayed(f, batchInfo.ID, func() { tc.meanwhile(t, f, batchInfo, working) })
+			if tc.failed {
+				f.clocks.setRunning(runningClockFailed)
+			}
+			clearStoreActivity(f.store)
+			f.clearLogs()
+			status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+			if apiErr == nil || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != "batch_unavailable" ||
+				apiErr.Message != "batch storage unavailable" {
+				t.Fatalf("CreateSealed = (%d, %q, %#v), want 503 batch_unavailable as for a look that failed", status, answer, apiErr)
+			}
+			if len(f.store.puts) != 0 || slices.Contains(f.store.gets, activeJobName(batchInfo.ID)) {
+				t.Fatalf("the create went on: puts %v, gets %v", f.store.puts, f.store.gets)
+			}
+			if lines := f.logLines(); !slices.Contains(lines, "batch.sealed_refused stage=storage") {
+				t.Fatalf("logs = %v, want the storage stage", lines)
+			}
+			_, _, apiErr = f.service.CreateSealed(t.Context(), "owner", body)
+			if apiErr == nil || apiErr.Status != http.StatusGone || apiErr.Code != "sealing_key_lost" {
+				t.Fatalf("CreateSealed again = %#v, want 410 sealing_key_lost", apiErr)
+			}
+		})
+	}
+
+	// A look on a clock that works, there at once, is one the create goes
+	// on from.
+	f := newSealedFixture(t)
+	body, _, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+	if status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body); apiErr != nil || status != http.StatusAccepted {
+		t.Fatalf("CreateSealed = (%d, %q, %#v), want 202", status, answer, apiErr)
 	}
 }
 

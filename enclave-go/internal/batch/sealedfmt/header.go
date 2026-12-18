@@ -64,6 +64,51 @@ func (p PoolTerms) block() ([]byte, error) {
 		encoded()
 }
 
+// maxPoolTermNameBytes is the length of the longest name of the pool
+// object's members.
+const maxPoolTermNameBytes = len("finish_within")
+
+// isPoolTermName reports whether a member's name, as written (its JSON
+// string, quotation marks included, in a document that is valid JSON),
+// decodes to the name of one of the pool object's members. A name written in
+// more than six bytes for each byte of the longest is none of them, and is
+// not decoded: an escape writes one byte of a name in six bytes at most.
+func isPoolTermName(written []byte) bool {
+	content := written[1 : len(written)-1]
+	if len(content) > 6*maxPoolTermNameBytes {
+		return false
+	}
+	var text [6 * maxPoolTermNameBytes]byte
+	switch string(appendUnquoted(text[:0], content)) {
+	case "max_price", "finish_within", "on_deadline", "min_privacy":
+		return true
+	}
+	return false
+}
+
+// poolTermsOfCheckedCreate reads the pool object of a create whose whole
+// document ParseCreate has checked: one JSON value in which no object gives
+// a member twice. Its first name that is not one of the pool's is refused
+// with ErrFields where it stands, before any name or value is kept: that is
+// PoolTermsFromCreate's answer for it, which keeps them all first, since
+// what it could refuse before, a pool that is not JSON or that gives a
+// member twice, the check has ruled out. An object whose names are all the
+// pool's has at most four members, and PoolTermsFromCreate reads it.
+func poolTermsOfCheckedCreate(pool []byte) (PoolTerms, error) {
+	if !startsWith(pool, '{') {
+		return PoolTerms{}, ErrValue
+	}
+	if err := eachValue(pool, '{', func(name, _ []byte) error {
+		if !isPoolTermName(name) {
+			return ErrFields
+		}
+		return nil
+	}); err != nil {
+		return PoolTerms{}, err
+	}
+	return PoolTermsFromCreate(pool)
+}
+
 // PoolTermsFromCreate reads the create's pool object: a JSON object with the
 // strings max_price and finish_within, and on_deadline and min_privacy if the
 // create gives them, in any order and each once, as today's Pool create

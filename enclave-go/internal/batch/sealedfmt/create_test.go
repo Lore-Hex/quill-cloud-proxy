@@ -486,3 +486,57 @@ func TestParseCreateRefusesALongListOfNumbersWithoutKeepingIt(t *testing.T) {
 		}
 	}
 }
+
+// A create whose pool object has 400,000 names, none of them the pool's, is
+// refused at the first of them, before any name or value of the pool is
+// kept: reading the pool allocates under twice its size, where the
+// decoder's reading kept every name and value, and a map of them, before it
+// looked at any name. The whole-document check for a name given twice comes
+// first, and keeps the names of an object to find a repeat among them; the
+// pool's reading adds under twice the body to what that check allocates.
+func TestParseCreateRefusesAPoolOfManyNamesWithoutKeepingThem(t *testing.T) {
+	h, sealingKey, _ := testHeader(t, SuiteX25519, SuiteX25519, 1)
+	body := string(sealedBody(t, h, sealingKey, nil, [][]byte{[]byte("request zero")}))
+	var object strings.Builder
+	object.WriteString("{")
+	for k := range 400_000 {
+		if k > 0 {
+			object.WriteString(",")
+		}
+		object.WriteString(`"n` + strconv.Itoa(k) + `":0`)
+	}
+	object.WriteString("}")
+	pool := []byte(object.String())
+	i := strings.Index(body, `"requests":[`)
+	withPool := []byte(body[:i] + `"pool":` + string(pool) + "," + body[i:])
+
+	allocated := func(name string, read func() error, want error) uint64 {
+		t.Helper()
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := read()
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, want) {
+			t.Fatalf("%s: %v, want %v", name, err, want)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	reading := allocated("the pool's reading", func() error {
+		_, err := poolTermsOfCheckedCreate(pool)
+		return err
+	}, ErrFields)
+	check := allocated("the check for a name given twice", func() error { return checkNoDuplicates(withPool) }, nil)
+	whole := allocated("ParseCreate", func() error {
+		_, err := ParseCreate(withPool)
+		return err
+	}, ErrFields)
+	t.Logf("a pool of %d bytes in a body of %d: its reading allocated %d bytes; the check for a name given twice %d; ParseCreate %d",
+		len(pool), len(withPool), reading, check, whole)
+	if reading > 2*uint64(len(pool)) {
+		t.Errorf("reading a pool of %d bytes allocated %d bytes, more than twice its size", len(pool), reading)
+	}
+	if whole > check+2*uint64(len(withPool)) {
+		t.Errorf("ParseCreate allocated %d bytes, more than twice the body's %d bytes past the %d of the check for a name given twice", whole, len(withPool), check)
+	}
+}

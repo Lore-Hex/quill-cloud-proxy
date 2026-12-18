@@ -25,9 +25,11 @@ import (
 // Both times are counted from the moment a look began, not from its answer,
 // and on the clock that keeps running while the instance is suspended. Of
 // two looks for one job, the one that began later counts, whichever is
-// answered first. A kept look that began while that clock could not be read,
-// or that the clock now puts after the moment of the read, has no age a read
-// can trust: the read looks again.
+// answered first. A look that began while that clock could not be read, or
+// that the clock now puts after the moment of the read, has no age a read
+// can trust: a kept one is looked again for; a new one, whether the read's
+// own or another that counts after it, is no look, and the read does not
+// start.
 //
 // A marker that this instance has seen is remembered apart from the other
 // looks, for as long as the instance runs and for the 100,000 jobs whose
@@ -56,9 +58,11 @@ const (
 // marker. Nothing is sent for the job.
 var errHeldNotClear = errors.New("batch: the job is not clear to send now")
 
-// errHeldLookTooOld: a look for a read was so long in coming that it was
-// more than five minutes old when it was there. It is no look: the read
-// does not start.
+// errHeldLookTooOld: the look that counts after a new look for a read found
+// no marker and has no age a read can trust: it was more than five minutes
+// old when it was there, or it began while the running clock could not be
+// read, or the clock now puts its beginning after the moment of the read.
+// It is no look: the read does not start.
 var errHeldLookTooOld = errors.New("batch: the look for the job's marker was too old when it was there")
 
 // heldLooks makes the looks for markers, remembers the markers it saw, and
@@ -117,12 +121,12 @@ func newHeldLooks(store ObjectStore, running func() time.Duration) *heldLooks {
 
 // forRead returns the look that a read of the job starts on: the look that
 // saw the job's marker, whatever its age; or the look that counts, if it
-// began at most five minutes ago by a reading of the clock that worked; or a
-// new one.
+// began at most five minutes ago by a reading of the clock that worked; or
+// the look that counts after a new one (startingLook).
 //
 // An error is no look, and the read does not start: the store's error, or
-// errHeldLookTooOld when the new look was more than five minutes old by the
-// time it was there.
+// errHeldLookTooOld when the look that counts after the new one has no age a
+// read can trust.
 func (l *heldLooks) forRead(ctx context.Context, batchID string) (heldMarkerLook, error) {
 	l.mu.Lock()
 	// The clock is read with the lock held, so that a caller that waited
@@ -137,23 +141,34 @@ func (l *heldLooks) forRead(ctx context.Context, batchID string) (heldMarkerLook
 		return kept.look, nil
 	}
 	l.mu.Unlock()
+	return l.startingLook(ctx, batchID)
+}
+
+// startingLook looks for the job's marker now and returns the look that a
+// read or a create starts on: the look that counts after this one, which
+// may be another call's, begun before or after it (look). A look that saw
+// the job's marker counts whatever its age. One that did not is held to the
+// rule of a kept look, by a reading of the clock taken now that it is
+// there: a look is as old as its beginning, also one whose answer was long
+// in coming, and a look whose beginning is not known, as one begun while the
+// running clock could not be read, by this call or by another, has no age
+// to start on. Such a look is errHeldLookTooOld.
+func (l *heldLooks) startingLook(ctx context.Context, batchID string) (heldMarkerLook, error) {
 	counts, err := l.look(ctx, batchID)
 	if err != nil {
 		return heldMarkerLook{}, err
 	}
-	// A look is as old as its beginning, also the one this call made: the
-	// clock is read again now that the look is there.
-	if !counts.look.givenUp() && l.running()-counts.began > heldReadLookFor {
+	if !counts.look.givenUp() && !keptLookIsRecent(l.running(), counts.began) {
 		return heldMarkerLook{}, errHeldLookTooOld
 	}
 	return counts.look, nil
 }
 
-// keptLookIsRecent reports whether a read at now may start on a kept look
-// that found no marker and began at began: both are readings of the running
-// clock that worked, and the look began at most five minutes before now and
-// not after it. A look whose beginning is not known, as one that began while
-// the clock could not be read, is no look to start on: the read looks again.
+// keptLookIsRecent reports whether a read at now may start on a look that
+// found no marker and began at began: both are readings of the running clock
+// that worked, and the look began at most five minutes before now and not
+// after it. A look whose beginning is not known, as one that began while the
+// clock could not be read, is no look to start on.
 func keptLookIsRecent(now, began time.Duration) bool {
 	if now == runningClockFailed || began == runningClockFailed {
 		return false

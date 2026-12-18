@@ -22,7 +22,9 @@ import (
 // value was copied, and every request was kept before any was looked at.
 // parseCreateWithTheDecoder and noDuplicatesWithTheDecoder are that reading,
 // kept here so that the tests hold the two to the same answer for every
-// body: the same refusal, or the same create.
+// body: the same refusal, or the same create. poolTermsWithTheDecoder is its
+// reading of the pool object, which kept every name and value of the pool,
+// and a map of them, before it looked at any name.
 
 func parseCreateWithTheDecoder(body []byte) (Create, error) {
 	if len(body) > MaxCreateBytes {
@@ -57,7 +59,7 @@ func parseCreateWithTheDecoder(body []byte) (Create, error) {
 	}
 	requests := values[len(values)-1]
 	if withPool {
-		terms, err := PoolTermsFromCreate(values[3])
+		terms, err := poolTermsWithTheDecoder(values[3])
 		if err != nil {
 			return Create{}, err
 		}
@@ -91,6 +93,39 @@ func parseCreateWithTheDecoder(body []byte) (Create, error) {
 		return Create{}, ErrCount
 	}
 	return c, nil
+}
+
+func poolTermsWithTheDecoder(pool []byte) (PoolTerms, error) {
+	members, err := objectMembers(pool, true)
+	if err != nil {
+		return PoolTerms{}, err
+	}
+	terms := PoolTerms{OnDeadline: DefaultOnDeadline, MinPrivacy: DefaultMinPrivacy}
+	fields := map[string]*string{
+		"max_price":     &terms.MaxPrice,
+		"finish_within": &terms.FinishWithin,
+		"on_deadline":   &terms.OnDeadline,
+		"min_privacy":   &terms.MinPrivacy,
+	}
+	for name := range members {
+		if fields[name] == nil {
+			return PoolTerms{}, ErrFields
+		}
+	}
+	for _, name := range []string{"max_price", "finish_within"} {
+		if _, ok := members[name]; !ok {
+			return PoolTerms{}, ErrFields
+		}
+	}
+	for name, raw := range members {
+		if raw[0] != '"' || json.Unmarshal(raw, fields[name]) != nil {
+			return PoolTerms{}, ErrValue
+		}
+	}
+	if !terms.valid() {
+		return PoolTerms{}, ErrValue
+	}
+	return terms, nil
 }
 
 func noDuplicatesWithTheDecoder(raw []byte) error {
@@ -242,6 +277,89 @@ func TestParseCreateAnswersAsTheDecodersReadingDid(t *testing.T) {
 		}
 		for bodyName, body := range bodies {
 			sameReading(t, name+"/"+bodyName, []byte(body))
+		}
+	}
+
+	// The pool object, changed in one place: names that are not the pool's,
+	// first, last, between and many, alone or with the terms; terms
+	// missing, with names that are not the pool's and without; terms of
+	// other types, alone and with other faults; names spelled with escapes;
+	// and a pool's fault beside a fault elsewhere in the body.
+	terms := `{"finish_within":"2d","max_price":"150%"}`
+	many := func(n int) string {
+		names := make([]string, n)
+		for k := range names {
+			names[k] = `"n` + strconv.Itoa(k) + `":0`
+		}
+		return strings.Join(names, ",")
+	}
+	escapedAll := func(name string) string {
+		var b strings.Builder
+		for _, c := range name {
+			fmt.Fprintf(&b, "\\u%04x", c)
+		}
+		return b.String()
+	}
+	pools := map[string]string{
+		"a name not the pool's first":               `{"x":1,"finish_within":"2d","max_price":"150%"}`,
+		"a name not the pool's last":                `{"finish_within":"2d","max_price":"150%","x":1}`,
+		"a name not the pool's between":             `{"finish_within":"2d","x":1,"max_price":"150%"}`,
+		"many names not the pool's":                 `{` + many(1000) + `}`,
+		"many names not the pool's, then the terms": `{` + many(1000) + `,"finish_within":"2d","max_price":"150%"}`,
+		"the terms, then many names not the pool's": `{"finish_within":"2d","max_price":"150%",` + many(1000) + `}`,
+		"max_price missing":                         `{"finish_within":"2d"}`,
+		"finish_within missing":                     `{"max_price":"150%"}`,
+		"a term missing and a name not the pool's":  `{"max_price":"150%","x":1}`,
+		"a name not the pool's and a term missing":  `{"x":1,"max_price":"150%"}`,
+		"a number for a term":                       `{"finish_within":2,"max_price":"150%"}`,
+		"null for a term":                           `{"finish_within":"2d","max_price":null}`,
+		"an object for a term":                      `{"finish_within":{"a":1},"max_price":"150%"}`,
+		"an array for a term":                       `{"finish_within":["2d"],"max_price":"150%"}`,
+		"true for a term":                           `{"finish_within":"2d","max_price":true}`,
+		"a wrong type, then a name not the pool's":  `{"finish_within":2,"max_price":"150%","x":1}`,
+		"a name not the pool's, then a wrong type":  `{"x":1,"finish_within":2,"max_price":"150%"}`,
+		"a wrong type and a term missing":           `{"finish_within":2}`,
+		"all four terms":                            `{"finish_within":"2d","max_price":"150%","on_deadline":"spot","min_privacy":"confidential"}`,
+		"all four terms in another order":           `{"min_privacy":"confidential","on_deadline":"spot","max_price":"150%","finish_within":"2d"}`,
+		"an optional term of another type":          `{"finish_within":"2d","max_price":"150%","on_deadline":1}`,
+		"a term too long":                           `{"finish_within":"` + strings.Repeat("d", 129) + `","max_price":"150%"}`,
+		"a term at the limit":                       `{"finish_within":"` + strings.Repeat("d", 128) + `","max_price":"150%"}`,
+		"an empty term":                             `{"finish_within":"","max_price":"150%"}`,
+		"a term with an escape":                     `{"finish_within":"2` + "\\" + `u0064","max_price":"150%"}`,
+		"a term with a control character":           `{"finish_within":"2` + "\\" + `n","max_price":"150%"}`,
+		"a term's name with an escape":              `{"max` + "\\" + `u005fprice":"150%","finish_within":"2d"}`,
+		"the longest name all escapes":              `{"` + escapedAll("finish_within") + `":"2d","max_price":"150%"}`,
+		"a name all escapes, one byte longer":       `{"` + escapedAll("finish_within ") + `":"2d","max_price":"150%"}`,
+		"a name not the pool's with an escape":      `{"` + "\\" + `u0078":1,"finish_within":"2d","max_price":"150%"}`,
+		"a name one byte short of a term":           `{"max_pric":"150%","finish_within":"2d"}`,
+		"a name one byte past a term":               `{"max_price ":"150%","finish_within":"2d"}`,
+		"a term's name in capitals":                 `{"MAX_PRICE":"150%","finish_within":"2d"}`,
+		"a long name not the pool's":                `{"` + strings.Repeat("a", 100) + `":1,"finish_within":"2d","max_price":"150%"}`,
+		"a name that is a lone surrogate":           `{"` + "\\" + `ud800":1,"finish_within":"2d","max_price":"150%"}`,
+		"a term given twice":                        `{"max_price":"1%","max_price":"2%","finish_within":"2d"}`,
+		"a term given twice by an escape":           `{"max_price":"1%","max` + "\\" + `u005fprice":"2%","finish_within":"2d"}`,
+		"white space in the pool":                   "{ \"finish_within\" :\t\"2d\" ,\n\"max_price\" : \"150%\" }",
+		"a pool's name deeper down":                 `{"finish_within":"2d","max_price":"150%","x":{"max_price":"1%"}}`,
+		"an array":                                  `[]`,
+		"a string":                                  `"x"`,
+		"a number":                                  `1`,
+		"null":                                      `null`,
+	}
+	for poolName, object := range pools {
+		sameReading(t, "pool object/"+poolName, []byte(strings.Replace(pool, terms, object, 1)))
+	}
+	elsewhere := map[string]func(string) string{
+		"a name given twice in the requests": func(b string) string {
+			return withElements(b, append(elements(b), `{"a":0,"a":1}`))
+		},
+		"a number for a request":     func(b string) string { return withElements(b, append(elements(b), "0")) },
+		"a count of 4":               func(b string) string { return strings.Replace(b, `"count":3}`, `"count":4}`, 1) },
+		"a seal block spelled apart": func(b string) string { return strings.Replace(b, `"count":3}`, `"count":3.0}`, 1) },
+		"a model that is not a text": func(b string) string { return strings.Replace(b, `"model":"vendor/model-1"`, `"model":""`, 1) },
+	}
+	for faultName, fault := range elsewhere {
+		for _, poolName := range []string{"a name not the pool's first", "many names not the pool's", "a number for a term", "finish_within missing"} {
+			sameReading(t, "pool object/"+poolName+", and "+faultName, []byte(fault(strings.Replace(pool, terms, pools[poolName], 1))))
 		}
 	}
 

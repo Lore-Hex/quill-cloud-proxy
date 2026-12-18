@@ -313,6 +313,7 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.eachValue",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.escapedLen",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.hex4",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.isPoolTermName",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.isWhiteSpace",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.jsonStringEnd",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.jsonValueEnd",
@@ -320,6 +321,7 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.newCanonical",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.objectMembers",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.orderedMembers",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.poolTermsOfCheckedCreate",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.sealSingle",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.skipWhiteSpace",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.splitCanonical",
@@ -411,7 +413,8 @@ type gatewayBuild struct {
 // and sealedCreateAllNoInline, is made of this tree, whose create switch is
 // "off", and of this tree with that switch at "accept" (the one literal
 // changed, through an overlay). off holds the symbols of the builds of this
-// tree the caller has already made. No symbol of a build with the create off
+// tree the caller has already made; a build it does not hold, as when this
+// check runs alone, is made here. No symbol of a build with the create off
 // may be recognized as the create's, and every symbol that a build with it
 // at "accept" links and no build with it off does has to be. Every entry has
 // to match one of those where it applies, so that the lists name nothing no
@@ -430,10 +433,10 @@ func requireSealedCreateRecognized(t *testing.T, goBin, moduleRoot, tagSet strin
 	offNames, acceptNames := map[string]bool{}, map[string]bool{}
 	for _, b := range builds {
 		symbols, made := off[b.name]
-		if !made {
-			if b.name != sealedCreateAllNoInline.name {
-				t.Fatalf("the %s build of this tree was not made", b.name)
-			}
+		if made {
+			t.Logf("the %s build of this tree: the one made before this check", b.name)
+		} else {
+			t.Logf("the %s build of this tree: made for this check", b.name)
 			symbols = builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, b.extraArgs)
 		}
 		for _, symbol := range symbols {
@@ -700,21 +703,23 @@ func TestSealedCreateOpeningChainPinned(t *testing.T) {
 		{name: "confirmSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "writeSealedCreate"},
 		{name: "createSealed", file: "internal/batch/storage_create_sealed.go", function: "CreateSealed"},
 		{name: "createSealed", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "createSealedPermitted", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "createSealedPermitted", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
 		{name: "writeSealedAnswer", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
 		{name: "writeSealedAnswer", file: "cmd/enclave/batch.go", function: "writeSealedAnswer"},
-		{name: "writeSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "writeSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
 		{name: "writeSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "writeSealedCreate"},
 		{name: "OpenCreate", file: "cmd/enclave/sealed_custody_held_gcp.go", function: "OpenCreate"},
 		{name: "OpenCreate", file: "internal/batch/held_sealed.go", function: "openCreate"},
 		{name: "OpenCreate", file: "internal/batch/held_sealed.go", function: "package level"},
 		{name: "OpenRequests", file: "internal/batch/sealedfmt/suites.go", function: "OpenRequests"},
-		{name: "OpenRequests", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "OpenRequests", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
 		{name: "openCreate", file: "internal/batch/held_sealed.go", function: "openCreate"},
-		{name: "openCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
+		{name: "openCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
 		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
 		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
 	}, "serveSealedCreate", "CreateSealed", "OpenRequests", "openCreate", "OpenCreate",
-		"createSealed", "writeSealedCreate", "confirmSealedCreate", "writeSealedAnswer")
+		"createSealed", "createSealedPermitted", "writeSealedCreate", "confirmSealedCreate", "writeSealedAnswer")
 }
 
 // A sealed create refuses a model that fans out only if the service was
