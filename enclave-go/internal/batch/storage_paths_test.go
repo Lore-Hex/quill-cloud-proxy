@@ -312,7 +312,7 @@ func TestStorageFinishingAndRecovery(t *testing.T) {
 			}
 			stored, _ := f.store.Get(ctx, finished)
 			e, _ := format3.ParseEnvelope(stored.Data)
-			if err := f.writer.checkRecordMAC(finished, e); err != nil {
+			if err := f.writer.checkRecordMAC(context.Background(), finished, e); err != nil {
 				t.Fatal(err)
 			}
 			if bytes.Equal(stored.Data, active.Data) {
@@ -601,7 +601,7 @@ func TestStoragePoolClaimsRewritesAndPermissionOnCollaborators(t *testing.T) {
 	if !ok {
 		t.Fatal("rewrite lost envelope")
 	}
-	if err = f.writer.checkRecordMAC(f.name, e); err != nil {
+	if err = f.writer.checkRecordMAC(context.Background(), f.name, e); err != nil {
 		t.Fatal(err)
 	}
 	f.clocks.advanceRunning(heldPermissionFor)

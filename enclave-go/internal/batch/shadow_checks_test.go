@@ -56,7 +56,7 @@ func TestShadowWorkCarriesAndChecksTheFieldsToTheFinishedRecord(t *testing.T) {
 			// The field is the finished name's: under the active name the
 			// same bytes have another MAC.
 			input, _ := format3.RecordSideMACInput(activeName(id), side.Schema, side.Epoch, side.Manifest, without)
-			if mac, _ := f.keys.MAC(side.Epoch, input); bytes.Equal(mac, side.MAC[:]) {
+			if mac, _ := f.keys.MAC(side.Epoch, lastingUntil, input); bytes.Equal(mac, side.MAC[:]) {
 				t.Fatal("the finished record carries a field of its active name")
 			}
 
@@ -737,7 +737,7 @@ func TestShadowArtifactChecks(t *testing.T) {
 			without, side := format3.CutSide(stored, false)
 			_, hash := f.manifestOf(t, id)
 			aad, _ := format3.ContentKeyAAD(id, trustedrouter.LookupHash("sk-tr-owner"), hash)
-			wrapped, err := f.keys.WrapDEK(side.Epoch, bytes.Repeat([]byte{7}, format3.DEKSize), aad)
+			wrapped, err := f.keys.WrapDEK(side.Epoch, lastingUntil, bytes.Repeat([]byte{7}, format3.DEKSize), aad)
 			if err != nil {
 				t.Fatal(err)
 			}

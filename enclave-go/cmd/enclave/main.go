@@ -389,6 +389,13 @@ func main() {
 						},
 					}
 				}
+				// The fan-out rule is the sealed create's alone. With the
+				// create off the service is handed none, and the rule is not
+				// linked into the gateway.
+				var sealedFanOut func(string) bool
+				if sealedCreateMode != "off" {
+					sealedFanOut = sealedFanOutModel
+				}
 				batchGateway, err = batchapi.New(batchapi.Options{
 					Store:                 batchapi.NewGCSStoreWithTokenSource(batchConfig.Bucket, identity),
 					Protector:             &batchapi.EnvelopeProtector{KMS: kms, KeyName: batchConfig.KMSKey},
@@ -401,6 +408,7 @@ func main() {
 					Logf: func(format string, args ...any) {
 						fmt.Fprintf(os.Stderr, format+"\n", args...)
 					},
+					SealedFanOutModel: sealedFanOut,
 				})
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "batch.service_start_failed err=%q\n", err.Error())

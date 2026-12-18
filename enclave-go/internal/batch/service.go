@@ -64,6 +64,11 @@ type Options struct {
 	Now                   func() time.Time
 	Logf                  func(string, ...any)
 	Auction               *AuctionOptions
+	// SealedFanOutModel reports a model that is a route which fans out to
+	// several requests of its own; a sealed create that names one is refused
+	// by a rule about the clear part (first launch design, "A sealed item
+	// never enters a route that fans out"). Nil refuses none.
+	SealedFanOutModel func(model string) bool
 }
 
 type Service struct {
@@ -100,6 +105,8 @@ type Service struct {
 	logf                  func(string, ...any)
 	wake                  chan struct{}
 	scanPageToken         string
+	sealedFanOut          func(string) bool
+	sealedLines           sealedRefusalLines
 }
 
 var errLeaseLost = errors.New("batch lease lost")
@@ -555,6 +562,7 @@ func New(options Options) (*Service, error) {
 		now:                   options.Now,
 		logf:                  options.Logf,
 		wake:                  make(chan struct{}, 1),
+		sealedFanOut:          options.SealedFanOutModel,
 	}, nil
 }
 

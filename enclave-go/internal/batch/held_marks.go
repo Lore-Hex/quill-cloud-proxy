@@ -142,15 +142,15 @@ func (m *heldMarks) writeAll(ctx context.Context) ([]HeldEpoch, time.Time, bool)
 		holding[epoch.ID] = true
 		slots <- struct{}{}
 		writes.Add(1)
-		go func(epoch format3.EpochID) {
+		go func(epoch HeldEpoch) {
 			defer writes.Done()
 			defer func() { <-slots }()
-			if _, sent, err := m.writeMark(epochsCtx, holderMarkName(epoch, m.workerID)); err == nil {
+			if _, sent, err := m.writeMark(epochsCtx, holderMarkName(epoch.ID, m.workerID)); err == nil {
 				m.permissions.acknowledged(epoch, sent)
 			} else {
-				m.logf("batch.custody_mark_failed epoch=%s", epoch)
+				m.logf("batch.custody_mark_failed epoch=%s", epoch.ID)
 			}
-		}(epoch.ID)
+		}(epoch)
 	}
 	writes.Wait()
 	cancelEpochs()

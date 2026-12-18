@@ -173,7 +173,7 @@ func TestStorageSchema2RewriteAndCheck4(t *testing.T) {
 	if env.Schema != sealedfmt.RecordSchema {
 		t.Errorf("rewritten envelope schema = %d, want %d", env.Schema, sealedfmt.RecordSchema)
 	}
-	if err := f.writer.checkRecordMAC(f.name, env); err != nil {
+	if err := f.writer.checkRecordMAC(ctx, f.name, env); err != nil {
 		t.Errorf("rewritten record MAC failed: %v", err)
 	}
 	decoded, err := decodeJob(env.Record)
@@ -1596,5 +1596,364 @@ func TestFinishingReplacesARecordThatOnlyCheck4Refuses(t *testing.T) {
 	h, plain, err := f.service.openRecord(ctx, after, "")
 	if err != nil || h == nil || !validRecordFor(h, plain) {
 		t.Fatalf("what finishing left does not pass check 4: %v %s", err, plain)
+	}
+}
+
+func TestLoadSealedJob(t *testing.T) {
+	// Valid sealed managed schema 2 job loads with its operation and writes nothing.
+	f := newSchema2StorageFixture(t, false, true)
+	stored, err := f.store.Get(t.Context(), f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.mu.Lock()
+	putsBefore := len(f.store.puts)
+	f.store.mu.Unlock()
+	loaded, err := f.service.loadSealedJob(t.Context(), stored)
+	if err != nil {
+		t.Fatalf("loadSealedJob: %v", err)
+	}
+	if loaded.ID != f.id || !loaded.Sealed || !reflect.DeepEqual(loaded.EndBound, f.managed.EndBound) || loaded.EndBound == nil {
+		t.Fatalf("loaded job = %+v", loaded)
+	}
+	if loaded.storage == nil || loaded.storage.job == nil ||
+		loaded.storage.job.schema != sealedfmt.RecordSchema ||
+		!loaded.storage.job.sealed || loaded.storage.job.seal == nil ||
+		loaded.storage.job.manifest.Kind != format3.KindManaged {
+		t.Fatalf("loaded operation = %+v", loaded.storage)
+	}
+	f.store.mu.Lock()
+	putsAfter := len(f.store.puts)
+	f.store.mu.Unlock()
+	if putsAfter != putsBefore {
+		t.Fatalf("loadSealedJob wrote %d objects, want 0", putsAfter-putsBefore)
+	}
+
+	// Non-sealed-managed records answer errSealedConflict and write nothing.
+	readFixture := func(t *testing.T, f *storageFixture) (*storageFixture, StoredObject) {
+		t.Helper()
+		o, err := f.store.Get(t.Context(), f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, o
+	}
+	conflictCases := []struct {
+		name  string
+		setup func(*testing.T) (*storageFixture, StoredObject)
+	}{
+		{"unsealed schema 2 managed", func(t *testing.T) (*storageFixture, StoredObject) {
+			return readFixture(t, newSchema2StorageFixture(t, false, false))
+		}},
+		{"sealed schema 2 pool", func(t *testing.T) (*storageFixture, StoredObject) {
+			return readFixture(t, newSchema2StorageFixture(t, true, true))
+		}},
+		{"unsealed schema 2 pool", func(t *testing.T) (*storageFixture, StoredObject) {
+			return readFixture(t, newSchema2StorageFixture(t, true, false))
+		}},
+		{"schema 1 managed", func(t *testing.T) (*storageFixture, StoredObject) { return readFixture(t, newStorageFixture(t, false)) }},
+		{"format 2 record", func(t *testing.T) (*storageFixture, StoredObject) {
+			f := newStorageFixture(t, false)
+			f.put(t, f.name, f.record)
+			return readFixture(t, f)
+		}},
+	}
+	for _, tc := range conflictCases {
+		t.Run("conflict/"+tc.name, func(t *testing.T) {
+			f, obj := tc.setup(t)
+			f.store.mu.Lock()
+			before := len(f.store.puts)
+			f.store.mu.Unlock()
+			_, err := f.service.loadSealedJob(t.Context(), obj)
+			if !errors.Is(err, errSealedConflict) {
+				t.Fatalf("loadSealedJob = %v, want errSealedConflict", err)
+			}
+			f.store.mu.Lock()
+			after := len(f.store.puts)
+			f.store.mu.Unlock()
+			if after != before {
+				t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+			}
+		})
+	}
+
+	// A record that is not an envelope and does not decode as a job of
+	// today's format is not a job at all: check 1 fails, as for a read, with
+	// its line, and nothing is written.
+	for _, data := range []string{"{", "{}", `{"id":"batch_0"}`} {
+		t.Run("check 1 failure/"+data, func(t *testing.T) {
+			f := newSchema2StorageFixture(t, false, true)
+			var lines []string
+			f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+			f.store.mu.Lock()
+			before := len(f.store.puts)
+			f.store.mu.Unlock()
+			_, err := f.service.loadSealedJob(t.Context(), StoredObject{Name: f.name, Data: []byte(data)})
+			if !errors.Is(err, errStorageInvalid) || errors.Is(err, errSealedConflict) {
+				t.Fatalf("loadSealedJob = %v, want check 1 failure", err)
+			}
+			wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=unavailable check=1", f.id)
+			if len(lines) != 1 || lines[0] != wantLine {
+				t.Errorf("log lines = %q, want %q", lines, wantLine)
+			}
+			f.store.mu.Lock()
+			after := len(f.store.puts)
+			f.store.mu.Unlock()
+			if after != before {
+				t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+			}
+		})
+	}
+
+	// Check 4 failure answers a check error, writes batch.custody_invalid, and
+	// writes no store object.
+	t.Run("check 4 failure", func(t *testing.T) {
+		f := newSchema2StorageFixture(t, false, true)
+		var lines []string
+		f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+		bad := f.managed
+		bad.EndBound = endBound(*bad.EndBound + 1)
+		b, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.writeRecord(t, b)
+		obj, err := f.store.Get(t.Context(), f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.store.mu.Lock()
+		before := len(f.store.puts)
+		f.store.mu.Unlock()
+		_, err = f.service.loadSealedJob(t.Context(), obj)
+		var failed *heldCheckError
+		if !errors.As(err, &failed) || failed.check != 4 {
+			t.Fatalf("loadSealedJob = %v, want check 4 failure", err)
+		}
+		wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", f.id, heldTestEpoch.String())
+		if len(lines) != 1 || lines[0] != wantLine {
+			t.Errorf("log lines = %q, want %q", lines, wantLine)
+		}
+		f.store.mu.Lock()
+		after := len(f.store.puts)
+		f.store.mu.Unlock()
+		if after != before {
+			t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+		}
+	})
+
+	// Without permission, or with a lost epoch, loadSealedJob answers
+	// errHeldKeyUnavailable and writes no marker or other object.
+	t.Run("without permission", func(t *testing.T) {
+		f := newSchema2StorageFixture(t, false, true)
+		obj, err := f.store.Get(t.Context(), f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clocks.advanceRunning(heldPermissionFor)
+		f.store.mu.Lock()
+		before := len(f.store.puts)
+		f.store.mu.Unlock()
+		_, err = f.service.loadSealedJob(t.Context(), obj)
+		if !errors.Is(err, errHeldKeyUnavailable) {
+			t.Fatalf("loadSealedJob = %v, want errHeldKeyUnavailable", err)
+		}
+		f.store.mu.Lock()
+		after := len(f.store.puts)
+		f.store.mu.Unlock()
+		if after != before {
+			t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+		}
+	})
+
+	t.Run("epoch lost never writes marker", func(t *testing.T) {
+		f := newSchema2StorageFixture(t, false, true)
+		obj, err := f.store.Get(t.Context(), f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.keys.setUsable(heldTestEpoch, false)
+		f.store.advance(3 * time.Hour)
+		f.clocks.advanceRunning(3 * time.Hour)
+		f.store.mu.Lock()
+		before := len(f.store.puts)
+		f.store.mu.Unlock()
+		_, err = f.service.loadSealedJob(t.Context(), obj)
+		if !errors.Is(err, errHeldKeyUnavailable) {
+			t.Fatalf("loadSealedJob = %v, want errHeldKeyUnavailable", err)
+		}
+		if _, markerErr := f.store.Get(t.Context(), lostMarkerName(f.id)); !errors.Is(markerErr, ErrNotFound) {
+			t.Fatalf("loadSealedJob wrote a lost marker: %v", markerErr)
+		}
+		f.store.mu.Lock()
+		after := len(f.store.puts)
+		f.store.mu.Unlock()
+		if after != before {
+			t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+		}
+	})
+}
+
+func TestRequestEpochsRateLimit(t *testing.T) {
+	// A service without a held runtime does nothing.
+	unconfigured := &Service{}
+	unconfigured.requestEpochs()
+	unconfigured.requestMissingEpoch(heldTestEpoch)
+
+	// A service configured without AskPeers does nothing.
+	noAsk := &Service{store: newFakeTimedStore()}
+	if err := noAsk.ConfigureHeldStorage(HeldRuntime{Keys: newFakeKeyring(heldTestEpoch), Clocks: newFakeClocks().clocks()}); err != nil {
+		t.Fatal(err)
+	}
+	noAsk.requestEpochs()
+	noAsk.requestMissingEpoch(heldOtherEpoch)
+
+	// With AskPeers, calls are limited to once in 30 seconds on the running
+	// clock, shared between requestEpochs and requestMissingEpoch.
+	clocks := newFakeClocks()
+	asks := 0
+	s := &Service{store: newFakeTimedStore()}
+	if err := s.ConfigureHeldStorage(HeldRuntime{
+		Keys:     newFakeKeyring(heldTestEpoch),
+		Clocks:   clocks.clocks(),
+		AskPeers: func() { asks++ },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.requestEpochs()
+	s.requestEpochs()
+	if asks != 1 {
+		t.Fatalf("two immediate calls asked %d times, want 1", asks)
+	}
+	clocks.advanceRunning(29 * time.Second)
+	s.requestEpochs()
+	if asks != 1 {
+		t.Fatalf("call at 29s asked %d times, want 1", asks)
+	}
+	clocks.advanceRunning(time.Second)
+	s.requestEpochs()
+	if asks != 2 {
+		t.Fatalf("call at 30s asked %d times, want 2", asks)
+	}
+
+	// Held epoch does not ask; missing epoch asks under the same 30s limit.
+	clocks.advanceRunning(30 * time.Second)
+	s.requestMissingEpoch(heldTestEpoch)
+	if asks != 2 {
+		t.Fatalf("requestMissingEpoch for held epoch asked %d times, want 2", asks)
+	}
+	s.requestMissingEpoch(heldOtherEpoch)
+	if asks != 3 {
+		t.Fatalf("requestMissingEpoch for missing epoch asked %d times, want 3", asks)
+	}
+	s.requestEpochs()
+	if asks != 3 {
+		t.Fatalf("requestEpochs inside shared 30s window asked %d times, want 3", asks)
+	}
+	clocks.advanceRunning(30 * time.Second)
+	s.requestEpochs()
+	if asks != 4 {
+		t.Fatalf("requestEpochs after shared 30s window asked %d times, want 4", asks)
+	}
+}
+
+// A running clock that cannot be read answers its failure value. Nothing is
+// asked on it, and no next time is set from it: the first reading that works
+// asks at once.
+func TestRequestEpochsOnAFailedClock(t *testing.T) {
+	var reading time.Duration
+	asks := 0
+	s := &Service{store: newFakeTimedStore()}
+	clocks := newFakeClocks().clocks()
+	clocks.Running = func() time.Duration { return reading }
+	if err := s.ConfigureHeldStorage(HeldRuntime{
+		Keys:     newFakeKeyring(heldTestEpoch),
+		Clocks:   clocks,
+		AskPeers: func() { asks++ },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reading = runningClockFailed
+	for range 3 {
+		s.requestEpochs()
+		s.requestMissingEpoch(heldOtherEpoch)
+	}
+	if asks != 0 {
+		t.Fatalf("asked %d times on a failed clock, want 0", asks)
+	}
+	reading = time.Hour
+	s.requestEpochs()
+	if asks != 1 {
+		t.Fatalf("asked %d times on the first reading that works, want 1", asks)
+	}
+	s.requestEpochs()
+	if asks != 1 {
+		t.Fatalf("asked %d times inside 30s of the last ask, want 1", asks)
+	}
+}
+
+// A Pool record under its own name is checked as a read of that name checks
+// it, with the Pool decoder and against its manifest, before it is a
+// conflict: one whose copy of the model is not its manifest's fails check 4,
+// with its line, and nothing is written.
+//
+// The model is changed in two ways: to one that is no Pool model, which the
+// Pool decoder refuses by itself, and to another spelling of the manifest's
+// grade than the manifest's model, which only the comparison with the
+// manifest refuses.
+func TestLoadSealedJobChecksAPoolRecordAsAReadDoes(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+		decodes     bool
+	}{
+		{name: "a model that is no Pool model", model: "trustedrouter/other"},
+		{name: "the grade spelled apart from the manifest's model", model: "efficient", decodes: true},
+	} {
+		for _, sealed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, sealed: %v", tc.name, sealed), func(t *testing.T) {
+				f := newSchema2StorageFixture(t, true, sealed)
+				changed := f.pool
+				if changed.Model != "trustedrouter/efficient" {
+					t.Fatalf("the fixture's model is %q, want trustedrouter/efficient", changed.Model)
+				}
+				changed.Model = tc.model
+				b, err := json.Marshal(changed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := decodeAuctionJob(b); (err == nil) != tc.decodes {
+					t.Fatalf("the Pool decoder reads the model %q: %v, want it read: %v", tc.model, err, tc.decodes)
+				}
+				f.writeRecord(t, b)
+				obj, err := f.store.Get(t.Context(), f.name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var lines []string
+				f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+				f.store.mu.Lock()
+				before := len(f.store.puts)
+				f.store.mu.Unlock()
+
+				_, err = f.service.loadSealedJob(t.Context(), obj)
+				var failed *heldCheckError
+				if !errors.As(err, &failed) || failed.check != 4 || errors.Is(err, errSealedConflict) {
+					t.Fatalf("loadSealedJob = %v, want check 4 failure", err)
+				}
+				wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", f.id, heldTestEpoch.String())
+				if len(lines) != 1 || lines[0] != wantLine {
+					t.Errorf("log lines = %q, want %q", lines, wantLine)
+				}
+				f.store.mu.Lock()
+				after := len(f.store.puts)
+				f.store.mu.Unlock()
+				if after != before {
+					t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+				}
+				if _, err := f.service.loadAuctionJob(t.Context(), obj, ""); !errors.As(err, &failed) || failed.check != 4 {
+					t.Fatalf("a read of the record = %v, want check 4 failure", err)
+				}
+			})
+		}
 	}
 }

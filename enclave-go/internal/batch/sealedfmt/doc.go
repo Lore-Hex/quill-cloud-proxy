@@ -38,5 +38,7 @@
 //
 // The package imports the standard library and format3 only, and a test pins
 // that list: it cannot name the cloud key service, the batch service or a
-// custody package. Nothing in the gateway uses it yet.
+// custody package. The batch service's storage reads its manifest, and the
+// sealed create uses its request, header, receipt, refusal and detail
+// formats.
 package sealedfmt

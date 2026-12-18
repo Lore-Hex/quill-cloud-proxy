@@ -28,7 +28,7 @@ func warmFixture(t *testing.T) (f *heldFixture, name string, sealed []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.protector.open(f.job, name, sealed); err != nil {
+	if _, err := f.protector.open(context.Background(), f.job, name, sealed); err != nil {
 		t.Fatal(err)
 	}
 	return f, name, sealed
@@ -46,7 +46,7 @@ func TestHeldProtectorAsksAgainAfterWaitingForItsLock(t *testing.T) {
 	acts := map[string]func() error{
 		"open content with a kept key": func() error {
 			var err error
-			opened, err = f.protector.open(f.job, name, sealed)
+			opened, err = f.protector.open(context.Background(), f.job, name, sealed)
 			return err
 		},
 		"seal content with the kept key": func() error {
@@ -195,7 +195,7 @@ func TestHeldProtectorAsksAgainBeforeItDecrypts(t *testing.T) {
 	manifestName := manifestObjectName(heldTestID)
 	for label, act := range map[string]func(p *heldProtector) (any, error){
 		"content": func(p *heldProtector) (any, error) {
-			plaintext, err := p.open(f.job, name, sealed)
+			plaintext, err := p.open(context.Background(), f.job, name, sealed)
 			if plaintext == nil {
 				return nil, err
 			}
@@ -251,7 +251,7 @@ func TestWhatTheHeldKeySaidStandsWhateverComesAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused := map[string]func(p *heldProtector) error{
-		"an unwrap for content": func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err },
+		"an unwrap for content": func(p *heldProtector) error { _, err := p.open(context.Background(), f.job, name, sealed); return err },
 		"an unwrap for the manifest": func(p *heldProtector) error {
 			_, err := p.manifestFor(context.Background(), heldTestID, manifestName, heldTestEpoch, f.job.manifestHash, fetchBytes(f.manifest, nil))
 			return err
@@ -260,7 +260,9 @@ func TestWhatTheHeldKeySaidStandsWhateverComesAfter(t *testing.T) {
 			_, _, err := p.openJob(context.Background(), heldTestID, activeJobName(heldTestID), manifestName, f.stored, fetchBytes(f.manifest, nil))
 			return err
 		},
-		"a MAC that is checked": func(p *heldProtector) error { return p.checkRecordMAC(activeJobName(heldTestID), envelope) },
+		"a MAC that is checked": func(p *heldProtector) error {
+			return p.checkRecordMAC(context.Background(), activeJobName(heldTestID), envelope)
+		},
 		"a MAC that is made": func(p *heldProtector) error {
 			_, err := p.sealRecord(f.job, activeJobName(heldTestID), f.record)
 			return err
@@ -317,7 +319,7 @@ func TestWhatTheHeldKeySaidStandsWhateverComesAfter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.fresh().open(f.job, name, damagedContent); !errors.Is(err, errHeldArtifact) {
+	if _, err := f.fresh().open(context.Background(), f.job, name, damagedContent); !errors.Is(err, errHeldArtifact) {
 		t.Errorf("content whose key does not unwrap, the permission gone right after: %v", err)
 	}
 	f.keys.afterOp = nil
@@ -353,8 +355,10 @@ func TestAHeldKeyOperationThatFailsIsNotACheckThatFailed(t *testing.T) {
 			_, err := p.sealRecord(f.job, activeJobName(heldTestID), f.record)
 			return err
 		},
-		"a MAC that is checked": func(p *heldProtector) error { return p.checkRecordMAC(activeJobName(heldTestID), envelope) },
-		"an unwrap for content": func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err },
+		"a MAC that is checked": func(p *heldProtector) error {
+			return p.checkRecordMAC(context.Background(), activeJobName(heldTestID), envelope)
+		},
+		"an unwrap for content": func(p *heldProtector) error { _, err := p.open(context.Background(), f.job, name, sealed); return err },
 		"an unwrap for the manifest": func(p *heldProtector) error {
 			_, err := p.manifestFor(context.Background(), heldTestID, manifestName, heldTestEpoch, f.job.manifestHash, fetchBytes(f.manifest, nil))
 			return err
@@ -514,12 +518,12 @@ func TestHeldProtectorAsksAtEachPoint(t *testing.T) {
 		want  string
 		act   func(p *heldProtector) error
 	}{
-		{"open content, its key in memory", true, "free held free", func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err }},
-		{"open content, nothing in memory", false, "free held free", func(p *heldProtector) error { _, err := p.open(f.job, name, sealed); return err }},
+		{"open content, its key in memory", true, "free held free", func(p *heldProtector) error { _, err := p.open(context.Background(), f.job, name, sealed); return err }},
+		{"open content, nothing in memory", false, "free held free", func(p *heldProtector) error { _, err := p.open(context.Background(), f.job, name, sealed); return err }},
 		{"seal content, the key in memory", true, "free held free", func(p *heldProtector) error { _, err := p.seal(f.job, name, []byte("x")); return err }},
 		{"seal content, a new key", false, "free held free", func(p *heldProtector) error { _, err := p.seal(f.job, name, []byte("x")); return err }},
 		{"seal a record", true, "free", func(p *heldProtector) error { _, err := p.sealRecord(f.job, activeName, f.record); return err }},
-		{"check a record's MAC", true, "free", func(p *heldProtector) error { return p.checkRecordMAC(activeName, envelope) }},
+		{"check a record's MAC", true, "free", func(p *heldProtector) error { return p.checkRecordMAC(context.Background(), activeName, envelope) }},
 		{"the manifest, in memory", true, "free held", func(p *heldProtector) error {
 			_, err := p.manifestFor(context.Background(), heldTestID, manifestName, heldTestEpoch, f.job.manifestHash, fetchBytes(f.manifest, nil))
 			return err
@@ -542,7 +546,7 @@ func TestHeldProtectorAsksAtEachPoint(t *testing.T) {
 		}},
 		// The three places where something is taken from memory, each alone.
 		{"take a kept key for opening", true, "held", func(p *heldProtector) error {
-			dek, err := p.openingKey(heldTestEpoch, aad, artifact.WrappedDEK)
+			dek, err := p.openingKey(context.Background(), heldTestEpoch, aad, artifact.WrappedDEK)
 			clear(dek)
 			return err
 		}},
@@ -607,9 +611,12 @@ func TestWithoutThePermissionNothingIsJudged(t *testing.T) {
 
 	f.keys.setUsable(heldTestEpoch, false)
 	acts := map[string]func() error{
-		"open what is not an artifact": func() error { _, err := f.protector.open(f.job, name, []byte("not an artifact")); return err },
+		"open what is not an artifact": func() error {
+			_, err := f.protector.open(context.Background(), f.job, name, []byte("not an artifact"))
+			return err
+		},
 		"open today's artifact": func() error {
-			_, err := f.protector.open(f.job, name, []byte(`{"version":2,"kms_key":"k","wrapped_dek":"AA==","nonce":"AA==","ciphertext":"AA=="}`))
+			_, err := f.protector.open(context.Background(), f.job, name, []byte(`{"version":2,"kms_key":"k","wrapped_dek":"AA==","nonce":"AA==","ciphertext":"AA=="}`))
 			return err
 		},
 		"open a job whose manifest is damaged": func() error {
@@ -618,8 +625,10 @@ func TestWithoutThePermissionNothingIsJudged(t *testing.T) {
 			_, _, err := f.fresh().openJob(context.Background(), heldTestID, activeJobName(heldTestID), manifestName, f.stored, fetchBytes([]byte("{}"), &fetched))
 			return err
 		},
-		"check a MAC that is wrong":             func() error { return f.protector.checkRecordMAC(activeJobName(heldTestID), wrongMAC) },
-		"check a MAC under a name of no form":   func() error { return f.protector.checkRecordMAC("", envelope) },
+		"check a MAC that is wrong": func() error {
+			return f.protector.checkRecordMAC(context.Background(), activeJobName(heldTestID), wrongMAC)
+		},
+		"check a MAC under a name of no form":   func() error { return f.protector.checkRecordMAC(context.Background(), "", envelope) },
 		"seal a record under a name of no form": func() error { _, err := f.protector.sealRecord(f.job, "", f.record); return err },
 		"seal content for a job of no form":     func() error { _, err := f.protector.seal(&noForm, name, []byte("x")); return err },
 		"seal a manifest that is not valid": func() error {

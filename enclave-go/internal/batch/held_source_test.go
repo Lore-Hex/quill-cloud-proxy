@@ -24,7 +24,8 @@ import (
 //   - no method of a type declared in a held file is declared outside them.
 //     A method belongs to the type its receiver has when the package is
 //     checked, whatever alias the receiver is written with;
-//   - of other packages, only the ones on the second list.
+//   - of other packages, only the ones on the second list, and of a package
+//     on the third list only the members it names.
 //
 // What the test does not see: what is handed to the held code from outside.
 // The keys behind heldKeys, a function that reads the store, a value behind
@@ -41,6 +42,7 @@ var heldAllowedOutside = map[string]string{
 	"auctionArtifactPrefix": "a constant: where the artifacts of Pool jobs are stored",
 	"activePrefix":          "a constant: where the active records of managed jobs are stored",
 	"auctionActivePrefix":   "a constant: where the active records of Pool jobs are stored",
+	"runningClockFailed":    "a constant: what the running clock answers when it cannot be read, a time no reading reaches",
 	"ObjectStore":           "the store's interface: named objects read, written, deleted and listed; whoever makes the store decides what is behind it",
 	"StoredObject":          "a value of the store's interface: a name, bytes and a generation",
 	"ObjectMeta":            "a value of the store's interface: a name, a generation and a time",
@@ -52,6 +54,7 @@ var heldAllowedOutside = map[string]string{
 const (
 	heldFormat3Path   = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	heldSealedfmtPath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	heldSendcheckPath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 // heldAllowedImports is every package a held file may import.
@@ -62,6 +65,19 @@ var heldAllowedImports = map[string]bool{
 	// sealedfmt is a package of formats only, which a test of its own
 	// keeps from naming the cloud key service or the batch service.
 	heldSealedfmtPath: true,
+	// sendcheck carries a caller's check in a context and asks it. A key
+	// act that the protector makes for a caller asks that check, which the
+	// caller made; sendcheck itself imports nothing of this module. Of it
+	// the held files use Check alone (heldAllowedMembers).
+	heldSendcheckPath: true,
+}
+
+// heldAllowedMembers is, for a package of which the held files may use some
+// members only, every member they may use, and why.
+var heldAllowedMembers = map[string]map[string]string{
+	heldSendcheckPath: {
+		"Check": "asks the check that the caller's context carries, which the caller made; it sends nothing and sets nothing",
+	},
 }
 
 // todaysProtector is what the held files must never reach: today's
@@ -279,9 +295,17 @@ func checkHeldSource(t *testing.T, extra map[string]string) heldSourceReport {
 				}
 				// A member that did not resolve: of a package (its imports
 				// are empty here) or of a value whose type comes from one.
+				// Of a package with a list of members, only those.
 				if ident, ok := n.X.(*ast.Ident); ok {
-					if _, isPackage := info.Uses[ident].(*types.PkgName); isPackage {
+					if imported, isPackage := info.Uses[ident].(*types.PkgName); isPackage {
 						skip[n.Sel] = true
+						importPath := imported.Imported().Path()
+						if members, listed := heldAllowedMembers[importPath]; listed {
+							if _, allowed := members[n.Sel.Name]; !allowed {
+								report.problems = append(report.problems,
+									where+" uses "+path.Base(importPath)+"."+n.Sel.Name+", which is not on the list of what the held files use of "+importPath)
+							}
+						}
 						return true
 					}
 				}
@@ -431,6 +455,7 @@ import (
 	"errors"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 type heldFixtureReader interface {
@@ -438,13 +463,16 @@ type heldFixtureReader interface {
 }
 
 func heldFixtureWithin(ctx context.Context, p *heldProtector, job *heldJob, reader heldFixtureReader) ([]byte, error) {
+	if err := sendcheck.Check(ctx); err != nil {
+		return nil, err
+	}
 	stored, err := reader.Read(ctx, artifactPrefix+job.batchID)
 	if err != nil {
 		return nil, errors.Join(err, errHeldArtifact)
 	}
 	artifact := format3.Artifact{Epoch: job.epoch}
 	_ = artifact.Nonce
-	return p.open(job, manifestObjectName(job.batchID), stored)
+	return p.open(ctx, job, manifestObjectName(job.batchID), stored)
 }
 `})
 	if len(within.problems) != 0 || strings.Join(within.reached, " ") != strings.Join(clean.reached, " ") {
@@ -506,6 +534,26 @@ import "net/http"
 
 var heldFixtureClient = http.DefaultClient
 `, func(r heldSourceReport) bool { return mentions(r, "imports net/http") }},
+		"a member of the send check other than Check": {
+			"held_fixture.go", `package batch
+
+import "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+
+var _ = sendcheck.Do
+`, func(r heldSourceReport) bool { return mentions(r, "uses sendcheck.Do") }},
+		"a member of the send check other than Check, under another name": {
+			"held_fixture.go", `package batch
+
+import (
+	"context"
+
+	checks "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+)
+
+func heldFixtureWith(ctx context.Context) context.Context {
+	return checks.With(ctx, func() error { return nil })
+}
+`, func(r heldSourceReport) bool { return mentions(r, "uses sendcheck.With") }},
 		"a method of a held type, declared outside the held files": {
 			"other_fixture.go", `package batch
 

@@ -33,6 +33,9 @@ type fakeHeldKeys struct {
 	wraps   int
 	unwraps int
 	macs    int
+	// used counts the key operations that used a key: those that passed
+	// the switch and the act's own end.
+	used int
 	// onAsk, when set, runs after every MayUse, when its answer is made.
 	onAsk func()
 	// onWrap, onUnwrap and onMAC, when set, run at the start of every such
@@ -78,12 +81,38 @@ func (k *fakeHeldKeys) counts() (asked, wraps, unwraps, macs int) {
 	return k.asked, k.wraps, k.unwraps, k.macs
 }
 
-func (k *fakeHeldKeys) MayUse(epoch format3.EpochID) bool {
+// usedKeys is how many key operations used a key.
+func (k *fakeHeldKeys) usedKeys() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.used
+}
+
+// usableLocked is the switch for the epoch and every other one given.
+func (k *fakeHeldKeys) usableLocked(epoch format3.EpochID, also []format3.EpochID) bool {
+	if !k.epochs[epoch] {
+		return false
+	}
+	for _, other := range also {
+		if !k.epochs[other] {
+			return false
+		}
+	}
+	return true
+}
+
+func (k *fakeHeldKeys) MayUse(epoch format3.EpochID, also ...format3.EpochID) bool {
 	defer k.hook(k.onAsk)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.asked++
-	return k.epochs[epoch]
+	return k.usableLocked(epoch, also)
+}
+
+// permit decides nothing when it is taken: the function it returns is the
+// question, asked of the switch as MayUse asks it, when it is called.
+func (k *fakeHeldKeys) permit(epoch format3.EpochID, also ...format3.EpochID) (func() bool, bool) {
+	return func() bool { return k.MayUse(epoch, also...) }, true
 }
 
 func fakeEpochKey(epoch format3.EpochID, purpose string) []byte {
@@ -104,14 +133,23 @@ func fakeWrapAEAD(epoch format3.EpochID) cipher.AEAD {
 }
 
 func (k *fakeHeldKeys) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error) {
+	return k.wrapWithin(epoch, nil, dek, aad)
+}
+
+// wrapWithin, unwrapWithin and macWithin are the key operations of an act
+// whose epochs are the one given and also, and whose own end, when lasts is
+// set, is asked as well, at the moment the switch is looked at: with the
+// fake's lock held and after onWrap, onUnwrap or onMAC.
+func (k *fakeHeldKeys) wrapWithin(epoch format3.EpochID, lasts func() bool, dek, aad []byte) ([]byte, error) {
 	k.hook(k.onWrap)
 	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.wraps++
-	if !k.epochs[epoch] {
+	if !k.epochs[epoch] || (lasts != nil && !lasts()) {
 		return nil, errFakeNotUsable
 	}
+	k.used++
 	if k.wrapErr != nil {
 		return nil, k.wrapErr
 	}
@@ -125,15 +163,20 @@ func (k *fakeHeldKeys) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, 
 	return wrapped, nil
 }
 
-func (k *fakeHeldKeys) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error) {
+func (k *fakeHeldKeys) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte, also ...format3.EpochID) ([]byte, error) {
+	return k.unwrapWithin(epoch, also, nil, wrapped, aad)
+}
+
+func (k *fakeHeldKeys) unwrapWithin(epoch format3.EpochID, also []format3.EpochID, lasts func() bool, wrapped, aad []byte) ([]byte, error) {
 	k.hook(k.onUnwrap)
 	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.unwraps++
-	if !k.epochs[epoch] {
+	if !k.usableLocked(epoch, also) || (lasts != nil && !lasts()) {
 		return nil, errFakeNotUsable
 	}
+	k.used++
 	if len(wrapped) != format3.WrappedDEKSize {
 		return nil, errors.New("fake: wrong size")
 	}
@@ -144,15 +187,20 @@ func (k *fakeHeldKeys) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]
 	return dek, err
 }
 
-func (k *fakeHeldKeys) MAC(epoch format3.EpochID, message []byte) ([]byte, error) {
+func (k *fakeHeldKeys) MAC(epoch format3.EpochID, message []byte, also ...format3.EpochID) ([]byte, error) {
+	return k.macWithin(epoch, also, nil, message)
+}
+
+func (k *fakeHeldKeys) macWithin(epoch format3.EpochID, also []format3.EpochID, lasts func() bool, message []byte) ([]byte, error) {
 	k.hook(k.onMAC)
 	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.macs++
-	if !k.epochs[epoch] {
+	if !k.usableLocked(epoch, also) || (lasts != nil && !lasts()) {
 		return nil, errFakeNotUsable
 	}
+	k.used++
 	if k.macErr != nil {
 		return nil, k.macErr
 	}
@@ -274,7 +322,7 @@ func TestHeldJobRoundTrip(t *testing.T) {
 	if err != nil || artifact.Epoch != heldTestEpoch {
 		t.Fatalf("the stored object is not a format 3 artifact of the job's epoch: %v", err)
 	}
-	opened, err := other.open(job, name, sealed)
+	opened, err := other.open(context.Background(), job, name, sealed)
 	if err != nil || string(opened) != "an answer" {
 		t.Fatalf("opened %q, %v", opened, err)
 	}
@@ -516,23 +564,29 @@ func TestHeldContentOpensForThisJobThisOwnerAndThisNameOnly(t *testing.T) {
 			protector = f.fresh()
 		}
 		refused := map[string]func() ([]byte, error){
-			"beside another manifest":       func() ([]byte, error) { return protector.open(besideOther, name, sealed) },
-			"for a caller who is not owner": func() ([]byte, error) { return protector.open(stranger, name, sealed) },
-			"under another epoch":           func() ([]byte, error) { return protector.open(&otherEpochJob, name, sealed) },
-			"under another batch id":        func() ([]byte, error) { return protector.open(&otherBatch, name, sealed) },
-			"under another item's name":     func() ([]byte, error) { return protector.open(f.job, itemResultName(heldTestID, 8), sealed) },
-			"under the state's name":        func() ([]byte, error) { return protector.open(f.job, itemStateName(heldTestID, 7), sealed) },
-			"the manifest as content":       func() ([]byte, error) { return protector.open(f.job, manifestObjectName(heldTestID), f.manifest) },
+			"beside another manifest":       func() ([]byte, error) { return protector.open(context.Background(), besideOther, name, sealed) },
+			"for a caller who is not owner": func() ([]byte, error) { return protector.open(context.Background(), stranger, name, sealed) },
+			"under another epoch":           func() ([]byte, error) { return protector.open(context.Background(), &otherEpochJob, name, sealed) },
+			"under another batch id":        func() ([]byte, error) { return protector.open(context.Background(), &otherBatch, name, sealed) },
+			"under another item's name": func() ([]byte, error) {
+				return protector.open(context.Background(), f.job, itemResultName(heldTestID, 8), sealed)
+			},
+			"under the state's name": func() ([]byte, error) {
+				return protector.open(context.Background(), f.job, itemStateName(heldTestID, 7), sealed)
+			},
+			"the manifest as content": func() ([]byte, error) {
+				return protector.open(context.Background(), f.job, manifestObjectName(heldTestID), f.manifest)
+			},
 			"today's artifact": func() ([]byte, error) {
-				return protector.open(f.job, name, []byte(`{"version":2,"kms_key":"k","wrapped_dek":"AA==","nonce":"AA==","ciphertext":"AA=="}`))
+				return protector.open(context.Background(), f.job, name, []byte(`{"version":2,"kms_key":"k","wrapped_dek":"AA==","nonce":"AA==","ciphertext":"AA=="}`))
 			},
 			"a format 3 artifact with a cloud key field": func() ([]byte, error) {
-				return protector.open(f.job, name, append(bytes.Clone(sealed[:len(sealed)-1]), []byte(`,"kms_key":"k"}`)...))
+				return protector.open(context.Background(), f.job, name, append(bytes.Clone(sealed[:len(sealed)-1]), []byte(`,"kms_key":"k"}`)...))
 			},
 			"a changed byte": func() ([]byte, error) {
 				changed := bytes.Clone(sealed)
 				changed[len(changed)-8] ^= 1
-				return protector.open(f.job, name, changed)
+				return protector.open(context.Background(), f.job, name, changed)
 			},
 		}
 		for label, open := range refused {
@@ -540,7 +594,7 @@ func TestHeldContentOpensForThisJobThisOwnerAndThisNameOnly(t *testing.T) {
 				t.Errorf("%s (key in memory: %v): got %q, %v", label, kept, plaintext, err)
 			}
 		}
-		if plaintext, err := protector.open(owner, name, sealed); err != nil || string(plaintext) != "an answer" {
+		if plaintext, err := protector.open(context.Background(), owner, name, sealed); err != nil || string(plaintext) != "an answer" {
 			t.Errorf("the owner's read (key in memory: %v): %q, %v", kept, plaintext, err)
 		}
 	}
@@ -553,7 +607,7 @@ func TestHeldProtectorAsksBeforeEveryUseOfAKeyInMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.protector.open(f.job, name, sealed); err != nil {
+	if _, err := f.protector.open(context.Background(), f.job, name, sealed); err != nil {
 		t.Fatal(err)
 	}
 	// Everything is in memory now: the content key and the manifest. Take the
@@ -562,7 +616,7 @@ func TestHeldProtectorAsksBeforeEveryUseOfAKeyInMemory(t *testing.T) {
 	_, wrapsBefore, unwrapsBefore, macsBefore := f.keys.counts()
 	manifestName := manifestObjectName(heldTestID)
 	acts := map[string]func() error{
-		"open content": func() error { _, err := f.protector.open(f.job, name, sealed); return err },
+		"open content": func() error { _, err := f.protector.open(context.Background(), f.job, name, sealed); return err },
 		"seal content": func() error { _, err := f.protector.seal(f.job, name, []byte("x")); return err },
 		"seal a record": func() error {
 			_, err := f.protector.sealRecord(f.job, activeJobName(heldTestID), f.record)
@@ -614,14 +668,14 @@ func TestHeldProtectorAsksAgainAfterAPause(t *testing.T) {
 		t.Errorf("the permission went while the manifest was read: %v", err)
 	}
 	envelope, _ := format3.ParseEnvelope(f.stored)
-	if err := protector.checkRecordMAC(activeJobName(heldTestID), envelope); !errors.Is(err, errHeldKeyUnavailable) {
+	if err := protector.checkRecordMAC(context.Background(), activeJobName(heldTestID), envelope); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Errorf("the record's MAC without the permission: %v", err)
 	}
 	if _, wraps, unwraps, macs := f.keys.counts(); wraps != wrapsBefore || unwraps != unwrapsBefore || macs != macsBefore {
 		t.Error("a key was used after the permission was gone")
 	}
 	f.keys.setUsable(heldTestEpoch, true)
-	if err := protector.checkRecordMAC(activeJobName(heldTestID), envelope); err != nil {
+	if err := protector.checkRecordMAC(context.Background(), activeJobName(heldTestID), envelope); err != nil {
 		t.Errorf("the record's MAC with the permission: %v", err)
 	}
 }
@@ -720,7 +774,7 @@ func TestHeldContentArtifactHasToNameTheJobsEpoch(t *testing.T) {
 	}
 	// Under the job's context the artifact names the wrong epoch.
 	for _, protector := range []*heldProtector{f.protector, f.fresh()} {
-		if _, err := protector.open(f.job, name, renamed); !errors.Is(err, errHeldArtifact) {
+		if _, err := protector.open(context.Background(), f.job, name, renamed); !errors.Is(err, errHeldArtifact) {
 			t.Errorf("an artifact that names another epoch: %v", err)
 		}
 	}
@@ -729,10 +783,10 @@ func TestHeldContentArtifactHasToNameTheJobsEpoch(t *testing.T) {
 	// key does not unwrap it.
 	otherEpochJob := *f.job
 	otherEpochJob.epoch = heldOtherEpoch
-	if _, err := f.protector.open(&otherEpochJob, name, renamed); !errors.Is(err, errHeldArtifact) {
+	if _, err := f.protector.open(context.Background(), &otherEpochJob, name, renamed); !errors.Is(err, errHeldArtifact) {
 		t.Errorf("a key kept under one epoch was found under another: %v", err)
 	}
-	if plaintext, err := f.protector.open(f.job, name, sealed); err != nil || string(plaintext) != "an answer" {
+	if plaintext, err := f.protector.open(context.Background(), f.job, name, sealed); err != nil || string(plaintext) != "an answer" {
 		t.Errorf("the artifact as it was stored: %q, %v", plaintext, err)
 	}
 }
@@ -748,7 +802,7 @@ func TestHeldProtectorLosesThePermissionInTheMiddleOfAnOpen(t *testing.T) {
 	}
 	protector := f.fresh()
 	f.keys.onUnwrap = func() { f.keys.setUsable(heldTestEpoch, false) }
-	if _, err := protector.open(f.job, name, sealed); !errors.Is(err, errHeldKeyUnavailable) {
+	if _, err := protector.open(context.Background(), f.job, name, sealed); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Errorf("content: %v", err)
 	}
 	f.keys.setUsable(heldTestEpoch, true)
@@ -793,7 +847,7 @@ func TestHeldContentKeysAreKeptAnHourAndBounded(t *testing.T) {
 	}
 	// They open from memory: the held key unwraps nothing.
 	for i, stored := range sealed {
-		if plaintext, err := protector.open(job, itemResultName(heldTestID, i), stored); err != nil || string(plaintext) != fmt.Sprintf("answer %d", i) {
+		if plaintext, err := protector.open(context.Background(), job, itemResultName(heldTestID, i), stored); err != nil || string(plaintext) != fmt.Sprintf("answer %d", i) {
 			t.Fatalf("object %d: %q, %v", i, plaintext, err)
 		}
 	}
@@ -824,7 +878,7 @@ func TestHeldContentKeysAreKeptAnHourAndBounded(t *testing.T) {
 		t.Error("an expired key was not zeroed in memory")
 	}
 	// The old objects still open: the held key unwraps their key again.
-	if _, err := protector.open(job, itemResultName(heldTestID, 0), sealed[0]); err != nil {
+	if _, err := protector.open(context.Background(), job, itemResultName(heldTestID, 0), sealed[0]); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, unwraps, _ := keys.counts(); unwraps != 1 {
@@ -970,12 +1024,12 @@ func TestHeldProtectorWithManyGoroutines(t *testing.T) {
 					failures <- "seal: " + err.Error()
 					return
 				}
-				opened, err := protector.open(job, name, sealed)
+				opened, err := protector.open(context.Background(), job, name, sealed)
 				if err != nil || !bytes.Equal(opened, content) {
 					failures <- fmt.Sprintf("open: %q, %v", opened, err)
 					return
 				}
-				if _, err := protector.open(stranger, name, sealed); !errors.Is(err, errHeldArtifact) {
+				if _, err := protector.open(context.Background(), stranger, name, sealed); !errors.Is(err, errHeldArtifact) {
 					failures <- fmt.Sprintf("a stranger's open: %v", err)
 					return
 				}

@@ -742,7 +742,7 @@ func TestRandPanicReleasesLocksAndHasNoEffect(t *testing.T) {
 		// Measure read count on a baseline call.
 		inst, src, rec := setup(t)
 		src.resetAndArm(0)
-		if _, err := inst.keyring.WrapDEK(rec.EpochID, dek, aad); err != nil {
+		if _, err := inst.keyring.WrapDEK(rec.EpochID, lastingPermit, dek, aad); err != nil {
 			t.Fatalf("baseline WrapDEK: %v", err)
 		}
 		totalReads, _ := src.disarm()
@@ -759,7 +759,7 @@ func TestRandPanicReleasesLocksAndHasNoEffect(t *testing.T) {
 				callErr error
 			)
 			panicked := runBounded(t, fmt.Sprintf("WrapDEK rand panic k=%d", k), func() {
-				wrapped, callErr = inst.keyring.WrapDEK(rec.EpochID, dek, aad)
+				wrapped, callErr = inst.keyring.WrapDEK(rec.EpochID, lastingPermit, dek, aad)
 			})
 			_, tripped := src.disarm()
 			if !panicked || !tripped {
@@ -777,12 +777,12 @@ func TestRandPanicReleasesLocksAndHasNoEffect(t *testing.T) {
 				retryErr     error
 			)
 			if retryPanicked := runBounded(t, fmt.Sprintf("WrapDEK rand retry k=%d", k), func() {
-				retryWrapped, retryErr = inst.keyring.WrapDEK(rec.EpochID, dek, aad)
+				retryWrapped, retryErr = inst.keyring.WrapDEK(rec.EpochID, lastingPermit, dek, aad)
 			}); retryPanicked || retryErr != nil || len(retryWrapped) == 0 {
 				t.Fatalf("k=%d: retry WrapDEK failed: panicked=%v err=%v len=%d",
 					k, retryPanicked, retryErr, len(retryWrapped))
 			}
-			unwrapped, err := inst.keyring.UnwrapDEK(rec.EpochID, retryWrapped, aad)
+			unwrapped, err := inst.keyring.UnwrapDEK(rec.EpochID, lastingPermit, retryWrapped, aad)
 			if err != nil {
 				t.Fatalf("k=%d: UnwrapDEK after retry: %v", k, err)
 			}

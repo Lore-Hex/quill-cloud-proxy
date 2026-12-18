@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -24,8 +25,12 @@ type HeldRuntime struct {
 	// Mode is the storage switch, the compiled sealedStorageMode: "off" (or
 	// empty), today's creates, or "shadow", today's creates with the side
 	// fields of shadow beside them, or "held", creates in format 3.
-	Mode     string
-	Keys     HeldKeyring
+	Mode string
+	Keys HeldKeyring
+	// Sealed supplies the keys of the sealed create; nil in a build without
+	// custody and wherever no sealed create can be taken.
+	// ConfigureHeldStorage calls no method of it.
+	Sealed   SealedKeyring
 	Clocks   HeldClocks
 	AskPeers func()
 	Ready    func() bool
@@ -36,6 +41,7 @@ type HeldRuntime struct {
 
 type storageRuntime struct {
 	protector *heldProtector
+	sealed    *permittedSealedKeys
 	marks     *heldMarks
 	judge     *heldJudge
 	giving    *heldGivingUp
@@ -88,6 +94,9 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 		jobs:    newHeldJobSearch(store, config.Keys, judge, giving),
 		markers: newHeldMarkerSearch(store, giving), ask: config.AskPeers, running: config.Clocks.Running,
 		custody: config.Clocks.Custody, ready: config.Ready,
+	}
+	if config.Sealed != nil {
+		s.storage.sealed = &permittedSealedKeys{keyring: config.Sealed, keys: &permittedKeys{keyring: config.Keys, permissions: permissions}}
 	}
 	if shadow {
 		runtime := newShadowRuntime(config.Shadow)
@@ -186,7 +195,7 @@ func storageContext(ctx context.Context, op *storageOperation) context.Context {
 	if op == nil {
 		return ctx
 	}
-	ctx = context.WithValue(ctx, storageContextKey{}, op)
+	ctx = heldFor(context.WithValue(ctx, storageContextKey{}, op), op.job.epoch)
 	return sendcheck.OnRefusal(sendcheck.With(ctx, op.check), func(err error) { op.rememberError(err) })
 }
 func storageFrom(ctx context.Context) *storageOperation {
@@ -196,15 +205,26 @@ func storageFrom(ctx context.Context) *storageOperation {
 
 // Once an attempt is refused, later recovery cannot turn that refusal into
 // a stored item failure. A new claim or read creates a fresh operation.
+//
+// A read needs only the epoch's permission. A worker collects its
+// permission ends before waiting for the clearance and marker locks.
+// With those locks held only clocks remain to be read. The operation's
+// lock is held throughout.
 func (o *storageOperation) check() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.stopped != nil {
 		return o.stopped
 	}
-	o.stopped = o.protector.usable(o.job.epoch)
-	if o.stopped == nil && o.clear != nil {
-		o.stopped = o.clear.maySend()
+	if o.clear == nil {
+		o.stopped = o.protector.usable(o.job.epoch)
+	} else {
+		lasts, ok := o.protector.keys.permit(o.job.epoch)
+		if !ok {
+			o.stopped = errHeldKeyUnavailable
+		} else {
+			o.stopped = o.clear.maySendWith(lasts)
+		}
 	}
 	return o.stopped
 }
@@ -233,6 +253,7 @@ func (o *storageOperation) renew(ctx context.Context) error {
 var errStorageInvalid = errors.New("batch: invalid stored state")
 var errStorageOwner = errors.New("batch: owner does not match")
 var errStorageLost = errors.New("batch: sealing key lost")
+var errSealedConflict = errors.New("batch: the job under this id is not a sealed managed job")
 
 func markerError(look heldMarkerLook, caller string) error {
 	if look.state == markerUnreadable {
@@ -338,19 +359,28 @@ func (s *Service) openRecord(ctx context.Context, stored StoredObject, caller st
 	}
 	return &storageOperation{job: h, protector: p}, data, nil
 }
-func (s *Service) requestMissingEpoch(epoch format3.EpochID) {
-	if s.heldKeyring.Has(epoch) || s.storage.ask == nil {
+func (s *Service) requestEpochs() {
+	r := s.storage
+	if r == nil || r.ask == nil {
 		return
 	}
-	r := s.storage
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.running()
-	if now < r.nextAsk {
+	// A clock that could not be read says nothing about when the peers were
+	// last asked: nothing is asked, and no next time is set from it.
+	if now == runningClockFailed || now < r.nextAsk {
 		return
 	}
 	r.nextAsk = now + 30*time.Second
 	r.ask()
+}
+
+func (s *Service) requestMissingEpoch(epoch format3.EpochID) {
+	if s.heldKeyring == nil || s.heldKeyring.Has(epoch) {
+		return
+	}
+	s.requestEpochs()
 }
 func sameManifest(b Batch, owner string, deadline int64, m format3.Manifest) bool {
 	return b.ID == m.BatchID && owner == m.Owner && b.Endpoint == m.Endpoint && b.Model == m.Model &&
@@ -395,6 +425,48 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 	j.storage = op
 	return j, nil
 }
+
+// loadSealedJob opens the record a sealed create found under its id. It
+// makes the checks of a read (1 to 4) and never writes a marker. Every
+// record is checked as a read of its name checks it, with the decoder of
+// the kind of job its name holds and, for an envelope, the comparison with
+// its manifest (check 4), before what it is decides anything. A record that
+// passes, but is not a sealed managed job of schema 2, is
+// errSealedConflict: a job of today's format, or a record of schema 1 or 2
+// that opens as another kind of job. A record that is not an envelope and
+// does not decode as a job of today's format is not a job at all: that is
+// check 1's failure, as for a read. It does not ask servesHeldJob: the
+// create answers for a sealed managed job before reads and workers serve
+// one. Whoever uses the job's epoch afterwards asks for the permission at
+// that act.
+func (s *Service) loadSealedJob(ctx context.Context, stored StoredObject) (job, error) {
+	op, data, err := s.openRecord(ctx, stored, "")
+	if err != nil {
+		return job{}, err
+	}
+	check := 4
+	if op == nil {
+		check = 1
+	}
+	if id, ok := recordBatchID(stored.Name); ok && validAuctionBatchID(id) {
+		pool, err := decodeAuctionJob(data)
+		if err != nil || (op != nil && !matchesPoolJob(pool, data, op.job)) {
+			return job{}, s.invalidRecord(stored.Name, op, check)
+		}
+		return job{}, errSealedConflict
+	}
+	j, err := decodeJob(data)
+	if err != nil || (op != nil && !matchesManagedJob(j, data, op.job)) {
+		return job{}, s.invalidRecord(stored.Name, op, check)
+	}
+	// A context is sealed only under schema 2, and a sealed one has its seal.
+	if op == nil || !op.job.sealed || op.job.manifest.Kind != format3.KindManaged {
+		return job{}, errSealedConflict
+	}
+	j.storage = op
+	return j, nil
+}
+
 func (s *Service) loadAuctionJob(ctx context.Context, stored StoredObject, caller string) (auctionJob, error) {
 	return s.loadAuctionJobAs(ctx, stored, caller, shadowLoadOperation(caller))
 }
@@ -533,7 +605,7 @@ func (s *Service) openArtifact(ctx context.Context, id, kind, name string, data 
 		if err := op.check(); err != nil {
 			return nil, err
 		}
-		plaintext, err := op.protector.open(op.job, name, data)
+		plaintext, err := op.protector.open(ctx, op.job, name, data)
 		return plaintext, op.rememberError(err)
 	}
 	if job, operation := s.shadowFrom(ctx, id); job != nil {
@@ -685,6 +757,10 @@ func (s *Service) recordWriteMatches(ctx context.Context, stored StoredObject, d
 
 // RunningClock is the suspend-aware clock used by held storage.
 func RunningClock() time.Duration { return runningClock() }
+
+// runningClockFailed is what runningClock answers when the clock cannot be
+// read: a time no reading reaches.
+const runningClockFailed = time.Duration(math.MaxInt64)
 
 func (r *storageRuntime) searchJobs(ctx context.Context) {
 	if r.ready() {

@@ -69,11 +69,11 @@ func TestHandoffPassesAnEpochFromHolderToRequester(t *testing.T) {
 			t.Fatalf("the requester derived another %s key", name)
 		}
 	}
-	wrapped, err := d.holder.keyring.WrapDEK(d.epoch.EpochID, make([]byte, dekSize), []byte("aad"))
+	wrapped, err := d.holder.keyring.WrapDEK(d.epoch.EpochID, lastingPermit, make([]byte, dekSize), []byte("aad"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.requester.keyring.UnwrapDEK(d.epoch.EpochID, wrapped, []byte("aad")); err != nil {
+	if _, err := d.requester.keyring.UnwrapDEK(d.epoch.EpochID, lastingPermit, wrapped, []byte("aad")); err != nil {
 		t.Fatalf("the requester cannot open what the holder wrapped: %v", err)
 	}
 }

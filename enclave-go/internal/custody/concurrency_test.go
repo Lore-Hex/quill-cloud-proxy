@@ -1672,7 +1672,7 @@ func TestCreateAndWrapDEKFinishWhenRandReadsAcceptedList(t *testing.T) {
 
 	wrapDone := make(chan error, 1)
 	go func() {
-		_, err := a.keyring.WrapDEK(record.EpochID, bytes.Repeat([]byte{1}, dekSize), nil)
+		_, err := a.keyring.WrapDEK(record.EpochID, lastingPermit, bytes.Repeat([]byte{1}, dekSize), nil)
 		wrapDone <- err
 	}()
 	<-entered
@@ -1902,11 +1902,11 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 		if _, err := BuildDocument(n.keyring, n.lists); err != nil {
 			t.Fatalf("%s BuildDocument: %v", n.name, err)
 		}
-		wrapped, err := n.keyring.WrapDEK(eA.EpochID, dek, aad)
+		wrapped, err := n.keyring.WrapDEK(eA.EpochID, lastingPermit, dek, aad)
 		if err != nil {
 			t.Fatalf("%s WrapDEK: %v", n.name, err)
 		}
-		openedDEK, err := n.keyring.UnwrapDEK(eA.EpochID, wrapped, aad)
+		openedDEK, err := n.keyring.UnwrapDEK(eA.EpochID, lastingPermit, wrapped, aad)
 		if err != nil || !bytes.Equal(openedDEK, dek) {
 			t.Fatalf("%s UnwrapDEK: err=%v", n.name, err)
 		}
@@ -1930,11 +1930,14 @@ func TestRandNeverReadUnderCustodyLock(t *testing.T) {
 				t.Fatalf("unexpected suite %q", key.Suite)
 			}
 			enc, ct := sealTo(t, kem, key.PublicKey, info, aad, secret)
-			rec, gotEpoch, err := n.keyring.NewRecipient(key.KeyID, enc, info)
-			if err != nil || gotEpoch != eA.EpochID {
-				t.Fatalf("%s NewRecipient(%s): epoch=%s err=%v", n.name, key.Suite, gotEpoch, err)
+			if found, ok := n.keyring.EpochOfKey(key.Suite, key.KeyID); !ok || found.EpochID != eA.EpochID {
+				t.Fatalf("%s EpochOfKey(%s): epoch=%s found=%v", n.name, key.Suite, found.EpochID, ok)
 			}
-			plain, err := rec.Open(aad, ct)
+			rec, err := n.keyring.NewRecipient(eA.EpochID, key.KeyID, lastingPermit, enc, info)
+			if err != nil {
+				t.Fatalf("%s NewRecipient(%s): epoch=%s err=%v", n.name, key.Suite, eA.EpochID, err)
+			}
+			plain, err := rec.Open(lastingPermit, aad, ct)
 			if err != nil || !bytes.Equal(plain, secret) {
 				t.Fatalf("%s Recipient.Open(%s): err=%v", n.name, key.Suite, err)
 			}
