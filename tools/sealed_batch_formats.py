@@ -5489,6 +5489,8 @@ class _TestSigstore:
                    .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
                    .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False),
                                   critical=True)
+                   .add_extension(x509.SubjectKeyIdentifier.from_public_key(self.ca_key.public_key()),
+                                  critical=False)
                    .sign(self.ca_key, _hashes.SHA256(), ecdsa_deterministic=True))
         self.ct_id = _sha256(_public_key_der(self.ct_key.public_key()))
         self.log_id = _sha256(_public_key_der(self.log_key.public_key()))
@@ -5529,6 +5531,9 @@ class _TestSigstore:
                     .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False),
                                    critical=True)
                     .add_extension(x509.ExtendedKeyUsage([_EKU.CODE_SIGNING]), critical=False)
+                    .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()), critical=False)
+                    .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuing.ca_key.public_key()),
+                                   critical=False)
                     .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(identity)]),
                                    critical=True)
                     .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.57264.1.1"),
