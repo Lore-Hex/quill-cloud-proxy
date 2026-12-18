@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -553,35 +555,56 @@ func TestFetchErrorsNameHostAndStepAndNeverTheBody(t *testing.T) {
 	}
 }
 
-func TestFetchStopsEachRequestAtItsTimeLimit(t *testing.T) {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	hang := func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}
-	first, firstServer := startTrustHost(t, hang)
-	second, secondServer := startTrustHost(t, hang)
-	const limit = 300 * time.Millisecond
-	fetcher := testFetcher(t, limit, []*httptest.Server{firstServer, secondServer}, first.name, second.name)
+// stalledTransport never answers, or begins an answer whose body never ends,
+// until the request's own context does.
+type stalledTransport struct {
+	begins bool
+	urls   []string
+}
 
-	started := time.Now()
-	result, err := fetcher.Fetch(testContext(t))
-	elapsed := time.Since(started)
-	if err == nil {
-		t.Fatalf("fetched %q from hosts that never answer", result.Document)
+func (s *stalledTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	s.urls = append(s.urls, request.URL.String())
+	stalled := stalledBody{request.Context()}
+	if !s.begins {
+		_, err := stalled.Read(nil)
+		return nil, err
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err = %v, want the time limit", err)
-	}
-	// One request per host ran into the limit; the bundle was never asked for.
-	if elapsed < 2*limit || elapsed > 2*limit+5*time.Second {
-		t.Fatalf("two requests with a limit of %s took %s", limit, elapsed)
-	}
-	if !strings.Contains(err.Error(), first.name+": document: ") || !strings.Contains(err.Error(), second.name+": document: ") {
-		t.Fatalf("err = %v", err)
+	return &http.Response{StatusCode: http.StatusOK, Request: request,
+		Body: io.NopCloser(io.MultiReader(strings.NewReader("part of it"), stalled))}, nil
+}
+
+type stalledBody struct{ ctx context.Context }
+
+func (s stalledBody) Read([]byte) (int, error) {
+	<-s.ctx.Done()
+	return 0, s.ctx.Err()
+}
+
+// One request per host runs into the limit, and the bundle is never asked for.
+func TestFetchStopsEachRequestAtItsTimeLimit(t *testing.T) {
+	for name, begins := range map[string]bool{"no answer": false, "an answer without an end": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &stalledTransport{begins: begins}
+				fetcher := newFetcher([]string{"one.test", "two.test"}, transport, requestLimit)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				started := time.Now()
+				result, err := fetcher.Fetch(ctx)
+				if !errors.Is(err, context.DeadlineExceeded) || result.Document != nil {
+					t.Fatalf("result = %+v, err = %v, want the time limit", result, err)
+				}
+				if elapsed := time.Since(started); elapsed != 20*time.Second {
+					t.Errorf("two requests with a limit of 10s each took %s", elapsed)
+				}
+				if want := []string{"https://one.test" + documentPath, "https://two.test" + documentPath}; !slices.Equal(transport.urls, want) {
+					t.Errorf("asked for %q, want %q", transport.urls, want)
+				}
+				if !strings.Contains(err.Error(), "one.test: document: ") || !strings.Contains(err.Error(), "two.test: document: ") {
+					t.Errorf("err = %v", err)
+				}
+			})
+		})
 	}
 }
 

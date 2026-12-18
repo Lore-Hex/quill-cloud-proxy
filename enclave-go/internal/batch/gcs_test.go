@@ -182,3 +182,17 @@ func TestGCSStoreDeleteThrottled(t *testing.T) {
 		}
 	}
 }
+
+func TestGCSStoresWithOwnConnectionsShareNone(t *testing.T) {
+	t.Parallel()
+
+	one, other := NewGCSStoreWithTokenSource("bucket", nil).WithOwnConnections(), NewGCSStoreWithTokenSource("bucket", nil).WithOwnConnections()
+	first, _ := one.httpc.Transport.(*http.Transport)
+	second, _ := other.httpc.Transport.(*http.Transport)
+	if first == nil || second == nil || first == second || first == http.DefaultTransport || second == http.DefaultTransport {
+		t.Fatalf("transports = %p and %p, want each its own and neither the default", first, second)
+	}
+	if one.httpc.Timeout != 45*time.Second {
+		t.Fatalf("timeout = %s, want 45s", one.httpc.Timeout)
+	}
+}

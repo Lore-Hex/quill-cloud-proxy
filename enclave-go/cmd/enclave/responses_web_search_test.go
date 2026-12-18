@@ -484,7 +484,7 @@ func TestServeOneResponsesWebSearchEndToEnd(t *testing.T) {
 	requestBody := []byte(`{"model":"test/model","input":"What changed?","tools":[{"type":"web_search","search_context_size":"low"}],"tool_choice":"required","include":["web_search_call.action.sources"],"store":false}`)
 	if _, err := fmt.Fprintf(
 		client,
-		"POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		"POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer test-key\r\nIdempotency-Key: order-4711\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 		len(requestBody), requestBody,
 	); err != nil {
 		t.Fatal(err)
@@ -534,24 +534,65 @@ func TestServeOneResponsesWebSearchEndToEnd(t *testing.T) {
 	if v := recorder.settle[1]["additional_cost_microdollars"]; v != nil && v != float64(0) {
 		t.Fatalf("search billed again on final model settlement: %v", v)
 	}
+	requireCallersKeyOnlyInAuthorize(t, recorder.authorize, recorder.settle)
+}
+
+// requireCallersKeyOnlyInAuthorize checks the two calls of a web search whose
+// caller sent the idempotency key order-4711. The router needs it to find a
+// repeat of the request; a settle's request id goes into logs and the settle
+// outbox's bucket, and carries its digest instead.
+func requireCallersKeyOnlyInAuthorize(t *testing.T, authorize, settle []map[string]any) {
+	t.Helper()
+	for i, stage := range []string{":web-search:planner", ":web-search:final"} {
+		if got := authorize[i]["idempotency_key"]; got != "order-4711"+stage {
+			t.Errorf("authorize %d: idempotency_key = %v", i, got)
+		}
+		if got := settle[i]["request_id"]; got != "173d0ddbff034193face7ce60d3f58b416940a4c29306f9af512e4e8f2bf61e3"+stage {
+			t.Errorf("settle %d: request_id = %v", i, got)
+		}
+		if strings.Contains(fmt.Sprint(settle[i]), "order-4711") {
+			t.Errorf("settle %d carries the caller's key: %v", i, settle[i])
+		}
+	}
+}
+
+func TestOpaqueRequestID(t *testing.T) {
+	const digest = "173d0ddbff034193face7ce60d3f58b416940a4c29306f9af512e4e8f2bf61e3" // of order-4711
+	for _, tc := range []struct{ callerKey, key, want string }{
+		{"order-4711", "order-4711:web-search:final:rescue", digest + ":web-search:final:rescue"},
+		{" order-4711 ", "order-4711", digest},
+		{"order-4711:decide-retry-2", "order-4711:decide-retry-2", "322a9f24bc12be850793638238c00ecad15e94407e0c2cb443e074fa969bd7d5"},
+		{"order-4711", "chatcmpl-1:final", "chatcmpl-1:final"},
+		{"chatcmpl-", "chatcmpl-1:final", "chatcmpl-1:final"},
+		{"", "chatcmpl-1:final", "chatcmpl-1:final"},
+		{"  ", "chatcmpl-1", "chatcmpl-1"},
+	} {
+		if got := opaqueRequestID(tc.callerKey, tc.key); got != tc.want {
+			t.Errorf("opaqueRequestID(%q, %q) = %q, want %q", tc.callerKey, tc.key, got, tc.want)
+		}
+	}
 }
 
 func TestServeOneChatWebSearchEndToEnd(t *testing.T) {
-	for _, tool := range []struct{ name, definition string }{
-		{"openrouter", `{"type":"openrouter:web_search","parameters":{"engine":"exa","max_results":3,"max_uses":1}}`},
-		{"web_search", `{"type":"web_search","filters":{"allowed_domains":["example.com"]}}`},
-		{"web_search_preview", `{"type":"web_search_preview"}`},
+	for _, tool := range []struct{ name, definition, key string }{
+		{"openrouter", `{"type":"openrouter:web_search","parameters":{"engine":"exa","max_results":3,"max_uses":1}}`, "order-4711"},
+		{"web_search", `{"type":"web_search","filters":{"allowed_domains":["example.com"]}}`, "order-4711"},
+		{"web_search_preview", `{"type":"web_search_preview"}`, ""},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tool.name, stream), func(t *testing.T) {
-				testServeOneChatWebSearch(t, tool.definition, stream)
+				testServeOneChatWebSearch(t, tool.definition, tool.key, stream)
 			})
 		}
 	}
 }
 
-func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
+func testServeOneChatWebSearch(t *testing.T, tool, key string, stream bool) {
 	t.Helper()
+	keyHeader := ""
+	if key != "" {
+		keyHeader = "Idempotency-Key: " + key + "\r\n"
+	}
 	previousSearcher := enclaveWebSearchClient
 	enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{
 		CostMicrodollars: 7_000,
@@ -575,8 +616,8 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 	}`, tool, stream))
 	if _, err := fmt.Fprintf(
 		client,
-		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-		len(requestBody), requestBody,
+		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-key\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+		keyHeader, len(requestBody), requestBody,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -643,6 +684,22 @@ func testServeOneChatWebSearch(t *testing.T, tool string, stream bool) {
 	if plannerSettle["route_type"] != "chat.completions.web_search.planner" ||
 		plannerSettle["additional_cost_microdollars"] != float64(7_385) {
 		t.Fatalf("planner settle = %#v", plannerSettle)
+	}
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	if key != "" {
+		requireCallersKeyOnlyInAuthorize(t, recorder.authorize, recorder.settle)
+		return
+	}
+	// Without a key of the caller's, both calls have the gateway's own id.
+	root, _ := strings.CutSuffix(fmt.Sprint(recorder.settle[0]["request_id"]), ":web-search:planner")
+	if !strings.HasPrefix(root, "chatcmpl-") {
+		t.Errorf("planner settle: request_id = %v", recorder.settle[0]["request_id"])
+	}
+	for i, stage := range []string{":web-search:planner", ":web-search:final"} {
+		if authorized, settled := recorder.authorize[i]["idempotency_key"], recorder.settle[i]["request_id"]; authorized != root+stage || settled != root+stage {
+			t.Errorf("call %d: idempotency_key = %v, request_id = %v, want %s", i, authorized, settled, root+stage)
+		}
 	}
 }
 

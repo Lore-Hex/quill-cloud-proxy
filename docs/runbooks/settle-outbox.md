@@ -15,12 +15,67 @@ and than a first retry that starts on time. It is no guarantee: an original
 can wait for a worker thread at the router, which nothing bounds, and a retry
 can wait behind others. Either can then meet a replay, and the router keeps
 the first writer of the two. An object listed with no creation time, or one
-that does not parse, is replayed at once.
+that does not parse, does not wait.
 
-**Rolling back:** a gateway that parks a settle at its first failure must not
-run beside a sweeper from before this wait. Roll back the writer first, in
-every gateway, before going to a release older than the one that added
-`DefaultMinAge`.
+## Copies of settles still being retried
+
+An object is parked when the retry queue lets go of a job. Its reason says why:
+`retry_exhausted`, `evicted`, `queue_full`, `queue_disabled` (the queue's size
+is 0) or `shutdown`, which is also the reason for a request-path settle that was
+still under way when the gateway stopped. Those are parked last: once the
+outbox is done with everything the queue parked (stored, or given up on after
+three tries), in what is left of its five seconds.
+
+Until then, or until a retry gets an answer, only the gateway's memory has the
+job. So a settle or refund that enters the queue is also copied to
+`v1/copies/`, with the reason `first_failure`, in case the gateway dies. The
+write is asked for before the first retry, which does not wait for it. When the
+job has its answer, or its object is in `v1/pending/`, the gateway deletes the
+copy. What is left there for long is therefore one of:
+
+- the charge of a gateway that died;
+- a copy whose deletion failed (`settle_outbox.copy_left`) or was cut short by a
+  stop;
+- the only copy of a job that the queue let go of, whose own object the writer
+  refused (`settle_outbox.drop`) or could not store (`settle_outbox.lost` with
+  the job's reason, not `first_failure`). The sweeper replays it, so the charge
+  is not lost.
+
+A job still being retried after two minutes has its copy replayed while it goes
+on. The router keeps whichever comes first and answers the other as settled.
+
+At most 1,024 copies wait or are written at once. Past that, a job gets no copy,
+as before copies, and `settle_outbox.copy_skipped` is logged with the reason
+`copies_full`. Its job goes on, and is parked when let go of, as before.
+
+Each gateway runs a second sweeper for the copies. It works as the first one
+does, with leases under `v1/copy-lease/` and up to 1,000 objects a minute, most
+of which it skips as too young. It files what it replays in the same
+`v1/done/`, `v1/dead/` and `v1/quarantine/`, and its log lines have an `owner`
+that starts with `copy_sweeper_`. The router answers the copy of a charge it has
+already with that charge.
+
+Copies take nothing that parked objects need: no flush waits for one, and they
+have connections of their own. They use the Cloud Storage token that the Batch
+worker in the same gateway has at hand, and never ask for one. That worker looks
+at its bucket every five seconds while it is idle, and less often while it runs
+jobs, so now and then there is no token for some seconds. A copy is tried three
+times within a second of its turn, or 16 seconds if the store does not answer,
+and then logged as `settle_outbox.lost` with the reason `first_failure`. The job
+goes on as before copies, and is parked when it is let go of: its charge is lost
+only if that object is lost too, or if the gateway dies before it parks the
+job, as before copies. A sweep without a token is logged as
+`settle_outbox.sweep_failed`, and the next one comes a minute later.
+
+There are no copies in a gateway without a Batch worker (`copies=false` in its
+`enclave.settle_outbox_started` and `enclave.settle_outbox_sweeper_started`
+lines), nor of a Batch item that fails while the gateway is still starting,
+before the outbox is ready.
+
+**Rolling back** to a release without copies leaves what is in `v1/copies/`
+there: nothing lists it any more. Wait until no gateway writes copies, then move
+what is left to `v1/pending/` under the same names, where the older sweeper
+replays it.
 
 ## Flags
 
@@ -54,7 +109,7 @@ The store is on for the GCP fleet: `tools/deploy-gcp-mig.sh` defaults
    boot registration already declared `capabilities.settle_outbox=true`.
 2. Merging the PR rolls the fleet. Evidence per boot in
    `tools/dx/enclave-logs.sh`: `enclave.settle_outbox_started
-   bucket="quill-cloud-proxy-settle-outbox" boot_signed=true`.
+   bucket="quill-cloud-proxy-settle-outbox" boot_signed=true copies=true`.
    `capabilities.settle_outbox=true` is a field of the boot registration the
    enclave sends to the control plane; read it there. It is not a line that
    `enclave-logs.sh` prints.
