@@ -99,7 +99,8 @@ RELEASE_CUSTODY_LINES = (
     '- name: Save public possession evidence',
     'name: release-evidence-possession-${{ github.run_attempt }}',
     'timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"',
-    'timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" --policy-sha256 "$POLICY_SHA256" "$@" > "$baseline_file"',
+    'timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" --policy-sha256 "$POLICY_SHA256" > "$baseline_file"',
+    'if ! timeout -s 9 110s "${RUNNER_TEMP}/proof-verifier/bin/python" -B -m tools.release_continuity outside --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"; then',
     'timeout -s 9 180s python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"',
     r'''printf '%s\n' "$BASELINE" | timeout -s 9 250s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity after --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"''',
 )

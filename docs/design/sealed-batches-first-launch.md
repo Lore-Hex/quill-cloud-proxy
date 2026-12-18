@@ -335,17 +335,24 @@ four things more.
    other reference is resolved, so a machine that is told one counts as
    listed. The listing is whole or it is not used: one that could not
    reach a zone fails, and one that does not show every machine of the
-   inventory is not trusted to show the others. Each read must be over
-   by the end of the judgement's time, the time gcloud takes to start
-   included, and takes no longer than one read may; an answer that
-   comes later is not taken. gcloud leads a process group of its own,
-   and that whole group is ended once gcloud has exited, whatever its
-   status, or once the read's time is over, before the read returns:
-   nothing that the rule starts in that group outlives the entry.
-   Beyond that are a process that starts a session of its own (gcloud's
+   inventory is not trusted to show the others. The judgement ends
+   thirty seconds after it starts, or when the time of the check that
+   calls it ends, whichever comes first: it is handed that end as an
+   instant, never as the time that was left when its caller looked.
+   Each read must be over by then, the time gcloud takes to start
+   included, and takes no longer than one read may; an answer that is
+   read and parsed only later is not taken. gcloud leads a process
+   group of its own, and that whole group is ended once gcloud has
+   exited, whatever its status, or once the read's time is over, before
+   the read returns. A group that cannot be signalled is not taken for
+   one that is gone: gcloud itself is then signalled, and is waited for
+   two seconds at most. Beyond that are a start of gcloud that itself
+   takes longer than the read's whole time, which nothing cuts short
+   (the read ends as soon as it returns); any process that leaves the
+   read's group, in the same session or in one of its own (gcloud's
    usage report, the one such process it is known to start, is turned
-   off), and the reads of a check that is itself ended by force, which
-   the runner's cleanup at the end of the job takes.
+   off); and the reads of a check that is itself ended by force. The
+   runner's cleanup at the end of the job takes what is left of them.
    The rule takes three things as given. What a machine is told is what
    it runs: a machine whose instruction was changed or taken away after
    it started is not found this way. The listing is of one moment: a
@@ -356,17 +363,17 @@ four things more.
    operator inside the project and not by a release, and the interlock
    answers for what a release does.
    In the first release that carries this rule it reports and refuses
-   nothing. The machines are read after the entry has passed and its
-   result is written, so the rule's first judgement of the real project
-   can cost no release and delay no other check. What it would have
-   refused is one line appended to a new file that the job makes for
-   it, by a single write whose failure is ignored, and a step of its
-   own prints that line; when the job cannot make the file, the rule is
-   not judged in that release. Nothing of it reaches the entry's own
-   output, so it can neither change the entry's exit nor keep the entry
-   waiting. The change after that one makes it refuse. It is then judged
+   nothing, and entry does not judge it: entry's step is the one it was
+   without the rule. A step of its own, right after entry has passed,
+   reads the inventory and the list on both trust hosts as entry's
+   round does, judges the rule once, and prints in its own log what it
+   would have refused, as a warning. That step has its own time limit
+   and is allowed to fail, and nothing reads what it prints, so it can
+   change neither entry's result nor entry's time, and the rule's first
+   judgement of the real project can cost no release. The change after
+   that one makes the rule refuse: it moves the judgement into entry,
    inside the round, after everything but the last question about the
-   list's freshness.
+   list's freshness, and takes the step away.
 4. **Every epoch has two holders in the region that rolls last.**
 
 Call the epochs that exist then E0. If no instance holds any epoch, E0

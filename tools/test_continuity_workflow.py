@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -40,14 +39,43 @@ SYNTHETIC_ATTEMPT = "2"
 SYNTHETIC_RUN_NUMBER = "42"
 # The most characters of baseline that the two continuity steps pass on.
 STEP_BASELINE_CHARS = 65536
-# The step after entry's check that prints the note of a rule that does not
-# block yet. The check appends that note to a new file of the job's temp
-# directory, which the step before it makes and names, as this pattern
-# shows; a name that such a file could have had at a fixed place there
-# matters to neither step, whatever is at it.
-NOTE_STEP = "Show the note of a rule that does not block yet"
-NOTE_PATH = re.compile(r"\$RUNNER_TEMP/continuity-note-[A-Za-z0-9]{6}")
-FIXED_NOTE_NAME = "continuity-before-note"
+ENTRY_STEP = "Verify release continuity before rollout"
+REPORT_STEP = "Report machines outside the inventory"
+# The entry step as it is without the rule about a machine outside the
+# inventory. While that rule only reports, nothing of it is in this step.
+ENTRY_STEP_WITHOUT_THE_RULE = {
+    "name": ENTRY_STEP,
+    "id": "continuity-before",
+    "timeout-minutes": 26,
+    "env": {
+        "INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}",
+        "POLICY_SHA256": "${{ needs.build-and-release.outputs.stage_d_policy_sha256 }}",
+        "GH_TOKEN": "${{ github.token }}",
+    },
+    "run": (
+        'set -euo pipefail\n'
+        'baseline_file="$(mktemp "${RUNNER_TEMP}/continuity-baseline-XXXXXX")"\n'
+        'trap \'rm -f "$baseline_file"\' EXIT\n'
+        'timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" --policy-sha256 "$POLICY_SHA256" > "$baseline_file"\n'
+        'python3 - "$baseline_file" <<\'PY\'\n'
+        'import os, re, sys\n'
+        '\n'
+        'with open(sys.argv[1], "rb") as handle:\n'
+        '    raw = handle.read(65538)\n'
+        'if len(raw) > 65537:\n'
+        '    raise SystemExit("continuity baseline exceeds size limit")\n'
+        'if raw.endswith(b"\\n"):\n'
+        '    raw = raw[:-1]\n'
+        'if not (1 <= len(raw) <= 65536 and re.fullmatch(rb"[0-9a-fA-F]+", raw)):\n'
+        '    raise SystemExit("continuity baseline must be a single hex line <=65536 chars")\n'
+        'with open(os.environ["GITHUB_OUTPUT"], "ab") as output:\n'
+        '    output.write(b"baseline=" + raw + b"\\n")\n'
+        'PY\n'
+    ),
+}
+REPORT_WARNING = (
+    "::warning::release continuity: the report of a rule that does not block yet did not complete"
+)
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -360,16 +388,8 @@ class ContinuityWorkflowTests(unittest.TestCase):
                 '--source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"'
             )
             if phase == "before":
-                # The note file's two arguments, or none: how the step makes
-                # that file is run, not read (see the shell tests below).
-                expected_cli += ' --policy-sha256 "$POLICY_SHA256" "$@" > "$baseline_file"'
+                expected_cli += ' --policy-sha256 "$POLICY_SHA256"'
             self.assertIn(expected_cli, verify["run"], job_name)
-            if phase == "before":
-                # The step that prints the note comes right after the check.
-                self.assertEqual(steps[verify_idx + 1].get("name"), NOTE_STEP)
-            else:
-                self.assertNotIn("--note-file", verify["run"], job_name)
-                self.assertNotIn(NOTE_STEP, [s.get("name") for s in steps], job_name)
 
             if phase == "before":
                 self.assertEqual(verify["id"], "continuity-before")
@@ -575,21 +595,8 @@ class ContinuityWorkflowTests(unittest.TestCase):
         return bin_dir, timeout_record, root / "captured.json"
 
     def _run_before_step(
-        self, stdout_bytes: bytes, *, exit_code: int = 0, note_setup: str | None = None
-    ) -> tuple[subprocess.CompletedProcess[str] | None, str, str, dict, dict]:
-        """Runs the entry step as the job does, with a stand-in for the check.
-
-        ``note_setup`` prepares the job's temp directory first: None leaves
-        it as a runner makes it, "mktemp_fails" makes mktemp fail for the
-        note's file alone, "directory", "fifo" or "link" puts that at the
-        fixed name a note file could have had, and "no_output" makes the
-        job's output file one that nothing can be appended to. Returns the
-        process (None when it had not ended in its time), what the step
-        handed on (with the temp directory written as ``$RUNNER_TEMP``), the
-        time limit it gave the check, what the stand-in recorded at its last
-        run, and how often it ran together with what is at the fixed name
-        afterwards.
-        """
+        self, stdout_bytes: bytes, *, exit_code: int = 0
+    ) -> tuple[subprocess.CompletedProcess[str], str, str, dict]:
         step = _step_by_name(self.jobs["continuity-before"], "Verify release continuity before rollout")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -598,20 +605,10 @@ class ContinuityWorkflowTests(unittest.TestCase):
             bin_dir, timeout_record, captured = self._make_runtime_stub(
                 root,
                 """
-import json, os, stat, sys
+import json, os, sys
 from pathlib import Path
-argv = sys.argv[1:]
-with open(os.environ["CALLS"], "a", encoding="utf-8") as calls:
-    calls.write("called\\n")
-note = Path(argv[argv.index("--note-file") + 1]) if "--note-file" in argv else None
-found = None if note is None or not os.path.lexists(note) else note.lstat()
 Path(os.environ["CAPTURED"]).write_text(json.dumps({
-    "argv": [a.replace(os.environ["RUNNER_TEMP"], "$RUNNER_TEMP") for a in argv],
-    "note_file": None if found is None else {
-        "regular": stat.S_ISREG(found.st_mode),
-        "size": found.st_size,
-        "mode": oct(stat.S_IMODE(found.st_mode)),
-    },
+    "argv": sys.argv[1:],
     "has_gh_token": "GH_TOKEN" in os.environ,
     "gh_token_is_the_jobs": os.environ.get("GH_TOKEN") == os.environ["EXPECTED_READER"],
 }), encoding="utf-8")
@@ -621,38 +618,13 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
 """,
             )
             gh_output = root / "github-output.txt"
-            if note_setup == "no_output":
-                gh_output.mkdir()
-            else:
-                gh_output.touch()
-            calls = root / "calls.txt"
-            fixed = root / FIXED_NOTE_NAME
-            kept = root / "kept.txt"
-            kept.write_text("kept\n", encoding="utf-8")
-            if note_setup == "directory":
-                fixed.mkdir()
-            elif note_setup == "fifo":
-                os.mkfifo(fixed)
-            elif note_setup == "link":
-                fixed.symlink_to(kept)
-            else:
-                self.assertIn(note_setup, (None, "mktemp_fails", "no_output"))
+            gh_output.touch()
             wrapper = (
                 'timeout() {\n'
                 '  [ "$1" = "-s" ] && [ "$2" = "9" ] || return 99\n'
                 '  printf "%s\\n" "$3" > "$TIMEOUT_RECORD"\n'
                 '  shift 3\n'
                 '  "$@"\n'
-                '}\n'
-                'mktemp() {\n'
-                '  case "$1" in\n'
-                '    "$RUNNER_TEMP"/continuity-note-*)\n'
-                '      if [ -n "${NOTE_MKTEMP_FAILS:-}" ]; then\n'
-                '        echo "mktemp: no file made" >&2\n'
-                '        return 1\n'
-                '      fi ;;\n'
-                '  esac\n'
-                '  command mktemp "$@"\n'
                 '}\n'
             )
             env = {
@@ -671,37 +643,19 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 "CAPTURED": str(captured),
                 "PAYLOAD_FILE": str(payload_file),
                 "STUB_EXIT": str(exit_code),
-                "CALLS": str(calls),
             }
-            if note_setup == "mktemp_fails":
-                env["NOTE_MKTEMP_FAILS"] = "1"
-            try:
-                proc = subprocess.run(
-                    ["bash", "-c", wrapper + step["run"]],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-            except subprocess.TimeoutExpired:
-                proc = None
-            if not os.path.lexists(fixed):
-                left = "nothing"
-            elif fixed.is_symlink():
-                left = "link to " + kept.read_text(encoding="utf-8")
-            elif fixed.is_dir():
-                left = "directory"
-            else:
-                left = "fifo" if stat.S_ISFIFO(fixed.lstat().st_mode) else "file"
+            proc = subprocess.run(
+                ["bash", "-c", wrapper + step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             return (
                 proc,
-                "" if gh_output.is_dir() else gh_output.read_text(encoding="utf-8").replace(str(root), "$RUNNER_TEMP"),
+                gh_output.read_text(encoding="utf-8"),
                 timeout_record.read_text(encoding="utf-8").strip() if timeout_record.exists() else "",
                 json.loads(captured.read_text(encoding="utf-8")) if captured.exists() else {},
-                {
-                    "calls": len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0,
-                    "fixed_name": left,
-                },
             )
 
     def test_continuity_before_shell_validates_baseline_and_never_logs_it(self) -> None:
@@ -717,13 +671,9 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             ("tool_max", (tool_max + "\n").encode("ascii"), tool_max),
         ):
             with self.subTest(case=label):
-                proc, gh_out, timeout_arg, info, ran = self._run_before_step(payload)
+                proc, gh_out, timeout_arg, info = self._run_before_step(payload)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(ran["calls"], 1)
-                # The step hands on the note file it made, and the baseline.
-                note = info["argv"][-1]
-                self.assertRegex(note, NOTE_PATH)
-                self.assertEqual(gh_out, f"note_file={note}\nbaseline={expected}\n")
+                self.assertEqual(gh_out, f"baseline={expected}\n")
                 self.assertEqual(timeout_arg, "1510s")
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn(expected, proc.stdout + proc.stderr)
@@ -749,12 +699,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                         SYNTHETIC_DIGEST_NEW,
                         "--policy-sha256",
                         SYNTHETIC_POLICY_SHA256,
-                        "--note-file",
-                        note,
                     ],
                 )
-                # A new file of the job's alone, empty when the check starts.
-                self.assertEqual(info["note_file"], {"regular": True, "size": 0, "mode": "0o600"})
 
         bad_cases = (
             ("empty", b"", 0),
@@ -774,202 +720,167 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         )
         for label, payload, rc in bad_cases:
             with self.subTest(bad=label):
-                proc, gh_out, _, info, ran = self._run_before_step(payload, exit_code=rc)
+                proc, gh_out, _, _ = self._run_before_step(payload, exit_code=rc)
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertEqual(ran["calls"], 1)
                 self.assertNotIn(SYNTHETIC_READER, proc.stdout + proc.stderr + gh_out)
-                # No baseline is handed on; the note file is, as before the check.
-                self.assertEqual(gh_out, f"note_file={info['argv'][-1]}\n")
+                self.assertEqual(gh_out, "")
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
                 self.assertNotIn("ef01", proc.stdout + proc.stderr)
 
-    def test_nothing_about_the_note_file_stops_or_holds_the_check_before_it(self) -> None:
-        # The note file is optional: however its making goes, and whatever
-        # the job's temp directory holds at a name it could have had, the
-        # check runs once and its result is the step's.
-        expected_argv = [
-            "-m", "tools.release_continuity", "before",
-            "--run", SYNTHETIC_RUN_ID, "--attempt", SYNTHETIC_ATTEMPT,
-            "--source", SYNTHETIC_SHA, "--incoming", SYNTHETIC_DIGEST_NEW,
-            "--policy-sha256", SYNTHETIC_POLICY_SHA256,
-        ]
-        left_alone = {None: "nothing", "mktemp_fails": "nothing", "directory": "directory",
-                      "fifo": "fifo", "link": "link to kept\n"}
-        for setup, left in left_alone.items():
-            with self.subTest(setup=setup):
-                proc, gh_out, timeout_arg, info, ran = self._run_before_step(b"deadbeef\n", note_setup=setup)
-                self.assertIsNotNone(proc, "the step had not ended in its time")
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual((ran["calls"], timeout_arg), (1, "1510s"))
-                self.assertEqual(ran["fixed_name"], left)
-                if setup == "mktemp_fails":
-                    # The check runs without a note file, and none is handed
-                    # on: the step that prints the note is skipped.
-                    self.assertEqual(info["argv"], expected_argv)
-                    self.assertIsNone(info["note_file"])
-                    self.assertEqual(gh_out, "baseline=deadbeef\n")
-                else:
-                    note = info["argv"][-1]
-                    self.assertRegex(note, NOTE_PATH)
-                    self.assertEqual(info["argv"], [*expected_argv, "--note-file", note])
-                    self.assertEqual(info["note_file"], {"regular": True, "size": 0, "mode": "0o600"})
-                    self.assertEqual(gh_out, f"note_file={note}\nbaseline=deadbeef\n")
-        # A job output that the note file's name cannot be appended to does
-        # not keep the check from running; only the baseline's own hand-on
-        # fails the step then.
-        proc, gh_out, _, info, ran = self._run_before_step(b"deadbeef\n", note_setup="no_output")
-        self.assertIsNotNone(proc, "the step had not ended in its time")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(ran["calls"], 1)
-        self.assertEqual(info["argv"][:-1], [*expected_argv, "--note-file"])
-        # A check that fails still fails the step, with or without the file.
-        for setup in (None, "mktemp_fails", "fifo"):
-            with self.subTest(failing_check=setup):
-                proc, gh_out, _, info, ran = self._run_before_step(b"deadbeef\n", exit_code=1, note_setup=setup)
-                self.assertIsNotNone(proc, "the step had not ended in its time")
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertEqual(ran["calls"], 1)
-                self.assertNotIn("baseline=", gh_out)
-
-    def test_the_note_step_prints_only_whole_lines_of_the_notes_form(self) -> None:
+    def test_the_rule_that_does_not_block_yet_is_judged_in_a_step_of_its_own(self) -> None:
         job = self.jobs["continuity-before"]
-        step = _step_by_name(job, NOTE_STEP)
-        # It runs whenever the check before it ran, failed or not, as long as
-        # that step handed on a note file, and it can neither fail the job
-        # nor take more than a minute of it. It holds nothing of the job's.
+        steps = job["steps"]
+        names = [s.get("name") for s in steps]
+        entry_idx = names.index(ENTRY_STEP)
+        # Entry is the step it is without the rule: nothing of the rule is in it.
+        self.assertEqual(steps[entry_idx], ENTRY_STEP_WITHOUT_THE_RULE)
+        # The report comes right after it, and only once it has passed (no
+        # condition of its own). It fails alone and has a time of its own.
+        self.assertEqual(names.count(REPORT_STEP), 1)
+        report = steps[entry_idx + 1]
+        self.assertEqual(report.get("name"), REPORT_STEP)
+        self.assertEqual(sorted(report), ["continue-on-error", "env", "name", "run", "timeout-minutes"])
+        self.assertIs(report["continue-on-error"], True)
+        self.assertEqual(report["timeout-minutes"], 2)
+        self.assertEqual(report["env"], {"INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}"})
+        self.assertNotIn("secrets.", json.dumps(report))
+        # It prints, and writes to no file: not to the job's outputs or
+        # environment, and to none that another step could read.
         self.assertEqual(
-            {k: v for k, v in step.items() if k != "run"},
-            {
-                "name": NOTE_STEP,
-                "if": "${{ !cancelled() && steps.continuity-before.outputs.note_file != '' }}",
-                "continue-on-error": True,
-                "timeout-minutes": 1,
-                "env": {"NOTE_FILE": "${{ steps.continuity-before.outputs.note_file }}"},
-            },
+            report["run"],
+            "set -euo pipefail\n"
+            'if ! timeout -s 9 110s "${RUNNER_TEMP}/proof-verifier/bin/python" -B -m tools.release_continuity outside '
+            '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"; then\n'
+            f"  echo '{REPORT_WARNING}'\n"
+            "fi\n",
         )
-        self.assertNotIn("${{", step["run"])
-        self.assertEqual(step["run"].splitlines()[-1], "exit 0")
-        # Its pattern is the note's own form, with any reason of the check.
-        patterns = re.findall(r"-E '([^']*)'", step["run"])
-        self.assertEqual(len(patterns), 1)
-        pattern = patterns[0]
-        self.assertTrue(continuity.NOTE_OUTPUT.endswith(" ({})"))
-        prefix = continuity.NOTE_OUTPUT[: -len("({})")]
-        self.assertRegex(prefix, r"\A[a-z: ]+\Z")
-        self.assertEqual(pattern, prefix + r"\([a-z]+(_[a-z]+)*\)")
-        for reason in continuity.REASONS:
-            self.assertRegex(reason, r"\A[a-z]+(_[a-z]+)*\Z")
+        # Its limit ends it before its step's, and gives the check its time.
+        outer = int(re.search(r"timeout -s 9 (\d+)s", report["run"]).group(1))
+        self.assertGreater(outer, continuity.REPORT_SECONDS)
+        self.assertLess(outer, report["timeout-minutes"] * 60)
+        # Nothing refers to it. It has no id; the job hands on entry's baseline
+        # alone; no expression of the job names a step but the two it named
+        # before the report; and the step after it is the reservation check.
+        self.assertEqual(job["outputs"], {"baseline": "${{ steps.continuity-before.outputs.baseline }}"})
+        self.assertEqual(
+            set(re.findall(r"\bsteps\.([A-Za-z0-9_-]+)", json.dumps(job))),
+            {"cosign-install", "continuity-before"},
+        )
+        self.assertEqual(
+            [s.get("name") for s in steps[entry_idx + 2:]],
+            ["Verify shared cloud reservation after pre-rollout continuity check"],
+        )
+        self.assertNotIn("outside", json.dumps(steps[entry_idx + 2:]))
+        for other_name, other in self.jobs.items():
+            if other_name != "continuity-before":
+                self.assertNotIn("release_continuity outside", json.dumps(other), other_name)
 
-        def note(reason):
-            return continuity.NOTE_OUTPUT.format(reason).encode()
+    def _run_report_step(
+        self, *, exit_code: int, printed: str
+    ) -> tuple[subprocess.CompletedProcess[str], str, dict, dict, list[str]]:
+        """Runs the report step as the job does, with a stand-in for the check
+        that prints ``printed`` and exits with ``exit_code``. Returns the
+        process, the time limit it gave the check, what the stand-in
+        recorded, what is in each file that the runner hands a step for its
+        outputs, and every file under ``$RUNNER_TEMP`` that the step made."""
+        step = _step_by_name(self.jobs["continuity-before"], REPORT_STEP)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, timeout_record, captured = self._make_runtime_stub(
+                root,
+                """
+import json, os, sys
+from pathlib import Path
+Path(os.environ["CAPTURED"]).write_text(json.dumps({"argv": sys.argv[1:]}), encoding="utf-8")
+sys.stdout.write(os.environ["STUB_PRINTS"])
+sys.stdout.flush()
+raise SystemExit(int(os.environ["STUB_EXIT"]))
+""",
+            )
+            handed = {
+                name: root / f"{name.lower()}.txt"
+                for name in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STATE", "GITHUB_PATH", "GITHUB_STEP_SUMMARY")
+            }
+            for path in handed.values():
+                path.touch()
+            existing = {str(p.relative_to(root)) for p in root.rglob("*")}
+            wrapper = (
+                'timeout() {\n'
+                '  [ "$1" = "-s" ] && [ "$2" = "9" ] || return 99\n'
+                '  printf "%s\\n" "$3" > "$TIMEOUT_RECORD"\n'
+                '  shift 3\n'
+                '  "$@"\n'
+                '}\n'
+            )
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(root),
+                "GITHUB_RUN_ID": SYNTHETIC_RUN_ID,
+                "GITHUB_RUN_ATTEMPT": SYNTHETIC_ATTEMPT,
+                "GITHUB_SHA": SYNTHETIC_SHA,
+                "INCOMING_DIGEST": SYNTHETIC_DIGEST_NEW,
+                "TIMEOUT_RECORD": str(timeout_record),
+                "CAPTURED": str(captured),
+                "STUB_EXIT": str(exit_code),
+                "STUB_PRINTS": printed,
+                **{name: str(path) for name, path in handed.items()},
+            }
+            proc = subprocess.run(
+                ["bash", "-c", wrapper + step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            made = sorted(
+                str(p.relative_to(root)) for p in root.rglob("*")
+                if str(p.relative_to(root)) not in existing and p not in (timeout_record, captured)
+            )
+            return (
+                proc,
+                timeout_record.read_text(encoding="utf-8").strip() if timeout_record.exists() else "",
+                json.loads(captured.read_text(encoding="utf-8")) if captured.exists() else {},
+                {name: path.read_text(encoding="utf-8") for name, path in handed.items()},
+                made,
+            )
 
-        valid = [note(reason) for reason in ("outside_inventory", "invalid_fleet", "internal_error", "clock_error")]
-        not_of_its_form = [
-            b"::set-output name=x::y",
-            b"::error::release continuity",
-            b"::add-mask::x",
-            note("Outside_inventory"),
-            note("outside inventory"),
-            note("outside_inventory) (x"),
-            note("_outside"),
-            note("outside_"),
-            note("outside__inventory"),
-            note("outside1"),
-            note(""),
-            note("outside_inventory") + b" ",
-            b" " + note("outside_inventory"),
-            note("outside_inventory") + b"\r",
-            note("outside_inventory") + b"\x00",
-            note("outside_inventory").replace(b"rule", b"rul\xff"),
-            note("outside_inventory").replace(b"::warning::", b"::error::"),
-            b"x" + note("outside_inventory"),
-        ]
-        # A line of padding, so that the first note that follows it ends with
-        # the file's 4096th byte.
-        padding = b"p" * (4096 - len(valid[0]) - 1) + b"\n"
-        self.assertEqual(len(padding + valid[0]), 4096)
-        cases = {
-            "absent": (None, b""),
-            "empty": (b"", b""),
-            "each_reason": (b"\n".join(valid) + b"\n", b"\n".join(valid) + b"\n"),
-            # A last line without its newline may be one that was cut.
-            "without_a_last_newline": (valid[0], b""),
-            "after_a_whole_line_without_a_last_newline": (valid[1] + b"\n" + valid[0], valid[1] + b"\n"),
-            "mixed": (
-                b"\n".join([not_of_its_form[0], valid[0], *not_of_its_form[1:], valid[1]]) + b"\n",
-                valid[0] + b"\n" + valid[1] + b"\n",
-            ),
-            "more_than_five": (b"\n".join(valid * 2) + b"\n", b"\n".join((valid * 2)[:5]) + b"\n"),
-            # Only the first 4 KiB is read, and the byte after it.
-            "past_its_first_4_kib": (b"x" * 4096 + b"\n" + valid[0] + b"\n", b""),
-            # A note whose last byte is the 4096th, on a line that goes on.
-            "a_line_that_goes_on_past_4_kib": (padding + valid[0] + b" and more\n", b""),
-            # The same note whose newline is the byte after them.
-            "a_line_whose_newline_follows_4_kib": (
-                padding + valid[0] + b"\n" + valid[1] + b"\n",
-                valid[0] + b"\n",
-            ),
-            "a_directory": ("directory", b""),
-            # Nothing writes to it: opening it must not wait for that.
-            "a_fifo": ("fifo", b""),
-            # Only a regular file is read, whatever a pipe holds.
-            "a_fifo_that_holds_notes": ("fifo with notes", b""),
-            # A link is not followed, wherever it points.
-            "a_link_to_notes": ("link", b""),
-        }
-        shells = (["bash", "-e", "-c"], ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"])
-        for label, (content, printed) in cases.items():
-            for shell in shells:
-                with self.subTest(case=label, shell=shell[-2]), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    bin_dir = root / "bin"
-                    bin_dir.mkdir()
-                    (bin_dir / "python3").symlink_to(sys.executable)
-                    # The read's own time limit, recorded and then left to the
-                    # job's timeout command where the system has one.
-                    limits = root / "limits.txt"
-                    (bin_dir / "timeout").write_text(
-                        "#!/bin/sh\n"
-                        'printf "%s %s %s\\n" "$1" "$2" "$3" >> "$LIMITS"\n'
-                        "shift 3\n"
-                        'exec "$@"\n',
-                        encoding="utf-8",
-                    )
-                    (bin_dir / "timeout").chmod(0o755)
-                    path = root / "continuity-note-a1B2c3"
-                    if content == "directory":
-                        path.mkdir()
-                    elif content in ("fifo", "fifo with notes"):
-                        os.mkfifo(path)
-                        if content == "fifo with notes":
-                            # A reader is held open here, so that the notes
-                            # wait in the pipe; its writer is closed, so that
-                            # a read of it ends after them.
-                            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                            self.addCleanup(os.close, reader)
-                            writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
-                            os.write(writer, b"\n".join(valid) + b"\n")
-                            os.close(writer)
-                    elif content == "link":
-                        target = root / "notes"
-                        target.write_bytes(b"\n".join(valid) + b"\n")
-                        path.symlink_to(target)
-                    elif content is not None:
-                        path.write_bytes(content)
-                    try:
-                        proc = subprocess.run(
-                            [*shell, step["run"]],
-                            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "NOTE_FILE": str(path), "LIMITS": str(limits)},
-                            capture_output=True,
-                            timeout=15,
-                        )
-                    except subprocess.TimeoutExpired:
-                        proc = None
-                    self.assertIsNotNone(proc, "the step had not ended in its time")
-                    self.assertEqual((proc.returncode, proc.stdout), (0, printed))
-                    self.assertNotIn(b"::", proc.stderr)
-                    self.assertEqual(limits.read_text(encoding="utf-8") if limits.exists() else "", "-s 9 10s\n")
+    def test_the_report_step_prints_what_the_rule_finds_and_hands_nothing_on(self) -> None:
+        refused = continuity.NOTE_OUTPUT.format("outside_inventory") + "\n"
+        nothing = continuity.REPORT_OUTPUT + "\n"
+        for label, exit_code, printed, shown in (
+            ("would_refuse", 0, refused, refused),
+            ("would_refuse_nothing", 0, nothing, nothing),
+            # A check that its limit ends, or that fails, leaves a warning.
+            ("ended_by_its_limit", 137, "", REPORT_WARNING + "\n"),
+            ("failed", 1, "", REPORT_WARNING + "\n"),
+        ):
+            with self.subTest(case=label):
+                proc, timeout_arg, info, handed, made = self._run_report_step(
+                    exit_code=exit_code, printed=printed
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((proc.stdout, proc.stderr), (shown, ""))
+                self.assertEqual(timeout_arg, "110s")
+                self.assertEqual(
+                    info["argv"],
+                    [
+                        "-B",
+                        "-m",
+                        "tools.release_continuity",
+                        "outside",
+                        "--run",
+                        SYNTHETIC_RUN_ID,
+                        "--attempt",
+                        SYNTHETIC_ATTEMPT,
+                        "--source",
+                        SYNTHETIC_SHA,
+                        "--incoming",
+                        SYNTHETIC_DIGEST_NEW,
+                    ],
+                )
+                self.assertEqual(handed, dict.fromkeys(handed, ""))
+                self.assertEqual(made, [])
 
     def _run_after_step(
         self, baseline: str, *, exit_code: int = 0
@@ -2085,16 +1996,6 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 ),
             ),
             (
-                "no_note_file_before_proof",
-                lambda j: replace_in_step(
-                    j["continuity-before"],
-                    "Verify release continuity before rollout",
-                    ' "$@" > "$baseline_file"',
-                    ' > "$baseline_file"',
-                ),
-            ),
-            ("strip_note_step", lambda j: drop_step(j["continuity-before"], NOTE_STEP)),
-            (
                 "system_python_before_proof",
                 lambda j: replace_in_step(
                     j["continuity-before"],
@@ -2117,6 +2018,46 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             with self.subTest(mutation=label), patch.object(self, "jobs", mutate_jobs(mutator)):
                 with self.assertRaises(AssertionError):
                     self.test_runtime_prep_reservation_checks_and_exact_cli_binding()
+
+        report_mutations = (
+            ("report_blocks", lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).pop("continue-on-error")),
+            ("report_without_its_time", lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).pop("timeout-minutes")),
+            ("report_named", lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).__setitem__("id", "report")),
+            (
+                "report_after_a_failed_entry",
+                lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).__setitem__("if", "${{ !cancelled() }}"),
+            ),
+            (
+                "report_hands_on_what_it_found",
+                lambda j: replace_in_step(
+                    j["continuity-before"], REPORT_STEP, '"$INCOMING_DIGEST"; then', '"$INCOMING_DIGEST" >> "$GITHUB_OUTPUT"; then'
+                ),
+            ),
+            (
+                "report_before_entry",
+                lambda j: j["continuity-before"]["steps"].insert(
+                    j["continuity-before"]["steps"].index(_step_by_name(j["continuity-before"], ENTRY_STEP)),
+                    j["continuity-before"]["steps"].pop(
+                        j["continuity-before"]["steps"].index(_step_by_name(j["continuity-before"], REPORT_STEP))
+                    ),
+                ),
+            ),
+            (
+                "later_step_reads_the_report",
+                lambda j: j["continuity-before"]["steps"][-1].__setitem__("if", "${{ steps.__run_8.outcome == 'success' }}"),
+            ),
+            (
+                "entry_runs_the_rule",
+                lambda j: replace_in_step(
+                    j["continuity-before"], ENTRY_STEP, ' > "$baseline_file"', ' "$@" > "$baseline_file"'
+                ),
+            ),
+            ("entry_given_more_time", lambda j: _step_by_name(j["continuity-before"], ENTRY_STEP).__setitem__("timeout-minutes", 27)),
+        )
+        for label, mutator in report_mutations:
+            with self.subTest(mutation=label), patch.object(self, "jobs", mutate_jobs(mutator)):
+                with self.assertRaises(AssertionError):
+                    self.test_the_rule_that_does_not_block_yet_is_judged_in_a_step_of_its_own()
 
 
 if __name__ == "__main__":

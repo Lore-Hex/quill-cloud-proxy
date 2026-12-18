@@ -37,6 +37,10 @@ POSSESSION_BLOCKING = False
 DRAIN = "tr-sealing-drain"
 GATE_SECONDS = 240
 READ_SECONDS = 20
+# How long a read waits for gcloud to be reaped once it is signalled. Signal
+# 9 cannot be caught, so a process that is not gone by then is one the
+# system does not end, and the read fails rather than waits for it.
+REAP_SECONDS = 2
 ROUND_SECONDS = 30
 DRAIN_WORKERS = 4
 CLEANUP_SECONDS = 100
@@ -76,7 +80,8 @@ RELEASE_REFERENCE = re.compile(
 # listing that cannot reach a zone fails instead of leaving that zone out,
 # gcloud keeps no file of what it read, and it sends no usage report. gcloud
 # starts that report as a process of its own session, which the end of a read
-# would not reach.
+# would not reach: a read ends its own process group, and no process that has
+# left that group, in the same session or in another.
 OBSERVER_SETTINGS = {
     "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
     "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
@@ -329,12 +334,16 @@ def _observe(args, deadline):
 
     What is left is reckoned right before gcloud starts and again before it
     is waited for, so that the time it takes to start counts too: with
-    nothing left, nothing is started, or what was started is ended. gcloud
+    nothing left, nothing is started, or what was started is ended. The
+    start itself is one call that nothing cuts short: a start that takes
+    longer than what is left ends the read as soon as it returns. gcloud
     reads nothing on stdin and leads a process group of its own. Once gcloud
     has exited, whatever its status, or its time is over, or anything is
-    raised while it runs, that whole group is ended and gcloud is reaped,
-    before this returns or raises. An answer that is whole only after
-    ``deadline`` is refused as one that came too late.
+    raised while it runs, that whole group is ended and gcloud is reaped
+    (``_end_group``), before this returns or raises. A process that has left
+    the group, in the same session or in another, is not ended here: what is
+    left of it is the runner's to clear at the end of the job. An answer that
+    is whole only after ``deadline`` is refused as one that came too late.
     """
     deadline = min(deadline, time.monotonic() + READ_SECONDS)
     with tempfile.TemporaryFile() as output:
@@ -375,14 +384,28 @@ def _await_exit(pid, deadline):
 
 def _end_group(child):
     """End every process of the group that ``child`` leads with signal 9,
-    then reap ``child``. The group is signalled while ``child`` is not yet
-    reaped, so that its number still names this group and no other. A group
-    that has no process left is no error."""
+    then reap ``child``, waiting REAP_SECONDS for it at most.
+
+    The group is signalled while ``child`` is not yet reaped, so that its
+    number still names this group and no other. A group that has no
+    process left is done with. A group that cannot be signalled for any
+    other reason is not taken for one that is gone: ``child`` itself is
+    signalled then, by its own number, which names it alone for as long as
+    it is not reaped. A ``child`` that is not reaped in its time raises
+    TimeoutExpired, in place of whatever was being raised: the read fails,
+    and what is left of gcloud is the runner's to clear at the end of the
+    job.
+    """
     try:
         os.killpg(child.pid, signal.SIGKILL)
-    except OSError:
+    except ProcessLookupError:
         pass
-    child.wait()
+    except OSError:
+        try:
+            os.kill(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    child.wait(timeout=REAP_SECONDS)
 
 
 def workload_machines(deadline=math.inf):
@@ -396,7 +419,9 @@ def workload_machines(deadline=math.inf):
     anchored at both ends, because gcloud's '=' matches a key in another
     case too; a row of any other key still fails the whole listing. It is
     whole or it fails (OBSERVER_SETTINGS). A caller checks besides that it
-    shows every machine of the inventory.
+    shows every machine of the inventory. A listing that is read, parsed
+    and checked only after ``deadline`` is refused as one that came too
+    late.
     """
     rows = json.loads(_observe([
         "compute", "instances", "list", "--flatten=metadata.items[]",
@@ -418,6 +443,8 @@ def workload_machines(deadline=math.inf):
         if key in machines:
             raise ValueError("duplicate VM")
         machines[key] = item["value"]
+    if not time.monotonic() <= deadline:
+        raise subprocess.TimeoutExpired("gcloud", 0)
     return machines
 
 
@@ -431,7 +458,8 @@ def image_digest(reference, deadline=math.inf):
     """The digest that a release's tag names in the registry, read by
     ``deadline`` (see ``_observe``). None when the reference is not a
     release's tag, and when the registry does not say, for whatever
-    reason."""
+    reason: an answer that is read and parsed only after ``deadline`` is
+    one it did not say in time."""
     if type(reference) is not str or not RELEASE_REFERENCE.fullmatch(reference):
         return None
     try:
@@ -441,33 +469,9 @@ def image_digest(reference, deadline=math.inf):
     except Exception:
         return None
     digest = digest[:-1] if digest.endswith("\n") else digest
+    if not time.monotonic() <= deadline:
+        return None
     return digest if release.DIGEST.fullmatch(digest) else None
-
-
-def append_note(path, line):
-    """Append ``line`` to the file at ``path`` by one write, or nothing.
-
-    The file is created for its owner alone when it is missing, is never
-    opened through a link at its last component, and is not waited for when
-    it is a pipe that nobody reads. Every error is ignored, and no buffered
-    stream keeps the line for the interpreter to flush at exit: a note can
-    make a process neither wait nor fail.
-    """
-    try:
-        data = line.encode("ascii")
-        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
-                             | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
-    except Exception:
-        return
-    try:
-        os.write(descriptor, data)
-    except Exception:
-        pass
-    finally:
-        try:
-            os.close(descriptor)
-        except Exception:
-            pass
 
 
 def current_drain(member):

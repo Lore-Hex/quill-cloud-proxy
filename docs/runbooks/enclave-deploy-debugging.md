@@ -79,10 +79,10 @@ built, and prints which rule broke:
   a MIG by hand, or a retired one was never deleted. If it is meant to exist,
   list it (pending if it is being bootstrapped). Do not delete it directly:
   its instances may run an image that the custody list names and hold a key
-  that no check sees. It is removed only by the guarded removal by name
-  that section 11 describes (under "The note about a machine outside the
-  inventory"). While that procedure is not available, defer the removal:
-  the group stays, and so does this refusal.
+  that no check sees. It is removed only as section 11 says under
+  "Removing or replacing a gateway machine": by the guarded removal by
+  name. While that procedure is not available, defer the removal: the
+  group stays, and so does this refusal.
 - **`main inventory MIG <region>:<mig> does not exist in production`** — a
   serving region's MIG is gone, or a region was added to
   `tools/gcp-enclave-migs.txt` before its first deploy. Only
@@ -141,7 +141,9 @@ If `/attestation` is **connection-refused** the enclave isn't serving yet (still
 booting — wait). A **`TLSV1_ALERT_INTERNAL_ERROR`** means `autocert` rejected the
 canonical SNI — the instance's `API_HOST` is missing the canonical names (see
 #5). A **500** means the Confidential Space teeserver couldn't mint the
-attestation token (usually a wedged launcher — recreate the VM, see #7). The
+attestation token (usually a wedged launcher). Do not recreate the VM by hand:
+it is replaced only as section 11 says under "Removing or replacing a gateway
+machine" (see also #7). The
 common boot-failure substrings to look for in the workload's output: same list
 as below. A **503 "Attestation issuer temporarily unavailable"** means a token
 mint waited past the enclave's token queue budget; look for
@@ -213,16 +215,17 @@ this is *not* a health-check kill-loop. A genuinely stuck roll is almost always
 **Confidential VM capacity**: the surge instance can't be created
 (`c3`/TDX can stock out independently in each of the four regions, and zone by
 zone) — check
-`list-errors` for a stockout, and see the "Relieve enclave MIG zone stockout"
-workflow for moving a region's VMs out of the zone that has none. If instead the new VMs came up but won't attest,
-fix that first (see #6). To force a clean replace cycle once the cause is fixed:
+`list-errors` for a stockout. If instead the new VMs came up but won't attest,
+fix that first (see #6).
 
-```bash
-gcloud compute instance-groups managed recreate-instances quill-enclave-mig-us \
-  --region=us-central1 --project=quill-cloud-proxy \
-  --instances=$(gcloud compute instances list --project=quill-cloud-proxy \
-    --filter="name~quill-enclave-mig-us-" --format="value(name)" | paste -sd, -)
-```
+Neither a stockout nor a wedged launcher is a reason to remove or replace
+gateways by hand. The "Relieve enclave MIG zone stockout" workflow
+deletes the VMs of the zone that has no capacity, and `recreate-instances`
+replaces the VMs it is given: both remove gateways that may hold an epoch's
+key, without the checks that a release or the guarded removal makes. Do
+not use either. Follow section 11, "Removing or replacing a gateway
+machine": wait until the cause is gone and the zone has capacity again,
+then replace the VMs with a release that passes the interlock.
 
 ### 8. Smoke test: `provider error` HTTP 502
 
@@ -356,17 +359,24 @@ while an epoch is live. Any other reason (`invalid_arguments`,
 `clock_error`, `nonce_reused`, `envelope_too_large`, `internal_error`)
 is a fault of the job or its runner, not of the fleet.
 
-**The note about a machine outside the inventory.** Entry's rule about
-a machine outside the inventory does not block yet. What it would have
-refused is written to a new file that the job makes for it, never to the
-check's own output, so it can neither change the entry's result nor
-keep it waiting. The step right after the check, `Show the note of a
-rule that does not block yet`, prints it. When the job could not make
-that file, the check runs without it, the rule is not judged in that
-release, and that step is skipped. A job that passed may show there
-`release continuity: a rule that does not block yet would have refused (outside_inventory)`.
-A machine of the project is told a workload image and is in none of the
-inventoried groups, and one of these holds. Find out which:
+**The report about a machine outside the inventory.** Entry's rule about
+a machine outside the inventory does not block yet, and while it does
+not, entry does not judge it: entry's step is the one it was without the
+rule. The step right after entry, `Report machines outside the
+inventory`, judges it. It runs once entry has passed, reads the inventory
+and the list on both trust hosts as entry's round does, judges the rule
+once, and prints one line in its own log. It has its own two minutes and
+is allowed to fail, and nothing reads what it prints: it can change
+neither entry's result nor entry's time. The change that makes the rule
+refuse moves the judgement into entry and takes this step away.
+
+The step prints
+`release continuity: a rule that does not block yet would have refused nothing`
+when it finds nothing, and otherwise a warning:
+`release continuity: a rule that does not block yet would have refused (<reason>)`.
+With `(outside_inventory)`, a machine of the project is told a workload
+image and is in none of the inventoried groups, and one of these holds.
+Find out which:
 
 - its image is one the list names: by its digest, or by a release's
   own tag that the registry resolves to a listed image;
@@ -410,7 +420,7 @@ It prints each machine's zone, number and image reference, and nothing
 else of it. A listing that failed, or ended with an error such as
 `Some requests did not succeed`, concludes nothing, even when it
 printed rows first: they are a part of the project only. Read again.
-The check reads the same listing with two checks more, and its note
+The check reads the same listing with two checks more, and its report
 says `(invalid_fleet)` for a listing that fails either. It takes at
 most 257 rows (`--limit=257`): more than 256 means that more pages
 follow than it reads, so a listing by hand of more than 256 rows is one
@@ -432,42 +442,69 @@ gcloud compute instance-groups managed list-instances <group> --region=<region> 
 A row of the listing that is no instance of these groups is a machine
 outside the inventory.
 
-That the rule lists a machine is no reason to remove it. A machine that
-the rule lists is removed only by the guarded removal by name of the
-design (`docs/design/sealed-batches-first-launch.md`, "Removals outside
-a release"): it takes the shared reservation, puts the named machines
-into the drain state, requires their signed `draining` answers and two
-holders outside them of every epoch they hold, and only then removes
-them, by name. Without that procedure the removal waits; no other way
-of removing such a machine is safe. A group that has to stay cannot
-simply be written into the inventory either: the inventory takes one
-group for a region and only names of the gateway's form
-(`tools/gcp_enclave_inventory.py`), so taking a second group in is a
-planned change of the inventory and of everything that reads it. One
-of the two is done before the change that makes this rule refuse.
+That the rule lists a machine is no reason to remove it. It is removed
+only as "Removing or replacing a gateway machine" below says. A group
+that has to stay cannot simply be written into the inventory either:
+the inventory takes one group for a region and only names of the
+gateway's form (`tools/gcp_enclave_inventory.py`), so taking a second
+group in is a planned change of the inventory and of everything that
+reads it. One of the two is done before the change that makes this rule
+refuse.
 
-`(invalid_fleet)` in the same note means the listing itself could not
-be trusted: a zone was not reached, the read failed or ran out of time,
-the listing did not show every machine of the inventory, or a row of
-another key came through its filter. Read it again by hand, as above,
-before concluding anything about the machines.
-`(deadline_exceeded)` means entry's own time was over before the rule
-could be judged: it may not have listed anything at all, so it is no
-evidence about the machines either way. Make the listing by hand, as
-above.
-`(internal_error)` means the rule's own code failed: that is a fault to
-fix before the rule is made to refuse, and it says nothing about the
-machines.
+The other reasons the report can give say nothing about the machines
+either way; make the listing by hand, as above, before concluding
+anything.
+
+- `(invalid_fleet)`: the inventory or the listing could not be trusted.
+  A group was not settled or the inventory could not be read whole, or a
+  zone was not reached, the listing failed or ran out of time, it did not
+  show every machine of the inventory, or a row of another key came
+  through its filter.
+- `(list_unavailable)`, `(list_mismatch)`: the report could not read one
+  list that both trust hosts serve alike and that names the release's
+  image. Entry had passed with lists of its own reading.
+- `(deadline_exceeded)`: the report's own time was over before the rule
+  could be judged; it may not have listed anything at all.
+- `(internal_error)`: the rule's own code failed. That is a fault to fix
+  before the rule is made to refuse.
+
+When the step itself did not complete, because it was ended at its time
+limit or its check could not start, it prints the warning
+`release continuity: the report of a rule that does not block yet did not complete`,
+and nothing was judged.
 
 Each read of the rule starts gcloud as the leader of a process group
 of its own, and ends that whole group once gcloud has exited, whatever
 its status, or once the read's time is over, before the read returns.
-Two things are beyond that. A process that gcloud, or a process of its
-group, starts in a session of its own is in no group of the read; the
-check's settings turn off gcloud's usage report, the one such
-process gcloud is known to start. And when the check itself is ended by
-force, by its step's time limit or a cancelled job, the groups of its
-reads are left to the runner's own cleanup at the end of the job.
+A group that cannot be signalled is not taken for one that is gone:
+gcloud itself is then signalled, by its own number, and the read waits
+two seconds at most for it to be reaped. The judgement ends thirty
+seconds after it starts, or when the time of its step ends, whichever
+comes first, and an answer that is read and parsed only after that is
+not taken. Beyond that, a start of gcloud that itself takes longer than
+the read's whole time is not cut short: the read ends as soon as the
+start returns. And two things are left to the runner's own cleanup at
+the end of the job: any process that leaves the group of a read,
+whether in the same session or in one of its own (the check's settings
+turn off gcloud's usage report, the one such process gcloud is known to
+start), and the reads of a check that is ended by force, by its step's
+time limit or a cancelled job.
+
+**Removing or replacing a gateway machine.** A gateway machine may hold
+the key of an epoch. Outside a release, none is removed or replaced
+except by the guarded removal by name of the design
+(`docs/design/sealed-batches-first-launch.md`, "Removals outside a
+release"): it takes the shared reservation, puts the named machines into
+the drain state, requires their signed `draining` answers and two
+holders outside them of every epoch they hold, and only then removes
+them, by name. Until that procedure is available, the removal waits. A
+gateway of an inventoried group may instead be replaced by a release
+that passes the interlock: its rollout replaces the group under the
+checks at entry, before the last wave and at the exit. This is the one
+rule for every route of this runbook that removes or replaces a gateway:
+a machine outside the inventory (above), a MIG in neither inventory
+(4b), a wedged launcher (6, 7), a zone without capacity (7) and a
+rollback (Recovery, below). No other way is safe.
 
 **Exit, `continuity-after`.** Every region is rolled. The job reads the
 baseline that the entry wrote and waits at most four minutes. It can end
@@ -492,19 +529,14 @@ the reservation is recovered, dispatch a new release.
 
 ## Recovery: rollback without GHA
 
-If you can't get GHA to deploy and you need to ship something now:
-
-```bash
-# Build + push image manually (requires docker locally)
-make gcp-release   # or use Cloud Build:
-gcloud builds submit --config=cloudbuild.yaml ... enclave-go/
-
-# Roll the MIG
-IMAGE_REF=us-central1-docker.pkg.dev/.../enclave-multi:gcp-release-<sha> \
-API_HOST=api.quillrouter.com \
-REGION_SHORT=us \
-  bash tools/deploy-gcp-mig.sh us-central1
-```
+Do not roll a MIG by hand. `tools/deploy-gcp-mig.sh` run outside the
+release workflow replaces every gateway of a group without the
+interlock: nothing is checked at entry, before the last wave or at the
+exit, so the key of an epoch that only the replaced machines held can
+be lost. A rollback is a release of the image to go back to, dispatched
+once GHA can deploy again, and it passes the interlock like any other.
+Until then the rollback waits (section 11, "Removing or replacing a
+gateway machine").
 
 ## After fixing
 
