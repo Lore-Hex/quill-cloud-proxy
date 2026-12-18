@@ -337,9 +337,72 @@ four things more.
 3. **No machine that could hold a key is outside the inventory.** A
    gateway that runs outside the inventoried groups (a standby group, a
    machine made by hand) with an image the list names refuses the entry,
-   until it is removed or taken into the inventory. That its traffic is
-   kept apart does not keep it apart from custody. A reference that
-   cannot be resolved to a digest counts as one the list names.
+   until it is removed, by the guarded removal by name (below), or taken
+   into the inventory. That its traffic is kept apart does not keep it
+   apart from custody. A reference that cannot be resolved to a digest
+   counts as one the list names.
+   Entry finds such a machine by what every confidential machine is
+   told when it starts, the image to run: it lists the machines of the
+   project that are told one, and compares the image of each machine
+   that the inventory does not hold with the list. The listing asks for
+   that one key by a pattern anchored at both ends, because gcloud's
+   plain comparison also takes the key in another case, and a row of
+   any other key makes the listing fail. A reference that ends in a
+   digest is judged by that digest alone: the image a launcher starts
+   from such a reference is the one with that digest, and a name
+   before it that is not well formed can only make the launcher start
+   nothing. So a malformed name with a digest the list does not name
+   makes no holder, and one with a listed digest refuses as any other.
+   Of the grammar only one `@` and the reference alphabet are asked,
+   with the part before the `@` no longer than a repository name and a
+   tag can be together (255 and 128 characters, 384 with the `:`). A
+   digest after a name of another form, such as a registry written as a
+   bracketed address, is not taken, and the reference cannot be told. A
+   release's own tag is resolved by the registry, as the release
+   resolves the tags of the running templates when it makes its list:
+   the release workflow writes such a tag once and never moves it. No
+   other reference is resolved, so a machine that is told one counts as
+   listed. The listing is whole or it is not used: one that could not
+   reach a zone fails, and one that does not show every machine of the
+   inventory is not trusted to show the others. The judgement ends
+   thirty seconds after it starts, or when the time of the check that
+   calls it ends, whichever comes first: it is handed that end as an
+   instant, never as the time that was left when its caller looked.
+   Each read must be over by then, the time gcloud takes to start
+   included, and takes no longer than one read may; an answer that is
+   read and parsed only later is not taken. gcloud leads a process
+   group of its own, and that whole group is ended once gcloud has
+   exited, whatever its status, or once the read's time is over, before
+   the read returns. A group that cannot be signalled is not taken for
+   one that is gone: gcloud itself is then signalled, and is waited for
+   two seconds at most. Beyond that are a start of gcloud that itself
+   takes longer than the read's whole time, which nothing cuts short
+   (the read ends as soon as it returns); any process that leaves the
+   read's group, in the same session or in one of its own (gcloud's
+   usage report, the one such process it is known to start, is turned
+   off); and the reads of a check that is itself ended by force. The
+   runner's cleanup at the end of the job takes what is left of them.
+   The rule takes three things as given. What a machine is told is what
+   it runs: a machine whose instruction was changed or taken away after
+   it started is not found this way. The listing is of one moment: a
+   machine made after it was read is not in it. And a release's tag
+   still names what it named when the machine started: the registry
+   itself does not keep a tag from being moved, only the release
+   workflow does. Each of the three is undone only by an act of an
+   operator inside the project and not by a release, and the interlock
+   answers for what a release does.
+   In the first release that carries this rule it reports and refuses
+   nothing, and entry does not judge it: entry's step is the one it was
+   without the rule. A step of its own, right after entry has passed,
+   reads the inventory and the list on both trust hosts as entry's
+   round does, judges the rule once, and prints in its own log what it
+   would have refused, as a warning. That step has its own time limit
+   and is allowed to fail, and nothing reads what it prints, so it can
+   change neither entry's result nor entry's time, and the rule's first
+   judgement of the real project can cost no release. The change after
+   that one makes the rule refuse: it moves the judgement into entry,
+   inside the round, after everything but the last question about the
+   list's freshness, and takes the step away.
 4. **Every epoch has two holders in the region that rolls last.**
 
 Call the epochs that exist then E0. If no instance holds any epoch, E0

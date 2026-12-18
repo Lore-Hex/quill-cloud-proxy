@@ -699,8 +699,9 @@ jobs:
     needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, admit-cloud]
     if: ${{ github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.build-and-release.result == 'success' && needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' && needs.admit-cloud.result == 'success' }}
     runs-on: ubuntu-latest
-    # 9.5 min setup + 4 min runtime + 2x 3 min reservation checks + 26 min check + 1.5 min margin.
-    timeout-minutes: 47
+    # 9.5 min setup + 4 min runtime + 2x 3 min reservation checks + 26 min check + 2 min report
+    # + 1.5 min margin.
+    timeout-minutes: 49
     permissions:
       contents: read
       id-token: write
@@ -775,6 +776,22 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "ab") as output:
               output.write(b"baseline=" + raw + b"\n")
           PY
+      # While the rule about a machine outside the inventory does not block,
+      # entry does not judge it, and this step does, once entry has passed. It
+      # has its own time and fails alone, and nothing reads what it prints but
+      # a person: it changes neither entry's result nor entry's time. The
+      # change that makes the rule block judges it in entry instead, and
+      # takes this step away.
+      - name: Report machines outside the inventory
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          INCOMING_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          if ! timeout -s 9 110s "${RUNNER_TEMP}/proof-verifier/bin/python" -B -m tools.release_continuity outside --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"; then
+            echo '::warning::release continuity: the report of a rule that does not block yet did not complete'
+          fi
       - name: Verify shared cloud reservation after pre-rollout continuity check
         timeout-minutes: 3
         env:

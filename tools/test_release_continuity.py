@@ -3,19 +3,23 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import copy
 from dataclasses import replace
 import datetime
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import threading
 import time as real_time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -27,7 +31,10 @@ from tools import release_possession as gate
 from tools import test_replacement_admission as admission_fixtures
 from tools import test_sealing_key_check as fixtures
 from tools import test_sealing_key_proof as vectors
-from tools.test_release_possession import fleet, member
+from tools.test_release_possession import (
+    assert_the_group_is_gone, assert_the_read_ended_with_all_it_started, fleet,
+    hanging_gcloud, member,
+)
 
 
 INCOMING = admission_fixtures.INCOMING
@@ -40,6 +47,18 @@ OTHER_INCOMING = "sha256:" + "7" * 64
 OWN_COMMIT = "c" * 40
 OTHER_COMMIT = "d" * 40
 OWN_POLICY = b'{"schema":"tr.stage-d-accepted/1","kind":"transitional","own":true}\n'
+# Machines beside the inventory's, and what their image references name.
+IMAGE = "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi"
+GATEWAY_REFERENCE = IMAGE + ":gcp-release-0a1b2c3d"
+STRAY = "us-central1-b/900"
+SECOND_STRAY = "europe-west10-a/901"
+STRAY_REFERENCE = IMAGE + ":gcp-release-5ca1ab1e"
+SECOND_REFERENCE = IMAGE + ":gcp-release-0ddba11"
+# A release's tag that sorts after the stray's.
+LATER_REFERENCE = IMAGE + ":gcp-release-fade0001"
+THIRD_STRAY = "us-east4-a/902"
+UNLISTED = "sha256:" + "9" * 64
+FOURTH = "sha256:" + "8" * 64
 OTHER_POLICY = b'{"schema":"tr.stage-d-accepted/1","kind":"transitional","own":false}\n'
 
 
@@ -76,9 +95,46 @@ class ContinuityOfflineBase(unittest.TestCase):
         self.before_fleet = fleet(*self.before_vms, targets=dict(self.prior_templates))
         self.after_fleet = fleet(*self.after_vms, targets=dict(self.next_templates))
 
-        self.inventory = self.enterContext(
-            patch.object(gate, "inventory", return_value=self.before_fleet)
-        )
+        # Tests steer `self.inventory`. What it last gave is kept, because the
+        # project's listing of machines shows at least those.
+        self.inventory = Mock(return_value=self.before_fleet)
+        self.last_fleet = None
+
+        def read_inventory(**kwargs):
+            result = self.inventory(**kwargs)
+            if isinstance(result, gate.Fleet):
+                self.last_fleet = result
+            return result
+
+        self.enterContext(patch.object(gate, "inventory", side_effect=read_inventory))
+        # Run both report workers with these same signed fixtures and clock.
+        self.enterContext(patch.object(continuity, "_read_report_input",
+                                       side_effect=lambda kind, deadline: continuity._report_input(kind)))
+        # The reads about machines outside the inventory go through the one
+        # function that starts gcloud for them, and only that is replaced:
+        # what it returns is parsed and judged by the real code.
+        # `other_machines` are told a workload image beside the inventory's
+        # own. `listings` holds one stand-in for each coming read of the
+        # listing (an exception to raise, bytes to return as they are, or
+        # {zone/id: reference}). `registry` is what the registry says of a
+        # reference (a digest, None for a failed read, an exception, or
+        # bytes; a list of these is one answer for each coming read).
+        # `read_seconds` is how long each read takes, and `read_waits` the
+        # time each read had from its deadline, as the real read reckons it.
+        self.other_machines = {}
+        self.listings = []
+        self.registry = {}
+        self.read_seconds = {"listing": 0, "registry": 0}
+        self.machine_reads = 0
+        self.digest_reads = []
+        self.read_waits = []
+        self.read_threads = set()
+        self.enterContext(patch.object(gate, "read_observer_group", side_effect=self.observe))
+        # `observe` reckons the reads' time by the harness's clock. The two
+        # functions that parse what a read returns check that time again once
+        # they have parsed it, and they do so by the same clock.
+        for name in ("workload_machines", "image_digest"):
+            self.enterContext(patch.object(gate, name, side_effect=self.on_the_harness_clock(getattr(gate, name))))
         self.own_policy = OWN_POLICY
         self.own_policy_sha256 = sha256(self.own_policy).hexdigest()
         self.policies = {OWN_COMMIT: self.own_policy, OTHER_COMMIT: OTHER_POLICY}
@@ -143,6 +199,72 @@ class ContinuityOfflineBase(unittest.TestCase):
 
     def advance(self, seconds):
         self.tick += seconds
+
+    @staticmethod
+    def listing_bytes(machines):
+        """A listing as the installed gcloud prints it for the read's own
+        flags (taken from a run against a stand-in for the API)."""
+        return json.dumps([
+            {
+                "id": key.split("/")[1],
+                "metadata": {"items": {"key": "tee-image-reference", "value": reference}},
+                "zone": "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/zones/"
+                + key.split("/")[0],
+            }
+            for key, reference in machines.items()
+        ], indent=2).encode() + b"\n"
+
+    def whole_listing(self, **others):
+        return {
+            **{key: GATEWAY_REFERENCE for key in self.last_fleet.members},
+            **self.other_machines,
+            **others,
+        }
+
+    def observe(self, command, deadline):
+        """The read as it is: it has until ``deadline``, and never more than
+        one read may take; with no time left nothing is started, and a read
+        that takes longer than its time ends when its time is over."""
+        self.assertEqual(command[0], "gcloud")
+        self.assertEqual(command[-2:], ["--project=quill-cloud-proxy", "--quiet"])
+        args = command[1:-2]
+        seconds = deadline - self.tick
+        self.assertLessEqual(seconds, gate.READ_SECONDS)
+        self.read_waits.append(seconds)
+        self.read_threads.add(threading.get_ident())
+        if not seconds > 0:
+            raise subprocess.TimeoutExpired("gcloud", 0)
+        if args[:3] == ["compute", "instances", "list"]:
+            self.machine_reads += 1
+            listing = self.listings.pop(0) if self.listings else self.whole_listing()
+            self.take(self.read_seconds["listing"], seconds)
+            if isinstance(listing, Exception):
+                raise listing
+            return listing if isinstance(listing, bytes) else self.listing_bytes(listing)
+        self.assertEqual(args[:4], ["artifacts", "docker", "images", "describe"])
+        self.assertEqual(args[5:], ["--format=value(image_summary.digest)"])
+        self.digest_reads.append(args[4])
+        digest = self.registry[args[4]]
+        if isinstance(digest, list):
+            digest = digest.pop(0)
+        self.take(self.read_seconds["registry"], seconds)
+        if isinstance(digest, Exception):
+            raise digest
+        if digest is None:
+            raise subprocess.CalledProcessError(1, "gcloud")
+        return digest if isinstance(digest, bytes) else digest.encode() + b"\n"
+
+    def on_the_harness_clock(self, read):
+        def run(*args, **kwargs):
+            with patch.object(gate, "time", self.clock):
+                return read(*args, **kwargs)
+        return run
+
+    def take(self, needed, given):
+        if needed > given:
+            self.tick += given
+            raise subprocess.TimeoutExpired("gcloud", given)
+        self.tick += needed
 
     def list_bytes(self, *, images=None, issued=-30, expires=7200):
         digests = [self.fixture.digest, INCOMING, THIRD] if images is None else images
@@ -1816,6 +1938,7 @@ class SignedContinuityTests(ContinuityOfflineBase):
     def test_policy_sha256_cli_argument_validation(self):
         base_before = ["before", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING]
         base_after = ["after", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING]
+        base_outside = ["outside", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING]
         bad_argvs = [
             ("before_missing", base_before),
             ("before_empty", [*base_before, "--policy-sha256", ""]),
@@ -1829,6 +1952,11 @@ class SignedContinuityTests(ContinuityOfflineBase):
             ),
             ("after_with_valid", [*base_after, "--policy-sha256", self.own_policy_sha256]),
             ("after_with_empty", [*base_after, "--policy-sha256", ""]),
+            # The report of the rule that does not block yet is given the
+            # release's identity and nothing more.
+            ("outside_with_valid", [*base_outside, "--policy-sha256", self.own_policy_sha256]),
+            ("outside_with_empty", [*base_outside, "--policy-sha256", ""]),
+            ("outside_with_another_digest", [*base_outside[:-1], "sha256:" + "A" * 64]),
         ]
         for label, argv in bad_argvs:
             with self.subTest(case=label):
@@ -1925,6 +2053,764 @@ class SignedContinuityTests(ContinuityOfflineBase):
         self.inventory.assert_not_called()
 
 
+class OutsideInventoryTests(ContinuityOfflineBase):
+    """Entry's third requirement: no machine that could hold a key is outside
+    the inventory. Every case is judged as the rule stands in its first
+    release, where entry does not judge it and a step of its own reports it,
+    and as it stands once it blocks, where entry judges it in its round."""
+
+    NOTE = "::warning::release continuity: a rule that does not block yet would have refused ({})\n"
+    NOTHING = "release continuity: a rule that does not block yet would have refused nothing\n"
+
+    def entry(self, blocks, *, seconds=None):
+        """Entry as the job runs it. Returns the exit status, stdout and
+        stderr; the reads about other machines that it makes are counted."""
+        self.challenges.clear()
+        self.tick = 1.0
+        self.machine_reads = 0
+        self.digest_reads = []
+        self.read_waits = []
+        budget = continuity.ENTRY_SECONDS if seconds is None else seconds
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(continuity, "OUTSIDE_INVENTORY_BLOCKS", blocks), \
+                patch.object(continuity, "ENTRY_SECONDS", budget):
+            code = continuity.main(self.cli_args("before"), stdin=io.StringIO(""), stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def report(self, *, seconds=None):
+        """The report as its own step runs it, once entry has passed. Returns
+        the exit status, stdout and stderr; its reads are counted as entry's."""
+        self.tick = 1.0
+        self.machine_reads = 0
+        self.digest_reads = []
+        self.read_waits = []
+        budget = continuity.REPORT_SECONDS if seconds is None else seconds
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(continuity, "REPORT_SECONDS", budget):
+            code = continuity.main(self.cli_args("outside"), stdin=io.StringIO(""), stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def assert_entry_does_not_judge_the_rule(self, *, seconds=None):
+        """While the rule reports, entry passes as it does without the rule,
+        and asks nothing about other machines. Returns its baseline."""
+        with patch.object(continuity, "_outside_reason", side_effect=AssertionError("entry judged the rule")):
+            code, out, err = self.entry(False, seconds=seconds)
+        self.assertEqual((code, err), (0, ""))
+        self.assertRegex(out, r"\A[0-9a-f]+\n\Z")
+        self.assertEqual((self.machine_reads, self.digest_reads, self.read_waits), (0, [], []))
+        return out
+
+    def assert_passes(self, blocks):
+        """Passed by entry once the rule blocks. While it reports, entry does
+        not judge it, and the report finds nothing."""
+        if blocks:
+            code, out, err = self.entry(True)
+            self.assertEqual((code, err), (0, ""))
+            self.assertRegex(out, r"\A[0-9a-f]+\n\Z")
+        else:
+            self.assert_entry_does_not_judge_the_rule()
+            self.assertEqual(self.report(), (0, self.NOTHING, ""))
+
+    def assert_would_refuse(self, reason, *, reads_take=0):
+        """Reported while the rule reports, and refused once it blocks."""
+        self.assert_entry_does_not_judge_the_rule()
+        self.assertEqual(self.report(), (0, self.NOTE.format(reason), ""))
+        reported = (self.machine_reads, list(self.digest_reads))
+        # One round, and no time left for another. The blocking rule is
+        # judged inside the round, so the round lasts as long as its reads.
+        code, out, err = self.entry(True, seconds=reads_take + continuity.POLL_SECONDS)
+        self.assertEqual((code, out, err), (1, "", f"release continuity refused ({reason})\n"))
+        # Both forms made the same reads.
+        self.assertEqual((self.machine_reads, self.digest_reads), reported)
+
+    def test_the_rule_reports_and_does_not_block_yet(self):
+        self.assertIs(continuity.OUTSIDE_INVENTORY_BLOCKS, False)
+        self.assertIn("outside_inventory", continuity.REASONS)
+        self.assertEqual((continuity.OUTSIDE_SECONDS, continuity.MAX_OUTSIDE_READS), (30, 4))
+        self.assertEqual(continuity.REPORT_SECONDS, 90)
+
+    def test_the_inventorys_own_machines_are_not_outside_it(self):
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                self.assert_passes(blocks)
+                self.assertEqual((self.machine_reads, self.digest_reads), (1, []))
+
+    def test_a_machine_outside_whose_image_the_list_does_not_name_passes(self):
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                self.other_machines = {STRAY: STRAY_REFERENCE, SECOND_STRAY: STRAY_REFERENCE}
+                self.registry = {STRAY_REFERENCE: UNLISTED}
+                self.assert_passes(blocks)
+                # Two machines with one reference: it is asked for once.
+                self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+                # A digest is compared as it stands: nothing is asked.
+                self.other_machines = {
+                    STRAY: IMAGE + "@" + UNLISTED,
+                    SECOND_STRAY: "registry.example/any/other:tag@" + UNLISTED,
+                }
+                self.registry = {}
+                self.assert_passes(blocks)
+                self.assertEqual((self.machine_reads, self.digest_reads), (1, []))
+
+    def test_a_machine_outside_with_an_image_the_list_names_refuses(self):
+        # The fourth image is on the list and nothing runs it: the rule is
+        # about what the list names, not about what the fleet runs.
+        self.set_list(self.list_bytes(images=[self.fixture.digest, INCOMING, THIRD, FOURTH]))
+        self.record_all(self.before_vms, self.before_images, number=1)
+        for listed in (INCOMING, THIRD, self.fixture.digest, FOURTH):
+            with self.subTest(listed=listed):
+                self.other_machines = {STRAY: STRAY_REFERENCE}
+                self.registry = {STRAY_REFERENCE: listed}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+                # The same image, named by its digest: nothing is asked.
+                self.other_machines = {STRAY: IMAGE + ":gcp-release-5ca1ab1e@" + listed}
+                self.registry = {}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [])
+        # One of two is enough, whichever it is.
+        self.other_machines = {STRAY: STRAY_REFERENCE, SECOND_STRAY: SECOND_REFERENCE}
+        for first, second in ((UNLISTED, INCOMING), (INCOMING, UNLISTED)):
+            with self.subTest(first=first, second=second):
+                self.registry = {STRAY_REFERENCE: first, SECOND_REFERENCE: second}
+                self.assert_would_refuse("outside_inventory")
+
+    def test_of_two_digests_the_one_the_list_names_refuses_wherever_it_sorts(self):
+        # Two machines named by digests, one the list does not name and one
+        # it does: the second is judged too, after the first, and before it.
+        for unlisted, listed in ((IMAGE + "-a@" + UNLISTED, IMAGE + "-b@" + INCOMING),
+                                 (IMAGE + "-b@" + UNLISTED, IMAGE + "-a@" + INCOMING)):
+            with self.subTest(unlisted=unlisted):
+                self.other_machines = {STRAY: unlisted, SECOND_STRAY: listed}
+                self.registry = {}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [])
+
+    def test_a_reference_that_ends_in_a_digest_is_judged_by_that_digest_alone(self):
+        # Whatever the name before the digest: a launcher starts the image of
+        # that digest from it, or nothing. Of the grammar only one '@', the
+        # reference alphabet, and the length a repository name of 255 and a
+        # tag of 128 can have with their ':' are kept.
+        repository = "registry.example/" + "r" * 144
+        self.assertEqual(len(repository), 161)
+        names = (
+            repository + ":" + "t" * 100,
+            "r" * 255 + ":" + "t" * 128,
+            "registry.example/a//b",
+            "-" + IMAGE,
+            IMAGE + ":gcp-release-5ca1ab1e",
+        )
+        for name in names:
+            with self.subTest(name=name[:40]):
+                for blocks in (False, True):
+                    self.other_machines = {STRAY: name + "@" + UNLISTED}
+                    self.registry = {}
+                    self.assert_passes(blocks)
+                    self.assertEqual(self.digest_reads, [])
+                self.other_machines = {STRAY: name + "@" + INCOMING}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [])
+
+    def test_a_releases_tag_that_the_registry_does_not_resolve_counts_as_listed(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        answers = (
+            None, OSError("registry"), subprocess.TimeoutExpired("gcloud", 20), b"", b"\n",
+            ("sha256:" + "9" * 63).encode(), b"9" * 64, UNLISTED.upper().encode(),
+            UNLISTED.encode() + b"\n\n", b" " + UNLISTED.encode(), UNLISTED.encode() + b"\n" + UNLISTED.encode(),
+            json.dumps({"image_summary": {"digest": UNLISTED}}).encode(), "sha256:٩".encode() + b"9" * 63,
+        )
+        for answer in answers:
+            with self.subTest(answer=answer):
+                self.registry = {STRAY_REFERENCE: answer}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+        # The digest alone, with or without its line end, is an answer.
+        for answer in (UNLISTED.encode(), UNLISTED.encode() + b"\n"):
+            with self.subTest(answer=answer):
+                self.registry = {STRAY_REFERENCE: answer}
+                self.assert_passes(True)
+
+    def test_a_reference_that_is_no_releases_tag_and_carries_no_digest_counts_as_listed(self):
+        # None of these is asked about: only a release's own tag is resolved.
+        # A name that is not well formed before a digest is judged by the
+        # digest (the test above).
+        references = (
+            "registry.example/quill/gateway:standby",
+            IMAGE + ":latest",
+            IMAGE + ":gcp-release-5ca1ab",
+            IMAGE + ":gcp-release-5CA1AB1E",
+            IMAGE + ":gcp-release-5ca1ab1e ",
+            IMAGE + ":gcp-release-" + "a" * 41,
+            IMAGE,
+            IMAGE.replace("quill-cloud-proxy", "another-project") + ":gcp-release-5ca1ab1e",
+            IMAGE.replace("us-central1", "europe-west4") + ":gcp-release-5ca1ab1e",
+            IMAGE.replace("enclave-multi", "another-image") + ":gcp-release-5ca1ab1e",
+            "x" + IMAGE + ":gcp-release-5ca1ab1e",
+            "--format=json",
+            "",
+            IMAGE + "@sha256:" + "9" * 63,
+            IMAGE + "@" + UNLISTED.upper(),
+            IMAGE + "@" + UNLISTED + "@" + UNLISTED,
+            IMAGE + "@md5:" + "9" * 32,
+            IMAGE + "@" + UNLISTED + "\n",
+            IMAGE + " @" + UNLISTED,
+            "r" * 385 + "@" + UNLISTED,
+        )
+        for reference in references:
+            with self.subTest(reference=reference[:80]):
+                self.other_machines = {STRAY: reference}
+                self.registry = {}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [])
+
+    def test_a_digest_after_a_name_of_a_form_no_release_uses_counts_as_listed(self):
+        # The reader takes a digest only after a name of the forms that the
+        # release's references have (the runbook names them). A registry's
+        # own parser takes more: a registry written as a bracketed address
+        # with its port, and 385 characters before the '@' where that parser
+        # counts the registry apart from the name. Such a reference cannot be
+        # told, and counts as one the list names, whatever its digest: the
+        # careful side. Nothing is asked about it.
+        for name in ("[2001:db8::1]:5000/quill", "registry.example/" + "r" * 240 + ":" + "t" * 127):
+            with self.subTest(name=name[:40]):
+                self.other_machines = {STRAY: name + "@" + UNLISTED}
+                self.registry = {}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [])
+
+    def test_a_digest_is_compared_before_anything_is_asked(self):
+        pinned = {f"us-central1-b/{950 + n}": f"{IMAGE}:gcp-release-{n:08x}@sha256:{n:064x}" for n in range(1, 7)}
+        tags = {f"us-central1-b/{970 + n}": f"{IMAGE}:gcp-release-{n:08x}" for n in range(1, 5)}
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                # Six machines that carry digests take none of the registry reads.
+                self.other_machines = dict(pinned)
+                self.registry = {}
+                self.assert_passes(blocks)
+                self.assertEqual(self.digest_reads, [])
+                # And leave all four to the machines that carry none.
+                self.other_machines = {**pinned, **tags}
+                self.registry = {reference: UNLISTED for reference in tags.values()}
+                self.assert_passes(blocks)
+                self.assertEqual(self.digest_reads, sorted(tags.values()))
+        # A listed digest refuses before any tag is asked about, wherever it sorts.
+        for key in ("us-central1-b/949", "us-central1-b/999"):
+            for name in ("0", "zz"):
+                with self.subTest(key=key, name=name):
+                    self.other_machines = {**tags, key: f"{IMAGE[:-13]}{name}@{INCOMING}"}
+                    self.assert_would_refuse("outside_inventory")
+                    self.assertEqual(self.digest_reads, [])
+
+    def test_more_release_tags_outside_than_one_judgement_reads_refuse(self):
+        references = [f"{IMAGE}:gcp-release-{n:08x}" for n in range(1, 6)]
+        self.registry = {r: UNLISTED for r in references}
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                self.other_machines = {f"us-central1-b/{950 + n}": r for n, r in enumerate(references[:4])}
+                self.assert_passes(blocks)
+                self.assertEqual(self.digest_reads, references[:4])
+        # A fifth is one too many, and then none is asked about.
+        self.other_machines = {f"us-central1-b/{950 + n}": r for n, r in enumerate(references)}
+        self.assert_would_refuse("outside_inventory")
+        self.assertEqual(self.digest_reads, [])
+
+    def test_a_listing_that_is_not_read_whole_refuses(self):
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        without_one = dict(list(whole.items())[1:])
+        rows = json.loads(self.listing_bytes({**whole, STRAY: STRAY_REFERENCE}))
+        cases = dict(
+            # gcloud ends with an error when a zone cannot be listed.
+            unread=subprocess.CalledProcessError(1, "gcloud"),
+            late=subprocess.TimeoutExpired("gcloud", 20),
+            too_large=ValueError("cloud response bound"),
+            nothing=b"",
+            empty={},
+            without_one=without_one,
+            # A stray is shown, and one of the inventory's own is not.
+            without_one_and_a_stray={**without_one, STRAY: STRAY_REFERENCE},
+            not_json=b"not json",
+            not_a_listing=json.dumps({"rows": rows}).encode(),
+            twice=json.dumps([*rows, rows[-1]]).encode(),
+            no_reference=json.dumps([*rows[:-1], {**rows[-1], "metadata": {"items": {"key": "tee-image-reference"}}}]).encode(),
+            another_key=json.dumps([*rows[:-1], {**rows[-1], "metadata": {"items": {"key": "tee-env-x", "value": "v"}}}]).encode(),
+            # The key in another case: should gcloud ever let one through.
+            another_case=json.dumps([*rows[:-1], {**rows[-1], "metadata": {"items": {
+                "key": "TEE-IMAGE-REFERENCE", "value": STRAY_REFERENCE}}}]).encode(),
+            every_item=json.dumps([*rows[:-1], {**rows[-1], "metadata": {"items": [rows[-1]["metadata"]["items"]]}}]).encode(),
+            no_zone=json.dumps([*rows[:-1], {k: v for k, v in rows[-1].items() if k != "zone"}]).encode(),
+            no_number=json.dumps([*rows[:-1], {**rows[-1], "id": "0"}]).encode(),
+        )
+        self.registry = {STRAY_REFERENCE: UNLISTED}
+        for name, listing in cases.items():
+            with self.subTest(name):
+                # One for the report, one for the round that refuses.
+                self.listings = [listing, listing]
+                self.assert_would_refuse("invalid_fleet")
+                self.assertEqual((self.machine_reads, self.digest_reads), (1, []))
+
+    def test_a_read_that_raises_is_a_read_that_failed(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: UNLISTED}
+        with patch.object(gate, "workload_machines", side_effect=RuntimeError("listing")):
+            self.assert_would_refuse("invalid_fleet")
+        with patch.object(gate, "image_digest", side_effect=RuntimeError("registry")):
+            self.assert_would_refuse("outside_inventory")
+
+    def test_a_blocking_rule_asks_again_and_passes_once_the_machine_is_gone(self):
+        self.record_all(self.before_vms, self.before_images, number=2)
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        self.listings = [{**whole, STRAY: STRAY_REFERENCE}, whole]
+        code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.tick, 1.0 + continuity.POLL_SECONDS)
+        self.assertEqual((self.machine_reads, self.digest_reads), (2, [STRAY_REFERENCE]))
+        # And the same when it was the listing that could not be read.
+        self.listings = [OSError("listing"), whole]
+        code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual((self.machine_reads, self.digest_reads), (2, []))
+
+    def test_a_round_that_asks_again_asks_the_registry_again(self):
+        # The first round reads the stray's tag, which names an image the list
+        # does not name, and refuses for another machine whose tag the
+        # registry does not resolve. The second round finds the stray alone,
+        # and the registry now names a listed image for the same tag: what
+        # the first round was told is not taken for it.
+        self.record_all(self.before_vms, self.before_images, number=2)
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        self.listings = [
+            {**whole, STRAY: STRAY_REFERENCE, THIRD_STRAY: LATER_REFERENCE},
+            {**whole, STRAY: STRAY_REFERENCE},
+        ]
+        self.registry = {STRAY_REFERENCE: [UNLISTED, INCOMING], LATER_REFERENCE: None}
+        code, out, err = self.entry(True, seconds=continuity.POLL_SECONDS + 1)
+        self.assertEqual((code, out, err), (1, "", "release continuity refused (outside_inventory)\n"))
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual(self.machine_reads, 2)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE, LATER_REFERENCE, STRAY_REFERENCE])
+
+    def test_the_machines_are_read_after_everything_else_of_the_round_has_passed(self):
+        # A fleet that changed between the round's two inventories is refused
+        # as that, in both forms, and the machines are not read at all.
+        joined = member(len(gate.REGIONS) + 2, WEST, self.prior_templates[WEST])
+        grown = fleet(*self.before_vms, joined, targets=dict(self.prior_templates))
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                self.inventory.side_effect = [self.before_fleet, grown]
+                code, out, err = self.entry(blocks, seconds=continuity.POLL_SECONDS)
+                self.assertEqual((code, out, err), (1, "", "release continuity refused (fleet_changed)\n"))
+                self.assertEqual((self.machine_reads, self.digest_reads), (0, []))
+        self.inventory.side_effect = None
+        # A gateway that its group made after the round's second inventory is
+        # in the listing and not in that inventory. The blocking rule refuses
+        # the round and asks again, and the next round's inventory holds it.
+        self.record_all(self.before_vms, self.before_images, number=2)
+        self.record(joined, image=THIRD, number=2)
+        self.other_machines = {}
+        self.registry = {GATEWAY_REFERENCE: THIRD}
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        self.listings = [{**whole, joined.key: GATEWAY_REFERENCE}]
+        self.inventory.side_effect = [self.before_fleet, self.before_fleet, grown, grown]
+        code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.challenges), 2)
+        self.assertEqual((self.machine_reads, self.digest_reads), (2, [GATEWAY_REFERENCE]))
+        # The last thing a round asks is whether its list is still fresh. The
+        # blocking rule's reads come before that: a list that ends while they
+        # run refuses the round. Entry without the rule makes no such reads.
+        self.inventory.side_effect = None
+        self.registry = {}
+        self.set_list(self.list_bytes(issued=-30, expires=10))
+        self.record_all(self.before_vms, self.before_images, number=1)
+        self.read_seconds = {"listing": 12, "registry": 0}
+        code, out, err = self.entry(True, seconds=12 + continuity.POLL_SECONDS)
+        self.assertEqual((code, out, err), (1, "", "release continuity refused (list_expired)\n"))
+        self.assertEqual(self.machine_reads, 1)
+        self.assert_entry_does_not_judge_the_rule()
+
+    def test_the_reads_take_what_is_left_of_their_time_and_no_more(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE, SECOND_STRAY: SECOND_REFERENCE}
+        self.registry = {STRAY_REFERENCE: UNLISTED, SECOND_REFERENCE: UNLISTED}
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                # No read waits longer than one read may. Each is made on
+                # entry's own thread, so that none is left running behind it.
+                self.read_seconds = {"listing": 0, "registry": 0}
+                self.read_threads.clear()
+                self.assert_passes(blocks)
+                self.assertEqual(self.read_waits, [gate.READ_SECONDS] * 3)
+                self.assertEqual(self.read_threads, {threading.get_ident()})
+                # Each takes what the ones before it left of the whole.
+                self.read_seconds = {"listing": 17, "registry": 6}
+                self.assert_passes(blocks)
+                self.assertEqual(self.read_waits, [gate.READ_SECONDS, 13, 7])
+        # With nothing left the next reference is not asked about, and
+        # counts as listed. Both forms: the report, then the round.
+        self.read_seconds = {"listing": 17, "registry": 13}
+        waits = []
+        observe = self.observe
+
+        def kept(args, deadline):
+            waits.append(min(gate.READ_SECONDS, deadline - self.tick))
+            return observe(args, deadline)
+
+        with patch.object(gate, "read_observer_group", side_effect=kept):
+            self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
+        self.assertEqual(self.digest_reads, [SECOND_REFERENCE])
+        self.assertEqual(waits, [gate.READ_SECONDS, 13, 0] * 2)
+        # A read that takes longer than it is given ends when its time is
+        # over, and counts as a reference not told.
+        self.read_seconds = {"listing": 0, "registry": 25}
+        self.assert_would_refuse("outside_inventory", reads_take=gate.READ_SECONDS)
+        self.assertEqual(self.read_waits, [gate.READ_SECONDS, gate.READ_SECONDS])
+        self.assertEqual(self.digest_reads, [SECOND_REFERENCE])
+        # Nor does a read wait past its caller's own time. The report's
+        # reads get what is left of the report's time, here its last second.
+        self.read_seconds = {"listing": 0, "registry": 0}
+        self.assertEqual(self.report(seconds=1), (0, self.NOTHING, ""))
+        self.assertEqual(self.read_waits, [1, 1, 1])
+        # The rule that blocks reads inside the round, and its reads get
+        # what is left of entry's time in the same way. The round ends in
+        # entry's last second.
+        passes_at = self.tick_when_the_round_passes()
+        code, out, err = self.entry(True, seconds=passes_at - 1.0 + 1)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.read_waits, [1, 1, 1])
+        # A read of the round that ends with entry's time ends the entry,
+        # whatever it found, as every other read of a round does. Entry
+        # without the rule makes no such read, and passes in the same time.
+        self.other_machines = {}
+        self.read_seconds = {"listing": 1, "registry": 0}
+        code, out, err = self.entry(True, seconds=passes_at - 1.0 + 1)
+        self.assertEqual((code, out, err), (1, "", "release continuity refused (deadline_exceeded)\n"))
+        self.assert_entry_does_not_judge_the_rule(seconds=passes_at - 1.0 + 1)
+
+    def tick_when_the_round_passes(self):
+        seen = []
+        encode = continuity.encode_binding
+
+        def note(baseline):
+            seen.append(self.tick)
+            return encode(baseline)
+
+        with patch.object(continuity, "encode_binding", side_effect=note):
+            self.entry(False)
+        return seen[0]
+
+    def test_a_refusal_for_another_reason_reports_nothing(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        self.set_list(self.list_bytes(images=[self.fixture.digest, THIRD], issued=-40))
+        for blocks in (False, True):
+            with self.subTest(blocks=blocks):
+                code, out, err = self.entry(blocks, seconds=continuity.POLL_SECONDS)
+                self.assertEqual((code, out), (1, ""))
+                self.assertNotIn("warning", err)
+                self.assertRegex(err, r"\Arelease continuity refused \([a-z_]+\)\n\Z")
+                self.assertEqual((self.machine_reads, self.digest_reads), (0, []))
+
+    def test_entry_is_the_same_whatever_is_outside_while_the_rule_reports(self):
+        alone = self.assert_entry_does_not_judge_the_rule()
+        # A machine outside whose image the list names, a listing that would
+        # take far longer than its time, and a registry that would hang:
+        # entry reads none of them, and its baseline and exit are the same.
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        self.read_seconds = {"listing": 10 ** 6, "registry": 10 ** 6}
+        self.assertEqual(self.assert_entry_does_not_judge_the_rule(), alone)
+
+    def test_the_report_reads_for_itself_what_the_rule_takes_from_entry(self):
+        # The inventory, whose groups must be settled, and the list that both
+        # trust hosts serve, alike and naming the release's image, read as
+        # entry's round reads them; then the judgement, which ends when the
+        # report's own time does.
+        handed = []
+        judge = continuity._outside_reason
+
+        def judged(fleet_read, listed, phase_end):
+            handed.append((fleet_read, set(listed), phase_end))
+            return judge(fleet_read, listed, phase_end)
+
+        reads = dict(self.reads)
+        with patch.object(continuity, "_outside_reason", side_effect=judged), \
+                patch.object(continuity, "_validate_fleet", wraps=continuity._validate_fleet) as validate:
+            self.assertEqual(self.report(), (0, self.NOTHING, ""))
+        validate.assert_called_once_with(self.before_fleet)
+        self.assertEqual(handed, [(frozenset(self.before_fleet.members), {self.fixture.digest, INCOMING, THIRD},
+                                   1.0 + continuity.REPORT_SECONDS)])
+        self.assertEqual(self.inventory.call_args, call(strict=True))
+        self.assertEqual({h: self.reads[h] - reads[h] for h in release.TRUST_HOSTS},
+                         {h: 1 for h in release.TRUST_HOSTS})
+        self.assertEqual(self.challenges, [])
+        # What it cannot read whole it reports by the reason entry's round
+        # gives for it, without judging the rule.
+        first, second = release.TRUST_HOSTS[:2]
+        unsettled = replace(self.before_fleet, stable={**self.before_fleet.stable, WEST: False})
+
+        def late_inventory(**kwargs):
+            self.advance(continuity.REPORT_SECONDS)
+            return self.before_fleet
+
+        cases = (
+            ("inventory_unread", lambda: setattr(self.inventory, "side_effect", RuntimeError("inventory")),
+             "invalid_fleet"),
+            ("group_unsettled", lambda: setattr(self.inventory, "return_value", unsettled), "invalid_fleet"),
+            ("time_over", lambda: setattr(self.inventory, "side_effect", late_inventory), "deadline_exceeded"),
+            ("one_host_without_a_list",
+             lambda: self.pair_overrides.__setitem__((first, self.reads[first] + 1), None), "list_unavailable"),
+            ("hosts_differ", lambda: self.pair_overrides.__setitem__(
+                (second, self.reads[second] + 1), self.signed(self.list_bytes(issued=-31))), "list_mismatch"),
+            ("list_without_the_release",
+             lambda: self.set_list(self.list_bytes(images=[self.fixture.digest, THIRD])), "list_mismatch"),
+        )
+        default_pair, raw = self.default_pair, self.raw
+        for name, arrange, reason in cases:
+            with self.subTest(name), patch.object(continuity, "_outside_reason",
+                                                  side_effect=AssertionError("judged")):
+                arrange()
+                self.assertEqual(self.report(), (0, self.NOTE.format(reason), ""))
+                self.assertEqual((self.machine_reads, self.digest_reads), (0, []))
+            self.inventory.side_effect = None
+            self.inventory.return_value = self.before_fleet
+            self.default_pair, self.raw = default_pair, raw
+        # Whatever the judgement raises, the report says one line of its form
+        # and exits 0: a refusal by its reason, and anything else as a fault
+        # of the rule's own code, so that it is not first seen when it blocks.
+        for failure, said in (
+            (RuntimeError("judgement"), "internal_error"),
+            (continuity.Refused("clock_error"), "clock_error"),
+            (KeyError("fleet"), "internal_error"),
+            (KeyboardInterrupt(), "internal_error"),
+        ):
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(continuity, "_outside_reason", side_effect=failure):
+                self.assertEqual(self.report(), (0, self.NOTE.format(said), ""))
+        # Nothing that it read is printed, nor what a machine is told.
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        code, out, err = self.report()
+        self.assertEqual((code, out, err), (0, self.NOTE.format("outside_inventory"), ""))
+        for word in (STRAY, STRAY_REFERENCE, INCOMING, "900"):
+            self.assertNotIn(word, out)
+        # And a stdout that cannot be written changes nothing of its exit.
+        class Full(io.StringIO):
+            def flush(self):
+                raise OSError("full")
+
+        self.assertEqual(continuity.main(self.cli_args("outside"), stdin=io.StringIO(""), stdout=Full(),
+                                         stderr=io.StringIO()), 0)
+
+    def test_the_judgement_ends_at_the_instant_its_callers_time_ends(self):
+        # Each caller hands the judgement the instant at which its own time
+        # ends, never the time it had left when it looked: the report the end
+        # of the report's time, and the blocking entry the end of entry's.
+        handed = []
+        judge = continuity._outside_reason
+
+        def judged(fleet_read, listed, phase_end):
+            handed.append(phase_end)
+            return judge(fleet_read, listed, phase_end)
+
+        with patch.object(continuity, "_outside_reason", side_effect=judged):
+            self.assertEqual(self.report(), (0, self.NOTHING, ""))
+            code, out, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(handed, [1.0 + continuity.REPORT_SECONDS, 1.0 + continuity.ENTRY_SECONDS])
+        # A judgement that starts after that instant starts no read, and
+        # refuses. Here the caller's time ends at 101; the judgement was due
+        # at 100, with a second left, and starts at 102.
+        self.tick = 102.0
+        self.machine_reads, self.read_waits = 0, []
+        self.assertEqual(continuity._outside_reason(self.before_fleet.members, (INCOMING,), 101.0), "invalid_fleet")
+        self.assertEqual((self.machine_reads, self.read_waits), (0, [-1.0]))
+        # So in the round: the time it is called at is past the end of entry's
+        # time, and entry ends there, whatever the judgement would have found.
+        def starting_late(fleet_read, listed, phase_end):
+            self.tick = phase_end + 1
+            return judge(fleet_read, listed, phase_end)
+
+        with patch.object(continuity, "_outside_reason", side_effect=starting_late):
+            code, out, err = self.entry(True)
+        self.assertEqual((code, out, err), (1, "", "release continuity refused (deadline_exceeded)\n"))
+        self.assertEqual((self.machine_reads, self.read_waits), (0, [-1.0]))
+
+    def test_an_answer_parsed_only_after_the_judgements_end_is_not_taken(self):
+        # The bytes of an answer are there ten milliseconds before the
+        # judgement ends, and parsing them takes fifty: the answer is whole
+        # only after the end, and counts as a read that came too late. The
+        # report's time, and so its judgement, ends at 11 here.
+        harness = self
+
+        class Slow(bytes):
+            def decode(self, *args, **kwargs):
+                harness.advance(0.05)
+                return bytes.decode(self, *args, **kwargs)
+
+        whole = {vm.key: GATEWAY_REFERENCE for vm in self.before_vms}
+        # The judgement still has time, but this read's own twenty seconds
+        # end during decoding. The report warns and entry emits no baseline.
+        self.read_seconds = {"listing": 19.99, "registry": 0}
+        self.listings = [Slow(self.listing_bytes({**whole, STRAY: "x@" + UNLISTED}))] * 2
+        self.assert_would_refuse("invalid_fleet", reads_take=20)
+        self.assertEqual(self.machine_reads, 1)
+        for early, said in ((0.06, self.NOTHING), (0.01, self.NOTE.format("invalid_fleet"))):
+            with self.subTest(listing_early=early):
+                self.read_seconds = {"listing": 10 - early, "registry": 0}
+                self.listings = [Slow(self.listing_bytes(whole))]
+                self.assertEqual(self.report(seconds=10), (0, said, ""))
+                self.assertEqual(self.machine_reads, 1)
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: Slow(UNLISTED.encode() + b"\n")}
+        self.read_seconds = {"listing": 1, "registry": 19.99}
+        self.assert_would_refuse("outside_inventory", reads_take=21)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+        for early, said in ((0.06, self.NOTHING), (0.01, self.NOTE.format("outside_inventory"))):
+            with self.subTest(registry_early=early):
+                self.read_seconds = {"listing": 0, "registry": 10 - early}
+                self.assertEqual(self.report(seconds=10), (0, said, ""))
+                self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+        # In the round, the judgement's own thirty seconds end before entry's
+        # time does, and the same holds for them, in both forms.
+        for early, blocks in ((0.06, False), (0.06, True)):
+            with self.subTest(early=early, blocks=blocks):
+                self.read_seconds = {"listing": 15.99, "registry": 14.01 - early}
+                self.assert_passes(blocks)
+        self.read_seconds = {"listing": 15.99, "registry": 14.01 - 0.01}
+        self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+
+    def test_the_final_digest_check_and_judgement_count_against_the_deadline(self):
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: UNLISTED}
+        self.read_seconds = {"listing": 15, "registry": 14.99}
+        match = release.DIGEST.fullmatch
+
+        def delayed_match(value):
+            if value == UNLISTED:
+                self.advance(0.05)
+            return match(value)
+
+        with patch.object(release, "DIGEST", wraps=release.DIGEST) as pattern:
+            pattern.fullmatch.side_effect = delayed_match
+            self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+
+        # The read itself returned on time. The caller still has to compare
+        # its answer before the entire judgement expires.
+        read = gate.image_digest
+
+        def delayed_return(*args):
+            answer = read(*args)
+            self.advance(0.05)
+            return answer
+
+        with patch.object(gate, "image_digest", side_effect=delayed_return):
+            self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
+        self.assertEqual(self.digest_reads, [STRAY_REFERENCE])
+
+    def test_the_rule_holds_when_no_epoch_is_live(self):
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        self.assert_passes(False)
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        self.assert_entry_does_not_judge_the_rule()
+        self.assertEqual(self.report(), (0, self.NOTE.format("outside_inventory"), ""))
+        self.record_all(self.before_vms, self.before_images, epochs=[], number=1)
+        code, out, err = self.entry(True, seconds=continuity.POLL_SECONDS)
+        self.assertEqual((code, out, err), (1, "", "release continuity refused (outside_inventory)\n"))
+
+    def test_no_phase_after_entry_reads_the_machines(self):
+        code, envelope, err = self.entry(True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((self.machine_reads, self.digest_reads), (1, []))
+        self.set_list(self.list_bytes(issued=-10))
+        # Whether the rule reports or blocks: it is entry's rule, which its
+        # report judges while it does not block.
+        for number, blocks in ((2, False), (3, True)):
+            with self.subTest(blocks=blocks), patch.object(continuity, "OUTSIDE_INVENTORY_BLOCKS", blocks):
+                self.switch_to_after(number=number)
+                code, out, err = self.invoke(self.cli_args("after"), stdin_text=envelope)
+                self.assertEqual((code, out, err), (0, continuity.SUCCESS_OUTPUT + "\n", ""))
+                self.assertEqual((self.machine_reads, self.digest_reads), (1, []))
+
+
+class OutsideReadsEndTests(unittest.TestCase):
+    """The reads of the rule about machines outside the inventory, made by
+    real processes: a read that its time does not cover ends, with every
+    process it started, when that time is over."""
+
+    def judge(self, hangs, seconds):
+        own = member(1, WEST)
+        listing = ContinuityOfflineBase.listing_bytes({own.key: GATEWAY_REFERENCE, STRAY: STRAY_REFERENCE})
+        with hanging_gcloud(hangs, seconds, listing) as (marker, started):
+            began = real_time.monotonic()
+            reason = continuity._outside_reason(fleet(own).members, (INCOMING,), began + seconds)
+            assert_the_read_ended_with_all_it_started(self, marker, started, began, seconds)
+        return reason, [child.args[1:3] for child in started]
+
+    def test_a_listing_that_does_not_end_in_its_time_is_ended(self):
+        reason, started = self.judge("compute", 0.5)
+        self.assertEqual((reason, started), ("invalid_fleet", [["compute", "instances"]]))
+
+    def test_a_registry_read_that_does_not_end_in_its_time_is_ended(self):
+        # The listing answers at once, but its start counts against the
+        # judgement's time too: it is given room for a slow start.
+        reason, started = self.judge("artifacts", 3.0)
+        self.assertEqual((reason, started), ("outside_inventory", [["compute", "instances"], ["artifacts", "docker"]]))
+
+    def assert_report(self, reason):
+        out, err = io.StringIO(), io.StringIO()
+        args = ["outside", "--run", "42", "--attempt", "1", "--source", SOURCE, "--incoming", INCOMING]
+        status = continuity.main(args, stdin=io.StringIO(""), stdout=out, stderr=err)
+        self.assertEqual((status, out.getvalue(), err.getvalue()), (0, OutsideInventoryTests.NOTE.format(reason), ""))
+
+    def test_a_failed_inventory_leaves_no_delayed_helper(self):
+        with hanging_gcloud("compute", 0, fail=True) as (marker, started):
+            began = real_time.monotonic()
+            self.assert_report("invalid_fleet")
+            self.assertTrue(marker.with_name("started").exists())
+            self.assertEqual(len(started), 1)
+            self.assertIsNotNone(started[0].returncode)
+            assert_the_group_is_gone(self, started[0])
+            real_time.sleep(max(0, began + 3.5 - real_time.monotonic()))
+            self.assertFalse(marker.exists())
+
+    def test_the_report_ends_timed_out_inventory_and_list_workers(self):
+        read = gate.read_observer_group
+
+        def worker(command, deadline):
+            # For the list test, supply the settled inventory and let each
+            # real list worker start the hanging stand-in at its first fetch.
+            if command[-1] == "inventory" and kind == "lists":
+                return b'["us-central1-a/1"]'
+            if command[-1] == "lists":
+                command[3] = (
+                    "import subprocess\n"
+                    "from tools import release_custody as release\n"
+                    "release.fetch = lambda *args: subprocess.check_output(['gcloud', 'fetch'])\n"
+                ) + command[3]
+            return read(command, deadline)
+
+        for kind, operation, reason in (("inventory", "compute", "invalid_fleet"),
+                                        ("lists", "fetch", "list_unavailable")):
+            seconds = 1
+            with self.subTest(kind=kind), hanging_gcloud(operation, seconds) as (marker, started), \
+                    patch.object(continuity, "INVENTORY_SECONDS", seconds), \
+                    patch.object(gate, "READ_SECONDS", seconds), \
+                    patch.object(gate, "read_observer_group", side_effect=worker):
+                began = real_time.monotonic()
+                self.assert_report(reason)
+                self.assertTrue(marker.with_name("started").exists())
+                self.assertEqual(len(started), 1)
+                assert_the_read_ended_with_all_it_started(self, marker, started, began, seconds)
+
+
 class LastWaveTests(ContinuityOfflineBase):
     """The check before the last wave of a release (``last-wave``)."""
 
@@ -1998,6 +2884,13 @@ class LastWaveTests(ContinuityOfflineBase):
         self.assertEqual(self.check(), self.PASSED)
         # The baseline's challenge, and one round.
         self.assertEqual(len(self.challenges), 2)
+        # Which machines the project shows is not this check's question,
+        # whether the rule reports or blocks.
+        self.assertEqual((self.machine_reads, self.digest_reads), (0, []))
+        self.answers(two)
+        with patch.object(continuity, "OUTSIDE_INVENTORY_BLOCKS", True):
+            self.assertEqual(self.check(), self.PASSED)
+        self.assertEqual((self.machine_reads, self.digest_reads), (0, []))
 
         # The wave's instances may carry a drain value already. One carries
         # it and says so in its answer, the other only carries it.

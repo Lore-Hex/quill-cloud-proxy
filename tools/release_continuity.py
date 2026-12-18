@@ -10,6 +10,11 @@ Two phases run at the edges of a rollout, and one before its last wave:
   held, every instance must have adopted that list, and every live epoch must
   have at least two independent holders overall and at least two in the last
   rollout wave. When no live epoch is held, the baseline carries no epochs.
+  It also reads which machines of the project are told a workload image. One
+  that the inventory does not hold, and whose image the list names or cannot
+  be told, could hold a key that no check sees. In the first release that
+  carries this rule it refuses nothing (``OUTSIDE_INVENTORY_BLOCKS``): entry
+  makes none of its reads then, and ``outside`` reports it instead.
   On success, stdout emits only a single opaque alphanumeric binding envelope
   (lowercase hex, under 64 KiB) carrying hashed live epochs and their
   ``open_not_after`` expiries.
@@ -24,6 +29,13 @@ Two phases run at the edges of a rollout, and one before its last wave:
   that is not settled counts as no holder. A round in which two verified
   documents describe one epoch differently ends the phase, as an expiry that
   changes from one round to the next does.
+- ``outside`` (right after ``before`` has passed, in a step of its own, while
+  the rule about a machine outside the inventory does not block): reads for
+  itself what that rule takes from entry's round, the inventory and the list
+  that both trust hosts serve, judges the rule once, and prints on stdout
+  what it would have refused, as a warning of the runner, or that it would
+  have refused nothing. Its exit status is 0 whatever it finds or fails to
+  read: it can change neither entry's result nor entry's time.
 - ``after`` (after successful rollout, before trust narrowing): reads that
   exact baseline envelope from bounded stdin and proves in one fresh signed
   round that every current instance is settled on the incoming image digest,
@@ -90,6 +102,31 @@ COLLECT_MARGIN_SECONDS = 2
 # more live epochs between them. Such a baseline is refused by name
 # (envelope_too_large), never cut short.
 MAX_ENVELOPE_CHARS = 64 * 1024 - 1
+# Entry's rule about a machine outside the inventory reports in the first
+# release that carries it, so that its first judgement of the real project
+# costs no release: entry does not judge it then, and the ``outside`` phase,
+# a step of its own after entry, reports what it would refuse. The change
+# after that one sets this, judges the rule in entry's round, where it
+# refuses, and takes the step away.
+OUTSIDE_INVENTORY_BLOCKS = False
+# What one judgement of that rule may take: the listing and the registry
+# reads together, and how many registry reads. With more release tags
+# outside the inventory than that, or less time, the rule refuses. The
+# judgement ends that long after it starts, or when its caller's own time
+# ends, whichever comes first. Each read must be over by then and takes at
+# most READ_SECONDS, the time gcloud takes to start included, and ends with
+# its whole process group.
+OUTSIDE_SECONDS = 30
+MAX_OUTSIDE_READS = 4
+# The whole time of the report: its inventory read, the list's reads on
+# both trust hosts, and the judgement. The step that runs it allows two
+# minutes, the interpreter's start included.
+REPORT_SECONDS = 90
+# What the report prints: one of these lines. The first is a warning of the
+# runner's; its reason is one of REASONS, and nothing else that was read is
+# printed.
+NOTE_OUTPUT = "::warning::release continuity: a rule that does not block yet would have refused ({})"
+REPORT_OUTPUT = "release continuity: a rule that does not block yet would have refused nothing"
 
 SUCCESS_OUTPUT = "release continuity verified"
 
@@ -110,6 +147,7 @@ REASONS = frozenset((
     "insufficient_holders",
     "insufficient_last_wave_holders",
     "insufficient_outside_holders",
+    "outside_inventory",
     "image_mismatch",
     "coverage_incomplete",
     "nonce_reused",
@@ -707,6 +745,61 @@ def _list_still_fresh(
     )
 
 
+def _outside_reason(members, listed: tuple[str, ...], phase_end: float) -> str | None:
+    """Why a machine outside the inventory refuses the entry, or None.
+
+    One listing of the machines of the project that are told a workload
+    image, and at most MAX_OUTSIDE_READS registry reads, over by the
+    judgement's end: OUTSIDE_SECONDS after it starts, and no later than
+    ``phase_end``, the ``time.monotonic()`` instant at which the caller's
+    own time ends. That instant is handed down as it is, never as a time
+    left, so that what passes before the judgement starts is not given to
+    it again.
+
+    The listing counts only when it shows every machine of the inventory:
+    one that leaves a gateway out may leave another machine out too. A
+    machine outside the inventory refuses when the list names its image, and
+    when its image cannot be told. A reference that carries a digest is
+    compared as it stands, before anything is asked. A release's own tag is
+    resolved by the registry. Any other reference cannot be told.
+
+    The reads are made on the caller's own thread, and each must be over by
+    the judgement's end: the time gcloud takes to start counts, an answer
+    that is read and parsed only later is refused, and a read ends with its
+    whole process group. A read that raises is a read that failed.
+    """
+    end = min(phase_end, time.monotonic() + OUTSIDE_SECONDS)
+    try:
+        machines = gate.workload_machines(end)
+    except Exception:
+        return "invalid_fleet"
+    if not set(members) <= set(machines):
+        return "invalid_fleet"
+    tags = []
+    for reference in sorted(
+        {reference for key, reference in machines.items() if key not in members}
+    ):
+        digest = gate.pinned_digest(reference)
+        if digest is None:
+            tags.append(reference)
+        elif digest in listed:
+            return "outside_inventory"
+    if len(tags) > MAX_OUTSIDE_READS:
+        return "outside_inventory"
+    for reference in tags:
+        # A read that failed, or had no time left, gives None, as a
+        # reference that is no release's tag does.
+        try:
+            digest = gate.image_digest(reference, end)
+        except Exception:
+            digest = None
+        if digest is None or digest in listed:
+            return "outside_inventory"
+    if not time.monotonic() <= end:
+        return "outside_inventory"
+    return None
+
+
 def _fresh_nonce(used_nonce_hashes: set[str]) -> tuple[str, str]:
     nonce = secrets.token_hex(32)
     if not isinstance(nonce, str) or _HEX64_RE.fullmatch(nonce) is None:
@@ -1011,6 +1104,24 @@ def _run_phase(
             if not _pause_for_retry(mono):
                 break
             continue
+        if phase == "before" and OUTSIDE_INVENTORY_BLOCKS:
+            # Judged when everything else of the round has passed, so that
+            # these reads cost a round nothing that would have refused it
+            # anyway. Only the list's freshness is asked after them: the time
+            # they take counts against it.
+            outside_reason = _outside_reason(
+                fleet_before.members,
+                listing.parsed.image_digests,
+                mono.deadline,
+            )
+            if mono.now() >= mono.deadline:
+                raise Refused("deadline_exceeded")
+            if outside_reason is not None:
+                last_reason = outside_reason
+                if not _pause_for_retry(mono):
+                    break
+                continue
+
         if not _list_still_fresh(listing, wall, mono, round_wall_start, round_mono_start):
             last_reason = "list_expired"
             if not _pause_for_retry(mono):
@@ -1054,10 +1165,104 @@ def run_after(identity: ReleaseIdentity, raw_envelope: str) -> str:
     return _run_phase("after", identity, baseline=baseline)
 
 
+def _report_input(kind):
+    """Return only the member keys or the digests needed by the judgement."""
+    if kind == "inventory":
+        fleet = gate.inventory(strict=True)
+        ready, reason = _validate_fleet(fleet)
+        if not ready:
+            raise Refused(reason or "invalid_fleet")
+        return sorted(fleet.members)
+    if kind != "lists":
+        raise ValueError("unknown report input")
+    hosts = release.TRUST_HOSTS
+    lists = release.parallel(
+        {host: functools.partial(release.list_attempt, host, signer=True) for host in hosts},
+        gate.READ_SECONDS,
+    )
+    if not all(isinstance(lists[host], release.VerifiedList) for host in hosts):
+        raise Refused("list_unavailable")
+    if len({lists[host].raw for host in hosts}) != 1:
+        # There is no common list naming the incoming image.
+        return []
+    return lists[hosts[0]].parsed.image_digests
+
+
+def _read_report_input(kind, deadline):
+    """Own a group for the entire read, including its parallel workers and
+    their commands. End the group even if a worker stalls or finishes early.
+    The worker has the observer settings and no access to the step's stdout.
+    """
+    command = [sys.executable, "-B", "-c",
+               "import json, sys; from tools.release_continuity import _report_input; "
+               "print(json.dumps(_report_input(sys.argv[1])))", kind]
+    return json.loads(gate.read_observer_group(command, deadline))
+
+
+def _report_prerequisite(kind, seconds, mono):
+    end = min(mono.deadline, mono.now() + seconds)
+    try:
+        values = _read_report_input(kind, end)
+    except Exception:
+        values = None
+    now = mono.now()
+    if now >= mono.deadline:
+        raise Refused("deadline_exceeded")
+    if now > end or not isinstance(values, (list, tuple)):
+        return None
+    return values
+
+
+def run_outside(identity: ReleaseIdentity) -> str | None:
+    """Judge once, while it does not block, the rule about a machine outside
+    the inventory: the reason it would refuse the release's entry for, or
+    None.
+
+    It is entry's rule, judged in a step of its own after entry has passed,
+    so that it can change neither entry's result nor entry's time. It reads
+    for itself what the rule takes from entry's round: the inventory, whose
+    groups must be settled, and the list that both trust hosts serve, alike,
+    verified and naming the incoming image. Its whole time is REPORT_SECONDS,
+    and the judgement ends when that time does.
+    """
+    _validate_identity(identity)
+    hosts = release.TRUST_HOSTS
+    if len(hosts) < 2 or len(set(hosts)) != len(hosts):
+        raise Refused("list_unavailable")
+    mono = _Monotonic(REPORT_SECONDS)
+    members = _report_prerequisite("inventory", INVENTORY_SECONDS, mono)
+    if not members:
+        return "invalid_fleet"
+    listed = _report_prerequisite("lists", gate.READ_SECONDS, mono)
+    if listed is None:
+        return "list_unavailable"
+    if identity.incoming not in listed:
+        return "list_mismatch"
+    return _outside_reason(frozenset(members), tuple(listed), mono.deadline)
+
+
+def _report_outside(identity: ReleaseIdentity, out_stream) -> int:
+    """Print what ``run_outside`` finds: one line on stdout, whatever it
+    finds, fails to read or raises, and the exit status 0."""
+    try:
+        reason = run_outside(identity)
+    except Refused as refused:
+        reason = refused.reason
+    except BaseException:
+        reason = "internal_error"
+    line = REPORT_OUTPUT if reason is None else NOTE_OUTPUT.format(reason)
+    try:
+        out_stream.write(line + "\n")
+        out_stream.flush()
+    except Exception:
+        pass
+    return 0
+
+
 def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity, str | None]:
     """Parse strict CLI arguments."""
     parser = _QuietParser(prog="release_continuity", add_help=False, allow_abbrev=False)
-    parser.add_argument("phase", choices=("before", "last-wave", "after"))
+    parser.add_argument("phase", choices=("before", "last-wave", "after", "outside"))
     parser.add_argument("--run", required=True, action=_OnceAction, default=None)
     parser.add_argument("--attempt", required=True, action=_OnceAction, default=None)
     parser.add_argument("--source", required=True, action=_OnceAction, default=None)
@@ -1096,6 +1301,8 @@ def main(
     err_stream = sys.stderr if stderr is None else stderr
     try:
         phase, identity, policy_sha256 = parse_args(argv)
+        if phase == "outside":
+            return _report_outside(identity, out_stream)
         if phase == "before":
             assert policy_sha256 is not None
             output = run_before(identity, policy_sha256)

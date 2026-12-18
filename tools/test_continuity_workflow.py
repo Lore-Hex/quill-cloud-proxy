@@ -39,6 +39,43 @@ SYNTHETIC_ATTEMPT = "2"
 SYNTHETIC_RUN_NUMBER = "42"
 # The most characters of baseline that the two continuity steps pass on.
 STEP_BASELINE_CHARS = 65536
+ENTRY_STEP = "Verify release continuity before rollout"
+REPORT_STEP = "Report machines outside the inventory"
+# The entry step as it is without the rule about a machine outside the
+# inventory. While that rule only reports, nothing of it is in this step.
+ENTRY_STEP_WITHOUT_THE_RULE = {
+    "name": ENTRY_STEP,
+    "id": "continuity-before",
+    "timeout-minutes": 26,
+    "env": {
+        "INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}",
+        "POLICY_SHA256": "${{ needs.build-and-release.outputs.stage_d_policy_sha256 }}",
+        "GH_TOKEN": "${{ github.token }}",
+    },
+    "run": (
+        'set -euo pipefail\n'
+        'baseline_file="$(mktemp "${RUNNER_TEMP}/continuity-baseline-XXXXXX")"\n'
+        'trap \'rm -f "$baseline_file"\' EXIT\n'
+        'timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" --policy-sha256 "$POLICY_SHA256" > "$baseline_file"\n'
+        'python3 - "$baseline_file" <<\'PY\'\n'
+        'import os, re, sys\n'
+        '\n'
+        'with open(sys.argv[1], "rb") as handle:\n'
+        '    raw = handle.read(65538)\n'
+        'if len(raw) > 65537:\n'
+        '    raise SystemExit("continuity baseline exceeds size limit")\n'
+        'if raw.endswith(b"\\n"):\n'
+        '    raw = raw[:-1]\n'
+        'if not (1 <= len(raw) <= 65536 and re.fullmatch(rb"[0-9a-fA-F]+", raw)):\n'
+        '    raise SystemExit("continuity baseline must be a single hex line <=65536 chars")\n'
+        'with open(os.environ["GITHUB_OUTPUT"], "ab") as output:\n'
+        '    output.write(b"baseline=" + raw + b"\\n")\n'
+        'PY\n'
+    ),
+}
+REPORT_WARNING = (
+    "::warning::release continuity: the report of a rule that does not block yet did not complete"
+)
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -690,6 +727,160 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
                 self.assertNotIn("ef01", proc.stdout + proc.stderr)
+
+    def test_the_rule_that_does_not_block_yet_is_judged_in_a_step_of_its_own(self) -> None:
+        job = self.jobs["continuity-before"]
+        steps = job["steps"]
+        names = [s.get("name") for s in steps]
+        entry_idx = names.index(ENTRY_STEP)
+        # Entry is the step it is without the rule: nothing of the rule is in it.
+        self.assertEqual(steps[entry_idx], ENTRY_STEP_WITHOUT_THE_RULE)
+        # The report comes right after it, and only once it has passed (no
+        # condition of its own). It fails alone and has a time of its own.
+        self.assertEqual(names.count(REPORT_STEP), 1)
+        report = steps[entry_idx + 1]
+        self.assertEqual(report.get("name"), REPORT_STEP)
+        self.assertEqual(sorted(report), ["continue-on-error", "env", "name", "run", "timeout-minutes"])
+        self.assertIs(report["continue-on-error"], True)
+        self.assertEqual(report["timeout-minutes"], 2)
+        self.assertEqual(report["env"], {"INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}"})
+        self.assertNotIn("secrets.", json.dumps(report))
+        # It prints, and writes to no file: not to the job's outputs or
+        # environment, and to none that another step could read.
+        self.assertEqual(
+            report["run"],
+            "set -euo pipefail\n"
+            'if ! timeout -s 9 110s "${RUNNER_TEMP}/proof-verifier/bin/python" -B -m tools.release_continuity outside '
+            '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"; then\n'
+            f"  echo '{REPORT_WARNING}'\n"
+            "fi\n",
+        )
+        # Its limit ends it before its step's, and gives the check its time.
+        outer = int(re.search(r"timeout -s 9 (\d+)s", report["run"]).group(1))
+        self.assertGreater(outer, continuity.REPORT_SECONDS)
+        self.assertLess(outer, report["timeout-minutes"] * 60)
+        # Nothing refers to it. It has no id; the job hands on entry's baseline
+        # alone; no expression of the job names a step but the two it named
+        # before the report; and the step after it is the reservation check.
+        self.assertEqual(job["outputs"], {"baseline": "${{ steps.continuity-before.outputs.baseline }}"})
+        self.assertEqual(
+            set(re.findall(r"\bsteps\.([A-Za-z0-9_-]+)", json.dumps(job))),
+            {"cosign-install", "continuity-before"},
+        )
+        self.assertEqual(
+            [s.get("name") for s in steps[entry_idx + 2:]],
+            ["Verify shared cloud reservation after pre-rollout continuity check"],
+        )
+        self.assertNotIn("outside", json.dumps(steps[entry_idx + 2:]))
+        for other_name, other in self.jobs.items():
+            if other_name != "continuity-before":
+                self.assertNotIn("release_continuity outside", json.dumps(other), other_name)
+
+    def _run_report_step(
+        self, *, exit_code: int, printed: str
+    ) -> tuple[subprocess.CompletedProcess[str], str, dict, dict, list[str]]:
+        """Runs the report step as the job does, with a stand-in for the check
+        that prints ``printed`` and exits with ``exit_code``. Returns the
+        process, the time limit it gave the check, what the stand-in
+        recorded, what is in each file that the runner hands a step for its
+        outputs, and every file under ``$RUNNER_TEMP`` that the step made."""
+        step = _step_by_name(self.jobs["continuity-before"], REPORT_STEP)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, timeout_record, captured = self._make_runtime_stub(
+                root,
+                """
+import json, os, sys
+from pathlib import Path
+Path(os.environ["CAPTURED"]).write_text(json.dumps({"argv": sys.argv[1:]}), encoding="utf-8")
+sys.stdout.write(os.environ["STUB_PRINTS"])
+sys.stdout.flush()
+raise SystemExit(int(os.environ["STUB_EXIT"]))
+""",
+            )
+            handed = {
+                name: root / f"{name.lower()}.txt"
+                for name in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STATE", "GITHUB_PATH", "GITHUB_STEP_SUMMARY")
+            }
+            for path in handed.values():
+                path.touch()
+            existing = {str(p.relative_to(root)) for p in root.rglob("*")}
+            wrapper = (
+                'timeout() {\n'
+                '  [ "$1" = "-s" ] && [ "$2" = "9" ] || return 99\n'
+                '  printf "%s\\n" "$3" > "$TIMEOUT_RECORD"\n'
+                '  shift 3\n'
+                '  "$@"\n'
+                '}\n'
+            )
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(root),
+                "GITHUB_RUN_ID": SYNTHETIC_RUN_ID,
+                "GITHUB_RUN_ATTEMPT": SYNTHETIC_ATTEMPT,
+                "GITHUB_SHA": SYNTHETIC_SHA,
+                "INCOMING_DIGEST": SYNTHETIC_DIGEST_NEW,
+                "TIMEOUT_RECORD": str(timeout_record),
+                "CAPTURED": str(captured),
+                "STUB_EXIT": str(exit_code),
+                "STUB_PRINTS": printed,
+                **{name: str(path) for name, path in handed.items()},
+            }
+            proc = subprocess.run(
+                ["bash", "-c", wrapper + step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            made = sorted(
+                str(p.relative_to(root)) for p in root.rglob("*")
+                if str(p.relative_to(root)) not in existing and p not in (timeout_record, captured)
+            )
+            return (
+                proc,
+                timeout_record.read_text(encoding="utf-8").strip() if timeout_record.exists() else "",
+                json.loads(captured.read_text(encoding="utf-8")) if captured.exists() else {},
+                {name: path.read_text(encoding="utf-8") for name, path in handed.items()},
+                made,
+            )
+
+    def test_the_report_step_prints_what_the_rule_finds_and_hands_nothing_on(self) -> None:
+        refused = continuity.NOTE_OUTPUT.format("outside_inventory") + "\n"
+        nothing = continuity.REPORT_OUTPUT + "\n"
+        for label, exit_code, printed, shown in (
+            ("would_refuse", 0, refused, refused),
+            ("would_refuse_nothing", 0, nothing, nothing),
+            # A check that its limit ends, or that fails, leaves a warning.
+            ("ended_by_its_limit", 137, "", REPORT_WARNING + "\n"),
+            ("failed", 1, "", REPORT_WARNING + "\n"),
+        ):
+            with self.subTest(case=label):
+                proc, timeout_arg, info, handed, made = self._run_report_step(
+                    exit_code=exit_code, printed=printed
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((proc.stdout, proc.stderr), (shown, ""))
+                self.assertEqual(timeout_arg, "110s")
+                self.assertEqual(
+                    info["argv"],
+                    [
+                        "-B",
+                        "-m",
+                        "tools.release_continuity",
+                        "outside",
+                        "--run",
+                        SYNTHETIC_RUN_ID,
+                        "--attempt",
+                        SYNTHETIC_ATTEMPT,
+                        "--source",
+                        SYNTHETIC_SHA,
+                        "--incoming",
+                        SYNTHETIC_DIGEST_NEW,
+                    ],
+                )
+                self.assertEqual(handed, dict.fromkeys(handed, ""))
+                self.assertEqual(made, [])
 
     def _run_after_step(
         self, baseline: str, *, exit_code: int = 0
@@ -1827,6 +2018,46 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             with self.subTest(mutation=label), patch.object(self, "jobs", mutate_jobs(mutator)):
                 with self.assertRaises(AssertionError):
                     self.test_runtime_prep_reservation_checks_and_exact_cli_binding()
+
+        report_mutations = (
+            ("report_blocks", lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).pop("continue-on-error")),
+            ("report_without_its_time", lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).pop("timeout-minutes")),
+            ("report_named", lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).__setitem__("id", "report")),
+            (
+                "report_after_a_failed_entry",
+                lambda j: _step_by_name(j["continuity-before"], REPORT_STEP).__setitem__("if", "${{ !cancelled() }}"),
+            ),
+            (
+                "report_hands_on_what_it_found",
+                lambda j: replace_in_step(
+                    j["continuity-before"], REPORT_STEP, '"$INCOMING_DIGEST"; then', '"$INCOMING_DIGEST" >> "$GITHUB_OUTPUT"; then'
+                ),
+            ),
+            (
+                "report_before_entry",
+                lambda j: j["continuity-before"]["steps"].insert(
+                    j["continuity-before"]["steps"].index(_step_by_name(j["continuity-before"], ENTRY_STEP)),
+                    j["continuity-before"]["steps"].pop(
+                        j["continuity-before"]["steps"].index(_step_by_name(j["continuity-before"], REPORT_STEP))
+                    ),
+                ),
+            ),
+            (
+                "later_step_reads_the_report",
+                lambda j: j["continuity-before"]["steps"][-1].__setitem__("if", "${{ steps.__run_8.outcome == 'success' }}"),
+            ),
+            (
+                "entry_runs_the_rule",
+                lambda j: replace_in_step(
+                    j["continuity-before"], ENTRY_STEP, ' > "$baseline_file"', ' "$@" > "$baseline_file"'
+                ),
+            ),
+            ("entry_given_more_time", lambda j: _step_by_name(j["continuity-before"], ENTRY_STEP).__setitem__("timeout-minutes", 27)),
+        )
+        for label, mutator in report_mutations:
+            with self.subTest(mutation=label), patch.object(self, "jobs", mutate_jobs(mutator)):
+                with self.assertRaises(AssertionError):
+                    self.test_the_rule_that_does_not_block_yet_is_judged_in_a_step_of_its_own()
 
 
 if __name__ == "__main__":
