@@ -184,6 +184,9 @@ type sealedFixtureConfig struct {
 	noHeld   bool
 	noSealed bool
 	notReady bool
+	// ready, when set, is the storage's readiness, for a test that changes
+	// it.
+	ready func() bool
 }
 
 func newSealedFixture(t *testing.T) *sealedFixture {
@@ -228,6 +231,9 @@ func newSealedFixtureConfigured(t *testing.T, cfg sealedFixtureConfig) *sealedFi
 	}
 	if cfg.notReady {
 		rt.Ready = func() bool { return false }
+	}
+	if cfg.ready != nil {
+		rt.Ready = cfg.ready
 	}
 	err = f.service.ConfigureHeldStorage(rt)
 	if err != nil {

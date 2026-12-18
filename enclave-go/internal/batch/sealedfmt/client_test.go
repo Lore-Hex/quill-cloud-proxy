@@ -159,8 +159,8 @@ func TestAHandedOnReceiptNamesTheBatchAndSaysItIsSealed(t *testing.T) {
 	}
 }
 
-// The duplicate check of a create walks only what the JSON decoder hands it,
-// so bytes that are not JSON are refused and never index its stack.
+// The duplicate check of a create refuses bytes that are not JSON before it
+// walks them, so they never index its stack.
 func TestTheDuplicateCheckRefusesWhatIsNotJSON(t *testing.T) {
 	for _, doc := range []string{"}", "]", "{]", "[}", `{"a":1}}`, `{"a":[1,2}`, `{"a"}`, `{"a":1,}`, ""} {
 		func() {

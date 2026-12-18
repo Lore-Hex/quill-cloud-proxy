@@ -41,6 +41,7 @@ var heldAllowedOutside = map[string]string{
 	"auctionArtifactPrefix": "a constant: where the artifacts of Pool jobs are stored",
 	"activePrefix":          "a constant: where the active records of managed jobs are stored",
 	"auctionActivePrefix":   "a constant: where the active records of Pool jobs are stored",
+	"runningClockFailed":    "a constant: what the running clock answers when it cannot be read, a time no reading reaches",
 	"ObjectStore":           "the store's interface: named objects read, written, deleted and listed; whoever makes the store decides what is behind it",
 	"StoredObject":          "a value of the store's interface: a name, bytes and a generation",
 	"ObjectMeta":            "a value of the store's interface: a name, a generation and a time",

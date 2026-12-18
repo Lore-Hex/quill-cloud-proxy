@@ -143,7 +143,13 @@ Consequences, each of which S or R said otherwise:
   after it has written or checked the job. From an instance that may not
   use the epoch it gets `409 sealing_key_unknown` or
   `503 sealing_key_unavailable`, which say nothing about the batch, and it
-  sends the same body again.
+  sends the same body again. Those two answers come only after the
+  markers, in the order given above for a job whose final summary exists:
+  every instance, whether it may use the epoch or not, answers a deletion
+  marker with `410 batch_deleted`, and a lost marker with
+  `410 sealing_key_lost` when no final summary is stored. A job whose
+  summary is stored is a job that exists, and an instance that may not
+  use the epoch says nothing of it: it gives one of the two answers.
 
 ## The switches
 
@@ -666,7 +672,7 @@ can proceed side by side; so can the work at the control plane.
 | S, "The hard end", the paragraph "A lost key and a sealed job", and every line of S that offers `partial=1` or `"partial":true`: the partial read | Deferred. The rest of the paragraph stands: the answers are kept for the 7 days ("The scope of the first launch") |
 | S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |
 | S, "What the enclave does with a sealed create", step 4: a lost marker answers `410 sealing_key_lost` whatever else is stored | The final summary is looked for before the lost marker, as in the read. A deletion marker still comes first |
-| S, "What the enclave does with a sealed create", steps 4 and 10; "Running a sealed job" and "Finishing a sealed job", where a worker and the finisher make sure of the stored receipt; "Limits, answers and log lines" and Appendix C: the stored receipt at `accepted/<batch id>.json`, the line `batch.receipt_repaired`, and the `200` that hands a stored receipt on | Not written and not handed on in the first launch. An instance that may not use the epoch answers `409 sealing_key_unknown` or `503 sealing_key_unavailable`, which say nothing about the batch, and the client sends the same body again. The formats keep the object |
+| S, "What the enclave does with a sealed create", steps 4 and 10; "Running a sealed job" and "Finishing a sealed job", where a worker and the finisher make sure of the stored receipt; "Limits, answers and log lines" and Appendix C: the stored receipt at `accepted/<batch id>.json`, the line `batch.receipt_repaired`, and the `200` that hands a stored receipt on | Not written and not handed on in the first launch. An instance that may not use the epoch answers `409 sealing_key_unknown` or `503 sealing_key_unavailable`, which say nothing about the batch, and the client sends the same body again. Those answers follow the markers in the order of "The scope of the first launch": a deletion marker, and a lost marker when no final summary is stored, are answered first, by every instance. The formats keep the object |
 | R, 3b, "It has to stop": anything removed that was not 7 days past its end or deleted by its owner | The answers of a given-up job can also go by the bucket's 30-day rule, when the loss was established late. Nothing is served from them |
 | D, "Operations", and R, 1c, "Entry and exit continuity checks": a nonempty epoch set at entry, and at exit every epoch of before | The empty case of "What it costs", and an epoch of E0 is passed over once it has expired |
 | S, every rule for a sealed Pool job: the `pool` block of a sealed create, a Pool answer's run, `kept`, and the Pool rows of "The hard end" | Not reachable in the first launch: the create is refused. The formats keep those members |

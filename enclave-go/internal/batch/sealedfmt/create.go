@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"slices"
 	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -184,22 +183,45 @@ func createMembers(withPool bool) []string {
 // the Pool terms if there are any; every request a JSON string of base64
 // without an escape; and as many requests as the seal block counts. It opens
 // nothing and needs no key.
+//
+// The body is read where it stands. The requests are looked at one by one,
+// and the first that is not a JSON string, or the first past MaxRequests,
+// refuses the create before any request is decoded or kept: what is done
+// before a refusal is bounded by the body's size.
 func ParseCreate(body []byte) (Create, error) {
 	if len(body) > MaxCreateBytes {
 		return Create{}, ErrTooLarge
 	}
-	if !utf8.Valid(body) || !json.Valid(body) {
+	if !utf8.Valid(body) {
 		return Create{}, ErrNotJSON
 	}
+	// checkNoDuplicates refuses a body that is not JSON, with ErrNotJSON,
+	// before it looks for a member given twice.
 	if err := checkNoDuplicates(body); err != nil {
 		return Create{}, err
 	}
-	names, values, err := orderedMembers(body)
+	// A create has exactly the members of createMembers, in their order:
+	// the first name out of its place refuses it.
+	var values [5][]byte
+	count, withPool := 0, false
+	err := eachValue(body, '{', func(name, value []byte) error {
+		var text [16]byte
+		decoded := appendUnquoted(text[:0], name[1:len(name)-1])
+		if count == 3 && string(decoded) == "pool" {
+			withPool = true
+		}
+		want := createMembers(withPool)
+		if count >= len(want) || string(decoded) != want[count] {
+			return ErrFields
+		}
+		values[count] = value
+		count++
+		return nil
+	})
 	if err != nil {
 		return Create{}, err
 	}
-	withPool := slices.Contains(names, "pool")
-	if !slices.Equal(names, createMembers(withPool)) {
+	if count != len(createMembers(withPool)) {
 		return Create{}, ErrFields
 	}
 	var c Create
@@ -215,7 +237,7 @@ func ParseCreate(body []byte) (Create, error) {
 	if err := CheckResultKey(c.Seal.ResultSuite, c.Seal.ResultKey); err != nil {
 		return Create{}, err
 	}
-	requests := values[len(values)-1]
+	requests := values[count-1]
 	if withPool {
 		terms, err := PoolTermsFromCreate(values[3])
 		if err != nil {
@@ -227,25 +249,28 @@ func ParseCreate(body []byte) (Create, error) {
 	if requests[0] != '[' {
 		return Create{}, ErrFields
 	}
-	var elements []json.RawMessage
-	if err := json.Unmarshal(requests, &elements); err != nil {
-		return Create{}, ErrNotJSON
-	}
-	for _, element := range elements {
-		if element[0] != '"' {
-			return Create{}, ErrRequest
+	n := 0
+	if err := eachValue(requests, '[', func(_, element []byte) error {
+		if n++; n > MaxRequests || element[0] != '"' {
+			return ErrRequest
 		}
+		return nil
+	}); err != nil {
+		return Create{}, err
 	}
-	c.Requests = make([][]byte, 0, len(elements))
-	for _, element := range elements {
+	if n < 1 {
+		return Create{}, ErrRequest
+	}
+	c.Requests = make([][]byte, 0, n)
+	if err := eachValue(requests, '[', func(_, element []byte) error {
 		ciphertext, err := ParseSealedRequest(element)
 		if err != nil {
-			return Create{}, err
+			return err
 		}
 		c.Requests = append(c.Requests, ciphertext)
-	}
-	if len(c.Requests) < 1 || len(c.Requests) > MaxRequests {
-		return Create{}, ErrRequest
+		return nil
+	}); err != nil {
+		return Create{}, err
 	}
 	if c.Seal.Count != int64(len(c.Requests)) {
 		return Create{}, ErrCount

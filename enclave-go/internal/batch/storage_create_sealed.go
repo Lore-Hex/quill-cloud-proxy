@@ -233,15 +233,29 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 		return 0, nil, sealedKeyUnavailableError(), "key"
 	}
 
+	// A read of the store can outlast the epoch's permission. After each
+	// read, before any answer that rests on what it found, the permission
+	// is asked for again: an instance that may no longer use the epoch says
+	// nothing of the job (S step 4), reads nothing more and writes nothing.
 	stored, err := s.store.Get(ctx, activeJobName(id))
+	if !s.storage.sealed.mayUse(epoch.ID) {
+		return 0, nil, sealedKeyUnavailableError(), "key"
+	}
 	if errors.Is(err, ErrNotFound) {
 		stored, err = s.store.Get(ctx, terminalJobName(id))
+		if !s.storage.sealed.mayUse(epoch.ID) {
+			return 0, nil, sealedKeyUnavailableError(), "key"
+		}
 	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return 0, nil, internalAPIError("batch storage unavailable"), "storage"
 	}
 	if err == nil {
 		existing, loadErr := s.loadSealedJob(ctx, stored)
+		// Opening a record reads its manifest.
+		if !s.storage.sealed.mayUse(epoch.ID) {
+			return 0, nil, sealedKeyUnavailableError(), "key"
+		}
 		if loadErr != nil {
 			if errors.Is(loadErr, errSealedConflict) {
 				return 0, nil, sealedIDConflictError(), "stored"
@@ -640,9 +654,21 @@ func (s *Service) writeSealedCreate(
 	}
 
 	if h == nil {
+		// S step 9: a manifest is adopted only if it opens under the epoch
+		// and carries this header's hash, and then it has to say what the
+		// header says. One that does not is step 2's failed check, with its
+		// line (D, "The five checks"), at most one per job an hour as for a
+		// read. (A job, with its record, under another header is step 4's
+		// conflict.) A key that is not usable and a storage error are not
+		// failed checks, and have no line. logInvalid takes the job's id
+		// from its record's name.
 		var openErr error
 		h, openErr = p.openSealedManifest(id, manifestName, epoch, storedManifest.Data)
 		if openErr != nil {
+			var failed *heldCheckError
+			if errors.As(openErr, &failed) {
+				s.logInvalid(activeJobName(id), epoch.String(), failed.check)
+			}
 			apiErr := sealedStorageAPIError(openErr)
 			stage := "stored"
 			if apiErr.Code == "sealing_key_unavailable" {
@@ -650,19 +676,31 @@ func (s *Service) writeSealedCreate(
 			}
 			return job{}, false, apiErr, stage
 		}
-		// S step 9: a manifest is adopted only if it carries this header's
-		// hash; one that does not is step 2's failed check. (A job, with its
-		// record, under another header is step 4's conflict.)
 		if h.seal.HeaderHash != headerHash {
+			s.logInvalid(activeJobName(id), epoch.String(), 2)
 			return job{}, false, storageAPIError(&heldCheckError{check: 2}), "stored"
 		}
 		if !sealedJobMatchesCreate(h, epoch, header) {
+			s.logInvalid(activeJobName(id), epoch.String(), 2)
 			return job{}, false, storageAPIError(errStorageInvalid), "stored"
 		}
 	}
 
 	op := &storageOperation{job: h, protector: p}
 	writeCtx := storageContext(ctx, op)
+
+	// The record is made and checked against the manifest before anything
+	// is written beside the manifest: a record this writer refuses leaves
+	// no input for a later attempt to take up as its own.
+	activeName := activeJobName(id)
+	j := newJob(id, header.Owner, req, time.Unix(h.manifest.CreatedAt, 0))
+	j.Sealed = true
+	end := h.endBound
+	j.EndBound = &end
+	plain, err := json.Marshal(j)
+	if err != nil || !validRecordFor(op, plain) {
+		return job{}, false, internalAPIError("could not encode batch"), "storage"
+	}
 
 	inputName := inputObjectName(id)
 	storedInput, err := s.store.Get(writeCtx, inputName)
@@ -718,15 +756,6 @@ func (s *Service) writeSealedCreate(
 		}
 	}
 
-	activeName := activeJobName(id)
-	j := newJob(id, header.Owner, req, time.Unix(h.manifest.CreatedAt, 0))
-	j.Sealed = true
-	end := h.endBound
-	j.EndBound = &end
-	plain, err := json.Marshal(j)
-	if err != nil || !validRecordFor(op, plain) {
-		return job{}, false, internalAPIError("could not encode batch"), "storage"
-	}
 	data, err := p.sealRecord(h, activeName, plain)
 	if err != nil {
 		if errors.Is(err, errHeldKeyUnavailable) {

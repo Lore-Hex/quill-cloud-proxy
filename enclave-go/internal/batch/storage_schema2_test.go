@@ -1891,3 +1891,50 @@ func TestRequestEpochsOnAFailedClock(t *testing.T) {
 		t.Fatalf("asked %d times inside 30s of the last ask, want 1", asks)
 	}
 }
+
+// A Pool record under its own name is checked as a read of that name checks
+// it, with the Pool decoder and against its manifest, before it is a
+// conflict: one whose copy of the model is not its manifest's fails check 4,
+// with its line, and nothing is written.
+func TestLoadSealedJobChecksAPoolRecordAsAReadDoes(t *testing.T) {
+	for _, sealed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sealed: %v", sealed), func(t *testing.T) {
+			f := newSchema2StorageFixture(t, true, sealed)
+			changed := f.pool
+			changed.Model = "trustedrouter/other"
+			b, err := json.Marshal(changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.writeRecord(t, b)
+			obj, err := f.store.Get(t.Context(), f.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lines []string
+			f.service.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+			f.store.mu.Lock()
+			before := len(f.store.puts)
+			f.store.mu.Unlock()
+
+			_, err = f.service.loadSealedJob(t.Context(), obj)
+			var failed *heldCheckError
+			if !errors.As(err, &failed) || failed.check != 4 || errors.Is(err, errSealedConflict) {
+				t.Fatalf("loadSealedJob = %v, want check 4 failure", err)
+			}
+			wantLine := fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", f.id, heldTestEpoch.String())
+			if len(lines) != 1 || lines[0] != wantLine {
+				t.Errorf("log lines = %q, want %q", lines, wantLine)
+			}
+			f.store.mu.Lock()
+			after := len(f.store.puts)
+			f.store.mu.Unlock()
+			if after != before {
+				t.Fatalf("loadSealedJob wrote %d objects, want 0", after-before)
+			}
+			if _, err := f.service.loadAuctionJob(t.Context(), obj, ""); !errors.As(err, &failed) || failed.check != 4 {
+				t.Fatalf("a read of the record = %v, want check 4 failure", err)
+			}
+		})
+	}
+}

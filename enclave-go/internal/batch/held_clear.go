@@ -25,7 +25,9 @@ import (
 // Both times are counted from the moment a look began, not from its answer,
 // and on the clock that keeps running while the instance is suspended. Of
 // two looks for one job, the one that began later counts, whichever is
-// answered first.
+// answered first. A kept look that began while that clock could not be read,
+// or that the clock now puts after the moment of the read, has no age a read
+// can trust: the read looks again.
 //
 // A marker that this instance has seen is remembered apart from the other
 // looks, for as long as the instance runs and for the 100,000 jobs whose
@@ -115,7 +117,8 @@ func newHeldLooks(store ObjectStore, running func() time.Duration) *heldLooks {
 
 // forRead returns the look that a read of the job starts on: the look that
 // saw the job's marker, whatever its age; or the look that counts, if it
-// began at most five minutes ago; or a new one.
+// began at most five minutes ago by a reading of the clock that worked; or a
+// new one.
 //
 // An error is no look, and the read does not start: the store's error, or
 // errHeldLookTooOld when the new look was more than five minutes old by the
@@ -129,7 +132,7 @@ func (l *heldLooks) forRead(ctx context.Context, batchID string) (heldMarkerLook
 		l.mu.Unlock()
 		return seen, nil
 	}
-	if kept, ok := l.kept.get(batchID, 0); ok && now-kept.began <= heldReadLookFor {
+	if kept, ok := l.kept.get(batchID, 0); ok && keptLookIsRecent(now, kept.began) {
 		l.mu.Unlock()
 		return kept.look, nil
 	}
@@ -144,6 +147,19 @@ func (l *heldLooks) forRead(ctx context.Context, batchID string) (heldMarkerLook
 		return heldMarkerLook{}, errHeldLookTooOld
 	}
 	return counts.look, nil
+}
+
+// keptLookIsRecent reports whether a read at now may start on a kept look
+// that found no marker and began at began: both are readings of the running
+// clock that worked, and the look began at most five minutes before now and
+// not after it. A look whose beginning is not known, as one that began while
+// the clock could not be read, is no look to start on: the read looks again.
+func keptLookIsRecent(now, began time.Duration) bool {
+	if now == runningClockFailed || began == runningClockFailed {
+		return false
+	}
+	age := now - began
+	return age >= 0 && age <= heldReadLookFor
 }
 
 // look looks for the job's marker now. It returns the look that counts for

@@ -12,10 +12,12 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1684,9 +1686,11 @@ func TestSealedCreateRefusals(t *testing.T) {
 			name:   "epoch no longer usable at the opening",
 			bearer: "owner",
 			prepare: func(t *testing.T, f *sealedFixture) ([]byte, sealedfmt.Batch) {
-				// The permission is asked again when the context is opened:
-				// an epoch this instance may no longer use is a key that is
-				// unavailable, not a request that does not open.
+				// The permission is asked again after the read of the
+				// record's name, and again when the context is opened (as
+				// TestPermittedSealedKeysAskAtEachAct shows): an epoch this
+				// instance may no longer use is a key that is unavailable,
+				// not a request that does not open.
 				b, info, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
 				f.store.beforeGet = func(_ context.Context, name string) error {
 					if name == activeJobName(info.ID) {
@@ -2700,54 +2704,76 @@ func TestSealedCreateUnreadableRecordIsNotAConflict(t *testing.T) {
 }
 
 // The batch object of the answer carries what stays visible of a sealed job
-// and nothing else of a stored record: not an error the record holds.
+// and nothing else of a stored record: not an error the record holds. The
+// reply is checked as a client checks a reply to a create: within S's 64
+// KiB, for the batch's id, sealed, and with a seal object whose receipt
+// verifies. A model of the longest a create takes, each byte of it written
+// as an escape, makes a reply longer than the 4 KiB of a receipt handed on.
 func TestSealedCreateAnswerCarriesOnlyWhatStaysVisible(t *testing.T) {
 	const marker = "RECORDMARKER5d1e"
-	f := newSealedFixture(t)
-	body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
-	m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
-	manifestBytes, h := sealManifestFor(t, f, m)
-	putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
-	record := sealedJobRecord(t, f, h, m, activeJobName(batchInfo.ID), func(j *job) {
-		j.Status = StatusInProgress
-		j.Error = map[string]any{"code": marker, "message": marker}
-		j.Usage = &Usage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7}
-		j.RequestCounts.Completed = 1
-	})
-	putUnseen(f.store, activeJobName(batchInfo.ID), record)
-	stored, err := f.service.loadSealedJob(t.Context(), StoredObject{Name: activeJobName(batchInfo.ID), Data: record})
-	if err != nil || stored.Error == nil {
-		t.Fatalf("the stored job = (error %v, %v), want it to load with its error", stored.Error, err)
-	}
+	for _, model := range []string{"openai/gpt-4o-mini", strings.Repeat("<", format3.MaxModelBytes)} {
+		t.Run(fmt.Sprintf("a model of %d bytes", len(model)), func(t *testing.T) {
+			f := newSealedFixture(t)
+			body, batchInfo, _ := makeSealedCreate(t, f.sealed, "/v1/chat/completions", model, nil, nil, defaultSealedRequests(), nil)
+			m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
+			manifestBytes, h := sealManifestFor(t, f, m)
+			putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+			record := sealedJobRecord(t, f, h, m, activeJobName(batchInfo.ID), func(j *job) {
+				j.Status = StatusInProgress
+				j.Error = map[string]any{"code": marker, "message": marker}
+				j.Usage = &Usage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7}
+				j.RequestCounts.Completed = 1
+			})
+			putUnseen(f.store, activeJobName(batchInfo.ID), record)
+			stored, err := f.service.loadSealedJob(t.Context(), StoredObject{Name: activeJobName(batchInfo.ID), Data: record})
+			if err != nil || stored.Error == nil {
+				t.Fatalf("the stored job = (error %v, %v), want it to load with its error", stored.Error, err)
+			}
 
-	status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
-	if apiErr != nil || status != http.StatusOK {
-		t.Fatalf("CreateSealed = (%d, %q, %#v), want 200", status, answer, apiErr)
-	}
-	if bytes.Contains(answer, []byte(marker)) {
-		t.Fatalf("answer %s carries the record's error", answer)
-	}
-	var members map[string]json.RawMessage
-	if err := json.Unmarshal(answer, &members); err != nil {
-		t.Fatal(err)
-	}
-	names := slices.Sorted(maps.Keys(members))
-	want := []string{"completion_window", "created_at", "endpoint", "error", "finalized_at", "id", "model", "object", "request_counts", "results", "seal", "sealed", "status", "usage"}
-	if !slices.Equal(names, want) {
-		t.Fatalf("answer members = %v, want %v", names, want)
-	}
-	if string(members["error"]) != "null" || string(members["results"]) != "null" {
-		t.Fatalf("answer error = %s, results = %s, want null", members["error"], members["results"])
-	}
-	var decoded Batch
-	if err := json.Unmarshal(answer, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if decoded.Status != StatusInProgress || decoded.RequestCounts.Completed != 1 || decoded.Usage == nil || decoded.Usage.TotalTokens != 7 {
-		t.Fatalf("answer = %+v, want the record's status, counts and totals", decoded)
-	}
-	if _, err := sealedfmt.CheckHandedOn(answer, batchInfo, f.sealed.signingPublicKey()); err != nil {
-		t.Fatalf("CheckHandedOn: %v", err)
+			status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+			if apiErr != nil || status != http.StatusOK {
+				t.Fatalf("CreateSealed = (%d, %q, %#v), want 200", status, answer, apiErr)
+			}
+			if bytes.Contains(answer, []byte(marker)) {
+				t.Fatalf("answer %s carries the record's error", answer)
+			}
+			var members map[string]json.RawMessage
+			if err := json.Unmarshal(answer, &members); err != nil {
+				t.Fatal(err)
+			}
+			names := slices.Sorted(maps.Keys(members))
+			want := []string{"completion_window", "created_at", "endpoint", "error", "finalized_at", "id", "model", "object", "request_counts", "results", "seal", "sealed", "status", "usage"}
+			if !slices.Equal(names, want) {
+				t.Fatalf("answer members = %v, want %v", names, want)
+			}
+			if string(members["error"]) != "null" || string(members["results"]) != "null" {
+				t.Fatalf("answer error = %s, results = %s, want null", members["error"], members["results"])
+			}
+			var decoded Batch
+			if err := json.Unmarshal(answer, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if decoded.Status != StatusInProgress || decoded.RequestCounts.Completed != 1 || decoded.Usage == nil || decoded.Usage.TotalTokens != 7 {
+				t.Fatalf("answer = %+v, want the record's status, counts and totals", decoded)
+			}
+			if decoded.Model != model {
+				t.Fatalf("answer model = %q, want the header's", decoded.Model)
+			}
+			// S's bound for the reply to a create, which a client checks
+			// before it parses the reply.
+			if len(answer) > 64<<10 {
+				t.Fatalf("the reply is %d bytes, over 64 KiB", len(answer))
+			}
+			if len(model) == format3.MaxModelBytes && len(answer) <= sealedfmt.MaxHandedOnBytes {
+				t.Fatalf("the reply is %d bytes, want one longer than a receipt handed on", len(answer))
+			}
+			if decoded.ID != batchInfo.ID || string(members["sealed"]) != "true" {
+				t.Fatalf("answer id = %q, sealed = %s, want the batch's id and true", decoded.ID, members["sealed"])
+			}
+			if _, err := sealedfmt.CheckSealObject(members["seal"], batchInfo, f.sealed.signingPublicKey()); err != nil {
+				t.Fatalf("CheckSealObject: %v", err)
+			}
+		})
 	}
 }
 
@@ -2774,7 +2800,7 @@ func TestSealedCreateAnswerHeldToItsBound(t *testing.T) {
 // header's leaves no record, and no receipt is signed.
 func TestSealedCreateWriterRefusesARecordThatIsNotTheHeaders(t *testing.T) {
 	f := newSealedFixture(t)
-	_, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+	body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
 	header := batchInfo.Header
 	req := CreateRequest{
 		Endpoint: header.Endpoint,
@@ -2802,5 +2828,439 @@ func TestSealedCreateWriterRefusesARecordThatIsNotTheHeaders(t *testing.T) {
 	}
 	if _, _, _, signatures := f.sealed.counts(); signatures != 0 {
 		t.Fatalf("signatures = %d, want no receipt", signatures)
+	}
+	// Nothing beside the manifest is left for a later attempt to take up:
+	// the same body sent again makes its job, and the job's input holds the
+	// body's own requests.
+	inputName := inputObjectName(batchInfo.ID)
+	if _, ok := f.store.object(inputName); ok {
+		t.Error("an input was published")
+	}
+	status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+	if apiErr != nil || status != http.StatusAccepted {
+		t.Fatalf("the body sent again = (%d, %q, %#v), want 202", status, answer, apiErr)
+	}
+	if _, err := sealedfmt.CheckHandedOn(answer, batchInfo, f.sealed.signingPublicKey()); err != nil {
+		t.Fatalf("CheckHandedOn: %v", err)
+	}
+	manifest, _ := f.store.object(manifestObjectName(batchInfo.ID))
+	p := f.service.storage.protector
+	h, err := p.openSealedManifest(batchInfo.ID, manifestObjectName(batchInfo.ID), heldTestEpoch, manifest.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, ok := f.store.object(inputName)
+	if !ok {
+		t.Fatal("no input after the body was sent again")
+	}
+	opened, err := p.open(h, inputName, input.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored encryptedPayload
+	if err := json.Unmarshal(opened, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.APIKeyLookupHash != header.Owner || len(stored.Requests) != 2 {
+		t.Fatalf("stored input is for %q with %d requests, want the owner's two", stored.APIKeyLookupHash, len(stored.Requests))
+	}
+	for i, r := range stored.Requests {
+		var itemBody struct {
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(r.Body, &itemBody); err != nil {
+			t.Fatal(err)
+		}
+		if r.CustomID != fmt.Sprintf("req-%d", i) || itemBody.Model != header.Model {
+			t.Errorf("stored request %d = %q for model %q, want the body's req-%d for %q", i, r.CustomID, itemBody.Model, i, header.Model)
+		}
+	}
+}
+
+// A create that is retried while the keyring is not ready looks for the
+// job's marker, and its look is kept for the reads that follow. A look that
+// began while the running clock could not be read has no age a read can
+// trust: a marker that another instance writes after it is seen by the
+// owner's read, as it is after a look on a clock that works.
+func TestSealedCreateLookOnAFailedClockHidesNoLaterMarker(t *testing.T) {
+	for _, clockFails := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the running clock fails during the create: %v", clockFails), func(t *testing.T) {
+			var ready atomic.Bool
+			f := newSealedFixtureConfigured(t, sealedFixtureConfig{ready: ready.Load})
+			body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+			m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
+			manifestBytes, h := sealManifestFor(t, f, m)
+			putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+			putUnseen(f.store, activeJobName(batchInfo.ID), sealedJobRecord(t, f, h, m, activeJobName(batchInfo.ID), nil))
+
+			working := f.clocks.clocks().Running()
+			if clockFails {
+				f.clocks.mu.Lock()
+				f.clocks.running = runningClockFailed
+				f.clocks.mu.Unlock()
+			}
+			status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+			if apiErr == nil || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != "sealing_key_unavailable" {
+				t.Fatalf("CreateSealed = (%d, %q, %#v), want 503 sealing_key_unavailable", status, answer, apiErr)
+			}
+			f.clocks.mu.Lock()
+			f.clocks.running = working
+			f.clocks.mu.Unlock()
+
+			putLostMarker(t, f, batchInfo.ID)
+			ready.Store(true)
+			f.clocks.advance(6 * time.Minute)
+			clearStoreActivity(f.store)
+			prepared, apiErr := f.service.PrepareGet(t.Context(), "owner", batchInfo.ID)
+			if prepared != nil {
+				prepared.Release()
+			}
+			if apiErr == nil || apiErr.Status != http.StatusGone || apiErr.Code != "sealing_key_lost" {
+				t.Fatalf("PrepareGet = %#v, want 410 sealing_key_lost", apiErr)
+			}
+			if !slices.Contains(f.store.gets, lostMarkerName(batchInfo.ID)) {
+				t.Fatalf("the read did not look for the marker: gets %v", f.store.gets)
+			}
+		})
+	}
+}
+
+// The epoch's permission can end while a read of the create's lookup is on
+// its way. The permission is asked for again after each read: whatever the
+// read found, the answer is the key that is unavailable, as it is for an
+// instance that never had the permission, and nothing more is read or
+// written. While the permission lasts, each of these stores answers in its
+// own way.
+func TestSealedCreatePermissionEndingDuringTheLookupSaysNothingOfTheJob(t *testing.T) {
+	owner := trustedrouter.LookupHash("owner")
+	brace := func(name string) func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+		return func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+			putUnseen(f.store, name, []byte("{"))
+		}
+	}
+	ordinary := func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, name string) {
+		req := CreateRequest{Endpoint: "/v1/chat/completions", Model: "openai/gpt-4o-mini", Requests: []Request{{CustomID: "a"}}}
+		plain, err := json.Marshal(newJob(batchInfo.ID, owner, req, time.Unix(f.clocks.clocks().Custody().Unix(), 0)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		putUnseen(f.store, name, plain)
+	}
+	sealedJob := func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+		m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
+		manifestBytes, h := sealManifestFor(t, f, m)
+		putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+		putUnseen(f.store, activeJobName(batchInfo.ID), sealedJobRecord(t, f, h, m, activeJobName(batchInfo.ID), nil))
+	}
+	// The instance that stores the job keeps its manifest open; one that
+	// did not reads it.
+	sealedJobNotKept := func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+		sealedJob(t, f, batchInfo)
+		p := f.service.storage.protector
+		p.mu.Lock()
+		p.manifests = nil
+		p.mu.Unlock()
+	}
+	nothing := func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {}
+	// reads is the lost marker's name and then the names given.
+	reads := func(names ...func(string) string) func(string) []string {
+		return func(id string) []string {
+			out := []string{lostMarkerName(id)}
+			for _, name := range names {
+				out = append(out, name(id))
+			}
+			return out
+		}
+	}
+	atActive := func(t *testing.T, f *sealedFixture, b sealedfmt.Batch) { brace(activeJobName(b.ID))(t, f, b) }
+	atFinished := func(t *testing.T, f *sealedFixture, b sealedfmt.Batch) { brace(terminalJobName(b.ID))(t, f, b) }
+	ordinaryActive := func(t *testing.T, f *sealedFixture, b sealedfmt.Batch) { ordinary(t, f, b, activeJobName(b.ID)) }
+	ordinaryFinished := func(t *testing.T, f *sealedFixture, b sealedfmt.Batch) { ordinary(t, f, b, terminalJobName(b.ID)) }
+	cases := []struct {
+		name  string
+		store func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch)
+		// during is the read in which the permission ends, and reads every
+		// read the create makes.
+		during        func(id string) string
+		reads         func(id string) []string
+		wantPermitted int
+	}{
+		{"one opening brace at the record's name", atActive, activeJobName, reads(activeJobName), http.StatusInternalServerError},
+		{"an ordinary record", ordinaryActive, activeJobName, reads(activeJobName), http.StatusConflict},
+		{"the create's sealed job", sealedJob, activeJobName, reads(activeJobName), http.StatusOK},
+		{"nothing", nothing, activeJobName, reads(activeJobName), http.StatusAccepted},
+		{"one opening brace at the finished record's name", atFinished, terminalJobName, reads(activeJobName, terminalJobName), http.StatusInternalServerError},
+		{"a finished ordinary record", ordinaryFinished, terminalJobName, reads(activeJobName, terminalJobName), http.StatusConflict},
+		{"nothing, the permission ending in the second read", nothing, terminalJobName, reads(activeJobName, terminalJobName), http.StatusAccepted},
+		{"the create's sealed job, the permission ending in the read of its manifest", sealedJobNotKept, manifestObjectName, reads(activeJobName, manifestObjectName), http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			permitted := newSealedFixture(t)
+			body, batchInfo, _ := makeDefaultSealedCreate(t, permitted.sealed, defaultSealedRequests())
+			tc.store(t, permitted, batchInfo)
+			status, _, apiErr := permitted.service.CreateSealed(t.Context(), "owner", body)
+			if apiErr != nil {
+				status = apiErr.Status
+			}
+			if status != tc.wantPermitted {
+				t.Fatalf("while the permission lasts: %d (%#v), want %d", status, apiErr, tc.wantPermitted)
+			}
+
+			f := newSealedFixture(t)
+			body, batchInfo, _ = makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+			tc.store(t, f, batchInfo)
+			before := nonHolderStoreNames(f.store)
+			clearStoreActivity(f.store)
+			f.clearLogs()
+			f.store.beforeGet = func(_ context.Context, name string) error {
+				if name == tc.during(batchInfo.ID) {
+					f.clocks.advanceRunning(heldPermissionFor)
+				}
+				return nil
+			}
+
+			status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+			if apiErr == nil || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != "sealing_key_unavailable" || apiErr.RetryAfter != 5 {
+				t.Fatalf("CreateSealed = (%d, %q, %#v), want 503 sealing_key_unavailable", status, answer, apiErr)
+			}
+			if want := tc.reads(batchInfo.ID); !slices.Equal(f.store.gets, want) {
+				t.Fatalf("reads = %v, want %v and nothing after", f.store.gets, want)
+			}
+			if len(f.store.puts) != 0 || len(f.store.deletes) != 0 {
+				t.Fatalf("wrote or deleted: puts=%v deletes=%v", f.store.puts, f.store.deletes)
+			}
+			if after := nonHolderStoreNames(f.store); !slices.Equal(after, before) {
+				t.Fatalf("store objects changed: before=%v after=%v", before, after)
+			}
+			if lines := f.logLines(); !slices.Equal(lines, []string{"batch.sealed_refused stage=key"}) {
+				t.Fatalf("logs = %v, want only the refusal at the key", lines)
+			}
+			if _, contexts, _, signatures := f.sealed.counts(); contexts != 0 || signatures != 0 {
+				t.Fatalf("contexts opened = %d, signatures = %d, want none", contexts, signatures)
+			}
+		})
+	}
+}
+
+// A record under the id that opens as a job of another kind is checked as a
+// read checks it, with its own decoder and against its manifest (check 4),
+// before it is called a conflict. One whose copy of the model is not its
+// manifest's is stored state that is not valid, with the check's line, and
+// nothing is written; the same record unchanged is the conflict.
+func TestSealedCreateChecksARecordOfAnotherKindBeforeItIsAConflict(t *testing.T) {
+	owner := trustedrouter.LookupHash("owner")
+	type storeJob func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, change func(*job))
+	schema1 := func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, change func(*job)) {
+		createdAt := f.clocks.clocks().Custody().Unix()
+		m := format3.Manifest{
+			BatchID:       batchInfo.ID,
+			Kind:          format3.KindManaged,
+			Owner:         owner,
+			Endpoint:      "/v1/chat/completions",
+			Model:         "openai/gpt-4o-mini",
+			Count:         2,
+			CreatedAt:     createdAt,
+			DeadlineBound: createdAt + sealedManagedDeadlineSeconds,
+			Epoch:         heldTestEpoch,
+		}
+		manifestBytes, h, err := f.service.storage.protector.sealManifest(m, manifestObjectName(batchInfo.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+		j := newJob(batchInfo.ID, owner, CreateRequest{Endpoint: m.Endpoint, Model: m.Model, Requests: []Request{{CustomID: "a"}, {CustomID: "b"}}}, time.Unix(createdAt, 0))
+		change(&j)
+		plain, err := json.Marshal(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := f.service.storage.protector.sealRecord(h, activeJobName(batchInfo.ID), plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		putUnseen(f.store, activeJobName(batchInfo.ID), record)
+	}
+	unsealedSchema2 := func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, change func(*job)) {
+		createdAt := f.clocks.clocks().Custody().Unix()
+		m := schema2ManagedManifest(batchInfo.ID, owner, heldTestEpoch, createdAt, false)
+		manifestBytes, h := sealSchema2Manifest(t, f.service.storage.protector, m, manifestObjectName(batchInfo.ID))
+		putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+		j := newJob(batchInfo.ID, owner, CreateRequest{Endpoint: m.Endpoint, Model: m.Model, Requests: []Request{{CustomID: "a"}, {CustomID: "b"}}}, time.Unix(createdAt, 0))
+		j.EndBound = endBound(m.EndBound)
+		change(&j)
+		plain, err := json.Marshal(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := f.service.storage.protector.sealRecord(h, activeJobName(batchInfo.ID), plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		putUnseen(f.store, activeJobName(batchInfo.ID), record)
+	}
+	for _, kind := range []struct {
+		name  string
+		store storeJob
+	}{
+		{"schema 1", schema1},
+		{"unsealed schema 2", unsealedSchema2},
+	} {
+		for _, changed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, model changed: %v", kind.name, changed), func(t *testing.T) {
+				f := newSealedFixture(t)
+				body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+				change := func(*job) {}
+				if changed {
+					change = func(j *job) { j.Model = "openai/gpt-4o" }
+				}
+				kind.store(t, f, batchInfo, change)
+				before := nonHolderStoreNames(f.store)
+				clearStoreActivity(f.store)
+				f.clearLogs()
+
+				status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+				wantStatus, wantCode := http.StatusConflict, "batch_id_conflict"
+				wantLines := []string{"batch.sealed_refused stage=stored"}
+				if changed {
+					wantStatus, wantCode = http.StatusInternalServerError, "batch_state_invalid"
+					wantLines = append([]string{fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=4", batchInfo.ID, heldTestEpoch)}, wantLines...)
+				}
+				if apiErr == nil || apiErr.Status != wantStatus || apiErr.Code != wantCode {
+					t.Fatalf("CreateSealed = (%d, %q, %#v), want %d %s", status, answer, apiErr, wantStatus, wantCode)
+				}
+				if lines := f.logLines(); !slices.Equal(lines, wantLines) {
+					t.Fatalf("logs = %q, want %q", lines, wantLines)
+				}
+				if len(f.store.puts) != 0 || len(f.store.deletes) != 0 {
+					t.Fatalf("wrote or deleted: puts=%v deletes=%v", f.store.puts, f.store.deletes)
+				}
+				if after := nonHolderStoreNames(f.store); !slices.Equal(after, before) {
+					t.Fatalf("store objects changed: before=%v after=%v", before, after)
+				}
+
+				// A read of the same record makes the same check.
+				stored, err := f.store.Get(t.Context(), activeJobName(batchInfo.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, readErr := f.service.loadJob(t.Context(), stored, "")
+				var failed *heldCheckError
+				if failedCheck := errors.As(readErr, &failed) && failed.check == 4; failedCheck != changed {
+					t.Fatalf("a read of the record = %v, want check 4 to fail: %v", readErr, changed)
+				}
+			})
+		}
+	}
+}
+
+// A manifest under the id that the create cannot adopt is step 2's failed
+// check: the create ends with 500 batch_state_invalid and the check's line,
+// with the job's id and the epoch. A storage error and a key that is not
+// usable are not failed checks and have no line.
+func TestSealedCreateManifestItCannotAdoptHasTheChecksLine(t *testing.T) {
+	cases := []struct {
+		name       string
+		prepare    func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch)
+		wantStatus int
+		wantCode   string
+		wantStage  string
+		wantCheck  bool
+	}{
+		{"a manifest with another header hash", func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+			m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
+			m.Seal.HeaderHash[0] ^= 0xff
+			manifestBytes, _ := sealManifestFor(t, f, m)
+			putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+		}, http.StatusInternalServerError, "batch_state_invalid", "stored", true},
+		{"one opening brace at the manifest's name", func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+			putUnseen(f.store, manifestObjectName(batchInfo.ID), []byte("{"))
+		}, http.StatusInternalServerError, "batch_state_invalid", "stored", true},
+		{"a manifest with the header's hash and another model", func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+			m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
+			m.Model = "openai/gpt-4o"
+			manifestBytes, _ := sealManifestFor(t, f, m)
+			putUnseen(f.store, manifestObjectName(batchInfo.ID), manifestBytes)
+		}, http.StatusInternalServerError, "batch_state_invalid", "stored", true},
+		{"a storage error at the manifest's read", func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+			f.store.beforeGet = func(_ context.Context, name string) error {
+				if name == manifestObjectName(batchInfo.ID) {
+					return errors.New("store unavailable")
+				}
+				return nil
+			}
+		}, http.StatusServiceUnavailable, "batch_unavailable", "storage", false},
+		{"the permission ending in the manifest's read", func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {
+			putUnseen(f.store, manifestObjectName(batchInfo.ID), []byte("{"))
+			f.store.beforeGet = func(_ context.Context, name string) error {
+				if name == manifestObjectName(batchInfo.ID) {
+					f.clocks.advanceRunning(heldPermissionFor)
+				}
+				return nil
+			}
+		}, http.StatusServiceUnavailable, "sealing_key_unavailable", "key", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedFixture(t)
+			body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+			tc.prepare(t, f, batchInfo)
+			clearStoreActivity(f.store)
+			f.clearLogs()
+
+			status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+			if apiErr == nil || apiErr.Status != tc.wantStatus || (tc.wantCode != "" && apiErr.Code != tc.wantCode) {
+				t.Fatalf("CreateSealed = (%d, %q, %#v), want %d %s", status, answer, apiErr, tc.wantStatus, tc.wantCode)
+			}
+			wantLines := []string{"batch.sealed_refused stage=" + tc.wantStage}
+			if tc.wantCheck {
+				wantLines = append([]string{fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=2", batchInfo.ID, heldTestEpoch)}, wantLines...)
+			}
+			if lines := f.logLines(); !slices.Equal(lines, wantLines) {
+				t.Fatalf("logs = %q, want %q", lines, wantLines)
+			}
+			if len(f.store.puts) != 0 || len(f.store.deletes) != 0 {
+				t.Fatalf("wrote or deleted: puts=%v deletes=%v", f.store.puts, f.store.deletes)
+			}
+		})
+	}
+}
+
+// The create's reader looks at the requests one by one, and refuses at the
+// first that is not a JSON string. A create whose requests are a long list
+// of numbers has the answer a body not in its form has, before the keyring
+// or the store is asked anything, and what the call allocates stays under
+// twice the body's size: reading every element before looking at any, the
+// call allocated more than a hundred times it.
+func TestSealedCreateRefusesALongListOfNumbersBeforeKeepingIt(t *testing.T) {
+	f := newSealedFixture(t)
+	body, _, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+	i := bytes.Index(body, []byte(`"requests":[`)) + len(`"requests":[`)
+	long := append(bytes.Clone(body[:i]), strings.TrimSuffix(strings.Repeat("0,", 1_000_000), ",")+"]}"...)
+	clearStoreActivity(f.store)
+	f.clearLogs()
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", long)
+	runtime.ReadMemStats(&after)
+
+	if want := sealedFormError(); apiErr == nil || *apiErr != *want {
+		t.Fatalf("CreateSealed = (%d, %q, %#v), want %#v", status, answer, apiErr, want)
+	}
+	if lines := f.logLines(); !slices.Equal(lines, []string{"batch.sealed_refused stage=form"}) {
+		t.Fatalf("logs = %q, want the form stage once", lines)
+	}
+	if lookups, contexts, requests, signatures := f.sealed.counts(); lookups != 0 || contexts != 0 || requests != 0 || signatures != 0 {
+		t.Fatalf("keyring asked: lookups=%d contexts=%d requests=%d signatures=%d", lookups, contexts, requests, signatures)
+	}
+	if len(f.store.gets) != 0 || len(f.store.puts) != 0 || len(f.store.deletes) != 0 {
+		t.Fatalf("store used: gets=%v puts=%v deletes=%v", f.store.gets, f.store.puts, f.store.deletes)
+	}
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("a body of %d bytes: %d bytes allocated", len(long), allocated)
+	if allocated > 2*uint64(len(long)) {
+		t.Fatalf("the call allocated %d bytes for a body of %d bytes, more than twice its size", allocated, len(long))
 	}
 }

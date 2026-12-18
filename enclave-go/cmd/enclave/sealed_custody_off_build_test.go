@@ -30,24 +30,34 @@ const (
 // path. Nothing in the tree is written.
 func sealedCustodyOffOverlay(t *testing.T) string {
 	t.Helper()
+	return switchOverlay(t, sealedCustodySwitchFile, sealedCustodySwitchDark, sealedCustodySwitchOff)
+}
+
+// switchOverlay prepares what makes the go command build this tree with one
+// switch changed: a copy of the switch's file, in cmd/enclave, in a temporary
+// directory, in which the declaration from is changed to to and nothing else,
+// and an overlay file that puts that copy in the place of the tree's own
+// file. It returns the overlay file's path. Nothing in the tree is written.
+func switchOverlay(t *testing.T, file, from, to string) string {
+	t.Helper()
 
 	moduleRoot := resolveEnclaveModuleRoot(t)
-	config := filepath.Join(moduleRoot, "cmd", "enclave", sealedCustodySwitchFile)
+	config := filepath.Join(moduleRoot, "cmd", "enclave", file)
 	source, err := os.ReadFile(config) // #nosec G304 -- a source file of this module
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Count(source, []byte(sealedCustodySwitchDark)) != 1 || bytes.Contains(source, []byte(sealedCustodySwitchOff)) {
-		t.Fatalf("%s does not hold %s exactly once", sealedCustodySwitchFile, sealedCustodySwitchDark)
+	if bytes.Count(source, []byte(from)) != 1 || bytes.Contains(source, []byte(to)) {
+		t.Fatalf("%s does not hold %s exactly once", file, from)
 	}
-	changed := bytes.Replace(source, []byte(sealedCustodySwitchDark), []byte(sealedCustodySwitchOff), 1)
+	changed := bytes.Replace(source, []byte(from), []byte(to), 1)
 
 	dir := t.TempDir()
-	offConfig := filepath.Join(dir, sealedCustodySwitchFile)
-	if err := os.WriteFile(offConfig, changed, 0o600); err != nil {
+	changedConfig := filepath.Join(dir, file)
+	if err := os.WriteFile(changedConfig, changed, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {config: offConfig}})
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {config: changedConfig}})
 	if err != nil {
 		t.Fatal(err)
 	}

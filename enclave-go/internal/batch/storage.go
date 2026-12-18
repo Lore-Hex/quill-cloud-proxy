@@ -416,8 +416,11 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 }
 
 // loadSealedJob opens the record a sealed create found under its id. It
-// makes the checks of a read (1 to 4) and never writes a marker. A record
-// that is a job, but not a sealed managed job of schema 2, is
+// makes the checks of a read (1 to 4) and never writes a marker. Every
+// record is checked as a read of its name checks it, with the decoder of
+// the kind of job its name holds and, for an envelope, the comparison with
+// its manifest (check 4), before what it is decides anything. A record that
+// passes, but is not a sealed managed job of schema 2, is
 // errSealedConflict: a job of today's format, or a record of schema 1 or 2
 // that opens as another kind of job. A record that is not an envelope and
 // does not decode as a job of today's format is not a job at all: that is
@@ -430,19 +433,24 @@ func (s *Service) loadSealedJob(ctx context.Context, stored StoredObject) (job, 
 	if err != nil {
 		return job{}, err
 	}
+	check := 4
 	if op == nil {
-		if _, err := decodeJob(data); err != nil {
-			return job{}, s.invalidRecord(stored.Name, nil, 1)
+		check = 1
+	}
+	if id, ok := recordBatchID(stored.Name); ok && validAuctionBatchID(id) {
+		pool, err := decodeAuctionJob(data)
+		if err != nil || (op != nil && !matchesPoolJob(pool, data, op.job)) {
+			return job{}, s.invalidRecord(stored.Name, op, check)
 		}
 		return job{}, errSealedConflict
 	}
-	// A context is sealed only under schema 2, and a sealed one has its seal.
-	if !op.job.sealed || op.job.manifest.Kind != format3.KindManaged {
-		return job{}, errSealedConflict
-	}
 	j, err := decodeJob(data)
-	if err != nil || !matchesManagedJob(j, data, op.job) {
-		return job{}, s.invalidRecord(stored.Name, op, 4)
+	if err != nil || (op != nil && !matchesManagedJob(j, data, op.job)) {
+		return job{}, s.invalidRecord(stored.Name, op, check)
+	}
+	// A context is sealed only under schema 2, and a sealed one has its seal.
+	if op == nil || !op.job.sealed || op.job.manifest.Kind != format3.KindManaged {
+		return job{}, errSealedConflict
 	}
 	j.storage = op
 	return j, nil

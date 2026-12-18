@@ -6,6 +6,7 @@ import (
 	"crypto/hpke"
 	"encoding/hex"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -440,6 +441,48 @@ func TestNoErrorHoldsAnythingOfTheCreate(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), hex.EncodeToString([]byte(marker))) {
 			t.Errorf("the error %q holds the marker", err)
+		}
+	}
+}
+
+// A create whose requests are a long list of numbers is refused at the first
+// of them, with the answer it had, and what reading it allocates stays
+// under twice the body's size: the decoder's reading kept every element
+// before it looked at any, and allocated more than a hundred times it. The
+// first request that is not a JSON string refuses the create, before room
+// is made for the requests, as the first past the limit does. A body with an
+// object that repeats a name after its first sixteen stays under it too: the
+// repeat is found where it stands, as the decoder's reading found it, not
+// after every name of the object is kept.
+func TestParseCreateRefusesALongListOfNumbersWithoutKeepingIt(t *testing.T) {
+	h, sealingKey, _ := testHeader(t, SuiteX25519, SuiteX25519, 2)
+	body := string(sealedBody(t, h, sealingKey, nil, [][]byte{[]byte("request zero"), []byte("request one")}))
+	i := strings.Index(body, `"requests":[`) + len(`"requests":[`)
+	var sixteen strings.Builder
+	for k := range 16 {
+		sixteen.WriteString(`"n` + strconv.Itoa(k) + `":0,`)
+	}
+	for _, c := range []struct {
+		name string
+		body []byte
+		want error
+	}{
+		{"a million numbers", []byte(body[:i] + strings.TrimSuffix(strings.Repeat("0,", 1_000_000), ",") + "]}"), ErrRequest},
+		{"as many numbers as requests may be", []byte(body[:i] + strings.TrimSuffix(strings.Repeat("0,", MaxRequests), ",") + "]}"), ErrRequest},
+		{"a name repeated after sixteen", []byte(`{"a":{` + sixteen.String() + strings.TrimSuffix(strings.Repeat(`"":0,`, 1_000_000), ",") + "}}"), ErrDuplicate},
+	} {
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := ParseCreate(c.body)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, c.want) {
+			t.Fatalf("%s: ParseCreate: %v, want %v", c.name, err, c.want)
+		}
+		allocated := after.TotalAlloc - before.TotalAlloc
+		t.Logf("%s, a body of %d bytes: %d bytes allocated", c.name, len(c.body), allocated)
+		if allocated > 2*uint64(len(c.body)) {
+			t.Errorf("%s: reading a body of %d bytes allocated %d bytes, more than twice its size", c.name, len(c.body), allocated)
 		}
 	}
 }
