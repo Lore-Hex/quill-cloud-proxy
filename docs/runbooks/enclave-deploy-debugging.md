@@ -263,11 +263,9 @@ Symptom: `publish-trust-page` job fails after `rollout` succeeded.
 
 ### 10. Rollout: the check before the last wave did not pass
 
-Symptom: the `Roll Europe and US East GCP MIGs in parallel` step carries
-the warning
-`The check before the last wave did not pass. It does not block yet.`
-The lines above it in the step's log say why:
-`release continuity refused (<reason>)`, or a line that starts with
+In the blocking stage, the `Roll Europe and US East GCP MIGs in parallel`
+step stops if it cannot record its start time or prove continuity. Look
+for `release continuity refused (<reason>)` or a line that starts with
 `last-wave check:`.
 
 The step ends with a read-only check
@@ -276,10 +274,11 @@ The step ends with a read-only check
 nothing in US West is replaced yet. Every epoch that was live at the
 release's entry and has not expired, and every epoch a US West instance
 holds, has to be proven by two instances outside US West that nothing is
-replacing. For now the check reports: the release went on, and its exit
-check (`continuity-after`) still judges what the fleet holds at the end.
-A later change makes a refusal end the step, so that US West is not
-rolled.
+replacing. A failed start mark stops the step before either region
+rolls. A failed check leaves the promoted regions in place. Both stop
+the rollout before US West. The shared reservation stays held pending
+verified recovery, and trust stays transitional. Recovery within a wave
+continues to use its own procedure.
 
 - **`insufficient_outside_holders`**: fewer than two settled instances
   outside US West prove some epoch. That can be an epoch of the release's
@@ -363,24 +362,15 @@ while an epoch is live. Any other reason (`invalid_arguments`,
 `clock_error`, `nonce_reused`, `envelope_too_large`, `internal_error`)
 is a fault of the job or its runner, not of the fleet.
 
-**The report about a machine outside the inventory.** Entry's rule about
-a machine outside the inventory does not block yet, and while it does
-not, entry does not judge it: entry's step is the one it was without the
-rule. The step right after entry, `Report machines outside the
-inventory`, judges it. It runs once entry has passed, reads the inventory
-and the list on both trust hosts as entry's round does, judges the rule
-once, and prints one line in its own log. It has its own two minutes and
-is allowed to fail, and nothing reads what it prints: it can change
-neither entry's result nor entry's time. The change that makes the rule
-refuse moves the judgement into entry and takes this step away.
+**Machines outside the inventory.** In the blocking stage, entry checks
+the project's machines once both inventories agree and the round's
+other checks have passed. The signed list must still be fresh after
+those reads. An incomplete listing or a listed machine outside the
+inventory fails the round, even when no epoch is live. If no round
+passes, entry issues no baseline and the reservation stays held.
 
-The step prints
-`release continuity: a rule that does not block yet would have refused nothing`
-when it finds nothing, and otherwise a warning:
-`release continuity: a rule that does not block yet would have refused (<reason>)`.
-With `(outside_inventory)`, a machine of the project is told a workload
-image and is in none of the inventoried groups, and one of these holds.
-Find out which:
+For `outside_inventory`, a machine outside the inventoried groups has
+a workload image reference. Check which of these conditions holds.
 
 - its image is one the list names: by its digest, or by a release's
   own tag that the registry resolves to a listed image;
@@ -405,11 +395,10 @@ forms of reference that the release's own templates have:
 A reference of any other form cannot be told, even one that a registry
 would take, such as a registry written as a bracketed address with a
 port, or a longer name before the digest: it counts as listed, so the
-rule refuses it once it blocks. That is the careful side. List the
-machines that are told a workload image as the check does, with the
-check's three settings for this one command (a listing that cannot
-reach a zone fails instead of leaving the zone out, gcloud keeps no log
-file of what it read, and it sends no usage report):
+rule refuses it. List machines with a workload image using the same
+settings as entry. If a zone cannot be reached, the listing fails.
+For this command, gcloud keeps no log file of what it read and sends
+no usage report.
 
 ```
 CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true \
@@ -424,8 +413,8 @@ It prints each machine's zone, number and image reference, and nothing
 else of it. A listing that failed, or ended with an error such as
 `Some requests did not succeed`, concludes nothing, even when it
 printed rows first: they are a part of the project only. Read again.
-The check reads the same listing with two checks more, and its report
-says `(invalid_fleet)` for a listing that fails either. It takes at
+The check reads the same listing with two checks more, and entry
+reports `(invalid_fleet)` for a listing that fails either. It takes at
 most 257 rows (`--limit=257`): more than 256 means that more pages
 follow than it reads, so a listing by hand of more than 256 rows is one
 the check could not have read whole. And it reads the rows as
@@ -452,35 +441,16 @@ that has to stay cannot simply be written into the inventory either:
 the inventory takes one group for a region and only names of the
 gateway's form (`tools/gcp_enclave_inventory.py`), so taking a second
 group in is a planned change of the inventory and of everything that
-reads it. One of the two is done before the change that makes this rule
-refuse.
+reads it.
 
-The other reasons the report can give say nothing about the machines
-either way; make the listing by hand, as above, before concluding
-anything.
+An `invalid_fleet` refusal can also mean that a zone was not reached,
+the listing failed or ran out of time, it did not show every machine of
+the inventory, or a row of another key came through its filter. A
+`deadline_exceeded` result alone gives no evidence that the listing
+finished.
 
-- `(invalid_fleet)`: the inventory or the listing could not be trusted.
-  A group was not settled or the inventory could not be read whole, or a
-  zone was not reached, the listing failed or ran out of time, it did not
-  show every machine of the inventory, or a row of another key came
-  through its filter.
-- `(list_unavailable)`, `(list_mismatch)`: the report could not read one
-  list that both trust hosts serve alike and that names the release's
-  image. Entry had passed with lists of its own reading.
-- `(deadline_exceeded)`: the report's own time was over before the rule
-  could be judged; it may not have listed anything at all.
-- `(internal_error)`: the rule's own code failed. That is a fault to fix
-  before the rule is made to refuse.
-
-When the step itself did not complete, because it was ended at its time
-limit or its check could not start, it prints the warning
-`release continuity: the report of a rule that does not block yet did not complete`,
-and nothing was judged.
-
-The report runs its inventory and its signed list reads in separate
-process groups, each including the parallel workers and their commands.
-The judgement then gives each gcloud command a group of its own. Each
-of these commands has at most twenty seconds, including startup and
+Each machine listing or digest read gives gcloud a process group of
+its own. Each command has at most twenty seconds, including startup and
 validation. The judgement ends thirty seconds after it starts or when
 the caller's time ends, whichever comes first. Late answers are refused.
 

@@ -41,9 +41,8 @@ SYNTHETIC_RUN_NUMBER = "42"
 STEP_BASELINE_CHARS = 65536
 ENTRY_STEP = "Verify release continuity before rollout"
 REPORT_STEP = "Report machines outside the inventory"
-# The entry step as it is without the rule about a machine outside the
-# inventory. While that rule only reports, nothing of it is in this step.
-ENTRY_STEP_WITHOUT_THE_RULE = {
+# Both stages use exactly the same CLI, outputs and time for entry.
+ENTRY_STEP_CONTRACT = {
     "name": ENTRY_STEP,
     "id": "continuity-before",
     "timeout-minutes": 26,
@@ -76,6 +75,27 @@ ENTRY_STEP_WITHOUT_THE_RULE = {
 REPORT_WARNING = (
     "::warning::release continuity: the report of a rule that does not block yet did not complete"
 )
+
+
+def _reporting_stage(jobs: dict) -> dict:
+    """Reconstruct the earlier, isolated report for its shell and mutation tests."""
+    fixture = copy.deepcopy(jobs)
+    job = fixture["continuity-before"]
+    at = job["steps"].index(_step_by_name(job, ENTRY_STEP))
+    job["steps"].insert(at + 1, {
+        "name": REPORT_STEP,
+        "continue-on-error": True,
+        "timeout-minutes": 2,
+        "env": {"INCOMING_DIGEST": "${{ needs.build-and-release.outputs.image_digest }}"},
+        "run": (
+            "set -euo pipefail\n"
+            'if ! timeout -s 9 110s "${RUNNER_TEMP}/proof-verifier/bin/python" -B -m tools.release_continuity outside '
+            '--run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"; then\n'
+            f"  echo '{REPORT_WARNING}'\n"
+            "fi\n"
+        ),
+    })
+    return fixture
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -485,6 +505,26 @@ class ContinuityWorkflowTests(unittest.TestCase):
                     timeout=5,
                 )
                 self.assertEqual(proc.returncode == 0, expected == "success")
+                # Exercise the release step with only jq and a stand-in for
+                # the reservation command, including the failure exit.
+                with tempfile.TemporaryDirectory() as root:
+                    (Path(root) / "jq").symlink_to(shutil.which("jq"))
+                    standin = (
+                        'python3() {\n'
+                        '  [[ "$*" = "tools/cloud-rollout.py release --cloud gcp" ]] || return 98\n'
+                        '  echo "$TR_DEPLOY_OUTCOME"\n'
+                        '}\n'
+                    )
+                    proc = subprocess.run(
+                        ["/bin/bash", "-c", standin + release_script],
+                        cwd=root,
+                        env={"PATH": root, "RESULTS": json.dumps(payload)},
+                        text=True,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(proc.returncode, 0 if expected == "success" else 1)
+                    self.assertEqual(proc.stdout.splitlines()[0], expected)
             return expected
 
         # Positive control: all mandatory jobs succeed.
@@ -728,13 +768,36 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
                 self.assertNotIn("ef01", proc.stdout + proc.stderr)
 
-    def test_the_rule_that_does_not_block_yet_is_judged_in_a_step_of_its_own(self) -> None:
+    def test_entry_checks_outside_inventory_between_reservation_checks(self) -> None:
+        self.assertIs(continuity.OUTSIDE_INVENTORY_BLOCKS, True)
         job = self.jobs["continuity-before"]
+        steps = job["steps"]
+        entry = _step_by_name(job, ENTRY_STEP)
+        self.assertEqual(entry, ENTRY_STEP_CONTRACT)
+        at = steps.index(entry)
+        self.assertEqual(
+            [s.get("name") for s in steps[at - 1:]],
+            ["Verify shared cloud reservation before pre-rollout continuity check",
+             ENTRY_STEP, "Verify shared cloud reservation after pre-rollout continuity check"],
+        )
+        self.assertNotIn(REPORT_STEP, json.dumps(self.jobs))
+        self.assertNotIn("release_continuity outside", json.dumps(self.jobs))
+        self.assertEqual(job["outputs"], {"baseline": "${{ steps.continuity-before.outputs.baseline }}"})
+        self.assertEqual(
+            set(re.findall(r"\bsteps\.([A-Za-z0-9_-]+)", json.dumps(job))),
+            {"cosign-install", "continuity-before"},
+        )
+
+    def test_reporting_stage_judges_the_rule_in_a_step_of_its_own(self) -> None:
+        self._assert_report_isolated(_reporting_stage(self.jobs))
+
+    def _assert_report_isolated(self, jobs: dict) -> None:
+        job = jobs["continuity-before"]
         steps = job["steps"]
         names = [s.get("name") for s in steps]
         entry_idx = names.index(ENTRY_STEP)
         # Entry is the step it is without the rule: nothing of the rule is in it.
-        self.assertEqual(steps[entry_idx], ENTRY_STEP_WITHOUT_THE_RULE)
+        self.assertEqual(steps[entry_idx], ENTRY_STEP_CONTRACT)
         # The report comes right after it, and only once it has passed (no
         # condition of its own). It fails alone and has a time of its own.
         self.assertEqual(names.count(REPORT_STEP), 1)
@@ -772,7 +835,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             ["Verify shared cloud reservation after pre-rollout continuity check"],
         )
         self.assertNotIn("outside", json.dumps(steps[entry_idx + 2:]))
-        for other_name, other in self.jobs.items():
+        for other_name, other in jobs.items():
             if other_name != "continuity-before":
                 self.assertNotIn("release_continuity outside", json.dumps(other), other_name)
 
@@ -784,7 +847,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         process, the time limit it gave the check, what the stand-in
         recorded, what is in each file that the runner hands a step for its
         outputs, and every file under ``$RUNNER_TEMP`` that the step made."""
-        step = _step_by_name(self.jobs["continuity-before"], REPORT_STEP)
+        step = _step_by_name(_reporting_stage(self.jobs)["continuity-before"], REPORT_STEP)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bin_dir, timeout_record, captured = self._make_runtime_stub(
@@ -1162,7 +1225,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         mode: tuple[str, ...] = ("check",),
         mark: str | None = "1000",
         forward: str | None = "3300",
-        now: int = 3700,
+        now: int | str = 3700,
+        date_status: int = 0,
         costs: dict[str, int] | None = None,
         held: dict[str, str] | None = None,
         budget: str | None = None,
@@ -1226,7 +1290,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 'printf \'{"name": "sleep", "argv": ["%s"]}\\n\' "$1" >> "$CALLS"\n'
                 'echo "$(( $(cat "$CLOCK") + $1 ))" > "$CLOCK"\n'
             ),
-            "date": '[ "$*" = "+%s" ] || exit 96\ncat "$CLOCK"\n',
+            "date": '[ "$*" = "+%s" ] || exit 96\ncat "$CLOCK"\nexit "$DATE_STATUS"\n',
             "timeout": (
                 '[ "$1" = "-s" ] && [ "$2" = "9" ] || exit 99\n'
                 'printf \'{"name": "timeout", "argv": ["%s"]}\\n\' "$3" >> "$CALLS"\n'
@@ -1273,6 +1337,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 "CAPTURED": str(captured),
                 "CHECKER": str(root / "checker"),
                 "CLOCK": str(clock),
+                "DATE_STATUS": str(date_status),
                 "COSTS": json.dumps(costs or {}),
                 "TR_CP_HOLD_STATE_DIR": str(hold_state),
             }
@@ -1743,14 +1808,95 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                     "deadbeef", mark=expected[:-1], now=int(expected[:-1]) + 60
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-        # A clock that cannot be read gives a mark the check does not take.
-        proc, log, info = self._run_last_wave(mode=("mark",), **{**nothing_else, "now": "soon"})
-        self.assertEqual((proc.returncode, proc.stdout, log), (0, "soon\n", []))
-        proc, log, info = self._run_last_wave("deadbeef", mark=proc.stdout[:-1])
+        # Even a plausible timestamp from a failed clock read is unusable.
+        for now, status in (("soon", 0), ("", 0), ("1" * 13, 0), (12345, 1)):
+            with self.subTest(now=now, status=status):
+                proc, log, info = self._run_last_wave(
+                    mode=("mark",), **nothing_else, now=now, date_status=status
+                )
+                self.assertEqual((proc.returncode, proc.stdout, log, info), (1, "", [], {}))
+                self.assertEqual(proc.stderr, "last-wave check: the start of its step is not known\n")
+        proc, log, info = self._run_last_wave("deadbeef", mark="soon")
         self.assertEqual((proc.returncode, proc.stderr), (1, "last-wave check: the start of its step is not known\n"))
         self.assertEqual((log, info), ([], {}))
         proc, log, info = self._run_last_wave(mode=("mark", "again"), **nothing_else)
         self.assertEqual((proc.returncode, proc.stdout, log), (2, "", []))
+
+    def test_wave_failure_stops_before_the_last_region(self) -> None:
+        """Run both step bodies with only shell functions for their commands."""
+        rollout = self.jobs["rollout"]
+        _, wave_name, last = release.ROLLOUT_STEPS
+        wave = _step_by_name(rollout, wave_name)
+        west = _step_by_name(rollout, last)
+        for step in (wave, west):
+            self.assertNotIn("continue-on-error", step)
+            self.assertNotIn("if", step)
+        stubs = r"""
+date() { echo 1100; }
+bash() {
+  case "$1 $2" in
+    "tools/last-wave-continuity.sh mark")
+      echo mark >&2
+      echo 1000
+      return "$MARK_STATUS" ;;
+    "tools/roll-secondary-wave.sh --")
+      [[ -z "${BASELINE+x}" && -z "${LAST_WAVE_MARK+x}" ]] || return 96
+      echo wave >&2
+      return "$WAVE_STATUS" ;;
+    "tools/last-wave-continuity.sh check")
+      [[ "$BASELINE" == deadbeef && "$LAST_WAVE_MARK" == 1000 ]] || return 97
+      echo check >&2
+      return "$CHECK_STATUS" ;;
+    "tools/roll-secondary-region.sh us-west1")
+      echo west >&2 ;;
+    *) return 98 ;;
+  esac
+}
+"""
+        for mark, prior, check, status, trace in (
+            (1, 0, 0, 1, ["mark"]),
+            (0, 7, 0, 7, ["mark", "wave"]),
+            (0, 0, 1, 1, ["mark", "wave", "check"]),
+            (0, 0, 124, 124, ["mark", "wave", "check"]),
+            (0, 0, 137, 137, ["mark", "wave", "check"]),
+            (0, 0, 0, 0, ["mark", "wave", "check", "west"]),
+        ):
+            with self.subTest(mark=mark, wave=prior, check=check), tempfile.TemporaryDirectory() as root:
+                # The following step requires success. Run the bodies in
+                # order with the runner's default errexit and no executables.
+                proc = subprocess.run(
+                    ["/bin/bash", "-e", "-c", stubs + wave["run"] + "\n" + west["run"]],
+                    cwd=root, text=True, capture_output=True, timeout=5,
+                    env={"PATH": root, "BASELINE": "deadbeef", "MARK_STATUS": str(mark),
+                         "WAVE_STATUS": str(prior), "CHECK_STATUS": str(check),
+                         "TR_US_WEST_FORWARD_SECONDS": west["env"]["TR_US_WEST_FORWARD_SECONDS"]},
+                )
+                self.assertEqual((proc.returncode, proc.stderr.splitlines()), (status, trace))
+                self.assertEqual(proc.stdout, "")
+
+    def test_primary_recovery_precedes_the_mark_and_preserves_failure(self) -> None:
+        rollout = self.jobs["rollout"]
+        recovery = _step_by_name(rollout, "Recover us-central1 after any failed rollout step")
+        wave = _step_by_name(rollout, release.ROLLOUT_STEPS[1])
+        self.assertLess(rollout["steps"].index(recovery), rollout["steps"].index(wave))
+        self.assertEqual(recovery["if"], "${{ always() && (failure() || steps.canary_us.outcome == 'failure') }}")
+        self.assertNotIn("continue-on-error", recovery)
+        # Neither a successful recovery nor a failed one permits a new wave.
+        standin = r"""
+bash() {
+  [[ "$1 $2" == "tools/recover-gcp-region.sh us-central1" ]] || return 98
+  echo recovery
+  return "$RECOVERY_STATUS"
+}
+"""
+        for status in (0, 1, 65):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as root:
+                proc = subprocess.run(
+                    ["/bin/bash", "-e", "-c", standin + recovery["run"]],
+                    cwd=root, text=True, capture_output=True, timeout=5,
+                    env={"PATH": root, "RECOVERY_STATUS": str(status)},
+                )
+                self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (status or 1, "recovery\n", ""))
 
     def test_last_wave_check_runs_after_the_wave_before_it_and_before_the_last_regions_step(self) -> None:
         rollout = self.jobs["rollout"]
@@ -1776,7 +1922,7 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             [
                 'baseline="${BASELINE}"',
                 "unset BASELINE",
-                'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""',
+                'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || exit 1',
                 "bash tools/roll-secondary-wave.sh \\",
             ],
         )
@@ -1786,13 +1932,11 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             commands[at + 1].removesuffix(" \\") for at, line in enumerate(commands) if line == "-- \\"
         )
         self.assertEqual(rolled, gate.ACTIONS[wave_name])
-        # In its first release the check reports: a refusal is a warning and
-        # the release goes on. The change after that one ends the step instead.
+        # The check's exit status is the step's exit status.
         self.assertEqual(
             commands[-1],
             'BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" '
-            "bash tools/last-wave-continuity.sh check || echo "
-            '"::warning::The check before the last wave did not pass. It does not block yet."',
+            "bash tools/last-wave-continuity.sh check",
         )
         # Between the mark and the check is one command, the wave: every line
         # of it continues but its last, and it is the only thing that rolls.
@@ -1833,6 +1977,10 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         # The last region's step holds no baseline and starts no check. Its
         # forward deadline runs from its own start.
         west = _step_by_name(rollout, last)
+        for step in (renewal, west):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("continue-on-error", rollout)
         self.assertNotIn("BASELINE", west["env"])
         self.assertNotIn("last-wave", west["run"])
         self.assertEqual(
@@ -2055,9 +2203,13 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             ("entry_given_more_time", lambda j: _step_by_name(j["continuity-before"], ENTRY_STEP).__setitem__("timeout-minutes", 27)),
         )
         for label, mutator in report_mutations:
-            with self.subTest(mutation=label), patch.object(self, "jobs", mutate_jobs(mutator)):
+            with self.subTest(mutation=label):
+                reporting = _reporting_stage(self.jobs)
+                mutator(reporting)
                 with self.assertRaises(AssertionError):
-                    self.test_the_rule_that_does_not_block_yet_is_judged_in_a_step_of_its_own()
+                    self._assert_report_isolated(reporting)
+        with self.assertRaises(AssertionError), patch.object(self, "jobs", _reporting_stage(self.jobs)):
+            self.test_entry_checks_outside_inventory_between_reservation_checks()
 
 
 if __name__ == "__main__":
