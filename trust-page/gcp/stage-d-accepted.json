@@ -1,11 +1,10 @@
 {
   "schema": "tr.stage-d-accepted/1",
   "plane": "gcp",
-  "sequence": 1866,
-  "kind": "transitional",
-  "issued_at": "2026-12-18T17:31:18Z",
+  "sequence": 1867,
+  "kind": "final",
+  "issued_at": "2026-12-18T19:36:07Z",
   "image_digests": [
-    "sha256:1c2eb661e1e7838ca3091567b0eef16ad2ecbb6e305a45d6d3ac036d7a9683c3",
     "sha256:346de3079ee219778f54ff6c62d0a09647eb3492bf112c40dbfdb52c89eebeee"
   ]
 }
