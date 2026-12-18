@@ -599,7 +599,7 @@ func TestSealedCreateResumeIncomplete(t *testing.T) {
 					t.Fatal("manifest missing")
 				}
 				p := f.service.storage.protector
-				h, err := p.openSealedManifest(batchInfo.ID, manifestName, heldTestEpoch, manifestObj.data)
+				h, err := p.openSealedManifest(context.Background(), batchInfo.ID, manifestName, heldTestEpoch, manifestObj.data)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -638,7 +638,7 @@ func TestSealedCreateResumeIncomplete(t *testing.T) {
 					t.Fatalf("the input of %s was taken as the create's: puts=%v", tc.name, f.store.puts)
 				}
 				final, _ := f.store.object(inputName)
-				opened, err := p.open(h, inputName, final.data)
+				opened, err := p.open(context.Background(), h, inputName, final.data)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2515,7 +2515,7 @@ func storedSealedInput(t *testing.T, f *sealedFixture, id string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := f.service.storage.protector.open(loaded.storage.job, inputObjectName(id), input.Data)
+	plain, err := f.service.storage.protector.open(context.Background(), loaded.storage.job, inputObjectName(id), input.Data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2597,7 +2597,7 @@ func TestSealedCreateStoredInputDecodesAtEveryDepth(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stands, err := sealedInputStands(f.service.storage.protector, loaded.storage.job, inputObjectName(batchInfo.ID), input.Data, trustedrouter.LookupHash("owner"), 2)
+			stands, err := sealedInputStands(context.Background(), f.service.storage.protector, loaded.storage.job, inputObjectName(batchInfo.ID), input.Data, trustedrouter.LookupHash("owner"), 2)
 			if err != nil || !stands {
 				t.Fatalf("depth %d: the stored input of an accepted create does not decode (%v)", depth, err)
 			}
@@ -2851,7 +2851,7 @@ func TestSealedCreateWriterRefusesARecordThatIsNotTheHeaders(t *testing.T) {
 	}
 	manifest, _ := f.store.object(manifestObjectName(batchInfo.ID))
 	p := f.service.storage.protector
-	h, err := p.openSealedManifest(batchInfo.ID, manifestObjectName(batchInfo.ID), heldTestEpoch, manifest.data)
+	h, err := p.openSealedManifest(context.Background(), batchInfo.ID, manifestObjectName(batchInfo.ID), heldTestEpoch, manifest.data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2859,7 +2859,7 @@ func TestSealedCreateWriterRefusesARecordThatIsNotTheHeaders(t *testing.T) {
 	if !ok {
 		t.Fatal("no input after the body was sent again")
 	}
-	opened, err := p.open(h, inputName, input.data)
+	opened, err := p.open(context.Background(), h, inputName, input.data)
 	if err != nil {
 		t.Fatal(err)
 	}

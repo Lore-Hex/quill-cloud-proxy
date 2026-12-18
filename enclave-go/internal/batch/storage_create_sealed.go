@@ -139,10 +139,19 @@ func (s *Service) CreateSealed(ctx context.Context, bearer string, raw []byte) (
 	}
 	defer s.work.leave()
 	status, body, apiErr, stage := s.createSealed(ctx, bearer, raw)
+	// A stage before the epoch's permission has its line here. The part
+	// under the permission wrote its own line before its way out, and
+	// returns no stage.
+	s.sealedRefusedLine(stage)
+	return status, body, apiErr
+}
+
+// sealedRefusedLine writes the create's line for an answer found at stage, at
+// most once a second for each stage. An empty stage has no line.
+func (s *Service) sealedRefusedLine(stage string) {
 	if stage != "" && s.sealedLines.allow(stage, s.now()) {
 		s.logf("batch.sealed_refused stage=%s", stage)
 	}
-	return status, body, apiErr
 }
 
 func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (int, []byte, *APIError, string) {
@@ -245,21 +254,23 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	p := s.storage.protector
 	permitted := sendcheck.With(ctx, func() error { return p.usable(epoch.ID) })
 	status, answer, apiErr, stage := s.createSealedPermitted(permitted, create, header, headerBytes, sealedBatch, epoch, owner)
-	// The one way out of the part that runs under the permission. An
-	// instance whose permission for the epoch has ended by the time it
-	// answers says nothing of the job, whatever it found on the way: a
-	// storage error, a conflict, a damaged record, a write it could not
-	// confirm. Its answer is the key that is unavailable (S step 4), and
-	// its stage the key's, unless the answer found was that already, as
-	// for a receipt that could not be signed. An answer that is signed was
-	// signed while the permission lasted, and stands.
+	// The line of the part under the permission is written before the way
+	// out asks for the permission: whatever the logger waits for comes
+	// before that question, never between it and the answer. The line
+	// keeps the stage at which the answer was found; when the way out then
+	// answers with the key, no second line is written.
+	s.sealedRefusedLine(stage)
+	// The one way out of the part that runs under the permission, and the
+	// last thing before its answer is returned. An instance whose
+	// permission for the epoch has ended by the time it answers says
+	// nothing of the job, whatever it found on the way: a storage error, a
+	// conflict, a damaged record, a write it could not confirm. Its answer
+	// is the key that is unavailable (S step 4). An answer that is signed
+	// was signed while the permission lasted, and stands.
 	if apiErr != nil && !s.storage.sealed.mayUse(epoch.ID) {
-		if apiErr.Code != "sealing_key_unavailable" {
-			stage = "key"
-		}
-		return 0, nil, sealedKeyUnavailableError(), stage
+		return 0, nil, sealedKeyUnavailableError(), ""
 	}
-	return status, answer, apiErr, stage
+	return status, answer, apiErr, ""
 }
 
 // createSealedPermitted is the part of the sealed create that runs once the
@@ -707,7 +718,7 @@ func (s *Service) writeSealedCreate(
 		// failed checks, and have no line. logInvalid takes the job's id
 		// from its record's name.
 		var openErr error
-		h, openErr = p.openSealedManifest(id, manifestName, epoch, storedManifest.Data)
+		h, openErr = p.openSealedManifest(ctx, id, manifestName, epoch, storedManifest.Data)
 		if openErr != nil {
 			var failed *heldCheckError
 			if errors.As(openErr, &failed) {
@@ -757,7 +768,7 @@ func (s *Service) writeSealedCreate(
 	needInputWrite := true
 	inputCond := PutCondition{Generation: 0}
 	if err == nil {
-		stands, openErr := sealedInputStands(p, h, inputName, storedInput.Data, header.Owner, header.Count)
+		stands, openErr := sealedInputStands(writeCtx, p, h, inputName, storedInput.Data, header.Owner, header.Count)
 		if openErr != nil {
 			return job{}, false, sealedKeyUnavailableError(), "key"
 		}
@@ -787,7 +798,7 @@ func (s *Service) writeSealedCreate(
 					}
 					return job{}, false, internalAPIError(unavailable), "storage"
 				}
-				stands, openErr := sealedInputStands(p, h, inputName, again.Data, header.Owner, header.Count)
+				stands, openErr := sealedInputStands(writeCtx, p, h, inputName, again.Data, header.Owner, header.Count)
 				if openErr != nil {
 					return job{}, false, sealedKeyUnavailableError(), "key"
 				}
@@ -829,8 +840,8 @@ func (s *Service) writeSealedCreate(
 	return job{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
 }
 
-func sealedInputStands(p *heldProtector, h *heldJob, inputName string, stored []byte, owner string, count int64) (bool, error) {
-	plain, err := p.open(h, inputName, stored)
+func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputName string, stored []byte, owner string, count int64) (bool, error) {
+	plain, err := p.open(ctx, h, inputName, stored)
 	if err != nil {
 		if errors.Is(err, errHeldKeyUnavailable) {
 			return false, err

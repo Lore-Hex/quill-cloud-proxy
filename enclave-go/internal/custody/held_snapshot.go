@@ -1,5 +1,7 @@
 package custody
 
+import "slices"
+
 // EpochHeld is a held epoch's record and the advertisement decision already
 // made by custody. It contains no key material.
 type EpochHeld struct {
@@ -17,17 +19,30 @@ type EpochHeld struct {
 // HeldSnapshot returns unexpired held metadata sorted by created_at and id.
 // It reads the custody clock once, copies no keys, and neither evaluates nor
 // changes advertisement. Open expiry is the same as Has, even before Sweep.
+// As in Has, the records and latches are copied under the lock and the clock
+// is read after the lock is let go: a call that waited for the keyring is
+// answered by the time it has had it, and the clock is not read with the
+// keyring locked.
 func (k *Keyring) HeldSnapshot() []EpochHeld {
-	now := k.now().Unix()
 	k.mu.RLock()
-	defer k.mu.RUnlock()
-	live := k.liveSortedLocked(now)
-	out := make([]EpochHeld, len(live))
+	held := make([]EpochHeld, 0, len(k.epochs))
+	for _, epoch := range k.epochs {
+		held = append(held, EpochHeld{Record: epoch.record, Advertised: epoch.advertised})
+	}
+	k.mu.RUnlock()
+	now := k.now().Unix()
+	out := make([]EpochHeld, 0, len(held))
+	for _, epoch := range held {
+		if now < epoch.Record.OpenNotAfter {
+			out = append(out, epoch)
+		}
+	}
+	slices.SortFunc(out, func(a, b EpochHeld) int { return compareRecords(a.Record, b.Record) })
 	preferred := -1
-	for i, epoch := range live {
-		out[i] = EpochHeld{Record: epoch.record, Advertised: epoch.advertised && now < epoch.record.SealNotAfter}
+	for i := range out {
+		out[i].Advertised = out[i].Advertised && now < out[i].Record.SealNotAfter
 		if out[i].Advertised &&
-			(preferred < 0 || epoch.record.CreatedAt > out[preferred].Record.CreatedAt) {
+			(preferred < 0 || out[i].Record.CreatedAt > out[preferred].Record.CreatedAt) {
 			preferred = i
 		}
 	}
@@ -41,15 +56,28 @@ func (k *Keyring) HeldSnapshot() []EpochHeld {
 // the suite has the id. It reads memory and changes nothing: it does not
 // evaluate advertisement, and it does not judge the seal window, which a
 // caller that must answer for a closed window has to see for itself.
+//
+// The records of the epochs with the key are copied under the lock and the
+// clock is read after the lock is let go, as in Has.
 func (k *Keyring) EpochOfKey(suite, keyID string) (EpochRecord, bool) {
-	now := k.now().Unix()
 	k.mu.RLock()
-	defer k.mu.RUnlock()
-	for _, epoch := range k.liveSortedLocked(now) {
+	var withKey []EpochRecord
+	for _, epoch := range k.epochs {
 		if (suite == SuiteX25519 && keyID == epoch.keys.x25519ID) ||
 			(suite == SuiteXWing && keyID == epoch.keys.xwingID) {
-			return epoch.record, true
+			withKey = append(withKey, epoch.record)
 		}
 	}
-	return EpochRecord{}, false
+	k.mu.RUnlock()
+	now := k.now().Unix()
+	// The first live one by created_at and id, as the live epochs are
+	// ordered.
+	var found EpochRecord
+	ok := false
+	for _, record := range withKey {
+		if now < record.OpenNotAfter && (!ok || compareRecords(record, found) < 0) {
+			found, ok = record, true
+		}
+	}
+	return found, ok
 }

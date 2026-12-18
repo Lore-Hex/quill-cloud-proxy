@@ -594,7 +594,7 @@ func (s *Service) openArtifact(ctx context.Context, id, kind, name string, data 
 		if err := op.check(); err != nil {
 			return nil, err
 		}
-		plaintext, err := op.protector.open(op.job, name, data)
+		plaintext, err := op.protector.open(ctx, op.job, name, data)
 		return plaintext, op.rememberError(err)
 	}
 	if job, operation := s.shadowFrom(ctx, id); job != nil {

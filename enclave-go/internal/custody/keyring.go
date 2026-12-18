@@ -322,11 +322,29 @@ func (k *Keyring) Preferred() (EpochPublic, bool) {
 // Has reports whether the keyring holds the epoch and the epoch has not
 // reached open_not_after.
 func (k *Keyring) Has(id EpochID) bool {
-	now := k.now().Unix()
+	return k.live(id) == nil
+}
+
+// live returns nil if the keyring holds the epoch and the epoch has not
+// reached open_not_after, and ErrEpochNotHeld otherwise. It copies the
+// epoch's deadline under the lock, lets the lock go, and only then reads the
+// clock and decides: a call that waited for the keyring is answered by the
+// time it has had it, not by the time it asked, and the clock is not read
+// with the keyring locked. Only Sweep removes an epoch, and only one past
+// its deadline, so a deadline copied under the lock still holds when the
+// clock is read.
+func (k *Keyring) live(id EpochID) error {
 	k.mu.RLock()
-	defer k.mu.RUnlock()
-	_, err := k.liveLocked(id, now)
-	return err == nil
+	epoch, held := k.epochs[id]
+	var openNotAfter int64
+	if held {
+		openNotAfter = epoch.record.OpenNotAfter
+	}
+	k.mu.RUnlock()
+	if !held || k.now().Unix() >= openNotAfter {
+		return ErrEpochNotHeld
+	}
+	return nil
 }
 
 // NeedsEpoch reports whether the keyring holds no epoch inside its seal
@@ -385,7 +403,11 @@ func (k *Keyring) sweepLocked(now int64) {
 }
 
 // liveLocked returns a held epoch that has not reached open_not_after. This
-// is where the deadline is checked for every key operation.
+// is where the deadline is checked for every key operation. Every key
+// operation reads now with k.mu held, after any wait for the lock and right
+// before the key is used: a call that waited is answered by the time it has
+// the lock, not by the time it asked. Has, which uses no key, reads it just
+// after the lock instead (live).
 func (k *Keyring) liveLocked(id EpochID, now int64) (*heldEpoch, error) {
 	epoch, held := k.epochs[id]
 	if !held {
@@ -504,15 +526,14 @@ type Recipient struct {
 // Open decrypts the next ciphertext of the context with its additional
 // data. It returns ErrEpochNotHeld from the epoch's open_not_after on.
 func (r *Recipient) Open(aad, ciphertext []byte) ([]byte, error) {
-	now := r.keyring.now().Unix()
-	r.keyring.mu.RLock()
-	_, err := r.keyring.liveLocked(r.epoch, now)
-	r.keyring.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
+	// The deadline is judged once the context is this call's, right before
+	// it opens: a call that waited for another's open is judged after the
+	// wait.
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.keyring.live(r.epoch); err != nil {
+		return nil, err
+	}
 	plaintext, err := r.open(aad, ciphertext)
 	if err != nil {
 		return nil, errors.New("custody: the ciphertext does not open")
@@ -527,9 +548,9 @@ func (r *Recipient) Open(aad, ciphertext []byte) ([]byte, error) {
 // has that key, and ErrSealWindowClosed from two minutes after the epoch's
 // seal_not_after.
 func (k *Keyring) NewRecipient(keyID string, enc, info []byte) (*Recipient, EpochID, error) {
-	now := k.now().Unix()
 	k.mu.RLock()
 	defer k.mu.RUnlock()
+	now := k.now().Unix()
 	for _, epoch := range k.liveSortedLocked(now) {
 		var key hpke.PrivateKey
 		switch keyID {
@@ -569,10 +590,9 @@ func (k *Keyring) WrapDEK(id EpochID, dek, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("custody: read nonce randomness: %w", err)
 	}
-	now := k.now().Unix()
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, now)
+	epoch, err := k.liveLocked(id, k.now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -585,10 +605,9 @@ func (k *Keyring) UnwrapDEK(id EpochID, wrapped, aad []byte) ([]byte, error) {
 	if len(wrapped) != wrapNonceSize+dekSize+wrapTagSize {
 		return nil, errors.New("custody: a wrapped data key must be 60 bytes")
 	}
-	now := k.now().Unix()
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, now)
+	epoch, err := k.liveLocked(id, k.now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -603,10 +622,9 @@ func (k *Keyring) UnwrapDEK(id EpochID, wrapped, aad []byte) ([]byte, error) {
 // caller builds the message; bytes chosen by a party outside the enclave are
 // never passed here as they are.
 func (k *Keyring) Sign(id EpochID, message []byte) ([]byte, error) {
-	now := k.now().Unix()
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, now)
+	epoch, err := k.liveLocked(id, k.now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -615,10 +633,9 @@ func (k *Keyring) Sign(id EpochID, message []byte) ([]byte, error) {
 
 // MAC returns the HMAC-SHA-256 of message under the epoch's job record key.
 func (k *Keyring) MAC(id EpochID, message []byte) ([]byte, error) {
-	now := k.now().Unix()
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, now)
+	epoch, err := k.liveLocked(id, k.now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -636,10 +653,9 @@ func (k *Keyring) ProvePossession(id EpochID, nonce [32]byte, boot BootID, at in
 	if err != nil {
 		return nil, err
 	}
-	now := k.now().Unix()
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, now)
+	epoch, err := k.liveLocked(id, k.now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -651,17 +667,15 @@ func (k *Keyring) ProvePossession(id EpochID, nonce [32]byte, boot BootID, at in
 // time and the effective drain state at that moment with the proofs. On a
 // protected keyring, boot must match the keyring's pinned boot id.
 func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID) (at int64, draining bool, proofs []possessionProof, err error) {
-	if k.bootHold == nil {
-		at = k.now().Unix()
-	} else if boot != k.bootHold.bootID {
+	if k.bootHold != nil && boot != k.bootHold.bootID {
 		return 0, false, nil, refuse(ReasonBootHoldIdentityMismatch)
 	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
+	at = k.now().Unix()
 	if k.bootHold == nil {
 		draining = k.draining
 	} else {
-		at = k.now().Unix()
 		draining = k.effectiveDrainingLocked(at, k.bootHold.readSteady())
 	}
 	live := k.liveSortedLocked(at)

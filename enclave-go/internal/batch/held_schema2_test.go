@@ -286,7 +286,7 @@ func TestSealRecordUsesContextSchemaAndRefusesUnknown(t *testing.T) {
 			if !bytes.Equal(env.Record, record) {
 				t.Errorf("envelope record = %q, want %q", env.Record, record)
 			}
-			if err := protector.checkRecordMAC(activeName, env); err != nil {
+			if err := protector.checkRecordMAC(context.Background(), activeName, env); err != nil {
 				t.Errorf("checkRecordMAC: %v", err)
 			}
 		})
@@ -520,7 +520,7 @@ func TestSealAndOpenSealedManifest(t *testing.T) {
 
 	// Open with openSealedManifest on a fresh protector.
 	reader := &heldProtector{keys: keys}
-	openedJob, err := reader.openSealedManifest(heldTestID, manifestName, heldTestEpoch, storedManifest)
+	openedJob, err := reader.openSealedManifest(context.Background(), heldTestID, manifestName, heldTestEpoch, storedManifest)
 	if err != nil {
 		t.Fatalf("openSealedManifest: %v", err)
 	}
@@ -615,7 +615,7 @@ func TestSealAndOpenSealedManifest(t *testing.T) {
 	for _, tc := range check2Cases {
 		t.Run("openRefuse/"+tc.name, func(t *testing.T) {
 			p := &heldProtector{keys: keys}
-			job, err := p.openSealedManifest(tc.batchID, tc.objName, tc.epoch, tc.stored)
+			job, err := p.openSealedManifest(context.Background(), tc.batchID, tc.objName, tc.epoch, tc.stored)
 			var failed *heldCheckError
 			if !errors.As(err, &failed) || failed.check != 2 || job != nil {
 				t.Fatalf("got job=%v err=%v; want nil, check 2 failure", job, err)
@@ -626,7 +626,7 @@ func TestSealAndOpenSealedManifest(t *testing.T) {
 	// The permission goes while the held key is unwrapping: the answer is
 	// "not usable now", not a failed check.
 	keys.onUnwrap = func() { keys.setUsable(heldTestEpoch, false) }
-	job, err := (&heldProtector{keys: keys}).openSealedManifest(heldTestID, manifestName, heldTestEpoch, storedManifest)
+	job, err := (&heldProtector{keys: keys}).openSealedManifest(context.Background(), heldTestID, manifestName, heldTestEpoch, storedManifest)
 	keys.onUnwrap = nil
 	if !errors.Is(err, errHeldKeyUnavailable) || job != nil {
 		t.Fatalf("the permission lost at the unwrap: job=%v err=%v; want nil, errHeldKeyUnavailable", job, err)
@@ -638,7 +638,7 @@ func TestSealAndOpenSealedManifest(t *testing.T) {
 	defer keys.setUsable(heldTestEpoch, true)
 	for name, stored := range map[string][]byte{"the manifest": storedManifest, "a changed byte": damaged, "no artifact": []byte("{}")} {
 		_, _, unwrapsBefore, _ := keys.counts()
-		job, err := (&heldProtector{keys: keys}).openSealedManifest(heldTestID, manifestName, heldTestEpoch, stored)
+		job, err := (&heldProtector{keys: keys}).openSealedManifest(context.Background(), heldTestID, manifestName, heldTestEpoch, stored)
 		if !errors.Is(err, errHeldKeyUnavailable) || job != nil {
 			t.Errorf("unavailable epoch, %s: job=%v err=%v; want nil, errHeldKeyUnavailable", name, job, err)
 		}

@@ -540,7 +540,7 @@ func TestPermittedKeysAskAtEachAct(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.clocks.advance(heldPermissionFor)
-	if _, err := protector.open(job, itemResultName(heldTestID, 0), sealed); !errors.Is(err, errHeldKeyUnavailable) {
+	if _, err := protector.open(context.Background(), job, itemResultName(heldTestID, 0), sealed); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Errorf("an open from memory after the permission ran out: %v", err)
 	}
 }
@@ -578,7 +578,7 @@ func TestPermittedKeysSayWhyTheyRefuse(t *testing.T) {
 		"an unwrap": func() error { _, err := keys.UnwrapDEK(heldTestEpoch, wrapped, aad); return err },
 		"a MAC":     func() error { _, err := keys.MAC(heldTestEpoch, aad); return err },
 		"an open of content": func() error {
-			_, err := fresh().open(job, name, sealed)
+			_, err := fresh().open(context.Background(), job, name, sealed)
 			return err
 		},
 		"an open of the manifest": func() error {

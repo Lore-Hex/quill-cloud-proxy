@@ -173,7 +173,7 @@ func TestStorageSchema2RewriteAndCheck4(t *testing.T) {
 	if env.Schema != sealedfmt.RecordSchema {
 		t.Errorf("rewritten envelope schema = %d, want %d", env.Schema, sealedfmt.RecordSchema)
 	}
-	if err := f.writer.checkRecordMAC(f.name, env); err != nil {
+	if err := f.writer.checkRecordMAC(ctx, f.name, env); err != nil {
 		t.Errorf("rewritten record MAC failed: %v", err)
 	}
 	decoded, err := decodeJob(env.Record)

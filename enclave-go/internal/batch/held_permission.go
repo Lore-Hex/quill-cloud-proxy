@@ -138,13 +138,19 @@ func (p *heldPermissions) acknowledged(epoch format3.EpochID, sent heldInstant) 
 }
 
 // has reports whether the instance has a permission for the epoch at this
-// moment: on both clocks the present is before the permission's end.
+// moment: on both clocks the present is before the permission's end. The
+// clocks are read once the end is in hand, after any wait for the lock: a
+// check that waited for the table is answered by the time it has it, not by
+// the time it asked.
 func (p *heldPermissions) has(epoch format3.EpochID) bool {
-	now := p.clocks.read()
 	p.mu.Lock()
 	end, ok := p.ends[epoch]
 	p.mu.Unlock()
-	return ok && now.running < end.running && now.custody.Before(end.custody)
+	if !ok {
+		return false
+	}
+	now := p.clocks.read()
+	return now.running < end.running && now.custody.Before(end.custody)
 }
 
 // forget drops the permissions of epochs the keyring no longer holds.

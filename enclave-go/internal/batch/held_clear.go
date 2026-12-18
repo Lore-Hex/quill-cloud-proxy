@@ -125,8 +125,8 @@ func newHeldLooks(store ObjectStore, running func() time.Duration) *heldLooks {
 // the look that counts after a new one (startingLook).
 //
 // An error is no look, and the read does not start: the store's error, or
-// errHeldLookTooOld when the look that counts after the new one has no age a
-// read can trust.
+// errHeldLookTooOld when the look that counts after the new one found
+// nothing at the marker's name and has no age a read can trust.
 func (l *heldLooks) forRead(ctx context.Context, batchID string) (heldMarkerLook, error) {
 	l.mu.Lock()
 	// The clock is read with the lock held, so that a caller that waited
@@ -146,19 +146,21 @@ func (l *heldLooks) forRead(ctx context.Context, batchID string) (heldMarkerLook
 
 // startingLook looks for the job's marker now and returns the look that a
 // read or a create starts on: the look that counts after this one, which
-// may be another call's, begun before or after it (look). A look that saw
-// the job's marker counts whatever its age. One that did not is held to the
-// rule of a kept look, by a reading of the clock taken now that it is
-// there: a look is as old as its beginning, also one whose answer was long
-// in coming, and a look whose beginning is not known, as one begun while the
-// running clock could not be read, by this call or by another, has no age
-// to start on. Such a look is errHeldLookTooOld.
+// may be another call's, begun before or after it (look). A look that found
+// something at the marker's name counts whatever its age: the job's marker,
+// and also what does not read as a marker, which the caller answers as
+// stored state that is not valid. Only a look that found nothing there is
+// held to the rule of a kept look, by a reading of the clock taken now that
+// it is there: a look is as old as its beginning, also one whose answer was
+// long in coming, and a look whose beginning is not known, as one begun
+// while the running clock could not be read, by this call or by another, has
+// no age to start on. Such a look is errHeldLookTooOld.
 func (l *heldLooks) startingLook(ctx context.Context, batchID string) (heldMarkerLook, error) {
 	counts, err := l.look(ctx, batchID)
 	if err != nil {
 		return heldMarkerLook{}, err
 	}
-	if !counts.look.givenUp() && !keptLookIsRecent(l.running(), counts.began) {
+	if counts.look.state == markerAbsent && !keptLookIsRecent(l.running(), counts.began) {
 		return heldMarkerLook{}, errHeldLookTooOld
 	}
 	return counts.look, nil

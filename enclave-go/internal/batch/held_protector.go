@@ -14,6 +14,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const (
@@ -221,6 +222,20 @@ func (p *heldProtector) usable(epoch format3.EpochID) error {
 	return nil
 }
 
+// usableFor is usable for a key act made for a caller: it also asks the check
+// that the caller's context carries, if it carries one, and returns that
+// check's refusal as it is. Every act that opens something for a caller asks
+// it at the act, beside the epoch of what it opens. Under the sealed create
+// the context carries the permission of the epoch the create names, so
+// nothing is opened for a create once that permission has ended, whatever
+// epoch the stored objects name.
+func (p *heldProtector) usableFor(ctx context.Context, epoch format3.EpochID) error {
+	if err := p.usable(epoch); err != nil {
+		return err
+	}
+	return sendcheck.Check(ctx)
+}
+
 // keyOperationError says what the error of a wrap or of a MAC means. The
 // held key said itself whether the instance might use the epoch at that
 // moment; nothing is asked afterwards to find out.
@@ -263,25 +278,38 @@ func (p *heldProtector) encrypt(epoch format3.EpochID, dek []byte, wrapped [form
 	return format3.Artifact{Epoch: epoch, WrappedDEK: wrapped, Nonce: nonce, Ciphertext: ciphertext}.Encode()
 }
 
-// decrypt opens an artifact's content under its data key. It asks first: the
-// key was unwrapped, or taken from the cache, before whatever came between.
-// Its error is errHeldKeyUnavailable, or the content does not open.
-func (p *heldProtector) decrypt(epoch format3.EpochID, dek []byte, artifact format3.Artifact, batchID, name string) ([]byte, error) {
-	if err := p.usable(epoch); err != nil {
+// errHeldContent: an artifact's content does not open under its data key, its
+// batch id and its name.
+var errHeldContent = errors.New("batch: the content does not open under its key")
+
+// decrypt opens an artifact's content under its data key, for the caller of
+// ctx. It asks first: the key was unwrapped, or taken from the cache, before
+// whatever came between. Its error is a refusal of usableFor, as it is, or
+// errHeldContent.
+func (p *heldProtector) decrypt(ctx context.Context, epoch format3.EpochID, dek []byte, artifact format3.Artifact, batchID, name string) ([]byte, error) {
+	if err := p.usableFor(ctx, epoch); err != nil {
 		return nil, err
 	}
-	return format3.DecryptContent(dek, artifact.Nonce, batchID, name, artifact.Ciphertext)
+	plaintext, err := format3.DecryptContent(dek, artifact.Nonce, batchID, name, artifact.Ciphertext)
+	if err != nil {
+		return nil, errHeldContent
+	}
+	return plaintext, nil
 }
 
 // openStoredManifest opens the stored bytes of a manifest, read under name,
 // for a batch id and an epoch, and returns the manifest's plaintext. The
 // artifact has to name the epoch, its key has to unwrap under the epoch for
 // that batch id, and its content has to open under that key, batch id and
-// name: anything else fails check 2. It answers errHeldKeyUnavailable when
-// the instance may not use the epoch at that moment, which the held key says
-// itself, and errHeldKeyOperation when the held key returned something that
-// is no key. What the plaintext says is the caller's to compare.
-func (p *heldProtector) openStoredManifest(batchID, name string, epoch format3.EpochID, stored []byte) ([]byte, error) {
+// name: anything else fails check 2. Its callers ask usableFor right before
+// they call it, with nothing waited for in between: the key is unwrapped on
+// that answer, and the held key asks for itself. It answers
+// errHeldKeyUnavailable when the instance may not use the epoch at that
+// moment, which the held key says itself, the refusal of the check that ctx
+// carries when that refuses at the decryption, and errHeldKeyOperation when
+// the held key returned something that is no key. What the plaintext says
+// is the caller's to compare.
+func (p *heldProtector) openStoredManifest(ctx context.Context, batchID, name string, epoch format3.EpochID, stored []byte) ([]byte, error) {
 	failed := &heldCheckError{check: 2}
 	artifact, err := format3.ParseArtifact(stored)
 	if err != nil || artifact.Epoch != epoch {
@@ -305,12 +333,12 @@ func (p *heldProtector) openStoredManifest(batchID, name string, epoch format3.E
 	if len(dek) != format3.DEKSize {
 		return nil, errHeldKeyOperation
 	}
-	plaintext, err := p.decrypt(epoch, dek, artifact, batchID, name)
-	if errors.Is(err, errHeldKeyUnavailable) {
-		return nil, errHeldKeyUnavailable
+	plaintext, err := p.decrypt(ctx, epoch, dek, artifact, batchID, name)
+	if errors.Is(err, errHeldContent) {
+		return nil, failed
 	}
 	if err != nil {
-		return nil, failed
+		return nil, err
 	}
 	return plaintext, nil
 }
@@ -350,7 +378,7 @@ func (p *heldProtector) manifestForSchema(
 	hash [format3.HashSize]byte,
 	fetch func(context.Context) ([]byte, error),
 ) (heldOpenedManifest, error) {
-	if err := p.usable(epoch); err != nil {
+	if err := p.usableFor(ctx, epoch); err != nil {
 		return heldOpenedManifest{}, err
 	}
 	failed := &heldCheckError{check: 2}
@@ -369,10 +397,10 @@ func (p *heldProtector) manifestForSchema(
 		return heldOpenedManifest{}, err
 	}
 	// The store was waited for.
-	if err := p.usable(epoch); err != nil {
+	if err := p.usableFor(ctx, epoch); err != nil {
 		return heldOpenedManifest{}, err
 	}
-	plaintext, err := p.openStoredManifest(batchID, name, epoch, stored)
+	plaintext, err := p.openStoredManifest(ctx, batchID, name, epoch, stored)
 	if err != nil {
 		return heldOpenedManifest{}, err
 	}
@@ -416,16 +444,17 @@ func (p *heldProtector) manifestForSchema(
 }
 
 // openSealedManifest opens a stored schema 2 manifest of a sealed managed
-// job without a record to name its hash. It checks the epoch, the artifact,
-// the manifest's batch id and epoch, and that it is a sealed managed
-// manifest, keeps it in memory and returns the job's context.
-func (p *heldProtector) openSealedManifest(batchID, name string, epoch format3.EpochID, stored []byte) (*heldJob, error) {
+// job without a record to name its hash, for the caller of ctx. It checks
+// the epoch, the artifact, the manifest's batch id and epoch, and that it is
+// a sealed managed manifest, keeps it in memory and returns the job's
+// context.
+func (p *heldProtector) openSealedManifest(ctx context.Context, batchID, name string, epoch format3.EpochID, stored []byte) (*heldJob, error) {
 	// Asked before the stored bytes are looked at: an instance that may not
 	// use the epoch says nothing about what is stored under it.
-	if err := p.usable(epoch); err != nil {
+	if err := p.usableFor(ctx, epoch); err != nil {
 		return nil, err
 	}
-	plaintext, err := p.openStoredManifest(batchID, name, epoch, stored)
+	plaintext, err := p.openStoredManifest(ctx, batchID, name, epoch, stored)
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +516,7 @@ func (p *heldProtector) openJob(
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := p.checkRecordMAC(name, envelope); err != nil {
+	if err := p.checkRecordMAC(ctx, name, envelope); err != nil {
 		return nil, nil, err
 	}
 	job := &heldJob{
@@ -505,9 +534,10 @@ func (p *heldProtector) openJob(
 }
 
 // checkRecordMAC is check 3: the envelope's MAC is the epoch's over the name
-// the record was read under and every other field of the envelope.
-func (p *heldProtector) checkRecordMAC(name string, envelope format3.Envelope) error {
-	if err := p.usable(envelope.Epoch); err != nil {
+// the record was read under and every other field of the envelope. It is
+// made for the caller of ctx.
+func (p *heldProtector) checkRecordMAC(ctx context.Context, name string, envelope format3.Envelope) error {
+	if err := p.usableFor(ctx, envelope.Epoch); err != nil {
 		return err
 	}
 	input, err := envelope.MACInput(name)
@@ -584,9 +614,10 @@ func (p *heldProtector) seal(job *heldJob, name string, plaintext []byte) ([]byt
 // under the job's batch id, the context's owner and the job's manifest, and
 // its content has to open under the batch id and that name. An artifact in
 // an older version, or with a field of the cloud key, is not a format 3
-// artifact and is refused here: nothing hands it to another reader.
-func (p *heldProtector) open(job *heldJob, name string, stored []byte) ([]byte, error) {
-	if err := p.usable(job.epoch); err != nil {
+// artifact and is refused here: nothing hands it to another reader. It is
+// made for the caller of ctx.
+func (p *heldProtector) open(ctx context.Context, job *heldJob, name string, stored []byte) ([]byte, error) {
+	if err := p.usableFor(ctx, job.epoch); err != nil {
 		return nil, err
 	}
 	artifact, err := format3.ParseArtifact(stored)
@@ -597,17 +628,17 @@ func (p *heldProtector) open(job *heldJob, name string, stored []byte) ([]byte, 
 	if err != nil {
 		return nil, errHeldArtifact
 	}
-	dek, err := p.openingKey(job.epoch, aad, artifact.WrappedDEK)
+	dek, err := p.openingKey(ctx, job.epoch, aad, artifact.WrappedDEK)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(dek)
-	plaintext, err := p.decrypt(job.epoch, dek, artifact, job.batchID, name)
-	if errors.Is(err, errHeldKeyUnavailable) {
-		return nil, errHeldKeyUnavailable
+	plaintext, err := p.decrypt(ctx, job.epoch, dek, artifact, job.batchID, name)
+	if errors.Is(err, errHeldContent) {
+		return nil, errHeldArtifact
 	}
 	if err != nil {
-		return nil, errHeldArtifact
+		return nil, err
 	}
 	return plaintext, nil
 }
@@ -653,16 +684,19 @@ func (p *heldProtector) sealingKey(epoch format3.EpochID, aad []byte) ([]byte, [
 	return dek, wrapped, nil
 }
 
-// openingKey returns a copy of the content key that the wrapped bytes hold.
-// A kept key is found only under the same epoch, the same additional data and
-// the same wrapped bytes. Otherwise the held key unwraps it, which fails for
-// another batch, another owner or another manifest.
-func (p *heldProtector) openingKey(epoch format3.EpochID, aad []byte, wrapped [format3.WrappedDEKSize]byte) ([]byte, error) {
+// openingKey returns a copy of the content key that the wrapped bytes hold,
+// for the caller of ctx. A kept key is found only under the same epoch, the
+// same additional data and the same wrapped bytes. Otherwise the held key
+// unwraps it, which fails for another batch, another owner or another
+// manifest.
+func (p *heldProtector) openingKey(ctx context.Context, epoch format3.EpochID, aad []byte, wrapped [format3.WrappedDEKSize]byte) ([]byte, error) {
 	name := heldDEKName{epoch: epoch, aad: string(aad), wrapped: sha256.Sum256(wrapped[:])}
 	p.mu.Lock()
 	// Asked with the lock held: however long this call waited for the lock,
-	// the answer is the one of the moment a kept key is taken.
-	if err := p.usable(epoch); err != nil {
+	// the answer is the one of the moment a kept key is taken. A key that is
+	// not kept is unwrapped as soon as the lock is let go, with nothing
+	// between, and the held key asks for the epoch itself at that moment.
+	if err := p.usableFor(ctx, epoch); err != nil {
 		p.mu.Unlock()
 		return nil, err
 	}

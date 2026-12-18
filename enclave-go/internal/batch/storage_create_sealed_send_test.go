@@ -306,6 +306,18 @@ func sendSealedCreate(t *testing.T, shape sealedCreateShape, pick requestPicker,
 	return f, store, batchInfo, status, answer, apiErr
 }
 
+// sealedRefusedLines are the create's refusal lines among the fixture's
+// log lines, in their order.
+func sealedRefusedLines(f *sealedFixture) []string {
+	var lines []string
+	for _, line := range f.logLines() {
+		if strings.HasPrefix(line, "batch.sealed_refused ") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
 // isKeyUnavailable reports whether an answer is the one for a key that is
 // not usable: 503 sealing_key_unavailable, to be asked again in 5 seconds.
 func isKeyUnavailable(status int, apiErr *APIError) bool {
@@ -459,8 +471,11 @@ func TestSealedCreateSaysNothingOfTheJobOnceThePermissionHasEnded(t *testing.T) 
 			if !isKeyUnavailable(status, apiErr) {
 				t.Fatalf("CreateSealed = (%d, %q, %#v), want 503 sealing_key_unavailable retry=5", status, answer, apiErr)
 			}
-			if lines := f.logLines(); !slices.Contains(lines, "batch.sealed_refused stage=key") {
-				t.Fatalf("logs = %v, want the key's stage", lines)
+			// The line keeps the stage at which the answer was found, a
+			// storage error in each of these, and it is the only one: the
+			// way out answers with the key without writing another.
+			if lines := sealedRefusedLines(f); !slices.Equal(lines, []string{"batch.sealed_refused stage=storage"}) {
+				t.Fatalf("refusal lines = %v, want the storage stage alone", lines)
 			}
 			if tc.check != nil {
 				tc.check(t, made, store.requests())

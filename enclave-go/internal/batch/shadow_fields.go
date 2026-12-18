@@ -430,12 +430,12 @@ func (s *Service) shadowLoad(ctx context.Context, op ShadowOperation, stored Sto
 		}
 		s.shadow.observe(op, kind, ShadowEntered)
 		s.shadow.observe(op, kind, ShadowMissing)
-		return s.shadowFromManifest(id, kind, manifest, caller, agrees)
+		return s.shadowFromManifest(ctx, id, kind, manifest, caller, agrees)
 	case format3.SideUnreadable:
 		s.shadow.observe(op, kind, ShadowEntered)
 		s.shadow.observe(op, kind, ShadowFailed)
 		if manifest, state := s.shadowStoredManifest(ctx, id); state == shadowManifestFound {
-			return s.shadowFromManifest(id, kind, manifest, caller, agrees)
+			return s.shadowFromManifest(ctx, id, kind, manifest, caller, agrees)
 		}
 		return noManifest
 	case format3.SideNote:
@@ -451,7 +451,7 @@ func (s *Service) shadowLoad(ctx context.Context, op ShadowOperation, stored Sto
 		// remembered as such, so a job whose manifest was never written
 		// costs one read.
 		if manifest, state := s.shadowStoredManifest(ctx, id); state == shadowManifestFound {
-			return s.shadowFromManifest(id, kind, manifest, caller, agrees)
+			return s.shadowFromManifest(ctx, id, kind, manifest, caller, agrees)
 		}
 		return noManifest
 	case format3.SideOtherSchema:
@@ -524,7 +524,7 @@ func (s *Service) shadowCheckRecord(ctx context.Context, op ShadowOperation, id 
 // record that names no usable field: the manifest is opened under the epoch
 // its own artifact names, and has to name this batch id and that epoch, and
 // agree with the record. It counts nothing: the record's own check did.
-func (s *Service) shadowFromManifest(id string, kind ShadowKind, stored []byte, caller string, agrees func(format3.Manifest) bool) *shadowJob {
+func (s *Service) shadowFromManifest(ctx context.Context, id string, kind ShadowKind, stored []byte, caller string, agrees func(format3.Manifest) bool) *shadowJob {
 	artifact, err := format3.ParseArtifact(stored)
 	if err != nil {
 		return &shadowJob{batchID: id, kind: kind, note: format3.NoteNoManifest}
@@ -547,7 +547,7 @@ func (s *Service) shadowFromManifest(id string, kind ShadowKind, stored []byte, 
 	if len(dek) != format3.DEKSize {
 		return noManifest
 	}
-	plaintext, err := p.decrypt(epoch, dek, artifact, id, shadowManifestName(id))
+	plaintext, err := p.decrypt(ctx, epoch, dek, artifact, id, shadowManifestName(id))
 	if err != nil {
 		return noManifest
 	}

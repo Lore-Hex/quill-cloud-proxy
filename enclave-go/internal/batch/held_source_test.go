@@ -53,6 +53,7 @@ var heldAllowedOutside = map[string]string{
 const (
 	heldFormat3Path   = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	heldSealedfmtPath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	heldSendcheckPath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 // heldAllowedImports is every package a held file may import.
@@ -63,6 +64,10 @@ var heldAllowedImports = map[string]bool{
 	// sealedfmt is a package of formats only, which a test of its own
 	// keeps from naming the cloud key service or the batch service.
 	heldSealedfmtPath: true,
+	// sendcheck carries a caller's check in a context and asks it. A key
+	// act that the protector makes for a caller asks that check, which the
+	// caller made; sendcheck itself imports nothing of this module.
+	heldSendcheckPath: true,
 }
 
 // todaysProtector is what the held files must never reach: today's
@@ -445,7 +450,7 @@ func heldFixtureWithin(ctx context.Context, p *heldProtector, job *heldJob, read
 	}
 	artifact := format3.Artifact{Epoch: job.epoch}
 	_ = artifact.Nonce
-	return p.open(job, manifestObjectName(job.batchID), stored)
+	return p.open(ctx, job, manifestObjectName(job.batchID), stored)
 }
 `})
 	if len(within.problems) != 0 || strings.Join(within.reached, " ") != strings.Join(clean.reached, " ") {

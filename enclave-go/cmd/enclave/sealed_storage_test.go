@@ -238,6 +238,7 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch.(*Service).sealedAcceptedAnswer",
 	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusalAnswer",
 	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRejectedAnswer",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusedLine",
 	sealedCustodyModulePath + "/internal/batch.(*heldProtector).sealSealedManifest",
 	sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).",
 	sealedCustodyModulePath + "/internal/batch.(*permittedOpener).",
