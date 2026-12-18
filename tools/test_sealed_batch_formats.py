@@ -1770,6 +1770,47 @@ class SealingKeyTests(unittest.TestCase):
         self.assertIs(found["bundle_chain"], False)
         self.assertIs(found["bundle_log_entry"], False)
 
+    def test_the_test_certificates_carry_key_identifiers(self) -> None:
+        # sigstore-python's certificate path check needs each leaf's authority key identifier;
+        # the CAs and leaves also carry subject key identifiers. Vectors regenerated without
+        # them fail here.
+        from cryptography import x509
+
+        def certificate(raw: str) -> x509.Certificate:
+            return x509.load_der_x509_certificate(base64.b64decode(raw))
+
+        def extension(cert: x509.Certificate, kind: type) -> object:
+            found = cert.extensions.get_extension_for_class(kind)
+            self.assertFalse(found.critical)
+            return found.value
+
+        document = vectors("sealing-document.json")
+        (authority,) = json.loads(document["trusted_root_json"])["certificateAuthorities"]
+        (ca,) = [certificate(c["rawBytes"]) for c in authority["certChain"]["certificates"]]
+        other = sbf._TestSigstore("other-root").ca
+        cas = {ca.subject: ca, other.subject: other}
+        self.assertEqual(len(cas), 2)
+        for issuer in cas.values():
+            self.assertEqual(extension(issuer, x509.SubjectKeyIdentifier),
+                             x509.SubjectKeyIdentifier.from_public_key(issuer.public_key()))
+        leaves = {}
+        for case in [document["valid"], *document["cases"]]:
+            material = json.loads(case.get("custody_bundle_json", "{}")).get("verificationMaterial") or {}
+            if "certificate" in material:
+                raw = material["certificate"]["rawBytes"]
+                leaves[raw] = (case.get("variant", "valid"), certificate(raw))
+        self.assertGreaterEqual(len(leaves), 7)
+        issuers = set()
+        for name, leaf in leaves.values():
+            with self.subTest(name):
+                issuer = cas[leaf.issuer]
+                issuers.add(leaf.issuer)
+                self.assertEqual(extension(leaf, x509.AuthorityKeyIdentifier).key_identifier,
+                                 extension(issuer, x509.SubjectKeyIdentifier).digest)
+                self.assertEqual(extension(leaf, x509.SubjectKeyIdentifier),
+                                 x509.SubjectKeyIdentifier.from_public_key(leaf.public_key()))
+        self.assertEqual(issuers, set(cas))
+
 
 def assert_design_order(test: unittest.TestCase, job: dict) -> None:
     """A written job file's members in the order of step 4's example, written out here

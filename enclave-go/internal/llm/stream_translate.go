@@ -86,9 +86,18 @@ const (
 	mapleToolStream
 )
 
+const relicNative = "relic-y2k-20b-chat"
+
 func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy) error {
-	onton := provider == "onton"
-	strict := policy != standardChatStream || onton
+	var expectedModel string
+	switch provider {
+	case "onton":
+		expectedModel = ontonNative
+	case "general-reasoning":
+		// The serving checkpoint is returned on every chunk, including usage.
+		expectedModel = relicNative + "/lc7chat-s3r400-step425"
+	}
+	strict := policy != standardChatStream || expectedModel != ""
 	attestedConfAI := provider == "confidential-ai"
 	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
@@ -194,11 +203,11 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 			continue
 		}
-		if onton {
+		if expectedModel != "" {
 			// Check every event, including the usage trailer. A different
 			// upstream ID is not an alias just because the text looks valid.
 			var model string
-			if json.Unmarshal(chunk.Model, &model) != nil || model != ontonNative {
+			if json.Unmarshal(chunk.Model, &model) != nil || model != expectedModel {
 				return invalid()
 			}
 			// Only chat text and metering are part of the preview contract.
@@ -293,7 +302,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			continue
 		}
 		choice := chunk.Choices[0]
-		if onton && len(choice.Delta.ToolCalls) != 0 {
+		if expectedModel != "" && len(choice.Delta.ToolCalls) != 0 {
 			return invalid()
 		}
 		content, contentReasoning, err := openAIStreamContent(choice.Delta.Content)
@@ -390,7 +399,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 			}
 		}
 	}
-	if onton && (usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens <= 0 ||
+	if expectedModel != "" && (usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens <= 0 ||
 		usage.TotalTokens <= 0 || usage.TotalTokens != usage.PromptTokens+usage.CompletionTokens ||
 		usage.cachedTokens() > usage.PromptTokens) {
 		return invalid()
