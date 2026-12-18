@@ -30,7 +30,7 @@ func TestSettleOutboxSweeperIsOffUnlessBothEnvsAreSet(t *testing.T) {
 			t.Setenv(settleOutboxBucketEnv, tc.bucket)
 			t.Setenv(settleOutboxSweepEnv, tc.sweep)
 			plan := prepareSettleOutbox(settleOutboxBucket(), func(string) (settleoutbox.Store, error) { return newOutboxTestStore(), nil })
-			sweeper := startSettleOutboxSweeper(t.Context(), plan, settleOutboxSweepEnabled(), gateway)
+			sweeper := startSettleOutboxSweeper(t.Context(), plan, nil, settleOutboxSweepEnabled(), gateway)
 			if (sweeper != nil) != tc.started {
 				t.Fatalf("sweeper started = %t, want %t", sweeper != nil, tc.started)
 			}
@@ -41,7 +41,7 @@ func TestSettleOutboxSweeperIsOffUnlessBothEnvsAreSet(t *testing.T) {
 // Without a control-plane client there is nothing to replay through.
 func TestSettleOutboxSweeperNeedsAControlPlaneClient(t *testing.T) {
 	plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) { return newOutboxTestStore(), nil })
-	if sweeper := startSettleOutboxSweeper(t.Context(), plan, true, nil); sweeper != nil {
+	if sweeper := startSettleOutboxSweeper(t.Context(), plan, newOutboxTestStore(), true, nil); sweeper != nil {
 		t.Fatal("sweeper started without a replayer")
 	}
 }

@@ -2338,7 +2338,7 @@ func runAuthorizedFusionCallAttempt(
 	selectedModel := selectedRoute.Model(req.Model, authz)
 	selectedEndpoint := selectedRoute.Endpoint("", authz)
 	usage := trustedrouter.Usage{
-		RequestID:                  idempotencyKey,
+		RequestID:                  opaqueRequestID(req.IdempotencyKey, idempotencyKey),
 		InputTokens:                inputTokens,
 		OutputTokens:               outputTokens,
 		ElapsedSeconds:             maxDurationSeconds(time.Since(requestStarted), 0.001),

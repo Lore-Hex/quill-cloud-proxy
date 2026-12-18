@@ -79,6 +79,18 @@ func NewGCSStoreWithTokenSource(bucket string, tokens AccessTokenSource) *GCSSto
 	}
 }
 
+// WithOwnConnections has the store send over connections it shares with no
+// other client, so that another's call can be stuck on one without this one's
+// getting stuck behind it. Call it before the store is used.
+func (s *GCSStore) WithOwnConnections() *GCSStore {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return s // a test's
+	}
+	s.httpc.Transport = transport.Clone()
+	return s
+}
+
 func NewGCSStoreForTest(bucket string, httpc *http.Client, tokens AccessTokenSource) *GCSStore {
 	return &GCSStore{bucket: bucket, httpc: httpc, tokens: tokens, maxObjectBytes: maxGCSObjectSize}
 }

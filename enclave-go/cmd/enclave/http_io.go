@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1296,6 +1297,22 @@ func newRequestID() string {
 	var buf [16]byte
 	_, _ = rand.Read(buf[:])
 	return "chatcmpl-" + hex.EncodeToString(buf[:])
+}
+
+// opaqueRequestID is the request id of the settle authorized under key. A
+// request id goes into logs and the settle outbox's bucket, so where key is the
+// caller's own idempotency key, or that and the call's stage after a colon, a
+// digest takes the caller's key's place. The second attempt of a decision is
+// authorized under a key of its own, the caller's and ":decide-retry-2", which
+// is also the callerKey of that attempt: the digest is of all of it.
+func opaqueRequestID(callerKey, key string) string {
+	callerKey = strings.TrimSpace(callerKey)
+	rest, found := strings.CutPrefix(key, callerKey)
+	if callerKey == "" || !found || (rest != "" && rest[0] != ':') {
+		return key
+	}
+	digest := sha256.Sum256([]byte(callerKey))
+	return hex.EncodeToString(digest[:]) + rest
 }
 
 func newMessageID() string {

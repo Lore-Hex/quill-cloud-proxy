@@ -58,8 +58,8 @@ const (
 	// guarantee: an original can wait for a worker thread at the router, which
 	// nothing bounds, and a retry can wait behind others. The router then
 	// keeps the first writer. An object the store gives no readable time for
-	// does not wait. A gateway that parks at the first failure must run only
-	// where every sweeper waits like this, so the sweepers ship first.
+	// does not wait. A copy, written at the first failure, relies on this more
+	// than an entry does: its job is normally still being retried.
 	DefaultMinAge = 2 * time.Minute
 	// defaultReplayTimeout bounds one replay: a pinned settle retries
 	// inside the client's 28 s budget, a refund has its own 10 s deadline.
@@ -144,6 +144,8 @@ type Sweeper struct {
 	logf   func(string, ...any)
 	now    func() time.Time
 	owner  string
+	// prefix is what the sweeper lists; the leases are under leasePrefix.
+	prefix, leasePrefix string
 
 	interval      time.Duration
 	pageSize      int
@@ -174,6 +176,8 @@ func NewSweeper(store Store, replay Replayer, logf func(string, ...any)) *Sweepe
 		logf:          logf,
 		now:           time.Now,
 		owner:         randomOwner(),
+		prefix:        ObjectPrefix,
+		leasePrefix:   leasePrefix,
 		interval:      DefaultSweepInterval,
 		pageSize:      DefaultSweepPageSize,
 		lease:         DefaultLease,
@@ -253,7 +257,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (Report, error) {
 	if now.Before(paused) {
 		return Report{}, nil
 	}
-	objects, nextPageToken, err := s.store.List(ctx, ObjectPrefix, s.pageSize, pageToken)
+	objects, nextPageToken, err := s.store.List(ctx, s.prefix, s.pageSize, pageToken)
 	if err != nil {
 		// Page tokens are opaque and go stale under churn; the next sweep
 		// starts from the prefix root (the Batch worker does the same).
@@ -310,7 +314,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (Report, error) {
 // that moved an object and then failed to drop its lease, or died between
 // the two, leaves one behind, and the pending listing never visits it.
 func (s *Sweeper) sweepLeases(ctx context.Context) (int, error) {
-	leases, _, err := s.store.List(ctx, leasePrefix, s.pageSize, "")
+	leases, _, err := s.store.List(ctx, s.leasePrefix, s.pageSize, "")
 	if err != nil {
 		return 0, err
 	}
@@ -320,7 +324,7 @@ func (s *Sweeper) sweepLeases(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			return dropped, ctx.Err()
 		}
-		rest := strings.TrimPrefix(meta.Name, leasePrefix)
+		rest := strings.TrimPrefix(meta.Name, s.leasePrefix)
 		stored, err := s.store.Get(ctx, meta.Name)
 		if err != nil {
 			continue
@@ -329,7 +333,7 @@ func (s *Sweeper) sweepLeases(ctx context.Context) (int, error) {
 		if json.Unmarshal(stored.Data, &current) == nil && current.Until > now {
 			continue
 		}
-		if _, err := s.store.Get(ctx, ObjectPrefix+rest); !errors.Is(err, batch.ErrNotFound) {
+		if _, err := s.store.Get(ctx, s.prefix+rest); !errors.Is(err, batch.ErrNotFound) {
 			continue
 		}
 		if err := s.store.Delete(ctx, meta.Name, stored.Generation); err != nil && !errors.Is(err, batch.ErrPrecondition) {
@@ -377,8 +381,8 @@ type objectResult struct {
 // sweepObject skips a pending object until it reaches minAge, then claims,
 // replays and files it.
 func (s *Sweeper) sweepObject(ctx context.Context, meta batch.ObjectMeta) (objectResult, error) {
-	rest := strings.TrimPrefix(meta.Name, ObjectPrefix)
-	if rest == "" || !strings.HasPrefix(meta.Name, ObjectPrefix) || strings.HasSuffix(rest, "/") {
+	rest := strings.TrimPrefix(meta.Name, s.prefix)
+	if rest == "" || !strings.HasPrefix(meta.Name, s.prefix) || strings.HasSuffix(rest, "/") {
 		return objectResult{outcome: OutcomeSkipped}, nil
 	}
 	// An entry the store listed without a time is taken as old: replaying it
@@ -440,7 +444,7 @@ func (s *Sweeper) sweepObject(ctx context.Context, meta batch.ObjectMeta) (objec
 // claim takes the lease for rest. ok is false when a sibling holds it, the
 // object is in backoff, or a sibling won the write.
 func (s *Sweeper) claim(ctx context.Context, rest string) (claim, bool, error) {
-	name := leasePrefix + rest
+	name := s.leasePrefix + rest
 	now := s.now()
 	var current lease
 	var generation int64

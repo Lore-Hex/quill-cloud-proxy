@@ -350,6 +350,7 @@ func main() {
 		videoGateway.Start(ctx)
 	}
 	var byokSecrets *byokcache.Cache
+	var batchIdentity *byokcache.ConfidentialSpaceTokenSource // the Batch worker's, if it runs
 	if trGateway.Enabled() {
 		byokSecrets = newBYOKSecretCache()
 		settlementRetries.Start(settlementContext)
@@ -413,6 +414,7 @@ func main() {
 					fmt.Fprintf(os.Stderr, "batch.service_start_failed err=%q\n", err.Error())
 					batchGateway = nil
 				} else {
+					batchIdentity = identity
 					fmt.Fprintf(os.Stderr, "batch.service_started bucket=%q\n", batchConfig.Bucket)
 				}
 			}
@@ -632,16 +634,19 @@ func main() {
 	// After the registration paths above have chosen this boot's key, so
 	// parked terminals carry a replay signature the control plane can tie
 	// to a registered boot (none when this boot registers nowhere), and
-	// before serving starts, so no retry can be lost unparked. Off unless
+	// before serving starts, so no retry can be lost unparked. A Batch item
+	// that failed before this has no copy while it is retried. Off unless
 	// QUILL_SETTLE_OUTBOX_BUCKET is set.
 	var settleOutbox *settleoutbox.Writer
 	if trGateway.Enabled() {
-		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, trGateway.RegisteredBootSigner())
+		copies := settleOutboxCopies(settleOutboxBucket(), batchIdentity)
+		settleOutbox = startSettleOutbox(settlementContext, settleOutboxPlan, copies, trGateway.RegisteredBootSigner())
 		settlementRetries.SetOutbox(settleOutbox)
-		// The sweeper replays what any boot in the pool parked. Off unless
+		// The sweeper replays what any boot in the pool parked, and the one
+		// beside it the copies of a boot that died. Off unless
 		// QUILL_SETTLE_OUTBOX_SWEEP=on as well; it stops with the retry
 		// queue's context and never runs on a request path.
-		startSettleOutboxSweeper(settlementContext, settleOutboxPlan, settleOutboxSweepEnabled(), trGateway)
+		startSettleOutboxSweeper(settlementContext, settleOutboxPlan, copies, settleOutboxSweepEnabled(), trGateway)
 	}
 	if err := initializeSpeculation(ctx, trGateway, speculationMode); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -677,18 +682,7 @@ func main() {
 	err = servingErr
 	if trGateway.Enabled() {
 		flushStarted := time.Now()
-		flushContext, stopFlush := context.WithTimeout(context.Background(), 3*time.Second)
-		settlementRetries.Flush(flushContext)
-		stopFlush()
-		if settleOutbox != nil {
-			// Its own budget: the retry flush above has spent its 3 s when
-			// it parked anything.
-			outboxContext, stopOutbox := context.WithTimeout(context.Background(), 5*time.Second)
-			if flushErr := settleOutbox.Flush(outboxContext); flushErr != nil {
-				fmt.Fprintf(os.Stderr, "enclave.shutdown_settle_outbox_pending err=%q\n", flushErr.Error())
-			}
-			stopOutbox()
-		}
+		flushSettlements(settlementRetries, settleOutbox, 3*time.Second, 5*time.Second)
 		startupHarness.RecordShutdownWait(flushStarted, time.Now())
 	}
 	// In shadow, the closure of this boot's facts: begun at the signal, it

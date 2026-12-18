@@ -4,8 +4,8 @@
 // could not deliver is written as a GCS object so a later sweeper, running in
 // a sibling enclave, can replay it. The object carries the frozen terminal's
 // exact bytes, the authority that holds the authorization, and the boot-auth
-// header the writing boot computed for that replay. The sweeper is not in
-// this package.
+// header the writing boot computed for that replay. The sweeper is in
+// sweeper.go; the copies of jobs still being retried are in copy.go.
 //
 // Nothing here is reached unless an object store is configured. The object
 // body is the frozen terminal, which carries no prompt, output, key or token.
@@ -54,10 +54,14 @@ type ObjectStore interface {
 type Entry struct {
 	Terminal trustedrouter.FrozenTerminal
 	// Reason names the failure path: retry_exhausted, queue_full, evicted,
-	// queue_disabled or shutdown. It is metadata for the sweeper's logs.
+	// queue_disabled or shutdown; first_failure is a Copy's. It is metadata
+	// for the writer's logs.
 	Reason string
 	// Attempts is how many deliveries the enclave tried before parking.
 	Attempts int
+	// Copy is the copy its job had, if any: not needed once this entry is in
+	// the store.
+	Copy *Copy
 }
 
 // Object is the envelope written to the store.
@@ -199,10 +203,12 @@ type Result struct {
 // Writer parks terminals in an object store. Writes are queued and done by
 // one goroutine so no request or retry path waits on GCS.
 type Writer struct {
-	store  ObjectStore
-	signer spendlease.DigestSigner
-	logf   func(string, ...any)
-	now    func() time.Time
+	store   ObjectStore
+	copies  Store         // CopyTo's; nil: no copies are made
+	copying chan struct{} // a token for each copy that waits or is written
+	signer  spendlease.DigestSigner
+	logf    func(string, ...any)
+	now     func() time.Time
 
 	writeTimeout time.Duration
 	retryDelay   time.Duration
@@ -215,6 +221,11 @@ type Writer struct {
 	pending   int
 	drained   *sync.Cond
 	dropped   int
+
+	// ctx is Start's. Copies are written under it, one at a time: the one that
+	// has slot.
+	ctx  context.Context
+	slot chan struct{}
 }
 
 // NewWriter returns a writer over store. signer may be nil (no boot auth in
@@ -231,6 +242,7 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 		writeTimeout: defaultWriteTimeout,
 		retryDelay:   writeRetryDelay,
 		queue:        make(chan Entry, defaultQueueSize),
+		slot:         make(chan struct{}, 1),
 	}
 	w.drained = sync.NewCond(&w.pendingMu)
 	return w
@@ -261,7 +273,10 @@ func (w *Writer) Start(ctx context.Context) {
 	if w == nil {
 		return
 	}
-	w.startOnce.Do(func() { go w.run(ctx) })
+	w.startOnce.Do(func() {
+		w.ctx = ctx
+		go w.run(ctx)
+	})
 }
 
 // Offer queues entry without blocking. It reports false, and logs, when the
@@ -312,7 +327,7 @@ func (w *Writer) Flush(ctx context.Context) error {
 	}
 }
 
-// Pending reports entries offered and not yet written.
+// Pending reports entries offered and not yet written or given up on.
 func (w *Writer) Pending() int {
 	if w == nil {
 		return 0
@@ -347,6 +362,7 @@ func (w *Writer) writeWithRetry(ctx context.Context, entry Entry) {
 		if err == nil {
 			w.logf("settle_outbox.written object=%q auth_id=%q kind=%q reason=%q attempts=%d already_durable=%t",
 				result.Name, authID, kind, entry.Reason, entry.Attempts, result.AlreadyDurable)
+			entry.Copy.Drop()
 			return
 		}
 		w.logf("settle_outbox.write_failed auth_id=%q kind=%q reason=%q write_attempt=%d err=%q",
