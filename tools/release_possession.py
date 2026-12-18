@@ -59,7 +59,11 @@ IMAGE_KEY = "tee-image-reference"
 # Only one '@' and the reference alphabet are kept of the grammar, and the
 # part before '@' is sized by the grammar's own limits: a repository name of
 # at most 255 characters and a tag of at most 128, so at most 384 with the
-# ':'. This pattern and the next are matched against the whole of a reference.
+# ':'. A reference outside this form, such as one whose registry is written
+# as a bracketed address or whose name before '@' is longer, is not read as
+# pinned: it cannot be told, and counts as one the list names, which is the
+# careful side. This pattern and the next are matched against the whole of a
+# reference.
 PINNED_REFERENCE = re.compile(r"[A-Za-z0-9._/:-]{0,384}@(sha256:[0-9a-f]{64})")
 # A release's own tag, as the release workflow forms it. That workflow never
 # moves one to another image, and it resolves the tags of the running
@@ -69,11 +73,14 @@ RELEASE_REFERENCE = re.compile(
     r"us-central1-docker\.pkg\.dev/" + re.escape(release.PROJECT)
     + r"/quill/enclave-multi:gcp-release-[0-9a-f]{7,40}")
 # What gcloud is told for the reads about machines outside the inventory: a
-# listing that cannot reach a zone fails instead of leaving that zone out, and
-# gcloud keeps no file of what it read.
+# listing that cannot reach a zone fails instead of leaving that zone out,
+# gcloud keeps no file of what it read, and it sends no usage report. gcloud
+# starts that report as a process of its own session, which the end of a read
+# would not reach.
 OBSERVER_SETTINGS = {
     "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
     "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
+    "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING": "true",
 }
 
 
@@ -315,47 +322,73 @@ def inventory(*, strict=True):
     return Fleet(members, targets, stable, without_vm)
 
 
-def _observe(args, seconds):
-    """One read under OBSERVER_SETTINGS, in the time it is given and never
-    longer than READ_SECONDS; stderr never enters the answer.
+def _observe(args, deadline):
+    """One read under OBSERVER_SETTINGS, over by ``deadline`` (a
+    ``time.monotonic()`` value) and never longer than READ_SECONDS; stderr
+    never enters the answer.
 
-    With no time left nothing is started. gcloud reads nothing on stdin and
-    runs in a session of its own. When its time is over, or anything is
-    raised while it is waited for, its whole process group is killed and
-    gcloud is waited for, before this returns or raises: nothing that the
-    read started outlives it.
+    What is left is reckoned right before gcloud starts and again before it
+    is waited for, so that the time it takes to start counts too: with
+    nothing left, nothing is started, or what was started is ended. gcloud
+    reads nothing on stdin and leads a process group of its own. Once gcloud
+    has exited, whatever its status, or its time is over, or anything is
+    raised while it runs, that whole group is ended and gcloud is reaped,
+    before this returns or raises. An answer that is whole only after
+    ``deadline`` is refused as one that came too late.
     """
-    if not seconds > 0:
-        raise subprocess.TimeoutExpired("gcloud", 0)
-    seconds = min(READ_SECONDS, seconds)
+    deadline = min(deadline, time.monotonic() + READ_SECONDS)
     with tempfile.TemporaryFile() as output:
+        if not deadline - time.monotonic() > 0:
+            raise subprocess.TimeoutExpired("gcloud", 0)
         child = subprocess.Popen(["gcloud", *args, f"--project={release.PROJECT}", "--quiet"],
                                  stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
                                  env={**os.environ, **OBSERVER_SETTINGS}, start_new_session=True)
         try:
-            code = child.wait(timeout=seconds)
-        except BaseException:
-            # Killed before gcloud is reaped, while its number still names
-            # its group.
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            child.wait()
-            raise
-        if code != 0:
-            raise subprocess.CalledProcessError(code, "gcloud")
+            _await_exit(child.pid, deadline)
+        finally:
+            _end_group(child)
         output.seek(0)
         raw = output.read(MAX_BYTES + 1)
+    if not time.monotonic() <= deadline:
+        raise subprocess.TimeoutExpired("gcloud", 0)
+    if child.returncode != 0:
+        raise subprocess.CalledProcessError(child.returncode, "gcloud")
     if len(raw) > MAX_BYTES:
         raise ValueError("cloud response bound")
     return raw
 
 
-def workload_machines(seconds=READ_SECONDS):
+def _await_exit(pid, deadline):
+    """Return once the child ``pid`` has exited, leaving it unreaped, or
+    raise TimeoutExpired once ``deadline`` has passed. What is left is
+    reckoned before the child is first asked, and before every pause."""
+    pause = 0.001
+    while True:
+        left = deadline - time.monotonic()
+        if not left > 0:
+            raise subprocess.TimeoutExpired("gcloud", 0)
+        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            return
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, 0.05)
+
+
+def _end_group(child):
+    """End every process of the group that ``child`` leads with signal 9,
+    then reap ``child``. The group is signalled while ``child`` is not yet
+    reaped, so that its number still names this group and no other. A group
+    that has no process left is no error."""
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    child.wait()
+
+
+def workload_machines(deadline=math.inf):
     """Every VM of the project that is told a workload image, as
-    {zone/id: image reference}: one read, in ``seconds`` and bounded as the
-    inventory's is.
+    {zone/id: image reference}: one read, over by ``deadline`` (see
+    ``_observe``) and bounded as the inventory's is.
 
     The listing is flattened to one row for each metadata item, filtered to
     the one key, and printed as the zone, the number and that one item, so
@@ -369,7 +402,7 @@ def workload_machines(seconds=READ_SECONDS):
         "compute", "instances", "list", "--flatten=metadata.items[]",
         f"--filter=metadata.items.key~^{IMAGE_KEY}$",
         "--format=json(zone,id,metadata.items.key,metadata.items.value)",
-        f"--limit={MAX_INSTANCES + 1}"], seconds) or b"null")
+        f"--limit={MAX_INSTANCES + 1}"], deadline) or b"null")
     if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
         raise ValueError("inventory bound")
     machines = {}
@@ -394,15 +427,16 @@ def pinned_digest(reference):
     return found.group(1) if found else None
 
 
-def image_digest(reference, seconds=READ_SECONDS):
-    """The digest that a release's tag names in the registry, read in
-    ``seconds``. None when the reference is not a release's tag, and when
-    the registry does not say, for whatever reason."""
+def image_digest(reference, deadline=math.inf):
+    """The digest that a release's tag names in the registry, read by
+    ``deadline`` (see ``_observe``). None when the reference is not a
+    release's tag, and when the registry does not say, for whatever
+    reason."""
     if type(reference) is not str or not RELEASE_REFERENCE.fullmatch(reference):
         return None
     try:
         raw = _observe(["artifacts", "docker", "images", "describe", reference,
-                        "--format=value(image_summary.digest)"], seconds)
+                        "--format=value(image_summary.digest)"], deadline)
         digest = raw.decode("ascii")
     except Exception:
         return None

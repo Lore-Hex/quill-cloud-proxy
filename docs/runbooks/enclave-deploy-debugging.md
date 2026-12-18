@@ -76,8 +76,13 @@ hostname only), and it gets canonical traffic only once it is in
 built, and prints which rule broke:
 
 - **`production MIG <region>:<mig> is in neither inventory`** — someone created
-  a MIG by hand, or a retired one was never deleted. Delete it, or list it
-  (pending if it is being bootstrapped).
+  a MIG by hand, or a retired one was never deleted. If it is meant to exist,
+  list it (pending if it is being bootstrapped). Do not delete it directly:
+  its instances may run an image that the custody list names and hold a key
+  that no check sees. It is removed only by the guarded removal by name
+  that section 11 describes (under "The note about a machine outside the
+  inventory"). While that procedure is not available, defer the removal:
+  the group stays, and so does this refusal.
 - **`main inventory MIG <region>:<mig> does not exist in production`** — a
   serving region's MIG is gone, or a region was added to
   `tools/gcp-enclave-migs.txt` before its first deploy. Only
@@ -343,7 +348,8 @@ minutes.
   signed at different commits; or the list lacks the release's image or
   the image of a running instance.
 - **`deadline_exceeded`**: the time ended inside a read. The reason of
-  the round before it is not printed: read the reads in the job's log.
+  the round before it is not printed, and the check logs nothing of its
+  single reads.
 
 `list_not_adopted` and the two `insufficient_` reasons are judged only
 while an epoch is live. Any other reason (`invalid_arguments`,
@@ -352,33 +358,48 @@ is a fault of the job or its runner, not of the fleet.
 
 **The note about a machine outside the inventory.** Entry's rule about
 a machine outside the inventory does not block yet. What it would have
-refused is written to a file of the job, never to the check's own
-output, so it can neither change the entry's result nor keep it
-waiting. The step right after the check, `Show the note of a rule that
-does not block yet`, prints it. A job that passed may show there
+refused is written to a new file that the job makes for it, never to the
+check's own output, so it can neither change the entry's result nor
+keep it waiting. The step right after the check, `Show the note of a
+rule that does not block yet`, prints it. When the job could not make
+that file, the check runs without it, the rule is not judged in that
+release, and that step is skipped. A job that passed may show there
 `release continuity: a rule that does not block yet would have refused (outside_inventory)`.
 A machine of the project is told a workload image and is in none of the
 inventoried groups, and one of these holds. Find out which:
 
 - its image is one the list names: by its digest, or by a release's
   own tag that the registry resolves to a listed image;
-- its image is named by a reference that neither ends in a digest nor
-  is a release's own tag, so it cannot be told;
+- its image is named by a reference of neither form below, so it
+  cannot be told;
 - the registry did not resolve its release tag, or not in the thirty
   seconds one judgement has;
 - more than four release tags outside the inventory would have had to
   be resolved.
 
 In each case the rule counts the image as listed, because such a
-machine could hold a key that no check sees. A reference that ends in
-`@sha256:` and a digest is judged by that digest alone, whatever name
-stands before it. List the machines that are told a workload image as
-the check does, with the check's two settings for this one command (a
-listing that cannot reach a zone fails instead of leaving the zone
-out, and gcloud keeps no log file of what it read):
+machine could hold a key that no check sees. The rule knows the two
+forms of reference that the release's own templates have:
+
+- a reference pinned by digest: a name of at most 384 characters of
+  letters, digits and `._/:-`, then `@sha256:` and 64 lower-case hex
+  digits. It is judged by that digest alone, whatever the name.
+- a release's own tag:
+  `us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-`
+  and 7 to 40 lower-case hex digits. The registry resolves it.
+
+A reference of any other form cannot be told, even one that a registry
+would take, such as a registry written as a bracketed address with a
+port, or a longer name before the digest: it counts as listed, so the
+rule refuses it once it blocks. That is the careful side. List the
+machines that are told a workload image as the check does, with the
+check's three settings for this one command (a listing that cannot
+reach a zone fails instead of leaving the zone out, gcloud keeps no log
+file of what it read, and it sends no usage report):
 
 ```
 CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true \
+  CLOUDSDK_CORE_DISABLE_USAGE_REPORTING=true \
   gcloud compute instances list --project=quill-cloud-proxy --quiet \
   --flatten='metadata.items[]' \
   --filter='metadata.items.key~^tee-image-reference$' \
@@ -389,6 +410,14 @@ It prints each machine's zone, number and image reference, and nothing
 else of it. A listing that failed, or ended with an error such as
 `Some requests did not succeed`, concludes nothing, even when it
 printed rows first: they are a part of the project only. Read again.
+The check reads the same listing with two checks more, and its note
+says `(invalid_fleet)` for a listing that fails either. It takes at
+most 257 rows (`--limit=257`): more than 256 means that more pages
+follow than it reads, so a listing by hand of more than 256 rows is one
+the check could not have read whole. And it reads the rows as
+JSON (`--format=json(zone,id,metadata.items.key,metadata.items.value)`)
+that must parse, with exactly a zone, a number and one item whose key
+is `tee-image-reference` and whose value is a string, in every row.
 Then compare the zone and number of each row with the instances of the
 groups that the check counts: each region's group in
 `tools/gcp-enclave-migs.txt` and in `tools/gcp-enclave-migs-pending.txt`.
@@ -422,9 +451,23 @@ be trusted: a zone was not reached, the read failed or ran out of time,
 the listing did not show every machine of the inventory, or a row of
 another key came through its filter. Read it again by hand, as above,
 before concluding anything about the machines.
+`(deadline_exceeded)` means entry's own time was over before the rule
+could be judged: it may not have listed anything at all, so it is no
+evidence about the machines either way. Make the listing by hand, as
+above.
 `(internal_error)` means the rule's own code failed: that is a fault to
 fix before the rule is made to refuse, and it says nothing about the
 machines.
+
+Each read of the rule starts gcloud as the leader of a process group
+of its own, and ends that whole group once gcloud has exited, whatever
+its status, or once the read's time is over, before the read returns.
+Two things are beyond that. A process that gcloud, or a process of its
+group, starts in a session of its own is in no group of the read; the
+check's settings turn off gcloud's usage report, the one such
+process gcloud is known to start. And when the check itself is ended by
+force, by its step's time limit or a cancelled job, the groups of its
+reads are left to the runner's own cleanup at the end of the job.
 
 **Exit, `continuity-after`.** Every region is rolled. The job reads the
 baseline that the entry wrote and waits at most four minutes. It can end

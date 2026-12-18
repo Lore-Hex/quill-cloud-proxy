@@ -114,7 +114,7 @@ class ContinuityOfflineBase(unittest.TestCase):
         # reference (a digest, None for a failed read, an exception, or
         # bytes; a list of these is one answer for each coming read).
         # `read_seconds` is how long each read takes, and `read_waits` the
-        # time each read was given.
+        # time each read had from its deadline, as the real read reckons it.
         self.other_machines = {}
         self.listings = []
         self.registry = {}
@@ -213,9 +213,11 @@ class ContinuityOfflineBase(unittest.TestCase):
             **others,
         }
 
-    def observe(self, args, seconds):
-        """The read as it is: with no time left nothing is started, and a
-        read that takes longer than its time ends when its time is over."""
+    def observe(self, args, deadline):
+        """The read as it is: it has until ``deadline``, and never more than
+        one read may take; with no time left nothing is started, and a read
+        that takes longer than its time ends when its time is over."""
+        seconds = min(gate.READ_SECONDS, deadline - self.tick)
         self.read_waits.append(seconds)
         self.read_threads.add(threading.get_ident())
         if not seconds > 0:
@@ -2235,6 +2237,21 @@ class OutsideInventoryTests(ContinuityOfflineBase):
                 self.assert_would_refuse("outside_inventory")
                 self.assertEqual(self.digest_reads, [])
 
+    def test_a_digest_after_a_name_of_a_form_no_release_uses_counts_as_listed(self):
+        # The reader takes a digest only after a name of the forms that the
+        # release's references have (the runbook names them). A registry's
+        # own parser takes more: a registry written as a bracketed address
+        # with its port, and 385 characters before the '@' where that parser
+        # counts the registry apart from the name. Such a reference cannot be
+        # told, and counts as one the list names, whatever its digest: the
+        # careful side. Nothing is asked about it.
+        for name in ("[2001:db8::1]:5000/quill", "registry.example/" + "r" * 240 + ":" + "t" * 127):
+            with self.subTest(name=name[:40]):
+                self.other_machines = {STRAY: name + "@" + UNLISTED}
+                self.registry = {}
+                self.assert_would_refuse("outside_inventory")
+                self.assertEqual(self.digest_reads, [])
+
     def test_a_digest_is_compared_before_anything_is_asked(self):
         pinned = {f"us-central1-b/{950 + n}": f"{IMAGE}:gcp-release-{n:08x}@sha256:{n:064x}" for n in range(1, 7)}
         tags = {f"us-central1-b/{970 + n}": f"{IMAGE}:gcp-release-{n:08x}" for n in range(1, 5)}
@@ -2317,6 +2334,21 @@ class OutsideInventoryTests(ContinuityOfflineBase):
             self.assert_would_refuse("invalid_fleet")
         with patch.object(gate, "image_digest", side_effect=RuntimeError("registry")):
             self.assert_would_refuse("outside_inventory")
+
+    def test_a_blocking_rule_needs_no_note_file(self):
+        # The job runs entry without a note file when it could not make one.
+        # The rule that blocks still refuses a machine outside the inventory
+        # whose image the list names, and passes one whose image it does not.
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        code, out, err, note = self.entry(True, seconds=continuity.POLL_SECONDS, note_file=None)
+        self.assertEqual((code, out, err, note), (1, "", "release continuity refused (outside_inventory)\n", ""))
+        self.assertEqual((self.machine_reads, self.digest_reads), (1, [STRAY_REFERENCE]))
+        self.registry = {STRAY_REFERENCE: UNLISTED}
+        code, out, err, note = self.entry(True, note_file=None)
+        self.assertEqual((code, err, note), (0, "", ""))
+        self.assertRegex(out, r"\A[0-9a-f]+\n\Z")
+        self.assertEqual((self.machine_reads, self.digest_reads), (1, [STRAY_REFERENCE]))
 
     def test_a_blocking_rule_asks_again_and_passes_once_the_machine_is_gone(self):
         self.record_all(self.before_vms, self.before_images, number=2)
@@ -2420,9 +2452,9 @@ class OutsideInventoryTests(ContinuityOfflineBase):
         waits = []
         observe = self.observe
 
-        def kept(args, seconds):
-            waits.append(seconds)
-            return observe(args, seconds)
+        def kept(args, deadline):
+            waits.append(min(gate.READ_SECONDS, deadline - self.tick))
+            return observe(args, deadline)
 
         with patch.object(gate, "_observe", side_effect=kept):
             self.assert_would_refuse("outside_inventory", reads_take=continuity.OUTSIDE_SECONDS)
@@ -2487,9 +2519,9 @@ class OutsideInventoryTests(ContinuityOfflineBase):
         out = io.StringIO()
         observe = self.observe
 
-        def read(args, seconds):
+        def read(args, deadline):
             written.append(out.getvalue())
-            return observe(args, seconds)
+            return observe(args, deadline)
 
         with patch.object(gate, "_observe", side_effect=read):
             self.assertEqual(self.entry(False, stdout=out)[0], 0)
@@ -2692,7 +2724,9 @@ class OutsideReadsEndTests(unittest.TestCase):
         self.assertEqual((reason, started), ("invalid_fleet", [["compute", "instances"]]))
 
     def test_a_registry_read_that_does_not_end_in_its_time_is_ended(self):
-        reason, started = self.judge("artifacts", 1.5)
+        # The listing answers at once, but its start counts against the
+        # judgement's time too: it is given room for a slow start.
+        reason, started = self.judge("artifacts", 3.0)
         self.assertEqual((reason, started), ("outside_inventory", [["compute", "instances"], ["artifacts", "docker"]]))
 
 

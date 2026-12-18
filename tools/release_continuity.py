@@ -106,8 +106,8 @@ OUTSIDE_INVENTORY_BLOCKS = False
 # What one judgement of that rule may take: the listing and the registry
 # reads together, and how many registry reads. With more release tags
 # outside the inventory than that, or less time, the rule refuses. Each read
-# is given what is left of that time, at most READ_SECONDS, and ends with
-# everything it started when its time is over.
+# must be over by the end of that time and takes at most READ_SECONDS, the
+# time gcloud takes to start included, and ends with its whole process group.
 OUTSIDE_SECONDS = 30
 MAX_OUTSIDE_READS = 4
 NOTE_OUTPUT = "::warning::release continuity: a rule that does not block yet would have refused ({})"
@@ -742,14 +742,14 @@ def _outside_reason(fleet, listed: tuple[str, ...], seconds: float) -> str | Non
     compared as it stands, before anything is asked. A release's own tag is
     resolved by the registry. Any other reference cannot be told.
 
-    The reads are made on the caller's own thread, each with what is left of
-    ``seconds``: a read ends, with everything it started, when its time is
-    over, so none outlives this judgement. A read that raises is a read that
-    failed.
+    The reads are made on the caller's own thread, and each must be over by
+    the end of ``seconds``, counted from now: the time gcloud takes to start
+    counts, an answer that comes later is refused, and a read ends with its
+    whole process group. A read that raises is a read that failed.
     """
     end = time.monotonic() + seconds
     try:
-        machines = gate.workload_machines(min(gate.READ_SECONDS, end - time.monotonic()))
+        machines = gate.workload_machines(end)
     except Exception:
         return "invalid_fleet"
     if not set(fleet.members) <= set(machines):
@@ -769,7 +769,7 @@ def _outside_reason(fleet, listed: tuple[str, ...], seconds: float) -> str | Non
         # A read that failed, or had no time left, gives None, as a
         # reference that is no release's tag does.
         try:
-            digest = gate.image_digest(reference, min(gate.READ_SECONDS, end - time.monotonic()))
+            digest = gate.image_digest(reference, end)
         except Exception:
             digest = None
         if digest is None or digest in listed:

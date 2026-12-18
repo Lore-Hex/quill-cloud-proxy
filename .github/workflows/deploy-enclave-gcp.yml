@@ -761,11 +761,18 @@ jobs:
           set -euo pipefail
           baseline_file="$(mktemp "${RUNNER_TEMP}/continuity-baseline-XXXXXX")"
           trap 'rm -f "$baseline_file"' EXIT
-          # What a rule that does not block yet would have refused goes to
-          # this file, never to the check's own output; the next step prints it.
-          note_file="${RUNNER_TEMP}/continuity-before-note"
-          : > "$note_file"
-          timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" --policy-sha256 "$POLICY_SHA256" --note-file "$note_file" > "$baseline_file"
+          # What a rule that does not block yet would have refused goes to a
+          # new file of its own, never to the check's output, and the next
+          # step prints it. Nothing about that file may stop the check: when
+          # it cannot be made, the check runs without it (the positional
+          # parameters hold its two arguments or none), and the next step,
+          # which is handed no file, is skipped.
+          set --
+          if note_file="$(mktemp "${RUNNER_TEMP}/continuity-note-XXXXXX" 2>/dev/null)"; then
+            set -- --note-file "$note_file"
+            printf 'note_file=%s\n' "$note_file" 2>/dev/null >> "$GITHUB_OUTPUT" || true
+          fi
+          timeout -s 9 1510s "${RUNNER_TEMP}/proof-verifier/bin/python" -m tools.release_continuity before --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST" --policy-sha256 "$POLICY_SHA256" "$@" > "$baseline_file"
           python3 - "$baseline_file" <<'PY'
           import os, re, sys
 
@@ -780,17 +787,40 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "ab") as output:
               output.write(b"baseline=" + raw + b"\n")
           PY
-      # Prints the note of the check before it, and only whole lines of the
-      # note's own form, at most five of the file's first 4 KiB, so that
-      # nothing else the file might hold becomes a command of the runner. It
-      # never fails the job.
+      # Prints the note of the check before it: only from a regular file that
+      # is no link, opened so that nothing can make it wait, in ten seconds at
+      # most. Of the file's first 4 KiB it prints only whole lines of the
+      # note's own form, at most five: one byte more is read, so that a line
+      # that fills them is printed only when its newline follows, and a last
+      # line without its newline is not printed. Nothing else the file might
+      # hold becomes a command of the runner. It never fails the job.
       - name: Show the note of a rule that does not block yet
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.continuity-before.outputs.note_file != '' }}
         continue-on-error: true
         timeout-minutes: 1
+        env:
+          NOTE_FILE: ${{ steps.continuity-before.outputs.note_file }}
         run: |
-          head -c 4096 "${RUNNER_TEMP}/continuity-before-note" 2>/dev/null \
+          timeout -s 9 10s python3 - "$NOTE_FILE" 2>/dev/null <<'PY' \
             | LC_ALL=C grep -a -m 5 -x -E '::warning::release continuity: a rule that does not block yet would have refused \([a-z]+(_[a-z]+)*\)' || true
+          import os, stat, sys
+
+          try:
+              handle = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+          except OSError:
+              raise SystemExit(0)
+          head = b""
+          try:
+              if stat.S_ISREG(os.fstat(handle).st_mode):
+                  while len(head) < 4097:
+                      part = os.read(handle, 4097 - len(head))
+                      if not part:
+                          break
+                      head += part
+          finally:
+              os.close(handle)
+          sys.stdout.buffer.write(head[: head.rfind(b"\n") + 1])
+          PY
           exit 0
       - name: Verify shared cloud reservation after pre-rollout continuity check
         timeout-minutes: 3

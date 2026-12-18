@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,9 +41,13 @@ SYNTHETIC_RUN_NUMBER = "42"
 # The most characters of baseline that the two continuity steps pass on.
 STEP_BASELINE_CHARS = 65536
 # The step after entry's check that prints the note of a rule that does not
-# block yet, and the file the check appends that note to.
+# block yet. The check appends that note to a new file of the job's temp
+# directory, which the step before it makes and names, as this pattern
+# shows; a name that such a file could have had at a fixed place there
+# matters to neither step, whatever is at it.
 NOTE_STEP = "Show the note of a rule that does not block yet"
-NOTE_FILE = "continuity-before-note"
+NOTE_PATH = re.compile(r"\$RUNNER_TEMP/continuity-note-[A-Za-z0-9]{6}")
+FIXED_NOTE_NAME = "continuity-before-note"
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -355,15 +360,12 @@ class ContinuityWorkflowTests(unittest.TestCase):
                 '--source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"'
             )
             if phase == "before":
-                expected_cli += ' --policy-sha256 "$POLICY_SHA256" --note-file "$note_file"'
+                # The note file's two arguments, or none: how the step makes
+                # that file is run, not read (see the shell tests below).
+                expected_cli += ' --policy-sha256 "$POLICY_SHA256" "$@" > "$baseline_file"'
             self.assertIn(expected_cli, verify["run"], job_name)
             if phase == "before":
-                # The note file is the job's own, made empty before the check
-                # runs, and the step that prints its note comes right after.
-                lines = verify["run"].splitlines()
-                made = lines.index(f'note_file="${{RUNNER_TEMP}}/{NOTE_FILE}"')
-                self.assertEqual(lines[made + 1], ': > "$note_file"')
-                self.assertLess(made + 1, next(i for i, line in enumerate(lines) if expected_cli in line))
+                # The step that prints the note comes right after the check.
                 self.assertEqual(steps[verify_idx + 1].get("name"), NOTE_STEP)
             else:
                 self.assertNotIn("--note-file", verify["run"], job_name)
@@ -573,8 +575,21 @@ class ContinuityWorkflowTests(unittest.TestCase):
         return bin_dir, timeout_record, root / "captured.json"
 
     def _run_before_step(
-        self, stdout_bytes: bytes, *, exit_code: int = 0
-    ) -> tuple[subprocess.CompletedProcess[str], str, str, dict]:
+        self, stdout_bytes: bytes, *, exit_code: int = 0, note_setup: str | None = None
+    ) -> tuple[subprocess.CompletedProcess[str] | None, str, str, dict, dict]:
+        """Runs the entry step as the job does, with a stand-in for the check.
+
+        ``note_setup`` prepares the job's temp directory first: None leaves
+        it as a runner makes it, "mktemp_fails" makes mktemp fail for the
+        note's file alone, "directory", "fifo" or "link" puts that at the
+        fixed name a note file could have had, and "no_output" makes the
+        job's output file one that nothing can be appended to. Returns the
+        process (None when it had not ended in its time), what the step
+        handed on (with the temp directory written as ``$RUNNER_TEMP``), the
+        time limit it gave the check, what the stand-in recorded at its last
+        run, and how often it ran together with what is at the fixed name
+        afterwards.
+        """
         step = _step_by_name(self.jobs["continuity-before"], "Verify release continuity before rollout")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -583,13 +598,20 @@ class ContinuityWorkflowTests(unittest.TestCase):
             bin_dir, timeout_record, captured = self._make_runtime_stub(
                 root,
                 """
-import json, os, sys
+import json, os, stat, sys
 from pathlib import Path
 argv = sys.argv[1:]
+with open(os.environ["CALLS"], "a", encoding="utf-8") as calls:
+    calls.write("called\\n")
 note = Path(argv[argv.index("--note-file") + 1]) if "--note-file" in argv else None
+found = None if note is None or not os.path.lexists(note) else note.lstat()
 Path(os.environ["CAPTURED"]).write_text(json.dumps({
     "argv": [a.replace(os.environ["RUNNER_TEMP"], "$RUNNER_TEMP") for a in argv],
-    "note_file_is_empty": note is not None and note.is_file() and note.stat().st_size == 0,
+    "note_file": None if found is None else {
+        "regular": stat.S_ISREG(found.st_mode),
+        "size": found.st_size,
+        "mode": oct(stat.S_IMODE(found.st_mode)),
+    },
     "has_gh_token": "GH_TOKEN" in os.environ,
     "gh_token_is_the_jobs": os.environ.get("GH_TOKEN") == os.environ["EXPECTED_READER"],
 }), encoding="utf-8")
@@ -599,15 +621,38 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
 """,
             )
             gh_output = root / "github-output.txt"
-            gh_output.touch()
-            # Whatever the file held before, the check finds it empty.
-            (root / NOTE_FILE).write_text("stale\n", encoding="utf-8")
+            if note_setup == "no_output":
+                gh_output.mkdir()
+            else:
+                gh_output.touch()
+            calls = root / "calls.txt"
+            fixed = root / FIXED_NOTE_NAME
+            kept = root / "kept.txt"
+            kept.write_text("kept\n", encoding="utf-8")
+            if note_setup == "directory":
+                fixed.mkdir()
+            elif note_setup == "fifo":
+                os.mkfifo(fixed)
+            elif note_setup == "link":
+                fixed.symlink_to(kept)
+            else:
+                self.assertIn(note_setup, (None, "mktemp_fails", "no_output"))
             wrapper = (
                 'timeout() {\n'
                 '  [ "$1" = "-s" ] && [ "$2" = "9" ] || return 99\n'
                 '  printf "%s\\n" "$3" > "$TIMEOUT_RECORD"\n'
                 '  shift 3\n'
                 '  "$@"\n'
+                '}\n'
+                'mktemp() {\n'
+                '  case "$1" in\n'
+                '    "$RUNNER_TEMP"/continuity-note-*)\n'
+                '      if [ -n "${NOTE_MKTEMP_FAILS:-}" ]; then\n'
+                '        echo "mktemp: no file made" >&2\n'
+                '        return 1\n'
+                '      fi ;;\n'
+                '  esac\n'
+                '  command mktemp "$@"\n'
                 '}\n'
             )
             env = {
@@ -626,19 +671,37 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 "CAPTURED": str(captured),
                 "PAYLOAD_FILE": str(payload_file),
                 "STUB_EXIT": str(exit_code),
+                "CALLS": str(calls),
             }
-            proc = subprocess.run(
-                ["bash", "-c", wrapper + step["run"]],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            if note_setup == "mktemp_fails":
+                env["NOTE_MKTEMP_FAILS"] = "1"
+            try:
+                proc = subprocess.run(
+                    ["bash", "-c", wrapper + step["run"]],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            except subprocess.TimeoutExpired:
+                proc = None
+            if not os.path.lexists(fixed):
+                left = "nothing"
+            elif fixed.is_symlink():
+                left = "link to " + kept.read_text(encoding="utf-8")
+            elif fixed.is_dir():
+                left = "directory"
+            else:
+                left = "fifo" if stat.S_ISFIFO(fixed.lstat().st_mode) else "file"
             return (
                 proc,
-                gh_output.read_text(encoding="utf-8"),
+                "" if gh_output.is_dir() else gh_output.read_text(encoding="utf-8").replace(str(root), "$RUNNER_TEMP"),
                 timeout_record.read_text(encoding="utf-8").strip() if timeout_record.exists() else "",
                 json.loads(captured.read_text(encoding="utf-8")) if captured.exists() else {},
+                {
+                    "calls": len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0,
+                    "fixed_name": left,
+                },
             )
 
     def test_continuity_before_shell_validates_baseline_and_never_logs_it(self) -> None:
@@ -654,9 +717,13 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             ("tool_max", (tool_max + "\n").encode("ascii"), tool_max),
         ):
             with self.subTest(case=label):
-                proc, gh_out, timeout_arg, info = self._run_before_step(payload)
+                proc, gh_out, timeout_arg, info, ran = self._run_before_step(payload)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(gh_out, f"baseline={expected}\n")
+                self.assertEqual(ran["calls"], 1)
+                # The step hands on the note file it made, and the baseline.
+                note = info["argv"][-1]
+                self.assertRegex(note, NOTE_PATH)
+                self.assertEqual(gh_out, f"note_file={note}\nbaseline={expected}\n")
                 self.assertEqual(timeout_arg, "1510s")
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn(expected, proc.stdout + proc.stderr)
@@ -683,10 +750,11 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                         "--policy-sha256",
                         SYNTHETIC_POLICY_SHA256,
                         "--note-file",
-                        f"$RUNNER_TEMP/{NOTE_FILE}",
+                        note,
                     ],
                 )
-                self.assertIs(info["note_file_is_empty"], True)
+                # A new file of the job's alone, empty when the check starts.
+                self.assertEqual(info["note_file"], {"regular": True, "size": 0, "mode": "0o600"})
 
         bad_cases = (
             ("empty", b"", 0),
@@ -706,23 +774,79 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
         )
         for label, payload, rc in bad_cases:
             with self.subTest(bad=label):
-                proc, gh_out, _, _ = self._run_before_step(payload, exit_code=rc)
+                proc, gh_out, _, info, ran = self._run_before_step(payload, exit_code=rc)
                 self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(ran["calls"], 1)
                 self.assertNotIn(SYNTHETIC_READER, proc.stdout + proc.stderr + gh_out)
-                self.assertEqual(gh_out, "")
+                # No baseline is handed on; the note file is, as before the check.
+                self.assertEqual(gh_out, f"note_file={info['argv'][-1]}\n")
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
                 self.assertNotIn("ef01", proc.stdout + proc.stderr)
 
+    def test_nothing_about_the_note_file_stops_or_holds_the_check_before_it(self) -> None:
+        # The note file is optional: however its making goes, and whatever
+        # the job's temp directory holds at a name it could have had, the
+        # check runs once and its result is the step's.
+        expected_argv = [
+            "-m", "tools.release_continuity", "before",
+            "--run", SYNTHETIC_RUN_ID, "--attempt", SYNTHETIC_ATTEMPT,
+            "--source", SYNTHETIC_SHA, "--incoming", SYNTHETIC_DIGEST_NEW,
+            "--policy-sha256", SYNTHETIC_POLICY_SHA256,
+        ]
+        left_alone = {None: "nothing", "mktemp_fails": "nothing", "directory": "directory",
+                      "fifo": "fifo", "link": "link to kept\n"}
+        for setup, left in left_alone.items():
+            with self.subTest(setup=setup):
+                proc, gh_out, timeout_arg, info, ran = self._run_before_step(b"deadbeef\n", note_setup=setup)
+                self.assertIsNotNone(proc, "the step had not ended in its time")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((ran["calls"], timeout_arg), (1, "1510s"))
+                self.assertEqual(ran["fixed_name"], left)
+                if setup == "mktemp_fails":
+                    # The check runs without a note file, and none is handed
+                    # on: the step that prints the note is skipped.
+                    self.assertEqual(info["argv"], expected_argv)
+                    self.assertIsNone(info["note_file"])
+                    self.assertEqual(gh_out, "baseline=deadbeef\n")
+                else:
+                    note = info["argv"][-1]
+                    self.assertRegex(note, NOTE_PATH)
+                    self.assertEqual(info["argv"], [*expected_argv, "--note-file", note])
+                    self.assertEqual(info["note_file"], {"regular": True, "size": 0, "mode": "0o600"})
+                    self.assertEqual(gh_out, f"note_file={note}\nbaseline=deadbeef\n")
+        # A job output that the note file's name cannot be appended to does
+        # not keep the check from running; only the baseline's own hand-on
+        # fails the step then.
+        proc, gh_out, _, info, ran = self._run_before_step(b"deadbeef\n", note_setup="no_output")
+        self.assertIsNotNone(proc, "the step had not ended in its time")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(ran["calls"], 1)
+        self.assertEqual(info["argv"][:-1], [*expected_argv, "--note-file"])
+        # A check that fails still fails the step, with or without the file.
+        for setup in (None, "mktemp_fails", "fifo"):
+            with self.subTest(failing_check=setup):
+                proc, gh_out, _, info, ran = self._run_before_step(b"deadbeef\n", exit_code=1, note_setup=setup)
+                self.assertIsNotNone(proc, "the step had not ended in its time")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(ran["calls"], 1)
+                self.assertNotIn("baseline=", gh_out)
+
     def test_the_note_step_prints_only_whole_lines_of_the_notes_form(self) -> None:
         job = self.jobs["continuity-before"]
         step = _step_by_name(job, NOTE_STEP)
-        # It runs whenever the check before it ran, failed or not, and it can
-        # neither fail the job nor take more than a minute of it. It holds
-        # nothing of the job's.
+        # It runs whenever the check before it ran, failed or not, as long as
+        # that step handed on a note file, and it can neither fail the job
+        # nor take more than a minute of it. It holds nothing of the job's.
         self.assertEqual(
             {k: v for k, v in step.items() if k != "run"},
-            {"name": NOTE_STEP, "if": "${{ !cancelled() }}", "continue-on-error": True, "timeout-minutes": 1},
+            {
+                "name": NOTE_STEP,
+                "if": "${{ !cancelled() && steps.continuity-before.outputs.note_file != '' }}",
+                "continue-on-error": True,
+                "timeout-minutes": 1,
+                "env": {"NOTE_FILE": "${{ steps.continuity-before.outputs.note_file }}"},
+            },
         )
         self.assertNotIn("${{", step["run"])
         self.assertEqual(step["run"].splitlines()[-1], "exit 0")
@@ -761,37 +885,91 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             note("outside_inventory").replace(b"::warning::", b"::error::"),
             b"x" + note("outside_inventory"),
         ]
+        # A line of padding, so that the first note that follows it ends with
+        # the file's 4096th byte.
+        padding = b"p" * (4096 - len(valid[0]) - 1) + b"\n"
+        self.assertEqual(len(padding + valid[0]), 4096)
         cases = {
             "absent": (None, b""),
             "empty": (b"", b""),
             "each_reason": (b"\n".join(valid) + b"\n", b"\n".join(valid) + b"\n"),
-            "without_a_last_newline": (valid[0], valid[0] + b"\n"),
+            # A last line without its newline may be one that was cut.
+            "without_a_last_newline": (valid[0], b""),
+            "after_a_whole_line_without_a_last_newline": (valid[1] + b"\n" + valid[0], valid[1] + b"\n"),
             "mixed": (
                 b"\n".join([not_of_its_form[0], valid[0], *not_of_its_form[1:], valid[1]]) + b"\n",
                 valid[0] + b"\n" + valid[1] + b"\n",
             ),
             "more_than_five": (b"\n".join(valid * 2) + b"\n", b"\n".join((valid * 2)[:5]) + b"\n"),
-            # Only the first 4 KiB is read.
+            # Only the first 4 KiB is read, and the byte after it.
             "past_its_first_4_kib": (b"x" * 4096 + b"\n" + valid[0] + b"\n", b""),
+            # A note whose last byte is the 4096th, on a line that goes on.
+            "a_line_that_goes_on_past_4_kib": (padding + valid[0] + b" and more\n", b""),
+            # The same note whose newline is the byte after them.
+            "a_line_whose_newline_follows_4_kib": (
+                padding + valid[0] + b"\n" + valid[1] + b"\n",
+                valid[0] + b"\n",
+            ),
             "a_directory": ("directory", b""),
+            # Nothing writes to it: opening it must not wait for that.
+            "a_fifo": ("fifo", b""),
+            # Only a regular file is read, whatever a pipe holds.
+            "a_fifo_that_holds_notes": ("fifo with notes", b""),
+            # A link is not followed, wherever it points.
+            "a_link_to_notes": ("link", b""),
         }
         shells = (["bash", "-e", "-c"], ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"])
         for label, (content, printed) in cases.items():
             for shell in shells:
                 with self.subTest(case=label, shell=shell[-2]), tempfile.TemporaryDirectory() as tmp:
-                    path = Path(tmp) / NOTE_FILE
+                    root = Path(tmp)
+                    bin_dir = root / "bin"
+                    bin_dir.mkdir()
+                    (bin_dir / "python3").symlink_to(sys.executable)
+                    # The read's own time limit, recorded and then left to the
+                    # job's timeout command where the system has one.
+                    limits = root / "limits.txt"
+                    (bin_dir / "timeout").write_text(
+                        "#!/bin/sh\n"
+                        'printf "%s %s %s\\n" "$1" "$2" "$3" >> "$LIMITS"\n'
+                        "shift 3\n"
+                        'exec "$@"\n',
+                        encoding="utf-8",
+                    )
+                    (bin_dir / "timeout").chmod(0o755)
+                    path = root / "continuity-note-a1B2c3"
                     if content == "directory":
                         path.mkdir()
+                    elif content in ("fifo", "fifo with notes"):
+                        os.mkfifo(path)
+                        if content == "fifo with notes":
+                            # A reader is held open here, so that the notes
+                            # wait in the pipe; its writer is closed, so that
+                            # a read of it ends after them.
+                            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                            self.addCleanup(os.close, reader)
+                            writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                            os.write(writer, b"\n".join(valid) + b"\n")
+                            os.close(writer)
+                    elif content == "link":
+                        target = root / "notes"
+                        target.write_bytes(b"\n".join(valid) + b"\n")
+                        path.symlink_to(target)
                     elif content is not None:
                         path.write_bytes(content)
-                    proc = subprocess.run(
-                        [*shell, step["run"]],
-                        env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": tmp},
-                        capture_output=True,
-                        timeout=15,
-                    )
+                    try:
+                        proc = subprocess.run(
+                            [*shell, step["run"]],
+                            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "NOTE_FILE": str(path), "LIMITS": str(limits)},
+                            capture_output=True,
+                            timeout=15,
+                        )
+                    except subprocess.TimeoutExpired:
+                        proc = None
+                    self.assertIsNotNone(proc, "the step had not ended in its time")
                     self.assertEqual((proc.returncode, proc.stdout), (0, printed))
                     self.assertNotIn(b"::", proc.stderr)
+                    self.assertEqual(limits.read_text(encoding="utf-8") if limits.exists() else "", "-s 9 10s\n")
 
     def _run_after_step(
         self, baseline: str, *, exit_code: int = 0
@@ -1911,17 +2089,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 lambda j: replace_in_step(
                     j["continuity-before"],
                     "Verify release continuity before rollout",
-                    ' --note-file "$note_file"',
-                    "",
-                ),
-            ),
-            (
-                "stale_note_file_before_proof",
-                lambda j: replace_in_step(
-                    j["continuity-before"],
-                    "Verify release continuity before rollout",
-                    ': > "$note_file"\n',
-                    "",
+                    ' "$@" > "$baseline_file"',
+                    ' > "$baseline_file"',
                 ),
             ),
             ("strip_note_step", lambda j: drop_step(j["continuity-before"], NOTE_STEP)),

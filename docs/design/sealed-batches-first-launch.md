@@ -327,16 +327,25 @@ four things more.
    Of the grammar only one `@` and the reference alphabet are asked,
    with the part before the `@` no longer than a repository name and a
    tag can be together (255 and 128 characters, 384 with the `:`). A
+   digest after a name of another form, such as a registry written as a
+   bracketed address, is not taken, and the reference cannot be told. A
    release's own tag is resolved by the registry, as the release
    resolves the tags of the running templates when it makes its list:
    the release workflow writes such a tag once and never moves it. No
    other reference is resolved, so a machine that is told one counts as
    listed. The listing is whole or it is not used: one that could not
    reach a zone fails, and one that does not show every machine of the
-   inventory is not trusted to show the others. Each read is given what
-   is left of the judgement's time, never more than one read may take,
-   and is ended with everything it started when that time is over:
-   nothing that the rule starts outlives the entry.
+   inventory is not trusted to show the others. Each read must be over
+   by the end of the judgement's time, the time gcloud takes to start
+   included, and takes no longer than one read may; an answer that
+   comes later is not taken. gcloud leads a process group of its own,
+   and that whole group is ended once gcloud has exited, whatever its
+   status, or once the read's time is over, before the read returns:
+   nothing that the rule starts in that group outlives the entry.
+   Beyond that are a process that starts a session of its own (gcloud's
+   usage report, the one such process it is known to start, is turned
+   off), and the reads of a check that is itself ended by force, which
+   the runner's cleanup at the end of the job takes.
    The rule takes three things as given. What a machine is told is what
    it runs: a machine whose instruction was changed or taken away after
    it started is not found this way. The listing is of one moment: a
@@ -350,12 +359,14 @@ four things more.
    nothing. The machines are read after the entry has passed and its
    result is written, so the rule's first judgement of the real project
    can cost no release and delay no other check. What it would have
-   refused is one line appended to a file of the job, by a single write
-   whose failure is ignored, and a step of its own prints that line:
-   nothing of it reaches the entry's own output, so it can neither
-   change the entry's exit nor keep the entry waiting. The change after
-   that one makes it refuse. It is then judged inside the round, after
-   everything but the last question about the list's freshness.
+   refused is one line appended to a new file that the job makes for
+   it, by a single write whose failure is ignored, and a step of its
+   own prints that line; when the job cannot make the file, the rule is
+   not judged in that release. Nothing of it reaches the entry's own
+   output, so it can neither change the entry's exit nor keep the entry
+   waiting. The change after that one makes it refuse. It is then judged
+   inside the round, after everything but the last question about the
+   list's freshness.
 4. **Every epoch has two holders in the region that rolls last.**
 
 Call the epochs that exist then E0. If no instance holds any epoch, E0
