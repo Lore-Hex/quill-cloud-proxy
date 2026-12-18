@@ -61,6 +61,23 @@ class TrustArtifactTests(unittest.TestCase):
                 self.assertIn("anything you cannot verify", page)
                 self.assertNotIn("<script", page.lower())
 
+    def test_static_pages_carry_the_trustedrouter_lockup(self) -> None:
+        # A visitor arriving from trustedrouter.com has to be able to tell this
+        # host is the same company: same mark, same name, same parent brand.
+        root = SCRIPT.parent.parent
+        pages = {
+            "generated": trust.trust_html(trust.release_payload("abc123", NEW_REF, NEW)),
+            "published": (root / "trust-page/index.html").read_text(),
+            "strict-pq": (root / "trust-page/strict-pq.html").read_text(),
+        }
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                self.assertIn(trust.BRAND_LOCKUP, page)
+                self.assertIn("from NY Token Exchange", page)
+                self.assertNotIn("<script", page.lower())
+                self.assertNotIn("@font-face", page)
+                self.assertNotIn("url(", page)
+
     def test_neither_static_page_links_the_private_quill_repo(self) -> None:
         # Lore-Hex/quill is private, so a link to it is a 404 for every visitor.
         release = trust.release_payload("abc123", NEW_REF, NEW)
