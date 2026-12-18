@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"net/http"
 	"os"
 	"strings"
@@ -112,7 +113,7 @@ func outboxTestWriter(t *testing.T, store *outboxTestStore, signer *receipt.Sign
 	if signer != nil {
 		digestSigner = signer
 	}
-	writer := startSettleOutbox(t.Context(), plan, digestSigner)
+	writer := startSettleOutbox(t.Context(), plan, nil, digestSigner)
 	if writer == nil {
 		t.Fatal("startSettleOutbox returned nil for a prepared plan")
 	}
@@ -140,7 +141,7 @@ func TestOutboxSignsOnlyWithARegisteredBootKey(t *testing.T) {
 			tc.register(client)
 			store := newOutboxTestStore()
 			plan := prepareSettleOutbox("outbox-bucket", func(string) (settleoutbox.Store, error) { return store, nil })
-			writer := startSettleOutbox(t.Context(), plan, client.RegisteredBootSigner())
+			writer := startSettleOutbox(t.Context(), plan, nil, client.RegisteredBootSigner())
 			q := &settlementRetryQueue{}
 			q.SetOutbox(writer)
 			q.Enqueue(outboxSettleJob(gateway))
@@ -320,7 +321,7 @@ func TestPrepareSettleOutboxIsOffWithoutABucketOrAStore(t *testing.T) {
 	}); plan.Configured() {
 		t.Fatal("plan built without a store")
 	}
-	if writer := startSettleOutbox(t.Context(), nil, nil); writer != nil {
+	if writer := startSettleOutbox(t.Context(), nil, nil, nil); writer != nil {
 		t.Fatal("writer started from a nil plan")
 	}
 	var q *settlementRetryQueue
@@ -386,6 +387,16 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 	}
 	positions := map[string][]token.Pos{}
 	ast.Inspect(mainFunc.Body, func(node ast.Node) bool {
+		if set, ok := node.(*ast.AssignStmt); ok {
+			switch types.ExprString(set.Lhs[0]) + " = " + types.ExprString(set.Rhs[0]) {
+			// Copies use the token of the Batch worker that main started. Without
+			// its identity the gateway runs, and makes none.
+			case "batchIdentity = identity":
+				positions["batchIdentity"] = append(positions["batchIdentity"], set.Pos())
+			case "copies = settleOutboxCopies(settleOutboxBucket(), batchIdentity)":
+				positions["copies"] = append(positions["copies"], set.Pos())
+			}
+		}
 		call, ok := node.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -398,7 +409,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 			name = fun.Sel.Name
 		}
 		switch name {
-		case "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup":
+		case "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "startSettleOutboxSweeper", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup":
 			positions[name] = append(positions[name], call.Pos())
 		}
 		if name == "startSettleOutbox" {
@@ -416,9 +427,14 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 				t.Errorf("startSettleOutbox signer argument is not RegisteredBootSigner() at %s", fset.Position(call.Pos()))
 			}
 		}
+		if name == "startSettleOutbox" || name == "startSettleOutboxSweeper" {
+			if copies := types.ExprString(call.Args[2]); copies != "copies" {
+				t.Errorf("%s has %s for the copies", name, copies)
+			}
+		}
 		return true
 	})
-	for _, name := range []string{"prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup"} {
+	for _, name := range []string{"batchIdentity", "copies", "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "startSettleOutboxSweeper", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup"} {
 		if len(positions[name]) != 1 {
 			t.Fatalf("%s called %d times in main, want 1", name, len(positions[name]))
 		}
@@ -426,7 +442,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 	line := func(name string) int { return fset.Position(positions[name][0]).Line }
 	// The plan is resolved before the declaration (which reads it), the
 	// writer starts after the signer and before serving.
-	if !(line("prepareSettleOutbox") < line("declareStageDBootCapabilities") && line("initializeReceiptSignerWithSpendLease") < line("startSettleOutbox") && line("startSettleOutbox") < line("SetOutbox") && line("SetOutbox") < line("serveWithShadowV2Startup")) {
-		t.Fatalf("order: prepare %d, declare %d, signer %d, start %d, set %d, serve %d", line("prepareSettleOutbox"), line("declareStageDBootCapabilities"), line("initializeReceiptSignerWithSpendLease"), line("startSettleOutbox"), line("SetOutbox"), line("serveWithShadowV2Startup"))
+	if !(line("batchIdentity") < line("copies") && line("copies") < line("startSettleOutbox") && line("prepareSettleOutbox") < line("declareStageDBootCapabilities") && line("initializeReceiptSignerWithSpendLease") < line("startSettleOutbox") && line("startSettleOutbox") < line("SetOutbox") && line("SetOutbox") < line("serveWithShadowV2Startup")) {
+		t.Fatalf("order: Batch identity %d, prepare %d, declare %d, signer %d, start %d, set %d, serve %d", line("batchIdentity"), line("prepareSettleOutbox"), line("declareStageDBootCapabilities"), line("initializeReceiptSignerWithSpendLease"), line("startSettleOutbox"), line("SetOutbox"), line("serveWithShadowV2Startup"))
 	}
 }

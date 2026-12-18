@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/settleoutbox"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
@@ -63,20 +64,46 @@ func prepareSettleOutbox(bucket string, newStore func(bucket string) (settleoutb
 	return &settleOutboxPlan{bucket: bucket, store: store}
 }
 
+// flushSettlements is the shutdown of settles: the retry queue's flush, within
+// retry, then the outbox's, within its own budget, since the retry flush has
+// spent its time when it parked anything. Request-path settles still under way,
+// which no release before this one parked, are parked only once the outbox is
+// done with everything else (each entry stored, or given up on), and in what is
+// left of the same budget: they never delay an entry the queue parks.
+func flushSettlements(q *settlementRetryQueue, outbox *settleoutbox.Writer, retry, budget time.Duration) {
+	retryContext, stopRetry := context.WithTimeout(context.Background(), retry)
+	q.Flush(retryContext)
+	stopRetry()
+	if outbox == nil {
+		return
+	}
+	ctx, stop := context.WithTimeout(context.Background(), budget)
+	defer stop()
+	err := outbox.Flush(ctx)
+	if err == nil && q.parkInflight() > 0 {
+		err = outbox.Flush(ctx)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "enclave.shutdown_settle_outbox_pending err=%q\n", err.Error())
+	}
+}
+
 // startSettleOutbox starts the writer for a prepared plan. signer is the boot
 // key the control plane was told about at registration
 // (Client.RegisteredBootSigner); nil means parked objects carry no boot_auth
-// and are unverified. nil plan returns nil, which every caller treats as
+// and are unverified. copies is where jobs still being retried are copied to;
+// nil means they are not. nil plan returns nil, which every caller treats as
 // inert.
-func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, signer spendlease.DigestSigner) *settleoutbox.Writer {
+func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, copies settleoutbox.Store, signer spendlease.DigestSigner) *settleoutbox.Writer {
 	if plan == nil {
 		return nil
 	}
 	writer := settleoutbox.NewWriter(plan.store, signer, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	})
+	writer.CopyTo(copies)
 	writer.Start(ctx)
-	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_started bucket=%q boot_signed=%t\n", plan.bucket, signer != nil)
+	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_started bucket=%q boot_signed=%t copies=%t\n", plan.bucket, signer != nil, copies != nil)
 	return writer
 }
 
@@ -85,8 +112,9 @@ func startSettleOutbox(ctx context.Context, plan *settleOutboxPlan, signer spend
 // boot's control-plane client, so a replay goes to the authority the object
 // names with the same egress the retry queue uses. nil when the outbox is
 // off (no bucket, or not a GCP build) or sweep is not set; every caller
-// treats nil as inert.
-func startSettleOutboxSweeper(ctx context.Context, plan *settleOutboxPlan, sweep bool, replay settleoutbox.Replayer) *settleoutbox.Sweeper {
+// treats nil as inert. The copies have a sweeper of their own, beside it, if
+// this gateway makes any.
+func startSettleOutboxSweeper(ctx context.Context, plan *settleOutboxPlan, copies settleoutbox.Store, sweep bool, replay settleoutbox.Replayer) *settleoutbox.Sweeper {
 	switch {
 	case plan == nil:
 		if sweep {
@@ -100,11 +128,15 @@ func startSettleOutboxSweeper(ctx context.Context, plan *settleOutboxPlan, sweep
 		fmt.Fprintln(os.Stderr, "enclave.settle_outbox_sweeper_disabled reason=no_control_plane")
 		return nil
 	}
-	sweeper := settleoutbox.NewSweeper(plan.store, replay, func(format string, args ...any) {
+	logf := func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
-	})
+	}
+	sweeper := settleoutbox.NewSweeper(plan.store, replay, logf)
 	sweeper.Start(ctx)
-	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_sweeper_started bucket=%q interval_ms=%d page_size=%d\n",
-		plan.bucket, settleoutbox.DefaultSweepInterval.Milliseconds(), settleoutbox.DefaultSweepPageSize)
+	if copies != nil {
+		settleoutbox.NewCopySweeper(copies, replay, logf).Start(ctx)
+	}
+	fmt.Fprintf(os.Stderr, "enclave.settle_outbox_sweeper_started bucket=%q interval_ms=%d page_size=%d copies=%t\n",
+		plan.bucket, settleoutbox.DefaultSweepInterval.Milliseconds(), settleoutbox.DefaultSweepPageSize, copies != nil)
 	return sweeper
 }

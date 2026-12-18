@@ -70,7 +70,15 @@ func settleAndBroadcast(
 	// From here the request is charged for this call: settled now, or by the
 	// retry queue when this attempt fails.
 	markRequestCharged(ctx)
-	result, err := trGateway.Settle(ctx, authorization, usage)
+	result, err := settlementRetries.trackInflight(settlementRetryJob{
+		trGateway:     trGateway,
+		authorization: authorization,
+		usage:         usage,
+		requestLogID:  trustedrouter.RequestLogIDFromContext(ctx),
+		clientContext: trustedrouter.ClientContextFromContext(ctx),
+	}, func() (*trustedrouter.SettleResult, error) {
+		return trGateway.Settle(ctx, authorization, usage)
+	})
 	if err != nil {
 		return nil, err
 	}

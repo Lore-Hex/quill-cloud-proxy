@@ -5,12 +5,14 @@ package byokcache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/attestation"
@@ -33,9 +35,29 @@ type ConfidentialSpaceTokenSource struct {
 	Now              func() time.Time
 	MintToken        func(context.Context, string) ([]byte, error)
 
-	mu        sync.Mutex
+	mu   sync.Mutex                // held while a token is fetched
+	held atomic.Pointer[heldToken] // the last one
+}
+
+type heldToken struct {
 	token     string
 	expiresAt time.Time
+}
+
+// HeldTokens gives the token that a source already has, and never fetches one.
+type HeldTokens struct{ source *ConfidentialSpaceTokenSource }
+
+// Held is for a caller that must not have the launcher asked on its account:
+// the launcher answers one call at a time, and refuses some when it is busy.
+func (s *ConfidentialSpaceTokenSource) Held() HeldTokens { return HeldTokens{s} }
+
+// Token returns the token there is, also while its source fetches the next.
+func (h HeldTokens) Token(context.Context) (string, error) {
+	held := h.source.held.Load()
+	if held == nil || !h.source.Now().Before(held.expiresAt) {
+		return "", errors.New("confidential identity: no token at hand")
+	}
+	return held.token, nil
 }
 
 func NewConfidentialSpaceTokenSource(providerAudience string, httpc *http.Client) (*ConfidentialSpaceTokenSource, error) {
@@ -62,8 +84,8 @@ func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.Now()
-	if s.token != "" && now.Before(s.expiresAt.Add(-30*time.Second)) {
-		return s.token, nil
+	if held := s.held.Load(); held != nil && now.Before(held.expiresAt.Add(-30*time.Second)) {
+		return held.token, nil
 	}
 	attestationToken, err := s.MintToken(ctx, confidentialSpaceSTSAudience)
 	if err != nil {
@@ -109,7 +131,6 @@ func (s *ConfidentialSpaceTokenSource) Token(ctx context.Context) (string, error
 	if decoded.ExpiresIn <= 0 {
 		decoded.ExpiresIn = 60
 	}
-	s.token = decoded.AccessToken
-	s.expiresAt = now.Add(time.Duration(decoded.ExpiresIn) * time.Second)
-	return s.token, nil
+	s.held.Store(&heldToken{decoded.AccessToken, now.Add(time.Duration(decoded.ExpiresIn) * time.Second)})
+	return decoded.AccessToken, nil
 }

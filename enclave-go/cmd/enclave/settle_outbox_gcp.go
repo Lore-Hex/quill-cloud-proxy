@@ -26,3 +26,16 @@ func settleOutboxStore(bucket string) (settleoutbox.Store, error) {
 	}
 	return batchapi.NewGCSStoreWithTokenSource(bucket, identity), nil
 }
+
+// settleOutboxCopies is the bucket for the copies of jobs still being retried,
+// and for their sweeper. They take nothing that an entry needs. Their
+// connections are their own, and their token is the one that the Batch worker
+// has at hand for the same identity, if it has one. They never have one
+// fetched: the launcher answers one call at a time, and refuses some when it is
+// busy. Without a Batch worker (nil) there are no copies.
+func settleOutboxCopies(bucket string, worker *byokcache.ConfidentialSpaceTokenSource) settleoutbox.Store {
+	if worker == nil {
+		return nil
+	}
+	return batchapi.NewGCSStoreWithTokenSource(bucket, worker.Held()).WithOwnConnections()
+}
