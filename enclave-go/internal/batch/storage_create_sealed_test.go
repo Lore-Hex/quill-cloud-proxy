@@ -2826,7 +2826,8 @@ func TestSealedCreateWriterRefusesARecordThatIsNotTheHeaders(t *testing.T) {
 	}
 	clearStoreActivity(f.store)
 
-	_, wrote, apiErr, _ := f.service.writeSealedCreate(t.Context(), batchInfo.ID, heldTestEpoch, header, batchInfo.HeaderHash, f.clocks.clocks().Custody().Unix(), req, payload)
+	epochs := sealedAnswerEpochs{create: heldTestEpoch}
+	_, wrote, apiErr, _ := f.service.writeSealedCreate(t.Context(), batchInfo.ID, &epochs, header, batchInfo.HeaderHash, f.clocks.clocks().Custody().Unix(), req, payload)
 	if apiErr == nil || wrote {
 		t.Fatalf("writeSealedCreate = (wrote %v, %#v), want a refusal", wrote, apiErr)
 	}

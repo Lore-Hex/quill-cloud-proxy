@@ -89,6 +89,11 @@ func sealedCustodyHeldError(err error) error {
 // randomness, right before it uses the key, on one reading of its clock and
 // then the running clock, which reads the system and waits for nothing.
 func sealedCustodyPermit(until batch.HeldUntil) custody.Permit {
+	// The keyring supplies its own custody time. Still require the
+	// complete pair of clocks promised by the batch permission.
+	if until.Clocks.Custody == nil || until.Clocks.Running == nil {
+		return custody.Permit{}
+	}
 	return custody.Permit{
 		CustodyEnd: until.Custody,
 		Running:    until.Clocks.Running,

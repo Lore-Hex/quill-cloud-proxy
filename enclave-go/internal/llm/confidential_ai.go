@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -86,6 +87,7 @@ type confAIProof struct {
 	Head, Previous      string
 	Revision            uint64
 	Expires             time.Time
+	generation          uint64
 }
 
 func confAIDigest(s string) bool {
@@ -94,11 +96,12 @@ func confAIDigest(s string) bool {
 }
 
 type confAICache struct {
-	verify  func(context.Context, string) ([]byte, error)
-	flight  singleflight.Group
-	mu      sync.Mutex
-	last    confAIProof
-	backoff time.Time
+	verify     func(context.Context, string) ([]byte, error)
+	flight     singleflight.Group
+	mu         sync.Mutex
+	last       confAIProof
+	generation atomic.Uint64
+	backoff    time.Time
 }
 
 func (c *confAICache) get(ctx context.Context) (confAIProof, error) {
@@ -137,8 +140,7 @@ func (c *confAICache) get(ctx context.Context) (confAIProof, error) {
 		if limit := start.Add(time.Minute); p.Expires.After(limit) {
 			p.Expires = limit
 		}
-		c.last = p
-		return p, nil
+		return c.replaceLocked(p), nil
 	})
 	select {
 	case <-ctx.Done():
@@ -157,13 +159,36 @@ func (c *confAICache) valid(p confAIProof) bool {
 	return c.last == p && time.Now().Before(p.Expires)
 }
 
+// Publish the change before replacing the proof, even for a refresh
+// with the same public fields. A send may be waiting for permission.
+func (c *confAICache) replaceLocked(p confAIProof) confAIProof {
+	p.generation = c.generation.Add(1)
+	c.last = p
+	return p
+}
+
 func (c *confAICache) invalidate(p confAIProof) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.last == p {
 		// Preserve the route revision floor even after a rejection.
-		c.last.Expires = time.Time{}
+		p.Expires = time.Time{}
+		c.replaceLocked(p)
 	}
+}
+
+// Wait for the cache before the worker check, then judge expiry and any
+// change during that check without waiting again. A concurrent 503 can
+// invalidate the proof even after the TLS handshake.
+func (c *confAICache) checkSend(ctx context.Context, p confAIProof) error {
+	valid := c.valid(p)
+	if err := sendcheck.Check(ctx); err != nil {
+		return err
+	}
+	if !valid || !time.Now().Before(p.Expires) || c.generation.Load() != p.generation {
+		return errConfAI
+	}
+	return nil
 }
 
 type confAITransport struct {
@@ -189,17 +214,9 @@ func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return reject(err)
 	}
-	// A verdict can expire or be invalidated by a concurrent 503 after the
-	// TLS handshake. Check it again in GotConn, after the original permission.
 	ctx := req.Context()
 	out := req.Clone(sendcheck.With(ctx, func() error {
-		if err := sendcheck.Check(ctx); err != nil {
-			return err
-		}
-		if !t.cache.valid(p) {
-			return errConfAI
-		}
-		return nil
+		return t.cache.checkSend(ctx, p)
 	}))
 	out.GetBody = nil
 	for k := range out.Header {

@@ -732,7 +732,8 @@ func (k *Keyring) ProvePossession(id EpochID, nonce [32]byte, boot BootID, at in
 
 // possessionProofs signs, at the keyring's own time, the possession message
 // of every held, unexpired epoch, in ascending id order. It returns that
-// time and the effective drain state at that moment with the proofs. On a
+// time and the drain state with the proofs. A steady lease that ends
+// during the check is conservatively reported as draining. On a
 // protected keyring, boot must match the keyring's pinned boot id.
 func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID) (at int64, draining bool, proofs []possessionProof, err error) {
 	if k.bootHold != nil && boot != k.bootHold.bootID {
@@ -740,19 +741,14 @@ func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID)
 	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	// The boot hold's clock is read before the keyring's, which decides
-	// which epochs are live: the reading that decides is the one taken
-	// after every wait, the boot hold clock's lock included.
+	// Take the proof timestamp after the boot hold's clock has
+	// answered. An epoch may have ended while that clock waited.
 	var steady time.Duration
 	if k.bootHold != nil {
 		steady = k.bootHold.readSteady()
 	}
 	at = k.now().Unix()
-	if k.bootHold == nil {
-		draining = k.draining
-	} else {
-		draining = k.effectiveDrainingLocked(at, steady)
-	}
+	draining = k.effectiveDrainingLocked(at, steady)
 	live := k.liveSortedLocked(at)
 	slices.SortFunc(live, func(a, b *heldEpoch) int { return bytes.Compare(a.record.EpochID[:], b.record.EpochID[:]) })
 	proofs = make([]possessionProof, 0, len(live))
@@ -765,6 +761,11 @@ func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID)
 			epoch:     epoch.record.EpochID,
 			signature: ed25519.Sign(epoch.keys.secret().possession, message),
 		})
+	}
+	// The custody clock can itself wait. Do not report a clearance
+	// whose steady lease ended during that wait or while signing.
+	if !draining && k.bootHold != nil {
+		draining = k.effectiveDrainingLocked(at, k.bootHold.readSteady())
 	}
 	return at, draining, proofs, nil
 }

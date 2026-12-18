@@ -298,6 +298,42 @@ func TestNewRecipientUsesOnlyTheNamedEpoch(t *testing.T) {
 	}
 }
 
+func TestPossessionDrainAfterCustodyClockWait(t *testing.T) {
+	for _, advance := range []time.Duration{0, time.Second} {
+		t.Run(advance.String(), func(t *testing.T) {
+			f := newBootHoldFixture(t)
+			k := f.protected.keyring
+			record := f.donor.mustCreate()
+			f.protected.take(f.donor)
+			k.SetDraining(false)
+			ch, err := k.IssueBootHoldChallenge()
+			if err != nil {
+				t.Fatal(err)
+			}
+			permit := f.permitFor(ch, ids(record.EpochID), ch.IssuedAt, ch.ExpiresAt)
+			if _, err := k.ApplyBootHoldPermit(f.signPermit(t, permit, f.priv)); err != nil {
+				t.Fatal(err)
+			}
+			f.steady.Advance(119 * time.Second)
+			if k.Draining() {
+				t.Fatal("lease did not last to second 119")
+			}
+			// Keep wall time fixed. The lease can end on steady time
+			// while the proof waits for its custody clock reading.
+			now := k.now
+			var once sync.Once
+			k.now = func() time.Time {
+				once.Do(func() { f.steady.Advance(advance) })
+				return now()
+			}
+			_, drain, proofs, err := k.possessionProofs([32]byte{}, f.protected.identity.BootID())
+			if err != nil || len(proofs) != 1 || drain != (advance != 0) || drain != k.Draining() {
+				t.Fatalf("draining %t, proofs %d, error %v", drain, len(proofs), err)
+			}
+		})
+	}
+}
+
 // Possession proofs judge which epochs are live by a reading of the
 // keyring's clock taken after the boot hold's clock was read: an epoch that
 // reaches open_not_after while the boot hold's clock is read has no proof.

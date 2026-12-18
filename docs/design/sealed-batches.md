@@ -2010,10 +2010,11 @@ Sending an answer, or a part of one, is the gateway's call that hands
 those bytes to its connection. Below that call lies the connection's own
 path for a write: the lock that keeps its writes apart, the deadline it
 sets for the write, the lock of its count of what was sent, the TLS layer
-and the socket. That path waits only for other writes to the same
-connection, and no write on it lasts longer than the 30 seconds of the
-deadline the gateway sets before each one. The margin covers it as it
-covers a pause. So the check for a send is made right before that call,
+and the socket. After waiting for earlier writes on the same connection,
+the gateway sets a 30-second I/O deadline for this write. If setting it
+fails, the gateway sends no bytes. The wait for earlier writes lies
+outside that deadline. The margin covers it as it covers a pause.
+So the check for a send is made right before that call,
 after every wait of the gateway's own code, and a sealed create hands its
 whole answer to the connection in one such call.
 

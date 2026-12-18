@@ -135,38 +135,38 @@ func sealedTooLargeError() *APIError {
 // caller to send: either a non-nil Err or an HTTP status with the exact JSON
 // response body.
 //
-// An answer that is not signed and that says something of the job, found
-// while the create acted under its epoch's permission, may be sent only
-// while that permission lasts: an instance whose permission has ended by
-// the time it answers says nothing of the job, whatever it found on the
-// way (a storage error, a conflict, a damaged record, a write it could not
-// confirm). Such an answer carries Unheld, the key's answer to send in its
-// place, and Held asks for the permission at the moment it is called. The
-// caller calls Held right before it hands the answer to its connection,
-// after every wait of its own, and sends Unheld if Held reports false. A
-// signed answer was signed while the permission lasted, and stands; an
-// answer found before the create acted under the permission says nothing
-// that needs it. Neither carries Unheld.
+// An unsigned answer about the job needs permission for the create's
+// epoch and every record epoch it used. This includes a 200, whose signed
+// receipt does not cover the stored status, counts, times or totals.
+// The caller calls Held right before it hands the answer to its
+// connection, after every wait of its own, and sends Unheld if Held
+// reports false. A fresh 202, a signed refusal or rejection and an answer
+// found before the create acted under permission carry no Unheld.
 type SealedAnswer struct {
 	Status int
 	Body   []byte
 	Err    *APIError
 	Unheld *APIError
 
-	sealed *permittedSealedKeys
-	epoch  format3.EpochID
+	keys   *permittedKeys
+	epochs sealedAnswerEpochs
+}
+
+// A confirmation can read both an active and a finished record.
+type sealedAnswerEpochs struct {
+	create  format3.EpochID
+	records []format3.EpochID
 }
 
 // Held reports whether the answer may be sent as it is: true for an answer
-// without Unheld, and otherwise whether the instance may use the job's
-// epoch now, on both clocks and before the epoch's own end, asked as Held
-// is called. An answer with Unheld that was not made by the create is not
-// held.
+// without Unheld, and otherwise whether the instance may use all the
+// answer's epochs now, decided together on both clocks. An answer with
+// Unheld that was not made by the create is not held.
 func (a SealedAnswer) Held() bool {
 	if a.Unheld == nil {
 		return true
 	}
-	return a.sealed != nil && a.sealed.mayUse(a.epoch)
+	return a.keys != nil && a.keys.MayUse(a.epochs.create, a.epochs.records...)
 }
 
 // CreateSealed handles a managed sealed batch create. It returns either a
@@ -305,27 +305,44 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	// carry no check: they come before the permission on purpose.
 	p := s.storage.protector
 	permitted := heldFor(sendcheck.With(ctx, func() error { return p.usable(epoch.ID) }), epoch.ID)
-	status, answer, apiErr, stage := s.createSealedPermitted(permitted, create, header, headerBytes, sealedBatch, epoch, owner)
+	epochs := sealedAnswerEpochs{create: epoch.ID}
+	status, body, apiErr, stage := s.createSealedPermitted(permitted, create, header, headerBytes, sealedBatch, epoch, owner, &epochs)
 	// The line of the part under the permission is written before the way
 	// out asks for the permission: whatever the logger waits for comes
 	// before that question, never between it and the answer. The line
 	// keeps the stage at which the answer was found; when the way out then
 	// answers with the key, no second line is written.
 	s.sealedRefusedLine(stage)
-	// The one way out of the part that runs under the permission. An
-	// instance whose permission for the epoch has ended by the time it
-	// answers says nothing of the job, whatever it found on the way: a
-	// storage error, a conflict, a damaged record, a write it could not
-	// confirm. Its answer is the key that is unavailable (step 3 design,
-	// the create's step 4). The
-	// time it answers is when the answer is handed to the connection, so
-	// the question is asked there (SealedAnswer.Held), and not here. An
-	// answer that is signed was signed while the permission lasted, and
-	// stands.
-	if apiErr != nil {
-		return SealedAnswer{Err: apiErr, Unheld: sealedKeyUnavailableError(), sealed: s.storage.sealed, epoch: epoch.ID}, ""
+	// The one way out under permission. Both a repeat and a confirmed
+	// write report stored state in a 200. Like an unsigned error, they
+	// need a final decision at the connection (SealedAnswer.Held).
+	answer := SealedAnswer{Status: status, Body: body, Err: apiErr}
+	if apiErr != nil || status == http.StatusOK {
+		answer.Unheld = sealedKeyUnavailableError()
+		answer.keys = s.storage.sealed.keys
+		answer.epochs = epochs
 	}
-	return SealedAnswer{Status: status, Body: answer}, ""
+	return answer, ""
+}
+
+// loadSealedJobForAnswer keeps the epoch used to open a record even if
+// the opening ends in a conflict or a failed check. In those cases there
+// is no job to take it from. As in openRecord, only a known schema asks
+// for the envelope's epoch.
+func (s *Service) loadSealedJobForAnswer(ctx context.Context, stored StoredObject, epochs *sealedAnswerEpochs) (job, error) {
+	j, err := s.loadSealedJob(ctx, stored)
+	var epoch format3.EpochID
+	if err == nil {
+		epoch = j.storage.job.epoch
+	} else if envelope, ok := format3.ParseEnvelope(stored.Data); ok && knownSchema(envelope.Schema) {
+		epoch = envelope.Epoch
+	} else {
+		return j, err
+	}
+	if epoch != epochs.create {
+		epochs.records = append(epochs.records, epoch)
+	}
+	return j, err
 }
 
 // createSealedPermitted is the part of the sealed create that runs once the
@@ -340,6 +357,7 @@ func (s *Service) createSealedPermitted(
 	sealedBatch sealedfmt.Batch,
 	epoch HeldEpoch,
 	owner string,
+	epochs *sealedAnswerEpochs,
 ) (int, []byte, *APIError, string) {
 	id := sealedBatch.ID
 
@@ -362,7 +380,7 @@ func (s *Service) createSealedPermitted(
 		return 0, nil, internalAPIError("batch storage unavailable"), "storage"
 	}
 	if err == nil {
-		existing, loadErr := s.loadSealedJob(ctx, stored)
+		existing, loadErr := s.loadSealedJobForAnswer(ctx, stored, epochs)
 		// Opening a record reads its manifest.
 		if !s.storage.sealed.mayUse(epoch.ID) {
 			return 0, nil, sealedKeyUnavailableError(), "key"
@@ -496,7 +514,7 @@ func (s *Service) createSealedPermitted(
 		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, at, over.Code, over.Message)
 	}
 
-	created, wrote, apiErr, stage := s.writeSealedCreate(ctx, id, epoch.ID, header, sealedBatch.HeaderHash, createdAt, req, payload)
+	created, wrote, apiErr, stage := s.writeSealedCreate(ctx, id, epochs, header, sealedBatch.HeaderHash, createdAt, req, payload)
 	if apiErr != nil {
 		return 0, nil, apiErr, stage
 	}
@@ -704,7 +722,7 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 func (s *Service) writeSealedCreate(
 	ctx context.Context,
 	id string,
-	epoch format3.EpochID,
+	epochs *sealedAnswerEpochs,
 	header sealedfmt.Header,
 	headerHash [sealedfmt.HashSize]byte,
 	createdAt int64,
@@ -712,6 +730,7 @@ func (s *Service) writeSealedCreate(
 	payload []byte,
 ) (job, bool, *APIError, string) {
 	const unavailable = "batch storage unavailable"
+	epoch := epochs.create
 	p := s.storage.protector
 	manifestName := manifestObjectName(id)
 
@@ -893,7 +912,7 @@ func (s *Service) writeSealedCreate(
 	if _, refused := err.(refusedGCSPut); refused || err == ErrThrottled {
 		return job{}, false, internalAPIError(unavailable), "storage"
 	}
-	if confirmed, ok := s.confirmSealedCreate(ctx, id, epoch, header, headerHash); ok {
+	if confirmed, ok := s.confirmSealedCreate(ctx, id, epochs, header, headerHash); ok {
 		return confirmed, false, nil, ""
 	}
 	return job{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
@@ -926,14 +945,14 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 // values: the epoch's permission check goes with each, asked as it is sent.
 // A read or an opening that the permission refused, or a permission that
 // has ended since, ends the confirmation: nothing more is read.
-func (s *Service) confirmSealedCreate(ctx context.Context, id string, epoch format3.EpochID, header sealedfmt.Header, headerHash [sealedfmt.HashSize]byte) (job, bool) {
+func (s *Service) confirmSealedCreate(ctx context.Context, id string, epochs *sealedAnswerEpochs, header sealedfmt.Header, headerHash [sealedfmt.HashSize]byte) (job, bool) {
 	for _, name := range []string{activeJobName(id), terminalJobName(id)} {
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		stored, err := s.store.Get(readCtx, name)
 		if err == nil && stored.Name == name {
 			var loaded job
-			loaded, err = s.loadSealedJob(readCtx, stored)
-			if err == nil && loaded.storage.job.seal.HeaderHash == headerHash && sealedJobMatchesCreate(loaded.storage.job, epoch, header) {
+			loaded, err = s.loadSealedJobForAnswer(readCtx, stored, epochs)
+			if err == nil && loaded.storage.job.seal.HeaderHash == headerHash && sealedJobMatchesCreate(loaded.storage.job, epochs.create, header) {
 				cancel()
 				return loaded, true
 			}

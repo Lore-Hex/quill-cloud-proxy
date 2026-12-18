@@ -138,14 +138,17 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if previous != nil && previous.GotConn != nil {
 			previous.GotConn(info)
 		}
-		err := Check(ctx)
-		if conn, ok := info.Conn.(*tls.Conn); err == nil && ok {
+		// ConnectionState can wait for the handshake lock. Complete the
+		// protocol check before asking permission for this connection.
+		if conn, ok := info.Conn.(*tls.Conn); ok {
 			proto := conn.ConnectionState().NegotiatedProtocol
 			if proto != "" && proto != "http/1.1" {
-				err = errors.New("sendcheck: HTTP/1 required")
+				cancel(errors.New("sendcheck: HTTP/1 required"))
+				_ = info.Conn.Close()
+				return
 			}
 		}
-		if err != nil {
+		if err := Check(ctx); err != nil {
 			cancel(err)
 			_ = info.Conn.Close()
 		}

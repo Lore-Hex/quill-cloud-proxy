@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -26,13 +27,15 @@ const phalaBase = "https://" + phalaACIHost + "/v1"
 
 type phalaBinding struct {
 	phalaProof
-	expires time.Time
-	clock   *phalaClock
+	expires    time.Time
+	clock      *phalaClock
+	generation uint64
 }
 type phalaCache struct {
 	verify     func(context.Context, []byte) ([]byte, error)
 	mu         sync.Mutex
 	current    phalaBinding
+	generation atomic.Uint64
 	retryAfter time.Time
 	flight     singleflight.Group
 }
@@ -45,12 +48,32 @@ func (c *phalaCache) valid(p phalaBinding) bool {
 	return p == c.current && p.live(time.Now())
 }
 
+// Advance the generation before changing the binding so a send can
+// detect any change without taking the cache lock again.
+func (c *phalaCache) replaceLocked(p phalaBinding) phalaBinding {
+	p.generation = c.generation.Add(1)
+	c.current = p
+	return p
+}
+
 func (c *phalaCache) invalidate(p phalaBinding) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if p == c.current {
-		c.current = phalaBinding{}
+		c.replaceLocked(phalaBinding{})
 	}
+}
+
+func (c *phalaCache) checkSend(ctx context.Context, p phalaBinding) error {
+	valid := c.valid(p)
+	if err := sendcheck.Check(ctx); err != nil {
+		return err
+	}
+	// Calibration can shorten the binding's life during the worker check.
+	if !valid || !p.live(time.Now()) || c.generation.Load() != p.generation {
+		return errPhalaACI
+	}
+	return nil
 }
 
 // No pools, redirects, environment proxies, caller-chosen authorities or request replays.
@@ -184,8 +207,7 @@ func (c *phalaCache) get(ctx context.Context) (phalaBinding, error) {
 			c.retryAfter = time.Now().Add(5 * time.Second)
 			return nil, err
 		}
-		c.current = p
-		return p, nil
+		return c.replaceLocked(p), nil
 	})
 	select {
 	case <-ctx.Done():
@@ -232,13 +254,7 @@ func (m *multiClient) invokePhalaEmbedding(ctx context.Context, req *qtypes.Embe
 	deadline, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	guard := sendcheck.With(deadline, func() error {
-		if err := sendcheck.Check(ctx); err != nil {
-			return err
-		}
-		if !phalaSessions.valid(p) {
-			return errPhalaACI
-		}
-		return nil
+		return phalaSessions.checkSend(ctx, p)
 	})
 	res, rid, err := phalaCall(guard, "/embeddings", m.phala.apiKey, data, 32<<20)
 	if err != nil || !phalaReceiptID.MatchString(rid) {

@@ -71,6 +71,10 @@ func TestHeldAdapterHandsThePermissionsEndsToTheKeyring(t *testing.T) {
 				Clocks:  batch.HeldClocks{Custody: heldAdapterLasting.Clocks.Custody},
 				Custody: heldAdapterLasting.Custody, Running: heldAdapterLasting.Running,
 			},
+			"without a custody clock": {
+				Clocks:  batch.HeldClocks{Running: heldAdapterLasting.Clocks.Running},
+				Custody: heldAdapterLasting.Custody, Running: heldAdapterLasting.Running,
+			},
 		}
 		for how, until := range ended {
 			for act, do := range acts(until) {

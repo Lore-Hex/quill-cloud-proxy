@@ -614,7 +614,7 @@ func TestSendCheckJudgesTheClearancesEndAfterThePermission(t *testing.T) {
 			holding := make(chan struct{})
 			keys.keyring = &lockingKeyring{
 				HeldKeyring: keys.keyring, permissions: permissions,
-				asks:    func(asker string) bool { return strings.HasSuffix(asker, ".(*heldProtector).usable") },
+				asks:    func(asker string) bool { return strings.HasSuffix(asker, ".(*storageOperation).check") },
 				nth:     1,
 				holding: holding,
 			}

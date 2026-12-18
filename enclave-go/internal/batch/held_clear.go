@@ -311,7 +311,7 @@ func (c *heldClearance) count(counts heldKeptLook) error {
 			c.until = counts.began + heldClearFor
 		}
 	}
-	return c.clearLocked(counts.look.givenUp())
+	return c.clearLocked(counts.look.givenUp(), nil)
 }
 
 // clearLocked returns nil when the job is clear at this moment, and
@@ -320,9 +320,17 @@ func (c *heldClearance) count(counts heldKeptLook) error {
 // counted, and the instance's memory, for a marker that another look saw (a
 // read's, or that of another worker on the job). The job keeps the
 // knowledge by itself from then on, whatever the instance still remembers.
-func (c *heldClearance) clearLocked(sawMarker bool) error {
-	if !c.givenUp && (sawMarker || c.looks.markerSeen(c.batchID)) {
+// A worker's permission, if supplied, is judged by clocks alone with both
+// locks held. Its refusal takes precedence.
+func (c *heldClearance) clearLocked(sawMarker bool, lasts func() bool) error {
+	c.looks.mu.Lock()
+	defer c.looks.mu.Unlock()
+	_, seen := c.looks.seen.get(c.batchID, 0)
+	if !c.givenUp && (sawMarker || seen) {
 		c.givenUp, c.until = true, 0
+	}
+	if lasts != nil && !lasts() {
+		return errHeldKeyUnavailable
 	}
 	if c.looks.running() >= c.until {
 		return errHeldNotClear
@@ -334,28 +342,13 @@ func (c *heldClearance) clearLocked(sawMarker bool) error {
 // moment: nil when the job is clear, errHeldNotClear when it is not. It asks
 // nothing of the store.
 func (c *heldClearance) maySend() error {
-	_, err := c.maySendUntil()
-	return err
+	return c.maySendWith(nil)
 }
 
-// maySendUntil is maySend that also returns, when the job is clear, the
-// reading of the running clock it is clear until, for a caller that waits
-// for something else before it sends: the caller compares a reading of
-// the running clock taken after that wait with it, so the clearance's own
-// end is judged after the wait too.
-func (c *heldClearance) maySendUntil() (time.Duration, error) {
+func (c *heldClearance) maySendWith(lasts func() bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.clearLocked(false); err != nil {
-		return 0, err
-	}
-	return c.until, nil
-}
-
-// stillClear reports whether a reading of the running clock taken now is
-// before until, an end that maySendUntil returned. It takes no lock.
-func (c *heldClearance) stillClear(until time.Duration) bool {
-	return c.looks.running() < until
+	return c.clearLocked(false, lasts)
 }
 
 // remember records a marker observed by either background search as soon as
