@@ -11,6 +11,15 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
 )
 
+// lastingSignPermit is a caller's permit that lasts through the tests here:
+// a signature they ask for is refused by the epoch's own end, not by the
+// caller's.
+var lastingSignPermit = custody.Permit{
+	CustodyEnd: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
+	Running:    func() time.Duration { return 0 },
+	RunningEnd: 1,
+}
+
 // =============================================================================
 // R05: No frozen clock fallback; clock panics stop the operation without
 // leaving any core lock held or authorizing on an old reading.
@@ -148,7 +157,7 @@ func TestFrozenClockRejectsExpiredOperations(t *testing.T) {
 		var sig []byte
 		var signErr error
 		signPanicked := catchPanic(func() {
-			sig, signErr = m.Keyring().Sign(rec.EpochID, []byte("expired key"))
+			sig, signErr = m.Keyring().Sign(rec.EpochID, lastingSignPermit, []byte("expired key"))
 		})
 		if !signPanicked && signErr == nil {
 			t.Error("expired epoch signed after 43 days while clock failed")
@@ -184,7 +193,7 @@ func TestFrozenClockRejectsExpiredOperations(t *testing.T) {
 		// Restore the clock: no custody lock was left held and all three fail
 		// cleanly on expiry.
 		broken.Store(false)
-		if _, err := m.Keyring().Sign(rec.EpochID, []byte("expired key")); err == nil {
+		if _, err := m.Keyring().Sign(rec.EpochID, lastingSignPermit, []byte("expired key")); err == nil {
 			t.Error("expired epoch signed after clock recovered")
 		}
 		if _, err := m.Keyring().Create(); err == nil {

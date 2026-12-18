@@ -464,7 +464,7 @@ func TestWriteSealedAnswer(t *testing.T) {
 	t.Run("raw body with status", func(t *testing.T) {
 		var buf bytes.Buffer
 		wantBody := []byte(`{"id":"batch_0123456789abcdef0123456789abcdef","sealed":true}`)
-		writeSealedAnswer(&buf, http.StatusAccepted, wantBody, nil)
+		writeSealedAnswer(&buf, batchapi.SealedAnswer{Status: http.StatusAccepted, Body: wantBody})
 		if !strings.HasPrefix(buf.String(), "HTTP/1.1 202 Accepted\r\n") {
 			t.Fatalf("response = %q, want 202", buf.String())
 		}
@@ -475,13 +475,13 @@ func TestWriteSealedAnswer(t *testing.T) {
 
 	t.Run("error with Retry-After", func(t *testing.T) {
 		var buf bytes.Buffer
-		writeSealedAnswer(&buf, 0, nil, &batchapi.APIError{
+		writeSealedAnswer(&buf, batchapi.SealedAnswer{Err: &batchapi.APIError{
 			Status:     http.StatusServiceUnavailable,
 			Message:    "sealing_key_unavailable",
 			Type:       "server_error",
 			Code:       "sealing_key_unavailable",
 			RetryAfter: 5,
-		})
+		}})
 		if !strings.HasPrefix(buf.String(), "HTTP/1.1 503 Service Unavailable\r\n") {
 			t.Fatalf("response = %q, want 503", buf.String())
 		}

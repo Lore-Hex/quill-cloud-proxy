@@ -195,7 +195,7 @@ func storageContext(ctx context.Context, op *storageOperation) context.Context {
 	if op == nil {
 		return ctx
 	}
-	ctx = context.WithValue(ctx, storageContextKey{}, op)
+	ctx = heldFor(context.WithValue(ctx, storageContextKey{}, op), op.job.epoch)
 	return sendcheck.OnRefusal(sendcheck.With(ctx, op.check), func(err error) { op.rememberError(err) })
 }
 func storageFrom(ctx context.Context) *storageOperation {
@@ -205,15 +205,35 @@ func storageFrom(ctx context.Context) *storageOperation {
 
 // Once an attempt is refused, later recovery cannot turn that refusal into
 // a stored item failure. A new claim or read creates a fresh operation.
+//
+// The clearance is asked first, with the locks it waits for, and the
+// epoch's permission after them; last, the clearance's own end is compared
+// with a reading of the running clock taken once the permission has
+// answered. So nothing that is waited for comes between the last answer
+// and what the check lets happen. When both refuse, the refusal is the
+// permission's, as when the permission was asked alone. The operation's
+// own lock is held throughout, so a check is one answer; it is taken
+// before the clearance's locks, the keyring's and the permission table's,
+// each of which is let go before the next is taken, and nothing that holds
+// one of those takes it.
 func (o *storageOperation) check() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.stopped != nil {
 		return o.stopped
 	}
-	o.stopped = o.protector.usable(o.job.epoch)
-	if o.stopped == nil && o.clear != nil {
-		o.stopped = o.clear.maySend()
+	var clearUntil time.Duration
+	var notClear error
+	if o.clear != nil {
+		clearUntil, notClear = o.clear.maySendUntil()
+	}
+	switch err := o.protector.usable(o.job.epoch); {
+	case err != nil:
+		o.stopped = err
+	case notClear != nil:
+		o.stopped = notClear
+	case o.clear != nil && !o.clear.stillClear(clearUntil):
+		o.stopped = errHeldNotClear
 	}
 	return o.stopped
 }

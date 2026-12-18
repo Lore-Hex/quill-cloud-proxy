@@ -140,11 +140,11 @@ func checkNoDuplicates(raw []byte) error {
 			end := jsonStringEnd(raw, i)
 			if top := len(open) - 1; top >= 0 && open[top].name {
 				open[top].name = false
-				at := nameAt{from: int32(i + 1), to: int32(end - 1)}
+				at := nameAt{from: int32(i + 1), to: int32(end - 1)} // #nosec G115 -- the document is at most MaxCreateBytes, checked above.
 				if content := raw[i+1 : end-1]; bytes.IndexByte(content, '\\') >= 0 {
 					from := len(decoded)
 					decoded = appendUnquoted(decoded, content)
-					at = nameAt{from: int32(from), to: int32(len(decoded)), decoded: true}
+					at = nameAt{from: int32(from), to: int32(len(decoded)), decoded: true} // #nosec G115 -- decoded is never longer than the document.
 				}
 				var repeated bool
 				if names, repeated = open[top].add(raw, decoded, names, at); repeated {

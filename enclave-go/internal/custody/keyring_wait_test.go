@@ -30,11 +30,11 @@ func newWaitingKeyring(t *testing.T) *waitingKeyring {
 	w := &waitingKeyring{fleet: fleet, a: a, record: a.mustCreate(), dek: make([]byte, dekSize)}
 	w.key = a.keyring.Public()[0].Keys[0]
 	var err error
-	if w.wrapped, err = a.keyring.WrapDEK(w.record.EpochID, w.dek, nil); err != nil {
+	if w.wrapped, err = a.keyring.WrapDEK(w.record.EpochID, lastingPermit, w.dek, nil); err != nil {
 		t.Fatal(err)
 	}
 	w.enc, w.ciphertext = sealTo(t, hpke.DHKEM(ecdh.X25519()), w.key.PublicKey, nil, nil, []byte("item"))
-	if w.recipient, _, err = a.keyring.NewRecipient(w.key.KeyID, w.enc, nil); err != nil {
+	if w.recipient, err = a.keyring.NewRecipient(w.record.EpochID, w.key.KeyID, lastingPermit, w.enc, nil); err != nil {
 		t.Fatal(err)
 	}
 	// A list that is still valid at the epoch's deadline.
@@ -60,19 +60,19 @@ func TestAKeyOperationThatWaitedIsJudgedByTheTimeItHasTheKeyring(t *testing.T) {
 	}{
 		{"Has", func(w *waitingKeyring) bool { return !w.a.keyring.Has(w.record.EpochID) }},
 		{"WrapDEK", func(w *waitingKeyring) bool {
-			_, err := w.a.keyring.WrapDEK(w.record.EpochID, w.dek, nil)
+			_, err := w.a.keyring.WrapDEK(w.record.EpochID, lastingPermit, w.dek, nil)
 			return errors.Is(err, ErrEpochNotHeld)
 		}},
 		{"UnwrapDEK", func(w *waitingKeyring) bool {
-			_, err := w.a.keyring.UnwrapDEK(w.record.EpochID, w.wrapped, nil)
+			_, err := w.a.keyring.UnwrapDEK(w.record.EpochID, lastingPermit, w.wrapped, nil)
 			return errors.Is(err, ErrEpochNotHeld)
 		}},
 		{"Sign", func(w *waitingKeyring) bool {
-			_, err := w.a.keyring.Sign(w.record.EpochID, []byte("m"))
+			_, err := w.a.keyring.Sign(w.record.EpochID, lastingPermit, []byte("m"))
 			return errors.Is(err, ErrEpochNotHeld)
 		}},
 		{"MAC", func(w *waitingKeyring) bool {
-			_, err := w.a.keyring.MAC(w.record.EpochID, []byte("m"))
+			_, err := w.a.keyring.MAC(w.record.EpochID, lastingPermit, []byte("m"))
 			return errors.Is(err, ErrEpochNotHeld)
 		}},
 		{"ProvePossession", func(w *waitingKeyring) bool {
@@ -84,11 +84,11 @@ func TestAKeyOperationThatWaitedIsJudgedByTheTimeItHasTheKeyring(t *testing.T) {
 			return err == nil && len(proofs) == 0
 		}},
 		{"NewRecipient", func(w *waitingKeyring) bool {
-			_, _, err := w.a.keyring.NewRecipient(w.key.KeyID, w.enc, nil)
-			return errors.Is(err, ErrUnknownKeyID)
+			_, err := w.a.keyring.NewRecipient(w.record.EpochID, w.key.KeyID, lastingPermit, w.enc, nil)
+			return errors.Is(err, ErrEpochNotHeld)
 		}},
 		{"Recipient.Open", func(w *waitingKeyring) bool {
-			_, err := w.recipient.Open(nil, w.ciphertext)
+			_, err := w.recipient.Open(lastingPermit, nil, w.ciphertext)
 			return errors.Is(err, ErrEpochNotHeld)
 		}},
 		{"EpochOfKey", func(w *waitingKeyring) bool {

@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+// lastingPermit is a caller's permit that holds through every test: its
+// custody end lies after every clock of the tests, and its running clock
+// stands still before its end. A test of the permit itself makes its own.
+var lastingPermit = Permit{
+	CustodyEnd: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
+	Running:    func() time.Duration { return 0 },
+	RunningEnd: 1,
+}
+
 // soloInstance is one instance with an accepted list that names it.
 func soloInstance(t *testing.T) (*testFleet, *testInstance) {
 	t.Helper()
@@ -292,37 +301,37 @@ func TestKeyOperationsWork(t *testing.T) {
 	// Wrap and unwrap.
 	dek := bytes.Repeat([]byte{7}, dekSize)
 	aad := []byte("batch 1")
-	wrapped, err := a.keyring.WrapDEK(id, dek, aad)
+	wrapped, err := a.keyring.WrapDEK(id, lastingPermit, dek, aad)
 	if err != nil {
 		t.Fatalf("WrapDEK: %v", err)
 	}
 	if len(wrapped) != wrapNonceSize+dekSize+wrapTagSize {
 		t.Fatalf("a wrapped key is %d bytes", len(wrapped))
 	}
-	again, err := a.keyring.WrapDEK(id, dek, aad)
+	again, err := a.keyring.WrapDEK(id, lastingPermit, dek, aad)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Equal(wrapped[:wrapNonceSize], again[:wrapNonceSize]) {
 		t.Fatalf("two wraps used the same nonce")
 	}
-	opened, err := a.keyring.UnwrapDEK(id, wrapped, aad)
+	opened, err := a.keyring.UnwrapDEK(id, lastingPermit, wrapped, aad)
 	if err != nil || !bytes.Equal(opened, dek) {
 		t.Fatalf("UnwrapDEK = %x, %v", opened, err)
 	}
-	if _, err := a.keyring.UnwrapDEK(id, wrapped, []byte("batch 2")); err == nil {
+	if _, err := a.keyring.UnwrapDEK(id, lastingPermit, wrapped, []byte("batch 2")); err == nil {
 		t.Fatalf("a wrapped key opened under other additional data")
 	}
-	if _, err := a.keyring.UnwrapDEK(other.EpochID, wrapped, aad); err == nil {
+	if _, err := a.keyring.UnwrapDEK(other.EpochID, lastingPermit, wrapped, aad); err == nil {
 		t.Fatalf("a wrapped key opened under another epoch")
 	}
 	changed := bytes.Clone(wrapped)
 	changed[len(changed)-1] ^= 1
-	if _, err := a.keyring.UnwrapDEK(id, changed, aad); err == nil {
+	if _, err := a.keyring.UnwrapDEK(id, lastingPermit, changed, aad); err == nil {
 		t.Fatalf("a changed wrapped key opened")
 	}
 	for _, n := range []int{0, dekSize - 1, dekSize + 1} {
-		if _, err := a.keyring.WrapDEK(id, make([]byte, n), aad); err == nil {
+		if _, err := a.keyring.WrapDEK(id, lastingPermit, make([]byte, n), aad); err == nil {
 			t.Errorf("a data key of %d bytes was wrapped", n)
 		}
 	}
@@ -331,24 +340,24 @@ func TestKeyOperationsWork(t *testing.T) {
 	held := a.keyring.epochs[id]
 	nonce := make([]byte, wrapNonceSize)
 	short := held.keys.secret().wrap.Seal(nonce, nonce, make([]byte, dekSize-1), aad)
-	if _, err := a.keyring.UnwrapDEK(id, short, aad); err == nil {
+	if _, err := a.keyring.UnwrapDEK(id, lastingPermit, short, aad); err == nil {
 		t.Fatalf("a wrapped key of %d bytes was opened", len(short))
 	}
 	long := held.keys.secret().wrap.Seal(nonce, nonce, make([]byte, dekSize+1), aad)
-	if _, err := a.keyring.UnwrapDEK(id, long, aad); err == nil {
+	if _, err := a.keyring.UnwrapDEK(id, lastingPermit, long, aad); err == nil {
 		t.Fatalf("a wrapped key of %d bytes was opened", len(long))
 	}
 
 	// Sign, MAC, possession.
 	message := []byte("message")
-	signature, err := a.keyring.Sign(id, message)
+	signature, err := a.keyring.Sign(id, lastingPermit, message)
 	if err != nil || !ed25519.Verify(epoch.ResultSigningKey, message, signature) {
 		t.Fatalf("Sign: %v", err)
 	}
 	if ed25519.Verify(epoch.PossessionKey, message, signature) {
 		t.Fatalf("the result key and the possession key are one key")
 	}
-	mac, err := a.keyring.MAC(id, message)
+	mac, err := a.keyring.MAC(id, lastingPermit, message)
 	if err != nil {
 		t.Fatalf("MAC: %v", err)
 	}
@@ -379,16 +388,16 @@ func TestKeyOperationsWork(t *testing.T) {
 
 	// An unknown epoch.
 	unknown := EpochID{0xff}
-	if _, err := a.keyring.WrapDEK(unknown, dek, aad); !errors.Is(err, ErrEpochNotHeld) {
+	if _, err := a.keyring.WrapDEK(unknown, lastingPermit, dek, aad); !errors.Is(err, ErrEpochNotHeld) {
 		t.Errorf("WrapDEK for an unknown epoch: %v", err)
 	}
-	if _, err := a.keyring.UnwrapDEK(unknown, wrapped, aad); !errors.Is(err, ErrEpochNotHeld) {
+	if _, err := a.keyring.UnwrapDEK(unknown, lastingPermit, wrapped, aad); !errors.Is(err, ErrEpochNotHeld) {
 		t.Errorf("UnwrapDEK for an unknown epoch: %v", err)
 	}
-	if _, err := a.keyring.Sign(unknown, message); !errors.Is(err, ErrEpochNotHeld) {
+	if _, err := a.keyring.Sign(unknown, lastingPermit, message); !errors.Is(err, ErrEpochNotHeld) {
 		t.Errorf("Sign for an unknown epoch: %v", err)
 	}
-	if _, err := a.keyring.MAC(unknown, message); !errors.Is(err, ErrEpochNotHeld) {
+	if _, err := a.keyring.MAC(unknown, lastingPermit, message); !errors.Is(err, ErrEpochNotHeld) {
 		t.Errorf("MAC for an unknown epoch: %v", err)
 	}
 	if _, err := a.keyring.ProvePossession(unknown, nonce32, boot, 1); !errors.Is(err, ErrEpochNotHeld) {
@@ -421,35 +430,35 @@ func TestRecipientOpensWhatWasSealedToEitherKey(t *testing.T) {
 		second, _ := sender.Seal([]byte("1"), []byte("item 1"))
 
 		// The epoch is still pending here; a peer may have advertised it.
-		recipient, id, err := a.keyring.NewRecipient(key.KeyID, enc, info)
+		if found, ok := a.keyring.EpochOfKey(key.Suite, key.KeyID); !ok || found.EpochID != record.EpochID {
+			t.Fatalf("%s: epoch %s (found %v), want %s", key.Suite, found.EpochID, ok, record.EpochID)
+		}
+		recipient, err := a.keyring.NewRecipient(record.EpochID, key.KeyID, lastingPermit, enc, info)
 		if err != nil {
 			t.Fatalf("%s: NewRecipient: %v", key.Suite, err)
 		}
-		if id != record.EpochID {
-			t.Fatalf("%s: epoch %s, want %s", key.Suite, id, record.EpochID)
-		}
-		if _, err := recipient.Open([]byte("1"), second); err == nil {
+		if _, err := recipient.Open(lastingPermit, []byte("1"), second); err == nil {
 			t.Fatalf("%s: the second item opened first", key.Suite)
 		}
-		if got, err := recipient.Open([]byte("0"), first); err != nil || string(got) != "item 0" {
+		if got, err := recipient.Open(lastingPermit, []byte("0"), first); err != nil || string(got) != "item 0" {
 			t.Fatalf("%s: Open = %q, %v", key.Suite, got, err)
 		}
-		if got, err := recipient.Open([]byte("1"), second); err != nil || string(got) != "item 1" {
+		if got, err := recipient.Open(lastingPermit, []byte("1"), second); err != nil || string(got) != "item 1" {
 			t.Fatalf("%s: Open = %q, %v", key.Suite, got, err)
 		}
 
-		if _, _, err := a.keyring.NewRecipient(key.KeyID, enc, []byte("other header")); err != nil {
+		if _, err := a.keyring.NewRecipient(record.EpochID, key.KeyID, lastingPermit, enc, []byte("other header")); err != nil {
 			t.Fatalf("%s: a context with other info must be made; it opens nothing: %v", key.Suite, err)
 		}
-		wrongInfo, _, _ := a.keyring.NewRecipient(key.KeyID, enc, []byte("other header"))
-		if _, err := wrongInfo.Open([]byte("0"), first); err == nil {
+		wrongInfo, _ := a.keyring.NewRecipient(record.EpochID, key.KeyID, lastingPermit, enc, []byte("other header"))
+		if _, err := wrongInfo.Open(lastingPermit, []byte("0"), first); err == nil {
 			t.Fatalf("%s: an item opened under other info", key.Suite)
 		}
-		if _, _, err := a.keyring.NewRecipient(key.KeyID, enc[:len(enc)-1], info); err == nil {
+		if _, err := a.keyring.NewRecipient(record.EpochID, key.KeyID, lastingPermit, enc[:len(enc)-1], info); err == nil {
 			t.Fatalf("%s: a short encapsulation was accepted", key.Suite)
 		}
 	}
-	if _, _, err := a.keyring.NewRecipient("00000000000000000000000000000000", nil, info); !errors.Is(err, ErrUnknownKeyID) {
+	if _, err := a.keyring.NewRecipient(record.EpochID, "00000000000000000000000000000000", lastingPermit, nil, info); !errors.Is(err, ErrUnknownKeyID) {
 		t.Fatalf("an unknown key id: err = %v, want ErrUnknownKeyID", err)
 	}
 }
@@ -463,26 +472,26 @@ func TestNewRecipientStopsTwoMinutesAfterTheSealWindow(t *testing.T) {
 	enc2, ciphertext2 := sealTo(t, hpke.DHKEM(ecdh.X25519()), key.PublicKey, nil, nil, []byte("item"))
 
 	fleet.clock.Set(record.SealNotAfter + recipientGraceSeconds - 1)
-	recipient, _, err := a.keyring.NewRecipient(key.KeyID, enc, nil)
+	recipient, err := a.keyring.NewRecipient(record.EpochID, key.KeyID, lastingPermit, enc, nil)
 	if err != nil {
 		t.Fatalf("one second before the grace ends: %v", err)
 	}
-	late, _, err := a.keyring.NewRecipient(key.KeyID, enc2, nil)
+	late, err := a.keyring.NewRecipient(record.EpochID, key.KeyID, lastingPermit, enc2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fleet.clock.Set(record.SealNotAfter + recipientGraceSeconds)
-	if _, _, err := a.keyring.NewRecipient(key.KeyID, enc, nil); !errors.Is(err, ErrSealWindowClosed) {
+	if _, err := a.keyring.NewRecipient(record.EpochID, key.KeyID, lastingPermit, enc, nil); !errors.Is(err, ErrSealWindowClosed) {
 		t.Fatalf("at the end of the grace: err = %v, want ErrSealWindowClosed", err)
 	}
 	// A context opened in time keeps working until open_not_after, and
 	// checks that deadline itself on every use.
 	fleet.clock.Set(record.OpenNotAfter - 1)
-	if got, err := recipient.Open(nil, ciphertext); err != nil || string(got) != "item" {
+	if got, err := recipient.Open(lastingPermit, nil, ciphertext); err != nil || string(got) != "item" {
 		t.Fatalf("Open one second before open_not_after = %q, %v", got, err)
 	}
 	fleet.clock.Set(record.OpenNotAfter)
-	if _, err := late.Open(nil, ciphertext2); !errors.Is(err, ErrEpochNotHeld) {
+	if _, err := late.Open(lastingPermit, nil, ciphertext2); !errors.Is(err, ErrEpochNotHeld) {
 		t.Fatalf("Open at open_not_after: err = %v, want ErrEpochNotHeld", err)
 	}
 }
@@ -494,12 +503,12 @@ func TestEveryOperationRefusesAtTheDeadlineWithoutASweep(t *testing.T) {
 	id := record.EpochID
 	key := a.keyring.Public()[0].Keys[0]
 	dek := make([]byte, dekSize)
-	wrapped, err := a.keyring.WrapDEK(id, dek, nil)
+	wrapped, err := a.keyring.WrapDEK(id, lastingPermit, dek, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	enc, ciphertext := sealTo(t, hpke.DHKEM(ecdh.X25519()), key.PublicKey, nil, nil, []byte("item"))
-	recipient, _, err := a.keyring.NewRecipient(key.KeyID, enc, nil)
+	recipient, err := a.keyring.NewRecipient(id, key.KeyID, lastingPermit, enc, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,10 +518,10 @@ func TestEveryOperationRefusesAtTheDeadlineWithoutASweep(t *testing.T) {
 	a.mustAccept(document, bundle)
 
 	operations := map[string]func() error{
-		"WrapDEK":   func() error { _, err := a.keyring.WrapDEK(id, dek, nil); return err },
-		"UnwrapDEK": func() error { _, err := a.keyring.UnwrapDEK(id, wrapped, nil); return err },
-		"Sign":      func() error { _, err := a.keyring.Sign(id, []byte("m")); return err },
-		"MAC":       func() error { _, err := a.keyring.MAC(id, []byte("m")); return err },
+		"WrapDEK":   func() error { _, err := a.keyring.WrapDEK(id, lastingPermit, dek, nil); return err },
+		"UnwrapDEK": func() error { _, err := a.keyring.UnwrapDEK(id, lastingPermit, wrapped, nil); return err },
+		"Sign":      func() error { _, err := a.keyring.Sign(id, lastingPermit, []byte("m")); return err },
+		"MAC":       func() error { _, err := a.keyring.MAC(id, lastingPermit, []byte("m")); return err },
 		"ProvePossession": func() error {
 			_, err := a.keyring.ProvePossession(id, [32]byte{}, BootID{}, 1)
 			return err
@@ -538,11 +547,11 @@ func TestEveryOperationRefusesAtTheDeadlineWithoutASweep(t *testing.T) {
 			t.Errorf("%s at open_not_after: err = %v, want ErrEpochNotHeld", name, err)
 		}
 	}
-	if _, err := recipient.Open(nil, ciphertext); !errors.Is(err, ErrEpochNotHeld) {
+	if _, err := recipient.Open(lastingPermit, nil, ciphertext); !errors.Is(err, ErrEpochNotHeld) {
 		t.Errorf("Recipient.Open at open_not_after: err = %v, want ErrEpochNotHeld", err)
 	}
-	if _, _, err := a.keyring.NewRecipient(key.KeyID, enc, nil); !errors.Is(err, ErrUnknownKeyID) {
-		t.Errorf("NewRecipient at open_not_after: err = %v, want ErrUnknownKeyID", err)
+	if _, err := a.keyring.NewRecipient(id, key.KeyID, lastingPermit, enc, nil); !errors.Is(err, ErrEpochNotHeld) {
+		t.Errorf("NewRecipient at open_not_after: err = %v, want ErrEpochNotHeld", err)
 	}
 	if a.keyring.Has(id) {
 		t.Errorf("Has at open_not_after")

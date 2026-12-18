@@ -275,13 +275,34 @@ func (c *fakeClocks) setRunning(reading time.Duration) {
 }
 
 // fakeKeyring is a held keyring for tests: the fake held key of the
-// protector tests, with a list of epochs.
+// protector tests, with a list of epochs. Each key operation judges the
+// HeldUntil it is given with the fake's lock held, when it looks at the
+// switch. An epoch's open_not_after is fakeOpenNotAfter unless a test sets
+// another (setOpenNotAfter); the switch alone says whether it is held.
 type fakeKeyring struct {
 	*fakeHeldKeys
+	openNotAfter map[format3.EpochID]int64
 }
 
+// fakeOpenNotAfter is the open_not_after of a fake keyring's epochs: long
+// after every clock of the tests.
+var fakeOpenNotAfter = time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+
 func newFakeKeyring(epochs ...format3.EpochID) *fakeKeyring {
-	return &fakeKeyring{newFakeHeldKeys(epochs...)}
+	return &fakeKeyring{fakeHeldKeys: newFakeHeldKeys(epochs...), openNotAfter: map[format3.EpochID]int64{}}
+}
+
+// setOpenNotAfter sets the open_not_after that Held reports for the epoch.
+func (k *fakeKeyring) setOpenNotAfter(epoch format3.EpochID, openNotAfter int64) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.openNotAfter[epoch] = openNotAfter
+}
+
+// heldLasting is the epoch as a keyring that holds it to fakeOpenNotAfter
+// reports it.
+func heldLasting(epoch format3.EpochID) HeldEpoch {
+	return HeldEpoch{ID: epoch, OpenNotAfter: fakeOpenNotAfter}
 }
 
 // As a keyring the fake says "not held" in a keyring's own words, and not
@@ -293,16 +314,16 @@ func asKeyring(out []byte, err error) ([]byte, error) {
 	return out, err
 }
 
-func (k *fakeKeyring) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error) {
-	return asKeyring(k.fakeHeldKeys.WrapDEK(epoch, dek, aad))
+func (k *fakeKeyring) WrapDEK(epoch format3.EpochID, until HeldUntil, dek, aad []byte) ([]byte, error) {
+	return asKeyring(k.fakeHeldKeys.wrapWithin(epoch, until.lasts, dek, aad))
 }
 
-func (k *fakeKeyring) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error) {
-	return asKeyring(k.fakeHeldKeys.UnwrapDEK(epoch, wrapped, aad))
+func (k *fakeKeyring) UnwrapDEK(epoch format3.EpochID, until HeldUntil, wrapped, aad []byte) ([]byte, error) {
+	return asKeyring(k.fakeHeldKeys.unwrapWithin(epoch, nil, until.lasts, wrapped, aad))
 }
 
-func (k *fakeKeyring) MAC(epoch format3.EpochID, message []byte) ([]byte, error) {
-	return asKeyring(k.fakeHeldKeys.MAC(epoch, message))
+func (k *fakeKeyring) MAC(epoch format3.EpochID, until HeldUntil, message []byte) ([]byte, error) {
+	return asKeyring(k.fakeHeldKeys.macWithin(epoch, nil, until.lasts, message))
 }
 
 func (k *fakeKeyring) Has(epoch format3.EpochID) bool {
@@ -317,7 +338,11 @@ func (k *fakeKeyring) Held() []HeldEpoch {
 	var held []HeldEpoch
 	for epoch, has := range k.epochs {
 		if has {
-			held = append(held, HeldEpoch{ID: epoch})
+			openNotAfter, set := k.openNotAfter[epoch]
+			if !set {
+				openNotAfter = fakeOpenNotAfter
+			}
+			held = append(held, HeldEpoch{ID: epoch, OpenNotAfter: openNotAfter})
 		}
 	}
 	sort.Slice(held, func(i, j int) bool { return held[i].ID.String() < held[j].ID.String() })
@@ -465,8 +490,8 @@ func TestAnEarlierPermissionIsNotCutShort(t *testing.T) {
 	older := permissions.sending()
 	clocks.advance(10 * time.Minute)
 	newer := permissions.sending()
-	permissions.acknowledged(heldTestEpoch, newer)
-	permissions.acknowledged(heldTestEpoch, older)
+	permissions.acknowledged(heldLasting(heldTestEpoch), newer)
+	permissions.acknowledged(heldLasting(heldTestEpoch), older)
 	clocks.advance(25 * time.Minute) // 35 after the older sending, 25 after the newer
 	if !permissions.has(heldTestEpoch) {
 		t.Error("recording an older write's answer cut the permission short")
@@ -477,8 +502,8 @@ func TestAnEarlierPermissionIsNotCutShort(t *testing.T) {
 	}
 
 	// forget drops what the keyring no longer holds, and nothing else.
-	permissions.acknowledged(heldTestEpoch, permissions.sending())
-	permissions.acknowledged(heldOtherEpoch, permissions.sending())
+	permissions.acknowledged(heldLasting(heldTestEpoch), permissions.sending())
+	permissions.acknowledged(heldLasting(heldOtherEpoch), permissions.sending())
 	permissions.forget(map[format3.EpochID]bool{heldOtherEpoch: true})
 	if permissions.has(heldTestEpoch) || !permissions.has(heldOtherEpoch) {
 		t.Error("forget")

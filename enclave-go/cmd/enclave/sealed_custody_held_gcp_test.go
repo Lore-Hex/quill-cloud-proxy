@@ -26,6 +26,19 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
 
+// heldAdapterLasting is the end of the batch permission of an act that holds
+// through every test: its custody end lies after every clock of the tests,
+// and its running clock stands still before its end. A test of the end
+// itself makes its own.
+var heldAdapterLasting = batch.HeldUntil{
+	Clocks: batch.HeldClocks{
+		Running: func() time.Duration { return 0 },
+		Custody: func() time.Time { return time.Unix(0, 0) },
+	},
+	Custody: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
+	Running: 1,
+}
+
 // heldAdapterRand permits a deterministic failure or pause of a wrap's
 // randomness after startup. The keyring serializes calls to Read.
 type heldAdapterRand struct {
@@ -113,18 +126,18 @@ func requireHeldAdapterUnavailable(t *testing.T, keys batch.HeldKeyring, epoch f
 		t.Error("unavailable epoch is held")
 	}
 	for _, size := range []int{0, format3.DEKSize} {
-		out, err := keys.WrapDEK(epoch, make([]byte, size), []byte("aad"))
+		out, err := keys.WrapDEK(epoch, heldAdapterLasting, make([]byte, size), []byte("aad"))
 		if out != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Errorf("wrap size %d: %x, %v", size, out, err)
 		}
 	}
 	for _, size := range []int{0, 60} {
-		out, err := keys.UnwrapDEK(epoch, make([]byte, size), []byte("aad"))
+		out, err := keys.UnwrapDEK(epoch, heldAdapterLasting, make([]byte, size), []byte("aad"))
 		if out != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Errorf("unwrap size %d: %x, %v", size, out, err)
 		}
 	}
-	if out, err := keys.MAC(epoch, []byte("message")); out != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+	if out, err := keys.MAC(epoch, heldAdapterLasting, []byte("message")); out != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 		t.Errorf("MAC: %x, %v", out, err)
 	}
 }
@@ -165,27 +178,27 @@ func TestHeldAdapterBytesEpochsAndOwnership(t *testing.T) {
 		epoch := format3.EpochID(record.EpochID)
 		ring := f.mgr.Keyring()
 		dek, aad, message := bytes.Repeat([]byte{37}, 32), []byte("additional data"), []byte("record")
-		wrapped, err := f.keys.WrapDEK(epoch, dek, aad)
+		wrapped, err := f.keys.WrapDEK(epoch, heldAdapterLasting, dek, aad)
 		if err != nil || len(wrapped) != 60 {
 			t.Fatalf("wrap: %x, %v", wrapped, err)
 		}
-		opened, err := ring.UnwrapDEK(record.EpochID, wrapped, aad)
+		opened, err := ring.UnwrapDEK(record.EpochID, sealedCustodyPermit(heldAdapterLasting), wrapped, aad)
 		if err != nil || !bytes.Equal(opened, dek) {
 			t.Fatalf("direct unwrap: %x, %v", opened, err)
 		}
 		clear(opened)
-		opened, err = f.keys.UnwrapDEK(epoch, wrapped, aad)
+		opened, err = f.keys.UnwrapDEK(epoch, heldAdapterLasting, wrapped, aad)
 		if err != nil || !bytes.Equal(opened, dek) {
 			t.Fatalf("adapter unwrap: %x, %v", opened, err)
 		}
 		clear(opened)
-		mac, err := f.keys.MAC(epoch, message)
-		wantMAC, directErr := ring.MAC(record.EpochID, message)
+		mac, err := f.keys.MAC(epoch, heldAdapterLasting, message)
+		wantMAC, directErr := ring.MAC(record.EpochID, sealedCustodyPermit(heldAdapterLasting), message)
 		if err != nil || directErr != nil || len(mac) != 32 || !bytes.Equal(mac, wantMAC) {
 			t.Fatalf("MAC: %x, %v, %v", mac, err, directErr)
 		}
 		clear(mac)
-		mac, err = f.keys.MAC(epoch, message)
+		mac, err = f.keys.MAC(epoch, heldAdapterLasting, message)
 		if err != nil || !bytes.Equal(mac, wantMAC) {
 			t.Fatal("clearing MAC changed later MAC")
 		}
@@ -193,7 +206,7 @@ func TestHeldAdapterBytesEpochsAndOwnership(t *testing.T) {
 			t.Fatal("input changed")
 		}
 		copyWrapped := bytes.Clone(wrapped)
-		_, _ = f.keys.UnwrapDEK(epoch, wrapped, aad)
+		_, _ = f.keys.UnwrapDEK(epoch, heldAdapterLasting, wrapped, aad)
 		if !bytes.Equal(copyWrapped, wrapped) {
 			t.Fatal("unwrap changed wrapped input")
 		}
@@ -201,7 +214,7 @@ func TestHeldAdapterBytesEpochsAndOwnership(t *testing.T) {
 		clear(aad)
 		clear(message)
 		clear(wrapped)
-		opened, err = f.keys.UnwrapDEK(epoch, copyWrapped, []byte("additional data"))
+		opened, err = f.keys.UnwrapDEK(epoch, heldAdapterLasting, copyWrapped, []byte("additional data"))
 		if err != nil || !bytes.Equal(opened, bytes.Repeat([]byte{37}, 32)) {
 			t.Fatal("operation kept caller bytes")
 		}
@@ -242,7 +255,7 @@ func TestHeldAdapterErrorKinds(t *testing.T) {
 		record := f.start(t)
 		epoch := format3.EpochID(record.EpochID)
 		dek, aad := make([]byte, 32), []byte("aad")
-		wrapped, err := f.keys.WrapDEK(epoch, dek, aad)
+		wrapped, err := f.keys.WrapDEK(epoch, heldAdapterLasting, dek, aad)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,11 +266,13 @@ func TestHeldAdapterErrorKinds(t *testing.T) {
 		damaged := bytes.Clone(wrapped)
 		damaged[20] ^= 1
 		for name, act := range map[string]func() ([]byte, error){
-			"short wrap":           func() ([]byte, error) { return f.keys.WrapDEK(epoch, nil, aad) },
-			"short unwrap":         func() ([]byte, error) { return f.keys.UnwrapDEK(epoch, nil, aad) },
-			"changed wrap":         func() ([]byte, error) { return f.keys.UnwrapDEK(epoch, damaged, aad) },
-			"different aad":        func() ([]byte, error) { return f.keys.UnwrapDEK(epoch, wrapped, []byte("other")) },
-			"different held epoch": func() ([]byte, error) { return f.keys.UnwrapDEK(format3.EpochID(second.EpochID), wrapped, aad) },
+			"short wrap":    func() ([]byte, error) { return f.keys.WrapDEK(epoch, heldAdapterLasting, nil, aad) },
+			"short unwrap":  func() ([]byte, error) { return f.keys.UnwrapDEK(epoch, heldAdapterLasting, nil, aad) },
+			"changed wrap":  func() ([]byte, error) { return f.keys.UnwrapDEK(epoch, heldAdapterLasting, damaged, aad) },
+			"different aad": func() ([]byte, error) { return f.keys.UnwrapDEK(epoch, heldAdapterLasting, wrapped, []byte("other")) },
+			"different held epoch": func() ([]byte, error) {
+				return f.keys.UnwrapDEK(format3.EpochID(second.EpochID), heldAdapterLasting, wrapped, aad)
+			},
 		} {
 			out, err := act()
 			if out != nil || err == nil || errors.Is(err, batch.ErrHeldEpochNotHeld) {
@@ -265,7 +280,7 @@ func TestHeldAdapterErrorKinds(t *testing.T) {
 			}
 		}
 		f.random.fail.Store(true)
-		if out, err := f.keys.WrapDEK(epoch, dek, aad); out != nil || !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, batch.ErrHeldEpochNotHeld) {
+		if out, err := f.keys.WrapDEK(epoch, heldAdapterLasting, dek, aad); out != nil || !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("randomness error: %x, %v", out, err)
 		}
 		// MAC has no fallible randomness operation. Ordinary errors of a key
@@ -277,7 +292,7 @@ func TestHeldAdapterErrorKinds(t *testing.T) {
 		if !errors.Is(sealedCustodyHeldError(fmt.Errorf("operation: %w", custody.ErrEpochNotHeld)), batch.ErrHeldEpochNotHeld) {
 			t.Fatal("wrapped unavailability not translated")
 		}
-		if _, err := f.keys.MAC(epoch, aad); err != nil {
+		if _, err := f.keys.MAC(epoch, heldAdapterLasting, aad); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -292,7 +307,7 @@ func TestHeldAdapterExpiryDuringWrapAndMemoryReads(t *testing.T) {
 				epoch := format3.EpochID(record.EpochID)
 				f.random.entered, f.random.resume = make(chan struct{}), make(chan struct{})
 				done := make(chan error, 1)
-				go func() { _, err := f.keys.WrapDEK(epoch, make([]byte, 32), nil); done <- err }()
+				go func() { _, err := f.keys.WrapDEK(epoch, heldAdapterLasting, make([]byte, 32), nil); done <- err }()
 				<-f.random.entered
 				// Wrap is paused outside the keyring lock. Reads must finish
 				// without its randomness or any work from the manager.
@@ -331,17 +346,17 @@ func TestHeldAdapterConcurrent(t *testing.T) {
 						t.Error("held epoch missing")
 						return
 					}
-					wrapped, err := f.keys.WrapDEK(epoch, dek, aad)
+					wrapped, err := f.keys.WrapDEK(epoch, heldAdapterLasting, dek, aad)
 					if err != nil {
 						t.Error(err)
 						return
 					}
-					opened, err := f.keys.UnwrapDEK(epoch, wrapped, aad)
+					opened, err := f.keys.UnwrapDEK(epoch, heldAdapterLasting, wrapped, aad)
 					if err != nil || !bytes.Equal(opened, dek) {
 						t.Errorf("unwrap: %v", err)
 						return
 					}
-					mac, err := f.keys.MAC(epoch, aad)
+					mac, err := f.keys.MAC(epoch, heldAdapterLasting, aad)
 					if err != nil || len(mac) != 32 {
 						t.Errorf("MAC: %v", err)
 						return
@@ -456,10 +471,10 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 			if got, ok := sealed.EpochOfKey(custody.SuiteX25519, "00112233445566778899aabbccddeeff"); ok || got != (batch.HeldEpoch{}) {
 				t.Errorf("unavailable EpochOfKey = %+v, %v", got, ok)
 			}
-			if open, err := sealed.OpenCreate(format3.EpochID{}, "00112233445566778899aabbccddeeff", nil, nil); open != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			if open, err := sealed.OpenCreate(format3.EpochID{}, heldAdapterLasting, "00112233445566778899aabbccddeeff", nil, nil); open != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 				t.Errorf("unavailable OpenCreate = %v, %v; want nil, ErrHeldEpochNotHeld", open != nil, err)
 			}
-			if sig, err := sealed.Sign(format3.EpochID{}, []byte("message")); sig != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			if sig, err := sealed.Sign(format3.EpochID{}, heldAdapterLasting, []byte("message")); sig != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 				t.Errorf("unavailable Sign = %x, %v; want nil, ErrHeldEpochNotHeld", sig, err)
 			}
 		}
@@ -488,17 +503,17 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 		plain := []byte("sealed request")
 		enc, ciphertext := sealToTestKey(t, hpke.DHKEM(ecdh.X25519()), key.PublicKey, header, aad, plain)
 
-		open, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header)
+		open, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, enc, header)
 		if err != nil {
 			t.Fatalf("OpenCreate: %v", err)
 		}
-		gotPlain, err := open(aad, ciphertext)
+		gotPlain, err := open(heldAdapterLasting, aad, ciphertext)
 		if err != nil || !bytes.Equal(gotPlain, plain) {
 			t.Fatalf("open = %q, %v; want %q", gotPlain, err, plain)
 		}
 
 		// Another key id answers ErrSealedKeyUnknown.
-		if _, err := f.keys.OpenCreate(epoch, "00000000000000000000000000000000", enc, header); !errors.Is(err, batch.ErrSealedKeyUnknown) {
+		if _, err := f.keys.OpenCreate(epoch, heldAdapterLasting, "00000000000000000000000000000000", enc, header); !errors.Is(err, batch.ErrSealedKeyUnknown) {
 			t.Fatalf("unknown key id: err = %v, want ErrSealedKeyUnknown", err)
 		}
 
@@ -515,23 +530,23 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 			}
 		}
 		secondEnc, _ := sealToTestKey(t, hpke.DHKEM(ecdh.X25519()), secondKey.PublicKey, header, aad, plain)
-		if _, err := f.keys.OpenCreate(epoch, secondKey.KeyID, secondEnc, header); !errors.Is(err, batch.ErrSealedKeyUnknown) {
+		if _, err := f.keys.OpenCreate(epoch, heldAdapterLasting, secondKey.KeyID, secondEnc, header); !errors.Is(err, batch.ErrSealedKeyUnknown) {
 			t.Fatalf("other epoch key id: err = %v, want ErrSealedKeyUnknown", err)
 		}
 
 		// A changed encapsulation answers ErrSealedEncapsulation.
-		if _, err := f.keys.OpenCreate(epoch, key.KeyID, enc[:len(enc)-1], header); !errors.Is(err, batch.ErrSealedEncapsulation) {
+		if _, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, enc[:len(enc)-1], header); !errors.Is(err, batch.ErrSealedEncapsulation) {
 			t.Fatalf("short enc: err = %v, want ErrSealedEncapsulation", err)
 		}
 
 		// A changed ciphertext returns an error that is none of the four named errors.
-		openBad, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header)
+		openBad, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, enc, header)
 		if err != nil {
 			t.Fatal(err)
 		}
 		badCiphertext := bytes.Clone(ciphertext)
 		badCiphertext[len(badCiphertext)-1] ^= 1
-		if _, err := openBad(aad, badCiphertext); err == nil ||
+		if _, err := openBad(heldAdapterLasting, aad, badCiphertext); err == nil ||
 			errors.Is(err, batch.ErrHeldEpochNotHeld) ||
 			errors.Is(err, batch.ErrSealedKeyUnknown) ||
 			errors.Is(err, batch.ErrSealedWindowClosed) ||
@@ -541,7 +556,7 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 
 		// A signature verifies under the epoch's ResultSigningKey.
 		msg := []byte("receipt message")
-		sig, err := f.keys.Sign(epoch, msg)
+		sig, err := f.keys.Sign(epoch, heldAdapterLasting, msg)
 		if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub.ResultSigningKey, msg, sig) {
 			t.Fatalf("Sign = len %d, err = %v", len(sig), err)
 		}
@@ -567,14 +582,14 @@ func TestSealedAdapterWindowAndExpiry(t *testing.T) {
 
 		// At SealNotAfter + 119, OpenCreate succeeds.
 		setTime(record.SealNotAfter + 119)
-		open, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header)
+		open, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, enc, header)
 		if err != nil {
 			t.Fatalf("at SealNotAfter+119: OpenCreate = %v", err)
 		}
-		if got, err := open(aad, ciphertext); err != nil || !bytes.Equal(got, plain) {
+		if got, err := open(heldAdapterLasting, aad, ciphertext); err != nil || !bytes.Equal(got, plain) {
 			t.Fatalf("at SealNotAfter+119: open = %q, %v", got, err)
 		}
-		lateOpen, err := f.keys.OpenCreate(epoch, key.KeyID, encLate, header)
+		lateOpen, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, encLate, header)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -582,7 +597,7 @@ func TestSealedAdapterWindowAndExpiry(t *testing.T) {
 		// At SealNotAfter + 120, OpenCreate answers ErrSealedWindowClosed while
 		// EpochOfKey still finds the epoch.
 		setTime(record.SealNotAfter + 120)
-		if _, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header); !errors.Is(err, batch.ErrSealedWindowClosed) {
+		if _, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, enc, header); !errors.Is(err, batch.ErrSealedWindowClosed) {
 			t.Fatalf("at SealNotAfter+120: OpenCreate = %v, want ErrSealedWindowClosed", err)
 		}
 		if got, ok := f.keys.EpochOfKey(key.Suite, key.KeyID); !ok || got.ID != epoch {
@@ -592,13 +607,13 @@ func TestSealedAdapterWindowAndExpiry(t *testing.T) {
 		// At OpenNotAfter, the returned function and Sign answer ErrHeldEpochNotHeld,
 		// and EpochOfKey finds nothing.
 		setTime(record.OpenNotAfter)
-		if _, err := lateOpen(aad, ciphertextLate); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+		if _, err := lateOpen(heldAdapterLasting, aad, ciphertextLate); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("at OpenNotAfter: open = %v, want ErrHeldEpochNotHeld", err)
 		}
-		if _, err := f.keys.Sign(epoch, []byte("msg")); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+		if _, err := f.keys.Sign(epoch, heldAdapterLasting, []byte("msg")); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("at OpenNotAfter: Sign = %v, want ErrHeldEpochNotHeld", err)
 		}
-		if _, err := f.keys.OpenCreate(epoch, key.KeyID, enc, header); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+		if _, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, enc, header); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("at OpenNotAfter: OpenCreate = %v, want ErrHeldEpochNotHeld", err)
 		}
 		if _, ok := f.keys.EpochOfKey(key.Suite, key.KeyID); ok {

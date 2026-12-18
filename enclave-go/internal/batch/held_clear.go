@@ -334,9 +334,28 @@ func (c *heldClearance) clearLocked(sawMarker bool) error {
 // moment: nil when the job is clear, errHeldNotClear when it is not. It asks
 // nothing of the store.
 func (c *heldClearance) maySend() error {
+	_, err := c.maySendUntil()
+	return err
+}
+
+// maySendUntil is maySend that also returns, when the job is clear, the
+// reading of the running clock it is clear until, for a caller that waits
+// for something else before it sends: the caller compares a reading of
+// the running clock taken after that wait with it, so the clearance's own
+// end is judged after the wait too.
+func (c *heldClearance) maySendUntil() (time.Duration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.clearLocked(false)
+	if err := c.clearLocked(false); err != nil {
+		return 0, err
+	}
+	return c.until, nil
+}
+
+// stillClear reports whether a reading of the running clock taken now is
+// before until, an end that maySendUntil returned. It takes no lock.
+func (c *heldClearance) stillClear(until time.Duration) bool {
+	return c.looks.running() < until
 }
 
 // remember records a marker observed by either background search as soon as

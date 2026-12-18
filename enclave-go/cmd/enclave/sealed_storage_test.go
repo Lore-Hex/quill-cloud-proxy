@@ -225,6 +225,10 @@ func requireStorageCustodySymbols(t *testing.T, symbols []nmSymbol, custodyOff b
 var sealedCreateOnlySymbols = []string{
 	"main.serveSealedCreate",
 	"main.writeSealedAnswer",
+	"main.sendSealedAnswer",
+	"main.sealedAnswerBytes",
+	"main.(*sealedAnswerBuffer).",
+	"go:itab.*main.sealedAnswerBuffer,",
 	"main.sealedFanOutModel",
 	"main.(*sealedCustodyHeldKeyring).EpochOfKey",
 	"main.(*sealedCustodyHeldKeyring).OpenCreate",
@@ -232,6 +236,7 @@ var sealedCreateOnlySymbols = []string{
 	"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedKeyring",
 	sealedCustodyModulePath + "/internal/batch.HasSealBlock",
 	sealedCustodyModulePath + "/internal/batch.(*Service).CreateSealed",
+	sealedCustodyModulePath + "/internal/batch.SealedAnswer.",
 	sealedCustodyModulePath + "/internal/batch.(*Service).createSealed",
 	sealedCustodyModulePath + "/internal/batch.(*Service).writeSealedCreate",
 	sealedCustodyModulePath + "/internal/batch.(*Service).confirmSealedCreate",
@@ -354,12 +359,15 @@ var sealedCreateOnlySymbols = []string{
 }
 
 // sealedCreateOnlySymbolsOutsideGCP are what, besides sealedCreateOnlySymbols,
-// only the create links on the tag sets without custody: the permitted keys
-// and the errors of a keyring. On GCP storage links them with the create
-// off; elsewhere storage has no held keys, and only the create reaches them.
+// only the create links on the tag sets without custody: the permitted keys,
+// the ends the permission table hands out and their reading, and the errors
+// of a keyring. On GCP storage links them with the create off; elsewhere
+// storage has no held keys, and only the create reaches them.
 var sealedCreateOnlySymbolsOutsideGCP = []string{
 	sealedCustodyModulePath + "/internal/batch.(*permittedKeys).",
-	sealedCustodyModulePath + "/internal/batch.(*heldPermissions).has",
+	sealedCustodyModulePath + "/internal/batch.(*heldPermissions).until",
+	sealedCustodyModulePath + "/internal/batch.HeldUntil.lasts",
+	sealedCustodyModulePath + "/internal/batch.containsEpoch",
 	sealedCustodyModulePath + "/internal/batch.keyringError",
 }
 
@@ -548,7 +556,11 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 	for _, name := range []string{
 		sealedCustodyModulePath + "/internal/batch.(*permittedKeys).MayUse",
 		sealedCustodyModulePath + "/internal/batch.(*permittedKeys).WrapDEK",
-		sealedCustodyModulePath + "/internal/batch.(*heldPermissions).has",
+		sealedCustodyModulePath + "/internal/batch.(*heldPermissions).until",
+		sealedCustodyModulePath + "/internal/batch.(*heldPermissions).until.deferwrap1",
+		sealedCustodyModulePath + "/internal/batch.HeldUntil.lasts",
+		sealedCustodyModulePath + "/internal/batch.HeldUntil.lasts-fm",
+		sealedCustodyModulePath + "/internal/batch.containsEpoch",
 		sealedCustodyModulePath + "/internal/batch.keyringError",
 	} {
 		for _, tagSet := range allowedCITagSets {
@@ -698,14 +710,18 @@ func TestSealedCreateSourceSeam(t *testing.T) {
 // confirmation and the writing of its answers.
 func TestSealedCreateOpeningChainPinned(t *testing.T) {
 	requireAuctionGrantReferences(t, []auctionGrantReference{
-		{name: "CreateSealed", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
 		{name: "CreateSealed", file: "internal/batch/storage_create_sealed.go", function: "CreateSealed"},
+		{name: "CreateSealedAnswer", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
+		{name: "CreateSealedAnswer", file: "internal/batch/storage_create_sealed.go", function: "CreateSealed"},
+		{name: "CreateSealedAnswer", file: "internal/batch/storage_create_sealed.go", function: "CreateSealedAnswer"},
 		{name: "confirmSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "confirmSealedCreate"},
 		{name: "confirmSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "writeSealedCreate"},
-		{name: "createSealed", file: "internal/batch/storage_create_sealed.go", function: "CreateSealed"},
+		{name: "createSealed", file: "internal/batch/storage_create_sealed.go", function: "CreateSealedAnswer"},
 		{name: "createSealed", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
 		{name: "createSealedPermitted", file: "internal/batch/storage_create_sealed.go", function: "createSealed"},
 		{name: "createSealedPermitted", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
+		{name: "sendSealedAnswer", file: "cmd/enclave/batch.go", function: "sendSealedAnswer"},
+		{name: "sendSealedAnswer", file: "cmd/enclave/batch.go", function: "writeSealedAnswer"},
 		{name: "writeSealedAnswer", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
 		{name: "writeSealedAnswer", file: "cmd/enclave/batch.go", function: "writeSealedAnswer"},
 		{name: "writeSealedCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
@@ -719,8 +735,9 @@ func TestSealedCreateOpeningChainPinned(t *testing.T) {
 		{name: "openCreate", file: "internal/batch/storage_create_sealed.go", function: "createSealedPermitted"},
 		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "maybeServeBatchRoute"},
 		{name: "serveSealedCreate", file: "cmd/enclave/batch.go", function: "serveSealedCreate"},
-	}, "serveSealedCreate", "CreateSealed", "OpenRequests", "openCreate", "OpenCreate",
-		"createSealed", "createSealedPermitted", "writeSealedCreate", "confirmSealedCreate", "writeSealedAnswer")
+	}, "serveSealedCreate", "CreateSealed", "CreateSealedAnswer", "OpenRequests", "openCreate", "OpenCreate",
+		"createSealed", "createSealedPermitted", "writeSealedCreate", "confirmSealedCreate", "writeSealedAnswer",
+		"sendSealedAnswer")
 }
 
 // A sealed create refuses a model that fans out only if the service was

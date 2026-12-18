@@ -124,13 +124,15 @@ func (k *fakeSealedKeyring) EpochOfKey(suite, keyID string) (HeldEpoch, bool) {
 	return epoch, true
 }
 
-func (k *fakeSealedKeyring) OpenCreate(epoch format3.EpochID, keyID string, enc, header []byte) (func(aad, ciphertext []byte) ([]byte, error), error) {
+// The fake judges the HeldUntil of each act with its lock held, when it looks
+// at whether it holds the epoch.
+func (k *fakeSealedKeyring) OpenCreate(epoch format3.EpochID, until HeldUntil, keyID string, enc, header []byte) (func(until HeldUntil, aad, ciphertext []byte) ([]byte, error), error) {
 	if hook := k.afterOpenCreate; hook != nil {
 		defer hook()
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.notHeld || epoch != k.epoch.ID {
+	if k.notHeld || epoch != k.epoch.ID || !until.lasts() {
 		return nil, ErrHeldEpochNotHeld
 	}
 	if keyID != k.keyID {
@@ -144,9 +146,9 @@ func (k *fakeSealedKeyring) OpenCreate(epoch format3.EpochID, keyID string, enc,
 		return nil, ErrSealedEncapsulation
 	}
 	k.openedContexts++
-	return func(aad, ciphertext []byte) ([]byte, error) {
+	return func(until HeldUntil, aad, ciphertext []byte) ([]byte, error) {
 		k.mu.Lock()
-		notHeld := k.notHeld || epoch != k.epoch.ID
+		notHeld := k.notHeld || epoch != k.epoch.ID || !until.lasts()
 		k.openedRequests++
 		k.mu.Unlock()
 		if notHeld {
@@ -156,10 +158,10 @@ func (k *fakeSealedKeyring) OpenCreate(epoch format3.EpochID, keyID string, enc,
 	}, nil
 }
 
-func (k *fakeSealedKeyring) Sign(epoch format3.EpochID, message []byte) ([]byte, error) {
+func (k *fakeSealedKeyring) Sign(epoch format3.EpochID, until HeldUntil, message []byte) ([]byte, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.notHeld || epoch != k.epoch.ID {
+	if k.notHeld || epoch != k.epoch.ID || !until.lasts() {
 		return nil, ErrHeldEpochNotHeld
 	}
 	k.signatures++
@@ -203,6 +205,8 @@ func newSealedFixtureConfigured(t *testing.T, cfg sealedFixtureConfig) *sealedFi
 		keys:   newFakeKeyring(heldTestEpoch),
 		sealed: newFakeSealedKeyring(t, clocks.clocks().Custody().Unix()),
 	}
+	// Both keyrings tell the epoch's end as its record has it.
+	f.keys.setOpenNotAfter(heldTestEpoch, f.sealed.epoch.OpenNotAfter)
 	var err error
 	f.service, err = New(Options{
 		Store:             f.store,

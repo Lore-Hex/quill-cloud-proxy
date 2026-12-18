@@ -20,8 +20,12 @@ var (
 	// one error on purpose: once a sweep has run they cannot be told apart.
 	ErrEpochNotHeld = errors.New("custody: the epoch is not held or has reached open_not_after")
 
-	// ErrUnknownKeyID is returned by NewRecipient when no held, unexpired
-	// epoch has a key with the given id.
+	// ErrPermitEnded is returned by a key operation whose caller's Permit
+	// has ended by the moment the operation would use the key.
+	ErrPermitEnded = errors.New("custody: the caller's permit for the operation has ended")
+
+	// ErrUnknownKeyID is returned by NewRecipient when the epoch has no key
+	// with the given id.
 	ErrUnknownKeyID = errors.New("custody: no held epoch has a key with this id")
 
 	// ErrSealWindowClosed is returned by NewRecipient when the epoch's seal
@@ -47,6 +51,38 @@ type KeyringOptions struct {
 	// Lists is the instance's custody list state. An epoch is made only
 	// under an accepted, unexpired list that names SelfDigest.
 	Lists *ListState
+}
+
+// Permit is a caller's own bound on one key operation: where the caller's
+// permission for the act ends on each of two clocks. CustodyEnd is a time of
+// this keyring's own clock, the one CurrentTime reads; RunningEnd is a
+// reading of the caller's running clock, Running. A key operation that is
+// given a permit uses the key only if, right before the key is used, with
+// the keyring's lock held and after any randomness the operation needs, one
+// reading of the keyring's clock is before both the epoch's open_not_after
+// and CustodyEnd, and then a reading of the running clock is before
+// RunningEnd. The keyring's clock is read first, and the running clock
+// last, once the keyring's clock has answered. A permit can only refuse
+// what the keyring would otherwise do, and one without a running clock
+// permits nothing.
+//
+// The keyring calls nothing of the caller's but the running clock, and that
+// with its lock held: it must not wait for anything and must not take this
+// keyring's lock.
+type Permit struct {
+	CustodyEnd time.Time
+	Running    func() time.Duration
+	RunningEnd time.Duration
+}
+
+// lastsAt reports whether the permit holds at now, a reading of the
+// keyring's clock taken after every other wait of the operation. It reads
+// the running clock after that reading.
+func (p Permit) lastsAt(now time.Time) bool {
+	if p.Running == nil || !now.Before(p.CustodyEnd) {
+		return false
+	}
+	return p.Running() < p.RunningEnd
 }
 
 // Keyring is the set of epochs an instance holds. It only grows, by union,
@@ -322,18 +358,19 @@ func (k *Keyring) Preferred() (EpochPublic, bool) {
 // Has reports whether the keyring holds the epoch and the epoch has not
 // reached open_not_after.
 func (k *Keyring) Has(id EpochID) bool {
-	return k.live(id) == nil
+	_, err := k.live(id)
+	return err == nil
 }
 
-// live returns nil if the keyring holds the epoch and the epoch has not
-// reached open_not_after, and ErrEpochNotHeld otherwise. It copies the
-// epoch's deadline under the lock, lets the lock go, and only then reads the
-// clock and decides: a call that waited for the keyring is answered by the
-// time it has had it, not by the time it asked, and the clock is not read
-// with the keyring locked. Only Sweep removes an epoch, and only one past
-// its deadline, so a deadline copied under the lock still holds when the
-// clock is read.
-func (k *Keyring) live(id EpochID) error {
+// live returns the reading of the keyring's clock it judged at, and nil if
+// the keyring holds the epoch and the epoch has not reached open_not_after,
+// ErrEpochNotHeld otherwise. It copies the epoch's deadline under the lock,
+// lets the lock go, and only then reads the clock and decides: a call that
+// waited for the keyring is answered by the time it has had it, not by the
+// time it asked, and the clock is not read with the keyring locked. Only
+// Sweep removes an epoch, and only one past its deadline, so a deadline
+// copied under the lock still holds when the clock is read.
+func (k *Keyring) live(id EpochID) (time.Time, error) {
 	k.mu.RLock()
 	epoch, held := k.epochs[id]
 	var openNotAfter int64
@@ -341,10 +378,11 @@ func (k *Keyring) live(id EpochID) error {
 		openNotAfter = epoch.record.OpenNotAfter
 	}
 	k.mu.RUnlock()
-	if !held || k.now().Unix() >= openNotAfter {
-		return ErrEpochNotHeld
+	now := k.now()
+	if !held || now.Unix() >= openNotAfter {
+		return time.Time{}, ErrEpochNotHeld
 	}
-	return nil
+	return now, nil
 }
 
 // NeedsEpoch reports whether the keyring holds no epoch inside its seal
@@ -407,7 +445,8 @@ func (k *Keyring) sweepLocked(now int64) {
 // operation reads now with k.mu held, after any wait for the lock and right
 // before the key is used: a call that waited is answered by the time it has
 // the lock, not by the time it asked. Has, which uses no key, reads it just
-// after the lock instead (live).
+// after the lock instead (live). An operation for a caller's act judges the
+// caller's permit at the same moment (usableLocked).
 func (k *Keyring) liveLocked(id EpochID, now int64) (*heldEpoch, error) {
 	epoch, held := k.epochs[id]
 	if !held {
@@ -417,6 +456,25 @@ func (k *Keyring) liveLocked(id EpochID, now int64) (*heldEpoch, error) {
 		return nil, ErrEpochNotHeld
 	}
 	return epoch, nil
+}
+
+// usableLocked returns the held epoch whose key an operation for a caller's
+// act is about to use, and the moment, in Unix seconds, it was judged at:
+// one reading of the keyring's clock, taken now, with k.mu held and after
+// every other wait of the operation, is before the epoch's open_not_after
+// and before the permit's CustodyEnd, and then the running clock is before
+// the permit's RunningEnd. Nothing that waits comes between this and the
+// use of the key.
+func (k *Keyring) usableLocked(id EpochID, permit Permit) (*heldEpoch, int64, error) {
+	now := k.now()
+	epoch, err := k.liveLocked(id, now.Unix())
+	if err != nil {
+		return nil, 0, err
+	}
+	if !permit.lastsAt(now) {
+		return nil, 0, ErrPermitEnded
+	}
+	return epoch, now.Unix(), nil
 }
 
 // liveSortedLocked returns the held, unexpired epochs sorted by created_at
@@ -524,15 +582,22 @@ type Recipient struct {
 }
 
 // Open decrypts the next ciphertext of the context with its additional
-// data. It returns ErrEpochNotHeld from the epoch's open_not_after on.
-func (r *Recipient) Open(aad, ciphertext []byte) ([]byte, error) {
-	// The deadline is judged once the context is this call's, right before
-	// it opens: a call that waited for another's open is judged after the
-	// wait.
+// data. It returns ErrEpochNotHeld from the epoch's open_not_after on, and
+// ErrPermitEnded once the caller's permit has ended.
+func (r *Recipient) Open(permit Permit, aad, ciphertext []byte) ([]byte, error) {
+	// The deadline and then the permit are judged once the context is this
+	// call's, after the keyring's lock was let go, right before it opens,
+	// with one reading of the keyring's clock and then the running clock: a
+	// call that waited for another's open, or for the keyring, is judged
+	// after the wait.
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.keyring.live(r.epoch); err != nil {
+	now, err := r.keyring.live(r.epoch)
+	if err != nil {
 		return nil, err
+	}
+	if !permit.lastsAt(now) {
+		return nil, ErrPermitEnded
 	}
 	plaintext, err := r.open(aad, ciphertext)
 	if err != nil {
@@ -542,41 +607,43 @@ func (r *Recipient) Open(aad, ciphertext []byte) ([]byte, error) {
 }
 
 // NewRecipient opens an HPKE recipient context for the key with the given
-// id, and returns the epoch the key belongs to. It works for any held epoch
-// inside its seal window, advertised here or still pending: a peer may have
-// advertised it. It returns ErrUnknownKeyID when no held, unexpired epoch
-// has that key, and ErrSealWindowClosed from two minutes after the epoch's
-// seal_not_after.
-func (k *Keyring) NewRecipient(keyID string, enc, info []byte) (*Recipient, EpochID, error) {
+// id of the epoch with the given id: the key of no other epoch is used. It
+// works for any held epoch inside its seal window, advertised here or still
+// pending: a peer may have advertised it. It returns ErrEpochNotHeld when
+// the keyring does not hold the epoch or the epoch has reached its
+// open_not_after, ErrUnknownKeyID when the epoch has no key with that id,
+// ErrSealWindowClosed from two minutes after the epoch's seal_not_after,
+// and ErrPermitEnded when the caller's permit has ended.
+func (k *Keyring) NewRecipient(id EpochID, keyID string, permit Permit, enc, info []byte) (*Recipient, error) {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	now := k.now().Unix()
-	for _, epoch := range k.liveSortedLocked(now) {
-		var key hpke.PrivateKey
-		switch keyID {
-		case epoch.keys.x25519ID:
-			key = epoch.keys.secret().x25519
-		case epoch.keys.xwingID:
-			key = epoch.keys.secret().xwing
-		default:
-			continue
-		}
-		if now >= epoch.record.SealNotAfter+recipientGraceSeconds {
-			return nil, EpochID{}, ErrSealWindowClosed
-		}
-		inner, err := hpke.NewRecipient(enc, key, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
-		if err != nil {
-			return nil, EpochID{}, errors.New("custody: the encapsulation is not valid for this key")
-		}
-		return &Recipient{keyring: k, epoch: epoch.record.EpochID, open: inner.Open}, epoch.record.EpochID, nil
+	epoch, now, err := k.usableLocked(id, permit)
+	if err != nil {
+		return nil, err
 	}
-	return nil, EpochID{}, ErrUnknownKeyID
+	if keyID != epoch.keys.x25519ID && keyID != epoch.keys.xwingID {
+		return nil, ErrUnknownKeyID
+	}
+	if now >= epoch.record.SealNotAfter+recipientGraceSeconds {
+		return nil, ErrSealWindowClosed
+	}
+	secret := epoch.keys.secret()
+	key := secret.x25519
+	if keyID == epoch.keys.xwingID {
+		key = secret.xwing
+	}
+	inner, err := hpke.NewRecipient(enc, key, hpke.HKDFSHA256(), hpke.AES256GCM(), info)
+	if err != nil {
+		return nil, errors.New("custody: the encapsulation is not valid for this key")
+	}
+	return &Recipient{keyring: k, epoch: id, open: inner.Open}, nil
 }
 
 // WrapDEK wraps a 32-byte data key under an epoch with AES-256-GCM, a random
 // 12-byte nonce and the caller's additional data. The output is the nonce
-// followed by the ciphertext.
-func (k *Keyring) WrapDEK(id EpochID, dek, aad []byte) ([]byte, error) {
+// followed by the ciphertext. The epoch and the permit are judged after the
+// randomness has been read and the keyring's lock is held.
+func (k *Keyring) WrapDEK(id EpochID, permit Permit, dek, aad []byte) ([]byte, error) {
 	if len(dek) != dekSize {
 		return nil, errors.New("custody: a data key must be 32 bytes")
 	}
@@ -592,7 +659,7 @@ func (k *Keyring) WrapDEK(id EpochID, dek, aad []byte) ([]byte, error) {
 	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, k.now().Unix())
+	epoch, _, err := k.usableLocked(id, permit)
 	if err != nil {
 		return nil, err
 	}
@@ -600,14 +667,14 @@ func (k *Keyring) WrapDEK(id EpochID, dek, aad []byte) ([]byte, error) {
 }
 
 // UnwrapDEK opens a data key that WrapDEK wrapped under the same epoch with
-// the same additional data.
-func (k *Keyring) UnwrapDEK(id EpochID, wrapped, aad []byte) ([]byte, error) {
+// the same additional data, within the caller's permit.
+func (k *Keyring) UnwrapDEK(id EpochID, permit Permit, wrapped, aad []byte) ([]byte, error) {
 	if len(wrapped) != wrapNonceSize+dekSize+wrapTagSize {
 		return nil, errors.New("custody: a wrapped data key must be 60 bytes")
 	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, k.now().Unix())
+	epoch, _, err := k.usableLocked(id, permit)
 	if err != nil {
 		return nil, err
 	}
@@ -618,24 +685,25 @@ func (k *Keyring) UnwrapDEK(id EpochID, wrapped, aad []byte) ([]byte, error) {
 	return dek, nil
 }
 
-// Sign signs message with the epoch's Ed25519 result-signing key. The
-// caller builds the message; bytes chosen by a party outside the enclave are
-// never passed here as they are.
-func (k *Keyring) Sign(id EpochID, message []byte) ([]byte, error) {
+// Sign signs message with the epoch's Ed25519 result-signing key, within
+// the caller's permit. The caller builds the message; bytes chosen by a
+// party outside the enclave are never passed here as they are.
+func (k *Keyring) Sign(id EpochID, permit Permit, message []byte) ([]byte, error) {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, k.now().Unix())
+	epoch, _, err := k.usableLocked(id, permit)
 	if err != nil {
 		return nil, err
 	}
 	return ed25519.Sign(epoch.keys.secret().resultSign, message), nil
 }
 
-// MAC returns the HMAC-SHA-256 of message under the epoch's job record key.
-func (k *Keyring) MAC(id EpochID, message []byte) ([]byte, error) {
+// MAC returns the HMAC-SHA-256 of message under the epoch's job record key,
+// within the caller's permit.
+func (k *Keyring) MAC(id EpochID, permit Permit, message []byte) ([]byte, error) {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	epoch, err := k.liveLocked(id, k.now().Unix())
+	epoch, _, err := k.usableLocked(id, permit)
 	if err != nil {
 		return nil, err
 	}
@@ -672,11 +740,18 @@ func (k *Keyring) possessionProofs(nonce [possessionNonceSize]byte, boot BootID)
 	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
+	// The boot hold's clock is read before the keyring's, which decides
+	// which epochs are live: the reading that decides is the one taken
+	// after every wait, the boot hold clock's lock included.
+	var steady time.Duration
+	if k.bootHold != nil {
+		steady = k.bootHold.readSteady()
+	}
 	at = k.now().Unix()
 	if k.bootHold == nil {
 		draining = k.draining
 	} else {
-		draining = k.effectiveDrainingLocked(at, k.bootHold.readSteady())
+		draining = k.effectiveDrainingLocked(at, steady)
 	}
 	live := k.liveSortedLocked(at)
 	slices.SortFunc(live, func(a, b *heldEpoch) int { return bytes.Compare(a.record.EpochID[:], b.record.EpochID[:]) })

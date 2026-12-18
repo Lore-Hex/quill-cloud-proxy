@@ -33,6 +33,9 @@ type fakeHeldKeys struct {
 	wraps   int
 	unwraps int
 	macs    int
+	// used counts the key operations that used a key: those that passed
+	// the switch and the act's own end.
+	used int
 	// onAsk, when set, runs after every MayUse, when its answer is made.
 	onAsk func()
 	// onWrap, onUnwrap and onMAC, when set, run at the start of every such
@@ -78,12 +81,38 @@ func (k *fakeHeldKeys) counts() (asked, wraps, unwraps, macs int) {
 	return k.asked, k.wraps, k.unwraps, k.macs
 }
 
-func (k *fakeHeldKeys) MayUse(epoch format3.EpochID) bool {
+// usedKeys is how many key operations used a key.
+func (k *fakeHeldKeys) usedKeys() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.used
+}
+
+// usableLocked is the switch for the epoch and every other one given.
+func (k *fakeHeldKeys) usableLocked(epoch format3.EpochID, also []format3.EpochID) bool {
+	if !k.epochs[epoch] {
+		return false
+	}
+	for _, other := range also {
+		if !k.epochs[other] {
+			return false
+		}
+	}
+	return true
+}
+
+func (k *fakeHeldKeys) MayUse(epoch format3.EpochID, also ...format3.EpochID) bool {
 	defer k.hook(k.onAsk)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.asked++
-	return k.epochs[epoch]
+	return k.usableLocked(epoch, also)
+}
+
+// permit decides nothing when it is taken: the function it returns is the
+// question, asked of the switch as MayUse asks it, when it is called.
+func (k *fakeHeldKeys) permit(epoch format3.EpochID, also ...format3.EpochID) (func() bool, bool) {
+	return func() bool { return k.MayUse(epoch, also...) }, true
 }
 
 func fakeEpochKey(epoch format3.EpochID, purpose string) []byte {
@@ -104,14 +133,23 @@ func fakeWrapAEAD(epoch format3.EpochID) cipher.AEAD {
 }
 
 func (k *fakeHeldKeys) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error) {
+	return k.wrapWithin(epoch, nil, dek, aad)
+}
+
+// wrapWithin, unwrapWithin and macWithin are the key operations of an act
+// whose epochs are the one given and also, and whose own end, when lasts is
+// set, is asked as well, at the moment the switch is looked at: with the
+// fake's lock held and after onWrap, onUnwrap or onMAC.
+func (k *fakeHeldKeys) wrapWithin(epoch format3.EpochID, lasts func() bool, dek, aad []byte) ([]byte, error) {
 	k.hook(k.onWrap)
 	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.wraps++
-	if !k.epochs[epoch] {
+	if !k.epochs[epoch] || (lasts != nil && !lasts()) {
 		return nil, errFakeNotUsable
 	}
+	k.used++
 	if k.wrapErr != nil {
 		return nil, k.wrapErr
 	}
@@ -125,15 +163,20 @@ func (k *fakeHeldKeys) WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, 
 	return wrapped, nil
 }
 
-func (k *fakeHeldKeys) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error) {
+func (k *fakeHeldKeys) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte, also ...format3.EpochID) ([]byte, error) {
+	return k.unwrapWithin(epoch, also, nil, wrapped, aad)
+}
+
+func (k *fakeHeldKeys) unwrapWithin(epoch format3.EpochID, also []format3.EpochID, lasts func() bool, wrapped, aad []byte) ([]byte, error) {
 	k.hook(k.onUnwrap)
 	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.unwraps++
-	if !k.epochs[epoch] {
+	if !k.usableLocked(epoch, also) || (lasts != nil && !lasts()) {
 		return nil, errFakeNotUsable
 	}
+	k.used++
 	if len(wrapped) != format3.WrappedDEKSize {
 		return nil, errors.New("fake: wrong size")
 	}
@@ -144,15 +187,20 @@ func (k *fakeHeldKeys) UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]
 	return dek, err
 }
 
-func (k *fakeHeldKeys) MAC(epoch format3.EpochID, message []byte) ([]byte, error) {
+func (k *fakeHeldKeys) MAC(epoch format3.EpochID, message []byte, also ...format3.EpochID) ([]byte, error) {
+	return k.macWithin(epoch, also, nil, message)
+}
+
+func (k *fakeHeldKeys) macWithin(epoch format3.EpochID, also []format3.EpochID, lasts func() bool, message []byte) ([]byte, error) {
 	k.hook(k.onMAC)
 	defer k.hook(k.afterOp)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.macs++
-	if !k.epochs[epoch] {
+	if !k.usableLocked(epoch, also) || (lasts != nil && !lasts()) {
 		return nil, errFakeNotUsable
 	}
+	k.used++
 	if k.macErr != nil {
 		return nil, k.macErr
 	}

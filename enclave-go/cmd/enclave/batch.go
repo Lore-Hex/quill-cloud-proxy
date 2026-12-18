@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -201,18 +202,61 @@ func serveSealedCreate(ctx context.Context, conn io.Writer, mode, bearer string,
 	if mode != "accept" || !batchapi.HasSealBlock(body) {
 		return false
 	}
-	status, answer, apiErr := batchGateway.CreateSealed(ctx, bearer, body)
-	writeSealedAnswer(conn, status, answer, apiErr)
+	writeSealedAnswer(conn, batchGateway.CreateSealedAnswer(ctx, bearer, body))
 	return true
 }
 
-func writeSealedAnswer(conn io.Writer, status int, body []byte, apiErr *batchapi.APIError) {
-	if apiErr != nil {
-		writeBatchError(conn, apiErr)
-		return
-	}
-	writeJSONResponse(conn, status, body)
+// writeSealedAnswer hands the create's answer to the connection, asking for
+// its permission as sendSealedAnswer says.
+func writeSealedAnswer(conn io.Writer, answer batchapi.SealedAnswer) {
+	sendSealedAnswer(conn, answer, answer.Held)
 }
+
+// sendSealedAnswer hands the create's answer to conn in one call. The
+// sending of the answer is that call. The bytes of the answer, and of the
+// answer to send in its place when its permission has ended, are made
+// first, after the connection's keep-alive was read; held, the question
+// for the answer's permission, is asked after that, and the bytes it picks
+// are handed to conn at once. So nothing the gateway waits for comes
+// between the answer's last decision and its sending. Below the call, the
+// connection's own write path waits only for other writes to the same
+// connection, under the write deadline the connection sets for each write.
+func sendSealedAnswer(conn io.Writer, answer batchapi.SealedAnswer, held func() bool) {
+	keepAlive := responseKeepAlive(conn)
+	wire := sealedAnswerBytes(keepAlive, answer.Status, answer.Body, answer.Err)
+	if answer.Unheld != nil {
+		instead := sealedAnswerBytes(keepAlive, 0, nil, answer.Unheld)
+		if !held() {
+			wire = instead
+		}
+	}
+	_, _ = conn.Write(wire)
+}
+
+// sealedAnswerBytes is the create's answer as the gateway's writers put it
+// on a connection whose keep-alive is keepAlive: the same bytes, collected
+// in memory.
+func sealedAnswerBytes(keepAlive bool, status int, body []byte, apiErr *batchapi.APIError) []byte {
+	answer := &sealedAnswerBuffer{keepAlive: keepAlive}
+	if apiErr != nil {
+		writeBatchError(answer, apiErr)
+	} else {
+		writeJSONResponse(answer, status, body)
+	}
+	return answer.Bytes()
+}
+
+// sealedAnswerBuffer collects the bytes of an answer and tells the writers
+// the keep-alive of the connection the answer is for, as the connection
+// would. The writers of the create's answers ask for the keep-alive only.
+type sealedAnswerBuffer struct {
+	bytes.Buffer
+	keepAlive bool
+}
+
+func (b *sealedAnswerBuffer) ResponseKeepAlive() bool { return b.keepAlive }
+
+func (b *sealedAnswerBuffer) DisableResponseReuse() { b.keepAlive = false }
 
 // sealedFanOutModel reports a model that main.go hands to a route which fans
 // out to several requests of its own. It reads the model as the request path

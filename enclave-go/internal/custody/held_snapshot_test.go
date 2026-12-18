@@ -196,7 +196,7 @@ func TestEpochOfKeyLookupAndEdges(t *testing.T) {
 	if got, ok := a.keyring.EpochOfKey(SuiteX25519, firstX25519); !ok || got != first {
 		t.Fatalf("at seal grace end: EpochOfKey = %+v, %v; want %+v, true", got, ok, first)
 	}
-	if _, _, err := a.keyring.NewRecipient(firstX25519, nil, nil); !errors.Is(err, ErrSealWindowClosed) {
+	if _, err := a.keyring.NewRecipient(first.EpochID, firstX25519, lastingPermit, nil, nil); !errors.Is(err, ErrSealWindowClosed) {
 		t.Fatalf("at seal grace end: NewRecipient err = %v, want ErrSealWindowClosed", err)
 	}
 

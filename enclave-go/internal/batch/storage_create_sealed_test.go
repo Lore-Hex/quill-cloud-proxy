@@ -251,7 +251,8 @@ func TestHasSealBlock(t *testing.T) {
 	}
 }
 
-// The refusals S makes in the clear come before the key is looked up: a
+// The refusals the step 3 design makes in the clear come before the key is
+// looked up: a
 // create refused for its Pool block, its endpoint, the space around its model
 // or a model that fans out is refused the same way under a key this instance
 // does not know, and the keyring is asked nothing.
@@ -1042,7 +1043,8 @@ func TestSealedCreateIDConflict(t *testing.T) {
 	})
 
 	// A manifest alone, with no record beside it, is adopted only if it
-	// carries the create's header hash (S step 9); one that does not is a
+	// carries the create's header hash (step 3 design, the create's step
+	// 9); one that does not is a
 	// failed check, not a job of another header.
 	t.Run("sealed manifest with another header hash", func(t *testing.T) {
 		f := newSealedFixture(t)
@@ -2448,7 +2450,7 @@ func (m *sealedRequestMaker) request(i int, model string) []byte {
 // shorter than the sealed ones. Some of the batches go through the create
 // itself, and what it stores is what sealedInputAsStored makes.
 func TestSealedInputBoundHoldsForGeneratedRequests(t *testing.T) {
-	maker := &sealedRequestMaker{random: rand.New(rand.NewPCG(5, 23))}
+	maker := &sealedRequestMaker{random: rand.New(rand.NewPCG(5, 23))} // #nosec G404 -- fixed test inputs, not a secret.
 	owner := trustedrouter.LookupHash("owner")
 	models := []string{"openai/gpt-4o-mini", "m", "a<b>&c", strings.Repeat("<", format3.MaxModelBytes)}
 	accepted, throughCreate := 0, 0
@@ -2706,8 +2708,8 @@ func TestSealedCreateUnreadableRecordIsNotAConflict(t *testing.T) {
 
 // The batch object of the answer carries what stays visible of a sealed job
 // and nothing else of a stored record: not an error the record holds. The
-// reply is checked as a client checks a reply to a create: within S's 64
-// KiB, for the batch's id, sealed, and with a seal object whose receipt
+// reply is checked as a client checks a reply to a create: within the 64
+// KiB of the step 3 design, for the batch's id, sealed, and with a seal object whose receipt
 // verifies. A model of the longest a create takes, each byte of it written
 // as an escape, makes a reply longer than the 4 KiB of a receipt handed on.
 func TestSealedCreateAnswerCarriesOnlyWhatStaysVisible(t *testing.T) {
@@ -2738,7 +2740,8 @@ func TestSealedCreateAnswerCarriesOnlyWhatStaysVisible(t *testing.T) {
 			if bytes.Contains(answer, []byte(marker)) {
 				t.Fatalf("answer %s carries the record's error", answer)
 			}
-			// S's bound for the reply to a create, and its text, which a
+			// The step 3 design's bound for the reply to a create, and its
+			// text, which a
 			// client checks before it parses the reply: the reply is looked
 			// at whole, as it was sent, before anything decodes it. A
 			// decoder takes a byte that is not UTF-8 in a string as U+FFFD.
@@ -2783,7 +2786,8 @@ func TestSealedCreateAnswerCarriesOnlyWhatStaysVisible(t *testing.T) {
 	}
 }
 
-// What is sent as the reply to a create is held to S's bound for it, 64 KiB:
+// What is sent as the reply to a create is held to the step 3 design's bound
+// for it, 64 KiB:
 // a batch object that would take it over is not sent.
 func TestSealedCreateAnswerHeldToItsBound(t *testing.T) {
 	f := newSealedFixture(t)

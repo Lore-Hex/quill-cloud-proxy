@@ -461,7 +461,7 @@ func TestTheDuplicateCheckFindsWhatTheDecodersReadingFound(t *testing.T) {
 
 	// Documents made at random, with a fixed seed, some with objects of more
 	// than smallObject names.
-	r := rand.New(rand.NewPCG(1, 2))
+	r := rand.New(rand.NewPCG(1, 2)) // #nosec G404 -- fixed test inputs, not a secret.
 	var value func(depth int) string
 	value = func(depth int) string {
 		switch k := r.IntN(8); {

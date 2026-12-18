@@ -24,15 +24,19 @@ import (
 // What an implementation has to keep to:
 //
 //   - It is safe for use by many goroutines at once.
-//   - MayUse answers from memory. It does not wait for anything and does not
-//     call back into its caller, which may hold a lock of its own while it
-//     asks.
+//   - MayUse and permit answer from memory. They do not call back into their
+//     caller. The function permit returns reads only clocks, so that a
+//     caller may ask it with a lock of its own held.
+//   - MayUse decides once, for all the epochs it is given together, after
+//     whatever it waits for itself, on both clocks.
 //   - Each key operation asks for itself, at the moment it is made, whether
-//     the instance may use the epoch (its keyring holds the epoch and it has
-//     a permission for it). If not, it does nothing and returns an error for
-//     which errors.Is(err, errHeldKeyUnavailable) holds. The caller goes by
-//     that error and by no later answer of MayUse: a permission that comes
-//     back afterwards does not change what the operation said.
+//     the instance may use the epoch and every other epoch it is given (its
+//     keyring holds them and it has a permission for each), after every wait
+//     of its own, right before the key is used. If not, it does nothing and
+//     returns an error for which errors.Is(err, errHeldKeyUnavailable)
+//     holds. The caller goes by that error and by no later answer of MayUse:
+//     a permission that comes back afterwards does not change what the
+//     operation said.
 //   - Any other error of UnwrapDEK means that the operation was made and the
 //     wrapped bytes are not a data key wrapped under that epoch with that
 //     additional data. Any other error of WrapDEK or MAC means that the
@@ -41,20 +45,28 @@ import (
 //   - It keeps none of the slices it is given and changes none. What it
 //     returns belongs to the caller alone: the caller may zero it at once.
 type heldKeys interface {
-	// MayUse reports whether this instance may use the epoch at this moment:
-	// its keyring holds the epoch and the instance has a permission for it
-	// (design, "When an epoch counts as lost"). The answer is for now only.
-	// It is asked again before every act, never carried over.
-	MayUse(epoch format3.EpochID) bool
+	// MayUse reports whether this instance may use the epoch, and each of
+	// the other epochs given, at this moment: its keyring holds them and the
+	// instance has a permission for each (design, "When an epoch counts as
+	// lost"). The answer is for now only. It is asked again before every
+	// act, never carried over.
+	MayUse(epoch format3.EpochID, also ...format3.EpochID) bool
+	// permit takes, when an act begins, what MayUse would decide on: it is
+	// false when the instance may not use one of the epochs even now. The
+	// function it returns makes the decision itself, at the moment it is
+	// called, and reads nothing but clocks: an act calls it after its last
+	// wait, right before it acts.
+	permit(epoch format3.EpochID, also ...format3.EpochID) (func() bool, bool)
 	// WrapDEK wraps a 32-byte data key under the epoch with the additional
 	// data. The result is 60 bytes.
 	WrapDEK(epoch format3.EpochID, dek, aad []byte) ([]byte, error)
 	// UnwrapDEK opens what WrapDEK made under the same epoch with the same
-	// additional data. The result is the 32-byte data key.
-	UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte) ([]byte, error)
-	// MAC returns the HMAC-SHA-256 of message under the epoch's record key:
-	// 32 bytes.
-	MAC(epoch format3.EpochID, message []byte) ([]byte, error)
+	// additional data, for an act that uses the other epochs given as well.
+	// The result is the 32-byte data key.
+	UnwrapDEK(epoch format3.EpochID, wrapped, aad []byte, also ...format3.EpochID) ([]byte, error)
+	// MAC returns the HMAC-SHA-256 of message under the epoch's record key,
+	// for an act that uses the other epochs given as well: 32 bytes.
+	MAC(epoch format3.EpochID, message []byte, also ...format3.EpochID) ([]byte, error)
 }
 
 var (

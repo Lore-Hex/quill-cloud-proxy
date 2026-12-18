@@ -25,7 +25,7 @@ const (
 	sealedManagedEndSeconds      int64 = 25 * 60 * 60
 
 	// maxSealedCreateReplyBytes bounds the reply to a create, 202 or 200
-	// (S, "Limits, answers and log lines").
+	// (step 3 design, "Limits, answers and log lines").
 	maxSealedCreateReplyBytes = 64 << 10
 )
 
@@ -131,19 +131,69 @@ func sealedTooLargeError() *APIError {
 	}
 }
 
+// SealedAnswer is the answer to a managed sealed batch create, for the
+// caller to send: either a non-nil Err or an HTTP status with the exact JSON
+// response body.
+//
+// An answer that is not signed and that says something of the job, found
+// while the create acted under its epoch's permission, may be sent only
+// while that permission lasts: an instance whose permission has ended by
+// the time it answers says nothing of the job, whatever it found on the
+// way (a storage error, a conflict, a damaged record, a write it could not
+// confirm). Such an answer carries Unheld, the key's answer to send in its
+// place, and Held asks for the permission at the moment it is called. The
+// caller calls Held right before it hands the answer to its connection,
+// after every wait of its own, and sends Unheld if Held reports false. A
+// signed answer was signed while the permission lasted, and stands; an
+// answer found before the create acted under the permission says nothing
+// that needs it. Neither carries Unheld.
+type SealedAnswer struct {
+	Status int
+	Body   []byte
+	Err    *APIError
+	Unheld *APIError
+
+	sealed *permittedSealedKeys
+	epoch  format3.EpochID
+}
+
+// Held reports whether the answer may be sent as it is: true for an answer
+// without Unheld, and otherwise whether the instance may use the job's
+// epoch now, on both clocks and before the epoch's own end, asked as Held
+// is called. An answer with Unheld that was not made by the create is not
+// held.
+func (a SealedAnswer) Held() bool {
+	if a.Unheld == nil {
+		return true
+	}
+	return a.sealed != nil && a.sealed.mayUse(a.epoch)
+}
+
 // CreateSealed handles a managed sealed batch create. It returns either a
-// non-nil *APIError or an HTTP status with the exact JSON response body.
+// non-nil *APIError or an HTTP status with the exact JSON response body: the
+// answer of CreateSealedAnswer, with its permission asked as it returns.
 func (s *Service) CreateSealed(ctx context.Context, bearer string, raw []byte) (int, []byte, *APIError) {
+	answer := s.CreateSealedAnswer(ctx, bearer, raw)
+	if !answer.Held() {
+		return 0, nil, answer.Unheld
+	}
+	return answer.Status, answer.Body, answer.Err
+}
+
+// CreateSealedAnswer handles a managed sealed batch create and returns its
+// answer, whose permission the caller asks for right before it sends it
+// (SealedAnswer).
+func (s *Service) CreateSealedAnswer(ctx context.Context, bearer string, raw []byte) SealedAnswer {
 	if !s.work.enter() {
-		return 0, nil, stoppedAPIError()
+		return SealedAnswer{Err: stoppedAPIError()}
 	}
 	defer s.work.leave()
-	status, body, apiErr, stage := s.createSealed(ctx, bearer, raw)
+	answer, stage := s.createSealed(ctx, bearer, raw)
 	// A stage before the epoch's permission has its line here. The part
 	// under the permission wrote its own line before its way out, and
 	// returns no stage.
 	s.sealedRefusedLine(stage)
-	return status, body, apiErr
+	return answer
 }
 
 // sealedRefusedLine writes the create's line for an answer found at stage, at
@@ -154,70 +204,72 @@ func (s *Service) sealedRefusedLine(stage string) {
 	}
 }
 
-func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (int, []byte, *APIError, string) {
+func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (SealedAnswer, string) {
 	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
-		return 0, nil, controlPlaneAPIError(err), "auth"
+		return SealedAnswer{Err: controlPlaneAPIError(err)}, "auth"
 	}
 
 	create, err := sealedfmt.ParseCreate(raw)
 	if err != nil {
 		switch {
 		case errors.Is(err, sealedfmt.ErrResultKeyUnusable):
-			return 0, nil, badRequest("the result key cannot be sealed to", "seal.result_key", "result_key_unusable"), "form"
+			return SealedAnswer{Err: badRequest("the result key cannot be sealed to", "seal.result_key", "result_key_unusable")}, "form"
 		case errors.Is(err, sealedfmt.ErrTooLarge) && len(raw) > sealedfmt.MaxCreateBytes:
 			// The body is over the create's own limit. Any other limit the
 			// strict reader holds a body to, a seal block's among them, is a
-			// body that is not in its form (S step 2).
-			return 0, nil, sealedTooLargeError(), "form"
+			// body that is not in its form (step 3 design, the create's step
+			// 2).
+			return SealedAnswer{Err: sealedTooLargeError()}, "form"
 		default:
-			return 0, nil, sealedFormError(), "form"
+			return SealedAnswer{Err: sealedFormError()}, "form"
 		}
 	}
 
 	if create.Pool != nil {
-		return 0, nil, badRequest("a sealed create cannot carry a pool block", "pool", "sealed_pool_unavailable"), "clear"
+		return SealedAnswer{Err: badRequest("a sealed create cannot carry a pool block", "pool", "sealed_pool_unavailable")}, "clear"
 	}
 	if _, ok := supportedEndpoints[create.Endpoint]; !ok {
-		return 0, nil, badRequest("unsupported batch endpoint", "endpoint", "unsupported_endpoint"), "clear"
+		return SealedAnswer{Err: badRequest("unsupported batch endpoint", "endpoint", "unsupported_endpoint")}, "clear"
 	}
 	if create.Model != strings.TrimSpace(create.Model) {
-		return 0, nil, badRequest("model must not have space around it", "model", "bad_request"), "clear"
+		return SealedAnswer{Err: badRequest("model must not have space around it", "model", "bad_request")}, "clear"
 	}
 	if s.sealedFanOut != nil && s.sealedFanOut(create.Model) {
-		return 0, nil, badRequest("this model does not take sealed batches", "model", "sealed_model_unavailable"), "clear"
+		return SealedAnswer{Err: badRequest("this model does not take sealed batches", "model", "sealed_model_unavailable")}, "clear"
 	}
 	owner := trustedrouter.LookupHash(bearer)
 	// The input's limit is answered here, from the clear part alone, and
 	// never after a request is opened: an answer that depended on what the
 	// requests hold would say something about them in the clear.
 	if sealedInputBound(owner, create.Model, create.Requests) > maxBatchPlaintextBytes {
-		return 0, nil, sealedTooLargeError(), "clear"
+		return SealedAnswer{Err: sealedTooLargeError()}, "clear"
 	}
 
 	header, err := create.Header(owner)
 	if err != nil {
-		return 0, nil, sealedFormError(), "form"
+		return SealedAnswer{Err: sealedFormError()}, "form"
 	}
 	headerBytes, err := header.Encode()
 	if err != nil {
-		return 0, nil, sealedFormError(), "form"
+		return SealedAnswer{Err: sealedFormError()}, "form"
 	}
 	sealedBatch, err := sealedfmt.NewBatch(headerBytes, create.Seal.Enc)
 	if err != nil {
-		return 0, nil, sealedFormError(), "form"
+		return SealedAnswer{Err: sealedFormError()}, "form"
 	}
 	id := sealedBatch.ID
 
 	if s.storage == nil {
-		return 0, nil, sealedKeyUnavailableError(), "key"
+		return SealedAnswer{Err: sealedKeyUnavailableError()}, "key"
 	}
 	keysReady := s.storage.sealed != nil && s.storage.ready()
 
-	// F's order under an id is: the deletion marker, the final summary, the
-	// lost marker. The first two are looked for here, in front of this look,
-	// by the changes that write those objects (lines 8 and 7 of the order of
-	// work). The markers come before the keys (S step 4): a batch that was
-	// given up is answered as such while the keyring is not ready yet too.
+	// The first launch design's order under an id is: the deletion marker,
+	// the final summary, the lost marker. The first two are looked for here,
+	// in front of this look, by the changes that write those objects (lines
+	// 8 and 7 of that design's order of work). The markers come before the
+	// keys (step 3 design, the create's step 4): a batch that was given up
+	// is answered as such while the keyring is not ready yet too.
 	// Any other look, and a look that fails, leaves a keyring that is not
 	// ready with its own answer, the one it gave before markers were looked
 	// for. The look is held to the rule a read's look is held to: the look
@@ -227,23 +279,23 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	look, err := s.looks.startingLook(ctx, id)
 	switch {
 	case err == nil && look.givenUp():
-		return 0, nil, sealedStorageAPIError(markerError(look, "")), "stored"
+		return SealedAnswer{Err: sealedStorageAPIError(markerError(look, ""))}, "stored"
 	case !keysReady:
-		return 0, nil, sealedKeyUnavailableError(), "key"
+		return SealedAnswer{Err: sealedKeyUnavailableError()}, "key"
 	case err != nil:
-		return 0, nil, internalAPIError("batch storage unavailable"), "storage"
+		return SealedAnswer{Err: internalAPIError("batch storage unavailable")}, "storage"
 	}
 	if err := markerError(look, ""); err != nil {
-		return 0, nil, sealedStorageAPIError(err), "stored"
+		return SealedAnswer{Err: sealedStorageAPIError(err)}, "stored"
 	}
 
 	epoch, ok := s.storage.sealed.epochOfKey(create.Seal.Suite, create.Seal.KeyID)
 	if !ok {
 		s.requestEpochs()
-		return 0, nil, sealedKeyUnknownError(), "key"
+		return SealedAnswer{Err: sealedKeyUnknownError()}, "key"
 	}
 	if !s.storage.sealed.mayUse(epoch.ID) {
-		return 0, nil, sealedKeyUnavailableError(), "key"
+		return SealedAnswer{Err: sealedKeyUnavailableError()}, "key"
 	}
 
 	// From here on the create acts under the epoch's permission. Every
@@ -252,7 +304,7 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	// request is sent once the permission has ended. The marker reads above
 	// carry no check: they come before the permission on purpose.
 	p := s.storage.protector
-	permitted := sendcheck.With(ctx, func() error { return p.usable(epoch.ID) })
+	permitted := heldFor(sendcheck.With(ctx, func() error { return p.usable(epoch.ID) }), epoch.ID)
 	status, answer, apiErr, stage := s.createSealedPermitted(permitted, create, header, headerBytes, sealedBatch, epoch, owner)
 	// The line of the part under the permission is written before the way
 	// out asks for the permission: whatever the logger waits for comes
@@ -260,17 +312,20 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	// keeps the stage at which the answer was found; when the way out then
 	// answers with the key, no second line is written.
 	s.sealedRefusedLine(stage)
-	// The one way out of the part that runs under the permission, and the
-	// last thing before its answer is returned. An instance whose
-	// permission for the epoch has ended by the time it answers says
-	// nothing of the job, whatever it found on the way: a storage error, a
-	// conflict, a damaged record, a write it could not confirm. Its answer
-	// is the key that is unavailable (S step 4). An answer that is signed
-	// was signed while the permission lasted, and stands.
-	if apiErr != nil && !s.storage.sealed.mayUse(epoch.ID) {
-		return 0, nil, sealedKeyUnavailableError(), ""
+	// The one way out of the part that runs under the permission. An
+	// instance whose permission for the epoch has ended by the time it
+	// answers says nothing of the job, whatever it found on the way: a
+	// storage error, a conflict, a damaged record, a write it could not
+	// confirm. Its answer is the key that is unavailable (step 3 design,
+	// the create's step 4). The
+	// time it answers is when the answer is handed to the connection, so
+	// the question is asked there (SealedAnswer.Held), and not here. An
+	// answer that is signed was signed while the permission lasted, and
+	// stands.
+	if apiErr != nil {
+		return SealedAnswer{Err: apiErr, Unheld: sealedKeyUnavailableError(), sealed: s.storage.sealed, epoch: epoch.ID}, ""
 	}
-	return status, answer, apiErr, ""
+	return SealedAnswer{Status: status, Body: answer}, ""
 }
 
 // createSealedPermitted is the part of the sealed create that runs once the
@@ -291,7 +346,8 @@ func (s *Service) createSealedPermitted(
 	// A read of the store can outlast the epoch's permission. After each
 	// read, before any answer that rests on what it found, the permission
 	// is asked for again: an instance that may no longer use the epoch says
-	// nothing of the job (S step 4), reads nothing more and writes nothing.
+	// nothing of the job (step 3 design, the create's step 4), reads
+	// nothing more and writes nothing.
 	stored, err := s.store.Get(ctx, activeJobName(id))
 	if !s.storage.sealed.mayUse(epoch.ID) {
 		return 0, nil, sealedKeyUnavailableError(), "key"
@@ -327,9 +383,10 @@ func (s *Service) createSealedPermitted(
 		return s.sealedAcceptedAnswer(http.StatusOK, existing.Batch, epoch.ID, sealedBatch.HeaderHash)
 	}
 
-	// S lets an instance sign a refusal only when it found neither a record
-	// nor a final summary under the id; the look for the summary arrives
-	// with line 7.
+	// The step 3 design lets an instance sign a refusal only when it found
+	// neither a record nor a final summary under the id; the look for the
+	// summary arrives with line 7 of the first launch design's order of
+	// work.
 	if s.storage.custody().Unix() >= epoch.SealNotAfter+sealedCreateGraceSeconds {
 		return s.sealedRefusalAnswer(id, sealedBatch.HeaderHash, epoch.ID, sealedfmt.ReasonSealWindowClosed)
 	}
@@ -612,7 +669,8 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 		return 0, nil, sealedKeyUnavailableError(), "receipt"
 	}
 	// The batch object is built from what stays visible of a sealed job
-	// (S, step 11 and "What stays visible for a sealed job"): the id, the
+	// (step 3 design, the create's step 11 and "What stays visible for a
+	// sealed job"): the id, the
 	// header's endpoint and model, and the record's status, counts, times
 	// and totals. Nothing else of a stored record is copied into it: its
 	// results and its error are always null.
@@ -709,12 +767,13 @@ func (s *Service) writeSealedCreate(
 	}
 
 	if h == nil {
-		// S step 9: a manifest is adopted only if it opens under the epoch
-		// and carries this header's hash, and then it has to say what the
-		// header says. One that does not is step 2's failed check, with its
-		// line (D, "The five checks"), at most one per job an hour as for a
-		// read. (A job, with its record, under another header is step 4's
-		// conflict.) A key that is not usable and a storage error are not
+		// The create's step 9 in the step 3 design: a manifest is adopted
+		// only if it opens under the epoch and carries this header's hash,
+		// and then it has to say what the header says. One that does not
+		// is a failed check of storage, with its line
+		// (docs/design/sealed-batches.md, "The five checks"), at most one
+		// per job an hour as for a read. (A job, with its record, under
+		// another header is the conflict of the create's step 4.) A key that is not usable and a storage error are not
 		// failed checks, and have no line. logInvalid takes the job's id
 		// from its record's name.
 		var openErr error

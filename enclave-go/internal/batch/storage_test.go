@@ -16,15 +16,15 @@ func (k *unusedHeldKeyring) Has(format3.EpochID) bool {
 	k.t.Fatal("configuration called Has")
 	return false
 }
-func (k *unusedHeldKeyring) WrapDEK(format3.EpochID, []byte, []byte) ([]byte, error) {
+func (k *unusedHeldKeyring) WrapDEK(format3.EpochID, HeldUntil, []byte, []byte) ([]byte, error) {
 	k.t.Fatal("configuration called WrapDEK")
 	return nil, nil
 }
-func (k *unusedHeldKeyring) UnwrapDEK(format3.EpochID, []byte, []byte) ([]byte, error) {
+func (k *unusedHeldKeyring) UnwrapDEK(format3.EpochID, HeldUntil, []byte, []byte) ([]byte, error) {
 	k.t.Fatal("configuration called UnwrapDEK")
 	return nil, nil
 }
-func (k *unusedHeldKeyring) MAC(format3.EpochID, []byte) ([]byte, error) {
+func (k *unusedHeldKeyring) MAC(format3.EpochID, HeldUntil, []byte) ([]byte, error) {
 	k.t.Fatal("configuration called MAC")
 	return nil, nil
 }
@@ -35,11 +35,11 @@ func (k *unusedSealedKeyring) EpochOfKey(string, string) (HeldEpoch, bool) {
 	k.t.Fatal("configuration called EpochOfKey")
 	return HeldEpoch{}, false
 }
-func (k *unusedSealedKeyring) OpenCreate(format3.EpochID, string, []byte, []byte) (func([]byte, []byte) ([]byte, error), error) {
+func (k *unusedSealedKeyring) OpenCreate(format3.EpochID, HeldUntil, string, []byte, []byte) (func(HeldUntil, []byte, []byte) ([]byte, error), error) {
 	k.t.Fatal("configuration called OpenCreate")
 	return nil, nil
 }
-func (k *unusedSealedKeyring) Sign(format3.EpochID, []byte) ([]byte, error) {
+func (k *unusedSealedKeyring) Sign(format3.EpochID, HeldUntil, []byte) ([]byte, error) {
 	k.t.Fatal("configuration called Sign")
 	return nil, nil
 }

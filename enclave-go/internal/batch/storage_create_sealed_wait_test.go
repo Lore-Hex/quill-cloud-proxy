@@ -56,6 +56,8 @@ func permissionAsker() string {
 		case name == "batch.permissionAsker",
 			strings.HasPrefix(name, "batch.(*lockingKeyring)."),
 			name == "batch.(*permittedKeys).MayUse",
+			name == "batch.(*permittedKeys).until",
+			name == "batch.(*permittedKeys).permit",
 			name == "batch.(*permittedSealedKeys).mayUse":
 		default:
 			return name
@@ -157,11 +159,12 @@ func TestSealedCreateQuestionThatWaitsForThePermissionIsAnsweredAfterTheWait(t *
 			lasting: accepted,
 		},
 		{
-			// The create asks first before it acts under the permission,
-			// and then at its way out.
+			// The create asks before it acts under the permission; the
+			// answer that is not signed asks again when it is sent, which
+			// for CreateSealed is as it returns.
 			name: "the way out of an answer that is not signed",
-			asks: func(asker string) bool { return strings.HasSuffix(asker, ".(*Service).createSealed") },
-			nth:  2,
+			asks: func(asker string) bool { return strings.HasSuffix(asker, ".SealedAnswer.Held") },
+			nth:  1,
 			prepare: func(f *sealedFixture, batchInfo sealedfmt.Batch) {
 				putUnseen(f.store, manifestObjectName(batchInfo.ID), []byte("not a manifest"))
 			},
@@ -414,7 +417,7 @@ func TestSealedCreateOpensNothingOnceItsOwnEpochsPermissionHasEnded(t *testing.T
 			permissions := f.service.storage.marks.permissions
 			f.clocks.advance(5 * time.Minute)
 			f.keys.setUsable(heldOtherEpoch, true)
-			permissions.acknowledged(heldOtherEpoch, permissions.sending())
+			permissions.acknowledged(heldLasting(heldOtherEpoch), permissions.sending())
 
 			m := sealedCreateManifest(batchInfo, f.clocks.clocks().Custody().Unix())
 			m.Epoch = tc.epoch

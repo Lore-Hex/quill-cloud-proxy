@@ -419,18 +419,18 @@ func TestBootHoldInitialHoldUnknownDrainAndContinuedService(t *testing.T) {
 		t.Fatalf("Public while held: %+v", pub)
 	}
 	dek := bytes.Repeat([]byte{0x55}, dekSize)
-	wrapped, err := kr.WrapDEK(e1.EpochID, dek, []byte("aad"))
+	wrapped, err := kr.WrapDEK(e1.EpochID, lastingPermit, dek, []byte("aad"))
 	if err != nil {
 		t.Fatalf("WrapDEK while held: %v", err)
 	}
-	opened, err := kr.UnwrapDEK(e1.EpochID, wrapped, []byte("aad"))
+	opened, err := kr.UnwrapDEK(e1.EpochID, lastingPermit, wrapped, []byte("aad"))
 	if err != nil || !bytes.Equal(opened, dek) {
 		t.Fatalf("UnwrapDEK while held: %v", err)
 	}
-	if _, err := kr.Sign(e1.EpochID, []byte("msg")); err != nil {
+	if _, err := kr.Sign(e1.EpochID, lastingPermit, []byte("msg")); err != nil {
 		t.Fatalf("Sign while held: %v", err)
 	}
-	if _, err := kr.MAC(e1.EpochID, []byte("msg")); err != nil {
+	if _, err := kr.MAC(e1.EpochID, lastingPermit, []byte("msg")); err != nil {
 		t.Fatalf("MAC while held: %v", err)
 	}
 	if _, err := kr.ProvePossession(e1.EpochID, nonce, f.protected.identity.BootID(), f.fleet.clock.Unix()); err != nil {

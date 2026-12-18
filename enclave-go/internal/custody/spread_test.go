@@ -408,10 +408,10 @@ func TestDrainingMakesNoEpochAndStartsNoAdvertising(t *testing.T) {
 	}
 
 	// Everything else works while draining.
-	if _, err := a.keyring.WrapDEK(pending, make([]byte, dekSize), nil); err != nil {
+	if _, err := a.keyring.WrapDEK(pending, lastingPermit, make([]byte, dekSize), nil); err != nil {
 		t.Fatalf("WrapDEK while draining: %v", err)
 	}
-	if _, err := a.keyring.Sign(pending, []byte("m")); err != nil {
+	if _, err := a.keyring.Sign(pending, lastingPermit, []byte("m")); err != nil {
 		t.Fatalf("Sign while draining: %v", err)
 	}
 	incoming := handleFor(t, recordAt(fleet.clock.Unix()-10, 0x01), seedBytes(1))
