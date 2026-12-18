@@ -68,14 +68,14 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 		reqBody.ServiceTier = ""
 	}
-	if provider == "onton" {
+	if provider == "onton" || provider == "general-reasoning" {
 		if len(req.ResponseFormat) != 0 || req.ToolChoice != nil || req.ParallelTools != nil || options.wireModel != "" ||
 			reqBody.TopK != nil || reqBody.Thinking != nil || reqBody.Reasoning != nil || reqBody.ReasoningEffort != "" {
-			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Onton supports plain text chat only"}
+			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route supports plain text chat only"}
 		}
 		for _, msg := range msgs {
 			if msg.Role == "tool" || msg.ToolCallID != "" || len(msg.ToolCalls) != 0 {
-				return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Onton does not support tool messages"}
+				return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route does not support tool messages"}
 			}
 		}
 	}

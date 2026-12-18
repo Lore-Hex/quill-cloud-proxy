@@ -193,7 +193,8 @@ func (m *multiClient) InvokeStreaming(
 		client := m.direct[provider]
 		if client == nil || req == nil || option.Model == "" || option.EndpointID != option.Model+"@"+provider+"/prepaid" ||
 			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" ||
-			!managedTextID(provider, option.UpstreamModel) || (provider == "onton" && option.Model != option.UpstreamModel) {
+			!managedTextID(provider, option.UpstreamModel) || (provider == "onton" && option.Model != option.UpstreamModel) ||
+			(provider == "general-reasoning" && option.Model != "general-reasoning/"+relicNative) {
 			return fmt.Errorf("llm/%s: managed text chat route required", provider)
 		}
 		return client.InvokeStreaming(ctx, req, body, out, options...)

@@ -1388,7 +1388,7 @@ const ontonNative = "onton/ontology-neural"
 
 func managedTextProvider(provider string) bool {
 	switch provider {
-	case "particle", "primalabs", "liquid", "inference-net", "hetzner", "lithosai", "onton":
+	case "particle", "primalabs", "liquid", "inference-net", "hetzner", "lithosai", "onton", "general-reasoning":
 		return true
 	}
 	return false
@@ -1404,6 +1404,8 @@ func managedTextID(provider, id string) bool {
 	switch provider {
 	case "onton":
 		return id == ontonNative
+	case "general-reasoning":
+		return id == relicNative
 	case "hetzner":
 		switch id {
 		case "Aleph-Alpha/Bienenelfe-1", "Qwen/Qwen4-35B-A3B", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash":
