@@ -308,21 +308,35 @@ four things more.
 3. **No machine that could hold a key is outside the inventory.** A
    gateway that runs outside the inventoried groups (a standby group, a
    machine made by hand) with an image the list names refuses the entry,
-   until it is removed or taken into the inventory. That its traffic is
-   kept apart does not keep it apart from custody. A reference that
-   cannot be resolved to a digest counts as one the list names.
+   until it is removed, by the guarded removal by name (below), or taken
+   into the inventory. That its traffic is kept apart does not keep it
+   apart from custody. A reference that cannot be resolved to a digest
+   counts as one the list names.
    Entry finds such a machine by what every confidential machine is
    told when it starts, the image to run: it lists the machines of the
    project that are told one, and compares the image of each machine
-   that the inventory does not hold with the list. A reference that
-   carries a digest is compared as it stands. A release's own tag is
-   resolved by the registry, as the release resolves the tags of the
-   running templates when it makes its list: the release workflow
-   writes such a tag once and never moves it. No other reference is
-   resolved, so a machine that is told one counts as listed. The
-   listing is whole or it is not used: one that could not reach a zone
-   fails, and one that does not show every machine of the inventory is
-   not trusted to show the others.
+   that the inventory does not hold with the list. The listing asks for
+   that one key by a pattern anchored at both ends, because gcloud's
+   plain comparison also takes the key in another case, and a row of
+   any other key makes the listing fail. A reference that ends in a
+   digest is judged by that digest alone: the image a launcher starts
+   from such a reference is the one with that digest, and a name
+   before it that is not well formed can only make the launcher start
+   nothing. So a malformed name with a digest the list does not name
+   makes no holder, and one with a listed digest refuses as any other.
+   Of the grammar only one `@` and the reference alphabet are asked,
+   with the part before the `@` no longer than a repository name and a
+   tag can be together (255 and 128 characters, 384 with the `:`). A
+   release's own tag is resolved by the registry, as the release
+   resolves the tags of the running templates when it makes its list:
+   the release workflow writes such a tag once and never moves it. No
+   other reference is resolved, so a machine that is told one counts as
+   listed. The listing is whole or it is not used: one that could not
+   reach a zone fails, and one that does not show every machine of the
+   inventory is not trusted to show the others. Each read is given what
+   is left of the judgement's time, never more than one read may take,
+   and is ended with everything it started when that time is over:
+   nothing that the rule starts outlives the entry.
    The rule takes three things as given. What a machine is told is what
    it runs: a machine whose instruction was changed or taken away after
    it started is not found this way. The listing is of one moment: a
@@ -335,8 +349,12 @@ four things more.
    In the first release that carries this rule it reports and refuses
    nothing. The machines are read after the entry has passed and its
    result is written, so the rule's first judgement of the real project
-   can cost no release and delay no other check. The change after that
-   one makes it refuse. It is then judged inside the round, after
+   can cost no release and delay no other check. What it would have
+   refused is one line appended to a file of the job, by a single write
+   whose failure is ignored, and a step of its own prints that line:
+   nothing of it reaches the entry's own output, so it can neither
+   change the entry's exit nor keep the entry waiting. The change after
+   that one makes it refuse. It is then judged inside the round, after
    everything but the last question about the list's freshness.
 4. **Every epoch has two holders in the region that rolls last.**
 

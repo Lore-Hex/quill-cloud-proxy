@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,9 +51,16 @@ RELEASE_VALUE = re.compile(r"release:[0-9]+")
 # which workload image to start: every gateway has it, and so has any other
 # machine that could run a gateway's image.
 IMAGE_KEY = "tee-image-reference"
-# A reference that carries the digest of what it starts. This pattern and
-# the next are matched against the whole of a reference.
-PINNED_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}@(sha256:[0-9a-f]{64})")
+# A reference that ends in the digest of what it starts is judged by that
+# digest alone. The image a launcher starts from such a reference is the one
+# with that digest, and a name before it that is not well formed can only make
+# the launcher start nothing: so a malformed name with a digest the list does
+# not name makes no holder, and one with a listed digest refuses as any other.
+# Only one '@' and the reference alphabet are kept of the grammar, and the
+# part before '@' is sized by the grammar's own limits: a repository name of
+# at most 255 characters and a tag of at most 128, so at most 384 with the
+# ':'. This pattern and the next are matched against the whole of a reference.
+PINNED_REFERENCE = re.compile(r"[A-Za-z0-9._/:-]{0,384}@(sha256:[0-9a-f]{64})")
 # A release's own tag, as the release workflow forms it. That workflow never
 # moves one to another image, and it resolves the tags of the running
 # templates in the same registry when it makes a release's list. No other
@@ -307,12 +315,36 @@ def inventory(*, strict=True):
     return Fleet(members, targets, stable, without_vm)
 
 
-def _observe(args):
-    """One bounded read under OBSERVER_SETTINGS; stderr never enters the answer."""
+def _observe(args, seconds):
+    """One read under OBSERVER_SETTINGS, in the time it is given and never
+    longer than READ_SECONDS; stderr never enters the answer.
+
+    With no time left nothing is started. gcloud reads nothing on stdin and
+    runs in a session of its own. When its time is over, or anything is
+    raised while it is waited for, its whole process group is killed and
+    gcloud is waited for, before this returns or raises: nothing that the
+    read started outlives it.
+    """
+    if not seconds > 0:
+        raise subprocess.TimeoutExpired("gcloud", 0)
+    seconds = min(READ_SECONDS, seconds)
     with tempfile.TemporaryFile() as output:
-        subprocess.run(["gcloud", *args, f"--project={release.PROJECT}", "--quiet"],
-                       stdout=output, stderr=subprocess.DEVNULL, timeout=READ_SECONDS, check=True,
-                       env={**os.environ, **OBSERVER_SETTINGS})
+        child = subprocess.Popen(["gcloud", *args, f"--project={release.PROJECT}", "--quiet"],
+                                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                                 env={**os.environ, **OBSERVER_SETTINGS}, start_new_session=True)
+        try:
+            code = child.wait(timeout=seconds)
+        except BaseException:
+            # Killed before gcloud is reaped, while its number still names
+            # its group.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            child.wait()
+            raise
+        if code != 0:
+            raise subprocess.CalledProcessError(code, "gcloud")
         output.seek(0)
         raw = output.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
@@ -320,21 +352,24 @@ def _observe(args):
     return raw
 
 
-def workload_machines():
+def workload_machines(seconds=READ_SECONDS):
     """Every VM of the project that is told a workload image, as
-    {zone/id: image reference}: one read, bounded as the inventory's is.
+    {zone/id: image reference}: one read, in ``seconds`` and bounded as the
+    inventory's is.
 
     The listing is flattened to one row for each metadata item, filtered to
     the one key, and printed as the zone, the number and that one item, so
-    that nothing else of any machine leaves gcloud. It is whole or it fails
-    (OBSERVER_SETTINGS). A caller checks besides that it shows every machine
-    of the inventory.
+    that nothing else of any machine leaves gcloud. The filter is a pattern
+    anchored at both ends, because gcloud's '=' matches a key in another
+    case too; a row of any other key still fails the whole listing. It is
+    whole or it fails (OBSERVER_SETTINGS). A caller checks besides that it
+    shows every machine of the inventory.
     """
     rows = json.loads(_observe([
         "compute", "instances", "list", "--flatten=metadata.items[]",
-        f"--filter=metadata.items.key={IMAGE_KEY}",
+        f"--filter=metadata.items.key~^{IMAGE_KEY}$",
         "--format=json(zone,id,metadata.items.key,metadata.items.value)",
-        f"--limit={MAX_INSTANCES + 1}"]) or b"null")
+        f"--limit={MAX_INSTANCES + 1}"], seconds) or b"null")
     if not isinstance(rows, list) or len(rows) > MAX_INSTANCES:
         raise ValueError("inventory bound")
     machines = {}
@@ -359,20 +394,46 @@ def pinned_digest(reference):
     return found.group(1) if found else None
 
 
-def image_digest(reference):
-    """The digest that a release's tag names in the registry. None when the
-    reference is not a release's tag, and when the registry does not say,
-    for whatever reason."""
+def image_digest(reference, seconds=READ_SECONDS):
+    """The digest that a release's tag names in the registry, read in
+    ``seconds``. None when the reference is not a release's tag, and when
+    the registry does not say, for whatever reason."""
     if type(reference) is not str or not RELEASE_REFERENCE.fullmatch(reference):
         return None
     try:
         raw = _observe(["artifacts", "docker", "images", "describe", reference,
-                        "--format=value(image_summary.digest)"])
+                        "--format=value(image_summary.digest)"], seconds)
         digest = raw.decode("ascii")
     except Exception:
         return None
     digest = digest[:-1] if digest.endswith("\n") else digest
     return digest if release.DIGEST.fullmatch(digest) else None
+
+
+def append_note(path, line):
+    """Append ``line`` to the file at ``path`` by one write, or nothing.
+
+    The file is created for its owner alone when it is missing, is never
+    opened through a link at its last component, and is not waited for when
+    it is a pipe that nobody reads. Every error is ignored, and no buffered
+    stream keeps the line for the interpreter to flush at exit: a note can
+    make a process neither wait nor fail.
+    """
+    try:
+        data = line.encode("ascii")
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+                             | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    except Exception:
+        return
+    try:
+        os.write(descriptor, data)
+    except Exception:
+        pass
+    finally:
+        try:
+            os.close(descriptor)
+        except Exception:
+            pass
 
 
 def current_drain(member):

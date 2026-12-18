@@ -14,8 +14,9 @@ Two phases run at the edges of a rollout, and one before its last wave:
   that the inventory does not hold, and whose image the list names or cannot
   be told, could hold a key that no check sees. In the first release that
   carries this it refuses nothing (``OUTSIDE_INVENTORY_BLOCKS``): the reads
-  are made after the baseline is written, and what they find is a warning on
-  stderr.
+  are made after the baseline is written, and only when ``--note-file`` names
+  a file, and what they find is one line appended to that file. Nothing of it
+  is written to stdout or stderr.
   On success, stdout emits only a single opaque alphanumeric binding envelope
   (lowercase hex, under 64 KiB) carrying hashed live epochs and their
   ``open_not_after`` expiries.
@@ -104,7 +105,9 @@ MAX_ENVELOPE_CHARS = 64 * 1024 - 1
 OUTSIDE_INVENTORY_BLOCKS = False
 # What one judgement of that rule may take: the listing and the registry
 # reads together, and how many registry reads. With more release tags
-# outside the inventory than that, or less time, the rule refuses.
+# outside the inventory than that, or less time, the rule refuses. Each read
+# is given what is left of that time, at most READ_SECONDS, and ends with
+# everything it started when its time is over.
 OUTSIDE_SECONDS = 30
 MAX_OUTSIDE_READS = 4
 NOTE_OUTPUT = "::warning::release continuity: a rule that does not block yet would have refused ({})"
@@ -738,12 +741,18 @@ def _outside_reason(fleet, listed: tuple[str, ...], seconds: float) -> str | Non
     when its image cannot be told. A reference that carries a digest is
     compared as it stands, before anything is asked. A release's own tag is
     resolved by the registry. Any other reference cannot be told.
+
+    The reads are made on the caller's own thread, each with what is left of
+    ``seconds``: a read ends, with everything it started, when its time is
+    over, so none outlives this judgement. A read that raises is a read that
+    failed.
     """
     end = time.monotonic() + seconds
-    ok, machines = _bounded(
-        gate.workload_machines, min(gate.READ_SECONDS, end - time.monotonic())
-    )
-    if not ok or not set(fleet.members) <= set(machines):
+    try:
+        machines = gate.workload_machines(min(gate.READ_SECONDS, end - time.monotonic()))
+    except Exception:
+        return "invalid_fleet"
+    if not set(fleet.members) <= set(machines):
         return "invalid_fleet"
     tags = []
     for reference in sorted(
@@ -757,25 +766,28 @@ def _outside_reason(fleet, listed: tuple[str, ...], seconds: float) -> str | Non
     if len(tags) > MAX_OUTSIDE_READS:
         return "outside_inventory"
     for reference in tags:
-        # A read that failed or ran out of time gives None, as a reference
-        # that is no release's tag does.
-        _, digest = _bounded(
-            functools.partial(gate.image_digest, reference),
-            min(gate.READ_SECONDS, end - time.monotonic()),
-        )
+        # A read that failed, or had no time left, gives None, as a
+        # reference that is no release's tag does.
+        try:
+            digest = gate.image_digest(reference, min(gate.READ_SECONDS, end - time.monotonic()))
+        except Exception:
+            digest = None
         if digest is None or digest in listed:
             return "outside_inventory"
     return None
 
 
-def _report_outside(passed: dict, stream) -> None:
+def _report_outside(passed: dict, note_file: str) -> None:
     """Say what the rule about a machine outside the inventory makes of the
     fleet that passed, while that rule does not block.
 
     The baseline is written by now. Nothing here changes it or the exit
     status: not a refusal, not a failed read, not a fault of the rule's own
-    code, not a stream that cannot be written. The reads end with entry's
-    own time.
+    code, not a note file that cannot be written. Nothing here writes to
+    stdout or stderr either: a refusal is one line appended to ``note_file``
+    by a single unbuffered write (``gate.append_note``), which leaves the
+    interpreter nothing to flush at exit and never waits on a reader. The
+    reads end with entry's own time.
     """
     try:
         try:
@@ -791,8 +803,7 @@ def _report_outside(passed: dict, stream) -> None:
             # otherwise first be seen when the rule blocks.
             reason = "internal_error"
         if reason is not None:
-            stream.write(NOTE_OUTPUT.format(reason) + "\n")
-            stream.flush()
+            gate.append_note(note_file, NOTE_OUTPUT.format(reason) + "\n")
     except Exception:
         pass
 
@@ -1175,8 +1186,15 @@ def run_after(identity: ReleaseIdentity, raw_envelope: str) -> str:
     return _run_phase("after", identity, baseline=baseline)
 
 
-def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity, str | None]:
-    """Parse strict CLI arguments."""
+def parse_args(
+    argv: list[str] | None,
+) -> tuple[str, ReleaseIdentity, str | None, str | None]:
+    """Parse strict CLI arguments.
+
+    ``--note-file`` is entry's alone: the file that a rule which does not
+    block yet appends its line to. Whatever it names, only that line's
+    write can fail on it, and that is ignored.
+    """
     parser = _QuietParser(prog="release_continuity", add_help=False, allow_abbrev=False)
     parser.add_argument("phase", choices=("before", "last-wave", "after"))
     parser.add_argument("--run", required=True, action=_OnceAction, default=None)
@@ -1184,6 +1202,7 @@ def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity, str | None
     parser.add_argument("--source", required=True, action=_OnceAction, default=None)
     parser.add_argument("--incoming", required=True, action=_OnceAction, default=None)
     parser.add_argument("--policy-sha256", action=_OnceAction, default=None)
+    parser.add_argument("--note-file", action=_OnceAction, default=None)
     args = parser.parse_args(argv)
     run_id = _parse_positive_int(args.run)
     attempt = _parse_positive_int(args.attempt)
@@ -1199,9 +1218,14 @@ def parse_args(argv: list[str] | None) -> tuple[str, ReleaseIdentity, str | None
         if not isinstance(policy_sha256, str) or _HEX64_RE.fullmatch(policy_sha256) is None:
             raise Refused("invalid_arguments")
     else:
-        if policy_sha256 is not None:
+        if policy_sha256 is not None or args.note_file is not None:
             raise Refused("invalid_arguments")
-    return args.phase, ReleaseIdentity(run_id, attempt, args.source, args.incoming), policy_sha256
+    return (
+        args.phase,
+        ReleaseIdentity(run_id, attempt, args.source, args.incoming),
+        policy_sha256,
+        args.note_file,
+    )
 
 
 def main(
@@ -1216,8 +1240,9 @@ def main(
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
     passed: dict = {}
+    note_file = None
     try:
-        phase, identity, policy_sha256 = parse_args(argv)
+        phase, identity, policy_sha256, note_file = parse_args(argv)
         if phase == "before":
             assert policy_sha256 is not None
             output = run_before(identity, policy_sha256, passed)
@@ -1237,8 +1262,10 @@ def main(
         err_stream.write("release continuity refused (internal_error)\n")
         err_stream.flush()
         return 1
-    if passed and not OUTSIDE_INVENTORY_BLOCKS:
-        _report_outside(passed, err_stream)
+    # Without a note file what the rule would find has nowhere to go, and
+    # it is not judged.
+    if passed and note_file is not None and not OUTSIDE_INVENTORY_BLOCKS:
+        _report_outside(passed, note_file)
     return 0
 
 

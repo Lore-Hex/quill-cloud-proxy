@@ -350,43 +350,78 @@ while an epoch is live. Any other reason (`invalid_arguments`,
 `clock_error`, `nonce_reused`, `envelope_too_large`, `internal_error`)
 is a fault of the job or its runner, not of the fleet.
 
-**The warning about a machine outside the inventory.** A job that passed
-may carry
+**The note about a machine outside the inventory.** Entry's rule about
+a machine outside the inventory does not block yet. What it would have
+refused is written to a file of the job, never to the check's own
+output, so it can neither change the entry's result nor keep it
+waiting. The step right after the check, `Show the note of a rule that
+does not block yet`, prints it. A job that passed may show there
 `release continuity: a rule that does not block yet would have refused (outside_inventory)`.
 A machine of the project is told a workload image and is in none of the
-inventoried groups, and one of these holds. Find out which before
-anything is removed:
+inventoried groups, and one of these holds. Find out which:
 
-- its image is one the list names;
-- its image is named by a reference that is neither a digest nor a
-  release's own tag, so it cannot be told;
+- its image is one the list names: by its digest, or by a release's
+  own tag that the registry resolves to a listed image;
+- its image is named by a reference that neither ends in a digest nor
+  is a release's own tag, so it cannot be told;
 - the registry did not resolve its release tag, or not in the thirty
   seconds one judgement has;
 - more than four release tags outside the inventory would have had to
   be resolved.
 
 In each case the rule counts the image as listed, because such a
-machine could hold a key that no check sees. List the machines that are
-told a workload image, as the check does:
+machine could hold a key that no check sees. A reference that ends in
+`@sha256:` and a digest is judged by that digest alone, whatever name
+stands before it. List the machines that are told a workload image as
+the check does, with the check's two settings for this one command (a
+listing that cannot reach a zone fails instead of leaving the zone
+out, and gcloud keeps no log file of what it read):
 
 ```
-gcloud compute instances list --flatten='metadata.items[]' \
-  --filter='metadata.items.key=tee-image-reference' \
-  --format='table(name,zone.basename(),metadata.items.value)'
+CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true \
+  gcloud compute instances list --project=quill-cloud-proxy --quiet \
+  --flatten='metadata.items[]' \
+  --filter='metadata.items.key~^tee-image-reference$' \
+  --format='table(zone.basename(),id,metadata.items.value)'
 ```
 
-and compare them with the groups of `tools/gcp-enclave-migs.txt`.
-A machine that has no reason to run is removed by its owner. A group
-that has to stay cannot simply be written into the inventory: the
-inventory takes one group for a region and only names of the gateway's
-form (`tools/gcp_enclave_inventory.py`), so taking a second group in is
-a planned change of the inventory and of everything that reads it. Do
-either before the change that makes this rule refuse.
+It prints each machine's zone, number and image reference, and nothing
+else of it. A listing that failed, or ended with an error such as
+`Some requests did not succeed`, concludes nothing, even when it
+printed rows first: they are a part of the project only. Read again.
+Then compare the zone and number of each row with the instances of the
+groups that the check counts: each region's group in
+`tools/gcp-enclave-migs.txt` and in `tools/gcp-enclave-migs-pending.txt`.
+A pending region's group is created by its first rollout and may not
+exist yet; until it does, it has no instances. For each group:
 
-`(invalid_fleet)` in the same warning means the listing itself could
-not be trusted: a zone was not reached, the read failed or was slow, or
-the listing did not show every machine of the inventory. Read it again
-by hand before concluding anything about the machines.
+```
+gcloud compute instance-groups managed list-instances <group> --region=<region> \
+  --project=quill-cloud-proxy --format='table(instance.scope(zones).segment(0):label=ZONE,id)'
+```
+
+A row of the listing that is no instance of these groups is a machine
+outside the inventory.
+
+That the rule lists a machine is no reason to remove it. A machine that
+the rule lists is removed only by the guarded removal by name of the
+design (`docs/design/sealed-batches-first-launch.md`, "Removals outside
+a release"): it takes the shared reservation, puts the named machines
+into the drain state, requires their signed `draining` answers and two
+holders outside them of every epoch they hold, and only then removes
+them, by name. Without that procedure the removal waits; no other way
+of removing such a machine is safe. A group that has to stay cannot
+simply be written into the inventory either: the inventory takes one
+group for a region and only names of the gateway's form
+(`tools/gcp_enclave_inventory.py`), so taking a second group in is a
+planned change of the inventory and of everything that reads it. One
+of the two is done before the change that makes this rule refuse.
+
+`(invalid_fleet)` in the same note means the listing itself could not
+be trusted: a zone was not reached, the read failed or ran out of time,
+the listing did not show every machine of the inventory, or a row of
+another key came through its filter. Read it again by hand, as above,
+before concluding anything about the machines.
 `(internal_error)` means the rule's own code failed: that is a fault to
 fix before the rule is made to refuse, and it says nothing about the
 machines.

@@ -39,6 +39,10 @@ SYNTHETIC_ATTEMPT = "2"
 SYNTHETIC_RUN_NUMBER = "42"
 # The most characters of baseline that the two continuity steps pass on.
 STEP_BASELINE_CHARS = 65536
+# The step after entry's check that prints the note of a rule that does not
+# block yet, and the file the check appends that note to.
+NOTE_STEP = "Show the note of a rule that does not block yet"
+NOTE_FILE = "continuity-before-note"
 
 
 def _step_by_name(job: dict, name: str) -> dict:
@@ -351,8 +355,19 @@ class ContinuityWorkflowTests(unittest.TestCase):
                 '--source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"'
             )
             if phase == "before":
-                expected_cli += ' --policy-sha256 "$POLICY_SHA256"'
+                expected_cli += ' --policy-sha256 "$POLICY_SHA256" --note-file "$note_file"'
             self.assertIn(expected_cli, verify["run"], job_name)
+            if phase == "before":
+                # The note file is the job's own, made empty before the check
+                # runs, and the step that prints its note comes right after.
+                lines = verify["run"].splitlines()
+                made = lines.index(f'note_file="${{RUNNER_TEMP}}/{NOTE_FILE}"')
+                self.assertEqual(lines[made + 1], ': > "$note_file"')
+                self.assertLess(made + 1, next(i for i, line in enumerate(lines) if expected_cli in line))
+                self.assertEqual(steps[verify_idx + 1].get("name"), NOTE_STEP)
+            else:
+                self.assertNotIn("--note-file", verify["run"], job_name)
+                self.assertNotIn(NOTE_STEP, [s.get("name") for s in steps], job_name)
 
             if phase == "before":
                 self.assertEqual(verify["id"], "continuity-before")
@@ -570,8 +585,11 @@ class ContinuityWorkflowTests(unittest.TestCase):
                 """
 import json, os, sys
 from pathlib import Path
+argv = sys.argv[1:]
+note = Path(argv[argv.index("--note-file") + 1]) if "--note-file" in argv else None
 Path(os.environ["CAPTURED"]).write_text(json.dumps({
-    "argv": sys.argv[1:],
+    "argv": [a.replace(os.environ["RUNNER_TEMP"], "$RUNNER_TEMP") for a in argv],
+    "note_file_is_empty": note is not None and note.is_file() and note.stat().st_size == 0,
     "has_gh_token": "GH_TOKEN" in os.environ,
     "gh_token_is_the_jobs": os.environ.get("GH_TOKEN") == os.environ["EXPECTED_READER"],
 }), encoding="utf-8")
@@ -582,6 +600,8 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             )
             gh_output = root / "github-output.txt"
             gh_output.touch()
+            # Whatever the file held before, the check finds it empty.
+            (root / NOTE_FILE).write_text("stale\n", encoding="utf-8")
             wrapper = (
                 'timeout() {\n'
                 '  [ "$1" = "-s" ] && [ "$2" = "9" ] || return 99\n'
@@ -662,8 +682,11 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                         SYNTHETIC_DIGEST_NEW,
                         "--policy-sha256",
                         SYNTHETIC_POLICY_SHA256,
+                        "--note-file",
+                        f"$RUNNER_TEMP/{NOTE_FILE}",
                     ],
                 )
+                self.assertIs(info["note_file_is_empty"], True)
 
         bad_cases = (
             ("empty", b"", 0),
@@ -690,6 +713,85 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                 self.assertEqual(proc.stdout, "")
                 self.assertNotIn("deadbeef", proc.stdout + proc.stderr)
                 self.assertNotIn("ef01", proc.stdout + proc.stderr)
+
+    def test_the_note_step_prints_only_whole_lines_of_the_notes_form(self) -> None:
+        job = self.jobs["continuity-before"]
+        step = _step_by_name(job, NOTE_STEP)
+        # It runs whenever the check before it ran, failed or not, and it can
+        # neither fail the job nor take more than a minute of it. It holds
+        # nothing of the job's.
+        self.assertEqual(
+            {k: v for k, v in step.items() if k != "run"},
+            {"name": NOTE_STEP, "if": "${{ !cancelled() }}", "continue-on-error": True, "timeout-minutes": 1},
+        )
+        self.assertNotIn("${{", step["run"])
+        self.assertEqual(step["run"].splitlines()[-1], "exit 0")
+        # Its pattern is the note's own form, with any reason of the check.
+        patterns = re.findall(r"-E '([^']*)'", step["run"])
+        self.assertEqual(len(patterns), 1)
+        pattern = patterns[0]
+        self.assertTrue(continuity.NOTE_OUTPUT.endswith(" ({})"))
+        prefix = continuity.NOTE_OUTPUT[: -len("({})")]
+        self.assertRegex(prefix, r"\A[a-z: ]+\Z")
+        self.assertEqual(pattern, prefix + r"\([a-z]+(_[a-z]+)*\)")
+        for reason in continuity.REASONS:
+            self.assertRegex(reason, r"\A[a-z]+(_[a-z]+)*\Z")
+
+        def note(reason):
+            return continuity.NOTE_OUTPUT.format(reason).encode()
+
+        valid = [note(reason) for reason in ("outside_inventory", "invalid_fleet", "internal_error", "clock_error")]
+        not_of_its_form = [
+            b"::set-output name=x::y",
+            b"::error::release continuity",
+            b"::add-mask::x",
+            note("Outside_inventory"),
+            note("outside inventory"),
+            note("outside_inventory) (x"),
+            note("_outside"),
+            note("outside_"),
+            note("outside__inventory"),
+            note("outside1"),
+            note(""),
+            note("outside_inventory") + b" ",
+            b" " + note("outside_inventory"),
+            note("outside_inventory") + b"\r",
+            note("outside_inventory") + b"\x00",
+            note("outside_inventory").replace(b"rule", b"rul\xff"),
+            note("outside_inventory").replace(b"::warning::", b"::error::"),
+            b"x" + note("outside_inventory"),
+        ]
+        cases = {
+            "absent": (None, b""),
+            "empty": (b"", b""),
+            "each_reason": (b"\n".join(valid) + b"\n", b"\n".join(valid) + b"\n"),
+            "without_a_last_newline": (valid[0], valid[0] + b"\n"),
+            "mixed": (
+                b"\n".join([not_of_its_form[0], valid[0], *not_of_its_form[1:], valid[1]]) + b"\n",
+                valid[0] + b"\n" + valid[1] + b"\n",
+            ),
+            "more_than_five": (b"\n".join(valid * 2) + b"\n", b"\n".join((valid * 2)[:5]) + b"\n"),
+            # Only the first 4 KiB is read.
+            "past_its_first_4_kib": (b"x" * 4096 + b"\n" + valid[0] + b"\n", b""),
+            "a_directory": ("directory", b""),
+        }
+        shells = (["bash", "-e", "-c"], ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"])
+        for label, (content, printed) in cases.items():
+            for shell in shells:
+                with self.subTest(case=label, shell=shell[-2]), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / NOTE_FILE
+                    if content == "directory":
+                        path.mkdir()
+                    elif content is not None:
+                        path.write_bytes(content)
+                    proc = subprocess.run(
+                        [*shell, step["run"]],
+                        env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": tmp},
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    self.assertEqual((proc.returncode, proc.stdout), (0, printed))
+                    self.assertNotIn(b"::", proc.stderr)
 
     def _run_after_step(
         self, baseline: str, *, exit_code: int = 0
@@ -1804,6 +1906,25 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
                     'prepare-runtime "${RUNNER_TEMP}/proof-verifier" || true',
                 ),
             ),
+            (
+                "no_note_file_before_proof",
+                lambda j: replace_in_step(
+                    j["continuity-before"],
+                    "Verify release continuity before rollout",
+                    ' --note-file "$note_file"',
+                    "",
+                ),
+            ),
+            (
+                "stale_note_file_before_proof",
+                lambda j: replace_in_step(
+                    j["continuity-before"],
+                    "Verify release continuity before rollout",
+                    ': > "$note_file"\n',
+                    "",
+                ),
+            ),
+            ("strip_note_step", lambda j: drop_step(j["continuity-before"], NOTE_STEP)),
             (
                 "system_python_before_proof",
                 lambda j: replace_in_step(

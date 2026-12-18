@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,78 @@ def fleet(*members, targets=None, stable=True):
                       {r: stable for r in gate.REGIONS})
 
 
+# How much longer than its time a read that is ended may take, on a slow
+# machine; a hanging read's grandchild writes its marker after its time, this
+# and a half second more.
+READ_SLACK = 2.0
+
+
+@contextlib.contextmanager
+def hanging_gcloud(hangs, seconds, answer=b"[]\n"):
+    """A stand-in for gcloud, first on PATH while this lasts. A read whose
+    first argument is ``hangs`` starts a grandchild that would write a marker
+    file once a read of ``seconds`` should have ended, and then sleeps for
+    far longer than any read may take. Any other read prints ``answer``.
+    Yields the marker's path and the processes started, as Popen made them."""
+    with tempfile.TemporaryDirectory() as directory:
+        directory = Path(directory)
+        marker = directory / "marker"
+        (directory / "answer").write_bytes(answer)
+        script = directory / "gcloud"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" != {shlex.quote(hangs)} ]; then exec /bin/cat {shlex.quote(str(directory / "answer"))}; fi\n'
+            f"(/bin/sleep {seconds + READ_SLACK + 0.5}; : > {shlex.quote(str(marker))}) &\n"
+            "exec /bin/sleep 60\n")
+        script.chmod(0o700)
+        started = []
+        popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            started.append(popen(*args, **kwargs))
+            return started[-1]
+
+        try:
+            with patch.dict(os.environ, {"PATH": f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"}), \
+                    patch.object(gate.subprocess, "Popen", side_effect=start):
+                yield marker, started
+        finally:
+            # A gcloud that the code under test left running is ended here,
+            # with its group, while its number still names them.
+            for child in started:
+                if child.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    child.kill()
+                    child.wait()
+
+
+def assert_the_read_ended_with_all_it_started(test, marker, started, began, seconds):
+    """The read took its time and little more, was ended with every process
+    of its group, and the grandchild it started never wrote its marker."""
+    took = time.monotonic() - began
+    test.assertGreaterEqual(took, seconds)
+    test.assertLess(took, seconds + READ_SLACK)
+    test.assertTrue(started)
+    for child in started:
+        # gcloud itself was waited for.
+        test.assertIsNotNone(child.returncode)
+        gone_by = time.monotonic() + 5
+        while True:
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                # Some systems answer so for a killed group whose processes
+                # are not reaped yet: it is not gone either.
+                pass
+            test.assertLess(time.monotonic(), gone_by, "a process of the read's group outlived it")
+            time.sleep(0.05)
+    time.sleep(max(0.0, began + seconds + READ_SLACK + 1.0 - time.monotonic()))
+    test.assertFalse(marker.exists())
+
+
 def answer(*epochs, draining=1):
     return dict(verification="ok", epochs=list(epochs), draining=draining, collected_at=100)
 
@@ -61,6 +135,13 @@ def job(name=release.CENTRAL_STEP, status="in_progress", conclusion=None, comple
 
 
 class GateTests(unittest.TestCase):
+    def returned(self, call, *args):
+        """What ``call`` returns: that it raises instead fails the test."""
+        try:
+            return call(*args)
+        except Exception as raised:
+            self.fail(f"{call.__name__} raised {raised!r}")
+
     def setUp(self):
         self.real_cloud = gate.cloud
         self.real_template_changes = gate.template_changes
@@ -569,45 +650,124 @@ class GateTests(unittest.TestCase):
 
     def test_the_reads_about_other_machines_are_whole_bounded_and_leave_no_file(self):
         args = ["compute", "instances", "list", "--limit=3"]
+        command = ["gcloud", *args, "--project=quill-cloud-proxy", "--quiet"]
 
-        def gcloud(answer, seen):
-            def run(command, *, stdout, stderr, timeout, check, env):
-                self.assertEqual(command, ["gcloud", *args, "--project=quill-cloud-proxy", "--quiet"])
-                self.assertEqual((stderr, timeout, check), (subprocess.DEVNULL, gate.READ_SECONDS, True))
-                seen.append(env)
-                if isinstance(answer, Exception):
-                    raise answer
-                stdout.write(answer)
-            return patch.object(gate.subprocess, "run", side_effect=run)
+        def gcloud(answer=b"[]\n", *, code=0, waiting=None, kill=None):
+            """Stands in for starting gcloud. It writes ``answer`` to the
+            stdout it is given and ends with ``code``; its first wait raises
+            ``waiting`` instead. What was started, every wait, and every kill
+            of a group are kept in order."""
+            events, started = [], []
+
+            class Child:
+                pid = 4242
+
+                def wait(child, timeout=None):
+                    events.append(("wait", timeout))
+                    if waiting is not None and len(events) == 1:
+                        raise waiting
+                    return code
+
+            def start(started_command, **options):
+                started.append((started_command, options))
+                options["stdout"].write(answer)
+                return Child()
+
+            def killpg(pid, sig):
+                events.append(("kill", pid, sig))
+                if kill is not None:
+                    raise kill
+
+            stack = contextlib.ExitStack()
+            stack.enter_context(patch.object(gate.subprocess, "Popen", side_effect=start))
+            stack.enter_context(patch.object(gate.os, "killpg", side_effect=killpg))
+            return stack, events, started
 
         # Whatever the job's environment says, a listing that cannot reach a
         # zone fails, and gcloud writes no file of what it read. Nothing else
-        # of the environment is changed.
+        # of the environment is changed. gcloud reads nothing on stdin, and
+        # runs in a session of its own.
         for said in ({}, {"CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "true", "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "false"}):
-            seen = []
-            with self.subTest(said=said), patch.dict(os.environ, {"KEPT": "as it is", **said}, clear=True), \
-                    gcloud(b"[]\n", seen) as run:
-                self.assertEqual(gate._observe(args), b"[]\n")
-                self.assertEqual(run.call_count, 1)
-                self.assertEqual(seen, [{
-                    "KEPT": "as it is",
-                    "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
-                    "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
-                }])
+            stack, events, started = gcloud()
+            with self.subTest(said=said), patch.dict(os.environ, {"KEPT": "as it is", **said}, clear=True), stack:
+                self.assertEqual(gate._observe(args, 7), b"[]\n")
+                self.assertEqual(len(started), 1)
+                self.assertEqual(started[0][0], command)
+                options = dict(started[0][1])
+                options.pop("stdout")
+                self.assertEqual(options, {
+                    "stdin": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "env": {
+                        "KEPT": "as it is",
+                        "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
+                        "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
+                    },
+                    "start_new_session": True,
+                })
+                # A read that ends in its time is waited for once, and
+                # nothing is killed.
+                self.assertEqual(events, [("wait", 7)])
         self.assertEqual(gate.OBSERVER_SETTINGS, {
             "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
             "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
         })
+        # A read waits what it is given, never more than one read may.
+        for seconds, waited in ((0.25, 0.25), (7, 7), (gate.READ_SECONDS, gate.READ_SECONDS),
+                                (gate.READ_SECONDS + 0.5, gate.READ_SECONDS), (10 ** 6, gate.READ_SECONDS),
+                                (float("inf"), gate.READ_SECONDS)):
+            stack, events, _ = gcloud()
+            with self.subTest(seconds=seconds), stack:
+                gate._observe(args, seconds)
+                self.assertEqual(events, [("wait", waited)])
+        # With no time left, nothing is started.
+        for seconds in (0, 0.0, -0.0, -1, float("-inf"), float("nan")):
+            stack, events, started = gcloud()
+            with self.subTest(seconds=seconds), stack, self.assertRaises(subprocess.TimeoutExpired):
+                gate._observe(args, seconds)
+            self.assertEqual((started, events), ([], []))
         # An answer may fill the bound, and not pass it by one byte.
-        with gcloud(b"x" * gate.MAX_BYTES, []):
-            self.assertEqual(len(gate._observe(args)), gate.MAX_BYTES)
-        with gcloud(b"x" * (gate.MAX_BYTES + 1), []), self.assertRaisesRegex(ValueError, "cloud response bound"):
-            gate._observe(args)
+        stack, _, _ = gcloud(b"x" * gate.MAX_BYTES)
+        with stack:
+            self.assertEqual(len(gate._observe(args, 7)), gate.MAX_BYTES)
+        stack, _, _ = gcloud(b"x" * (gate.MAX_BYTES + 1))
+        with stack, self.assertRaisesRegex(ValueError, "cloud response bound"):
+            gate._observe(args, 7)
         # A read that fails is a failure, not an empty answer.
-        for failure in (subprocess.CalledProcessError(1, "gcloud"),
-                        subprocess.TimeoutExpired("gcloud", gate.READ_SECONDS), OSError("no gcloud")):
-            with self.subTest(failure=failure), gcloud(failure, []), self.assertRaises(type(failure)):
-                gate._observe(args)
+        stack, events, _ = gcloud(code=1)
+        with stack, self.assertRaises(subprocess.CalledProcessError) as failed:
+            gate._observe(args, 7)
+        self.assertEqual((failed.exception.returncode, events), (1, [("wait", 7)]))
+        with patch.object(gate.subprocess, "Popen", side_effect=OSError("no gcloud")), \
+                patch.object(gate.os, "killpg") as killpg, self.assertRaises(OSError):
+            gate._observe(args, 7)
+        killpg.assert_not_called()
+        # A read whose time is over, and one that anything interrupts while
+        # it is waited for: its whole group is killed, and only then is
+        # gcloud waited for, so that its number still names the group. Then
+        # what happened is raised. A group that is gone already changes
+        # nothing of that.
+        for waiting in (subprocess.TimeoutExpired("gcloud", 7), KeyboardInterrupt(), RuntimeError("wait")):
+            for kill in (None, ProcessLookupError(), PermissionError()):
+                stack, events, _ = gcloud(waiting=waiting, kill=kill)
+                with self.subTest(waiting=type(waiting).__name__, kill=type(kill).__name__), stack, \
+                        self.assertRaises(type(waiting)):
+                    gate._observe(args, 7)
+                self.assertEqual(events, [("wait", 7), ("kill", 4242, signal.SIGKILL), ("wait", None)])
+
+    def test_a_read_that_does_not_end_in_its_time_is_ended_with_all_it_started(self):
+        for args in (["compute", "instances", "list"], ["artifacts", "docker", "images", "describe"]):
+            with self.subTest(args=args[0]), hanging_gcloud(args[0], 0.5) as (marker, started):
+                began = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    gate._observe(args, 0.5)
+                assert_the_read_ended_with_all_it_started(self, marker, started, began, 0.5)
+                self.assertEqual(len(started), 1)
+                self.assertEqual(started[0].args[:3], ["gcloud", *args[:2]])
+        # A read that ends in its time is not ended: its answer is read.
+        with hanging_gcloud("artifacts", 0.5, b"answered\n") as (marker, started):
+            self.assertEqual(gate._observe(["compute", "instances", "list"], 5), b"answered\n")
+            self.assertEqual(started[0].returncode, 0)
 
     def test_workload_machines_are_read_once_whole_and_by_the_one_key(self):
         def row(zone, identity, value="registry.example/quill/gateway:1", key=gate.IMAGE_KEY):
@@ -622,7 +782,7 @@ class GateTests(unittest.TestCase):
                 # A region's number may have two digits, and an id fills 64 bits.
                 row("europe-west10-a", str(2 ** 64 - 1))]
         with listing(rows) as read:
-            self.assertEqual(gate.workload_machines(), {
+            self.assertEqual(self.returned(gate.workload_machines), {
                 "us-central1-b/11": "registry.example/quill/gateway:1",
                 "us-west1-a/12": "registry.example/other@sha256:" + "a" * 64,
                 f"europe-west10-a/{2 ** 64 - 1}": "registry.example/quill/gateway:1",
@@ -630,10 +790,17 @@ class GateTests(unittest.TestCase):
         # One read of the whole project: no name filter, one row for each
         # metadata item, only the items of the one key, and of each machine
         # only its zone, its number and that item.
+        # The key is asked for by a pattern anchored at both ends: gcloud's
+        # '=' takes the key in another case too.
         read.assert_called_once_with([
             "compute", "instances", "list", "--flatten=metadata.items[]",
-            "--filter=metadata.items.key=tee-image-reference",
-            "--format=json(zone,id,metadata.items.key,metadata.items.value)", "--limit=257"])
+            "--filter=metadata.items.key~^tee-image-reference$",
+            "--format=json(zone,id,metadata.items.key,metadata.items.value)", "--limit=257"],
+            gate.READ_SECONDS)
+        # The time it is given is the read's.
+        with listing(rows) as read:
+            gate.workload_machines(7.5)
+        self.assertEqual(read.call_args.args[1], 7.5)
         with listing([]):
             self.assertEqual(gate.workload_machines(), {})
         full = [row("us-central1-b", str(n)) for n in range(1, 258)]
@@ -654,6 +821,14 @@ class GateTests(unittest.TestCase):
                 # The whole list of items, as an unflattened listing has it.
                 [dict(rows[0], metadata={"items": [{"key": gate.IMAGE_KEY, "value": "r"}]})],
                 [row("us-central1-b", "11", key="tee-env-x")], [row("us-central1-b", "11", value=None)],
+                # The key in another case, or with more around it: if gcloud
+                # ever lets one through, the whole listing fails.
+                [row("us-central1-b", "11", key="TEE-IMAGE-REFERENCE")],
+                [row("us-central1-b", "11", key="Tee-Image-Reference")],
+                [rows[0], row("us-central1-b", "12", key="tee-image-Reference")],
+                [row("us-central1-b", "11", key="tee-image-reference ")],
+                [row("us-central1-b", "11", key="tee-image-reference-other")],
+                [row("us-central1-b", "11", key="prefix-tee-image-reference")],
                 [row("us-central1-b", "11", value=["r"])], [row("us-central1-b", "11", value=7)],
             ),
         }
@@ -675,18 +850,32 @@ class GateTests(unittest.TestCase):
 
     def test_a_reference_carries_its_digest_or_none(self):
         digest = "sha256:" + "b" * 64
+        # A reference that ends in a digest is judged by that digest alone.
+        # What stands before the '@' need not be a well-formed name: of the
+        # reference alphabet, and no longer than a repository name of 255
+        # characters and a tag of 128 can be with their ':'.
+        repository = "registry.example/" + "r" * 144
+        self.assertEqual(len(repository), 161)
         for reference in ("registry.example/quill/gateway@" + digest, "registry.example/quill/gateway:tag@" + digest,
-                          "r" * 255 + "@" + digest):
+                          "r" * 255 + "@" + digest,
+                          # A long repository with a long tag.
+                          repository + ":" + "t" * 100 + "@" + digest,
+                          "r" * 255 + ":" + "t" * 128 + "@" + digest, "r" * 384 + "@" + digest,
+                          # Names that are not well formed.
+                          "registry.example/a//b@" + digest, "-registry.example/quill@" + digest,
+                          "@" + digest, "Registry.example/Quill:@" + digest, "../..@" + digest, ":@" + digest):
             with self.subTest(reference=reference[:60]):
                 self.assertEqual(gate.pinned_digest(reference), digest)
         for reference in (
                 None, b"registry.example/quill@" + digest.encode(), "", "registry.example/quill:tag",
-                "-registry.example/quill@" + digest, "--project=other@" + digest,
+                "--project=other@" + digest,
                 "registry.example/quill@" + digest + "\n", "registry.example/quill @" + digest,
+                "registry.example/quill\t@" + digest, "registry.example/quill%2F@" + digest,
                 "registry.example/quill@sha256:" + "b" * 63, "registry.example/quill@sha256:" + "B" * 64,
                 "registry.example/quill@sha256:" + "b" * 65, "registry.example/quill@sha256:" + "٩" * 64,
-                "registry.example/quill@" + digest + "@" + digest, "registry.example/quill@md5:" + "b" * 32,
-                "@" + digest, digest, "r" * 256 + "@" + digest):
+                "registry.example/quill@" + digest + "@" + digest, "registry.example/quill@" + digest + "@",
+                "registry.example/quill@md5:" + "b" * 32, "registry.example/quill@SHA256:" + "b" * 64,
+                digest, "r" * 385 + "@" + digest, "r" * 255 + ":" + "t" * 129 + "@" + digest):
             with self.subTest(reference=str(reference)[:60]):
                 self.assertIsNone(gate.pinned_digest(reference))
 
@@ -721,7 +910,11 @@ class GateTests(unittest.TestCase):
                 # One read, of the digest alone.
                 read.assert_called_once_with([
                     "artifacts", "docker", "images", "describe", reference,
-                    "--format=value(image_summary.digest)"])
+                    "--format=value(image_summary.digest)"], gate.READ_SECONDS)
+        # The time it is given is the read's.
+        with registry(digest.encode() + b"\n") as read:
+            self.assertEqual(gate.image_digest(tag, 3.5), digest)
+        self.assertEqual(read.call_args.args[1], 3.5)
         with registry(digest.encode()):
             self.assertEqual(gate.image_digest(tag), digest)
         unresolved = [
@@ -735,8 +928,114 @@ class GateTests(unittest.TestCase):
         ]
         for answer in unresolved:
             with self.subTest(answer=str(answer)[:60]), registry(answer) as read:
-                self.assertIsNone(gate.image_digest(tag))
+                self.assertIsNone(self.returned(gate.image_digest, tag))
                 self.assertEqual(read.call_count, 1)
+
+    def test_a_note_is_appended_by_one_write_or_not_at_all(self):
+        line = "a note of one line\n"
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # A file that is missing is made, for its owner alone.
+        path = directory / "note"
+        gate.append_note(str(path), line)
+        self.assertEqual(path.read_text(), line)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        # A file that holds something keeps it: the line is appended.
+        gate.append_note(str(path), line)
+        self.assertEqual(path.read_text(), line * 2)
+        # One open, of these flags, one write of the whole line, one close.
+        calls = []
+        real_open, real_write, real_close = os.open, os.write, os.close
+        with patch.object(gate.os, "open", side_effect=lambda *a: calls.append(("open", *a)) or real_open(*a)), \
+                patch.object(gate.os, "write", side_effect=lambda *a: calls.append(("write", a[1])) or real_write(*a)), \
+                patch.object(gate.os, "close", side_effect=lambda *a: calls.append(("close",)) or real_close(*a)):
+            gate.append_note(str(path), line)
+        self.assertEqual(calls, [
+            ("open", str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+             0o600),
+            ("write", line.encode("ascii")),
+            ("close",),
+        ])
+        self.assertEqual(path.read_text(), line * 3)
+        # What cannot be opened, written or closed is passed over in silence:
+        # a directory, a missing parent, a link at the last component (live
+        # or dangling), a line that is not ASCII, and a failing write or close.
+        def silent(where, text=line):
+            try:
+                return gate.append_note(str(where), text)
+            except Exception as raised:
+                self.fail(f"append_note raised {raised!r}")
+
+        target = directory / "target"
+        target.write_text("kept\n")
+        (directory / "link").symlink_to(target)
+        (directory / "dangling").symlink_to(directory / "nowhere")
+        for where in (directory, directory / "missing" / "note", directory / "link", directory / "dangling"):
+            with self.subTest(where=where.name):
+                self.assertIsNone(silent(where))
+        self.assertEqual(target.read_text(), "kept\n")
+        self.assertFalse((directory / "nowhere").exists())
+        self.assertFalse((directory / "missing").exists())
+        self.assertIsNone(silent(path, "é\n"))
+        self.assertEqual(path.read_text(), line * 3)
+        for failing in ("write", "close"):
+            with self.subTest(failing=failing), patch.object(gate.os, failing, side_effect=OSError(failing)):
+                self.assertIsNone(silent(directory / failing))
+        # A pipe that nobody reads is not waited for. Should the open wait,
+        # a reader comes after two seconds and lets it go on, and the time
+        # it took fails the test instead of the test never ending.
+        fifo = directory / "fifo"
+        os.mkfifo(fifo)
+        finished = threading.Event()
+
+        def release():
+            if not finished.wait(2):
+                reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                finished.wait(5)
+                os.close(reader)
+
+        helper = threading.Thread(target=release, daemon=True)
+        helper.start()
+        began = time.monotonic()
+        gate.append_note(str(fifo), line)
+        took = time.monotonic() - began
+        finished.set()
+        helper.join(10)
+        self.assertLess(took, 1)
+
+    def test_the_runbook_lists_the_machines_as_the_reader_does(self):
+        text = (ROOT / "docs" / "runbooks" / "enclave-deploy-debugging.md").read_text(encoding="utf-8")
+        # The fenced blocks, by their fence lines.
+        blocks, block = [], None
+        for line in text.splitlines():
+            if not line.startswith("```"):
+                if block is not None:
+                    block.append(line)
+            elif block is None:
+                block = []
+            else:
+                blocks.append("\n".join(block))
+                block = None
+        self.assertIsNone(block)
+        blocks = [block for block in blocks if "gcloud compute instances list" in block and gate.IMAGE_KEY in block]
+        self.assertEqual(len(blocks), 1)
+        words = shlex.split(blocks[0].replace("\\\n", " "))
+        settings = {}
+        while "=" in words[0] and not words[0].startswith("-"):
+            name, value = words.pop(0).split("=", 1)
+            settings[name] = value
+        # Both of the reader's settings, for that one command, and nothing else.
+        self.assertEqual(settings, gate.OBSERVER_SETTINGS)
+        self.assertEqual(words[:4], ["gcloud", "compute", "instances", "list"])
+        with patch.object(gate, "_observe", return_value=b"[]") as read:
+            gate.workload_machines()
+        reader = read.call_args.args[0]
+        flags = {word.split("=", 1)[0]: word for word in reader if word.startswith("--")}
+        # The project, the reader's own flattening and filter, and a format
+        # that prints only the zone, the number and the reference.
+        self.assertEqual(sorted(words[4:]), sorted([
+            f"--project={release.PROJECT}", "--quiet", flags["--flatten"], flags["--filter"],
+            "--format=table(zone.basename(),id,metadata.items.value)",
+        ]))
 
     def test_inventory_refuses_duplicate_vm_rows_before_joining(self):
         row = dict(name=self.a.vm.name, id=self.a.vm.instance_id, zone="zones/us-central1-a")
