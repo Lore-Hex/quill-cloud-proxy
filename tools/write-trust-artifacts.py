@@ -184,7 +184,7 @@ def trust_html(release: dict[str, Any]) -> str:
   <link rel="canonical" href="{CANONICAL_TRUST_URL}">
   <style>
     /* NY Token Exchange palette and the TrustedRouter lockup, matching
-       trustedrouter.com/trust. Inline and font-free on purpose: this page
+       trustedrouter.com/trust. Inline and web-font-free on purpose: this page
        loads nothing from another host. */
     :root {{
       color-scheme: dark;
@@ -196,8 +196,8 @@ def trust_html(release: dict[str, Any]) -> str:
     body {{ margin:0; font-family:"ABC Pelikan", "Helvetica Neue", Arial, sans-serif; color:var(--ink); background:var(--bg); }}
     header {{ border-bottom:1px solid var(--line); background:var(--bg); position:sticky; top:0; z-index:3; }}
     nav {{ max-width:1120px; margin:0 auto; padding:18px 22px; display:flex; align-items:center; justify-content:space-between; gap:16px; }}
-    a {{ color:var(--lime); text-decoration:underline; text-decoration-color:var(--line); text-underline-offset:3px; }}
-    a:hover {{ text-decoration-color:var(--lime); }}
+    a {{ color:var(--lime); text-decoration:underline; text-decoration-color:currentColor; text-decoration-thickness:1px; text-underline-offset:3px; }}
+    a:hover {{ text-decoration-thickness:2px; }}
     a:focus-visible {{ outline:2px solid var(--lime); outline-offset:2px; }}
     .lockup {{ display:flex; align-items:center; gap:14px; flex-wrap:wrap; }}
     .brand {{ font-size:20px; font-weight:600; letter-spacing:-0.04em; color:var(--ink); display:inline-flex; align-items:center; gap:12px; white-space:nowrap; text-decoration:none; }}
@@ -212,6 +212,8 @@ def trust_html(release: dict[str, Any]) -> str:
     .wrap {{ max-width:1120px; margin:0 auto; padding:34px 22px 56px; display:grid; gap:18px; }}
     .agent-verify {{ padding:22px 24px; background:var(--lime); color:var(--bg); min-width:0; }}
     .agent-verify h2 {{ font-size:22px; line-height:1.3; margin:0 0 12px; text-wrap:balance; }}
+    .agent-verify a, .agent-verify strong {{ color:var(--bg); }}
+    .agent-verify a:focus-visible {{ outline-color:var(--bg); }}
     .agent-prompt {{ margin:0; border-left:3px solid var(--bg); padding:4px 0 4px 18px; }}
     .agent-prompt p {{ color:var(--bg); margin:0; font-size:17px; line-height:1.65; overflow-wrap:anywhere; }}
     .hero {{ display:grid; grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr); gap:20px; align-items:start; }}
@@ -243,8 +245,12 @@ def trust_html(release: dict[str, Any]) -> str:
     .foot p {{ margin:0; font-size:14px; }}
     @media (max-width:850px) {{
       .hero, .grid {{ grid-template-columns:1fr; }}
+      header {{ position:static; }}
       nav {{ align-items:flex-start; flex-direction:column; }}
       h1 {{ font-size:32px; }}
+    }}
+    @media (max-width:420px) {{
+      .parent {{ flex-basis:100%; padding-left:0; border-left:0; }}
     }}
   </style>
 </head>

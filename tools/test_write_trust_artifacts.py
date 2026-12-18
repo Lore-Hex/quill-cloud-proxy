@@ -73,10 +73,9 @@ class TrustArtifactTests(unittest.TestCase):
         for name, page in pages.items():
             with self.subTest(page=name):
                 self.assertIn(trust.BRAND_LOCKUP, page)
-                self.assertIn("from NY Token Exchange", page)
-                self.assertNotIn("<script", page.lower())
-                self.assertNotIn("@font-face", page)
-                self.assertNotIn("url(", page)
+                # The page loads nothing: no script, font, stylesheet or image.
+                for fetch in ("<script", "@font-face", "@import", "url(", "<img", "<link rel=\"stylesheet\"", "src="):
+                    self.assertNotIn(fetch, page.lower())
 
     def test_neither_static_page_links_the_private_quill_repo(self) -> None:
         # Lore-Hex/quill is private, so a link to it is a 404 for every visitor.

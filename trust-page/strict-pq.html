@@ -12,13 +12,14 @@
     header { border-bottom: 1px solid #3A3631 }
     .lockup, nav, main { max-width: 46rem; margin: 0 auto; padding: 0 1rem }
     .lockup { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding-top: 18px; padding-bottom: 18px }
-    .brand { display: inline-flex; align-items: center; gap: 12px; color: #FAF8F4; font-size: 20px; font-weight: 600; letter-spacing: -0.04em; line-height: 1; text-decoration: none }
+    .brand { display: inline-flex; align-items: center; gap: 12px; color: #FAF8F4; font-size: 20px; font-weight: 600; letter-spacing: -0.04em; line-height: 1; white-space: nowrap; text-decoration: none }
     .mark { display: block; width: 27px; height: 27px }
     .mark-route { stroke: #FAF8F4; stroke-width: 2 } .mark-node { fill: #C9E265 } .mark-exit { stroke: #C9E265; stroke-width: 2 }
-    .parent { padding-left: 14px; border-left: 1px solid #B9B2A8; color: #B9B2A8; font-size: 14px; line-height: 24px }
+    .parent { padding-left: 14px; border-left: 1px solid #B9B2A8; color: #B9B2A8; font-size: 14px; line-height: 24px; white-space: nowrap }
     nav { margin-top: 1.5rem; color: #B9B2A8 } main { margin-bottom: 3rem }
     h1 { font-weight: 300; letter-spacing: -0.02em } h1, h2 { line-height: 1.2 } h2 { margin-top: 2rem; font-weight: 600 }
-    a { color: #C9E265; text-underline-offset: 3px }
+    a { color: #C9E265; text-underline-offset: 3px } a:focus-visible { outline: 2px solid #C9E265; outline-offset: 2px }
+    @media (max-width: 420px) { .parent { flex-basis: 100%; padding-left: 0; border-left: 0 } }
     pre { padding: 1rem; overflow: auto; background: #221F1C; border: 1px solid #3A3631 } code { overflow-wrap: anywhere }
   </style>
 </head>
