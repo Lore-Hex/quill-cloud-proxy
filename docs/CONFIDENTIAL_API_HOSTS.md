@@ -1,9 +1,13 @@
 # Confidential-only API origins
 
 Public origins: `api.confidential.{trustedrouter,quillrouter,allyrouter,uptimerouter}.com`.
-Every inference request must explicitly contain `provider.min_privacy="confidential"`.
-The hostname does not repair or silently supply a missing setting. Neither ZDR
-alone nor the `e2e` model alias substitutes for that request field.
+Every inference request runs at `provider.min_privacy="confidential"` (or
+`"trusted"` on `api.trusted.*`). When a JSON request leaves `provider.min_privacy`
+out, or sends `"provider": null`, the hostname supplies its own level, so a
+standard OpenAI-style request works unchanged. Only the `provider` value is
+rewritten; the receipt's request hash still covers the body as sent. An explicit
+lower or empty value, or a case variant of the `provider` key, is still refused
+with `400`. Neither ZDR alone nor the `e2e` model alias substitutes for the level.
 
 ## Enforcement
 
