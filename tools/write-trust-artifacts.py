@@ -183,50 +183,53 @@ def trust_html(release: dict[str, Any]) -> str:
   <meta name="description" content="Check the running TrustedRouter gateway against its published source and measured launch policy.">
   <link rel="canonical" href="{CANONICAL_TRUST_URL}">
   <style>
-    /* NY Token Exchange palette and the TrustedRouter lockup, matching
-       trustedrouter.com/trust. Inline and web-font-free on purpose: this page
+    /* NY Token Exchange light theme and the TrustedRouter lockup, as on
+       trustedrouter.com: cream ground, ink text, an ink header bar and
+       footer, lime as a fill only. Inline and web-font-free on purpose: this page
        loads nothing from another host. */
     :root {{
-      color-scheme: dark;
-      --bg:#151311; --ink:#FAF8F4; --muted:#B9B2A8; --line:#3A3631;
-      --panel:#1E1B18; --sunken:#221F1C; --raised:#2A2825;
-      --lime:#C9E265; --yellow:#FFC800;
+      color-scheme: light;
+      --bg:#FAF8F4; --ink:#151311; --muted:#57514A; --line:#DEDAD0;
+      --panel:#FFFFFF; --sunken:#F1EEE7;
+      --lime:#C9E265; --green:#2E3313; --link:#4B3FA8;
+      --yellow:#FFC800; --yellow-tint:#FCE79F;
+      --bar:#151311; --bar-ink:#FAF8F4; --bar-muted:#B9B2A8; --bar-line:#3A3631;
     }}
     * {{ box-sizing:border-box; }}
     body {{ margin:0; font-family:"ABC Pelikan", "Helvetica Neue", Arial, sans-serif; color:var(--ink); background:var(--bg); }}
-    header {{ border-bottom:1px solid var(--line); background:var(--bg); position:sticky; top:0; z-index:3; }}
+    header {{ background:var(--bar); position:sticky; top:0; z-index:3; }}
     nav {{ max-width:1120px; margin:0 auto; padding:18px 22px; display:flex; align-items:center; justify-content:space-between; gap:16px; }}
-    a {{ color:var(--lime); text-decoration:underline; text-decoration-color:currentColor; text-decoration-thickness:1px; text-underline-offset:3px; }}
+    a {{ color:var(--link); text-decoration:underline; text-decoration-color:currentColor; text-decoration-thickness:1px; text-underline-offset:3px; }}
     a:hover {{ text-decoration-thickness:2px; }}
-    a:focus-visible {{ outline:2px solid var(--lime); outline-offset:2px; }}
+    a:focus-visible {{ outline:2px solid var(--ink); outline-offset:2px; }}
     .lockup {{ display:flex; align-items:center; gap:14px; flex-wrap:wrap; }}
-    .brand {{ font-size:20px; font-weight:600; letter-spacing:-0.04em; color:var(--ink); display:inline-flex; align-items:center; gap:12px; white-space:nowrap; text-decoration:none; }}
+    .brand {{ font-size:20px; font-weight:600; letter-spacing:-0.04em; color:var(--bar-ink); display:inline-flex; align-items:center; gap:12px; white-space:nowrap; text-decoration:none; }}
     .mark {{ display:block; width:27px; height:27px; }}
-    .mark-route {{ stroke:var(--ink); stroke-width:2; }}
+    .mark-route {{ stroke:var(--bar-ink); stroke-width:2; }}
     .mark-node {{ fill:var(--lime); }}
     .mark-exit {{ stroke:var(--lime); stroke-width:2; }}
-    .parent {{ padding-left:14px; border-left:1px solid var(--muted); color:var(--muted); font-size:14px; line-height:24px; white-space:nowrap; }}
+    .parent {{ padding-left:14px; border-left:1px solid var(--bar-muted); color:var(--bar-muted); font-size:14px; line-height:24px; white-space:nowrap; }}
     .links {{ display:flex; gap:16px; flex-wrap:wrap; font-size:14px; }}
-    .links a {{ color:var(--ink); text-decoration:none; }}
+    .links a {{ color:var(--bar-ink); text-decoration:none; }}
     .links a:hover {{ color:var(--lime); }}
+    header a:focus-visible, footer a:focus-visible {{ outline-color:var(--lime); }}
     .wrap {{ max-width:1120px; margin:0 auto; padding:34px 22px 56px; display:grid; gap:18px; }}
-    .agent-verify {{ padding:22px 24px; background:var(--lime); color:var(--bg); min-width:0; }}
+    .agent-verify {{ padding:22px 24px; background:var(--lime); color:var(--ink); min-width:0; }}
     .agent-verify h2 {{ font-size:22px; line-height:1.3; margin:0 0 12px; text-wrap:balance; }}
-    .agent-verify a, .agent-verify strong {{ color:var(--bg); }}
-    .agent-verify a:focus-visible {{ outline-color:var(--bg); }}
-    .agent-prompt {{ margin:0; border-left:3px solid var(--bg); padding:4px 0 4px 18px; }}
-    .agent-prompt p {{ color:var(--bg); margin:0; font-size:17px; line-height:1.65; overflow-wrap:anywhere; }}
+    .agent-verify a {{ color:var(--ink); }}
+    .agent-prompt {{ margin:0; border-left:3px solid var(--ink); padding:4px 0 4px 18px; }}
+    .agent-prompt p {{ color:var(--ink); margin:0; font-size:17px; line-height:1.65; overflow-wrap:anywhere; }}
     .hero {{ display:grid; grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr); gap:20px; align-items:start; }}
     h1 {{ font-size:44px; line-height:1.08; margin:0 0 14px; font-weight:300; letter-spacing:-0.02em; }}
     h2 {{ font-size:17px; margin:0 0 12px; font-weight:600; letter-spacing:0; }}
     h3 {{ font-size:16px; margin:22px 0 10px; font-weight:600; }}
     p {{ color:var(--muted); line-height:1.55; margin:0 0 14px; }}
     strong {{ color:var(--ink); }}
-    code {{ font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--raised); border:1px solid var(--line); border-radius:2px; padding:2px 6px; font-size:.92em; overflow-wrap:anywhere; color:var(--ink); }}
+    code {{ font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--sunken); border:1px solid var(--line); border-radius:2px; padding:2px 6px; font-size:.92em; overflow-wrap:anywhere; color:var(--ink); }}
     .panel {{ background:var(--panel); border:1px solid var(--line); border-radius:2px; padding:18px; min-width:0; }}
     .grid {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }}
-    .status {{ display:inline-flex; align-items:center; gap:8px; font-weight:600; color:var(--lime); }}
-    .dot {{ width:9px; height:9px; border-radius:50%; background:var(--lime); }}
+    .status {{ display:inline-flex; align-items:center; gap:8px; font-weight:600; color:var(--green); }}
+    .dot {{ width:9px; height:9px; border-radius:50%; background:var(--lime); border:1px solid var(--green); }}
     .kv {{ display:grid; gap:12px; margin-top:8px; }}
     .label {{ color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:0; margin-bottom:3px; }}
     .value {{ font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:13px; overflow-wrap:anywhere; }}
@@ -234,13 +237,15 @@ def trust_html(release: dict[str, Any]) -> str:
     .repo-list p {{ margin:3px 0 0; }}
     .checks {{ list-style:none; padding:0; margin:0; display:grid; gap:10px; }}
     .checks li {{ display:flex; gap:10px; color:var(--ink); line-height:1.4; }}
-    .check {{ color:var(--lime); font-weight:700; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    .check {{ color:var(--green); font-weight:700; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     pre {{ white-space:pre-wrap; overflow-wrap:anywhere; background:var(--sunken); color:var(--ink); border:1px solid var(--line); border-radius:2px; padding:16px; margin:0 0 14px; font-size:13px; line-height:1.45; }}
     .panel > pre:last-child {{ margin-bottom:0; }}
-    .warn {{ border-color:var(--yellow); }}
-    .warn h2 {{ color:var(--yellow); }}
+    .warn {{ border-color:var(--yellow); background:var(--yellow-tint); }}
     .warn p {{ color:var(--ink); }}
-    footer {{ border-top:1px solid var(--line); }}
+    .warn code {{ background:var(--panel); border-color:var(--yellow); }}
+    footer {{ background:var(--bar); }}
+    .foot p {{ color:var(--bar-muted); }}
+    .foot a {{ color:var(--lime); }}
     .foot {{ max-width:1120px; margin:0 auto; padding:24px 22px 40px; display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }}
     .foot p {{ margin:0; font-size:14px; }}
     @media (max-width:850px) {{
