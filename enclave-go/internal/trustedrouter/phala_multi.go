@@ -3,5 +3,5 @@
 package trustedrouter
 
 func init() {
-	confidentialEmbeddingRoutes[[3]string{"phala", "qwen/qwen3-embedding-8b-phala", "qwen/qwen3-embedding-8b"}] = false
+	confidentialNonAuctionRoutes[[3]string{"phala", "qwen/qwen3-embedding-8b-phala", "qwen/qwen3-embedding-8b"}] = false
 }

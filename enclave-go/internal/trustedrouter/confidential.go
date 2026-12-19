@@ -135,8 +135,9 @@ func validateConfidentialAuthorization(ctx context.Context, authorization *Autho
 	return nil
 }
 
-// Embedding-only registrations must not enter the chat auction table.
-var confidentialEmbeddingRoutes = map[[3]string]bool{}
+// Embeddings and separate-process verifiers are not eligible for Pool grants.
+// As in confidentialRoutes, the value controls BYOK, not membership.
+var confidentialNonAuctionRoutes = map[[3]string]bool{}
 
 func privateRouteAllowed(ctx context.Context, routeType, provider, model, upstream, usage, keyProvider string, hasSecret bool) bool {
 	// RouteType is set locally, not decoded from the control-plane response.
@@ -149,7 +150,7 @@ func privateRouteAllowed(ctx context.Context, routeType, provider, model, upstre
 	}
 	byok, ok := confidentialRoutes[[3]string{provider, model, upstream}]
 	if !ok {
-		byok, ok = confidentialEmbeddingRoutes[[3]string{provider, model, upstream}]
+		byok, ok = confidentialNonAuctionRoutes[[3]string{provider, model, upstream}]
 	}
 	if !ok {
 		return false
