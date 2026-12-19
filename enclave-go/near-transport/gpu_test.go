@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -52,6 +53,11 @@ func TestNVIDIAVerdict(t *testing.T) {
 		t.Fatal(err)
 	}
 	jwk := map[string]string{"kty": "EC", "crv": "P-384", "kid": "k1", "alg": "ES384", "use": "sig", "x": b64(key.X), "y": b64(key.Y)}
+	with := func(name, value string) map[string]string {
+		changed := maps.Clone(jwk)
+		changed[name] = value
+		return changed
+	}
 	signed := time.Unix(1_800_000_000, 0)
 
 	for _, tc := range []struct {
@@ -90,6 +96,9 @@ func TestNVIDIAVerdict(t *testing.T) {
 		{name: "other signer", signer: other, code: "gpu.jwt_verification_failed"},
 		{name: "unsigned", method: jwt.SigningMethodNone, code: "gpu.jwt_verification_failed"},
 		{name: "unknown key", keys: []map[string]string{}, code: "gpu.jwt_verification_failed"},
+		{name: "right key under another ID", keys: []map[string]string{with("kid", "k2")}, code: "gpu.jwt_verification_failed"},
+		{name: "right key for encryption", keys: []map[string]string{with("use", "enc")}, code: "gpu.jwt_verification_failed"},
+		{name: "right key for another algorithm", keys: []map[string]string{with("alg", "ES256")}, code: "gpu.jwt_verification_failed"},
 		{name: "ambiguous key", keys: []map[string]string{jwk, jwk}, code: "gpu.jwt_verification_failed"},
 		{name: "key off the curve", keys: []map[string]string{{"kty": "EC", "crv": "P-384", "kid": "k1", "x": b64(key.X), "y": b64(key.X)}}, code: "gpu.jwt_verification_failed"},
 		{name: "not a verdict", raw: `[["JWT"]]`, code: "gpu.nras_response_invalid"},
@@ -144,9 +153,16 @@ func TestNVIDIAVerdict(t *testing.T) {
 	}
 }
 
+type noRequests struct{ t *testing.T }
+
+func (n noRequests) RoundTrip(r *http.Request) (*http.Response, error) {
+	n.t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+	return nil, errors.New("unexpected request")
+}
+
 func TestNVIDIAEvidenceNeedsANonce(t *testing.T) {
 	for _, payload := range []string{"", "{}", `{"nonce":"ab"}`, `{"nonce":"` + strings.Repeat("x", 64) + `"}`} {
-		if nvidiaVerifier(nvidiaStub{t: t}, time.Now)(t.Context(), payload) == nil {
+		if nvidiaVerifier(noRequests{t}, time.Now)(t.Context(), payload) == nil {
 			t.Fatalf("accepted %q", payload)
 		}
 	}
