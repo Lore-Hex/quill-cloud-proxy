@@ -123,6 +123,7 @@ var awsProviderTunnels = []vsockhttp.Tunnel{
 	{Host: "ctf.armet.ai", CID: 3, Port: 8113},
 	{Host: "api.elevenlabs.io", CID: 3, Port: 8109},
 	{Host: "api.fish.audio", CID: 3, Port: 8145},
+	{Host: "models.relace.ai", CID: 3, Port: 8147},
 	{Host: "eastus2.tts.speech.microsoft.com", CID: 3, Port: 8110},
 	{Host: "api.inference.boundless.network", CID: 3, Port: 8111},
 	{Host: "zro.moonmath.ai", CID: 3, Port: 8112},
