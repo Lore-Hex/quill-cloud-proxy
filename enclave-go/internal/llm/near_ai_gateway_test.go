@@ -44,7 +44,8 @@ func TestNearGatewayWorkspaceIsolation(t *testing.T) {
 		return wire.CacheSalt
 	}
 	first := prepare("workspace-one")
-	if first != prepare("workspace-one") || first == prepare("workspace-two") || prepare("") == prepare("") {
+	unscoped := prepare("")
+	if first != prepare("workspace-one") || first == prepare("workspace-two") || unscoped == prepare("") {
 		t.Fatal("wrong cache scope")
 	}
 	if requiresCacheSalt("near-ai", "z-ai/glm-5.2") || requiresCacheSalt("other", nearGLM) {
