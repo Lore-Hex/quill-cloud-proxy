@@ -1,9 +1,9 @@
 package llm
 
 import (
-	"slices"
 	"strings"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -24,10 +24,9 @@ const mistral5Prefix = "mistral-5"
 // isMistral5 matches the whole family on Mistral's own API, so a later size or
 // a dated release is covered before anyone adds it here.
 func isMistral5(provider, modelID string) bool {
-	return normalizeDirectProvider(provider) == "mistral" && isMistral5Model(modelID)
-}
-
-func isMistral5Model(modelID string) bool {
+	if normalizeDirectProvider(provider) != "mistral" {
+		return false
+	}
 	model := strings.ToLower(strings.TrimSpace(modelID))
 	model = strings.TrimPrefix(model, "mistralai/")
 	return model == mistral5Prefix || strings.HasPrefix(model, mistral5Prefix+"-")
@@ -55,7 +54,9 @@ func applyMistral5ParameterContract(provider, modelID string, req *qtypes.OpenAI
 //
 // Off is sent as "none", which the API refuses. The model cannot stop
 // reasoning, so dropping the Off would reason, and bill for it, after being
-// told not to. An unknown word is sent as written, for the same plain refusal.
+// told not to. An effort word the API does not know is sent for the same plain
+// refusal. With two efforts in a request the top-level one governs, as for
+// every other model (claudeReasoningAskOf).
 func mistral5Effort(req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) string {
 	effort := ""
 	if req != nil {
@@ -77,22 +78,13 @@ func mistral5Effort(req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessage
 			effort = strings.ToLower(strings.TrimSpace(word))
 		}
 	}
-	switch effort {
-	case "minimal", "medium":
+	switch {
+	case adapter.ReasoningEffortOff(effort):
+		return "none"
+	case effort == "minimal", effort == "medium":
 		return "low"
-	case "xhigh":
+	case effort == "xhigh":
 		return "high"
 	}
 	return effort
-}
-
-// KeepsReasoningOff reports a request that asks Mistral 5 for no reasoning. A
-// stage that clears the caller's reasoning settings must leave this one in
-// place: without it the model reasons, where the same request sent directly is
-// refused. A fallback model counts, because the stage may be served by it.
-func KeepsReasoningOff(req *qtypes.OpenAIChatRequest) bool {
-	if req == nil || !claudeReasoningAskOf(req).off {
-		return false
-	}
-	return isMistral5Model(req.Model) || slices.ContainsFunc(req.Models, isMistral5Model)
 }

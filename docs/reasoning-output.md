@@ -358,10 +358,8 @@ controls, so the gateway does not send them:
 Off, in any form the gateway reads (`reasoning_effort: "none"`,
 `reasoning: false`, `reasoning: {"enabled": false}`,
 `thinking: {"type": "disabled"}`), is sent as `reasoning_effort: "none"`, and
-the API answers 400. It governs an effort beside it. The model cannot stop
+the API answers 400. A switch governs an effort beside it. The model cannot stop
 reasoning, so dropping the Off would bill for reasoning the request refused.
-The web search planner, which clears the other reasoning settings, keeps an Off
-for this family for the same reason.
 
 The rule covers every model ID that starts with `mistral-5-` on Mistral's own
 API. Mistral's other models take a temperature and a `medium` effort, and

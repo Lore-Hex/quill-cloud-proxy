@@ -146,6 +146,7 @@ func TestMistral5OffIsAlwaysSentAsOff(t *testing.T) {
 		{"type disabled", &qtypes.OpenAIChatRequest{Reasoning: disabled}, nil},
 		{"effort off", &qtypes.OpenAIChatRequest{ReasoningEffort: "off"}, nil},
 		{"native disabled", nil, &qtypes.AnthropicMessagesRequest{NativeContent: true, Thinking: disabled}},
+		{"native effort off", nil, &qtypes.AnthropicMessagesRequest{NativeContent: true, OutputConfig: map[string]any{"effort": "off"}}},
 		{"native disabled beside an effort", nil, &qtypes.AnthropicMessagesRequest{NativeContent: true, Thinking: disabled, OutputConfig: map[string]any{"effort": "high"}}},
 	} {
 		body := tc.body
@@ -179,26 +180,5 @@ func TestMistral5LeavesTheSharedRequestAlone(t *testing.T) {
 	after := mistralWire(t, "together", "mistralai/mistral-5-flash", req, body)
 	if !reflect.DeepEqual(before, after) {
 		t.Errorf("the fallback attempt changed:\nbefore %v\nafter  %v", before, after)
-	}
-}
-
-func TestKeepsReasoningOffOnlyForMistral5(t *testing.T) {
-	off := map[string]any{"enabled": false}
-	for _, tc := range []struct {
-		name string
-		req  *qtypes.OpenAIChatRequest
-		want bool
-	}{
-		{"nil", nil, false},
-		{"off", &qtypes.OpenAIChatRequest{Model: "mistralai/mistral-5-flash", Reasoning: off}, true},
-		{"effort none", &qtypes.OpenAIChatRequest{Model: "mistralai/mistral-5-nano", ReasoningEffort: "none"}, true},
-		{"off with the family as a fallback", &qtypes.OpenAIChatRequest{Model: "other/model", Models: []string{"mistralai/mistral-5-flash"}, Reasoning: off}, true},
-		{"an effort", &qtypes.OpenAIChatRequest{Model: "mistralai/mistral-5-flash", ReasoningEffort: "high"}, false},
-		{"no setting", &qtypes.OpenAIChatRequest{Model: "mistralai/mistral-5-flash"}, false},
-		{"off on another model", &qtypes.OpenAIChatRequest{Model: "mistralai/mistral-large-4", Reasoning: off}, false},
-	} {
-		if got := KeepsReasoningOff(tc.req); got != tc.want {
-			t.Errorf("%s: KeepsReasoningOff = %v, want %v", tc.name, got, tc.want)
-		}
 	}
 }
