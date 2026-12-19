@@ -11,7 +11,8 @@ import (
 
 const chunk = `data: {"model":"z-ai/glm-5.3-flash","id":"test","choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}` + "\n\n"
 const done = "data: [DONE]\n\n"
-const request = `{"model":"z-ai/glm-5.3-flash","stream":true}`
+const salt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const request = `{"model":"z-ai/glm-5.3-flash","stream":true,"cache_salt":"` + salt + `"}`
 
 type fakeSession struct {
 	calls    int
@@ -39,6 +40,9 @@ func TestSignedStream(t *testing.T) {
 		pass                                bool
 	}{
 		{"good", request, chunk + done, "provider_tee", worker, 1, true},
+		{"missing namespace", strings.Replace(request, "cache_salt", "other", 1), chunk + done, "provider_tee", worker, 0, false},
+		{"short namespace", strings.Replace(request, salt, "ab", 1), chunk + done, "provider_tee", worker, 0, false},
+		{"invalid namespace", strings.Replace(request, salt, strings.Repeat("x", 64), 1), chunk + done, "provider_tee", worker, 0, false},
 		{"gateway-only", request, chunk + done, "gateway", worker, 1, false},
 		{"wrong signer", request, chunk + done, "provider_tee", gateway, 1, false},
 		{"wrong model", strings.Replace(request, model, "other", 1), chunk + done, "provider_tee", worker, 0, false},

@@ -32,6 +32,22 @@ The API key, model name and routing metadata are not hidden from NEAR's gateway.
   Refuse it even if a future snapshot adds it. Never derive new pins from a
   responding host alone.
 
+## Cache isolation
+
+NEAR's [verification guide](https://near.ai/blog/assume-were-lying-how-to-verify-private-ai)
+describes shared prefixes. Do not rely on the upstream Cloud account to
+partition TrustedRouter customers. The measured gateway derives the inner
+cache salt from the authorized workspace, with a fresh random value when
+there is no scope. The helper requires it before sending the encrypted v4 body.
+The signed proxy image `976f147a...` maps to
+[the v4 partitioning logic](https://github.com/nearai/inference-proxy/blob/0143b9ed93f6848b21b897d14bd94d8505758e15/src/cache_salt.rs)
+applied after decryption. Recheck that path when changing releases.
+
+Three synthetic helper requests with the same 1,176-token input in scopes
+A, A, B returned verified worker receipts and 0, 1,088, 0 cached tokens.
+This tests separation for these requests, not the lifetime of cached data,
+the entire logging path or deployment of this change on TrustedRouter.
+
 ## Limitations and checks
 
 No retries, redirects, ordinary HTTP or Direct fallback. Checked operations

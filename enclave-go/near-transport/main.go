@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -81,10 +82,16 @@ func streamID(data []byte) (string, error) {
 
 func invoke(ctx context.Context, c session, body []byte) ([]byte, error) {
 	var req struct {
-		Model  string
-		Stream bool
+		Model     string
+		Stream    bool
+		CacheSalt string `json:"cache_salt"`
 	}
-	if len(body) > maxRequest || json.Unmarshal(body, &req) != nil || req.Model != model || !req.Stream {
+	// The v4 proxy combines this encrypted inner salt with NEAR's namespace.
+	// Our Cloud account alone cannot separate TrustedRouter workspaces.
+	if len(body) > maxRequest || json.Unmarshal(body, &req) != nil || req.Model != model || !req.Stream || len(req.CacheSalt) != 64 {
+		return nil, refused
+	}
+	if _, err := hex.DecodeString(req.CacheSalt); err != nil {
 		return nil, refused
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))

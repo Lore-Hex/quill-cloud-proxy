@@ -2,14 +2,55 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
-	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
+
+func TestNearGatewayWorkspaceIsolation(t *testing.T) {
+	req := &qtypes.OpenAIChatRequest{Model: nearGLM, Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: "test"}}}
+	body, err := adapter.ToAnthropic(req, nearGLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareChatRequest("near-ai", nearGLM, req, body, msgs, ChatPreparationOptions{}); err == nil {
+		t.Fatal("unpartitioned cache allowed")
+	}
+	prepare := func(scope string) string {
+		t.Helper()
+		resolved := &openAICompatibleRequest{}
+		if err := isolateProviderCache(resolved, "near-ai", scope); err != nil {
+			t.Fatal(err)
+		}
+		p, err := PrepareChatRequest("near-ai", nearGLM, req, body, msgs, ChatPreparationOptions{privateWire: resolved})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire openAICompatibleRequest
+		if err := json.Unmarshal(p.Bytes, &wire); err != nil || len(wire.CacheSalt) != 64 || wire.CacheSalt != resolved.CacheSalt || strings.Contains(string(p.Bytes), "workspace-") {
+			t.Fatal("missing or exposed cache namespace")
+		}
+		return wire.CacheSalt
+	}
+	first := prepare("workspace-one")
+	if first != prepare("workspace-one") || first == prepare("workspace-two") || prepare("") == prepare("") {
+		t.Fatal("wrong cache scope")
+	}
+	if requiresCacheSalt("near-ai", "z-ai/glm-5.2") || requiresCacheSalt("other", nearGLM) {
+		t.Fatal("NEAR cache policy leaked to an unrelated route")
+	}
+}
 
 func TestNearAIManagedRefusesCheckedOperations(t *testing.T) {
 	c := newNearAI("synthetic")

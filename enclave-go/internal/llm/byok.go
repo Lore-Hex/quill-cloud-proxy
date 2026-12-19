@@ -386,9 +386,9 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 			return err
 		}
 	}
-	if hixtubeCacheEnabled(provider, upstreamID) {
+	if requiresCacheSalt(provider, upstreamID) {
 		privateWire = &openAICompatibleRequest{}
-		if err := isolateProviderCache(privateWire, "hixtube", options.providerCacheScope); err != nil {
+		if err := isolateProviderCache(privateWire, normalizeDirectProvider(provider), options.providerCacheScope); err != nil {
 			return err
 		}
 	}
