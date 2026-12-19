@@ -7,55 +7,86 @@
   <meta name="description" content="Check the running TrustedRouter gateway against its published source and measured launch policy.">
   <link rel="canonical" href="https://trustedrouter.com/trust">
   <style>
+    /* NY Token Exchange light theme and the TrustedRouter lockup, as on
+       trustedrouter.com: cream ground, ink text, an ink header bar and
+       footer, lime as a fill only. Inline and web-font-free on purpose: this page
+       loads nothing from another host. */
     :root {
       color-scheme: light;
-      --ink:#172027; --muted:#5c6974; --line:#d8e1e8; --bg:#f6f8fa;
-      --panel:#ffffff; --green:#11724c; --blue:#2355a6; --nav:#101820;
+      --bg:#FAF8F4; --ink:#151311; --muted:#57514A; --line:#DEDAD0;
+      --panel:#FFFFFF; --sunken:#F1EEE7;
+      --lime:#C9E265; --green:#2E3313; --link:#4B3FA8;
+      --yellow:#FFC800; --yellow-tint:#FCE79F;
+      --bar:#151311; --bar-ink:#FAF8F4; --bar-muted:#B9B2A8; --bar-line:#3A3631;
     }
     * { box-sizing:border-box; }
-    body { margin:0; font-family:ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
-    header { border-bottom:1px solid var(--line); background:#fff; position:sticky; top:0; z-index:3; }
-    nav { max-width:1120px; margin:0 auto; padding:14px 22px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
-    a { color:var(--blue); text-decoration:none; }
-    .brand { font-weight:800; color:var(--ink); display:flex; align-items:center; gap:10px; }
-    .mark { width:30px; height:30px; border-radius:7px; background:linear-gradient(135deg,#2c6ecb,#19a06d); display:grid; place-items:center; font-size:13px; color:#fff; }
-    .links { display:flex; gap:14px; flex-wrap:wrap; font-size:14px; }
+    body { margin:0; font-family:"ABC Pelikan", "Helvetica Neue", Arial, sans-serif; color:var(--ink); background:var(--bg); }
+    header { background:var(--bar); position:sticky; top:0; z-index:3; }
+    nav { max-width:1120px; margin:0 auto; padding:18px 22px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+    a { color:var(--link); text-decoration:underline; text-decoration-color:currentColor; text-decoration-thickness:1px; text-underline-offset:3px; }
+    a:hover { text-decoration-thickness:2px; }
+    a:focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+    .lockup { display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+    .brand { font-size:20px; font-weight:600; letter-spacing:-0.04em; color:var(--bar-ink); display:inline-flex; align-items:center; gap:12px; white-space:nowrap; text-decoration:none; }
+    .mark { display:block; width:27px; height:27px; }
+    .mark-route { stroke:var(--bar-ink); stroke-width:2; }
+    .mark-node { fill:var(--lime); }
+    .mark-exit { stroke:var(--lime); stroke-width:2; }
+    .parent { padding-left:14px; border-left:1px solid var(--bar-muted); color:var(--bar-muted); font-size:14px; line-height:24px; white-space:nowrap; }
+    .links { display:flex; gap:16px; flex-wrap:wrap; font-size:14px; }
+    .links a { color:var(--bar-ink); text-decoration:none; }
+    .links a:hover { color:var(--lime); }
+    header a:focus-visible, footer a:focus-visible { outline-color:var(--lime); }
     .wrap { max-width:1120px; margin:0 auto; padding:34px 22px 56px; display:grid; gap:18px; }
-    .agent-verify { padding:0 0 24px; border-bottom:1px solid var(--line); min-width:0; }
-    .agent-verify h2 { font-size:22px; line-height:1.3; margin:0 0 18px; text-wrap:balance; }
-    .agent-prompt { margin:0; border-left:3px solid var(--green); padding:4px 0 4px 18px; }
+    .agent-verify { padding:22px 24px; background:var(--lime); color:var(--ink); min-width:0; }
+    .agent-verify h2 { font-size:22px; line-height:1.3; margin:0 0 12px; text-wrap:balance; }
+    .agent-verify a { color:var(--ink); }
+    .agent-prompt { margin:0; border-left:3px solid var(--ink); padding:4px 0 4px 18px; }
     .agent-prompt p { color:var(--ink); margin:0; font-size:17px; line-height:1.65; overflow-wrap:anywhere; }
     .hero { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr); gap:20px; align-items:start; }
-    h1 { font-size:42px; line-height:1.08; margin:0 0 12px; letter-spacing:0; }
-    h2 { font-size:17px; margin:0 0 12px; letter-spacing:0; }
+    h1 { font-size:44px; line-height:1.08; margin:0 0 14px; font-weight:300; letter-spacing:-0.02em; }
+    h2 { font-size:17px; margin:0 0 12px; font-weight:600; letter-spacing:0; }
+    h3 { font-size:16px; margin:22px 0 10px; font-weight:600; }
     p { color:var(--muted); line-height:1.55; margin:0 0 14px; }
-    code { background:#edf2f6; border:1px solid #d7e0e7; border-radius:6px; padding:2px 6px; font-size:.92em; overflow-wrap:anywhere; }
-    .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:18px; min-width:0; }
+    strong { color:var(--ink); }
+    code { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--sunken); border:1px solid var(--line); border-radius:2px; padding:2px 6px; font-size:.92em; overflow-wrap:anywhere; color:var(--ink); }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:2px; padding:18px; min-width:0; }
     .grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }
-    .status { display:inline-flex; align-items:center; gap:8px; font-weight:700; color:var(--green); }
-    .dot { width:9px; height:9px; border-radius:50%; background:var(--green); }
+    .status { display:inline-flex; align-items:center; gap:8px; font-weight:600; color:var(--green); }
+    .dot { width:9px; height:9px; border-radius:50%; background:var(--lime); border:1px solid var(--green); }
     .kv { display:grid; gap:12px; margin-top:8px; }
     .label { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:0; margin-bottom:3px; }
     .value { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:13px; overflow-wrap:anywhere; }
     .repo-list { display:grid; gap:12px; margin:0; }
     .repo-list p { margin:3px 0 0; }
     .checks { list-style:none; padding:0; margin:0; display:grid; gap:10px; }
-    .checks li { display:flex; gap:10px; color:#2d3742; line-height:1.4; }
-    .check { color:var(--green); font-weight:800; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#101820; color:#eef6ff; border-radius:8px; padding:16px; margin:0; font-size:13px; line-height:1.45; }
-    .warn { border-color:#ead49b; background:#fff8e4; color:#5a3b00; }
-    .warn p { color:#5a3b00; }
+    .checks li { display:flex; gap:10px; color:var(--ink); line-height:1.4; }
+    .check { color:var(--green); font-weight:700; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--sunken); color:var(--ink); border:1px solid var(--line); border-radius:2px; padding:16px; margin:0 0 14px; font-size:13px; line-height:1.45; }
+    .panel > pre:last-child { margin-bottom:0; }
+    .warn { border-color:var(--yellow); background:var(--yellow-tint); }
+    .warn p { color:var(--ink); }
+    .warn code { background:var(--panel); border-color:var(--yellow); }
+    footer { background:var(--bar); }
+    .foot p { color:var(--bar-muted); }
+    .foot a { color:var(--lime); }
+    .foot { max-width:1120px; margin:0 auto; padding:24px 22px 40px; display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+    .foot p { margin:0; font-size:14px; }
     @media (max-width:850px) {
       .hero, .grid { grid-template-columns:1fr; }
+      header { position:static; }
       nav { align-items:flex-start; flex-direction:column; }
-      h1 { font-size:31px; }
+      h1 { font-size:32px; }
+    }
+    @media (max-width:420px) {
+      .parent { flex-basis:100%; padding-left:0; border-left:0; }
     }
   </style>
 </head>
 <body>
   <header>
     <nav>
-      <a class="brand" href="https://trustedrouter.com"><span class="mark">TR</span><span>TrustedRouter</span></a>
+      <div class="lockup"><a class="brand" href="https://trustedrouter.com"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><path class="mark-route" d="M1.4 7.5 H6.5 L11 12 M1.4 16.5 H4 L8.5 12 M1.4 12 H15.5"></path><circle class="mark-node" cx="15.5" cy="12" r="1.9"></circle><path class="mark-exit" d="M17.4 12 H22.6"></path></g></svg><span>TrustedRouter</span></a><span class="parent">from NY Token Exchange</span></div>
       <div class="links"><a href="https://github.com/Lore-Hex/quill-router">Control repo</a><a href="https://github.com/Lore-Hex/quill-cloud-proxy">Gateway repo</a><a href="https://github.com/Lore-Hex/quill-cloud-infra">Infra repo</a><a href="https://trustedrouter.com/legal">Legal</a><a href="/trust/gcp-release.json">gcp-release.json</a><a href="https://trustedrouter.com/api/reference">API docs</a><a href="https://trustedrouter.com">Console</a></div>
     </nav>
   </header>
@@ -74,12 +105,12 @@
       <aside class="panel">
         <h2>GCP workload release</h2>
         <div class="kv">
-          <div><div class="label">Source commit</div><div class="value">ca8306db</div></div>
-          <div><div class="label">Image</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-ca8306db</div></div>
-          <div><div class="label">Accepted image references</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-86839a94, us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-ca8306db</div></div>
-          <div><div class="label">Target digest</div><div class="value">sha256:346de3079ee219778f54ff6c62d0a09647eb3492bf112c40dbfdb52c89eebeee</div></div>
-          <div><div class="label">Release state</div><div class="value">rolling</div></div>
-          <div><div class="label">Accepted measured digests</div><div class="value">sha256:1c2eb661e1e7838ca3091567b0eef16ad2ecbb6e305a45d6d3ac036d7a9683c3, sha256:346de3079ee219778f54ff6c62d0a09647eb3492bf112c40dbfdb52c89eebeee</div></div>
+          <div><div class="label">Source commit</div><div class="value">eaeb93e6</div></div>
+          <div><div class="label">Image</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-eaeb93e6</div></div>
+          <div><div class="label">Accepted image references</div><div class="value">us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-eaeb93e6</div></div>
+          <div><div class="label">Target digest</div><div class="value">sha256:031b6318def0c5f7ce7992d3f5fc307d735e7cf20a24f5c4fbebccf582486778</div></div>
+          <div><div class="label">Release state</div><div class="value">current</div></div>
+          <div><div class="label">Accepted measured digests</div><div class="value">sha256:031b6318def0c5f7ce7992d3f5fc307d735e7cf20a24f5c4fbebccf582486778</div></div>
           <div><div class="label">Attested gateway repo</div><div class="value"><a href="https://github.com/Lore-Hex/quill-cloud-proxy">Lore-Hex/quill-cloud-proxy</a></div></div>
           <div><div class="label">API base</div><div class="value">https://api.trustedrouter.com/v1</div></div>
         </div>
@@ -147,7 +178,7 @@
       <p>A signature proves authorship, not recency. To confirm you have the <em>newest</em> record rather than an older one replayed at you, search the transparency log for that identity; the log is append-only, so a newer entry cannot be hidden from you. The bundle carries a Signed Entry Timestamp but no inclusion proof, so confirming log membership means querying Rekor rather than trusting the bundle alone.</p>
       <h3 id="gcp-launch-policy">What the GCP launch policy fixes</h3>
       <p>The production gateway image fixes the control-plane URL and TLS mode. An operator cannot change either at launch. The image sets <code>tee.launch_policy.log_redirect=never</code>: the Confidential Space launcher cannot forward the workload's stdout or stderr. This does not disable infrastructure audit logs or content-free usage metrics.</p>
-      <p>The image permits four environment overrides: <code>QUILL_GCP_REGION</code>, <code>QUILL_USAGE_HEARTBEAT</code>, <code>QUILL_API_HOST</code> and <code>QUILL_GCP_ACME_TASK</code>. The serving profile uses the region and usage heartbeat. The hostname and certificate-task overrides are for a separate certificate job that does not serve inference. The digest pins the policy, not the values supplied at launch. Inspect the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/ca8306db/enclave-go/Dockerfile.enclave.gcp.multi">image policy for the target release</a>; during a rollout, check the source for the digest your connection actually attests.</p>
+      <p>The image permits four environment overrides: <code>QUILL_GCP_REGION</code>, <code>QUILL_USAGE_HEARTBEAT</code>, <code>QUILL_API_HOST</code> and <code>QUILL_GCP_ACME_TASK</code>. The serving profile uses the region and usage heartbeat. The hostname and certificate-task overrides are for a separate certificate job that does not serve inference. The digest pins the policy, not the values supplied at launch. Inspect the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/eaeb93e6/enclave-go/Dockerfile.enclave.gcp.multi">image policy for the target release</a>; during a rollout, check the source for the digest your connection actually attests.</p>
       <p>And the log cannot tell you whether a measurement is still what is <em>running</em>. A deployment unchanged for months should carry a months-old signature, so age is not drift. Only comparing a published record against a live attestation distinguishes the two &mdash; which is what our own twice-daily check does, and what you can do yourself with the endpoints above.</p>
       <p>The whole verifier runs from a URL, with no clone and no install:</p>
       <pre>uv run https://raw.githubusercontent.com/Lore-Hex/quill-cloud-proxy/main/tools/verify-attestation.py --help</pre>
@@ -162,7 +193,7 @@
         <h2>Source repositories</h2>
         <div class="repo-list">
           <div><a href="https://github.com/Lore-Hex/quill-router">Lore-Hex/quill-router</a><p>Control plane, billing, keys, compatibility routes, dashboard, and trust page.</p></div>
-          <div><a href="https://github.com/Lore-Hex/quill-cloud-proxy">Lore-Hex/quill-cloud-proxy</a><p>The gateway repository uses the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/LICENSE">Apache License 2.0</a>. See the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/ca8306db/LICENSE">license for the attested revision</a>.</p></div>
+          <div><a href="https://github.com/Lore-Hex/quill-cloud-proxy">Lore-Hex/quill-cloud-proxy</a><p>The gateway repository uses the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/LICENSE">Apache License 2.0</a>. See the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/eaeb93e6/LICENSE">license for the attested revision</a>.</p></div>
           <div><a href="https://github.com/Lore-Hex/quill-cloud-infra">Lore-Hex/quill-cloud-infra</a><p>Cloud deployment scripts, measured workload bringup, and trust publication flow.</p></div>
           <div><a href="https://github.com/Lore-Hex/trusted-router-py">Lore-Hex/trusted-router-py</a><p>Python SDK repository for attestation-aware client helpers.</p></div>
           <div><a href="https://github.com/Lore-Hex/trusted-router-js">Lore-Hex/trusted-router-js</a><p>JavaScript SDK repository for browser and Node integrations.</p></div>
@@ -179,17 +210,15 @@
       <h2>Machine-readable release</h2>
       <pre>{
   &quot;accepted_image_digests&quot;: [
-    &quot;sha256:1c2eb661e1e7838ca3091567b0eef16ad2ecbb6e305a45d6d3ac036d7a9683c3&quot;,
-    &quot;sha256:346de3079ee219778f54ff6c62d0a09647eb3492bf112c40dbfdb52c89eebeee&quot;
+    &quot;sha256:031b6318def0c5f7ce7992d3f5fc307d735e7cf20a24f5c4fbebccf582486778&quot;
   ],
   &quot;accepted_image_references&quot;: [
-    &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-86839a94&quot;,
-    &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-ca8306db&quot;
+    &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-eaeb93e6&quot;
   ],
   &quot;api_base_url&quot;: &quot;https://api.trustedrouter.com/v1&quot;,
   &quot;attestation_audience&quot;: &quot;quill-cloud&quot;,
   &quot;attestation_issuer&quot;: &quot;https://confidentialcomputing.googleapis.com&quot;,
-  &quot;commit&quot;: &quot;ca8306db&quot;,
+  &quot;commit&quot;: &quot;eaeb93e6&quot;,
   &quot;compliance&quot;: {
     &quot;hipaa_readiness&quot;: &quot;https://trustedrouter.com/legal/hipaa-readiness&quot;,
     &quot;hipaa_status&quot;: &quot;readiness_documentation_prepared_baa_required_for_phi&quot;,
@@ -205,8 +234,8 @@
     &quot;control_plane_prompt_access&quot;: false,
     &quot;prompt_output_storage&quot;: false
   },
-  &quot;image_digest&quot;: &quot;sha256:346de3079ee219778f54ff6c62d0a09647eb3492bf112c40dbfdb52c89eebeee&quot;,
-  &quot;image_reference&quot;: &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-ca8306db&quot;,
+  &quot;image_digest&quot;: &quot;sha256:031b6318def0c5f7ce7992d3f5fc307d735e7cf20a24f5c4fbebccf582486778&quot;,
+  &quot;image_reference&quot;: &quot;us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-eaeb93e6&quot;,
   &quot;platform&quot;: &quot;gcp-confidential-space&quot;,
   &quot;receipts&quot;: {
     &quot;accepted_specs&quot;: [
@@ -224,9 +253,9 @@
     &quot;key_log&quot;: &quot;https://trustedrouter.com/.well-known/inference-receipt-keys&quot;,
     &quot;spec&quot;: &quot;inference-receipt/1&quot;
   },
-  &quot;release_state&quot;: &quot;rolling&quot;,
+  &quot;release_state&quot;: &quot;current&quot;,
   &quot;released_by&quot;: &quot;github-actions:deploy-enclave-gcp&quot;,
-  &quot;source_commit&quot;: &quot;ca8306db&quot;,
+  &quot;source_commit&quot;: &quot;eaeb93e6&quot;,
   &quot;source_repo&quot;: &quot;https://github.com/Lore-Hex/quill-cloud-proxy&quot;,
   &quot;source_repositories&quot;: {
     &quot;attested_gateway&quot;: &quot;https://github.com/Lore-Hex/quill-cloud-proxy&quot;,
@@ -244,5 +273,11 @@
 </pre>
     </section>
   </main>
+  <footer>
+    <div class="foot">
+      <div class="lockup"><a class="brand" href="https://trustedrouter.com"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><path class="mark-route" d="M1.4 7.5 H6.5 L11 12 M1.4 16.5 H4 L8.5 12 M1.4 12 H15.5"></path><circle class="mark-node" cx="15.5" cy="12" r="1.9"></circle><path class="mark-exit" d="M17.4 12 H22.6"></path></g></svg><span>TrustedRouter</span></a><span class="parent">from NY Token Exchange</span></div>
+      <p>This page is published from the <a href="https://github.com/Lore-Hex/quill-cloud-proxy">gateway repository</a>, separately from <a href="https://trustedrouter.com">trustedrouter.com</a>.</p>
+    </div>
+  </footer>
 </body>
 </html>

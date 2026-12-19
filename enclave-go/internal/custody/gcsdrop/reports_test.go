@@ -5,11 +5,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody"
@@ -146,26 +150,90 @@ func TestReportsNeverRetry(t *testing.T) {
 	}
 }
 
-// An answer that does not come ends the call at the request's limit.
+// An answer that does not come ends the call at the request's limit, 15
+// seconds. The clock is the test bubble's and the connection is in memory, so
+// the limit passes at once and the call must end exactly on it.
 func TestReportsBoundEachWrite(t *testing.T) {
-	release := make(chan struct{})
-	defer close(release)
-	fake := newFakeGCS(t, func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	})
-	reports := newTestReports(t, fake)
-	reports.store.timeout = 100 * time.Millisecond
-	started := time.Now()
-	_, err := reports.Create(context.Background(), "trustedrouter-custody/v1/shadow/1b31e8dcff900f0dcc16c6f63f83fa84/closed.json", []byte("snapshot"))
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 10*time.Second {
-		t.Fatalf("err %v after %s", err, time.Since(started))
-	}
 	if defaultRequestTimeout != 15*time.Second {
 		t.Fatalf("the request limit is %s", defaultRequestTimeout)
 	}
+	synctest.Test(t, func(t *testing.T) {
+		received := make(chan struct{})
+		release := make(chan struct{})
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			close(received)
+			// Wait only for the test to finish, not for r.Context().Done().
+			// Returning when the client closes TLS at the limit lets the
+			// server send a complete empty 200 before the connection closes.
+			<-release
+		}))
+		_ = server.Listener.Close()
+		listener := &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+		server.Listener = listener
+		server.StartTLS()
+		defer server.Close()
+		defer close(release)
+
+		reports, err := NewReports(testBoot, &staticTokenSource{token: testToken})
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport := attachLoopbackServer(t, reports.store, server)
+		transport.DialContext = listener.dial
+		// The transport's own limit on response headers is also 15 seconds.
+		// Without it, only the request's limit can end the call.
+		transport.ResponseHeaderTimeout = 0
+
+		started := time.Now()
+		_, err = reports.Create(context.Background(), "trustedrouter-custody/v1/shadow/1b31e8dcff900f0dcc16c6f63f83fa84/closed.json", []byte("snapshot"))
+		if elapsed := time.Since(started); !errors.Is(err, context.DeadlineExceeded) || elapsed != defaultRequestTimeout {
+			t.Fatalf("err %v after %s", err, elapsed)
+		}
+		select {
+		case <-received:
+		default:
+			t.Fatal("the call ended before the server had the request")
+		}
+	})
+}
+
+// pipeListener is a listener whose connections are in memory: a read that
+// waits on one lets a test bubble's clock advance, as a socket's does not.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
 }
 
 // Only this boot's own snapshot names in Appendix B's form are created; every
