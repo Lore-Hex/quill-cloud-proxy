@@ -699,8 +699,8 @@ jobs:
     needs: [build-and-release, grant-batch-image-access, verify-transition-trust-page, admit-cloud]
     if: ${{ github.repository == 'Lore-Hex/quill-cloud-proxy' && needs.build-and-release.result == 'success' && needs.grant-batch-image-access.result == 'success' && needs.verify-transition-trust-page.result == 'success' && needs.admit-cloud.result == 'success' }}
     runs-on: ubuntu-latest
-    # 9.5 min setup + 4 min runtime + 2x 3 min reservation checks + 26 min check + 2 min report
-    # + 1.5 min margin.
+    # 9.5 min setup + 4 min runtime + 2x 3 min reservation checks + 26 min check
+    # + 3.5 min margin. The inventory reads count against the entry deadline.
     timeout-minutes: 49
     permissions:
       contents: read
@@ -776,22 +776,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "ab") as output:
               output.write(b"baseline=" + raw + b"\n")
           PY
-      # While the rule about a machine outside the inventory does not block,
-      # entry does not judge it, and this step does, once entry has passed. It
-      # has its own time and fails alone, and nothing reads what it prints but
-      # a person: it changes neither entry's result nor entry's time. The
-      # change that makes the rule block judges it in entry instead, and
-      # takes this step away.
-      - name: Report machines outside the inventory
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          INCOMING_DIGEST: ${{ needs.build-and-release.outputs.image_digest }}
-        run: |
-          set -euo pipefail
-          if ! timeout -s 9 110s "${RUNNER_TEMP}/proof-verifier/bin/python" -B -m tools.release_continuity outside --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --incoming "$INCOMING_DIGEST"; then
-            echo '::warning::release continuity: the report of a rule that does not block yet did not complete'
-          fi
       - name: Verify shared cloud reservation after pre-rollout continuity check
         timeout-minutes: 3
         env:
@@ -1381,7 +1365,7 @@ jobs:
           # wave never has it in its environment.
           baseline="${BASELINE}"
           unset BASELINE
-          last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""
+          last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || exit 1
           bash tools/roll-secondary-wave.sh \
             -- \
             europe-west4 \
@@ -1406,10 +1390,8 @@ jobs:
             "${US_EAST4_PREV_DRAIN_STATE}" \
             "${US_EAST4_PREV_DRAIN_ORIGIN}"
           # Every epoch the last region holds is proven by two instances
-          # outside it, before anything there is replaced. In the first
-          # release that carries the check, it reports and does not block.
-          # The change after this one makes a refusal end the step here.
-          BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check || echo "::warning::The check before the last wave did not pass. It does not block yet."
+          # outside it. A refusal stops the rollout before that region.
+          BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check
 
       - name: Refresh AWS credentials for US West backup-domain DNS
         timeout-minutes: 2

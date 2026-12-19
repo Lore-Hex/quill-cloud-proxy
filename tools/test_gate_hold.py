@@ -1190,9 +1190,9 @@ class Wiring(unittest.TestCase):
                  if line.strip() and not line.strip().startswith("#")]
         # The start is noted before the wave, by the script itself, and the
         # check is the step's last command.
-        mark = 'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || last_wave_mark=""'
+        mark = 'last_wave_mark="$(bash tools/last-wave-continuity.sh mark)" || exit 1'
         self.assertLess(lines.index(mark), lines.index("bash tools/roll-secondary-wave.sh \\"))
-        self.assertIn('LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check || ', lines[-1])
+        self.assertEqual(lines[-1], 'BASELINE="${baseline}" LAST_WAVE_MARK="${last_wave_mark}" bash tools/last-wave-continuity.sh check')
         self.assertEqual(sum("last-wave-continuity.sh" in line for line in lines), 2)
 
     def test_a_step_that_reconciles_dns_has_time_for_the_largest_fleet(self) -> None:
