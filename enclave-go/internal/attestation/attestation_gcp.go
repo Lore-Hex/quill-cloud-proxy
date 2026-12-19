@@ -281,6 +281,16 @@ func newPublicTokenQueue(waiters int, waitTimeout, mintTimeout time.Duration) *t
 }
 
 func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
+	return q.mintWith(ctx, body, nil)
+}
+
+// mintWith is mint with the launcher call chosen by the caller (nil: the token
+// endpoint). Raw TDX evidence uses it so that every public launcher call shares
+// the same admission places, single active slot and time limits.
+func (q *tokenQueue) mintWith(ctx context.Context, body []byte, request func(context.Context, []byte) ([]byte, error)) ([]byte, error) {
+	if request == nil {
+		request = requestToken
+	}
 	started := time.Now()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -396,7 +406,7 @@ func (q *tokenQueue) mint(ctx context.Context, body []byte) ([]byte, error) {
 		}
 	}
 	issuerStarted := time.Now()
-	token, err := requestToken(mintCtx, body)
+	token, err := request(mintCtx, body)
 	if err == nil {
 		err = mintCtx.Err()
 	}

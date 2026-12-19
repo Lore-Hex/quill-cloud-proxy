@@ -33,6 +33,9 @@ import (
 
 var getAttestation = attestation.GetContext
 var getRawSNP = attestation.GetRawSNP
+var getRawTDX = attestation.GetRawTDX
+
+const rawEvidenceNotEnabledMessage = "raw hardware evidence is not enabled on this gateway"
 
 const (
 	maxHTTPHeaderLineBytes = 16*1024 - 1
@@ -788,7 +791,14 @@ func serveRequestedAttestation(ctx context.Context, conn io.Writer, target strin
 	if !optIn {
 		return serveAttestationContext(ctx, conn, leaf, devices, nonce, exporter)
 	}
-	if len(formats) != 1 || formats[0] != "amd-snp-v1" || attestation.Kind != "azure-maa-jwt" {
+	// Each raw format exists on one cloud only, and a request for one never
+	// falls back to another format or to the cloud's signed token.
+	getRaw, contentType := getRawSNP, "application/vnd.trustedrouter.amd-snp-report"
+	switch {
+	case len(formats) == 1 && formats[0] == "amd-snp-v1" && attestation.Kind == "azure-maa-jwt":
+	case len(formats) == 1 && formats[0] == "intel-tdx-v1" && attestation.Kind == "gcp-cs-jwt":
+		getRaw, contentType = getRawTDX, "application/vnd.trustedrouter.intel-tdx-evidence+json"
+	default:
 		disableResponseReuse(conn)
 		writePublicError(conn, 406, "requested hardware evidence format unavailable")
 		return false
@@ -805,13 +815,19 @@ func serveRequestedAttestation(ctx context.Context, conn io.Writer, target strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, attestationResponseBudget)
 	defer cancel()
-	report, err := getRawSNP(ctx, leaf, nonce, exporter)
+	report, err := getRaw(ctx, leaf, nonce, exporter)
 	if err != nil {
 		disableResponseReuse(conn)
+		if errors.Is(err, attestation.ErrRawEvidenceUnsupported) {
+			// Not retryable: this instance's platform does not hand out the
+			// evidence (on GCP: launcher too old, experiment off, or not TDX).
+			writePublicError(conn, 406, rawEvidenceNotEnabledMessage)
+			return false
+		}
 		writePublicError(conn, 503, "raw attestation unavailable")
 		return false
 	}
-	fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.trustedrouter.amd-snp-report\r\nContent-Length: %d\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: %s\r\n\r\n", len(report), responseConnection(conn))
+	fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: %s\r\n\r\n", contentType, len(report), responseConnection(conn))
 	_, err = conn.Write(report)
 	return err == nil
 }
@@ -970,6 +986,8 @@ func publicErrorCode(status int, message string) string {
 		return "invalid_json"
 	case "could not read request":
 		return "request_read_failed"
+	case rawEvidenceNotEnabledMessage:
+		return "raw_evidence_not_enabled"
 	}
 	switch status {
 	case 400:
