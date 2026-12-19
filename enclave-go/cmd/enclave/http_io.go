@@ -24,6 +24,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/attestation"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -1380,6 +1381,14 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 	if grantHidden {
 		// The provider's own error code and parameter name go too.
 		d.Code, d.Param = nil, nil
+	}
+	if !hidden && !grantHidden && !funding && d.Status == http.StatusBadGateway && d.Code == nil {
+		if opt, ok := invokeAttemptOption(err); ok && opt.Provider == "near-ai" && opt.UsageType == "Credits" &&
+			opt.Model == "z-ai/glm-5.3-flash" && opt.UpstreamModel == opt.Model && opt.ProviderAPIKey == "" {
+			if code := llm.NearFailureCode(err); code != "" {
+				d.Code = code
+			}
+		}
 	}
 	body := map[string]any{"message": d.Message, "type": d.Type, "code": d.Code, "param": d.Param, "source": source, "status": d.Status}
 	if !hidden && !funding && !grantHidden && d.Raw != "" {

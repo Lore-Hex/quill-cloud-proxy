@@ -19,6 +19,40 @@ const nearCloudAPI = "https://cloud-api.near.ai/v1"
 
 var errNearGateway = errors.New("llm/near-ai: verified transport unavailable")
 
+// NearTransportFailure carries only a local helper exit status, never its output.
+type NearTransportFailure int
+
+func (NearTransportFailure) Error() string { return errNearGateway.Error() }
+func (NearTransportFailure) Unwrap() error { return errNearGateway }
+
+// NearFailureCode returns only the fixed stage from near-transport/main.go.
+// Discard unrecognized exit codes, stderr and all partially buffered output.
+func NearFailureCode(err error) string {
+	var stage NearTransportFailure
+	if !errors.As(err, &stage) {
+		return ""
+	}
+	switch stage {
+	case 20:
+		return "near_verification"
+	case 21:
+		return "near_catalog"
+	case 22:
+		return "near_dispatch"
+	case 23:
+		return "near_rejected"
+	case 24:
+		return "near_unavailable"
+	case 25:
+		return "near_stream"
+	case 26:
+		return "near_envelope"
+	case 27:
+		return "near_receipt"
+	}
+	return ""
+}
+
 // The helper is packaged only in the GCP multi-provider image. There is no
 // direct, BYOK or ordinary HTTP fallback for this deployment.
 func (c *nearAIClient) invokeManaged(ctx context.Context, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, out io.Writer, options ...InvokeOptions) error {
@@ -78,6 +112,10 @@ func (nearGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	var response bytes.Buffer
 	cmd.Stdout = &nearLimitedOutput{dest: &response}
 	if err := cmd.Run(); err != nil || response.Len() == 0 {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && req.Context().Err() == nil {
+			return nil, NearTransportFailure(exit.ExitCode())
+		}
 		return nil, errNearGateway
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Request: req, Body: io.NopCloser(&response)}, nil
