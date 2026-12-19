@@ -138,12 +138,14 @@ class TransportTests(unittest.TestCase):
                     )
 
     def test_merge_requires_exact_head_and_every_ci_job(self):
+        required = update.CI_JOBS
         for conclusion, sha, count, last_job in (
-            ("failure", "a" * 40, 12, "success"),
-            ("success", "b" * 40, 12, "success"),
-            ("success", "a" * 40, 11, "success"),
-            ("success", "a" * 40, 12, "skipped"),
-            ("success", "a" * 40, 12, "success"),
+            ("failure", "a" * 40, required, "success"),
+            ("success", "b" * 40, required, "success"),
+            ("success", "a" * 40, required - 1, "success"),
+            ("success", "a" * 40, required + 1, "success"),
+            ("success", "a" * 40, required, "skipped"),
+            ("success", "a" * 40, required, "success"),
         ):
             calls = []
 
@@ -179,7 +181,7 @@ class TransportTests(unittest.TestCase):
             valid = (
                 conclusion == "success"
                 and sha == "a" * 40
-                and count == 12
+                and count == required
                 and last_job == "success"
             )
             with (

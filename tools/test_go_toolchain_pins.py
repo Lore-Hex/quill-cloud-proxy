@@ -34,6 +34,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "1.26.12"
+NEAR_VERSION = "1.27.5"
 BUILDERS = {
     "builder": "mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff",
     "privatemode": "mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f",
@@ -51,11 +52,12 @@ STAGE_PINS = {
     ("enclave-go/Dockerfile.enclave.gcp.multi", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "privatemode"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "confai"): BUILDERS["privatemode"],
+    ("enclave-go/Dockerfile.enclave.gcp.multi", "near"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.parent-pump", "builder"): BUILDERS["builder"],
     ("enclave-go/tools/kms-denial-probe/Dockerfile", "build"): BUILDERS["builder"],
 }
 SETUP_GO = {
-    ".github/workflows/ci.yml": 2,
+    ".github/workflows/ci.yml": 3,
     ".github/workflows/deploy-enclave-gcp.yml": 1,
     ".github/workflows/publish-aws-eif.yml": 1,
 }
@@ -65,6 +67,7 @@ TOOLCHAIN_LITERALS = [
     ("enclave-go/Dockerfile.enclave", "GOTOOLCHAIN=local"),
     ("enclave-go/Dockerfile.enclave.azure.multi", "GOTOOLCHAIN=local"),
     ("enclave-go/Dockerfile.enclave.gcp.multi", "GOTOOLCHAIN=local"),
+    ("enclave-go/Dockerfile.enclave.gcp.multi", "GOTOOLCHAIN=local"),  # NEAR transport
     ("enclave-go/third_party/privatemode/build.sh", "GOTOOLCHAIN=local"),
     ("docs/evidence/privatemode-v164-build-review.sh", "GOTOOLCHAIN=local"),
     ("tools/check_e0_mutations.py", 'GOTOOLCHAIN="auto"'),
@@ -171,10 +174,14 @@ class GoToolchainPinsTest(unittest.TestCase):
         return document
 
     def test_modules_use_patched_toolchain(self):
-        for name in ("enclave-go/go.mod", "enclave-go/sidecar/go.mod"):
+        for name, version in {
+            "enclave-go/go.mod": VERSION,
+            "enclave-go/sidecar/go.mod": VERSION,
+            "enclave-go/near-transport/go.mod": NEAR_VERSION,
+        }.items():
             with self.subTest(module=name):
                 content = re.sub(r"//[^\n]*", "", self.source_text(name))
-                self.assertEqual(re.findall(r"^\s*go\s+(\S+)\s*$", content, re.M), [VERSION])
+                self.assertEqual(re.findall(r"^\s*go\s+(\S+)\s*$", content, re.M), [version])
                 self.assertEqual(
                     re.findall(r"^\s*toolchain\s+(\S+)\s*$", content, re.M),
                     MODULE_TOOLCHAINS.get(name, []), f"{name}: unreviewed module toolchain",
@@ -240,7 +247,9 @@ class GoToolchainPinsTest(unittest.TestCase):
                 if str(step.get("uses", "")).startswith("actions/setup-go@"):
                     inputs = step.get("with", {})
                     self.assertIsInstance(inputs, dict, f"{name}: setup-go inputs must be a mapping")
-                    self.assertEqual(inputs.get("go-version"), VERSION, f"{name}: setup-go pin")
+                    near = (name, location) == (".github/workflows/ci.yml", "jobs/near-transport")
+                    self.assertEqual(inputs.get("go-version"), NEAR_VERSION if near else VERSION,
+                                     f"{name}: {location} setup-go pin")
                     self.assertNotIn("go-version-file", inputs, f"{name}: unreviewed setup-go selector")
                     found[name] = found.get(name, 0) + 1
 
@@ -266,6 +275,8 @@ class GoToolchainPinsTest(unittest.TestCase):
                     if runs["using"] == "composite":
                         steps_at(name, "runs", runs.get("steps"))
         self.assertEqual(found, SETUP_GO)
+        steps = self.yaml_document(".github/workflows/ci.yml")["jobs"]["near-transport"]["steps"]
+        self.assertEqual(sum(str(s.get("uses", "")).startswith("actions/setup-go@") for s in steps), 1)
 
     def test_required_host_job_runs_the_full_suite_for_each_sidecar(self):
         jobs = self.yaml_document(".github/workflows/ci.yml")["jobs"]

@@ -1,0 +1,84 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+)
+
+func TestNearGatewayWorkspaceIsolation(t *testing.T) {
+	req := &qtypes.OpenAIChatRequest{Model: nearGLM, Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: "test"}}}
+	body, err := adapter.ToAnthropic(req, nearGLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareChatRequest("near-ai", nearGLM, req, body, msgs, ChatPreparationOptions{}); err == nil {
+		t.Fatal("unpartitioned cache allowed")
+	}
+	prepare := func(scope string) string {
+		t.Helper()
+		resolved := &openAICompatibleRequest{}
+		if err := isolateProviderCache(resolved, "near-ai", scope); err != nil {
+			t.Fatal(err)
+		}
+		p, err := PrepareChatRequest("near-ai", nearGLM, req, body, msgs, ChatPreparationOptions{privateWire: resolved})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire openAICompatibleRequest
+		if err := json.Unmarshal(p.Bytes, &wire); err != nil || len(wire.CacheSalt) != 64 || wire.CacheSalt != resolved.CacheSalt || strings.Contains(string(p.Bytes), "workspace-") {
+			t.Fatal("missing or exposed cache namespace")
+		}
+		return wire.CacheSalt
+	}
+	first := prepare("workspace-one")
+	unscoped := prepare("")
+	if first != prepare("workspace-one") || first == prepare("workspace-two") || unscoped == prepare("") {
+		t.Fatal("wrong cache scope")
+	}
+	if requiresCacheSalt("near-ai", "z-ai/glm-5.2") || requiresCacheSalt("other", nearGLM) {
+		t.Fatal("NEAR cache policy leaked to an unrelated route")
+	}
+}
+
+func TestNearAIManagedRefusesCheckedOperations(t *testing.T) {
+	c := newNearAI("synthetic")
+	c.openConnection = func(string, int) (nearAIConnection, *http.Client, error) {
+		t.Fatal("attempted Direct")
+		return nil, nil, nil
+	}
+	ctx := sendcheck.With(t.Context(), func() error { return nil })
+	err := c.invokeManaged(ctx, &qtypes.OpenAIChatRequest{Model: nearGLM}, nil, io.Discard, InvokeOptions{UpstreamModel: nearGLM})
+	if !errors.Is(err, sendcheck.ErrHelperUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestNearAIManagedNoOrdinaryHTTP(t *testing.T) {
+	err := invokeOpenAICompatibleStreamingWithClient(context.Background(), http.DefaultClient, "near-ai", nearCloudAPI, "synthetic", nil, nil, io.Discard, nearGLM)
+	if !errors.Is(err, errNearGateway) {
+		t.Fatalf("got %v", err)
+	}
+	for _, url := range []string{nearCloudAPI + "/messages", nearCloudAPI + "/chat/completions?redirect=1", "https://other.invalid/v1/chat/completions"} {
+		req, err := http.NewRequestWithContext(t.Context(), "POST", url, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer synthetic")
+		if _, err := (nearGatewayTransport{}).RoundTrip(req); !errors.Is(err, errNearGateway) {
+			t.Fatalf("unexpected result: %v", err)
+		}
+	}
+}

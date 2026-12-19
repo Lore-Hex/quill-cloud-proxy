@@ -119,9 +119,9 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	if normalizeDirectProvider(provider) == "tinfoil" {
 		reqBody.UserCacheSecret = strings.TrimSpace(options.ProviderCacheScope)
 	}
-	if hixtubeCacheEnabled(provider, upstreamID) {
+	if requiresCacheSalt(provider, upstreamID) {
 		if options.privateWire == nil || options.privateWire.CacheSalt == "" {
-			return PreparedChatRequest{}, fmt.Errorf("llm/hixtube: unresolved cache isolation")
+			return PreparedChatRequest{}, fmt.Errorf("llm/%s: unresolved cache isolation", normalizeDirectProvider(provider))
 		}
 		reqBody.CacheSalt = options.privateWire.CacheSalt
 	}
@@ -238,6 +238,11 @@ func hasDoublewordCacheMarker(value any) bool {
 		}
 	}
 	return false
+}
+
+func requiresCacheSalt(provider, model string) bool {
+	return hixtubeCacheEnabled(provider, model) ||
+		(normalizeDirectProvider(provider) == "near-ai" && model == nearGLM)
 }
 
 func hixtubeCacheEnabled(provider, model string) bool {

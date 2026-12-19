@@ -63,6 +63,27 @@ jobs:
         working-directory: enclave-go/rampart
         run: npm audit --omit=dev --audit-level=high
 
+  near-transport:
+    needs: scope
+    if: *unless-record-only
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: enclave-go/near-transport/go.sum
+      - name: Check the isolated NEAR transport offline
+        working-directory: enclave-go/near-transport
+        run: |
+          go mod verify
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
   maple-pilot:
     needs: scope
     if: *unless-record-only
