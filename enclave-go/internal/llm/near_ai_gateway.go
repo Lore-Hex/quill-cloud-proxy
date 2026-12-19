@@ -1,0 +1,93 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+)
+
+const nearGLM = "z-ai/glm-5.3-flash"
+const nearCloudAPI = "https://cloud-api.near.ai/v1"
+
+var errNearGateway = errors.New("llm/near-ai: verified transport unavailable")
+
+// The helper is packaged only in the GCP multi-provider image. There is no
+// direct, BYOK or ordinary HTTP fallback for this deployment.
+func (c *nearAIClient) invokeManaged(ctx context.Context, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, out io.Writer, options ...InvokeOptions) error {
+	if req == nil || c.apiKey == "" {
+		return errNearGateway
+	}
+	opt := firstOptions(options)
+	if directModelID("near-ai", req.Model, opt.UpstreamModel) != nearGLM {
+		if req.Model == nearGLM {
+			return errNearGateway
+		}
+		return c.InvokeStreaming(ctx, req, body, out, options...)
+	}
+	if err := sendcheck.RefuseHelper(ctx); err != nil {
+		return err
+	}
+	client := &http.Client{Transport: nearGatewayTransport{}}
+	return invokeOpenAICompatibleStreamingWithClient(ctx, client, "near-ai", nearCloudAPI, c.apiKey, req, body, out, nearGLM, opt.ProviderCacheScope)
+}
+
+type nearGatewayTransport struct{}
+
+// Bound process fan-out as well as both directions of the private pipe.
+var nearSlots = make(chan struct{}, 4)
+
+func (nearGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body == nil {
+		return nil, errNearGateway
+	}
+	defer req.Body.Close()
+	if err := sendcheck.RefuseHelper(req.Context()); err != nil {
+		return nil, err
+	}
+	if req.Method != http.MethodPost || req.URL == nil || req.URL.String() != nearCloudAPI+"/chat/completions" || (req.Host != "" && req.Host != "cloud-api.near.ai") || req.Response != nil || len(req.Trailer) > 0 {
+		return nil, errNearGateway
+	}
+	key, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if !ok || key == "" || len(key) > 8000 || strings.ContainsAny(key, " \r\n\t") {
+		return nil, errNearGateway
+	}
+	select {
+	case nearSlots <- struct{}{}:
+		defer func() { <-nearSlots }()
+	default:
+		return nil, errNearGateway
+	}
+	const maxBody = 8 << 20
+	data, err := io.ReadAll(io.LimitReader(req.Body, maxBody+1))
+	if err != nil || len(data) > maxBody {
+		return nil, errNearGateway
+	}
+	cmd := exec.CommandContext(req.Context(), "/near-transport")
+	cmd.Env = []string{"GOMAXPROCS=2", "GOMEMLIMIT=192MiB"}
+	cmd.Stdin = io.MultiReader(strings.NewReader(key+"\n"), bytes.NewReader(data))
+	cmd.WaitDelay = time.Second
+	// Never relay helper diagnostics or partially written output.
+	var response bytes.Buffer
+	cmd.Stdout = &nearLimitedOutput{dest: &response}
+	if err := cmd.Run(); err != nil || response.Len() == 0 {
+		return nil, errNearGateway
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Request: req, Body: io.NopCloser(&response)}, nil
+}
+
+type nearLimitedOutput struct{ dest *bytes.Buffer }
+
+func (out *nearLimitedOutput) Write(b []byte) (int, error) {
+	if len(b) > (32<<20)-out.dest.Len() {
+		return 0, errNearGateway
+	}
+	return out.dest.Write(b)
+}

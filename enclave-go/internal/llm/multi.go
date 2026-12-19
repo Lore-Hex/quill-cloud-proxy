@@ -296,7 +296,7 @@ func (m *multiClient) InvokeStreaming(
 		// for the verifier wiring.
 		return m.tinfoil.InvokeStreaming(ctx, req, body, out, options...)
 	case "near-ai":
-		return m.nearAI.InvokeStreaming(ctx, req, body, out, options...)
+		return m.nearAI.invokeManaged(ctx, req, body, out, options...)
 	case "chutes":
 		return m.chutes.InvokeStreaming(ctx, req, body, out, options...)
 	case "cloudflare-workers-ai":
