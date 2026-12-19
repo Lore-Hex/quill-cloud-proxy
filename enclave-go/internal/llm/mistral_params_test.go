@@ -42,6 +42,15 @@ func TestMistral5IsNotSentTheSettingsItRefuses(t *testing.T) {
 		if wire["reasoning_effort"] != "low" {
 			t.Errorf("%s effort = %v, want low", model, wire["reasoning_effort"])
 		}
+		// The most ordinary request of all asks for no effort.
+		plain := req()
+		plain.ReasoningEffort = ""
+		wire = mistralWire(t, "mistral", model, plain, body())
+		for _, key := range append([]string{"reasoning_effort"}, sampling...) {
+			if value, present := wire[key]; present {
+				t.Errorf("%s without an effort was sent %s=%v", model, key, value)
+			}
+		}
 		if wire["max_tokens"] != float64(64) {
 			t.Errorf("%s max_tokens = %v, want the client's 64", model, wire["max_tokens"])
 		}
@@ -153,8 +162,15 @@ func TestMistral5OffIsAlwaysSentAsOff(t *testing.T) {
 		if body == nil {
 			body = &qtypes.AnthropicMessagesRequest{}
 		}
-		if wire := mistralWire(t, "mistral", "mistral-5-flash", tc.req, body); wire["reasoning_effort"] != "none" {
+		wire := mistralWire(t, "mistral", "mistral-5-flash", tc.req, body)
+		if wire["reasoning_effort"] != "none" {
 			t.Errorf("%s: reasoning_effort = %v, want none", tc.name, wire["reasoning_effort"])
+		}
+		// Beside either object the answer is an unclear 422, not the 400.
+		for _, key := range []string{"reasoning", "thinking"} {
+			if value, present := wire[key]; present {
+				t.Errorf("%s: was also sent %s=%v", tc.name, key, value)
+			}
 		}
 	}
 }
