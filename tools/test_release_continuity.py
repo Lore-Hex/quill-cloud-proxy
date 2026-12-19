@@ -2123,11 +2123,29 @@ class OutsideInventoryTests(ContinuityOfflineBase):
         # Both forms made the same reads.
         self.assertEqual((self.machine_reads, self.digest_reads), reported)
 
-    def test_the_rule_reports_and_does_not_block_yet(self):
-        self.assertIs(continuity.OUTSIDE_INVENTORY_BLOCKS, False)
+    def test_entry_blocks_by_default(self):
+        self.assertIs(continuity.OUTSIDE_INVENTORY_BLOCKS, True)
         self.assertIn("outside_inventory", continuity.REASONS)
         self.assertEqual((continuity.OUTSIDE_SECONDS, continuity.MAX_OUTSIDE_READS), (30, 4))
         self.assertEqual(continuity.REPORT_SECONDS, 90)
+
+        # Use the release's own mode. A listed machine in an otherwise
+        # passing round prevents entry from handing the rollout a baseline.
+        self.other_machines = {STRAY: STRAY_REFERENCE}
+        self.registry = {STRAY_REFERENCE: INCOMING}
+        with patch.object(continuity, "ENTRY_SECONDS", continuity.POLL_SECONDS):
+            result = self.invoke(self.cli_args("before"))
+        self.assertEqual(result, (1, "", "release continuity refused (outside_inventory)\n"))
+        self.assertEqual((self.machine_reads, self.digest_reads), (1, [STRAY_REFERENCE]))
+
+    def test_entry_checks_list_freshness_after_outside_reads_by_default(self):
+        self.set_list(self.list_bytes(issued=-30, expires=10))
+        self.record_all(self.before_vms, self.before_images, number=1)
+        self.read_seconds["listing"] = 10
+        with patch.object(continuity, "ENTRY_SECONDS", 10 + continuity.POLL_SECONDS):
+            result = self.invoke(self.cli_args("before"))
+        self.assertEqual(result, (1, "", "release continuity refused (list_expired)\n"))
+        self.assertEqual(self.machine_reads, 1)
 
     def test_the_inventorys_own_machines_are_not_outside_it(self):
         for blocks in (False, True):
@@ -2878,6 +2896,9 @@ class LastWaveTests(ContinuityOfflineBase):
 
     def test_passes_with_two_holders_outside_while_the_wave_drains(self):
         self.at_last_wave()
+        # Only the entry that captured our baseline inventories the project.
+        self.assertEqual((self.machine_reads, self.digest_reads), (1, []))
+        self.machine_reads = 0
         # Exactly two: the third instance outside the wave holds nothing.
         two = {self.outside[2].key: []}
         self.answers(two)
@@ -2888,7 +2909,7 @@ class LastWaveTests(ContinuityOfflineBase):
         # whether the rule reports or blocks.
         self.assertEqual((self.machine_reads, self.digest_reads), (0, []))
         self.answers(two)
-        with patch.object(continuity, "OUTSIDE_INVENTORY_BLOCKS", True):
+        with patch.object(continuity, "OUTSIDE_INVENTORY_BLOCKS", False):
             self.assertEqual(self.check(), self.PASSED)
         self.assertEqual((self.machine_reads, self.digest_reads), (0, []))
 

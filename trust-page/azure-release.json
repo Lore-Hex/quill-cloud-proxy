@@ -1,7 +1,8 @@
 {
   "accepted_hostdata": [
-    "f018b97b619d68678063a80166df97a1ad5f05ae975a97d4d6b35a13f4b63bce",
-    "8406c8611653544504e9ad163cee7e0e0ee4db30478868e17eba2699e0cdb006"
+    "8d84cf2eb726b9e70ac173402d9f1f2375d6d1196d7541566499eafa915f558f",
+    "8406c8611653544504e9ad163cee7e0e0ee4db30478868e17eba2699e0cdb006",
+    "f018b97b619d68678063a80166df97a1ad5f05ae975a97d4d6b35a13f4b63bce"
   ],
   "api_base_url": "https://api-azure.trustedrouter.com/v1",
   "attestation_format": "microsoft-azure-attestation-jwt",
@@ -17,21 +18,21 @@
     "prompt_output_storage": false
   },
   "evidence_note": "MAA re-attests the SEV-SNP report; verifiers see Microsoft's assertion, not the raw hardware report or the AMD certificate chain.",
-  "hostdata": "f018b97b619d68678063a80166df97a1ad5f05ae975a97d4d6b35a13f4b63bce",
+  "hostdata": "8d84cf2eb726b9e70ac173402d9f1f2375d6d1196d7541566499eafa915f558f",
   "measurement_type": "sev-snp-hostdata-sha256",
   "platform": "azure-confidential-containers-sev-snp",
   "regions": [
     {
       "attestation_issuer": "https://trquilluaen.uaen.attest.azure.net",
       "attestation_url": "https://api-azure.trustedrouter.com/attestation",
-      "bundle_version": "8d45fbfbca0f456fb125360b5ce0d820",
+      "bundle_version": "8e453fe6aac64a3aa80b313b980328e4",
       "compliance_status": "azure-compliant-uvm",
-      "hostdata": "f018b97b619d68678063a80166df97a1ad5f05ae975a97d4d6b35a13f4b63bce",
-      "image_build_commit": "aff3495fcdee19bc01b4ca08bfd5f42fb73446ae",
-      "image_digest": "sha256:208e71f3b1bc9ab2a2632bb76fcc303a4e99fe2307e5f6aeae86c7571255ae03",
+      "hostdata": "8d84cf2eb726b9e70ac173402d9f1f2375d6d1196d7541566499eafa915f558f",
+      "image_build_commit": "2b93841087dc1594f93c78824f24333332de00df",
+      "image_digest": "sha256:1dd9140b6e4fd86a61acb145ccd9091990252c1231fe5295d50f44718dd0fa93",
       "launch_measurement": "dc3f5a934489232a9b1818f12a0a88d2324ced00f8ab370f40451a76b7880bc3e211849a0739642d3d6c3b2b4bfb9866",
       "origin_hostname": "quill-enclave-uaenorth.uaenorth.azurecontainer.io",
-      "source_commit": "aff3495fcdee19bc01b4ca08bfd5f42fb73446ae"
+      "source_commit": "2b93841087dc1594f93c78824f24333332de00df"
     },
     {
       "attestation_issuer": "https://trquillsyd.eau.attest.azure.net",
