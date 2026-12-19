@@ -140,11 +140,12 @@ class TestDeployNamesOnlyProvisionedSecrets(unittest.TestCase):
             self.assertTrue(reason.strip())
 
     def test_sealed_live_providers_are_named_by_default(self) -> None:
-        # The six bindings the live Azure container groups carry (sealed in
-        # bundle 8df3ba43) must survive a plain deploy.
+        # These live provider bindings must survive a plain deploy.
         for env, name in {
             "QUILL_PRIVATEMODE_SECRET": "trustedrouter-privatemode-api-key",
             "QUILL_MAPLE_SECRET": "trustedrouter-maple-api-key",
+            "QUILL_RELACE_SECRET": "trustedrouter-relace-api-key",
+            "QUILL_NEAR_AI_SECRET": "trustedrouter-near-ai-api-key",
             "QUILL_HIXTUBE_SECRET": "trustedrouter-hixtube-api-key",
             "QUILL_TELLUVIAN_SECRET": "trustedrouter-telluvian-api-key",
             "QUILL_SYSTEM1MODELS_EU_SECRET": "trustedrouter-system1models-eu-api-key",
