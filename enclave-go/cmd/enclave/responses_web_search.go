@@ -288,9 +288,13 @@ func executeResponsesWebSearch(
 	// A hosted-tool continuation cannot replay provider-private reasoning
 	// signatures through the OpenAI-compatible chat tool shape. Keep the
 	// planner focused on choosing/searching; the final turn retains the
-	// caller's requested reasoning settings.
-	plannerReq.Reasoning = nil
-	plannerReq.ReasoningEffort = ""
+	// caller's requested reasoning settings. The one setting kept is an Off
+	// for a model that cannot honour it, so the planner is refused as the
+	// final turn would be.
+	if !llm.KeepsReasoningOff(req) {
+		plannerReq.Reasoning = nil
+		plannerReq.ReasoningEffort = ""
+	}
 	plannerReq.ResponseFormat = nil
 	plannerReq.Metadata = webSearchStageMetadata(plannerReq.Metadata, "planner")
 	if config.ForceSearch {

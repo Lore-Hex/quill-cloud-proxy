@@ -350,13 +350,18 @@ controls, so the gateway does not send them:
 * The model has the efforts `low`, `high` and `max`. Any other is rounded down,
   as for Claude above: `minimal` and `medium` are sent as `low`, and `xhigh`
   as `high`.
-* A `reasoning` or `thinking` object that only turns reasoning on is left out,
-  because the model reasons anyway.
+* A `reasoning` or `thinking` object is left out, because the API takes
+  neither. An effort inside it, or in a native Messages `output_config`, is sent
+  as `reasoning_effort`. On needs nothing, because the model reasons anyway. A
+  token budget has no equivalent and is dropped.
 
-Off (`reasoning_effort: "none"`, `reasoning: {"enabled": false}` or
-`thinking: {"type": "disabled"}`) is sent as the request holds it, and the API
-answers 400 or 422. The model cannot stop reasoning, so dropping the Off would
-bill for reasoning the request refused.
+Off, in any form the gateway reads (`reasoning_effort: "none"`,
+`reasoning: false`, `reasoning: {"enabled": false}`,
+`thinking: {"type": "disabled"}`), is sent as `reasoning_effort: "none"`, and
+the API answers 400. It governs an effort beside it. The model cannot stop
+reasoning, so dropping the Off would bill for reasoning the request refused.
+The web search planner, which clears the other reasoning settings, keeps an Off
+for this family for the same reason.
 
 The rule covers every model ID that starts with `mistral-5-` on Mistral's own
 API. Mistral's other models take a temperature and a `medium` effort, and

@@ -169,6 +169,25 @@ func mustJSONString(value string) string {
 	return string(encoded)
 }
 
+// Mistral 5 cannot stop reasoning. Its planner must carry the caller's Off, so
+// the provider refuses it, instead of reasoning and billing without it.
+func TestWebSearchPlannerKeepsAnOffTheModelCannotHonour(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		kept  bool
+	}{{"mistralai/mistral-5-flash", true}, {"planner/model", false}} {
+		runner := &fakeResponsesWebSearchRunner{results: []fusionCallResult{webSearchFinalCall("No search needed.")}}
+		req := webSearchTestRequest()
+		req.Model, req.ReasoningEffort = tc.model, "none"
+		if _, err := executeResponsesWebSearch(context.Background(), req, runner, &fakeResponsesWebSearcher{}, "root", nil); err != nil {
+			t.Fatalf("%s: %v", tc.model, err)
+		}
+		if kept := runner.requests[0].ReasoningEffort == "none"; kept != tc.kept {
+			t.Errorf("%s: planner kept the Off = %v, want %v", tc.model, kept, tc.kept)
+		}
+	}
+}
+
 func TestExecuteResponsesWebSearchRunsBoundedToolLoopAndAccountsSubcalls(t *testing.T) {
 	runner := &fakeResponsesWebSearchRunner{results: []fusionCallResult{
 		webSearchPlannerCall("trusted router release"),

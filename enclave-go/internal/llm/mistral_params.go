@@ -1,6 +1,11 @@
 package llm
 
-import "strings"
+import (
+	"slices"
+	"strings"
+
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+)
 
 // Mistral 5 always reasons, and its API refuses the settings that reasoning
 // controls. Each of these was a 400 or 422 through the production gateway on
@@ -19,20 +24,60 @@ const mistral5Prefix = "mistral-5"
 // isMistral5 matches the whole family on Mistral's own API, so a later size or
 // a dated release is covered before anyone adds it here.
 func isMistral5(provider, modelID string) bool {
-	if normalizeDirectProvider(provider) != "mistral" {
-		return false
-	}
+	return normalizeDirectProvider(provider) == "mistral" && isMistral5Model(modelID)
+}
+
+func isMistral5Model(modelID string) bool {
 	model := strings.ToLower(strings.TrimSpace(modelID))
 	model = strings.TrimPrefix(model, "mistralai/")
 	return model == mistral5Prefix || strings.HasPrefix(model, mistral5Prefix+"-")
 }
 
-// mistral5Effort gives an effort the model lacks the nearest one it has,
-// rounding down, as docs/reasoning-output.md does for Claude. Off and unknown
-// words are sent as written: the model cannot stop reasoning, and the provider
-// says so better than a request that quietly reasons anyway.
-func mistral5Effort(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
+// applyMistral5ParameterContract rewrites a request bound for Mistral 5 on
+// Mistral's own API. Other models and hosts are untouched. It replaces fields
+// of wire and never writes through them: a fallback attempt shares the values.
+func applyMistral5ParameterContract(provider, modelID string, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, wire *openAICompatibleRequest) {
+	if wire == nil || !isMistral5(provider, modelID) {
+		return
+	}
+	wire.Temperature = nil
+	wire.TopP = nil
+	wire.FrequencyPenalty = nil
+	wire.PresencePenalty = nil
+	wire.ReasoningEffort = mistral5Effort(req, body)
+	wire.Reasoning = nil
+	wire.Thinking = nil
+}
+
+// mistral5Effort is the one reasoning control the API takes, from whichever
+// field the request used. An effort the model lacks becomes the nearest one it
+// has, rounding down, as docs/reasoning-output.md does for Claude.
+//
+// Off is sent as "none", which the API refuses. The model cannot stop
+// reasoning, so dropping the Off would reason, and bill for it, after being
+// told not to. An unknown word is sent as written, for the same plain refusal.
+func mistral5Effort(req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) string {
+	effort := ""
+	if req != nil {
+		ask := claudeReasoningAskOf(req)
+		if ask.off {
+			return "none"
+		}
+		effort = ask.effort
+	}
+	if body != nil {
+		// Native Messages: the switch is thinking, the effort output_config.
+		if thinking, ok := body.Thinking.(map[string]any); ok {
+			if kind, _ := thinking["type"].(string); strings.EqualFold(strings.TrimSpace(kind), "disabled") {
+				return "none"
+			}
+		}
+		if config, ok := body.OutputConfig.(map[string]any); ok && effort == "" {
+			word, _ := config["effort"].(string)
+			effort = strings.ToLower(strings.TrimSpace(word))
+		}
+	}
+	switch effort {
 	case "minimal", "medium":
 		return "low"
 	case "xhigh":
@@ -41,35 +86,13 @@ func mistral5Effort(effort string) string {
 	return effort
 }
 
-// applyMistral5ParameterContract rewrites a request bound for Mistral 5 on
-// Mistral's own API. Other models and hosts are untouched.
-func applyMistral5ParameterContract(provider, modelID string, wire *openAICompatibleRequest) {
-	if wire == nil || !isMistral5(provider, modelID) {
-		return
+// KeepsReasoningOff reports a request that asks Mistral 5 for no reasoning. A
+// stage that clears the caller's reasoning settings must leave this one in
+// place: without it the model reasons, where the same request sent directly is
+// refused. A fallback model counts, because the stage may be served by it.
+func KeepsReasoningOff(req *qtypes.OpenAIChatRequest) bool {
+	if req == nil || !claudeReasoningAskOf(req).off {
+		return false
 	}
-	wire.Temperature = nil
-	wire.TopP = nil
-	wire.FrequencyPenalty = nil
-	wire.PresencePenalty = nil
-	wire.ReasoningEffort = mistral5Effort(wire.ReasoningEffort)
-	if !switchesReasoningOff(wire.Reasoning) && !switchesReasoningOff(wire.Thinking) {
-		wire.Reasoning = nil
-		wire.Thinking = nil
-	}
-}
-
-// switchesReasoningOff reports a reasoning or thinking object that asks for no
-// reasoning: {"enabled": false} or {"type": "disabled"}.
-func switchesReasoningOff(value any) bool {
-	switch object := value.(type) {
-	case map[string]any:
-		if enabled, ok := object["enabled"].(bool); ok && !enabled {
-			return true
-		}
-		kind, _ := object["type"].(string)
-		return strings.EqualFold(strings.TrimSpace(kind), "disabled")
-	case map[string]string:
-		return strings.EqualFold(strings.TrimSpace(object["type"]), "disabled")
-	}
-	return false
+	return isMistral5Model(req.Model) || slices.ContainsFunc(req.Models, isMistral5Model)
 }
