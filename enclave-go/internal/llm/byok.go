@@ -122,6 +122,8 @@ type openAICompatibleRequest struct {
 	ReasoningEffort      string              `json:"reasoning_effort,omitempty"`
 	ServiceTier          string              `json:"service_tier,omitempty"`
 	ChatTemplateKwargs   *chatTemplateKwargs `json:"chat_template_kwargs,omitempty"`
+	// Provider is set only on Phala direct routes (phalaDirectRoutes).
+	Provider *phalaServingConstraint `json:"provider,omitempty"`
 	// StreamOptions asks the upstream for the final usage-bearing chunk
 	// (stream_options.include_usage). Always sent: real token counts feed
 	// settlement (replacing chars/4 estimates that miscounted reasoning
@@ -599,6 +601,8 @@ func buildOpenAICompatibleRequest(
 		// its opt-out tariff; ordinary engine caching and free reads remain on.
 		reqBody.PromptCacheRetention = "off"
 	}
+	// Set here so every caller pins Phala direct routes (phalaDirectRoutes).
+	reqBody.Provider = phalaDirectConstraint(provider, upstreamID)
 	return reqBody
 }
 
@@ -1465,6 +1469,9 @@ func directModelID(provider, model, upstreamModel string) string {
 		}
 		return ""
 	}
+	if native, ok := phalaDirectRoutes[model]; ok && provider == "phala" && upstreamModel == native {
+		return native
+	}
 	if provider == "phala" && model == "z-ai/glm-5.2" && upstreamModel != "" {
 		// The current catalog authorizes the author-prefixed route. Do not
 		// replace it with the historical confidential alias: route-specific
@@ -1912,6 +1919,55 @@ var phalaModelMap = map[string]string{
 	"deepseek/deepseek-v3.2":           "phala/deepseek-v3.2",
 	"deepseek/deepseek-chat-v3.1":      "phala/deepseek-chat-v3.1",
 	"xiaomi/mimo-v2-flash":             "phala/mimo-v2-flash",
+}
+
+// phalaDirectRoutes maps a canonical model to the exact ID Phala's gateway
+// serves on Phala's own GPU machines (Hang Yin, Phala, 2026-12-11). Phala's
+// gateway can serve the same ID from other upstreams: its Rapid session list
+// for z-ai/glm-5.3 on 2026-12-15 also held Tinfoil, 0G and Privatemode. So
+// each request carries phalaServingConstraint.
+//
+// These are ordinary routes, not Confidential ones: this gateway does not
+// verify Phala's gateway or the machines for chat. confidentialRoutes has no
+// Phala chat row and multi.go refuses Phala chat on a Confidential request.
+var phalaDirectRoutes = map[string]string{
+	"ath-maas/ovisocr3":                         "ath-maas/ovisocr3",
+	"deepseek/deepseek-v4.1-flash-1017":         "deepseek/deepseek-v4.1-flash-1017",
+	"google/gemma-4-31b-it":                     "google/gemma-4-31b-it",
+	"moonshotai/kimi-k3.1-pro":                  "moonshotai/kimi-k3.1-pro",
+	"paddlepaddle/paddleocr-vl-1.6":             "paddlepaddle/paddleocr-vl-1.6",
+	"phala/deepseek-v4.1-flash-1017-uncensored": "phala/deepseek-v4.1-flash-1017-uncensored",
+	"phala/gemma-4-26b-a4b-uncensored":          "phala/gemma-4-26b-a4b-uncensored",
+	"phala/qwen3.8-27b-uncensored":              "phala/qwen3.8-27b-uncensored",
+	"phala/qwen4-35b-a3b-uncensored":            "phala/qwen4-35b-a3b-uncensored",
+	"qwen/qwen-2.5-7b-instruct":                 "qwen/qwen-2.5-7b-instruct",
+	"qwen/qwen3.8-27b":                          "qwen/qwen3.8-27b",
+	"qwen/qwen4-35b-a3b":                        "qwen/qwen4-35b-a3b",
+	"xiaomi/xiaomi-ocr-0":                       "xiaomi/xiaomi-ocr-0",
+	"z-ai/glm-5.3":                              "z-ai/glm-5.3",
+	"z-ai/glm-5.3-uncensored":                   "phala/glm-5.3-uncensored",
+	"z-ai/glm-ocr":                              "z-ai/glm-ocr",
+}
+
+// phalaServingConstraint asks Phala's gateway to serve only on Phala's own
+// machines (only) and only through a session it has verified (aci_verified,
+// ACI spec 5.3), refusing otherwise. Phala's gateway enforces both; this
+// gateway does not check that it did.
+type phalaServingConstraint struct {
+	Only        []string `json:"only"`
+	ACIVerified bool     `json:"aci_verified"`
+}
+
+func phalaDirectConstraint(provider, upstreamID string) *phalaServingConstraint {
+	if normalizeDirectProvider(provider) != "phala" {
+		return nil
+	}
+	for _, native := range phalaDirectRoutes {
+		if native == upstreamID {
+			return &phalaServingConstraint{Only: []string{"phala"}, ACIVerified: true}
+		}
+	}
+	return nil
 }
 
 // tinfoilModelMap maps OR-canonical → Tinfoil native. Tinfoil
