@@ -1,8 +1,6 @@
 module github.com/Lore-Hex/quill-cloud-proxy/enclave-go/near-transport
 
-go 1.27.0
-
-toolchain go1.27.5
+go 1.27.5
 
 require github.com/nearai/inference-sdk/go v0.5.1-0.20261218152913-52e75022cfc6
 
