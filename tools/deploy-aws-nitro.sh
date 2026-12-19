@@ -927,6 +927,7 @@ allowlist:
   - {address: bedrock.us-west-2.amazonaws.com, port: 443}
   - {address: api.elevenlabs.io,                port: 443}
   - {address: api.fish.audio,                port: 443}
+  - {address: models.relace.ai,              port: 443}
   - {address: eastus2.tts.speech.microsoft.com,  port: 443}
   - {address: llm.eu.greenference.com,          port: 443}
   - {address: api.hixtube.com,                  port: 443}
@@ -1116,6 +1117,7 @@ write_vsock_unit 8115 inference.coralbricks.ai
 write_vsock_unit 8113 ctf.armet.ai
 write_vsock_unit 8109 api.elevenlabs.io
 write_vsock_unit 8145 api.fish.audio
+write_vsock_unit 8147 models.relace.ai
 write_vsock_unit 8111 api.inference.boundless.network
 write_vsock_unit 8112 zro.moonmath.ai
 write_vsock_unit 8110 eastus2.tts.speech.microsoft.com
