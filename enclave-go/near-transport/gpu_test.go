@@ -17,7 +17,10 @@ import (
 	near "github.com/nearai/inference-sdk/go"
 )
 
+// nvidiaStub plays NVIDIA. Any request it does not expect fails the test, and a
+// followed redirect would reach it as one.
 type nvidiaStub struct {
+	t             *testing.T
 	verdict, keys string
 	status        int
 }
@@ -29,6 +32,7 @@ func (s nvidiaStub) RoundTrip(r *http.Request) (*http.Response, error) {
 	case "GET " + nvidiaKeys:
 		body, status = s.keys, http.StatusOK
 	default:
+		s.t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 		return nil, errors.New("unexpected request")
 	}
 	return &http.Response{StatusCode: status, Header: http.Header{"Location": {"https://example.com/"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
@@ -66,13 +70,21 @@ func TestNVIDIAVerdict(t *testing.T) {
 		{name: "gateway a minute slow", clock: -time.Minute},
 		{name: "gateway over a minute slow", clock: -61 * time.Second, code: "gpu.jwt_verification_failed"},
 		{name: "not valid for two minutes", claims: map[string]any{"nbf": signed.Add(2 * time.Minute).Unix()}, code: "gpu.jwt_verification_failed"},
-		{name: "expired", clock: time.Hour + time.Second, code: "gpu.jwt_verification_failed"},
+		{name: "issued over a minute ahead", claims: map[string]any{"iat": signed.Add(61 * time.Second).Unix()}, code: "gpu.jwt_verification_failed"},
+		{name: "a second before expiry", clock: time.Hour - time.Second},
+		{name: "expired", clock: time.Hour, code: "gpu.jwt_verification_failed"},
+		{name: "fractional issue time", claims: map[string]any{"iat": float64(signed.Unix()) + 0.5}, code: "gpu.jwt_verification_failed"},
+		{name: "issue time as text", claims: map[string]any{"iat": "1800000000"}, code: "gpu.jwt_verification_failed"},
+		{name: "expiry as text", claims: map[string]any{"exp": "1800003600"}, code: "gpu.jwt_verification_failed"},
 		{name: "no expiry", claims: map[string]any{"exp": nil}, code: "gpu.jwt_verification_failed"},
 		{name: "no issue time", claims: map[string]any{"iat": nil}, code: "gpu.jwt_verification_failed"},
 		{name: "no start time", claims: map[string]any{"nbf": nil}, code: "gpu.jwt_verification_failed"},
 		{name: "other issuer", claims: map[string]any{"iss": "https://example.com"}, code: "gpu.jwt_verification_failed"},
 		{name: "other nonce", claims: map[string]any{"eat_nonce": strings.Repeat("ab", 32)}, code: "gpu.jwt_verification_failed"},
 		{name: "no nonce", claims: map[string]any{"eat_nonce": nil}, code: "gpu.jwt_verification_failed"},
+		{name: "nonce under another name", claims: map[string]any{"eat_nonce": nil, "EAT_NONCE": salt}, code: "gpu.jwt_verification_failed"},
+		{name: "verdict under another name", claims: map[string]any{"x-nvidia-overall-att-result": nil, "X-NVIDIA-OVERALL-ATT-RESULT": true}, code: "gpu.attestation_rejected"},
+		{name: "nonce with a prefix", claims: map[string]any{"eat_nonce": "0x" + strings.ToUpper(salt)}},
 		{name: "GPU failed", claims: map[string]any{"x-nvidia-overall-att-result": false}, code: "gpu.attestation_rejected"},
 		{name: "no verdict", claims: map[string]any{"x-nvidia-overall-att-result": nil}, code: "gpu.attestation_rejected"},
 		{name: "other signer", signer: other, code: "gpu.jwt_verification_failed"},
@@ -113,7 +125,7 @@ func TestNVIDIAVerdict(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stub := nvidiaStub{verdict: `[["JWT","` + text + `"],{}]`, keys: string(set), status: http.StatusOK}
+			stub := nvidiaStub{t: t, verdict: `[["JWT","` + text + `"],{}]`, keys: string(set), status: http.StatusOK}
 			if tc.raw != "" {
 				stub.verdict = tc.raw
 			}
@@ -134,7 +146,7 @@ func TestNVIDIAVerdict(t *testing.T) {
 
 func TestNVIDIAEvidenceNeedsANonce(t *testing.T) {
 	for _, payload := range []string{"", "{}", `{"nonce":"ab"}`, `{"nonce":"` + strings.Repeat("x", 64) + `"}`} {
-		if nvidiaVerifier(nil, time.Now)(t.Context(), payload) == nil {
+		if nvidiaVerifier(nvidiaStub{t: t}, time.Now)(t.Context(), payload) == nil {
 			t.Fatalf("accepted %q", payload)
 		}
 	}
