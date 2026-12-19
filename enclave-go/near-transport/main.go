@@ -28,6 +28,52 @@ type session interface {
 	VerifyResponse(context.Context, string) (near.VerifiedCompletionResult, error)
 }
 
+// Only fixed exit statuses cross the process boundary. Never forward an SDK
+// error, provider body, signing identity or stream fragment to the caller.
+type failureStage int
+
+const (
+	stageVerification failureStage = 20 + iota
+	stageCatalog
+	stageDispatch
+	stageRejected
+	stageUnavailable
+	stageStream
+	stageEnvelope
+	stageReceipt
+)
+
+func (failureStage) Error() string { return "NEAR transport failed" }
+
+func exitStatus(err error) int {
+	var stage failureStage
+	if errors.As(err, &stage) {
+		return int(stage)
+	}
+	return 1
+}
+
+func dispatchFailure(err error) failureStage {
+	if errors.Is(err, refused) {
+		return stageVerification
+	}
+	var e *near.Error
+	if errors.As(err, &e) {
+		if e.Code == "policy.golden_measurements" {
+			return stageCatalog
+		}
+		switch ns, _, _ := strings.Cut(e.Code, "."); ns {
+		case "provenance":
+			return stageCatalog
+		case "policy", "binding", "measurement", "signature", "quote", "gpu":
+			return stageVerification
+		case "e2ee":
+			return stageStream
+		}
+	}
+	return stageDispatch
+}
+
 func streamID(data []byte) (string, error) {
 	var id string
 	var done, finished, usage bool
@@ -103,28 +149,31 @@ func invoke(ctx context.Context, c session, body []byte) ([]byte, error) {
 	request.GetBody = nil
 	resp, err := c.RoundTrip(request)
 	if err != nil {
-		return nil, err
+		return nil, dispatchFailure(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, refused
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return nil, stageUnavailable
+		}
+		return nil, stageRejected
 	}
 	// Never expose a partial or unsigned answer. The provider signs the full
 	// encrypted wire stream, so keep the decoded events private until EOF.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(data) > maxResponse {
-		return nil, refused
+		return nil, stageStream
 	}
 	id, err := streamID(data)
 	if err != nil {
-		return nil, err
+		return nil, stageEnvelope
 	}
 	proof, err := c.VerifyResponse(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, stageReceipt
 	}
 	if proof.ID != id || proof.SignatureKind != "provider_tee" || len(proof.Attestations) != 1 || proof.Attestations[0].Deployment.RuntimeMeasurements.ComposeHash != worker || ctx.Err() != nil {
-		return nil, refused
+		return nil, stageReceipt
 	}
 	return data, nil
 }
@@ -162,10 +211,6 @@ func main() {
 	err := run(ctx, os.Stdin, os.Stdout)
 	cancel()
 	if err != nil {
-		var e *near.Error
-		if errors.As(err, &e) && (strings.HasPrefix(e.Code, "provenance.") || strings.HasPrefix(e.Code, "policy.")) {
-			os.Exit(2)
-		}
-		os.Exit(1)
+		os.Exit(exitStatus(err))
 	}
 }
