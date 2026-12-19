@@ -340,6 +340,32 @@ Claude models:
   is tried, and if there is none the caller gets the error and the hold is
   refunded.
 
+### Mistral 5 on Mistral's API
+
+Mistral 5 always reasons. Its API refuses the settings that reasoning
+controls, so the gateway does not send them:
+
+* `temperature`, `top_p`, `frequency_penalty` and `presence_penalty` are left
+  out. The API takes only their defaults.
+* The model has the efforts `low`, `high` and `max`. Any other is rounded down,
+  as for Claude above: `minimal` and `medium` are sent as `low`, and `xhigh`
+  as `high`.
+* A `reasoning` or `thinking` object is left out, because the API takes
+  neither. An effort inside it, or in a native Messages `output_config`, is sent
+  as `reasoning_effort`. On needs nothing, because the model reasons anyway. A
+  token budget has no equivalent and is dropped.
+
+Off, in any form the gateway reads (`reasoning_effort: "none"`,
+`reasoning: false`, `reasoning: {"enabled": false}`,
+`thinking: {"type": "disabled"}`), is sent as `reasoning_effort: "none"`, and
+the API answers 400. A switch governs an effort beside it. The model cannot stop
+reasoning, so dropping the Off would bill for reasoning the request refused.
+
+The rule covers every model ID that starts with `mistral-5-` on Mistral's own
+API. Mistral's other models take a temperature and a `medium` effort, and
+other hosts of the same weights are sent what the request holds. The evidence
+is a set of live requests through the production gateway on 2026-12-19.
+
 ### Hosts outside the effort list
 
 Some chat endpoints are known to read a top-level `reasoning_effort`, and are
