@@ -66,6 +66,19 @@ func TestSignedStream(t *testing.T) {
 	}
 }
 
+func TestGatewayReleasePin(t *testing.T) {
+	verify := options("synthetic", nil).GatewayVerification.DeploymentVerifier
+	var deployment near.MeasuredDeployment
+	deployment.RuntimeMeasurements.ComposeHash = "38f2b5bb0a6d02b3639073dd833913122dc43fc30afcb874c23ad60db7c895c1"
+	if verify(t.Context(), deployment) != nil {
+		t.Fatal("reviewed Cloud API deployment refused")
+	}
+	deployment.RuntimeMeasurements.ComposeHash = "f8d01d5b5d8ba4b1f594a7bb92a9283f339435fd1da044860febaa9dc4a95e5d"
+	if verify(t.Context(), deployment) == nil {
+		t.Fatal("superseded Cloud API deployment accepted")
+	}
+}
+
 func TestPolicyCannotDowngrade(t *testing.T) {
 	o := options("synthetic", nil)
 	if !o.E2EE || o.E2EEVersion != near.E2EEVersion4 || o.ModelKeyMode != "ephemeral" || o.DisableTLSBinding || o.MaxRetries != 0 || !o.ModelVerification.Policy.RequireGPUEvidence || o.GoldenMeasurements == nil {

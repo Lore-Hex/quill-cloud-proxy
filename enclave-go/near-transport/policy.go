@@ -16,7 +16,7 @@ import (
 const (
 	model    = "z-ai/glm-5.3-flash"
 	endpoint = "https://cloud-api.near.ai/v1/chat/completions"
-	gateway  = "f8d01d5b5d8ba4b1f594a7bb92a9283f339435fd1da044860febaa9dc4a95e5d"
+	gateway  = "38f2b5bb0a6d02b3639073dd833913122dc43fc30afcb874c23ad60db7c895c1"
 	worker   = "d7871cce53c04f1ceae14ec277e2c33b83d275ce0ee8158bac3362113d67f19b"
 	history  = "048bf84eabc5d75bd829b33f36c6a48de68092d2ff4e9f7bdea5f1aff4ae28ef"
 )
