@@ -28,8 +28,7 @@
 # pinned cosign and the verifier's runtime. It takes none of the hold budget,
 # and reads no hold records. The whole takes well under a minute when nothing
 # has to be waited for. It ends with 0 when the check passed and with 1
-# otherwise, also when its step left it no time. What a refusal costs is the
-# step's to say.
+# otherwise, also when its step left it no time. A refusal ends the rollout.
 set -euo pipefail
 
 # What tools/test_gate_hold.py counts after a region's forward deadline, in
@@ -47,7 +46,11 @@ usage() {
 case "${1:-}" in
   mark)
     [[ "$#" -eq 1 ]] || usage
-    printf '%s\n' "$(date +%s)"
+    if ! started="$(date +%s)" || [[ ! "$started" =~ ^[0-9]{1,12}$ ]]; then
+      echo "last-wave check: the start of its step is not known" >&2
+      exit 1
+    fi
+    printf '%s\n' "$started"
     exit 0
     ;;
   check)

@@ -12,9 +12,8 @@ Two phases run at the edges of a rollout, and one before its last wave:
   rollout wave. When no live epoch is held, the baseline carries no epochs.
   It also reads which machines of the project are told a workload image. One
   that the inventory does not hold, and whose image the list names or cannot
-  be told, could hold a key that no check sees. In the first release that
-  carries this rule it refuses nothing (``OUTSIDE_INVENTORY_BLOCKS``): entry
-  makes none of its reads then, and ``outside`` reports it instead.
+  be told, could hold a key that no check sees. Entry refuses that round.
+  Its final freshness check includes the time spent reading those machines.
   On success, stdout emits only a single opaque alphanumeric binding envelope
   (lowercase hex, under 64 KiB) carrying hashed live epochs and their
   ``open_not_after`` expiries.
@@ -29,8 +28,7 @@ Two phases run at the edges of a rollout, and one before its last wave:
   that is not settled counts as no holder. A round in which two verified
   documents describe one epoch differently ends the phase, as an expiry that
   changes from one round to the next does.
-- ``outside`` (right after ``before`` has passed, in a step of its own, while
-  the rule about a machine outside the inventory does not block): reads for
+- ``outside`` (the earlier reporting phase, absent from the workflow): reads for
   itself what that rule takes from entry's round, the inventory and the list
   that both trust hosts serve, judges the rule once, and prints on stdout
   what it would have refused, as a warning of the runner, or that it would
@@ -102,13 +100,9 @@ COLLECT_MARGIN_SECONDS = 2
 # more live epochs between them. Such a baseline is refused by name
 # (envelope_too_large), never cut short.
 MAX_ENVELOPE_CHARS = 64 * 1024 - 1
-# Entry's rule about a machine outside the inventory reports in the first
-# release that carries it, so that its first judgement of the real project
-# costs no release: entry does not judge it then, and the ``outside`` phase,
-# a step of its own after entry, reports what it would refuse. The change
-# after that one sets this, judges the rule in entry's round, where it
-# refuses, and takes the step away.
-OUTSIDE_INVENTORY_BLOCKS = False
+# Entry now judges machines outside the inventory in the signed round.
+# Offline comparisons with the earlier reporting phase use the same rule.
+OUTSIDE_INVENTORY_BLOCKS = True
 # What one judgement of that rule may take: the listing and the registry
 # reads together, and how many registry reads. With more release tags
 # outside the inventory than that, or less time, the rule refuses. The
