@@ -348,6 +348,14 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if normalizeDirectProvider(provider) == "maple" {
 		return fmt.Errorf("llm/maple: ordinary HTTP transport is forbidden")
 	}
+	if normalizeDirectProvider(provider) == "near-ai" && baseURL == nearCloudAPI {
+		if httpc == nil || upstreamModel != nearGLM || options.wireModel != "" {
+			return errNearGateway
+		}
+		if _, ok := httpc.Transport.(nearGatewayTransport); !ok {
+			return errNearGateway
+		}
+	}
 	if normalizeDirectProvider(provider) == "confidential-ai" {
 		if httpc == nil || baseURL != confAIBase || upstreamModel != confAINative || options.wireModel != "" {
 			return errConfAI
