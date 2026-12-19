@@ -1,0 +1,147 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	near "github.com/nearai/inference-sdk/go"
+)
+
+type nvidiaStub struct {
+	verdict, keys string
+	status        int
+}
+
+func (s nvidiaStub) RoundTrip(r *http.Request) (*http.Response, error) {
+	body, status := s.verdict, s.status
+	switch r.Method + " " + r.URL.String() {
+	case "POST " + nvidiaAttest:
+	case "GET " + nvidiaKeys:
+		body, status = s.keys, http.StatusOK
+	default:
+		return nil, errors.New("unexpected request")
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{"Location": {"https://example.com/"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+func b64(n interface{ FillBytes([]byte) []byte }) string {
+	return base64.RawURLEncoding.EncodeToString(n.FillBytes(make([]byte, 48)))
+}
+
+func TestNVIDIAVerdict(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk := map[string]string{"kty": "EC", "crv": "P-384", "kid": "k1", "alg": "ES384", "use": "sig", "x": b64(key.X), "y": b64(key.Y)}
+	signed := time.Unix(1_800_000_000, 0)
+
+	for _, tc := range []struct {
+		name   string
+		clock  time.Duration // the gateway's clock, relative to NVIDIA's
+		claims map[string]any
+		signer *ecdsa.PrivateKey
+		method jwt.SigningMethod
+		keys   []map[string]string
+		raw    string
+		status int
+		code   string // "" means accepted
+	}{
+		{name: "clocks agree"},
+		{name: "gateway 9 seconds slow", clock: -9 * time.Second},
+		{name: "gateway a minute slow", clock: -time.Minute},
+		{name: "gateway over a minute slow", clock: -61 * time.Second, code: "gpu.jwt_verification_failed"},
+		{name: "not valid for two minutes", claims: map[string]any{"nbf": signed.Add(2 * time.Minute).Unix()}, code: "gpu.jwt_verification_failed"},
+		{name: "expired", clock: time.Hour + time.Second, code: "gpu.jwt_verification_failed"},
+		{name: "no expiry", claims: map[string]any{"exp": nil}, code: "gpu.jwt_verification_failed"},
+		{name: "no issue time", claims: map[string]any{"iat": nil}, code: "gpu.jwt_verification_failed"},
+		{name: "no start time", claims: map[string]any{"nbf": nil}, code: "gpu.jwt_verification_failed"},
+		{name: "other issuer", claims: map[string]any{"iss": "https://example.com"}, code: "gpu.jwt_verification_failed"},
+		{name: "other nonce", claims: map[string]any{"eat_nonce": strings.Repeat("ab", 32)}, code: "gpu.jwt_verification_failed"},
+		{name: "no nonce", claims: map[string]any{"eat_nonce": nil}, code: "gpu.jwt_verification_failed"},
+		{name: "GPU failed", claims: map[string]any{"x-nvidia-overall-att-result": false}, code: "gpu.attestation_rejected"},
+		{name: "no verdict", claims: map[string]any{"x-nvidia-overall-att-result": nil}, code: "gpu.attestation_rejected"},
+		{name: "other signer", signer: other, code: "gpu.jwt_verification_failed"},
+		{name: "unsigned", method: jwt.SigningMethodNone, code: "gpu.jwt_verification_failed"},
+		{name: "unknown key", keys: []map[string]string{}, code: "gpu.jwt_verification_failed"},
+		{name: "ambiguous key", keys: []map[string]string{jwk, jwk}, code: "gpu.jwt_verification_failed"},
+		{name: "key off the curve", keys: []map[string]string{{"kty": "EC", "crv": "P-384", "kid": "k1", "x": b64(key.X), "y": b64(key.X)}}, code: "gpu.jwt_verification_failed"},
+		{name: "not a verdict", raw: `[["JWT"]]`, code: "gpu.nras_response_invalid"},
+		{name: "refused by NVIDIA", status: http.StatusTooManyRequests, code: "gpu.nras_request_failed"},
+		{name: "redirected", status: http.StatusFound, code: "gpu.nras_request_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := jwt.MapClaims{"iss": nvidiaIssuer, "iat": signed.Unix(), "nbf": signed.Unix(), "exp": signed.Add(time.Hour).Unix(), "eat_nonce": salt, "x-nvidia-overall-att-result": true}
+			for name, value := range tc.claims {
+				if claims[name] = value; value == nil {
+					delete(claims, name)
+				}
+			}
+			var signer any = key
+			if tc.signer != nil {
+				signer = tc.signer
+			}
+			var method jwt.SigningMethod = jwt.SigningMethodES384
+			if tc.method != nil {
+				method, signer = tc.method, jwt.UnsafeAllowNoneSignatureType
+			}
+			token := jwt.NewWithClaims(method, claims)
+			token.Header["kid"] = "k1"
+			text, err := token.SignedString(signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys := tc.keys
+			if keys == nil {
+				keys = []map[string]string{jwk}
+			}
+			set, err := json.Marshal(map[string]any{"keys": keys})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stub := nvidiaStub{verdict: `[["JWT","` + text + `"],{}]`, keys: string(set), status: http.StatusOK}
+			if tc.raw != "" {
+				stub.verdict = tc.raw
+			}
+			if tc.status != 0 {
+				stub.status = tc.status
+			}
+			err = nvidiaVerifier(stub, func() time.Time { return signed.Add(tc.clock) })(t.Context(), `{"nonce":"`+salt+`"}`)
+			var refusal *near.Error
+			if errors.As(err, &refusal); (err == nil) != (tc.code == "") || (refusal != nil && refusal.Code != tc.code) {
+				t.Fatalf("want %q, got %v (%v)", tc.code, err, errors.Unwrap(err))
+			}
+			if err != nil && dispatchFailure(err) != stageVerification {
+				t.Fatalf("stage %d", dispatchFailure(err))
+			}
+		})
+	}
+}
+
+func TestNVIDIAEvidenceNeedsANonce(t *testing.T) {
+	for _, payload := range []string{"", "{}", `{"nonce":"ab"}`, `{"nonce":"` + strings.Repeat("x", 64) + `"}`} {
+		if nvidiaVerifier(nil, time.Now)(t.Context(), payload) == nil {
+			t.Fatalf("accepted %q", payload)
+		}
+	}
+}
+
+func TestModelPolicyUsesTheClockAllowance(t *testing.T) {
+	if options("synthetic", nil).ModelVerification.GPU.NVIDIA == nil {
+		t.Fatal("the SDK's NVIDIA check refuses every verdict on a slow clock")
+	}
+}
