@@ -1,4 +1,5 @@
 import test from 'node:test';
+import './download.test.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
