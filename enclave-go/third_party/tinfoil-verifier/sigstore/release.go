@@ -72,8 +72,8 @@ func EmbeddedGitHubTUFRoot() []byte {
 // Only a v0.3 Sigstore protobuf bundle carrying an in-toto DSSE envelope and
 // at least one verified RFC 3161 signed timestamp is accepted. GitHub's CA
 // issues no SCTs and writes no transparency log entry. The leaf certificate
-// must have exact SAN https://dotcom.releases.github.com and no OIDC issuer
-// extension. The statement must attest an immutable release of
+// must have exact SAN https://dotcom.releases.github.com and an empty OIDC
+// issuer. The statement must attest an immutable release of
 // edgelesssys/privatemode-public (repositoryId 934881228, ownerId 58512657)
 // with predicateType https://in-toto.io/attestation/release/v0.2, strict
 // vMAJOR.MINOR.PATCH tag matching purl, and exactly one subject named

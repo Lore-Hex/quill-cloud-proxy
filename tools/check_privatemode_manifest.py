@@ -398,6 +398,8 @@ def _compile_reference_limits(ref_doc: dict) -> tuple[dict, dict]:
         "APEIP": first_snp["APEIP"],
         "MinimumTCB": dict(first_snp["MinimumTCB"]),
         "MinimumMitigationVector": first_snp["MinimumMitigationVector"],
+        # A signed release may drop reviewed machines but never add one.
+        "chip_ids": {c.lower() for s in ref_snps for c in s["AllowedChipIDs"]},
     }
     for s in ref_snps[1:]:
         if (
@@ -420,6 +422,8 @@ def _compile_reference_limits(ref_doc: dict) -> tuple[dict, dict]:
         "SMTDisabled": first_tdx["SMTDisabled"],
         "StaticPlatform": first_tdx["StaticPlatform"],
         "MinTCBEvaluationDataNumber": first_tdx["MinTCBEvaluationDataNumber"],
+        "piids": {p.lower() for t in ref_tdxs for p in t["AllowedPIIDs"]},
+        "mr_seams": {t["MrSeam"].lower() for t in ref_tdxs},
     }
     for t in ref_tdxs[1:]:
         if (
@@ -474,6 +478,8 @@ def _validate_doc_against_limits(ref_snp: dict, ref_tdx: dict, doc: dict) -> Non
         for cid in chips:
             if not _is_nonzero_hex(cid, 128):
                 raise ManifestLimitError("snp_allowed_chip_id_invalid")
+            if cid.lower() not in ref_snp["chip_ids"]:
+                raise ManifestLimitError("snp_allowed_chip_id_unreviewed")
         if not _is_nonzero_hex(s["TrustedMeasurement"], 96):
             raise ManifestLimitError("snp_trusted_measurement_invalid")
 
@@ -496,6 +502,8 @@ def _validate_doc_against_limits(ref_snp: dict, ref_tdx: dict, doc: dict) -> Non
             raise ManifestLimitError("tdx_mrtd_invalid")
         if not _is_nonzero_hex(t["MrSeam"], 96):
             raise ManifestLimitError("tdx_mrseam_invalid")
+        if t["MrSeam"].lower() not in ref_tdx["mr_seams"]:
+            raise ManifestLimitError("tdx_mrseam_unreviewed")
         rtmrs = t["Rtmrs"]
         if len(rtmrs) != 4:
             raise ManifestLimitError("tdx_rtmrs_invalid")
@@ -510,6 +518,8 @@ def _validate_doc_against_limits(ref_snp: dict, ref_tdx: dict, doc: dict) -> Non
         for piid in piids:
             if not _is_nonzero_hex(piid, 32):
                 raise ManifestLimitError("tdx_allowed_piid_invalid")
+            if piid.lower() not in ref_tdx["piids"]:
+                raise ManifestLimitError("tdx_allowed_piid_unreviewed")
 
     policies = doc["Policies"]
     if not (3 <= len(policies) <= 64):

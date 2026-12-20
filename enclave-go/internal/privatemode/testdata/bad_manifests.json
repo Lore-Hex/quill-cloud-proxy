@@ -2,133 +2,199 @@
   {
     "name": "snp_bootloader_version_256",
     "tag": "v1.70.0",
-    "replace": {"old": "\"BootloaderVersion\": 12", "new": "\"BootloaderVersion\": 256"},
+    "replace": {
+      "old": "\"BootloaderVersion\": 12",
+      "new": "\"BootloaderVersion\": 256"
+    },
     "reason": "snp_minimum_tcb_out_of_range"
   },
   {
     "name": "snp_tee_version_256",
     "tag": "v1.70.0",
-    "replace": {"old": "\"TEEVersion\": 0", "new": "\"TEEVersion\": 256"},
+    "replace": {
+      "old": "\"TEEVersion\": 0",
+      "new": "\"TEEVersion\": 256"
+    },
     "reason": "snp_minimum_tcb_out_of_range"
   },
   {
     "name": "snp_version_256",
     "tag": "v1.70.0",
-    "replace": {"old": "\"SNPVersion\": 30", "new": "\"SNPVersion\": 256"},
+    "replace": {
+      "old": "\"SNPVersion\": 30",
+      "new": "\"SNPVersion\": 256"
+    },
     "reason": "snp_minimum_tcb_out_of_range"
   },
   {
     "name": "snp_microcode_version_256",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 256"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": 256"
+    },
     "reason": "snp_minimum_tcb_out_of_range"
   },
   {
     "name": "snp_microcode_version_uint64_overflow",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 18446744073709551616"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": 18446744073709551616"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_microcode_version_negative",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": -1"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": -1"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_microcode_version_float",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 91.0"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": 91.0"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_microcode_version_scientific",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 1e2"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": 1e2"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_microcode_version_leading_zero",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 091"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": 091"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_microcode_version_bool",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": true"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": true"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_microcode_version_string",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": \"91\""},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": \"91\""
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_microcode_version_nan",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": NaN"},
+    "replace": {
+      "old": "\"MicrocodeVersion\": 91",
+      "new": "\"MicrocodeVersion\": NaN"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_abi_minor_256",
     "tag": "v1.70.0",
-    "replace": {"old": "\"ABIMinor\": 58", "new": "\"ABIMinor\": 256"},
+    "replace": {
+      "old": "\"ABIMinor\": 58",
+      "new": "\"ABIMinor\": 256"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_abi_major_256",
     "tag": "v1.70.0",
-    "replace": {"old": "\"ABIMajor\": 1", "new": "\"ABIMajor\": 256"},
+    "replace": {
+      "old": "\"ABIMajor\": 1",
+      "new": "\"ABIMajor\": 256"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_abi_minor_uint64_overflow",
     "tag": "v1.70.0",
-    "replace": {"old": "\"ABIMinor\": 58", "new": "\"ABIMinor\": 18446744073709551616"},
+    "replace": {
+      "old": "\"ABIMinor\": 58",
+      "new": "\"ABIMinor\": 18446744073709551616"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_mitigation_vector_uint64_overflow",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MinimumMitigationVector\": 1023", "new": "\"MinimumMitigationVector\": 18446744073709551616"},
+    "replace": {
+      "old": "\"MinimumMitigationVector\": 1023",
+      "new": "\"MinimumMitigationVector\": 18446744073709551616"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_mitigation_vector_negative",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MinimumMitigationVector\": 1023", "new": "\"MinimumMitigationVector\": -1"},
+    "replace": {
+      "old": "\"MinimumMitigationVector\": 1023",
+      "new": "\"MinimumMitigationVector\": -1"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "snp_mitigation_vector_regression",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MinimumMitigationVector\": 1023", "new": "\"MinimumMitigationVector\": 1022"},
+    "replace": {
+      "old": "\"MinimumMitigationVector\": 1023",
+      "new": "\"MinimumMitigationVector\": 1022"
+    },
     "reason": "snp_mitigation_vector_regression"
   },
   {
     "name": "tdx_min_tcb_eval_65536",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 65536"},
+    "replace": {
+      "old": "\"MinTCBEvaluationDataNumber\": 21",
+      "new": "\"MinTCBEvaluationDataNumber\": 65536"
+    },
     "reason": "tdx_minimum_tcb_out_of_range"
   },
   {
     "name": "tdx_min_tcb_eval_uint64_overflow",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 18446744073709551616"},
+    "replace": {
+      "old": "\"MinTCBEvaluationDataNumber\": 21",
+      "new": "\"MinTCBEvaluationDataNumber\": 18446744073709551616"
+    },
     "reason": "invalid_json"
   },
   {
     "name": "tdx_min_tcb_eval_regression",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 20"},
+    "replace": {
+      "old": "\"MinTCBEvaluationDataNumber\": 21",
+      "new": "\"MinTCBEvaluationDataNumber\": 20"
+    },
     "reason": "tdx_minimum_tcb_regression"
   },
   {
     "name": "tdx_min_tcb_eval_float",
     "tag": "v1.70.0",
-    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 21.5"},
+    "replace": {
+      "old": "\"MinTCBEvaluationDataNumber\": 21",
+      "new": "\"MinTCBEvaluationDataNumber\": 21.5"
+    },
     "reason": "invalid_json"
   },
   {
@@ -149,13 +215,19 @@
   {
     "name": "duplicate_json_key",
     "tag": "v1.70.0",
-    "replace": {"old": "\"Debug\": false,", "new": "\"Debug\": false, \"Debug\": false,"},
+    "replace": {
+      "old": "\"Debug\": false,",
+      "new": "\"Debug\": false, \"Debug\": false,"
+    },
     "reason": "duplicate_json_key"
   },
   {
     "name": "unknown_json_key",
     "tag": "v1.70.0",
-    "replace": {"old": "\"SeedshareOwnerPubKeys\":", "new": "\"UnexpectedKey\": 1, \"SeedshareOwnerPubKeys\":"},
+    "replace": {
+      "old": "\"SeedshareOwnerPubKeys\":",
+      "new": "\"UnexpectedKey\": 1, \"SeedshareOwnerPubKeys\":"
+    },
     "reason": "unknown_json_key"
   },
   {
@@ -173,25 +245,37 @@
   {
     "name": "workload_owner_key_digests_nonempty",
     "tag": "v1.70.0",
-    "replace": {"old": "\"SeedshareOwnerPubKeys\":", "new": "\"WorkloadOwnerKeyDigests\": [\"deadbeef\"], \"SeedshareOwnerPubKeys\":"},
+    "replace": {
+      "old": "\"SeedshareOwnerPubKeys\":",
+      "new": "\"WorkloadOwnerKeyDigests\": [\"deadbeef\"], \"SeedshareOwnerPubKeys\":"
+    },
     "reason": "workload_owner_key_digests_nonempty"
   },
   {
     "name": "seedshare_owner_pubkey_hex_whitespace",
     "tag": "v1.70.0",
-    "replace": {"old": "\"3082020a", "new": "\"3082 020a"},
+    "replace": {
+      "old": "\"3082020a",
+      "new": "\"3082 020a"
+    },
     "reason": "seedshare_owner_pubkey_invalid"
   },
   {
     "name": "seedshare_owner_pubkey_empty_string",
     "tag": "v1.70.0",
-    "replace": {"old": "\"3082020a", "new": "\"\", \"3082020a"},
+    "replace": {
+      "old": "\"3082020a",
+      "new": "\"\", \"3082020a"
+    },
     "reason": "seedshare_owner_pubkeys_count"
   },
   {
     "name": "snp_guest_policy_debug_true",
     "tag": "v1.70.0",
-    "replace": {"old": "\"Debug\": false", "new": "\"Debug\": true"},
+    "replace": {
+      "old": "\"Debug\": false",
+      "new": "\"Debug\": true"
+    },
     "reason": "snp_guest_policy_mismatch"
   },
   {
@@ -215,7 +299,10 @@
   {
     "name": "policy_unknown_role",
     "tag": "v1.70.0",
-    "replace": {"old": "\"Role\": \"coordinator\"", "new": "\"Role\": \"admin\""},
+    "replace": {
+      "old": "\"Role\": \"coordinator\"",
+      "new": "\"Role\": \"admin\""
+    },
     "reason": "policy_unknown_role"
   },
   {
@@ -239,7 +326,10 @@
   {
     "name": "snp_tee_version_negative_zero",
     "tag": "v1.70.0",
-    "replace": {"old": "\"TEEVersion\": 0", "new": "\"TEEVersion\": -0"},
+    "replace": {
+      "old": "\"TEEVersion\": 0",
+      "new": "\"TEEVersion\": -0"
+    },
     "reason": "invalid_json"
   },
   {
@@ -286,5 +376,32 @@
       "new": "\"\\u001capps/v1/Deployment/continuum-689d49/unstructured-api\""
     },
     "reason": "policy_workload_secret_id_invalid"
+  },
+  {
+    "name": "snp_unreviewed_chip_id",
+    "tag": "v1.70.0",
+    "replace": {
+      "old": "\"06B3977C15C8E92E9897EBC3A0BE1E6EF6E2E70F9B57A327854F8E735A608EC1E528821C2FA770E0DD175CFD421E492C45A164457C4C669674B695368C08D36D\"",
+      "new": "\"16B3977C15C8E92E9897EBC3A0BE1E6EF6E2E70F9B57A327854F8E735A608EC1E528821C2FA770E0DD175CFD421E492C45A164457C4C669674B695368C08D36D\""
+    },
+    "reason": "snp_allowed_chip_id_unreviewed"
+  },
+  {
+    "name": "tdx_unreviewed_piid",
+    "tag": "v1.70.0",
+    "replace": {
+      "old": "\"0c47f6f7587ddb0cfbb0fed9e4537ea7\"",
+      "new": "\"1c47f6f7587ddb0cfbb0fed9e4537ea7\""
+    },
+    "reason": "tdx_allowed_piid_unreviewed"
+  },
+  {
+    "name": "tdx_unreviewed_seam",
+    "tag": "v1.70.0",
+    "replace": {
+      "old": "\"ab62561a173acbd18ee50ff37750db44184c6cf5e886df74247cc575e163b04c34b9e18374757c235affa614d4127f6b\"",
+      "new": "\"1b62561a173acbd18ee50ff37750db44184c6cf5e886df74247cc575e163b04c34b9e18374757c235affa614d4127f6b\""
+    },
+    "reason": "tdx_mrseam_unreviewed"
   }
 ]

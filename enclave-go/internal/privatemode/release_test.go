@@ -102,7 +102,13 @@ func TestHistoricalManifestReplay(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reference %s failed to compile limits: %v", prevName, err)
 			}
-			if err := limits.validate(raw, ver); err != nil {
+			err = limits.validate(raw, ver)
+			if name == "12.json" {
+				// The one release that added a machine: it needs a reviewed pin.
+				if refusalReason(err) != "tdx_mrseam_unreviewed" {
+					t.Errorf("release adding a machine: got %v, want tdx_mrseam_unreviewed", err)
+				}
+			} else if err != nil {
 				t.Errorf("historical transition %s -> %s refused by limits: %v", prevName, name, err)
 			}
 		}

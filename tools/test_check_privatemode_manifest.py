@@ -157,7 +157,14 @@ class ManifestDriftTests(unittest.TestCase):
         for i in range(1, len(files)):
             prev = files[i - 1].read_bytes()
             cur = files[i].read_bytes()
-            checker.validate_manifest_limits(prev, f"v1.{57 + i - 1}.0", cur, f"v1.{57 + i}.0")
+            args = (prev, f"v1.{57 + i - 1}.0", cur, f"v1.{57 + i}.0")
+            if files[i].name == "12.json":
+                # The one release that added a machine: it needs a reviewed pin.
+                with self.assertRaises(checker.ManifestLimitError) as ctx:
+                    checker.validate_manifest_limits(*args)
+                self.assertEqual(ctx.exception.reason, "tdx_mrseam_unreviewed")
+            else:
+                checker.validate_manifest_limits(*args)
 
     def test_discover_release_tags_parses_real_bundle(self):
         bundle_path = ROOT / "enclave-go/sidecar/testdata/privatemode-release/bundle-v1.69.0.json"

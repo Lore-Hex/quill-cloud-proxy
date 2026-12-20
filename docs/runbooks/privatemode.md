@@ -80,6 +80,10 @@ Decision and realtime APIs remain unsupported.
   Policies (3-64 entries, exactly one `Role: coordinator`, exactly one
   `secret-service`, one namespace matching `continuum-[0-9a-f]{6}`, non-empty
   `SANs`, no unknown `Role`).
+  Every `AllowedChipIDs`, `AllowedPIIDs` and `MrSeam` value must already be in
+  the compiled manifest, so a release may drop a reviewed machine but never add
+  one. A release that adds hardware (1 of the 13 so far) is refused until a
+  reviewed pin ships.
 - **Zero-downtime switching and observability:** Accepted releases start a
   second local proxy on the other fixed loopback port (`18489` / `18490`) while
   `BaseURL` stays unchanged; once ready, the gateway publishes the new client
@@ -110,7 +114,8 @@ Decision and realtime APIs remain unsupported.
   verification of vendor workload images or Contrast policy hashes.
 - A compromised maintainer account or GitHub release signing service could still
   publish a signed manifest with different measurements or recovery keys that
-  fit inside the compiled limits. Independent source review and Contrast policy
+  fit inside the compiled limits. It could not add hardware: the workload would
+  still have to run on a machine whose identity we already reviewed. Independent source review and Contrast policy
   reproduction remain required for full build-to-deployment assurance and before
   updating the compiled pin or enabling newly added models in `AllowedModel`.
 - Unverified CDN changes, manifests breaking any compiled limit, or unpinned

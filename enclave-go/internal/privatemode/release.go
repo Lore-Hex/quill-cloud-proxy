@@ -261,6 +261,12 @@ type manifestLimits struct {
 	minVersion semver
 	snp        snpReferenceValue
 	tdx        tdxReferenceValue
+	// Physical machines and TDX modules named by the compiled manifest. A
+	// signed release may drop some but never add one: a stolen publishing
+	// account alone must not be able to admit other hardware.
+	chipIDs map[string]bool
+	piids   map[string]bool
+	mrSeams map[string]bool
 }
 
 func compileEmbeddedLimits() (*manifestLimits, error) {
@@ -309,6 +315,20 @@ func compileManifestLimits(referenceManifest []byte, minVersion string) (*manife
 		minVersion: v,
 		snp:        refSNP,
 		tdx:        refTDX,
+		chipIDs:    map[string]bool{},
+		piids:      map[string]bool{},
+		mrSeams:    map[string]bool{},
+	}
+	for _, s := range doc.ReferenceValues.SNP {
+		for _, id := range s.AllowedChipIDs {
+			limits.chipIDs[strings.ToLower(id)] = true
+		}
+	}
+	for _, t := range doc.ReferenceValues.TDX {
+		limits.mrSeams[strings.ToLower(t.MrSeam)] = true
+		for _, id := range t.AllowedPIIDs {
+			limits.piids[strings.ToLower(id)] = true
+		}
 	}
 	// The embedded reference itself must satisfy its own compiled limits.
 	if err := limits.validate(referenceManifest, minVersion); err != nil {
@@ -433,6 +453,9 @@ func (l *manifestLimits) validateSNP(entries []snpReferenceValue) error {
 			if !isNonZeroHex(chipID, snpChipIDHexLen) {
 				return refuse("snp_allowed_chip_id_invalid")
 			}
+			if !l.chipIDs[strings.ToLower(chipID)] {
+				return refuse("snp_allowed_chip_id_unreviewed")
+			}
 		}
 		if !isNonZeroHex(s.TrustedMeasurement, snpMeasurementHexLen) {
 			return refuse("snp_trusted_measurement_invalid")
@@ -469,6 +492,9 @@ func (l *manifestLimits) validateTDX(entries []tdxReferenceValue) error {
 		if !isNonZeroHex(t.MrSeam, tdxMeasurementHexLen) {
 			return refuse("tdx_mrseam_invalid")
 		}
+		if !l.mrSeams[strings.ToLower(t.MrSeam)] {
+			return refuse("tdx_mrseam_unreviewed")
+		}
 		if len(t.Rtmrs) != 4 {
 			return refuse("tdx_rtmrs_invalid")
 		}
@@ -486,6 +512,9 @@ func (l *manifestLimits) validateTDX(entries []tdxReferenceValue) error {
 		for _, piid := range t.AllowedPIIDs {
 			if !isNonZeroHex(piid, tdxPIIDHexLen) {
 				return refuse("tdx_allowed_piid_invalid")
+			}
+			if !l.piids[strings.ToLower(piid)] {
+				return refuse("tdx_allowed_piid_unreviewed")
 			}
 		}
 	}
