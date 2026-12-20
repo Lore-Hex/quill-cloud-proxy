@@ -184,7 +184,7 @@ func (m *multiClient) InvokeStreaming(
 	}
 	provider := normalizeDirectProvider(option.Provider)
 	if provider == "stealth" {
-		return m.invokeRedDolphin(ctx, req, body, out, option)
+		return m.invokeStealthPreview(ctx, req, body, out, option)
 	}
 	if provider == "phala" && (option.Model == phalaEmbeddingID || option.UpstreamModel == phalaEmbeddingModel || trustedrouter.ConfidentialOnly(ctx)) {
 		return errPhalaACI
