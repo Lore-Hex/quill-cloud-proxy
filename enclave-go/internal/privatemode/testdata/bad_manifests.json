@@ -1,0 +1,239 @@
+[
+  {
+    "name": "snp_bootloader_version_256",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"BootloaderVersion\": 12", "new": "\"BootloaderVersion\": 256"},
+    "reason": "snp_minimum_tcb_out_of_range"
+  },
+  {
+    "name": "snp_tee_version_256",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"TEEVersion\": 0", "new": "\"TEEVersion\": 256"},
+    "reason": "snp_minimum_tcb_out_of_range"
+  },
+  {
+    "name": "snp_version_256",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"SNPVersion\": 30", "new": "\"SNPVersion\": 256"},
+    "reason": "snp_minimum_tcb_out_of_range"
+  },
+  {
+    "name": "snp_microcode_version_256",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 256"},
+    "reason": "snp_minimum_tcb_out_of_range"
+  },
+  {
+    "name": "snp_microcode_version_uint64_overflow",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 18446744073709551616"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_microcode_version_negative",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": -1"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_microcode_version_float",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 91.0"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_microcode_version_scientific",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 1e2"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_microcode_version_leading_zero",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": 091"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_microcode_version_bool",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": true"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_microcode_version_string",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": \"91\""},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_microcode_version_nan",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MicrocodeVersion\": 91", "new": "\"MicrocodeVersion\": NaN"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_abi_minor_256",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"ABIMinor\": 58", "new": "\"ABIMinor\": 256"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_abi_major_256",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"ABIMajor\": 1", "new": "\"ABIMajor\": 256"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_abi_minor_uint64_overflow",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"ABIMinor\": 58", "new": "\"ABIMinor\": 18446744073709551616"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_mitigation_vector_uint64_overflow",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MinimumMitigationVector\": 1023", "new": "\"MinimumMitigationVector\": 18446744073709551616"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_mitigation_vector_negative",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MinimumMitigationVector\": 1023", "new": "\"MinimumMitigationVector\": -1"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "snp_mitigation_vector_regression",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MinimumMitigationVector\": 1023", "new": "\"MinimumMitigationVector\": 1022"},
+    "reason": "snp_mitigation_vector_regression"
+  },
+  {
+    "name": "tdx_min_tcb_eval_65536",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 65536"},
+    "reason": "tdx_minimum_tcb_out_of_range"
+  },
+  {
+    "name": "tdx_min_tcb_eval_uint64_overflow",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 18446744073709551616"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "tdx_min_tcb_eval_regression",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 20"},
+    "reason": "tdx_minimum_tcb_regression"
+  },
+  {
+    "name": "tdx_min_tcb_eval_float",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"MinTCBEvaluationDataNumber\": 21", "new": "\"MinTCBEvaluationDataNumber\": 21.5"},
+    "reason": "invalid_json"
+  },
+  {
+    "name": "tag_below_compiled_version",
+    "tag": "v1.68.0",
+    "reason": "tag_below_compiled_version"
+  },
+  {
+    "name": "tag_component_uint64_overflow",
+    "tag": "v18446744073709551616.0.0",
+    "reason": "invalid_tag"
+  },
+  {
+    "name": "tag_prerelease_refused",
+    "tag": "v1.70.0-rc1",
+    "reason": "invalid_tag"
+  },
+  {
+    "name": "duplicate_json_key",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"Debug\": false,", "new": "\"Debug\": false, \"Debug\": false,"},
+    "reason": "duplicate_json_key"
+  },
+  {
+    "name": "unknown_json_key",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"SeedshareOwnerPubKeys\":", "new": "\"UnexpectedKey\": 1, \"SeedshareOwnerPubKeys\":"},
+    "reason": "unknown_json_key"
+  },
+  {
+    "name": "trailing_json_garbage",
+    "tag": "v1.70.0",
+    "append": " {}",
+    "reason": "invalid_json"
+  },
+  {
+    "name": "empty_manifest",
+    "tag": "v1.70.0",
+    "raw": "",
+    "reason": "manifest_size"
+  },
+  {
+    "name": "workload_owner_key_digests_nonempty",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"SeedshareOwnerPubKeys\":", "new": "\"WorkloadOwnerKeyDigests\": [\"deadbeef\"], \"SeedshareOwnerPubKeys\":"},
+    "reason": "workload_owner_key_digests_nonempty"
+  },
+  {
+    "name": "seedshare_owner_pubkey_hex_whitespace",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"3082020a", "new": "\"3082 020a"},
+    "reason": "seedshare_owner_pubkey_invalid"
+  },
+  {
+    "name": "seedshare_owner_pubkey_empty_string",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"3082020a", "new": "\"\", \"3082020a"},
+    "reason": "seedshare_owner_pubkeys_count"
+  },
+  {
+    "name": "snp_guest_policy_debug_true",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"Debug\": false", "new": "\"Debug\": true"},
+    "reason": "snp_guest_policy_mismatch"
+  },
+  {
+    "name": "snp_trusted_measurement_all_zeros",
+    "tag": "v1.70.0",
+    "replace": {
+      "old": "\"TrustedMeasurement\": \"bd9fb5cf452678c7a32d41132ff97cb75f05db547a248a21086872d6034358c20490fc3b89d27dbfe47401d398bea0c0\"",
+      "new": "\"TrustedMeasurement\": \"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\""
+    },
+    "reason": "snp_trusted_measurement_invalid"
+  },
+  {
+    "name": "tdx_rtmr3_nonzero",
+    "tag": "v1.70.0",
+    "replace": {
+      "old": "\"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\"",
+      "new": "\"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001\""
+    },
+    "reason": "tdx_rtmr3_nonzero"
+  },
+  {
+    "name": "policy_unknown_role",
+    "tag": "v1.70.0",
+    "replace": {"old": "\"Role\": \"coordinator\"", "new": "\"Role\": \"admin\""},
+    "reason": "policy_unknown_role"
+  },
+  {
+    "name": "policy_multiple_namespaces",
+    "tag": "v1.70.0",
+    "replace": {
+      "old": "\"apps/v1/Deployment/continuum-689d49/unstructured-api\"",
+      "new": "\"apps/v1/Deployment/continuum-111111/unstructured-api\""
+    },
+    "reason": "policy_multiple_namespaces"
+  },
+  {
+    "name": "policy_sans_empty",
+    "tag": "v1.70.0",
+    "replace": {
+      "old": "\"SANs\": [\n        \"coordinator\"\n      ]",
+      "new": "\"SANs\": []"
+    },
+    "reason": "policy_sans_empty"
+  }
+]

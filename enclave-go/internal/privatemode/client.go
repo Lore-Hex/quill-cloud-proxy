@@ -15,10 +15,12 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -125,12 +127,147 @@ func localClientForPort(cert *x509.Certificate, port int) *http.Client {
 		MaxIdleConnsPerHost:   64,
 	}
 	return &http.Client{
-		Transport: restrictedTransport{transport}, Timeout: 15 * time.Minute,
+		Transport:     restrictedTransport{base: transport, inflight: newInflightTracker()},
+		Timeout:       15 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("privatemode: redirect refused") },
 	}
 }
 
-type restrictedTransport struct{ base *http.Transport }
+type inflightTracker struct {
+	mu      sync.Mutex
+	count   int
+	seq     uint64
+	changed chan struct{}
+}
+
+func newInflightTracker() *inflightTracker {
+	return &inflightTracker{changed: make(chan struct{}, 1)}
+}
+
+func (t *inflightTracker) inc() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.count++
+	t.seq++
+	t.mu.Unlock()
+	t.notify()
+}
+
+func (t *inflightTracker) dec() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.count--
+	t.seq++
+	t.mu.Unlock()
+	t.notify()
+}
+
+func (t *inflightTracker) notify() {
+	select {
+	case t.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (t *inflightTracker) state() (count int, seq uint64) {
+	if t == nil {
+		return 0, 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.count, t.seq
+}
+
+type inflightBody struct {
+	io.ReadCloser
+	tracker *inflightTracker
+	once    sync.Once
+}
+
+func (b *inflightBody) finish() {
+	b.once.Do(func() {
+		b.tracker.dec()
+	})
+}
+
+func (b *inflightBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.finish()
+	}
+	return n, err
+}
+
+func (b *inflightBody) Close() error {
+	defer b.finish()
+	return b.ReadCloser.Close()
+}
+
+func roundTripTracked(base http.RoundTripper, tracker *inflightTracker, r *http.Request) (*http.Response, error) {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	tracker.inc()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			tracker.dec()
+		}
+	}()
+	resp, err := base.RoundTrip(r)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	if tracker != nil {
+		resp.Body = &inflightBody{ReadCloser: resp.Body, tracker: tracker}
+		handedOff = true
+	}
+	return resp, nil
+}
+
+type trackedRoundTripper struct {
+	base     http.RoundTripper
+	inflight *inflightTracker
+}
+
+func (t *trackedRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return roundTripTracked(t.base, t.inflight, r)
+}
+
+func attachInflightTracker(client *http.Client) *inflightTracker {
+	if client == nil {
+		return nil
+	}
+	switch tr := client.Transport.(type) {
+	case restrictedTransport:
+		if tr.inflight != nil {
+			return tr.inflight
+		}
+		tracker := newInflightTracker()
+		tr.inflight = tracker
+		client.Transport = tr
+		return tracker
+	case *trackedRoundTripper:
+		if tr.inflight != nil {
+			return tr.inflight
+		}
+	}
+	tracker := newInflightTracker()
+	client.Transport = &trackedRoundTripper{
+		base:     client.Transport,
+		inflight: tracker,
+	}
+	return tracker
+}
+
+type restrictedTransport struct {
+	base     *http.Transport
+	inflight *inflightTracker
+}
 
 func (t restrictedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Scheme != "https" || r.URL.Host != proxyAuthority || r.URL.User != nil || r.URL.RawQuery != "" ||
@@ -146,5 +283,5 @@ func (t restrictedTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		}
 		return nil, err
 	}
-	return t.base.RoundTrip(r)
+	return roundTripTracked(t.base, t.inflight, r)
 }

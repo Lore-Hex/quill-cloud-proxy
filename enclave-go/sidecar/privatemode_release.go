@@ -1,10 +1,11 @@
 // Privatemode release manifest verification.
 //
 // The sidecar periodically fetches the live Privatemode manifest from the
-// vendor CDN. Whenever its SHA-256 differs from the last verified release, the
-// sidecar fetches the repository's GitHub attestations for that digest and
-// verifies an inline immutable release bundle against GitHub's Sigstore
-// trusted root.
+// vendor CDN. Whenever its SHA-256 differs from the last verified release (or
+// every 6 hours for the cached digest to pick up a newer tag for identical
+// manifest bytes), the sidecar fetches the repository's GitHub attestations
+// for that digest and verifies all inline immutable release bundles against
+// GitHub's Sigstore trusted root, choosing the highest verified semver tag.
 //
 // All endpoints, repository identifiers, limits, and intervals are compiled
 // constants; nothing from the environment, flags, or request input can change
@@ -30,6 +31,8 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,22 +49,35 @@ const (
 	privatemodeManifestTimeout      = 15 * time.Second
 	privatemodeAttestationsTimeout  = 15 * time.Second
 
-	privatemodePollInterval = 2 * time.Minute
-	privatemodePollJitter   = 15 * time.Second
-	privatemodeBackoffMin   = 2 * time.Minute
-	privatemodeBackoffMax   = 10 * time.Minute
+	privatemodePollInterval          = 2 * time.Minute
+	privatemodePollJitter            = 15 * time.Second
+	privatemodeBackoffMin            = 2 * time.Minute
+	privatemodeBackoffMax            = 10 * time.Minute
+	privatemodeRateLimitMaxWait      = 60 * time.Minute
+	privatemodeDigestRecheckInterval = 6 * time.Hour
 
-	privatemodeReasonUnavailable        = "privatemode release unavailable"
-	privatemodeReasonManifestFetch      = "privatemode manifest fetch failed"
-	privatemodeReasonAttestationsFetch  = "privatemode attestations fetch failed"
-	privatemodeReasonVerificationFailed = "privatemode release verification failed"
+	privatemodeCheckOK                       = "ok"
+	privatemodeReasonUnavailable             = "privatemode release unavailable"
+	privatemodeReasonDisabled                = "privatemode release disabled"
+	privatemodeReasonManifestFetch           = "privatemode manifest fetch failed"
+	privatemodeReasonAttestationsFetch       = "privatemode attestations fetch failed"
+	privatemodeReasonAttestationsRateLimited = "privatemode attestations rate limited"
+	privatemodeReasonVerificationFailed      = "privatemode release verification failed"
 )
 
 type privatemodeReleaseResponse struct {
-	Manifest string    `json:"manifest"`
-	SHA256   string    `json:"sha256"`
-	Tag      string    `json:"tag"`
-	SignedAt time.Time `json:"signed_at"`
+	Manifest    string    `json:"manifest"`
+	SHA256      string    `json:"sha256"`
+	Tag         string    `json:"tag"`
+	SignedAt    time.Time `json:"signed_at"`
+	LastCheck   string    `json:"last_check"`
+	LastCheckAt string    `json:"last_check_at"`
+}
+
+type privatemodeReleaseUnavailableResponse struct {
+	Error       string `json:"error"`
+	LastCheck   string `json:"last_check"`
+	LastCheckAt string `json:"last_check_at,omitempty"`
 }
 
 type verifiedPrivatemodeRelease struct {
@@ -71,16 +87,31 @@ type verifiedPrivatemodeRelease struct {
 	signedAt time.Time
 }
 
+type httpStatusError struct {
+	status     int
+	retryAfter time.Duration
+	rateLimit  bool
+}
+
+func (e *httpStatusError) Error() string {
+	return "unexpected HTTP status " + strconv.Itoa(e.status)
+}
+
 type privatemodeReleaseWatcher struct {
 	root *tufRootRefresher
 
 	httpClient *http.Client
 	pollAfter  func(time.Duration) <-chan time.Time
 	jitter     func(time.Duration) time.Duration
+	now        func() time.Time
 
-	mu         sync.RWMutex
-	verified   *verifiedPrivatemodeRelease
-	lastReason string
+	mu               sync.RWMutex
+	verified         *verifiedPrivatemodeRelease
+	lastLookupAt     time.Time
+	lastReason       string
+	lastCheck        string
+	lastCheckAt      time.Time
+	lastFailedLogKey string
 }
 
 func newPrivatemodeReleaseWatcher() *privatemodeReleaseWatcher {
@@ -107,7 +138,9 @@ func newPrivatemodeReleaseWatcherFrom(
 		httpClient: httpClient,
 		pollAfter:  time.After,
 		jitter:     cryptoRandDuration,
+		now:        time.Now,
 		lastReason: privatemodeReasonUnavailable,
+		lastCheck:  privatemodeReasonUnavailable,
 	}
 }
 
@@ -122,20 +155,86 @@ func cryptoRandDuration(limit time.Duration) time.Duration {
 	return time.Duration(n.Int64())
 }
 
-// pollLoop polls the CDN manifest at startup and every 2 minutes with jitter,
-// backing off between 2 and 10 minutes on failure to stay well inside GitHub's
-// 60 req/hr unauthenticated API limit.
+func (w *privatemodeReleaseWatcher) currentTime() time.Time {
+	if w.now != nil {
+		return w.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (w *privatemodeReleaseWatcher) markDisabled() {
+	w.mu.Lock()
+	w.lastReason = privatemodeReasonDisabled
+	w.lastCheck = privatemodeReasonDisabled
+	w.mu.Unlock()
+}
+
+// spreadBackoff spreads interval uniformly over [interval/2, interval].
+func (w *privatemodeReleaseWatcher) spreadBackoff(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	half := interval / 2
+	span := interval - half
+	if span <= 0 || w.jitter == nil {
+		return half
+	}
+	j := w.jitter(span + 1)
+	if j < 0 {
+		j = 0
+	}
+	if j > span {
+		j = span
+	}
+	return half + j
+}
+
+// parseRateLimitDelay extracts the longest positive wait requested by
+// Retry-After (seconds or HTTP-date) or X-RateLimit-Reset (Unix epoch seconds),
+// capped at privatemodeRateLimitMaxWait (60 minutes).
+func parseRateLimitDelay(h http.Header, now time.Time) time.Duration {
+	var best time.Duration
+	if raw := strings.TrimSpace(h.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if secs > 0 {
+				if secs >= int64(privatemodeRateLimitMaxWait/time.Second) {
+					best = max(best, privatemodeRateLimitMaxWait)
+				} else {
+					best = max(best, time.Duration(secs)*time.Second)
+				}
+			}
+		} else if parsed, err := http.ParseTime(raw); err == nil {
+			if d := parsed.Sub(now); d > 0 {
+				best = max(best, d)
+			}
+		}
+	}
+	if raw := strings.TrimSpace(h.Get("X-RateLimit-Reset")); raw != "" {
+		if unixSec, err := strconv.ParseInt(raw, 10, 64); err == nil && unixSec > 0 {
+			if d := time.Unix(unixSec, 0).Sub(now); d > 0 {
+				best = max(best, d)
+			}
+		}
+	}
+	if best > privatemodeRateLimitMaxWait {
+		best = privatemodeRateLimitMaxWait
+	}
+	return best
+}
+
+// pollLoop polls the CDN manifest at startup and every 2 minutes with jitter.
+// On failure it spreads exponential backoff (2 to 10 minutes) across
+// [interval/2, interval], and on HTTP 403/429 honours Retry-After and
+// X-RateLimit-Reset (at least the normal backoff and at most 60 minutes).
 func (w *privatemodeReleaseWatcher) pollLoop(ctx context.Context) {
 	backoff := privatemodeBackoffMin
 	for {
 		var wait time.Duration
 		if err := w.pollOnce(ctx); err != nil {
-			wait = backoff
-			if w.jitter != nil {
-				j := w.jitter(privatemodePollJitter)
-				if j > 0 {
-					wait = min(wait+j, privatemodeBackoffMax)
-				}
+			wait = w.spreadBackoff(backoff)
+			var statusErr *httpStatusError
+			if errors.As(err, &statusErr) && statusErr.rateLimit && statusErr.retryAfter > 0 {
+				wait = min(max(wait, statusErr.retryAfter), privatemodeRateLimitMaxWait)
 			}
 			backoff = min(backoff*2, privatemodeBackoffMax)
 		} else {
@@ -158,32 +257,77 @@ func (w *privatemodeReleaseWatcher) pollLoop(ctx context.Context) {
 func (w *privatemodeReleaseWatcher) pollOnce(ctx context.Context) error {
 	manifestBytes, err := w.fetchManifest(ctx)
 	if err != nil {
-		w.recordFailure(privatemodeReasonManifestFetch)
+		w.recordFailure(privatemodeReasonManifestFetch, "")
 		return err
 	}
 	sum := sha256.Sum256(manifestBytes)
 	sha256Hex := hex.EncodeToString(sum[:])
 
-	if current := w.snapshot(); current != nil && current.sha256 == sha256Hex {
+	now := w.currentTime()
+	current, lastLookupAt := w.snapshotWithLookup()
+	if current != nil && current.sha256 == sha256Hex {
+		if !lastLookupAt.IsZero() && now.Sub(lastLookupAt) < privatemodeDigestRecheckInterval {
+			w.recordSuccessCheck(now)
+			return nil
+		}
+		// Periodic 6-hour recheck of the cached digest to discover a newer
+		// tag signed for identical manifest bytes. A failure here changes
+		// nothing about the verified release or check visibility.
+		w.recordLookupAttempt(sha256Hex, now)
+		bundles, err := w.fetchAttestationBundles(ctx, sha256Hex)
+		if err != nil || len(bundles) == 0 {
+			return nil
+		}
+		tag, signedAt, err := w.verifyBundles(ctx, manifestBytes, bundles)
+		if err != nil {
+			return nil
+		}
+		w.mu.Lock()
+		changed := false
+		if w.verified != nil && w.verified.sha256 == sha256Hex {
+			if compareSemverTags(tag, w.verified.tag) > 0 {
+				w.verified = &verifiedPrivatemodeRelease{
+					manifest: bytes.Clone(manifestBytes),
+					sha256:   sha256Hex,
+					tag:      tag,
+					signedAt: signedAt.UTC(),
+				}
+				changed = true
+			}
+			w.lastLookupAt = now
+			w.lastCheck = privatemodeCheckOK
+			w.lastCheckAt = now
+			w.lastFailedLogKey = ""
+		}
+		w.mu.Unlock()
+		if changed {
+			log.Printf("privatemode release: verified tag=%s sha256=%s", tag, sha256Hex)
+		}
 		return nil
 	}
 
 	bundles, err := w.fetchAttestationBundles(ctx, sha256Hex)
 	if err != nil {
-		w.recordFailure(privatemodeReasonAttestationsFetch)
+		reason := privatemodeReasonAttestationsFetch
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.rateLimit {
+			reason = privatemodeReasonAttestationsRateLimited
+		}
+		w.recordFailure(reason, sha256Hex)
 		return err
 	}
 	if len(bundles) == 0 {
-		w.recordFailure(privatemodeReasonVerificationFailed)
+		w.recordFailure(privatemodeReasonVerificationFailed, sha256Hex)
 		return errors.New("no inline attestation bundles")
 	}
 
 	tag, signedAt, err := w.verifyBundles(ctx, manifestBytes, bundles)
 	if err != nil {
-		w.recordFailure(privatemodeReasonVerificationFailed)
+		w.recordFailure(privatemodeReasonVerificationFailed, sha256Hex)
 		return err
 	}
 
+	checkedAt := w.currentTime()
 	w.mu.Lock()
 	changed := w.verified == nil || w.verified.sha256 != sha256Hex || w.verified.tag != tag
 	w.verified = &verifiedPrivatemodeRelease{
@@ -192,6 +336,10 @@ func (w *privatemodeReleaseWatcher) pollOnce(ctx context.Context) error {
 		tag:      tag,
 		signedAt: signedAt.UTC(),
 	}
+	w.lastLookupAt = checkedAt
+	w.lastCheck = privatemodeCheckOK
+	w.lastCheckAt = checkedAt
+	w.lastFailedLogKey = ""
 	w.mu.Unlock()
 
 	if changed {
@@ -200,30 +348,80 @@ func (w *privatemodeReleaseWatcher) pollOnce(ctx context.Context) error {
 	return nil
 }
 
-func (w *privatemodeReleaseWatcher) recordFailure(reason string) {
+func (w *privatemodeReleaseWatcher) recordLookupAttempt(sha256Hex string, at time.Time) {
 	w.mu.Lock()
-	w.lastReason = reason
+	if w.verified != nil && w.verified.sha256 == sha256Hex {
+		w.lastLookupAt = at
+	}
 	w.mu.Unlock()
 }
 
+func (w *privatemodeReleaseWatcher) recordSuccessCheck(at time.Time) {
+	w.mu.Lock()
+	w.lastCheck = privatemodeCheckOK
+	w.lastCheckAt = at
+	w.lastFailedLogKey = ""
+	w.mu.Unlock()
+}
+
+func (w *privatemodeReleaseWatcher) recordFailure(reason, digest string) {
+	now := w.currentTime()
+	key := reason + "|" + digest
+	w.mu.Lock()
+	w.lastReason = reason
+	w.lastCheck = reason
+	w.lastCheckAt = now
+	shouldLog := key != w.lastFailedLogKey
+	if shouldLog {
+		w.lastFailedLogKey = key
+	}
+	w.mu.Unlock()
+
+	if shouldLog {
+		if digest != "" {
+			log.Printf("privatemode release: check failed reason=%s sha256=%s", reason, digest)
+		} else {
+			log.Printf("privatemode release: check failed reason=%s", reason)
+		}
+	}
+}
+
 func (w *privatemodeReleaseWatcher) snapshot() *verifiedPrivatemodeRelease {
+	rel, _ := w.snapshotWithLookup()
+	return rel
+}
+
+func (w *privatemodeReleaseWatcher) snapshotWithLookup() (*verifiedPrivatemodeRelease, time.Time) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.verified == nil {
-		return nil
+		return nil, w.lastLookupAt
 	}
 	cp := *w.verified
 	cp.manifest = bytes.Clone(w.verified.manifest)
-	return &cp
+	return &cp, w.lastLookupAt
 }
 
-func (w *privatemodeReleaseWatcher) unavailableReason() string {
+func (w *privatemodeReleaseWatcher) responseSnapshot() (rel *verifiedPrivatemodeRelease, reason, lastCheck, lastCheckAt string) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	if w.lastReason == "" {
-		return privatemodeReasonUnavailable
+	if w.verified != nil {
+		cp := *w.verified
+		cp.manifest = bytes.Clone(w.verified.manifest)
+		rel = &cp
 	}
-	return w.lastReason
+	reason = w.lastReason
+	if reason == "" {
+		reason = privatemodeReasonUnavailable
+	}
+	lastCheck = w.lastCheck
+	if lastCheck == "" {
+		lastCheck = reason
+	}
+	if !w.lastCheckAt.IsZero() {
+		lastCheckAt = w.lastCheckAt.UTC().Format(time.RFC3339Nano)
+	}
+	return rel, reason, lastCheck, lastCheckAt
 }
 
 func (w *privatemodeReleaseWatcher) fetchManifest(ctx context.Context) ([]byte, error) {
@@ -241,7 +439,16 @@ func (w *privatemodeReleaseWatcher) fetchManifest(ctx context.Context) ([]byte, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("unexpected manifest HTTP status")
+		rateLimit := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests
+		var retryAfter time.Duration
+		if rateLimit {
+			retryAfter = parseRateLimitDelay(resp.Header, w.currentTime())
+		}
+		return nil, &httpStatusError{
+			status:     resp.StatusCode,
+			retryAfter: retryAfter,
+			rateLimit:  rateLimit,
+		}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, privatemodeManifestMaxBytes+1))
 	if err != nil {
@@ -269,7 +476,16 @@ func (w *privatemodeReleaseWatcher) fetchAttestationBundles(ctx context.Context,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("unexpected attestations HTTP status")
+		rateLimit := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests
+		var retryAfter time.Duration
+		if rateLimit {
+			retryAfter = parseRateLimitDelay(resp.Header, w.currentTime())
+		}
+		return nil, &httpStatusError{
+			status:     resp.StatusCode,
+			retryAfter: retryAfter,
+			rateLimit:  rateLimit,
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, privatemodeAttestationsMaxBytes+1))
 	if err != nil {
@@ -297,32 +513,48 @@ func (w *privatemodeReleaseWatcher) fetchAttestationBundles(ctx context.Context,
 	return bundles, nil
 }
 
-// verifyBundles tries each inline bundle against the current GitHub trusted
-// root. If none verifies, it attempts one bounded on-demand TUF refresh
-// (respecting the 10-minute pause) and retries once under the refreshed root
-// if the root changed.
+// verifyBundles verifies every inline bundle against the current GitHub
+// trusted root and selects the highest verified semver tag. If no bundle
+// verifies, it attempts one bounded on-demand TUF refresh (respecting the
+// 10-minute pause) and retries once under the refreshed root if it changed.
 func (w *privatemodeReleaseWatcher) verifyBundles(ctx context.Context, manifestBytes []byte, bundles [][]byte) (string, time.Time, error) {
 	client := w.root.current.Load()
-	if tag, signedAt, err := verifyAnyGitHubReleaseBundle(client, manifestBytes, bundles); err == nil {
+	if tag, signedAt, err := verifyHighestGitHubReleaseBundle(client, manifestBytes, bundles); err == nil {
 		return tag, signedAt, nil
 	}
 	if refreshed := w.root.refreshOnDemand(ctx, client); refreshed != nil {
-		return verifyAnyGitHubReleaseBundle(refreshed, manifestBytes, bundles)
+		return verifyHighestGitHubReleaseBundle(refreshed, manifestBytes, bundles)
 	}
 	return "", time.Time{}, errors.New("no inline bundle verified")
 }
 
-func verifyAnyGitHubReleaseBundle(client *sigstore.Client, manifestBytes []byte, bundles [][]byte) (string, time.Time, error) {
+func verifyHighestGitHubReleaseBundle(client *sigstore.Client, manifestBytes []byte, bundles [][]byte) (string, time.Time, error) {
 	if client == nil {
 		return "", time.Time{}, errors.New("no GitHub trusted root is loaded")
 	}
-	var lastErr error
+	var (
+		bestTag      string
+		bestSignedAt time.Time
+		found        bool
+		lastErr      error
+	)
 	for _, bundleJSON := range bundles {
 		tag, signedAt, err := client.VerifyGitHubRelease(manifestBytes, bundleJSON)
-		if err == nil {
-			return tag, signedAt, nil
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		lastErr = err
+		if !found {
+			bestTag, bestSignedAt, found = tag, signedAt, true
+			continue
+		}
+		cmp := compareSemverTags(tag, bestTag)
+		if cmp > 0 || (cmp == 0 && signedAt.After(bestSignedAt)) {
+			bestTag, bestSignedAt = tag, signedAt
+		}
+	}
+	if found {
+		return bestTag, bestSignedAt, nil
 	}
 	if lastErr == nil {
 		return "", time.Time{}, errors.New("no inline bundle verified")
@@ -330,23 +562,75 @@ func verifyAnyGitHubReleaseBundle(client *sigstore.Client, manifestBytes []byte,
 	return "", time.Time{}, lastErr
 }
 
+func parseSemverTag(tag string) (major, minor, patch uint64, ok bool) {
+	if !strings.HasPrefix(tag, "v") {
+		return 0, 0, 0, false
+	}
+	parts := strings.Split(tag[1:], ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	maj, err1 := strconv.ParseUint(parts[0], 10, 64)
+	minV, err2 := strconv.ParseUint(parts[1], 10, 64)
+	pat, err3 := strconv.ParseUint(parts[2], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
+	}
+	return maj, minV, pat, true
+}
+
+func compareSemverTags(a, b string) int {
+	aMaj, aMin, aPat, aOK := parseSemverTag(a)
+	bMaj, bMin, bPat, bOK := parseSemverTag(b)
+	if !aOK || !bOK {
+		return strings.Compare(a, b)
+	}
+	if aMaj != bMaj {
+		if aMaj < bMaj {
+			return -1
+		}
+		return 1
+	}
+	if aMin != bMin {
+		if aMin < bMin {
+			return -1
+		}
+		return 1
+	}
+	if aPat != bPat {
+		if aPat < bPat {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
 // handle serves GET /privatemode-release. It ignores all request input and
-// returns either the last verified release or HTTP 503 with a fixed reason.
+// returns either the last verified release with check visibility or HTTP 503
+// with a fixed reason and check visibility.
 func (w *privatemodeReleaseWatcher) handle(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rel := w.snapshot()
+	rel, reason, lastCheck, lastCheckAt := w.responseSnapshot()
+	rw.Header().Set("Content-Type", "application/json")
 	if rel == nil {
-		http.Error(rw, w.unavailableReason(), http.StatusServiceUnavailable)
+		rw.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(rw).Encode(privatemodeReleaseUnavailableResponse{
+			Error:       reason,
+			LastCheck:   lastCheck,
+			LastCheckAt: lastCheckAt,
+		})
 		return
 	}
-	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(privatemodeReleaseResponse{
-		Manifest: base64.StdEncoding.EncodeToString(rel.manifest),
-		SHA256:   rel.sha256,
-		Tag:      rel.tag,
-		SignedAt: rel.signedAt,
+		Manifest:    base64.StdEncoding.EncodeToString(rel.manifest),
+		SHA256:      rel.sha256,
+		Tag:         rel.tag,
+		SignedAt:    rel.signedAt,
+		LastCheck:   lastCheck,
+		LastCheckAt: lastCheckAt,
 	})
 }

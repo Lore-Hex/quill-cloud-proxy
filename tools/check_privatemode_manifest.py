@@ -33,6 +33,12 @@ MAX_BYTES = 64 * 1024
 MAX_ATTESTATIONS_BYTES = 1024 * 1024
 USER_AGENT = "trustedrouter-privatemode-manifest-check"
 
+MAX_UINT64 = (1 << 64) - 1
+MAX_SNP_TCB_COMPONENT = 255
+MAX_SNP_ABI_VERSION = 255
+MAX_TDX_TCB_EVALUATION_DATA_NUMBER = 65535
+MAX_RSA_PUBLIC_EXPONENT = (1 << 31) - 1
+
 STRICT_VERSION_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 NAMESPACE_RE = re.compile(r"^continuum-[0-9a-f]{6}$")
 COMPILED_VERSION_RE = re.compile(r'CompiledManifestVersion\s*=\s*"(v[0-9]+\.[0-9]+\.[0-9]+)"')
@@ -107,7 +113,10 @@ def parse_strict_version(tag: str) -> tuple[int, int, int]:
     match = STRICT_VERSION_RE.fullmatch(tag)
     if not match:
         raise ManifestLimitError("invalid_tag")
-    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+    parts = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if any(p > MAX_UINT64 for p in parts):
+        raise ManifestLimitError("invalid_tag")
+    return parts
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -119,8 +128,12 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
     return out
 
 
-def _is_uint(value: object) -> bool:
-    return type(value) is int and value >= 0
+def _reject_json_constant(_: str) -> object:
+    raise ManifestLimitError("invalid_json")
+
+
+def _is_uint(value: object, max_value: int = MAX_UINT64) -> bool:
+    return type(value) is int and 0 <= value <= max_value
 
 
 def _is_hex(value: object, exact_len: int, lower_only: bool = False) -> bool:
@@ -184,7 +197,7 @@ def _parse_pkcs1_rsa_bits(der: bytes) -> int:
         raise ValueError("not a PKCS#1 RSAPublicKey")
     n = _parse_der_positive_int(val_n)
     e = _parse_der_positive_int(val_e)
-    if e < 3 or (e & 1) == 0:
+    if e < 3 or (e & 1) == 0 or e > MAX_RSA_PUBLIC_EXPONENT:
         raise ValueError("invalid RSA public exponent")
     return n.bit_length()
 
@@ -210,7 +223,12 @@ def _parse_spki_rsa_bits(der: bytes) -> int:
 
 
 def validate_rsa_pubkey_hex(encoded: object) -> None:
-    if type(encoded) is not str or not encoded or len(encoded) % 2 != 0:
+    if (
+        type(encoded) is not str
+        or not encoded
+        or len(encoded) % 2 != 0
+        or any(ch not in "0123456789abcdefABCDEF" for ch in encoded)
+    ):
         raise ManifestLimitError("seedshare_owner_pubkey_invalid")
     try:
         der = bytes.fromhex(encoded)
@@ -233,7 +251,11 @@ def parse_manifest_strict(raw: bytes) -> dict:
     if not raw or len(raw) > MAX_BYTES:
         raise ManifestLimitError("manifest_size")
     try:
-        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        doc = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
     except ManifestLimitError:
         raise
     except Exception as exc:
@@ -314,7 +336,7 @@ def parse_manifest_strict(raw: bytes) -> dict:
             raise ManifestLimitError("unknown_json_key")
         if set(gp.keys()) != SNP_GUEST_POLICY_KEYS:
             raise ManifestLimitError("invalid_json")
-        if any(not _is_uint(gp[k]) for k in SNP_GUEST_POLICY_INT_KEYS):
+        if any(not _is_uint(gp[k], MAX_SNP_ABI_VERSION) for k in SNP_GUEST_POLICY_INT_KEYS):
             raise ManifestLimitError("invalid_json")
         if any(type(gp[k]) is not bool for k in SNP_GUEST_POLICY_BOOL_KEYS):
             raise ManifestLimitError("invalid_json")
@@ -352,23 +374,62 @@ def parse_manifest_strict(raw: bytes) -> dict:
     return doc
 
 
-def validate_manifest_limits(pinned: bytes, min_version: str, candidate: bytes, tag: str | None = None) -> None:
-    min_ver = parse_strict_version(min_version)
-    if tag is not None:
-        cand_ver = parse_strict_version(tag)
-        if cand_ver < min_ver:
-            raise ManifestLimitError("tag_below_compiled_version")
-
-    ref_doc = parse_manifest_strict(pinned)
-    doc = parse_manifest_strict(candidate)
-
+def _compile_reference_limits(ref_doc: dict) -> tuple[dict, dict]:
     ref_snps = ref_doc["ReferenceValues"]["snp"]
     ref_tdxs = ref_doc["ReferenceValues"]["tdx"]
-    if not ref_snps or not ref_tdxs:
-        raise ManifestLimitError("embedded_reference_invalid")
-    ref_snp = ref_snps[0]
-    ref_tdx = ref_tdxs[0]
+    if not ref_snps:
+        raise ManifestLimitError("snp_count")
+    if not ref_tdxs:
+        raise ManifestLimitError("tdx_count")
 
+    first_snp = ref_snps[0]
+    ref_snp = {
+        "Platform": first_snp["Platform"],
+        "ProductName": first_snp["ProductName"],
+        "GuestPolicy": dict(first_snp["GuestPolicy"]),
+        "PlatformInfo": dict(first_snp["PlatformInfo"]),
+        "APEIP": first_snp["APEIP"],
+        "MinimumTCB": dict(first_snp["MinimumTCB"]),
+        "MinimumMitigationVector": first_snp["MinimumMitigationVector"],
+    }
+    for s in ref_snps[1:]:
+        if (
+            s["Platform"] != ref_snp["Platform"]
+            or s["ProductName"] != ref_snp["ProductName"]
+            or s["GuestPolicy"] != ref_snp["GuestPolicy"]
+            or s["PlatformInfo"] != ref_snp["PlatformInfo"]
+            or s["APEIP"] != ref_snp["APEIP"]
+        ):
+            raise ManifestLimitError("embedded_reference_inconsistent")
+        for field in SNP_TCB_KEYS:
+            ref_snp["MinimumTCB"][field] = max(ref_snp["MinimumTCB"][field], s["MinimumTCB"][field])
+        ref_snp["MinimumMitigationVector"] |= s["MinimumMitigationVector"]
+
+    first_tdx = ref_tdxs[0]
+    ref_tdx = {
+        "Platform": first_tdx["Platform"],
+        "Xfam": first_tdx["Xfam"],
+        "MemoryIntegrity": first_tdx["MemoryIntegrity"],
+        "SMTDisabled": first_tdx["SMTDisabled"],
+        "StaticPlatform": first_tdx["StaticPlatform"],
+        "MinTCBEvaluationDataNumber": first_tdx["MinTCBEvaluationDataNumber"],
+    }
+    for t in ref_tdxs[1:]:
+        if (
+            t["Platform"] != ref_tdx["Platform"]
+            or t["Xfam"] != ref_tdx["Xfam"]
+            or t["MemoryIntegrity"] != ref_tdx["MemoryIntegrity"]
+            or t["SMTDisabled"] != ref_tdx["SMTDisabled"]
+            or t["StaticPlatform"] != ref_tdx["StaticPlatform"]
+        ):
+            raise ManifestLimitError("embedded_reference_inconsistent")
+        ref_tdx["MinTCBEvaluationDataNumber"] = max(
+            ref_tdx["MinTCBEvaluationDataNumber"], t["MinTCBEvaluationDataNumber"]
+        )
+    return ref_snp, ref_tdx
+
+
+def _validate_doc_against_limits(ref_snp: dict, ref_tdx: dict, doc: dict) -> None:
     wkd = doc.get("WorkloadOwnerKeyDigests")
     if wkd:
         raise ManifestLimitError("workload_owner_key_digests_nonempty")
@@ -392,6 +453,9 @@ def validate_manifest_limits(pinned: bytes, min_version: str, candidate: bytes, 
             raise ManifestLimitError("snp_platform_info_mismatch")
         if s["APEIP"] != ref_snp["APEIP"]:
             raise ManifestLimitError("snp_apeip_mismatch")
+        for field in SNP_TCB_KEYS:
+            if s["MinimumTCB"][field] > MAX_SNP_TCB_COMPONENT:
+                raise ManifestLimitError("snp_minimum_tcb_out_of_range")
         for field in SNP_TCB_KEYS:
             if s["MinimumTCB"][field] < ref_snp["MinimumTCB"][field]:
                 raise ManifestLimitError("snp_minimum_tcb_regression")
@@ -417,6 +481,8 @@ def validate_manifest_limits(pinned: bytes, min_version: str, candidate: bytes, 
         for bfield in TDX_BOOL_KEYS:
             if t[bfield] != ref_tdx[bfield]:
                 raise ManifestLimitError("tdx_booleans_mismatch")
+        if t["MinTCBEvaluationDataNumber"] > MAX_TDX_TCB_EVALUATION_DATA_NUMBER:
+            raise ManifestLimitError("tdx_minimum_tcb_out_of_range")
         if t["MinTCBEvaluationDataNumber"] < ref_tdx["MinTCBEvaluationDataNumber"]:
             raise ManifestLimitError("tdx_minimum_tcb_regression")
         if not _is_nonzero_hex(t["MrTd"], 96):
@@ -475,6 +541,23 @@ def validate_manifest_limits(pinned: bytes, min_version: str, candidate: bytes, 
         raise ManifestLimitError("policy_coordinator_count")
     if secret_services != 1:
         raise ManifestLimitError("policy_secret_service_count")
+
+
+def validate_manifest_limits(pinned: bytes, min_version: str, candidate: bytes, tag: str | None = None) -> None:
+    min_ver = parse_strict_version(min_version)
+    ref_doc = parse_manifest_strict(pinned)
+    ref_snp, ref_tdx = _compile_reference_limits(ref_doc)
+    _validate_doc_against_limits(ref_snp, ref_tdx, ref_doc)
+
+    if not candidate or len(candidate) > MAX_BYTES:
+        raise ManifestLimitError("manifest_size")
+    if tag is not None:
+        cand_ver = parse_strict_version(tag)
+        if cand_ver < min_ver:
+            raise ManifestLimitError("tag_below_compiled_version")
+
+    doc = parse_manifest_strict(candidate)
+    _validate_doc_against_limits(ref_snp, ref_tdx, doc)
 
 
 def compare(pinned: bytes, live: bytes) -> dict:
@@ -544,7 +627,11 @@ def discover_release_tags(sha256_hex: str) -> list[str]:
         if not isinstance(pred, dict) or pred.get("repository") != REPO:
             continue
         tag = pred.get("tag")
-        if isinstance(tag, str) and STRICT_VERSION_RE.fullmatch(tag) and tag not in seen:
+        if isinstance(tag, str) and tag not in seen:
+            try:
+                parse_strict_version(tag)
+            except ManifestLimitError:
+                continue
             seen.add(tag)
             tags.append(tag)
     return tags
@@ -591,7 +678,11 @@ def check_manifest(pinned: bytes, live: bytes, min_version: str) -> tuple[int, d
 
     min_ver = parse_strict_version(min_version)
     tags = discover_release_tags(result["upstream_sha256"])
-    eligible_tags = [t for t in tags if parse_strict_version(t) >= min_ver]
+    eligible_tags = sorted(
+        (t for t in tags if parse_strict_version(t) >= min_ver),
+        key=parse_strict_version,
+        reverse=True,
+    )
     for tag in eligible_tags:
         if verify_asset_with_gh(live, tag):
             result["status"] = "verified_release"

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -13,12 +15,10 @@ import (
 )
 
 func TestHealthReportsBoundedBootProbeEvidence(t *testing.T) {
-	privatemodeProbeResults.Store(nil)
-	privatemodeReleaseStatus.Store(nil)
-	t.Cleanup(func() {
-		privatemodeProbeResults.Store(nil)
-		privatemodeReleaseStatus.Store(nil)
-	})
+	saved := privatemodeHealth.save()
+	privatemodeHealth.reset()
+	t.Cleanup(func() { privatemodeHealth.restore(saved) })
+
 	var initial bytes.Buffer
 	writeHealthResponse(&initial, false, time.Now())
 	_, initialBody := readRawHTTPResponse(t, initial.Bytes())
@@ -48,17 +48,27 @@ func TestHealthReportsBoundedBootProbeEvidence(t *testing.T) {
 	}
 }
 
-func TestHealthReportsPrivatemodeReleaseStatus(t *testing.T) {
-	privatemodeProbeResults.Store(nil)
-	privatemodeReleaseStatus.Store(nil)
-	t.Cleanup(func() {
-		privatemodeProbeResults.Store(nil)
-		privatemodeReleaseStatus.Store(nil)
-	})
+func TestHealthReportsPrivatemodeReleaseStatusAndLastCheck(t *testing.T) {
+	saved := privatemodeHealth.save()
+	privatemodeHealth.reset()
+	t.Cleanup(func() { privatemodeHealth.restore(saved) })
 
 	for _, want := range []privatemode.ReleaseStatus{
 		privatemode.CompiledReleaseStatus(),
-		{Tag: "v1.70.0", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Source: privatemode.ReleaseSourceSigned},
+		{
+			Tag:         "v1.70.0",
+			SHA256:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Source:      privatemode.ReleaseSourceSigned,
+			LastCheck:   "ok",
+			LastCheckAt: "2026-12-20T12:00:00Z",
+		},
+		{
+			Tag:         "v1.70.0",
+			SHA256:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Source:      privatemode.ReleaseSourceSigned,
+			LastCheck:   "privatemode attestations fetch failed",
+			LastCheckAt: "2026-12-20T12:04:00Z",
+		},
 	} {
 		recordPrivatemodeReleaseStatus(want)
 		var out bytes.Buffer
@@ -75,11 +85,28 @@ func TestHealthReportsPrivatemodeReleaseStatus(t *testing.T) {
 			t.Fatalf("got %+v (body=%s), want %+v", parsed.Release, body, want)
 		}
 	}
+
+	// Verify JSON field names explicitly match privatemode_release.last_check and last_check_at.
+	var rawOut bytes.Buffer
+	writeHealthResponse(&rawOut, false, time.Now())
+	_, rawBody := readRawHTTPResponse(t, rawOut.Bytes())
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	relObj, ok := rawMap["privatemode_release"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing privatemode_release object: %s", rawBody)
+	}
+	if relObj["last_check"] != "privatemode attestations fetch failed" || relObj["last_check_at"] != "2026-12-20T12:04:00Z" {
+		t.Fatalf("unexpected last_check fields: %v", relObj)
+	}
 }
 
 func TestPrivatemodeProbeRunnerRerunsOnSwitchAndDropsStaleResults(t *testing.T) {
-	privatemodeProbeResults.Store(nil)
-	t.Cleanup(func() { privatemodeProbeResults.Store(nil) })
+	saved := privatemodeHealth.save()
+	privatemodeHealth.reset()
+	t.Cleanup(func() { privatemodeHealth.restore(saved) })
 
 	var mu sync.Mutex
 	calls := 0
@@ -112,10 +139,286 @@ func TestPrivatemodeProbeRunnerRerunsOnSwitchAndDropsStaleResults(t *testing.T) 
 	<-firstCanceled
 	<-secondDone
 
-	got := privatemodeProbeResults.Load()
-	if got == nil || len(*got) != 1 || (*got)[0].Model != "new-model" {
+	got, _ := snapshotPrivatemodeHealth()
+	if len(got) != 1 || got[0].Model != "new-model" {
 		t.Fatalf("probe results after switch = %+v, want only new-model", got)
 	}
+}
+
+func TestHealthAtomicSnapshotAndStaleGenerationCannotWriteAfterReset(t *testing.T) {
+	t.Run("older generation cannot write even when probes are nil after switch", func(t *testing.T) {
+		var st privatemodeHealthState
+		r1 := privatemode.ReleaseStatus{Tag: "v1.69.0", SHA256: "1111", Source: privatemode.ReleaseSourceCompiled}
+		r2 := privatemode.ReleaseStatus{Tag: "v1.70.0", SHA256: "2222", Source: privatemode.ReleaseSourceSigned}
+
+		gen1 := st.recordRelease(r1, true)
+		if !st.recordProbe(gen1, llm.PrivatemodeProbeResult{Model: "v1.69.0", Success: true, Reason: "ok"}) {
+			t.Fatal("gen1 probe failed to record")
+		}
+
+		// Switch to r2: clears probes to nil and advances generation in one lock.
+		gen2 := st.recordRelease(r2, true)
+		if gen2 <= gen1 {
+			t.Fatalf("generation did not advance: gen1=%d gen2=%d", gen1, gen2)
+		}
+
+		// A paused gen1 probe attempting to write while probes == nil MUST fail!
+		if st.recordProbe(gen1, llm.PrivatemodeProbeResult{Model: "v1.69.0-stale", Success: true, Reason: "ok"}) {
+			t.Fatal("stale generation wrote into empty probe slice after release switch")
+		}
+		probes, rel := st.snapshot()
+		if len(probes) != 0 || rel == nil || *rel != r2 {
+			t.Fatalf("snapshot after stale write = probes=%+v rel=%+v, want empty probes and r2", probes, rel)
+		}
+
+		// Updating last_check without switching (clearProbes=false) preserves probes of gen2.
+		if !st.recordProbe(gen2, llm.PrivatemodeProbeResult{Model: "v1.70.0", Success: true, Reason: "ok"}) {
+			t.Fatal("gen2 probe failed to record")
+		}
+		r2Updated := r2
+		r2Updated.LastCheck = "privatemode attestations fetch failed"
+		r2Updated.LastCheckAt = "2026-12-20T12:10:00Z"
+		st.recordRelease(r2Updated, false)
+		probes, rel = st.snapshot()
+		if len(probes) != 1 || probes[0].Model != "v1.70.0" || rel == nil || *rel != r2Updated {
+			t.Fatalf("non-switch status update disturbed probes: probes=%+v rel=%+v", probes, rel)
+		}
+	})
+
+	t.Run("concurrent readers never observe mismatched release and probes", func(t *testing.T) {
+		var st privatemodeHealthState
+		stopReaders := make(chan struct{})
+		errCh := make(chan error, 4)
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stopReaders:
+						return
+					default:
+						probes, rel := st.snapshot()
+						if rel == nil {
+							continue
+						}
+						for _, p := range probes {
+							if p.Model != rel.Tag {
+								select {
+								case errCh <- fmt.Errorf("mismatched health snapshot: release=%s probe=%s", rel.Tag, p.Model):
+								default:
+								}
+								return
+							}
+						}
+					}
+				}
+			}()
+		}
+
+		for i := range 200 {
+			tag := fmt.Sprintf("v1.%d.0", 70+i)
+			rel := privatemode.ReleaseStatus{Tag: tag, SHA256: fmt.Sprintf("%064x", i), Source: privatemode.ReleaseSourceSigned}
+			gen := st.recordRelease(rel, true)
+			// Simulate concurrent stale probe from previous generation alongside current generation.
+			var pwg sync.WaitGroup
+			pwg.Add(2)
+			go func(oldGen uint64, oldTag string) {
+				defer pwg.Done()
+				st.recordProbe(oldGen, llm.PrivatemodeProbeResult{Model: oldTag, Success: true, Reason: "ok"})
+			}(gen-1, fmt.Sprintf("v1.%d.0", 69+i))
+			go func(curGen uint64, curTag string) {
+				defer pwg.Done()
+				st.recordProbe(curGen, llm.PrivatemodeProbeResult{Model: curTag, Success: true, Reason: "ok"})
+			}(gen, tag)
+			pwg.Wait()
+		}
+
+		close(stopReaders)
+		wg.Wait()
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		default:
+		}
+	})
+}
+
+type pipeTestListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeTestListener() *pipeTestListener {
+	return &pipeTestListener{
+		conns:  make(chan net.Conn, 4),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeTestListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeTestListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeTestListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
+}
+
+func TestPrivatemodeProxiesOutliveSignalDuringGraceAndStopWhenGraceEnds(t *testing.T) {
+	t.Run("active request uses live proxy during grace and stops proxy immediately on completion", func(t *testing.T) {
+		signalCtx, cancelSignal := context.WithCancel(context.Background())
+		life := newPrivatemodeLifecycle(signalCtx)
+		proxyStopped := make(chan struct{})
+		go func() {
+			defer close(life.done)
+			<-life.proxyCtx.Done()
+			close(proxyStopped)
+		}()
+
+		ln := newPipeTestListener()
+		handlerStarted := make(chan struct{})
+		allowHandlerFinish := make(chan struct{})
+		graceArmed := make(chan struct{}, 1)
+		graceCh := make(chan time.Time, 1)
+
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- serveWithDrainClock(
+				withOnGraceEnd(signalCtx, life.stop),
+				ln,
+				func(requestContext context.Context, conn net.Conn) {
+					defer conn.Close()
+					close(handlerStarted)
+					<-allowHandlerFinish
+					if requestContext.Err() != nil {
+						t.Error("request context canceled before grace ended")
+					}
+					if life.proxyCtx.Err() != nil {
+						t.Error("privatemode proxy context canceled before in-flight request finished")
+					}
+				},
+				90*time.Second,
+				10*time.Second,
+				func(d time.Duration) <-chan time.Time {
+					if d == 90*time.Second {
+						graceArmed <- struct{}{}
+						return graceCh
+					}
+					return make(chan time.Time)
+				},
+				life.stop,
+			)
+		}()
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		ln.conns <- c2
+		<-handlerStarted
+
+		// SIGTERM arrives -> enter shutdown drain grace period.
+		cancelSignal()
+		<-graceArmed
+
+		// Proxy MUST still be alive while request handler is running during grace.
+		if life.proxyCtx.Err() != nil {
+			t.Fatal("proxy stopped immediately on SIGTERM instead of outliving signal during grace")
+		}
+
+		// Request finishes cleanly -> grace ends immediately, proxy stops immediately without waiting for 90s!
+		close(allowHandlerFinish)
+		if err := <-serveDone; err != nil {
+			t.Fatalf("serveWithDrainClock: %v", err)
+		}
+		life.stopAndWait()
+		select {
+		case <-proxyStopped:
+		default:
+			t.Fatal("proxy was not stopped when grace ended")
+		}
+	})
+
+	t.Run("stuck request keeps proxy alive until grace expires then stops proxy in parallel with cleanup", func(t *testing.T) {
+		signalCtx, cancelSignal := context.WithCancel(context.Background())
+		life := newPrivatemodeLifecycle(signalCtx)
+		proxyStopped := make(chan struct{})
+		go func() {
+			defer close(life.done)
+			<-life.proxyCtx.Done()
+			close(proxyStopped)
+		}()
+
+		ln := newPipeTestListener()
+		handlerStarted := make(chan struct{})
+		handlerCanceled := make(chan struct{})
+		allowHandlerExit := make(chan struct{})
+		graceArmed := make(chan struct{}, 1)
+		graceCh := make(chan time.Time, 1)
+		cleanupArmed := make(chan struct{}, 1)
+
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- serveWithDrainClock(
+				withOnGraceEnd(signalCtx, life.stop),
+				ln,
+				func(requestContext context.Context, conn net.Conn) {
+					defer conn.Close()
+					close(handlerStarted)
+					<-requestContext.Done()
+					close(handlerCanceled)
+					<-allowHandlerExit
+				},
+				90*time.Second,
+				10*time.Second,
+				func(d time.Duration) <-chan time.Time {
+					if d == 90*time.Second {
+						graceArmed <- struct{}{}
+						return graceCh
+					}
+					cleanupArmed <- struct{}{}
+					return make(chan time.Time)
+				},
+				life.stop,
+			)
+		}()
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		ln.conns <- c2
+		<-handlerStarted
+
+		// SIGTERM arrives -> proxy stays alive while grace timer has not fired.
+		cancelSignal()
+		<-graceArmed
+		if life.proxyCtx.Err() != nil {
+			t.Fatal("proxy stopped before grace timer fired")
+		}
+
+		// Grace expires -> BOTH requestContext AND proxyCtx cancel immediately during cleanup!
+		graceCh <- time.Time{}
+		<-handlerCanceled
+		<-cleanupArmed
+		<-proxyStopped
+		<-life.done
+
+		close(allowHandlerExit)
+		if err := <-serveDone; err != nil {
+			t.Fatalf("serveWithDrainClock: %v", err)
+		}
+		life.stopAndWait()
+	})
 }
 
 func TestPrivatemodeAutoReleaseOffSwitch(t *testing.T) {

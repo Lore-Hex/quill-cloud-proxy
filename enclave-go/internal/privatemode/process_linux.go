@@ -54,12 +54,39 @@ func startProcessWithManifest(ctx context.Context, expectedManifest []byte) (*ht
 	return client, done, err
 }
 
+type processLaunchSpec struct {
+	checkBinary bool
+	isolateUID  bool
+	command     func(ctx context.Context, workspace string, port int) *exec.Cmd
+	environment func(ctx context.Context) ([]string, func(), error)
+	readyTick   time.Duration
+}
+
+func productionProcessLaunch() processLaunchSpec {
+	return processLaunchSpec{
+		checkBinary: true,
+		isolateUID:  true,
+		command: func(ctx context.Context, workspace string, port int) *exec.Cmd {
+			// #nosec G204 -- fixed launcher and flags; workspace is a private MkdirTemp path, not caller input.
+			return exec.CommandContext(ctx, "/quill-enclave", proxyArgumentsForPort(workspace, port)...)
+		},
+		environment: platformEnvironment,
+		readyTick:   100 * time.Millisecond,
+	}
+}
+
 func startProcessOnPort(ctx context.Context, expectedManifest []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+	return startProcessOnPortWith(ctx, expectedManifest, port, productionProcessLaunch())
+}
+
+func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port int, spec processLaunchSpec) (*http.Client, <-chan struct{}, func(), error) {
 	if !validProxyPort(port) {
 		return nil, nil, nil, errors.New("privatemode: unexpected local port")
 	}
-	if _, err := os.Stat(proxyBinary); err != nil {
-		return nil, nil, nil, errors.New("privatemode: proxy binary unavailable")
+	if spec.checkBinary {
+		if _, err := os.Stat(proxyBinary); err != nil {
+			return nil, nil, nil, errors.New("privatemode: proxy binary unavailable")
+		}
 	}
 	certPEM, keyPEM, cert, err := localIdentity(time.Now())
 	if err != nil {
@@ -90,21 +117,24 @@ func startProcessOnPort(ctx context.Context, expectedManifest []byte, port int) 
 			_ = os.RemoveAll(workspace)
 		}
 	}()
-	if err := os.Chown(workspace, 65532, 65532); err != nil {
-		return nil, nil, nil, errors.New("privatemode: cannot isolate collateral directory")
+	if spec.isolateUID {
+		if err := os.Chown(workspace, 65532, 65532); err != nil {
+			return nil, nil, nil, errors.New("privatemode: cannot isolate collateral directory")
+		}
 	}
 	childCtx, cancelChild := context.WithCancel(ctx)
-	env, stopNetwork, err := platformEnvironment(childCtx)
+	env, stopNetwork, err := spec.environment(childCtx)
 	if err != nil {
 		cancelChild()
 		return nil, nil, nil, err
 	}
 	client := localClientForPort(cert, port)
-	// #nosec G204 -- fixed launcher and flags; workspace is a private MkdirTemp path, not caller input.
-	cmd := exec.CommandContext(childCtx, "/quill-enclave", proxyArgumentsForPort(workspace, port)...)
+	cmd := spec.command(childCtx, workspace, port)
 	cmd.Env = env // Do not inherit provider keys, proxy settings, or debug flags.
 	cmd.ExtraFiles = files
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532, Groups: []uint32{}}}
+	if spec.isolateUID {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532, Groups: []uint32{}}}
+	}
 	// Upstream error bodies are untrusted. Emit lifecycle metadata only below.
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	if err := cmd.Start(); err != nil {
@@ -122,9 +152,13 @@ func startProcessOnPort(ctx context.Context, expectedManifest []byte, port int) 
 		fmt.Fprintf(os.Stderr, "privatemode.proxy_exit port=%d exit_code=%d\n", port, cmd.ProcessState.ExitCode())
 		close(done)
 	}()
+	readyTick := spec.readyTick
+	if readyTick <= 0 {
+		readyTick = 100 * time.Millisecond
+	}
 	deadline := time.NewTimer(60 * time.Second)
 	defer deadline.Stop()
-	tick := time.NewTicker(100 * time.Millisecond)
+	tick := time.NewTicker(readyTick)
 	defer tick.Stop()
 	for {
 		select {

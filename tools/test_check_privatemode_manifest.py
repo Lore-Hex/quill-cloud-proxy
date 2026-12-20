@@ -183,6 +183,40 @@ class ManifestDriftTests(unittest.TestCase):
             checker.validate_rsa_pubkey_hex("deadbeef")
         self.assertEqual(ctx.exception.reason, "seedshare_owner_pubkey_invalid")
 
+    def test_shared_bad_manifests_table_matches_go(self):
+        table_path = ROOT / "enclave-go/internal/privatemode/testdata/bad_manifests.json"
+        cases = json.loads(table_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 30)
+        for tc in cases:
+            with self.subTest(case=tc["name"]):
+                if "raw" in tc and tc["raw"] is not None:
+                    candidate = tc["raw"].encode("utf-8")
+                else:
+                    candidate = PINNED_BYTES
+                    if "replace" in tc and tc["replace"] is not None:
+                        old = tc["replace"]["old"].encode("utf-8")
+                        new = tc["replace"]["new"].encode("utf-8")
+                        self.assertIn(old, candidate, f"replace.old missing for {tc['name']}")
+                        candidate = candidate.replace(old, new, 1)
+                    if tc.get("append"):
+                        candidate = candidate + tc["append"].encode("utf-8")
+                with self.assertRaises(checker.ManifestLimitError) as ctx:
+                    checker.validate_manifest_limits(PINNED_BYTES, "v1.69.0", candidate, tc["tag"])
+                self.assertEqual(ctx.exception.reason, tc["reason"], f"case={tc['name']}")
+
+    def test_exact_integer_upper_bounds_accepted(self):
+        at_max = PINNED_BYTES
+        for old, new in [
+            (b'"BootloaderVersion": 12', b'"BootloaderVersion": 255'),
+            (b'"TEEVersion": 0', b'"TEEVersion": 255'),
+            (b'"SNPVersion": 30', b'"SNPVersion": 255'),
+            (b'"MicrocodeVersion": 91', b'"MicrocodeVersion": 255'),
+            (b'"MinimumMitigationVector": 1023', b'"MinimumMitigationVector": 18446744073709551615'),
+            (b'"MinTCBEvaluationDataNumber": 21', b'"MinTCBEvaluationDataNumber": 65535'),
+        ]:
+            at_max = at_max.replace(old, new)
+        checker.validate_manifest_limits(PINNED_BYTES, "v1.69.0", at_max, "v18446744073709551615.0.0")
+
 
 if __name__ == "__main__":
     unittest.main()

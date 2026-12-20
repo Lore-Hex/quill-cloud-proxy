@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -46,6 +47,11 @@ const (
 	maxPolicyEntries = 64
 	minRSABits       = 4096
 
+	maxSNPTCBComponent            = 255
+	maxSNPABIVersion              = 255
+	maxTDXTCBEvaluationDataNumber = 65535
+	maxRSAPublicExponent          = (1 << 31) - 1
+
 	snpMeasurementHexLen = 96  // 48 bytes (SHA-384)
 	snpChipIDHexLen      = 128 // 64 bytes
 	tdxMeasurementHexLen = 96  // 48 bytes (SHA-384)
@@ -60,9 +66,11 @@ var (
 
 // ReleaseStatus is the safe operational metadata exposed on /health.
 type ReleaseStatus struct {
-	Tag    string `json:"tag"`
-	SHA256 string `json:"sha256"`
-	Source string `json:"source"`
+	Tag         string `json:"tag"`
+	SHA256      string `json:"sha256"`
+	Source      string `json:"source"`
+	LastCheck   string `json:"last_check,omitempty"`
+	LastCheckAt string `json:"last_check_at,omitempty"`
 }
 
 // CompiledReleaseStatus returns the ReleaseStatus for the embedded manifest.
@@ -74,12 +82,19 @@ func CompiledReleaseStatus() ReleaseStatus {
 	}
 }
 
+type sidecarCheckStatus struct {
+	lastCheck   string
+	lastCheckAt string
+}
+
 type acceptedRelease struct {
-	manifest []byte
-	sha256   string
-	tag      string
-	signedAt time.Time
-	source   string
+	manifest    []byte
+	sha256      string
+	tag         string
+	signedAt    time.Time
+	source      string
+	lastCheck   string
+	lastCheckAt string
 }
 
 func compiledAcceptedRelease() acceptedRelease {
@@ -93,9 +108,11 @@ func compiledAcceptedRelease() acceptedRelease {
 
 func (r acceptedRelease) status() ReleaseStatus {
 	return ReleaseStatus{
-		Tag:    r.tag,
-		SHA256: r.sha256,
-		Source: r.source,
+		Tag:         r.tag,
+		SHA256:      r.sha256,
+		Source:      r.source,
+		LastCheck:   r.lastCheck,
+		LastCheckAt: r.lastCheckAt,
 	}
 }
 
@@ -355,7 +372,7 @@ func validateRSAPubKeyHex(encoded string) error {
 			return refuse("seedshare_owner_pubkey_invalid")
 		}
 	}
-	if pub == nil || pub.N == nil || pub.N.Sign() <= 0 || pub.N.BitLen() < minRSABits || pub.E < 3 {
+	if pub == nil || pub.N == nil || pub.N.Sign() <= 0 || pub.N.BitLen() < minRSABits || pub.E < 3 || pub.E%2 == 0 || pub.E > maxRSAPublicExponent {
 		return refuse("seedshare_owner_pubkey_too_small")
 	}
 	return nil
@@ -380,6 +397,12 @@ func (l *manifestLimits) validateSNP(entries []snpReferenceValue) error {
 		}
 		if s.APEIP != l.snp.APEIP {
 			return refuse("snp_apeip_mismatch")
+		}
+		if s.MinimumTCB.BootloaderVersion > maxSNPTCBComponent ||
+			s.MinimumTCB.TEEVersion > maxSNPTCBComponent ||
+			s.MinimumTCB.SNPVersion > maxSNPTCBComponent ||
+			s.MinimumTCB.MicrocodeVersion > maxSNPTCBComponent {
+			return refuse("snp_minimum_tcb_out_of_range")
 		}
 		if s.MinimumTCB.BootloaderVersion < l.snp.MinimumTCB.BootloaderVersion ||
 			s.MinimumTCB.TEEVersion < l.snp.MinimumTCB.TEEVersion ||
@@ -420,6 +443,9 @@ func (l *manifestLimits) validateTDX(entries []tdxReferenceValue) error {
 			t.SMTDisabled != l.tdx.SMTDisabled ||
 			t.StaticPlatform != l.tdx.StaticPlatform {
 			return refuse("tdx_booleans_mismatch")
+		}
+		if t.MinTCBEvaluationDataNumber > maxTDXTCBEvaluationDataNumber {
+			return refuse("tdx_minimum_tcb_out_of_range")
 		}
 		if t.MinTCBEvaluationDataNumber < l.tdx.MinTCBEvaluationDataNumber {
 			return refuse("tdx_minimum_tcb_regression")
@@ -575,6 +601,9 @@ func isAllZeroHex(s string, exactLen int) bool {
 // --- Strict JSON decoder (exact keys, no duplicate keys, no unknown keys) ---
 
 func parseManifestStrict(raw []byte) (*manifestDocument, error) {
+	if !utf8.Valid(raw) {
+		return nil, refuse("invalid_json")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := expectDelim(dec, '{'); err != nil {
@@ -817,9 +846,9 @@ func decodeSNPGuestPolicyStrict(dec *json.Decoder) (snpGuestPolicy, error) {
 		}
 		switch key {
 		case "ABIMinor":
-			g.ABIMinor, err = decodeUint64Strict(dec)
+			g.ABIMinor, err = decodeUintRangeStrict(dec, maxSNPABIVersion)
 		case "ABIMajor":
-			g.ABIMajor, err = decodeUint64Strict(dec)
+			g.ABIMajor, err = decodeUintRangeStrict(dec, maxSNPABIVersion)
 		case "SMT":
 			g.SMT, err = decodeBoolStrict(dec)
 		case "MigrateMA":
@@ -1032,6 +1061,17 @@ func decodeUint64Strict(dec *json.Decoder) (uint64, error) {
 	return val, nil
 }
 
+func decodeUintRangeStrict(dec *json.Decoder, maxVal uint64) (uint64, error) {
+	val, err := decodeUint64Strict(dec)
+	if err != nil {
+		return 0, err
+	}
+	if val > maxVal {
+		return 0, refuse("invalid_json")
+	}
+	return val, nil
+}
+
 func decodeStringSliceStrict(dec *json.Decoder) ([]string, error) {
 	if err := expectDelim(dec, '['); err != nil {
 		return nil, err
@@ -1079,10 +1119,34 @@ func decodeNullableStringSliceStrict(dec *json.Decoder) ([]string, error) {
 // --- Sidecar response decoding and 30-second poller ---
 
 type sidecarReleaseAnswer struct {
-	manifest []byte
-	sha256   string
-	tag      string
-	signedAt time.Time
+	manifest    []byte
+	sha256      string
+	tag         string
+	signedAt    time.Time
+	lastCheck   string
+	lastCheckAt string
+}
+
+func isValidSidecarCheckReason(s string) bool {
+	switch s {
+	case "ok",
+		"privatemode release unavailable",
+		"privatemode release disabled",
+		"privatemode manifest fetch failed",
+		"privatemode attestations fetch failed",
+		"privatemode attestations rate limited",
+		"privatemode release verification failed":
+		return true
+	}
+	return false
+}
+
+func parseRFC3339UTC(val string) (string, bool) {
+	parsed, err := time.Parse(time.RFC3339Nano, val)
+	if err != nil || parsed.Unix() <= 0 {
+		return "", false
+	}
+	return parsed.UTC().Format(time.RFC3339Nano), true
 }
 
 func decodeSidecarReleaseAnswer(raw []byte) (sidecarReleaseAnswer, error) {
@@ -1091,7 +1155,7 @@ func decodeSidecarReleaseAnswer(raw []byte) (sidecarReleaseAnswer, error) {
 	if err := expectDelim(dec, '{'); err != nil {
 		return out, refuse("sidecar_invalid_json")
 	}
-	seen := make(map[string]bool, 4)
+	seen := make(map[string]bool, 6)
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -1136,6 +1200,17 @@ func decodeSidecarReleaseAnswer(raw []byte) (sidecarReleaseAnswer, error) {
 				return out, refuse("sidecar_invalid_signed_at")
 			}
 			out.signedAt = parsed.UTC()
+		case "last_check":
+			if !isValidSidecarCheckReason(val) {
+				return out, refuse("sidecar_invalid_last_check")
+			}
+			out.lastCheck = val
+		case "last_check_at":
+			formatted, ok := parseRFC3339UTC(val)
+			if !ok {
+				return out, refuse("sidecar_invalid_last_check_at")
+			}
+			out.lastCheckAt = formatted
 		default:
 			return out, refuse("sidecar_unknown_key")
 		}
@@ -1146,7 +1221,7 @@ func decodeSidecarReleaseAnswer(raw []byte) (sidecarReleaseAnswer, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return out, refuse("sidecar_invalid_json")
 	}
-	if len(seen) != 4 {
+	if !seen["manifest"] || !seen["sha256"] || !seen["tag"] || !seen["signed_at"] || !seen["last_check"] || !seen["last_check_at"] {
 		return out, refuse("sidecar_missing_field")
 	}
 	// Always recompute the SHA-256 locally rather than trusting the sidecar's claim.
@@ -1158,6 +1233,64 @@ func decodeSidecarReleaseAnswer(raw []byte) (sidecarReleaseAnswer, error) {
 	return out, nil
 }
 
+func decodeSidecarUnavailableCheck(raw []byte) (sidecarCheckStatus, bool) {
+	var out sidecarCheckStatus
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return out, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := expectDelim(dec, '{'); err != nil {
+		return out, false
+	}
+	seen := make(map[string]bool, 3)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return out, false
+		}
+		key, ok := tok.(string)
+		if !ok || seen[key] {
+			return out, false
+		}
+		seen[key] = true
+		valTok, err := dec.Token()
+		if err != nil {
+			return out, false
+		}
+		val, ok := valTok.(string)
+		if !ok {
+			return out, false
+		}
+		switch key {
+		case "error":
+		case "last_check":
+			if !isValidSidecarCheckReason(val) {
+				return out, false
+			}
+			out.lastCheck = val
+		case "last_check_at":
+			formatted, ok := parseRFC3339UTC(val)
+			if !ok {
+				return out, false
+			}
+			out.lastCheckAt = formatted
+		default:
+			return out, false
+		}
+	}
+	if err := expectDelim(dec, '}'); err != nil {
+		return out, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return out, false
+	}
+	if out.lastCheck == "" {
+		return out, false
+	}
+	return out, true
+}
+
 type releasePoller struct {
 	client *http.Client
 	limits *manifestLimits
@@ -1165,6 +1298,9 @@ type releasePoller struct {
 	logOut io.Writer
 
 	lastAcceptedSHA string
+	lastAcceptedTag string
+	lastCheck       string
+	lastCheckAt     string
 	lastRefusedKey  string
 }
 
@@ -1175,63 +1311,92 @@ func newReleasePoller(client *http.Client, limits *manifestLimits) *releasePolle
 		after:           time.After,
 		logOut:          os.Stderr,
 		lastAcceptedSHA: compiledManifestSHA256(),
+		lastAcceptedTag: CompiledManifestVersion,
 	}
 }
 
+func (p *releasePoller) recordCheckStatus(lastCheck, lastCheckAt string) *sidecarCheckStatus {
+	if lastCheck == "" {
+		return nil
+	}
+	if lastCheck == p.lastCheck && lastCheckAt == p.lastCheckAt {
+		return nil
+	}
+	p.lastCheck = lastCheck
+	p.lastCheckAt = lastCheckAt
+	return &sidecarCheckStatus{lastCheck: lastCheck, lastCheckAt: lastCheckAt}
+}
+
 func (p *releasePoller) pollOnce(ctx context.Context) (*acceptedRelease, error) {
+	rel, _, err := p.pollOnceWithStatus(ctx)
+	return rel, err
+}
+
+func (p *releasePoller) pollOnceWithStatus(ctx context.Context) (*acceptedRelease, *sidecarCheckStatus, error) {
 	if p.client == nil || p.limits == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, sidecarReleaseTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sidecarReleaseURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		// Sidecar has not verified a release yet; keep current manifest silently.
-		return nil, nil
+		// Sidecar has not verified a release yet; keep current manifest while
+		// still forwarding safe fixed-vocabulary check visibility if present.
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		if readErr == nil {
+			if cs, ok := decodeSidecarUnavailableCheck(raw); ok {
+				return nil, p.recordCheckStatus(cs.lastCheck, cs.lastCheckAt), nil
+			}
+		}
+		return nil, nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		err = refuse("sidecar_http_status")
 		p.logRefusal("", err)
-		return nil, err
+		return nil, nil, err
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, sidecarReleaseMaxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(raw) == 0 || len(raw) > sidecarReleaseMaxBytes {
 		err = refuse("sidecar_response_too_large")
 		p.logRefusal("", err)
-		return nil, err
+		return nil, nil, err
 	}
 	answer, err := decodeSidecarReleaseAnswer(raw)
 	if err != nil {
 		p.logRefusal("", err)
-		return nil, err
+		return nil, nil, err
 	}
+	checkUpdate := p.recordCheckStatus(answer.lastCheck, answer.lastCheckAt)
 	if err := p.limits.validate(answer.manifest, answer.tag); err != nil {
 		p.logRefusal(answer.sha256, err)
-		return nil, err
+		return nil, checkUpdate, err
 	}
 	p.lastRefusedKey = ""
-	if answer.sha256 == p.lastAcceptedSHA {
-		return nil, nil
+	if answer.sha256 == p.lastAcceptedSHA && answer.tag == p.lastAcceptedTag {
+		return nil, checkUpdate, nil
 	}
 	p.lastAcceptedSHA = answer.sha256
+	p.lastAcceptedTag = answer.tag
 	return &acceptedRelease{
-		manifest: bytes.Clone(answer.manifest),
-		sha256:   answer.sha256,
-		tag:      answer.tag,
-		signedAt: answer.signedAt,
-		source:   ReleaseSourceSigned,
-	}, nil
+		manifest:    bytes.Clone(answer.manifest),
+		sha256:      answer.sha256,
+		tag:         answer.tag,
+		signedAt:    answer.signedAt,
+		source:      ReleaseSourceSigned,
+		lastCheck:   answer.lastCheck,
+		lastCheckAt: answer.lastCheckAt,
+	}, checkUpdate, nil
 }
 
 func (p *releasePoller) logRefusal(computedSHA string, err error) {
@@ -1252,28 +1417,34 @@ func (p *releasePoller) logRefusal(computedSHA string, err error) {
 	}
 }
 
-func (p *releasePoller) run(ctx context.Context, updates chan acceptedRelease) {
+func (p *releasePoller) run(ctx context.Context, updates chan acceptedRelease, checks chan sidecarCheckStatus) {
 	for {
-		if rel, err := p.pollOnce(ctx); err == nil && rel != nil {
-			// Coalesce to newest accepted release so the poller never blocks.
-			select {
-			case updates <- *rel:
-			default:
-				select {
-				case <-updates:
-				default:
-				}
-				select {
-				case updates <- *rel:
-				case <-ctx.Done():
-					return
-				}
-			}
+		rel, checkUpdate, err := p.pollOnceWithStatus(ctx)
+		if checkUpdate != nil && checks != nil {
+			sendCoalesced(ctx, checks, *checkUpdate)
+		}
+		if err == nil && rel != nil {
+			sendCoalesced(ctx, updates, *rel)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-p.after(sidecarReleasePollEvery):
+		}
+	}
+}
+
+func sendCoalesced[T any](ctx context.Context, ch chan T, val T) {
+	select {
+	case ch <- val:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- val:
+		case <-ctx.Done():
 		}
 	}
 }

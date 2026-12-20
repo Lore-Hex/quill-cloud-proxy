@@ -13,12 +13,12 @@ import (
 )
 
 func TestHealthReportsAWSBootstrapEvidence(t *testing.T) {
-	previous, previousProbes := awsBootstrapEvidence.Load(), privatemodeProbeResults.Load()
+	previous, previousHealth := awsBootstrapEvidence.Load(), privatemodeHealth.save()
 	t.Cleanup(func() {
 		awsBootstrapEvidence.Store(previous)
-		privatemodeProbeResults.Store(previousProbes)
+		privatemodeHealth.restore(previousHealth)
 	})
-	privatemodeProbeResults.Store(nil)
+	privatemodeHealth.reset()
 	fixture, err := os.ReadFile(filepath.Join("..", "..", "internal", "types", "testdata", "aws_bootstrap_health.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestHealthReportsAWSBootstrapEvidence(t *testing.T) {
 	if bytes.Contains(body, []byte(`"aws_bootstrap"`)) || !bytes.Contains(body, []byte(`"privatemode_probes":[`)) {
 		t.Fatalf("non-AWS probe evidence changed: %s", body)
 	}
-	privatemodeProbeResults.Store(nil)
+	privatemodeHealth.reset()
 	recordAWSBootstrapEvidence(nil)
 	var empty bytes.Buffer
 	writeHealthResponse(&empty, false, time.Now())

@@ -1,14 +1,19 @@
 package privatemode
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
 func TestManifestIsPinnedAndImmutable(t *testing.T) {
@@ -80,5 +85,106 @@ func TestLocalIdentityDoesNotTrustAnImpostor(t *testing.T) {
 	if err == nil {
 		_ = conn.Close()
 		t.Fatal("impostor accepted")
+	}
+}
+
+type inMemoryListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func (l *inMemoryListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *inMemoryListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+
+func (l *inMemoryListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: secondaryProxyPort}
+}
+
+func TestLocalClientTracksInFlightThroughRestrictedTransportAndStreamHTTP(t *testing.T) {
+	certPEM, keyPEM, cert, err := localIdentity(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hold := make(chan struct{})
+	ln := &inMemoryListener{conns: make(chan net.Conn, 4), closed: make(chan struct{})}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunk1"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-hold
+		}),
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{tlsCert}, MinVersion: tls.VersionTLS13})
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	}()
+
+	client := localClientForPort(cert, secondaryProxyPort)
+	rt := client.Transport.(restrictedTransport)
+	// Use an in-memory pipe while exercising real TLS 1.3 + restrictedTransport + streamhttp.Do.
+	rt.base.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		ln.conns <- c2
+		return c1, nil
+	}
+	tracker := rt.inflight
+	if tracker == nil {
+		t.Fatal("localClientForPort did not attach inflight tracker")
+	}
+
+	// Exercise through streamhttp.Do (which shallow-copies *http.Client for Fusion 30m streams).
+	req, _ := http.NewRequestWithContext(streamhttp.WithFusionTimeout(context.Background()), http.MethodPost, BaseURL+"/chat/completions", nil)
+	resp, err := streamhttp.Do(client, req)
+	if err != nil {
+		t.Fatalf("streamhttp.Do failed: %v", err)
+	}
+	if count, _ := tracker.state(); count != 1 {
+		t.Fatalf("in-flight count while streaming = %d, want 1", count)
+	}
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil {
+		t.Fatalf("read first chunk: %v", err)
+	}
+	if count, _ := tracker.state(); count != 1 {
+		t.Fatalf("in-flight count before EOF = %d, want 1", count)
+	}
+
+	// Finish server response -> reading to EOF drops count to 0 even before Close.
+	close(hold)
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("read to EOF: %v", err)
+	}
+	if count, _ := tracker.state(); count != 0 {
+		t.Fatalf("in-flight count after EOF = %d, want 0", count)
+	}
+	_ = resp.Body.Close()
+	if count, _ := tracker.state(); count != 0 {
+		t.Fatalf("in-flight count after Close = %d, want 0", count)
 	}
 }

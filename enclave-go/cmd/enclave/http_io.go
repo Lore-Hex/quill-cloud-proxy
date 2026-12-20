@@ -851,18 +851,15 @@ func serveAttestationContext(ctx context.Context, conn io.Writer, leafDER, devic
 
 func writeHealthResponse(w io.Writer, keepAlive bool, processingStartedAt time.Time) {
 	body := []byte(`{"status":"ok"}`)
-	results, releaseStatus, bootstrapEvidence := privatemodeProbeResults.Load(), privatemodeReleaseStatus.Load(), awsBootstrapEvidence.Load()
-	if results != nil || releaseStatus != nil || bootstrapEvidence != nil {
-		var probes any
-		if results != nil {
-			probes = *results
-		}
+	results, releaseStatus := snapshotPrivatemodeHealth()
+	bootstrapEvidence := awsBootstrapEvidence.Load()
+	if len(results) > 0 || releaseStatus != nil || bootstrapEvidence != nil {
 		if encoded, err := json.Marshal(struct {
-			Status    string                      `json:"status"`
-			Probes    any                         `json:"privatemode_probes,omitempty"`
-			Release   *privatemode.ReleaseStatus  `json:"privatemode_release,omitempty"`
-			Bootstrap *types.AWSBootstrapEvidence `json:"aws_bootstrap,omitempty"`
-		}{Status: "ok", Probes: probes, Release: releaseStatus, Bootstrap: bootstrapEvidence}); err == nil {
+			Status    string                       `json:"status"`
+			Probes    []llm.PrivatemodeProbeResult `json:"privatemode_probes,omitempty"`
+			Release   *privatemode.ReleaseStatus   `json:"privatemode_release,omitempty"`
+			Bootstrap *types.AWSBootstrapEvidence  `json:"aws_bootstrap,omitempty"`
+		}{Status: "ok", Probes: results, Release: releaseStatus, Bootstrap: bootstrapEvidence}); err == nil {
 			body = encoded
 		}
 	}

@@ -38,14 +38,18 @@ Decision and realtime APIs remain unsupported.
   `v1.69.0`) until the in-enclave `attest-sidecar` verifies a release.
 - **GitHub immutable release attestation:** Every 2 minutes (with jitter) the
   sidecar fetches `https://cdn.confidential.cloud/privatemode/v2/manifest.json`
-  (no redirects, max 64 KiB, 15 s). When its SHA-256 changes, the sidecar
-  fetches unauthenticated attestations from
+  (no redirects, max 64 KiB, 15 s). When its SHA-256 changes—and every 6 hours
+  for the cached digest to discover newer tags signed for identical manifest
+  bytes—the sidecar fetches unauthenticated attestations from
   `https://api.github.com/repos/edgelesssys/privatemode-public/attestations/sha256:<hash>`
-  (max 1 MiB) and verifies an inline DSSE in-toto v0.3 bundle against GitHub's
-  trusted root (`github-trusted-root.json`, refreshed from
+  (max 1 MiB) and verifies all inline DSSE in-toto v0.3 bundles against
+  GitHub's trusted root (`github-trusted-root.json`, refreshed from
   `https://tuf-repo.github.com` with monotonic TUF state every 12 h and on
-  demand with a 10-minute pause; never the public Sigstore root). Verification
-  requires at least one signed RFC 3161 timestamp, exact SAN
+  demand with a 10-minute pause; never the public Sigstore root), selecting the
+  highest verified semver tag. Failed checks back off with half-to-full jitter
+  and honour HTTP 403/429 `Retry-After` and `X-RateLimit-Reset` headers (at
+  least normal backoff, capped at 60 minutes). Verification requires at least
+  one signed RFC 3161 timestamp, exact SAN
   `https://dotcom.releases.github.com` with no OIDC issuer, `predicateType`
   `https://in-toto.io/attestation/release/v0.2`, `repository`
   `edgelesssys/privatemode-public`, `repositoryId` `934881228`, `ownerId`
@@ -58,21 +62,28 @@ Decision and realtime APIs remain unsupported.
   to releases still `>= v1.69.0` are allowed), `WorkloadOwnerKeyDigests` absent
   or empty, exactly one `SeedshareOwnerPubKeys` RSA key `>= 4096` bits, SNP
   (1-4 entries, exact `Platform`/`ProductName`/`GuestPolicy`/`PlatformInfo`/`APEIP`,
-  non-regressing `MinimumTCB`, superset `MinimumMitigationVector`, 1-64 valid
-  `AllowedChipIDs`, non-zero `TrustedMeasurement`), TDX (1-4 entries, exact
+  non-regressing `MinimumTCB` components each `<= 255`, superset
+  `MinimumMitigationVector`, 1-64 valid `AllowedChipIDs`, non-zero
+  `TrustedMeasurement`), TDX (1-4 entries, exact
   `Platform`/`Xfam`/`MemoryIntegrity`/`SMTDisabled`/`StaticPlatform`,
-  non-regressing `MinTCBEvaluationDataNumber`, non-zero `MrTd`/`MrSeam`/`RTMR0-2`,
-  all-zero `RTMR3`, 1-64 valid `AllowedPIIDs`), and Policies (3-64 entries,
-  exactly one `Role: coordinator`, exactly one `secret-service`, one namespace
-  matching `continuum-[0-9a-f]{6}`, non-empty `SANs`, no unknown `Role`).
+  non-regressing `MinTCBEvaluationDataNumber <= 65535`, non-zero
+  `MrTd`/`MrSeam`/`RTMR0-2`, all-zero `RTMR3`, 1-64 valid `AllowedPIIDs`), and
+  Policies (3-64 entries, exactly one `Role: coordinator`, exactly one
+  `secret-service`, one namespace matching `continuum-[0-9a-f]{6}`, non-empty
+  `SANs`, no unknown `Role`).
 - **Zero-downtime switching and observability:** Accepted releases start a
   second local proxy on the other fixed loopback port (`18489` / `18490`) while
   `BaseURL` stays unchanged; once ready, the gateway publishes the new client
-  with no gap, re-runs the encrypted boot probes, updates `/health`'s
-  `privatemode_release` (`tag`, `sha256`, `source: compiled|signed-release`),
-  and drains the old proxy for 15 minutes before stopping it. Failed starts keep
-  the old proxy running; a third release during a drain waits; crashes restart
-  with the newest accepted manifest.
+  with no gap, re-runs the encrypted chat probes, atomically updates `/health`'s
+  `privatemode_release` (`tag`, `sha256`, `source: compiled|signed-release`,
+  `last_check`, `last_check_at`) and clears stale probes, and drains the old
+  proxy until it has zero in-flight requests for 10 seconds (at most 35 minutes,
+  covering 30-minute Fusion streams). Rollback to a live draining release swaps
+  roles immediately without starting a third proxy; superseded or dead
+  replacements never displace an active proxy; failed starts keep the old proxy
+  running; a third distinct release during a drain waits; crashes restart with
+  the newest accepted manifest; during gateway shutdown, running proxies outlive
+  the signal context until the request drain grace period ends and then stop.
 
 **What is NOT trusted:**
 
@@ -92,9 +103,10 @@ Decision and realtime APIs remain unsupported.
 **Off switch:**
 
 - Set `QUILL_PRIVATEMODE_AUTO_RELEASE=off` in the measured deployment
-  environment to disable gateway sidecar polling and automatic release
-  switching. With the off switch set, the gateway runs strictly on the compiled
-  manifest (`source: compiled`) until a new measured image is shipped.
+  environment to disable gateway sidecar polling, automatic release switching,
+  and sidecar manifest polling / GitHub trust-root refreshes (this variable can
+  only disable). With the off switch set, the gateway runs strictly on the
+  compiled manifest (`source: compiled`) until a new measured image is shipped.
 
 Pins reviewed and approved on 2026-10-16:
 
@@ -151,20 +163,25 @@ the local readiness check does not wait for a collateral fetch. The supervisor
 allows 60 seconds for the listener, removes dead clients on crash, and restarts
 with 1-60 second backoff using the newest accepted manifest. Other providers do
 not wait for it. Alert on repeated proxy exits, refused manifests
-(`privatemode.release_refused`), and existing provider synthetic failures; never
+(`privatemode.release_refused`), sidecar check failures (logged once per reason
+or digest change and exposed on `/health` as `privatemode_release.last_check`
+and `last_check_at`), and existing provider synthetic failures; never
 bypass signature or limit checks to recover a failed probe.
 
 Once per enclave boot, and again after each accepted release switch, three fixed
 synthetic requests verify the encrypted
-path for each pinned model, including real usage and PONG output (allowing
-case, quotes and trailing punctuation).
+path for the three probed chat models (`gpt-oss-120b`, `glm-5.3`,
+`glm-5.3-flash`), including real usage and PONG output (allowing
+case, quotes and trailing punctuation). OCR (`deepseek-ocr-2`), embeddings
+(`qwen3-embedding-4b`), and transcription (`voxtral-mini-3b`,
+`whisper-large-v3`) do not receive boot or release-switch probes.
 Each is capped at 1,024 output tokens and 180 seconds, with no retries; these
 are operator costs, never customer settlements. They run asynchronously and
 do not block other providers. Only `privatemode.encrypted_probe` metadata
 (model, success, fixed-vocabulary reason, HTTP status, input/output counts)
 is logged, never content. The same bounded results are available as
 `privatemode_probes` on `/health`, alongside `privatemode_release` (`tag`,
-`sha256`, `source`), including on non-debug Nitro. Health reads
+`sha256`, `source`, `last_check`, `last_check_at`), including on non-debug Nitro. Health reads
 only this in-memory snapshot; it never triggers a provider call. Its `status`
 remains enclave liveness, not provider readiness. Check each new instance and
 its attestation/image identity, not an arbitrary load-balanced health response.
@@ -210,9 +227,12 @@ than silently using maximum effort.
    `QUILL_TELLUVIAN_SECRET=trustedrouter-telluvian-api-key`. Rebind the SKR policy
    through the deploy tool after rendering the new measured environment.
 5. Deploy measured images through the reviewed regional drain/health/attestation
-   workflows. AWS also needs its four allowlisted TLS tunnels. Verify real
-   encrypted requests in every serving region; a successful local Docker probe
-   is not a Nitro/Confidential Space/ACI deployment test.
+   workflows. AWS also needs its four allowlisted inference and collateral TLS
+   tunnels (ports 8100, 8101, 8051, 8102) plus three additional sidecar TLS
+   tunnels on ports 8148–8150 (`cdn.confidential.cloud`, `api.github.com`,
+   `tuf-repo.github.com`) for automatic release refresh. Verify real encrypted
+   requests in every serving region; a successful local Docker probe is not a
+   Nitro/Confidential Space/ACI deployment test.
 6. Only then remove quill-router's `ROLLOUT_HOLD`, set its Privatemode
    `provider_e2ee=True`, regenerate the priced manifest and provider OG, deploy
    the catalog, and smoke the public confidential filter with pinned providers.
