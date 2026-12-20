@@ -436,7 +436,13 @@ the verified SNP report, and the TLS key pinned for this attempt. Chutes:
 the signed body (TDX quote and NVIDIA evidence), signing certificate and
 signature, the gateway's attestation challenge and the ML-KEM public key
 used for the attempt. The Chutes verifier independently checks the measurement,
-report-data bindings, signing key, nonce and GPU endorsements. Neither provider
+report-data bindings, signing key, nonce and GPU endorsements. For Chutes VM
+1.6.0, the bundle also includes the receipt-bound chute ID, version, launch
+config, expected image digest and GPU count. The verifier compares those
+expectations with the signed workload and device evidence and checks each
+required NVSwitch with NVIDIA. Discovery and the published version-to-image
+mapping are checked by the gateway, not fetched again by the recipient.
+Earlier VM profiles do not attest a specific workload. Neither provider
 signs the caller's prompt, output or receipt nonce; attribution of this exchange
 to that upstream still depends on the attested gateway.
 

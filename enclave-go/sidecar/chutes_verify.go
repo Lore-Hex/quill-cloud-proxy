@@ -34,6 +34,7 @@ const (
 	chutesMaxEvidenceBytes   = 16 << 20
 	chutesMaxNRASBytes       = 4 << 20
 	chutesNRASURL            = "https://nras.attestation.nvidia.com/v3/attest/gpu"
+	chutesSwitchURL          = "https://nras.attestation.nvidia.com/v3/attest/switch"
 	chutesNRASJWKSURL        = "https://nras.attestation.nvidia.com/.well-known/jwks.json"
 	chutesNRASIssuer         = "https://nras.attestation.nvidia.com"
 )
@@ -42,11 +43,15 @@ const (
 var chutesMeasurementFS embed.FS
 
 type chutesVerificationRequest struct {
-	ChuteID   string          `json:"chute_id"`
-	Instance  string          `json:"instance_id"`
-	Nonce     string          `json:"nonce"`
-	E2EPubkey string          `json:"e2e_pubkey"`
-	Evidence  json.RawMessage `json:"evidence"`
+	ChuteID     string          `json:"chute_id"`
+	ConfigID    string          `json:"config_id"`
+	Version     string          `json:"version"`
+	ImageDigest string          `json:"image_digest"`
+	GPUCount    int             `json:"gpu_count"`
+	Instance    string          `json:"instance_id"`
+	Nonce       string          `json:"nonce"`
+	E2EPubkey   string          `json:"e2e_pubkey"`
+	Evidence    json.RawMessage `json:"evidence"`
 }
 
 type chutesVerificationResponse struct {
@@ -56,6 +61,9 @@ type chutesVerificationResponse struct {
 }
 
 type chutesEvidence struct {
+	Workload     *chutesWorkload `json:"workload,omitempty"`
+	GPURaw       string          `json:"gpu_evidence_raw,omitempty"`
+	SwitchRaw    string          `json:"nvswitch_evidence_raw,omitempty"`
 	Quote        string          `json:"quote"`
 	GPUEvidence  json.RawMessage `json:"gpu_evidence"`
 	InstanceID   string          `json:"instance_id"`
@@ -64,12 +72,21 @@ type chutesEvidence struct {
 	AttestedBody string          `json:"attested_body"`
 }
 
+type chutesWorkload struct {
+	ChuteID     string `json:"chute_id"`
+	ConfigID    string `json:"config_id"`
+	ImageDigest string `json:"image_digest"`
+}
+
 type signedChutesEvidence struct {
 	Nonce    string `json:"nonce"`
 	Evidence struct {
-		TDXQuote        string `json:"tdx_quote"`
-		Quote           string `json:"quote"`
-		NVTrustEvidence string `json:"nvtrust_evidence"`
+		TDXQuote        string          `json:"tdx_quote"`
+		Quote           string          `json:"quote"`
+		NVTrustEvidence string          `json:"nvtrust_evidence"`
+		GPUEvidence     string          `json:"gpu_evidence,omitempty"`
+		SwitchEvidence  string          `json:"nvswitch_evidence,omitempty"`
+		Workload        *chutesWorkload `json:"workload,omitempty"`
 	} `json:"evidence"`
 }
 
@@ -86,6 +103,7 @@ type chutesMeasurement struct {
 	RuntimeRTMRs map[string]string `json:"runtime_rtmrs"`
 	ExpectedGPUs []string          `json:"expected_gpus"`
 	GPUCount     int               `json:"gpu_count"`
+	SwitchCount  *int              `json:"nvswitch_count"`
 }
 
 type chutesVerifier struct {
@@ -140,12 +158,24 @@ func validateChutesMeasurements(measurements []chutesMeasurement) error {
 		if measurement.GPUCount < 1 || measurement.GPUCount > 8 || len(measurement.ExpectedGPUs) == 0 {
 			return fmt.Errorf("pinned Chutes measurement %q has invalid GPU policy", measurement.Name)
 		}
+		switch measurement.Version {
+		case "1.3.0", "1.3.1", "1.4.1", "1.5.0":
+			if measurement.SwitchCount != nil {
+				return errors.New("legacy Chutes measurement cannot bind switches")
+			}
+		case "1.6.0":
+			if measurement.SwitchCount == nil || *measurement.SwitchCount < 0 || *measurement.SwitchCount > 4 {
+				return errors.New("missing or invalid pinned Chutes switch count")
+			}
+		default:
+			return errors.New("unsupported pinned Chutes VM version")
+		}
 		key := strings.ToUpper(measurement.MRTD)
 		for index := 0; index < 4; index++ {
 			key += ":" + strings.ToUpper(measurement.RuntimeRTMRs[fmt.Sprintf("RTMR%d", index)])
 		}
 		if _, exists := seen[key]; exists {
-			continue
+			return errors.New("ambiguous duplicate Chutes measurement")
 		}
 		seen[key] = struct{}{}
 	}
@@ -237,10 +267,6 @@ func (v *chutesVerifier) verify(ctx context.Context, request *chutesVerification
 	if len(quoteBody.GetReportData()) != 64 {
 		return nil, errors.New("Chutes TDX report data has invalid length")
 	}
-	expectedBinding := sha256.Sum256([]byte(request.Nonce + request.E2EPubkey))
-	if !bytes.Equal(quoteBody.GetReportData()[:32], expectedBinding[:]) {
-		return nil, errors.New("Chutes TDX quote does not bind the requested nonce and E2E key")
-	}
 	certKeyDigest := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	if !bytes.Equal(quoteBody.GetReportData()[32:], certKeyDigest[:]) {
 		return nil, errors.New("Chutes TDX quote does not bind the response signing key")
@@ -250,8 +276,32 @@ func (v *chutesVerifier) verify(ctx context.Context, request *chutesVerification
 		return nil, err
 	}
 
+	// Only the pinned, Intel-verified VM profile chooses the layout. Never
+	// try the legacy formula after a failed workload or device check.
+	deviceNonce := sha256.Sum256([]byte(request.Nonce + request.E2EPubkey))
+	expectedBinding := deviceNonce
+	gpuRaw := signed.Evidence.NVTrustEvidence
+	var switches []chutesGPUEvidence
+	if measurement.Version == "1.6.0" {
+		expectedBinding, err = chutesWorkloadBinding(deviceNonce, request, &signed, &evidence)
+		if err != nil {
+			return nil, err
+		}
+		gpuRaw = signed.Evidence.GPUEvidence
+		if err := json.Unmarshal([]byte(signed.Evidence.SwitchEvidence), &switches); err != nil ||
+			switches == nil || measurement.SwitchCount == nil || len(switches) != *measurement.SwitchCount {
+			return nil, errors.New("Chutes NVSwitch evidence does not match the pinned host")
+		}
+	} else if signed.Evidence.Workload != nil || evidence.Workload != nil ||
+		signed.Evidence.SwitchEvidence != "" || signed.Evidence.GPUEvidence != "" || evidence.SwitchRaw != "" {
+		return nil, errors.New("legacy Chutes VM cannot attest workload or switches")
+	}
+	if !bytes.Equal(quoteBody.GetReportData()[:32], expectedBinding[:]) {
+		return nil, errors.New("Chutes TDX report data binding mismatch")
+	}
+
 	var gpuEvidence []chutesGPUEvidence
-	if err := json.Unmarshal([]byte(signed.Evidence.NVTrustEvidence), &gpuEvidence); err != nil {
+	if err := json.Unmarshal([]byte(gpuRaw), &gpuEvidence); err != nil {
 		return nil, fmt.Errorf("decode signed NVIDIA evidence: %w", err)
 	}
 	// The pinned measurement describes the server, not the chute's allocation.
@@ -260,16 +310,65 @@ func (v *chutesVerifier) verify(ctx context.Context, request *chutesVerification
 	if len(gpuEvidence) < 1 || len(gpuEvidence) > measurement.GPUCount {
 		return nil, fmt.Errorf("NVIDIA instance evidence count %d is outside pinned server capacity 1..%d", len(gpuEvidence), measurement.GPUCount)
 	}
-	if err := v.nras.verify(ctx, hex.EncodeToString(expectedBinding[:]), gpuEvidence, measurement.ExpectedGPUs); err != nil {
+	if measurement.Version == "1.6.0" && len(gpuEvidence) != request.GPUCount {
+		return nil, errors.New("Chutes GPU evidence count does not match chute allocation")
+	}
+	nonce := hex.EncodeToString(deviceNonce[:])
+	if err := v.nras.verify(ctx, nonce, gpuEvidence, measurement.ExpectedGPUs); err != nil {
 		return nil, err
+	}
+	if len(switches) != 0 {
+		if err := v.nras.verifyDevices(ctx, nonce, switches, nil, true); err != nil {
+			return nil, fmt.Errorf("Chutes NVSwitch: %w", err)
+		}
 	}
 
 	verifiedAt := v.now().UTC()
+	expires := verifiedAt.Add(chutesProofTTL)
+	if measurement.Version != "1.6.0" {
+		// Chutes retires the platform-only fleet on December 31, 2026.
+		retirement := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		if !verifiedAt.Before(retirement) {
+			return nil, errors.New("legacy Chutes VM has retired")
+		}
+		if expires.After(retirement) {
+			expires = retirement
+		}
+	}
 	return &chutesVerificationResponse{
 		VerifiedAt: verifiedAt,
-		ExpiresAt:  verifiedAt.Add(chutesProofTTL),
+		ExpiresAt:  expires,
 		Policy:     chutesVerificationPolicy,
 	}, nil
+}
+
+func chutesWorkloadBinding(nonce [32]byte, request *chutesVerificationRequest, signed *signedChutesEvidence, outer *chutesEvidence) ([32]byte, error) {
+	e := &signed.Evidence
+	if e.Workload == nil || outer.Workload == nil || *e.Workload != *outer.Workload ||
+		e.NVTrustEvidence != "" || e.GPUEvidence == "" || e.GPUEvidence != outer.GPURaw ||
+		e.SwitchEvidence == "" || e.SwitchEvidence != outer.SwitchRaw {
+		return [32]byte{}, errors.New("missing or inconsistent Chutes workload evidence")
+	}
+	w := e.Workload
+	if strings.TrimSpace(request.ChuteID) == "" || strings.TrimSpace(request.ConfigID) == "" ||
+		strings.TrimSpace(request.Version) == "" || w.ChuteID != request.ChuteID ||
+		w.ConfigID != request.ConfigID || w.ImageDigest != request.ImageDigest {
+		return [32]byte{}, errors.New("Chutes workload does not match the discovered instance and published image")
+	}
+	digest, err := hex.DecodeString(strings.TrimPrefix(w.ImageDigest, "sha256:"))
+	if err != nil || len(digest) != sha256.Size || !strings.HasPrefix(w.ImageDigest, "sha256:") {
+		return [32]byte{}, errors.New("invalid Chutes workload image digest")
+	}
+	// sek8s v1.6: six binary SHA-256 values, using the exact signed
+	// evidence strings, never their decoded and re-marshaled JSON.
+	var bound [6 * sha256.Size]byte
+	copy(bound[:], nonce[:])
+	copy(bound[sha256.Size:], digest)
+	for i, field := range []string{w.ChuteID, w.ConfigID, e.GPUEvidence, e.SwitchEvidence} {
+		h := sha256.Sum256([]byte(field))
+		copy(bound[(i+2)*sha256.Size:], h[:])
+	}
+	return sha256.Sum256(bound[:]), nil
 }
 
 func (v *chutesVerifier) matchMeasurement(body *tdxpb.TDQuoteBody) (*chutesMeasurement, error) {
@@ -298,10 +397,11 @@ func (v *chutesVerifier) matchMeasurement(body *tdxpb.TDQuoteBody) (*chutesMeasu
 }
 
 type nrasVerifier struct {
-	client   *http.Client
-	endpoint string
-	jwksURL  string
-	now      func() time.Time
+	client         *http.Client
+	endpoint       string
+	switchEndpoint string
+	jwksURL        string
+	now            func() time.Time
 
 	mu          sync.Mutex
 	jwks        map[string]*x509.Certificate
@@ -310,11 +410,12 @@ type nrasVerifier struct {
 
 func newNRASVerifier() *nrasVerifier {
 	return &nrasVerifier{
-		client:   &http.Client{Timeout: 45 * time.Second},
-		endpoint: chutesNRASURL,
-		jwksURL:  chutesNRASJWKSURL,
-		now:      time.Now,
-		jwks:     make(map[string]*x509.Certificate),
+		client:         &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		endpoint:       chutesNRASURL,
+		switchEndpoint: chutesSwitchURL,
+		jwksURL:        chutesNRASJWKSURL,
+		now:            time.Now,
+		jwks:           make(map[string]*x509.Certificate),
 	}
 }
 
@@ -324,11 +425,18 @@ func (v *nrasVerifier) verify(
 	evidence []chutesGPUEvidence,
 	expectedModels []string,
 ) error {
+	return v.verifyDevices(ctx, nonce, evidence, expectedModels, false)
+}
+
+func (v *nrasVerifier) verifyDevices(ctx context.Context, nonce string, evidence []chutesGPUEvidence, expectedModels []string, switches bool) error {
 	if len(evidence) == 0 {
-		return errors.New("NVIDIA GPU evidence is empty")
+		return errors.New("NVIDIA device evidence is empty")
 	}
+	endpoint := v.endpoint
 	arch := strings.TrimSpace(evidence[0].Arch)
-	if arch == "" {
+	if switches {
+		arch, endpoint = "LS10", v.switchEndpoint
+	} else if arch == "" {
 		return errors.New("NVIDIA GPU evidence has no architecture")
 	}
 	type nrasEvidence struct {
@@ -341,10 +449,12 @@ func (v *nrasVerifier) verify(
 		Arch          string         `json:"arch"`
 		ClaimsVersion string         `json:"claims_version"`
 	}{Nonce: nonce, Arch: arch, ClaimsVersion: "2.0"}
+	seen := make(map[string]bool, len(evidence))
 	for index, item := range evidence {
-		if item.Arch != arch || item.Evidence == "" || item.Certificate == "" {
-			return fmt.Errorf("NVIDIA GPU evidence %d is incomplete or has inconsistent architecture", index)
+		if (item.Arch != arch && !(switches && item.Arch == "")) || item.Evidence == "" || item.Certificate == "" || seen[item.Evidence] {
+			return fmt.Errorf("NVIDIA evidence %d is incomplete, duplicated or has inconsistent architecture", index)
 		}
+		seen[item.Evidence] = true
 		payload.EvidenceList = append(payload.EvidenceList, nrasEvidence{
 			Evidence: item.Evidence, Certificate: item.Certificate,
 		})
@@ -353,7 +463,7 @@ func (v *nrasVerifier) verify(
 	if err != nil {
 		return fmt.Errorf("marshal NVIDIA NRAS request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -366,7 +476,7 @@ func (v *nrasVerifier) verify(
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("NVIDIA NRAS refused GPU evidence with HTTP %d", resp.StatusCode)
+		return fmt.Errorf("NVIDIA NRAS refused device evidence with HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, chutesMaxNRASBytes+1))
 	if err != nil {
@@ -375,10 +485,10 @@ func (v *nrasVerifier) verify(
 	if len(raw) > chutesMaxNRASBytes {
 		return errors.New("NVIDIA NRAS response exceeded size limit")
 	}
-	return v.verifyEAT(raw, nonce, len(evidence), expectedModels)
+	return v.verifyEAT(raw, nonce, len(evidence), expectedModels, switches)
 }
 
-func (v *nrasVerifier) verifyEAT(raw []byte, nonce string, gpuCount int, expectedModels []string) error {
+func (v *nrasVerifier) verifyEAT(raw []byte, nonce string, count int, expectedModels []string, switches bool) error {
 	var eat []json.RawMessage
 	if err := json.Unmarshal(raw, &eat); err != nil || len(eat) != 2 {
 		return errors.New("NVIDIA NRAS returned an invalid EAT envelope")
@@ -409,15 +519,28 @@ func (v *nrasVerifier) verifyEAT(raw []byte, nonce string, gpuCount int, expecte
 	}
 
 	var detached map[string]string
-	if err := json.Unmarshal(eat[1], &detached); err != nil || len(detached) != gpuCount {
-		return fmt.Errorf("NVIDIA detached GPU token count does not match evidence count %d", gpuCount)
+	submods, ok := overallClaims["submods"].(map[string]any)
+	if err := json.Unmarshal(eat[1], &detached); err != nil || len(detached) != count || !ok || len(submods) != count {
+		return fmt.Errorf("NVIDIA detached token count does not match evidence count %d", count)
 	}
 	keys := make([]string, 0, len(detached))
 	for key := range detached {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	identities := make(map[string]bool, count)
 	for _, key := range keys {
+		// The overall verdict is for these exact detached tokens, not any
+		// other set of individually signed tokens with the same nonce.
+		digest := sha256.Sum256([]byte(detached[key]))
+		pair, ok := submods[key].([]any)
+		if !ok || len(pair) != 2 || pair[0] != "DIGEST" {
+			return errors.New("invalid NVIDIA submodule binding")
+		}
+		value, ok := pair[1].([]any)
+		if !ok || len(value) != 2 || value[0] != "SHA-256" || value[1] != hex.EncodeToString(digest[:]) {
+			return errors.New("NVIDIA detached token digest mismatch")
+		}
 		claims, err := v.verifyJWT(detached[key], true)
 		if err != nil {
 			return fmt.Errorf("verify NVIDIA detached token %s: %w", key, err)
@@ -432,7 +555,14 @@ func (v *nrasVerifier) verifyEAT(raw []byte, nonce string, gpuCount int, expecte
 			!claimTrue(claims["secboot"]) || !strings.EqualFold(claimString(claims["dbgstat"]), "disabled") {
 			return fmt.Errorf("NVIDIA detached token %s failed secure-boot or measurement policy", key)
 		}
-		for _, required := range []string{
+		if count > 1 {
+			id, _ := claims["ueid"].(string)
+			if id == "" || identities[id] {
+				return errors.New("missing or repeated NVIDIA device identity")
+			}
+			identities[id] = true
+		}
+		requiredClaims := []string{
 			"x-nvidia-gpu-arch-check",
 			"x-nvidia-gpu-attestation-report-cert-chain-validated",
 			"x-nvidia-gpu-attestation-report-parsed",
@@ -443,7 +573,25 @@ func (v *nrasVerifier) verifyEAT(raw []byte, nonce string, gpuCount int, expecte
 			"x-nvidia-gpu-driver-rim-measurements-available",
 			"x-nvidia-gpu-vbios-rim-measurements-available",
 			"x-nvidia-gpu-vbios-index-no-conflict",
-		} {
+		}
+		if switches {
+			if !strings.HasPrefix(key, "SWITCH-") || claimString(claims["hwmodel"]) != "LS_10" {
+				return errors.New("unexpected NVIDIA switch hardware model or token type")
+			}
+			requiredClaims = []string{
+				"x-nvidia-switch-arch-check",
+				"x-nvidia-switch-attestation-report-cert-chain-validated",
+				"x-nvidia-switch-attestation-report-parsed",
+				"x-nvidia-switch-attestation-report-nonce-match",
+				"x-nvidia-switch-attestation-report-signature-verified",
+				"x-nvidia-switch-bios-rim-fetched",
+				"x-nvidia-switch-bios-rim-schema-validated",
+				"x-nvidia-switch-bios-rim-cert-validated",
+				"x-nvidia-switch-bios-rim-signature-verified",
+				"x-nvidia-switch-bios-rim-measurements-available",
+			}
+		}
+		for _, required := range requiredClaims {
 			if !claimTrue(claims[required]) {
 				return fmt.Errorf("NVIDIA detached token %s failed %s", key, required)
 			}
@@ -455,7 +603,7 @@ func (v *nrasVerifier) verifyEAT(raw []byte, nonce string, gpuCount int, expecte
 			return fmt.Errorf("NVIDIA detached token %s: %w", key, err)
 		}
 		actualModel := claimString(claims["hwmodel"])
-		if !matchesExpectedGPU(actualModel, expectedModels) {
+		if !switches && !matchesExpectedGPU(actualModel, expectedModels) {
 			return fmt.Errorf(
 				"NVIDIA detached token %s hardware model %q is outside pinned policy %q",
 				key,

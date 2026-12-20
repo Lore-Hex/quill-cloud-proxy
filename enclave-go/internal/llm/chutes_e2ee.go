@@ -37,6 +37,8 @@ var chutesUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5]
 
 type chutesInstance struct {
 	InstanceID string   `json:"instance_id"`
+	ConfigID   string   `json:"config_id"`
+	Version    string   `json:"version"`
 	E2EPubkey  string   `json:"e2e_pubkey"`
 	Nonces     []string `json:"nonces"`
 }
@@ -53,6 +55,8 @@ type chutesNoncePool struct {
 
 type chutesInvocation struct {
 	instanceID string
+	configID   string
+	version    string
 	e2ePubkey  string
 	nonce      string
 }
@@ -230,9 +234,12 @@ func chutesPoolKey(apiKey, chuteID string) string {
 	return chuteID + ":" + hex.EncodeToString(digest[:8])
 }
 
-func chutesProofKey(instanceID, pubkey string) string {
-	digest := sha256.Sum256([]byte(pubkey))
-	return instanceID + ":" + hex.EncodeToString(digest[:])
+func chutesProofKey(chuteID string, invocation *chutesInvocation) string {
+	// The one-use invocation nonce changes on every request. All the
+	// discovery inputs to workload verification must stay the same.
+	identity, _ := json.Marshal([5]string{chuteID, invocation.instanceID, invocation.configID, invocation.version, invocation.e2ePubkey})
+	digest := sha256.Sum256(identity)
+	return hex.EncodeToString(digest[:])
 }
 
 func (c *chutesE2EEClient) resolveChuteID(ctx context.Context, apiKey, model string) (string, error) {
@@ -342,6 +349,8 @@ func (c *chutesE2EEClient) takeCachedInvocation(poolKey string, excluded map[str
 		instance.Nonces = instance.Nonces[1:]
 		return &chutesInvocation{
 			instanceID: instance.InstanceID,
+			configID:   instance.ConfigID,
+			version:    instance.Version,
 			e2ePubkey:  instance.E2EPubkey,
 			nonce:      nonce,
 		}
@@ -413,7 +422,7 @@ func (c *chutesE2EEClient) verifyInvocation(
 	if stapleRequested(ctx) {
 		return c.verifyFreshInvocation(ctx, apiKey, chuteID, invocation, true)
 	}
-	proofKey := chutesProofKey(invocation.instanceID, invocation.e2ePubkey)
+	proofKey := chutesProofKey(chuteID, invocation)
 	c.proofMu.RLock()
 	cached := c.proofCache[proofKey]
 	c.proofMu.RUnlock()
@@ -458,13 +467,28 @@ func (c *chutesE2EEClient) verifyFreshInvocation(ctx context.Context, apiKey, ch
 	if err != nil {
 		return nil, fmt.Errorf("llm/chutes: fetch instance evidence: %w", err)
 	}
-	result, err := c.verifyEvidence(ctx, &chutesEvidenceEnvelope{
+	envelope := &chutesEvidenceEnvelope{
 		ChuteID:   chuteID,
 		Instance:  invocation.instanceID,
 		Nonce:     attestationNonce,
 		E2EPubkey: invocation.e2ePubkey,
 		Evidence:  evidence,
-	})
+	}
+	// This hint only triggers a lookup. The sidecar requires the result
+	// based on the pinned VM measurements, not on this unsigned field.
+	var hint struct {
+		Workload *struct{} `json:"workload"`
+	}
+	if err := json.Unmarshal(evidence, &hint); err != nil {
+		return nil, errors.New("llm/chutes: malformed evidence wrapper")
+	}
+	if hint.Workload != nil {
+		envelope.ConfigID, envelope.Version = invocation.configID, invocation.version
+		if err := c.lookupChutesWorkload(ctx, envelope); err != nil {
+			return nil, err
+		}
+	}
+	result, err := c.verifyEvidence(ctx, envelope)
 	if err != nil {
 		return nil, err
 	}
@@ -472,29 +496,103 @@ func (c *chutesE2EEClient) verifyFreshInvocation(ctx context.Context, apiKey, ch
 		return nil, errors.New("llm/chutes: attestation verification returned no result")
 	}
 	if staple {
-		result.evidence = chutesStaple(evidence, invocation.instanceID, attestationNonce, invocation.e2ePubkey)
+		result.evidence = chutesStaple(*envelope)
 	}
 	return result, nil
 }
 
-func chutesStaple(raw []byte, instance, nonce, pubkey string) string {
-	// Only export inputs actually used by the verifier. In particular never
-	// relay unsigned discovery metadata, API headers or invocation nonces.
+// Look up the allocation and published image independently of the quote.
+// A rolling chute may serve several versions: never substitute the latest
+// digest for the one belonging to this specific instance.
+func (c *chutesE2EEClient) lookupChutesWorkload(ctx context.Context, envelope *chutesEvidenceEnvelope) error {
+	if !chutesUUIDPattern.MatchString(envelope.ChuteID) || strings.TrimSpace(envelope.ConfigID) == "" || strings.TrimSpace(envelope.Version) == "" {
+		return errors.New("llm/chutes: incomplete instance workload discovery")
+	}
+	var chute struct {
+		ID           string `json:"chute_id"`
+		NodeSelector struct {
+			GPUCount int `json:"gpu_count"`
+		} `json:"node_selector"`
+	}
+	if err := c.getJSON(ctx, c.apiBase+"/chutes/"+envelope.ChuteID, "", &chute); err != nil {
+		return fmt.Errorf("llm/chutes: lookup GPU allocation: %w", err)
+	}
+	if chute.ID != envelope.ChuteID || chute.NodeSelector.GPUCount < 1 || chute.NodeSelector.GPUCount > 8 {
+		return errors.New("llm/chutes: invalid chute GPU allocation")
+	}
+	envelope.GPUCount = chute.NodeSelector.GPUCount
+	for page := 0; page < 16; page++ {
+		var listing struct {
+			Page  int `json:"page"`
+			Limit int `json:"limit"`
+			Total int `json:"total"`
+			Items []struct {
+				ChuteID  string `json:"chute_id"`
+				Versions []struct {
+					Version string `json:"version"`
+					Digest  string `json:"image_digest"`
+				} `json:"versions"`
+			} `json:"items"`
+		}
+		if err := c.getJSON(ctx, fmt.Sprintf("%s/chutes/image_digests?page=%d", c.apiBase, page), "", &listing); err != nil {
+			return fmt.Errorf("llm/chutes: lookup published digests: %w", err)
+		}
+		if listing.Page != page || listing.Limit < 1 || listing.Total < 1 || len(listing.Items) > listing.Limit {
+			return errors.New("llm/chutes: malformed image digest listing")
+		}
+		for _, item := range listing.Items {
+			if item.ChuteID != envelope.ChuteID {
+				continue
+			}
+			for _, v := range item.Versions {
+				if v.Version == envelope.Version {
+					if envelope.ImageDigest != "" || v.Digest == "" {
+						return errors.New("llm/chutes: ambiguous published image digest")
+					}
+					envelope.ImageDigest = v.Digest
+				}
+			}
+		}
+		if envelope.ImageDigest != "" {
+			return nil
+		}
+		if (page+1)*listing.Limit >= listing.Total {
+			break
+		}
+	}
+	return errors.New("llm/chutes: no published image digest for this chute version")
+}
+
+func chutesStaple(envelope chutesEvidenceEnvelope) string {
+	// Only export verifier inputs. For 1.6 the receipt covers the expected
+	// workload from discovery, plus the fields matched to the signed body.
+	// Never relay arbitrary wrapper fields, headers or invocation nonces.
 	var proof struct {
 		Certificate  string `json:"certificate"`
 		Signature    string `json:"signature"`
 		AttestedBody string `json:"attested_body"`
+		Workload     *struct {
+			ChuteID     string `json:"chute_id"`
+			ConfigID    string `json:"config_id"`
+			ImageDigest string `json:"image_digest"`
+		} `json:"workload,omitempty"`
+		GPURaw    string `json:"gpu_evidence_raw,omitempty"`
+		SwitchRaw string `json:"nvswitch_evidence_raw,omitempty"`
 	}
-	if len(raw) > chutesEvidenceMaxBytes || json.Unmarshal(raw, &proof) != nil || proof.Certificate == "" || proof.Signature == "" || proof.AttestedBody == "" ||
-		len(proof.Certificate)+len(proof.Signature)+len(proof.AttestedBody)+len(instance)+len(nonce)+len(pubkey) > maxStapleBytes {
+	if len(envelope.Evidence) > chutesEvidenceMaxBytes || json.Unmarshal(envelope.Evidence, &proof) != nil ||
+		proof.Certificate == "" || proof.Signature == "" || proof.AttestedBody == "" {
 		return ""
 	}
-	b, err := json.Marshal(struct {
-		Instance  string `json:"instance_id"`
-		Nonce     string `json:"nonce"`
-		PublicKey string `json:"e2e_pubkey"`
-		Evidence  any    `json:"evidence"`
-	}{instance, nonce, pubkey, proof})
+	if proof.Workload == nil {
+		envelope.ChuteID = ""
+		proof.GPURaw, proof.SwitchRaw = "", ""
+	}
+	raw, err := json.Marshal(proof)
+	if err != nil || len(raw) > maxStapleBytes {
+		return ""
+	}
+	envelope.Evidence = raw
+	b, err := json.Marshal(envelope)
 	if err != nil || len(b) > maxStapleBytes {
 		return ""
 	}
@@ -573,7 +671,9 @@ func (c *chutesE2EEClient) getRawJSON(
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "TrustedRouter/1.0")
 	resp, err := c.httpc.Do(req)
