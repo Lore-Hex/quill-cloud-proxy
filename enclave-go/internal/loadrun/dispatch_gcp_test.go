@@ -299,6 +299,12 @@ func TestDispatchEarlyRefusal(t *testing.T) {
 		name  string
 		setup func(*testing.T, *dispatchFixture) (context.Context, Dispatcher, Binding)
 	}{
+		{"noncanonical nonce", func(t *testing.T, f *dispatchFixture) (context.Context, Dispatcher, Binding) {
+			_, b := f.bind(t)
+			d := f.dispatcher(t)
+			d.state.nonce = func() string { return "not-hex" }
+			return t.Context(), d, b
+		}},
 		{"zero dispatcher", func(t *testing.T, f *dispatchFixture) (context.Context, Dispatcher, Binding) {
 			_, b := f.bind(t)
 			return t.Context(), Dispatcher{}, b
