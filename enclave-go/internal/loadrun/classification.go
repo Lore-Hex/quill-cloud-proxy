@@ -198,14 +198,20 @@ func (s *classifierState) verified(body []byte, reply ClassificationReply) bool 
 	if reply.Status != 200 || len(reply.Body) == 0 || len(reply.Body) > classificationMaxBytes || len(reply.Proofs) != 1 || len(reply.Proofs[0]) > 1024 {
 		return false
 	}
-	request := spendlease.AuthorizeDigest(classificationMethod, classificationPath, body)
+	return verifyBatchReply(s.boot, s.issuer, classificationPath, body, reply)
+}
+
+// Called only after the operation has checked its dedicated issuer, exact
+// status, response shape and single bounded proof.
+func verifyBatchReply(boot ClassificationBoot, issuer ClassificationIssuer, path string, body []byte, reply ClassificationReply) bool {
+	request := spendlease.AuthorizeDigest("POST", path, body)
 	response := sha256.Sum256([]byte(reply.Body))
-	header, err := json.Marshal(map[string]string{"alg": "EdDSA", "kid": s.issuer.KID, "typ": ClassificationPurpose + "+jws"})
+	header, err := json.Marshal(map[string]string{"alg": "EdDSA", "kid": issuer.KID, "typ": issuer.Purpose + "+jws"})
 	if err != nil {
 		return false
 	}
 	claims, err := json.Marshal(map[string]string{
-		"boot_kid":        s.boot.ReceiptKID,
+		"boot_kid":        boot.ReceiptKID,
 		"request_sha256":  hex.EncodeToString(request[:]),
 		"response_sha256": hex.EncodeToString(response[:]),
 	})
@@ -219,7 +225,7 @@ func (s *classifierState) verified(body []byte, reply ClassificationReply) bool 
 		return false
 	}
 	sig, err := raw.Strict().DecodeString(encoded)
-	return err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(s.issuer.Public[:], []byte(input), sig)
+	return err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(issuer.Public[:], []byte(input), sig)
 }
 
 type classificationQuery struct {
