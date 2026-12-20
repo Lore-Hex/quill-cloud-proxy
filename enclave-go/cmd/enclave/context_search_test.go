@@ -32,12 +32,13 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 			reservation, cost := 12000, tc.credits*websearch.ContextCreditMicrodollars
 			charge := cost
 			expectedFields := []string{`"web_search_credit_microdollars":6000`, fmt.Sprintf(`"web_search_credits":%d`, tc.credits), `"conservative_credit_tariff"`}
-			if tc.credits == 0 {
+			switch engine {
+			case "nimbleway":
 				reservation, cost, charge = 1161, 1100, 1161
 				expectedFields = []string{`"lite_list_price_plus_markup"`}
-				if engine == "webrouter" {
-					expectedFields = []string{`"lite_tariff_plus_markup"`, `"web_search_providers":["parallel"]`}
-				}
+			case "webrouter":
+				reservation, cost, charge = 0, 0, 0
+				expectedFields = []string{`"web_search_pricing_basis":"free"`, `"web_search_providers":["nimble_selection"]`}
 			}
 			for _, stream := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/stream=%t/credits=%d", engine, route, stream, tc.credits), func(t *testing.T) {
@@ -45,7 +46,7 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 					enclaveWebSearchClient = nil
 					searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: cost, Sources: []websearch.Source{{Title: "Release", URL: "https://example.com/release", Snippet: "Evidence"}}}}}
 					if engine == "webrouter" {
-						searcher.results[0].RoutedProvider = "parallel"
+						searcher.results[0].RoutedProvider = "nimble_selection"
 					}
 					*searchClient = searcher
 					t.Cleanup(func() { enclaveWebSearchClient, *searchClient = previousExa, previousClient })
@@ -58,7 +59,11 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 					if route == "chat/completions" {
 						input = `"messages":[{"role":"user","content":"What changed?"}],"stream_options":{"include_usage":true}`
 					}
-					request := fmt.Sprintf(`{"model":"test/model",%s,"tools":[{"type":"web_search","engine":%q}],"tool_choice":"required","max_tool_calls":1,"stream":%t}`, input, engine, stream)
+					model := "test/model"
+					if engine == "webrouter" {
+						model = "trustedrouter/zdr"
+					}
+					request := fmt.Sprintf(`{"model":%q,%s,"tools":[{"type":"web_search","engine":%q}],"tool_choice":"required","max_tool_calls":1,"stream":%t}`, model, input, engine, stream)
 					if _, err := fmt.Fprintf(client, "POST /v1/%s HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", route, len(request), request); err != nil {
 						t.Fatal(err)
 					}
@@ -87,7 +92,14 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 					if len(recorder.authorize) != 2 || len(recorder.settle) != 2 || len(recorder.refund) != 0 {
 						t.Fatal("unexpected billing operations")
 					}
-					if recorder.authorize[0]["additional_cost_reservation_microdollars"] != float64(reservation) || recorder.settle[0]["additional_cost_microdollars"] != float64(charge) {
+					if engine == "webrouter" {
+						for i, auth := range recorder.authorize {
+							p, _ := auth["provider"].(map[string]any)
+							if p["zdr"] != true || auth["additional_cost_reservation_microdollars"] != nil || recorder.settle[i]["additional_cost_microdollars"] != nil {
+								t.Fatalf("WebRouter call %d lost ZDR or charged for search", i)
+							}
+						}
+					} else if recorder.authorize[0]["additional_cost_reservation_microdollars"] != float64(reservation) || recorder.settle[0]["additional_cost_microdollars"] != float64(charge) {
 						t.Fatal("wrong search reserve/settle")
 					}
 				})

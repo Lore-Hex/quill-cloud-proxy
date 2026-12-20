@@ -38,13 +38,13 @@ func TestWebRouterLite(t *testing.T) {
 	got, err := client.Search(context.Background(), " RFC 9112 ", SearchOptions{
 		NumResults: 2, MaxCharacters: 4, IncludeDomains: []string{"example.org"}, ExcludeDomains: []string{"test.example.org"}, UserLocation: "us", SearchType: "auto",
 	})
-	if err != nil || got.RequestID != "trace-id" || got.RoutedProvider != "nimble_selection" || got.CostMicrodollars != 1100 || len(got.Sources) != 1 || got.Sources[0] != (Source{URL: "https://example.org", Title: "RFC", Snippet: "test"}) {
+	if err != nil || got.RequestID != "trace-id" || got.RoutedProvider != "nimble_selection" || got.CostMicrodollars != 0 || len(got.Sources) != 1 || got.Sources[0] != (Source{URL: "https://example.org", Title: "RFC", Snippet: "test"}) {
 		t.Fatalf("got %+v err=%v", got, err)
 	}
 }
 
-func TestWebRouterLinkedProviders(t *testing.T) {
-	for upstream, want := range map[string]string{"parallel": "parallel", "exa": "exa", "context": "context.dev", "context.dev": "context.dev"} {
+func TestWebRouterRejectsLinkedProviders(t *testing.T) {
+	for _, upstream := range []string{"parallel", "exa", "context", "context.dev"} {
 		t.Run(upstream, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("X-Nimble-Request-Id", "request")
@@ -56,7 +56,7 @@ func TestWebRouterLinkedProviders(t *testing.T) {
 				t.Fatal(err)
 			}
 			result, err := client.Search(context.Background(), "example", SearchOptions{})
-			if err != nil || result.RoutedProvider != want || result.CostMicrodollars != 1100 || len(result.Sources) != 1 {
+			if err == nil || result.RoutedProvider != "" || result.CostMicrodollars != 0 || len(result.Sources) != 0 {
 				t.Fatalf("unexpected linked provider result %+v err=%v", result, err)
 			}
 		})
