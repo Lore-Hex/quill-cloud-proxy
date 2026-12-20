@@ -175,6 +175,7 @@ func (runner liveResponsesWebSearchModelRunner) Run(
 
 type responsesWebSearchOutcome struct {
 	SearchEngine                   string
+	SearchProviders                []string
 	Final                          fusionCallResult
 	ModelCalls                     []fusionCallResult
 	WebCalls                       []types.ResponseWebSearchCall
@@ -362,6 +363,11 @@ func executeResponsesWebSearch(
 		OperatorSearchCostMicrodollars: charge.operator,
 		SearchElapsedMS:                searchElapsedMS,
 		SearchProviderRequestIDs:       searchProviderRequestIDs,
+	}
+	if config.Engine == "webrouter" {
+		for _, result := range searchResults {
+			outcome.SearchProviders = append(outcome.SearchProviders, result.RoutedProvider)
+		}
 	}
 	if err := validateResponsesWebSearchAuthorization(planner.Authorization); err != nil {
 		return outcome, err

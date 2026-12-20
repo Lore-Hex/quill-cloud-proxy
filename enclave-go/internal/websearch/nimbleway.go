@@ -100,16 +100,33 @@ func (c *WebRouterClient) Search(ctx context.Context, query string, options Sear
 	if err != nil {
 		return Result{}, err
 	}
-	// Only account-managed search is qualified, not jobs or linked provider keys.
+	// Managed WebRouter links our provider keys at the account level. Never
+	// accept a provider key in the tool or forward a key in the search payload.
 	r := decoded.Result
-	if decoded.Meta.Tool != "search" || r.Provider != "nimble_selection" || r.OwnKey == nil || *r.OwnKey {
+	if decoded.Meta.Tool != "search" || r.OwnKey == nil {
 		return Result{}, errors.New("unexpected WebRouter search response")
 	}
+	provider := strings.ToLower(strings.TrimSpace(r.Provider))
+	if *r.OwnKey {
+		switch provider {
+		case "parallel", "exa", "context.dev":
+		case "context", "context_dev":
+			provider = "context.dev"
+		default:
+			return Result{}, errors.New("unknown WebRouter linked provider")
+		}
+	} else if provider != "nimble_selection" {
+		return Result{}, errors.New("unexpected WebRouter managed provider")
+	}
 	result, err := nimbleLiteResult(headers.Get("X-Nimble-Request-Id"), r.Results, count, options.MaxCharacters)
+	if err != nil {
+		return Result{}, err
+	}
 	if len(r.Results) != 0 && len(result.Sources) == 0 {
 		return Result{}, errors.New("invalid WebRouter sources")
 	}
-	return result, err
+	result.RoutedProvider = provider
+	return result, nil
 }
 
 func nimbleLiteResult(id string, hits []nimbleHit, count, maxCharacters int) (Result, error) {

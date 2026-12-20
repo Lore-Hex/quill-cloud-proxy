@@ -36,7 +36,7 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 				reservation, cost, charge = 1161, 1100, 1161
 				expectedFields = []string{`"lite_list_price_plus_markup"`}
 				if engine == "webrouter" {
-					expectedFields = []string{`"lite_tariff_plus_markup"`}
+					expectedFields = []string{`"lite_tariff_plus_markup"`, `"web_search_providers":["parallel"]`}
 				}
 			}
 			for _, stream := range []bool{false, true} {
@@ -44,6 +44,9 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 					previousExa, previousClient := enclaveWebSearchClient, *searchClient
 					enclaveWebSearchClient = nil
 					searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: cost, Sources: []websearch.Source{{Title: "Release", URL: "https://example.com/release", Snippet: "Evidence"}}}}}
+					if engine == "webrouter" {
+						searcher.results[0].RoutedProvider = "parallel"
+					}
 					*searchClient = searcher
 					t.Cleanup(func() { enclaveWebSearchClient, *searchClient = previousExa, previousClient })
 					gateway, recorder, closeGateway := newFusionGatewayRecorder(t)

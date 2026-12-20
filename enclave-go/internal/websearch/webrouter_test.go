@@ -38,8 +38,28 @@ func TestWebRouterLite(t *testing.T) {
 	got, err := client.Search(context.Background(), " RFC 9112 ", SearchOptions{
 		NumResults: 2, MaxCharacters: 4, IncludeDomains: []string{"example.org"}, ExcludeDomains: []string{"test.example.org"}, UserLocation: "us", SearchType: "auto",
 	})
-	if err != nil || got.RequestID != "trace-id" || got.CostMicrodollars != 1100 || len(got.Sources) != 1 || got.Sources[0] != (Source{URL: "https://example.org", Title: "RFC", Snippet: "test"}) {
+	if err != nil || got.RequestID != "trace-id" || got.RoutedProvider != "nimble_selection" || got.CostMicrodollars != 1100 || len(got.Sources) != 1 || got.Sources[0] != (Source{URL: "https://example.org", Title: "RFC", Snippet: "test"}) {
 		t.Fatalf("got %+v err=%v", got, err)
+	}
+}
+
+func TestWebRouterLinkedProviders(t *testing.T) {
+	for upstream, want := range map[string]string{"parallel": "parallel", "exa": "exa", "context": "context.dev", "context.dev": "context.dev"} {
+		t.Run(upstream, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Nimble-Request-Id", "request")
+				fmt.Fprintf(w, `{"meta":{"tool":"search"},"result":{"provider":%q,"own_key":true,"results":[{"url":"https://example.com/"}]}}`, upstream)
+			}))
+			defer server.Close()
+			client, err := NewWebRouterClient(BearerOptions{Endpoint: server.URL, APIKey: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := client.Search(context.Background(), "example", SearchOptions{})
+			if err != nil || result.RoutedProvider != want || result.CostMicrodollars != 1100 || len(result.Sources) != 1 {
+				t.Fatalf("unexpected linked provider result %+v err=%v", result, err)
+			}
+		})
 	}
 }
 
@@ -54,6 +74,8 @@ func TestWebRouterFailsClosed(t *testing.T) {
 		{200, "id", strings.Replace(empty, "search", "browse", 1)},
 		{200, "id", strings.Replace(empty, "false", "true", 1)},
 		{200, "id", strings.Replace(empty, "nimble_selection", "other", 1)},
+		{200, "id", strings.Replace(empty, "nimble_selection", "exa", 1)},
+		{200, "id", strings.NewReplacer("nimble_selection", "other", "false", "true").Replace(empty)},
 		{200, "id", strings.Replace(empty, "false", "null", 1)},
 		{200, "id", strings.Replace(empty, "[]", "null", 1)},
 		{200, "id", strings.Replace(empty, "[]", "[{}]", 1)},

@@ -22,9 +22,13 @@ the generated query, optional domain filters (50 per list), result count and
 optional country. Both engines use Lite depth with no full-page extraction.
 Direct search uses `/v2/search`; WebRouter uses only `/v2/web-router/search`
 on `https://api.nimbleway.com`, never the general route or job endpoints.
-Neither follows redirects. Keep the managed account free of linked third-party
-keys: Nimble may use them before returning the provider identity. Reject
-responses other than `nimble_selection` with `own_key: false`.
+Neither follows redirects. In the managed Nimble account, link only dedicated
+Parallel, Exa and Context.dev search keys. Never forward provider keys with
+the search request. Nimble tries linked keys first and may use its own
+providers. Verify `web_search_providers` in request order: a named provider
+requires `own_key: true`, while `nimble_selection` means `own_key: false`.
+This is evidence after the call, not a way to restrict which provider sees
+the query. Do not treat a managed response as proof of a linked-key search.
 
 WebRouter has account-level zero data retention at Nimble. This does not
 establish each downstream provider's policy. Hosted-search privacy exclusions

@@ -56,6 +56,8 @@ type Source struct {
 }
 
 type Result struct {
+	// Only populated for WebRouter. Never include routing details in model input.
+	RoutedProvider   string   `json:"-"`
 	RequestID        string   `json:"request_id,omitempty"`
 	Sources          []Source `json:"sources"`
 	CostMicrodollars int      `json:"cost_microdollars"`

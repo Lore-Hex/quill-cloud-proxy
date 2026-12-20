@@ -101,6 +101,9 @@ func responsesWebSearchProviderUsage(outcome responsesWebSearchOutcome) map[stri
 		usage["web_search_pricing_basis"] = "lite_list_price_plus_markup"
 		if outcome.SearchEngine == "webrouter" {
 			usage["web_search_pricing_basis"] = "lite_tariff_plus_markup"
+			if len(outcome.SearchProviders) > 0 {
+				usage["web_search_providers"] = outcome.SearchProviders
+			}
 		}
 	case "context.dev":
 		delete(usage, "operator_web_search_cost_microdollars")
