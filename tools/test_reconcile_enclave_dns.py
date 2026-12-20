@@ -4311,6 +4311,536 @@ class TrustDigestTests(unittest.TestCase):
         ):
             reconciler.trust_digests()
 
+    @staticmethod
+    def _response(body: bytes) -> mock.MagicMock:
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = body
+        return response
+
+    def _http_error(
+        self,
+        code: int = 503,
+        *header_pairs: tuple[str, str],
+        with_body: bool = True,
+    ) -> tuple[urllib.error.HTTPError, io.BytesIO | None]:
+        headers = http.client.HTTPMessage()
+        for name, value in header_pairs:
+            headers[name] = value
+        fp = io.BytesIO(b"unavailable") if with_body else None
+        err = urllib.error.HTTPError(
+            reconciler.TRUST_DIGEST_URL,
+            code,
+            "error",
+            headers,
+            fp,
+        )
+        self.addCleanup(err.close)
+        return err, fp
+
+    def test_active_phase_stops_retry_before_sleep(self) -> None:
+        err, fp = self._http_error()
+        with (
+            reconciler._calls_until(101.0, phase="trust lookup"),
+            mock.patch.object(reconciler.balancer, "_monotonic", return_value=100.0),
+            mock.patch.object(reconciler.time, "sleep") as sleep,
+            mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=err) as request,
+            self.assertRaisesRegex(reconciler.DeadlineExceeded, "trust lookup"),
+        ):
+            reconciler.trust_digests()
+        assert fp is not None
+        self.assertTrue(fp.closed)
+        request.assert_called_once_with(reconciler.TRUST_DIGEST_URL, timeout=1.0)
+        sleep.assert_not_called()
+
+    def test_retries_503_with_backoff_bounds_and_cleanup(self) -> None:
+        digest = "sha256:" + "3" * 64
+        err1, fp1 = self._http_error(503)
+        err2, fp2 = self._http_error(503)
+        assert fp1 is not None and fp2 is not None
+        ok = self._response(digest.encode())
+        now = [100.0]
+        calls: list[tuple[str, float]] = []
+        sleeps: list[tuple[float, bool, bool]] = []
+        outcomes = iter([(0.5, err1), (1.0, err2), (0.0, ok)])
+
+        def fake_urlopen(url: str, timeout: float = 0) -> object:
+            calls.append((url, timeout))
+            elapsed, outcome = next(outcomes)
+            now[0] += elapsed
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append((seconds, fp1.closed, fp2.closed))
+            now[0] += seconds
+
+        with (
+            mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+            mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=fake_urlopen),
+        ):
+            self.assertEqual(reconciler.trust_digests(), [digest])
+
+        self.assertEqual(
+            calls,
+            [
+                (reconciler.TRUST_DIGEST_URL, 10),
+                (reconciler.TRUST_DIGEST_URL, 8.5),
+                (reconciler.TRUST_DIGEST_URL, 5.5),
+            ],
+        )
+        self.assertEqual(sleeps, [(1, True, False), (2, True, True)])
+
+    def test_stops_after_three_503_attempts(self) -> None:
+        err1, fp1 = self._http_error(503)
+        err2, fp2 = self._http_error(503)
+        err3, fp3 = self._http_error(503)
+        assert fp1 is not None and fp2 is not None and fp3 is not None
+        now = [100.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with (
+            mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+            mock.patch.object(
+                reconciler.urllib.request,
+                "urlopen",
+                side_effect=[err1, err2, err3],
+            ) as mock_open,
+            self.assertRaises(urllib.error.HTTPError) as ctx,
+        ):
+            reconciler.trust_digests()
+
+        self.assertIs(ctx.exception, err3)
+        self.assertEqual(mock_open.call_count, 3)
+        self.assertEqual(sleeps, [1, 2])
+        self.assertTrue(fp1.closed)
+        self.assertTrue(fp2.closed)
+        self.assertFalse(fp3.closed)
+
+    def test_stops_on_budget_exhaustion_without_retry_or_sleep(self) -> None:
+        with self.subTest("exhausted_before_first_sleep"):
+            err1, fp1 = self._http_error(503)
+            assert fp1 is not None
+            now = [100.0]
+
+            def fake_open(*_args: object, **_kwargs: object) -> object:
+                now[0] += 9.0
+                raise err1
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(reconciler, "_sleep_bounded") as mock_sleep,
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=fake_open) as mock_open,
+                self.assertRaises(urllib.error.HTTPError) as ctx,
+            ):
+                reconciler.trust_digests()
+
+            self.assertIs(ctx.exception, err1)
+            self.assertEqual(mock_open.call_count, 1)
+            mock_sleep.assert_not_called()
+            self.assertFalse(fp1.closed)
+
+        with self.subTest("insufficient_budget_before_second_sleep"):
+            err1, fp1 = self._http_error(503)
+            err2, fp2 = self._http_error(503)
+            assert fp1 is not None and fp2 is not None
+            now = [100.0]
+            sleeps: list[float] = []
+            outcomes = iter([(0.0, err1), (7.5, err2)])
+
+            def fake_open(*_args: object, **_kwargs: object) -> object:
+                elapsed, err = next(outcomes)
+                now[0] += elapsed
+                raise err
+
+            def fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
+                now[0] += seconds
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=fake_open) as mock_open,
+                self.assertRaises(urllib.error.HTTPError) as ctx,
+            ):
+                reconciler.trust_digests()
+
+            self.assertIs(ctx.exception, err2)
+            self.assertEqual(mock_open.call_count, 2)
+            self.assertEqual(sleeps, [1])
+            self.assertTrue(fp1.closed)
+            self.assertFalse(fp2.closed)
+
+        with self.subTest("exhausted_after_sleep"):
+            err1, fp1 = self._http_error(503)
+            assert fp1 is not None
+            now = [100.0]
+            sleeps: list[float] = []
+
+            def fake_open(*_args: object, **_kwargs: object) -> object:
+                now[0] += 8.5
+                raise err1
+
+            def fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
+                now[0] += 1.5
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=fake_open) as mock_open,
+                self.assertRaises(urllib.error.HTTPError) as ctx,
+            ):
+                reconciler.trust_digests()
+
+            self.assertIs(ctx.exception, err1)
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertEqual(sleeps, [1])
+            self.assertTrue(fp1.closed)
+
+    def test_refuses_non_503_and_other_open_errors(self) -> None:
+        for code in (404, 429, 500, 502, 504):
+            with self.subTest(http_code=code):
+                err, fp = self._http_error(code)
+                assert fp is not None
+                with (
+                    mock.patch.object(reconciler, "_sleep_bounded") as mock_sleep,
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=err) as mock_open,
+                    self.assertRaises(urllib.error.HTTPError) as ctx,
+                ):
+                    reconciler.trust_digests()
+                self.assertIs(ctx.exception, err)
+                self.assertEqual(mock_open.call_count, 1)
+                mock_sleep.assert_not_called()
+                self.assertFalse(fp.closed)
+
+        for error in (
+            urllib.error.URLError("dns failure"),
+            TimeoutError("timed out"),
+            OSError("connection reset"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with (
+                    mock.patch.object(reconciler, "_sleep_bounded") as mock_sleep,
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=error) as mock_open,
+                    self.assertRaises(type(error)) as ctx,
+                ):
+                    reconciler.trust_digests()
+                self.assertIs(ctx.exception, error)
+                self.assertEqual(mock_open.call_count, 1)
+                mock_sleep.assert_not_called()
+
+    def test_rejects_malformed_digest_after_503_retry(self) -> None:
+        err, _ = self._http_error(503, with_body=False)
+        bad_response = self._response(b"sha256:not-a-digest")
+        now = [100.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with (
+            mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+            mock.patch.object(
+                reconciler.urllib.request,
+                "urlopen",
+                side_effect=[err, bad_response],
+            ) as mock_open,
+            self.assertRaisesRegex(SystemExit, "trust digest set looks wrong"),
+        ):
+            reconciler.trust_digests()
+
+        self.assertEqual(mock_open.call_count, 2)
+        self.assertEqual(sleeps, [1])
+
+    def test_retry_after_header_allowed_values(self) -> None:
+        digest = "sha256:" + "4" * 64
+        err1, fp1 = self._http_error(503, ("Retry-After", "0"))
+        err2, fp2 = self._http_error(503, ("retry-after", " 2 "))
+        assert fp1 is not None and fp2 is not None
+        now = [100.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        with (
+            mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+            mock.patch.object(
+                reconciler.urllib.request,
+                "urlopen",
+                side_effect=[err1, err2, self._response(digest.encode())],
+            ) as mock_open,
+        ):
+            self.assertEqual(reconciler.trust_digests(), [digest])
+
+        self.assertEqual(mock_open.call_count, 3)
+        self.assertEqual(sleeps, [1, 2])
+        self.assertTrue(fp1.closed)
+        self.assertTrue(fp2.closed)
+
+        err3, fp3 = self._http_error(503, ("Retry-After", "1"))
+        assert fp3 is not None
+        sleeps.clear()
+        with (
+            mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+            mock.patch.object(
+                reconciler.urllib.request,
+                "urlopen",
+                side_effect=[err3, self._response(digest.encode())],
+            ) as mock_open,
+        ):
+            self.assertEqual(reconciler.trust_digests(), [digest])
+
+        self.assertEqual(mock_open.call_count, 2)
+        self.assertEqual(sleeps, [1])
+        self.assertTrue(fp3.closed)
+
+    def test_retry_after_header_rejected_values(self) -> None:
+        cases = (
+            ("larger_than_first_wait", [("Retry-After", "2")]),
+            ("negative", [("Retry-After", "-1")]),
+            ("plus_sign", [("Retry-After", "+1")]),
+            ("float", [("Retry-After", "1.0")]),
+            ("empty", [("Retry-After", "")]),
+            ("comma_list", [("Retry-After", "1, 1")]),
+            ("http_date", [("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")]),
+            ("repeated", [("Retry-After", "0"), ("Retry-After", "0")]),
+        )
+        for label, headers in cases:
+            with self.subTest(case=label):
+                err, fp = self._http_error(503, *headers)
+                assert fp is not None
+                with (
+                    mock.patch.object(reconciler, "_sleep_bounded") as mock_sleep,
+                    mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=err) as mock_open,
+                    self.assertRaises(urllib.error.HTTPError) as ctx,
+                ):
+                    reconciler.trust_digests()
+                self.assertIs(ctx.exception, err)
+                self.assertEqual(mock_open.call_count, 1)
+                mock_sleep.assert_not_called()
+                self.assertFalse(fp.closed)
+
+        with self.subTest(case="larger_than_second_wait"):
+            err1, fp1 = self._http_error(503)
+            err2, fp2 = self._http_error(503, ("Retry-After", "3"))
+            assert fp1 is not None and fp2 is not None
+            now = [100.0]
+            sleeps: list[float] = []
+
+            def fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
+                now[0] += seconds
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+                mock.patch.object(
+                    reconciler.urllib.request,
+                    "urlopen",
+                    side_effect=[err1, err2],
+                ) as mock_open,
+                self.assertRaises(urllib.error.HTTPError) as ctx,
+            ):
+                reconciler.trust_digests()
+
+            self.assertIs(ctx.exception, err2)
+            self.assertEqual(mock_open.call_count, 2)
+            self.assertEqual(sleeps, [1])
+            self.assertTrue(fp1.closed)
+            self.assertFalse(fp2.closed)
+
+    def test_body_errors_propagate_immediately_without_retry(self) -> None:
+        http_503, _ = self._http_error(503)
+        cases: tuple[tuple[str, object, type[BaseException]], ...] = (
+            ("read_os_error", OSError("truncated"), OSError),
+            ("read_503_not_retried", http_503, urllib.error.HTTPError),
+            ("invalid_utf8", b"\xff", UnicodeDecodeError),
+        )
+        for label, behavior, expected_exc in cases:
+            with self.subTest(case=label):
+                response = mock.MagicMock()
+                if isinstance(behavior, BaseException):
+                    response.__enter__.return_value.read.side_effect = behavior
+                else:
+                    response.__enter__.return_value.read.return_value = behavior
+                with (
+                    mock.patch.object(reconciler, "_sleep_bounded") as mock_sleep,
+                    mock.patch.object(reconciler.urllib.request, "urlopen", return_value=response) as mock_open,
+                    self.assertRaises(expected_exc),
+                ):
+                    reconciler.trust_digests()
+                self.assertEqual(mock_open.call_count, 1)
+                mock_sleep.assert_not_called()
+                response.__exit__.assert_called_once()
+
+        with self.subTest(case="body_error_after_retry"):
+            err1, fp1 = self._http_error(503)
+            assert fp1 is not None
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.side_effect = OSError("eof")
+            now = [100.0]
+            sleeps: list[float] = []
+
+            def fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
+                now[0] += seconds
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+                mock.patch.object(
+                    reconciler.urllib.request,
+                    "urlopen",
+                    side_effect=[err1, response],
+                ) as mock_open,
+                self.assertRaises(OSError),
+            ):
+                reconciler.trust_digests()
+
+            self.assertEqual(mock_open.call_count, 2)
+            self.assertEqual(sleeps, [1])
+            self.assertTrue(fp1.closed)
+            response.__exit__.assert_called_once()
+
+    def test_honors_outer_deadline_and_propagates_deadline_errors(self) -> None:
+        digest = "sha256:" + "5" * 64
+
+        with self.subTest("outer_deadline_tighter_than_local_budget"):
+            err1, fp1 = self._http_error(503)
+            assert fp1 is not None
+            now = [100.0]
+            outer_deadline = 104.0
+            bounded_args: list[float] = []
+            timeouts: list[float] = []
+            outcomes = iter([(0.5, err1), (0.0, self._response(digest.encode()))])
+
+            def fake_bounded(seconds: float) -> float:
+                bounded_args.append(seconds)
+                return min(seconds, outer_deadline - now[0])
+
+            def fake_open(_url: str, timeout: float = 0) -> object:
+                timeouts.append(timeout)
+                elapsed, outcome = next(outcomes)
+                now[0] += elapsed
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            def fake_sleep(seconds: float) -> None:
+                now[0] += seconds
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(reconciler, "_bounded", side_effect=fake_bounded),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=fake_open),
+            ):
+                self.assertEqual(reconciler.trust_digests(), [digest])
+
+            self.assertEqual(bounded_args, [10, 10])
+            self.assertEqual(timeouts, [4.0, 2.5])
+            self.assertTrue(fp1.closed)
+
+        with self.subTest("local_budget_tighter_than_outer_deadline"):
+            err1, _ = self._http_error(503)
+            now = [100.0]
+            outer_deadline = 115.0
+            timeouts = []
+            outcomes = iter([(3.0, err1), (0.0, self._response(digest.encode()))])
+
+            def fake_bounded(seconds: float) -> float:
+                return min(seconds, outer_deadline - now[0])
+
+            def fake_open(_url: str, timeout: float = 0) -> object:
+                timeouts.append(timeout)
+                elapsed, outcome = next(outcomes)
+                now[0] += elapsed
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            def fake_sleep(seconds: float) -> None:
+                now[0] += seconds
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(reconciler, "_bounded", side_effect=fake_bounded),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=fake_open),
+            ):
+                self.assertEqual(reconciler.trust_digests(), [digest])
+
+            self.assertEqual(timeouts, [10, 6.0])
+
+        with self.subTest("bounded_deadline_error_propagates"):
+            with (
+                mock.patch.object(reconciler, "_bounded", side_effect=TimeoutError("outer deadline")),
+                mock.patch.object(reconciler, "_sleep_bounded") as mock_sleep,
+                mock.patch.object(reconciler.urllib.request, "urlopen") as mock_open,
+                self.assertRaisesRegex(TimeoutError, "outer deadline"),
+            ):
+                reconciler.trust_digests()
+
+            mock_open.assert_not_called()
+            mock_sleep.assert_not_called()
+
+        with self.subTest("sleep_deadline_error_propagates_after_cleanup"):
+            err1, fp1 = self._http_error(503)
+            assert fp1 is not None
+            closed_before_sleep: list[bool] = []
+
+            def failing_sleep(_seconds: float) -> None:
+                closed_before_sleep.append(fp1.closed)
+                raise TimeoutError("sleep deadline")
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", return_value=100.0),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=failing_sleep),
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=err1) as mock_open,
+                self.assertRaisesRegex(TimeoutError, "sleep deadline"),
+            ):
+                reconciler.trust_digests()
+
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertEqual(closed_before_sleep, [True])
+
+        with self.subTest("retry_bounded_deadline_error_propagates"):
+            err1, fp1 = self._http_error(503)
+            assert fp1 is not None
+            now = [100.0]
+
+            def fake_sleep(seconds: float) -> None:
+                now[0] += seconds
+
+            with (
+                mock.patch.object(reconciler.time, "monotonic", side_effect=lambda: now[0]),
+                mock.patch.object(
+                    reconciler,
+                    "_bounded",
+                    side_effect=[10, TimeoutError("retry deadline")],
+                ),
+                mock.patch.object(reconciler, "_sleep_bounded", side_effect=fake_sleep),
+                mock.patch.object(reconciler.urllib.request, "urlopen", side_effect=err1) as mock_open,
+                self.assertRaisesRegex(TimeoutError, "retry deadline"),
+            ):
+                reconciler.trust_digests()
+
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertTrue(fp1.closed)
+
 
 class ReleaseDigestFallbackTests(unittest.TestCase):
     def test_recent_release_lookup_retries_transient_failure(self) -> None:
@@ -9108,6 +9638,30 @@ class BenchClockTests(unittest.TestCase):
                                  {1.0: outcome, 0.2: outcome})
                 for scale, (_kind, took) in seen.items():
                     self.assertGreaterEqual(took, waited * 0.95, scale)
+
+    def test_scaled_trust_list_uses_one_budget_across_opens(self) -> None:
+        copy = bench.load(SCRIPT)
+        clock = [100.0]
+        digest = "sha256:" + "1" * 64
+        failures = [urllib.error.HTTPError(copy.TRUST_DIGEST_URL, 503, "unavailable",
+                                           http.client.HTTPMessage(), io.BytesIO()) for _ in range(2)]
+        waits = []
+
+        def advance(seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+
+        with (
+            bench.bench_clock(copy, 0.25, 1.0),
+            mock.patch.object(copy.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(copy.time, "sleep", side_effect=advance),
+            mock.patch.object(copy.urllib.request, "urlopen",
+                              side_effect=[*failures, io.BytesIO(digest.encode())]) as request,
+        ):
+            self.assertEqual(copy.trust_digests(), [digest])
+        self.assertEqual(waits, [0.25, 0.5])
+        self.assertEqual(request.call_args_list,
+                         [mock.call(copy.TRUST_DIGEST_URL, timeout=t) for t in (2.5, 2.25, 1.75)])
 
     def test_every_wait_and_deadline_of_the_reconciler_is_a_setting_the_bench_scales(self) -> None:
         # A wait of literal seconds runs unscaled on the bench, against

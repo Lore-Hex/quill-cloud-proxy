@@ -259,7 +259,7 @@ def clock_settings(reconciler: types.ModuleType, scale: float,
     # Absent from an older reconciler, each of them.
     for name in ("DERIVED_RESERVED_SECONDS", "CANONICAL_RESERVED_SECONDS", "CLEANUP_RESERVED_SECONDS",
                  "CLEANUP_MINIMUM_SECONDS", "DERIVED_RECHECK_SECONDS", "STAYING_READ_SECONDS",
-                 "REDACTION_READ_SECONDS"):
+                 "REDACTION_READ_SECONDS", "TRUST_OPEN_SECONDS", "TRUST_RETRY_SECONDS"):
         if hasattr(reconciler, name):
             settings[name] = getattr(reconciler, name) * scale
     if hasattr(reconciler, "ProbeLimiter"):
