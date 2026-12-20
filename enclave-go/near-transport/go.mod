@@ -2,7 +2,10 @@ module github.com/Lore-Hex/quill-cloud-proxy/enclave-go/near-transport
 
 go 1.27.5
 
-require github.com/nearai/inference-sdk/go v0.5.1-0.20261218152913-52e75022cfc6
+require (
+	github.com/golang-jwt/jwt/v5 v5.4.0
+	github.com/nearai/inference-sdk/go v0.5.1-0.20261218152913-52e75022cfc6
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
@@ -41,7 +44,6 @@ require (
 	github.com/go-openapi/swag/yamlutils v0.29.2 // indirect
 	github.com/go-openapi/validate v1.0.1 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
-	github.com/golang-jwt/jwt/v5 v5.4.0 // indirect
 	github.com/google/certificate-transparency-go v1.4.0 // indirect
 	github.com/google/go-containerregistry v0.22.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect

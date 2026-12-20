@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"time"
 
 	near "github.com/nearai/inference-sdk/go"
@@ -71,7 +72,10 @@ func options(key string, catalog near.GoldenMeasurementsVerifier) near.Inference
 			}
 			return nil
 		}},
-		ModelVerification: near.VerificationOptions{Policy: near.AttestationPolicy{AcceptedTCBStatuses: []string{"UpToDate"}, RequireGPUEvidence: true}},
-		DeploymentPolicy:  dedicated,
+		ModelVerification: near.VerificationOptions{
+			Policy: near.AttestationPolicy{AcceptedTCBStatuses: []string{"UpToDate"}, RequireGPUEvidence: true},
+			GPU:    near.GPUVerifiers{NVIDIA: nvidiaVerifier(http.DefaultTransport, time.Now)},
+		},
+		DeploymentPolicy: dedicated,
 	}
 }
