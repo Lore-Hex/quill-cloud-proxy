@@ -819,3 +819,25 @@ func TestRecoveryWaitAtFinalPermissionCheck(t *testing.T) {
 		t.Fatal("did not reach the final permission check")
 	}
 }
+
+func TestRecoveryFrameChangeInFinalPermissionCheck(t *testing.T) {
+	rf := newRecoveryFixture(t)
+	reads := 0
+	rf.c.state.now = func() sample {
+		reads++
+		return rf.f.now
+	}
+	changed := false
+	ctx := sendcheck.With(t.Context(), func() error {
+		if reads >= 6 && !changed {
+			changed = true
+			rf.frame[len(rf.frame)-1] ^= 1
+		}
+		return nil
+	})
+	result, input, err := rf.c.RecoverJob(ctx, rf.x.j, rf.run, rf.frame, 25)
+	refusedRecovery(t, result, input, err, ErrDenied)
+	if !changed || rf.recoverCalls != 1 || rf.resumeCalls != 1 {
+		t.Fatal("did not reach the final permission check")
+	}
+}

@@ -140,15 +140,18 @@ func (c Classifier) RecoverJob(ctx context.Context, j JobIdentity, run Run, fram
 		return Classification{}, nil, err
 	}
 	gotRun, ok := result.Restricted()
-	if !ok || gotRun != run || sha256.Sum256(frame) != pin.Digest {
+	if !ok || gotRun != run {
 		return Classification{}, nil, ErrDenied
 	}
 	observed, ok := s.observe()
 	if !ok || observed.elapsed >= limit || observed.wall.Unix() >= expiresAt || !recoveryContextOK(bounded) {
 		return Classification{}, nil, ErrDenied
 	}
-	// The final permission check can wait on another operation. Sample
-	// again after it returns, before releasing the input to the caller.
+	// Input aliases frame. Recheck the bytes after the final permission
+	// callback, then account for both the wait and the digest calculation.
+	if sha256.Sum256(frame) != pin.Digest {
+		return Classification{}, nil, ErrDenied
+	}
 	end, ok := s.observe()
 	if !ok || end.elapsed >= limit || end.elapsed >= workLimit || end.wall.Unix() >= expiresAt ||
 		end.wall.Unix() >= run.WorkDeadline || bounded.Err() != nil {
