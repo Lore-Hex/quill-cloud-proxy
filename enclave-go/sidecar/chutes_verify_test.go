@@ -807,10 +807,112 @@ func TestPinnedChutesKimiK3Version150RequiresAllRegisters(t *testing.T) {
 			t.Fatalf("tampered register %d was accepted", index)
 		}
 	}
+}
+
+// Profiles seen on live machines on December 20, 2026. Each shares its release's
+// reviewed firmware, kernel and root filesystem; only RTMR0 differs.
+func TestPinnedChutesLiveFleetProfilesRequireAllRegisters(t *testing.T) {
+	verifier, err := newChutesVerifier()
+	if err != nil {
+		t.Fatal(err)
+	}
+	releases := map[string][3]string{
+		"1.4.1": {
+			"D3A862FF47357F374FC72C7F02A480A13790D1805E24AAA8DE1F03994256625CE0F593AE35EA8F0C24D09F7DF36CB0ED",
+			"DA23F73E0FDDEB8128F706ECFBECBCF8CEE34AF7E4907D8FBC85E9B216ACEE27BF6CC3655EAF4D33CAB76ADEA79FA153",
+			"D9DC4C6079FB12A21AD2AA8E329D8BFA61AAA13D3FFD10A93A2C4E82F0E35EFBF28F5CF3BED0C0C1B517A7C327A25226",
+		},
+		"1.5.0": {
+			"D3A862FF47357F374FC72C7F02A480A13790D1805E24AAA8DE1F03994256625CE0F593AE35EA8F0C24D09F7DF36CB0ED",
+			"E1DE99043052F3E1AB5A4463D3310B5680E851631ADF10E071B15CBD8B4D664EA435B0EC33E7F18E908DDA60734056F7",
+			"9617BE835BEAC8C62093A9DB424F015F3E12651235D0101C112729E7225B7A70836A184DEE0B45F28CD190F1871AFE6E",
+		},
+		"1.6.0": {
+			"D715721ABACF639B21CDBEBC48EEC7872B0969938C40D542C005A964AA8ED4A1EFA7ED88326413C2158A45758EC30C54",
+			"BF258939C66258BD1F3174DA42CA6FE306FA392864DA1F95AB3F0EFA444B2F3E28B253E5F5EDCCE3026104E458929431",
+			"6656C2BAAD6AE4191F0CD49449DA57C9EB1DD1247A7B2C405B6A749CD05BC90FD8ED2FD64E6D7C591CC8011582101431",
+		},
+	}
+	for _, test := range []struct {
+		version, name, rtmr0, gpu string
+		switches                  int // -1: this release does not bind switches
+	}{
+		{"1.4.1", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]", "052183AD6CCA5AD4AEF7E31DC3F6C47BE2BA90C288A55420BF432301374F1BD9932EA7D6B5DA999C4FECF578C4B0A21A", "h200", -1},
+		{"1.4.1", "8xpro_6000 [10.2.1, numa-204c-768g]", "A5488B5F4CF1484DA23001E013A5AD3FF177836BF2CFDBDE55DACDED21B3EECE5DE43D4C4A2D5279F8ED8D24B9E072D6", "pro_6000", -1},
+		{"1.5.0", "8xb300 [10.2.1, flat-252c-2304g]", "E7BFC6F65F062F9AEAA6882C8A78CC7B134AC633992AD5CD1F66A5E2F543B4DC331E3D254BBCC9A29A61A9F971C27807", "b300", -1},
+		{"1.5.0", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]", "052183AD6CCA5AD4AEF7E31DC3F6C47BE2BA90C288A55420BF432301374F1BD9932EA7D6B5DA999C4FECF578C4B0A21A", "h200", -1},
+		{"1.5.0", "8xpro_6000 [10.2.1, flat-188c-768g]", "0E53740F96063640EC986E9F95A2CB601BD686C34229882A05FE7A4350D78735FC3DC2439B6052665EF888E38A292076", "pro_6000", -1},
+		{"1.5.0", "8xpro_6000 [10.2.1, numa-124c-768g] (e934882e4c94)", "CC19BAF05A9A8FE10475112C4A3C3B1F293203BFE23D345A95D8D33215E10421575BB5B921C4BA60B4771C252BB8BAA0", "pro_6000", -1},
+		{"1.5.0", "8xpro_6000 [10.2.1, numa-204c-768g]", "A5488B5F4CF1484DA23001E013A5AD3FF177836BF2CFDBDE55DACDED21B3EECE5DE43D4C4A2D5279F8ED8D24B9E072D6", "pro_6000", -1},
+		{"1.6.0", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]", "E1DF7202F45CA19AE8CA7F07567604651D7DFAEA25B907AC2880AE028CD986113413CE213F9ED56A7D28682B8DBE75B4", "h200", 4},
+	} {
+		t.Run(test.version+" "+test.name, func(t *testing.T) {
+			decode := func(value string) []byte {
+				t.Helper()
+				decoded, err := hex.DecodeString(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return decoded
+			}
+			release := releases[test.version]
+			body := &tdxpb.TDQuoteBody{
+				MrTd:  decode("261CE538B435E2D0E85FC97E254BC99154C507B7A8E13D59B69F8532384F1D0BFAADFDDF3FCCC6E0A411203840BBEE8D"),
+				Rtmrs: [][]byte{decode(test.rtmr0), decode(release[0]), decode(release[1]), decode(release[2])},
+			}
+			measurement, err := verifier.matchMeasurement(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if measurement.Version != test.version || measurement.Name != test.name || measurement.GPUCount != 8 ||
+				len(measurement.ExpectedGPUs) != 1 || measurement.ExpectedGPUs[0] != test.gpu {
+				t.Fatalf("unexpected profile: %+v", measurement)
+			}
+			if test.switches < 0 && measurement.SwitchCount != nil ||
+				test.switches >= 0 && (measurement.SwitchCount == nil || *measurement.SwitchCount != test.switches) {
+				t.Fatalf("unexpected switch policy: %+v", measurement)
+			}
+			for index, register := range append([][]byte{body.MrTd}, body.Rtmrs...) {
+				register[0] ^= 0xff
+				_, err := verifier.matchMeasurement(body)
+				register[0] ^= 0xff
+				if err == nil {
+					t.Fatalf("tampered register %d was accepted", index)
+				}
+			}
+		})
+	}
+}
+
+// The published list holds many more profiles than we have verified. Adding one
+// must be a reviewed change here, not a side effect of refreshing the snapshot.
+func TestPinnedChutesRecentReleasesHoldOnlyReviewedProfiles(t *testing.T) {
+	verifier, err := newChutesVerifier()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewed := map[string]bool{
+		"1.5.0 8xb300 [10.2.1, flat-252c-1944g]":                   true,
+		"1.6.0 8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]":        true,
+		"1.5.0 8xb300 [10.2.1, flat-252c-2304g]":                   true,
+		"1.5.0 8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]":        true,
+		"1.5.0 8xpro_6000 [10.2.1, flat-188c-768g]":                true,
+		"1.5.0 8xpro_6000 [10.2.1, numa-124c-768g] (e934882e4c94)": true,
+		"1.5.0 8xpro_6000 [10.2.1, numa-204c-768g]":                true,
+		"1.6.0 8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]":        true,
+	}
+	seen := 0
 	for _, pinned := range verifier.measurements {
-		if pinned.Version == "1.5.0" && pinned.Name != measurement.Name {
-			t.Fatalf("unreviewed 1.5.0 profile was added: %s", pinned.Name)
+		if pinned.Version != "1.5.0" && pinned.Version != "1.6.0" {
+			continue
 		}
+		seen++
+		if !reviewed[pinned.Version+" "+pinned.Name] {
+			t.Fatalf("unreviewed profile was added: %s %s", pinned.Version, pinned.Name)
+		}
+	}
+	if seen != len(reviewed) {
+		t.Fatalf("recent profiles = %d, want %d", seen, len(reviewed))
 	}
 }
 
