@@ -283,6 +283,9 @@ class ProtectedHost:
         self._seen_nonces: set[str] = set()
         self._seen_holds: set[str] = set()
 
+    def __repr__(self) -> str:
+        return "<ProtectedHost>"
+
     @property
     def poisoned(self) -> bool:
         with self._lock:
