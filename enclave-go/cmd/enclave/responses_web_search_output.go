@@ -95,10 +95,16 @@ func responsesWebSearchProviderUsage(outcome responsesWebSearchOutcome) map[stri
 		"contains_prompt_or_completion":         false,
 	}
 	switch outcome.SearchEngine {
-	case "nimbleway":
+	case "nimbleway", "webrouter":
 		delete(usage, "operator_web_search_cost_microdollars")
-		usage["web_search_engine"] = "nimbleway"
+		usage["web_search_engine"] = outcome.SearchEngine
 		usage["web_search_pricing_basis"] = "lite_list_price_plus_markup"
+		if outcome.SearchEngine == "webrouter" {
+			usage["web_search_pricing_basis"] = "lite_tariff_plus_markup"
+			if len(outcome.SearchProviders) > 0 {
+				usage["web_search_providers"] = outcome.SearchProviders
+			}
+		}
 	case "context.dev":
 		delete(usage, "operator_web_search_cost_microdollars")
 		usage["web_search_engine"] = "context.dev"

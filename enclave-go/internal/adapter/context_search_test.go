@@ -8,7 +8,11 @@ import (
 )
 
 func TestContextWebSearchSelection(t *testing.T) {
-	for engine, want := range map[string]string{"context.dev": "context.dev", " CONTEXT.DEV ": "context.dev", "nimbleway": "nimbleway", " NIMBLEWAY ": "nimbleway"} {
+	for engine, want := range map[string]string{
+		"context.dev": "context.dev", " CONTEXT.DEV ": "context.dev",
+		"nimbleway": "nimbleway", " NIMBLEWAY ": "nimbleway",
+		"webrouter": "webrouter", " WebRouter ": "webrouter",
+	} {
 		config, err := ResponsesWebSearchConfig([]any{map[string]any{"type": "web_search", "engine": engine}}, nil, nil)
 		if err != nil || config.Engine != want || config.MaxCalls != 3 {
 			t.Fatalf("config=%+v err=%v", config, err)
@@ -34,16 +38,18 @@ func TestNimblewayDomainLimits(t *testing.T) {
 	for i := range domains {
 		domains[i] = fmt.Sprintf("example%d.org", i)
 	}
-	for _, count := range []int{50, 51} {
-		_, err := ResponsesWebSearchConfig([]any{map[string]any{
-			"type": "web_search", "engine": "nimbleway", "filters": map[string]any{"blocked_domains": domains[:count]},
-		}}, nil, nil)
-		if (err != nil) != (count > 50) {
-			t.Fatalf("Responses: count=%d err=%v", count, err)
-		}
-		_, err = parseExaWebSearchParameters(map[string]any{"engine": "nimbleway", "allowed_domains": domains[:count]}, "tools.parameters")
-		if (err != nil) != (count > 50) {
-			t.Fatalf("Chat: count=%d err=%v", count, err)
+	for _, engine := range []string{"nimbleway", "webrouter"} {
+		for _, count := range []int{50, 51} {
+			_, err := ResponsesWebSearchConfig([]any{map[string]any{
+				"type": "web_search", "engine": engine, "filters": map[string]any{"blocked_domains": domains[:count]},
+			}}, nil, nil)
+			if (err != nil) != (count > 50) {
+				t.Fatalf("Responses: count=%d err=%v", count, err)
+			}
+			_, err = parseExaWebSearchParameters(map[string]any{"engine": engine, "allowed_domains": domains[:count]}, "tools.parameters")
+			if (err != nil) != (count > 50) {
+				t.Fatalf("Chat: count=%d err=%v", count, err)
+			}
 		}
 	}
 }
@@ -54,6 +60,10 @@ func TestContextWebSearchRejectsUnsupportedSettings(t *testing.T) {
 		{"engine": "nimbleway", "mode": "deep"},
 		{"engine": "nimbleway", "api_key": "never-forward"},
 		{"engine": "nimbleway", "full_content": true},
+		{"engine": "webrouter", "mode": "deep"},
+		{"engine": "webrouter", "api_key": "never-forward"},
+		{"engine": "webrouter", "search_depth": "deep"},
+		{"engine": "webrouter", "provider": "other"},
 		{"engine": "context.dev", "max_characters": 1},
 		{"engine": "context.dev", "max_characters": 99},
 		{"engine": "context.dev", "max_characters": 20001},
