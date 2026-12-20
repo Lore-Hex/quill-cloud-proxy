@@ -44,13 +44,15 @@ func ProxyEntrypoint() bool {
 	return true
 }
 
+const proxyWaitDelay = 5 * time.Second
+
 func startProcess(ctx context.Context) (*http.Client, <-chan struct{}, error) {
-	client, done, _, err := startProcessOnPort(ctx, manifest, primaryProxyPort)
+	client, _, done, _, err := startProcessOnPort(ctx, manifest, primaryProxyPort)
 	return client, done, err
 }
 
 func startProcessWithManifest(ctx context.Context, expectedManifest []byte) (*http.Client, <-chan struct{}, error) {
-	client, done, _, err := startProcessOnPort(ctx, expectedManifest, primaryProxyPort)
+	client, _, done, _, err := startProcessOnPort(ctx, expectedManifest, primaryProxyPort)
 	return client, done, err
 }
 
@@ -60,6 +62,7 @@ type processLaunchSpec struct {
 	command     func(ctx context.Context, workspace string, port int) *exec.Cmd
 	environment func(ctx context.Context) ([]string, func(), error)
 	readyTick   time.Duration
+	waitDelay   time.Duration
 }
 
 func productionProcessLaunch() processLaunchSpec {
@@ -72,25 +75,26 @@ func productionProcessLaunch() processLaunchSpec {
 		},
 		environment: platformEnvironment,
 		readyTick:   100 * time.Millisecond,
+		waitDelay:   proxyWaitDelay,
 	}
 }
 
-func startProcessOnPort(ctx context.Context, expectedManifest []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+func startProcessOnPort(ctx context.Context, expectedManifest []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 	return startProcessOnPortWith(ctx, expectedManifest, port, productionProcessLaunch())
 }
 
-func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port int, spec processLaunchSpec) (*http.Client, <-chan struct{}, func(), error) {
+func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port int, spec processLaunchSpec) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 	if !validProxyPort(port) {
-		return nil, nil, nil, errors.New("privatemode: unexpected local port")
+		return nil, nil, nil, nil, errors.New("privatemode: unexpected local port")
 	}
 	if spec.checkBinary {
 		if _, err := os.Stat(proxyBinary); err != nil {
-			return nil, nil, nil, errors.New("privatemode: proxy binary unavailable")
+			return nil, nil, nil, nil, errors.New("privatemode: proxy binary unavailable")
 		}
 	}
 	certPEM, keyPEM, cert, err := localIdentity(time.Now())
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var files []*os.File
 	defer func() {
@@ -101,7 +105,7 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 	for _, data := range [][]byte{certPEM, keyPEM, expectedManifest} {
 		f, err := sealedFile(data)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		files = append(files, f)
 	}
@@ -109,7 +113,7 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 	// local TLS keys stay in memory; request dumping is never enabled.
 	workspace, err := os.MkdirTemp("", "privatemode-collateral-")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	cleanup := true
 	defer func() {
@@ -119,14 +123,14 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 	}()
 	if spec.isolateUID {
 		if err := os.Chown(workspace, 65532, 65532); err != nil {
-			return nil, nil, nil, errors.New("privatemode: cannot isolate collateral directory")
+			return nil, nil, nil, nil, errors.New("privatemode: cannot isolate collateral directory")
 		}
 	}
 	childCtx, cancelChild := context.WithCancel(ctx)
 	env, stopNetwork, err := spec.environment(childCtx)
 	if err != nil {
 		cancelChild()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	client := localClientForPort(cert, port)
 	cmd := spec.command(childCtx, workspace, port)
@@ -135,16 +139,24 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 	if spec.isolateUID {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532, Groups: []uint32{}}}
 	}
-	// Upstream error bodies are untrusted. Emit lifecycle metadata only below.
+	// Bound cmd.Wait() if an inherited stdout/stderr descriptor stays open
+	// after the child exits. Upstream error bodies are untrusted.
+	waitDelay := spec.waitDelay
+	if waitDelay <= 0 {
+		waitDelay = proxyWaitDelay
+	}
+	cmd.WaitDelay = waitDelay
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	if err := cmd.Start(); err != nil {
 		cancelChild()
 		stopNetwork()
-		return nil, nil, nil, errors.New("privatemode: proxy start failed")
+		return nil, nil, nil, nil, errors.New("privatemode: proxy start failed")
 	}
+	exited := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		close(exited)
 		client.Transport.(restrictedTransport).base.CloseIdleConnections()
 		cancelChild()
 		stopNetwork()
@@ -165,13 +177,14 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 		case <-ctx.Done():
 			cancelChild()
 			<-done
-			return nil, nil, nil, ctx.Err()
-		case <-done:
-			return nil, nil, nil, errors.New("privatemode: proxy exited before ready")
+			return nil, nil, nil, nil, ctx.Err()
+		case <-exited:
+			<-done
+			return nil, nil, nil, nil, errors.New("privatemode: proxy exited before ready")
 		case <-deadline.C:
 			cancelChild()
 			<-done
-			return nil, nil, nil, errors.New("privatemode: proxy readiness timed out")
+			return nil, nil, nil, nil, errors.New("privatemode: proxy readiness timed out")
 		case <-tick.C:
 			probeCtx, cancel := context.WithTimeout(childCtx, time.Second)
 			req, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, "https://"+proxyAuthority+"/readyz", nil)
@@ -186,7 +199,7 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 			}
 			cleanup = false
 			fmt.Fprintf(os.Stderr, "privatemode.proxy_listening version=v1.64.0 port=%d manifest=%x\n", port, sha256.Sum256(expectedManifest))
-			return client, done, cancelChild, nil
+			return client, exited, done, cancelChild, nil
 		}
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -827,6 +828,19 @@ func TestSharedBadManifestsTableAndIntegerBoundaries(t *testing.T) {
 			t.Fatalf("exact upper-bound manifest was refused: %v", err)
 		}
 	})
+
+	// Canonical 4096-bit RSA SPKI with explicit NULL parameters must be accepted.
+	t.Run("canonical 4096-bit RSA SPKI with NULL accepted", func(t *testing.T) {
+		spkiValid := bytes.Replace(
+			manifest,
+			[]byte(`"3082020a0282020100`),
+			[]byte(`"30820222300d06092a864886f70d01010105000382020f003082020a0282020100`),
+			1,
+		)
+		if err := limits.validate(spkiValid, "v1.70.0"); err != nil {
+			t.Fatalf("canonical RSA SPKI with NULL parameters was refused: %v", err)
+		}
+	})
 }
 
 type stubRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -1187,7 +1201,7 @@ func makeTestAcceptedRelease(tag, content string) acceptedRelease {
 }
 
 // Verifies zero-downtime switch: no gap with nil client, old proxy drained
-// until 10s with no in-flight requests, third release during drain waits until
+// until 2m with no in-flight requests, third release during drain waits until
 // drain ends, and failed start keeps the old proxy undisturbed.
 func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 	h := newSwitchTestHarness(t)
@@ -1206,13 +1220,13 @@ func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 	startedCh := make(chan *fakeProxy, 16)
 	failNextStart := false
 
-	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 		startMu.Lock()
 		shouldFail := failNextStart
 		failNextStart = false
 		startMu.Unlock()
 		if shouldFail {
-			return nil, nil, nil, errors.New("synthetic second proxy start failure")
+			return nil, nil, nil, nil, errors.New("synthetic second proxy start failure")
 		}
 		sum := sha256.Sum256(manifestBytes)
 		sha := hex.EncodeToString(sum[:])
@@ -1221,7 +1235,7 @@ func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 		}
 		p := newFakeProxy(port, sha)
 		startedCh <- p
-		return p.client, p.done, p.stop, nil
+		return p.client, p.done, p.done, p.stop, nil
 	}
 
 	updates := make(chan acceptedRelease)
@@ -1263,7 +1277,7 @@ func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 	h.awaitClient(p2.client)
 	h.awaitTimer(defaultDrainIdleDuration)
 	if p1.dead() {
-		t.Fatal("p1 stopped immediately instead of draining for 10s idle")
+		t.Fatal("p1 stopped immediately instead of draining for 2m idle")
 	}
 
 	// Verify there was NO nil client published between p1 and p2.
@@ -1285,14 +1299,14 @@ func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 	default:
 	}
 	if p1.dead() {
-		t.Fatal("p1 was stopped before its 10s idle drain timer fired")
+		t.Fatal("p1 was stopped before its 2m idle drain timer fired")
 	}
 
-	// 4. Fire 10s idle drain timer -> p1 is stopped, THEN R3 starts on 18489!
+	// 4. Fire 2m idle drain timer -> p1 is stopped, THEN R3 starts on 18489!
 	h.awaitAndFireTimer(defaultDrainIdleDuration)
 	p3 := <-startedCh
 	if !p1.dead() {
-		t.Fatal("p1 was not stopped after 10s idle drain")
+		t.Fatal("p1 was not stopped after 2m idle drain")
 	}
 	if p3.port != 18489 || p3.sha256 != r3.sha256 {
 		t.Fatalf("p3 = port %d sha %s, want 18489 / %s", p3.port, p3.sha256, r3.sha256)
@@ -1304,7 +1318,7 @@ func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 	select {
 	case <-p2.done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("p2 was not stopped after 10s idle drain")
+		t.Fatal("p2 was not stopped after 2m idle drain")
 	}
 
 	// 5. Failed start for rBad keeps p3 active and published with no nil gap!
@@ -1341,14 +1355,14 @@ func TestReleaseSupervisorFailedStartKeepsOldProxyAndStatus(t *testing.T) {
 	startedCh := make(chan *fakeProxy, 4)
 	failedCh := make(chan int, 4)
 
-	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 		if bytes.Equal(manifestBytes, r2.manifest) {
 			failedCh <- port
-			return nil, nil, nil, errors.New("start failed")
+			return nil, nil, nil, nil, errors.New("start failed")
 		}
 		p := newFakeProxy(port, r1.sha256)
 		startedCh <- p
-		return p.client, p.done, p.stop, nil
+		return p.client, p.done, p.done, p.stop, nil
 	}
 
 	updates := make(chan acceptedRelease, 2)
@@ -1402,11 +1416,11 @@ func TestReleaseSupervisorCrashRestartsWithNewestAcceptedManifest(t *testing.T) 
 	r3 := makeTestAcceptedRelease("v1.71.0", "m3")
 
 	startedCh := make(chan *fakeProxy, 8)
-	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 		sum := sha256.Sum256(manifestBytes)
 		p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 		startedCh <- p
-		return p.client, p.done, p.stop, nil
+		return p.client, p.done, p.done, p.stop, nil
 	}
 
 	updates := make(chan acceptedRelease)
@@ -1490,18 +1504,18 @@ func TestReleaseSupervisorSupersededStart(t *testing.T) {
 		var pA, pB *fakeProxy
 		var startCalls int
 
-		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			startCalls++
 			sum := sha256.Sum256(manifestBytes)
 			p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 			if bytes.Equal(manifestBytes, rA.manifest) {
 				pA = p
-				return p.client, p.done, p.stop, nil
+				return p.client, p.done, p.done, p.stop, nil
 			}
 			pB = p
 			close(bStarted)
 			<-releaseB
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 
 		updates := make(chan acceptedRelease)
@@ -1583,21 +1597,21 @@ func TestReleaseSupervisorSupersededStart(t *testing.T) {
 		cStarted := make(chan *fakeProxy, 1)
 		var pA, pB *fakeProxy
 
-		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			sum := sha256.Sum256(manifestBytes)
 			p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 			switch {
 			case bytes.Equal(manifestBytes, rA.manifest):
 				pA = p
-				return p.client, p.done, p.stop, nil
+				return p.client, p.done, p.done, p.stop, nil
 			case bytes.Equal(manifestBytes, rB.manifest):
 				pB = p
 				close(bStarted)
 				<-releaseB
-				return p.client, p.done, p.stop, nil
+				return p.client, p.done, p.done, p.stop, nil
 			default:
 				cStarted <- p
-				return p.client, p.done, p.stop, nil
+				return p.client, p.done, p.done, p.stop, nil
 			}
 		}
 
@@ -1669,17 +1683,17 @@ func TestReleaseSupervisorSupersededStart(t *testing.T) {
 		bStarted := make(chan *fakeProxy, 1)
 		var pA *fakeProxy
 
-		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			sum := sha256.Sum256(manifestBytes)
 			p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 			if bytes.Equal(manifestBytes, rA.manifest) {
 				pA = p
 				close(aStarted)
 				<-releaseA
-				return p.client, p.done, p.stop, nil
+				return p.client, p.done, p.done, p.stop, nil
 			}
 			bStarted <- p
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 
 		updates := make(chan acceptedRelease)
@@ -1746,12 +1760,12 @@ func TestReleaseSupervisorDeadReplacementTreatedAsFailedStart(t *testing.T) {
 	var mu sync.Mutex
 	var logBuf bytes.Buffer
 
-	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 		sum := sha256.Sum256(manifestBytes)
 		p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 		if bytes.Equal(manifestBytes, rA.manifest) {
 			pA = p
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 		mu.Lock()
 		bAttempts++
@@ -1762,7 +1776,7 @@ func TestReleaseSupervisorDeadReplacementTreatedAsFailedStart(t *testing.T) {
 			p.stop()
 			pBDead = p
 		}
-		return p.client, p.done, p.stop, nil
+		return p.client, p.done, p.done, p.stop, nil
 	}
 
 	updates := make(chan acceptedRelease)
@@ -1828,15 +1842,15 @@ func TestReleaseSupervisorDeadReplacementTreatedAsFailedStart(t *testing.T) {
 		h2 := newSwitchTestHarness(t)
 		attempts := 0
 		var liveBoot *fakeProxy
-		startBoot := func(_ context.Context, _ []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startBoot := func(_ context.Context, _ []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			attempts++
 			p := newFakeProxy(port, rA.sha256)
 			if attempts == 1 {
 				p.stop()
-				return p.client, p.done, p.stop, nil
+				return p.client, p.done, p.done, p.stop, nil
 			}
 			liveBoot = p
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 		ctx2, cancel2 := context.WithCancel(context.Background())
 		done2 := make(chan struct{})
@@ -1882,14 +1896,14 @@ func TestReleaseSupervisorRollbackDuringDrainSwapsRoles(t *testing.T) {
 		var startMu sync.Mutex
 		startCalls := 0
 		startedCh := make(chan *fakeProxy, 8)
-		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			startMu.Lock()
 			startCalls++
 			startMu.Unlock()
 			sum := sha256.Sum256(manifestBytes)
 			p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 			startedCh <- p
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 
 		updates := make(chan acceptedRelease)
@@ -1950,7 +1964,7 @@ func TestReleaseSupervisorRollbackDuringDrainSwapsRoles(t *testing.T) {
 		}
 
 		// Firing the stale idle timer from pA's old drain must NOT stop pA (now active),
-		// and firing pB's new 10s idle timer stops pB while keeping pA alive!
+		// and firing pB's new 2m idle timer stops pB while keeping pA alive!
 		h.awaitAndFireTimer(defaultDrainIdleDuration)
 		if pA.dead() {
 			t.Fatal("stale drain timer stopped promoted proxy pA")
@@ -1976,11 +1990,11 @@ func TestReleaseSupervisorRollbackDuringDrainSwapsRoles(t *testing.T) {
 		rB := makeTestAcceptedRelease("v1.70.0", "manifest-B")
 
 		startedCh := make(chan *fakeProxy, 8)
-		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			sum := sha256.Sum256(manifestBytes)
 			p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 			startedCh <- p
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 
 		updates := make(chan acceptedRelease)
@@ -2068,7 +2082,7 @@ func (b *controllableBody) Close() error {
 }
 
 func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
-	t.Run("active stream keeps draining proxy alive until 10s after body closes or hits EOF", func(t *testing.T) {
+	t.Run("active stream keeps draining proxy alive until 2m after body closes or hits EOF", func(t *testing.T) {
 		h := newSwitchTestHarness(t)
 		r1 := makeTestAcceptedRelease("v1.69.0", "m1")
 		r1.source = ReleaseSourceCompiled
@@ -2096,7 +2110,7 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 				// Request that fails with a transport error (must immediately drop count to 0).
 				return nil, errors.New("upstream error")
 			default:
-				// Late request during 10s idle window, finishes by Close().
+				// Late request during 2m idle window, finishes by Close().
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
@@ -2106,11 +2120,11 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 		})
 
 		startedCh := make(chan *fakeProxy, 4)
-		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			sum := sha256.Sum256(manifestBytes)
 			p := newFakeProxyWithTransport(port, hex.EncodeToString(sum[:]), rt)
 			startedCh <- p
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 
 		updates := make(chan acceptedRelease)
@@ -2153,11 +2167,11 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 		p2 := <-startedCh
 		h.awaitReleaseCount(3)
 		h.awaitClient(p2.client)
-		// Only the 35m max drain timer should be armed; NO 10s idle timer while req1 is in flight!
+		// Only the 35m max drain timer should be armed; NO 2m idle timer while req1 is in flight!
 		h.awaitTimer(defaultDrainMaxDuration)
 		updates <- r2 // sync supervisor loop
 		if got := h.countTimers(defaultDrainIdleDuration); got != 0 {
-			t.Fatalf("10s idle timer armed while request is in flight (%d)", got)
+			t.Fatalf("2m idle timer armed while request is in flight (%d)", got)
 		}
 		if p1.dead() {
 			t.Fatal("draining proxy p1 stopped while stream was in flight")
@@ -2175,38 +2189,38 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 			t.Fatalf("expected io.EOF, got %v", err)
 		}
 
-		// Now in-flight count is 0 -> 10s idle timer MUST be armed!
+		// Now in-flight count is 0 -> 2m idle timer MUST be armed!
 		h.awaitTimer(defaultDrainIdleDuration)
 		if p1.dead() {
-			t.Fatal("p1 stopped before 10s idle elapsed")
+			t.Fatal("p1 stopped before 2m idle elapsed")
 		}
 
-		// Before 10s expires, a late request arrives on p1 and closes its body!
+		// Before 2m expires, a late request arrives on p1 and closes its body!
 		req3, _ := http.NewRequest(http.MethodPost, BaseURL+"/chat/completions", nil)
 		resp3, err := p1.client.Do(req3)
 		if err != nil {
 			t.Fatalf("req3 failed: %v", err)
 		}
-		// Fire the OLD 10s idle timer while req3 is in flight: p1 must NOT stop!
+		// Fire the OLD 2m idle timer while req3 is in flight: p1 must NOT stop!
 		h.fireOldestTimer(defaultDrainIdleDuration)
 		updates <- r2 // sync supervisor loop
 		if p1.dead() {
-			t.Fatal("stale 10s idle timer stopped p1 while late req3 was in flight")
+			t.Fatal("stale 2m idle timer stopped p1 while late req3 was in flight")
 		}
 
-		// Close req3 body (without reading to EOF!) -> count returns to 0, fresh 10s idle timer armed!
+		// Close req3 body (without reading to EOF!) -> count returns to 0, fresh 2m idle timer armed!
 		_ = resp3.Body.Close()
 		h.awaitTimer(defaultDrainIdleDuration)
 		if p1.dead() {
-			t.Fatal("p1 stopped before fresh 10s idle elapsed")
+			t.Fatal("p1 stopped before fresh 2m idle elapsed")
 		}
 
-		// Fire fresh 10s idle timer -> p1 stops now!
+		// Fire fresh 2m idle timer -> p1 stops now!
 		h.awaitAndFireTimer(defaultDrainIdleDuration)
 		select {
 		case <-p1.done:
 		case <-time.After(5 * time.Second):
-			t.Fatal("p1 did not stop after 10s with no in-flight requests")
+			t.Fatal("p1 did not stop after 2m with no in-flight requests")
 		}
 		_ = resp1.Body.Close() // closing after EOF must be idempotent
 
@@ -2231,11 +2245,11 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 		})
 
 		startedCh := make(chan *fakeProxy, 4)
-		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			sum := sha256.Sum256(manifestBytes)
 			p := newFakeProxyWithTransport(port, hex.EncodeToString(sum[:]), rt)
 			startedCh <- p
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		}
 
 		updates := make(chan acceptedRelease)
@@ -2294,11 +2308,11 @@ func TestReleaseSupervisorProxiesOutlivePollContextUntilProxyContextCancels(t *t
 	r3 := makeTestAcceptedRelease("v1.71.0", "m3")
 
 	startedCh := make(chan *fakeProxy, 8)
-	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 		sum := sha256.Sum256(manifestBytes)
 		p := newFakeProxy(port, hex.EncodeToString(sum[:]))
 		startedCh <- p
-		return p.client, p.done, p.stop, nil
+		return p.client, p.done, p.done, p.stop, nil
 	}
 
 	updates := make(chan acceptedRelease)
@@ -2417,9 +2431,9 @@ func TestReleasePollerAndSupervisorPropagateLastCheckVisibility(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	sup := &releaseSupervisor{
-		start: func(_ context.Context, _ []byte, port int) (*http.Client, <-chan struct{}, func(), error) {
+		start: func(_ context.Context, _ []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			p := newFakeProxy(port, r1.sha256)
-			return p.client, p.done, p.stop, nil
+			return p.client, p.done, p.done, p.stop, nil
 		},
 		publishClient:     h.publishClient,
 		publishRelease:    h.publishRelease,
@@ -2444,4 +2458,676 @@ func TestReleasePollerAndSupervisorPropagateLastCheckVisibility(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestReleaseSupervisorSidecarCheckAfterCrashRepublishesLastPublishedRelease(t *testing.T) {
+	h := newSwitchTestHarness(t)
+	rA := makeTestAcceptedRelease("v1.69.0", "manifest-A")
+	rA.source = ReleaseSourceCompiled
+	rB := makeTestAcceptedRelease("v1.70.0", "manifest-B")
+
+	var mu sync.Mutex
+	failBStarts := false
+	startedCh := make(chan *fakeProxy, 8)
+	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
+		mu.Lock()
+		shouldFail := failBStarts && bytes.Equal(manifestBytes, rB.manifest)
+		mu.Unlock()
+		if shouldFail {
+			return nil, nil, nil, nil, errors.New("synthetic restart failure")
+		}
+		sum := sha256.Sum256(manifestBytes)
+		p := newFakeProxy(port, hex.EncodeToString(sum[:]))
+		startedCh <- p
+		return p.client, p.done, p.done, p.stop, nil
+	}
+
+	updates := make(chan acceptedRelease)
+	checks := make(chan sidecarCheckStatus)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	sup := &releaseSupervisor{
+		start:             startFn,
+		publishClient:     h.publishClient,
+		publishRelease:    h.publishRelease,
+		now:               h.clock,
+		after:             h.after,
+		drainIdleDuration: defaultDrainIdleDuration,
+		drainMaxDuration:  defaultDrainMaxDuration,
+		initialBackoff:    time.Second,
+		maxBackoff:        time.Minute,
+		switchRetry:       time.Minute,
+		logOut:            io.Discard,
+	}
+	go func() {
+		sup.runWithContexts(ctx, ctx, rA, updates, checks)
+		close(done)
+	}()
+
+	// Boot compiled A, then switch to signed B.
+	<-startedCh
+	h.awaitReleaseCount(2)
+	updates <- rB
+	pB := <-startedCh
+	relB := h.awaitReleaseCount(3)
+	if relB.status.Tag != "v1.70.0" || relB.status.Source != ReleaseSourceSigned || !relB.switched {
+		t.Fatalf("switch to B = %+v, want v1.70.0 signed switched=true", relB)
+	}
+
+	// Crash B -> active becomes nil during restart backoff.
+	mu.Lock()
+	failBStarts = true
+	mu.Unlock()
+	pB.stop()
+	h.awaitClient(nil)
+	h.awaitTimer(time.Second)
+
+	// Sidecar check arrives while active == nil: must republish B (NOT compiled A!).
+	checks <- sidecarCheckStatus{lastCheck: "ok", lastCheckAt: "2026-12-20T12:05:00Z"}
+	afterCrash := h.awaitReleaseCount(4)
+	if afterCrash.switched ||
+		afterCrash.status.Tag != "v1.70.0" ||
+		afterCrash.status.SHA256 != rB.sha256 ||
+		afterCrash.status.Source != ReleaseSourceSigned ||
+		afterCrash.status.LastCheck != "ok" ||
+		afterCrash.status.LastCheckAt != "2026-12-20T12:05:00Z" {
+		t.Fatalf("check after crash published %+v, want signed B with switched=false", afterCrash)
+	}
+
+	// Repeated restart failure keeps active == nil; another check still republishes B.
+	h.awaitAndFireTimer(time.Second)
+	h.awaitTimer(2 * time.Second)
+	checks <- sidecarCheckStatus{lastCheck: "privatemode manifest fetch failed", lastCheckAt: "2026-12-20T12:07:00Z"}
+	afterRetryFail := h.awaitReleaseCount(5)
+	if afterRetryFail.switched ||
+		afterRetryFail.status.Tag != "v1.70.0" ||
+		afterRetryFail.status.SHA256 != rB.sha256 ||
+		afterRetryFail.status.Source != ReleaseSourceSigned ||
+		afterRetryFail.status.LastCheck != "privatemode manifest fetch failed" ||
+		afterRetryFail.status.LastCheckAt != "2026-12-20T12:07:00Z" {
+		t.Fatalf("check after repeated restart failure published %+v, want signed B", afterRetryFail)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestReleaseSupervisorBufferedSupersedingReleaseDrainedBeforePublishingStart(t *testing.T) {
+	// Run enough trials inside synctest that both updates and startResultCh
+	// are simultaneously buffered on select entry; without draining releases
+	// first, select picks startResultCh ~50% of the time per trial.
+	for iter := range 32 {
+		synctest.Test(t, func(t *testing.T) {
+			rA := makeTestAcceptedRelease("v1.69.0", "manifest-A")
+			rA.source = ReleaseSourceCompiled
+			rB := makeTestAcceptedRelease("v1.70.0", "manifest-B")
+			rC := makeTestAcceptedRelease("v1.71.0", "manifest-C")
+
+			streamGate := make(chan struct{})
+			defer close(streamGate)
+			rt := stubRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       &controllableBody{gate: streamGate},
+				}, nil
+			})
+
+			bStarted := make(chan struct{})
+			releaseB := make(chan struct{})
+			cStarted := make(chan *fakeProxy, 1)
+			var pA, pB *fakeProxy
+
+			startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
+				sum := sha256.Sum256(manifestBytes)
+				p := newFakeProxyWithTransport(port, hex.EncodeToString(sum[:]), rt)
+				switch {
+				case bytes.Equal(manifestBytes, rA.manifest):
+					pA = p
+					return p.client, p.done, p.done, p.stop, nil
+				case bytes.Equal(manifestBytes, rB.manifest):
+					pB = p
+					close(bStarted)
+					<-releaseB
+					return p.client, p.done, p.done, p.stop, nil
+				default:
+					cStarted <- p
+					return p.client, p.done, p.done, p.stop, nil
+				}
+			}
+
+			var mu sync.Mutex
+			pauseOnCheck := false
+			pausedInCheck := make(chan struct{})
+			resumeCheck := make(chan struct{})
+			var publishedClients []*http.Client
+			var publishedTags []string
+
+			updates := make(chan acceptedRelease, 1)
+			checks := make(chan sidecarCheckStatus, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			sup := &releaseSupervisor{
+				start: startFn,
+				publishClient: func(c *http.Client) {
+					mu.Lock()
+					publishedClients = append(publishedClients, c)
+					mu.Unlock()
+				},
+				publishRelease: func(st ReleaseStatus, _ bool) {
+					mu.Lock()
+					publishedTags = append(publishedTags, st.Tag)
+					shouldPause := pauseOnCheck
+					pauseOnCheck = false
+					mu.Unlock()
+					if shouldPause {
+						close(pausedInCheck)
+						<-resumeCheck
+					}
+				},
+				now:               time.Now,
+				after:             time.After,
+				drainIdleDuration: defaultDrainIdleDuration,
+				drainMaxDuration:  defaultDrainMaxDuration,
+				initialBackoff:    time.Second,
+				maxBackoff:        time.Minute,
+				switchRetry:       time.Minute,
+				logOut:            io.Discard,
+			}
+			go func() {
+				sup.runWithContexts(ctx, ctx, rA, updates, checks)
+				close(done)
+			}()
+
+			synctest.Wait()
+			// Hold a long-running stream open on A so A cannot finish draining quickly.
+			req, _ := http.NewRequest(http.MethodPost, BaseURL+"/chat/completions", nil)
+			resp, err := pA.client.Do(req)
+			if err != nil {
+				t.Fatalf("iter %d: start stream on A: %v", iter, err)
+			}
+			defer resp.Body.Close()
+
+			// Begin starting B.
+			updates <- rB
+			<-bStarted
+			synctest.Wait()
+
+			// Pause the supervisor goroutine inside its publishRelease callback via checks.
+			mu.Lock()
+			pauseOnCheck = true
+			mu.Unlock()
+			checks <- sidecarCheckStatus{lastCheck: "ok", lastCheckAt: "2026-12-20T12:00:00Z"}
+			<-pausedInCheck
+
+			// While supervisor is paused outside select:
+			// 1) let B finish and enqueue its outcome into startResultCh,
+			// 2) synctest.Wait() guarantees startResultCh is populated,
+			// 3) buffer superseding release C into updates.
+			close(releaseB)
+			synctest.Wait()
+			updates <- rC
+
+			// Resume supervisor: both updates (C) and startResultCh (B) are buffered!
+			close(resumeCheck)
+			pC := <-cStarted
+			synctest.Wait()
+
+			if !pB.dead() {
+				t.Fatalf("iter %d: superseded proxy B was not stopped", iter)
+			}
+			if pC.port != secondaryProxyPort || pC.sha256 != rC.sha256 {
+				t.Fatalf("iter %d: unexpected pC port=%d sha=%s", iter, pC.port, pC.sha256)
+			}
+			mu.Lock()
+			clients := append([]*http.Client(nil), publishedClients...)
+			tags := append([]string(nil), publishedTags...)
+			mu.Unlock()
+			for _, c := range clients {
+				if c == pB.client {
+					t.Fatalf("iter %d: buffered superseding release C was displaced by B (tags=%v)", iter, tags)
+				}
+			}
+			if tags[len(tags)-1] != "v1.71.0" {
+				t.Fatalf("iter %d: final published tag = %q, want v1.71.0 (all=%v)", iter, tags[len(tags)-1], tags)
+			}
+
+			cancel()
+			<-done
+		})
+	}
+}
+
+type splitExitProxy struct {
+	client *http.Client
+	port   int
+	sha256 string
+	exited chan struct{}
+	done   chan struct{}
+
+	exitOnce sync.Once
+	doneOnce sync.Once
+}
+
+func newSplitExitProxy(port int, sha string) *splitExitProxy {
+	return &splitExitProxy{
+		client: &http.Client{},
+		port:   port,
+		sha256: sha,
+		exited: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+}
+
+func (p *splitExitProxy) markExited() {
+	p.exitOnce.Do(func() { close(p.exited) })
+}
+
+func (p *splitExitProxy) finishCleanup() {
+	p.markExited()
+	p.doneOnce.Do(func() { close(p.done) })
+}
+
+func TestReleaseSupervisorUsesExitedForDeathAndRestartAndDoneForCleanup(t *testing.T) {
+	t.Run("already exited replacement during cleanup is refused without blocking on done", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rA := makeTestAcceptedRelease("v1.69.0", "manifest-A")
+			rA.source = ReleaseSourceCompiled
+			rB := makeTestAcceptedRelease("v1.70.0", "manifest-B")
+
+			var pA, pBDead *splitExitProxy
+			bAttempts := 0
+			startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
+				sum := sha256.Sum256(manifestBytes)
+				p := newSplitExitProxy(port, hex.EncodeToString(sum[:]))
+				if bytes.Equal(manifestBytes, rA.manifest) {
+					pA = p
+					return p.client, p.exited, p.done, p.finishCleanup, nil
+				}
+				bAttempts++
+				if bAttempts == 1 {
+					// Child exited right after readiness, but cleanup (done) is still in progress!
+					p.markExited()
+					pBDead = p
+					return p.client, p.exited, p.done, p.markExited, nil
+				}
+				return p.client, p.exited, p.done, p.finishCleanup, nil
+			}
+
+			var mu sync.Mutex
+			var clients []*http.Client
+			var releases []ReleaseStatus
+			updates := make(chan acceptedRelease)
+			checks := make(chan sidecarCheckStatus)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			sup := &releaseSupervisor{
+				start: startFn,
+				publishClient: func(c *http.Client) {
+					mu.Lock()
+					clients = append(clients, c)
+					mu.Unlock()
+				},
+				publishRelease: func(st ReleaseStatus, _ bool) {
+					mu.Lock()
+					releases = append(releases, st)
+					mu.Unlock()
+				},
+				now:               time.Now,
+				after:             time.After,
+				drainIdleDuration: defaultDrainIdleDuration,
+				drainMaxDuration:  defaultDrainMaxDuration,
+				initialBackoff:    time.Second,
+				maxBackoff:        time.Minute,
+				switchRetry:       time.Minute,
+				logOut:            io.Discard,
+			}
+			go func() {
+				sup.runWithContexts(ctx, ctx, rA, updates, checks)
+				close(done)
+			}()
+
+			synctest.Wait()
+			updates <- rB
+			synctest.Wait()
+
+			// Replacement exited (exited closed, done STILL OPEN): must NOT be published
+			// and supervisor must remain responsive while cleanup is still running.
+			checks <- sidecarCheckStatus{lastCheck: "ok", lastCheckAt: "2026-12-20T12:00:00Z"}
+			synctest.Wait()
+
+			mu.Lock()
+			gotClients := append([]*http.Client(nil), clients...)
+			lastRel := releases[len(releases)-1]
+			mu.Unlock()
+			if len(gotClients) != 2 || gotClients[1] != pA.client {
+				t.Fatalf("already-exited replacement during cleanup was published: %v (dead=%p)", gotClients, pBDead.client)
+			}
+			if lastRel.Tag != "v1.69.0" || lastRel.LastCheck != "ok" {
+				t.Fatalf("supervisor blocked or lost active status: %+v", lastRel)
+			}
+
+			// Shutdown must wait for pBDead.done cleanup to complete before returning.
+			cancel()
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatal("supervisor returned from shutdown before cleanup done closed")
+			default:
+			}
+			pBDead.finishCleanup()
+			<-done
+		})
+	})
+
+	t.Run("crashed proxy clears client and restarts on same port once exited even while done is open", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rA := makeTestAcceptedRelease("v1.69.0", "manifest-A")
+			rA.source = ReleaseSourceCompiled
+
+			startedCh := make(chan *splitExitProxy, 4)
+			attempts := 0
+			startFn := func(_ context.Context, _ []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
+				attempts++
+				p := newSplitExitProxy(port, rA.sha256)
+				startedCh <- p
+				if attempts == 1 {
+					// Stop only marks exited; test explicitly controls cleanup (done).
+					return p.client, p.exited, p.done, p.markExited, nil
+				}
+				return p.client, p.exited, p.done, p.finishCleanup, nil
+			}
+
+			var mu sync.Mutex
+			var lastClient *http.Client
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			sup := &releaseSupervisor{
+				start: startFn,
+				publishClient: func(c *http.Client) {
+					mu.Lock()
+					lastClient = c
+					mu.Unlock()
+				},
+				now:               time.Now,
+				after:             time.After,
+				drainIdleDuration: defaultDrainIdleDuration,
+				drainMaxDuration:  defaultDrainMaxDuration,
+				initialBackoff:    time.Second,
+				maxBackoff:        time.Minute,
+				switchRetry:       time.Minute,
+				logOut:            io.Discard,
+			}
+			go func() {
+				sup.runWithContexts(ctx, ctx, rA, nil, nil)
+				close(done)
+			}()
+
+			p1 := <-startedCh
+			synctest.Wait()
+
+			// Process exits (exited closes), while cleanup (done) stays open!
+			p1.markExited()
+			synctest.Wait()
+
+			mu.Lock()
+			cleared := lastClient == nil
+			mu.Unlock()
+			if !cleared {
+				t.Fatal("client was not cleared immediately when exited closed during cleanup")
+			}
+
+			// Advance virtual clock by initialBackoff (1s): restart MUST begin on
+			// the SAME port (18489) even though p1.done is still open!
+			time.Sleep(time.Second)
+			p2 := <-startedCh
+			if p2.port != p1.port {
+				t.Fatalf("restart port = %d, want same port %d", p2.port, p1.port)
+			}
+			synctest.Wait()
+			mu.Lock()
+			gotClient := lastClient
+			mu.Unlock()
+			if gotClient != p2.client {
+				t.Fatal("restarted proxy was not published")
+			}
+
+			// On shutdown, supervisor waits for p1.done cleanup to finish.
+			cancel()
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatal("supervisor exited before prior crashed proxy cleanup finished")
+			default:
+			}
+			p1.finishCleanup()
+			<-done
+		})
+	})
+}
+
+func TestDefaultDrainIdleDurationCoversPreSendGap(t *testing.T) {
+	// internal/llm cannot be imported here (it imports internal/privatemode).
+	// Documented literal mirrors internal/llm/multimodal.go:imageFetchTimeout (15s),
+	// and internal/llm/privatemode_test.go asserts the relation against the real constant.
+	const documentedImageFetchTimeout = 15 * time.Second
+	if DefaultDrainIdleDuration != 2*time.Minute {
+		t.Fatalf("DefaultDrainIdleDuration = %s, want 2m", DefaultDrainIdleDuration)
+	}
+	if DefaultDrainIdleDuration <= documentedImageFetchTimeout {
+		t.Fatalf("DefaultDrainIdleDuration (%s) must exceed documented imageFetchTimeout (%s)", DefaultDrainIdleDuration, documentedImageFetchTimeout)
+	}
+}
+
+func TestReleaseSupervisorDrainReleasesOnCanceledAbandonedBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r1 := makeTestAcceptedRelease("v1.69.0", "m1")
+		r1.source = ReleaseSourceCompiled
+		r2 := makeTestAcceptedRelease("v1.70.0", "m2")
+
+		stuckGate := make(chan struct{})
+		defer close(stuckGate)
+		rt := stubRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       &controllableBody{gate: stuckGate},
+			}, nil
+		})
+
+		startedCh := make(chan *fakeProxy, 4)
+		startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
+			sum := sha256.Sum256(manifestBytes)
+			p := newFakeProxyWithTransport(port, hex.EncodeToString(sum[:]), rt)
+			startedCh <- p
+			return p.client, p.done, p.done, p.stop, nil
+		}
+
+		updates := make(chan acceptedRelease)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		sup := &releaseSupervisor{
+			start:             startFn,
+			now:               time.Now,
+			after:             time.After,
+			drainIdleDuration: defaultDrainIdleDuration,
+			drainMaxDuration:  defaultDrainMaxDuration,
+			initialBackoff:    time.Second,
+			maxBackoff:        time.Minute,
+			switchRetry:       time.Minute,
+			logOut:            io.Discard,
+		}
+		go func() {
+			sup.run(ctx, r1, updates)
+			close(done)
+		}()
+
+		p1 := <-startedCh
+		synctest.Wait()
+
+		// Issue request, receive headers, and abandon the body consumer (no Read/Close).
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, BaseURL+"/chat/completions", nil)
+		resp, err := p1.client.Do(req)
+		if err != nil {
+			t.Fatalf("req failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		// Switch to r2 -> p1 begins draining. Even after 10 minutes with the body
+		// stalled and uncanceled, p1 must remain alive.
+		updates <- r2
+		<-startedCh
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if p1.dead() {
+			t.Fatal("p1 stopped while request was still in flight")
+		}
+
+		// Cancel request context without touching resp.Body: count drops to 0,
+		// so the 2-minute drain idle period starts now (NOT immediate stop!).
+		cancelReq()
+		time.Sleep(defaultDrainIdleDuration - time.Second)
+		synctest.Wait()
+		if p1.dead() {
+			t.Fatal("p1 stopped before 2-minute drain idle period elapsed after cancel")
+		}
+
+		// Crossing the 2-minute idle boundary stops p1 (long before the 35m max cap).
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !p1.dead() {
+			t.Fatal("p1 did not stop after 2-minute idle period following request cancellation")
+		}
+
+		cancel()
+		<-done
+	})
+}
+
+func TestSuperviseWithReleasesStopsPollerWhenEitherContextEnds(t *testing.T) {
+	t.Run("poller stops when proxy context ends while poll context stays live", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reqStarted := make(chan struct{}, 1)
+			reqCtxDone := make(chan struct{}, 1)
+			sidecarClient := &http.Client{Transport: stubRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				select {
+				case reqStarted <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				select {
+				case reqCtxDone <- struct{}{}:
+				default:
+				}
+				return nil, r.Context().Err()
+			})}
+
+			proxyCtx, cancelProxy := context.WithCancel(context.Background())
+			pollCtx, cancelPoll := context.WithCancel(context.Background())
+			defer cancelPoll()
+
+			supDone := make(chan struct{})
+			go func() {
+				SuperviseWithReleases(proxyCtx, SuperviseOptions{
+					PollContext:   pollCtx,
+					SidecarClient: sidecarClient,
+				})
+				close(supDone)
+			}()
+
+			<-reqStarted
+			cancelProxy()
+			<-supDone
+			<-reqCtxDone
+		})
+	})
+
+	t.Run("poller stops when poll context ends while proxy context stays live", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reqStarted := make(chan struct{}, 1)
+			reqCtxDone := make(chan struct{}, 1)
+			sidecarClient := &http.Client{Transport: stubRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				select {
+				case reqStarted <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				select {
+				case reqCtxDone <- struct{}{}:
+				default:
+				}
+				return nil, r.Context().Err()
+			})}
+
+			proxyCtx, cancelProxy := context.WithCancel(context.Background())
+			defer cancelProxy()
+			pollCtx, cancelPoll := context.WithCancel(context.Background())
+
+			supDone := make(chan struct{})
+			go func() {
+				SuperviseWithReleases(proxyCtx, SuperviseOptions{
+					PollContext:   pollCtx,
+					SidecarClient: sidecarClient,
+				})
+				close(supDone)
+			}()
+
+			<-reqStarted
+			cancelPoll()
+			<-reqCtxDone
+			synctest.Wait()
+			select {
+			case <-supDone:
+				t.Fatal("supervisor exited when only poll context canceled")
+			default:
+			}
+			cancelProxy()
+			<-supDone
+		})
+	})
+
+	t.Run("poller.run goroutine exits under derivePollerContext when either context cancels", func(t *testing.T) {
+		limits, err := compileEmbeddedLimits()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cancelFirst := range []string{"proxy", "poll"} {
+			t.Run(cancelFirst, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					client := &http.Client{Transport: stubRoundTripFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("")),
+						}, nil
+					})}
+					poller := newReleasePoller(client, limits)
+					poller.after = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
+
+					proxyCtx, cancelProxy := context.WithCancel(context.Background())
+					defer cancelProxy()
+					pollCtx, cancelPoll := context.WithCancel(context.Background())
+					defer cancelPoll()
+
+					derived, stopDerived := derivePollerContext(proxyCtx, pollCtx)
+					defer stopDerived()
+
+					pollerDone := make(chan struct{})
+					go func() {
+						poller.run(derived, make(chan acceptedRelease, 1), make(chan sidecarCheckStatus, 1))
+						close(pollerDone)
+					}()
+
+					synctest.Wait()
+					if cancelFirst == "proxy" {
+						cancelProxy()
+					} else {
+						cancelPoll()
+					}
+					<-pollerDone
+				})
+			})
+		}
+	})
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
@@ -187,4 +188,104 @@ func TestLocalClientTracksInFlightThroughRestrictedTransportAndStreamHTTP(t *tes
 	if count, _ := tracker.state(); count != 0 {
 		t.Fatalf("in-flight count after Close = %d, want 0", count)
 	}
+}
+
+func TestInflightTrackerReleasesOnceOnContextCancelAndStopsAfterFunc(t *testing.T) {
+	t.Run("canceling request context releases count with stalled body exactly once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tracker := newInflightTracker()
+			rt := &trackedRoundTripper{
+				base: stubRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       &controllableBody{readErr: context.Canceled},
+					}, nil
+				}),
+				inflight: tracker,
+			}
+			client := &http.Client{Transport: rt}
+
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, BaseURL+"/chat/completions", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("client.Do: %v", err)
+			}
+			if count, _ := tracker.state(); count != 1 {
+				t.Fatalf("count after headers = %d, want 1", count)
+			}
+
+			// Cancel request context while body consumer is stalled (never calls Read/Close).
+			cancelReq()
+			synctest.Wait()
+			if count, _ := tracker.state(); count != 0 {
+				t.Fatalf("count after context cancel with stalled body = %d, want 0", count)
+			}
+
+			// Subsequent Read error and repeated Close calls must NOT decrement again.
+			buf := make([]byte, 8)
+			_, _ = resp.Body.Read(buf)
+			_ = resp.Body.Close()
+			_ = resp.Body.Close()
+			if count, _ := tracker.state(); count != 0 {
+				t.Fatalf("count after Read+Close following cancel = %d, want 0", count)
+			}
+		})
+	})
+
+	t.Run("normal finish stops AfterFunc so later context cancel never double decrements", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tracker := newInflightTracker()
+			rt := &trackedRoundTripper{
+				base: stubRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       &controllableBody{},
+					}, nil
+				}),
+				inflight: tracker,
+			}
+			client := &http.Client{Transport: rt}
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			req1, _ := http.NewRequestWithContext(ctx1, http.MethodPost, BaseURL+"/chat/completions", nil)
+			resp1, err := client.Do(req1)
+			if err != nil {
+				t.Fatalf("req1: %v", err)
+			}
+
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			req2, _ := http.NewRequestWithContext(ctx2, http.MethodPost, BaseURL+"/chat/completions", nil)
+			resp2, err := client.Do(req2)
+			if err != nil {
+				t.Fatalf("req2: %v", err)
+			}
+			defer resp2.Body.Close()
+			if count, _ := tracker.state(); count != 2 {
+				t.Fatalf("count with two requests = %d, want 2", count)
+			}
+
+			// Finish req1 normally via Close, then cancel ctx1 -> count must stay 1 (not 0!).
+			if err := resp1.Body.Close(); err != nil {
+				t.Fatalf("close resp1: %v", err)
+			}
+			if count, _ := tracker.state(); count != 1 {
+				t.Fatalf("count after closing req1 = %d, want 1", count)
+			}
+			cancel1()
+			synctest.Wait()
+			if count, _ := tracker.state(); count != 1 {
+				t.Fatalf("count after canceling finished req1 = %d, want 1", count)
+			}
+
+			// Cancel ctx2 while resp2.Body is abandoned -> count drops to 0.
+			cancel2()
+			synctest.Wait()
+			if count, _ := tracker.state(); count != 0 {
+				t.Fatalf("count after canceling abandoned req2 = %d, want 0", count)
+			}
+		})
+	})
 }

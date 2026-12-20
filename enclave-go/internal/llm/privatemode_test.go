@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -190,5 +192,14 @@ func TestPrivatemodeIncompleteStreamsAreNotSuccessful(t *testing.T) {
 		if strings.Contains(out.String(), "message_stop") {
 			t.Fatal("success terminator emitted")
 		}
+	}
+}
+
+func TestPrivatemodeDrainIdleExceedsPreSendImageFetchLimit(t *testing.T) {
+	if privatemode.DefaultDrainIdleDuration < 2*time.Minute {
+		t.Fatalf("privatemode.DefaultDrainIdleDuration = %s, want >= 2m", privatemode.DefaultDrainIdleDuration)
+	}
+	if privatemode.DefaultDrainIdleDuration <= imageFetchTimeout {
+		t.Fatalf("privatemode.DefaultDrainIdleDuration (%s) must exceed imageFetchTimeout (%s)", privatemode.DefaultDrainIdleDuration, imageFetchTimeout)
 	}
 }

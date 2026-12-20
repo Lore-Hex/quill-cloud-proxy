@@ -11,8 +11,13 @@ import (
 	"time"
 )
 
+// DefaultDrainIdleDuration is how long a retiring proxy stays alive after its
+// in-flight count reaches zero. It stays well above every gap between picking
+// a client and reaching RoundTrip (such as the 15 s image fetch limit).
+const DefaultDrainIdleDuration = 2 * time.Minute
+
 const (
-	defaultDrainIdleDuration   = 10 * time.Second
+	defaultDrainIdleDuration   = DefaultDrainIdleDuration
 	defaultDrainMaxDuration    = 35 * time.Minute
 	defaultInitialRestartDelay = time.Second
 	defaultMaxRestartDelay     = time.Minute
@@ -54,14 +59,26 @@ func Supervise(ctx context.Context, publish func(*http.Client)) {
 	})
 }
 
+// derivePollerContext returns a context that cancels as soon as either
+// proxyCtx or pollCtx ends so the sidecar poller never outlives its supervisor.
+func derivePollerContext(proxyCtx, pollCtx context.Context) (context.Context, func()) {
+	if pollCtx == nil || pollCtx == proxyCtx {
+		return proxyCtx, func() {}
+	}
+	derived, cancel := context.WithCancel(pollCtx)
+	stopWatch := context.AfterFunc(proxyCtx, cancel)
+	return derived, func() {
+		stopWatch()
+		cancel()
+	}
+}
+
 // SuperviseWithReleases runs the proxy supervisor with optional runtime
 // release polling from the PID-pinned sidecar and zero-downtime switching
 // between the two fixed loopback ports (18489 and 18490).
 func SuperviseWithReleases(ctx context.Context, opts SuperviseOptions) {
-	pollCtx := opts.PollContext
-	if pollCtx == nil {
-		pollCtx = ctx
-	}
+	pollCtx, stopPoller := derivePollerContext(ctx, opts.PollContext)
+	defer stopPoller()
 	var updates chan acceptedRelease
 	var checks chan sidecarCheckStatus
 	if opts.SidecarClient != nil {
@@ -94,9 +111,9 @@ func SuperviseWithReleases(ctx context.Context, opts SuperviseOptions) {
 // supervise preserves the simple single-manifest test harness signature.
 func supervise(ctx context.Context, publish func(*http.Client), start func(context.Context) (*http.Client, <-chan struct{}, error), initial, maximum time.Duration) {
 	s := &releaseSupervisor{
-		start: func(c context.Context, _ []byte, _ int) (*http.Client, <-chan struct{}, func(), error) {
+		start: func(c context.Context, _ []byte, _ int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 			client, done, err := start(c)
-			return client, done, func() {}, err
+			return client, done, done, func() {}, err
 		},
 		publishClient:     publish,
 		now:               time.Now,
@@ -111,11 +128,12 @@ func supervise(ctx context.Context, publish func(*http.Client), start func(conte
 	s.run(ctx, compiledAcceptedRelease(), nil)
 }
 
-type startProxyFunc func(ctx context.Context, manifestBytes []byte, port int) (client *http.Client, done <-chan struct{}, stop func(), err error)
+type startProxyFunc func(ctx context.Context, manifestBytes []byte, port int) (client *http.Client, exited <-chan struct{}, done <-chan struct{}, stop func(), err error)
 
 type runningProxy struct {
 	client    *http.Client
 	inflight  *inflightTracker
+	exited    <-chan struct{}
 	done      <-chan struct{}
 	stop      func()
 	port      int
@@ -123,12 +141,23 @@ type runningProxy struct {
 	startedAt time.Time
 }
 
+func proxyExitCh(p *runningProxy) <-chan struct{} {
+	if p == nil {
+		return nil
+	}
+	if p.exited != nil {
+		return p.exited
+	}
+	return p.done
+}
+
 func proxyDead(p *runningProxy) bool {
-	if p == nil || p.done == nil {
+	ch := proxyExitCh(p)
+	if ch == nil {
 		return false
 	}
 	select {
-	case <-p.done:
+	case <-ch:
 		return true
 	default:
 		return false
@@ -204,6 +233,7 @@ func (s *releaseSupervisor) runWithContexts(
 
 	latestAccepted := initial
 	lastPublishedSHA := ""
+	lastPublishedRelease := initial
 	lastCheck := initial.lastCheck
 	lastCheckAt := initial.lastCheckAt
 	restartPort := primaryProxyPort
@@ -218,10 +248,11 @@ func (s *releaseSupervisor) runWithContexts(
 		return st
 	}
 
-	s.emitRelease(statusFor(initial), false)
+	s.emitRelease(statusFor(lastPublishedRelease), false)
 
 	var active *runningProxy
 	var draining *runningProxy
+	var pendingCleanup []<-chan struct{}
 	var drainIdleTimer <-chan time.Time
 	var drainIdleSeq uint64
 	var drainMaxTimer <-chan time.Time
@@ -232,27 +263,38 @@ func (s *releaseSupervisor) runWithContexts(
 	starting := false
 	startResultCh := make(chan startOutcome, 1)
 
-	stopProxy := func(p *runningProxy) {
+	trackCleanup := func(done <-chan struct{}) {
+		if done == nil {
+			return
+		}
+		n := 0
+		for _, ch := range pendingCleanup {
+			select {
+			case <-ch:
+			default:
+				pendingCleanup[n] = ch
+				n++
+			}
+		}
+		pendingCleanup = pendingCleanup[:n]
+		select {
+		case <-done:
+		default:
+			pendingCleanup = append(pendingCleanup, done)
+		}
+	}
+
+	// stopProxyForPort stops the proxy and waits for the process itself to exit
+	// (freeing its port) without blocking the event loop on post-exit cleanup.
+	stopProxyForPort := func(p *runningProxy) {
 		if p == nil {
 			return
 		}
 		p.stop()
-		if p.done != nil {
-			<-p.done
+		if exitCh := proxyExitCh(p); exitCh != nil {
+			<-exitCh
 		}
-	}
-
-	stopProxies := func(ps ...*runningProxy) {
-		for _, p := range ps {
-			if p != nil {
-				p.stop()
-			}
-		}
-		for _, p := range ps {
-			if p != nil && p.done != nil {
-				<-p.done
-			}
-		}
+		trackCleanup(p.done)
 	}
 
 	clearDrain := func() {
@@ -286,7 +328,7 @@ func (s *releaseSupervisor) runWithContexts(
 			return
 		}
 		if proxyDead(p) {
-			stopProxy(p)
+			stopProxyForPort(p)
 			clearDrain()
 			return
 		}
@@ -302,8 +344,42 @@ func (s *releaseSupervisor) runWithContexts(
 		restartPort = active.port
 		switched := active.release.sha256 != lastPublishedSHA
 		lastPublishedSHA = active.release.sha256
+		lastPublishedRelease = active.release
 		s.emitClient(active.client)
 		s.emitRelease(statusFor(active.release), switched)
+	}
+
+	applyRelease := func(rel acceptedRelease) {
+		if rel.lastCheck != "" {
+			lastCheck = rel.lastCheck
+			lastCheckAt = rel.lastCheckAt
+		}
+		if rel.sha256 == latestAccepted.sha256 &&
+			rel.tag == latestAccepted.tag &&
+			rel.source == latestAccepted.source {
+			return
+		}
+		latestAccepted = rel
+		// A new release supersedes any prior failed switch retry wait.
+		if failedSwitchSHA != "" && failedSwitchSHA != rel.sha256 {
+			failedSwitchSHA = ""
+			switchRetryTimer = nil
+		}
+	}
+
+	drainReleases := func() {
+		for releases != nil {
+			select {
+			case rel, ok := <-releases:
+				if !ok {
+					releases = nil
+					return
+				}
+				applyRelease(rel)
+			default:
+				return
+			}
+		}
 	}
 
 	beginStart := func(rel acceptedRelease, port int) {
@@ -312,7 +388,7 @@ func (s *releaseSupervisor) runWithContexts(
 		relCopy.manifest = bytes.Clone(rel.manifest)
 		startedAt := s.now()
 		go func() {
-			client, done, stopFn, err := s.start(ctx, relCopy.manifest, port)
+			client, exited, done, stopFn, err := s.start(ctx, relCopy.manifest, port)
 			if err != nil {
 				startResultCh <- startOutcome{port: port, rel: relCopy, err: err}
 				return
@@ -325,6 +401,7 @@ func (s *releaseSupervisor) runWithContexts(
 				proxy: &runningProxy{
 					client:    client,
 					inflight:  tracker,
+					exited:    exited,
 					done:      done,
 					stop:      stopFn,
 					port:      port,
@@ -346,9 +423,18 @@ func (s *releaseSupervisor) runWithContexts(
 				startingProxy = outcome.proxy
 			}
 		}
-		stopProxies(startingProxy, active, draining)
+		for _, p := range []*runningProxy{startingProxy, active, draining} {
+			if p != nil {
+				p.stop()
+				trackCleanup(p.done)
+			}
+		}
 		active = nil
 		clearDrain()
+		for _, ch := range pendingCleanup {
+			<-ch
+		}
+		pendingCleanup = nil
 	}
 
 	// Start the compiled manifest immediately at boot.
@@ -371,6 +457,7 @@ func (s *releaseSupervisor) runWithContexts(
 		if active != nil && latestAccepted.sha256 == active.release.sha256 &&
 			(active.release.tag != latestAccepted.tag || active.release.source != latestAccepted.source) {
 			active.release = latestAccepted
+			lastPublishedRelease = active.release
 			s.emitRelease(statusFor(active.release), false)
 		}
 
@@ -381,7 +468,7 @@ func (s *releaseSupervisor) runWithContexts(
 			(active == nil || latestAccepted.sha256 != active.release.sha256) &&
 			latestAccepted.sha256 == draining.release.sha256 {
 			if proxyDead(draining) {
-				stopProxy(draining)
+				stopProxyForPort(draining)
 				clearDrain()
 			} else {
 				promoted := draining
@@ -407,17 +494,11 @@ func (s *releaseSupervisor) runWithContexts(
 			beginStart(latestAccepted, otherProxyPort(active.port))
 		}
 
-		var activeDone <-chan struct{}
-		if active != nil {
-			activeDone = active.done
-		}
-		var drainingDone <-chan struct{}
+		activeExited := proxyExitCh(active)
+		drainingExited := proxyExitCh(draining)
 		var drainingChanged <-chan struct{}
-		if draining != nil {
-			drainingDone = draining.done
-			if draining.inflight != nil {
-				drainingChanged = draining.inflight.changed
-			}
+		if draining != nil && draining.inflight != nil {
+			drainingChanged = draining.inflight.changed
 		}
 
 		select {
@@ -431,27 +512,17 @@ func (s *releaseSupervisor) runWithContexts(
 			pollDone = nil
 			restartTimer = nil
 			switchRetryTimer = nil
+			if ctx.Err() != nil {
+				shutdown()
+				return
+			}
 
 		case rel, ok := <-releases:
 			if !ok {
 				releases = nil
 				continue
 			}
-			if rel.lastCheck != "" {
-				lastCheck = rel.lastCheck
-				lastCheckAt = rel.lastCheckAt
-			}
-			if rel.sha256 == latestAccepted.sha256 &&
-				rel.tag == latestAccepted.tag &&
-				rel.source == latestAccepted.source {
-				continue
-			}
-			latestAccepted = rel
-			// A new release supersedes any prior failed switch retry wait.
-			if failedSwitchSHA != "" && failedSwitchSHA != rel.sha256 {
-				failedSwitchSHA = ""
-				switchRetryTimer = nil
-			}
+			applyRelease(rel)
 
 		case cs, ok := <-checks:
 			if !ok {
@@ -461,26 +532,27 @@ func (s *releaseSupervisor) runWithContexts(
 			if cs.lastCheck != lastCheck || cs.lastCheckAt != lastCheckAt {
 				lastCheck = cs.lastCheck
 				lastCheckAt = cs.lastCheckAt
-				if active != nil {
-					s.emitRelease(statusFor(active.release), false)
-				} else {
-					s.emitRelease(statusFor(initial), false)
-				}
+				s.emitRelease(statusFor(lastPublishedRelease), false)
 			}
 
 		case outcome := <-startResultCh:
 			starting = false
 			if ctx.Err() != nil {
 				if outcome.err == nil && outcome.proxy != nil {
-					stopProxy(outcome.proxy)
+					outcome.proxy.stop()
+					trackCleanup(outcome.proxy.done)
 				}
 				shutdown()
 				return
 			}
-			// Never publish an already-dead replacement: check its done
+			// Drain any buffered newer releases before deciding whether this
+			// started proxy is still current.
+			drainReleases()
+			// Never publish an already-dead replacement: check its exited
 			// channel non-blockingly and treat it as a failed start.
 			if outcome.err == nil && proxyDead(outcome.proxy) {
-				stopProxy(outcome.proxy)
+				outcome.proxy.stop()
+				trackCleanup(outcome.proxy.done)
 				outcome.proxy = nil
 				outcome.err = errors.New("privatemode: replacement exited before publication")
 			}
@@ -508,7 +580,7 @@ func (s *releaseSupervisor) runWithContexts(
 			if pollCtx.Err() != nil {
 				// Shutdown grace period began while starting: do not disturb
 				// in-flight inference or start serving a new proxy.
-				stopProxy(outcome.proxy)
+				stopProxyForPort(outcome.proxy)
 				continue
 			}
 
@@ -516,7 +588,7 @@ func (s *releaseSupervisor) runWithContexts(
 			// accepted one, stop it and keep the active proxy. Only when there
 			// is no active proxy do we publish it and switch normally next.
 			if outcome.rel.sha256 != latestAccepted.sha256 && active != nil {
-				stopProxy(outcome.proxy)
+				stopProxyForPort(outcome.proxy)
 				continue
 			}
 
@@ -532,13 +604,14 @@ func (s *releaseSupervisor) runWithContexts(
 				beginDrain(old)
 			}
 
-		case <-activeDone:
+		case <-activeExited:
 			// Active proxy exited unexpectedly. Clear client immediately so no
 			// request hits a dead proxy, then restart with newest accepted manifest.
 			crashed := active
 			active = nil
 			s.emitClient(nil)
 			if crashed != nil {
+				trackCleanup(crashed.done)
 				restartPort = crashed.port
 				if s.now().Sub(crashed.startedAt) >= s.maxBackoff {
 					delay = s.initialBackoff
@@ -576,7 +649,7 @@ func (s *releaseSupervisor) runWithContexts(
 			if draining != nil {
 				count, seq := draining.inflight.state()
 				if count == 0 && seq == drainIdleSeq {
-					stopProxy(draining)
+					stopProxyForPort(draining)
 					clearDrain()
 				} else {
 					syncDrainIdle()
@@ -585,12 +658,15 @@ func (s *releaseSupervisor) runWithContexts(
 
 		case <-drainMaxTimer:
 			if draining != nil {
-				stopProxy(draining)
+				stopProxyForPort(draining)
 				clearDrain()
 			}
 
-		case <-drainingDone:
+		case <-drainingExited:
 			// Old proxy exited before the drain ended.
+			if draining != nil {
+				trackCleanup(draining.done)
+			}
 			clearDrain()
 		}
 	}

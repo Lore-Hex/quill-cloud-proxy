@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -430,4 +434,169 @@ func TestPrivatemodeAutoReleaseOffSwitch(t *testing.T) {
 	if privatemodeAutoReleaseEnabled() {
 		t.Fatal("QUILL_PRIVATEMODE_AUTO_RELEASE=off did not disable auto release")
 	}
+}
+
+func TestPrivatemodeSupervisorGoroutinePassesSignalContextAsArgument(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parse main.go: %v", err)
+	}
+	var mainFn *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "main" {
+			mainFn = fn
+			break
+		}
+	}
+	if mainFn == nil {
+		t.Fatal("main() not found in main.go")
+	}
+
+	found := false
+	ast.Inspect(mainFn.Body, func(n ast.Node) bool {
+		goStmt, ok := n.(*ast.GoStmt)
+		if !ok {
+			return true
+		}
+		var callsSupervise bool
+		ast.Inspect(goStmt.Call, func(inner ast.Node) bool {
+			sel, ok := inner.(*ast.SelectorExpr)
+			if ok && sel.Sel.Name == "SuperviseWithReleases" {
+				callsSupervise = true
+				return false
+			}
+			return true
+		})
+		if !callsSupervise {
+			return true
+		}
+		found = true
+
+		fnLit, ok := goStmt.Call.Fun.(*ast.FuncLit)
+		if !ok {
+			t.Fatalf("SuperviseWithReleases goroutine is not a FuncLit: %T", goStmt.Call.Fun)
+		}
+		if len(goStmt.Call.Args) == 0 {
+			t.Fatal("SuperviseWithReleases goroutine captures ctx instead of passing it as an argument")
+		}
+		ctxArgIdx := -1
+		for i, arg := range goStmt.Call.Args {
+			if id, ok := arg.(*ast.Ident); ok && id.Name == "ctx" {
+				ctxArgIdx = i
+				break
+			}
+		}
+		if ctxArgIdx < 0 {
+			t.Fatal("SuperviseWithReleases goroutine does not pass signal ctx as an argument")
+		}
+		var paramNames []string
+		for _, field := range fnLit.Type.Params.List {
+			for _, name := range field.Names {
+				paramNames = append(paramNames, name.Name)
+			}
+		}
+		if ctxArgIdx >= len(paramNames) {
+			t.Fatalf("missing parameter name for ctx arg index %d", ctxArgIdx)
+		}
+		pollParam := paramNames[ctxArgIdx]
+
+		pollFieldMatches := false
+		ast.Inspect(fnLit.Body, func(inner ast.Node) bool {
+			if id, ok := inner.(*ast.Ident); ok && id.Name == "ctx" && pollParam != "ctx" {
+				t.Errorf("SuperviseWithReleases goroutine references outer reassigned ctx (want param %q)", pollParam)
+			}
+			if kv, ok := inner.(*ast.KeyValueExpr); ok {
+				if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "PollContext" {
+					if val, ok := kv.Value.(*ast.Ident); ok && val.Name == pollParam {
+						pollFieldMatches = true
+					} else {
+						t.Errorf("PollContext assigned %T instead of goroutine param %q", kv.Value, pollParam)
+					}
+				}
+			}
+			return true
+		})
+		if !pollFieldMatches {
+			t.Errorf("SuperviseWithReleases did not wire PollContext to goroutine parameter %q", pollParam)
+		}
+		return false
+	})
+	if !found {
+		t.Fatal("SuperviseWithReleases goroutine not found in main()")
+	}
+}
+
+func TestPrivatemodeLifecycleStopAndWaitIsBoundedAndFitsPlatformBudget(t *testing.T) {
+	t.Run("stalled supervisor wait is bounded to 5s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			life := newPrivatemodeLifecycle(context.Background())
+			started := time.Now()
+			life.stopAndWait()
+			waited := time.Since(started)
+			if waited != privatemodeShutdownWait {
+				t.Fatalf("stopAndWait waited %s, want %s", waited, privatemodeShutdownWait)
+			}
+			if life.proxyCtx.Err() == nil {
+				t.Fatal("stopAndWait did not cancel proxyCtx")
+			}
+		})
+	})
+
+	t.Run("supervisor finishing before 5s returns immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			life := newPrivatemodeLifecycle(context.Background())
+			go func() {
+				<-life.proxyCtx.Done()
+				time.Sleep(time.Second)
+				close(life.done)
+			}()
+			started := time.Now()
+			life.stopAndWait()
+			if waited := time.Since(started); waited != time.Second {
+				t.Fatalf("stopAndWait waited %s, want 1s", waited)
+			}
+		})
+	})
+
+	t.Run("elapsed cancel and flush time after grace end counts toward 5s supervisor wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			life := newPrivatemodeLifecycle(context.Background())
+			// Grace ends -> stop() begins supervisor shutdown concurrently with
+			// forced cancellation cleanup and settlement flush.
+			life.stop()
+			time.Sleep(requestCancelTimeout + 3*time.Second)
+			started := time.Now()
+			life.stopAndWait()
+			if waited := time.Since(started); waited != 0 {
+				t.Fatalf("stopAndWait added %s past existing cancel+flush shutdown window, want 0s", waited)
+			}
+		})
+	})
+
+	t.Run("total shutdown stays inside platform stop budget", func(t *testing.T) {
+		if privatemodeShutdownWait != 5*time.Second {
+			t.Fatalf("privatemodeShutdownWait = %s, want 5s", privatemodeShutdownWait)
+		}
+		const settlementRetryFlush = 3 * time.Second
+		const settlementOutboxFlush = 5 * time.Second
+		if requestDrainTimeout == 90*time.Second {
+			// GCP Confidential Space stop budget: 120s.
+			const gcpStopBudget = 120 * time.Second
+			postGrace := max(privatemodeShutdownWait, requestCancelTimeout+settlementRetryFlush+settlementOutboxFlush)
+			total := requestDrainTimeout + postGrace
+			if total > gcpStopBudget {
+				t.Fatalf("GCP worst-case shutdown %s exceeds %s budget", total, gcpStopBudget)
+			}
+		} else {
+			// Non-GCP (AWS Nitro / Azure ACI) stop budget: 30s (shutdown_other.go);
+			// settle outbox is disabled on !cloud_gcp.
+			const otherStopBudget = 30 * time.Second
+			postGrace := max(privatemodeShutdownWait, requestCancelTimeout+settlementRetryFlush)
+			total := requestDrainTimeout + postGrace
+			if total > otherStopBudget {
+				t.Fatalf("non-GCP worst-case shutdown %s exceeds %s budget", total, otherStopBudget)
+			}
+		}
+	})
 }

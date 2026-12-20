@@ -184,14 +184,15 @@ func (t *inflightTracker) state() (count int, seq uint64) {
 
 type inflightBody struct {
 	io.ReadCloser
-	tracker *inflightTracker
-	once    sync.Once
+	release func()
+	stopCtx func() bool
 }
 
 func (b *inflightBody) finish() {
-	b.once.Do(func() {
-		b.tracker.dec()
-	})
+	if b.stopCtx != nil {
+		b.stopCtx()
+	}
+	b.release()
 }
 
 func (b *inflightBody) Read(p []byte) (int, error) {
@@ -211,21 +212,34 @@ func roundTripTracked(base http.RoundTripper, tracker *inflightTracker, r *http.
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	if tracker == nil {
+		return base.RoundTrip(r)
+	}
 	tracker.inc()
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			tracker.dec()
+		})
+	}
+	stopCtx := context.AfterFunc(r.Context(), release)
 	handedOff := false
 	defer func() {
 		if !handedOff {
-			tracker.dec()
+			stopCtx()
+			release()
 		}
 	}()
 	resp, err := base.RoundTrip(r)
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
-	if tracker != nil {
-		resp.Body = &inflightBody{ReadCloser: resp.Body, tracker: tracker}
-		handedOff = true
+	resp.Body = &inflightBody{
+		ReadCloser: resp.Body,
+		release:    release,
+		stopCtx:    stopCtx,
 	}
+	handedOff = true
 	return resp, nil
 }
 

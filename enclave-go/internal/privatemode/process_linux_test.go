@@ -163,7 +163,7 @@ func TestStartProcessOnPortRunsTwoRealChildProcesses(t *testing.T) {
 	}
 
 	// Reject any port outside the two fixed loopback ports (18489, 18490).
-	if _, _, _, err := startProcessOnPortWith(t.Context(), []byte("m"), 18491, spec); err == nil {
+	if _, _, _, _, err := startProcessOnPortWith(t.Context(), []byte("m"), 18491, spec); err == nil {
 		t.Fatal("startProcessOnPortWith accepted unexpected port 18491")
 	}
 
@@ -175,7 +175,7 @@ func TestStartProcessOnPortRunsTwoRealChildProcesses(t *testing.T) {
 	sum3 := sha256.Sum256(m3)
 
 	// Start child 1 on 18489 and child 2 on 18490 concurrently.
-	c1, done1, stop1, err := startProcessOnPortWith(t.Context(), m1, primaryProxyPort, spec)
+	c1, exited1, done1, stop1, err := startProcessOnPortWith(t.Context(), m1, primaryProxyPort, spec)
 	if err != nil {
 		t.Fatalf("start child 1 on %d: %v", primaryProxyPort, err)
 	}
@@ -184,7 +184,7 @@ func TestStartProcessOnPortRunsTwoRealChildProcesses(t *testing.T) {
 		<-done1
 	}()
 
-	c2, done2, stop2, err := startProcessOnPortWith(t.Context(), m2, secondaryProxyPort, spec)
+	c2, exited2, done2, stop2, err := startProcessOnPortWith(t.Context(), m2, secondaryProxyPort, spec)
 	if err != nil {
 		t.Fatalf("start child 2 on %d: %v", secondaryProxyPort, err)
 	}
@@ -234,8 +234,9 @@ func TestStartProcessOnPortRunsTwoRealChildProcesses(t *testing.T) {
 		t.Fatalf("child 2 returned port=%q sha=%q ws=%q (ws1=%q)", port2, sha2, ws2, ws1)
 	}
 
-	// Stop child 1: done1 closes, ws1 is removed, child 2 keeps serving cleanly.
+	// Stop child 1: exited1 and done1 close, ws1 is removed, child 2 keeps serving cleanly.
 	stop1()
+	<-exited1
 	<-done1
 	if _, statErr := os.Stat(ws1); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("child 1 workspace %q not cleaned up: %v", ws1, statErr)
@@ -248,7 +249,7 @@ func TestStartProcessOnPortRunsTwoRealChildProcesses(t *testing.T) {
 	}
 
 	// Port 18489 is now reusable for a replacement child 3 while child 2 runs.
-	c3, done3, stop3, err := startProcessOnPortWith(t.Context(), m3, primaryProxyPort, spec)
+	c3, exited3, done3, stop3, err := startProcessOnPortWith(t.Context(), m3, primaryProxyPort, spec)
 	if err != nil {
 		t.Fatalf("start child 3 on reused port %d: %v", primaryProxyPort, err)
 	}
@@ -263,12 +264,68 @@ func TestStartProcessOnPortRunsTwoRealChildProcesses(t *testing.T) {
 
 	// Stop both remaining children and verify their workspaces are removed.
 	stop2()
+	<-exited2
 	<-done2
 	stop3()
+	<-exited3
 	<-done3
 	for name, ws := range map[string]string{"child 2": ws2, "child 3": ws3} {
 		if _, statErr := os.Stat(ws); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("%s workspace %q not cleaned up: %v", name, ws, statErr)
 		}
 	}
+}
+
+func TestStartProcessOnPortSignalsExitedBeforeCleanupAndSetsWaitDelay(t *testing.T) {
+	if os.Getenv("TR_TEST_PRIVATEMODE_CHILD") == "1" {
+		runPrivatemodeTestChild(t)
+		return
+	}
+
+	if got := productionProcessLaunch().waitDelay; got != 5*time.Second {
+		t.Fatalf("productionProcessLaunch().waitDelay = %s, want 5s", got)
+	}
+
+	var capturedCmd *exec.Cmd
+	cleanupStarted := make(chan struct{})
+	allowCleanup := make(chan struct{})
+	spec := processLaunchSpec{
+		checkBinary: false,
+		isolateUID:  false,
+		command: func(ctx context.Context, workspace string, port int) *exec.Cmd {
+			args := append(
+				[]string{"-test.run=^TestStartProcessOnPortSignalsExitedBeforeCleanupAndSetsWaitDelay$", "--"},
+				proxyArgumentsForPort(workspace, port)...,
+			)
+			capturedCmd = exec.CommandContext(ctx, "/proc/self/exe", args...)
+			return capturedCmd
+		},
+		environment: func(context.Context) ([]string, func(), error) {
+			return []string{"TR_TEST_PRIVATEMODE_CHILD=1"}, func() {
+				close(cleanupStarted)
+				<-allowCleanup
+			}, nil
+		},
+		readyTick: 10 * time.Millisecond,
+	}
+
+	_, exited, done, stop, err := startProcessOnPortWith(t.Context(), []byte(`{"synthetic":"exit-signal"}`), primaryProxyPort, spec)
+	if err != nil {
+		t.Fatalf("startProcessOnPortWith: %v", err)
+	}
+	if capturedCmd == nil || capturedCmd.WaitDelay != 5*time.Second {
+		t.Fatalf("cmd.WaitDelay = %v, want 5s", capturedCmd)
+	}
+
+	stop()
+	<-exited
+	<-cleanupStarted
+	select {
+	case <-done:
+		t.Fatal("done closed before cleanup completed")
+	default:
+	}
+
+	close(allowCleanup)
+	<-done
 }

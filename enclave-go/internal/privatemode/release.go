@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -360,8 +361,12 @@ func validateRSAPubKeyHex(encoded string) error {
 	if err != nil || len(der) == 0 {
 		return refuse("seedshare_owner_pubkey_invalid")
 	}
-	pub, err := x509.ParsePKCS1PublicKey(der)
-	if err != nil {
+	var pub *rsa.PublicKey
+	var canonical []byte
+	if pkcs1, pkcs1Err := x509.ParsePKCS1PublicKey(der); pkcs1Err == nil {
+		pub = pkcs1
+		canonical = x509.MarshalPKCS1PublicKey(pub)
+	} else {
 		generic, pkixErr := x509.ParsePKIXPublicKey(der)
 		if pkixErr != nil {
 			return refuse("seedshare_owner_pubkey_invalid")
@@ -371,8 +376,16 @@ func validateRSAPubKeyHex(encoded string) error {
 		if !ok {
 			return refuse("seedshare_owner_pubkey_invalid")
 		}
+		var marshalErr error
+		canonical, marshalErr = x509.MarshalPKIXPublicKey(pub)
+		if marshalErr != nil {
+			return refuse("seedshare_owner_pubkey_invalid")
+		}
 	}
-	if pub == nil || pub.N == nil || pub.N.Sign() <= 0 || pub.N.BitLen() < minRSABits || pub.E < 3 || pub.E%2 == 0 || pub.E > maxRSAPublicExponent {
+	if pub == nil || pub.N == nil || pub.N.Sign() <= 0 || pub.E < 3 || pub.E%2 == 0 || pub.E > maxRSAPublicExponent || !bytes.Equal(der, canonical) {
+		return refuse("seedshare_owner_pubkey_invalid")
+	}
+	if pub.N.BitLen() < minRSABits {
 		return refuse("seedshare_owner_pubkey_too_small")
 	}
 	return nil
@@ -494,7 +507,7 @@ func validatePolicies(policies map[string]policyEntry) error {
 			return refuse("policy_sans_empty")
 		}
 		for _, san := range p.SANs {
-			if strings.TrimSpace(san) == "" {
+			if strings.TrimFunc(san, isPolicyWhitespace) == "" {
 				return refuse("policy_sans_empty")
 			}
 		}
@@ -532,13 +545,18 @@ func validatePolicies(policies map[string]policyEntry) error {
 	return nil
 }
 
+func isPolicyWhitespace(r rune) bool {
+	// Matches Python str.isspace(): Unicode White_Space plus ASCII separators 0x1c-0x1f.
+	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
+}
+
 func parseWorkloadSecretID(id string) (namespace, workload string, ok bool) {
 	parts := strings.Split(id, "/")
 	if len(parts) != 5 {
 		return "", "", false
 	}
 	for _, part := range parts {
-		if part == "" || strings.TrimSpace(part) != part {
+		if part == "" || strings.TrimFunc(part, isPolicyWhitespace) != part {
 			return "", "", false
 		}
 	}

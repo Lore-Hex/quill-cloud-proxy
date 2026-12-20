@@ -132,6 +132,12 @@ def _reject_json_constant(_: str) -> object:
     raise ManifestLimitError("invalid_json")
 
 
+def _parse_unsigned_int(raw: str) -> int:
+    if raw.startswith("-"):
+        raise ManifestLimitError("invalid_json")
+    return int(raw)
+
+
 def _is_uint(value: object, max_value: int = MAX_UINT64) -> bool:
     return type(value) is int and 0 <= value <= max_value
 
@@ -213,10 +219,10 @@ def _parse_spki_rsa_bits(der: bytes) -> int:
     oid_tag, oid_val, apos = _read_der_tlv(alg_val, 0)
     if oid_tag != 0x06 or bytes([0x06, len(oid_val)]) + oid_val != RSA_OID_DER:
         raise ValueError("not RSA OID")
-    if apos < len(alg_val):
-        null_tag, null_val, apos2 = _read_der_tlv(alg_val, apos)
-        if null_tag != 0x05 or len(null_val) != 0 or apos2 != len(alg_val):
-            raise ValueError("unexpected RSA algorithm parameters")
+    # RFC 3279 section 2.3.1 / Go x509.ParsePKIXPublicKey require explicit NULL parameters.
+    null_tag, null_val, apos2 = _read_der_tlv(alg_val, apos)
+    if null_tag != 0x05 or len(null_val) != 0 or apos2 != len(alg_val):
+        raise ValueError("unexpected RSA algorithm parameters")
     if not bs_val or bs_val[0] != 0:
         raise ValueError("invalid BIT STRING padding")
     return _parse_pkcs1_rsa_bits(bs_val[1:])
@@ -255,6 +261,7 @@ def parse_manifest_strict(raw: bytes) -> dict:
             raw.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_json_constant,
+            parse_int=_parse_unsigned_int,
         )
     except ManifestLimitError:
         raise

@@ -565,6 +565,9 @@ func TestPrivatemodeReleaseWatcherPollVerifyCacheAndEndpoint(t *testing.T) {
 		},
 		client,
 	)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	w.now = func() time.Time { return now }
+	w.jitter = func(time.Duration) time.Duration { return 0 }
 
 	// Before first poll, endpoint returns 503 with fixed reason.
 	rec := httptest.NewRecorder()
@@ -637,7 +640,8 @@ func TestPrivatemodeReleaseWatcherPollVerifyCacheAndEndpoint(t *testing.T) {
 		t.Fatalf("previous verified release was not kept: %+v", got)
 	}
 
-	// Next poll succeeds with v1.69.0 and logs once on change.
+	// Next poll after the 2-minute per-digest wait succeeds with v1.69.0 and logs once on change.
+	now = now.Add(2 * time.Minute)
 	mu.Lock()
 	ghStatus = http.StatusOK
 	ghBody = makeAttestationsJSON(t, json.RawMessage(b69))
@@ -708,8 +712,8 @@ func TestPrivatemodeReleaseWatcherLimitsRedirectsAndBackoff(t *testing.T) {
 		}
 	})
 
-	// 4. Backoff grows from 2m to 10m with half-to-full jitter and resets to 2m+jitter on success.
-	t.Run("backoff 2m to 10m with half-to-full jitter", func(t *testing.T) {
+	// 4. CDN manifest poll stays at 2m + additive 0-25% jitter even on failures.
+	t.Run("cdn manifest poll stays at 2m plus additive jitter", func(t *testing.T) {
 		b69 := readPrivatemodeFixture(t, "bundle-v1.69.0.json")
 		var mu sync.Mutex
 		fail := true
@@ -728,8 +732,6 @@ func TestPrivatemodeReleaseWatcherLimitsRedirectsAndBackoff(t *testing.T) {
 			}),
 		}
 		w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
-		// Return 5s on every jitter call: failure waits become backoff/2 + 5s,
-		// and post-recovery success wait becomes 2m + 5s.
 		w.jitter = func(time.Duration) time.Duration { return 5 * time.Second }
 
 		waits := make(chan time.Duration, 10)
@@ -746,19 +748,13 @@ func TestPrivatemodeReleaseWatcherLimitsRedirectsAndBackoff(t *testing.T) {
 			close(done)
 		}()
 
-		wantFailures := []time.Duration{
-			1*time.Minute + 5*time.Second, // [1m, 2m]
-			2*time.Minute + 5*time.Second, // [2m, 4m]
-			4*time.Minute + 5*time.Second, // [4m, 8m]
-			5*time.Minute + 5*time.Second, // [5m, 10m]
-			5*time.Minute + 5*time.Second, // [5m, 10m]
-		}
-		for i, want := range wantFailures {
+		want := 2*time.Minute + 5*time.Second
+		for i := range 3 {
 			got := <-waits
 			if got != want {
-				t.Fatalf("failure %d wait = %s, want %s", i+1, got, want)
+				t.Fatalf("failure %d CDN poll wait = %s, want %s", i+1, got, want)
 			}
-			if i == len(wantFailures)-1 {
+			if i == 2 {
 				mu.Lock()
 				fail = false
 				mu.Unlock()
@@ -766,140 +762,87 @@ func TestPrivatemodeReleaseWatcherLimitsRedirectsAndBackoff(t *testing.T) {
 			fire <- time.Time{}
 		}
 
-		// After recovery, backoff resets to 2m + jitter.
 		got := <-waits
-		if want := 2*time.Minute + 5*time.Second; got != want {
-			t.Fatalf("post-recovery wait = %s, want %s", got, want)
+		if got != want {
+			t.Fatalf("post-recovery CDN poll wait = %s, want %s", got, want)
 		}
 		cancel()
 		<-done
 	})
 }
 
-func TestPrivatemodeReleaseWatcherRateLimitHeadersAndHalfToFullJitter(t *testing.T) {
+func TestPrivatemodeReleaseWatcherGitHubQuotaProtection(t *testing.T) {
+	m67 := readPrivatemodeFixture(t, "manifest-v1.67.0.json")
+	m68 := readPrivatemodeFixture(t, "manifest-v1.68.0.json")
+	b68 := readPrivatemodeFixture(t, "bundle-v1.68.0.json")
 	m69 := readPrivatemodeFixture(t, "manifest-v1.69.0.json")
+	b69 := readPrivatemodeFixture(t, "bundle-v1.69.0.json")
 	baseNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
-	t.Run("spreadBackoff covers half to full interval", func(t *testing.T) {
+	t.Run("addJitter adds 0 to 25 percent and never shortens", func(t *testing.T) {
 		w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, nil)
-		// Min edge (jitter = 0) -> interval / 2.
-		w.jitter = func(time.Duration) time.Duration { return 0 }
-		if got := w.spreadBackoff(10 * time.Minute); got != 5*time.Minute {
-			t.Fatalf("min spreadBackoff(10m) = %s, want 5m", got)
-		}
-		// Max edge (jitter = limit - 1) -> interval.
-		w.jitter = func(limit time.Duration) time.Duration { return limit - 1 }
-		if got := w.spreadBackoff(10 * time.Minute); got != 10*time.Minute {
-			t.Fatalf("max spreadBackoff(10m) = %s, want 10m", got)
-		}
-		// Real cryptoRandDuration stays within [interval/2, interval] and spreads values.
-		w.jitter = cryptoRandDuration
-		seen := make(map[time.Duration]bool)
-		for range 128 {
-			got := w.spreadBackoff(10 * time.Minute)
-			if got < 5*time.Minute || got > 10*time.Minute {
-				t.Fatalf("crypto spreadBackoff(10m) = %s out of [5m, 10m]", got)
+		for _, base := range []time.Duration{
+			2 * time.Minute,
+			4 * time.Minute,
+			8 * time.Minute,
+			15 * time.Minute,
+			16 * time.Minute,
+			30 * time.Minute,
+		} {
+			w.jitter = func(time.Duration) time.Duration { return 0 }
+			if got := w.addJitter(base); got != base {
+				t.Fatalf("min addJitter(%s) = %s, want %s", base, got, base)
 			}
-			seen[got] = true
-		}
-		if len(seen) < 2 {
-			t.Fatalf("spreadBackoff produced no jitter variation: %v", seen)
+			w.jitter = func(limit time.Duration) time.Duration { return limit - 1 }
+			wantMax := base + base/4
+			if got := w.addJitter(base); got != wantMax {
+				t.Fatalf("max addJitter(%s) = %s, want %s", base, got, wantMax)
+			}
+			w.jitter = cryptoRandDuration
+			seen := make(map[time.Duration]bool)
+			for range 128 {
+				got := w.addJitter(base)
+				if got < base || got > wantMax {
+					t.Fatalf("crypto addJitter(%s) = %s out of [%s, %s]", base, got, base, wantMax)
+				}
+				seen[got] = true
+			}
+			if len(seen) < 2 {
+				t.Fatalf("addJitter(%s) produced no variation: %v", base, seen)
+			}
 		}
 	})
 
-	t.Run("403 and 429 honour Retry-After and X-RateLimit-Reset clamped to [normal backoff, 60m]", func(t *testing.T) {
-		type step struct {
-			name       string
-			status     int
-			headers    map[string]string
-			wantWait   time.Duration
-			wantReason string
-		}
-		steps := []step{
-			{
-				name:       "429 Retry-After seconds > normal backoff",
-				status:     http.StatusTooManyRequests,
-				headers:    map[string]string{"Retry-After": "180"},
-				wantWait:   3 * time.Minute,
-				wantReason: privatemodeReasonAttestationsRateLimited,
-			},
-			{
-				name:       "403 X-RateLimit-Reset > normal backoff",
-				status:     http.StatusForbidden,
-				headers:    map[string]string{"X-RateLimit-Reset": fmt.Sprintf("%d", baseNow.Add(25*time.Minute).Unix())},
-				wantWait:   25 * time.Minute,
-				wantReason: privatemodeReasonAttestationsRateLimited,
-			},
-			{
-				name:       "429 Retry-After HTTP-date > normal backoff",
-				status:     http.StatusTooManyRequests,
-				headers:    map[string]string{"Retry-After": baseNow.Add(12 * time.Minute).UTC().Format(http.TimeFormat)},
-				wantWait:   12 * time.Minute,
-				wantReason: privatemodeReasonAttestationsRateLimited,
-			},
-			{
-				name:       "403 Retry-After smaller than normal backoff uses normal backoff",
-				status:     http.StatusForbidden,
-				headers:    map[string]string{"Retry-After": "30"},
-				wantWait:   5 * time.Minute, // backoff reached 10m cap; jitter=0 -> 5m
-				wantReason: privatemodeReasonAttestationsRateLimited,
-			},
-			{
-				name:       "429 Retry-After above 60m capped at 60m",
-				status:     http.StatusTooManyRequests,
-				headers:    map[string]string{"Retry-After": "7200"},
-				wantWait:   60 * time.Minute,
-				wantReason: privatemodeReasonAttestationsRateLimited,
-			},
-			{
-				name:       "403 X-RateLimit-Reset above 60m capped at 60m",
-				status:     http.StatusForbidden,
-				headers:    map[string]string{"X-RateLimit-Reset": fmt.Sprintf("%d", baseNow.Add(2*time.Hour).Unix())},
-				wantWait:   60 * time.Minute,
-				wantReason: privatemodeReasonAttestationsRateLimited,
-			},
-			{
-				name:   "403 both headers honours the larger one",
-				status: http.StatusForbidden,
-				headers: map[string]string{
-					"Retry-After":       "300",
-					"X-RateLimit-Reset": fmt.Sprintf("%d", baseNow.Add(20*time.Minute).Unix()),
-				},
-				wantWait:   20 * time.Minute,
-				wantReason: privatemodeReasonAttestationsRateLimited,
-			},
-			{
-				name:       "404 ignores Retry-After and uses normal backoff",
-				status:     http.StatusNotFound,
-				headers:    map[string]string{"Retry-After": "1800"},
-				wantWait:   5 * time.Minute,
-				wantReason: privatemodeReasonAttestationsFetch,
-			},
+	t.Run("unchanged unverified digest uses 2,4,8,16,30,30m waits while CDN polls stay at 2m", func(t *testing.T) {
+		var clockMu sync.Mutex
+		now := baseNow
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
 		}
 
 		var mu sync.Mutex
-		idx := 0
+		cdnCalls := 0
+		var ghCallTimes []time.Duration
 		client := &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
 				if r.URL.String() == privatemodeManifestURL {
+					cdnCalls++
 					return makeHTTPResponse(http.StatusOK, m69), nil
 				}
-				mu.Lock()
-				st := steps[idx]
-				mu.Unlock()
-				resp := makeHTTPResponse(st.status, nil)
-				for k, v := range st.headers {
-					resp.Header.Set(k, v)
-				}
-				return resp, nil
+				ghCallTimes = append(ghCallTimes, getNow().Sub(baseNow))
+				return makeHTTPResponse(http.StatusNotFound, nil), nil
 			}),
 		}
 
 		w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
-		w.now = func() time.Time { return baseNow }
+		w.now = getNow
 		w.jitter = func(time.Duration) time.Duration { return 0 }
 
-		waits := make(chan time.Duration, len(steps)+1)
+		waits := make(chan time.Duration, 1)
 		fire := make(chan time.Time)
 		w.pollAfter = func(d time.Duration) <-chan time.Time {
 			waits <- d
@@ -913,25 +856,462 @@ func TestPrivatemodeReleaseWatcherRateLimitHeadersAndHalfToFullJitter(t *testing
 			close(done)
 		}()
 
-		for i, st := range steps {
-			got := <-waits
-			if got != st.wantWait {
-				t.Fatalf("step %d (%s): wait = %s, want %s", i, st.name, got, st.wantWait)
+		// Drive 46 CDN polls covering t = 0m through t = 90m (step = 2m).
+		for i := range 46 {
+			wait := <-waits
+			if wait != 2*time.Minute {
+				t.Fatalf("poll %d CDN wait = %s, want 2m", i, wait)
 			}
-			_, _, lastCheck, _ := w.responseSnapshot()
-			if lastCheck != st.wantReason {
-				t.Fatalf("step %d (%s): last_check = %q, want %q", i, st.name, lastCheck, st.wantReason)
+			if i == 45 {
+				break
 			}
-			if i+1 < len(steps) {
-				mu.Lock()
-				idx = i + 1
-				mu.Unlock()
-				fire <- time.Time{}
-			}
+			clockMu.Lock()
+			now = now.Add(wait)
+			clockMu.Unlock()
+			fire <- time.Time{}
 		}
-
 		cancel()
 		<-done
+
+		mu.Lock()
+		gotCDN := cdnCalls
+		gotGH := append([]time.Duration(nil), ghCallTimes...)
+		mu.Unlock()
+
+		if gotCDN != 46 {
+			t.Fatalf("cdnCalls = %d, want 46", gotCDN)
+		}
+		wantGH := []time.Duration{
+			0,
+			2 * time.Minute,
+			6 * time.Minute,
+			14 * time.Minute,
+			30 * time.Minute,
+			60 * time.Minute,
+			90 * time.Minute,
+		}
+		if len(gotGH) != len(wantGH) {
+			t.Fatalf("GitHub call times = %v, want %v", gotGH, wantGH)
+		}
+		for i := range wantGH {
+			if gotGH[i] != wantGH[i] {
+				t.Fatalf("GitHub call #%d at %s, want %s (all=%v)", i+1, gotGH[i], wantGH[i], gotGH)
+			}
+		}
+		firstHourStrict := 0
+		for _, ts := range gotGH {
+			if ts < time.Hour {
+				firstHourStrict++
+			}
+		}
+		if firstHourStrict != 5 {
+			t.Fatalf("GitHub calls in [0, 60m) = %d, want 5", firstHourStrict)
+		}
+	})
+
+	t.Run("changed digest is noticed on next 2m CDN poll and starts again at 2m unless rate limited", func(t *testing.T) {
+		now := baseNow
+		var mu sync.Mutex
+		cdnBody := m67
+		ghStatus := http.StatusNotFound
+		ghCalls := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.String() == privatemodeManifestURL {
+					return makeHTTPResponse(http.StatusOK, bytes.Clone(cdnBody)), nil
+				}
+				ghCalls++
+				if ghStatus == http.StatusOK {
+					return makeHTTPResponse(http.StatusOK, makeAttestationsJSON(t, json.RawMessage(b69))), nil
+				}
+				return makeHTTPResponse(ghStatus, nil), nil
+			}),
+		}
+
+		w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
+		w.now = func() time.Time { return now }
+		w.jitter = func(time.Duration) time.Duration { return 0 }
+
+		// Fail m67 twice: t=0 (wait 2m), t=2m (wait 4m -> blocked until t=6m).
+		_ = w.pollOnce(context.Background())
+		now = now.Add(2 * time.Minute)
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 2 {
+			t.Fatalf("ghCalls after 2 m67 failures = %d, want 2", ghCalls)
+		}
+
+		// At t=4m (inside m67's 4m wait), CDN switches to m68 -> queried immediately!
+		now = now.Add(2 * time.Minute)
+		mu.Lock()
+		cdnBody = m68
+		mu.Unlock()
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 3 {
+			t.Fatalf("changed digest m68 did not query GitHub immediately: ghCalls=%d, want 3", ghCalls)
+		}
+
+		// m68 failed -> starts again at 2m (blocked at +1m, retries at +2m, then waits 4m).
+		now = now.Add(time.Minute)
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 3 {
+			t.Fatalf("m68 retried before 2m wait: ghCalls=%d, want 3", ghCalls)
+		}
+		now = now.Add(time.Minute)
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 4 {
+			t.Fatalf("m68 did not retry at 2m: ghCalls=%d, want 4", ghCalls)
+		}
+		now = now.Add(2 * time.Minute)
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 4 {
+			t.Fatalf("m68 retried before 4m second wait: ghCalls=%d, want 4", ghCalls)
+		}
+
+		// CDN switches to valid m69 -> noticed immediately and verified!
+		mu.Lock()
+		cdnBody = m69
+		ghStatus = http.StatusOK
+		mu.Unlock()
+		if err := w.pollOnce(context.Background()); err != nil {
+			t.Fatalf("m69 verification failed: %v", err)
+		}
+		if ghCalls != 5 {
+			t.Fatalf("ghCalls = %d, want 5", ghCalls)
+		}
+		if rel := w.snapshot(); rel == nil || rel.tag != "v1.69.0" {
+			t.Fatalf("verified release = %+v, want v1.69.0", rel)
+		}
+	})
+
+	t.Run("403 and 429 set shared not-before honoured by changed digests and default to 15m when headers missing", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			status   int
+			headers  map[string]string
+			wantWait time.Duration
+		}{
+			{
+				name:     "429 missing headers defaults to 15m",
+				status:   http.StatusTooManyRequests,
+				wantWait: 15 * time.Minute,
+			},
+			{
+				name:     "403 missing headers defaults to 15m",
+				status:   http.StatusForbidden,
+				wantWait: 15 * time.Minute,
+			},
+			{
+				name:     "429 Retry-After seconds",
+				status:   http.StatusTooManyRequests,
+				headers:  map[string]string{"Retry-After": "180"},
+				wantWait: 3 * time.Minute,
+			},
+			{
+				name:     "403 X-RateLimit-Reset",
+				status:   http.StatusForbidden,
+				headers:  map[string]string{"X-RateLimit-Reset": fmt.Sprintf("%d", baseNow.Add(25*time.Minute).Unix())},
+				wantWait: 25 * time.Minute,
+			},
+			{
+				name:     "429 Retry-After HTTP-date",
+				status:   http.StatusTooManyRequests,
+				headers:  map[string]string{"Retry-After": baseNow.Add(12 * time.Minute).UTC().Format(http.TimeFormat)},
+				wantWait: 12 * time.Minute,
+			},
+			{
+				name:     "429 Retry-After above 60m capped at 60m",
+				status:   http.StatusTooManyRequests,
+				headers:  map[string]string{"Retry-After": "7200"},
+				wantWait: 60 * time.Minute,
+			},
+			{
+				name:   "403 both headers honours the larger one",
+				status: http.StatusForbidden,
+				headers: map[string]string{
+					"Retry-After":       "300",
+					"X-RateLimit-Reset": fmt.Sprintf("%d", baseNow.Add(20*time.Minute).Unix()),
+				},
+				wantWait: 20 * time.Minute,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				now := baseNow
+				var mu sync.Mutex
+				cdnBody := m68
+				ghCalls := 0
+				client := &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						mu.Lock()
+						defer mu.Unlock()
+						if r.URL.String() == privatemodeManifestURL {
+							return makeHTTPResponse(http.StatusOK, bytes.Clone(cdnBody)), nil
+						}
+						ghCalls++
+						if ghCalls == 1 {
+							resp := makeHTTPResponse(tc.status, nil)
+							for k, v := range tc.headers {
+								resp.Header.Set(k, v)
+							}
+							return resp, nil
+						}
+						return makeHTTPResponse(http.StatusOK, makeAttestationsJSON(t, json.RawMessage(b69))), nil
+					}),
+				}
+
+				w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
+				w.now = func() time.Time { return now }
+				w.jitter = func(time.Duration) time.Duration { return 0 }
+
+				if err := w.pollOnce(context.Background()); err == nil {
+					t.Fatal("expected rate-limit error")
+				}
+				if ghCalls != 1 {
+					t.Fatalf("ghCalls = %d, want 1", ghCalls)
+				}
+				_, _, lastCheck, _ := w.responseSnapshot()
+				if lastCheck != privatemodeReasonAttestationsRateLimited {
+					t.Fatalf("last_check = %q, want %q", lastCheck, privatemodeReasonAttestationsRateLimited)
+				}
+
+				// Switch to a different digest 1s before shared not-before expires -> MUST NOT hit GitHub!
+				now = baseNow.Add(tc.wantWait - time.Second)
+				mu.Lock()
+				cdnBody = m69
+				mu.Unlock()
+				_ = w.pollOnce(context.Background())
+				if ghCalls != 1 {
+					t.Fatalf("changed digest hit GitHub before shared not-before (%s): ghCalls=%d", tc.wantWait, ghCalls)
+				}
+
+				// At exact shared not-before -> changed digest queries GitHub and verifies!
+				now = baseNow.Add(tc.wantWait)
+				if err := w.pollOnce(context.Background()); err != nil {
+					t.Fatalf("poll after shared not-before failed: %v", err)
+				}
+				if ghCalls != 2 {
+					t.Fatalf("ghCalls after shared not-before = %d, want 2", ghCalls)
+				}
+				if rel := w.snapshot(); rel == nil || rel.tag != "v1.69.0" {
+					t.Fatalf("verified release = %+v, want v1.69.0", rel)
+				}
+			})
+		}
+	})
+
+	t.Run("6-hour recheck 429 stays silent yet blocks changed digest during Retry-After", func(t *testing.T) {
+		now := baseNow
+		var mu sync.Mutex
+		cdnBody := m68
+		ghCalls := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.String() == privatemodeManifestURL {
+					return makeHTTPResponse(http.StatusOK, bytes.Clone(cdnBody)), nil
+				}
+				ghCalls++
+				switch ghCalls {
+				case 1:
+					return makeHTTPResponse(http.StatusOK, makeAttestationsJSON(t, json.RawMessage(b68))), nil
+				case 2:
+					resp := makeHTTPResponse(http.StatusTooManyRequests, nil)
+					resp.Header.Set("Retry-After", "1800")
+					return resp, nil
+				default:
+					return makeHTTPResponse(http.StatusOK, makeAttestationsJSON(t, json.RawMessage(b69))), nil
+				}
+			}),
+		}
+
+		var logBuf bytes.Buffer
+		prevWriter := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(prevWriter) })
+
+		w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
+		w.now = func() time.Time { return now }
+		w.jitter = func(time.Duration) time.Duration { return 0 }
+
+		// T=0: verify m68.
+		if err := w.pollOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_, _, checkBefore, checkAtBefore := w.responseSnapshot()
+		logBefore := logBuf.String()
+
+		// T=6h: 6-hour recheck receives 429 Retry-After: 1800 (30m).
+		// Must stay silent (no state/log mutation) while recording shared not-before!
+		now = now.Add(6 * time.Hour)
+		if err := w.pollOnce(context.Background()); err != nil {
+			t.Fatalf("6h recheck returned %v, want nil", err)
+		}
+		if ghCalls != 2 {
+			t.Fatalf("ghCalls = %d, want 2", ghCalls)
+		}
+		relAfter, _, checkAfter, checkAtAfter := w.responseSnapshot()
+		if relAfter == nil || relAfter.tag != "v1.68.0" ||
+			checkAfter != checkBefore || checkAtAfter != checkAtBefore ||
+			logBuf.String() != logBefore {
+			t.Fatalf("6h recheck 429 was not silent: rel=%+v check=%q->%q at=%q->%q logs=%q",
+				relAfter, checkBefore, checkAfter, checkAtBefore, checkAtAfter, logBuf.String())
+		}
+
+		// T=6h02m: digest changes to m69 -> MUST honour 30m shared not-before and NOT call GitHub!
+		now = now.Add(2 * time.Minute)
+		mu.Lock()
+		cdnBody = m69
+		mu.Unlock()
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 2 {
+			t.Fatalf("changed digest after 6h recheck 429 called GitHub during Retry-After: ghCalls=%d", ghCalls)
+		}
+		_, _, blockedCheck, _ := w.responseSnapshot()
+		if blockedCheck != privatemodeReasonAttestationsRateLimited {
+			t.Fatalf("last_check for rate-limited new digest = %q, want %q", blockedCheck, privatemodeReasonAttestationsRateLimited)
+		}
+
+		// T=6h29m59s: still blocked.
+		now = baseNow.Add(6*time.Hour + 30*time.Minute - time.Second)
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 2 {
+			t.Fatalf("called GitHub 1s before shared not-before: ghCalls=%d", ghCalls)
+		}
+
+		// T=6h30m: shared not-before elapsed -> queries GitHub and verifies m69!
+		now = baseNow.Add(6*time.Hour + 30*time.Minute)
+		if err := w.pollOnce(context.Background()); err != nil {
+			t.Fatalf("poll after 6h recheck Retry-After failed: %v", err)
+		}
+		if ghCalls != 3 {
+			t.Fatalf("ghCalls = %d, want 3", ghCalls)
+		}
+		if rel := w.snapshot(); rel == nil || rel.tag != "v1.69.0" {
+			t.Fatalf("verified release = %+v, want v1.69.0", rel)
+		}
+	})
+
+	t.Run("6-hour recheck also honours shared not-before set by another digest", func(t *testing.T) {
+		now := baseNow
+		var mu sync.Mutex
+		cdnBody := m68
+		ghCalls := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.String() == privatemodeManifestURL {
+					return makeHTTPResponse(http.StatusOK, bytes.Clone(cdnBody)), nil
+				}
+				ghCalls++
+				switch ghCalls {
+				case 1:
+					return makeHTTPResponse(http.StatusOK, makeAttestationsJSON(t, json.RawMessage(b68))), nil
+				case 2:
+					resp := makeHTTPResponse(http.StatusTooManyRequests, nil)
+					resp.Header.Set("Retry-After", "1800")
+					return resp, nil
+				default:
+					return makeHTTPResponse(http.StatusOK, makeAttestationsJSON(t, json.RawMessage(b68))), nil
+				}
+			}),
+		}
+
+		w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
+		w.now = func() time.Time { return now }
+		w.jitter = func(time.Duration) time.Duration { return 0 }
+
+		// T=0: verify m68.
+		if err := w.pollOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// T=5h58m: transient CDN digest m69 triggers 429 Retry-After: 1800 -> notBefore = 6h28m.
+		now = baseNow.Add(5*time.Hour + 58*time.Minute)
+		mu.Lock()
+		cdnBody = m69
+		mu.Unlock()
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 2 {
+			t.Fatalf("ghCalls = %d, want 2", ghCalls)
+		}
+
+		// T=6h00m: CDN returns cached m68; 6h recheck is due, but MUST wait for 6h28m!
+		now = baseNow.Add(6 * time.Hour)
+		mu.Lock()
+		cdnBody = m68
+		mu.Unlock()
+		if err := w.pollOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if ghCalls != 2 {
+			t.Fatalf("6h recheck bypassed shared not-before: ghCalls=%d, want 2", ghCalls)
+		}
+
+		// T=6h28m: shared not-before passed -> 6h recheck runs now!
+		now = baseNow.Add(6*time.Hour + 28*time.Minute)
+		if err := w.pollOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if ghCalls != 3 {
+			t.Fatalf("6h recheck did not run after shared not-before: ghCalls=%d, want 3", ghCalls)
+		}
+	})
+
+	t.Run("403 with short Retry-After still keeps per-digest 2m wait and 404 ignores Retry-After", func(t *testing.T) {
+		now := baseNow
+		var mu sync.Mutex
+		cdnBody := m68
+		ghCalls := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.String() == privatemodeManifestURL {
+					return makeHTTPResponse(http.StatusOK, bytes.Clone(cdnBody)), nil
+				}
+				ghCalls++
+				if ghCalls == 1 {
+					resp := makeHTTPResponse(http.StatusForbidden, nil)
+					resp.Header.Set("Retry-After", "30")
+					return resp, nil
+				}
+				resp := makeHTTPResponse(http.StatusNotFound, nil)
+				resp.Header.Set("Retry-After", "1800")
+				return resp, nil
+			}),
+		}
+
+		w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
+		w.now = func() time.Time { return now }
+		w.jitter = func(time.Duration) time.Duration { return 0 }
+
+		// T=0: 403 Retry-After: 30 on m68.
+		_ = w.pollOnce(context.Background())
+		// T=1m: past 30s shared not-before, still inside m68's 2m per-digest wait -> no call.
+		now = baseNow.Add(time.Minute)
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 1 {
+			t.Fatalf("same digest retried before 2m wait: ghCalls=%d", ghCalls)
+		}
+		// T=2m: m68 retries and gets 404 with Retry-After: 1800 (must NOT set shared not-before).
+		now = baseNow.Add(2 * time.Minute)
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 2 {
+			t.Fatalf("ghCalls = %d, want 2", ghCalls)
+		}
+		// T=2m01s: changed digest m69 is NOT blocked by 404's Retry-After!
+		now = now.Add(time.Second)
+		mu.Lock()
+		cdnBody = m69
+		mu.Unlock()
+		_ = w.pollOnce(context.Background())
+		if ghCalls != 3 {
+			t.Fatalf("404 Retry-After unexpectedly set shared not-before: ghCalls=%d, want 3", ghCalls)
+		}
 	})
 }
 
@@ -1284,6 +1664,7 @@ func TestPrivatemodeReleaseWatcherFailureLoggingAndLastCheckVisibility(t *testin
 
 	w := newPrivatemodeReleaseWatcherFrom(sigstore.EmbeddedGitHubTrustedRoot(), nil, client)
 	w.now = func() time.Time { return now }
+	w.jitter = func(time.Duration) time.Duration { return 0 }
 
 	// 1. Initial verified check sets last_check="ok" and last_check_at.
 	if err := w.pollOnce(context.Background()); err != nil {
@@ -1332,8 +1713,8 @@ func TestPrivatemodeReleaseWatcherFailureLoggingAndLastCheckVisibility(t *testin
 		t.Fatalf("duplicate failure logged again: %q", logBuf.String())
 	}
 
-	// 4. Reason changes (verification failed on SAME digest m69) -> logs ONCE more!
-	now = now.Add(2 * time.Minute)
+	// 4. Reason changes (verification failed on SAME digest m69 after 4m second wait) -> logs ONCE more!
+	now = now.Add(4 * time.Minute)
 	mu.Lock()
 	ghStatus = http.StatusOK
 	ghBody = makeAttestationsJSON(t) // empty bundles -> verification failed
@@ -1370,7 +1751,7 @@ func TestPrivatemodeReleaseWatcherFailureLoggingAndLastCheckVisibility(t *testin
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.LastCheck != "ok" || resp.LastCheckAt != "2026-12-20T12:10:00Z" {
+	if resp.LastCheck != "ok" || resp.LastCheckAt != "2026-12-20T12:12:00Z" {
 		t.Fatalf("recovered response = %+v", resp)
 	}
 
@@ -1445,6 +1826,8 @@ func TestPrivatemodeReleaseWatcherOnDemandTUFPause(t *testing.T) {
 	}
 
 	w := newPrivatemodeReleaseWatcherFrom(badRoot, tufFetch, client)
+	w.now = getNow
+	w.jitter = func(time.Duration) time.Duration { return 0 }
 	w.root.now = getNow
 	w.root.after = func(time.Duration) <-chan time.Time { return make(chan time.Time) }
 

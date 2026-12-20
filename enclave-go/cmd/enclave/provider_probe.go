@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
@@ -207,6 +209,17 @@ func (r *privatemodeProbeRunner) launchProbe(probeCtx context.Context, cancel co
 	}()
 }
 
+// privatemodeShutdownWait bounds the final wait for the Privatemode supervisor
+// after proxy cancellation begins (matching process_linux.go's 5 s cmd.WaitDelay).
+// Anchoring the deadline to stop() (invoked at grace end) ensures the supervisor
+// always gets at least 5 s to stop and clean up while keeping total shutdown
+// inside every platform's stop budget:
+//   - GCP Confidential Space (120 s): 90 s drain + max(5 s, 10 s cancel + 3 s retry + 5 s outbox) = 108 s <= 120 s
+//     (awaitSealedShadowClose shares the 90 s + 10 s = 100 s deadline from SIGTERM).
+//   - Non-GCP platforms (30 s, shutdown_other.go): 15 s drain + max(5 s, 10 s cancel + 3 s retry) = 28 s <= 30 s
+//     (settle outbox and sealed shadow close are disabled on !cloud_gcp).
+const privatemodeShutdownWait = 5 * time.Second
+
 // privatemodeLifecycle lets supervised Privatemode proxies outlive the signal
 // context during the gateway's request drain grace period, then stops them
 // cleanly when the grace period ends or all active requests finish.
@@ -214,6 +227,9 @@ type privatemodeLifecycle struct {
 	proxyCtx      context.Context
 	cancelProxies context.CancelFunc
 	done          chan struct{}
+
+	stopOnce     sync.Once
+	stopDeadline time.Time
 }
 
 func newPrivatemodeLifecycle(signalCtx context.Context) *privatemodeLifecycle {
@@ -229,15 +245,34 @@ func (l *privatemodeLifecycle) stop() {
 	if l == nil {
 		return
 	}
-	l.cancelProxies()
+	l.stopOnce.Do(func() {
+		l.stopDeadline = time.Now().Add(privatemodeShutdownWait)
+		l.cancelProxies()
+	})
 }
 
 func (l *privatemodeLifecycle) stopAndWait() {
 	if l == nil {
 		return
 	}
-	l.cancelProxies()
-	<-l.done
+	l.stop()
+	select {
+	case <-l.done:
+		return
+	default:
+	}
+	remaining := time.Until(l.stopDeadline)
+	if remaining <= 0 {
+		fmt.Fprintln(os.Stderr, "enclave.shutdown_privatemode_pending")
+		return
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-l.done:
+	case <-timer.C:
+		fmt.Fprintln(os.Stderr, "enclave.shutdown_privatemode_pending")
+	}
 }
 
 func privatemodeAutoReleaseEnabled() bool {

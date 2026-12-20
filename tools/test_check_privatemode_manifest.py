@@ -217,6 +217,14 @@ class ManifestDriftTests(unittest.TestCase):
             at_max = at_max.replace(old, new)
         checker.validate_manifest_limits(PINNED_BYTES, "v1.69.0", at_max, "v18446744073709551615.0.0")
 
+    def test_canonical_rsa_spki_with_null_accepted(self):
+        spki_valid = PINNED_BYTES.replace(
+            b'"3082020a0282020100',
+            b'"30820222300d06092a864886f70d01010105000382020f003082020a0282020100',
+            1,
+        )
+        checker.validate_manifest_limits(PINNED_BYTES, "v1.69.0", spki_valid, "v1.70.0")
+
 
 if __name__ == "__main__":
     unittest.main()

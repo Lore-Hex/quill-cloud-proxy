@@ -50,9 +50,7 @@ const (
 	privatemodeAttestationsTimeout  = 15 * time.Second
 
 	privatemodePollInterval          = 2 * time.Minute
-	privatemodePollJitter            = 15 * time.Second
-	privatemodeBackoffMin            = 2 * time.Minute
-	privatemodeBackoffMax            = 10 * time.Minute
+	privatemodeRateLimitDefaultWait  = 15 * time.Minute
 	privatemodeRateLimitMaxWait      = 60 * time.Minute
 	privatemodeDigestRecheckInterval = 6 * time.Hour
 
@@ -64,6 +62,30 @@ const (
 	privatemodeReasonAttestationsRateLimited = "privatemode attestations rate limited"
 	privatemodeReasonVerificationFailed      = "privatemode release verification failed"
 )
+
+// privatemodeDigestBackoffWaits defines the per-digest GitHub lookup retry
+// schedule for one unchanged unverified manifest digest: 2, 4, 8, 16, 30
+// minutes, then 30 minutes thereafter. With additive 0-25% jitter (never
+// shortening), one unchanged unverified digest makes at most 5 GitHub API
+// requests in [0, 60m) (at 0, 2, 6, 14, 30m; at most 6 including the exact
+// 60m boundary at zero jitter) and at most 2 per hour thereafter.
+var privatemodeDigestBackoffWaits = [...]time.Duration{
+	2 * time.Minute,
+	4 * time.Minute,
+	8 * time.Minute,
+	16 * time.Minute,
+	30 * time.Minute,
+}
+
+func digestBackoffWait(step int) time.Duration {
+	if step < 0 {
+		step = 0
+	}
+	if step >= len(privatemodeDigestBackoffWaits) {
+		return privatemodeDigestBackoffWaits[len(privatemodeDigestBackoffWaits)-1]
+	}
+	return privatemodeDigestBackoffWaits[step]
+}
 
 type privatemodeReleaseResponse struct {
 	Manifest    string    `json:"manifest"`
@@ -108,6 +130,10 @@ type privatemodeReleaseWatcher struct {
 	mu               sync.RWMutex
 	verified         *verifiedPrivatemodeRelease
 	lastLookupAt     time.Time
+	githubNotBefore  time.Time
+	backoffDigest    string
+	backoffStep      int
+	backoffNotBefore time.Time
 	lastReason       string
 	lastCheck        string
 	lastCheckAt      time.Time
@@ -169,15 +195,14 @@ func (w *privatemodeReleaseWatcher) markDisabled() {
 	w.mu.Unlock()
 }
 
-// spreadBackoff spreads interval uniformly over [interval/2, interval].
-func (w *privatemodeReleaseWatcher) spreadBackoff(interval time.Duration) time.Duration {
-	if interval <= 0 {
-		return 0
+// addJitter adds 0 to 25 percent to base and never shortens it.
+func (w *privatemodeReleaseWatcher) addJitter(base time.Duration) time.Duration {
+	if base <= 0 || w.jitter == nil {
+		return base
 	}
-	half := interval / 2
-	span := interval - half
-	if span <= 0 || w.jitter == nil {
-		return half
+	span := base / 4
+	if span <= 0 {
+		return base
 	}
 	j := w.jitter(span + 1)
 	if j < 0 {
@@ -186,7 +211,7 @@ func (w *privatemodeReleaseWatcher) spreadBackoff(interval time.Duration) time.D
 	if j > span {
 		j = span
 	}
-	return half + j
+	return base + j
 }
 
 // parseRateLimitDelay extracts the longest positive wait requested by
@@ -222,30 +247,83 @@ func parseRateLimitDelay(h http.Header, now time.Time) time.Duration {
 	return best
 }
 
-// pollLoop polls the CDN manifest at startup and every 2 minutes with jitter.
-// On failure it spreads exponential backoff (2 to 10 minutes) across
-// [interval/2, interval], and on HTTP 403/429 honours Retry-After and
-// X-RateLimit-Reset (at least the normal backoff and at most 60 minutes).
+func (w *privatemodeReleaseWatcher) recordGitHubRateLimit(now time.Time, retryAfter time.Duration) {
+	delay := retryAfter
+	if delay <= 0 {
+		delay = privatemodeRateLimitDefaultWait
+	}
+	if delay > privatemodeRateLimitMaxWait {
+		delay = privatemodeRateLimitMaxWait
+	}
+	wait := min(w.addJitter(delay), privatemodeRateLimitMaxWait)
+	deadline := now.Add(wait)
+	w.mu.Lock()
+	if deadline.After(w.githubNotBefore) {
+		w.githubNotBefore = deadline
+	}
+	w.mu.Unlock()
+}
+
+func (w *privatemodeReleaseWatcher) clearDigestBackoff() {
+	w.mu.Lock()
+	w.backoffDigest = ""
+	w.backoffStep = 0
+	w.backoffNotBefore = time.Time{}
+	w.mu.Unlock()
+}
+
+func (w *privatemodeReleaseWatcher) githubLookupBlocked(sha256Hex string, now time.Time) (rateLimited, backedOff bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.backoffDigest != "" && w.backoffDigest != sha256Hex {
+		// Changed digest starts again at 2 minutes on failure, while still
+		// honouring the shared GitHub "not before" time below.
+		w.backoffDigest = ""
+		w.backoffStep = 0
+		w.backoffNotBefore = time.Time{}
+	}
+	if !w.githubNotBefore.IsZero() && now.Before(w.githubNotBefore) {
+		return true, false
+	}
+	if w.backoffDigest == sha256Hex && !w.backoffNotBefore.IsZero() && now.Before(w.backoffNotBefore) {
+		return false, true
+	}
+	return false, false
+}
+
+func (w *privatemodeReleaseWatcher) recordDigestFailure(sha256Hex string, now time.Time) {
+	w.mu.Lock()
+	step := 0
+	if w.backoffDigest == sha256Hex {
+		step = w.backoffStep
+	} else {
+		w.backoffDigest = sha256Hex
+	}
+	base := digestBackoffWait(step)
+	nextStep := step + 1
+	if nextStep >= len(privatemodeDigestBackoffWaits) {
+		nextStep = len(privatemodeDigestBackoffWaits) - 1
+	}
+	w.backoffStep = nextStep
+	w.mu.Unlock()
+
+	wait := w.addJitter(base)
+	deadline := now.Add(wait)
+	w.mu.Lock()
+	if w.backoffDigest == sha256Hex {
+		w.backoffNotBefore = deadline
+	}
+	w.mu.Unlock()
+}
+
+// pollLoop polls the vendor CDN manifest at startup and every 2 minutes with
+// additive 0-25% jitter (never shortening), so a new release is noticed quickly
+// even while GitHub attestation lookups wait on per-digest backoff or the
+// shared GitHub rate-limit deadline.
 func (w *privatemodeReleaseWatcher) pollLoop(ctx context.Context) {
-	backoff := privatemodeBackoffMin
 	for {
-		var wait time.Duration
-		if err := w.pollOnce(ctx); err != nil {
-			wait = w.spreadBackoff(backoff)
-			var statusErr *httpStatusError
-			if errors.As(err, &statusErr) && statusErr.rateLimit && statusErr.retryAfter > 0 {
-				wait = min(max(wait, statusErr.retryAfter), privatemodeRateLimitMaxWait)
-			}
-			backoff = min(backoff*2, privatemodeBackoffMax)
-		} else {
-			backoff = privatemodeBackoffMin
-			wait = privatemodePollInterval
-			if w.jitter != nil {
-				if j := w.jitter(privatemodePollJitter); j > 0 {
-					wait += j
-				}
-			}
-		}
+		_ = w.pollOnce(ctx)
+		wait := w.addJitter(privatemodePollInterval)
 		select {
 		case <-ctx.Done():
 			return
@@ -264,15 +342,21 @@ func (w *privatemodeReleaseWatcher) pollOnce(ctx context.Context) error {
 	sha256Hex := hex.EncodeToString(sum[:])
 
 	now := w.currentTime()
-	current, lastLookupAt := w.snapshotWithLookup()
+	current, lastLookupAt, ghNotBefore := w.snapshotForPoll()
 	if current != nil && current.sha256 == sha256Hex {
+		w.clearDigestBackoff()
 		if !lastLookupAt.IsZero() && now.Sub(lastLookupAt) < privatemodeDigestRecheckInterval {
+			w.recordSuccessCheck(now)
+			return nil
+		}
+		if !ghNotBefore.IsZero() && now.Before(ghNotBefore) {
 			w.recordSuccessCheck(now)
 			return nil
 		}
 		// Periodic 6-hour recheck of the cached digest to discover a newer
 		// tag signed for identical manifest bytes. A failure here changes
-		// nothing about the verified release or check visibility.
+		// nothing about the verified release or check visibility, while
+		// fetchAttestationBundles still records any 403/429 shared deadline.
 		w.recordLookupAttempt(sha256Hex, now)
 		bundles, err := w.fetchAttestationBundles(ctx, sha256Hex)
 		if err != nil || len(bundles) == 0 {
@@ -306,8 +390,16 @@ func (w *privatemodeReleaseWatcher) pollOnce(ctx context.Context) error {
 		return nil
 	}
 
+	if rateLimited, backedOff := w.githubLookupBlocked(sha256Hex, now); rateLimited {
+		w.recordFailure(privatemodeReasonAttestationsRateLimited, sha256Hex)
+		return nil
+	} else if backedOff {
+		return nil
+	}
+
 	bundles, err := w.fetchAttestationBundles(ctx, sha256Hex)
 	if err != nil {
+		w.recordDigestFailure(sha256Hex, w.currentTime())
 		reason := privatemodeReasonAttestationsFetch
 		var statusErr *httpStatusError
 		if errors.As(err, &statusErr) && statusErr.rateLimit {
@@ -317,12 +409,14 @@ func (w *privatemodeReleaseWatcher) pollOnce(ctx context.Context) error {
 		return err
 	}
 	if len(bundles) == 0 {
+		w.recordDigestFailure(sha256Hex, w.currentTime())
 		w.recordFailure(privatemodeReasonVerificationFailed, sha256Hex)
 		return errors.New("no inline attestation bundles")
 	}
 
 	tag, signedAt, err := w.verifyBundles(ctx, manifestBytes, bundles)
 	if err != nil {
+		w.recordDigestFailure(sha256Hex, w.currentTime())
 		w.recordFailure(privatemodeReasonVerificationFailed, sha256Hex)
 		return err
 	}
@@ -337,6 +431,9 @@ func (w *privatemodeReleaseWatcher) pollOnce(ctx context.Context) error {
 		signedAt: signedAt.UTC(),
 	}
 	w.lastLookupAt = checkedAt
+	w.backoffDigest = ""
+	w.backoffStep = 0
+	w.backoffNotBefore = time.Time{}
 	w.lastCheck = privatemodeCheckOK
 	w.lastCheckAt = checkedAt
 	w.lastFailedLogKey = ""
@@ -387,19 +484,19 @@ func (w *privatemodeReleaseWatcher) recordFailure(reason, digest string) {
 }
 
 func (w *privatemodeReleaseWatcher) snapshot() *verifiedPrivatemodeRelease {
-	rel, _ := w.snapshotWithLookup()
+	rel, _, _ := w.snapshotForPoll()
 	return rel
 }
 
-func (w *privatemodeReleaseWatcher) snapshotWithLookup() (*verifiedPrivatemodeRelease, time.Time) {
+func (w *privatemodeReleaseWatcher) snapshotForPoll() (*verifiedPrivatemodeRelease, time.Time, time.Time) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.verified == nil {
-		return nil, w.lastLookupAt
+		return nil, w.lastLookupAt, w.githubNotBefore
 	}
 	cp := *w.verified
 	cp.manifest = bytes.Clone(w.verified.manifest)
-	return &cp, w.lastLookupAt
+	return &cp, w.lastLookupAt, w.githubNotBefore
 }
 
 func (w *privatemodeReleaseWatcher) responseSnapshot() (rel *verifiedPrivatemodeRelease, reason, lastCheck, lastCheckAt string) {
@@ -439,15 +536,8 @@ func (w *privatemodeReleaseWatcher) fetchManifest(ctx context.Context) ([]byte, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		rateLimit := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests
-		var retryAfter time.Duration
-		if rateLimit {
-			retryAfter = parseRateLimitDelay(resp.Header, w.currentTime())
-		}
 		return nil, &httpStatusError{
-			status:     resp.StatusCode,
-			retryAfter: retryAfter,
-			rateLimit:  rateLimit,
+			status: resp.StatusCode,
 		}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, privatemodeManifestMaxBytes+1))
@@ -479,7 +569,9 @@ func (w *privatemodeReleaseWatcher) fetchAttestationBundles(ctx context.Context,
 		rateLimit := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests
 		var retryAfter time.Duration
 		if rateLimit {
-			retryAfter = parseRateLimitDelay(resp.Header, w.currentTime())
+			now := w.currentTime()
+			retryAfter = parseRateLimitDelay(resp.Header, now)
+			w.recordGitHubRateLimit(now, retryAfter)
 		}
 		return nil, &httpStatusError{
 			status:     resp.StatusCode,

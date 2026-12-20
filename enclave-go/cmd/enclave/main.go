@@ -300,17 +300,17 @@ func main() {
 		privatemodeLife = newPrivatemodeLifecycle(ctx)
 		defer privatemodeLife.stop()
 		probeRunner := newPrivatemodeProbeRunner(ctx, boot.ProviderAPIKeys["privatemode"])
-		go func() {
+		go func(pollCtx context.Context) {
 			defer close(privatemodeLife.done)
 			privatemode.SuperviseWithReleases(privatemodeLife.proxyCtx, privatemode.SuperviseOptions{
-				PollContext:   ctx,
+				PollContext:   pollCtx,
 				SidecarClient: sidecarClient,
 				PublishClient: llm.ConfigurePrivatemode,
 				PublishRelease: func(status privatemode.ReleaseStatus, switched bool) {
 					probeRunner.publishRelease(status, switched, os.Getenv("QUILL_PRIVATEMODE_BOOT_PROBE") != "off")
 				},
 			})
-		}()
+		}(ctx)
 	}
 	br := llm.New(boot) // build-tag-gated: AWS Bedrock by default, GCP Vertex with -tags gcp
 	imageProviderGateway = imagegen.NewRegistry(imageProviderKeys(boot), llm.NewProviderHTTPClient())

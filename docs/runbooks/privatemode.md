@@ -36,19 +36,28 @@ Decision and realtime APIs remain unsupported.
 - **Boot baseline:** At boot the gateway always starts with the compiled
   manifest (`enclave-go/internal/privatemode/manifest.json`, pinned at
   `v1.69.0`) until the in-enclave `attest-sidecar` verifies a release.
-- **GitHub immutable release attestation:** Every 2 minutes (with jitter) the
-  sidecar fetches `https://cdn.confidential.cloud/privatemode/v2/manifest.json`
-  (no redirects, max 64 KiB, 15 s). When its SHA-256 changes—and every 6 hours
-  for the cached digest to discover newer tags signed for identical manifest
-  bytes—the sidecar fetches unauthenticated attestations from
+- **GitHub immutable release attestation:** Every 2 minutes (+ 0–25% additive
+  jitter, never shortening) the sidecar fetches
+  `https://cdn.confidential.cloud/privatemode/v2/manifest.json` (no redirects,
+  max 64 KiB, 15 s). The CDN poll stays at 2 minutes so a new release is noticed
+  quickly even while GitHub lookups wait. When its SHA-256 changes—and every 6
+  hours for the cached digest to discover newer tags signed for identical
+  manifest bytes—the sidecar fetches unauthenticated attestations from
   `https://api.github.com/repos/edgelesssys/privatemode-public/attestations/sha256:<hash>`
   (max 1 MiB) and verifies all inline DSSE in-toto v0.3 bundles against
   GitHub's trusted root (`github-trusted-root.json`, refreshed from
   `https://tuf-repo.github.com` with monotonic TUF state every 12 h and on
   demand with a 10-minute pause; never the public Sigstore root), selecting the
-  highest verified semver tag. Failed checks back off with half-to-full jitter
-  and honour HTTP 403/429 `Retry-After` and `X-RateLimit-Reset` headers (at
-  least normal backoff, capped at 60 minutes). Verification requires at least
+  highest verified semver tag. For one unchanged unverified digest, GitHub
+  lookups back off at 2, 4, 8, 16, 30 minutes and then 30 minutes thereafter
+  with 0–25% additive jitter (never shortening)—at most 5 GitHub API requests
+  per gateway in the first hour `[0, 60m)` (at most 6 including the exact
+  60-minute boundary at zero jitter) and at most 2 per hour thereafter. A
+  changed digest restarts at 2 minutes on failure, but never before one shared
+  GitHub "not before" deadline set by every HTTP 403/429 across all paths
+  (including the 6-hour recheck), honouring `Retry-After` and
+  `X-RateLimit-Reset` (defaulting to 15 minutes when absent, capped at 60
+  minutes, with 0–25% additive jitter). Verification requires at least
   one signed RFC 3161 timestamp, exact SAN
   `https://dotcom.releases.github.com` with no OIDC issuer, `predicateType`
   `https://in-toto.io/attestation/release/v0.2`, `repository`
@@ -77,13 +86,20 @@ Decision and realtime APIs remain unsupported.
   with no gap, re-runs the encrypted chat probes, atomically updates `/health`'s
   `privatemode_release` (`tag`, `sha256`, `source: compiled|signed-release`,
   `last_check`, `last_check_at`) and clears stale probes, and drains the old
-  proxy until it has zero in-flight requests for 10 seconds (at most 35 minutes,
-  covering 30-minute Fusion streams). Rollback to a live draining release swaps
-  roles immediately without starting a third proxy; superseded or dead
-  replacements never displace an active proxy; failed starts keep the old proxy
-  running; a third distinct release during a drain waits; crashes restart with
-  the newest accepted manifest; during gateway shutdown, running proxies outlive
-  the signal context until the request drain grace period ends and then stop.
+  proxy until it has zero in-flight requests for 2 minutes (above the 15-second
+  pre-send image fetch limit; canceled request contexts release their in-flight
+  count immediately while still observing the 2-minute idle window, capped at
+  35 minutes to cover 30-minute Fusion streams). Rollback to a live draining
+  release swaps roles immediately without starting a third proxy; superseded or
+  dead replacements never displace an active proxy; failed starts keep the old
+  proxy running; a third distinct release during a drain waits; crashes restart
+  with the newest accepted manifest (and sidecar checks during backoff keep
+  republishing the last published release rather than reverting to the compiled
+  baseline); during gateway shutdown, running proxies outlive the signal context
+  until the request drain grace period ends and then stop (`cmd.WaitDelay` is
+  5 seconds and the final supervisor wait is bounded to 5 seconds from grace
+  end, keeping total shutdown within the 120-second GCP Confidential Space and
+  30-second non-GCP stop budgets).
 
 **What is NOT trusted:**
 

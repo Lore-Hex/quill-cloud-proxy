@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -28,6 +29,7 @@ const (
 	maxImagePixels    = 33_554_432
 	maxImageDimension = 8192
 	maxImageRedirect  = 3
+	imageFetchTimeout = 15 * time.Second
 )
 
 type imageInputError struct {

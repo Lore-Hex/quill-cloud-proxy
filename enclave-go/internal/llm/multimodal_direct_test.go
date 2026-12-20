@@ -19,4 +19,7 @@ func TestNewImageFetchRequestSetsPublicFetcherHeaders(t *testing.T) {
 	if got := req.Header.Get("User-Agent"); !strings.Contains(got, "TrustedRouter-ImageFetcher") {
 		t.Fatalf("User-Agent = %q, want TrustedRouter image fetcher", got)
 	}
+	if got := safeImageHTTPClient().Timeout; got != imageFetchTimeout {
+		t.Fatalf("safeImageHTTPClient().Timeout = %s, want %s", got, imageFetchTimeout)
+	}
 }
