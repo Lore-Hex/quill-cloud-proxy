@@ -25,11 +25,13 @@ func ontonPinnedRequest() *qtypes.OpenAIChatRequest {
 }
 
 func TestOntonManagedText(t *testing.T) {
-	t.Run("native", func(t *testing.T) { testManagedTextRoute(t, false) })
-	t.Run("preview", func(t *testing.T) { testManagedTextRoute(t, true) })
+	for _, model := range []string{ontonNative, "stealth/red-dolphin", "stealth/eliza-quark"} {
+		t.Run(model, func(t *testing.T) { testManagedTextRoute(t, model) })
+	}
 }
 
-func testManagedTextRoute(t *testing.T, preview bool) {
+func testManagedTextRoute(t *testing.T, model string) {
+	preview := model != ontonNative
 	const first = `data: {"model":"onton/ontology-neural","choices":[{"delta":{"content":"PONG"},"finish_reason":"stop"}]}` + "\n\n"
 	const trailer = `data: {"model":"onton/ontology-neural","choices":[],"usage":{"prompt_tokens":22,"completion_tokens":3,"total_tokens":25}}` + "\n\n"
 	const done = "data: [DONE]\n\n"
@@ -50,13 +52,13 @@ func testManagedTextRoute(t *testing.T, preview bool) {
 	request := func() *qtypes.OpenAIChatRequest {
 		r := ontonPinnedRequest()
 		if preview {
-			r.Model = redDolphin
+			r.Model = model
 			r.Provider.Only = qtypes.StringList{"stealth"}
 		}
 		return r
 	}
 	if preview {
-		opt = InvokeOptions{Provider: "stealth", UsageType: "Credits", Model: redDolphin, UpstreamModel: redDolphin, EndpointID: redDolphin + "@stealth/prepaid"}
+		opt = InvokeOptions{Provider: "stealth", UsageType: "Credits", Model: model, UpstreamModel: model, EndpointID: model + "@stealth/prepaid"}
 		if !multi.prepaidChatReady("stealth") {
 			t.Fatal("missing preview provider")
 		}
@@ -103,7 +105,7 @@ func testManagedTextRoute(t *testing.T, preview bool) {
 			}
 			var out bytes.Buffer
 			err := multi.InvokeStreaming(t.Context(), req, body, &out, opt)
-			if preview && (strings.Contains(out.String(), "onton") || (err != nil && strings.Contains(err.Error(), "onton")) || req.Model != redDolphin) {
+			if preview && (strings.Contains(out.String(), "onton") || (err != nil && strings.Contains(err.Error(), "onton")) || req.Model != model) {
 				t.Fatal("leaked native metadata or changed caller request")
 			}
 			if tc.name == "rate limited" {
@@ -150,7 +152,16 @@ func testManagedTextRoute(t *testing.T, preview bool) {
 		}
 	}
 	if preview {
+		other := "stealth/red-dolphin"
+		if model == other {
+			other = "stealth/eliza-quark"
+		}
 		for _, edit := range []func(*InvokeOptions, *qtypes.ProviderRouting){
+			func(o *InvokeOptions, _ *qtypes.ProviderRouting) { o.UpstreamModel = other },
+			func(o *InvokeOptions, _ *qtypes.ProviderRouting) { o.EndpointID = other + "@stealth/prepaid" },
+			func(o *InvokeOptions, _ *qtypes.ProviderRouting) {
+				o.Model, o.UpstreamModel, o.EndpointID = "stealth/other", "stealth/other", "stealth/other@stealth/prepaid"
+			},
 			func(o *InvokeOptions, _ *qtypes.ProviderRouting) { o.UpstreamModel = ontonNative },
 			func(_ *InvokeOptions, p *qtypes.ProviderRouting) { p.Only = qtypes.StringList{"onton"} },
 			func(_ *InvokeOptions, p *qtypes.ProviderRouting) { p.Ignore = qtypes.StringList{"onton"} },
