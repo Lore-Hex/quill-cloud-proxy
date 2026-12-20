@@ -12,14 +12,14 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-const redDolphin = "stealth/red-dolphin"
-
 // Translate only the already-authorized public tuple. The caller's options
 // remain the identity used for provider pinning, settlement and receipts.
-func (m *multiClient) invokeRedDolphin(ctx context.Context, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, out io.Writer, opt InvokeOptions) error {
+func (m *multiClient) invokeStealthPreview(ctx context.Context, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, out io.Writer, opt InvokeOptions) error {
 	client := m.direct["onton"]
-	if client == nil || req == nil || opt.Model != redDolphin || opt.UpstreamModel != redDolphin ||
-		opt.EndpointID != redDolphin+"@stealth/prepaid" || opt.ProviderAPIKey != "" ||
+	// During the rename, old and new control planes must each send a complete
+	// tuple for one public ID. Never accept a mixture or a native model ID.
+	if client == nil || req == nil || (opt.Model != "stealth/eliza-quark" && opt.Model != "stealth/red-dolphin") ||
+		opt.UpstreamModel != opt.Model || opt.EndpointID != opt.Model+"@stealth/prepaid" || opt.ProviderAPIKey != "" ||
 		!strings.EqualFold(opt.UsageType, "Credits") || trustedrouter.ConfidentialOnly(ctx) || !allowsOpenPreview(req.Provider) {
 		return errors.New("llm/stealth: open managed text route required")
 	}
