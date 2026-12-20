@@ -225,6 +225,9 @@ GCLOUD_ATTEMPTS = _setting("QUILL_GCLOUD_ATTEMPTS", "3", int)
 GCLOUD_TIMEOUT_SECONDS = _setting("QUILL_GCLOUD_TIMEOUT_SECONDS", "10", float)
 # The wait before a gcloud read's first retry; it doubles at each retry after.
 GCLOUD_RETRY_SECONDS = 0.5
+# One budget across trust list opens, including both waits.
+TRUST_OPEN_SECONDS = 10.0
+TRUST_RETRY_SECONDS = 1.0
 # How many attestations a probe asks for. Raising it needs
 # PROBE_REGION_PER_MINUTE, below, lowered to match: what that leaves of the
 # quota is worked out at one.
@@ -1258,7 +1261,7 @@ def discover_instances() -> list[dict]:
 def trust_digests() -> list[str]:
     # Retry only an unavailable trust list. Keep the same URL, the caller's
     # phase deadline and one ten-second budget for scheduling the opens.
-    def _retry_after_ok(headers: object, max_wait: int) -> bool:
+    def _retry_after_ok(headers: object, max_wait: float) -> bool:
         if headers is None:
             return True
         if hasattr(headers, "get_all"):
@@ -1277,9 +1280,9 @@ def trust_digests() -> list[str]:
         digits = value.lstrip("0") or "0"
         return len(digits) == 1 and int(digits) <= max_wait
 
-    delays = (1, 2)
-    deadline = time.monotonic() + 10
-    timeout = _bounded(10)
+    delays = (TRUST_RETRY_SECONDS, 2 * TRUST_RETRY_SECONDS)
+    deadline = time.monotonic() + TRUST_OPEN_SECONDS
+    timeout = _bounded(TRUST_OPEN_SECONDS)
     attempt = 0
     while True:
         try:
@@ -1298,7 +1301,7 @@ def trust_digests() -> list[str]:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise
-            timeout = min(_bounded(10), remaining)
+            timeout = min(_bounded(TRUST_OPEN_SECONDS), remaining)
             attempt += 1
 
     with response as resp:

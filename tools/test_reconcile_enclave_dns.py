@@ -9639,6 +9639,30 @@ class BenchClockTests(unittest.TestCase):
                 for scale, (_kind, took) in seen.items():
                     self.assertGreaterEqual(took, waited * 0.95, scale)
 
+    def test_scaled_trust_list_uses_one_budget_across_opens(self) -> None:
+        copy = bench.load(SCRIPT)
+        clock = [100.0]
+        digest = "sha256:" + "1" * 64
+        failures = [urllib.error.HTTPError(copy.TRUST_DIGEST_URL, 503, "unavailable",
+                                           http.client.HTTPMessage(), io.BytesIO()) for _ in range(2)]
+        waits = []
+
+        def advance(seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+
+        with (
+            bench.bench_clock(copy, 0.25, 1.0),
+            mock.patch.object(copy.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(copy.time, "sleep", side_effect=advance),
+            mock.patch.object(copy.urllib.request, "urlopen",
+                              side_effect=[*failures, io.BytesIO(digest.encode())]) as request,
+        ):
+            self.assertEqual(copy.trust_digests(), [digest])
+        self.assertEqual(waits, [0.25, 0.5])
+        self.assertEqual(request.call_args_list,
+                         [mock.call(copy.TRUST_DIGEST_URL, timeout=t) for t in (2.5, 2.25, 1.75)])
+
     def test_every_wait_and_deadline_of_the_reconciler_is_a_setting_the_bench_scales(self) -> None:
         # A wait of literal seconds runs unscaled on the bench, against
         # deadlines that are scaled; a deadline of literal seconds is later
