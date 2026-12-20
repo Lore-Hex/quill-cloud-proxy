@@ -25,6 +25,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/attestation"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -850,8 +851,8 @@ func serveAttestationContext(ctx context.Context, conn io.Writer, leafDER, devic
 
 func writeHealthResponse(w io.Writer, keepAlive bool, processingStartedAt time.Time) {
 	body := []byte(`{"status":"ok"}`)
-	results, bootstrapEvidence := privatemodeProbeResults.Load(), awsBootstrapEvidence.Load()
-	if results != nil || bootstrapEvidence != nil {
+	results, releaseStatus, bootstrapEvidence := privatemodeProbeResults.Load(), privatemodeReleaseStatus.Load(), awsBootstrapEvidence.Load()
+	if results != nil || releaseStatus != nil || bootstrapEvidence != nil {
 		var probes any
 		if results != nil {
 			probes = *results
@@ -859,8 +860,9 @@ func writeHealthResponse(w io.Writer, keepAlive bool, processingStartedAt time.T
 		if encoded, err := json.Marshal(struct {
 			Status    string                      `json:"status"`
 			Probes    any                         `json:"privatemode_probes,omitempty"`
+			Release   *privatemode.ReleaseStatus  `json:"privatemode_release,omitempty"`
 			Bootstrap *types.AWSBootstrapEvidence `json:"aws_bootstrap,omitempty"`
-		}{Status: "ok", Probes: probes, Bootstrap: bootstrapEvidence}); err == nil {
+		}{Status: "ok", Probes: probes, Release: releaseStatus, Bootstrap: bootstrapEvidence}); err == nil {
 			body = encoded
 		}
 	}

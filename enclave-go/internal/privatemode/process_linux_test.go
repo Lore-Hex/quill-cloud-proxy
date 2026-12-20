@@ -33,7 +33,7 @@ func TestTLSPrivateKeyMemfdCannotBeMutated(t *testing.T) {
 func TestProxyExplicitSecureArguments(t *testing.T) {
 	args := proxyArguments("/tmp/synthetic-collateral")
 	for _, required := range []string{
-		"--privatemode-proxy-child", "--listen-address=127.0.0.1",
+		"--privatemode-proxy-child", "--listen-address=127.0.0.1", "--port=18489",
 		"--api-endpoint=api.privatemode.ai", "--manifest-path=/proc/self/fd/5",
 		"--tls-cert-path=/proc/self/fd/3", "--tls-key-path=/proc/self/fd/4",
 		"--nvidia-ocsp-allow-unknown=false", "--nvidia-ocsp-revoked-grace-period=0",
@@ -42,6 +42,10 @@ func TestProxyExplicitSecureArguments(t *testing.T) {
 		if !slices.Contains(args, required) {
 			t.Errorf("missing required flag %q", required)
 		}
+	}
+	secondary := proxyArgumentsForPort("/tmp/synthetic-collateral", secondaryProxyPort)
+	if !slices.Contains(secondary, "--port=18490") {
+		t.Errorf("secondary proxy arguments missing --port=18490: %v", secondary)
 	}
 }
 

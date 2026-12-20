@@ -122,6 +122,18 @@ func VerifyCustodyListWithSidecar(ctx context.Context, document, bundle []byte) 
 	return time.Unix(answer.IntegratedTime, 0).UTC(), nil
 }
 
+// PinnedSidecarHTTPClient returns an HTTP client pinned to the attestation
+// sidecar process id recorded when this process started it. It refuses
+// redirects and fails closed if no sidecar PID was recorded or peer
+// credentials cannot be verified.
+func PinnedSidecarHTTPClient() (*http.Client, error) {
+	sidecarPID := int(expectedSidecarPID.Load())
+	if sidecarPID == 0 {
+		return nil, errors.New("sidecar: this process recorded no attestation sidecar, so no answer can be tied to one")
+	}
+	return custodyListSidecarClient(sidecarPID)
+}
+
 // custodyListSidecarClient returns the PID-pinned sidecar client with two more
 // rules. The peer of the connection must be the process whose id the caller
 // read, once: the shared dialer reads the recorded id a second time and lets a

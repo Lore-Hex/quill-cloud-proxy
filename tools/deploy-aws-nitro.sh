@@ -877,6 +877,9 @@ allowlist:
   - {address: inference.makora.com,            port: 443}
   - {address: tuf-repo-cdn.sigstore.dev, port: 443}
   - {address: rekor.sigstore.dev,        port: 443}
+  - {address: cdn.confidential.cloud,    port: 443}
+  - {address: api.github.com,            port: 443}
+  - {address: tuf-repo.github.com,       port: 443}
   - {address: api.venice.ai,                 port: 443}
   # 2026-05-11 batch (parasail / lightning / gmi). All OpenAI-compatible.
   - {address: api.parasail.io,               port: 443}
@@ -1063,6 +1066,9 @@ write_vsock_unit 8043 tuf-repo-cdn.sigstore.dev
 write_vsock_unit 8044 rekor.sigstore.dev
 write_vsock_unit 8045 gh-attestation-proxy.tinfoil.sh
 write_vsock_unit 8046 kds-proxy.tinfoil.sh
+write_vsock_unit 8148 cdn.confidential.cloud
+write_vsock_unit 8149 api.github.com
+write_vsock_unit 8150 tuf-repo.github.com
 write_vsock_unit 8018 api.venice.ai
 write_vsock_unit 8019 api.parasail.io
 write_vsock_unit 8020 lightning.ai

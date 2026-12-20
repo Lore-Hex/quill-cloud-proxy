@@ -7,31 +7,56 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	_ "embed"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"math/big"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 const (
-	BaseURL        = "https://privatemode.internal:18489/v1"
-	proxyAddress   = "127.0.0.1:18489"
-	proxyAuthority = "privatemode.internal:18489"
-	proxyBinary    = "/privatemode-proxy"
+	BaseURL            = "https://privatemode.internal:18489/v1"
+	primaryProxyPort   = 18489
+	secondaryProxyPort = 18490
+	proxyAuthority     = "privatemode.internal:18489"
+	proxyBinary        = "/privatemode-proxy"
+
+	// CompiledManifestVersion is the release version of the embedded manifest.json.
+	// Runtime signed releases must be >= this version.
+	CompiledManifestVersion = "v1.69.0"
 )
 
-// The expected manifest is part of our attested image, never downloaded at runtime.
+// The compiled manifest is part of our attested image and serves as both the
+// boot manifest and the baseline for runtime release limits.
 //
 //go:embed manifest.json
 var manifest []byte
+
+func compiledManifestSHA256() string {
+	sum := sha256.Sum256(manifest)
+	return hex.EncodeToString(sum[:])
+}
+
+func validProxyPort(port int) bool {
+	return port == primaryProxyPort || port == secondaryProxyPort
+}
+
+func otherProxyPort(port int) int {
+	if port == primaryProxyPort {
+		return secondaryProxyPort
+	}
+	return primaryProxyPort
+}
 
 // AllowedModel deliberately excludes rolling and deprecated upstream aliases.
 func AllowedModel(model string) bool {
@@ -76,15 +101,23 @@ func localIdentity(now time.Time) (certPEM, keyPEM []byte, cert *x509.Certificat
 // A rogue loopback listener cannot receive a key or prompt: it cannot present
 // the ephemeral certificate handed only to our child through sealed memfds.
 func localClient(cert *x509.Certificate) *http.Client {
+	return localClientForPort(cert, primaryProxyPort)
+}
+
+func localClientForPort(cert *x509.Certificate, port int) *http.Client {
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
+	dialAddr := "127.0.0.1:" + strconv.Itoa(port)
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13},
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			if address != proxyAuthority {
 				return nil, errors.New("privatemode: unexpected local authority")
 			}
-			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", proxyAddress)
+			if !validProxyPort(port) {
+				return nil, errors.New("privatemode: unexpected local port")
+			}
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", dialAddr)
 		},
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 180 * time.Second,

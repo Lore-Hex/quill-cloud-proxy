@@ -321,6 +321,7 @@ func main() {
 	}
 	nearAIVerifySlots := make(chan struct{}, 4)
 	custodyListAttestor := newCustodyListVerifier()
+	privatemodeRelease := newPrivatemodeReleaseWatcher()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -328,6 +329,8 @@ func main() {
 	s := &state{}
 	go reverifyLoop(ctx, s, *flagEnclaveHost, *flagCodeRepo, *flagReverifyEvery)
 	go custodyListAttestor.refreshLoop(ctx)
+	go privatemodeRelease.root.refreshLoop(ctx)
+	go privatemodeRelease.pollLoop(ctx)
 
 	// If using a path-based socket, remove any stale entry from a
 	// crashed previous run. Abstract sockets (@-prefix) don't need
@@ -436,6 +439,7 @@ func main() {
 		_ = json.NewEncoder(w).Encode(verified)
 	})
 	mux.HandleFunc("/verify-custody-list", custodyListAttestor.handle)
+	mux.HandleFunc("/privatemode-release", privatemodeRelease.handle)
 
 	srv := &http.Server{
 		Handler:           mux,

@@ -17,4 +17,9 @@ func startProcess(ctx context.Context) (*http.Client, <-chan struct{}, error) {
 	return client, nil, err
 }
 
+func startProcessOnPort(ctx context.Context, _ []byte, _ int) (*http.Client, <-chan struct{}, func(), error) {
+	client, err := Start(ctx)
+	return client, nil, nil, err
+}
+
 func ProxyEntrypoint() bool { return false }

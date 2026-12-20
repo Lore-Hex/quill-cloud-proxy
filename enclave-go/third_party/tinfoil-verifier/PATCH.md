@@ -92,6 +92,38 @@ None of the additions changes `NewClient`, `VerifyBundle`,
 `VerifyAttestation`, the Tinfoil verification path, a trust root, or this
 module's `go.mod` and `go.sum`.
 
+## GitHub immutable release verification for Privatemode manifests
+
+Additional files let the embedding sidecar verify GitHub's immutable release
+attestation over `edgelesssys/privatemode-public`'s `manifest.json` using
+GitHub's Sigstore trusted root rather than the public Sigstore root. No
+existing verification logic or Sigstore path behavior was changed.
+
+1. `sigstore/release.go` adds `(*Client).VerifyGitHubRelease(artifact,
+   bundleJSON)`, `EmbeddedGitHubTrustedRoot()`, and `EmbeddedGitHubTUFRoot()`,
+   embedding GitHub's trusted root (`sigstore/github-trusted-root.json`) and
+   GitHub's initial TUF root (`sigstore/tuf-root.json`).
+   `VerifyGitHubRelease` accepts only a `v0.3` Sigstore protobuf bundle holding
+   an `application/vnd.in-toto+json` DSSE envelope (message signatures are
+   refused) and requires at least one verified RFC 3161 timestamp
+   (`verify.WithSignedTimestamps(1)`): GitHub's internal CA issues no SCTs and
+   writes no transparency log entry. The leaf certificate must carry exact SAN
+   `https://dotcom.releases.github.com` exclusively and no Fulcio OIDC issuer
+   extension (issuer regexp `^$`, matching GitHub CLI's strict release
+   verification). The verified in-toto v1 statement must carry
+   `predicateType` `https://in-toto.io/attestation/release/v0.2`,
+   `predicate.repository` `edgelesssys/privatemode-public`, `repositoryId`
+   `934881228`, `ownerId` `58512657`, a strict `vMAJOR.MINOR.PATCH` `tag`
+   matching the `purl` tag, and exactly one subject named `manifest.json` whose
+   `sha256` digest matches `artifact`. It returns the verified release tag and
+   the earliest verified RFC 3161 timestamp.
+2. `sigstore/context.go` generalizes its private-cache stateful TUF fetch
+   helper and adds `NewGitHubClientWithState(ctx, previous)` for repository
+   `https://tuf-repo.github.com` starting from the embedded `tuf-root.json`
+   when `previous` is nil and applying the same monotonic TUF state rules.
+   `NewClientWithState` keeps the public Sigstore repository and behavior
+   unchanged.
+
 ## Dependency security updates
 
 `go.mod` and `go.sum` also differ from upstream. The October 2026 security

@@ -286,17 +286,26 @@ func main() {
 	registry := auth.New(boot.Devices)
 	deviceBlob, _ := json.Marshal(boot.Devices)
 	if strings.TrimSpace(boot.ProviderAPIKeys["privatemode"]) != "" {
-		var probeOnce sync.Once
-		go privatemode.Supervise(ctx, func(client *http.Client) {
-			llm.ConfigurePrivatemode(client)
-			if client != nil && os.Getenv("QUILL_PRIVATEMODE_BOOT_PROBE") != "off" {
-				probeOnce.Do(func() {
-					go llm.ProbePrivatemode(ctx, boot.ProviderAPIKeys["privatemode"], func(result llm.PrivatemodeProbeResult) {
-						recordPrivatemodeProbe(result)
-						_ = json.NewEncoder(os.Stderr).Encode(result)
-					})
-				})
+		var sidecarClient *http.Client
+		if privatemodeAutoReleaseEnabled() {
+			if client, sidecarErr := llm.PinnedSidecarHTTPClient(); sidecarErr != nil {
+				fmt.Fprintln(os.Stderr, "privatemode.auto_release_unavailable reason=no_sidecar")
+			} else {
+				sidecarClient = client
 			}
+		} else {
+			fmt.Fprintln(os.Stderr, "privatemode.auto_release_disabled reason=env_off")
+		}
+		probeRunner := newPrivatemodeProbeRunner(ctx, boot.ProviderAPIKeys["privatemode"])
+		go privatemode.SuperviseWithReleases(ctx, privatemode.SuperviseOptions{
+			SidecarClient: sidecarClient,
+			PublishClient: llm.ConfigurePrivatemode,
+			PublishRelease: func(status privatemode.ReleaseStatus, switched bool) {
+				recordPrivatemodeReleaseStatus(status)
+				if switched && os.Getenv("QUILL_PRIVATEMODE_BOOT_PROBE") != "off" {
+					probeRunner.trigger()
+				}
+			},
 		})
 	}
 	br := llm.New(boot) // build-tag-gated: AWS Bedrock by default, GCP Vertex with -tags gcp

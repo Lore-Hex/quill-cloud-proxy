@@ -94,6 +94,18 @@ type custodyListResponse struct {
 
 type custodyListVerifier struct {
 	slots chan struct{}
+	*tufRootRefresher
+}
+
+// tufRootRefresher holds a Sigstore/GitHub trusted root in memory, starts from
+// a compiled fallback, refreshes it through TUF at startup and every 12 hours,
+// and supports bounded on-demand refreshes after verification failures with a
+// 10-minute pause between refresh attempts.
+type tufRootRefresher struct {
+	// scope and name format the single-line lifecycle logs, e.g.
+	// "custody list" and "Sigstore".
+	scope string
+	name  string
 
 	// current verifies every request. It starts as the compiled root and is
 	// replaced by each successful TUF fetch. It is nil only when the compiled
@@ -127,29 +139,37 @@ type custodyListVerifier struct {
 	tufState *sigstore.TUFState
 }
 
-func newCustodyListVerifier() *custodyListVerifier {
-	return newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithState)
-}
-
-func newCustodyListVerifierFrom(compiledRoot []byte, fetch func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)) *custodyListVerifier {
-	v := &custodyListVerifier{
-		slots: make(chan struct{}, custodyListConcurrency),
+func newTUFRootRefresher(scope, rootName string, compiledRoot []byte, fetch func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)) *tufRootRefresher {
+	r := &tufRootRefresher{
+		scope: scope,
+		name:  rootName,
 		fetch: fetch,
 		after: time.After,
 		now:   time.Now,
 	}
 	client, err := sigstore.NewClientFromJSON(compiledRoot)
 	if err != nil {
-		log.Printf("custody list: compiled Sigstore trusted root is unusable: %s", custodyListOneLine(err.Error()))
-		return v
+		log.Printf("%s: compiled %s trusted root is unusable: %s", r.scope, r.name, custodyListOneLine(err.Error()))
+		return r
 	}
-	v.current.Store(client)
-	return v
+	r.current.Store(client)
+	return r
+}
+
+func newCustodyListVerifier() *custodyListVerifier {
+	return newCustodyListVerifierFrom(tinfoilclient.EmbeddedTrustedRoot(), sigstore.NewClientWithState)
+}
+
+func newCustodyListVerifierFrom(compiledRoot []byte, fetch func(context.Context, *sigstore.TUFState) (*sigstore.Client, *sigstore.TUFState, error)) *custodyListVerifier {
+	return &custodyListVerifier{
+		slots:            make(chan struct{}, custodyListConcurrency),
+		tufRootRefresher: newTUFRootRefresher("custody list", "Sigstore", compiledRoot, fetch),
+	}
 }
 
 // refreshLoop fetches the trusted root through TUF at start and then once per
 // interval until ctx ends. It runs beside the server; no request waits for it.
-func (v *custodyListVerifier) refreshLoop(ctx context.Context) {
+func (v *tufRootRefresher) refreshLoop(ctx context.Context) {
 	for {
 		if ended := v.startRefresh(false); ended != nil {
 			select {
@@ -170,7 +190,7 @@ func (v *custodyListVerifier) refreshLoop(ctx context.Context) {
 // that fetch has ended, or was given up, and its outcome is in place. It
 // starts nothing and returns nil while another fetch is still in progress, and
 // for a fetch on demand also when the last fetch was started within the pause.
-func (v *custodyListVerifier) startRefresh(onDemand bool) <-chan struct{} {
+func (v *tufRootRefresher) startRefresh(onDemand bool) <-chan struct{} {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.running != nil {
@@ -201,7 +221,7 @@ func (v *custodyListVerifier) startRefresh(onDemand bool) <-chan struct{} {
 // fetch may start, and whatever the given-up fetch returns in the end is
 // dropped, never stored. One goroutine stays behind for as long as such a
 // fetch is stuck.
-func (v *custodyListVerifier) runRefresh(ended chan struct{}, previous *sigstore.TUFState) {
+func (v *tufRootRefresher) runRefresh(ended chan struct{}, previous *sigstore.TUFState) {
 	ctx, cancel := context.WithTimeout(context.Background(), custodyListRootFetchLimit)
 	defer cancel()
 	returned := make(chan custodyListRootFetch)
@@ -211,7 +231,7 @@ func (v *custodyListVerifier) runRefresh(ended chan struct{}, previous *sigstore
 		select {
 		case returned <- custodyListRootFetch{client: client, state: state, err: err}:
 		case <-givenUp:
-			log.Printf("custody list: a Sigstore trusted root fetch returned after it was given up; its result is dropped")
+			log.Printf("%s: a %s trusted root fetch returned after it was given up; its result is dropped", v.scope, v.name)
 		}
 	}()
 	var fetched custodyListRootFetch
@@ -229,9 +249,9 @@ func (v *custodyListVerifier) runRefresh(ended chan struct{}, previous *sigstore
 	v.running = nil
 	v.mu.Unlock()
 	if fetched.err != nil {
-		log.Printf("custody list: Sigstore trusted root refresh failed, keeping the current root: %s", custodyListOneLine(fetched.err.Error()))
+		log.Printf("%s: %s trusted root refresh failed, keeping the current root: %s", v.scope, v.name, custodyListOneLine(fetched.err.Error()))
 	} else {
-		log.Printf("custody list: Sigstore trusted root refreshed through TUF")
+		log.Printf("%s: %s trusted root refreshed through TUF", v.scope, v.name)
 	}
 	close(ended)
 }
@@ -242,7 +262,7 @@ type custodyListRootFetch struct {
 	err    error
 }
 
-func (v *custodyListVerifier) fetchRoot(ctx context.Context, previous *sigstore.TUFState) (client *sigstore.Client, state *sigstore.TUFState, err error) {
+func (v *tufRootRefresher) fetchRoot(ctx context.Context, previous *sigstore.TUFState) (client *sigstore.Client, state *sigstore.TUFState, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			client, state, err = nil, nil, fmt.Errorf("panic: %v", recovered)
@@ -256,6 +276,23 @@ func (v *custodyListVerifier) fetchRoot(ctx context.Context, previous *sigstore.
 		return nil, nil, errors.New("no state returned")
 	}
 	return client, state, err
+}
+
+// refreshOnDemand attempts one bounded on-demand refresh (subject to the
+// 10-minute pause) and returns the refreshed client if it differs from prior.
+func (v *tufRootRefresher) refreshOnDemand(ctx context.Context, prior *sigstore.Client) *sigstore.Client {
+	if ended := v.startRefresh(true); ended != nil {
+		select {
+		case <-ended:
+		case <-v.after(custodyListOnDemandLimit):
+			log.Printf("%s: %s trusted root refresh on demand did not finish in %s", v.scope, v.name, custodyListOnDemandLimit)
+		case <-ctx.Done():
+		}
+	}
+	if refreshed := v.current.Load(); refreshed != nil && refreshed != prior {
+		return refreshed
+	}
+	return nil
 }
 
 // handle serves POST /verify-custody-list. Its only 200 answer is built from
@@ -315,15 +352,7 @@ func (v *custodyListVerifier) verify(ctx context.Context, document, bundle []byt
 	if err == nil {
 		return response, nil
 	}
-	if ended := v.startRefresh(true); ended != nil {
-		select {
-		case <-ended:
-		case <-v.after(custodyListOnDemandLimit):
-			log.Printf("custody list: Sigstore trusted root refresh on demand did not finish in %s", custodyListOnDemandLimit)
-		case <-ctx.Done():
-		}
-	}
-	if refreshed := v.current.Load(); refreshed != nil && refreshed != client {
+	if refreshed := v.refreshOnDemand(ctx, client); refreshed != nil {
 		return verifyCustodyList(refreshed, document, bundle)
 	}
 	return nil, err

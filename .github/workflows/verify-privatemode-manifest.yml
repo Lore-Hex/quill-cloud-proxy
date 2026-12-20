@@ -9,6 +9,8 @@ on:
       - "tools/check_privatemode_manifest.py"
       - "tools/test_check_privatemode_manifest.py"
       - ".github/workflows/verify-privatemode-manifest.yml"
+      - "enclave-go/internal/privatemode/manifest.json"
+      - "enclave-go/internal/privatemode/client.go"
 
 permissions:
   contents: read
@@ -27,6 +29,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 -m unittest discover -s tools -p test_check_privatemode_manifest.py
-      - name: Detect upstream deployment drift without changing trust
+      - name: Verify live Privatemode manifest against compiled pin or signed release and limits
         if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/check_privatemode_manifest.py
