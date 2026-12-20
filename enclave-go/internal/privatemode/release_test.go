@@ -2911,8 +2911,8 @@ func TestDefaultDrainIdleDurationCoversPreSendGap(t *testing.T) {
 	// Documented literal mirrors internal/llm/multimodal.go:imageFetchTimeout (15s),
 	// and internal/llm/privatemode_test.go asserts the relation against the real constant.
 	const documentedImageFetchTimeout = 15 * time.Second
-	if DefaultDrainIdleDuration != 2*time.Minute {
-		t.Fatalf("DefaultDrainIdleDuration = %s, want 2m", DefaultDrainIdleDuration)
+	if DefaultDrainIdleDuration != 6*time.Minute {
+		t.Fatalf("DefaultDrainIdleDuration = %s, want 6m", DefaultDrainIdleDuration)
 	}
 	if DefaultDrainIdleDuration <= documentedImageFetchTimeout {
 		t.Fatalf("DefaultDrainIdleDuration (%s) must exceed documented imageFetchTimeout (%s)", DefaultDrainIdleDuration, documentedImageFetchTimeout)
@@ -2985,19 +2985,19 @@ func TestReleaseSupervisorDrainReleasesOnCanceledAbandonedBody(t *testing.T) {
 		}
 
 		// Cancel request context without touching resp.Body: count drops to 0,
-		// so the 2-minute drain idle period starts now (NOT immediate stop!).
+		// so the 6-minute drain idle period starts now (NOT immediate stop!).
 		cancelReq()
 		time.Sleep(defaultDrainIdleDuration - time.Second)
 		synctest.Wait()
 		if p1.dead() {
-			t.Fatal("p1 stopped before 2-minute drain idle period elapsed after cancel")
+			t.Fatal("p1 stopped before 6-minute drain idle period elapsed after cancel")
 		}
 
-		// Crossing the 2-minute idle boundary stops p1 (long before the 35m max cap).
+		// Crossing the 6-minute idle boundary stops p1 (long before the 35m max cap).
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if !p1.dead() {
-			t.Fatal("p1 did not stop after 2-minute idle period following request cancellation")
+			t.Fatal("p1 did not stop after 6-minute idle period following request cancellation")
 		}
 
 		cancel()

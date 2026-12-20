@@ -13,8 +13,9 @@ import (
 
 // DefaultDrainIdleDuration is how long a retiring proxy stays alive after its
 // in-flight count reaches zero. It stays well above every gap between picking
-// a client and reaching RoundTrip (such as the 15 s image fetch limit).
-const DefaultDrainIdleDuration = 2 * time.Minute
+// a client and reaching RoundTrip: one request may fetch many images, up to
+// 15 s each, within the 300 s first-byte budget.
+const DefaultDrainIdleDuration = 6 * time.Minute
 
 const (
 	defaultDrainIdleDuration   = DefaultDrainIdleDuration

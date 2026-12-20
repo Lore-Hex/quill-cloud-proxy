@@ -196,8 +196,8 @@ func TestPrivatemodeIncompleteStreamsAreNotSuccessful(t *testing.T) {
 }
 
 func TestPrivatemodeDrainIdleExceedsPreSendImageFetchLimit(t *testing.T) {
-	if privatemode.DefaultDrainIdleDuration < 2*time.Minute {
-		t.Fatalf("privatemode.DefaultDrainIdleDuration = %s, want >= 2m", privatemode.DefaultDrainIdleDuration)
+	if privatemode.DefaultDrainIdleDuration <= 5*time.Minute {
+		t.Fatalf("privatemode.DefaultDrainIdleDuration = %s, want more than the 5m first-byte budget", privatemode.DefaultDrainIdleDuration)
 	}
 	if privatemode.DefaultDrainIdleDuration <= imageFetchTimeout {
 		t.Fatalf("privatemode.DefaultDrainIdleDuration (%s) must exceed imageFetchTimeout (%s)", privatemode.DefaultDrainIdleDuration, imageFetchTimeout)
