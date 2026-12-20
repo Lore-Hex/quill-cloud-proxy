@@ -7,11 +7,19 @@ import (
 	"unicode/utf8"
 )
 
-// Published Search Lite list price ($1.10 per 1,000), not an invoice reading.
+// Use the Search Lite list price ($1.10 per 1,000) as a fixed tariff for both
+// direct and routed Lite searches. This is not a WebRouter invoice reading.
 // This tariff is only valid with Lite depth and no full-content extraction.
 const NimblewayLiteMicrodollars = 1_100
 
 type NimblewayClient struct{ *bearerClient }
+type WebRouterClient struct{ *bearerClient }
+
+type nimbleHit struct {
+	Title       string `json:"title"`
+	URL         string `json:"url"`
+	Description string `json:"description"`
+}
 
 func NewNimblewayClient(options BearerOptions) (*NimblewayClient, error) {
 	client, err := newBearerClient(options, "https://api.nimbleway.com/v2/search")
@@ -21,13 +29,21 @@ func NewNimblewayClient(options BearerOptions) (*NimblewayClient, error) {
 	return &NimblewayClient{client}, nil
 }
 
-func (c *NimblewayClient) Search(ctx context.Context, query string, options SearchOptions) (Result, error) {
+func NewWebRouterClient(options BearerOptions) (*WebRouterClient, error) {
+	client, err := newBearerClient(options, "https://api.nimbleway.com/v2/web-router/search")
+	if err != nil {
+		return nil, err
+	}
+	return &WebRouterClient{client}, nil
+}
+
+func nimbleLitePayload(query string, options SearchOptions) (map[string]any, int, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || !utf8.ValidString(query) || len(query) > MaxQueryBytes {
-		return Result{}, errors.New("invalid Nimbleway search query")
+		return nil, 0, errors.New("invalid Nimbleway search query")
 	}
 	if options.SearchType != "" && options.SearchType != "auto" {
-		return Result{}, errors.New("Nimbleway does not support Exa search modes")
+		return nil, 0, errors.New("Nimbleway does not support Exa search modes")
 	}
 	count := options.NumResults
 	if count < 1 {
@@ -35,7 +51,7 @@ func (c *NimblewayClient) Search(ctx context.Context, query string, options Sear
 	}
 	count = min(count, maxNumResults)
 	payload := map[string]any{
-		"query": query, "max_results": count, "search_depth": "lite", "full_content": false,
+		"query": query, "max_results": count, "search_depth": "lite",
 	}
 	if len(options.IncludeDomains) > 0 {
 		payload["include_domains"] = options.IncludeDomains
@@ -46,30 +62,70 @@ func (c *NimblewayClient) Search(ctx context.Context, query string, options Sear
 	if options.UserLocation != "" {
 		payload["country"] = strings.ToUpper(options.UserLocation)
 	}
+	return payload, count, nil
+}
+
+func (c *NimblewayClient) Search(ctx context.Context, query string, options SearchOptions) (Result, error) {
+	payload, count, err := nimbleLitePayload(query, options)
+	if err != nil {
+		return Result{}, err
+	}
+	payload["full_content"] = false
 	var decoded struct {
-		RequestID string `json:"request_id"`
-		Results   []struct {
-			Title       string `json:"title"`
-			URL         string `json:"url"`
-			Description string `json:"description"`
-		} `json:"results"`
+		RequestID string      `json:"request_id"`
+		Results   []nimbleHit `json:"results"`
 	}
 	if _, err := c.post(ctx, payload, &decoded); err != nil {
 		return Result{}, err
 	}
-	if strings.TrimSpace(decoded.RequestID) == "" || decoded.Results == nil || len(decoded.Results) > count {
+	return nimbleLiteResult(decoded.RequestID, decoded.Results, count, options.MaxCharacters)
+}
+
+func (c *WebRouterClient) Search(ctx context.Context, query string, options SearchOptions) (Result, error) {
+	payload, count, err := nimbleLitePayload(query, options)
+	if err != nil {
+		return Result{}, err
+	}
+	var decoded struct {
+		Meta struct {
+			Tool string `json:"tool"`
+		} `json:"meta"`
+		Result struct {
+			Provider string      `json:"provider"`
+			OwnKey   *bool       `json:"own_key"`
+			Results  []nimbleHit `json:"results"`
+		} `json:"result"`
+	}
+	headers, err := c.post(ctx, payload, &decoded)
+	if err != nil {
+		return Result{}, err
+	}
+	// Only account-managed search is qualified, not jobs or linked provider keys.
+	r := decoded.Result
+	if decoded.Meta.Tool != "search" || r.Provider != "nimble_selection" || r.OwnKey == nil || *r.OwnKey {
+		return Result{}, errors.New("unexpected WebRouter search response")
+	}
+	result, err := nimbleLiteResult(headers.Get("X-Nimble-Request-Id"), r.Results, count, options.MaxCharacters)
+	if len(r.Results) != 0 && len(result.Sources) == 0 {
+		return Result{}, errors.New("invalid WebRouter sources")
+	}
+	return result, err
+}
+
+func nimbleLiteResult(id string, hits []nimbleHit, count, maxCharacters int) (Result, error) {
+	if strings.TrimSpace(id) == "" || hits == nil || len(hits) > count {
 		return Result{}, errors.New("invalid Nimbleway search response")
 	}
-	rows := make([]exaResult, 0, len(decoded.Results))
-	for _, row := range decoded.Results {
+	rows := make([]exaResult, 0, len(hits))
+	for _, row := range hits {
 		description := row.Description
-		if options.MaxCharacters > 0 {
-			description = truncateUTF8(description, options.MaxCharacters)
+		if maxCharacters > 0 {
+			description = truncateUTF8(description, maxCharacters)
 		}
 		rows = append(rows, exaResult{Title: row.Title, URL: row.URL, Text: description})
 	}
 	return Result{
-		RequestID:        truncateUTF8(strings.TrimSpace(decoded.RequestID), 256),
+		RequestID:        truncateUTF8(strings.TrimSpace(id), 256),
 		Sources:          sanitizeSources(rows, count),
 		CostMicrodollars: NimblewayLiteMicrodollars,
 	}, nil

@@ -19,67 +19,76 @@ import (
 func TestContextWebSearchEndToEnd(t *testing.T) {
 	for _, route := range []string{"responses", "chat/completions"} {
 		for _, tc := range []struct {
-			stream  bool
-			credits int // Zero selects the flat-priced Nimbleway engine.
-		}{{false, 1}, {true, 1}, {false, 2}, {true, 2}, {false, 0}, {true, 0}} {
-			stream := tc.stream
-			engine, searchClient := "context.dev", &enclaveContextSearchClient
+			engine       string
+			searchClient *websearch.Client
+			credits      int
+		}{
+			{"context.dev", &enclaveContextSearchClient, 1},
+			{"context.dev", &enclaveContextSearchClient, 2},
+			{"nimbleway", &enclaveNimblewaySearchClient, 0},
+			{"webrouter", &enclaveWebRouterSearchClient, 0},
+		} {
+			engine, searchClient := tc.engine, tc.searchClient
 			reservation, cost := 12000, tc.credits*websearch.ContextCreditMicrodollars
 			charge := cost
 			expectedFields := []string{`"web_search_credit_microdollars":6000`, fmt.Sprintf(`"web_search_credits":%d`, tc.credits), `"conservative_credit_tariff"`}
 			if tc.credits == 0 {
-				engine, searchClient = "nimbleway", &enclaveNimblewaySearchClient
 				reservation, cost, charge = 1161, 1100, 1161
 				expectedFields = []string{`"lite_list_price_plus_markup"`}
+				if engine == "webrouter" {
+					expectedFields = []string{`"lite_tariff_plus_markup"`}
+				}
 			}
-			t.Run(fmt.Sprintf("%s/%s/stream=%t/credits=%d", engine, route, stream, tc.credits), func(t *testing.T) {
-				previousExa, previousClient := enclaveWebSearchClient, *searchClient
-				enclaveWebSearchClient = nil
-				searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: cost, Sources: []websearch.Source{{Title: "Release", URL: "https://example.com/release", Snippet: "Evidence"}}}}}
-				*searchClient = searcher
-				t.Cleanup(func() { enclaveWebSearchClient, *searchClient = previousExa, previousClient })
-				gateway, recorder, closeGateway := newFusionGatewayRecorder(t)
-				defer closeGateway()
-				server, client := net.Pipe()
-				defer client.Close()
-				go serveOne(context.Background(), server, auth.New(nil), webSearchScriptedLLM{}, nil, nil, gateway, nil)
-				input := `"input":"What changed?","store":false`
-				if route == "chat/completions" {
-					input = `"messages":[{"role":"user","content":"What changed?"}],"stream_options":{"include_usage":true}`
-				}
-				request := fmt.Sprintf(`{"model":"test/model",%s,"tools":[{"type":"web_search","engine":%q}],"tool_choice":"required","max_tool_calls":1,"stream":%t}`, input, engine, stream)
-				if _, err := fmt.Fprintf(client, "POST /v1/%s HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", route, len(request), request); err != nil {
-					t.Fatal(err)
-				}
-				response, err := http.ReadResponse(bufio.NewReader(client), nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer response.Body.Close()
-				body, _ := io.ReadAll(response.Body)
-				if response.StatusCode != 200 {
-					t.Fatalf("status=%d body=%s", response.StatusCode, body)
-				}
-				for _, expected := range append(expectedFields, fmt.Sprintf(`"web_search_engine":%q`, engine), fmt.Sprintf(`"web_search_cost_microdollars":%d`, charge), "https://example.com/release") {
-					if !bytes.Contains(body, []byte(expected)) {
-						t.Fatalf("missing %s: %s", expected, body)
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/stream=%t/credits=%d", engine, route, stream, tc.credits), func(t *testing.T) {
+					previousExa, previousClient := enclaveWebSearchClient, *searchClient
+					enclaveWebSearchClient = nil
+					searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: cost, Sources: []websearch.Source{{Title: "Release", URL: "https://example.com/release", Snippet: "Evidence"}}}}}
+					*searchClient = searcher
+					t.Cleanup(func() { enclaveWebSearchClient, *searchClient = previousExa, previousClient })
+					gateway, recorder, closeGateway := newFusionGatewayRecorder(t)
+					defer closeGateway()
+					server, client := net.Pipe()
+					defer client.Close()
+					go serveOne(context.Background(), server, auth.New(nil), webSearchScriptedLLM{}, nil, nil, gateway, nil)
+					input := `"input":"What changed?","store":false`
+					if route == "chat/completions" {
+						input = `"messages":[{"role":"user","content":"What changed?"}],"stream_options":{"include_usage":true}`
 					}
-				}
-				if bytes.Contains(body, []byte(`"operator_web_search_cost_microdollars"`)) {
-					t.Fatal("estimated tariff labeled actual operator cost")
-				}
-				if len(searcher.queries) != 1 {
-					t.Fatal("incorrect search count")
-				}
-				recorder.mu.Lock()
-				defer recorder.mu.Unlock()
-				if len(recorder.authorize) != 2 || len(recorder.settle) != 2 || len(recorder.refund) != 0 {
-					t.Fatal("unexpected billing operations")
-				}
-				if recorder.authorize[0]["additional_cost_reservation_microdollars"] != float64(reservation) || recorder.settle[0]["additional_cost_microdollars"] != float64(charge) {
-					t.Fatal("wrong search reserve/settle")
-				}
-			})
+					request := fmt.Sprintf(`{"model":"test/model",%s,"tools":[{"type":"web_search","engine":%q}],"tool_choice":"required","max_tool_calls":1,"stream":%t}`, input, engine, stream)
+					if _, err := fmt.Fprintf(client, "POST /v1/%s HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", route, len(request), request); err != nil {
+						t.Fatal(err)
+					}
+					response, err := http.ReadResponse(bufio.NewReader(client), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer response.Body.Close()
+					body, _ := io.ReadAll(response.Body)
+					if response.StatusCode != 200 {
+						t.Fatalf("status=%d body=%s", response.StatusCode, body)
+					}
+					for _, expected := range append(expectedFields, fmt.Sprintf(`"web_search_engine":%q`, engine), fmt.Sprintf(`"web_search_cost_microdollars":%d`, charge), "https://example.com/release") {
+						if !bytes.Contains(body, []byte(expected)) {
+							t.Fatalf("missing %s: %s", expected, body)
+						}
+					}
+					if bytes.Contains(body, []byte(`"operator_web_search_cost_microdollars"`)) {
+						t.Fatal("estimated tariff labeled actual operator cost")
+					}
+					if len(searcher.queries) != 1 {
+						t.Fatal("incorrect search count")
+					}
+					recorder.mu.Lock()
+					defer recorder.mu.Unlock()
+					if len(recorder.authorize) != 2 || len(recorder.settle) != 2 || len(recorder.refund) != 0 {
+						t.Fatal("unexpected billing operations")
+					}
+					if recorder.authorize[0]["additional_cost_reservation_microdollars"] != float64(reservation) || recorder.settle[0]["additional_cost_microdollars"] != float64(charge) {
+						t.Fatal("wrong search reserve/settle")
+					}
+				})
+			}
 		}
 	}
 }

@@ -228,7 +228,7 @@ func parseExaWebSearchParameters(parameters map[string]any, context string) (*ty
 			switch engine {
 			case "", "auto", "exa":
 				config.Engine = "exa"
-			case "context.dev", "nimbleway":
+			case "context.dev", "nimbleway", "webrouter":
 				config.Engine = engine
 			default:
 				return nil, &AdapterError{Status: 501, Message: "not_supported_in_alpha", Context: context + ".engine"}
@@ -311,7 +311,7 @@ func parseExaWebSearchParameters(parameters map[string]any, context string) (*ty
 }
 
 func validateSearchDomains(config *types.ResponseWebSearchConfig) (*types.ResponseWebSearchConfig, error) {
-	if config.Engine == "nimbleway" && (len(config.AllowedDomains) > 50 || len(config.BlockedDomains) > 50) {
+	if (config.Engine == "nimbleway" || config.Engine == "webrouter") && (len(config.AllowedDomains) > 50 || len(config.BlockedDomains) > 50) {
 		return nil, &AdapterError{Status: 400, Message: "Nimbleway supports up to 50 domains per filter", Context: "tools.filters"}
 	}
 	return config, nil

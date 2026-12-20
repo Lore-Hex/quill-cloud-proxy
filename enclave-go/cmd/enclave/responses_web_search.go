@@ -33,7 +33,7 @@ const maxWebSearchCostPerCallMicrodollars = 100_000
 // The input is capped before pricing. context.dev already returns a retail tariff.
 func webSearchCustomerMicrodollars(engine string, cost int) int {
 	const markupBasisPoints = 550
-	if engine == "" || engine == "exa" || engine == "nimbleway" {
+	if engine == "" || engine == "exa" || engine == "nimbleway" || engine == "webrouter" {
 		return cost + (cost*markupBasisPoints+9_999)/10_000
 	}
 	return cost
@@ -47,16 +47,19 @@ type webSearchCharge struct {
 var enclaveWebSearchClient websearch.Client
 var enclaveContextSearchClient websearch.Client
 var enclaveNimblewaySearchClient websearch.Client
+var enclaveWebRouterSearchClient websearch.Client
 
 func configureNimblewaySearch(apiKey string) {
 	httpc := llm.NewProviderHTTPClient()
 	httpc.Timeout = 15 * time.Second
-	client, err := websearch.NewNimblewayClient(websearch.BearerOptions{APIKey: apiKey, HTTPClient: httpc})
-	if err != nil {
-		enclaveNimblewaySearchClient = nil
-		return
+	options := websearch.BearerOptions{APIKey: apiKey, HTTPClient: httpc}
+	enclaveNimblewaySearchClient, enclaveWebRouterSearchClient = nil, nil
+	if client, err := websearch.NewNimblewayClient(options); err == nil {
+		enclaveNimblewaySearchClient = client
 	}
-	enclaveNimblewaySearchClient = client
+	if client, err := websearch.NewWebRouterClient(options); err == nil {
+		enclaveWebRouterSearchClient = client
+	}
 }
 
 func configureContextSearch(apiKey string) {
@@ -79,6 +82,9 @@ func selectedWebSearchClient(config *types.ResponseWebSearchConfig) websearch.Cl
 	}
 	if config.Engine == "nimbleway" {
 		return enclaveNimblewaySearchClient
+	}
+	if config.Engine == "webrouter" {
+		return enclaveWebRouterSearchClient
 	}
 	return nil
 }
@@ -414,7 +420,7 @@ func webSearchReservationMicrodollars(config *types.ResponseWebSearchConfig) int
 	switch config.Engine {
 	case "context.dev":
 		perCall = websearch.ContextMaxCredits(results) * websearch.ContextCreditMicrodollars
-	case "nimbleway":
+	case "nimbleway", "webrouter":
 		perCall = websearch.NimblewayLiteMicrodollars
 	}
 	calls := max(1, config.MaxCalls)
