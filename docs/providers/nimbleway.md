@@ -22,26 +22,26 @@ the generated query, optional domain filters (50 per list), result count and
 optional country. Both engines use Lite depth with no full-page extraction.
 Direct search uses `/v2/search`; WebRouter uses only `/v2/web-router/search`
 on `https://api.nimbleway.com`, never the general route or job endpoints.
-Neither follows redirects. In the managed Nimble account, link only dedicated
-Parallel, Exa and Context.dev search keys. Never forward provider keys with
-the search request. Nimble tries linked keys first and may use its own
-providers. Verify `web_search_providers` in request order: a named provider
-requires `own_key: true`, while `nimble_selection` means `own_key: false`.
-This is evidence after the call, not a way to restrict which provider sees
-the query. Do not treat a managed response as proof of a linked-key search.
+Neither follows redirects. Keep all third-party search keys unlinked in this
+Nimble account. Never forward provider keys with a search. WebRouter accepts
+only receipts with `own_key: false` and `provider: nimble_selection`. This
+checks a completed search, not the account configuration before dispatch.
+If the receipt changes, stop using WebRouter and check the account with Nimble.
 
-WebRouter has account-level zero data retention at Nimble. This does not
-establish each downstream provider's policy. Hosted-search privacy exclusions
-still apply; no ZDR route or confidential compute eligibility is implied.
+The WebRouter agreement covers zero data retention across the managed chain,
+including retries. ZDR requests must explicitly select `webrouter`; no other
+engine is eligible. Both model calls retain the ZDR filter. Verified, Trusted,
+EU and Green routes remain blocked. This does not grant direct Nimble Search
+Lite or other standalone engines ZDR eligibility.
 
-[Published price](https://www.nimbleway.com/pricing): $1.10 per 1,000 Lite
-calls. Reserve 1,161 microdollars per allowed call (1,100 plus 5.5%, rounded
-up per call). Settle validated calls only, separately from model charges.
-The routed Lite tariff uses the same basis, not measured invoice data.
-Usage reports `web_search_engine: webrouter` and `lite_tariff_plus_markup`.
-Requalify this tariff
-before changing search depth, content options or rate.
+Managed WebRouter is free. No search reservation, fee or markup applies.
+Model calls are billed as usual. Verify `web_search_engine: webrouter`,
+`web_search_pricing_basis: free`, `web_search_cost_microdollars: 0` and one
+`nimble_selection` entry in `web_search_providers` per search.
+Direct Search Lite still uses its [published price](https://www.nimbleway.com/pricing)
+of $1.10 per 1,000 calls: reserve 1,161 microdollars per allowed call
+(1,100 plus 5.5%, rounded up) and settle validated calls only.
 
 Before advertising availability, verify the measured deployment, exercise
 bounded forced searches on both API surfaces, and check citations, engine,
-call count, settlement and rejection on a restricted route.
+call count, settlement, ZDR success and rejection on a restricted route.

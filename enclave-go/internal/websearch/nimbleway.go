@@ -7,9 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-// Use the Search Lite list price ($1.10 per 1,000) as a fixed tariff for both
-// direct and routed Lite searches. This is not a WebRouter invoice reading.
-// This tariff is only valid with Lite depth and no full-content extraction.
+// Direct Search Lite only. Managed WebRouter is free under our agreement.
 const NimblewayLiteMicrodollars = 1_100
 
 type NimblewayClient struct{ *bearerClient }
@@ -78,7 +76,11 @@ func (c *NimblewayClient) Search(ctx context.Context, query string, options Sear
 	if _, err := c.post(ctx, payload, &decoded); err != nil {
 		return Result{}, err
 	}
-	return nimbleLiteResult(decoded.RequestID, decoded.Results, count, options.MaxCharacters)
+	result, err := nimbleLiteResult(decoded.RequestID, decoded.Results, count, options.MaxCharacters)
+	if err == nil {
+		result.CostMicrodollars = NimblewayLiteMicrodollars
+	}
+	return result, err
 }
 
 func (c *WebRouterClient) Search(ctx context.Context, query string, options SearchOptions) (Result, error) {
@@ -100,23 +102,11 @@ func (c *WebRouterClient) Search(ctx context.Context, query string, options Sear
 	if err != nil {
 		return Result{}, err
 	}
-	// Managed WebRouter links our provider keys at the account level. Never
-	// accept a provider key in the tool or forward a key in the search payload.
+	// Our free, ZDR agreement covers Nimble-managed routing only. This is
+	// a receipt check; the Nimble account must have no linked provider keys.
 	r := decoded.Result
-	if decoded.Meta.Tool != "search" || r.OwnKey == nil {
+	if decoded.Meta.Tool != "search" || r.OwnKey == nil || *r.OwnKey || r.Provider != "nimble_selection" {
 		return Result{}, errors.New("unexpected WebRouter search response")
-	}
-	provider := strings.ToLower(strings.TrimSpace(r.Provider))
-	if *r.OwnKey {
-		switch provider {
-		case "parallel", "exa", "context.dev":
-		case "context", "context_dev":
-			provider = "context.dev"
-		default:
-			return Result{}, errors.New("unknown WebRouter linked provider")
-		}
-	} else if provider != "nimble_selection" {
-		return Result{}, errors.New("unexpected WebRouter managed provider")
 	}
 	result, err := nimbleLiteResult(headers.Get("X-Nimble-Request-Id"), r.Results, count, options.MaxCharacters)
 	if err != nil {
@@ -125,7 +115,7 @@ func (c *WebRouterClient) Search(ctx context.Context, query string, options Sear
 	if len(r.Results) != 0 && len(result.Sources) == 0 {
 		return Result{}, errors.New("invalid WebRouter sources")
 	}
-	result.RoutedProvider = provider
+	result.RoutedProvider = r.Provider
 	return result, nil
 }
 
@@ -142,8 +132,7 @@ func nimbleLiteResult(id string, hits []nimbleHit, count, maxCharacters int) (Re
 		rows = append(rows, exaResult{Title: row.Title, URL: row.URL, Text: description})
 	}
 	return Result{
-		RequestID:        truncateUTF8(strings.TrimSpace(id), 256),
-		Sources:          sanitizeSources(rows, count),
-		CostMicrodollars: NimblewayLiteMicrodollars,
+		RequestID: truncateUTF8(strings.TrimSpace(id), 256),
+		Sources:   sanitizeSources(rows, count),
 	}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +34,7 @@ const maxWebSearchCostPerCallMicrodollars = 100_000
 // The input is capped before pricing. context.dev already returns a retail tariff.
 func webSearchCustomerMicrodollars(engine string, cost int) int {
 	const markupBasisPoints = 550
-	if engine == "" || engine == "exa" || engine == "nimbleway" || engine == "webrouter" {
+	if engine == "" || engine == "exa" || engine == "nimbleway" {
 		return cost + (cost*markupBasisPoints+9_999)/10_000
 	}
 	return cost
@@ -285,6 +286,16 @@ func executeResponsesWebSearch(
 	emitter webSearchEmitter,
 ) (responsesWebSearchOutcome, error) {
 	config := req.Response.WebSearch
+	// Pin the privacy requirement on both authorizations. The final call
+	// replaces the router alias with the planner's concrete model.
+	if config.Engine == "webrouter" && webSearchRequiresZDR(req) {
+		req = cloneChatRequest(req)
+		if req.Provider == nil {
+			req.Provider = &types.ProviderRouting{}
+		}
+		zdr := true
+		req.Provider.ZDR = &zdr
+	}
 	routeType := strings.TrimSpace(config.RouteType)
 	if routeType == "" {
 		routeType = "responses.web_search"
@@ -426,7 +437,9 @@ func webSearchReservationMicrodollars(config *types.ResponseWebSearchConfig) int
 	switch config.Engine {
 	case "context.dev":
 		perCall = websearch.ContextMaxCredits(results) * websearch.ContextCreditMicrodollars
-	case "nimbleway", "webrouter":
+	case "webrouter":
+		return 0
+	case "nimbleway":
 		perCall = websearch.NimblewayLiteMicrodollars
 	}
 	calls := max(1, config.MaxCalls)
@@ -495,7 +508,7 @@ func runPlannedWebSearch(
 	webCalls := make([]types.ResponseWebSearchCall, 0, len(queries))
 	for index, query := range queries {
 		resultCost := searchResults[index].CostMicrodollars
-		if resultCost < 0 || resultCost > maxWebSearchCostPerCallMicrodollars {
+		if resultCost < 0 || resultCost > maxWebSearchCostPerCallMicrodollars || (config.Engine == "webrouter" && resultCost != 0) {
 			return nil, webSearchCharge{}, elapsedMS, nil, nil, &adapter.AdapterError{
 				Status:  502,
 				Message: "web search provider cost exceeded the authorized bound",
@@ -767,15 +780,21 @@ func validateResponsesWebSearchPrivacy(req *types.OpenAIChatRequest) *adapter.Ad
 	if trustedrouter.ConfidentialOnly(trustedrouter.WithRequestPrivacy(context.Background(), req.Model, req.Models, req.Provider)) {
 		return webSearchPrivacyError()
 	}
-	if isWebSearchRestrictedModel(req.Model) {
+	if webSearchRequiresZDR(req) && (req.Response == nil || req.Response.WebSearch == nil || req.Response.WebSearch.Engine != "webrouter") {
 		return webSearchPrivacyError()
 	}
-	if req.Provider != nil {
-		privacy := strings.ToLower(strings.TrimSpace(req.Provider.MinPrivacy))
-		if (privacy != "" && privacy != "any") || (req.Provider.ZDR != nil && *req.Provider.ZDR) {
+	for _, model := range append([]string{req.Model}, req.Models...) {
+		if isWebSearchRestrictedModel(model) {
 			return webSearchPrivacyError()
 		}
-		if strings.EqualFold(strings.TrimSpace(req.Provider.DataCollection), "deny") || strings.EqualFold(strings.TrimSpace(req.Provider.Jurisdiction), "eu") {
+	}
+	if req.Provider != nil {
+		switch strings.ToLower(strings.TrimSpace(req.Provider.MinPrivacy)) {
+		case "", "any", "zdr", "zero_retention", "zero-retention":
+		default:
+			return webSearchPrivacyError()
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Provider.Jurisdiction), "eu") {
 			return webSearchPrivacyError()
 		}
 	}
@@ -801,9 +820,38 @@ func preflightResponsesWebSearchPrivacy(
 	return nil
 }
 
+func webSearchRequiresZDR(req *types.OpenAIChatRequest) bool {
+	if p := req.Provider; p != nil {
+		switch strings.ToLower(strings.TrimSpace(p.MinPrivacy)) {
+		case "zdr", "zero_retention", "zero-retention":
+			return true
+		}
+		if (p.ZDR != nil && *p.ZDR) || strings.EqualFold(strings.TrimSpace(p.DataCollection), "deny") {
+			return true
+		}
+	}
+	for _, id := range append([]string{req.Model}, req.Models...) {
+		parts := strings.Split(types.CanonicalRouterModelID(strings.ToLower(strings.TrimSpace(id))), ":")
+		if parts[0] == "trustedrouter/zdr" || slices.Contains(parts[1:], "zdr") {
+			return true
+		}
+	}
+	return false
+}
+
 func isWebSearchRestrictedModel(modelID string) bool {
-	model := strings.ToLower(strings.TrimSpace(modelID))
-	for _, prefix := range []string{"trustedrouter/zdr", "trustedrouter/e2e", "trustedrouter/confidential", "trustedrouter/eu", "trustedrouter/green"} {
+	parts := strings.Split(types.CanonicalRouterModelID(strings.ToLower(strings.TrimSpace(modelID))), ":")
+	for _, suffix := range parts[1:] {
+		switch suffix {
+		case "trusted", "verified", "e2e", "confidential", "eu", "green":
+			return true
+		}
+	}
+	model := parts[0]
+	if model == "trustedrouter/zdr" {
+		return false // Only the exact ZDR pool is eligible, not similarly named pools.
+	}
+	for _, prefix := range []string{"trustedrouter/zdr", "trustedrouter/e2e", "trustedrouter/confidential", "trustedrouter/verified", "trustedrouter/trusted", "trustedrouter/eu", "trustedrouter/green"} {
 		if model == prefix || strings.HasPrefix(model, prefix+"-") || strings.HasPrefix(model, prefix+"/") {
 			return true
 		}
