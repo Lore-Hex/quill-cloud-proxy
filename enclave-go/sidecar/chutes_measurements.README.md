@@ -2,14 +2,55 @@
 
 `chutes_measurements.json` contains the release-pinned snapshot fetched from
 `https://api.chutes.ai/servers/tee/measurements` on 2026-08-15, plus the eight
-live-verified 1.4.1 profiles and the single reviewed 1.5.0 profile described below.
+live-verified 1.4.1 profiles and the reviewed 1.5.0 and 1.6.0 profiles described below.
 
-SHA-256: `447bf6b9e74a6fbc818998852ccbc80cbff6f6d479a1b839e4064469e72f273c`
+SHA-256: `7a9dbee25ad688f3716da09d9b5233600d568f1815318f64478c0ac3bca6b7e2`
 
 The verifier accepts only an exact MRTD and runtime RTMR0 through RTMR3 match
 from this file. A Chutes measurement change therefore fails closed until the
 new public snapshot is reviewed, tested, committed, and deployed in a newly
 attested TrustedRouter image.
+
+## December 19, 2026 workload attestation
+
+Only `8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]` was added for VM
+1.6.0. The source is `https://api.chutes.ai/servers/tdx/measurements`,
+SHA-256 `b10882a3a913834b04d481baa8be8f93d09b95705bdc57cba365058696d10cc6`.
+The published `rtmr0` through `rtmr3` map directly to `runtime_rtmrs`.
+This is a provider-published reference, not a guest or model image rebuild.
+
+The old verifier rejected a live DeepSeek V4.1 Flash 1214 quote even
+with the corresponding candidate pin. The updated verifier matched the
+embedded profile, all eight GPUs and all four NVSwitches with real Intel
+and NVIDIA verification. Fresh discovery through the local GCP client
+and sidecar also passed, including re-verifying the filtered staple.
+No inference or production deployment is implied by these checks.
+
+* [VM v1.6.0 workload identification](https://github.com/chutesai/sek8s/blob/2fd9a1e7da7a3b7ed6f5b8f6f19b7c75f72845e0/src/sek8s/sek8s/workload/runtime.py)
+  and [quote binding](https://github.com/chutesai/sek8s/blob/2fd9a1e7da7a3b7ed6f5b8f6f19b7c75f72845e0/src/sek8s/sek8s/workload/digest.py)
+* [Verification guide](https://github.com/chutesai/sek8s/blob/240ec8a6c422a4e90d647d78db29ad5c9bdcd9c6/docs/tee-verification.md)
+  and [reference implementation](https://github.com/chutesai/sek8s/blob/240ec8a6c422a4e90d647d78db29ad5c9bdcd9c6/tools/tee-verify/verify_chute.py)
+
+Only the pinned TDX profile selects the report layout. For 1.6.0 the
+gateway checks the signed workload against the requested chute, the
+discovered config and the image digest Chutes publishes for the exact
+discovered version. It verifies the original signed device strings,
+not re-serialized JSON, and requires the chute's GPU allocation and the
+host's exact switch count. Both NRAS calls use the original nonce/key
+hash, **not** the workload hash. The standalone verifier takes those
+expected discovery values from the receipt-bound bundle; it does not
+independently authenticate to Chutes to repeat discovery.
+
+Pre-1.6 profiles remain platform-only through December 31 UTC. Legacy
+proofs cannot be issued or cached past 2027-01-01 00:00 UTC. A failed
+1.6 check never retries the old formula. Unknown VM profiles, omitted
+switch policies and unsupported platforms still fail closed.
+
+For a prompt-free live check run `TestLiveChutesWorkload` in
+`enclave-go/internal/llm` with `-tags cloud_gcp,llm_multi`, the local
+GCP sidecar on `TINFOIL_ATTEST_SOCKET`, `CHUTES_API_KEY`, and
+`TR_LIVE_CHUTES_CHUTE_ID` and `TR_LIVE_CHUTES_WORKLOAD_INSTANCE` set
+to a known workload. It fails if discovery omits that specific instance.
 
 ## November 3, 2026 Kimi K3 investigation
 
@@ -164,7 +205,9 @@ and the [provider's live attestation example](https://docs.verda.com/cpu-and-gpu
 `TestLiveChutesEvidence` verifies an evidence envelope with the real Intel and
 NVIDIA services. Supply a JSON object with `chute_id`, `instance_id`, `nonce`,
 `e2e_pubkey`, and `evidence`, obtained using a newly generated challenge nonce.
-Run from this directory:
+For 1.6.0 include `config_id` and `version` from E2E discovery, `gpu_count`
+from the chute's node selector and `image_digest` from the public version
+listing, not from the evidence being checked. Run from this directory:
 
 ```sh
 TR_LIVE_CHUTES_EVIDENCE_PATH=/path/to/evidence.json \

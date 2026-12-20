@@ -21,11 +21,15 @@ const (
 )
 
 type chutesEvidenceEnvelope struct {
-	ChuteID   string          `json:"chute_id"`
-	Instance  string          `json:"instance_id"`
-	Nonce     string          `json:"nonce"`
-	E2EPubkey string          `json:"e2e_pubkey"`
-	Evidence  json.RawMessage `json:"evidence"`
+	ChuteID     string          `json:"chute_id,omitempty"`
+	Version     string          `json:"version,omitempty"`
+	ConfigID    string          `json:"config_id,omitempty"`
+	ImageDigest string          `json:"image_digest,omitempty"`
+	GPUCount    int             `json:"gpu_count,omitempty"`
+	Instance    string          `json:"instance_id"`
+	Nonce       string          `json:"nonce"`
+	E2EPubkey   string          `json:"e2e_pubkey"`
+	Evidence    json.RawMessage `json:"evidence"`
 }
 
 type chutesVerificationResult struct {
