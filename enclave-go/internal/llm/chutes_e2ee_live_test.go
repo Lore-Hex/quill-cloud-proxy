@@ -13,6 +13,52 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
+// Exercise a specific workload during mixed-VM rollouts. No inference;
+// require a fresh 1.6 proof and recheck the filtered receipt bundle.
+func TestLiveChutesWorkload(t *testing.T) {
+	instance := os.Getenv("TR_LIVE_CHUTES_WORKLOAD_INSTANCE")
+	if instance == "" {
+		t.Skip("set TR_LIVE_CHUTES_WORKLOAD_INSTANCE for a 1.6 hardware check")
+	}
+	chute := os.Getenv("TR_LIVE_CHUTES_CHUTE_ID")
+	key := strings.TrimSpace(os.Getenv("CHUTES_API_KEY"))
+	if !chutesUUIDPattern.MatchString(chute) || key == "" {
+		t.Fatal("set TR_LIVE_CHUTES_CHUTE_ID and CHUTES_API_KEY")
+	}
+	ctx, cancel := context.WithTimeout(WithStapleRequest(t.Context()), 3*time.Minute)
+	defer cancel()
+	c := newChutesE2EE(key)
+	pool := chutesPoolKey(key, chute)
+	if err := c.refreshNoncePool(ctx, key, chute, pool); err != nil {
+		t.Fatal(err)
+	}
+	excluded := make(map[string]struct{})
+	for {
+		inv := c.takeCachedInvocation(pool, excluded)
+		if inv == nil {
+			t.Fatal("selected instance unavailable in discovery sample")
+		}
+		if inv.instanceID != instance {
+			excluded[inv.instanceID] = struct{}{}
+			continue
+		}
+		result, err := c.verifyInvocation(ctx, key, chute, inv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var staple chutesEvidenceEnvelope
+		if json.Unmarshal([]byte(result.evidence), &staple) != nil || staple.Instance != instance || staple.ChuteID != chute ||
+			staple.ConfigID == "" || staple.ConfigID != inv.configID || staple.Version != inv.version || staple.ImageDigest == "" || staple.GPUCount < 1 {
+			t.Fatal("missing or incorrect workload staple")
+		}
+		if _, err := verifyChutesEvidenceWithSidecar(ctx, &staple); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("verified selected workload and staple: %d GPUs", staple.GPUCount)
+		return
+	}
+}
+
 // This smoke is intentionally opt-in: it sends fresh attestation evidence to
 // Intel and NVIDIA and performs one encrypted Chutes inference. Run it with the
 // real attest-sidecar listening on TINFOIL_ATTEST_SOCKET.

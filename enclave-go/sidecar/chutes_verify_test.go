@@ -92,7 +92,7 @@ func newNRASTestServer(t *testing.T, now time.Time, nonce string, overallPass bo
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{{
 				"kid": "nras-test", "x5c": []string{base64.StdEncoding.EncodeToString(state.certDER)},
 			}}})
-		case "/attest":
+		case "/attest", "/switch":
 			var request struct {
 				Nonce        string `json:"nonce"`
 				EvidenceList []any  `json:"evidence_list"`
@@ -103,7 +103,11 @@ func newNRASTestServer(t *testing.T, now time.Time, nonce string, overallPass bo
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
 			}
-			if request.Nonce != state.nonce || request.Arch != "HOPPER" || len(request.EvidenceList) != 1 {
+			arch, device := "HOPPER", "GPU-0"
+			if r.URL.Path == "/switch" {
+				arch, device = "LS10", "SWITCH-0"
+			}
+			if request.Nonce != state.nonce || request.Arch != arch || len(request.EvidenceList) != 1 {
 				t.Errorf("unexpected NRAS request: %#v", request)
 			}
 			timestamps := map[string]any{
@@ -116,9 +120,6 @@ func newNRASTestServer(t *testing.T, now time.Time, nonce string, overallPass bo
 			}
 			for key, value := range timestamps {
 				overall[key] = value
-			}
-			if state.mutateOverall != nil {
-				state.mutateOverall(overall)
 			}
 			detached := map[string]any{
 				"iss":       chutesNRASIssuer,
@@ -135,15 +136,34 @@ func newNRASTestServer(t *testing.T, now time.Time, nonce string, overallPass bo
 				"x-nvidia-gpu-vbios-rim-measurements-available":        true,
 				"x-nvidia-gpu-vbios-index-no-conflict":                 true,
 			}
+			if r.URL.Path == "/switch" {
+				for k := range detached {
+					if strings.HasPrefix(k, "x-nvidia-gpu-") {
+						delete(detached, k)
+					}
+				}
+				detached["hwmodel"] = "LS_10"
+				for _, name := range []string{"arch-check", "attestation-report-cert-chain-validated", "attestation-report-parsed",
+					"attestation-report-nonce-match", "attestation-report-signature-verified", "bios-rim-fetched",
+					"bios-rim-schema-validated", "bios-rim-cert-validated", "bios-rim-signature-verified", "bios-rim-measurements-available"} {
+					detached["x-nvidia-switch-"+name] = true
+				}
+			}
 			for key, value := range timestamps {
 				detached[key] = value
 			}
 			if state.mutateDetached != nil {
 				state.mutateDetached(detached)
 			}
+			token := signTestES384JWT(t, state.key, "nras-test", detached)
+			digest := sha256.Sum256([]byte(token))
+			overall["submods"] = map[string]any{device: []any{"DIGEST", []any{"SHA-256", hex.EncodeToString(digest[:])}}}
+			if state.mutateOverall != nil {
+				state.mutateOverall(overall)
+			}
 			_ = json.NewEncoder(w).Encode([]any{
 				[]any{"JWT", signTestES384JWT(t, state.key, "nras-test", overall)},
-				map[string]string{"GPU-0": signTestES384JWT(t, state.key, "nras-test", detached)},
+				map[string]string{device: token},
 			})
 		default:
 			http.NotFound(w, r)
@@ -154,11 +174,12 @@ func newNRASTestServer(t *testing.T, now time.Time, nonce string, overallPass bo
 
 func (s *nrasTestServer) verifier() *nrasVerifier {
 	return &nrasVerifier{
-		client:   s.server.Client(),
-		endpoint: s.server.URL + "/attest",
-		jwksURL:  s.server.URL + "/jwks",
-		now:      func() time.Time { return s.now },
-		jwks:     make(map[string]*x509.Certificate),
+		client:         s.server.Client(),
+		endpoint:       s.server.URL + "/attest",
+		switchEndpoint: s.server.URL + "/switch",
+		jwksURL:        s.server.URL + "/jwks",
+		now:            func() time.Time { return s.now },
+		jwks:           make(map[string]*x509.Certificate),
 	}
 }
 
@@ -266,7 +287,7 @@ func makeChutesVerificationRequestWithSignedMutation(
 		AttestedBody: base64.StdEncoding.EncodeToString(signedBody),
 	})
 	measurement := &chutesMeasurement{
-		Version: "test", Name: "1xh200", MRTD: strings.ToUpper(hex.EncodeToString(mrtd)),
+		Version: "1.5.0", Name: "1xh200", MRTD: strings.ToUpper(hex.EncodeToString(mrtd)),
 		RuntimeRTMRs: map[string]string{}, ExpectedGPUs: []string{"h200"}, GPUCount: 1,
 	}
 	for index, rtmr := range rtmrs {
@@ -292,7 +313,7 @@ func TestChutesVerifierSignedQuoteFormats(t *testing.T) {
 		{"missing signed quote", func(e map[string]any) { delete(e, "tdx_quote") }, "invalid signed Intel TDX quote"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			now := time.Unix(1_800_000_000, 0)
+			now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 			nonce := strings.Repeat("ab", 32)
 			pubkey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 1184))
 			mrtd := bytes.Repeat([]byte{1}, 48)
@@ -331,7 +352,7 @@ func TestChutesVerifierSignedQuoteFormats(t *testing.T) {
 }
 
 func TestChutesVerifierAcceptsOnlyFullyBoundEvidence(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	nonce := strings.Repeat("ab", 32)
 	e2ePubkey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 1184))
 	mrtd := bytes.Repeat([]byte{1}, 48)
@@ -366,7 +387,7 @@ func TestChutesVerifierAcceptsOnlyFullyBoundEvidence(t *testing.T) {
 }
 
 func TestChutesVerifierAcceptsMissingRedundantInstanceLabel(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	nonce := strings.Repeat("bc", 32)
 	e2ePubkey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 1184))
 	mrtd := bytes.Repeat([]byte{1}, 48)
@@ -406,7 +427,7 @@ func TestChutesVerifierUsesServerGPUCountAsCapacity(t *testing.T) {
 		{"more evidence than server GPUs", 9, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			now := time.Unix(1_800_000_000, 0)
+			now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 			nonce := strings.Repeat("ab", 32)
 			pubkey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 1184))
 			mrtd := bytes.Repeat([]byte{1}, 48)
@@ -426,7 +447,7 @@ func TestChutesVerifierUsesServerGPUCountAsCapacity(t *testing.T) {
 }
 
 func TestChutesVerifierRejectsDebugUnpinnedAndOutdatedTDX(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	nonce := strings.Repeat("cd", 32)
 	e2ePubkey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{8}, 1184))
 	mrtd := bytes.Repeat([]byte{1}, 48)
@@ -462,7 +483,7 @@ func TestChutesVerifierRejectsDebugUnpinnedAndOutdatedTDX(t *testing.T) {
 }
 
 func TestChutesVerifierSignedQuoteAliasPreservesSecurityChecks(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	nonce := strings.Repeat("ab", 32)
 	e2ePubkey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{8}, 1184))
 	mrtd := bytes.Repeat([]byte{1}, 48)
@@ -508,7 +529,7 @@ func TestChutesVerifierSignedQuoteAliasPreservesSecurityChecks(t *testing.T) {
 }
 
 func TestChutesVerifierRejectsMutatedBindingsAndProofs(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	nonce := strings.Repeat("ac", 32)
 	e2ePubkey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 1184))
 	mrtd := bytes.Repeat([]byte{1}, 48)
@@ -581,6 +602,16 @@ func TestNRASVerifierRejectsInvalidSignedClaims(t *testing.T) {
 			mutateOverall: func(claims map[string]any) { claims["sub"] = "OTHER" },
 			expected:      "subject",
 		},
+		"wrong detached token digest": {
+			mutateOverall: func(claims map[string]any) {
+				claims["submods"] = map[string]any{"GPU-0": []any{"DIGEST", []any{"SHA-256", "wrong"}}}
+			},
+			expected: "digest mismatch",
+		},
+		"missing detached token digests": {
+			mutateOverall: func(claims map[string]any) { delete(claims, "submods") },
+			expected:      "token count",
+		},
 		"overall issuer": {
 			mutateOverall: func(claims map[string]any) { claims["iss"] = "https://attacker.invalid" },
 			expected:      "issuer",
@@ -650,6 +681,51 @@ func TestPinnedChutesMeasurementsAreWellFormed(t *testing.T) {
 	}
 	if len(verifier.measurements) < 20 {
 		t.Fatalf("pinned measurements = %d, want current complete snapshot", len(verifier.measurements))
+	}
+}
+
+func TestPinnedChutes160H200(t *testing.T) {
+	v, err := newChutesVerifier()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(s string) []byte {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	body := &tdxpb.TDQuoteBody{
+		MrTd: decode("261CE538B435E2D0E85FC97E254BC99154C507B7A8E13D59B69F8532384F1D0BFAADFDDF3FCCC6E0A411203840BBEE8D"),
+		Rtmrs: [][]byte{
+			decode("58C724A0130B15A706CAD280220C6EBD30147C4573380BC7DA1A499DB516AD8A18E54016A12EDDE32824C33AC3364CC3"),
+			decode("D715721ABACF639B21CDBEBC48EEC7872B0969938C40D542C005A964AA8ED4A1EFA7ED88326413C2158A45758EC30C54"),
+			decode("BF258939C66258BD1F3174DA42CA6FE306FA392864DA1F95AB3F0EFA444B2F3E28B253E5F5EDCCE3026104E458929431"),
+			decode("6656C2BAAD6AE4191F0CD49449DA57C9EB1DD1247A7B2C405B6A749CD05BC90FD8ED2FD64E6D7C591CC8011582101431"),
+		},
+	}
+	m, err := v.matchMeasurement(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Name != "8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]" || m.Version != "1.6.0" || m.GPUCount != 8 || len(m.ExpectedGPUs) != 1 || m.ExpectedGPUs[0] != "h200" || m.SwitchCount == nil || *m.SwitchCount != 4 {
+		t.Fatalf("unexpected 1.6.0 policy: %+v", m)
+	}
+	for i, reg := range append([][]byte{body.MrTd}, body.Rtmrs...) {
+		reg[0] ^= 1
+		_, err := v.matchMeasurement(body)
+		reg[0] ^= 1
+		if err == nil {
+			t.Fatalf("accepted altered 1.6.0 register %d", i)
+		}
+	}
+	if validateChutesMeasurements([]chutesMeasurement{*m, *m}) == nil {
+		t.Fatal("duplicate pin allowed")
+	}
+	m.SwitchCount = nil
+	if validateChutesMeasurements([]chutesMeasurement{*m}) == nil {
+		t.Fatal("unspecified switch count allowed")
 	}
 }
 

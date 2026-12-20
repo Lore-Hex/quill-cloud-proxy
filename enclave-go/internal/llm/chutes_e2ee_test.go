@@ -68,6 +68,69 @@ func decryptChutesTestRequest(t *testing.T, blob []byte, instanceSK *mlkem.Decap
 	return payload
 }
 
+func TestChutesVerifiedWorkloadLookup(t *testing.T) {
+	const chuteID = "aac09863-35b4-5d9b-9b67-6e6a9d54273a"
+	const digest = "sha256:1234567890123456789012345678901234567890123456789012345678901234"
+	pub := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 1184))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/chutes/") && r.Header.Get("Authorization") != "" {
+			t.Error("public lookup sent credentials")
+		}
+		switch r.URL.RequestURI() {
+		case "/e2e/instances/" + chuteID:
+			_, _ = fmt.Fprintf(w, `{"nonce_expires_in":60,"instances":[{"instance_id":"i","e2e_pubkey":%q,"nonces":["1","2"],"config_id":"cfg","version":"older"}]}`, pub)
+		case "/chutes/" + chuteID:
+			_, _ = fmt.Fprintf(w, `{"chute_id":%q,"node_selector":{"gpu_count":4}}`, chuteID)
+		case "/chutes/image_digests?page=0":
+			_, _ = io.WriteString(w, `{"page":0,"total":2,"limit":1,"items":[{"chute_id":"other","versions":[{"version":"older","image_digest":"wrong"}]}]}`)
+		case "/chutes/image_digests?page=1":
+			_, _ = fmt.Fprintf(w, `{"page":1,"total":2,"limit":1,"items":[{"chute_id":%q,"versions":[{"version":"newest","image_digest":"wrong"},{"version":"older","image_digest":%q}]}]}`, chuteID, digest)
+		default:
+			if r.URL.Path != "/instances/i/evidence" {
+				t.Errorf("unexpected request: %s", r.URL.Path)
+			}
+			_, _ = io.WriteString(w, `{"workload":{"image_digest":"ignore-this"}}`)
+		}
+	}))
+	defer server.Close()
+	c := newChutesE2EE("operator-key")
+	c.apiBase, c.httpc = server.URL, server.Client()
+	var verified int
+	c.verifyEvidence = func(_ context.Context, e *chutesEvidenceEnvelope) (*chutesVerificationResult, error) {
+		verified++
+		if e.ImageDigest != digest || e.ChuteID != chuteID || e.GPUCount != 4 || e.ConfigID != "cfg" || e.Version != "older" {
+			t.Fatal("missing or incorrect independently fetched workload inputs")
+		}
+		return &chutesVerificationResult{ExpiresAt: c.now().Add(time.Minute)}, nil
+	}
+	for i := 0; i < 2; i++ {
+		inv, err := c.takeInvocation(t.Context(), c.apiKey, chuteID, "pool", nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = c.verifyInvocation(t.Context(), c.apiKey, chuteID, inv); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			inv.version = "not-listed"
+			if _, err = c.verifyInvocation(t.Context(), c.apiKey, chuteID, inv); err == nil {
+				t.Fatal("reused proof across versions")
+			}
+			inv.version, inv.configID = "older", ""
+			if _, err = c.verifyInvocation(t.Context(), c.apiKey, chuteID, inv); err == nil {
+				t.Fatal("reused proof without config")
+			}
+			inv.configID = "cfg"
+			if _, err = c.verifyInvocation(t.Context(), c.apiKey, "other", inv); err == nil {
+				t.Fatal("reused proof across chutes")
+			}
+		}
+	}
+	if verified != 1 {
+		t.Fatalf("verified %d times", verified)
+	}
+}
+
 func TestChutesPreservesVerificationFailureWhenDiscoveryExhausts(t *testing.T) {
 	const chuteID = "7725a31d-28df-5bb7-9d29-c23b49df5472"
 	instanceSK, err := mlkem.GenerateKey768()
