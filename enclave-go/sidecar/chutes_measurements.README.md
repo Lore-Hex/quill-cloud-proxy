@@ -2,14 +2,47 @@
 
 `chutes_measurements.json` contains the release-pinned snapshot fetched from
 `https://api.chutes.ai/servers/tee/measurements` on 2026-08-15, plus the eight
-live-verified 1.4.1 profiles and the reviewed 1.5.0 and 1.6.0 profiles described below.
+live-verified 1.4.1 profiles and the reviewed 1.4.1, 1.5.0 and 1.6.0 profiles described below.
 
-SHA-256: `7a9dbee25ad688f3716da09d9b5233600d568f1815318f64478c0ac3bca6b7e2`
+SHA-256: `11017f94fc2e9a0ad6eb1b1f5047516524469fa6fd5027817e660ec328ffc552`
 
 The verifier accepts only an exact MRTD and runtime RTMR0 through RTMR3 match
 from this file. A Chutes measurement change therefore fails closed until the
 new public snapshot is reviewed, tested, committed, and deployed in a newly
 attested TrustedRouter image.
+
+## December 20, 2026 live fleet review
+
+On December 20 the 15 Chutes models we route or hold listed 57 machines in
+discovery. We accepted 31 and refused 26. Every machine listed for two held
+models (SN120-I-9B and Qwen3.8-27B-Uncensored) was refused, so they always
+failed. The 26 refused machines use exactly these eight profiles:
+
+| VM | Profile | Machines verified |
+| --- | --- | --- |
+| 1.4.1 | `8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]` | 3 |
+| 1.4.1 | `8xpro_6000 [10.2.1, numa-204c-768g]` | 3 |
+| 1.5.0 | `8xb300 [10.2.1, flat-252c-2304g]` | 1 |
+| 1.5.0 | `8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]` | 1 |
+| 1.5.0 | `8xpro_6000 [10.2.1, flat-188c-768g]` | 3 |
+| 1.5.0 | `8xpro_6000 [10.2.1, numa-124c-768g] (e934882e4c94)` | 2 |
+| 1.5.0 | `8xpro_6000 [10.2.1, numa-204c-768g]` | 10 |
+| 1.6.0 | `8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]` | 3 |
+
+Only these were added, from the same published list reviewed on December 19
+(`b10882a3...d10cc6`). Fresh evidence from all 26 machines passed
+`TestLiveChutesEvidence` with real Intel and NVIDIA verification, using a
+candidate list holding only these eight profiles. No inference was sent.
+
+In each profile MRTD, RTMR1, RTMR2 and RTMR3 (firmware, kernel and root
+filesystem) equal those of a profile already reviewed for the same VM release.
+Only RTMR0, which covers the virtual hardware layout, is new. The other
+published 1.4.0, 1.4.1, 1.5.0 and 1.6.0 profiles stay refused until a machine
+using them is verified. These are provider-published references, not a guest
+image rebuild.
+
+Seven of the eight are pre-1.6 profiles, so they stop being accepted at
+2027-01-01 00:00 UTC like the older ones.
 
 ## December 19, 2026 workload attestation
 
