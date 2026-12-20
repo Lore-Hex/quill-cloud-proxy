@@ -144,6 +144,11 @@ plaintext provider to work around a failed verification or unavailable cloud.
 
 ## Pin Updates
 
+### 2026-12-20 v1.69 Deployment Drift
+
+See the [v1.69 review](privatemode-v169-review-2026-12-20.md). It picks up the
+Contrast 1.28.2 policy security fixes and a vLLM upgrade.
+
 ### 2026-12-16 v1.68 Deployment Drift
 
 See the [v1.68 review](privatemode-v168-review-2026-12-16.md). It adds a TDX
