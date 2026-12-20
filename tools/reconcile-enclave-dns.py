@@ -1256,7 +1256,52 @@ def discover_instances() -> list[dict]:
 
 
 def trust_digests() -> list[str]:
-    with urllib.request.urlopen(TRUST_DIGEST_URL, timeout=10) as resp:
+    # Retry only an unavailable trust list. Keep the same URL, the caller's
+    # phase deadline and one ten-second budget for scheduling the opens.
+    def _retry_after_ok(headers: object, max_wait: int) -> bool:
+        if headers is None:
+            return True
+        if hasattr(headers, "get_all"):
+            values = headers.get_all("Retry-After")
+        elif hasattr(headers, "items"):
+            values = [v for k, v in headers.items() if isinstance(k, str) and k.lower() == "retry-after"]
+        else:
+            return False
+        if not values:
+            return True
+        if len(values) != 1 or not isinstance(values[0], str):
+            return False
+        value = values[0].strip(" \t")
+        if not re.fullmatch(r"[0-9]+", value):
+            return False
+        digits = value.lstrip("0") or "0"
+        return len(digits) == 1 and int(digits) <= max_wait
+
+    delays = (1, 2)
+    deadline = time.monotonic() + 10
+    timeout = _bounded(10)
+    attempt = 0
+    while True:
+        try:
+            response = urllib.request.urlopen(TRUST_DIGEST_URL, timeout=timeout)
+            break
+        except urllib.error.HTTPError as err:
+            if err.code != 503 or attempt >= len(delays):
+                raise
+            delay = delays[attempt]
+            if not _retry_after_ok(err.headers, delay):
+                raise
+            if deadline - time.monotonic() <= delay:
+                raise
+            err.close()
+            _sleep_bounded(delay)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            timeout = min(_bounded(10), remaining)
+            attempt += 1
+
+    with response as resp:
         raw = resp.read().decode().strip()
     digests = [value.strip().lower() for value in raw.split(",") if value.strip()]
     if not digests or any(not re.fullmatch(r"sha256:[0-9a-f]{64}", d) for d in digests):
