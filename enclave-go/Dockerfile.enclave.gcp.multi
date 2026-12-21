@@ -96,20 +96,24 @@ RUN case "$PQ_POLICY" in optional) pq='' ;; required) pq=',pq_required' ;; *) ex
       -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 
+RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
+
 # ─── attest-sidecar binary ──────────────────────────────────────────────────
 #
-# Lives in its own Go module (enclave-go/sidecar/go.mod) so its heavy
-# dep graph (sigstore-go, go-tuf/v2, certificate-transparency-go,
-# transparency-dev/merkle, mongo-driver, otel, grpc, protobuf,
-# sigstore/rekor, ...) NEVER gets linked into /quill-enclave above —
-# even though we now share a Go toolchain. The module split is the
-# load-bearing isolation, not the toolchain split.
-RUN cd sidecar && go mod download \
-    && go build -trimpath -tags cloud_gcp \
-       -ldflags='-s -w -extldflags=-static' \
-       -o /out/attest-sidecar .
-
-RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
+# Lives in its own Go 1.27.5 module (enclave-go/sidecar/go.mod) so its heavy
+# dep graph (tinfoil-go v3, sigstore-go, go-tuf/v2, ...) NEVER gets linked
+# into /quill-enclave above, and the main enclave keeps its Go 1.26.12
+# toolchain.
+FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS sidecar
+WORKDIR /src
+ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
+COPY third_party/tinfoil-verifier ./third_party/tinfoil-verifier
+COPY sidecar/go.mod sidecar/go.sum ./sidecar/
+RUN cd sidecar && go mod download
+COPY sidecar ./sidecar
+RUN cd sidecar && go build -trimpath -tags cloud_gcp \
+      -ldflags='-s -w -extldflags=-static' \
+      -o /out/attest-sidecar .
 
 # Local privacy worker, included in the measured scratch runtime.
 FROM mirror.gcr.io/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS rampart
@@ -133,7 +137,7 @@ COPY --from=privatemode /out/privatemode-proxy.LICENSE /licenses/privatemode-MIT
 COPY --from=builder /out/rootfs/ /
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /out/quill-enclave /quill-enclave
-COPY --from=builder /out/attest-sidecar /attest-sidecar
+COPY --from=sidecar /out/attest-sidecar /attest-sidecar
 
 ENV QUILL_ENCLAVE_TLS=true
 ENV QUILL_TLS_MODE=acme

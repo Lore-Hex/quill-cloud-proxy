@@ -77,24 +77,27 @@ RUN go build -trimpath -tags "${BUILD_TAGS}" \
       -o /out/quill-enclave ./cmd/enclave
 
 # The scratch runtime contains only the explicitly copied runtime components.
+RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
+
 # ─── attest-sidecar binary ──────────────────────────────────────────────────
 #
-# Lives in its own Go module (enclave-go/sidecar/go.mod) so its heavy dep graph
-# stays out of the enclave binary. It is NOT optional: without /attest-sidecar
-# the enclave logs
+# Lives in its own Go 1.27.5 module (enclave-go/sidecar/go.mod) so its heavy
+# dep graph (tinfoil-go v3, sigstore-go, go-tuf/v2, ...) stays out of the
+# enclave binary and the main enclave keeps its Go 1.26.12 toolchain. It is NOT
+# optional: without /attest-sidecar the enclave logs
 #   attest_sidecar.skipped reason=binary_missing path="/attest-sidecar"
-# and exits, which presents as a Nitro enclave that starts, disappears from
-# `nitro-cli describe-enclaves`, and leaves parent-pump listening on :8444 with
-# nothing behind the vsock. The NLB health check is TCP-level and stays green
-# throughout, so nothing surfaces the failure. The GCP multi image already
-# builds this; the AWS image did not, which is why AWS attestation had no
-# sidecar to answer.
-RUN cd sidecar && go mod download \
-    && go build -trimpath -tags cloud_aws \
-       -ldflags='-s -w -extldflags=-static' \
-       -o /out/attest-sidecar .
-
-RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
+# and exits.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS sidecar
+ARG TARGETARCH=amd64
+ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} GOTOOLCHAIN=local
+WORKDIR /src
+COPY third_party/tinfoil-verifier ./third_party/tinfoil-verifier
+COPY sidecar/go.mod sidecar/go.sum ./sidecar/
+RUN cd sidecar && go mod download
+COPY sidecar ./sidecar
+RUN cd sidecar && go build -trimpath -tags cloud_aws \
+      -ldflags='-s -w -extldflags=-static' \
+      -o /out/attest-sidecar .
 
 FROM mirror.gcr.io/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS rampart
 WORKDIR /rampart
@@ -123,7 +126,7 @@ COPY --from=confai /out/confai-attest.LICENSE /licenses/TEErminator-MIT.txt
 COPY --from=builder /out/rootfs/ /
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /out/quill-enclave /quill-enclave
-COPY --from=builder /out/attest-sidecar /attest-sidecar
+COPY --from=sidecar /out/attest-sidecar /attest-sidecar
 
 # TLS termination INSIDE the enclave — no plaintext prompt content ever
 # exists outside this attested binary. With this ENV the enclave wraps its

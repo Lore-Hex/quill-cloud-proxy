@@ -20,12 +20,14 @@ func TestUpstreamStapleWire(t *testing.T) {
 		name, provider, policy               string
 		opt, hidden, expired, fallback, want bool
 	}{
-		{"tinfoil", "tinfoil", "tinfoil-snp-dual-source-v1", true, false, false, false, true},
+		{"tinfoil_v2_retired", "tinfoil", "tinfoil-snp-dual-source-v1", true, false, false, false, false},
+		{"tinfoil_v3", "tinfoil", "tinfoil-v3-dual-source-v1", true, false, false, false, true},
 		{"chutes", "chutes", "chutes-tdx-nvidia-e2e-v1", true, false, false, false, true},
 		{"ordinary_receipt", "chutes", "chutes-tdx-nvidia-e2e-v1", false, false, false, false, false},
-		{"hidden", "tinfoil", "tinfoil-snp-dual-source-v1", true, true, false, false, false},
+		{"hidden_v3", "tinfoil", "tinfoil-v3-dual-source-v1", true, true, false, false, false},
 		{"expired", "chutes", "chutes-tdx-nvidia-e2e-v1", true, false, true, false, false},
-		{"wrong_provider", "openai", "tinfoil-snp-dual-source-v1", true, false, false, false, false},
+		{"expired_tinfoil_v3", "tinfoil", "tinfoil-v3-dual-source-v1", true, false, true, false, false},
+		{"wrong_provider_v3", "openai", "tinfoil-v3-dual-source-v1", true, false, false, false, false},
 		{"fallback", "chutes", "chutes-tdx-nvidia-e2e-v1", true, false, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,8 +49,11 @@ func TestUpstreamStapleWire(t *testing.T) {
 			tracker := newSelectedRouteTracker()
 			tracker.Select(llm.InvokeOptions{Model: "fixture", Provider: tc.provider})
 			auth := &trustedrouter.Authorization{Model: "fixture", Provider: tc.provider, HidePublicMetadata: tc.hidden}
-			check := func(encoded, claim string) {
+			check := func(encoded, claim string, tier string) {
 				t.Helper()
+				if (tc.expired || tc.policy == "tinfoil-snp-dual-source-v1") && tier != "tls-webpki" {
+					t.Fatalf("unexpected tier %q for expired or retired policy", tier)
+				}
 				if !tc.want {
 					if encoded != "" || claim != "" {
 						t.Fatal("unexpected disclosure")
@@ -72,7 +77,7 @@ func TestUpstreamStapleWire(t *testing.T) {
 			if err := json.Unmarshal(body, &wire); err != nil {
 				t.Fatal(err)
 			}
-			check(wire.Staple, claims.Upstream.EvidenceSHA256)
+			check(wire.Staple, claims.Upstream.EvidenceSHA256, claims.Upstream.Tier)
 			assertReceiptHash(t, claims.Response.Hash, body)
 			if strings.Contains(response.Header.Get("X-Inference-Receipt"), receiptBase64.EncodeToString([]byte(doc))) {
 				t.Fatal("large report in header")
@@ -87,7 +92,7 @@ func TestUpstreamStapleWire(t *testing.T) {
 				t.Fatal(err)
 			}
 			claims = decodeReceiptClaims(t, wire.Receipt)
-			check(wire.Staple, claims.Upstream.EvidenceSHA256)
+			check(wire.Staple, claims.Upstream.EvidenceSHA256, claims.Upstream.Tier)
 		})
 	}
 }
