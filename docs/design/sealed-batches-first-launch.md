@@ -29,6 +29,8 @@ to the held key.
    and its audit signer are not built.
 5. **Qualification is a production run of sealed jobs**, judged by a real
    sealed client and by targeted checks, not by `shadow` facts.
+6. **Finished jobs have a 28-day read window.** The bucket keeps its
+   30-day lifecycle. Owner deletion is deferred.
 
 ## Why
 
@@ -60,7 +62,7 @@ do not exist before the launch.
   key of ours (S).
 - **The loss rule** and its public limits (D, "When an epoch counts as
   lost", "Giving a job up").
-- **Owner deletion, the seven days and the hard end**, for sealed jobs.
+- **The hard end** for sealed jobs.
 - **Unsealed batches and all other requests**: unchanged, with today's
   protections and today's 30 days in the bucket.
 
@@ -68,8 +70,8 @@ do not exist before the launch.
 
 | Kind of job | First launch |
 | --- | --- |
-| Unsealed, managed or Pool, provider-native or not | Format 2 under the cloud key service, as today. No hard end, no delete route (`409 batch_format_old`), removed by the bucket's age |
-| Sealed managed | Format 3, schema 2, under the epoch the client sealed to. Everything S says of a sealed managed job, apart from the partial read |
+| Unsealed, managed or Pool, provider-native or not | Format 2 under the cloud key service, as today. No hard end, no delete route (`404`), removed by the bucket's age |
+| Sealed managed | Format 3, schema 2, under the epoch the client sealed to. S applies with the changes below to partial reads, retention, deletion and receipts |
 | Sealed Pool | Refused: a create with both a `seal` block and a `pool` block is answered `400 sealed_pool_unavailable`, a rule about the clear part, before anything is opened |
 | Format 3, schema 1 | None exists: the storage switch has never left `off`. The code keeps reading it as step 2 says. S's rules for such jobs wait for the later program |
 | Format 3, schema 2, unsealed | Reserved for the later program. No image writes one. A reader passes it over as it passes an unknown schema over (`503 batch_format_newer`), and never handles it as format 2 |
@@ -81,42 +83,47 @@ Consequences, each of which S or R said otherwise:
 - **`sealed:false` does not say "under the held key".** An unsealed batch
   is stored as today. Public text makes the claim for sealed batches
   only, as before.
-- **The bucket keeps its 30-day rule.** A sealed managed job lives at most
-  25 hours and its answers 7 days more. The 45 days of R are a condition
-  of the later programs.
+- **Finished reads end after 28 days.** With valid headers, the owner
+  can read the whole job from its stored final summary and answers
+  while the clock is strictly before `ended_at` plus 28 days. At or
+  after that instant, with the summary present, the gateway reads only
+  the summary and returns `410 batch_expired`. It uses the custody clock
+  when configured and the service clock otherwise. A different
+  caller gets `404`. Once the summary is gone, there is no guarantee of
+  results or status.
+- **Finishing removes the input and item states, then the active record
+  last.** Cleanup can stop partway through. A concurrent create of the
+  same body can also write the input again after cleanup and lose its
+  record write. A finished read never opens that input. Leftover objects
+  stay subject to the bucket's lifecycle.
+- **The bucket keeps its 30-day rule.** Each object becomes eligible for
+  deletion 30 days after its own write. The time of removal can vary.
+  A managed job lasts at most 25 hours, so even the oldest answer is
+  at most 29 days and one hour old when the read window closes. R's
+  45 days remain a condition of the later programs.
+- **Owner deletion is deferred.** The first launch has no delete route,
+  deletion marker, `410 batch_deleted` or fourth task to remove jobs
+  after seven days. The delete switch stays `off`.
+  Unlike S's `off` row, this still enforces the 28-day read limit.
 - **The rotation constant stays at 24 hours.** S changes it to 72 for the
   longest Pool orders; a managed job never needs it (S, "Epochs").
-- **A sealed job that is given up** answers its owner `410
-  sealing_key_lost`. No `partial=1` branch is served: the answer does not
-  say `"partial":true`, and a read with `partial=1` is answered as one
-  without it. Its input and its state objects are removed when it is
-  given up. The answers it had sealed are served to nobody. They stay
-  until the first of three things removes them: the 7 days of S, counted
-  from the marker ("A lost key and a sealed job"), the owner's deletion,
-  or the bucket's 30-day rule. The last can come first, because a loss
-  can be established late (D, "When an epoch counts as lost"), and since
-  nothing is served from them nothing is promised of them. Public text
-  says so before the launch: a job lost with its key is submitted again,
-  and what it was charged is given back ("Compensation").
+- **A lost marker without a final summary** gives the owner
+  `410 sealing_key_lost`. The gateway serves no partial answers and
+  omits `"partial":true`. It treats a read with `partial=1` just like
+  one without it. The objects stay subject to bucket lifecycle cleanup.
+  Public text explains before launch that a job lost with its key
+  must be resubmitted and how to get its charges back ("Compensation").
 - **A job whose final summary exists is finished, whatever else is
   stored.** A holder that comes back can finish a job while another
-  instance gives it up: D lets it work for up to 90 seconds after the
+  instance gives it up. D lets it work for up to 90 seconds after the
   marker ("Giving a job up"), and S's "its summary is never written" does
-  not hold for it. Such a job has a lost marker and a summary. The read,
-  the delete and the task look for the summary before the lost marker
-  (S, "Reading"), so the summary decides: the job is served whole, for
-  the 7 days from the summary's `ended_at`. A create that is sent again
-  follows the same order. S answers it `410 sealing_key_lost` on a lost
-  marker before it looks for a summary ("What the enclave does with a
-  sealed create", step 4). At the first launch it does so only when no
-  final summary is stored, and otherwise goes on as S says for a job
-  that exists. A deletion marker comes before both, as in S. That is
-  safe because within those 7 days nothing removes an answer but its
-  owner's deletion: the task counts the same 7 days, and at their end
-  the oldest answer is little more than eight days old, far from the 30
-  of the bucket's rule. Every answer a summary counts was stored before
-  the summary was signed, and giving a job up removes its input and its
-  state objects, which a finished job no longer has either.
+  not hold for it. Such a job has a lost marker and a summary. The
+  summary takes precedence over the lost marker in a read with valid
+  headers and for a repeated create. Every answer the summary counts
+  was stored before it was signed. The same read window applies.
+  A repeated create returns `410 sealing_key_lost` for a lost marker
+  only if no final summary exists. Otherwise it follows S for a job
+  that exists, subject to the receipt rules below.
 - **Every charge a sealed item can make names its item.** The item's
   idempotency key is `tr-batch:<batch id>:<index>`. A path is open to a
   sealed item only if every authorization and settlement it makes carries
@@ -144,12 +151,11 @@ Consequences, each of which S or R said otherwise:
   use the epoch it gets `409 sealing_key_unknown` or
   `503 sealing_key_unavailable`, which say nothing about the batch, and it
   sends the same body again. Those two answers come only after the
-  markers, in the order given above for a job whose final summary exists:
-  every instance, whether it may use the epoch or not, answers a deletion
-  marker with `410 batch_deleted`, and a lost marker with
+  summary and lost-marker check given above. Every instance, whether it
+  may use the epoch or not, answers a lost marker with
   `410 sealing_key_lost` when no final summary is stored. A job whose
   summary is stored is a job that exists, and an instance that may not
-  use the epoch says nothing of it: it gives one of the two answers.
+  use the epoch says nothing of it and gives one of the two answers.
 
 ## The switches
 
@@ -186,34 +192,28 @@ refuses every other combination:
 | --- | --- | --- | --- | --- |
 | `off` | `off` | `off` | `off` | `off` |
 | `dark` | `off` | `off` | `off` | `off` |
-| `dark` | `off` | `off` | `on` | `off` |
-| `dark` | `off` | `test` or `accept` | `on` | `off` |
 | `dark` | `off` | `test` or `accept` | `off` | `off` |
 
-The last row exists only as a way back (deleting taken back while sealed
-creates stay). `dark`, `off`, `off`, `on` is both the deleting release
-and the way to stop sealed creates while deleting stays. The rows of R
-with storage at `shadow` or `held` belong to the later program and keep
-create at `off` until that program's plan says otherwise.
+The delete switch stays `off`. The second row stops new sealed creates
+while custody stays on. The rows of R with storage at `shadow` or
+`held` belong to the later program and keep create at `off` until
+that program's plan says otherwise.
 
 ## How far back
 
 An image that cannot handle what is already stored must not run, as a
-rollback target either. The rows are capabilities.
+rollback target either. The table lists required capabilities.
 
 | Once this has been on in production | Every image that runs, or can be rolled back to, must |
 | --- | --- |
-| deleting | honour a deletion marker and complete the removal it names |
-| `test` (the first sealed job) | run custody and be on the custody list in force; read schema 2; run, finish and give up sealed jobs; refuse the provider-native path and forward no label for them; keep test jobs on the stand-in, on every takeover, retry and expiry; serve finished answers without a key |
+| `test` (the first sealed job) | run custody and be on the custody list in force; read schema 2; run, finish and give up sealed jobs; refuse the provider-native path and forward no label for them; keep test jobs on the stand-in, on every takeover, retry and expiry; serve finished answers without a key and enforce the 28-day read boundary |
 
 Turning create back to `off` stops new sealed creates. It does not stop
-the workers, and it removes none of these capabilities: the jobs that
-exist are run, read, finished and deleted by that image. So the image
-that first carries `test` ships one release after an image with every
-capability of the second row runs everywhere, switches off: readers
-before writers, as R says. The same holds for deleting: the image that
-starts a deletion ships after the image that completes one runs
-everywhere.
+the workers, and it removes none of these capabilities. The jobs that
+exist are run, read and finished by that image. So the image that first
+carries `test` ships one release after an image with every capability in
+that row runs everywhere with custody on and sealed creates off, as R
+requires for readers before writers.
 
 ## The storage reader
 
@@ -266,9 +266,8 @@ storage. What S and D leave open for it is settled here.
   take a whole job from its owner. A read that reaches such a record
   without the epoch answers `503 sealing_key_unavailable`; the read path
   of line 7 serves a finished sealed job before any record is opened.
-- **Giving up removes nothing here.** The input and the state objects of
-  a job that was given up are removed by the deletion task (S, "The
-  seven days"), which is line 8.
+- **Giving up removes no objects.** The gateway leaves them for the
+  bucket's 30-day rule.
 - **The side field of shadow is as it was.** It knows schema 1, and the
   first launch never turns shadow on.
 
@@ -586,18 +585,24 @@ and the real store. It passes on four kinds of evidence together:
    the client: an orderly stop of an instance in the middle of a stored job,
    with the job's durable progress, the stop, the takeover by another
    verified boot and the completion; a rewrite that lost a conditional
-   write and then went on; finishing, with the final objects there and
-   the active record gone.
+   write and then went on. For normal finishing, the run must show the
+   final objects in place, the input and state objects removed, and the
+   active record removed last.
 3. **The control plane and the store.** Synthetic attempts, charges,
    reservations and late work reconciled to zero; holder marks and no
    unexpected loss decision; a finished read from an instance that holds
-   no epoch; an owner deletion and a deletion by age, with the objects
-   gone.
+   no epoch.
 4. **Targeted failures**, in tests and reviews: an expired permission, a
    missing or invalid manifest, an unsupported schema, a failed write, a
-   marker race and an expired epoch each end as S says; no path reaches
-   the cloud key service, the provider-native submission, an
-   orchestration route or a log line with content.
+   marker race and an expired epoch each end as S and this document say;
+   no path reaches the cloud key service, the provider-native
+   submission, an orchestration route or a log line with content.
+   Tests must also exercise finished owner reads immediately before,
+   at and after `ended_at` plus 28 days, both with custody and without
+   it. Verify the whole result before expiry and `410 batch_expired`
+   with only the summary read at and after expiry. Check that the
+   summary takes precedence over a lost marker on reads and on repeated
+   creates.
 
 L's target rate, plateau, bounded queues, spend ceiling and stops for
 customer impact stay. No fleet-wide facts collector, lifecycle ledger or
@@ -639,12 +644,18 @@ toolchain. A change of behaviour in any of it needs the run again.
   holding every epoch of before and the new one.
 - The gateway's and the reference clients' vectors and negative tests
   pass for what the launch supports.
-- The qualification run has passed.
-- An owner deletion and a deletion by age were seen in production, and a
-  release and a rollback rehearsal passed with sealed jobs outstanding.
-- The public text is written and reviewed, and it says how to ask for a
-  charge back. The procedure of "Compensation" has been walked through
-  once for each of its cases with a real ledger entry.
+- The qualification run has passed, including evidence of finishing
+  cleanup in the run and the targeted read-window tests.
+- A readback of the production bucket policy confirms the 30-day
+  lifecycle rule covers every object a sealed job writes, with no
+  earlier removal rule, versioning or soft delete.
+- A release and a rollback rehearsal passed with sealed jobs outstanding.
+- The public text is written and reviewed. It explains the read window,
+  lifecycle eligibility and how to ask for a charge back. It promises
+  neither a precise removal time nor access after the summary is gone.
+  Clients and public text offer no owner deletion or partial results.
+  The procedure of "Compensation" has been walked through once for each
+  of its cases with a real ledger entry.
 
 **After `accept`, before anything is announced.** `accept` is a switch,
 not the launch. Under `test` only the test workspace is taken, and it
@@ -690,6 +701,7 @@ not say so.
 | Unsealed batches under the held key (2b, 2c, 2d) | Everything R and L say of those stages, unchanged, with a retention rule that does not lengthen ordinary data's 30 days without saying so |
 | Sealed Pool jobs | One contract for acceptance and registration: a signed receipt must never be for a job that registration recovery can sweep away. The 72-hour rotation constant, seen through a real rotation. The longer retention |
 | Partial read after a lost key | A bound on how late a loss can be established, or a rule that keeps the sealed answers when it is |
+| Owner deletion and the seven-day task (3b) | Before any image starts a deletion, every running and rollback image must honour deletion markers and finish removals. Verify owner deletion and removal by age in production as part of that program |
 | Sealed items on orchestration routes | Every charge of such a route carrying the item's identity |
 | Compensation without a request | An authenticated report from the gateway of what was given up and which items did not run, kept apart from the job's objects |
 | First advertisement only with a recent holder in another region | Evidence per epoch and region with its time. It is about a loss outside any release, which the interlock does not claim |
@@ -713,8 +725,10 @@ can proceed side by side; so can the work at the control plane.
 5. The sealed key interface and the managed sealed create, admission off.
 6. Sealed managed execution: answers, item state, the hard end, the
    refusal of orchestration routes.
-7. Finishing, the finished-answers branch and the read path.
-8. Deletion: the marker, the owner route, the fourth task, the 7 days.
+7. Finishing with input and state cleanup and the active record removed
+   last, the finished-answers branch, and the read path with the 28-day
+   read boundary and `410 batch_expired`.
+8. Deferred with owner deletion and the seven-day task.
 9. Test admission and the stand-in, and the settlement checks.
 10. `test`, and the qualification run.
 11. `accept` for sealed managed jobs, and then what "Conditions" asks
@@ -731,21 +745,23 @@ can proceed side by side; so can the work at the control plane.
 | D, "Start, creation, rotation": what making an epoch needs | Add the rule of "The release interlock" |
 | S, "The switches": the create table and "every new job, sealed or not, is written in schema 2"; the sentence that ties `accept` to `held` | "The switches" |
 | S, "Schema 2", "Finishing a sealed job", "The seven days", "The hard end": what they say of an unsealed job of schema 2, and of a job of schema 1 | "The scope of the first launch" |
+| D, "Decisions", "What step 3 will need" and "Later steps" (retention and deletion of finished answers) | "The scope of the first launch". Ordinary batches keep their existing retention |
+| S, "The switches", "Reading", "Finishing a sealed job" and "The seven days" (deletion markers, delete route, fourth task and read window) | "The scope of the first launch" and "The switches". Delete stays `off`. Finished reads end at 28 days |
 | S, "Epochs": the change from 24 hours to 72 | Deferred with sealed Pool |
-| S, "The hard end", the paragraph "A lost key and a sealed job", and every line of S that offers `partial=1` or `"partial":true`: the partial read | Deferred. The rest of the paragraph stands: the answers are kept for the 7 days ("The scope of the first launch") |
+| S, "The hard end", "A lost key and a sealed job" and every offer of `partial=1` or `"partial":true` | No partial read. Giving up leaves objects for bucket lifecycle cleanup |
 | S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |
-| S, "What the enclave does with a sealed create", step 4: a lost marker answers `410 sealing_key_lost` whatever else is stored | The final summary is looked for before the lost marker, as in the read. A deletion marker still comes first |
-| S, "What the enclave does with a sealed create", steps 4 and 10; "Running a sealed job" and "Finishing a sealed job", where a worker and the finisher make sure of the stored receipt; "Limits, answers and log lines" and Appendix C: the stored receipt at `accepted/<batch id>.json`, the line `batch.receipt_repaired`, and the `200` that hands a stored receipt on | Not written and not handed on in the first launch. An instance that may not use the epoch answers `409 sealing_key_unknown` or `503 sealing_key_unavailable`, which say nothing about the batch, and the client sends the same body again. Those answers follow the markers in the order of "The scope of the first launch": a deletion marker, and a lost marker when no final summary is stored, are answered first, by every instance. The formats keep the object |
-| R, 3b, "It has to stop": anything removed that was not 7 days past its end or deleted by its owner | The answers of a given-up job can also go by the bucket's 30-day rule, when the loss was established late. Nothing is served from them |
+| S, "What the enclave does with a sealed create", step 4: a lost marker answers `410 sealing_key_lost` whatever else is stored | The final summary is looked for before the lost marker, as in a read with valid headers. Deletion markers are deferred from the first launch |
+| S, "What the enclave does with a sealed create", steps 4 and 10; "Running a sealed job" and "Finishing a sealed job", where a worker and the finisher make sure of the stored receipt; "Limits, answers and log lines" and Appendix C: the stored receipt at `accepted/<batch id>.json`, the line `batch.receipt_repaired`, and the `200` that hands a stored receipt on | Not written and not handed on in the first launch. An instance that may not use the epoch answers `409 sealing_key_unknown` or `503 sealing_key_unavailable`, which say nothing about the batch, and the client sends the same body again. Those answers follow the summary and lost-marker check of "The scope of the first launch". A lost marker when no final summary is stored is answered first by every instance, and deletion markers are deferred. The formats keep the object |
+| R, 3b, "It has to stop" (early removal) | Only finishing cleanup and the 30-day rule apply. No answer may be removed during the read window |
 | D, "Operations", and R, 1c, "Entry and exit continuity checks": a nonempty epoch set at entry, and at exit every epoch of before | The empty case of "What it costs", and an epoch of E0 is passed over once it has expired |
 | S, every rule for a sealed Pool job: the `pool` block of a sealed create, a Pool answer's run, `kept`, and the Pool rows of "The hard end" | Not reachable in the first launch: the create is refused. The formats keep those members |
 | S, "The hard end", "Money at the hard end" and "What the customer owes"; R, 3c, and the rows of the owner's part about charged work that was not delivered: that it is detected, shown to be rare and settled from the instance's lines | "Compensation": on request. The line `batch.hard_end` stays; nothing is concluded from the absence of one |
 | S, "What a batch says about itself": the meaning of `sealed:false` | An unsealed batch, stored as today |
 | S, "Order of releases"; R, "The switches", "How far back", the stage table from 1c's third piece to 3c, the 45 days; D, "Conditions for held", and R, "2c. `held`", the paragraph "Before", as a gate for sealed creates; the owner's part, the rows "Before `held`" | "The switches", "How far back", "Conditions", "The order of work". Of that paragraph, the custody-list admission of 1b stays a report ("Conditions") |
 | R, 1c, "The way back": before `held` the gate can be put back to reporting; "When something goes wrong", the column "In `dark`": nothing depends on an epoch, and a release is taken back to the image before it | From the first `test` release on, sealed jobs depend on the epochs. The interlock's checks stay blocking, the column "In `held` and after" is the one that applies to sealed jobs, and a release is taken back no further than "How far back" allows. One row of that column changes: if format 3 storage misbehaves, the way back is the current image with create at `off`, and the storage switch stays where it is |
-| R, 3b: "This is for jobs of format 3. A job from before `held` is not touched", and the public text "for batches created under `held`" | Deleting and the 7 days are for sealed jobs. An unsealed job is a format 2 job and is not touched |
+| R, 3b (live deletion checks and public text for jobs created under `held`) | Deferred. "Conditions" requires policy readback, finishing evidence and read-window tests before `accept` |
 | R, 3c: the Pool batch among the first sealed batches, and the 72-hour constant | Managed only |
 | L as a whole, as the gate of stage 2b | "Qualification". L's stand-in, test workspace and driver limits are used as written; its `shadow` facts are not a condition |
 | L, the forced cases: "for both managed and Pool"; the signed `closed=yes` facts and the verified archived closure of the stopped boot; the `ok[..]` witness cells | Managed jobs only. The stopped boot is shown by the cloud's own record of the orderly stop, by the stand-in's record that the requests from that instance's address ended, and by a lease that is not renewed after it. The takeover by a different verified boot, the store's generations and the reconciliation are as written |
 | R, stage 4, and `sealed-batches-step-4.md`, "What ships, and in what order" | Unchanged: previews before `accept`; the labels come off after the runs that "Conditions" asks under `accept` |
-| `sealed-batches-step-4.md`: where a client offers the partial read | A client of the first launch reports `sealing_key_lost` and offers none |
+| `sealed-batches-step-4.md`, partial reads, owner deletion and expiry messages | Clients offer neither operation, report `sealing_key_lost` for loss and describe `batch_expired` as the end of the 28-day read window |
