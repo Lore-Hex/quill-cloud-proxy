@@ -23,11 +23,16 @@ const (
 // original send did. BootAuth is sent as the boot-auth header when set. Settles
 // and refunds are not boot-signed today, so it is empty for them.
 type FrozenTerminal struct {
-	Path     string
-	Body     []byte
-	BaseURL  string
-	BootAuth string
+	Path          string
+	Body          []byte
+	BaseURL       string
+	BootAuth      string
+	sealed        bool
+	input, output int
 }
+
+// ForSealedItem identifies a retry that must stay on the restricted path.
+func (t FrozenTerminal) ForSealedItem() bool { return t.sealed }
 
 var errNilClient = errors.New("trustedrouter: nil client")
 
@@ -47,15 +52,30 @@ func (c *Client) FreezeSettle(ctx context.Context, auth *Authorization, usage Us
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, err := bindBilling(ctx, auth, settlePath)
+	if err != nil {
+		return nil, err
+	}
+	var input, output int
+	if sealedRequest(ctx, auth) {
+		counts, valid := sealedCounts(usage)
+		if !valid {
+			return nil, fmt.Errorf("trustedrouter: invalid sealed usage")
+		}
+		input, output = counts.InputTokens, counts.OutputTokens
+	}
 	baseURL, err := c.frozenAuthority(c.settlementEndpoint(auth))
 	if err != nil {
 		return nil, err
+	}
+	if sealedRequest(ctx, auth) && baseURL == "" {
+		return nil, fmt.Errorf("trustedrouter: restricted retry requires a fixed authority")
 	}
 	body, err := buildSettleBody(ctx, auth, usage)
 	if err != nil {
 		return nil, err
 	}
-	return &FrozenTerminal{Path: settlePath, Body: body, BaseURL: baseURL}, nil
+	return &FrozenTerminal{Path: settlePath, Body: body, input: input, output: output, BaseURL: baseURL, sealed: sealedRequest(ctx, auth)}, nil
 }
 
 // FreezeRefund freezes the refund RefundDetailed would send. A nil
@@ -81,15 +101,26 @@ func (c *Client) FreezeRefund(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	baseURL, err := c.frozenAuthority(auth.pinnedControlPlaneEndpoint())
+	ctx, err := bindBilling(ctx, auth, refundPath)
 	if err != nil {
 		return nil, err
+	}
+	endpoint := auth.pinnedControlPlaneEndpoint()
+	if sealedRequest(ctx, auth) {
+		endpoint = c.settlementEndpoint(auth)
+	}
+	baseURL, err := c.frozenAuthority(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if sealedRequest(ctx, auth) && baseURL == "" {
+		return nil, fmt.Errorf("trustedrouter: restricted retry requires a fixed authority")
 	}
 	body, err := buildRefundBody(ctx, auth, status, errorType, elapsedSeconds, metadata, RefundAttribution{})
 	if err != nil {
 		return nil, err
 	}
-	return &FrozenTerminal{Path: refundPath, Body: body, BaseURL: baseURL}, nil
+	return &FrozenTerminal{Path: refundPath, Body: body, BaseURL: baseURL, sealed: sealedRequest(ctx, auth)}, nil
 }
 
 // PostFrozenTerminal sends t with the policy of the original send. A settle at a
@@ -111,10 +142,35 @@ func (c *Client) PostFrozenTerminal(ctx context.Context, t FrozenTerminal) (*Set
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if t.sealed {
+		if t.BaseURL == "" {
+			return nil, sealedRouteUnavailableError(t.Path)
+		}
+		if _, _, marked := SealedItem(ctx); marked {
+			return nil, sealedRouteUnavailableError(t.Path)
+		}
+		ctx = context.WithValue(ctx, detachedBillingKey{}, true)
+	} else if sealedRequest(ctx, nil) {
+		return nil, sealedRouteUnavailableError(t.Path)
+	}
 	ctx = context.WithValue(ctx, asyncModeKey{}, "")
 	ctx = context.WithValue(ctx, shadowHeaderKey{}, "")
 	switch t.Path {
 	case settlePath:
+		if t.sealed {
+			var raw json.RawMessage
+			if err := c.postSettlement(ctx, endpoint, frozenAuthorizationID(t.Body), t.Body, t.BootAuth, &raw); err != nil {
+				return nil, err
+			}
+			defer clear(raw)
+			fields, ok := sealedBookingFields(raw)
+			var result SettleResult
+			sent := Usage{InputTokens: t.input, OutputTokens: t.output}
+			if !ok || len(fields) != 1 || json.Unmarshal(fields["data"], &result) != nil || !sealedBookingConfirmed(t.Body, fields["data"], &result, &sent) {
+				return nil, fmt.Errorf("trustedrouter: unconfirmed frozen settlement")
+			}
+			return &result, nil
+		}
 		var decoded struct {
 			Data SettleResult `json:"data"`
 		}

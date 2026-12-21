@@ -121,6 +121,10 @@ func ObjectName(kind, authorizationID string, body []byte) string {
 // Encode builds the object for entry, signing the replay with signer when one
 // is given. It returns the object's name and its bytes.
 func Encode(entry Entry, signer spendlease.DigestSigner, now time.Time) (string, []byte, error) {
+	// The ordinary outbox format cannot retain restricted retry policy.
+	if entry.Terminal.ForSealedItem() {
+		return "", nil, errors.New("settleoutbox: restricted terminal")
+	}
 	kind, err := Kind(entry.Terminal.Path)
 	if err != nil {
 		return "", nil, err
@@ -282,7 +286,7 @@ func (w *Writer) Start(ctx context.Context) {
 // Offer queues entry without blocking. It reports false, and logs, when the
 // queue is full: the terminal is then lost as it was before the outbox.
 func (w *Writer) Offer(entry Entry) bool {
-	if w == nil {
+	if w == nil || entry.Terminal.ForSealedItem() {
 		return false
 	}
 	w.pendingMu.Lock()

@@ -65,7 +65,7 @@ func (w *Writer) CopyTo(store Store) {
 // The caller drops the copy once the terminal has its answer, or gives it to
 // the entry it offers when it lets the job go. Call Start first.
 func (w *Writer) Copy(terminal trustedrouter.FrozenTerminal, attempts int) *Copy {
-	if w == nil || w.ctx == nil || w.copies == nil {
+	if w == nil || w.ctx == nil || w.copies == nil || terminal.ForSealedItem() {
 		return nil
 	}
 	select {

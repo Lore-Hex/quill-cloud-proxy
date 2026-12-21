@@ -270,7 +270,9 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		if requestLogID := requestLogIDFromContext(ctx); requestLogID != "" {
 			body["gateway_request_id"] = requestLogID
 		}
-		bodyBytes, err = json.Marshal(body)
+		// A sealed item's body keeps its final members only, every one
+		// added above included.
+		bodyBytes, err = marshalControlPlaneBody(ctx, nil, "/internal/gateway/authorize", body, sealedAuthorizeBody)
 	}
 	if err != nil {
 		return nil, -1, err
@@ -291,7 +293,7 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 	}
 	var out any = &decoded
 	var capture *shadowCapture
-	if c.asyncShadow {
+	if c.asyncShadow && !sealedRequest(ctx, nil) {
 		capture = &shadowCapture{}
 		if plan == nil {
 			ctx = context.WithValue(ctx, shadowCaptureKey{}, capture)

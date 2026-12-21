@@ -69,6 +69,9 @@ func (c *Client) designJob(ctx context.Context, path string, body any) (*DesignP
 }
 
 func (c *Client) PurchaseDesign(ctx context.Context, bearer, key, fingerprint string) (*DesignPurchase, error) {
+	if _, _, sealed := SealedItem(ctx); sealed {
+		return nil, sealedRouteUnavailableError("/internal/gateway/authorize")
+	}
 	limit := 1
 	no := false
 	req := &qtypes.OpenAIChatRequest{Model: DesignModel, MaxTokens: &limit, IdempotencyKey: key, RequestFingerprint: fingerprint,

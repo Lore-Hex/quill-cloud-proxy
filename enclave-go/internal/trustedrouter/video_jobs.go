@@ -149,6 +149,9 @@ func (c *Client) AuthorizeVideo(
 	quotedMicrodollars int,
 	tokenLimits ...int,
 ) (*Authorization, *VideoJob, error) {
+	if _, _, sealed := SealedItem(ctx); sealed {
+		return nil, nil, sealedRouteUnavailableError("/internal/gateway/authorize")
+	}
 	limit := 0
 	if len(tokenLimits) > 1 {
 		return nil, nil, fmt.Errorf("trustedrouter: invalid video token limit")

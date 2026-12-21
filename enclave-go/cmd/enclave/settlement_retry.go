@@ -568,16 +568,8 @@ func compactSettlementRetryJob(job settlementRetryJob) settlementRetryJob {
 		copy := *job.clientContext
 		job.clientContext = &copy
 	}
-	if auth := job.authorization; auth != nil {
-		job.authorization = &trustedrouter.Authorization{
-			AuthorizationID:         auth.AuthorizationID,
-			Model:                   auth.Model,
-			EndpointID:              auth.EndpointID,
-			RouteType:               auth.RouteType,
-			ControlPlaneEndpoint:    auth.ControlPlaneEndpoint,
-			ControlPlaneEndpointSet: auth.ControlPlaneEndpointSet,
-		}
-	}
+	hadAuthorization := job.authorization != nil
+	job.authorization = job.authorization.CopyForRetry()
 	job.usage.User = ""
 	job.usage.SessionID = ""
 	job.usage.Trace = nil
@@ -587,7 +579,14 @@ func compactSettlementRetryJob(job settlementRetryJob) settlementRetryJob {
 	job.usage.AppCategories = nil
 	job.refundMetadata = nil
 	job.cause = nil
-	job.frozen, job.frozenErr = freezeSettlementRetry(job)
+	if hadAuthorization && job.authorization == nil {
+		// A gateway-local grant has no control-plane settlement. Keep
+		// this distinct from an ordinary refund without a hold.
+		job.frozen = nil
+		job.frozenErr = fmt.Errorf("trustedrouter: auction grant cannot retry at control plane")
+	} else {
+		job.frozen, job.frozenErr = freezeSettlementRetry(job)
+	}
 	job.frozenSet = true
 	return job
 }

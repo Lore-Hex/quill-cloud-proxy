@@ -152,6 +152,9 @@ func (c *Client) Heartbeat(ctx context.Context, auth *Authorization, request Hea
 	if auth == nil {
 		return nil, fmt.Errorf("trustedrouter: nil authorization")
 	}
+	if sealedRequest(ctx, auth) {
+		return nil, sealedRouteUnavailableError("/internal/gateway/authorizations")
+	}
 	if auth.auctionRun != nil || auctionGrantRunFromContext(ctx) != nil {
 		return nil, errAuctionGrantNoControlPlane
 	}
@@ -207,6 +210,9 @@ type DispositionResult struct {
 func (c *Client) Disposition(ctx context.Context, auth *Authorization) (*DispositionResult, error) {
 	if auth == nil {
 		return nil, fmt.Errorf("trustedrouter: nil authorization")
+	}
+	if sealedRequest(ctx, auth) {
+		return nil, sealedRouteUnavailableError("/internal/gateway/authorizations")
 	}
 	if auth.auctionRun != nil || auctionGrantRunFromContext(ctx) != nil {
 		return nil, errAuctionGrantNoControlPlane

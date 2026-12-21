@@ -706,6 +706,30 @@ type Authorization struct {
 	// GatewayRegion is enclave-local provenance, never supplied by the control
 	// plane. Region remains the unchanged accounting/routing protocol field.
 	GatewayRegion string `json:"-"`
+	// sealed records that this authorization was created for a marked sealed
+	// batch item, so later settlements and refunds apply the allowlisted body
+	// even if sent after the request context ends.
+	sealed     bool
+	sealedMark *sealedSettlementRecord
+}
+
+// CopyForRetry returns a compacted copy carrying only the durable billing
+// identity, endpoint pin, and sealed-item mark needed to freeze a queued
+// settle or refund retry. Gateway-local auction grants never retry at the
+// control plane, so CopyForRetry returns nil for them.
+func (a *Authorization) CopyForRetry() *Authorization {
+	if a == nil || a.auctionRun != nil {
+		return nil
+	}
+	return &Authorization{
+		AuthorizationID:         a.AuthorizationID,
+		Model:                   a.Model,
+		EndpointID:              a.EndpointID,
+		RouteType:               a.RouteType,
+		ControlPlaneEndpoint:    a.ControlPlaneEndpoint,
+		ControlPlaneEndpointSet: a.ControlPlaneEndpointSet,
+		sealed:                  a.sealed,
+	}
 }
 
 func (a *Authorization) ManagedKeyGeneration(provider, usage string) string {
@@ -1024,6 +1048,9 @@ func (c *Client) ValidateKeyInfo(ctx context.Context, bearer string, routeType s
 	if auctionGrantRunFromContext(ctx) != nil {
 		return nil, auctionGrantControlPlaneForbiddenError("/internal/gateway/validate")
 	}
+	if sealedRequest(ctx, nil) && !sealedValidateRouteAllowed(routeType) {
+		return nil, sealedRouteUnavailableError("/internal/gateway/validate")
+	}
 	lookupHash, err := c.beforeCredentialCheck(ctx, bearer)
 	if err != nil {
 		return nil, err
@@ -1038,10 +1065,14 @@ func (c *Client) ValidateKeyInfo(ctx context.Context, bearer string, routeType s
 	if lenienceProbe(ctx) {
 		body["lenience_probe"] = true
 	}
+	encoded, err := marshalControlPlaneBody(ctx, nil, "/internal/gateway/validate", body, sealedValidateBody)
+	if err != nil {
+		return nil, err
+	}
 	var decoded struct {
 		Data KeyIdentity `json:"data"`
 	}
-	if err := c.postJSON(ctx, "/internal/gateway/validate", body, &decoded); err != nil {
+	if _, err := c.postJSONBytesAtEndpoint(ctx, "/internal/gateway/validate", encoded, &decoded, -1); err != nil {
 		c.afterCredentialCheck(ctx, lookupHash, err)
 		return nil, err
 	}
@@ -1050,6 +1081,10 @@ func (c *Client) ValidateKeyInfo(ctx context.Context, bearer string, routeType s
 }
 
 func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qtypes.OpenAIChatRequest, routeType string) (*Authorization, error) {
+	sealed, err := validateSealedChatAuthorization(ctx, req, routeType, "/internal/gateway/authorize")
+	if err != nil {
+		return nil, err
+	}
 	// Child model calls can construct fresh requests. Keep their usage under
 	// the same caller as the outer request before the normal hold is created.
 	if s, _ := ctx.Value(callerSafetyKey{}).(*callerSafety); s != nil {
@@ -1087,10 +1122,10 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	}
 	ctx = WithRequestPrivacy(ctx, req.Model, req.Models, routing)
 	body := chatAuthorizeBody(c, lookupHash, idempotencyKey, gatewayMintedIdempotencyKey(req, idempotencyKey, minted), req, routeType)
-	if c.asyncNegotiate && asyncCohort(routeType) && len(c.asyncTicketKeys) > 0 {
+	if !sealed && c.asyncNegotiate && asyncCohort(routeType) && len(c.asyncTicketKeys) > 0 {
 		ctx = context.WithValue(ctx, asyncModeKey{}, "async-v1")
 	}
-	if c.asyncShadow && asyncCohort(routeType) {
+	if !sealed && c.asyncShadow && asyncCohort(routeType) {
 		ctx = context.WithValue(ctx, asyncModeKey{}, "async-v1")
 	}
 	decoded, controlPlaneEndpoint, err := c.authorizeAtDecodeSeam(ctx, lookupHash, body, spendLeaseRequestForChat(c.region, routeType, req))
@@ -1101,14 +1136,22 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	c.afterCredentialCheck(ctx, lookupHash, nil)
 	decoded.trackHold()
 	decoded.pinControlPlaneEndpoint(controlPlaneEndpoint)
-	decoded.cacheAffinityKey, decoded.cacheAffinityExplicit = cacheAffinity(lookupHash, req, routeType)
+	decoded.sealed = sealed
+	if sealed {
+		decoded.sealedMark = ctx.Value(sealedItemKey{}).(sealedItem).settled
+	}
+	if !sealed {
+		decoded.cacheAffinityKey, decoded.cacheAffinityExplicit = cacheAffinity(lookupHash, req, routeType)
+	}
 	decoded.RouteType = routeType
-	if asyncCohort(routeType) {
+	if !sealed && asyncCohort(routeType) {
 		c.bindAsyncAuthorization(decoded, req, routeType)
 	}
-	startupStart := c.recordStartupAdmissionStart(decoded, routeType)
-	c.retainShadowAuthorization(decoded, req, routeType)
-	startupStart.record(decoded.shadowSettlement != nil)
+	if !sealed {
+		startupStart := c.recordStartupAdmissionStart(decoded, routeType)
+		c.retainShadowAuthorization(decoded, req, routeType)
+		startupStart.record(decoded.shadowSettlement != nil)
+	}
 	if err := validateConfidentialAuthorization(ctx, decoded); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
@@ -1162,7 +1205,7 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 			Message:    "fixed-price image billing is not available on the active control plane",
 		}
 	}
-	if req.Tags != nil && decoded.RequestMetadataVersion < 1 {
+	if !sealed && req.Tags != nil && decoded.RequestMetadataVersion < 1 {
 		_ = c.Refund(ctx, decoded, 503, "request_metadata_unavailable", 0.001, nil)
 		return nil, &ControlPlaneError{
 			Path:       "/internal/gateway/authorize",
@@ -1171,7 +1214,7 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 			Message:    "request tagging is not available on the active control plane",
 		}
 	}
-	if decoded.RequestMetadataVersion >= 1 {
+	if !sealed && decoded.RequestMetadataVersion >= 1 {
 		req.Tags = qtypes.NewRequestTags(decoded.Tags)
 	}
 	return decoded, nil
@@ -1205,6 +1248,15 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 	if auctionGrantRunFromContext(ctx) != nil {
 		return nil, auctionGrantUnsupportedRouteError("/internal/gateway/authorize")
 	}
+	// The route is settled before it is checked: what is checked is what
+	// goes on the wire.
+	if strings.TrimSpace(routeType) == "" {
+		routeType = "embeddings"
+	}
+	sealed, err := validateSealedEmbeddingsAuthorization(ctx, req, routeType, "/internal/gateway/authorize")
+	if err != nil {
+		return nil, err
+	}
 	if routeType == "rerank" {
 		ctx = context.WithValue(ctx, rerankSyncKey{}, true)
 	}
@@ -1220,9 +1272,6 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 		inputTokens = 1
 	}
 	ctx = WithRequestPrivacy(ctx, req.Model, nil, req.Provider)
-	if strings.TrimSpace(routeType) == "" {
-		routeType = "embeddings"
-	}
 	idempotencyKey, minted, err := authorizationIdempotencyKey(req.IdempotencyKey)
 	if err != nil {
 		return nil, err
@@ -1277,7 +1326,7 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 	})
 	estimate.EstimatedInputTokens = int64(inputTokens)
 	estimate.MaxTokens = &maxTokens
-	negotiate := allowAsync && routeType == "decide" && !c.asyncShadow && c.asyncNegotiate && len(c.asyncTicketKeys) > 0
+	negotiate := !sealed && allowAsync && routeType == "decide" && !c.asyncShadow && c.asyncNegotiate && len(c.asyncTicketKeys) > 0
 	if negotiate {
 		ctx = context.WithValue(ctx, asyncModeKey{}, "async-v1")
 	}
@@ -1289,18 +1338,24 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 	c.afterCredentialCheck(ctx, lookupHash, nil)
 	decoded.trackHold()
 	decoded.pinControlPlaneEndpoint(controlPlaneEndpoint)
+	decoded.sealed = sealed
+	if sealed {
+		decoded.sealedMark = ctx.Value(sealedItemKey{}).(sealedItem).settled
+	}
 	decoded.RouteType = routeType
 	if negotiate {
 		c.bindAsyncAuthorization(decoded, &qtypes.OpenAIChatRequest{}, routeType)
 	}
-	startupStart := c.recordStartupAdmissionStart(decoded, routeType)
-	c.retainShadowAuthorization(decoded, &qtypes.OpenAIChatRequest{}, routeType)
-	startupStart.record(decoded.shadowSettlement != nil)
+	if !sealed {
+		startupStart := c.recordStartupAdmissionStart(decoded, routeType)
+		c.retainShadowAuthorization(decoded, &qtypes.OpenAIChatRequest{}, routeType)
+		startupStart.record(decoded.shadowSettlement != nil)
+	}
 	if err := validateConfidentialAuthorization(ctx, decoded); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
 	}
-	if req.Tags != nil && decoded.RequestMetadataVersion < 1 {
+	if !sealed && req.Tags != nil && decoded.RequestMetadataVersion < 1 {
 		_ = c.Refund(ctx, decoded, 503, "request_metadata_unavailable", 0.001, nil)
 		return nil, &ControlPlaneError{
 			Path:       "/internal/gateway/authorize",
@@ -1309,7 +1364,7 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 			Message:    "request tagging is not available on the active control plane",
 		}
 	}
-	if decoded.RequestMetadataVersion >= 1 {
+	if !sealed && decoded.RequestMetadataVersion >= 1 {
 		req.Tags = qtypes.NewRequestTags(decoded.Tags)
 	}
 	return decoded, nil
@@ -1357,40 +1412,52 @@ func (c *Client) Settle(ctx context.Context, auth *Authorization, usage Usage) (
 	if auth == nil {
 		return nil, fmt.Errorf("trustedrouter: nil authorization")
 	}
+	ctx, err = bindBilling(ctx, auth, settlePath)
+	if err != nil {
+		return nil, err
+	}
 	auth.noteTerminalAttempt()
 	if auth.auctionRun != nil {
 		auth.auctionRun.recordSettled(usage)
 		return &SettleResult{Model: auth.Model, Provider: auth.Provider}, nil
 	}
-	if c.AsyncSettlementNegotiated(auth) {
-		// Async, snapshot sync and any final legacy recovery share one budget.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, settlementRetryBudget)
-		defer cancel()
+	if !sealedRequest(ctx, auth) {
+		if c.AsyncSettlementNegotiated(auth) {
+			// Async, snapshot sync and any final legacy recovery share one budget.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, settlementRetryBudget)
+			defer cancel()
+		}
+		if pending, asyncErr := c.tryAsyncSettlement(ctx, auth, usage); pending != nil || asyncErr != nil {
+			return pending, asyncErr
+		}
+		if c.AsyncSettlementNegotiated(auth) {
+			defer func() {
+				auth.async.attemptMu.Lock()
+				defer auth.async.attemptMu.Unlock()
+				if auth.async.attempted {
+					logAsyncAmount(auth.async.charge, result)
+				}
+			}()
+		}
+		ctx = c.withShadowHeader(ctx, auth, usage, "settle")
 	}
-	if pending, asyncErr := c.tryAsyncSettlement(ctx, auth, usage); pending != nil || asyncErr != nil {
-		return pending, asyncErr
-	}
-	if c.AsyncSettlementNegotiated(auth) {
-		defer func() {
-			auth.async.attemptMu.Lock()
-			defer auth.async.attemptMu.Unlock()
-			if auth.async.attempted {
-				logAsyncAmount(auth.async.charge, result)
-			}
-		}()
-	}
-	ctx = c.withShadowHeader(ctx, auth, usage, "settle")
 	body, err := buildSettleBody(ctx, auth, usage)
 	if err != nil {
+		noteUnansweredSealedSettlement(ctx, usage)
 		return nil, err
+	}
+	if sealedRequest(ctx, auth) {
+		return c.postSealedSettlement(ctx, auth, body, usage)
 	}
 	var decoded struct {
 		Data SettleResult `json:"data"`
 	}
 	if err := c.postSettlementJSON(ctx, auth, body, &decoded); err != nil {
+		noteUnansweredSealedSettlement(ctx, usage)
 		return nil, err
 	}
+	recordSealedSettlement(ctx, usage, &decoded.Data)
 	return &decoded.Data, nil
 }
 
@@ -1446,8 +1513,14 @@ func buildSettleBody(ctx context.Context, auth *Authorization, usage Usage) ([]b
 		body["route_fallbacks"] = usage.RouteFallbacks
 		body["route_failures"] = usage.RouteFailures[:min(8, len(usage.RouteFailures))]
 	}
-	if usage.RouteType != "" {
-		body["route_type"] = usage.RouteType
+	routeType := usage.RouteType
+	if sealedRequest(ctx, auth) {
+		// A sealed item settles under the route it was authorized for,
+		// never one taken from the usage.
+		routeType = auth.RouteType
+	}
+	if routeType != "" {
+		body["route_type"] = routeType
 	}
 	if usage.RouteType == "videos" {
 		body["video_input_mode"] = usage.VideoInputMode
@@ -1495,7 +1568,7 @@ func buildSettleBody(ctx context.Context, auth *Authorization, usage Usage) ([]b
 	if usage.ServiceTier != "" {
 		body["service_tier"] = usage.ServiceTier
 	}
-	return json.Marshal(body)
+	return marshalControlPlaneBody(ctx, auth, settlePath, body, sealedSettleBody)
 }
 
 // refundDeadline bounds a refund now that it no longer inherits the request's
@@ -1545,17 +1618,24 @@ func (c *Client) refundDetailed(
 	if auth == nil {
 		return &SettleResult{}, nil
 	}
+	ctx, err := bindBilling(ctx, auth, refundPath)
+	if err != nil {
+		return nil, err
+	}
 	auth.noteTerminalAttempt()
 	if auth.auctionRun != nil {
 		auth.auctionRun.recordFailed(status, errorType)
 		return &SettleResult{}, nil
 	}
-	ctx = c.withShadowHeader(ctx, auth, Usage{}, "refund")
+	if !sealedRequest(ctx, auth) {
+		ctx = c.withShadowHeader(ctx, auth, Usage{}, "refund")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	body, err := buildRefundBody(ctx, auth, status, errorType, elapsedSeconds, metadata, attribution)
 	if err != nil {
+		noteUnansweredSealedSettlement(ctx, Usage{})
 		return nil, err
 	}
 	return c.postRefund(ctx, auth.pinnedControlPlaneEndpoint(), body, "")
@@ -1610,7 +1690,7 @@ func buildRefundBody(
 	if attribution.Trace != nil {
 		body["trace"] = attribution.Trace
 	}
-	return json.Marshal(body)
+	return marshalControlPlaneBody(ctx, auth, refundPath, body, sealedRefundBody)
 }
 
 // postRefund sends a refund once, at endpoint (-1: the first dialable
@@ -1631,6 +1711,9 @@ func (c *Client) postRefund(ctx context.Context, endpoint int, body []byte, boot
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refundDeadline)
 	defer cancel()
+	if sealedRequest(ctx, nil) {
+		return c.postSealedRefund(ctx, endpoint, body, bootAuth)
+	}
 	var decoded struct {
 		Data SettleResult `json:"data"`
 	}
@@ -1655,6 +1738,11 @@ func (c *Client) postRefund(ctx context.Context, endpoint int, body []byte, boot
 // not used. Both paths share the same Anthropic image-source shape
 // downstream of llm.normalizeImageBytes.
 func (c *Client) FetchImage(ctx context.Context, url string) (string, []byte, error) {
+	// An image's address is part of a sealed item's content, which the
+	// control plane is never sent.
+	if _, _, sealed := SealedItem(ctx); sealed {
+		return "", nil, sealedRouteUnavailableError("/internal/gateway/fetch-image")
+	}
 	if !c.Enabled() {
 		return "", nil, fmt.Errorf("trustedrouter: control plane not configured")
 	}
@@ -1713,6 +1801,20 @@ func (c *Client) postToControlPlaneWithBootAuth(
 	if len(c.baseURLs) == 0 {
 		return nil, -1, fmt.Errorf("trustedrouter: no control-plane endpoint configured")
 	}
+	if sealedRequest(ctx, nil) {
+		switch path {
+		case settlePath, refundPath:
+			if pinnedEndpoint < 0 && len(c.baseURLs) != 1 {
+				return nil, -1, sealedRouteUnavailableError(path)
+			}
+		case "/internal/gateway/authorize", "/internal/gateway/validate":
+			if sealedDetached(ctx) {
+				return nil, -1, sealedRouteUnavailableError(path)
+			}
+		default:
+			return nil, -1, sealedRouteUnavailableError(path)
+		}
+	}
 	start, end := 0, len(c.baseURLs)
 	if pinnedEndpoint >= 0 {
 		if pinnedEndpoint >= len(c.baseURLs) {
@@ -1737,27 +1839,36 @@ func (c *Client) postToControlPlaneWithBootAuth(
 		if c.openAISafety && path == "/internal/gateway/authorize" {
 			req.Header.Set("X-TR-OpenAI-Safety", "v1")
 		}
-		if c.asyncShadow && path == "/internal/gateway/authorize" && ctx.Value(rerankSyncKey{}) != true {
-			req.Header.Set(shadowPolicyHeader, shadowPolicyV2)
-		}
-		if mode, _ := ctx.Value(asyncModeKey{}).(string); ctx.Value(rerankSyncKey{}) != true && (mode == "async-v1" || mode == "sync") && (path == "/internal/gateway/authorize" || path == "/internal/gateway/settle") {
-			req.Header.Set(asyncSettlementHeader, mode)
-		}
-		if header, _ := ctx.Value(shadowHeaderKey{}).(string); header != "" && (path == "/internal/gateway/settle" || path == "/internal/gateway/refund") {
-			req.Header.Del(asyncSettlementHeader)
-			req.Header.Set(shadowSettlementHeader, header)
+		if !sealedRequest(ctx, nil) {
+			if c.asyncShadow && path == "/internal/gateway/authorize" && ctx.Value(rerankSyncKey{}) != true {
+				req.Header.Set(shadowPolicyHeader, shadowPolicyV2)
+			}
+			if mode, _ := ctx.Value(asyncModeKey{}).(string); ctx.Value(rerankSyncKey{}) != true && (mode == "async-v1" || mode == "sync") && (path == "/internal/gateway/authorize" || path == "/internal/gateway/settle") {
+				req.Header.Set(asyncSettlementHeader, mode)
+			}
+			if header, _ := ctx.Value(shadowHeaderKey{}).(string); header != "" && (path == "/internal/gateway/settle" || path == "/internal/gateway/refund") {
+				req.Header.Del(asyncSettlementHeader)
+				req.Header.Set(shadowSettlementHeader, header)
+			}
 		}
 		if bootAuthHeader != "" {
 			req.Header.Set(spendlease.BootAuthHeader, bootAuthHeader)
 		}
 
 		if path == "/internal/gateway/authorize" {
-			if allowed := videoAllowedProviders(ctx); allowed != nil {
+			if allowed := videoAllowedProviders(ctx); allowed != nil && !sealedRequest(ctx, nil) {
 				req.Header.Set("X-Quill-Video-Allowed-Providers", strings.Join(allowed, ","))
 			}
 			requesttiming.FromContext(ctx).AuthorizeAttempt(req.URL.String())
 		}
-		resp, err := sendcheck.Do(c.httpc, req)
+		httpc := c.httpc
+		if sealedRequest(ctx, nil) {
+			// A redirect cannot supply a receipt from the pinned authority.
+			local := *httpc
+			local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			httpc = &local
+		}
+		resp, err := sendcheck.Do(httpc, req)
 		if err == nil {
 			if pinnedEndpoint < 0 && i > 0 {
 				// A silent fallback reads as health: the primary could be down
@@ -1877,17 +1988,37 @@ func (c *Client) postJSONBytesWithBootAuthAtEndpoint(
 
 		return selectedEndpoint, controlErr
 	}
+	sealedBilling := restrictedReply(ctx, path)
+	if sealedBilling && resp.StatusCode != http.StatusOK {
+		return selectedEndpoint, fmt.Errorf("trustedrouter: unexpected status for restricted reply")
+	}
 	if out == nil {
 		return selectedEndpoint, nil
 	}
-	// The legacy target and decoder own all results and errors. Optional
-	// shadow metadata observes bytes only; it cannot affect decoding.
-	if capture, ok := ctx.Value(shadowCaptureKey{}).(*shadowCapture); ok {
+	// Optional shadow metadata observes the bytes consumed by the
+	// same decoder as the primary request.
+	var source io.Reader = resp.Body
+	var limited *io.LimitedReader
+	if sealedBilling {
+		limited = &io.LimitedReader{R: resp.Body, N: (1 << 20) + 1}
+		source = limited
+	}
+	if capture, ok := ctx.Value(shadowCaptureKey{}).(*shadowCapture); ok && !sealedRequest(ctx, nil) {
 		*capture = shadowCapture{}
-		err := json.NewDecoder(io.TeeReader(resp.Body, capture)).Decode(out)
+		source = io.TeeReader(source, capture)
+	}
+	dec := json.NewDecoder(source)
+	if err := dec.Decode(out); err != nil {
 		return selectedEndpoint, err
 	}
-	return selectedEndpoint, json.NewDecoder(resp.Body).Decode(out)
+	if sealedBilling {
+		// Require EOF on this decoder. It may already have buffered
+		// a second value or other trailing bytes from the response.
+		if _, err := dec.Token(); err != io.EOF || limited.N == 0 {
+			return selectedEndpoint, fmt.Errorf("trustedrouter: invalid length or trailing data in restricted reply")
+		}
+	}
+	return selectedEndpoint, nil
 }
 
 // KeyInfo serves the /v1/key passthrough: agents read their own key's budget
