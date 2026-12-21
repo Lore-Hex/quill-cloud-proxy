@@ -19,6 +19,16 @@ func With(ctx context.Context, fn func() error) context.Context {
 	return context.WithValue(ctx, key{}, check(fn))
 }
 
+// Present reports whether a live check is attached. It never evaluates the
+// check or records a refusal. Call Check at each decision.
+func Present(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	fn, _ := ctx.Value(key{}).(check)
+	return fn != nil
+}
+
 // Check asks the operation's current permission, if any.
 func Check(ctx context.Context) error {
 	if fn, _ := ctx.Value(key{}).(check); fn != nil {

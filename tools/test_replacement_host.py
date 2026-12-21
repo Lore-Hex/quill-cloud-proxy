@@ -315,6 +315,14 @@ class ProtectedHostTests(unittest.TestCase):
         host = host_mod.ProtectedHost(control=ctl, audit=aud, boot=boot, transport=tr)
         return decision, digest, prefix, scope, deadline, host, ctl, aud, boot, tr
 
+    def test_representation_is_constant_across_submission(self) -> None:
+        self.assertEqual(repr(self.host), "<ProtectedHost>")
+        self.assertEqual(str(self.host), "<ProtectedHost>")
+        self.interlock.submit_forward(CENTRAL)
+        self.assertEqual(len(self.host.accepted_operations), 1)
+        self.assertEqual(repr(self.host), "<ProtectedHost>")
+        self.assertEqual(str(self.host), "<ProtectedHost>")
+
     def test_real_interlock_three_wave_protected_release_and_finalization(self) -> None:
         self.assertFalse(hasattr(self.host, "__getattr__"))
         self.assertFalse(hasattr(self.host, "metadata_request"))
