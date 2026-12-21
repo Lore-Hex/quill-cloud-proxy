@@ -37,14 +37,40 @@ func TestTrustedHostGuardsPrimaryAndEveryFallback(t *testing.T) {
 	}
 }
 
-func TestReviewedMapleWorkloadIsNotTrusted(t *testing.T) {
+func TestTrustedManagedFallbackRequiresReviewedIdentity(t *testing.T) {
+	ctx := WithTrustedOnly(t.Context())
+	for route := range trustedManagedRoutes {
+		if route[0] == "confidential-ai" && !wantConfidentialAI {
+			continue
+		}
+		c := RouteCandidate{Provider: route[0], Model: route[1], UpstreamModel: route[2], UsageType: "Credits"}
+		a := &Authorization{Provider: c.Provider, Model: c.Model, UpstreamModel: c.UpstreamModel, UsageType: "Credits", RouteCandidates: []RouteCandidate{c}}
+		if err := validateConfidentialAuthorization(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		for _, change := range []func(*RouteCandidate){
+			func(c *RouteCandidate) { c.UpstreamModel += "-latest" },
+			func(c *RouteCandidate) { c.UsageType = "BYOK" },
+			func(c *RouteCandidate) { c.BYOKSecretRef = "test-ref" },
+		} {
+			bad := c
+			change(&bad)
+			a.RouteCandidates = []RouteCandidate{c, bad}
+			if validateConfidentialAuthorization(ctx, a) == nil {
+				t.Fatal("unqualified fallback accepted")
+			}
+		}
+	}
+}
+
+func TestRetiredMapleWorkloadIsNotTrusted(t *testing.T) {
 	maple := RouteCandidate{Provider: "maple", Model: "dealignai/deepseek-v4.1-flash-1017-uncensored", UpstreamModel: "deepseek-v4-1-flash-1017-uncensored", UsageType: "Credits"}
 	for _, a := range []*Authorization{
 		{Provider: maple.Provider, Model: maple.Model, UpstreamModel: maple.UpstreamModel, UsageType: maple.UsageType},
 		{Provider: "tinfoil", Model: "openai/gpt-oss-120b", UpstreamModel: "gpt-oss-120b", UsageType: "Credits", RouteCandidates: []RouteCandidate{maple}},
 	} {
 		if err := validateConfidentialAuthorization(WithTrustedOnly(t.Context()), a); err == nil || err.Type != "trusted_route_unavailable" {
-			t.Fatal("Maple must not be a Trusted primary or fallback")
+			t.Fatal("retired Maple model must not be a Trusted primary or fallback")
 		}
 	}
 }
