@@ -10,6 +10,7 @@ import (
 func TestContextWebSearchSelection(t *testing.T) {
 	for engine, want := range map[string]string{
 		"context.dev": "context.dev", " CONTEXT.DEV ": "context.dev",
+		"nimble": "nimble", " NIMBLE ": "nimble",
 		"nimbleway": "nimbleway", " NIMBLEWAY ": "nimbleway",
 		"webrouter": "webrouter", " WebRouter ": "webrouter",
 	} {
@@ -38,7 +39,7 @@ func TestNimblewayDomainLimits(t *testing.T) {
 	for i := range domains {
 		domains[i] = fmt.Sprintf("example%d.org", i)
 	}
-	for _, engine := range []string{"nimbleway", "webrouter"} {
+	for _, engine := range []string{"nimble", "nimbleway", "webrouter"} {
 		for _, count := range []int{50, 51} {
 			_, err := ResponsesWebSearchConfig([]any{map[string]any{
 				"type": "web_search", "engine": engine, "filters": map[string]any{"blocked_domains": domains[:count]},

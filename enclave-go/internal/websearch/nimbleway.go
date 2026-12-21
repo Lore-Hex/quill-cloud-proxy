@@ -38,10 +38,10 @@ func NewWebRouterClient(options BearerOptions) (*WebRouterClient, error) {
 func nimbleLitePayload(query string, options SearchOptions) (map[string]any, int, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || !utf8.ValidString(query) || len(query) > MaxQueryBytes {
-		return nil, 0, errors.New("invalid Nimbleway search query")
+		return nil, 0, errors.New("invalid Nimble search query")
 	}
 	if options.SearchType != "" && options.SearchType != "auto" {
-		return nil, 0, errors.New("Nimbleway does not support Exa search modes")
+		return nil, 0, errors.New("Nimble does not support Exa search modes")
 	}
 	count := options.NumResults
 	if count < 1 {
@@ -121,7 +121,7 @@ func (c *WebRouterClient) Search(ctx context.Context, query string, options Sear
 
 func nimbleLiteResult(id string, hits []nimbleHit, count, maxCharacters int) (Result, error) {
 	if strings.TrimSpace(id) == "" || hits == nil || len(hits) > count {
-		return Result{}, errors.New("invalid Nimbleway search response")
+		return Result{}, errors.New("invalid Nimble search response")
 	}
 	rows := make([]exaResult, 0, len(hits))
 	for _, row := range hits {

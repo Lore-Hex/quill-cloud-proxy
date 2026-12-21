@@ -25,6 +25,7 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 		}{
 			{"context.dev", &enclaveContextSearchClient, 1},
 			{"context.dev", &enclaveContextSearchClient, 2},
+			{"nimble", &enclaveNimblewaySearchClient, 0},
 			{"nimbleway", &enclaveNimblewaySearchClient, 0},
 			{"webrouter", &enclaveWebRouterSearchClient, 0},
 		} {
@@ -33,7 +34,7 @@ func TestContextWebSearchEndToEnd(t *testing.T) {
 			charge := cost
 			expectedFields := []string{`"web_search_credit_microdollars":6000`, fmt.Sprintf(`"web_search_credits":%d`, tc.credits), `"conservative_credit_tariff"`}
 			switch engine {
-			case "nimbleway":
+			case "nimble", "nimbleway":
 				reservation, cost, charge = 1161, 1100, 1161
 				expectedFields = []string{`"lite_list_price_plus_markup"`}
 			case "webrouter":
