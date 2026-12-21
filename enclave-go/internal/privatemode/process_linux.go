@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -43,17 +44,57 @@ func ProxyEntrypoint() bool {
 	return true
 }
 
+const proxyWaitDelay = 5 * time.Second
+
 func startProcess(ctx context.Context) (*http.Client, <-chan struct{}, error) {
-	return startProcessWithManifest(ctx, manifest)
+	client, _, done, _, err := startProcessOnPort(ctx, manifest, primaryProxyPort)
+	return client, done, err
 }
 
 func startProcessWithManifest(ctx context.Context, expectedManifest []byte) (*http.Client, <-chan struct{}, error) {
-	if _, err := os.Stat(proxyBinary); err != nil {
-		return nil, nil, errors.New("privatemode: proxy binary unavailable")
+	client, _, done, _, err := startProcessOnPort(ctx, expectedManifest, primaryProxyPort)
+	return client, done, err
+}
+
+type processLaunchSpec struct {
+	checkBinary bool
+	isolateUID  bool
+	command     func(ctx context.Context, workspace string, port int) *exec.Cmd
+	environment func(ctx context.Context) ([]string, func(), error)
+	readyTick   time.Duration
+	waitDelay   time.Duration
+}
+
+func productionProcessLaunch() processLaunchSpec {
+	return processLaunchSpec{
+		checkBinary: true,
+		isolateUID:  true,
+		command: func(ctx context.Context, workspace string, port int) *exec.Cmd {
+			// #nosec G204 -- fixed launcher and flags; workspace is a private MkdirTemp path, not caller input.
+			return exec.CommandContext(ctx, "/quill-enclave", proxyArgumentsForPort(workspace, port)...)
+		},
+		environment: platformEnvironment,
+		readyTick:   100 * time.Millisecond,
+		waitDelay:   proxyWaitDelay,
+	}
+}
+
+func startProcessOnPort(ctx context.Context, expectedManifest []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
+	return startProcessOnPortWith(ctx, expectedManifest, port, productionProcessLaunch())
+}
+
+func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port int, spec processLaunchSpec) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
+	if !validProxyPort(port) {
+		return nil, nil, nil, nil, errors.New("privatemode: unexpected local port")
+	}
+	if spec.checkBinary {
+		if _, err := os.Stat(proxyBinary); err != nil {
+			return nil, nil, nil, nil, errors.New("privatemode: proxy binary unavailable")
+		}
 	}
 	certPEM, keyPEM, cert, err := localIdentity(time.Now())
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var files []*os.File
 	defer func() {
@@ -64,7 +105,7 @@ func startProcessWithManifest(ctx context.Context, expectedManifest []byte) (*ht
 	for _, data := range [][]byte{certPEM, keyPEM, expectedManifest} {
 		f, err := sealedFile(data)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		files = append(files, f)
 	}
@@ -72,7 +113,7 @@ func startProcessWithManifest(ctx context.Context, expectedManifest []byte) (*ht
 	// local TLS keys stay in memory; request dumping is never enabled.
 	workspace, err := os.MkdirTemp("", "privatemode-collateral-")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	cleanup := true
 	defer func() {
@@ -80,56 +121,72 @@ func startProcessWithManifest(ctx context.Context, expectedManifest []byte) (*ht
 			_ = os.RemoveAll(workspace)
 		}
 	}()
-	if err := os.Chown(workspace, 65532, 65532); err != nil {
-		return nil, nil, errors.New("privatemode: cannot isolate collateral directory")
+	if spec.isolateUID {
+		if err := os.Chown(workspace, 65532, 65532); err != nil {
+			return nil, nil, nil, nil, errors.New("privatemode: cannot isolate collateral directory")
+		}
 	}
-	networkCtx, cancelNetwork := context.WithCancel(ctx)
-	env, stopNetwork, err := platformEnvironment(networkCtx)
+	childCtx, cancelChild := context.WithCancel(ctx)
+	env, stopNetwork, err := spec.environment(childCtx)
 	if err != nil {
-		cancelNetwork()
-		return nil, nil, err
+		cancelChild()
+		return nil, nil, nil, nil, err
 	}
-	client := localClient(cert)
-	// #nosec G204 -- fixed launcher and flags; workspace is a private MkdirTemp path, not caller input.
-	cmd := exec.CommandContext(ctx, "/quill-enclave", proxyArguments(workspace)...)
+	client := localClientForPort(cert, port)
+	cmd := spec.command(childCtx, workspace, port)
 	cmd.Env = env // Do not inherit provider keys, proxy settings, or debug flags.
 	cmd.ExtraFiles = files
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532, Groups: []uint32{}}}
-	// Upstream error bodies are untrusted. Emit lifecycle metadata only below.
+	if spec.isolateUID {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532, Groups: []uint32{}}}
+	}
+	// Bound cmd.Wait() if an inherited stdout/stderr descriptor stays open
+	// after the child exits. Upstream error bodies are untrusted.
+	waitDelay := spec.waitDelay
+	if waitDelay <= 0 {
+		waitDelay = proxyWaitDelay
+	}
+	cmd.WaitDelay = waitDelay
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	if err := cmd.Start(); err != nil {
-		cancelNetwork()
+		cancelChild()
 		stopNetwork()
-		return nil, nil, errors.New("privatemode: proxy start failed")
+		return nil, nil, nil, nil, errors.New("privatemode: proxy start failed")
 	}
+	exited := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		close(exited)
 		client.Transport.(restrictedTransport).base.CloseIdleConnections()
-		cancelNetwork()
+		cancelChild()
 		stopNetwork()
 		_ = os.RemoveAll(workspace)
-		fmt.Fprintf(os.Stderr, "privatemode.proxy_exit exit_code=%d\n", cmd.ProcessState.ExitCode())
+		fmt.Fprintf(os.Stderr, "privatemode.proxy_exit port=%d exit_code=%d\n", port, cmd.ProcessState.ExitCode())
 		close(done)
 	}()
+	readyTick := spec.readyTick
+	if readyTick <= 0 {
+		readyTick = 100 * time.Millisecond
+	}
 	deadline := time.NewTimer(60 * time.Second)
 	defer deadline.Stop()
-	tick := time.NewTicker(100 * time.Millisecond)
+	tick := time.NewTicker(readyTick)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			_ = cmd.Process.Kill()
+			cancelChild()
 			<-done
-			return nil, nil, ctx.Err()
-		case <-done:
-			return nil, nil, errors.New("privatemode: proxy exited before ready")
+			return nil, nil, nil, nil, ctx.Err()
+		case <-exited:
+			<-done
+			return nil, nil, nil, nil, errors.New("privatemode: proxy exited before ready")
 		case <-deadline.C:
-			_ = cmd.Process.Kill()
+			cancelChild()
 			<-done
-			return nil, nil, errors.New("privatemode: proxy readiness timed out")
+			return nil, nil, nil, nil, errors.New("privatemode: proxy readiness timed out")
 		case <-tick.C:
-			probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+			probeCtx, cancel := context.WithTimeout(childCtx, time.Second)
 			req, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, "https://"+proxyAuthority+"/readyz", nil)
 			resp, err := client.Do(req)
 			cancel()
@@ -141,8 +198,8 @@ func startProcessWithManifest(ctx context.Context, expectedManifest []byte) (*ht
 				continue
 			}
 			cleanup = false
-			fmt.Fprintf(os.Stderr, "privatemode.proxy_listening version=v1.64.0 manifest=%x\n", sha256.Sum256(expectedManifest))
-			return client, done, nil
+			fmt.Fprintf(os.Stderr, "privatemode.proxy_listening version=v1.64.0 port=%d manifest=%x\n", port, sha256.Sum256(expectedManifest))
+			return client, exited, done, cancelChild, nil
 		}
 	}
 }
@@ -152,9 +209,13 @@ func disableCoreDumps() error {
 }
 
 func proxyArguments(workspace string) []string {
+	return proxyArgumentsForPort(workspace, primaryProxyPort)
+}
+
+func proxyArgumentsForPort(workspace string, port int) []string {
 	return []string{
 		"--privatemode-proxy-child",
-		"--listen-address=127.0.0.1", "--port=18489",
+		"--listen-address=127.0.0.1", "--port=" + strconv.Itoa(port),
 		"--api-endpoint=api.privatemode.ai",
 		"--tls-cert-path=/proc/self/fd/3", "--tls-key-path=/proc/self/fd/4",
 		"--manifest-path=/proc/self/fd/5", "--workspace=" + workspace,

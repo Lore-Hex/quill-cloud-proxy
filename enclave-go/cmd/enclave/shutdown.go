@@ -82,12 +82,52 @@ func (d *connectionDrain) closeConnections(force bool) int {
 	return active
 }
 
+type onGraceEndKey struct{}
+
+// withOnGraceEnd attaches a callback invoked once the gateway's request drain
+// grace period ends (either because all active handlers completed or because
+// the grace timer expired and requests were force-canceled).
+func withOnGraceEnd(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, onGraceEndKey{}, fn)
+}
+
 func serveUntilCanceled(ctx context.Context, listener net.Listener, handle func(context.Context, net.Conn)) error {
 	return serveWithDrain(ctx, listener, handle, requestDrainTimeout, requestCancelTimeout)
 }
 
 func serveWithDrain(ctx context.Context, listener net.Listener, handle func(context.Context, net.Conn), grace, cleanup time.Duration) error {
+	onGraceEnd, _ := ctx.Value(onGraceEndKey{}).(func())
+	return serveWithDrainClock(ctx, listener, handle, grace, cleanup, nil, onGraceEnd)
+}
+
+func serveWithDrainClock(
+	ctx context.Context,
+	listener net.Listener,
+	handle func(context.Context, net.Conn),
+	grace, cleanup time.Duration,
+	after func(time.Duration) <-chan time.Time,
+	onGraceEnd func(),
+) error {
 	defer listener.Close()
+	waitTimer := func(d time.Duration) (<-chan time.Time, func()) {
+		if after != nil {
+			return after(d), func() {}
+		}
+		t := time.NewTimer(d)
+		return t.C, func() { t.Stop() }
+	}
+	var graceOnce sync.Once
+	endGrace := func() {
+		graceOnce.Do(func() {
+			if onGraceEnd != nil {
+				onGraceEnd()
+			}
+		})
+	}
+	defer endGrace()
 	requestContext, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelRequests()
 	drain := &connectionDrain{active: make(map[*drainConnection]bool), shutdown: ctx}
@@ -138,21 +178,23 @@ func serveWithDrain(ctx context.Context, listener net.Listener, handle func(cont
 		handlers.Wait()
 		close(done)
 	}()
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
+	graceCh, stopGrace := waitTimer(grace)
+	defer stopGrace()
 	select {
 	case <-done:
+		endGrace()
 		return acceptErr
-	case <-timer.C:
+	case <-graceCh:
 		cancelRequests()
+		endGrace()
 		active = drain.closeConnections(true)
 		fmt.Fprintf(os.Stderr, "enclave.shutdown_forced active=%d\n", active)
 	}
-	cleanupTimer := time.NewTimer(cleanup)
-	defer cleanupTimer.Stop()
+	cleanupCh, stopCleanup := waitTimer(cleanup)
+	defer stopCleanup()
 	select {
 	case <-done:
-	case <-cleanupTimer.C:
+	case <-cleanupCh:
 		fmt.Fprintln(os.Stderr, "enclave.shutdown_handlers_pending")
 	}
 	return acceptErr

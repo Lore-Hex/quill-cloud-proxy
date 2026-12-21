@@ -455,3 +455,33 @@ func TestCustodyListSidecarWireNamesMatchTheSidecar(t *testing.T) {
 		}
 	}
 }
+
+func TestPinnedSidecarHTTPClientRequiresRecordedSidecarAndChecksPID(t *testing.T) {
+	previous := int(expectedSidecarPID.Load())
+	t.Cleanup(func() { SetExpectedSidecarPID(previous) })
+
+	SetExpectedSidecarPID(0)
+	if client, err := PinnedSidecarHTTPClient(); err == nil || client != nil {
+		t.Fatalf("PinnedSidecarHTTPClient() without PID = (%v, %v), want error", client, err)
+	}
+
+	fake := startFakeCustodySidecar(t, answerWith(http.StatusOK, `{"ok":true}`))
+	client, err := PinnedSidecarHTTPClient()
+	if err != nil {
+		t.Fatalf("PinnedSidecarHTTPClient() failed: %v", err)
+	}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://attest-sidecar/privatemode-release", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET through pinned sidecar client failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || fake.requests.Load() != 1 {
+		t.Fatalf("status=%d requests=%d", resp.StatusCode, fake.requests.Load())
+	}
+
+	// Redirects must not be followed.
+	if err := client.CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+}

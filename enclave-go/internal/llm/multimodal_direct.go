@@ -23,7 +23,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
@@ -68,7 +67,7 @@ func safeImageHTTPClient() *http.Client {
 		DialContext: safeImageDialContext,
 	}
 	return &http.Client{
-		Timeout:   15 * time.Second,
+		Timeout:   imageFetchTimeout,
 		Transport: sendcheck.Transport{Base: transport},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxImageRedirect {

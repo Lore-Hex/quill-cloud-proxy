@@ -321,6 +321,7 @@ func main() {
 	}
 	nearAIVerifySlots := make(chan struct{}, 4)
 	custodyListAttestor := newCustodyListVerifier()
+	privatemodeRelease := newPrivatemodeReleaseWatcher()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -328,6 +329,7 @@ func main() {
 	s := &state{}
 	go reverifyLoop(ctx, s, *flagEnclaveHost, *flagCodeRepo, *flagReverifyEvery)
 	go custodyListAttestor.refreshLoop(ctx)
+	startPrivatemodeRelease(ctx, privatemodeRelease, privatemodeAutoReleaseEnabled())
 
 	// If using a path-based socket, remove any stale entry from a
 	// crashed previous run. Abstract sockets (@-prefix) don't need
@@ -436,6 +438,7 @@ func main() {
 		_ = json.NewEncoder(w).Encode(verified)
 	})
 	mux.HandleFunc("/verify-custody-list", custodyListAttestor.handle)
+	mux.HandleFunc("/privatemode-release", privatemodeRelease.handle)
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -503,4 +506,21 @@ func (l *uidEnforcingListener) Accept() (net.Conn, error) {
 
 func isUnsupportedPeercred(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "only supported on Linux")
+}
+
+// privatemodeAutoReleaseEnabled reports whether automatic Privatemode release
+// polling and GitHub trust-root refreshes are enabled. The measured
+// QUILL_PRIVATEMODE_AUTO_RELEASE variable can only disable them ("off").
+func privatemodeAutoReleaseEnabled() bool {
+	return os.Getenv("QUILL_PRIVATEMODE_AUTO_RELEASE") != "off"
+}
+
+func startPrivatemodeRelease(ctx context.Context, watcher *privatemodeReleaseWatcher, enabled bool) {
+	if !enabled {
+		watcher.markDisabled()
+		log.Printf("privatemode release: disabled by QUILL_PRIVATEMODE_AUTO_RELEASE=off")
+		return
+	}
+	go watcher.root.refreshLoop(ctx)
+	go watcher.pollLoop(ctx)
 }

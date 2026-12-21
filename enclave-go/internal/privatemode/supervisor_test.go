@@ -14,10 +14,12 @@ func TestSupervisorClearsDeadClientAndRestarts(t *testing.T) {
 	client := &http.Client{}
 	attempts, published := 0, 0
 	var current *http.Client
+	var stopCurrent chan struct{}
 	supervise(ctx, func(c *http.Client) {
 		current = c
 		if c != nil {
 			published++
+			close(stopCurrent)
 		}
 	},
 		func(context.Context) (*http.Client, <-chan struct{}, error) {
@@ -33,7 +35,7 @@ func TestSupervisorClearsDeadClientAndRestarts(t *testing.T) {
 				return nil, nil, ctx.Err()
 			}
 			done := make(chan struct{})
-			close(done)
+			stopCurrent = done
 			return client, done, nil
 		}, time.Millisecond, 4*time.Millisecond)
 	if current != nil || published != 1 || attempts != 3 {

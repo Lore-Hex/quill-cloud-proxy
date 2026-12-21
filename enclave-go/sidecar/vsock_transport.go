@@ -75,6 +75,11 @@ var vsockTunnels = map[string]uint32{
 	"api.trustedservices.intel.com":          8051,
 	"certificates.trustedservices.intel.com": 8102,
 	"nras.attestation.nvidia.com":            8052,
+	// Privatemode release manifest verification: CDN fetch, GitHub immutable
+	// release attestation lookup, and GitHub TUF trusted-root refresh.
+	"cdn.confidential.cloud": 8148,
+	"api.github.com":         8149,
+	"tuf-repo.github.com":    8150,
 }
 
 // unconfiguredHostError is returned instead of attempting a DNS dial, so a
@@ -161,6 +166,12 @@ func newVsockTransport() *http.Transport {
 func newIntelCollateralTransport() *http.Transport {
 	// A dedicated client must still use Nitro's byte pipe. Direct DNS/TCP is
 	// unavailable inside Nitro, including for Intel collateral verification.
+	transport := newVsockTransport()
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	return transport
+}
+
+func newPrivatemodeReleaseTransport() *http.Transport {
 	transport := newVsockTransport()
 	transport.TLSHandshakeTimeout = 10 * time.Second
 	return transport

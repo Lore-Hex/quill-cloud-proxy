@@ -285,19 +285,32 @@ func main() {
 	// silent rotation produces a new attestation.
 	registry := auth.New(boot.Devices)
 	deviceBlob, _ := json.Marshal(boot.Devices)
+	var privatemodeLife *privatemodeLifecycle
 	if strings.TrimSpace(boot.ProviderAPIKeys["privatemode"]) != "" {
-		var probeOnce sync.Once
-		go privatemode.Supervise(ctx, func(client *http.Client) {
-			llm.ConfigurePrivatemode(client)
-			if client != nil && os.Getenv("QUILL_PRIVATEMODE_BOOT_PROBE") != "off" {
-				probeOnce.Do(func() {
-					go llm.ProbePrivatemode(ctx, boot.ProviderAPIKeys["privatemode"], func(result llm.PrivatemodeProbeResult) {
-						recordPrivatemodeProbe(result)
-						_ = json.NewEncoder(os.Stderr).Encode(result)
-					})
-				})
+		var sidecarClient *http.Client
+		if privatemodeAutoReleaseEnabled() {
+			if client, sidecarErr := llm.PinnedSidecarHTTPClient(); sidecarErr != nil {
+				fmt.Fprintln(os.Stderr, "privatemode.auto_release_unavailable reason=no_sidecar")
+			} else {
+				sidecarClient = client
 			}
-		})
+		} else {
+			fmt.Fprintln(os.Stderr, "privatemode.auto_release_disabled reason=env_off")
+		}
+		privatemodeLife = newPrivatemodeLifecycle(ctx)
+		defer privatemodeLife.stop()
+		probeRunner := newPrivatemodeProbeRunner(ctx, boot.ProviderAPIKeys["privatemode"])
+		go func(pollCtx context.Context) {
+			defer close(privatemodeLife.done)
+			privatemode.SuperviseWithReleases(privatemodeLife.proxyCtx, privatemode.SuperviseOptions{
+				PollContext:   pollCtx,
+				SidecarClient: sidecarClient,
+				PublishClient: llm.ConfigurePrivatemode,
+				PublishRelease: func(status privatemode.ReleaseStatus, switched bool) {
+					probeRunner.publishRelease(status, switched, os.Getenv("QUILL_PRIVATEMODE_BOOT_PROBE") != "off")
+				},
+			})
+		}(ctx)
 	}
 	br := llm.New(boot) // build-tag-gated: AWS Bedrock by default, GCP Vertex with -tags gcp
 	imageProviderGateway = imagegen.NewRegistry(imageProviderKeys(boot), llm.NewProviderHTTPClient())
@@ -670,7 +683,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "enclave.growth_source_identity_unavailable")
 		os.Exit(1)
 	}
-	startupHarness, servingErr := serveWithShadowV2Startup(ctx, listener, startupAt, launchFD, launchFDPresent, boot, trGateway, func() (string, []byte) {
+	startupHarness, servingErr := serveWithShadowV2Startup(withOnGraceEnd(ctx, privatemodeLife.stop), listener, startupAt, launchFD, launchFDPresent, boot, trGateway, func() (string, []byte) {
 		if cached := receiptAttestationCache.Load(); cached != nil {
 			return cached.kind, cached.document
 		}
@@ -688,6 +701,7 @@ func main() {
 	// In shadow, the closure of this boot's facts: begun at the signal, it
 	// ends within the drain's own budget.
 	awaitSealedShadowClose()
+	privatemodeLife.stopAndWait()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave listener stopped unexpectedly: %v\n", err)
 		os.Exit(1)

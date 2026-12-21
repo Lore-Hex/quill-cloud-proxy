@@ -52,7 +52,24 @@ func TUFStateFromRoot(rootBytes []byte) *TUFState {
 // path and removes it before returning; the default cache under the user's
 // home directory is never read or written.
 func NewClientWithState(ctx context.Context, previous *TUFState) (*Client, *TUFState, error) {
-	trustRootJSON, nextState, err := fetchTrustRootWithState(ctx, previous)
+	return newClientWithStateForRepo(ctx, "", nil, previous)
+}
+
+// NewGitHubClientWithState fetches GitHub's Sigstore trusted root through TUF
+// from https://tuf-repo.github.com with a bound on every HTTP request via ctx
+// and carries TUF metadata from previous into the refresh so that TUF enforces
+// monotonic metadata versions and root updates.
+//
+// When previous is nil (no fetch has succeeded yet), the fetch starts from the
+// compiled GitHub TUF root (tuf-root.json) with no prior metadata. On success
+// it returns the parsed Client together with the new TUFState produced by that
+// refresh. On any failure it returns nil, nil, err.
+func NewGitHubClientWithState(ctx context.Context, previous *TUFState) (*Client, *TUFState, error) {
+	return newClientWithStateForRepo(ctx, GitHubTUFRepoURL, embeddedGitHubTUFRoot, previous)
+}
+
+func newClientWithStateForRepo(ctx context.Context, repoURL string, defaultRoot []byte, previous *TUFState) (*Client, *TUFState, error) {
+	trustRootJSON, nextState, err := fetchTrustRootWithStateForRepo(ctx, repoURL, defaultRoot, previous)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetching trust root: %w", err)
 	}
@@ -67,12 +84,12 @@ func NewClientWithState(ctx context.Context, previous *TUFState) (*Client, *TUFS
 	}, nextState, nil
 }
 
-// fetchTrustRootWithState performs one online TUF refresh using a private
-// temporary cache directory, the same single-attempt fetcher and process-wide
-// HTTP client (with ctx attached to every request), and returns the verified
-// trusted_root.json target bytes together with the resulting TUF metadata
-// state.
-func fetchTrustRootWithState(ctx context.Context, previous *TUFState) ([]byte, *TUFState, error) {
+// fetchTrustRootWithStateForRepo performs one online TUF refresh using a
+// private temporary cache directory, the same single-attempt fetcher and
+// process-wide HTTP client (with ctx attached to every request), and returns
+// the verified trusted_root.json target bytes together with the resulting TUF
+// metadata state.
+func fetchTrustRootWithStateForRepo(ctx context.Context, repoURL string, defaultRoot []byte, previous *TUFState) ([]byte, *TUFState, error) {
 	cacheDir, err := os.MkdirTemp("", "sigstore-tuf-*")
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating TUF cache directory: %w", err)
@@ -88,8 +105,13 @@ func fetchTrustRootWithState(ctx context.Context, previous *TUFState) ([]byte, *
 		WithCachePath(cacheDir).
 		WithCacheValidity(tuf.NoCache).
 		WithFetcher(tufFetcher)
+	if repoURL != "" {
+		tufOpts = tufOpts.WithRepositoryBaseURL(repoURL)
+	}
 	if previous != nil {
 		tufOpts = tufOpts.WithRoot(bytes.Clone(previous.root))
+	} else if len(defaultRoot) > 0 {
+		tufOpts = tufOpts.WithRoot(bytes.Clone(defaultRoot))
 	}
 
 	metadataDir := filepath.Join(tufOpts.CachePath, tuf.URLToPath(tufOpts.RepositoryBaseURL))
