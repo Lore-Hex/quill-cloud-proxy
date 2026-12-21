@@ -28,7 +28,8 @@ func TestConfidentialAIManagedTextRoute(t *testing.T) {
 		want                          bool
 	}{
 		{"confidential", model, native, "Credits", wantConfidentialAI},
-		{"trusted", model, native, "Credits", false},
+		{"trusted", model, native, "Credits", wantConfidentialAI},
+		{"trusted", model, native, "BYOK", false},
 		{"confidential", model, native, "BYOK", false},
 		{"confidential", model, native, "", false},
 		{"confidential", model, "deepseek-ai/DeepSeek-V4-Flash-0731", "Credits", false},
@@ -104,7 +105,7 @@ func TestMapleInklingOnlyAdmitsDedicatedManagedWorker(t *testing.T) {
 		want                              bool
 	}{
 		{"dedicated", "confidential", model, native, "Credits", true},
-		{"not trusted", "trusted", model, native, "Credits", false},
+		{"trusted", "trusted", model, native, "Credits", true},
 		{"no BYOK", "confidential", model, native, "BYOK", false},
 		{"not shared stock", "confidential", model, "inkling-2-small", "Credits", false},
 		{"not stock identity", "confidential", "thinkingmachines/inkling-2-small", native, "Credits", false},
@@ -143,7 +144,8 @@ func TestFlash1214ExactNativeIdentity(t *testing.T) {
 		{"tinfoil", stock, "deepseek-v4-1-flash", "confidential", "Credits", false},
 		{"tinfoil", stock, uncensoredNative, "trusted", "Credits", false},
 		{"maple", uncensored, uncensoredNative, "confidential", "Credits", true},
-		{"maple", uncensored, uncensoredNative, "trusted", "Credits", false},
+		{"maple", uncensored, uncensoredNative, "trusted", "Credits", true},
+		{"maple", uncensored, native, "trusted", "Credits", false},
 		{"maple", uncensored, uncensoredNative, "confidential", "BYOK", false},
 		{"maple", uncensored, native, "confidential", "Credits", false},
 		{"maple", stock, uncensoredNative, "confidential", "Credits", false},
@@ -166,7 +168,8 @@ func TestMapleFlash1214ConfidentialIdentity(t *testing.T) {
 		want                          bool
 	}{
 		{"confidential", model, native, "Credits", true},
-		{"trusted", model, native, "Credits", false},
+		{"trusted", model, native, "Credits", true},
+		{"trusted", model, native, "BYOK", false},
 		{"confidential", model, native, "BYOK", false},
 		{"confidential", model, "deepseek-v4-1-flash", "Credits", false},
 		{"confidential", model, "deepseek-v4-1-flash-1017-uncensored", "Credits", false},

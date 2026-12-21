@@ -139,18 +139,30 @@ func validateConfidentialAuthorization(ctx context.Context, authorization *Autho
 // As in confidentialRoutes, the value controls BYOK, not membership.
 var confidentialNonAuctionRoutes = map[[3]string]bool{}
 
+// Operator admission is narrower than Confidential. New deployments must not
+// inherit Trusted, and each binary must still support the exact verified route.
+var trustedManagedRoutes = map[[3]string]bool{
+	{"maple", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1214"}:                           true,
+	{"maple", "benthecarman/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4-1-flash-1214-uncensored"}: true,
+	{"maple", "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"}:                   true,
+	{"confidential-ai", "deepseek/deepseek-v4.1-flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1017"}:     true,
+}
+
 func privateRouteAllowed(ctx context.Context, routeType, provider, model, upstream, usage, keyProvider string, hasSecret bool) bool {
 	// RouteType is set locally, not decoded from the control-plane response.
 	if native := decide.TinfoilNative(model); native != "" {
 		return routeType == "decide" && provider == "tinfoil" && upstream == native &&
 			usage == "Credits" && !hasSecret && keyProvider == ""
 	}
+	route := [3]string{provider, model, upstream}
 	if TrustedOnly(ctx) && provider != "tinfoil" && provider != "privatemode" {
-		return false
+		if !trustedManagedRoutes[route] || usage != "Credits" || hasSecret || keyProvider != "" {
+			return false
+		}
 	}
-	byok, ok := confidentialRoutes[[3]string{provider, model, upstream}]
+	byok, ok := confidentialRoutes[route]
 	if !ok {
-		byok, ok = confidentialNonAuctionRoutes[[3]string{provider, model, upstream}]
+		byok, ok = confidentialNonAuctionRoutes[route]
 	}
 	if !ok {
 		return false
