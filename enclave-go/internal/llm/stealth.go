@@ -30,6 +30,11 @@ func (m *multiClient) invokeStealthPreview(ctx context.Context, req *qtypes.Open
 	if err == nil {
 		return nil
 	}
+	// Our own refusal, made before dispatch, tells the caller what to remove.
+	var refused *upstreamHTTPError
+	if errors.As(err, &refused) && refused.local {
+		return refused
+	}
 	// Never forward provider error text, request IDs or transport URLs.
 	if status, ok := HTTPStatusFromError(err); ok {
 		return &upstreamHTTPError{status: status, body: "Preview model request failed"}
