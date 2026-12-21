@@ -44,3 +44,36 @@ func TestSealedRetryKeepsRestrictions(t *testing.T) {
 		}
 	}
 }
+
+func TestSealedRetryRefusesLocalGrant(t *testing.T) {
+	gateway := inMemoryGateway(func(*http.Request) (*http.Response, error) {
+		t.Error("unexpected control-plane call for granted item")
+		return nil, io.ErrUnexpectedEOF
+	})
+	gateway.ConfigureAuctionGrants(true)
+	grant := validAuctionGrant(false)
+	ctx, _, err := trustedrouter.WithAuctionGrant(t.Context(), grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = trustedrouter.WithRequestPrivacy(ctx, grant.Model, nil, &qtypes.ProviderRouting{
+		MinPrivacy: "confidential", Only: []string{grant.Provider},
+	})
+	auth, err := gateway.AuthorizeWithRoute(ctx, batchInternalBearer, &qtypes.OpenAIChatRequest{Model: grant.Model}, "chat.completions")
+	if err != nil || !auth.AuctionGranted() {
+		t.Fatal("missing local grant")
+	}
+	for _, kind := range []string{"settle", "refund"} {
+		job := compactSettlementRetryJob(settlementRetryJob{kind: kind, trGateway: gateway, authorization: auth})
+		for range 2 {
+			if job.authorization != nil || job.frozen != nil || !job.frozenSet || job.frozenErr == nil {
+				t.Fatal("retained or accepted local grant")
+			}
+			job = compactSettlementRetryJob(job)
+		}
+	}
+	empty := compactSettlementRetryJob(settlementRetryJob{kind: "refund", trGateway: gateway})
+	if !empty.frozenSet || empty.frozen != nil || empty.frozenErr != nil {
+		t.Fatal("refund without a hold changed")
+	}
+}

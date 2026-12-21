@@ -715,9 +715,10 @@ type Authorization struct {
 
 // CopyForRetry returns a compacted copy carrying only the durable billing
 // identity, endpoint pin, and sealed-item mark needed to freeze a queued
-// settle or refund retry.
+// settle or refund retry. Gateway-local auction grants never retry at the
+// control plane, so CopyForRetry returns nil for them.
 func (a *Authorization) CopyForRetry() *Authorization {
-	if a == nil {
+	if a == nil || a.auctionRun != nil {
 		return nil
 	}
 	return &Authorization{
@@ -728,7 +729,6 @@ func (a *Authorization) CopyForRetry() *Authorization {
 		ControlPlaneEndpoint:    a.ControlPlaneEndpoint,
 		ControlPlaneEndpointSet: a.ControlPlaneEndpointSet,
 		sealed:                  a.sealed,
-		auctionRun:              a.auctionRun,
 	}
 }
 

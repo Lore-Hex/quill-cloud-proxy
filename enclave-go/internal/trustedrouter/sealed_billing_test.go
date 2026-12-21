@@ -44,6 +44,19 @@ func markedHold(t *testing.T, client *Client) (context.Context, *Authorization) 
 }
 
 func TestSealedBillingEvidence(t *testing.T) {
+	for _, invalid := range []Usage{
+		{InputTokens: -1},
+		{CacheReadInputTokens: -1},
+		{CacheCreationInputTokens: -1},
+		{CacheCreation1hInputTokens: -1},
+		{CacheCreation1hInputTokens: 1},
+		// The two additions together would wrap back to zero.
+		{InputTokens: math.MaxInt, CacheReadInputTokens: math.MaxInt, CacheCreationInputTokens: 2, InputExcludesCache: true},
+	} {
+		if _, valid := sealedCounts(invalid); valid {
+			t.Fatal("invalid prompt counts")
+		}
+	}
 	sent := Usage{InputTokens: 7, OutputTokens: 3}
 	cached := Usage{InputTokens: 2, CacheReadInputTokens: 4, CacheCreationInputTokens: 1, InputExcludesCache: true, OutputTokens: 3}
 	for _, tc := range []struct {
@@ -180,10 +193,33 @@ func TestSealedGrantAndPolicyBoundaries(t *testing.T) {
 	ctx, auth := markedHold(t, c)
 	mixed := context.WithValue(ctx, auctionGrantRunContextKey{}, &AuctionGrantRun{})
 	req := &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_0123456789abcdef0123456789abcdef:0"}
+	for _, tc := range []struct {
+		context context.Context
+		deny    bool
+	}{{ctx, false}, {mixed, true}} {
+		chat, chatErr := validateSealedChatAuthorization(tc.context, req, "chat.completions", "/internal/gateway/authorize")
+		emb := &qtypes.EmbeddingRequest{Model: req.Model, IdempotencyKey: req.IdempotencyKey}
+		embed, embedErr := validateSealedEmbeddingsAuthorization(tc.context, emb, "embeddings", "/internal/gateway/authorize")
+		if !chat || !embed || (chatErr != nil) != tc.deny || (embedErr != nil) != tc.deny {
+			t.Fatal("unexpected grant validation")
+		}
+	}
 	if _, err := c.AuthorizeWithRoute(mixed, "fixture", req, "chat.completions"); err == nil {
 		t.Fatal("mixed grant allowed")
 	}
-	copied := (&Authorization{auctionRun: &AuctionGrantRun{}}).CopyForRetry()
+	grant := &Authorization{AuthorizationID: "a", auctionRun: &AuctionGrantRun{}}
+	for _, freezeCtx := range []context.Context{context.Background(), ctx} {
+		if _, err := c.FreezeSettle(freezeCtx, grant, Usage{}); err == nil {
+			t.Fatal("local grant settle frozen")
+		}
+		if _, err := c.FreezeRefund(freezeCtx, grant, 502, "provider_error", 0, nil); err == nil {
+			t.Fatal("local grant refund frozen")
+		}
+	}
+	copied := grant.CopyForRetry()
+	if copied != nil {
+		t.Fatal("local grant copied for retry")
+	}
 	if _, err := c.FreezeSettle(ctx, copied, Usage{}); err == nil {
 		t.Fatal("local grant frozen")
 	}
@@ -239,6 +275,9 @@ func TestSealedAdmissionReplyAndFreeze(t *testing.T) {
 			calls := 0
 			c := New("http://127.0.0.1:1", "fixture", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
+				if calls > 1 {
+					return nil, io.ErrUnexpectedEOF
+				}
 				h := make(http.Header)
 				h.Set("Location", "https://other.example/redirect")
 				return &http.Response{StatusCode: 307, Body: io.NopCloser(strings.NewReader(`{"data":{"authorization_id":"a"}}`)), Header: h, Request: r}, nil
