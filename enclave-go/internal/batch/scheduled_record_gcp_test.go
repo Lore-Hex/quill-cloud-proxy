@@ -437,13 +437,15 @@ func TestScheduledRecordMalformedShapeAndContext(t *testing.T) {
 	t.Run("nil inputs and missing sendcheck", func(t *testing.T) {
 		ctx := testScheduledContext(t)
 		noSendcheckCtx := t.Context()
+		// Deliberately exercise the zero value, distinct from an unchecked context.
+		var absent context.Context
 
 		nilCases := []struct {
 			name string
 			run  func(store *recordingScheduledStore) error
 		}{
 			{"persist nil ctx", func(s *recordingScheduledStore) error {
-				_, err := persistScheduledRecord(nil, s, protector, job, pin, protected, testScheduledCurrentOK)
+				_, err := persistScheduledRecord(absent, s, protector, job, pin, protected, testScheduledCurrentOK)
 				return err
 			}},
 			{"persist nil store", func(_ *recordingScheduledStore) error {
@@ -471,7 +473,7 @@ func TestScheduledRecordMalformedShapeAndContext(t *testing.T) {
 				return err
 			}},
 			{"read nil ctx", func(s *recordingScheduledStore) error {
-				_, _, err := readScheduledRecord(nil, s, protector, job, testScheduledCurrentOK)
+				_, _, err := readScheduledRecord(absent, s, protector, job, testScheduledCurrentOK)
 				return err
 			}},
 			{"read nil store", func(_ *recordingScheduledStore) error {
