@@ -569,14 +569,7 @@ func compactSettlementRetryJob(job settlementRetryJob) settlementRetryJob {
 		job.clientContext = &copy
 	}
 	if auth := job.authorization; auth != nil {
-		job.authorization = &trustedrouter.Authorization{
-			AuthorizationID:         auth.AuthorizationID,
-			Model:                   auth.Model,
-			EndpointID:              auth.EndpointID,
-			RouteType:               auth.RouteType,
-			ControlPlaneEndpoint:    auth.ControlPlaneEndpoint,
-			ControlPlaneEndpointSet: auth.ControlPlaneEndpointSet,
-		}
+		job.authorization = auth.CopyForRetry()
 	}
 	job.usage.User = ""
 	job.usage.SessionID = ""

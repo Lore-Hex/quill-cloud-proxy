@@ -58,6 +58,14 @@ func (c *Client) PrepareSpendLeaseAdmission(
 	if auctionGrantRunFromContext(ctx) != nil {
 		return nil, nil
 	}
+	if sealed, err := validateSealedChatAuthorization(ctx, req, routeType, spendlease.AuthorizePath); err != nil {
+		return nil, err
+	} else if sealed {
+		// Sealed items skip local speculative admission and take the ordinary
+		// synchronous authorize path so the allowlisted body is sent directly
+		// and no provider is called before authorization.
+		return nil, nil
+	}
 	if c != nil && c.shadow != nil {
 		return nil, nil
 	}
@@ -236,6 +244,9 @@ func (c *Client) ReserveSpendLeaseAdmission(
 ) (authorization *Authorization, marked bool, err error) {
 	if auctionGrantRunFromContext(ctx) != nil {
 		return nil, false, auctionGrantControlPlaneForbiddenError(spendlease.AuthorizePath)
+	}
+	if _, _, sealed := SealedItem(ctx); sealed {
+		return nil, false, sealedRouteUnavailableError(spendlease.AuthorizePath)
 	}
 	if c == nil || plan == nil || plan.admission == nil || req == nil {
 		return nil, false, errors.New("trustedrouter: invalid spend-lease admission plan")

@@ -113,6 +113,9 @@ var contractParameterCategories = map[string]struct{}{
 // are exported. Field paths are bounded and
 // validated separately, never used as an unbounded Sentry fingerprint.
 func WithContractRejection(ctx context.Context, status int, parameter, preview string, truncated bool) context.Context {
+	if _, _, sealed := SealedItem(ctx); sealed {
+		return ctx
+	}
 	if status != 400 && status != 422 && status != 501 {
 		return ctx
 	}
