@@ -40,9 +40,6 @@ func TestTrustedHostGuardsPrimaryAndEveryFallback(t *testing.T) {
 func TestTrustedManagedFallbackRequiresReviewedIdentity(t *testing.T) {
 	ctx := WithTrustedOnly(t.Context())
 	for route := range trustedManagedRoutes {
-		if route[0] == "confidential-ai" && !wantConfidentialAI {
-			continue
-		}
 		c := RouteCandidate{Provider: route[0], Model: route[1], UpstreamModel: route[2], UsageType: "Credits"}
 		a := &Authorization{Provider: c.Provider, Model: c.Model, UpstreamModel: c.UpstreamModel, UsageType: "Credits", RouteCandidates: []RouteCandidate{c}}
 		if err := validateConfidentialAuthorization(ctx, a); err != nil {
@@ -52,6 +49,11 @@ func TestTrustedManagedFallbackRequiresReviewedIdentity(t *testing.T) {
 			func(c *RouteCandidate) { c.UpstreamModel += "-latest" },
 			func(c *RouteCandidate) { c.UsageType = "BYOK" },
 			func(c *RouteCandidate) { c.BYOKSecretRef = "test-ref" },
+			func(c *RouteCandidate) {
+				c.Provider = "confidential-ai"
+				c.Model = "deepseek/deepseek-v4.1-flash-1017"
+				c.UpstreamModel = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+			},
 		} {
 			bad := c
 			change(&bad)
