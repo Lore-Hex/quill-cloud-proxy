@@ -29,9 +29,11 @@ Not eligible for the Trusted tier or BYOK.
   each policy's components. Every image in every measured policy is in the
   signed v0.26.2 bundle or C8s v0.144.0 statement.
 - Cluster `cl-f13f6c08be865df5` genesis is signed by the pinned operator
-  P-256 key and names the backup operator key (DER SPKI SHA-256
-  `7b25a39db64d588a2373b01ca4db9edfc734e7229748c69b621d2c8c0d92ef92`);
-  both keys are pinned. Router workload is `c8s-router-e11f919091ad`,
+  P-256 key and names a backup operator key (DER SPKI SHA-256
+  `7b25a39db64d588a2373b01ca4db9edfc734e7229748c69b621d2c8c0d92ef92`, as
+  the provider announced). Only the signing key is pinned for the genesis;
+  the genesis itself authorizes the backup for later transitions, which
+  the rotation rules below still restrict. Router workload is `c8s-router-e11f919091ad`,
   namespace is `confidential-inference-candidate`, hosts are
   `api.confidential.ai` and `api.candidate.confidential.ai`, and active slot
   is `gateway-a` (approved slots: `gateway-a`, `gateway-b`). Require the
@@ -97,7 +99,9 @@ Not eligible for the Trusted tier or BYOK.
    NOT yet been received from the provider: the nodes document (including
    `launch_file_digest`
    `c9a9df02181bd716477dbcf511109b0431fe064036987e8ed3f09df7308625a883893612b7c2e35d5d39e593861717cf`)
-   and mesh CA are pinned from the operator-signed chain, not independently
+   are pinned from the operator-signed chain. The mesh CA certificate comes
+   from the Trust Authority's attested evidence, checked against the CA key
+   in the signed genesis; its DER hash is pinned. Neither is independently
    reproduced. Obtain and review those artifacts (including all TA
    measurements, operator keys and node ranges), reproduce the launch seed,
    check each measured policy against its signed source, and review the GPU

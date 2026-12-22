@@ -251,7 +251,7 @@ func TestTRReleaseFields(t *testing.T) {
 		strings.Replace(updated, "{", `{"other":true,`, 1),
 		strings.Replace(updated, "{", `{"workloads":{},`, 1),
 	} {
-		if accept(bad) {
+		if len(trSlots([]byte(bad), gateway, base)) != 0 {
 			t.Fatal("accepted unapproved policy drift")
 		}
 	}
