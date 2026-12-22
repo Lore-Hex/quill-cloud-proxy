@@ -12,33 +12,36 @@ Not eligible for the Trusted tier or BYOK.
   pinned source archive and MIT license. build.sh compiles a separate command
   in that module. The upstream HTTP server, CLI configuration, and automatic
   forwarding retries are not used.
-- [v0.23.8](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.23.8),
+- [v0.26.2](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.26.2),
   release-bundle.json SHA-256
-  `92dbce215953a10e3f46cd0cd0a811524c34779741f2544592e8ac13b2c40fc0`.
-  Verify the Sigstore bundle against GitHub Actions OIDC and the exact
-  release-bundle.yml workflow at that tag before deriving TA measurements.
+  `43e681480268d4d668de24462debde5ae8d8c7fe2da0d5e0b23931353541d4a1`
+  (Sigstore-verified against `release-bundle.yml@refs/tags/v0.26.2`,
+  workflow SHA `d27f445f3d9683117e48cf2365ca724e9537716e`).
   ta-manifest.json SHA-256
-  `5922c3eb8a45c322f3b8962116d5be38d3c3defa76d0996ee39f9aec436a226f`.
-  The operator P-256 public key must be confirmed separately from the chain.
-- The signed v0.23.8 release (commit `6bc5f7ecc8a5f68812fdc634156d8f6aa3c33fb9`)
-  replaces `gateway` with `gateway-b`, image SHA-256
-  `0561bc06b5e2d3cec62d2976e7630b4c297ef3621665982838ee2217f1e17942`.
-  C8s log entries 25-27 add the replacement, move both routes and retire
-  the previous gateway. Keep the dual-gateway policy in the verified history
-  only. Require the final policy and route revision 1797447116 or later.
-  The TA, mesh and worker pins are unchanged.
-- Compared to entry 24, the gateway adds only `GATEWAY_PRICING_URL` beyond
-  its four release fields. It polls `/api/gateway/pricing` on the existing
-  admin origin. The entire URL stays inside the gateway shape. The log agent
-  and telemetry collector admit two fixed pricing failure messages; the
-  collector also changes release labels. The base shape pins these changes
-  exactly. Neither the logging rules nor the pricing URL is a rotation field.
+  `1162d05d7fc4a34bf29aca92324cb32d0159eccec26f4c98b9d09d18bb3b641e`
+  (`taImage.manifestSha256` in the signed bundle).
+  The `gateway-a` image
+  (`sha256:4b4911e164ecf9207f5dc74ce79e3ed755153cb6aafe011da2534cca5251eac4`),
+  bundle digest, and node RTMR1/2 match the signed bundle.
+- C8s v0.144.0 release statement (Sigstore-verified against `semver-tag.yml`,
+  commit `680421d6940462fe391724cac4aefda20b2ee7e4`): allowlist seed
+  `f0d749d9...` equals policy 0 and `component-set-tdx` `11c91df4...` equals
+  each policy's components. Every image in every measured policy is in the
+  signed v0.26.2 bundle or C8s v0.144.0 statement.
+- Cluster `cl-f13f6c08be865df5` genesis is signed by the pinned operator
+  P-256 key and names the backup operator key (DER SPKI SHA-256
+  `7b25a39db64d588a2373b01ca4db9edfc734e7229748c69b621d2c8c0d92ef92`);
+  both keys are pinned. Router workload is `c8s-router-e11f919091ad`,
+  namespace is `confidential-inference-candidate`, hosts are
+  `api.confidential.ai` and `api.candidate.confidential.ai`, and active slot
+  is `gateway-a` (approved slots: `gateway-a`, `gateway-b`). Require the
+  seq 14 policy and route revision `1797892072` or later.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
   (including the launch-file digest), mesh CA, workload and policy history.
-  The compiled floor is C8s sequence 27, hash
-  `9c9731107685ec641348edff1763b8454b722eaf3f9d7e2b86a2fd17f4dcf220`.
+  The compiled floor is C8s sequence 14, hash
+  `02f6d917a4696b3458034e83015dec4d58318d9435abbc65d648898d45211c0c`.
   The signed policy list includes a genesis seed before this router's
   measured journal. Require the reviewed prefix and a journal matching
   every applied policy, including the allowlist in the fresh mesh stamp.
@@ -52,24 +55,25 @@ Not eligible for the Trusted tier or BYOK.
   or switch in either order. Keep both hosts, root prefix, namespace,
   workload/address pairing, port 9443 and 24-hour TA poll limit fixed.
   No operator, TA, node, model or access changes are auto-approved.
-- To reproduce the shape pins from the reviewed entry 27, parse its
+- To reproduce the shape pins from the reviewed entry 14, parse its
   allowlist with JSON numbers preserved. Remove the gateway workload
   from the workloads map. In the telemetry collector's sole configuration
-  argument, normalize just the three matching production deployment labels
-  (`production-` plus 12 lowercase hex digits) to `production-c6ea2a56ecd4`
-  and the framework release label to `v0.23.8`. The latter must match a
+  argument, normalize only the single framework release label
+  (`[\"framework_release\"], \"<release>\")`) to `v0.26.2`; it must match a
   gateway tag in this same signed policy, including during slot overlap.
-  Compare every other byte of the argument, including its filter expressions,
-  as part of the original shape. Hash the remaining policy with Go's compact
+  The fixed `"candidate"` deployment label and every other byte of the
+  argument, including its filter expressions, are pinned as part of the
+  base shape. Hash the remaining policy with Go's compact
   `json.Marshal` (sorted map keys). In the removed workload, omit only
   `containers[0].digest`, `image` and the two `env.values` keys
   `CI_FRAMEWORK_RELEASE` and `CI_FRAMEWORK_RELEASE_BUNDLE_SHA256`, then
-  hash the same way. Both slots must match that template. The image
-  repository is fixed and its reference must contain its exact digest.
-  The original release requires its original bundle and image. A later
-  stable release is authorized by the signed chain, not a new Sigstore
-  check by the serving process. The exact, **unmodified** route and policy
-  digests still accompany every request; shape hashes never go on the wire.
+  hash the same way. Both slots (`gateway-a` and `gateway-b`) must match
+  that template. The image repository is fixed and its reference must
+  contain its exact digest. The original release (`v0.26.2`) requires its
+  original bundle and image. A later stable release is authorized by the
+  signed chain, not a new Sigstore check by the serving process. The exact,
+  **unmodified** route and policy digests still accompany every request;
+  shape hashes never go on the wire.
 - In the [reviewed C8s router](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2/internal/routing/state.go#L104),
   `notBefore` gates activation. `maxAgeSeconds` runs from the last successful
   Trust Authority poll, which may return an unchanged manifest. The
@@ -88,12 +92,17 @@ Not eligible for the Trusted tier or BYOK.
 
 ## Before merge and promotion
 
-1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.23.8/docs/verification.md).
-   Review the deployed worker.yaml and embedded cds-config.yaml, including
-   all TA measurements, operator keys and node ranges. Reproduce the launch
-   seed, check each measured policy against its signed source, and review
-   the GPU admission/runtime boundary. Digest agreement alone is not a
-   semantic review. The front-door stamp is CA-vouched, not a per-GPU receipt.
+1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.26.2/docs/verification.md).
+   The deployment's `worker.yaml`, `cds-config.yaml` and `mesh-ca.pem` have
+   NOT yet been received from the provider: the nodes document (including
+   `launch_file_digest`
+   `c9a9df02181bd716477dbcf511109b0431fe064036987e8ed3f09df7308625a883893612b7c2e35d5d39e593861717cf`)
+   and mesh CA are pinned from the operator-signed chain, not independently
+   reproduced. Obtain and review those artifacts (including all TA
+   measurements, operator keys and node ranges), reproduce the launch seed,
+   check each measured policy against its signed source, and review the GPU
+   admission/runtime boundary. Digest agreement alone is not a semantic
+   review. The front-door stamp is CA-vouched, not a per-GPU receipt.
 2. Recheck the selected deployment before shipping. Update the floor and
    trust anchors through review, never by copying untrusted live measurements.
    Do not relax a refused policy to recover availability. Only managed text

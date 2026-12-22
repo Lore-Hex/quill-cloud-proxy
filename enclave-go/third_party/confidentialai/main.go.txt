@@ -25,6 +25,13 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPfLw9juSlCH7ZbVhM/FMO0lu8M61
 fnqVsQauBMDEPNIwA73mltsT8PODpMr6tgE0JfoSbICgJLhUx4UDcS8PNA==
 -----END PUBLIC KEY-----`
 
+// Backup P-256 public key, DER SPKI SHA-256
+// 7b25a39db64d588a2373b01ca4db9edfc734e7229748c69b621d2c8c0d92ef92.
+const operatorBackup = `-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0Ls2vpzBm502ByM0NXstMhvaChEB
+UzBn+les8w+1iRTO4pCUj+rS0fAGS3VEF9SJlNDnXtU5ByA08kJTFhoMJQ==
+-----END PUBLIC KEY-----`
+
 func main() {
 	log.SetOutput(io.Discard)
 	self, err := os.Executable()
@@ -33,7 +40,7 @@ func main() {
 	}
 	path := self + ".ta.json"
 	ta, err := os.ReadFile(path)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(ta)) != "0e902608707fe4198c1fee8f96c579d7cf8dc2b512e22259a173bc7a5b31de39" {
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(ta)) != "282ff7e6033609af7eeea7008c672b516cf801d6e2a7b17ec4e6016fd592cf09" {
 		os.Exit(2)
 	}
 	client := &http.Client{
@@ -46,8 +53,8 @@ func main() {
 	}
 	configureNetwork(client)
 	attester, err := verifier.NewEndpointAttester("https://api.confidential.ai", client, config.Remote{
-		Mode: config.AttestEndpoint, TAImages: path, OperatorKeys: []string{operator},
-		TDXTCBStatus: []string{"UpToDate"}, WorkloadName: "c8s-router-db52780d94b5",
+		Mode: config.AttestEndpoint, TAImages: path, OperatorKeys: []string{operator, operatorBackup},
+		TDXTCBStatus: []string{"UpToDate"}, WorkloadName: "c8s-router-e11f919091ad",
 	}, nil, nil)
 	if err != nil {
 		os.Exit(3)
