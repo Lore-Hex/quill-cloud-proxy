@@ -144,3 +144,67 @@ The separate upstream logger replacement is unchanged.
 Advisories: GO-2026-6866, GO-2026-6162, GO-2026-5952, GO-2026-5778,
 GO-2026-5763, GO-2026-5851, GO-2026-5547, and GO-2026-5327.
 Advisory presence alone does not establish exploitability of our call paths.
+
+## Coexistence with `github.com/tinfoilsh/tinfoil-go` v0.18.3
+
+The embedding sidecar also imports upstream `github.com/tinfoilsh/tinfoil-go`
+`v0.18.3` for V3 attestation verification, which uses Tinfoil's fork
+`github.com/tinfoilsh/go-sev-guest` (`v0.0.0-20261118213236-e9f4702918d3`).
+Linking both `github.com/google/go-sev-guest/proto/sevsnp` and
+`github.com/tinfoilsh/go-sev-guest/proto/sevsnp` into the same binary panics at
+process init because both register protobuf file `sevsnp.proto` in the global
+registry.
+
+`attestation/sev.go` and `go.mod` therefore switch from
+`github.com/google/go-sev-guest` (`v0.14.1`) to the same pinned
+`github.com/tinfoilsh/go-sev-guest` module (`kds.TCBParts` ->
+`kds.TCBVersionV0`, preserving identical Genoa SPL values
+`(0x7, 0x0, 0xe, 0x48)` and component-wise `LE` checks).
+
+Exact behavioral differences in `tinfoilsh/go-sev-guest` relative to
+`google/go-sev-guest@v0.14.1` and how `attestation/sev.go` handles them:
+
+1. **Firmware version/build ordering (restored):** the fork's
+   `validate.validateVersion` compares `(major, minor, build)`
+   lexicographically (`major<<16 | minor<<8 | build`), which would accept e.g.
+   API `1.56` build `1` under `MinimumVersion=1.55, MinimumBuild=21`. Google
+   `v0.14.1` independently required `CurrentBuild >= 21`.
+   `validateLegacySevReportConstraints` in `attestation/sev.go` restores the
+   independent `CurrentBuild >= MinimumBuild` check.
+2. **Newly recognized reserved policy and platform bits (restored):** the
+   fork's `abi.ParseSnpPolicy` recognizes guest policy bit 25
+   (`PageSwapDisable`, previously rejected by `mbz64(..., 63, 25)`), and
+   `abi.ParseSnpPlatformInfo` recognizes platform info bits 6
+   (`IOMMUWriteSafe`) and 7 (`TIOEnabled`, previously rejected by
+   `maxPlatformInfoBit = 5`). With zero-value options, the fork still rejects
+   `TIOEnabled` (bit 7), but would accept policy bit 25 and platform info bit
+   6. `validateLegacySevReportConstraints` explicitly rejects any nonzero bit
+   in `policy[63:25]` and `platform_info[63:6]`, preserving Google `v0.14.1`'s
+   exact rejection boundary.
+3. **Genoa-only / VCEK-only product restriction on both fetched and supplied-VCEK paths (restored):**
+   in Google `v0.14.1`, `verify.SnpAttestation` always fetched missing ASK/ARK
+   certificates through `sev.go`'s Genoa-only `/vcek/v1/Genoa/cert_chain`
+   getter, even when a VCEK was pre-supplied (`VerifyWithVCEK`). The
+   `tinfoilsh/go-sev-guest` fork skips that chain fetch in `SnpAttestation`
+   and selects embedded roots from the report's CPUID (`cpuid_1_eax_fms`); for
+   report versions ≥3, `opts.Product` is not enforced, which would otherwise
+   broaden `VerifyWithVCEK` to Milan reports. `attestation/sev.go` explicitly
+   pins `opts.TrustedRoots` exclusively to the embedded AMD Genoa VCEK root
+   (`trust.GetDefaultRootCerts("Genoa")`, byte-identical to
+   `genoa_cert_chain.pem`) and calls `validateLegacySevProduct` to require
+   `abi.VcekReportSigner` and reject any nonzero `cpuid_1_eax_fms` outside
+   `"Genoa"`.
+4. **Canonical base64 and exact 1,184-byte report length (hardened):**
+   `decodeLegacySevReportBytes` requires canonical standard base64 and
+   exactly `abi.ReportSize` (1,184) report bytes (single gzip stream with no
+   trailing bytes when compressed), rejecting truncated reports, trailing
+   bytes ignored by `abi.ReportToProto`, and oversized payloads.
+5. **Tighter or Genoa-equivalent fork changes (retained):** `verify.SnpAttestation`
+   verifies VCEK chains against the pinned official AMD Genoa roots rather
+   than trusting ASK/ARK from an incoming attestation chain, and validates
+   that the report's CPUID product TCB struct version matches the VCEK
+   certificate's TCB struct version (`0` for Genoa); `abi.CertTable.Unmarshal`
+   uses overflow-safe `uint64` bounds checks; `validate.validateMitigationVectors`
+   is a no-op with zero minimum masks; `validateVCEKChipID` keeps the exact
+   64-byte HWID check for Genoa. No v2 verification check is loosened relative
+   to `google/go-sev-guest@v0.14.1`.

@@ -399,7 +399,7 @@ func TestCustomModelReceiptMasksBackingRoute(t *testing.T) {
 	}
 	tracker := newSelectedRouteTracker()
 	tracker.Select(llm.InvokeOptions{Model: routedIdentityModel, Provider: routedIdentityProvider, EndpointID: routedIdentityEndpoint})
-	verifiedAt := time.Unix(1_788_000_000, 0)
+	verifiedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
 	ctx := llm.WithUpstreamVerification(context.Background(), "identity-x-policy", verifiedAt, verifiedAt.Add(5*time.Minute))
 	claims := receiptClaims(ctx, &types.OpenAIChatRequest{Model: customIdentityModel}, "chat.completions", "response-id", "generation-id", customIdentityModel, tracker, authorization, sha256.Sum256(nil), "body", nil, nil)
 	encoded, _ := json.Marshal(claims)

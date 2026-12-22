@@ -23,7 +23,7 @@ func TestTinfoilEmbeddingChecksAfterVerification(t *testing.T) {
 				refused := errors.New(reason + " ended during verification")
 				calls, checks, refreshes := 0, 0, 0
 				rt := &attestedRoundTripper{
-					expected: proof.FP, expiresAt: proof.ExpiresAt, verifiedAt: proof.VerifiedAt, codeDigest: proof.CodeDigest,
+					expected: proof.FP, policy: proof.Policy, expiresAt: proof.ExpiresAt, verifiedAt: proof.VerifiedAt, codeDigest: proof.CodeDigest,
 					transport: byokRoundTripFunc(func(*http.Request) (*http.Response, error) {
 						calls++
 						return nil, errCertFingerprintMismatch

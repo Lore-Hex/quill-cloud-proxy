@@ -151,7 +151,8 @@ request. They never name a privacy property.
   named `policy`, and that verification (`verified_at`) was unexpired
   (`verification_expires_at`) when the request was served. Verifiers MUST
   check `verified_at ≤ iat < verification_expires_at`. Registered policies:
-  `chutes-tdx-nvidia-e2e-v1`, `tinfoil-snp-dual-source-v1`.
+  `chutes-tdx-nvidia-e2e-v1`, `tinfoil-snp-dual-source-v1`,
+  `tinfoil-v3-dual-source-v1`.
 - `"tls-webpki"` — the upstream was reached over WebPKI-validated TLS and
   nothing more. `cert_sha256` (leaf fingerprint of the connection that served
   this request) is included when per-request attribution is certain and
@@ -431,8 +432,12 @@ is unchanged; the digest in the signed claims binds the terminal attachment.
    a prompt, API credential or inference request. Hardware checks are not a
    promise of perpetual offline verification.
 
-Tinfoil: the signed release measurement for `tinfoilsh/confidential-model-router`,
-the verified SNP report, and the TLS key pinned for this attempt. Chutes:
+Tinfoil: for `tinfoil-v3-dual-source-v1`, the raw V3 attestation document
+(carrying hardware evidence and embedded collateral), challenge nonce, verified
+code digest, receipt-bound TLS key, and verification timestamp (re-verified
+offline with `tinfoil-go` `VerifyV3At`); for legacy `tinfoil-snp-dual-source-v1`,
+the signed release measurement for `tinfoilsh/confidential-model-router`, the
+verified SNP report, and the TLS key pinned for this attempt. Chutes:
 the signed body (TDX quote and NVIDIA evidence), signing certificate and
 signature, the gateway's attestation challenge and the ML-KEM public key
 used for the attempt. The Chutes verifier independently checks the measurement,
