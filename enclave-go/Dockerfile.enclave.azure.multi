@@ -77,19 +77,6 @@ RUN case "$PQ_POLICY" in optional) pq='' ;; required) pq=',pq_required' ;; *) ex
       -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 
-# ─── attest-sidecar binary ──────────────────────────────────────────────────
-#
-# Separate Go module (enclave-go/sidecar/go.mod) so its sigstore/go-tuf/CT dep
-# tree is never linked into /quill-enclave. Included on Azure for the same
-# reason as on GCP: the llm_multi build serves tinfoil, and tinfoil traffic is
-# verified against an AMD-signed attestation the sidecar produces. Its absence
-# is non-fatal (main.go logs attest_sidecar.skipped and serves in raw-only
-# mode), but shipping it keeps the Azure and GCP fleets behaviourally identical.
-RUN cd sidecar && go mod download \
-    && go build -trimpath \
-       -ldflags='-s -w -extldflags=-static' \
-       -o /out/attest-sidecar .
-
 # ─── /tmp ────────────────────────────────────────────────────────────────────
 #
 # Azure no longer writes or accepts a GCP credential. Keep a conventional
@@ -111,6 +98,22 @@ RUN cd sidecar && go mod download \
 # person builds on.
 RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
 
+# ─── attest-sidecar binary ──────────────────────────────────────────────────
+#
+# Separate Go 1.27.5 module (enclave-go/sidecar/go.mod) so its tinfoil-go v3
+# and sigstore/go-tuf/CT dep tree is never linked into /quill-enclave and the
+# main enclave keeps its Go 1.26.12 toolchain.
+FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS sidecar
+ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
+WORKDIR /src
+COPY third_party/tinfoil-verifier ./third_party/tinfoil-verifier
+COPY sidecar/go.mod sidecar/go.sum ./sidecar/
+RUN cd sidecar && go mod download
+COPY sidecar ./sidecar
+RUN cd sidecar && go build -trimpath \
+      -ldflags='-s -w -extldflags=-static' \
+      -o /out/attest-sidecar .
+
 # Local privacy worker, included in the measured scratch runtime.
 FROM mirror.gcr.io/library/node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS rampart
 WORKDIR /rampart
@@ -130,7 +133,7 @@ COPY --from=privatemode /out/privatemode-proxy.LICENSE /licenses/privatemode-MIT
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /out/rootfs/ /
 COPY --from=builder /out/quill-enclave /quill-enclave
-COPY --from=builder /out/attest-sidecar /attest-sidecar
+COPY --from=sidecar /out/attest-sidecar /attest-sidecar
 
 ENV QUILL_ENCLAVE_TLS=true
 ENV QUILL_TLS_MODE=acme

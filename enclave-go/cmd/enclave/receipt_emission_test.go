@@ -124,7 +124,7 @@ func TestReadRequestInferenceReceiptValidationAndDisabledIgnore(t *testing.T) {
 
 func TestNonStreamingReceiptCarriesProviderVerification(t *testing.T) {
 	enableReceiptEmissionForTest(t)
-	verifiedAt := time.Unix(1_788_000_000, 0)
+	verifiedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
 	expiresAt := verifiedAt.Add(5 * time.Minute)
 	provider := &verificationReceiptLLM{
 		delegate:   &fakeStreamingLLM{},
@@ -162,7 +162,7 @@ func TestPrivateProxyReceiptMasksBackingRoute(t *testing.T) {
 	}
 	tracker := newSelectedRouteTracker()
 	tracker.Select(llm.InvokeOptions{Model: backing, Provider: provider, EndpointID: endpoint})
-	verifiedAt := time.Unix(1_788_000_000, 0)
+	verifiedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
 	ctx := llm.WithUpstreamVerification(
 		context.Background(),
 		"mistral-private-policy",
@@ -250,11 +250,47 @@ func TestReceiptClaimsCarryCertainWebPKICertAndOmitItForTEE(t *testing.T) {
 		t.Fatalf("fallback reset retained cert_sha256 %q", fingerprint)
 	}
 
-	verifiedAt := time.Unix(1_788_000_000, 0)
-	teeContext := llm.WithUpstreamVerification(context.Background(), "test-tee-policy", verifiedAt, verifiedAt.Add(time.Minute))
+	verifiedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	teeContext := llm.WithUpstreamVerification(context.Background(), "test-tee-policy", verifiedAt, verifiedAt.Add(5*time.Minute))
 	teeClaims := buildClaims(t, teeContext)
 	if teeClaims.Upstream.Tier != "tee-verified" || teeClaims.Upstream.CertSHA256 != "" {
 		t.Fatalf("tee upstream must omit cert_sha256: %+v", teeClaims.Upstream)
+	}
+}
+
+func TestReceiptClaimsDoNotSignExpiredFutureOrRetiredV2TEE(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	for _, tc := range []struct {
+		name       string
+		policy     string
+		verifiedAt time.Time
+		expiresAt  time.Time
+	}{
+		{"expired_in_past", "tinfoil-v3-dual-source-v1", now.Add(-10 * time.Minute), now.Add(-time.Second)},
+		{"expired_at_boundary", "tinfoil-v3-dual-source-v1", now.Add(-10 * time.Minute), now},
+		{"future_verified_at", "tinfoil-v3-dual-source-v1", now.Add(time.Minute), now.Add(10 * time.Minute)},
+		{"retired_tinfoil_v2_policy", "tinfoil-snp-dual-source-v1", now.Add(-time.Minute), now.Add(10 * time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := llm.WithUpstreamVerification(context.Background(), tc.policy, tc.verifiedAt, tc.expiresAt)
+			claims := receiptClaims(
+				ctx,
+				&types.OpenAIChatRequest{Model: "requested"},
+				"chat.completions",
+				"response-id",
+				"",
+				"requested",
+				newSelectedRouteTracker(),
+				nil,
+				sha256.Sum256(nil),
+				"body",
+				nil,
+				nil,
+			)
+			if claims.Upstream.Tier != "tls-webpki" || claims.Upstream.Policy != "" || claims.Upstream.VerifiedAt != 0 || claims.Upstream.VerificationExpiresAt != 0 {
+				t.Fatalf("%s: receipt signed tee-verified claims=%+v, want tls-webpki without tee fields", tc.name, claims.Upstream)
+			}
+		})
 	}
 }
 
@@ -596,7 +632,7 @@ func TestFailedVerifiedCandidateDoesNotLendTierToFallbackReceipt(t *testing.T) {
 	}))
 	defer server.Close()
 	trGateway := trustedrouter.New(server.URL, "internal-token", server.Client())
-	verifiedAt := time.Unix(1_788_000_000, 0)
+	verifiedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
 	streamer := &tierLaunderingLLM{verifiedAt: verifiedAt, expiresAt: verifiedAt.Add(5 * time.Minute)}
 	serverConn, client := net.Pipe()
 	defer client.Close()
