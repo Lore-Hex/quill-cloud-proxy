@@ -407,7 +407,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 	if (provider == "privatemode" || provider == "maple" || attestedConfAI) && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
 	}
-	// Maple Ergo and Inkling i02 can finish a named call with "stop".
+	// A Maple worker can finish a named call with "stop".
 	// Only upgrade a validated call after authenticated EOF.
 	if policy == mapleToolStream && stopReason == "end_turn" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
