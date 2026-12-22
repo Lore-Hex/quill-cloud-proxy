@@ -55,6 +55,11 @@ func TestBedrockRuntimeRetentionFailClosed(t *testing.T) {
 }
 
 func TestBedrockRuntimeExactProfilesNoReplayAndUsage(t *testing.T) {
+	for _, family := range []string{"opus", "sonnet"} {
+		if bedrockRuntimeModels["anthropic/claude-"+family+"-5.6"] != "us.anthropic.claude-"+family+"-5-6" {
+			t.Fatalf("missing exact US %s 5.6 profile", family)
+		}
+	}
 	for canonical, native := range bedrockRuntimeModels {
 		t.Run(canonical, func(t *testing.T) {
 			var hosts []string
@@ -118,6 +123,9 @@ func TestBedrockRuntimeExactProfilesNoReplayAndUsage(t *testing.T) {
 
 func TestBedrockRuntimeRejectsUnapprovedInputBeforeNetwork(t *testing.T) {
 	for _, tc := range []struct{ model, upstream, key, tier string }{
+		{"anthropic/claude-opus-5.6", "global.anthropic.claude-opus-5-6", "", ""},
+		{"anthropic/claude-sonnet-5.6", "us.anthropic.claude-sonnet-5-5", "", ""},
+		{"anthropic/claude-opus-5.6", "us.anthropic.claude-sonnet-5-6", "", ""},
 		{"anthropic/claude-haiku-5.5", "global.anthropic.claude-haiku-5-5", "", ""},
 		{"anthropic/claude-haiku-5.5", "us.anthropic.claude-opus-5-5", "", ""},
 		{"unknown", "us.anthropic.claude-haiku-5-5", "", ""},

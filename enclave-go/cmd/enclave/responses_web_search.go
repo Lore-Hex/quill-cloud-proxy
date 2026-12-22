@@ -34,7 +34,8 @@ const maxWebSearchCostPerCallMicrodollars = 100_000
 // The input is capped before pricing. context.dev already returns a retail tariff.
 func webSearchCustomerMicrodollars(engine string, cost int) int {
 	const markupBasisPoints = 550
-	if engine == "" || engine == "exa" || engine == "nimbleway" {
+	switch engine {
+	case "", "exa", "nimble", "nimbleway":
 		return cost + (cost*markupBasisPoints+9_999)/10_000
 	}
 	return cost
@@ -81,7 +82,7 @@ func selectedWebSearchClient(config *types.ResponseWebSearchConfig) websearch.Cl
 	if config.Engine == "context.dev" {
 		return enclaveContextSearchClient
 	}
-	if config.Engine == "nimbleway" {
+	if config.Engine == "nimble" || config.Engine == "nimbleway" {
 		return enclaveNimblewaySearchClient
 	}
 	if config.Engine == "webrouter" {
@@ -439,7 +440,7 @@ func webSearchReservationMicrodollars(config *types.ResponseWebSearchConfig) int
 		perCall = websearch.ContextMaxCredits(results) * websearch.ContextCreditMicrodollars
 	case "webrouter":
 		return 0
-	case "nimbleway":
+	case "nimble", "nimbleway":
 		perCall = websearch.NimblewayLiteMicrodollars
 	}
 	calls := max(1, config.MaxCalls)

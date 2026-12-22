@@ -26,9 +26,8 @@ import (
 // such a stream InputExcludesCache when its message_start carries usage
 // (internal/adapter/usage_cache_stream_test.go: TestRelayAnthropicStreamRecordsCacheConvention
 // and TestUsageChunkFoldsAnthropicCacheEndToEnd). Anthropic's own endpoints are
-// native too. Further native relays are outside the rule: azure sends a claude-
-// model through its Anthropic wire client (azure.go, azureUsesAnthropicWire),
-// zero-g does the same for a claude- upstream id or an anthropic/ model
+// native too, as are the two Claude 5.6 Foundry deployments (azure.go).
+// Further native relays outside the rule include zero-g for a claude- upstream id or an anthropic/ model
 // (zero_g.go, zeroGUsesAnthropicFormat), and the legacy vertex slug reaches the
 // native gcpClient; the catalog has no such Credits endpoint, and the router's
 // tests/test_resold_claude_cache_accounting.py fails if one appears, which is
@@ -57,6 +56,8 @@ func TestBillingConventionFollowsNativeAnthropicRelays(t *testing.T) {
 	}
 	const vertexClaude = "aiplatform.googleapis.com/v1/projects/test-project/locations/global/publishers/anthropic/models/"
 	routes = append(routes,
+		route{"azure", "anthropic/claude-sonnet-5.6", "claude-sonnet-5-6", strings.TrimPrefix(azureAnthropicMessagesURL, "https://"), true},
+		route{"azure", "anthropic/claude-opus-5.6", "claude-opus-5-6", strings.TrimPrefix(azureAnthropicMessagesURL, "https://"), true},
 		route{"amazon-bedrock", "qwen/qwen3-32b", "qwen.qwen3-32b", "bedrock-mantle.us-east-1.api.aws/v1/chat/completions", false},
 		route{"google-vertex", "anthropic/claude-sonnet-4.6", "claude-sonnet-4-6", vertexClaude + "claude-sonnet-4-6:streamRawPredict", true},
 		route{"google-vertex", "anthropic/claude-opus-5.5", "claude-opus-5-5", vertexClaude + "claude-opus-5-5:streamRawPredict", true},
@@ -136,7 +137,9 @@ func TestBillingConventionFollowsNativeAnthropicRelays(t *testing.T) {
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sse))}, nil
 		})},
 	}}
-	multi := &multiClient{bedrockRuntime: bedrockRuntime, direct: direct, googleVertex: vertex, anthropic: anthropic, openai: openai}
+	azure := newAzure("test-key")
+	azure.anthropic.httpc = anthropic.httpc
+	multi := &multiClient{bedrockRuntime: bedrockRuntime, direct: direct, googleVertex: vertex, anthropic: anthropic, openai: openai, azure: azure}
 
 	for _, r := range routes {
 		t.Run(r.provider+"/"+r.model, func(t *testing.T) {

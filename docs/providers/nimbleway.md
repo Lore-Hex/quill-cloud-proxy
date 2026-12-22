@@ -1,10 +1,11 @@
-# Nimbleway hosted search (GCP)
+# Nimble hosted search (GCP)
 
-Select `{"type":"web_search","engine":"nimbleway"}` for direct Search Lite
+Select `{"type":"web_search","engine":"nimble"}` for direct Nimble Search Lite
 or `{"type":"web_search","engine":"webrouter"}` for
 [WebRouter Search](https://docs.nimbleway.com/nimble-sdk/web-router/search)
 on Chat Completions or Responses. Chat also accepts the engine in `openrouter:web_search.parameters`
-or the `web` plugin. Omitting it or specifying `auto` still selects Exa.
+or the `web` plugin. The legacy `nimbleway` selector still works and retains
+its usage label. Omitting the engine or specifying `auto` still selects Exa.
 TrustedRouter never switches engines or retries. Missing configuration fails closed.
 WebRouter itself can select and retry downstream search providers.
 
@@ -15,7 +16,7 @@ workflow inputs, VM metadata or logs. Other clouds are not activated here.
 Azure leaves the selector empty until a sealed bundle carries the key.
 The AWS offline builder requires the key or an explicit omission. Never
 provision it through the parent. The measured AWS client uses CID 3 port
-8144 for TLS to the exact Nimbleway API host.
+8144 for TLS to the exact Nimble API host.
 
 [Search Lite](https://docs.nimbleway.com/nimble-sdk/web-tools/search) gets
 the generated query, optional domain filters (50 per list), result count and

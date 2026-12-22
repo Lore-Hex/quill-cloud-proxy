@@ -43,7 +43,7 @@ func TestNimblewayWebSearchSelection(t *testing.T) {
 
 func TestWebRouterZDRIsExplicit(t *testing.T) {
 	zdr := true
-	for _, engine := range []string{"webrouter", "", "exa", "context.dev", "nimbleway"} {
+	for _, engine := range []string{"webrouter", "", "exa", "context.dev", "nimble", "nimbleway"} {
 		for _, tc := range []struct {
 			model    string
 			provider *types.ProviderRouting
