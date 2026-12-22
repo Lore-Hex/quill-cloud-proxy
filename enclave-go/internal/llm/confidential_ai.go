@@ -25,9 +25,9 @@ const (
 	confAIBase        = "https://" + confAIHost + "/v1"
 	confAIModel       = "deepseek/deepseek-v4.1-flash-1017"
 	confAINative      = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-	confAIPolicy      = "5a74dd0696e6573977989a8672fe1d2699fe2d604be1e9ad4bbfb1c4d9204c0c"
-	confAIMinRevision = 1797447116
-	confAIHead        = "9c9731107685ec641348edff1763b8454b722eaf3f9d7e2b86a2fd17f4dcf220"
+	confAIPolicy      = "7b1a86d9273687c4df67f630192c9d652f93a3918a90ef24760dc2c06f066f97"
+	confAIMinRevision = 1797892072
+	confAIHead        = "02f6d917a4696b3458034e83015dec4d58318d9435abbc65d648898d45211c0c"
 )
 
 var errConfAI = errors.New("confidential-ai: attested session unavailable")

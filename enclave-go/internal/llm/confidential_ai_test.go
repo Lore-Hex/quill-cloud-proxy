@@ -43,8 +43,8 @@ func TestConfAIInvalidProofNeverDials(t *testing.T) {
 		func(p *confAIProof) { p.Leaf = strings.Repeat("0", 64) },
 		func(p *confAIProof) { p.Route = "" },
 		func(p *confAIProof) { p.Revision = confAIMinRevision - 1 },
-		func(p *confAIProof) { p.Policy = "1bc84ecd954dd490d0eac04774b96bedda711d07d130916d0e9e351d0f47e54f" },
-		func(p *confAIProof) { p.Policy = "a038aa1707523369bd71ab574e2d373d14cae335b6068bd6649f980bd06d5b89" },
+		func(p *confAIProof) { p.Policy = "2308d337fe335e9324a0abca5e9cb46dd7f4201542801c538a1eccf39e9f3e49" },
+		func(p *confAIProof) { p.Policy = "9bd70e58e4690787e98df65e9a23526c0f1aa563826f8ec5f1a6527d7d828a30" },
 		func(p *confAIProof) { p.Policy = strings.Repeat("b", 64) },
 	} {
 		client := newConfAIClient()
