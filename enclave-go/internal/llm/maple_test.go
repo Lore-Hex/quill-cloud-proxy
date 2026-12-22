@@ -18,7 +18,7 @@ import (
 const mapleTestStream = "data: {\"choices\":[{\"delta\":{\"content\":\"PONG\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":4,\"total_tokens\":104,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\ndata: [DONE]\n\n"
 
 func TestMapleToolStop(t *testing.T) {
-	for _, model := range []string{maple.ErgoModel, maple.InklingUncensoredModel} {
+	for _, model := range []string{maple.ErgoModel, maple.InklingUncensoredModel, maple.Flash1214UncensoredModel} {
 		t.Run(model, func(t *testing.T) { checkMapleToolStop(t, model) })
 	}
 }
@@ -41,6 +41,7 @@ func checkMapleToolStop(t *testing.T, model string) {
 		{"missing-usage", model, strings.Replace(wire, `"usage":`, `"unused":`, 1), ""},
 		{"no-call-id", model, strings.Replace(wire, `"id":"call_a"`, `"id":""`, 1), ""},
 		{"other-model", maple.Model, wire, "end_turn"},
+		{"stock-1214", maple.Flash1214Model, wire, "end_turn"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &qtypes.OpenAIChatRequest{Tools: []any{map[string]any{"type": "function", "function": map[string]any{"name": "record"}}},
