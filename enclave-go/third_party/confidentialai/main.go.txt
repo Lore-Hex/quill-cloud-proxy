@@ -33,7 +33,7 @@ func main() {
 	}
 	path := self + ".ta.json"
 	ta, err := os.ReadFile(path)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(ta)) != "0e902608707fe4198c1fee8f96c579d7cf8dc2b512e22259a173bc7a5b31de39" {
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(ta)) != "282ff7e6033609af7eeea7008c672b516cf801d6e2a7b17ec4e6016fd592cf09" {
 		os.Exit(2)
 	}
 	client := &http.Client{
@@ -47,7 +47,7 @@ func main() {
 	configureNetwork(client)
 	attester, err := verifier.NewEndpointAttester("https://api.confidential.ai", client, config.Remote{
 		Mode: config.AttestEndpoint, TAImages: path, OperatorKeys: []string{operator},
-		TDXTCBStatus: []string{"UpToDate"}, WorkloadName: "c8s-router-db52780d94b5",
+		TDXTCBStatus: []string{"UpToDate"}, WorkloadName: "c8s-router-e11f919091ad",
 	}, nil, nil)
 	if err != nil {
 		os.Exit(3)
