@@ -145,7 +145,6 @@ var trustedManagedRoutes = map[[3]string]bool{
 	{"maple", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1214"}:                           true,
 	{"maple", "benthecarman/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4-1-flash-1214-uncensored"}: true,
 	{"maple", "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"}:                   true,
-	{"confidential-ai", "deepseek/deepseek-v4.1-flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1017"}:     true,
 }
 
 func privateRouteAllowed(ctx context.Context, routeType, provider, model, upstream, usage, keyProvider string, hasSecret bool) bool {
