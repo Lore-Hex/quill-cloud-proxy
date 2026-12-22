@@ -82,7 +82,7 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 	policy := standardChatStream
 	if len(req.Tools) > 0 {
 		switch option.UpstreamModel {
-		case maple.ErgoModel, maple.InklingUncensoredModel:
+		case maple.ErgoModel, maple.InklingUncensoredModel, maple.Flash1214UncensoredModel:
 			policy = mapleToolStream
 		}
 	}

@@ -14,10 +14,26 @@ The worker names `benthecarman/DeepSeek-V4.1-Flash-1214-uncensored` at
 `sha256:10cb41d609842f57d8c5d0867c4c17ccc2ca5a3897c2125e678afb0605fd0f51`;
 GitHub verified its build provenance against the tag's tinfoil-release.yml.
 
-Use the existing signed-history Transport V2 path for managed text only.
+Use the existing signed-history Transport V2 path for managed text.
 The front verifies the worker. Image provenance is not a live inference
 test: qualify the measured fleet and exact encrypted model response
 before advertising the route. No BYOK or Trusted qualification.
+
+### i04 tool qualification
+
+The [worker configuration](https://github.com/MaplePrivacyLabs/inference-deepseek-1214-uncensored/blob/v0.1.0/tinfoil-config.json)
+enables automatic tool selection. A synthetic lookup over the locked encrypted
+adapter returned the exact i04 model and one automatic call with the expected
+integer argument (320 input / 56 output tokens). The follow-up returned only
+the random label supplied as the matching tool result (377 / 8). A named
+request produced a valid call with native finish `stop` (320 / 40), so it
+requires strict tool stream handling even though automatic calls reported
+`tool_calls`. In-memory replay through the patched gateway yielded `tool_use`,
+`end_turn`, `tool_use` respectively. No commands were executed by the model.
+
+This checks the encrypted provider and local translation, not a production
+receipt. Verify the measured GCP rollout before enabling tools in the catalog.
+No change to stock i03, i01, parallel controls, privacy tier or provider pins.
 
 ## DeepSeek V4.1 Flash 1214: dedicated i03 and i04 (2026-12-15)
 
