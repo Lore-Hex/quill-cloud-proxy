@@ -1,0 +1,6 @@
+VertexResearch/Vertex-0.6-15M-Instruct-GGUF, Apache License 2.0
+https://huggingface.co/VertexResearch/Vertex-0.6-15M-Instruct-GGUF/tree/aeddde3478cb0d31d58212b3785b61eadf3195d1
+Modified for benchmark: converted the original F16 GGUF to Q4_0 with llama.cpp b13636.
+Original SHA256: 21033e7b9a99a49227f02363c850c1f4ef27668110a044a3f59472c9b1d76a75
+Quantized SHA256: 8e95e38ca520c80737c5a3237abb1d5cce378c335c867875de7f7b0ca1420d02
+No additional model training.

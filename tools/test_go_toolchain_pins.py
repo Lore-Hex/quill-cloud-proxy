@@ -53,6 +53,7 @@ STAGE_PINS = {
     ("enclave-go/Dockerfile.enclave.gcp", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.anthropic", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "builder"): BUILDERS["builder"],
+    ("enclave-go/Dockerfile.enclave.gcp.multi", "peanut-build"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "privatemode"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "confai"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "near"): BUILDERS["privatemode"],

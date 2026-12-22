@@ -183,6 +183,11 @@ func (m *multiClient) InvokeStreaming(
 		return fmt.Errorf("llm: private dispatch not approved")
 	}
 	provider := normalizeDirectProvider(option.Provider)
+	// Peanut is local even though Hixtube's historical pilot is a direct
+	// provider. Never pass a Peanut request to a network client.
+	if option.Model == trustedrouter.PeanutModel || option.UpstreamModel == trustedrouter.PeanutNative || (req != nil && req.Model == trustedrouter.PeanutModel) {
+		return invokePeanut(ctx, req, out, option)
+	}
 	if provider == "stealth" {
 		return m.invokeStealthPreview(ctx, req, body, out, option)
 	}

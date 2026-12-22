@@ -41,7 +41,8 @@ func TestTrustedManagedFallbackRequiresReviewedIdentity(t *testing.T) {
 	ctx := WithTrustedOnly(t.Context())
 	for route := range trustedManagedRoutes {
 		c := RouteCandidate{Provider: route[0], Model: route[1], UpstreamModel: route[2], UsageType: "Credits"}
-		a := &Authorization{Provider: c.Provider, Model: c.Model, UpstreamModel: c.UpstreamModel, UsageType: "Credits", RouteCandidates: []RouteCandidate{c}}
+		c.EndpointID = c.Model + "@" + c.Provider + "/prepaid"
+		a := &Authorization{Provider: c.Provider, Model: c.Model, UpstreamModel: c.UpstreamModel, EndpointID: c.EndpointID, UsageType: "Credits", RouteCandidates: []RouteCandidate{c}}
 		if err := validateConfidentialAuthorization(ctx, a); err != nil {
 			t.Fatal(err)
 		}
