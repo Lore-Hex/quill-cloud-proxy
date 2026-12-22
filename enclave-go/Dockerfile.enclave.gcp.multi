@@ -32,7 +32,7 @@
 
 # Derive the exact benchmark weights at build time. No downloader or inference
 # server runs in the enclave. Reject drift even in the quantized output.
-FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS peanut-weights
+FROM mirror.gcr.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS peanut-weights
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libstdc++6 libcurl4t64 libssl3t64
 ADD --checksum=sha256:7937daae920a2a00ad0d313b2e4c1d8f9679453b7a89c507f7c93990293ac9a0 https://github.com/ggml-org/llama.cpp/releases/download/b13636/llama-b13636-bin-ubuntu-x64.tar.gz llama.tar.gz
