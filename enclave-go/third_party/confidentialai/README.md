@@ -37,7 +37,8 @@ Not eligible for the Trusted tier or BYOK.
   namespace is `confidential-inference-candidate`, hosts are
   `api.confidential.ai` and `api.candidate.confidential.ai`, and active slot
   is `gateway-a` (approved slots: `gateway-a`, `gateway-b`). Require the
-  seq 14 policy and route revision `1797892072` or later.
+  seq 13 policy (current at the seq 14 floor) and route revision
+  `1797892072` or later.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
@@ -57,7 +58,7 @@ Not eligible for the Trusted tier or BYOK.
   or switch in either order. Keep both hosts, root prefix, namespace,
   workload/address pairing, port 9443 and 24-hour TA poll limit fixed.
   No operator, TA, node, model or access changes are auto-approved.
-- To reproduce the shape pins from the reviewed entry 14, parse its
+- To reproduce the shape pins from the reviewed policy entry 13, parse its
   allowlist with JSON numbers preserved. Remove the gateway workload
   from the workloads map. In the telemetry collector's sole configuration
   argument, normalize only the single framework release label
@@ -94,7 +95,9 @@ Not eligible for the Trusted tier or BYOK.
 
 ## Before merge and promotion
 
-1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.26.2/docs/verification.md).
+1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.26.2/docs/verification.md),
+   substituting the deployed front-door slot `gateway-a` wherever it names
+   the `gateway` workload.
    The deployment's `worker.yaml`, `cds-config.yaml` and `mesh-ca.pem` have
    NOT yet been received from the provider: the nodes document (including
    `launch_file_digest`

@@ -28,7 +28,7 @@ const (
 	firstRevision = 1797892072
 	firstSeq      = 14
 	firstHead     = "02f6d917a4696b3458034e83015dec4d58318d9435abbc65d648898d45211c0c"
-	// Canonical JSON of the reviewed seq 14 allowlist minus its gateway,
+	// Canonical JSON of the reviewed seq 13 allowlist minus its gateway,
 	// and that gateway minus only the four release fields checked below.
 	baseShape    = "a77d9b1e3d3ad45e940218285fdc0716fcb0c8792915d5a45c1e79ef3989ca58"
 	gatewayShape = "d7fcc3089a1d63f5fe01edafaba446ae3b166b11bec5b7edf53276eab5b7b164"
