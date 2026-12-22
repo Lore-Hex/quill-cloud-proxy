@@ -28,7 +28,7 @@ func TestConfidentialAIManagedTextRoute(t *testing.T) {
 		want                          bool
 	}{
 		{"confidential", model, native, "Credits", wantConfidentialAI},
-		{"trusted", model, native, "Credits", wantConfidentialAI},
+		{"trusted", model, native, "Credits", false},
 		{"trusted", model, native, "BYOK", false},
 		{"confidential", model, native, "BYOK", false},
 		{"confidential", model, native, "", false},
