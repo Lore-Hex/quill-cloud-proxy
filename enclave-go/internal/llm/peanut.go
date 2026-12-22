@@ -1,0 +1,175 @@
+//go:build llm_multi
+
+package llm
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+)
+
+var (
+	peanutEnabled    bool // set only at measured GCP startup, before listeners
+	peanutSlot       = make(chan struct{}, 1)
+	errPeanut        = errors.New("local inference unavailable")
+	errPeanutContext = &upstreamerror.Error{Status: 400, Body: "Peanut requires prompt and output to fit in 2048 tokens"}
+	errPeanutInput   = &upstreamerror.Error{Status: 400, Body: "Peanut accepts text chat with max_tokens from 1 to 1024"}
+)
+
+func peanutInput(req *qtypes.OpenAIChatRequest) ([]byte, int, error) {
+	if req == nil || len(req.Messages) == 0 || len(req.Messages) > 128 || len(req.Tools) > 0 || req.ToolChoice != nil ||
+		len(req.ResponseFormat) > 0 || req.Reasoning != nil || req.ReasoningEffort != "" || req.Stop != nil ||
+		req.Temperature != nil || req.TopP != nil || req.Seed != nil || req.N != nil && *req.N != 1 ||
+		req.TopK != nil || req.TopA != nil || req.MinP != nil || req.RepetitionPenalty != nil || req.FrequencyPenalty != nil ||
+		req.PresencePenalty != nil || len(req.LogitBias) > 0 || req.Logprobs != nil || req.TopLogprobs != nil || req.Prediction != nil {
+		return nil, 0, errPeanutInput
+	}
+	cap := 256
+	for _, v := range []*int{req.MaxTokens, req.MaxCompletionTokens, req.MaxOutputTokens} {
+		if v != nil {
+			cap = *v
+			break
+		}
+	}
+	var prompt bytes.Buffer
+	prompt.Write(make([]byte, 8))
+	for _, m := range req.Messages {
+		if (m.Role != "system" && m.Role != "user" && m.Role != "assistant") || len(m.ToolCalls) > 0 || m.ToolCallID != "" {
+			return nil, 0, errPeanutInput
+		}
+		text, ok := m.Content.(string)
+		if !ok || len(text) > 32768 || strings.Contains(text, "<|") || !utf8.ValidString(text) {
+			return nil, 0, errPeanutInput
+		}
+		prompt.WriteString("<|im_start|>" + m.Role + "\n" + text + "<|im_end|>\n")
+		if prompt.Len() > 32768 {
+			return nil, 0, errPeanutContext
+		}
+	}
+	prompt.WriteString("<|im_start|>assistant\n")
+	buf := prompt.Bytes()
+	size := len(buf) - 8
+	if size <= 0 || size > 32768 {
+		return nil, 0, errPeanutContext
+	}
+	binary.BigEndian.PutUint32(buf, uint32(size))
+	if cap < 1 || cap > 1024 {
+		return nil, 0, errPeanutInput
+	}
+	binary.BigEndian.PutUint32(buf[4:], uint32(cap))
+	return buf, cap, nil
+}
+
+func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Writer, o InvokeOptions) error {
+	if !peanutEnabled || req == nil || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
+		!trustedrouter.PeanutIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
+		return errPeanut
+	}
+	select {
+	case peanutSlot <- struct{}{}:
+		defer func() { <-peanutSlot }()
+	default:
+		return &upstreamerror.Error{Status: 429, Body: "Peanut is busy"}
+	}
+	input, limit, err := peanutInput(req)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/peanut")
+	cmd.Env = []string{}
+	cmd.Stdin = bytes.NewReader(input)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return errPeanut
+	}
+	usage, reason, err := readPeanut(stdout, out, limit)
+	if err != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		return err
+	}
+	if waitErr != nil || ctx.Err() != nil {
+		return errPeanut
+	}
+	return writeAnthropicStop(out, reason, usage, nil, nil, nil)
+}
+
+// Each piece corresponds to exactly one sampled token. An EOS consumes one
+// token too. Preserve split UTF-8 characters across piece boundaries, and
+// require the terminal marker plus clean process exit before reporting usage.
+func readPeanut(src io.Reader, out io.Writer, limit int) (*openAIStreamUsage, string, error) {
+	r := bufio.NewReader(src)
+	word := func() (uint32, error) { var n uint32; err := binary.Read(r, binary.BigEndian, &n); return n, err }
+	n, err := word()
+	if err != nil {
+		return nil, "", errPeanut
+	}
+	if n == 0 {
+		return nil, "", errPeanutContext
+	}
+	if n > 2048 || int(n)+limit > 2048 {
+		return nil, "", errPeanut
+	}
+	usage := &openAIStreamUsage{PromptTokens: int(n)}
+	pending := make([]byte, 0, 1024+utf8.UTFMax)
+	visible := false
+	for {
+		size, err := word()
+		if err != nil {
+			return nil, "", errPeanut
+		}
+		if size == 0 || size == ^uint32(0) {
+			length := size != 0
+			if !visible || len(pending) != 0 || length != (usage.CompletionTokens == limit) {
+				return nil, "", errPeanut
+			}
+			if _, err = r.ReadByte(); err != io.EOF {
+				return nil, "", errPeanut
+			}
+			if length {
+				return usage, "max_tokens", nil
+			}
+			usage.CompletionTokens++
+			return usage, "end_turn", nil
+		}
+		if size > 1024 || usage.CompletionTokens >= limit {
+			return nil, "", errPeanut
+		}
+		start := len(pending)
+		pending = pending[:start+int(size)]
+		if _, err = io.ReadFull(r, pending[start:]); err != nil {
+			return nil, "", errPeanut
+		}
+		usage.CompletionTokens++
+		i := 0
+		for i < len(pending) && utf8.FullRune(pending[i:]) {
+			ch, width := utf8.DecodeRune(pending[i:])
+			if ch == utf8.RuneError && width == 1 {
+				return nil, "", errPeanut
+			}
+			i += width
+		}
+		if i > 0 {
+			if err := writeAnthropicTextDelta(out, string(pending[:i])); err != nil {
+				return nil, "", err
+			}
+			visible = true
+			pending = pending[:copy(pending, pending[i:])]
+		}
+	}
+}

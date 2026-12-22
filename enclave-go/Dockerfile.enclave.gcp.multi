@@ -30,6 +30,29 @@
 # revert to the two-stage variant in git history (commit ea094b1) —
 # that cleanly isolates Go 1.25 stdlib as the actual culprit.
 
+# Derive the exact benchmark weights at build time. No downloader or inference
+# server runs in the enclave. Reject drift even in the quantized output.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS peanut-weights
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libstdc++6 libcurl4t64 libssl3t64
+ADD --checksum=sha256:7937daae920a2a00ad0d313b2e4c1d8f9679453b7a89c507f7c93990293ac9a0 https://github.com/ggml-org/llama.cpp/releases/download/b13636/llama-b13636-bin-ubuntu-x64.tar.gz llama.tar.gz
+ADD --checksum=sha256:21033e7b9a99a49227f02363c850c1f4ef27668110a044a3f59472c9b1d76a75 https://huggingface.co/VertexResearch/Vertex-0.6-15M-Instruct-GGUF/resolve/aeddde3478cb0d31d58212b3785b61eadf3195d1/Vertex-0.6-15M-Instruct-F16.gguf source.gguf
+RUN tar xzf llama.tar.gz && LD_LIBRARY_PATH=/src/llama-b13636 ./llama-b13636/llama-quantize source.gguf peanut.gguf Q4_0 1 \
+    && echo '8e95e38ca520c80737c5a3237abb1d5cce378c335c867875de7f7b0ca1420d02  peanut.gguf' | sha256sum -c -
+
+FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS peanut-build
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends cmake
+ADD --checksum=sha256:7a5f9e2874bec9f21715406c3d04a04d861fd4cd14f9281c8f88d6e08441fbd3 https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b13636 llama.tar.gz
+RUN tar xzf llama.tar.gz --strip-components=1 && cmake -B build -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_COMMON=OFF \
+    -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+    && cmake --build build -j4 --target llama
+COPY peanut/worker.cpp ./
+RUN g++ -std=c++17 -O2 -Iinclude -Iggml/include -static -s -Wl,--build-id=none -o /peanut worker.cpp \
+    -Wl,--start-group $(find build -name '*.a' | sort) -Wl,--end-group -lpthread -ldl \
+    && ! readelf -l /peanut | grep -q INTERP
+
 # Build only the MIT client from pinned source, with our bounded control-plane patch.
 FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS privatemode
 ARG TARGETARCH=amd64
@@ -124,6 +147,10 @@ COPY rampart/ ./
 RUN node model.mjs && npm test && sh rootfs.sh
 
 FROM scratch
+COPY --from=peanut-build /peanut /peanut
+COPY --from=peanut-build /src/LICENSE /licenses/llama.cpp-MIT.txt
+COPY --from=peanut-weights /src/peanut.gguf /peanut.gguf
+COPY peanut/LICENSE.apache peanut/NOTICE.vertex /licenses/peanut/
 COPY --from=phala /src/target/release/phala-attest /phala-attest
 COPY --from=phala /src/.vendor-sdk/LICENSE /licenses/phala-ACI.txt
 COPY --from=confai /out/confai-attest /out/confai-attest.ta.json /

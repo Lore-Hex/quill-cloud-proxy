@@ -195,6 +195,9 @@ func main() {
 	if maple.HelperEntrypoint() {
 		return
 	}
+	// The CPU reservation may re-exec. Do it before deriving QUILL_API_HOST:
+	// a second launch with that variable set must reject the override.
+	llm.ConfigurePeanut()
 	if err := configureMeasuredServingProfile(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
