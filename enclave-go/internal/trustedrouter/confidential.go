@@ -95,6 +95,9 @@ func ValidateConfidentialRouting(provider *qtypes.ProviderRouting) *ControlPlane
 }
 
 func validateConfidentialAuthorization(ctx context.Context, authorization *Authorization) *ControlPlaneError {
+	if !validPeanutAuthorization(authorization) {
+		return &ControlPlaneError{StatusCode: 503, Type: "local_route_unavailable", Message: "Invalid local inference authorization."}
+	}
 	if authorization != nil && authorization.CustomModel != nil {
 		return &ControlPlaneError{StatusCode: 410, Type: "model_not_supported", Message: "Custom models and user-provided models have been retired."}
 	}

@@ -130,6 +130,17 @@ func invokeProviderStream(
 		selectedRoute.SetFailure(err)
 		_ = pw.CloseWithError(err)
 	}
+	// Check the original requested ID before the candidate loop rewrites it.
+	for _, o := range options {
+		if req.Model == trustedrouter.PeanutModel || o.Model == trustedrouter.PeanutModel || o.UpstreamModel == trustedrouter.PeanutNative {
+			if req.Model != trustedrouter.PeanutModel || len(options) != 1 || len(req.Models) != 0 ||
+				!trustedrouter.PeanutIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
+				finishFailure(&adapter.AdapterError{Status: 400, Context: "model", Message: "Peanut requires a single local Credits route"})
+				return
+			}
+			allowTransientRetries = false
+		}
+	}
 	if req.Response != nil && req.Response.NativeCustom != nil {
 		// Intersect with the already authorized candidates; never synthesize
 		// an OpenAI route or put an unsupported provider on the wire.
