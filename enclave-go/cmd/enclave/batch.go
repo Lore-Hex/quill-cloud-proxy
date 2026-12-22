@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -173,6 +174,55 @@ func writePreparedBatch(ctx context.Context, w io.Writer, prepared *batchapi.Pre
 	trailer = append(trailer, poolSuffix...)
 	trailer = append(trailer, '}')
 	if _, err := chunked.Write(trailer); err != nil {
+		return err
+	}
+	return chunked.Complete()
+}
+
+// sealedFinishedAnswers is what writeSealedFinishedRead writes from:
+// *batchapi.SealedFinishedRead.
+type sealedFinishedAnswers interface {
+	Opening() []byte
+	Next(context.Context) ([]byte, bool, error)
+}
+
+var _ sealedFinishedAnswers = (*batchapi.SealedFinishedRead)(nil)
+
+// writeSealedFinishedRead writes the answer to a read of a finished sealed
+// job: 200 with a chunked body that is the read's opening, its answers one at
+// a time separated by sealedfmt.ReadResponseSeparator, and
+// sealedfmt.ReadResponseClose. An error after the head ends the body with
+// neither the close nor the chunked end, as writePreparedBatch ends one: a
+// client cannot parse it, so it cannot take part of the answers for all of
+// them.
+func writeSealedFinishedRead(ctx context.Context, w io.Writer, read sealedFinishedAnswers) error {
+	if err := writeResponseHead(w, http.StatusOK, "application/json"); err != nil {
+		return err
+	}
+	chunked := newChunkedWriter(w)
+	defer chunked.Abort()
+	if _, err := chunked.Write(read.Opening()); err != nil {
+		return err
+	}
+	separator := []byte{sealedfmt.ReadResponseSeparator}
+	for first := true; ; first = false {
+		answer, ok, err := read.Next(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		if !first {
+			if _, err := chunked.Write(separator); err != nil {
+				return err
+			}
+		}
+		if _, err := chunked.Write(answer); err != nil {
+			return err
+		}
+	}
+	if _, err := chunked.Write(sealedfmt.ReadResponseClose()); err != nil {
 		return err
 	}
 	return chunked.Complete()

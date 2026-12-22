@@ -254,6 +254,17 @@ func TestAnswersVectors(t *testing.T) {
 			status := must[Summary](t)(ParseSummary(summary)).Status
 			read := must[[]byte](t)(ReadResponse(batch.ID, status, summary, returned))
 			mustEqual(t, "read", read, []byte(c.ReadResponseJSON))
+			// The same bytes in the pieces the gateway streams them in, one
+			// stored answer at a time.
+			pieces := bytes.Clone(must[[]byte](t)(ReadResponseOpening(batch.ID, status, summary)))
+			for i, answer := range returned {
+				if i > 0 {
+					pieces = append(pieces, ReadResponseSeparator)
+				}
+				pieces = append(pieces, answer...)
+			}
+			pieces = append(pieces, ReadResponseClose()...)
+			mustEqual(t, "the read in pieces", pieces, []byte(c.ReadResponseJSON))
 			for _, body := range []string{c.ReadResponseJSON, c.ReadResponseOutOfOrderJSON} {
 				gotSummary, gotAnswers, err := ReadResponseParts([]byte(body))
 				if err != nil {

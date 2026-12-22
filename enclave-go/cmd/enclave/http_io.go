@@ -23,6 +23,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/attestation"
+	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
@@ -383,16 +384,28 @@ func readRequestWithTiming(
 	headersRead func(),
 	phases *requesttiming.Timer,
 ) (method, path, bearer, idempotencyKey string, attribution requestAttributionHeaders, body []byte, err error) {
+	method, path, bearer, idempotencyKey, attribution, _, body, err = readRequestWithSealedRead(br, headersRead, phases)
+	return method, path, bearer, idempotencyKey, attribution, body, err
+}
+
+// readRequestWithSealedRead keeps the two sealed read headers separate from
+// attribution. No other route, log line or upstream request needs them.
+// Return neither header on a malformed or incomplete request.
+func readRequestWithSealedRead(
+	br *bufio.Reader,
+	headersRead func(),
+	phases *requesttiming.Timer,
+) (method, path, bearer, idempotencyKey string, attribution requestAttributionHeaders, sealedRead batchapi.SealedReadHeaders, body []byte, err error) {
 	statusLineBytes, err := readBoundedHTTPLine(br)
 	if err != nil {
-		return "", "", "", "", attribution, nil, err
+		return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, err
 	}
 	headerBytes := len(statusLineBytes)
 	statusLine := strings.TrimSuffix(string(statusLineBytes), "\r\n")
 	parts := strings.Split(statusLine, " ")
 	if len(parts) != 3 || !validHTTPHeaderFieldName(parts[0]) || !validHTTPRequestTarget(parts[1]) ||
 		(parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
-		return "", "", "", "", attribution, nil, errMalformedRequestLine
+		return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errMalformedRequestLine
 	}
 	method = parts[0]
 	path = parts[1]
@@ -407,14 +420,15 @@ func readRequestWithTiming(
 	// X-OpenRouter-Title and X-Title, resolved after every field is read so
 	// neither header order nor an empty field changes which one wins.
 	var nyteTitle, openRouterTitle, legacyTitle string
+	sealedHeaderSeen, sealedEncSeen := false, false
 	for {
 		lineBytes, err := readBoundedHTTPLine(br)
 		if err != nil {
-			return "", "", "", "", attribution, nil, err
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, err
 		}
 		headerBytes += len(lineBytes)
 		if headerBytes > maxHTTPHeaderBytes {
-			return "", "", "", "", attribution, nil, errHeadersTooLarge
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errHeadersTooLarge
 		}
 		line := strings.TrimSuffix(string(lineBytes), "\r\n")
 		if line == "" {
@@ -422,20 +436,20 @@ func readRequestWithTiming(
 		}
 		headerCount++
 		if headerCount > maxHTTPHeaderCount {
-			return "", "", "", "", attribution, nil, errHeadersTooLarge
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errHeadersTooLarge
 		}
 		k, v, ok := strings.Cut(line, ":")
 		if !ok || !validHTTPHeaderFieldName(k) {
-			return "", "", "", "", attribution, nil, errMalformedRequestHeaders
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errMalformedRequestHeaders
 		}
 		if !validHTTPHeaderFieldValue(v) {
-			return "", "", "", "", attribution, nil, errMalformedRequestHeaders
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errMalformedRequestHeaders
 		}
 		v = strings.Trim(v, " \t")
 		switch strings.ToLower(k) {
 		case "host":
 			if hostSeen {
-				return "", "", "", "", attribution, nil, errMalformedRequestHeaders
+				return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errMalformedRequestHeaders
 			}
 			hostSeen = true
 			attribution.Host = v
@@ -460,6 +474,14 @@ func readRequestWithTiming(
 			if bearer == "" {
 				bearer = strings.TrimSpace(v)
 			}
+		case "tr-sealed-header":
+			sealedRead.Repeated = sealedRead.Repeated || sealedHeaderSeen
+			sealedHeaderSeen, sealedRead.Sent = true, true
+			sealedRead.Header = v
+		case "tr-sealed-enc":
+			sealedRead.Repeated = sealedRead.Repeated || sealedEncSeen
+			sealedEncSeen, sealedRead.Sent = true, true
+			sealedRead.Enc = v
 		case "idempotency-key":
 			attribution.IdempotencyRepeated = attribution.IdempotencyPresent
 			attribution.IdempotencyPresent = true
@@ -493,7 +515,7 @@ func readRequestWithTiming(
 			// the pre-receipt server, including for malformed opt-in values.
 			if inferenceReceiptsEnabled() {
 				if !inferenceReceiptNoncePattern.MatchString(v) {
-					return "", "", "", "", attribution, nil, errInvalidInferenceReceipt
+					return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errInvalidInferenceReceipt
 				}
 				attribution.InferenceReceipt = v
 			}
@@ -531,7 +553,7 @@ func readRequestWithTiming(
 			)
 		case "content-type":
 			if attribution.ContentType != "" {
-				return "", "", "", "", attribution, nil, errAmbiguousRequestFraming
+				return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errAmbiguousRequestFraming
 			}
 			attribution.ContentType = v
 		case "content-length":
@@ -539,15 +561,15 @@ func readRequestWithTiming(
 			// agree. Accepting duplicates creates parser-differential ambiguity
 			// across intermediaries and is unnecessary on this raw HTTP path.
 			if contentLengthSeen {
-				return "", "", "", "", attribution, nil, errAmbiguousRequestFraming
+				return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errAmbiguousRequestFraming
 			}
 			contentLengthSeen = true
 			parsed, parseErr := parseHTTPContentLength(v)
 			if parseErr != nil || parsed < 0 {
-				return "", "", "", "", attribution, nil, fmt.Errorf("invalid content-length")
+				return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, fmt.Errorf("invalid content-length")
 			}
 			if parsed > maxRequestBodyBytes {
-				return "", "", "", "", attribution, nil, errBodyTooLarge
+				return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errBodyTooLarge
 			}
 			contentLength = parsed
 		case "transfer-encoding":
@@ -564,13 +586,13 @@ func readRequestWithTiming(
 	// parsers make different choices, which is the classic request-smuggling
 	// primitive; reject the connection before reading or reusing any body.
 	if contentLengthSeen && transferEncodingSeen {
-		return "", "", "", "", attribution, nil, errAmbiguousRequestFraming
+		return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errAmbiguousRequestFraming
 	}
 	// This hand-rolled reader supports only fixed-length request bodies. In
 	// particular, chunked request bodies are refused instead of guessed at or
 	// accidentally reinterpreted as the next request on a reused connection.
 	if transferEncodingSeen {
-		return "", "", "", "", attribution, nil, errUnsupportedRequestTransferEncoding
+		return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errUnsupportedRequestTransferEncoding
 	}
 	if headersRead != nil {
 		headersRead()
@@ -590,19 +612,19 @@ func readRequestWithTiming(
 		phases.MarkBodyRead(phases.Now())
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			return "", "", "", "", attribution, nil, errBodyTooLarge
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, errBodyTooLarge
 		}
 		if err != nil {
-			return "", "", "", "", attribution, nil, err
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, err
 		}
 		if len(body) != contentLength {
-			return "", "", "", "", attribution, nil, io.ErrUnexpectedEOF
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, io.ErrUnexpectedEOF
 		}
 	}
 	if contentLength == 0 {
 		phases.MarkBodyRead(phases.Now())
 	}
-	return method, path, bearer, idempotencyKey, attribution, body, nil
+	return method, path, bearer, idempotencyKey, attribution, sealedRead, body, nil
 }
 
 func validHTTPHeaderFieldName(name string) bool {

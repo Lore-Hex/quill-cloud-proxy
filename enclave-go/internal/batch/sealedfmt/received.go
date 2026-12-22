@@ -93,16 +93,15 @@ func HandedOnAnswer(stored StoredReceipt) ([]byte, error) {
 
 // ReadResponse returns the answer of the finished-answers branch with the
 // members Appendix C names: the id, the status, sealed, the summary as stored
-// in final, and the answers as returned in results, in the order given.
+// in final, and the answers as returned in results, in the order given. It is
+// ReadResponseOpening, the answers joined by ReadResponseSeparator, and
+// ReadResponseClose.
 func ReadResponse(batchID, status string, summary []byte, answers [][]byte) ([]byte, error) {
-	if !validBatchID(batchID) || !validText(status, maxStatusBytes) {
-		return nil, ErrValue
-	}
-	if _, err := ParseSummary(summary); err != nil {
+	opening, err := ReadResponseOpening(batchID, status, summary)
+	if err != nil {
 		return nil, err
 	}
-	size := len(readOpen) + len(batchID) + len(readStatus) + len(status) + len(readFinal) + len(summary) +
-		len(readResults) + len(readClose)
+	size := len(opening) + len(readClose)
 	for _, answer := range answers {
 		if _, err := ParseReturnedAnswer(answer); err != nil {
 			return nil, err
@@ -110,20 +109,44 @@ func ReadResponse(batchID, status string, summary []byte, answers [][]byte) ([]b
 		size += len(answer) + 1
 	}
 	out := make([]byte, 0, size)
+	out = append(out, opening...)
+	for i, answer := range answers {
+		if i > 0 {
+			out = append(out, ReadResponseSeparator)
+		}
+		out = append(out, answer...)
+	}
+	return append(out, readClose...), nil
+}
+
+// ReadResponseOpening returns what ReadResponse writes before the first
+// answer: {"id":"..","status":"..","sealed":true,"final":<summary>,"results":[.
+// It checks the id, the status and the summary as ReadResponse does, so that
+// an answer written in pieces, one stored answer at a time, is the same bytes.
+func ReadResponseOpening(batchID, status string, summary []byte) ([]byte, error) {
+	if !validBatchID(batchID) || !validText(status, maxStatusBytes) {
+		return nil, ErrValue
+	}
+	if _, err := ParseSummary(summary); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(readOpen)+len(batchID)+len(readStatus)+len(status)+len(readFinal)+len(summary)+
+		len(readResults))
 	out = append(out, readOpen...)
 	out = append(out, batchID...)
 	out = append(out, readStatus...)
 	out = append(out, status...)
 	out = append(out, readFinal...)
 	out = append(out, summary...)
-	out = append(out, readResults...)
-	for i, answer := range answers {
-		if i > 0 {
-			out = append(out, ',')
-		}
-		out = append(out, answer...)
-	}
-	return append(out, readClose...), nil
+	return append(out, readResults...), nil
+}
+
+// ReadResponseSeparator is the byte ReadResponse writes between two answers.
+const ReadResponseSeparator = ','
+
+// ReadResponseClose returns what ReadResponse writes after the last answer.
+func ReadResponseClose() []byte {
+	return []byte(readClose)
 }
 
 func wrap(open string, object []byte, close string) []byte {
