@@ -54,6 +54,17 @@ func recoveryContextOK(ctx context.Context) bool {
 	return ctx != nil && ctx.Err() == nil && sendcheck.Present(ctx) && sendcheck.Check(ctx) == nil && ctx.Err() == nil
 }
 
+// ValidManagedSchedule checks the shape of an original restricted managed
+// assignment, including the complete create size. It does not authenticate
+// the assignment, decide whether the run is live or grant any authority.
+func (j JobIdentity) ValidManagedSchedule(run Run) bool {
+	b := Batch{Run: run, BatchID: j.BatchID, Kind: j.Kind, Quantity: j.Quantity, Shape: j.Shape}
+	return j.valid() && j.Kind == "managed" && j.OrderID == "" &&
+		j.Quantity <= recoveryMaxQuantity && j.Endpoint == "/v1/chat/completions" &&
+		run.OwnerHash == j.OwnerHash && run.WorkDeadline > 0 && run.WorkDeadline <= classificationMaxTime &&
+		j.Model == b.model() && b.usable()
+}
+
 // RecoverJob performs an authenticated read of durable admission for one
 // restricted managed job, derives its RecordedRestricted pin internally,
 // and confirms the supplied run through ResumeJob within the same bounded
