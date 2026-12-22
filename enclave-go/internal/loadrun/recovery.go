@@ -65,6 +65,19 @@ func (j JobIdentity) ValidManagedSchedule(run Run) bool {
 		j.Model == b.model() && b.usable()
 }
 
+// MatchesManagedRecord compares an independently authenticated pin and the
+// exact original managed assignment against a decrypted frame. The caller
+// keeps the frame immutable and clears it afterwards. Historical agreement
+// grants no current permission and returns no classification or input.
+func (p JobPin) MatchesManagedRecord(j JobIdentity, run Run, frame []byte) bool {
+	if p.Format != RecordedRestricted || !j.ValidManagedSchedule(run) ||
+		len(frame) == 0 || len(frame) > inputLimit || sha256.Sum256(frame) != p.Digest {
+		return false
+	}
+	prior, _, ok := p.previous(j, frame)
+	return ok && prior.identity == run
+}
+
 // RecoverJob performs an authenticated read of durable admission for one
 // restricted managed job, derives its RecordedRestricted pin internally,
 // and confirms the supplied run through ResumeJob within the same bounded

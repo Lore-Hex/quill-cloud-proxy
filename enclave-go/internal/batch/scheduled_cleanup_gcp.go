@@ -165,7 +165,8 @@ func scheduledCleanupIntent(
 	if pin != nil {
 		frame, gen, readErr := readScheduledRecord(ctx, store, protector, job, check)
 		if readErr == nil {
-			matches := gen == evidence.Committed && sha256.Sum256(frame) == evidence.RecordDigest
+			matches := gen == evidence.Committed && pin.Digest == evidence.RecordDigest &&
+				pin.MatchesManagedRecord(evidence.Identity, evidence.Run, frame)
 			clear(frame)
 			if !matches {
 				return none, 0, errScheduledRecordCommitCheck

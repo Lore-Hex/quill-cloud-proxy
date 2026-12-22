@@ -208,6 +208,30 @@ func TestScheduledCleanupNoFirstWrite(t *testing.T) {
 	}
 }
 
+// A valid alternate schedule or run must not turn the same signed pin into
+// a cleanup intent for work other than the work recorded in the frame.
+func TestScheduledCleanupOriginalAssignment(t *testing.T) {
+	for name, change := range map[string]func(*scheduledCleanupEvidence){
+		"run-generation": func(e *scheduledCleanupEvidence) { e.Run.Generation++ },
+		"workspace":      func(e *scheduledCleanupEvidence) { e.Run.WorkspaceID = "other" },
+		"deadline":       func(e *scheduledCleanupEvidence) { e.Run.WorkDeadline++ },
+		"schedule":       func(e *scheduledCleanupEvidence) { e.Identity.Shape.MaxTokens++ },
+		"slot":           func(e *scheduledCleanupEvidence) { e.Identity.Shape.Job = "s9" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCleanupFixture(t)
+			change(&c.evidence)
+			if !c.evidence.Identity.ValidManagedSchedule(c.evidence.Run) {
+				t.Fatal("alternate assignment should be well-formed")
+			}
+			c.refuse(t, &c.f.pin)
+			if len(c.puts) != 0 || len(c.deletes) != 0 || c.objects[c.admission].Generation != c.f.committed {
+				t.Fatal("changed assignment modified the store")
+			}
+		})
+	}
+}
+
 func TestScheduledCleanupColdObservation(t *testing.T) {
 	for _, tc := range []string{"missing", "generation", "altered", "oversize", "wrong-name", "wrong-body", "trailing", "replaced", "reappeared", "ambiguous", "empty-data", "revoked", "changed-summary"} {
 		t.Run(tc, func(t *testing.T) {
