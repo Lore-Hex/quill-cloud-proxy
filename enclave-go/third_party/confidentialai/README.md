@@ -77,10 +77,10 @@ Not eligible for the Trusted tier or BYOK.
   signed chain, not a new Sigstore check by the serving process. The exact,
   **unmodified** route and policy digests still accompany every request;
   shape hashes never go on the wire.
-- In the [reviewed C8s router](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2/internal/routing/state.go#L104),
+- In the [reviewed C8s v0.144.0 router](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/680421d6940462fe391724cac4aefda20b2ee7e4/internal/routing/state.go#L104),
   `notBefore` gates activation. `maxAgeSeconds` runs from the last successful
   Trust Authority poll, which may return an unchanged manifest. The
-  [handshake gate](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2/internal/cmds/taattest/server.go#L722)
+  [handshake gate](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/680421d6940462fe391724cac4aefda20b2ee7e4/internal/cmds/taattest/server.go#L850)
   refuses stale routing state. Reading the public manifest alone cannot renew
   a verdict. A fresh nonce-bound attest-lb proof must bind the approved digest.
 - The gateway caches successful bindings for at most one minute from the
@@ -96,8 +96,9 @@ Not eligible for the Trusted tier or BYOK.
 ## Before merge and promotion
 
 1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.26.2/docs/verification.md),
-   substituting the deployed front-door slot `gateway-a` wherever it names
-   the `gateway` workload.
+   Where it reads a fixed `gateway` workload, inspect the gateway slots
+   each policy actually contains (`gateway`, `gateway-a` or both in the
+   history; `gateway-a` today).
    The deployment's `worker.yaml`, `cds-config.yaml` and `mesh-ca.pem` have
    NOT yet been received from the provider: the nodes document (including
    `launch_file_digest`
