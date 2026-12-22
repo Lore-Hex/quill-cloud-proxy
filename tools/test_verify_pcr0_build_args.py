@@ -78,17 +78,19 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
         # use the target platform (native or emulated). The final
         # runtime must retain Docker's requested target architecture.
         stages = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
-        self.assertEqual(len(stages), 6)
+        self.assertEqual(len(stages), 7)
         self.assertRegex(stages[0], r"^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS privatemode$")
         self.assertRegex(stages[1], r"^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS confai$")
         self.assertRegex(stages[2], r"^FROM mirror\.gcr\.io/library/rust:1\.94\.1-alpine@sha256:[0-9a-f]{64} AS maple$")
         self.assertRegex(stages[3], r"^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS builder$")
-        self.assertEqual(dockerfile.count("ARG TARGETARCH=amd64"), 3)
-        self.assertEqual(dockerfile.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}"), 3)
-        self.assertRegex(stages[4], r"^FROM mirror\.gcr\.io/library/node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$")
-        self.assertEqual(stages[5], "FROM scratch")
+        self.assertRegex(stages[4], r"^FROM --platform=\$BUILDPLATFORM mirror\.gcr\.io/library/golang:[^\s]+ AS sidecar$")
+        self.assertEqual(dockerfile.count("ARG TARGETARCH=amd64"), 4)
+        self.assertEqual(dockerfile.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}"), 4)
+        self.assertRegex(stages[5], r"^FROM mirror\.gcr\.io/library/node:24-bookworm-slim@sha256:[0-9a-f]{64} AS rampart$")
+        self.assertEqual(stages[6], "FROM scratch")
         self.assertIn("COPY --from=rampart /rootfs/ /", dockerfile)
         self.assertIn("COPY --from=maple /out/maple-transport /maple-transport", dockerfile)
+        self.assertIn("COPY --from=sidecar /out/attest-sidecar /attest-sidecar", dockerfile)
 
     def test_every_gateway_packages_the_verified_target_platform_rampart_worker(self) -> None:
         for name in (
@@ -116,7 +118,7 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
         go_stages = re.findall(
             r"^FROM mirror\.gcr\.io/library/golang:[^\s]+ AS (\w+)\n(.*?)(?=^FROM |\Z)", dockerfile, re.M | re.S,
         )
-        self.assertEqual([name for name, _ in go_stages], ["privatemode", "confai", "builder"])
+        self.assertEqual([name for name, _ in go_stages], ["privatemode", "confai", "builder", "sidecar"])
         for name, stage in go_stages:
             with self.subTest(stage=name):
                 self.assertEqual(stage.count("ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64"), 1)

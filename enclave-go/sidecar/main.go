@@ -1,48 +1,50 @@
-// attest-sidecar: SEV-SNP-verified TLS public-key fingerprint provider.
+// attest-sidecar: V3-verified TLS public-key fingerprint provider.
 //
 // Why this binary exists at all
 // =============================
 //
 // Tinfoil's full attestation chain is verified by importing
-// github.com/tinfoilsh/tinfoil-go/verifier/client. That package's
-// transitive deps (sigstore-go, go-tuf/v2, certificate-transparency-go,
-// transparency-dev/merkle, mongo-driver, otel, grpc, protobuf,
-// sigstore/rekor, ...) are large enough that linking them into the
-// MAIN enclave-go binary corrupted its vsock+TLS request loop —
-// every request started returning HTTP 400 "could not read request"
-// within minutes of rollout (deploy 25592563258), tripping the canary
-// at 2-min consecutive-down. We rolled that revision back.
+// github.com/tinfoilsh/tinfoil-go/verify (V3 offline verifier). The vendored
+// github.com/tinfoilsh/tinfoil-go/verifier v0.12.0 is retained only for
+// custody list verification, Privatemode release verification, and historical
+// verification of legacy v2 receipt staples (which may still fetch Sigstore
+// trust material and AMD VCEK certificates).
+// Their transitive deps (sigstore-go, go-tuf/v2, certificate-transparency-go,
+// transparency-dev/merkle, otel, grpc, protobuf, sigstore/rekor, ...) are
+// large enough that linking them into the MAIN enclave-go binary corrupted its
+// vsock+TLS request loop — every request started returning HTTP 400 "could not
+// read request" within minutes of rollout (deploy 25592563258), tripping the
+// canary at 2-min consecutive-down. We rolled that revision back.
 //
-// This sidecar isolates that heavy verification chain into its own Go
-// module with its own go.mod, so none of those packages get linked
-// into the main enclave's symbol table. The main enclave keeps its
-// proven-stable dep graph and just talks to this sidecar over a
-// Unix socket. If the verifier is unavailable, only Tinfoil routes fail;
-// the main enclave remains available for other providers. The main enclave
-// never sends Tinfoil request bytes under a single-source downgrade.
+// This sidecar isolates that heavy verification chain into its own Go 1.27.5
+// module with its own go.mod, so none of those packages get linked into the
+// main enclave's symbol table and the main enclave keeps its Go 1.26.12
+// toolchain. If the verifier is unavailable, only Tinfoil routes fail; the
+// main enclave remains available for other providers and never sends Tinfoil
+// request bytes under a single-source downgrade.
 //
 // What this binary does
 // =====================
 //
-//  1. On startup and every reverifyInterval (10m by default), runs
-//     tinfoil-go's full Verify() chain:
-//     * Fetches the latest GitHub release digest of
-//     tinfoilsh/confidential-model-router.
-//     * Pulls the Sigstore-signed code-measurement bundle from
-//     the GitHub release attestation.
-//     * Verifies the bundle against the embedded Sigstore trusted
-//     root.
-//     * Fetches the live SEV-SNP guest report from
-//     inference.tinfoil.sh/.well-known/tinfoil-attestation.
-//     * Recreates the AMD VCEK chain, verifies the SEV-SNP
-//     signature against AMD's root, and confirms the report's
-//     measurement matches the Sigstore-attested code measurement.
-//     * Extracts the TLS public-key fingerprint from the verified
-//     report's REPORT_DATA.
+//  1. On startup and every reverifyInterval (10m by default), runs V3
+//     verification:
+//     * Generates a fresh 32-byte challenge nonce and fetches
+//     https://<enclaveHost>/.well-known/tinfoil-attestation?nonce=<hex>
+//     through the platform transport (allowlisted parent-vsock pipe on AWS
+//     Nitro, direct TLS on GCP/Azure).
+//     * Runs tinfoil-go's offline verify.Verifier.VerifyV3At against embedded
+//     AMD/Intel/Sigstore/Tinfoil trust roots, pinned to
+//     tinfoilsh/confidential-model-router, verifying the nonce/hash/quote
+//     bindings, code/config provenance, hardware endorsement chain, and
+//     freshness witnesses.
+//     * Extracts the endorsed "tls" SPKI SHA-256 fingerprint, optional "hpke"
+//     public key, verified code digest, and bounds ExpiresAt by
+//     min(now+reverifyInterval+gracePeriod, FreshnessExpiresAt).
+//     * Rejects any non-V3 response or V3 verification failure (fail closed;
+//     no v2 fallback).
 //
-//  2. Caches the verified fingerprint and serves it over a Unix
-//     socket (default /run/tinfoil-attest.sock; can also use Linux
-//     abstract sockets via @-prefix paths if /run is read-only).
+//  2. Caches the verified fingerprint, policy, and bounded staple evidence and
+//     serves them over a Unix socket (default @tinfoil-attest).
 //
 //  3. Exponential-backoff retry on Verify failures. A failed latest Verify
 //     attempt immediately makes the endpoint unavailable, even when an older
@@ -53,14 +55,14 @@
 // ============================
 //
 // internal/llm/tinfoil_attest.go (in the main enclave) does TWO
-// independent fetches of the attestation document:
+// independent nonced fetches of the attestation document:
 //
-//   - rawFP      — its own stdlib-only parse of /.well-known/...
+//   - rawFP      — its own stdlib-only strict parse of /.well-known/...?nonce=...
 //   - verifiedFP — this sidecar's full-chain-verified value
 //
-// and refuses any tinfoil request where rawFP != verifiedFP. The
-// cross-check defends against an attacker who owns one network leg
-// (one fetch sees a forged report) but not both, and against a
+// and refuses any tinfoil request where rawFP != verifiedFP or their verified
+// policies disagree. The cross-check defends against an attacker who owns one
+// network leg (one fetch sees a forged report) but not both, and against a
 // compromised sidecar that lies about its verification result.
 //
 // Trust properties summary
@@ -113,14 +115,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -128,12 +136,22 @@ import (
 	"syscall"
 	"time"
 
-	tinfoilclient "github.com/tinfoilsh/tinfoil-go/verifier/client"
+	tinfoilverify "github.com/tinfoilsh/tinfoil-go/verify"
+	tinfoildoc "github.com/tinfoilsh/tinfoil-go/verify/document"
+	tinfoilmeas "github.com/tinfoilsh/tinfoil-go/verify/measurement"
 )
 
 const (
 	defaultEnclaveHost = "inference.tinfoil.sh"
 	defaultCodeRepo    = "tinfoilsh/confidential-model-router"
+
+	tinfoilV3VerificationPolicy = "tinfoil-v3-dual-source-v1"
+
+	tinfoilAttestPath          = "/.well-known/tinfoil-attestation"
+	tinfoilMaxAttestationBytes = 4 << 20
+	tinfoilFetchTimeout        = 30 * time.Second
+
+	sevSnpReportSize = 1184
 
 	// Default Unix-socket path. Override via -socket. Use "@<name>" for
 	// a Linux abstract socket (no filesystem entry — useful when the
@@ -158,14 +176,24 @@ const (
 )
 
 type verifiedPayload struct {
+	Policy          string          `json:"policy,omitempty"`
 	Evidence        json.RawMessage `json:"evidence,omitempty"`
 	FP              string          `json:"fp"`          // hex sha256 of TLS pubkey DER
-	HPKEPubkey      string          `json:"hpke_pubkey"` // hex, REPORT_DATA[32:64]
-	CodeDigest      string          `json:"code_digest"` // GitHub release digest
-	CodeFingerprint string          `json:"code_fp"`     // tinfoil CodeFingerprint
-	EnclaveFP       string          `json:"enclave_fp"`  // tinfoil EnclaveFingerprint
+	HPKEPubkey      string          `json:"hpke_pubkey"` // hex, HPKE public key if present
+	CodeDigest      string          `json:"code_digest"` // verified code/runtime digest
+	CodeFingerprint string          `json:"code_fp"`     // measurement fingerprint
+	EnclaveFP       string          `json:"enclave_fp"`  // enclave measurement fingerprint
 	VerifiedAt      time.Time       `json:"verified_at"`
 	ExpiresAt       time.Time       `json:"expires_at"`
+}
+
+type tinfoilV3Evidence struct {
+	Format     string    `json:"format"`
+	Document   string    `json:"document"`
+	Nonce      string    `json:"nonce"`
+	Digest     string    `json:"digest"`
+	TLSKey     string    `json:"tls_spki_sha256"`
+	VerifiedAt time.Time `json:"verified_at"`
 }
 
 type state struct {
@@ -184,8 +212,12 @@ func (s *state) set(v *verifiedPayload, err error) {
 }
 
 // snapshot returns the current verified value only when the latest Verify
-// attempt succeeded and the proof remains inside its bounded lifetime.
+// attempt succeeded and the proof remains strictly before its expiration.
 func (s *state) snapshot() (*verifiedPayload, error) {
+	return s.snapshotAt(time.Now())
+}
+
+func (s *state) snapshotAt(now time.Time) (*verifiedPayload, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.lastErr != nil {
@@ -194,50 +226,334 @@ func (s *state) snapshot() (*verifiedPayload, error) {
 	if s.current == nil {
 		return nil, errors.New("no successful verification yet")
 	}
-	if time.Now().After(s.current.ExpiresAt) {
+	if !now.Before(s.current.ExpiresAt) {
 		return nil, fmt.Errorf("attestation expired at %s (last err: %v)", s.current.ExpiresAt.Format(time.RFC3339), s.lastErr)
 	}
 	out := *s.current
 	return &out, nil
 }
 
-// runVerify runs tinfoil-go's full Verify chain and translates the
-// resulting GroundTruth into our wire shape.
-func runVerify(enclaveHost, codeRepo string, reverifyInterval time.Duration) (*verifiedPayload, error) {
-	sc := tinfoilclient.NewSecureClient(enclaveHost, codeRepo)
-	gt, err := sc.Verify()
+var (
+	tinfoilV3VerifierOnce sync.Once
+	tinfoilV3VerifierInst *tinfoilverify.Verifier
+	tinfoilV3VerifierErr  error
+)
+
+func defaultTinfoilV3Verifier() (*tinfoilverify.Verifier, error) {
+	tinfoilV3VerifierOnce.Do(func() {
+		// Default ConfigTrust (nil) selects Tinfoil's public registry and
+		// embedded AMD/Intel/Sigstore trust roots; zero Policy keeps the
+		// default 7-day freshness bound and public artifact signing keys.
+		tinfoilV3VerifierInst, tinfoilV3VerifierErr = tinfoilverify.NewVerifier(nil, tinfoilverify.Policy{})
+	})
+	return tinfoilV3VerifierInst, tinfoilV3VerifierErr
+}
+
+// tinfoilV3Pin matches upstream tinfoil-go/internal/router/router.go: Tinfoil
+// owns the router name in both the GitHub repo (v2 collateral) and public
+// config registry (v3 collateral) namespaces.
+func tinfoilV3Pin(codeRepo string) tinfoilverify.Pin {
+	return tinfoilverify.Pin{Repo: codeRepo, Project: codeRepo}
+}
+
+func fetchTinfoilAttestation(ctx context.Context, enclaveHost string, nonce []byte) ([]byte, error) {
+	if strings.TrimSpace(enclaveHost) == "" {
+		return nil, errors.New("tinfoil enclave host is empty")
+	}
+	if len(nonce) != tinfoildoc.NonceSize {
+		return nil, fmt.Errorf("tinfoil nonce must be %d bytes, got %d", tinfoildoc.NonceSize, len(nonce))
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, tinfoilFetchTimeout)
+	defer cancel()
+	target := (&url.URL{
+		Scheme:   "https",
+		Host:     enclaveHost,
+		Path:     tinfoilAttestPath,
+		RawQuery: "nonce=" + hex.EncodeToString(nonce),
+	}).String()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, fmt.Errorf("tinfoil verify: %w", err)
+		return nil, fmt.Errorf("tinfoil attestation request: %w", err)
 	}
-	if gt == nil || gt.TLSPublicKey == "" {
-		return nil, errors.New("verify returned no ground truth")
+	transport := http.DefaultTransport
+	if tr, ok := transport.(*http.Transport); ok && tr != nil {
+		cloned := tr.Clone()
+		defer cloned.CloseIdleConnections()
+		transport = cloned
 	}
-	now := time.Now()
-	var evidence json.RawMessage
-	if gt.VerifiedReport != nil && len(gt.VerifiedReport.Body)+len(gt.VerifiedRelease) <= 1<<20 && len(gt.VerifiedRelease) > 0 {
-		evidence, err = json.Marshal(struct {
-			Report  any             `json:"report"`
-			Release json.RawMessage `json:"release"`
-			Digest  string          `json:"digest"`
-			TLSKey  string          `json:"tls_spki_sha256"`
-		}{gt.VerifiedReport, gt.VerifiedRelease, gt.Digest, gt.TLSPublicKey})
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   tinfoilFetchTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("tinfoil attestation fetch: redirects are not allowed")
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("tinfoil attestation fetch: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("tinfoil attestation fetch: HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, tinfoilMaxAttestationBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("tinfoil attestation read: %w", err)
+	}
+	if len(body) > tinfoilMaxAttestationBytes {
+		return nil, fmt.Errorf("tinfoil attestation response exceeds %d bytes", tinfoilMaxAttestationBytes)
+	}
+	return body, nil
+}
+
+// peekAttestationFormat extracts the top-level "format" string from a JSON
+// object while rejecting duplicate top-level keys.
+func peekAttestationFormat(raw []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("decode attestation json: %w", err)
+	}
+	if tok != json.Delim('{') {
+		return "", errors.New("attestation document is not a JSON object")
+	}
+	seen := make(map[string]struct{})
+	var format string
+	var hasFormat bool
+	for dec.More() {
+		ktok, err := dec.Token()
 		if err != nil {
-			return nil, fmt.Errorf("marshal verified Tinfoil report: %w", err)
+			return "", fmt.Errorf("decode attestation json key: %w", err)
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return "", errors.New("attestation json key is not a string")
+		}
+		if _, dup := seen[key]; dup {
+			return "", fmt.Errorf("attestation json has duplicate key %q", key)
+		}
+		seen[key] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", fmt.Errorf("decode attestation json field %q: %w", key, err)
+		}
+		if key == "format" {
+			if err := json.Unmarshal(val, &format); err != nil {
+				return "", fmt.Errorf("decode attestation format: %w", err)
+			}
+			hasFormat = true
+		}
+	}
+	end, err := dec.Token()
+	if err != nil || end != json.Delim('}') {
+		return "", errors.New("attestation json object truncated")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", errors.New("trailing data after attestation json")
+	}
+	if !hasFormat || format == "" {
+		return "", errors.New("attestation document missing format")
+	}
+	return format, nil
+}
+
+type tinfoilV3VerifiedResult struct {
+	FP                 string
+	HPKEPubkey         string
+	CodeDigest         string
+	CodeFingerprint    string
+	EnclaveFP          string
+	FreshnessExpiresAt time.Time
+}
+
+func verifyTinfoilV3Doc(docBytes, nonce []byte, codeRepo string, now time.Time) (*tinfoilV3VerifiedResult, error) {
+	v, err := defaultTinfoilV3Verifier()
+	if err != nil {
+		return nil, fmt.Errorf("initialize tinfoil v3 verifier: %w", err)
+	}
+	report, err := v.VerifyV3At(docBytes, nonce, tinfoilV3Pin(codeRepo), now)
+	if err != nil {
+		return nil, err
+	}
+	if report == nil || report.VerifiedFacts == nil {
+		return nil, errors.New("verify returned no verified facts")
+	}
+	facts := report.VerifiedFacts
+	fp, ok := facts.TLSPublicKeyFP()
+	if !ok || fp == "" {
+		return nil, errors.New("verified document endorses no tls spki-fp-sha256/v1 key")
+	}
+	hpke, _ := facts.HPKEPublicKey()
+	codeDigest := strings.TrimSpace(facts.CodeDigest())
+	if codeDigest == "" {
+		return nil, errors.New("verified document returned empty code digest")
+	}
+	return &tinfoilV3VerifiedResult{
+		FP:                 fp,
+		HPKEPubkey:         hpke,
+		CodeDigest:         codeDigest,
+		CodeFingerprint:    expectedMeasurementFingerprint(facts.CodeMeasurement()),
+		EnclaveFP:          measurementFingerprint(facts.EnclaveMeasurement()),
+		FreshnessExpiresAt: facts.FreshnessExpiresAt(),
+	}, nil
+}
+
+func measurementFingerprint(m tinfoilmeas.Measurement) string {
+	switch v := m.(type) {
+	case tinfoilmeas.SEVSNP:
+		sum := sha256.Sum256([]byte(v.Launch.String()))
+		return hex.EncodeToString(sum[:])
+	case tinfoilmeas.TDX:
+		all := strings.Join([]string{
+			v.MRTD.String(), v.RTMR0.String(), v.RTMR1.String(), v.RTMR2.String(), v.RTMR3.String(),
+		}, "|")
+		sum := sha256.Sum256([]byte(all))
+		return hex.EncodeToString(sum[:])
+	default:
+		return ""
+	}
+}
+
+func expectedMeasurementFingerprint(m tinfoilmeas.Expected) string {
+	switch v := m.(type) {
+	case tinfoilmeas.ExpectedSEVSNP:
+		if v.Launch == nil {
+			return ""
+		}
+		sum := sha256.Sum256([]byte(v.Launch.String()))
+		return hex.EncodeToString(sum[:])
+	case tinfoilmeas.ExpectedTDX:
+		var parts []string
+		for _, r := range []*tinfoilmeas.Register{v.MRTD, v.RTMR0, v.RTMR1, v.RTMR2, v.RTMR3} {
+			if r != nil {
+				parts = append(parts, r.String())
+			}
+		}
+		if len(parts) == 0 {
+			return ""
+		}
+		sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+		return hex.EncodeToString(sum[:])
+	default:
+		return ""
+	}
+}
+
+// runVerify runs Tinfoil's V3 offline verification over a fresh nonced fetch.
+// Any non-V3 response or verification failure fails closed.
+func runVerify(enclaveHost, codeRepo string, reverifyInterval time.Duration) (*verifiedPayload, error) {
+	return runVerifyWith(
+		context.Background(),
+		enclaveHost,
+		codeRepo,
+		reverifyInterval,
+		tinfoildoc.RandomNonce,
+		fetchTinfoilAttestation,
+		verifyTinfoilV3Doc,
+		time.Now,
+	)
+}
+
+func runVerifyWith(
+	ctx context.Context,
+	enclaveHost string,
+	codeRepo string,
+	reverifyInterval time.Duration,
+	genNonce func() ([]byte, error),
+	fetchDoc func(ctx context.Context, host string, nonce []byte) ([]byte, error),
+	verifyV3 func(docBytes, nonce []byte, codeRepo string, now time.Time) (*tinfoilV3VerifiedResult, error),
+	nowFn func() time.Time,
+) (*verifiedPayload, error) {
+	nonce, err := genNonce()
+	if err != nil {
+		return nil, fmt.Errorf("tinfoil nonce: %w", err)
+	}
+	if len(nonce) != tinfoildoc.NonceSize {
+		return nil, fmt.Errorf("tinfoil nonce must be %d bytes, got %d", tinfoildoc.NonceSize, len(nonce))
+	}
+	docBytes, err := fetchDoc(ctx, enclaveHost, nonce)
+	if err != nil {
+		return nil, err
+	}
+	format, err := peekAttestationFormat(docBytes)
+	if err != nil {
+		return nil, fmt.Errorf("tinfoil attestation format: %w", err)
+	}
+	if format != tinfoildoc.AttestationV3Format {
+		return nil, fmt.Errorf("tinfoil verify: unsupported attestation format %q", format)
+	}
+	now := nowFn().UTC()
+	res, err := verifyV3(docBytes, nonce, codeRepo, now)
+	if err != nil {
+		return nil, fmt.Errorf("tinfoil v3 verify: %w", err)
+	}
+	if res == nil || res.FP == "" {
+		return nil, errors.New("tinfoil v3 verify returned no TLS fingerprint")
+	}
+	if strings.TrimSpace(res.CodeDigest) == "" {
+		return nil, errors.New("tinfoil v3 verify returned empty code digest")
+	}
+	expiresAt := now.Add(reverifyInterval + gracePeriod)
+	if !res.FreshnessExpiresAt.IsZero() && res.FreshnessExpiresAt.Before(expiresAt) {
+		expiresAt = res.FreshnessExpiresAt
+	}
+	if !now.Before(expiresAt) {
+		return nil, fmt.Errorf("tinfoil v3 verification already expired at %s", expiresAt.Format(time.RFC3339))
+	}
+	var evidence json.RawMessage
+	if base64.StdEncoding.EncodedLen(len(docBytes)) < 1<<20 {
+		evidence, err = json.Marshal(tinfoilV3Evidence{
+			Format:     tinfoildoc.AttestationV3Format,
+			Document:   base64.StdEncoding.EncodeToString(docBytes),
+			Nonce:      hex.EncodeToString(nonce),
+			Digest:     res.CodeDigest,
+			TLSKey:     res.FP,
+			VerifiedAt: now,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("marshal verified Tinfoil V3 evidence: %w", err)
 		}
 		if len(evidence) > 1<<20 {
 			evidence = nil
 		}
 	}
 	return &verifiedPayload{
+		Policy:          tinfoilV3VerificationPolicy,
 		Evidence:        evidence,
-		FP:              gt.TLSPublicKey,
-		HPKEPubkey:      gt.HPKEPublicKey,
-		CodeDigest:      gt.Digest,
-		CodeFingerprint: gt.CodeFingerprint,
-		EnclaveFP:       gt.EnclaveFingerprint,
+		FP:              res.FP,
+		HPKEPubkey:      res.HPKEPubkey,
+		CodeDigest:      res.CodeDigest,
+		CodeFingerprint: res.CodeFingerprint,
+		EnclaveFP:       res.EnclaveFP,
 		VerifiedAt:      now,
-		ExpiresAt:       now.Add(reverifyInterval + gracePeriod),
+		ExpiresAt:       expiresAt,
 	}, nil
+}
+
+// nextReverifyDelay schedules the next verification at min(reverifyInterval,
+// expiresAt - now - margin), where margin is min(gracePeriod, remaining/2),
+// floored so a nearly-expired proof cannot cause a tight retry spin.
+func nextReverifyDelay(now, expiresAt time.Time, reverifyInterval time.Duration) time.Duration {
+	delay := reverifyInterval
+	if !expiresAt.IsZero() {
+		remaining := expiresAt.Sub(now)
+		margin := gracePeriod
+		if half := remaining / 2; half < margin {
+			margin = half
+		}
+		beforeExpiry := remaining - margin
+		if beforeExpiry < delay {
+			delay = beforeExpiry
+		}
+	}
+	minDelay := initialBackoff
+	if reverifyInterval > 0 && reverifyInterval < minDelay {
+		minDelay = reverifyInterval
+	}
+	if delay < minDelay {
+		delay = minDelay
+	}
+	return delay
 }
 
 // reverifyLoop runs verify on a timer with exponential backoff on failure.
@@ -260,13 +576,14 @@ func reverifyLoop(ctx context.Context, s *state, enclaveHost, codeRepo string, r
 			continue
 		}
 		backoff = initialBackoff
-		log.Printf("verify ok: tls_fp=%s… code_digest=%s… expires=%s",
-			truncate(v.FP, 16), truncate(v.CodeDigest, 12),
-			v.ExpiresAt.Format(time.RFC3339))
+		wait := nextReverifyDelay(time.Now(), v.ExpiresAt, reverifyInterval)
+		log.Printf("verify ok: policy=%s tls_fp=%s… code_digest=%s… expires=%s next_reverify=%s",
+			v.Policy, truncate(v.FP, 16), truncate(v.CodeDigest, 12),
+			v.ExpiresAt.Format(time.RFC3339), wait)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(reverifyInterval):
+		case <-time.After(wait):
 		}
 	}
 }

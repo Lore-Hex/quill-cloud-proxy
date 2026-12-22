@@ -303,7 +303,7 @@ jobs:
         id: sidecar-go
         if: ${{ !cancelled() && steps.scope.outcome == 'success' && steps.scope.outputs.record_only != 'true' }}
         with:
-          go-version: "1.26.12"
+          go-version: "1.27.5"
           cache-dependency-path: enclave-go/sidecar/go.sum
       - name: Build, vet, race-test and scan AWS attestation sidecar
         if: &sidecar-ready ${{ !cancelled() && steps.sidecar-go.outcome == 'success' }}
@@ -321,6 +321,10 @@ jobs:
         env:
           CLOUD_TAG: cloud_gcp
         run: *sidecar-checks
+      - name: Test offline legacy SEV verifier regressions
+        if: *sidecar-ready
+        working-directory: enclave-go/third_party/tinfoil-verifier
+        run: go test -count=1 -race -run '^TestValidateLegacySev' ./attestation
 
   trust-page-validation:
     # This is a required branch-protection check; policy regressions must block it.

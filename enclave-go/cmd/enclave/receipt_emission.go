@@ -54,7 +54,10 @@ func receiptClaims(
 ) receipt.Claims {
 	issuedAt := time.Now().Unix()
 	upstream := receipt.Upstream{Tier: "tls-webpki"}
-	if verified, ok := llm.FromContext(ctx); ok {
+	if verified, ok := llm.FromContext(ctx); ok &&
+		verified.Policy != "tinfoil-snp-dual-source-v1" &&
+		verified.VerifiedAt.Unix() <= issuedAt &&
+		issuedAt < verified.ExpiresAt.Unix() {
 		upstream = receipt.Upstream{
 			Tier:                  "tee-verified",
 			Policy:                verified.Policy,
@@ -198,7 +201,7 @@ func attachUpstreamStaple(ctx context.Context, req *types.OpenAIChatRequest, cla
 	if !req.InferenceReceipt.UpstreamStaple || claims.Upstream.Tier != "tee-verified" {
 		return ""
 	}
-	okRoute := claims.Model.Provider == "tinfoil" && claims.Upstream.Policy == "tinfoil-snp-dual-source-v1" ||
+	okRoute := claims.Model.Provider == "tinfoil" && claims.Upstream.Policy == "tinfoil-v3-dual-source-v1" ||
 		claims.Model.Provider == "chutes" && claims.Upstream.Policy == "chutes-tdx-nvidia-e2e-v1"
 	if !okRoute || claims.IssuedAt < claims.Upstream.VerifiedAt || claims.IssuedAt >= claims.Upstream.VerificationExpiresAt {
 		return ""

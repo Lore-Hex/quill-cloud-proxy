@@ -28,3 +28,10 @@ the transparency log's integrated time, not at the time of the test.
   bundle: a bundle format that is refused, whoever signed. (The custody
   list's own workflow writes protobuf bundles only, so there is no real
   bundle of this format by the accepted signer.)
+
+`tinfoil-v3-2026-12-21/attestation.json` is a real live V3 attestation document
+fetched from `https://inference.tinfoil.sh/.well-known/tinfoil-attestation` at
+`2026-12-21T20:38:35Z` with fixed 32-byte nonce
+`00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff`. Tests verify
+it completely offline with `VerifyV3At` and `verifyStaple` at its capture time
+against the embedded AMD, Sigstore, and Tinfoil trust roots.

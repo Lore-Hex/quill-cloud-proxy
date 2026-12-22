@@ -395,6 +395,8 @@ class RecordOnlyTests(unittest.TestCase):
             self.assertNotEqual(int(job["steps"][0].get("with", {}).get("fetch-depth", 1)), 1)
             self.assertEqual(job["steps"][1], ask)
             self.assertNotIn("if", ask)
+        sidecar_ready = "${{ !cancelled() && steps.sidecar-go.outcome == 'success' }}"
+        legacy_sev_step = "Test offline legacy SEV verifier regressions"
         always = {}
         for name, job in required.items():
             # GitHub counts a required job that is skipped as passed.
@@ -402,14 +404,23 @@ class RecordOnlyTests(unittest.TestCase):
             always[name] = [s.get("name") or s["uses"].split("@")[0] for s in job["steps"] if "if" not in s]
             for step in job["steps"]:
                 self.assertNotIn("continue-on-error", step)
-                if step.get("id") != "sidecar-go" and step.get("working-directory") != "enclave-go/sidecar":
-                    self.assertIn(step.get("if", WHOLE), (WHOLE,))
+                if step.get("id") == "sidecar-go":
+                    continue
+                if step.get("working-directory") == "enclave-go/sidecar":
+                    self.assertEqual(step.get("if"), sidecar_ready)
+                    continue
+                if (name == "parent" and step.get("name") == legacy_sev_step
+                        and step.get("working-directory") == "enclave-go/third_party/tinfoil-verifier"):
+                    self.assertEqual(step.get("if"), sidecar_ready)
+                    continue
+                self.assertIn(step.get("if", WHOLE), (WHOLE,))
         # What every other pull request runs, in this order.
         self.assertEqual([s.get("name") or s["uses"].split("@")[0] for s in required["parent"]["steps"]], [
             "actions/checkout", ask["name"], "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv", "Sync", "Lint",
             "Format", "Typecheck (mypy --strict, py3.11)", "Test", "actions/setup-go",
             "Build, vet, race-test and scan AWS attestation sidecar",
-            "Build, vet, race-test and scan GCP attestation sidecar"])
+            "Build, vet, race-test and scan GCP attestation sidecar",
+            legacy_sev_step])
         self.assertEqual([s["name"] for s in required["trust-page-validation"]["steps"] if s.get("if") == WHOLE], [
             "Validate import and signer policies with mocked AWS",
             "Test rollout hold, secondary wave and Azure ACI contracts", "Test deploy gate helpers",
@@ -458,6 +469,13 @@ class RecordOnlyTests(unittest.TestCase):
                 'go build -tags "$CLOUD_TAG" ./...', 'go vet -tags "$CLOUD_TAG" ./...',
                 'go test -count=1 -race -tags "$CLOUD_TAG" ./...',
                 'go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags "$CLOUD_TAG" ./...'])
+        legacy_sev = next(s for s in required["parent"]["steps"] if s.get("name") == legacy_sev_step)
+        self.assertEqual(legacy_sev, {
+            "name": legacy_sev_step,
+            "if": sidecar_ready,
+            "working-directory": "enclave-go/third_party/tinfoil-verifier",
+            "run": "go test -count=1 -race -run '^TestValidateLegacySev' ./attestation",
+        })
 
 
 def steps_of(job: dict) -> list[str]:
