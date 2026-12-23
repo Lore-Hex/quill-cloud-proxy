@@ -1412,15 +1412,7 @@ func (s *Service) storeItemStateCheckpoint(
 	index int,
 	state itemState,
 ) error {
-	encoded, err := json.Marshal(itemStateCheckpoint{
-		Finished:         state.finished,
-		Failed:           state.failed,
-		Usage:            state.usage,
-		CostMicrodollars: state.usage.CostMicrodollars,
-		GenerationID:     state.usage.GenerationID,
-		Provider:         state.usage.Provider,
-		Region:           state.usage.Region,
-	})
+	encoded, err := marshalItemStateCheckpoint(state)
 	if err == nil {
 		encoded, err = s.sealArtifact(ctx, batchID, itemStateKind(index), itemStateName(batchID, index), encoded)
 	}

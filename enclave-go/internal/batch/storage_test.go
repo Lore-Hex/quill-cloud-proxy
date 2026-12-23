@@ -47,6 +47,10 @@ func (k *unusedSealedKeyring) Sign(format3.EpochID, HeldUntil, []byte) ([]byte, 
 	k.t.Fatal("configuration called Sign")
 	return nil, nil
 }
+func (k *unusedSealedKeyring) ResultSigningKey(format3.EpochID) ([]byte, error) {
+	k.t.Fatal("configuration called ResultSigningKey")
+	return nil, nil
+}
 
 func TestHeldStorageConfigurationDoesNoKeyOperations(t *testing.T) {
 	service := &Service{store: newFakeTimedStore()}

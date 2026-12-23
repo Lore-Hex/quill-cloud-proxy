@@ -190,6 +190,15 @@ func (k *sealedCustodyHeldKeyring) Sign(epoch format3.EpochID, until batch.HeldU
 	return sig, sealedCustodyHeldError(err)
 }
 
+func (k *sealedCustodyHeldKeyring) ResultSigningKey(epoch format3.EpochID) ([]byte, error) {
+	ring := k.keyring()
+	if ring == nil {
+		return nil, batch.ErrHeldEpochNotHeld
+	}
+	key, err := ring.ResultSigningKey(custody.EpochID(epoch))
+	return key, sealedCustodyHeldError(err)
+}
+
 func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *manager.Manager) error {
 	// Pass the compiled switch even when custody did not start. In held
 	// the service must refuse creates in that case.

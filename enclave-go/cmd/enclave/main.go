@@ -830,6 +830,7 @@ func serveOneRequest(
 	ctx = trustedrouter.WithRequestLogID(ctx, requestLogID)
 	ctx = trustedrouter.WithAuthorizationInvocation(ctx)
 	ctx = withRequestCharges(ctx)
+	_, _, sealedItem := trustedrouter.SealedItem(ctx)
 
 	requestStartedAt := time.Now()
 	phases := requesttiming.FromContext(ctx)
@@ -871,7 +872,7 @@ func serveOneRequest(
 			trGateway.BillingBackoff().SetCredentialID(billingKey, requestLogID, requestIdentity.credentialID)
 		}
 		elapsed := phases.End()
-		if !trustedrouter.HasAuctionGrant(ctx) {
+		if !trustedrouter.HasAuctionGrant(ctx) && !sealedItem {
 			recordGrowthAttempt(ctx, "end", requestMethod, requestRoute, requestLogID, requestIdentity, status, elapsed)
 		}
 		writeRequestEndLog(
@@ -1062,12 +1063,18 @@ func serveOneRequest(
 			}
 		}
 	}
-	for _, reason := range droppedClientContext {
-		fmt.Fprintf(os.Stderr, "enclave.client_context_dropped request_log_id=%q reason=%q\n", requestLogID, reason)
+	if sealedItem {
+		if len(droppedClientContext) > 0 {
+			fmt.Fprintf(os.Stderr, "enclave.client_context_dropped request_log_id=%q sealed=true\n", requestLogID)
+		}
+	} else {
+		for _, reason := range droppedClientContext {
+			fmt.Fprintf(os.Stderr, "enclave.client_context_dropped request_log_id=%q reason=%q\n", requestLogID, reason)
+		}
 	}
 	logAccept()
 	phases.Start()
-	if !trustedrouter.HasAuctionGrant(ctx) {
+	if !trustedrouter.HasAuctionGrant(ctx) && !sealedItem {
 		recordGrowthAttempt(ctx, "start", method, routePath, requestLogID, requestIdentity, 0, 0)
 	}
 	writeRequestStartLog(
@@ -1393,14 +1400,29 @@ func serveOneRequest(
 			return
 		}
 		routeType = "responses"
-		parsed, parsedBody, err := parseWithLenience(ctx, os.Stderr, statsConn, trGateway, bearer, routePath, requestLogID, attribution.Lenient, &requestIdentity, body, parseResponsesToChat, nil)
+		var (
+			parsed     parsedResponsesRequest
+			parsedBody []byte
+			err        error
+		)
+		if sealedItem {
+			closed, refusal := sealedBodyDecision(body, parseResponsesToChat, nil, func(parsed parsedResponsesRequest) *types.OpenAIChatRequest { return parsed.chat }, sealedResponsesProbeContent)
+			if closed {
+				writeSealedRouteUnavailable(conn)
+				return
+			}
+			err = refusal
+		}
+		if err == nil {
+			parsed, parsedBody, err = parseWithLenience(ctx, os.Stderr, statsConn, trGateway, bearer, routePath, requestLogID, attribution.Lenient, &requestIdentity, body, parseResponsesToChat, nil)
+		}
 		if err != nil {
 			var conversion responsesConversionError
 			if errors.As(err, &conversion) {
 				err = conversion.err
 				var aerr *adapter.AdapterError
 				if asAdapterErr(err, &aerr) {
-					requestIdentity.recordContractRejection(os.Stderr, requestLogID, routePath, aerr.Status, aerr.Context, body)
+					requestIdentity.recordContractRejectionForContext(ctx, os.Stderr, requestLogID, routePath, aerr.Status, aerr.Context, body)
 					writeAdapterOpenAIError(conn, aerr)
 					return
 				}
@@ -1413,7 +1435,7 @@ func serveOneRequest(
 			}
 			var aerr *adapter.AdapterError
 			if asAdapterErr(err, &aerr) {
-				requestIdentity.recordContractRejection(os.Stderr, requestLogID, routePath, aerr.Status, aerr.Context, body)
+				requestIdentity.recordContractRejectionForContext(ctx, os.Stderr, requestLogID, routePath, aerr.Status, aerr.Context, body)
 				writeAdapterOpenAIError(conn, aerr)
 				return
 			}
@@ -1433,7 +1455,22 @@ func serveOneRequest(
 			writeError(conn, 404, "route not found")
 			return
 		}
-		chatReq, parsedBody, err := parseWithLenience(ctx, os.Stderr, statsConn, trGateway, bearer, routePath, requestLogID, attribution.Lenient, &requestIdentity, body, parseChatRequest, func(req *types.OpenAIChatRequest, _ []byte) error { return laterChatChecks(req) })
+		var (
+			chatReq    *types.OpenAIChatRequest
+			parsedBody []byte
+			err        error
+		)
+		if sealedItem {
+			closed, refusal := sealedBodyDecision(body, parseChatRequest, laterChatParseChecks, func(parsed *types.OpenAIChatRequest) *types.OpenAIChatRequest { return parsed }, sealedChatProbeContent)
+			if closed {
+				writeSealedRouteUnavailable(conn)
+				return
+			}
+			err = refusal
+		}
+		if err == nil {
+			chatReq, parsedBody, err = parseWithLenience(ctx, os.Stderr, statsConn, trGateway, bearer, routePath, requestLogID, attribution.Lenient, &requestIdentity, body, parseChatRequest, laterChatParseChecks)
+		}
 		if err != nil {
 			if message, ok := tagValidationMessage(err); ok {
 				writeOpenAIError(conn, 400, message, "invalid_request_error", "invalid_tags", "tags")
@@ -1441,7 +1478,7 @@ func serveOneRequest(
 			}
 			var aerr *adapter.AdapterError
 			if asAdapterErr(err, &aerr) {
-				requestIdentity.recordContractRejection(os.Stderr, requestLogID, routePath, aerr.Status, aerr.Context, body)
+				requestIdentity.recordContractRejectionForContext(ctx, os.Stderr, requestLogID, routePath, aerr.Status, aerr.Context, body)
 				writeAdapterOpenAIError(conn, aerr)
 				return
 			}
@@ -1532,7 +1569,11 @@ func serveOneRequest(
 		writeError(conn, 400, "invalid request")
 		return
 	}
-	if callerSafetyDigest != "" {
+	if sealedItem && sealedRouteClosed(&req) {
+		writeSealedRouteUnavailable(conn)
+		return
+	}
+	if callerSafetyDigest != "" && !sealedItem {
 		if !trEnabled {
 			writeOpenAIError(conn, 503, "workspace attribution unavailable", "server_error", "attribution_unavailable", "")
 			return
@@ -1683,15 +1724,17 @@ func serveOneRequest(
 			spendLeaseReserveRequest = &reserveRequest
 			authorization = spendLeasePlan.Local
 		} else {
-			if !strictRequest && !trustedrouter.HasAuctionGrant(ctx) {
+			if !strictRequest && !trustedrouter.HasAuctionGrant(ctx) && !sealedItem {
 				ctx = predecideSpeculation(ctx, trGateway, bearer, body, attribution.IdempotencyPresent, routeType, confidential, &req, false)
 			}
-			if execution := shadowobserve.FromContext(ctx); execution != nil {
-				defer execution.Finish()
-				statsConn.mu.Lock()
-				statsConn.shadow = execution
-				statsConn.shadowContent = &shadowobserve.ContentStream{}
-				statsConn.mu.Unlock()
+			if !sealedItem {
+				if execution := shadowobserve.FromContext(ctx); execution != nil {
+					defer execution.Finish()
+					statsConn.mu.Lock()
+					statsConn.shadow = execution
+					statsConn.shadowContent = &shadowobserve.ContentStream{}
+					statsConn.mu.Unlock()
+				}
 			}
 			authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, &req, routeType)
 			if err != nil {
@@ -1701,15 +1744,24 @@ func serveOneRequest(
 			requestIdentity.bindAuthorization(authorization)
 		}
 		if err := validateAuthorizationRouting(&req, authorization); err != nil {
-			fmt.Fprintf(
-				os.Stderr,
-				"enclave.routing_integrity_failed request_log_id=%q requested_model=%q authorized_model=%q candidate_count=%d err=%q\n",
-				requestLogID,
-				req.Model,
-				authorization.Model,
-				len(authorization.RouteCandidates),
-				err,
-			)
+			if sealedItem {
+				fmt.Fprintf(
+					os.Stderr,
+					"enclave.routing_integrity_failed request_log_id=%q candidate_count=%d sealed=true\n",
+					requestLogID,
+					len(authorization.RouteCandidates),
+				)
+			} else {
+				fmt.Fprintf(
+					os.Stderr,
+					"enclave.routing_integrity_failed request_log_id=%q requested_model=%q authorized_model=%q candidate_count=%d err=%q\n",
+					requestLogID,
+					req.Model,
+					authorization.Model,
+					len(authorization.RouteCandidates),
+					err,
+				)
+			}
 			if spendLeasePlan != nil {
 				spendLeasePlan.Cancel()
 			} else {
@@ -1819,7 +1871,7 @@ func serveOneRequest(
 			}
 			ctx = withProviderInvocation(ctx, speculative)
 		}
-		if req.Tags != nil && authorization.RequestMetadataVersion < 1 {
+		if !sealedItem && req.Tags != nil && authorization.RequestMetadataVersion < 1 {
 			if marked {
 				speculative.abort(errors.New("request metadata unavailable"))
 			}
@@ -1830,7 +1882,7 @@ func serveOneRequest(
 			})
 			return
 		}
-		if authorization.RequestMetadataVersion >= 1 {
+		if !sealedItem && authorization.RequestMetadataVersion >= 1 {
 			req.Tags = types.NewRequestTags(authorization.Tags)
 		}
 	}
@@ -2101,7 +2153,11 @@ func serveResponsesNonStreaming(
 		if normalized, err := adapter.NormalizeResponsesStructuredOutput(result.Text, responseTextConfig(req)); err != nil {
 			var aerr *adapter.AdapterError
 			if asAdapterErr(err, &aerr) {
-				fmt.Fprintf(os.Stderr, "enclave.responses_structured_output_failed model=%q context=%q\n", req.Model, aerr.Context)
+				if _, _, sealed := trustedrouter.SealedItem(ctx); sealed {
+					fmt.Fprintf(os.Stderr, "enclave.responses_structured_output_failed sealed=true\n")
+				} else {
+					fmt.Fprintf(os.Stderr, "enclave.responses_structured_output_failed model=%q context=%q\n", req.Model, aerr.Context)
+				}
 				if trGateway != nil && trGateway.Enabled() {
 					refundHold(ctx, trGateway, authorization, aerr.Status, "provider_structured_output_error", time.Since(requestStarted).Seconds(), req.Metadata)
 				}
@@ -2179,7 +2235,7 @@ func serveResponsesNonStreaming(
 	usage.ShadowObservation.AvailableAt = usageAvailableAt
 	settlement, err := settleForUsageResponse(ctx, trGateway, authorization, secretCache, usage, req, originalInput, outputForUsage, requestLogID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "enclave.responses_settle_failed model=%q err=%v\n", req.Model, err)
+		fmt.Fprintf(os.Stderr, "enclave.responses_settle_failed model=%q err=%v\n", req.Model, settleFailureText(ctx, authorization, err))
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
@@ -2295,7 +2351,7 @@ func serveChatNonStreaming(
 	usage.ShadowObservation.AvailableAt = usageAvailableAt
 	settlement, err := settleForUsageResponse(ctx, trGateway, authorization, secretCache, usage, req, originalInput, result.Text, requestLogID)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "enclave.chat_settle_failed model=%q err=%v\n", req.Model, err)
+		fmt.Fprintf(os.Stderr, "enclave.chat_settle_failed model=%q err=%v\n", req.Model, settleFailureText(ctx, authorization, err))
 		writeSpentError(conn, 502, "settlement failed")
 		return
 	}
@@ -2531,7 +2587,7 @@ func serveStreaming(
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, settleErr := settleAndBroadcast(settleCtx, trGateway, authorization, secretCache, usage, req, originalInput, adapter.ResponsesOutputForUsage(result))
 		if settleErr != nil {
-			fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleErr)
+			fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleFailureText(ctx, authorization, settleErr))
 			var reportedCost *int
 			if settledBeforeTerminal {
 				reportedCost = costForRetry(reportedSettlement(settlement, authorization, usage, settleErr))
@@ -2597,7 +2653,7 @@ func serveStreaming(
 							logStageDSettleLost(authorization, settlement, "disposition_lookup")
 						}
 					}
-					fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleErr)
+					fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleFailureText(ctx, authorization, settleErr))
 					settlementRetries.Enqueue(settlementRetryJob{
 						cause:     settleErr,
 						trGateway: trGateway, authorization: authorization, usage: usage,
@@ -2857,6 +2913,13 @@ func serveMessages(
 		writeAnthropicError(conn, 400, "invalid JSON")
 		return
 	}
+	// Batch answers are single JSON values. Check the decoded flag too,
+	// since the native decoder accepts case variants of field names.
+	_, _, sealed := trustedrouter.SealedItem(ctx)
+	if sealed && native.Stream {
+		writeSealedRouteUnavailable(conn)
+		return
+	}
 	rampartApplied := bool(native.Deidentify)
 	if rampartApplied && trustedrouter.HasAuctionGrant(ctx) {
 		writeAnthropicError(conn, 400, "No verified private path for this operation.")
@@ -2915,11 +2978,18 @@ func serveMessages(
 	// billing outage. Reject at the public endpoint before authorization so no
 	// hold is created and the caller receives the native Messages error shape.
 	if isOrchestrationModel(req.Model) || isGenericAdvisorPrimitive(req.Model) {
-		fmt.Fprintf(os.Stderr,
-			"enclave.messages_orchestration_unsupported request_log_id=%q model=%q\n",
-			requestLogID,
-			req.Model,
-		)
+		if sealed {
+			fmt.Fprintf(os.Stderr,
+				"enclave.messages_orchestration_unsupported request_log_id=%q sealed=true\n",
+				requestLogID,
+			)
+		} else {
+			fmt.Fprintf(os.Stderr,
+				"enclave.messages_orchestration_unsupported request_log_id=%q model=%q\n",
+				requestLogID,
+				req.Model,
+			)
+		}
 		writeAnthropicError(conn, 501, "TrustedRouter orchestration models are not supported by the Anthropic Messages API; use /v1/chat/completions or /v1/responses")
 		return
 	}
@@ -3038,7 +3108,7 @@ func serveMessages(
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleForUsageResponse(ctx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text, requestLogID)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "enclave.messages_settle_failed model=%q err=%v\n", req.Model, err)
+			fmt.Fprintf(os.Stderr, "enclave.messages_settle_failed model=%q err=%v\n", req.Model, settleFailureText(ctx, authorization, err))
 			writeAnthropicError(conn, 502, "settlement failed")
 			return
 		}
@@ -3119,7 +3189,7 @@ func serveMessages(
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleAndBroadcast(settleCtx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "enclave.messages_stream_settle_failed request_log_id=%q request_id=%q model=%q err=%v\n", requestLogID, messageID, req.Model, err)
+			fmt.Fprintf(os.Stderr, "enclave.messages_stream_settle_failed request_log_id=%q request_id=%q model=%q err=%v\n", requestLogID, messageID, req.Model, settleFailureText(ctx, authorization, err))
 			settlementRetries.Enqueue(settlementRetryJob{
 				cause:     err,
 				trGateway: trGateway, authorization: authorization, usage: usage,
@@ -3342,6 +3412,136 @@ func maybeStartAttestSidecar() {
 			fmt.Fprintf(os.Stderr, "attest_sidecar.exited ok pid=%d\n", cmd.Process.Pid)
 		}
 	}()
+}
+
+// writeSealedRouteUnavailable answers a sealed item whose request asks for a
+// closed route (sealedRouteClosed).
+func writeSealedRouteUnavailable(conn io.Writer) {
+	writeOpenAIError(conn, http.StatusBadRequest, "This route is not available for sealed batch items.", "invalid_request_error", "sealed_route_unavailable", "")
+}
+
+// sealedBodyDecision makes a sealed item's decisions that come before its
+// parse may ask the control plane whether the key is lenient
+// (parseWithLenience), from its body alone. The body is parsed as a lenient
+// key's body is: a parameter that lenient mode drops is dropped, and the
+// later checks run as they run there (lenientParseWithLater). When it parses,
+// closed says whether it asks for a closed route (sealedParsedRouteClosed).
+// When it does not parse even so, the request is refused here with the
+// lenient parse's error (refusal), and nothing asks about the key; its route
+// is then read from the body's route members alone (sealedRouteProbe), with
+// content standing in for the rest, so that a closed route is answered as
+// closed whatever else the body holds. The handler's own check still runs on
+// the request it goes on with.
+func sealedBodyDecision[T any](
+	body []byte,
+	parse func([]byte) (T, error),
+	later func(T, []byte) error,
+	chat func(T) *types.OpenAIChatRequest,
+	content map[string]json.RawMessage,
+) (closed bool, refusal error) {
+	parsed, _, _, err := adapter.LenientParse(body, true, lenientParseWithLater(parse, later))
+	if err == nil {
+		return sealedParsedRouteClosed(chat(parsed)), nil
+	}
+	if probe, ok := sealedRouteProbe(body, content); ok {
+		if probed, _, _, probeErr := adapter.LenientParse(probe, true, parse); probeErr == nil && sealedParsedRouteClosed(chat(probed)) {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
+// sealedParsedRouteClosed asks sealedRouteClosed about a request parsed for
+// the check alone, with its model names normalized as the handler normalizes
+// them before its own check. What is normalized here is not kept.
+func sealedParsedRouteClosed(req *types.OpenAIChatRequest) bool {
+	if req == nil {
+		return false
+	}
+	req.NormalizeRouterModelAliases()
+	_ = req.NormalizeFallbackRouting()
+	return sealedRouteClosed(req)
+}
+
+// sealedRouteMembers are the members of a request body that name its route
+// (sealedRouteClosed, through the parse): the model, its fallbacks and the
+// provider preferences, which name the model, and the tools and plugins,
+// which ask for orchestration or web search. The other members that the
+// routes' readers read (the depth, the tool choice, the web search options,
+// the tool call limit, the inclusions) only shape a route these name, and
+// never name one, so they are left out: one of them that does not read
+// cannot hide the route.
+var sealedRouteMembers = []string{"model", "models", "allow_fallbacks", "provider", "tools", "plugins"}
+
+// The content that stands in a route probe for the rest of a body: the
+// least that each endpoint's parse accepts.
+var (
+	sealedChatProbeContent      = map[string]json.RawMessage{"messages": json.RawMessage(`[{"role":"user","content":"."}]`)}
+	sealedResponsesProbeContent = map[string]json.RawMessage{"input": json.RawMessage(`"."`)}
+)
+
+// sealedRouteProbe is a body made of body's route members (sealedRouteMembers)
+// and content: the route a body asks for, whatever its other members hold.
+// ok is false for a body that is not a JSON object.
+func sealedRouteProbe(body []byte, content map[string]json.RawMessage) ([]byte, bool) {
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(body, &raw) != nil || raw == nil {
+		return nil, false
+	}
+	probe := make(map[string]json.RawMessage, len(sealedRouteMembers)+len(content))
+	for _, name := range sealedRouteMembers {
+		if value, ok := raw[name]; ok {
+			probe[name] = value
+		}
+	}
+	for name, value := range content {
+		probe[name] = value
+	}
+	encoded, err := json.Marshal(probe)
+	return encoded, err == nil
+}
+
+// laterChatParseChecks are the chat endpoint's later checks in the form a
+// lenient parse runs them (laterChatChecks).
+func laterChatParseChecks(req *types.OpenAIChatRequest, _ []byte) error {
+	return laterChatChecks(req)
+}
+
+// sealedRouteClosed says whether a sealed item's request asks for a route
+// that is closed to sealed items in the first launch: streaming, fan-out
+// (advisor, subagent, fusion, the advisor primitive), serial selection, whose
+// request fingerprint is a keyed digest whose key is in the source, and web
+// search, which shows the item's query to a search provider as well as to the
+// model provider. Each authorizes under a route of its own, which the
+// client refuses for a marked request in any case; this answers first, before
+// any provider or the control plane is called. It asks the routes' own config
+// readers, on a copy, so the refusal follows them.
+func sealedRouteClosed(req *types.OpenAIChatRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.Stream {
+		return true
+	}
+	if req.Model == polyphemusModel || isGenericAdvisorPrimitive(req.Model) {
+		return true
+	}
+	if req.Response != nil && req.Response.WebSearch != nil {
+		return true
+	}
+	probe := *req
+	if cfg, requested, err := advisorConfigForRequest(&probe); err != nil || (requested && (cfg.Enabled || isAdvisorOrchestrationModel(req.Model))) {
+		return true
+	}
+	probe = *req
+	if cfg, requested, err := subagentConfigForRequest(&probe); err != nil || (requested && (cfg.Enabled || isSubagentModel(req.Model))) {
+		return true
+	}
+	probe = *req
+	if cfg, requested, err := fusionConfigForRequest(&probe); err != nil || (requested && (cfg.Enabled || isFusionModel(req.Model))) {
+		return true
+	}
+	return false
 }
 
 // dns01Provider selects the DNS-01 challenge publisher.

@@ -480,6 +480,9 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 			if sig, err := sealed.Sign(format3.EpochID{}, heldAdapterLasting, []byte("message")); sig != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 				t.Errorf("unavailable Sign = %x, %v; want nil, ErrHeldEpochNotHeld", sig, err)
 			}
+			if key, err := sealed.ResultSigningKey(format3.EpochID{}); key != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+				t.Errorf("unavailable ResultSigningKey = %x, %v; want nil, ErrHeldEpochNotHeld", key, err)
+			}
 		}
 
 		record := f.start(t)
@@ -578,6 +581,14 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 		if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub.ResultSigningKey, msg, sig) {
 			t.Fatalf("Sign = len %d, err = %v", len(sig), err)
 		}
+		// The adapter answers the same key, which the run checks a stored
+		// answer's signature under.
+		if got, err := f.keys.ResultSigningKey(epoch); err != nil || !bytes.Equal(got, pub.ResultSigningKey) {
+			t.Fatalf("ResultSigningKey = %x, %v; want %x", got, err, pub.ResultSigningKey)
+		}
+		if _, err := f.keys.ResultSigningKey(format3.EpochID{}); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			t.Fatalf("ResultSigningKey of an epoch not held = %v, want ErrHeldEpochNotHeld", err)
+		}
 	})
 }
 
@@ -633,6 +644,9 @@ func TestSealedAdapterWindowAndExpiry(t *testing.T) {
 		}
 		if _, err := f.keys.Sign(epoch, heldAdapterLasting, []byte("msg")); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("at OpenNotAfter: Sign = %v, want ErrHeldEpochNotHeld", err)
+		}
+		if _, err := f.keys.ResultSigningKey(epoch); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			t.Fatalf("at OpenNotAfter: ResultSigningKey = %v, want ErrHeldEpochNotHeld", err)
 		}
 		if _, err := f.keys.OpenCreate(epoch, heldAdapterLasting, key.KeyID, enc, header); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("at OpenNotAfter: OpenCreate = %v, want ErrHeldEpochNotHeld", err)

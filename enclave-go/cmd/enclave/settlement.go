@@ -19,6 +19,17 @@ import (
 
 var contentBroadcasts = broadcast.NewQueueFromEnv()
 
+// settleFailureText is what a settlement failure's log line says of err. For
+// a sealed item's request (marked context or authorization) it is a fixed
+// class with the numeric status only (controlPlaneErrorClass), never text the
+// control plane wrote; for any other request it is the error, as before.
+func settleFailureText(ctx context.Context, authorization *trustedrouter.Authorization, err error) string {
+	if _, _, sealed := trustedrouter.SealedItem(ctx); sealed || authorization.ForSealedItem() {
+		return controlPlaneErrorClass(err)
+	}
+	return fmt.Sprint(err)
+}
+
 // A promised candidate price lets bodies finish after the same bounded settle
 // wait as terminal stream usage. Retry the original billing usage on failure.
 // Without that promise the existing synchronous/error behavior is unchanged.
@@ -41,8 +52,11 @@ func settleForUsageResponse(
 	}
 	settlement, err := settleAndBroadcast(settleCtx, trGateway, authorization, secretCache, usage, req, originalInput, output)
 	reported := reportedSettlement(settlement, authorization, usage, err)
+	// A sealed item keeps the charge as priced here: what was settled now,
+	// or the price promised to the retry queue below.
+	trustedrouter.RecordSealedItemCharge(ctx, usage, reported)
 	if err != nil && reported.HasCost() {
-		fmt.Fprintf(os.Stderr, "enclave.response_settle_failed authorization_id=%q route_type=%q err=%v\n", authorization.AuthorizationID, usage.RouteType, err)
+		fmt.Fprintf(os.Stderr, "enclave.response_settle_failed authorization_id=%q route_type=%q err=%v\n", authorization.AuthorizationID, usage.RouteType, settleFailureText(ctx, authorization, err))
 		settlementRetries.Enqueue(settlementRetryJob{
 			cause:     err,
 			trGateway: trGateway, authorization: authorization, usage: usage,
@@ -91,6 +105,9 @@ func settleAndBroadcast(
 	// An intent_durable response has committed the retry intent but does not
 	// yet name a generation to broadcast.
 	if result.GenerationID == "" {
+		return result, nil
+	}
+	if _, _, sealed := trustedrouter.SealedItem(ctx); sealed {
 		return result, nil
 	}
 	contentBroadcasts.Enqueue(broadcast.Job{

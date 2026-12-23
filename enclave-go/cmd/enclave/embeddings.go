@@ -199,7 +199,7 @@ func serveEmbeddings(
 		}
 		settlement, err = trGateway.Settle(ctx, authorization, usage)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "enclave.embeddings_settle_failed model=%q err=%v\n", req.Model, err)
+			fmt.Fprintf(os.Stderr, "enclave.embeddings_settle_failed model=%q err=%v\n", req.Model, settleFailureText(ctx, authorization, err))
 			writeSpentError(conn, 502, "settlement failed")
 			return
 		}

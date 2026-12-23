@@ -2,10 +2,20 @@ package batch
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
+
+var errSealedNativeForbidden = errors.New("batch: provider-native path is unavailable for sealed batches")
+
+func storageCheckNotSealed(ctx context.Context) error {
+	if op := storageFrom(ctx); op != nil && op.job != nil && op.job.sealed {
+		return errSealedNativeForbidden
+	}
+	return nil
+}
 
 // These wrappers check immediately before calling a collaborator. The concrete
 // HTTP adapters check again for every send inside a multi-request operation.
@@ -67,18 +77,27 @@ func (g storageGrants) AuctionGrantOverload(ctx context.Context, req trustedrout
 type storageNativeAuthorizer struct{ NativeAuthorizer }
 
 func (g storageNativeAuthorizer) Authorize(ctx context.Context, owner, endpoint string, body []byte, key string) (NativeAuthorization, error) {
+	if err := storageCheckNotSealed(ctx); err != nil {
+		return NativeAuthorization{}, err
+	}
 	if err := storageCheck(ctx); err != nil {
 		return NativeAuthorization{}, err
 	}
 	return g.NativeAuthorizer.Authorize(ctx, owner, endpoint, body, key)
 }
 func (g storageNativeAuthorizer) Settle(ctx context.Context, auth NativeAuthorization, usage NativeUsage) (Usage, error) {
+	if err := storageCheckNotSealed(ctx); err != nil {
+		return Usage{}, err
+	}
 	if err := storageCheck(ctx); err != nil {
 		return Usage{}, err
 	}
 	return g.NativeAuthorizer.Settle(ctx, auth, usage)
 }
 func (g storageNativeAuthorizer) Refund(ctx context.Context, auth NativeAuthorization, status int, reason string, elapsed time.Duration) (NativeRefund, error) {
+	if err := storageCheckNotSealed(ctx); err != nil {
+		return NativeRefund{}, err
+	}
 	if err := storageCheck(ctx); err != nil {
 		return NativeRefund{}, err
 	}
@@ -88,6 +107,9 @@ func (g storageNativeAuthorizer) Refund(ctx context.Context, auth NativeAuthoriz
 type storageNativeProvider struct{ NativeProvider }
 
 func (g storageNativeProvider) Submit(ctx context.Context, token, endpoint, model string, requests []NativeProviderRequest, private bool) (NativeProviderJob, error) {
+	if err := storageCheckNotSealed(ctx); err != nil {
+		return NativeProviderJob{}, err
+	}
 	if err := storageCheck(ctx); err != nil {
 		return NativeProviderJob{}, err
 	}
@@ -129,6 +151,13 @@ type storageExecutor struct{ Executor }
 func (g storageExecutor) Execute(ctx context.Context, owner, endpoint string, body []byte, key string) (int, string, []byte, error) {
 	if err := storageCheck(ctx); err != nil {
 		return 0, "", nil, err
+	}
+	// The handoff judges permission, clearance and the start margin
+	// together, after the caller's check and any wait for the operation.
+	if op := storageFrom(ctx); op != nil && op.job != nil && op.job.sealed {
+		if err := op.checkItemStart(); err != nil {
+			return 0, "", nil, err
+		}
 	}
 	return g.Executor.Execute(ctx, owner, endpoint, body, key)
 }

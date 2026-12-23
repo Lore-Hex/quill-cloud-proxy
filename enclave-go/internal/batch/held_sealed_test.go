@@ -34,6 +34,10 @@ type fakeSealedKeyring struct {
 	openedRequests int
 	signatures     int
 
+	// resultKey, when set, is what ResultSigningKey gives for the held epoch
+	// in place of its public key.
+	resultKey []byte
+
 	// afterOpenCreate, when set, runs when OpenCreate has made its answer,
 	// before any request of the context is opened.
 	afterOpenCreate func()
@@ -175,6 +179,18 @@ func (k *fakeSealedKeyring) Sign(epoch format3.EpochID, until HeldUntil, message
 	}
 	k.signatures++
 	return ed25519.Sign(k.signingKey, message), nil
+}
+
+func (k *fakeSealedKeyring) ResultSigningKey(epoch format3.EpochID) ([]byte, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.notHeld || epoch != k.epoch.ID {
+		return nil, ErrHeldEpochNotHeld
+	}
+	if k.resultKey != nil {
+		return bytes.Clone(k.resultKey), nil
+	}
+	return k.signingKey.Public().(ed25519.PublicKey), nil
 }
 
 // sealedFixture is a service configured with held storage and a real-keyed

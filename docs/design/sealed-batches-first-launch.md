@@ -126,20 +126,49 @@ Consequences, each of which S or R said otherwise:
   that exists, subject to the receipt rules below.
 - **Every charge a sealed item can make names its item.** The item's
   idempotency key is `tr-batch:<batch id>:<index>`. A path is open to a
-  sealed item only if every authorization and settlement it makes carries
-  that key, or a key that anyone can compute from it alone, as serial
-  selection computes its two (`polyphemus-select:` and
-  `polyphemus-generation:`, each followed by the SHA-256 of the item's
-  key). That holds for the first attempt, for every retry and for the
-  workers of an image that a release is taken back to.
-- **A sealed item never enters a route that fans out.** Those routes make
-  charges under request ids of their own, which name no item. The worker
-  marks a sealed item's request, and such a route refuses a marked request
-  before any provider is called. The item ends as a failed item that was
-  not charged. A create that names a model known to be such a route is
-  refused by a rule about the clear part. A test lists the paths a marked
-  request can take and fails for one that can charge without the item's
-  key.
+  sealed item only if every authorization it makes carries that key, and
+  no path open to one derives another key from it. A settlement or a
+  refund carries the id that the control plane gave the authorization it
+  closes, and no key; the control plane indexes each authorization by
+  the key it was made under, so a charge is found from the item's key
+  through its authorization. That holds for the first attempt, for every
+  retry and for the workers of an image that a release is taken back to.
+- **A sealed item never enters a route that fans out, serial selection or
+  web search.** The routes that fan out make charges under request ids of
+  their own, which name no item. Serial selection's request fingerprint is
+  a keyed digest whose key is in the source. Web search shows the item's
+  query to a search provider as well as to the model provider. The worker
+  marks a sealed item's request, and a marked request that asks for any of
+  them is refused before any provider or the control plane is called.
+  The route is read from the members that name it alone, so a body that
+  does not otherwise parse is refused all the same, and a marked request
+  whose body does not parse even for a lenient key is refused before
+  anything asks whether its key is lenient.
+  For a marked request the client also refuses, in any case, every
+  idempotency key but the item's and every route type but those of the
+  four batch endpoints. The item ends as a failed item that was not charged. A create whose model is known to fan out or to be serial
+  selection is refused by a rule about the clear part (`400
+  sealed_model_unavailable`). That refusal is a courtesy, not the
+  guarantee: an item's body can ask for any of the three in ways the
+  clear part does not show. A test lists the paths a marked request can
+  take and fails for one that can charge without the item's key.
+- **What the control plane is sent for a sealed item.** What prices and
+  routes it, as for any request: the model and the fallback models, the
+  estimates and token counts, the service tier, the names of the
+  parameters it uses and its input modalities, its routing wishes, the
+  route type, timing and the provider chosen. S listed fewer of these
+  ("What stays visible for a sealed job"); the rest decide its price or
+  its route. Not a label (the user, session, trace, metadata, tags,
+  referrer, categories, the client's context), not a digest of its
+  content (the request fingerprint, the cache affinity key), nothing
+  that key validation learned of the body, and not an image's address.
+  Each body the gateway sends for a sealed item is serialized from a
+  list of members, each with its type, nested members included; of its
+  routing wishes it keeps those the control plane defines. Every other
+  member is dropped, including one that a later change adds, and a
+  listed member of another type refuses the item. The enclave holds the
+  item to its routing wishes as it holds any request, and nothing of a
+  sealed item is copied to a broadcast destination.
 - **A sealed create never selects another path.** It has an entry point
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in
@@ -156,6 +185,63 @@ Consequences, each of which S or R said otherwise:
   `410 sealing_key_lost` when no final summary is stored. A job whose
   summary is stored is a job that exists, and an instance that may not
   use the epoch says nothing of it and gives one of the two answers.
+
+## Sealed managed execution
+
+S's "The hard end" asks that a worker start no request that could not end
+in time, and leaves the time one managed request may take to the managed
+path. For the items of a sealed managed job the first launch fixes it, on
+the hard end's own timeline: the hard end is an hour after the job's
+managed deadline.
+
+- **No item starts after the managed deadline.** A sealed item is started
+  only while at least an hour is left before the job's hard end. The time
+  left is compared as an instant, not in whole seconds, on the custody
+  clock, at the last moment before the item goes to the executor: after
+  every wait of the executor's wrapper (its look at the keyring, the
+  permission and the clearance). Exactly an hour left starts the item. An
+  item refused there is not sent, and nothing is stored for it, no answer
+  and no state: the run stops with `reason=hard_end`, and the item is
+  answered `batch_item_not_run` when the job is finished at its hard end.
+- **An item runs at most 50 minutes.** Each sealed item's whole execution
+  runs under one deadline, 50 minutes from its start: every attempt and
+  every fallback candidate, and the wait for each one's first byte,
+  whatever a provider client allows one attempt. No client's limit bounds
+  an item: one allows an hour while a stream makes progress, and a
+  request's candidates run one after another. An item the deadline cuts
+  ends as a request a provider failed ends: the gateway answers
+  `502 provider_error`, gives its hold back and settles nothing, and that
+  answer is sealed and stored as the item's. An item started at the
+  managed deadline ends ten minutes before the hard end, and its answer
+  is sealed and stored in those ten minutes.
+- **An answer keeps the item's charge.** What an item's settlement charged
+  is kept in its answer and its state, for a failed item as for one that
+  succeeded: a request can be settled and still end in an error, as an
+  embedding that cannot be encoded does. The charge is the one the
+  gateway reports after it has priced the settlement, the price it
+  promised included when the settlement is left to be retried. A cost
+  that is not known is not zero, and never replaces a known one.
+- **A run reads every listed answer before it writes.** A run starts by
+  listing the job's answers, and it checks every listed answer before it
+  writes anything for them. A separate state object found missing beside
+  a checked answer is copied from the answer only once every listed
+  answer has passed. One answer that does not check ends the run with
+  nothing copied.
+- **Damage stops the run's writes.** When a run sees a stored answer that
+  does not check, or a state that does not open, in its listing or under
+  the name an item's answer was being written to, it writes nothing
+  after that: neither another item's answer nor a renewal of its lease.
+  That covers the damaged answer and every later write, not what was
+  written before the damage was seen: answers stored earlier, and the
+  lease's renewals, which go on while the run reads its listing and while
+  its items run. A run cannot do better without another protocol for the
+  store. It learns of a damaged answer only when it reads it, from a
+  listing or when a create-only write finds the name taken, and the store
+  cannot make a write wait on a read that comes after it. The renewals
+  are not held back until the listing has been read: they carry the
+  run's claim and nothing of an answer or a state, and a run that stopped
+  renewing while it read a long listing would let its claim lapse and the
+  job pass to another worker in the middle of the reading.
 
 ## The switches
 
@@ -686,13 +772,17 @@ as S already says of the hard end. Nothing automatic is a condition of
 
 The person finds the charges in the control plane's ledger by the item's
 idempotency key, which names the batch and the index and is bound to the
-owner, and by the keys computed from it ("The scope of the first
-launch"), gives back what is still outstanding, once, and records it. An
-amount is never taken from an object in the bucket. An authenticated
-owner's claim for an index is accepted: the item's state is sealed, so
-nobody else can say which item lost. This is a promise on request. It
-does not show that every such charge was found, and the public text does
-not say so.
+owner. Every authorization for the item was made under that key, and no
+other key names it ("The scope of the first launch"). The control plane
+indexes an authorization by the key it was made under, and each
+settlement or refund carries the id of the authorization it closes, so
+the item's charges are the settlements of the authorizations found under
+its key. The person gives back what is still outstanding, once, and
+records it. An amount is never taken from an object in the bucket. An
+authenticated owner's claim for an index is accepted: the item's state
+is sealed, so nobody else can say which item lost. This is a promise on
+request. It does not show that every such charge was found, and the
+public text does not say so.
 
 ## What is deferred
 

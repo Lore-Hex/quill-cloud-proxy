@@ -23,7 +23,7 @@ func TestStorageServiceBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.HasPrefix(name, "storage_create") {
+		if strings.HasPrefix(name, "storage_create") || name == "storage_sealed_run.go" {
 			requireHeldCreateBoundary(t, name, file)
 		}
 		for _, decl := range file.Decls {

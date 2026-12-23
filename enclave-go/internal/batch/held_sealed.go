@@ -45,6 +45,9 @@ type SealedKeyring interface {
 	ResultSigningPublicKey(epoch format3.EpochID, until HeldUntil) ([]byte, error)
 	// Sign returns the epoch's signature over the message, 64 bytes.
 	Sign(epoch format3.EpochID, until HeldUntil, message []byte) ([]byte, error)
+	// ResultSigningKey returns the epoch's result-signing public key, the
+	// key that Sign's signatures verify under, from memory.
+	ResultSigningKey(epoch format3.EpochID) ([]byte, error)
 }
 
 // permittedSealedKeys puts the permission table of the storage keys in front
@@ -101,6 +104,31 @@ func (k *permittedSealedKeys) signer(epoch format3.EpochID) sealedfmt.SignFunc {
 		sig, err := k.keyring.Sign(epoch, until, message)
 		return sig, keyringError(err)
 	}
+}
+
+// signBefore gives the keyring the earlier deadline on each clock. The
+// keyring judges both after its own waits, immediately before signing.
+func (k *permittedSealedKeys) signBefore(epoch format3.EpochID, end heldInstant, message []byte) ([]byte, error) {
+	until, ok := k.keys.until(epoch)
+	if !ok {
+		return nil, errHeldKeyUnavailable
+	}
+	until.Running = min(until.Running, end.running)
+	if end.custody.Before(until.Custody) {
+		until.Custody = end.custody
+	}
+	if !until.lasts() {
+		return nil, errHeldKeyUnavailable
+	}
+	sig, err := k.keyring.Sign(epoch, until, message)
+	return sig, keyringError(err)
+}
+
+// resultSigningKey returns the epoch's result-signing public key. Reading a
+// public key is no act of the key, so no permission is asked.
+func (k *permittedSealedKeys) resultSigningKey(epoch format3.EpochID) ([]byte, error) {
+	key, err := k.keyring.ResultSigningKey(epoch)
+	return key, keyringError(err)
 }
 
 type permittedOpener struct {

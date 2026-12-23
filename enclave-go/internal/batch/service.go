@@ -96,6 +96,7 @@ type Service struct {
 	auctionRenewWait      func(context.Context, time.Duration) error
 	auctionOnGrantLost    func(string)
 	auctionItemContext    func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	sealedItemDeadline    func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	workerID              string
 	concurrency           int
 	jobWorkers            int
@@ -554,6 +555,7 @@ func New(options Options) (*Service, error) {
 		auctionLeaseWait:      auctionSleepDefault,
 		auctionRenewWait:      auctionSleepDefault,
 		auctionItemContext:    context.WithTimeout,
+		sealedItemDeadline:    context.WithTimeout,
 		workerID:              options.WorkerID,
 		concurrency:           options.Concurrency,
 		jobWorkers:            options.JobWorkers,
@@ -1321,26 +1323,27 @@ func (s *Service) openItemState(ctx context.Context, batchID string, index int, 
 		return itemState{}, err
 	}
 	defer clear(plaintext)
-	var checkpoint itemStateCheckpoint
-	if err := json.Unmarshal(plaintext, &checkpoint); err != nil {
-		return itemState{}, err
-	}
-	checkpoint.Usage.CostMicrodollars = checkpoint.CostMicrodollars
-	checkpoint.Usage.GenerationID = checkpoint.GenerationID
-	checkpoint.Usage.Provider = checkpoint.Provider
-	checkpoint.Usage.Region = checkpoint.Region
-	return itemState{
-		finished: checkpoint.Finished,
-		failed:   checkpoint.Failed,
-		usage:    checkpoint.Usage,
-	}, nil
+	return unmarshalItemStateCheckpoint(plaintext)
 }
 
 func (s *Service) executeItem(ctx context.Context, job job, apiKeyLookupHash string, index int, item Request) Result {
+	result, _ := s.executeItemWithError(ctx, job, apiKeyLookupHash, index, item)
+	return result
+}
+
+// executeItemWithError is executeItem that also returns the executor's error,
+// for the sealed run, which tells a response too large to return from the
+// other failures. The result is executeItem's in every case.
+func (s *Service) executeItemWithError(ctx context.Context, job job, apiKeyLookupHash string, index int, item Request) (Result, error) {
 	defer clear(item.Body)
 	started := time.Now()
 	result := Result{ID: resultID(job.ID, item.CustomID), CustomID: item.CustomID}
 	status, requestID, body, attempts, err := s.invokeOnce(ctx, job, apiKeyLookupHash, index, item.Body)
+	if errors.Is(err, errSealedTooLateToStart) {
+		// A sealed item refused at the handoff did not start: it has no
+		// answer and no end to log.
+		return result, err
+	}
 	if err != nil {
 		result.Error = map[string]any{
 			"message": err.Error(),
@@ -1348,13 +1351,13 @@ func (s *Service) executeItem(ctx context.Context, job job, apiKeyLookupHash str
 			"code":    "batch_request_failed",
 		}
 		s.logItemEnd(job.ID, index, 0, attempts, "transport_error", time.Since(started), Usage{})
-		return result
+		return result, err
 	}
 	defer clear(body)
 	if status < 200 || status >= 300 {
 		result.Error = errorFromResponse(status, body)
 		s.logItemEnd(job.ID, index, status, attempts, "http_error", time.Since(started), Usage{})
-		return result
+		return result, nil
 	}
 	decoded, err := decodeJSONValue(body)
 	if err != nil {
@@ -1364,12 +1367,12 @@ func (s *Service) executeItem(ctx context.Context, job job, apiKeyLookupHash str
 			"code":    "invalid_upstream_response",
 		}
 		s.logItemEnd(job.ID, index, status, attempts, "invalid_response", time.Since(started), Usage{})
-		return result
+		return result, nil
 	}
 	result.Response = &ResultResponse{StatusCode: status, RequestID: requestID, Body: decoded}
 	result.Usage = usageFromBody(decoded)
 	s.logItemEnd(job.ID, index, status, attempts, "success", time.Since(started), result.Usage)
-	return result
+	return result, nil
 }
 
 func (s *Service) logItemEnd(batchID string, index, status, attempts int, outcome string, elapsed time.Duration, usage Usage) {
@@ -1646,6 +1649,35 @@ func (s *Service) loadListedItemStates(
 	batchID string,
 	present []bool,
 ) ([]itemState, error) {
+	return s.loadPresentItemStates(ctx, present, func(workCtx context.Context, index int) (itemState, error) {
+		stored, err := s.store.Get(workCtx, itemStateName(batchID, index))
+		var state itemState
+		if err == nil {
+			state, err = s.openItemState(workCtx, batchID, index, stored.Data)
+		} else if errors.Is(err, ErrNotFound) {
+			// A crash can leave the full result durable before its compact
+			// state companion. Repair from the source-of-truth result.
+			stored, err = s.store.Get(workCtx, itemResultName(batchID, index))
+			if err == nil {
+				var result Result
+				result, err = s.openItemResult(workCtx, batchID, index, stored.Data)
+				state = stateForResult(result)
+			}
+			if err == nil {
+				err = s.storeItemStateCheckpoint(workCtx, batchID, index, state)
+			}
+		}
+		return state, err
+	})
+}
+
+// loadPresentItemStates loads the state of every present item with load, on
+// up to the service's concurrency at once, and stops at the first error.
+func (s *Service) loadPresentItemStates(
+	ctx context.Context,
+	present []bool,
+	load func(ctx context.Context, index int) (itemState, error),
+) ([]itemState, error) {
 	type loadedItem struct {
 		index int
 		state itemState
@@ -1672,23 +1704,7 @@ func (s *Service) loadListedItemStates(
 		go func() {
 			defer wait.Done()
 			for index := range indexes {
-				stored, err := s.store.Get(workCtx, itemStateName(batchID, index))
-				var state itemState
-				if err == nil {
-					state, err = s.openItemState(workCtx, batchID, index, stored.Data)
-				} else if errors.Is(err, ErrNotFound) {
-					// A crash can leave the full result durable before its compact
-					// state companion. Repair from the source-of-truth result.
-					stored, err = s.store.Get(workCtx, itemResultName(batchID, index))
-					if err == nil {
-						var result Result
-						result, err = s.openItemResult(workCtx, batchID, index, stored.Data)
-						state = stateForResult(result)
-					}
-					if err == nil {
-						err = s.storeItemStateCheckpoint(workCtx, batchID, index, state)
-					}
-				}
+				state, err := load(workCtx, index)
 				select {
 				case completed <- loadedItem{index: index, state: state, err: err}:
 				case <-workCtx.Done():

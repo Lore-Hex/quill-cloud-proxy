@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -182,12 +183,15 @@ func (r storageReleaser) ReleaseNative(ctx context.Context, id string) (bool, bo
 
 // storageOperation retains the single verified context through all helpers.
 // A read has no worker clearance: an already started read may finish.
+// A sealed worker's operation carries the job's hard end; every other
+// operation leaves it nil.
 type storageOperation struct {
 	mu        sync.Mutex
-	stopped   error
+	stopped   atomic.Pointer[error]
 	job       *heldJob
 	protector *heldProtector
 	clear     *heldClearance
+	hardEnd   *HeldUntil
 }
 type storageContextKey struct{}
 
@@ -203,6 +207,50 @@ func storageFrom(ctx context.Context) *storageOperation {
 	return op
 }
 
+// setHardEnd fixes the deadline on both clocks for the whole run. Start
+// measuring elapsed time before reading custody so a wait there can only
+// shorten the remaining time. Never extend this bound on a later mark.
+func (o *storageOperation) setHardEnd(endBound int64, custody func() time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	end := &HeldUntil{Custody: time.Unix(endBound, 0)}
+	o.hardEnd = end
+	keys, ok := o.protector.keys.(*permittedKeys)
+	if !ok || custody == nil {
+		return
+	}
+	clocks := keys.permissions.clocks
+	if clocks.Custody == nil || clocks.Running == nil {
+		return
+	}
+	end.Clocks = HeldClocks{Custody: custody, Running: clocks.Running}
+	start := clocks.Running()
+	left := end.Custody.Sub(clocks.Custody())
+	if start == runningClockFailed || left <= 0 {
+		return
+	}
+	end.Running = start + min(left, runningClockFailed-start)
+}
+
+// hardEndBound returns the immutable deadline of the run, if any.
+func (o *storageOperation) hardEndBound() *HeldUntil {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hardEnd
+}
+
+func (o *storageOperation) pastHardEnd() bool {
+	end := o.hardEndBound()
+	return end != nil && !end.lasts()
+}
+
+func (o *storageOperation) stoppedError() error {
+	if first := o.stopped.Load(); first != nil {
+		return *first
+	}
+	return nil
+}
+
 // Once an attempt is refused, later recovery cannot turn that refusal into
 // a stored item failure. A new claim or read creates a fresh operation.
 //
@@ -213,28 +261,113 @@ func storageFrom(ctx context.Context) *storageOperation {
 func (o *storageOperation) check() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.stopped != nil {
-		return o.stopped
+	if err := o.stoppedError(); err != nil {
+		return err
 	}
-	if o.clear == nil {
-		o.stopped = o.protector.usable(o.job.epoch)
+	var err error
+	if o.hardEnd != nil {
+		err = o.checkRunLocked(false)
+	} else if o.clear == nil {
+		err = o.protector.usable(o.job.epoch)
 	} else {
 		lasts, ok := o.protector.keys.permit(o.job.epoch)
 		if !ok {
-			o.stopped = errHeldKeyUnavailable
+			err = errHeldKeyUnavailable
 		} else {
-			o.stopped = o.clear.maySendWith(lasts)
+			err = o.clear.maySendWith(func(clearUntil time.Duration) error {
+				if !lasts() {
+					return errHeldKeyUnavailable
+				}
+				if o.clear.looks.running() >= clearUntil {
+					return errHeldNotClear
+				}
+				return nil
+			})
 		}
 	}
-	return o.stopped
+	return o.finishCheck(err)
 }
-func (o *storageOperation) rememberError(err error) error {
-	if errors.Is(err, errHeldKeyUnavailable) || errors.Is(err, errHeldNotClear) || errors.Is(err, sendcheck.ErrHelperUnavailable) {
-		o.mu.Lock()
-		if o.stopped == nil {
-			o.stopped = err
+
+// checkItemStart follows the caller's send check. Its own wait for this
+// operation can also outlast permission or clearance. Only the start
+// margin leaves the operation open for items already in progress.
+func (o *storageOperation) checkItemStart() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.stoppedError(); err != nil || o.hardEnd == nil {
+		return err
+	}
+	return o.finishCheck(o.checkRunLocked(true))
+}
+
+// A peer can stop the run while this check waits for permission or
+// clearance. Read the first stop last, even on a successful check.
+func (o *storageOperation) finishCheck(err error) error {
+	if err != nil && err != errSealedTooLateToStart {
+		o.stop(err)
+	}
+	if first := o.stoppedError(); first != nil {
+		return first
+	}
+	return err
+}
+
+// checkRunLocked takes the permission ends before waiting for clearance.
+// The run and its permission share the instance's clocks. After the last
+// clearance lookup one reading decides all three limits, including any
+// clearance that ended during the custody clock read.
+func (o *storageOperation) checkRunLocked(starting bool) error {
+	end := o.hardEnd
+	if end.Clocks.Custody == nil || end.Clocks.Running == nil {
+		return errHardEnd
+	}
+	keys, ok := o.protector.keys.(*permittedKeys)
+	if !ok {
+		return errHeldKeyUnavailable
+	}
+	until, ok := keys.until(o.job.epoch)
+	if !ok {
+		return errHeldKeyUnavailable
+	}
+	decide := func(clearUntil time.Duration) error {
+		clear := o.clear == nil || o.clear.looks.running() < clearUntil
+		now := end.Clocks.read()
+		if !now.custody.Before(until.Custody) || now.running >= until.Running {
+			return errHeldKeyUnavailable
 		}
-		o.mu.Unlock()
+		if !clear || now.running >= clearUntil {
+			return errHeldNotClear
+		}
+		if !now.custody.Before(end.Custody) || now.running >= end.Running {
+			return errHardEnd
+		}
+		if starting && sealedTooLateToStart(now.custody, end.Custody) {
+			return errSealedTooLateToStart
+		}
+		return nil
+	}
+	if o.clear == nil {
+		return decide(runningClockFailed)
+	}
+	return o.clear.maySendWith(decide)
+}
+
+// Publish the first stop without waiting for a send that holds o.mu.
+// A peer that detects damage must be able to stop that very send.
+func (o *storageOperation) stop(err error) {
+	if err != nil {
+		o.stopped.CompareAndSwap(nil, &err)
+	}
+}
+
+func (o *storageOperation) rememberError(err error) error {
+	if errors.Is(err, errHeldKeyUnavailable) || errors.Is(err, errHeldNotClear) || errors.Is(err, errHardEnd) || errors.Is(err, sendcheck.ErrHelperUnavailable) {
+		// Keep unsealed refusals serialized with their send checks.
+		if o.job == nil || !o.job.sealed {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+		}
+		o.stop(err)
 	}
 	return err
 }
@@ -244,6 +377,12 @@ func (o *storageOperation) renew(ctx context.Context) error {
 	}
 	if o.clear != nil {
 		if err := o.clear.look(ctx); err != nil {
+			// A sealed worker may have stopped the run during this look.
+			if o.job != nil && o.job.sealed {
+				if first := o.stoppedError(); first != nil {
+					return first
+				}
+			}
 			return err
 		}
 	}
@@ -254,6 +393,7 @@ var errStorageInvalid = errors.New("batch: invalid stored state")
 var errStorageOwner = errors.New("batch: owner does not match")
 var errStorageLost = errors.New("batch: sealing key lost")
 var errSealedConflict = errors.New("batch: the job under this id is not a sealed managed job")
+var errHardEnd = errors.New("batch: the job has reached its hard end")
 
 func markerError(look heldMarkerLook, caller string) error {
 	if look.state == markerUnreadable {

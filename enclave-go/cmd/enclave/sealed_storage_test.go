@@ -17,7 +17,8 @@ import (
 // Rows are the projection of "Allowed together" in the first launch design
 // (and the rollout plan's storage rows with create off) onto the switches
 // that exist. Add a column to the rows, domains and current values as
-// delete and media arrive; do not add separate pair rules.
+// media arrives (the first launch has no delete switch); do not add
+// separate pair rules.
 var sealedSwitchRows = [][]string{
 	{"off", "off", "off"},
 	{"dark", "off", "off"},
@@ -670,6 +671,7 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 		"main.(*sealedCustodyHeldKeyring).OpenCreate",
 		"main.(*sealedCustodyHeldKeyring).OpenCreate.func1",
 		"main.(*sealedCustodyHeldKeyring).ResultSigningPublicKey",
+		"main.(*sealedCustodyHeldKeyring).ResultSigningKey",
 		"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedKeyring",
 		sealedCustodyModulePath + "/internal/batch.HasSealBlock",
 		sealedCustodyModulePath + "/internal/batch.(*Service).CreateSealed",

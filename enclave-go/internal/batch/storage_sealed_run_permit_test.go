@@ -1,0 +1,229 @@
+package batch
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+)
+
+// Put the run one second before either the job's end or the permission's.
+// In the latter case the job has many hours left. In both, clearance is new.
+func runBeforeEnd(t *testing.T, nearHardEnd bool) (*sealedRunFixture, *storageOperation) {
+	t.Helper()
+	f := newSealedRunFixture(t)
+	_, op, _ := f.openWorkerOp(t, f.service)
+	if nearHardEnd {
+		moveCustodyTo(t, f, op, time.Unix(op.job.endBound, 0).Add(-time.Second))
+	} else {
+		f.clocks.advance(heldPermissionFor - time.Second)
+		if err := op.clear.look(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op.setHardEnd(op.job.endBound, f.clocks.clocks().Custody)
+	return f, op
+}
+
+func TestSealedRunSignerAfterWait(t *testing.T) {
+	for _, wait := range []string{"permission lookup", "inside Sign"} {
+		for _, tc := range []struct {
+			name        string
+			nearHardEnd bool
+			advance     func(*fakeClocks, time.Duration)
+			want        error
+		}{
+			{"lasting", true, nil, nil},
+			{"hard end on custody", true, (*fakeClocks).advanceCustody, errHardEnd},
+			{"hard end on running", true, (*fakeClocks).advanceRunning, errHardEnd},
+			{"permission on custody", false, (*fakeClocks).advanceCustody, errHeldKeyUnavailable},
+			{"permission on running", false, (*fakeClocks).advanceRunning, errHeldKeyUnavailable},
+		} {
+			t.Run(wait+"/"+tc.name, func(t *testing.T) {
+				f, op := runBeforeEnd(t, tc.nearHardEnd)
+				keys := f.service.storage.sealed
+				entered, resume := make(chan struct{}), make(chan struct{})
+				if wait == "permission lookup" {
+					slow := &slowCheckKeyring{HeldKeyring: keys.keys.keyring}
+					slow.arm(func() { close(entered); <-resume })
+					keys.keys.keyring = slow
+				} else {
+					keys.keyring = &pausingSigner{SealedKeyring: keys.keyring, entered: entered, resume: resume}
+				}
+				_, _, _, before := f.sealed.counts()
+				msg := []byte("answer")
+				var sig []byte
+				result := make(chan error, 1)
+				go func() {
+					var err error
+					sig, err = f.service.sealedSigner(op)(msg)
+					result <- err
+				}()
+				select {
+				case <-entered:
+				case err := <-result:
+					t.Fatalf("signer returned before the wait: %v", err)
+				}
+				if tc.advance != nil {
+					tc.advance(f.clocks, time.Second)
+				}
+				close(resume)
+				err := <-result
+				_, _, _, after := f.sealed.counts()
+				if !errors.Is(err, tc.want) || !errors.Is(op.stoppedError(), tc.want) {
+					t.Fatalf("signer = %v, operation = %v, want %v", err, op.stoppedError(), tc.want)
+				}
+				if tc.want == nil {
+					if after != before+1 || !ed25519.Verify(f.sealed.signingPublicKey(), msg, sig) {
+						t.Fatal("live signer did not make one valid signature")
+					}
+				} else if sig != nil || after != before {
+					t.Fatal("the keyring signed after the end")
+				}
+			})
+		}
+	}
+}
+
+// Advance one clock inside the clearance lookup of the connection's final
+// check. Both a store write and a provider attempt must stop at that end.
+func TestSealedRunSendAfterClearanceWait(t *testing.T) {
+	for _, route := range []string{"store", "provider"} {
+		for _, tc := range []struct {
+			name        string
+			nearHardEnd bool
+			advance     func(*fakeClocks, time.Duration)
+			want        error
+		}{
+			{"lasting", false, nil, nil},
+			{"permission on custody", false, (*fakeClocks).advanceCustody, errHeldKeyUnavailable},
+			{"permission on running", false, (*fakeClocks).advanceRunning, errHeldKeyUnavailable},
+			{"hard end on custody", true, (*fakeClocks).advanceCustody, errHardEnd},
+			{"hard end on running", true, (*fakeClocks).advanceRunning, errHardEnd},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				f, op := runBeforeEnd(t, tc.nearHardEnd)
+				var connected, checked atomic.Bool
+				running := op.clear.looks.running
+				op.clear.looks.running = func() time.Duration {
+					if connected.Load() && checked.CompareAndSwap(false, true) && tc.advance != nil {
+						tc.advance(f.clocks, time.Second)
+					}
+					return running()
+				}
+				ctx := httptrace.WithClientTrace(storageContext(t.Context(), op), &httptrace.ClientTrace{
+					GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+				})
+				received := make(chan bool, 1)
+				client := &http.Client{Transport: &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+					local, peer := net.Pipe()
+					go func() {
+						defer peer.Close()
+						req, err := http.ReadRequest(bufio.NewReader(peer))
+						received <- err == nil
+						if err != nil {
+							return
+						}
+						_, _ = io.Copy(io.Discard, req.Body)
+						_ = req.Body.Close()
+						_, _ = io.WriteString(peer, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+`{"generation":"1"}`)
+					}()
+					return local, nil
+				}}}
+				var err error
+				if route == "store" {
+					store := NewGCSStoreForTest("bucket", client, fixedAccessToken("token"))
+					_, err = store.Put(ctx, "answer", []byte("sealed"), PutCondition{})
+				} else {
+					req, makeErr := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.invalid/", nil)
+					if makeErr != nil {
+						t.Fatal(makeErr)
+					}
+					var res *http.Response
+					res, err = sendcheck.Do(client, req)
+					if res != nil {
+						_ = res.Body.Close()
+					}
+				}
+				if !checked.Load() {
+					t.Fatalf("no clearance lookup after connection acquisition: %v", err)
+				}
+				if got := <-received; got != (tc.want == nil) || !errors.Is(err, tc.want) || !errors.Is(op.stoppedError(), tc.want) {
+					t.Fatalf("peer received = %v, send = %v, operation = %v, want %v", got, err, op.stoppedError(), tc.want)
+				}
+			})
+		}
+	}
+}
+
+// The caller's check has passed when the handoff starts waiting for the
+// operation. The worker must still be allowed when that wait ends. A
+// start-margin refusal alone leaves the operation open for earlier items.
+func TestSealedRunItemHandoffAfterWait(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		advance time.Duration
+		want    error
+	}{
+		{"permission ends", time.Second, errHeldKeyUnavailable},
+		{"marker remembered", 0, errHeldNotClear},
+		{"at the managed deadline", time.Second, nil},
+		{"past the managed deadline", time.Second + time.Nanosecond, errSealedTooLateToStart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, op := runBeforeEnd(t, false)
+			if tc.want == nil || tc.want == errSealedTooLateToStart {
+				moveCustodyTo(t, f, op, time.Unix(op.job.endBound, 0).Add(-time.Hour-time.Second))
+			}
+			parent := sealedItemContext(t.Context(), op, f.id, 0)
+			holding := make(chan struct{})
+			ctx := sendcheck.With(parent, func() error {
+				if err := sendcheck.Check(parent); err != nil {
+					return err
+				}
+				op.mu.Lock()
+				close(holding)
+				return nil
+			})
+			result := make(chan error, 1)
+			go func() {
+				_, _, _, err := f.service.executor.Execute(ctx, "owner", "/v1/chat/completions", nil, "item")
+				result <- err
+			}()
+			select {
+			case <-holding:
+			case err := <-result:
+				t.Fatalf("handoff returned before the caller's check finished: %v", err)
+			}
+			if tc.want == errHeldNotClear {
+				op.clear.looks.remember(f.id, heldMarkerLook{state: markerMarked})
+			}
+			f.clocks.advanceCustody(tc.advance)
+			op.mu.Unlock()
+			err := <-result
+			wantCalls := 0
+			if tc.want == nil {
+				wantCalls = 1
+			}
+			if calls := len(f.executor.snapshotCalls()); !errors.Is(err, tc.want) || calls != wantCalls {
+				t.Fatalf("handoff = %v with %d calls, want %v with %d", err, calls, tc.want, wantCalls)
+			}
+			wantStop := tc.want
+			if wantStop == errSealedTooLateToStart {
+				wantStop = nil
+			}
+			if err := op.check(); !errors.Is(err, wantStop) {
+				t.Fatalf("next operation check = %v, want %v", err, wantStop)
+			}
+		})
+	}
+}

@@ -320,17 +320,17 @@ func (c *heldClearance) count(counts heldKeptLook) error {
 // counted, and the instance's memory, for a marker that another look saw (a
 // read's, or that of another worker on the job). The job keeps the
 // knowledge by itself from then on, whatever the instance still remembers.
-// A worker's permission, if supplied, is judged by clocks alone with both
-// locks held. Its refusal takes precedence.
-func (c *heldClearance) clearLocked(sawMarker bool, lasts func() bool) error {
+// A worker judges its permission and clearance together by clocks alone
+// with both locks held. Its permission refusal takes precedence.
+func (c *heldClearance) clearLocked(sawMarker bool, decide func(time.Duration) error) error {
 	c.looks.mu.Lock()
 	defer c.looks.mu.Unlock()
 	_, seen := c.looks.seen.get(c.batchID, 0)
 	if !c.givenUp && (sawMarker || seen) {
 		c.givenUp, c.until = true, 0
 	}
-	if lasts != nil && !lasts() {
-		return errHeldKeyUnavailable
+	if decide != nil {
+		return decide(c.until)
 	}
 	if c.looks.running() >= c.until {
 		return errHeldNotClear
@@ -345,10 +345,10 @@ func (c *heldClearance) maySend() error {
 	return c.maySendWith(nil)
 }
 
-func (c *heldClearance) maySendWith(lasts func() bool) error {
+func (c *heldClearance) maySendWith(decide func(time.Duration) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.clearLocked(false, lasts)
+	return c.clearLocked(false, decide)
 }
 
 // remember records a marker observed by either background search as soon as
