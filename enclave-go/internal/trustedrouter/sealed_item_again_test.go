@@ -59,6 +59,7 @@ var saysNothing = map[string]string{
 	"another authorization's charge":          strings.NewReplacer("auth_first", "auth_other", ":31", ":77").Replace(closedAnswer),
 	"a charge without its amount":             strings.Replace(closedAnswer, `"cost_microdollars":31,`, "", 1),
 	"a charge of nothing, without its tokens": strings.NewReplacer(":12", ":0", ":4}", ":0}").Replace(freeAnswer),
+	"a charge of nothing, still to be booked": strings.NewReplacer("already_finalized", "intent_durable", `outcome":"settled"`, `outcome":"pending"`).Replace(freeAnswer),
 }
 
 // everySilence is notAnswered and saysNothing in one.
@@ -259,10 +260,11 @@ func TestSealedItemsWaitForItsPriceEnds(t *testing.T) {
 // each repetition and again as each terminal leaves, and its answer can take
 // a while. What ends in that time counts although the job allows the send. A
 // run that was stopped sends no refund any more, not the first one either. The
-// first refund of an item whose own time is over still leaves, and so does the
-// first settlement, which is for work that was done.
+// first refund of an item whose own time is over still leaves: it does not end
+// with its request. The first settlement does, and leaves if the request goes
+// on, because it is for work that was done.
 func TestNothingLeavesAfterTheEndThatTheJobWasAskedIn(t *testing.T) {
-	const asking = time.Minute
+	const asking = refundDeadline / 2
 	ends := map[string]func(context.Context) (ctx context.Context, end func()){
 		"the run is stopped": func(ctx context.Context) (context.Context, func()) {
 			run, stop := context.WithCancel(ctx)
@@ -301,8 +303,11 @@ func TestNothingLeavesAfterTheEndThatTheJobWasAskedIn(t *testing.T) {
 								t.Fatalf("%s = (%+v, %v), want it without an answer", terminal, result, err)
 							}
 							want := 1
-							if terminal == "refund" && asked == 1 && name != "the item's time is over" {
-								want = 0
+							if asked == 1 {
+								want = map[string]int{
+									"refund, the item's time is over":                             1,
+									"settle, the run is stopped, and the request does not see it": 1,
+								}[terminal+", "+name]
 							}
 							if sent := len(cp.bodies) - 1; sent != want || times < asked {
 								t.Fatalf("the terminal was sent %d times and the job asked %d times, want %d sent", sent, times, want)
@@ -396,6 +401,7 @@ func TestTerminalLeftForLaterEndsWithItsAuthorization(t *testing.T) {
 		"for another authorization":               {saysNothing["another authorization's charge"], -1},
 		"without a cost":                          {saysNothing["a charge without its amount"], -1},
 		"a charge of nothing, without its tokens": {saysNothing["a charge of nothing, without its tokens"], -1},
+		"a charge of nothing, still to be booked": {saysNothing["a charge of nothing, still to be booked"], -1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := itemOf(t.Context(), "the job", 4)
