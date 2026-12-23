@@ -3,7 +3,11 @@ package trustedrouter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -20,13 +24,75 @@ type sealedItem struct {
 	batchID string
 	index   int64
 	settled *sealedSettlementRecord
+	// nonce is the invocation nonce of the item's authorization
+	// (WithSealedItemJob). Without one the invocation has its own, as every
+	// other request has.
+	nonce string
+	// stopped reports whether the run that the item was marked in was stopped.
+	stopped func() bool
 }
 
 // WithSealedItem marks ctx as carrying the request of item index of the
 // sealed batch batchID (first launch design, "The idempotency key"). The
 // marker belongs to one worker attempt and must not be shared across items.
+// ctx is the run's: when it is canceled the run was stopped, and a later one
+// runs the item again (sealedItemStopped).
 func WithSealedItem(ctx context.Context, batchID string, index int64) context.Context {
-	return context.WithValue(ctx, sealedItemKey{}, sealedItem{batchID: batchID, index: index, settled: &sealedSettlementRecord{}})
+	return context.WithValue(ctx, sealedItemKey{}, sealedItem{
+		batchID: batchID, index: index, settled: &sealedSettlementRecord{},
+		stopped: func() bool { return errors.Is(ctx.Err(), context.Canceled) },
+	})
+}
+
+// WithSealedItemJob names the job of ctx's item by the digest of the job's
+// manifest, so that every attempt of the item is one invocation to the
+// control plane (sealedItemNonce).
+func WithSealedItemJob(ctx context.Context, manifest [sha256.Size]byte) context.Context {
+	item, ok := ctx.Value(sealedItemKey{}).(sealedItem)
+	if !ok {
+		return ctx
+	}
+	item.nonce = sealedItemNonce(manifest, item.index)
+	return context.WithValue(ctx, sealedItemKey{}, item)
+}
+
+// sealedItemNonce is the invocation nonce of item index of the job whose
+// manifest has the digest manifest. The control plane answers a second
+// authorization under the item's key with the first one and with the nonce
+// that was given then, and the client uses such an answer only when the nonce
+// is its own. An item that has no stored answer when its run ends is run
+// again, here or by another gateway. It gives the same nonce, so it gets back
+// the authorization that it had, and the control plane closes that one time.
+//
+// The key alone would not do. A caller names a batch, and can give a new job
+// the id of one that was removed, or send an ordinary request under an item's
+// key. The job has another manifest and the request a nonce of its own, so
+// neither is let in on what the item was authorized for.
+func sealedItemNonce(manifest [sha256.Size]byte, index int64) string {
+	digest := sha256.New()
+	digest.Write([]byte("trustedrouter sealed batch item invocation v1\x00"))
+	digest.Write(manifest[:])
+	_ = binary.Write(digest, binary.BigEndian, index)
+	return hex.EncodeToString(digest.Sum(nil)[:16])
+}
+
+// sealedInvocationNonce is the nonce of ctx's item, or "" for a request that
+// has only the nonce of its own invocation.
+func sealedInvocationNonce(ctx context.Context) string {
+	item, _ := ctx.Value(sealedItemKey{}).(sealedItem)
+	return item.nonce
+}
+
+// sealedItemStopped reports whether ctx carries a sealed item whose run was
+// stopped: the process ends, the worker lost the job, or another item ended
+// the run. The item's own deadline and the job's hard end are not that: an
+// item that they end has failed.
+func sealedItemStopped(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	item, ok := ctx.Value(sealedItemKey{}).(sealedItem)
+	return ok && item.stopped != nil && item.stopped()
 }
 
 // SealedSettlement is what a settlement of a marked request charged: the
@@ -641,7 +707,7 @@ func sealedBookingFields(raw []byte) (map[string]json.RawMessage, bool) {
 // before the gateway enriches usage for its caller.
 func (c *Client) postSealedSettlement(ctx context.Context, auth *Authorization, body []byte, usage Usage) (*SettleResult, error) {
 	var raw json.RawMessage
-	if err := c.postSettlementJSON(ctx, auth, body, &raw); err != nil {
+	if err := c.untilAnswered(ctx, auth, func() error { return c.postSettlementJSON(ctx, auth, body, &raw) }); err != nil {
 		noteUnansweredSealedSettlement(ctx, usage)
 		return nil, err
 	}
@@ -655,7 +721,7 @@ func (c *Client) postSealedSettlement(ctx context.Context, auth *Authorization, 
 	}
 	counts, valid := sealedCounts(usage)
 	confirmed := valid && sealedBookingConfirmed(body, data, &result, &counts)
-	if !confirmed && sealedDetached(ctx) {
+	if sealedDetached(ctx) && (!valid || !sealedSettlementClosed(body, data, &result, &counts)) {
 		return nil, fmt.Errorf("trustedrouter: unconfirmed sealed settlement")
 	}
 	booked := confirmed && sealedBound(ctx)
@@ -727,6 +793,16 @@ func sealedBookingConfirmed(body, reply []byte, result *SettleResult, sent *Usag
 	default:
 		return false
 	}
+}
+
+// sealedSettlementClosed reports whether reply says that the authorization
+// that body settles is closed: by this settlement, or before it by the
+// settlement or refund of another attempt of the item, with that one's own
+// counts and cost. Either way a settlement that was left to be sent later has
+// nothing more to do.
+func sealedSettlementClosed(body, reply []byte, result *SettleResult, sent *Usage) bool {
+	return sealedBookingConfirmed(body, reply, result, sent) ||
+		(result.AlreadySettled && sealedBookingConfirmed(body, reply, result, nil))
 }
 
 // Compare the JSON dollar amount exactly, including exponent notation.

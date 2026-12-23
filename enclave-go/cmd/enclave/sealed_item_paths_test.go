@@ -853,8 +853,8 @@ func TestSealedItemAuthorizeCallSitesPinned(t *testing.T) {
 	}
 }
 
-// TestSealedItemMarkReferencesPinned: WithSealedItem appears
-// outside tests only in its declaration and the batch worker's sealed run,
+// TestSealedItemMarkReferencesPinned: WithSealedItem and WithSealedItemJob
+// appear outside tests only in their declarations and the batch worker's sealed run,
 // SealedItem appears outside tests only in its declaration and the pinned list
 // of readers, and what a settlement under the mark charged is read only by
 // the sealed run and the batch executor's size failure.
@@ -876,12 +876,17 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		// WithSealedItem: declaration + the one batch worker caller.
 		{name: "WithSealedItem", file: sealedFile, function: "WithSealedItem"},
 		{name: "WithSealedItem", file: sealedRunFile, function: "sealedItemContext"},
+		// WithSealedItemJob, which gives every attempt of the item one
+		// invocation: declaration + that same caller.
+		{name: "WithSealedItemJob", file: sealedFile, function: "WithSealedItemJob"},
+		{name: "WithSealedItemJob", file: sealedRunFile, function: "sealedItemContext"},
 		// SealedItem: declaration + every reader in trustedrouter and cmd/enclave.
 		{name: "SealedItem", file: sealedFile, function: "SealedItem"},
 		{name: "SealedItem", file: sealedFile, function: "validateSealedChatAuthorization"},
 		{name: "SealedItem", file: sealedFile, function: "validateSealedEmbeddingsAuthorization"},
 		{name: "SealedItem", file: sealedFile, function: "sealedRequest"},
 		{name: "SealedItem", file: "internal/trustedrouter/client.go", function: "FetchImage"},
+		{name: "SealedItem", file: "internal/trustedrouter/spend_lease.go", function: "authorizeAtDecodeSeamWithAdmission"},
 		{name: "SealedItem", file: rejectFile, function: "WithContractRejection"},
 		{name: "SealedItem", file: designFile, function: "PurchaseDesign"},
 		{name: "SealedItem", file: "internal/trustedrouter/frozen_terminal.go", function: "PostFrozenTerminal"},
@@ -903,7 +908,7 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		{name: "SealedItemSettledUsage", file: executorFile, function: "execute"},
 	}
 
-	requireAuctionGrantReferences(t, want, "WithSealedItem", "SealedItem", "SealedItemSettlement", "SealedItemSettledUsage")
+	requireAuctionGrantReferences(t, want, "WithSealedItem", "WithSealedItemJob", "SealedItem", "SealedItemSettlement", "SealedItemSettledUsage")
 }
 
 // TestSealedItemTakesNoSpeculativeDecision: with speculation configured, a

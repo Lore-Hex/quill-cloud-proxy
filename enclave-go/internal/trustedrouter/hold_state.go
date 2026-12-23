@@ -76,6 +76,13 @@ func (a *Authorization) ClaimUnclosedHold() bool {
 // serves the request as if the first response had arrived. Answering it with
 // an error instead leaves the hold with no terminal.
 //
+// All attempts of one item of a sealed batch have one nonce
+// (WithSealedItemJob), so a later attempt gets the item's own authorization
+// back in the same way. An earlier attempt may have been answered, and the
+// authorization may be closed by now. It is still the item's: the caller
+// serves the item, and the control plane answers its terminal with how the
+// authorization was closed.
+//
 // The other replay, an authorization that belongs to an earlier request whose
 // client re-sent its Idempotency-Key, never reaches a caller. The decode
 // boundary compares the invocation nonce and returns a 409 instead of an

@@ -1627,6 +1627,14 @@ func (c *Client) refundDetailed(
 		auth.auctionRun.recordFailed(status, errorType)
 		return &SettleResult{}, nil
 	}
+	if sealedItemStopped(ctx) {
+		// The item did not fail. It is run again, and that attempt gets this
+		// hold back under the item's key and closes it. Given back here, the
+		// hold would leave the next attempt an authorization that can no
+		// longer be charged. If no attempt comes, the hold ends with the
+		// control plane's expiry sweep.
+		return &SettleResult{}, nil
+	}
 	if !sealedRequest(ctx, auth) {
 		ctx = c.withShadowHeader(ctx, auth, Usage{}, "refund")
 	}
@@ -1638,7 +1646,12 @@ func (c *Client) refundDetailed(
 		noteUnansweredSealedSettlement(ctx, Usage{})
 		return nil, err
 	}
-	return c.postRefund(ctx, auth.pinnedControlPlaneEndpoint(), body, "")
+	var result *SettleResult
+	err = c.untilAnswered(ctx, auth, func() (err error) {
+		result, err = c.postRefund(ctx, auth.pinnedControlPlaneEndpoint(), body, "")
+		return err
+	})
+	return result, err
 }
 
 // buildRefundBody returns the exact bytes a refund sends. The request log id

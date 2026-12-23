@@ -219,6 +219,82 @@ func TestSealedItemKeepsTheChargeTheGatewayPriced(t *testing.T) {
 	}
 }
 
+// TestSealedItemWaitsForABusyKey: the control plane refuses the first two
+// authorizations of a request because its key has too many under way. An item
+// of a sealed batch asks again and ends as if it had been let in at once, run
+// and settled one time. An ordinary batch's item ends with the refusal, as
+// before.
+func TestSealedItemWaitsForABusyKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sealed bool
+		status int
+		calls  []string
+	}{
+		{"a sealed item", true, http.StatusOK, []string{"authorize", "authorize", "authorize", "settle"}},
+		{"an ordinary batch's item", false, http.StatusTooManyRequests, []string{"authorize"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateProviderCircuits(t)
+			var mu sync.Mutex
+			var calls, authorized []string
+			gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+				sent, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				status, answer := http.StatusOK, any(map[string]any{"data": map[string]any{"settled": true, "generation_id": "gen_busy", "cost_microdollars": 5}})
+				call := strings.TrimPrefix(r.URL.Path, "/internal/gateway/")
+				switch call {
+				case "authorize":
+					authorized = append(authorized, string(sent))
+					answer = map[string]any{"data": costReportingAuthorization()}
+					if len(authorized) <= 2 {
+						status, answer = http.StatusTooManyRequests, map[string]any{"error": map[string]any{"message": "Too many concurrent requests for this API key", "type": "rate_limited"}}
+					}
+				case "settle":
+				default:
+					// Who a refused request was from may be looked up for the log.
+					answer = map[string]any{"data": map[string]any{}}
+				}
+				if call == "authorize" || call == "settle" || call == "refund" {
+					calls = append(calls, call)
+				}
+				encoded, err := json.Marshal(answer)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(encoded))), Request: r}, nil
+			})
+			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: &fixedUsageLLM{input: 12, output: 4}, gateway: gateway}
+			ctx := context.Background()
+			if tc.sealed {
+				ctx = trustedrouter.WithSealedItem(ctx, "batch_busy", 1)
+			}
+			status, _, body, err := executor.Execute(ctx, trustedrouter.LookupHash("sealed-busy-bearer"), "/v1/chat/completions",
+				[]byte(`{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_busy:1")
+			if err != nil || status != tc.status {
+				t.Fatalf("Execute = (%d, %s, %v), want %d", status, body, err, tc.status)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(calls, tc.calls) {
+				t.Fatalf("control-plane calls = %v, want %v", calls, tc.calls)
+			}
+			for _, sent := range authorized {
+				if sent != authorized[0] || !strings.Contains(sent, `"idempotency_key":"tr-batch:batch_busy:1"`) {
+					t.Fatalf("an authorization sent %s, want what the first one sent: %s", sent, authorized[0])
+				}
+			}
+			if _, ok := trustedrouter.SealedItemSettlement(ctx); ok != tc.sealed {
+				t.Fatalf("the item's mark holds a settlement: %v, want %v", ok, tc.sealed)
+			}
+		})
+	}
+}
+
 // TestSealedItemTooLargeToReturnKeepsThePromisedCharge: a sealed item whose
 // settlement did not answer in time is left to the settlement retry queue at
 // the price the gateway promised (twelve tokens in, fifteen out: 64), and its
@@ -410,6 +486,468 @@ func TestSealedItemBodyThatDoesNotParseIsRefusedBeforeTheKeysLenienceIsAsked(t *
 			}
 			if status < 400 || status != unmarkedStatus || !reflect.DeepEqual(sealed["error"], unmarked["error"]) {
 				t.Fatalf("sealed answer = %d %s, want the lenient key's %d %s", status, body, unmarkedStatus, unmarkedBody)
+			}
+		})
+	}
+}
+
+// itemLedger is a control plane that keeps one authorization for the item's
+// key and closes it once: it answers a later authorization of the key with
+// the first one and its nonce, and a later settlement or refund with how the
+// authorization was closed. It takes a later authorization only when it asks
+// for what the first one asked for, as the control plane does.
+type itemLedger struct {
+	mu      sync.Mutex
+	asked   map[string]any
+	nonce   string
+	outcome string
+	cost    int
+	input   int
+	output  int
+	calls   []string
+	silent  int // how many terminals still get an answer that says nothing
+}
+
+func (l *itemLedger) gateway(t *testing.T) *trustedrouter.Client {
+	t.Helper()
+	return inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+		sent, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		var body struct {
+			Nonce  string `json:"invocation_nonce"`
+			ID     string `json:"authorization_id"`
+			Input  int    `json:"actual_input_tokens"`
+			Output int    `json:"actual_output_tokens"`
+		}
+		var asked map[string]any
+		if err := errors.Join(json.Unmarshal(sent, &body), json.Unmarshal(sent, &asked)); err != nil {
+			return nil, err
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		call := strings.TrimPrefix(r.URL.Path, "/internal/gateway/")
+		answer := map[string]any{}
+		switch call {
+		case "authorize":
+			// These two tell the attempts of one request apart.
+			delete(asked, "invocation_nonce")
+			delete(asked, "gateway_request_id")
+			if l.asked == nil {
+				l.asked = asked
+			} else if !reflect.DeepEqual(asked, l.asked) {
+				t.Errorf("the key came back with\n%v, want what it came with first:\n%v", asked, l.asked)
+			}
+			encoded, err := json.Marshal(costReportingAuthorization())
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(encoded, &answer); err != nil {
+				return nil, err
+			}
+			answer["idempotent_replay"] = l.nonce != ""
+			if l.nonce == "" {
+				l.nonce = body.Nonce
+			}
+			answer["invocation_nonce"] = l.nonce
+		case "settle", "refund":
+			if l.silent > 0 {
+				l.silent--
+				l.calls = append(l.calls, call+"?")
+				return jsonResponse(r, http.StatusTooManyRequests, `{"error":{"message":"Rate limit exceeded","type":"rate_limited"}}`), nil
+			}
+			answer["authorization_id"] = body.ID
+			answer["already_settled"] = l.outcome != ""
+			answer["disposition"] = "already_finalized"
+			if l.outcome == "" {
+				answer["disposition"] = "finalized"
+				l.outcome = "refunded"
+				if call == "settle" {
+					l.outcome, l.input, l.output, l.cost = "settled", body.Input, body.Output, 7+body.Input+3*body.Output
+				}
+			}
+			answer["settled"] = l.outcome == "settled" || answer["already_settled"] == false // as the control plane says it
+			answer["finalization_outcome"] = l.outcome
+			answer["cost_microdollars"] = l.cost
+			if l.outcome == "settled" {
+				answer["generation_id"], answer["input_tokens"], answer["output_tokens"] = "gen_first", l.input, l.output
+			}
+		case "validate": // after a failure, for whose request it was
+		default:
+			t.Errorf("the control plane was asked %s", r.URL.Path)
+		}
+		l.calls = append(l.calls, call)
+		encoded, err := json.Marshal(map[string]any{"data": answer})
+		if err != nil {
+			return nil, err
+		}
+		return jsonResponse(r, http.StatusOK, string(encoded)), nil
+	})
+}
+
+// attemptLLM is a provider that answers with its attempt's usage, or fails,
+// or does not answer until the request ends, each once it is let go on.
+type attemptLLM struct {
+	sealedFakeLLM
+	fails, waits  bool
+	asked         chan struct{}
+	goOn          chan struct{} // at once when nil
+	input, output int
+}
+
+func (f *attemptLLM) wait(ctx context.Context) error {
+	f.asked <- struct{}{}
+	if f.goOn != nil {
+		select {
+		case <-f.goOn:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if f.fails {
+		return errors.New("upstream status 500")
+	}
+	if !f.waits {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (f *attemptLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, areq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
+	upstreamtrace.MarkAsked(ctx)
+	if err := f.wait(ctx); err != nil {
+		return err
+	}
+	return (&fixedUsageLLM{input: f.input, output: f.output}).InvokeStreaming(ctx, req, areq, out, options...)
+}
+
+func (f *attemptLLM) InvokeEmbedding(ctx context.Context, req *types.EmbeddingRequest, _ ...llm.InvokeOptions) (*types.EmbeddingResponse, error) {
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
+	return &types.EmbeddingResponse{
+		Object: "list", Model: req.Model,
+		Data:  []types.EmbeddingData{{Object: "embedding", Embedding: json.RawMessage(`[0.1,0.2]`)}},
+		Usage: types.EmbeddingUsage{PromptTokens: f.input, TotalTokens: f.input},
+	}, nil
+}
+
+const againBatch = "batch_00112233445566778899aabbccddeeff"
+
+// againItem marks a run's context with item 7 of the job of againBatch whose
+// manifest has this digest.
+func againItem(run context.Context, manifest [32]byte) context.Context {
+	return trustedrouter.WithSealedItemJob(trustedrouter.WithSealedItem(run, againBatch, 7), manifest)
+}
+
+// againRoute is an endpoint that an item can ask, and a request to it whose
+// first attempt uses 12 tokens and output, and whose next one uses 20 and
+// twice output.
+type againRoute struct {
+	endpoint, body string
+	output         int
+}
+
+var againRoutes = []againRoute{
+	{"/v1/chat/completions", `{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`, 4},
+	{"/v1/responses", `{"model":"test-model","stream":false,"input":"hello","max_output_tokens":32}`, 4},
+	{"/v1/messages", `{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`, 4},
+	{"/v1/embeddings", `{"model":"test-model","input":"hello"}`, 0},
+}
+
+func (r againRoute) firstCost() int { return 7 + 12 + 3*r.output }
+func (r againRoute) nextCost() int  { return 7 + 20 + 6*r.output }
+
+func (r againRoute) execute(ctx context.Context, gateway *trustedrouter.Client, backend *attemptLLM) (int, []byte, error) {
+	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: gateway}
+	status, _, body, err := executor.Execute(ctx, trustedrouter.LookupHash("sealed-again-bearer"), r.endpoint, []byte(r.body), "tr-batch:"+againBatch+":7")
+	return status, body, err
+}
+
+// wantCost checks the charge that an attempt's answer shows: the one that its
+// state is stored with and, when it succeeded, the one in the response.
+func (r againRoute) wantCost(t *testing.T, item context.Context, status int, body []byte, cost int) {
+	t.Helper()
+	usage, settled := batchapi.SealedItemSettledUsage(item, batchapi.Usage{CostMicrodollars: 999})
+	if !settled || usage.CostMicrodollars != cost {
+		t.Fatalf("the item's state gets (%+v, %v), want a cost of %d", usage, settled, cost)
+	}
+	if status != http.StatusOK {
+		return
+	}
+	if shown := finalCostUsage(t, body, r.endpoint, false)["cost_microdollars"]; shown != float64(cost) {
+		t.Fatalf("the response shows a cost of %v, want %d: %s", shown, cost, body)
+	}
+}
+
+// TestSealedItemRunsAgainOnTheChargeItHad: an item that has no stored answer
+// when its run ends is run again, by this gateway or another, and is charged
+// one time in all. An attempt that was stopped leaves its hold to the next
+// one, which settles it. An attempt that settled, or gave its hold back,
+// before its answer was lost has closed the item's charge, and the next
+// one's answer shows that, not a price of its own, also when the control
+// plane does not say so at once. An item of another job
+// that was given the same id gets nothing of it. An ordinary batch's item
+// gives its hold back when it is stopped, as before.
+func TestSealedItemRunsAgainOnTheChargeItHad(t *testing.T) {
+	job, other := [32]byte{1}, [32]byte{2}
+	for _, route := range againRoutes {
+		first, next := route.firstCost(), route.nextCost()
+		for _, tc := range []struct {
+			name          string
+			stopped       bool
+			fails         bool
+			unsealed      bool
+			next          [32]byte // the job of the next attempt, none when zero
+			nextFails     bool     // at the provider
+			silent        int      // answers to the next attempt's terminal that say nothing
+			status        int      // of the next attempt
+			cost          int      // that its answer shows
+			calls         string
+			providerCalls int
+		}{
+			{name: "stopped, then run again", stopped: true, next: job, status: 200, cost: next, calls: "authorize authorize settle", providerCalls: 2},
+			{name: "settled, then run again", next: job, status: 200, cost: first, calls: "authorize settle authorize settle", providerCalls: 2},
+			{name: "failed, then run again", fails: true, next: job, status: 200, cost: 0, calls: "authorize refund authorize settle", providerCalls: 2},
+			{name: "settled, then run again and answered late", next: job, silent: 2, status: 200, cost: first, calls: "authorize settle authorize settle? settle? settle", providerCalls: 2},
+			{name: "settled, then run again and failed", next: job, nextFails: true, silent: 1, status: 502, cost: first, calls: "authorize settle authorize refund? refund", providerCalls: 2},
+			{name: "stopped, then another job", stopped: true, next: other, status: 409, calls: "authorize authorize", providerCalls: 1},
+			{name: "settled, then another job", next: other, status: 409, calls: "authorize settle authorize", providerCalls: 1},
+			{name: "failed, then another job", fails: true, next: other, status: 409, calls: "authorize refund authorize", providerCalls: 1},
+			{name: "an ordinary batch's item, stopped", stopped: true, unsealed: true, calls: "authorize refund validate", providerCalls: 1},
+		} {
+			t.Run(route.endpoint+", "+tc.name, func(t *testing.T) {
+				isolateProviderCircuits(t)
+				ledger := &itemLedger{}
+				gateway := ledger.gateway(t)
+				asked := make(chan struct{}, 8)
+				run, stop := context.WithCancel(context.Background())
+				defer stop()
+				ctx := run
+				if !tc.unsealed {
+					ctx = againItem(run, job)
+				}
+				providerCalls := 0
+				if tc.stopped {
+					go func() {
+						<-asked
+						stop()
+					}()
+					providerCalls++
+				}
+				status, body, err := route.execute(ctx, gateway, &attemptLLM{asked: asked, fails: tc.fails, waits: tc.stopped, input: 12, output: route.output})
+				if ended := err == nil && status == http.StatusOK; ended != (!tc.stopped && !tc.fails) {
+					t.Fatalf("the first attempt = (%d, %s, %v)", status, body, err)
+				}
+				if tc.next != ([32]byte{}) {
+					ledger.mu.Lock()
+					ledger.silent = tc.silent
+					ledger.mu.Unlock()
+					again := againItem(context.Background(), tc.next)
+					status, body, err := route.execute(again, gateway, &attemptLLM{asked: asked, fails: tc.nextFails, input: 20, output: 2 * route.output})
+					if err != nil || status != tc.status {
+						t.Fatalf("the next attempt = (%d, %s, %v), want %d", status, body, err, tc.status)
+					}
+					if tc.status == http.StatusConflict {
+						if _, settled := batchapi.SealedItemSettledUsage(again, batchapi.Usage{}); settled {
+							t.Fatal("a refused attempt was given a charge")
+						}
+					} else {
+						route.wantCost(t, again, status, body, tc.cost)
+					}
+				}
+				ledger.mu.Lock()
+				defer ledger.mu.Unlock()
+				if calls := strings.Join(ledger.calls, " "); calls != tc.calls {
+					t.Fatalf("control-plane calls = %q, want %q", calls, tc.calls)
+				}
+				if tc.status != 0 && tc.status != http.StatusConflict && ledger.cost != tc.cost {
+					t.Fatalf("the item was charged %d, and its answer shows %d", ledger.cost, tc.cost)
+				}
+				if providerCalls += len(asked); providerCalls != tc.providerCalls {
+					t.Fatalf("the provider was asked %d times, want %d", providerCalls, tc.providerCalls)
+				}
+			})
+		}
+	}
+}
+
+// TestSealedItemsCrossingAttemptsAreOneCharge: an instance that lost a job may
+// still have an item in hand when the next one runs it again. Whichever of the
+// two closes the item's authorization first sets its charge. The other learns
+// that, whatever it used itself, and one whose run was stopped sends nothing.
+func TestSealedItemsCrossingAttemptsAreOneCharge(t *testing.T) {
+	job := [32]byte{1}
+	for _, route := range againRoutes {
+		for _, tc := range []struct {
+			name                  string
+			nextFails, firstFails bool // at the provider
+			stopped               bool // the first one, once the next one has ended
+			calls                 string
+			cost                  int
+		}{
+			{name: "the next one settles, the first is stopped", stopped: true, calls: "authorize authorize settle", cost: route.nextCost()},
+			{name: "the next one fails, the first is stopped", nextFails: true, stopped: true, calls: "authorize authorize refund", cost: 0},
+			{name: "the next one settles, then the first", calls: "authorize authorize settle settle", cost: route.nextCost()},
+			{name: "the next one settles, the first fails", firstFails: true, calls: "authorize authorize settle refund", cost: route.nextCost()},
+			{name: "the next one fails, the first settles", nextFails: true, calls: "authorize authorize refund settle", cost: 0},
+		} {
+			t.Run(route.endpoint+", "+tc.name, func(t *testing.T) {
+				isolateProviderCircuits(t)
+				ledger := &itemLedger{}
+				gateway := ledger.gateway(t)
+				type ended struct {
+					status int
+					body   []byte
+					err    error
+				}
+				run, stop := context.WithCancel(context.Background())
+				defer stop()
+				item, asked, goOn, first := againItem(run, job), make(chan struct{}, 8), make(chan struct{}), make(chan ended, 1)
+				go func() {
+					status, body, err := route.execute(item, gateway, &attemptLLM{asked: asked, goOn: goOn, fails: tc.firstFails, input: 12, output: route.output})
+					first <- ended{status, body, err}
+				}()
+				<-asked
+
+				again := againItem(context.Background(), job)
+				status, body, err := route.execute(again, gateway, &attemptLLM{asked: asked, fails: tc.nextFails, input: 20, output: 2 * route.output})
+				if ok := status == http.StatusOK; err != nil || ok == tc.nextFails {
+					t.Fatalf("the next attempt = (%d, %s, %v)", status, body, err)
+				}
+				route.wantCost(t, again, status, body, tc.cost)
+
+				if tc.stopped {
+					stop()
+				} else {
+					close(goOn)
+				}
+				got := <-first
+				if tc.stopped {
+					if usage, settled := batchapi.SealedItemSettledUsage(item, batchapi.Usage{}); settled {
+						t.Fatalf("the stopped attempt closed the charge: %+v", usage)
+					}
+				} else {
+					if ok := got.status == http.StatusOK; got.err != nil || ok == tc.firstFails {
+						t.Fatalf("the first attempt = (%d, %s, %v)", got.status, got.body, got.err)
+					}
+					route.wantCost(t, item, got.status, got.body, tc.cost)
+				}
+				ledger.mu.Lock()
+				defer ledger.mu.Unlock()
+				if calls := strings.Join(ledger.calls, " "); calls != tc.calls || ledger.cost != tc.cost {
+					t.Fatalf("the control plane was asked %q and charged %d, want %q and %d", calls, ledger.cost, tc.calls, tc.cost)
+				}
+			})
+		}
+	}
+}
+
+// TestSealedItemsSettlementLeftForLater: the first attempt's settlement got no
+// answer. It answered with the price it was promised, left the settlement to
+// be sent later, and its answer was lost with its run. The settlement is sent
+// before the item is run again, or only after that. The first one to arrive
+// is the charge, the next attempt shows it, and nothing is left to send.
+func TestSealedItemsSettlementLeftForLater(t *testing.T) {
+	job := [32]byte{1}
+	for _, route := range againRoutes {
+		if route.output == 0 {
+			continue // an embedding is promised no price, and leaves nothing for later
+		}
+		for _, tc := range []struct {
+			name  string
+			later bool // sent after the next attempt has ended
+			cost  int
+			calls string
+		}{
+			{"sent before the item runs again", false, route.firstCost(), "authorize settle? settle authorize settle"},
+			{"sent after the item ran again", true, route.nextCost(), "authorize settle? authorize settle settle"},
+		} {
+			t.Run(route.endpoint+", "+tc.name, func(t *testing.T) {
+				original := settlementRetries
+				settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 16), maxAttempts: 1}
+				t.Cleanup(func() { settlementRetries = original })
+				isolateProviderCircuits(t)
+				ledger := &itemLedger{silent: 1}
+				gateway := ledger.gateway(t)
+				asked := make(chan struct{}, 8)
+				item := againItem(context.Background(), job)
+				status, body, err := route.execute(item, gateway, &attemptLLM{asked: asked, input: 12, output: route.output})
+				if err != nil || status != http.StatusOK {
+					t.Fatalf("the first attempt = (%d, %s, %v)", status, body, err)
+				}
+				route.wantCost(t, item, status, body, route.firstCost())
+				if left := len(settlementRetries.jobs); left != 1 {
+					t.Fatalf("%d settlements were left for later, want 1", left)
+				}
+				send := func() {
+					settlementRetries.process(context.Background(), <-settlementRetries.jobs)
+				}
+				if !tc.later {
+					send()
+				}
+				again := againItem(context.Background(), job)
+				status, body, err = route.execute(again, gateway, &attemptLLM{asked: asked, input: 20, output: 2 * route.output})
+				if err != nil || status != http.StatusOK {
+					t.Fatalf("the next attempt = (%d, %s, %v)", status, body, err)
+				}
+				route.wantCost(t, again, status, body, tc.cost)
+				if tc.later {
+					if logs := captureStderr(t, send); !strings.Contains(logs, "enclave.settlement_retry_success") {
+						t.Fatalf("the settlement of the first attempt did not end: %s", logs)
+					}
+				}
+				ledger.mu.Lock()
+				defer ledger.mu.Unlock()
+				if calls := strings.Join(ledger.calls, " "); calls != tc.calls || ledger.cost != tc.cost || len(settlementRetries.jobs) != 0 {
+					t.Fatalf("the control plane was asked %q and charged %d, and %d settlements are left; want %q and %d and none", calls, ledger.cost, len(settlementRetries.jobs), tc.calls, tc.cost)
+				}
+			})
+		}
+	}
+}
+
+// TestSealedItemsLaterAttemptPromisesNoPrice: the first attempt was charged
+// and its answer was lost. The next one's settlement gets no answer before the
+// item's time is over, so it does not know what the item was charged. It ends
+// without an answer and without a cost, and leaves nothing to be sent later.
+func TestSealedItemsLaterAttemptPromisesNoPrice(t *testing.T) {
+	job := [32]byte{1}
+	for _, route := range againRoutes {
+		t.Run(route.endpoint, func(t *testing.T) {
+			original := settlementRetries
+			settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 16), maxAttempts: 1}
+			t.Cleanup(func() { settlementRetries = original })
+			isolateProviderCircuits(t)
+			ledger := &itemLedger{}
+			gateway := ledger.gateway(t)
+			asked := make(chan struct{}, 8)
+			status, body, err := route.execute(againItem(context.Background(), job), gateway, &attemptLLM{asked: asked, input: 12, output: route.output})
+			if err != nil || status != http.StatusOK {
+				t.Fatalf("the first attempt = (%d, %s, %v)", status, body, err)
+			}
+
+			ledger.mu.Lock()
+			ledger.silent = 1000
+			ledger.mu.Unlock()
+			again, cancel := context.WithTimeout(againItem(context.Background(), job), 300*time.Millisecond)
+			defer cancel()
+			status, body, err = route.execute(again, gateway, &attemptLLM{asked: asked, input: 20, output: 2 * route.output})
+			if err == nil && status == http.StatusOK {
+				t.Fatalf("the next attempt = (%d, %s), want no answer: nobody said what the item was charged", status, body)
+			}
+			if usage, settled := batchapi.SealedItemSettledUsage(again, batchapi.Usage{}); settled || usage.CostMicrodollars != 0 {
+				t.Fatalf("the item's state gets (%+v, %v), want no cost", usage, settled)
+			}
+			if left := len(settlementRetries.jobs); left != 0 {
+				t.Fatalf("%d settlements were left for later, want none", left)
+			}
+			ledger.mu.Lock()
+			defer ledger.mu.Unlock()
+			if calls := strings.Join(ledger.calls, " "); !strings.HasPrefix(calls, "authorize settle authorize settle?") || ledger.cost != route.firstCost() {
+				t.Fatalf("the control plane was asked %q and charged %d, want the first attempt's charge of %d", calls, ledger.cost, route.firstCost())
 			}
 		})
 	}

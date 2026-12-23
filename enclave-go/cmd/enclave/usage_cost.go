@@ -33,6 +33,11 @@ func candidateSettlement(settlement *trustedrouter.SettleResult, auth *trustedro
 	if auth == nil || !auth.StageD.Eligible || !auth.CandidateCostReporting {
 		return settlement
 	}
+	// An earlier attempt of a sealed item may have been charged under the same
+	// authorization, for another usage than this attempt's.
+	if auth.SealedItemAgain() {
+		return settlement
+	}
 	// A durable intent freezes its own usage as well as its price. A retry's
 	// final usage can differ from the preserved intent, so a missing intent
 	// price cannot be reconstructed from this attempt even at immutable rates.
