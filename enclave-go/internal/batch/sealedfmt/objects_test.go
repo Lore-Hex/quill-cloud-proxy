@@ -420,6 +420,23 @@ func TestObjectsRefuseWhatTheyCannotHold(t *testing.T) {
 	if _, err := ReadResponse(testManagedID, "a\"b", nil, nil); !errors.Is(err, ErrValue) {
 		t.Errorf("a read with a status that is no text: %v", err)
 	}
+	// The opening refuses what the whole read refuses, before the summary.
+	if _, err := ReadResponseOpening(testManagedID, "a\"b", nil); !errors.Is(err, ErrValue) {
+		t.Errorf("an opening with a status that is no text: %v", err)
+	}
+	if _, err := ReadResponseOpening("batch_not_an_id", "completed", nil); !errors.Is(err, ErrValue) {
+		t.Errorf("an opening for an id of no form: %v", err)
+	}
+	for _, summary := range [][]byte{nil, []byte(`{}`), []byte(`{"v":1}`)} {
+		_, errWhole := ReadResponse(testManagedID, "completed", summary, nil)
+		_, errOpening := ReadResponseOpening(testManagedID, "completed", summary)
+		if errOpening == nil || !errors.Is(errOpening, errWhole) && errOpening.Error() != errWhole.Error() {
+			t.Errorf("an opening with the summary %q: %v, the whole read: %v", summary, errOpening, errWhole)
+		}
+	}
+	if close := ReadResponseClose(); string(close) != "]}" {
+		t.Errorf("the close is %q", close)
+	}
 	if _, err := EncodeSealedRequest(make([]byte, 16)); !errors.Is(err, ErrRequest) {
 		t.Errorf("a request without a byte of plaintext: %v", err)
 	}
