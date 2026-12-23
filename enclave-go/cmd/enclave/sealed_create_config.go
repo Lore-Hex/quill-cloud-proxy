@@ -6,8 +6,7 @@ package main
 // from the test workspace only (sealed_test_workspace.go) and refuses
 // everyone else's as "off" does; "accept" takes one from every caller.
 //
-// It moves to "accept" once what the design's "Conditions" ask before
-// "accept" holds. Moved back to "off" it stops new sealed creates and
-// nothing else: workers still run and finish the jobs there are, and
-// reads still answer them.
-const sealedCreateMode = "test" // "off", "test" or "accept"
+// Moved back, it stops new sealed creates, at "off" everyone's and at
+// "test" everyone's but the test workspace's, and nothing else: workers
+// still run and finish the jobs there are, and reads still answer them.
+const sealedCreateMode = "accept" // "off", "test" or "accept"

@@ -909,8 +909,8 @@ func TestSealedCreateSourceSeam(t *testing.T) {
 		t.Fatal("sealed_create_config.go must declare untyped const sealedCreateMode with one value")
 	}
 	lit, ok := spec.Values[0].(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING || lit.Value != `"test"` {
-		t.Fatalf("sealedCreateMode value = %v, want literal \"test\"", spec.Values[0])
+	if !ok || lit.Kind != token.STRING || lit.Value != `"accept"` {
+		t.Fatalf("sealedCreateMode value = %v, want literal \"accept\"", spec.Values[0])
 	}
 	// The switch also decides whether the fan-out rule and the sealed keys
 	// are handed to the service at all: with the create off, neither is
