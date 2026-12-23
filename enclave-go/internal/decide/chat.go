@@ -75,11 +75,14 @@ func IsTinfoilModel(model string) bool {
 }
 
 const NemotronDecisionNative = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+const Sage2 = "levanto/sage2"
 
 // ManagedDecision binds each prepaid, text-only route to its exact wire ID.
 // Catalog publication and metering remain separate control-plane gates.
 func ManagedDecision(model string) (host, native string) {
 	switch model {
+	case Sage2:
+		return "near-ai", Sage2
 	case "fireworks/rune":
 		return "fireworks", "accounts/fireworks/models/rune"
 	case "cloudflare/clef-2", "cloudflare/clef", "cloudflare/clef-omni":
