@@ -52,6 +52,11 @@ func TestPeanutNoNetworkFallback(t *testing.T) {
 	if err := m.InvokeStreaming(context.Background(), req, nil, io.Discard, o); !errors.As(err, &busy) || busy.Status != 429 {
 		t.Fatal(err)
 	}
+	// A pinned call must reach the same occupied local slot, not a network client.
+	req.Provider = &qtypes.ProviderRouting{Only: []string{"hixtube"}}
+	if err := m.InvokeStreaming(t.Context(), req, nil, io.Discard, o); !errors.As(err, &busy) || busy.Status != 429 {
+		t.Fatalf("pinned local dispatch: %v", err)
+	}
 }
 
 func TestPeanutRequestBounds(t *testing.T) {
@@ -110,6 +115,7 @@ func TestPeanutWorker(t *testing.T) {
 	req, o := peanutExample()
 	m := &multiClient{}
 	ctx := trustedrouter.WithTrustedOnly(context.Background())
+	req.Provider = &qtypes.ProviderRouting{Only: []string{"hixtube"}, MinPrivacy: "trusted"}
 	var out bytes.Buffer
 	start := time.Now()
 	if err := m.InvokeStreaming(ctx, req, nil, &out, o); err != nil {
