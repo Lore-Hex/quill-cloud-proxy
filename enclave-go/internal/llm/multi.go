@@ -59,6 +59,7 @@ func New(boot *qtypes.BootstrapData) Client {
 		siliconflow:      newOpenAICompatible("siliconflow", boot.SiliconFlowAPIKey),
 		tinfoil:          newTinfoilAttested(boot.TinfoilAPIKey),
 		nearAI:           newNearAI(boot.NearAIAPIKey),
+		nearDecision:     newOpenAICompatibleAt("near-ai", nearCloudAPI, boot.NearAIAPIKey),
 		venice:           newOpenAICompatible("venice", boot.VeniceAPIKey),
 		parasail:         newOpenAICompatible("parasail", boot.ParasailAPIKey),
 		lightning:        newOpenAICompatible("lightning", boot.LightningAPIKey),
@@ -132,6 +133,7 @@ type multiClient struct {
 	siliconflow         *openAICompatibleClient
 	tinfoil             *openAICompatibleClient
 	nearAI              *nearAIClient
+	nearDecision        *openAICompatibleClient
 	venice              *openAICompatibleClient
 	parasail            *openAICompatibleClient
 	lightning           *openAICompatibleClient

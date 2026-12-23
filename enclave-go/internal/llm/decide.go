@@ -133,6 +133,8 @@ func decodeDecideBody(provider string, raw []byte, into any) error {
 
 func managedDecisionBase(provider string) string {
 	switch provider {
+	case "near-ai":
+		return nearCloudAPI
 	case "fireworks":
 		return fireworksBase
 	case "deepinfra":
@@ -186,6 +188,9 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 		validBase := baseURL == managedDecisionBase(host)
 		if host == cfDecisionHost {
 			validBase = cfDecisionBase.MatchString(baseURL) && option.EndpointID == req.Model+"@"+host+"/prepaid"
+		}
+		if host == "near-ai" && option.EndpointID != decide.Sage2+"@near-ai/prepaid" {
+			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
 		}
 		if host == "" || c.provider != host || provider != host || option.Provider != host ||
 			option.Model != req.Model || option.UpstreamModel != native || option.ProviderAPIKey != "" ||
@@ -294,6 +299,11 @@ func postDecideJSON(ctx context.Context, httpc *http.Client, provider, url, apiK
 	}
 	if httpc == nil {
 		httpc = defaultHTTPClient()
+	}
+	if provider == "near-ai" {
+		client := *httpc
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpc = &client
 	}
 	if provider == "fireworks" {
 		httpc = fireworksFixedClient(httpc)
@@ -445,7 +455,18 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 	if provider == basetenProvider && (!basetenDecisionIdentity(model, parsed.Model) || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
-	if managedDecisionBase(provider) != "" && (parsed.Model != model || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
+	// NEAR's external System One route returns a versioned Levanto ID.
+	// Hosted decisions settle input only, so reject any billable output.
+	expectedModel := model
+	if provider == "near-ai" {
+		if model != decide.Sage2 || parsed.Usage.InputTokens > 32768 ||
+			parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0 ||
+			(parsed.Usage.CachedInput != nil && *parsed.Usage.CachedInput != 0) {
+			return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+		}
+		expectedModel = "levanto-sage-2.1"
+	}
+	if managedDecisionBase(provider) != "" && (parsed.Model != expectedModel || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 	}
 	nemotron := provider == "deepinfra" && model == decide.NemotronDecisionNative
