@@ -427,11 +427,12 @@ func (g *renewalGate) renewOnce(t *testing.T) bool {
 func TestSealedRunWritesNothingAfterItSeesDamage(t *testing.T) {
 	const (
 		badAnswer   = "an answer that does not check in its listing"
+		noAnswer    = "an answer that cannot be read in its listing"
 		badState    = "an answer's state that does not open in its listing"
 		atTakenName = "an answer that does not check under the name an item's answer is written to"
 		unexpected  = "an unexpected name in its listing"
 	)
-	for _, where := range []string{badAnswer, badState, atTakenName, unexpected} {
+	for _, where := range []string{badAnswer, noAnswer, badState, atTakenName, unexpected} {
 		t.Run(where, func(t *testing.T) {
 			f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:2], 2)
 			_, op, _ := f.openWorkerOp(t, f.service)
@@ -474,7 +475,7 @@ func TestSealedRunWritesNothingAfterItSeesDamage(t *testing.T) {
 				return errors.Is(err, errSealedAnswerUnreadable) || errors.As(err, &failed)
 			}
 			switch where {
-			case badAnswer, badState:
+			case badAnswer, noAnswer, badState:
 				// Item 1's answer or state is damaged. The read of item 0's
 				// answer is held until the run has seen the damage, and the
 				// read of item 1's waits until it is held.
@@ -486,6 +487,9 @@ func TestSealedRunWritesNothingAfterItSeesDamage(t *testing.T) {
 						var failed *heldCheckError
 						return errors.As(err, &failed) && failed.check == 3
 					}
+				case noAnswer:
+					bad = bad[:len(bad)-1]
+					damage = func(err error) bool { return errors.Is(err, errSealedAnswerUnreadable) }
 				case badState:
 					answer, artifact, err := sealedfmt.ParseStoredAnswer(bad)
 					if err != nil {

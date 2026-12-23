@@ -306,7 +306,11 @@ type heldClearance struct {
 	turn uint64
 	// until: the job is clear while the running clock reads less than this.
 	// Zero unless the look that counts found nothing at the marker's name.
+	// It changes in setUntil alone.
 	until time.Duration
+	// withdrawn is closed when until is set lower than it was. What is given
+	// after that has a new one.
+	withdrawn chan struct{}
 	// givenUp: this instance has seen the job's marker. until is zero from
 	// then on and no look raises it: the job is never clear again.
 	givenUp bool
@@ -315,7 +319,46 @@ type heldClearance struct {
 // clearance returns the state of a job that this instance begins to work on.
 // The job is not clear before its first look.
 func (l *heldLooks) clearance(batchID string) *heldClearance {
-	return &heldClearance{looks: l, batchID: batchID}
+	return &heldClearance{looks: l, batchID: batchID, withdrawn: make(chan struct{})}
+}
+
+// setUntil sets the end of the job's clearance. An end that is earlier than
+// it was takes a clearance back, and whoever watches it is told. The caller
+// holds mu.
+func (c *heldClearance) setUntil(until time.Duration) {
+	if until < c.until {
+		close(c.withdrawn)
+		c.withdrawn = make(chan struct{})
+	}
+	c.until = until
+}
+
+// heldClearanceWatch tells, without a lock, whether something has ended a
+// job's clearance before its time since the watch began: a look that counts
+// for the job has taken it back, or a look of this instance has seen the
+// job's marker, whether or not the job's worker has learned of it.
+type heldClearanceWatch struct {
+	withdrawn <-chan struct{}
+	markers   *heldMarkerNews
+	batchID   string
+}
+
+// watch begins a watch. The caller asks for the clearance (maySendWith) after
+// it, so that nothing comes between the two unseen.
+func (c *heldClearance) watch() *heldClearanceWatch {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &heldClearanceWatch{withdrawn: c.withdrawn, markers: c.looks.place(), batchID: c.batchID}
+}
+
+// ended takes no lock and waits for nothing.
+func (w *heldClearanceWatch) ended() bool {
+	select {
+	case <-w.withdrawn:
+		return true
+	default:
+		return w.markers.markedSince(w.batchID)
+	}
 }
 
 // look looks for the job's marker, as a worker does when it claims the job
@@ -374,10 +417,12 @@ func (c *heldClearance) count(counts heldKeptLook) error {
 	case c.turn > counts.turn:
 		// A look that began later has counted already.
 	default:
-		c.turn, c.until = counts.turn, 0
+		var until time.Duration
 		if counts.look.state == markerAbsent {
-			c.until = counts.began + heldClearFor
+			until = counts.began + heldClearFor
 		}
+		c.turn = counts.turn
+		c.setUntil(until)
 	}
 	return c.clearLocked(counts.look.givenUp(), nil)
 }
@@ -395,7 +440,8 @@ func (c *heldClearance) clearLocked(sawMarker bool, decide func(time.Duration) e
 	defer c.looks.mu.Unlock()
 	_, seen := c.looks.seen.get(c.batchID, 0)
 	if !c.givenUp && (sawMarker || seen) {
-		c.givenUp, c.until = true, 0
+		c.givenUp = true
+		c.setUntil(0)
 	}
 	if decide != nil {
 		return decide(c.until)

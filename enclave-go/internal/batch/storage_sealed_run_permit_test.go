@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -134,6 +135,24 @@ func TestSealedRunSignerAfterALossInItsWait(t *testing.T) {
 					t.Errorf("the read's look = %+v, %v, want the marker", look, err)
 				}
 			}, errHeldNotClear},
+			{"no marker at the marker's name, found by a renewal", func(l loss) {
+				l.f.clocks.advanceRunning(heldClearFor / 2)
+				if _, err := l.f.store.Put(context.Background(), lostMarkerName(l.f.id), []byte(`{"other":true}`), PutCondition{}); err != nil {
+					t.Error(err)
+				}
+				if err := l.op.renew(context.Background()); !errors.Is(err, errHeldNotClear) {
+					t.Errorf("the renewal = %v, want errHeldNotClear", err)
+				}
+			}, errHeldNotClear},
+			{"a renewal's look that began while the clock could not be read", func(l loss) {
+				working := l.f.clocks.clocks().Running()
+				l.f.clocks.setRunning(runningClockFailed)
+				err := l.op.renew(context.Background())
+				l.f.clocks.setRunning(working)
+				if !errors.Is(err, errHeldNotClear) {
+					t.Errorf("the renewal = %v, want errHeldNotClear", err)
+				}
+			}, errHeldNotClear},
 			{"another job's marker", func(l loss) {
 				l.op.clear.looks.remember(managedID(7), heldMarkerLook{state: markerMarked})
 			}, nil},
@@ -207,6 +226,141 @@ func TestSealedSignatureDoesNotOutliveADroppedLease(t *testing.T) {
 	op.dropLease()
 	if until.lasts() {
 		t.Fatal("the signature may still be made once the lease was dropped")
+	}
+}
+
+// The lease in force is the one that a signature is judged by. A renewal that
+// comes while the keyring's last question reads the clocks for the lease as it
+// was counts, also when the old lease ends meanwhile: the job is not lost. A
+// lease that no renewal replaced is.
+func TestSealedSignatureIsJudgedByTheLeaseInForce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		come  func(op *storageOperation, now int64)
+		lasts bool
+		lost  bool
+	}{
+		{"renewed", func(op *storageOperation, now int64) { op.renewLease(now+7200, time.Now().Add(2*time.Hour)) }, true, false},
+		{"renewed to an end that is past", func(op *storageOperation, now int64) { op.renewLease(now+3600, time.Now().Add(2*time.Hour)) }, false, true},
+		{"dropped", func(op *storageOperation, _ int64) { op.dropLease() }, false, false},
+		{"not renewed", func(*storageOperation, int64) {}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedRunFixture(t)
+			_, op, _ := f.openWorkerOp(t, f.service)
+			op.setHardEnd(op.job.endBound, f.clocks.clocks().Custody)
+			start := f.service.now().Unix()
+			at, come := start, func() {}
+			clock := func() time.Time {
+				first := come
+				come = func() {}
+				first()
+				return time.Unix(at, 0)
+			}
+			op.holdLease(t.Context(), clock, start+3600, time.Now().Add(time.Hour))
+			permission, ok := f.service.storage.sealed.keys.until(op.job.epoch)
+			if !ok {
+				t.Fatal("no permission")
+			}
+			until, err := op.decideSignature(permission)
+			if err != nil || !until.lasts() {
+				t.Fatalf("decideSignature: %v, lasts %v", err, until.lasts())
+			}
+			come = func() {
+				tc.come(op, start)
+				at = start + 3601
+			}
+			if got := until.lasts(); got != tc.lasts {
+				t.Errorf("the signature may be made: %v, want %v", got, tc.lasts)
+			}
+			if got := op.leaseLost.Load(); got != tc.lost {
+				t.Errorf("the job is lost: %v, want %v", got, tc.lost)
+			}
+			if err := op.checkLease(); errors.Is(err, errLeaseLost) != tc.lost {
+				t.Errorf("the lease after it: %v, lost %v", err, tc.lost)
+			}
+		})
+	}
+}
+
+// The operation's part of a signature's decision is its own. It refuses with
+// the reason it has, and it carries the end of the clearance it was given,
+// both while the job runs and before the job's hard end is set.
+func TestSealedSignatureIsDecidedByTheOperation(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("running=%v", running), func(t *testing.T) {
+			f := newSealedRunFixture(t)
+			_, op, _ := f.openWorkerOp(t, f.service)
+			if running {
+				op.setHardEnd(op.job.endBound, f.clocks.clocks().Custody)
+			}
+			permission, ok := f.service.storage.sealed.keys.until(op.job.epoch)
+			if !ok {
+				t.Fatal("no permission")
+			}
+			until, err := op.decideSignature(permission)
+			if err != nil || !until.lasts() {
+				t.Fatalf("decideSignature: %v, lasts %v", err, until.lasts())
+			}
+			f.clocks.advanceRunning(heldClearFor)
+			if !permission.lasts() || until.lasts() {
+				t.Fatalf("after the clearance: permission lasts %v, signature lasts %v", permission.lasts(), until.lasts())
+			}
+			op.stop(errStorageLost)
+			if _, err := op.decideSignature(permission); !errors.Is(err, errStorageLost) {
+				t.Fatalf("decideSignature after a refusal: %v, want %v", err, errStorageLost)
+			}
+		})
+	}
+}
+
+// What ends the clearance while the operation is still at its own check,
+// after the clearance was read, is not lost between that check and the
+// keyring's last question.
+func TestSealedSignatureLearnsWhatEndsTheClearanceDuringItsCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		come func(*testing.T, *sealedRunFixture, *storageOperation)
+		want bool
+	}{
+		{"nothing", func(*testing.T, *sealedRunFixture, *storageOperation) {}, true},
+		{"the job's marker", func(_ *testing.T, f *sealedRunFixture, op *storageOperation) {
+			op.clear.looks.remember(f.id, heldMarkerLook{state: markerMarked})
+		}, false},
+		{"a look that takes it back", func(t *testing.T, f *sealedRunFixture, op *storageOperation) {
+			putObject(t, f.store, lostMarkerName(f.id), []byte(`{"other":true}`))
+			if err := op.clear.look(context.Background()); !errors.Is(err, errHeldNotClear) {
+				t.Errorf("the look = %v, want errHeldNotClear", err)
+			}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedRunFixture(t)
+			_, op, _ := f.openWorkerOp(t, f.service)
+			op.setHardEnd(op.job.endBound, f.clocks.clocks().Custody)
+			// The lease is asked last in the operation's check, so its clock
+			// is read once the clearance has been.
+			came := false
+			now := func() time.Time {
+				if !came {
+					came = true
+					tc.come(t, f, op)
+				}
+				return f.service.now()
+			}
+			op.holdLease(t.Context(), now, f.service.now().Unix()+3600, time.Now().Add(time.Hour))
+			permission, ok := f.service.storage.sealed.keys.until(op.job.epoch)
+			if !ok {
+				t.Fatal("no permission")
+			}
+			until, err := op.decideSignature(permission)
+			if err != nil || !came {
+				t.Fatalf("decideSignature: %v, came %v", err, came)
+			}
+			if got := until.lasts(); got != tc.want {
+				t.Fatalf("the signature may be made: %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

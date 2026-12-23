@@ -1075,6 +1075,95 @@ func TestAKeptLookWithNoKnownAgeIsLookedForAgain(t *testing.T) {
 	}
 }
 
+// A watch tells what ended the clearance since it began, and keeps to it: a
+// later look that makes the job clear again does not unsay it. A renewed
+// clearance ends nothing.
+func TestHeldClearanceWatchTellsWhatEndsIt(t *testing.T) {
+	ctx := context.Background()
+	remove := func(t *testing.T, f *looksFixture) {
+		object, _ := f.store.object(lostMarkerName(heldTestID))
+		if err := f.store.Delete(ctx, lostMarkerName(heldTestID), object.generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		come  func(*testing.T, *looksFixture, *heldClearance)
+		ended bool
+		clear bool
+	}{
+		{"nothing", func(*testing.T, *looksFixture, *heldClearance) {}, false, true},
+		{"a later look that finds nothing", func(t *testing.T, f *looksFixture, c *heldClearance) {
+			f.clocks.advanceRunning(time.Second)
+			if err := c.look(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}, false, true},
+		{"a look that the store does not answer", func(t *testing.T, f *looksFixture, c *heldClearance) {
+			f.store.during = func(string) error { return errors.New("down") }
+			if err := c.look(ctx); err == nil {
+				t.Fatal("the look was answered")
+			}
+		}, false, true},
+		{"no marker at the marker's name", func(t *testing.T, f *looksFixture, c *heldClearance) {
+			putObject(t, f.store.fakeTimedStore, lostMarkerName(heldTestID), []byte(`{"v":1}`))
+			if err := c.look(ctx); !errors.Is(err, errHeldNotClear) {
+				t.Fatalf("the look = %v, want errHeldNotClear", err)
+			}
+		}, true, false},
+		{"no marker there, and then nothing", func(t *testing.T, f *looksFixture, c *heldClearance) {
+			putObject(t, f.store.fakeTimedStore, lostMarkerName(heldTestID), []byte(`{"v":1}`))
+			if err := c.look(ctx); !errors.Is(err, errHeldNotClear) {
+				t.Fatalf("the look = %v, want errHeldNotClear", err)
+			}
+			remove(t, f)
+			if err := c.look(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}, true, true},
+		{"a look whose beginning is not known", func(t *testing.T, f *looksFixture, c *heldClearance) {
+			working := f.clocks.clocks().Running()
+			f.clocks.setRunning(runningClockFailed)
+			err := c.look(ctx)
+			f.clocks.setRunning(working)
+			if !errors.Is(err, errHeldNotClear) {
+				t.Fatalf("the look = %v, want errHeldNotClear", err)
+			}
+		}, true, false},
+		{"the job's marker, seen by its own look", func(t *testing.T, f *looksFixture, c *heldClearance) {
+			f.mark(t, heldTestID, format3.PhaseMarked)
+			if err := c.look(ctx); !errors.Is(err, errHeldNotClear) {
+				t.Fatalf("the look = %v, want errHeldNotClear", err)
+			}
+		}, true, false},
+		{"the job's marker, seen by another look", func(_ *testing.T, f *looksFixture, _ *heldClearance) {
+			f.looks.remember(heldTestID, heldMarkerLook{state: markerMarked})
+		}, true, false},
+		{"another job's marker", func(_ *testing.T, f *looksFixture, _ *heldClearance) {
+			f.looks.remember(managedID(7), heldMarkerLook{state: markerMarked})
+		}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLooksFixture()
+			working := f.looks.clearance(heldTestID)
+			if err := working.look(ctx); err != nil {
+				t.Fatal(err)
+			}
+			watch := working.watch()
+			tc.come(t, f, working)
+			if got := watch.ended(); got != tc.ended {
+				t.Errorf("ended = %v, want %v", got, tc.ended)
+			}
+			if err := working.maySend(); (err == nil) != tc.clear {
+				t.Errorf("the job is clear: %v, want %v", err == nil, tc.clear)
+			}
+			if again := working.watch(); again.ended() && tc.clear {
+				t.Error("a watch that began after it tells it too")
+			}
+		})
+	}
+}
+
 // Whoever kept the place of the last marker is told, for each job, whether
 // its marker was seen after that place: by a look of any kind, or by one of
 // the searches. A look that found no marker, or that says nothing of the

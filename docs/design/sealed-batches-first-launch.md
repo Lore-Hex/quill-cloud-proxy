@@ -232,9 +232,11 @@ managed deadline.
   with it, and whoever reads the answer counts the same. There is no copy
   that could say something else than the answer does, after a fault of the
   store either.
-- **A run reads every listed answer before it writes.** A run starts by
-  listing the job's answers, and it checks every listed answer before it
-  writes anything. One answer that does not check ends the run.
+- **A run reads every listed answer before it adds to them.** A run starts
+  by listing the job's answers, and it checks every listed answer before it
+  writes an answer or publishes the progress it found. One answer that does
+  not check ends the run. Only the lease on the job is written while the
+  listing is read, as the next point says.
 - **Damage stops the run's writes.** When a run sees a stored answer that
   does not check, or a state that does not open, in its listing or under
   the name an item's answer was being written to, it writes nothing
@@ -319,14 +321,15 @@ none. What becomes of one depends on how far it was:
 - **Its final summary is stored.** Its owner reads the whole job with the
   two headers, as before, until the read window closes. What finishing had
   not yet removed stays.
-- **It has no summary, and its epoch is available.** It is passed over:
-  the older image opens the record and the manifest, sees what they are,
-  writes nothing, runs nothing and answers a read with
+- **It has no summary, and it is marked lost or its epoch is lost.** It is
+  given up as in every image: it is marked lost, if it is not yet, and a
+  read answers `410 sealing_key_lost`. The marker comes before the epoch: a
+  job that is marked stays given up on an instance that holds its epoch.
+- **It has no summary and no marker, and its epoch is available.** It is
+  passed over: the older image opens the record and the manifest, sees what
+  they are, writes nothing, runs nothing and answers a read with
   `503 batch_format_newer`. The job waits for the next image with the
   capabilities, or for the bucket's 30-day rule.
-- **It has no summary, and its epoch is lost.** It is given up as in every
-  image: the job is marked lost, and a read answers
-  `410 sealing_key_lost`.
 
 With `accept` the exception ends, as R requires for readers before
 writers: `accept` ships only after an image with every capability has run
@@ -366,7 +369,8 @@ storage. What S and D leave open for it is settled here.
   `503 batch_format_newer`, no work, no rewrite, no finishing. An image
   that does not have every operation of a sealed managed job (lines 6 and
   7 of the order of work) passes that job over in the same way, and "How
-  far back" keeps such an image from running once a sealed job can exist.
+  far back" keeps such an image from running once a sealed job can exist,
+  but for the one image that it names, and that one only under `test`.
 - **A finished record of another schema is not replaced.** The finished
   name is the one name a job writes without having read what is there.
   When that name holds a record of a schema other than the job's own, the

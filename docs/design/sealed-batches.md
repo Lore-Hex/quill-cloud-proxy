@@ -2037,11 +2037,12 @@ clock. For a signature that a worker makes for its job, those ends
 include the job's hard end and the end of its clearance ("Giving a job
 up"), and the worker is asked last whether it still stands by the act. It
 answers at once, without a lock, from its lease as it is at that moment,
-the end of the work done under it, the first refusal the worker met and
-the markers that the instance has seen since the worker's own check. So a
-refused renewal, an end of the work, or the job's marker seen by any look
-of the instance, that comes while the signature waits for the lock,
-refuses it.
+the end of the work done under it, the first refusal the worker met, and
+whether, since the worker's own check, a look has taken the clearance back
+or any look of the instance has seen the job's marker. So a refused
+renewal, an end of the work, something at the marker's name that does not
+read as a marker, or the job's marker, that comes while the signature waits
+for the lock, refuses it.
 
 For a worker that holds a job, the last decision before each act for the
 job also covers whether the job is clear ("Giving a job up") and the

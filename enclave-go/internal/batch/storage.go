@@ -218,10 +218,10 @@ type storageOperation struct {
 	clearUntil time.Duration
 	// leaseLost is set, without a lock, once the worker is known to have
 	// lost the job: the store refused a write of the job's record under the
-	// lease (publishLoss), or a decision found the lease past
-	// (operationLease.decide). It is never cleared, whatever error the
-	// operation recorded first, and every decision of a lease that the
-	// operation holds reads it.
+	// lease (publishLoss), or a decision found the lease in force past
+	// (decideLease). It is never cleared, whatever error the operation
+	// recorded first, and every decision of a lease that the operation holds
+	// reads it.
 	leaseLost atomic.Bool
 }
 
@@ -257,17 +257,11 @@ func (l operationLease) left() time.Duration {
 // copied before it is asked. It reads the clocks, and then the two events
 // that end the lease without a clock, each published without a lock and
 // read without one: the loss of the job (lost) and the end of the work (the
-// work's Done channel, taken when the lease was bound). A decision that
-// finds the lease past publishes the loss, so that the loss stays whatever
-// the clocks say later. An event published after the decision does not
-// recall the act it decided (docs/design/sealed-batches.md, "A holder stops
-// itself").
+// work's Done channel, taken when the lease was bound). An event published
+// after the decision does not recall the act it decided
+// (docs/design/sealed-batches.md, "A holder stops itself").
 func (l operationLease) decide() error {
-	if l.left() <= 0 {
-		l.lost.Store(true)
-		return errLeaseLost
-	}
-	if l.lost.Load() {
+	if l.left() <= 0 || l.lost.Load() {
 		return errLeaseLost
 	}
 	select {
@@ -278,6 +272,30 @@ func (l operationLease) decide() error {
 		return context.Canceled
 	default:
 		return nil
+	}
+}
+
+// decideLease is the lease's part of an act's decision, by the lease in
+// force (operationLease.decide), and whether the operation holds one. It
+// takes no lock. A lease that was replaced while its clocks were read, by a
+// renewal that the store has written, is not the one in force any more, and
+// the new one is asked instead of it. A decision that finds the lease in
+// force past publishes the loss, so that the loss stays whatever the clocks
+// say later.
+func (o *storageOperation) decideLease() (held bool, err error) {
+	for {
+		lease := o.lease.Load()
+		if lease == nil {
+			return false, nil
+		}
+		err := lease.decide()
+		if err != errLeaseLost {
+			return true, err
+		}
+		if o.lease.Load() == lease {
+			lease.lost.Store(true)
+			return true, err
+		}
 	}
 }
 
@@ -472,9 +490,9 @@ func (o *storageOperation) stoppedError() error {
 // and a worker collects its permission ends before it waits for the
 // clearance and marker locks. With those locks held only clocks remain to
 // be read, for the permission, the clearance and the hard end; the lease
-// comes last (operationLease.decide), which reads, without a lock, whether
-// the job was lost or the work under the lease ended. The operation's own
-// lock is held throughout.
+// comes last (decideLease), which reads, without a lock, whether the job was
+// lost or the work under the lease ended. The operation's own lock is held
+// throughout.
 func (o *storageOperation) check() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -528,8 +546,8 @@ func (o *storageOperation) checkItemStart() error {
 // permission or clearance: read the first stop last, even on a successful
 // check. The caller holds o.mu.
 func (o *storageOperation) finishCheck(err error) error {
-	if lease := o.lease.Load(); lease != nil && (err == nil || err == errSealedTooLateToStart) {
-		if ended := lease.decide(); ended != nil {
+	if err == nil || err == errSealedTooLateToStart {
+		if _, ended := o.decideLease(); ended != nil {
 			err = ended
 		}
 	}
@@ -590,17 +608,18 @@ func (o *storageOperation) checkRunLocked(starting bool) error {
 // the earliest end of the permission, the job's hard end and the clearance.
 // And it is what ends the right to the signature on another clock or at no
 // set time, which the keyring asks for last (HeldUntil.Stands), without a
-// lock: the lease as it is by then (operationLease.decide), renewed,
-// shortened, past, lost or dropped, with the end of the work under it; the
-// operation's first refusal; and the job's marker, seen by any look of this
-// instance. The place of the next marker is taken before the check, which
-// knows every marker up to there. The operation's lock is held throughout.
+// lock: the lease as it is by then (decideLease), renewed, shortened, past,
+// lost or dropped, with the end of the work under it; the operation's first
+// refusal; and what has ended the clearance before its time
+// (heldClearanceWatch), whichever look of this instance brought it. The watch
+// begins before the check, which knows all that came up to there. The
+// operation's lock is held throughout.
 func (o *storageOperation) decideSignature(until HeldUntil) (HeldUntil, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	var markers *heldMarkerNews
+	var watch *heldClearanceWatch
 	if o.clear != nil {
-		markers = o.clear.looks.place()
+		watch = o.clear.watch()
 	}
 	if end := o.hardEnd; end != nil {
 		until.Running = min(until.Running, end.Running)
@@ -616,11 +635,10 @@ func (o *storageOperation) decideSignature(until HeldUntil) (HeldUntil, error) {
 		until.Running = min(until.Running, o.clearUntil)
 	}
 	until.Stands = func() bool {
-		lease := o.lease.Load()
-		if leased && (lease == nil || lease.decide() != nil) {
+		if held, ended := o.decideLease(); ended != nil || leased && !held {
 			return false
 		}
-		if markers != nil && markers.markedSince(o.job.batchID) {
+		if watch != nil && watch.ended() {
 			return false
 		}
 		return o.stoppedError() == nil
@@ -639,11 +657,7 @@ func (o *storageOperation) decideSignature(until HeldUntil) (HeldUntil, error) {
 func (o *storageOperation) checkLease() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	lease := o.lease.Load()
-	if lease == nil {
-		return nil
-	}
-	err := lease.decide()
+	_, err := o.decideLease()
 	o.stop(err)
 	return err
 }

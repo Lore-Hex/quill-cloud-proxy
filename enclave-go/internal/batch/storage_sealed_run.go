@@ -417,24 +417,16 @@ func stopOnDamage(op *storageOperation, err error) error {
 }
 
 // loadSealedItemStates counts the listed answers of a sealed job: each is
-// read and checked, and the state stored in it is opened
-// (readSealedAnswerState), while op permits it. Nothing is written, and one
-// damaged answer anywhere in the listing ends the run.
+// read and checked, the state stored in it is opened, and the state is
+// accepted while the worker holds the job (readSealedAnswerState). Nothing is
+// written, and one damaged answer anywhere in the listing ends the run.
 func (s *Service) loadSealedItemStates(ctx context.Context, op *storageOperation, present []bool) ([]itemState, error) {
-	states, err := s.loadPresentItemStates(ctx, present, func(workCtx context.Context, index int) (itemState, error) {
+	return s.loadPresentItemStates(ctx, present, func(workCtx context.Context, index int) (itemState, error) {
 		if err := op.check(); err != nil {
 			return itemState{}, err
 		}
 		return s.readSealedAnswerState(workCtx, op, index)
 	})
-	if err != nil {
-		return nil, err
-	}
-	// The states are accepted together while the worker holds the job.
-	if err := op.checkLease(); err != nil {
-		return nil, err
-	}
-	return states, nil
 }
 
 // loadSealedItemStatesAndPending lists a sealed job's answers and counts
