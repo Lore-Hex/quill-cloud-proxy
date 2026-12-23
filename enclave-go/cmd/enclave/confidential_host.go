@@ -134,8 +134,9 @@ func applyHostPrivacyDefault(ctx context.Context, method, path string, body []by
 	return append(out, body[end:]...)
 }
 
-// skipJSONValue lets the decoder validate and step over a value without
-// copying it; json.Decoder hands UnmarshalJSON a view of its own buffer.
+// skipJSONValue lets the decoder validate and step over a value without a
+// second copy: json.Decoder hands UnmarshalJSON a view of its own buffer. The
+// decoder still buffers the body once (at most maxRequestBodyBytes).
 type skipJSONValue struct{}
 
 func (*skipJSONValue) UnmarshalJSON([]byte) error { return nil }
