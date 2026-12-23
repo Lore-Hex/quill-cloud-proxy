@@ -353,8 +353,7 @@ func providerPinAllowsExact(ctx context.Context, provider string) bool {
 	if !ok || len(pin) != 1 {
 		return false
 	}
-	_, allowed := pin[provider]
-	return allowed
+	return ProviderPinAllows(ctx, provider)
 }
 
 func (c *Client) authorizeAuctionGrant(

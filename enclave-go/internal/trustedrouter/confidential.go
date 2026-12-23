@@ -14,7 +14,7 @@ type requestFloorKey struct{}
 // WithRequestPrivacy carries the strongest requested floor through subcalls,
 // even when a dispatcher constructs a fresh request or chooses a fallback.
 func WithRequestPrivacy(ctx context.Context, model string, models []string, provider *qtypes.ProviderRouting) context.Context {
-	ctx = withProviderPin(ctx, provider)
+	ctx = withProviderPin(ctx, provider, model == PeanutModel && len(models) == 0)
 	if TrustedOnly(ctx) {
 		return ctx
 	}
@@ -103,12 +103,12 @@ func validateConfidentialAuthorization(ctx context.Context, authorization *Autho
 	}
 	if HasProviderPin(ctx) {
 		deny := &ControlPlaneError{StatusCode: 503, Type: "provider_pin_unavailable", Message: "No route matches the requested provider list."}
-		if authorization == nil || !ProviderPinAllows(ctx, authorization.Provider) ||
+		if authorization == nil || !pinAllowsRoute(ctx, authorization.Provider, authorization.Model, authorization.UpstreamModel, authorization.EndpointID, authorization.UsageType, authorization.BYOKProvider != "") ||
 			(authorization.BYOKProvider != "" && authorization.BYOKProvider != authorization.Provider) {
 			return deny
 		}
 		for _, candidate := range authorization.RouteCandidates {
-			if !ProviderPinAllows(ctx, candidate.Provider) ||
+			if !pinAllowsRoute(ctx, candidate.Provider, candidate.Model, candidate.UpstreamModel, candidate.EndpointID, candidate.UsageType, candidate.BYOKProvider != "") ||
 				(candidate.BYOKProvider != "" && candidate.BYOKProvider != candidate.Provider) {
 				return deny
 			}
@@ -176,7 +176,12 @@ func privateRouteAllowed(ctx context.Context, routeType, provider, model, upstre
 // PrivateDispatchAllowed checks the actual adapter arguments, including a
 // resolved BYOK credential, again on every dispatch attempt.
 func PrivateDispatchAllowed(ctx context.Context, provider, model, upstream, usage string, hasKey bool) bool {
-	if !ProviderPinAllows(ctx, provider) {
+	return PrivateEndpointDispatchAllowed(ctx, provider, model, upstream, "", usage, hasKey)
+}
+
+// PrivateEndpointDispatchAllowed also binds endpoint-scoped pins to the actual chat adapter.
+func PrivateEndpointDispatchAllowed(ctx context.Context, provider, model, upstream, endpoint, usage string, hasKey bool) bool {
+	if !pinAllowsRoute(ctx, provider, model, upstream, endpoint, usage, hasKey) {
 		return false
 	}
 	if !ConfidentialOnly(ctx) {
