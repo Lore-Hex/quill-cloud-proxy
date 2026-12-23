@@ -36,6 +36,10 @@ func confAITestRoute() InvokeOptions {
 	return InvokeOptions{Provider: "confidential-ai", Model: confAIModel, UpstreamModel: confAINative, UsageType: "Credits", EndpointID: confAIModel + "@confidential-ai/prepaid"}
 }
 
+func confAITestRoute1214() InvokeOptions {
+	return InvokeOptions{Provider: "confidential-ai", Model: confAIModel1214, UpstreamModel: confAINative1214, UsageType: "Credits", EndpointID: confAIModel1214 + "@confidential-ai/prepaid"}
+}
+
 func TestConfAIInvalidProofNeverDials(t *testing.T) {
 	for _, change := range []func(*confAIProof){
 		func(p *confAIProof) { p.Expires = time.Now() },
@@ -132,6 +136,19 @@ func TestConfAICache(t *testing.T) {
 
 func TestConfAIManagedOnly(t *testing.T) {
 	body := &qtypes.AnthropicMessagesRequest{Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "hi"}}}
+	old, next := confAITestRoute(), confAITestRoute1214()
+	if !confAIRoute(old, body) || !confAIRoute(next, body) {
+		t.Fatal("approved route rejected")
+	}
+	next.UpstreamModel = old.UpstreamModel
+	if confAIRoute(next, body) {
+		t.Fatal("accepted a mismatched native model")
+	}
+	next = confAITestRoute1214()
+	next.EndpointID = old.EndpointID
+	if confAIRoute(next, body) {
+		t.Fatal("accepted a mismatched billing endpoint")
+	}
 	for _, change := range []func(*InvokeOptions){
 		func(o *InvokeOptions) { o.Provider = "other" },
 		func(o *InvokeOptions) { o.Model = "other" },
@@ -148,7 +165,7 @@ func TestConfAIManagedOnly(t *testing.T) {
 	}
 	for _, kind := range []string{"image", "image_url", "input_image", "audio", "unknown"} {
 		body.Messages[0].Content = []any{map[string]any{"type": kind}}
-		if confAIRoute(confAITestRoute(), body) {
+		if confAIRoute(confAITestRoute(), body) || confAIRoute(confAITestRoute1214(), body) {
 			t.Fatal("media authorized")
 		}
 	}
@@ -174,12 +191,23 @@ func TestConfAIStreamContract(t *testing.T) {
 	const usage = "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n"
 	const done = "data: [DONE]\n\n"
 	start := strings.Replace(unidentified, "{", `{"model":"`+confAINative+`",`, 1)
-	if err := translateChatStream(strings.NewReader(start+usage+done), io.Discard, "confidential-ai", strictChatStream); err != nil {
+	if err := translateChatStreamForModel(strings.NewReader(start+usage+done), io.Discard, "confidential-ai", strictChatStream, confAINative); err != nil {
 		t.Fatalf("usage trailer without repeated model: %v", err)
+	}
+	next := strings.Replace(start, confAINative, confAINative1214, 1)
+	for _, tc := range []struct{ native, stream string }{
+		{confAINative1214, start + usage + done},
+		{confAINative, next + usage + done},
+		{confAINative1214, next + strings.Replace(usage, "{", `{"model":"`+confAINative+`",`, 1) + done},
+		{"", start + usage + done},
+	} {
+		if err := translateChatStreamForModel(strings.NewReader(tc.stream), io.Discard, "confidential-ai", strictChatStream, tc.native); err == nil {
+			t.Fatal("accepted a missing or mismatched dated model binding")
+		}
 	}
 	for _, first := range []string{unidentified, strings.Replace(start, confAINative, "other", 1)} {
 		var out bytes.Buffer
-		if err := translateChatStream(strings.NewReader(first+usage+done), &out, "confidential-ai", strictChatStream); err == nil || out.Len() != 0 {
+		if err := translateChatStreamForModel(strings.NewReader(first+usage+done), &out, "confidential-ai", strictChatStream, confAINative); err == nil || out.Len() != 0 {
 			t.Fatal("emitted data without the approved model")
 		}
 	}
@@ -187,7 +215,7 @@ func TestConfAIStreamContract(t *testing.T) {
 		start + done,
 		start + "data: {\"model\":\"other\",\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n" + done,
 	} {
-		if err := translateChatStream(strings.NewReader(stream), io.Discard, "confidential-ai", strictChatStream); err == nil {
+		if err := translateChatStreamForModel(strings.NewReader(stream), io.Discard, "confidential-ai", strictChatStream, confAINative); err == nil {
 			t.Fatal("accepted missing usage or a different model")
 		}
 	}
@@ -202,8 +230,13 @@ func TestConfAITLSDispatch(t *testing.T) {
 		{"stream", 200, 1}, {"wrong-leaf", 200, 0}, {"expired-at-dial", 200, 0}, {"refused", 503, 1}, {"redirect", 307, 1},
 		{"invalidated-after-tls", 200, 0}, {"permission-revoked", 200, 0},
 		{"invalidated-during-permission", 200, 0},
+		{"stream-1214", 200, 1}, {"wrong-revision-1214", 200, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			route := confAITestRoute()
+			if strings.HasSuffix(tc.name, "-1214") {
+				route = confAITestRoute1214()
+			}
 			var calls atomic.Int32
 			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -218,7 +251,7 @@ func TestConfAITLSDispatch(t *testing.T) {
 					Stream    bool
 					MaxTokens int `json:"max_tokens"`
 				}
-				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != confAINative || !body.Stream || body.MaxTokens != 97 {
+				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != route.UpstreamModel || !body.Stream || body.MaxTokens != 97 {
 					t.Error("wrong model, stream mode or explicit token cap")
 				}
 				if tc.status != 200 {
@@ -227,7 +260,11 @@ func TestConfAITLSDispatch(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, `data: {"id":"x","model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","choices":[{"delta":{"content":"ok"},"finish_reason":null}]}
+				responseModel := route.UpstreamModel
+				if tc.name == "wrong-revision-1214" {
+					responseModel = confAINative
+				}
+				_, _ = io.WriteString(w, `data: {"id":"x","model":"`+responseModel+`","choices":[{"delta":{"content":"ok"},"finish_reason":null}]}
 
 data: {"id":"x","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
 
@@ -257,7 +294,7 @@ data: [DONE]
 				}
 				return (&net.Dialer{}).DialContext(ctx, network, s.Listener.Addr().String())
 			}
-			req := &qtypes.OpenAIChatRequest{Model: confAIModel}
+			req := &qtypes.OpenAIChatRequest{Model: route.Model}
 			body := &qtypes.AnthropicMessagesRequest{
 				Messages:  []qtypes.AnthropicMessage{{Role: "user", Content: "hi"}},
 				MaxTokens: 97, MaxTokensExplicit: true,
@@ -298,7 +335,7 @@ data: [DONE]
 					})
 				}
 			}
-			err := m.InvokeStreaming(ctx, req, body, &out, confAITestRoute())
+			err := m.InvokeStreaming(ctx, req, body, &out, route)
 			if hooked && !connected.Load() {
 				t.Fatal("fixture failed before the final send check")
 			}
@@ -308,7 +345,7 @@ data: [DONE]
 			if calls.Load() != tc.wantCalls {
 				t.Fatalf("saw %d calls, want %d", calls.Load(), tc.wantCalls)
 			}
-			if tc.name == "stream" {
+			if tc.name == "stream" || tc.name == "stream-1214" {
 				if err != nil || !strings.Contains(out.String(), "content_block_delta") {
 					t.Fatalf("stream failed: %v", err)
 				}
@@ -356,8 +393,13 @@ func TestConfAILiveHandshake(t *testing.T) {
 
 func TestConfAILiveInference(t *testing.T) {
 	path := os.Getenv("TR_TEST_CONFAI_VERIFIER")
-	if path == "" || os.Getenv("TR_LIVE_CONFAI") != "1" {
+	mode := os.Getenv("TR_LIVE_CONFAI")
+	if path == "" || (mode != "1" && mode != "1214") {
 		t.Skip("requires local verifier and explicit paid smoke opt-in")
+	}
+	route := confAITestRoute()
+	if mode == "1214" {
+		route = confAITestRoute1214()
 	}
 	key := os.Getenv("CONFIDENTIAL_AI_API_KEY")
 	if key == "" {
@@ -374,7 +416,7 @@ func TestConfAILiveInference(t *testing.T) {
 	defer cancel()
 	const prompt = "Reply with just PONG."
 	const limit = 128
-	raw, err := json.Marshal(map[string]any{"model": confAINative, "messages": []map[string]string{{"role": "user", "content": prompt}}, "max_tokens": limit, "stream": false})
+	raw, err := json.Marshal(map[string]any{"model": route.UpstreamModel, "messages": []map[string]string{{"role": "user", "content": prompt}}, "max_tokens": limit, "stream": false})
 	if err != nil {
 		t.Fatal("encode")
 	}
@@ -398,20 +440,20 @@ func TestConfAILiveInference(t *testing.T) {
 		Usage openAIStreamUsage
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result) != nil ||
-		result.Model != confAINative || len(result.Choices) != 1 || result.Choices[0].Finish != "stop" ||
+		result.Model != route.UpstreamModel || len(result.Choices) != 1 || result.Choices[0].Finish != "stop" ||
 		!strings.Contains(strings.ToUpper(result.Choices[0].Message.Content), "PONG") ||
 		result.Usage.PromptTokens <= 0 || result.Usage.CompletionTokens <= 0 ||
 		result.Usage.TotalTokens != result.Usage.PromptTokens+result.Usage.CompletionTokens {
-		t.Fatalf("JSON failed: status=%d model_match=%t choices=%d input=%d output=%d", resp.StatusCode, result.Model == confAINative, len(result.Choices), result.Usage.PromptTokens, result.Usage.CompletionTokens)
+		t.Fatalf("JSON failed: status=%d model_match=%t choices=%d input=%d output=%d", resp.StatusCode, result.Model == route.UpstreamModel, len(result.Choices), result.Usage.PromptTokens, result.Usage.CompletionTokens)
 	}
 	t.Logf("JSON passed: exact model, input=%d output=%d", result.Usage.PromptTokens, result.Usage.CompletionTokens)
 	m := &multiClient{direct: newBootstrapDirectClients(map[string]string{"confidential-ai": key})}
 	m.direct["confidential-ai"].httpc = client
 	n := limit
-	req := &qtypes.OpenAIChatRequest{Model: confAIModel, MaxTokens: &n}
+	req := &qtypes.OpenAIChatRequest{Model: route.Model, MaxTokens: &n}
 	body := &qtypes.AnthropicMessagesRequest{Messages: []qtypes.AnthropicMessage{{Role: "user", Content: prompt}}, MaxTokens: limit, MaxTokensExplicit: true}
 	var out bytes.Buffer
-	if err := m.InvokeStreaming(ctx, req, body, &out, confAITestRoute()); err != nil {
+	if err := m.InvokeStreaming(ctx, req, body, &out, route); err != nil {
 		var e *upstreamHTTPError
 		if errors.As(err, &e) {
 			t.Fatalf("stream failed status=%d", e.status)

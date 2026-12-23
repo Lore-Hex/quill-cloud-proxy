@@ -1,8 +1,9 @@
 # Confidential.ai gateway verification
 
-The GCP, Azure and AWS multi-provider builds admit one exact managed text
-route for Confidential dispatch. The catalog is separate: keep it at ZDR
-until serving verification, then restrict the route to qualified fleets.
+The GCP, Azure and AWS multi-provider builds support the exact managed text
+identities for DeepSeek V4.1 Flash 1017 and 1214 separately. Never substitute
+one for the other. Keep new routes out of the catalog until serving verification,
+then restrict the route to qualified fleets.
 No user request can configure a trust anchor, target or verifier.
 Not eligible for the Trusted tier or BYOK.
 
@@ -27,7 +28,24 @@ Not eligible for the Trusted tier or BYOK.
   commit `680421d6940462fe391724cac4aefda20b2ee7e4`): allowlist seed
   `f0d749d9...` equals policy 0 and `component-set-tdx` `11c91df4...` equals
   each policy's components. Every image in every measured policy is in the
-  signed v0.26.2 bundle or C8s v0.144.0 statement.
+  signed v0.26.2, v0.26.4 or v0.26.5 bundles or the C8s v0.144.0 statement.
+- [v0.26.4](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.26.4)
+  and [v0.26.5](https://github.com/confidential-dot-ai/confidential-inference/releases/tag/v0.26.5):
+  verify each bundle with the same workflow and its exact tag. The hashes are
+  `6be17c62a96547e9ba3c6970502632dc01161326f45f5233633e7f9c1c508112`
+  and `a0d6afa72c304850661b025a013a0425673bca15a4d1d6f69e6f10a532f290c1`.
+  Their shared gateway image is
+  `sha256:9e9693428b1b64bf63b6894ef1ecc5304855f80d1c0e28249902d3b69feb6186`.
+  TA manifest, node image, C8s, engine and router images match v0.26.2.
+  Verify recipes.json against the signed bundle. The 1214 B300 recipe and
+  new worker agree on revision `8108c1f477ea07125394e8be834696f6f9b13cfe`
+  and manifest `d22f93c75eaf3ad06f03dbd669f80661d3cc5df4b72bee3e7170ed5623b1d75e`.
+  Policy changes add the 1214 pool, a model-routes data mount, catalog-based
+  routing and three fixed catalog/health error messages to the log filters.
+  The gateway usage bindings, router and model gate bind each exact dated
+  ID to itself. The catalog controls availability, not verification.
+  The sealed catalog and volume entries at 15 and 23 are part of the fixed
+  chain prefix; new secret entries are still refused.
 - Cluster `cl-f13f6c08be865df5` genesis is signed by the pinned operator
   P-256 key and names a backup operator key (DER SPKI SHA-256
   `7b25a39db64d588a2373b01ca4db9edfc734e7229748c69b621d2c8c0d92ef92`, as
@@ -37,14 +55,15 @@ Not eligible for the Trusted tier or BYOK.
   namespace is `confidential-inference-candidate`, hosts are
   `api.confidential.ai` and `api.candidate.confidential.ai`, and active slot
   is `gateway-a` (approved slots: `gateway-a`, `gateway-b`). Require the
-  seq 13 policy (current at the seq 14 floor) and route revision
-  `1797892072` or later.
+  seq 24 policy (current at the seq 26 floor) and route revision
+  `1798016380` or later. Only slot A may serve the exact overlap policy:
+  slot B still has the old single-model configuration.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
   (including the launch-file digest), mesh CA, workload and policy history.
-  The compiled floor is C8s sequence 14, hash
-  `02f6d917a4696b3458034e83015dec4d58318d9435abbc65d648898d45211c0c`.
+  The compiled floor is C8s sequence 26, hash
+  `a4b0810725c8404ecd256b656996f8e673caa8ef541323ac5bdb4800d9bd781f`.
   The signed policy list includes a genesis seed before this router's
   measured journal. Require the reviewed prefix and a journal matching
   every applied policy, including the allowlist in the fresh mesh stamp.
@@ -58,21 +77,21 @@ Not eligible for the Trusted tier or BYOK.
   or switch in either order. Keep both hosts, root prefix, namespace,
   workload/address pairing, port 9443 and 24-hour TA poll limit fixed.
   No operator, TA, node, model or access changes are auto-approved.
-- To reproduce the shape pins from the reviewed policy entry 13, parse its
-  allowlist with JSON numbers preserved. Remove the gateway workload
+- To reproduce the shape pins from the reviewed policy entry 24, parse its
+  allowlist with JSON numbers preserved. Remove both gateway workloads
   from the workloads map. In the telemetry collector's sole configuration
   argument, normalize only the single framework release label
-  (`[\"framework_release\"], \"<release>\")`) to `v0.26.2`; it must match a
-  gateway tag in this same signed policy, including during slot overlap.
+  (`[\"framework_release\"], \"<release>\")`) from `v0.26.4` to `v0.26.5`.
+  In subsequent policies this label must match an admitted slot.
   The fixed `"candidate"` deployment label and every other byte of the
   argument, including its filter expressions, are pinned as part of the
   base shape. Hash the remaining policy with Go's compact
-  `json.Marshal` (sorted map keys). In the removed workload, omit only
+  `json.Marshal` (sorted map keys). In the removed gateway-a, omit only
   `containers[0].digest`, `image` and the two `env.values` keys
   `CI_FRAMEWORK_RELEASE` and `CI_FRAMEWORK_RELEASE_BUNDLE_SHA256`, then
   hash the same way. Both slots (`gateway-a` and `gateway-b`) must match
   that template. The image repository is fixed and its reference must
-  contain its exact digest. The original release (`v0.26.2`) requires its
+  contain its exact digest. The minimum release (`v0.26.5`) requires its
   original bundle and image. A later stable release is authorized by the
   signed chain, not a new Sigstore check by the serving process. The exact,
   **unmodified** route and policy digests still accompany every request;
@@ -95,10 +114,9 @@ Not eligible for the Trusted tier or BYOK.
 
 ## Before merge and promotion
 
-1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.26.2/docs/verification.md),
+1. Follow [the release checklist](https://github.com/confidential-dot-ai/confidential-inference/blob/v0.26.5/docs/verification.md).
    Where it reads a fixed `gateway` workload, inspect the gateway slots
-   each policy actually contains (`gateway`, `gateway-a` or both in the
-   history; `gateway-a` today).
+   each policy actually contains, including the non-serving slot.
    The deployment's `worker.yaml`, `cds-config.yaml` and `mesh-ca.pem` have
    NOT yet been received from the provider: the nodes document (including
    `launch_file_digest`
@@ -114,8 +132,9 @@ Not eligible for the Trusted tier or BYOK.
 2. Recheck the selected deployment before shipping. Update the floor and
    trust anchors through review, never by copying untrusted live measurements.
    Do not relax a refused policy to recover availability. Only managed text
-   DeepSeek V4.1 Flash 1017 is in scope. Confirm no other model depends on
-   the direct Confidential.ai client. Keep the catalog at ZDR during rollout.
+   DeepSeek V4.1 Flash 1017 and 1214 are in scope. Do not activate a new
+   route on policy membership alone. Check /v1/provider/models readiness
+   and price and the managed /v1/models listing for the same exact ID.
 3. Verify the packaged helper, user isolation, connectivity, live attestation
    and bounded JSON and streaming responses on every targeted fleet. In Nitro,
    both the verifier and inference client originate TLS in the enclave via
@@ -143,6 +162,6 @@ TR_TEST_CONFAI_PACKAGED=1. Run the test as the launcher with /confai-attest,
 real UID/GID change and sanitized environment, and expects an authenticated
 TLS peer to refuse a credential-free, empty JSON request with 401. Only
 with explicit paid smoke authorization, select TestConfAILiveInference with
-TR_LIVE_CONFAI=1 and CONFIDENTIAL_AI_API_KEY in the test environment. It makes
+TR_LIVE_CONFAI=1 (1017) or TR_LIVE_CONFAI=1214 and CONFIDENTIAL_AI_API_KEY. It makes
 one JSON and one streaming request, at most 128 output tokens each, and never
 prints the key or completion. These local checks are not fleet evidence.

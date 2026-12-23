@@ -357,7 +357,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		}
 	}
 	if normalizeDirectProvider(provider) == "confidential-ai" {
-		if httpc == nil || baseURL != confAIBase || upstreamModel != confAINative || options.wireModel != "" {
+		if httpc == nil || baseURL != confAIBase || confAIModelFor(upstreamModel) == "" || options.wireModel != "" {
 			return errConfAI
 		}
 		if _, ok := httpc.Transport.(*confAITransport); !ok {
@@ -468,10 +468,10 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		return translateOpenAICompletionToAnthropic(resp.Body, out, normalizeDirectProvider(provider))
 	}
 	policy := standardChatStream
-	if req.Model == "deepseek/deepseek-v4.1-flash-1017" || provider == "confidential-ai" {
+	if req.Model == "deepseek/deepseek-v4.1-flash-1017" || normalizeDirectProvider(provider) == "confidential-ai" {
 		policy = strictChatStream
 	}
-	return translateChatStream(resp.Body, out, normalizeDirectProvider(provider), policy)
+	return translateChatStreamForModel(resp.Body, out, normalizeDirectProvider(provider), policy, upstreamModel)
 }
 
 func buildOpenAICompatibleRequest(

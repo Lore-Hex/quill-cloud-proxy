@@ -89,6 +89,15 @@ const (
 const relicNative = "relic-y2k-20b-chat"
 
 func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy) error {
+	return translateChatStreamForModel(r, w, provider, policy, "")
+}
+
+func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy, native string) error {
+	// A mixed rollout must never accept a different dated model, even
+	// when both revisions have independently approved transports.
+	if provider == "confidential-ai" && (policy != strictChatStream || confAIModelFor(native) == "") {
+		return errConfAI
+	}
 	var expectedModel string
 	switch provider {
 	case "onton":
@@ -219,7 +228,7 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 		if attestedConfAI {
 			if len(chunk.Model) != 0 {
 				var model string
-				if json.Unmarshal(chunk.Model, &model) != nil || model != confAINative {
+				if json.Unmarshal(chunk.Model, &model) != nil || model != native {
 					return invalid()
 				}
 				confAIModelSeen = true
