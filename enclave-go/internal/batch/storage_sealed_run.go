@@ -453,8 +453,14 @@ func (s *Service) loadSealedItemStatesAndPending(ctx context.Context, op *storag
 // sealedItemContext is the context in which one item of a sealed job is
 // executed: the job's operation, whose check every send asks, and the item's
 // own mark, under which the control plane's client authorizes and settles it.
+// The mark names the job by its manifest, so that a later attempt of the item
+// gets the authorization back that this one was given.
 func sealedItemContext(ctx context.Context, op *storageOperation, id string, index int64) context.Context {
-	return trustedrouter.WithSealedItem(storageContext(ctx, op), id, index)
+	ctx = trustedrouter.WithSealedItem(storageContext(ctx, op), id, index)
+	if op == nil {
+		return ctx
+	}
+	return trustedrouter.WithSealedItemJob(ctx, op.job.manifestHash)
 }
 
 func (s *Service) executeAndCheckpointSealed(

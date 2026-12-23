@@ -253,13 +253,25 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 	if err != nil {
 		return nil, -1, err
 	}
-	if plan == nil && c.spendLease != nil && c.shadow == nil {
+	_, _, sealed := SealedItem(ctx)
+	if nonce := sealedInvocationNonce(ctx); nonce != "" {
+		invocationNonce = nonce
+	}
+	if plan == nil {
 		// Always overwrite this field at the last ordinary-authorize seam. No
-		// caller-controlled request field can select or influence the nonce.
+		// member of a caller's request can select the nonce.
 		body["invocation_nonce"] = invocationNonce
-		body["spend_lease_echo"] = c.spendLease.state.BeforeRequest(lookupHash, estimateRequest, c.spendLease.now())
-	} else if plan == nil {
-		body["invocation_nonce"] = invocationNonce
+	}
+	if plan == nil && c.spendLease != nil && c.shadow == nil {
+		echo := c.spendLease.state.BeforeRequest(lookupHash, estimateRequest, c.spendLease.now())
+		// The echo says how the lease stands now, and the control plane
+		// compares it when the request comes again under its key. A sealed
+		// item has to send the same request each time, so it sends no echo.
+		// It counts in the echo of the key's next request, as every request
+		// does.
+		if !sealed {
+			body["spend_lease_echo"] = echo
+		}
 	}
 	// Marshal once: SignAuthorize and the retry transport share this exact
 	// slice, so the digest cannot drift from the bytes put on the wire.
@@ -308,9 +320,16 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 	if body["route_type"] == "designs" {
 		authority = 0
 	}
-	controlPlaneEndpoint, err := c.postJSONBytesWithRetryFromEndpoint(
-		ctx, spendlease.AuthorizePath, bodyBytes, out, policy, authority, bootAuthHeader,
-	)
+	post := func(authority int) (int, error) {
+		return c.postJSONBytesWithRetryFromEndpoint(
+			ctx, spendlease.AuthorizePath, bodyBytes, out, policy, authority, bootAuthHeader,
+		)
+	}
+	if sealed {
+		send := post
+		post = func(authority int) (int, error) { return c.untilAdmitted(ctx, authority, send) }
+	}
+	controlPlaneEndpoint, err := post(authority)
 	if err != nil {
 		return nil, controlPlaneEndpoint, err
 	}

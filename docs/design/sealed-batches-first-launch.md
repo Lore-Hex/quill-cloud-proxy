@@ -209,21 +209,101 @@ managed deadline.
   whatever a provider client allows one attempt. No client's limit bounds
   an item: one allows an hour while a stream makes progress, and a
   request's candidates run one after another. An item the deadline cuts
-  ends as a request a provider failed ends: the gateway answers
-  `502 provider_error`, gives its hold back and settles nothing, and that
-  answer is sealed and stored as the item's. An item started at the
+  while a provider works on it ends as a request a provider failed ends:
+  the gateway answers `502 provider_error`, gives its hold back and
+  settles nothing, and that answer is sealed and stored as the item's. An
+  item that is cut while it asks for its authorization ends as a request
+  that got none. One that is cut while it waits for the answer to its
+  settlement may have been charged. Its hold is not given back, and it
+  ends as a request whose settlement was not answered. A refund may take
+  up to ten seconds more than the 50 minutes. An item started at the
   managed deadline ends ten minutes before the hard end, and its answer
   is sealed and stored in those ten minutes.
-- **An answer keeps the item's charge.** What an item's settlement charged
-  is kept in its answer and its state, for a failed item as for one that
-  succeeded: a request can be settled and still end in an error, as an
-  embedding that cannot be encoded does. The charge is the one the
-  gateway reports after it has priced the settlement, the price it
-  promised included when the settlement is left to be retried. A cost
-  that is not known never replaces a known one. The final summary's total
-  is the sum of the costs the answers carry. An item whose cost the
-  gateway never learned adds nothing to it, so the total can be less than
-  what was charged; what is owed is what the control plane's ledger says.
+- **An item waits for a key that is busy.** The control plane lets an
+  API key have only so many authorizations under way at once, and an
+  address send only so many requests in a time. It refuses the next one
+  before it reserves anything for it: `429` of the type `rate_limited`.
+  That says nothing of the item, and nobody waits who could ask again,
+  so the item does: it sends the same authorization, with the same
+  idempotency key and nonce. Its pauses are drawn from a range that
+  grows. They are at most 20 seconds, and as far as that allows none is
+  shorter than the seconds that the refusal's `Retry-After` gives. No
+  attempt begins half an hour after the first one that the item made in
+  this run, or later; one that has begun by then is not cut for that.
+  None begins either once the item's 50 minutes, which this time is part
+  of, are over or its run was stopped. An item that is still refused
+  then ends as a failed item, and what was refused charged nothing. No
+  other refusal is waited out. It is the item's answer after the retries
+  that every authorization has, and so is a limit that the key's owner
+  set.
+- **All attempts of an item are one invocation, and one charge at
+  most.** A run can end with an item in hand: its instance stopped, or
+  lost the job, or another item ended the run. The item has no stored
+  answer then and is run again, as long as the job can go on and an item
+  may still start. One that is not is answered `batch_item_not_run` when
+  the job is finished. The control plane answers a second authorization
+  under the item's key with the first one, and says with which invocation
+  nonce that was made. A gateway uses such an answer only when the nonce
+  is its own, so every attempt of an item gives the same one: the first 16
+  bytes of the SHA-256 of a label, the digest of the job's manifest and
+  the item's index. The key alone would not do. A caller names the
+  batch, and can give a new job the id of one that was removed, or use
+  an item's key for a request that is no item's; neither has the nonce,
+  so neither is served on what the item was authorized for. The control
+  plane closes an authorization one time, with the first settlement or
+  refund that arrives, and answers every later one with how it was
+  closed. So the item is charged once at most, whichever attempt that
+  was for: the first one, when its settlement arrived before its answer
+  was lost, and nobody, when it had given its hold back.
+- **A later attempt learns its price.** An attempt that got back the
+  item's authorization works out no price of its own, because the charge
+  may be that of another attempt with other usage. It takes the cost from
+  the control plane's answer to its settlement or refund, and sends that
+  again, with pauses as above, until it has one. An answer says how this
+  authorization was closed, and at what cost. A reply that calls the
+  outcome pending, or names no amount, is none. The wait also ends when
+  the control plane refuses the settlement or refund itself, when the
+  item's time is over, when its run is stopped and when its job may send
+  nothing more. Without an answer the item ends as a failed item whose
+  cost the gateway never learned, or, if its run was stopped, is run
+  again. A provider may be paid for every attempt.
+- **A stopped item leaves its hold to the next attempt.** From the
+  moment a run is stopped it sends no refund for the items it has in
+  hand. Given back, a hold would leave the next attempt an authorization
+  that can no longer be charged. What the run had sent for an item before
+  that counts all the same. An item that fails, or that its 50 minutes
+  cut while a provider works on it, gives its hold back as every request
+  does. From the job's hard end on, an item in hand sends nothing any
+  more, and no refund either. A settlement that was left to be sent later
+  is for work that was done, and still goes out then, as S says. A hold
+  that no attempt closes ends with the control plane's expiry sweep. That
+  is also so when no later attempt gets as far as the item's
+  authorization.
+- **What the next attempt needs.** An item that had an authorization has
+  to come back with the same request. The control plane compares the two,
+  and refuses a key that comes back with another one. For an item's key
+  it lets the region differ, because the next attempt may run in another
+  one; before it has that rule, an item that comes back from another
+  region is refused. An attempt that differs in more, because a release
+  between the two changed what a gateway sends for the same item, is
+  refused. So is one of a build that does not give the nonce above,
+  after one that does, and the other way round ("How far back"). The
+  item ends as a failed item then. If the first attempt had been
+  charged, the charge is given back on request ("Compensation").
+- **An answer keeps the item's charge.** What an item's settlement
+  charged is kept in the state that is stored with its answer, for a
+  failed item as for one that succeeded: a request can be settled and
+  still end in an error, as an embedding that cannot be encoded does.
+  The charge is the one the gateway reports after it has priced the
+  settlement, the price it promised included when the settlement of an
+  item's first attempt is left to be retried. A cost that is not known
+  never replaces a known one. The customer sees a cost in the response
+  of an item that succeeded, and the sum of all of them, those of failed
+  items too, in the final summary. The answer of a failed item has its
+  error and no cost. The sum can differ from what was charged: a cost
+  that the gateway never learned is not in it, and a promised price can
+  be booked as another one. What is owed is what the control plane's
+  ledger says.
 - **An item's state stands in its answer, and nowhere else.** S keeps the
   separate state object of today beside each answer, as an index that is
   rebuilt when it is missing. A worker reads and checks every stored answer
@@ -303,11 +383,20 @@ rollback target either. The table lists required capabilities.
 | Once this has been on in production | Every image that runs, or can be rolled back to, must |
 | --- | --- |
 | `test` (the first sealed job) | run custody and be on the custody list in force; read schema 2; serve finished answers without a key and enforce the 28-day read boundary; give up a job whose epoch is lost. All but the one image named below must also run and finish sealed jobs, refuse the provider-native path and forward no label for them |
-| `accept` | have every capability of the row above, without exception |
+| `accept` | have every capability of the row above, without exception, and give every attempt of an item the same invocation nonce ("Sealed managed execution") |
 
 Turning create back to `off` stops new sealed creates. It does not stop
 the workers, and it removes none of these capabilities. The jobs that
 exist are run, read and finished by that image.
+
+The first images that carried `test` gave each attempt of an item a nonce
+of its own. They run and finish sealed jobs. But when such an image and one
+with the common nonce take a job over from each other, in either direction,
+the items that were in hand are refused and end as failed items. Under
+`test` that can happen only to our own jobs, and no job that was running
+then is evidence for "Qualification". Under `accept` it must not happen, so
+both the image that runs and the one that a rollback returns to have the
+common nonce by then.
 
 The first image with every capability may itself carry `test`. The one
 exception in the first row is the image that ran before it, so that a
@@ -714,7 +803,7 @@ together:
 3. **The control plane and the store.** The test workspace's attempts,
    charges, reservations and late work reconciled: every authorization
    settled or released, no reservation left, and the charges equal to the
-   costs the answers carry; holder marks and no
+   costs that the answers and the summaries show; holder marks and no
    unexpected loss decision; a finished read from an instance that holds
    no epoch.
 4. **Targeted failures**, in tests and reviews: an expired permission, a
@@ -782,6 +871,13 @@ on.
   lifecycle rule covers every object a sealed job writes, with no
   earlier removal rule, versioning or soft delete.
 - A release and a rollback rehearsal passed with sealed jobs outstanding.
+  The rehearsal may be the release of a revert at `test`. It counts when
+  the builds on both sides have what "How far back" asks for `accept`, the
+  release passed its blocking custody checks, and the incoming workers
+  finished the outgoing ones' jobs with verified answers and summaries and
+  with charges that agree with the ledger. Tests show separately that
+  turning create back alone refuses new sealed creates from other callers,
+  while the jobs that exist finish and stay readable.
 - The public text is written and reviewed. It explains the read window,
   lifecycle eligibility and how to ask for a charge back. It promises
   neither a precise removal time nor access after the summary is gone.
@@ -840,6 +936,7 @@ public text does not say so.
 | Owner deletion and the seven-day task (3b) | Before any image starts a deletion, every running and rollback image must honour deletion markers and finish removals. Verify owner deletion and removal by age in production as part of that program |
 | Sealed items on orchestration routes | Every charge of such a route carrying the item's identity |
 | Compensation without a request | An authenticated report from the gateway of what was given up and which items did not run, kept apart from the job's objects |
+| The cost of a failed item in its own answer | A new member of the opened answer, which every client has to know before a gateway writes it |
 | First advertisement only with a recent holder in another region | Evidence per epoch and region with its time. It is about a loss outside any release, which the interlock does not claim |
 | Independent authority for the interlock | A second administrator |
 | Media (step 5) | `accept`, and its own plan for storage |

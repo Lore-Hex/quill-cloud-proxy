@@ -1627,6 +1627,14 @@ func (c *Client) refundDetailed(
 		auth.auctionRun.recordFailed(status, errorType)
 		return &SettleResult{}, nil
 	}
+	if sealedItemStopped(ctx) {
+		// The item did not fail. It can be run again, and that attempt gets
+		// this hold back under the item's key and closes it. Given back here,
+		// the hold would leave the next attempt an authorization that can no
+		// longer be charged. If no attempt comes, the hold ends with the
+		// control plane's expiry sweep.
+		return &SettleResult{}, nil
+	}
 	if !sealedRequest(ctx, auth) {
 		ctx = c.withShadowHeader(ctx, auth, Usage{}, "refund")
 	}
@@ -1638,7 +1646,12 @@ func (c *Client) refundDetailed(
 		noteUnansweredSealedSettlement(ctx, Usage{})
 		return nil, err
 	}
-	return c.postRefund(ctx, auth.pinnedControlPlaneEndpoint(), body, "")
+	var result *SettleResult
+	err = c.untilAnswered(unlessStopped(ctx), auth, func(ctx context.Context) (err error) {
+		result, err = c.postRefund(ctx, auth, auth.pinnedControlPlaneEndpoint(), body, "")
+		return err
+	})
+	return result, err
 }
 
 // buildRefundBody returns the exact bytes a refund sends. The request log id
@@ -1693,8 +1706,8 @@ func buildRefundBody(
 	return marshalControlPlaneBody(ctx, auth, refundPath, body, sealedRefundBody)
 }
 
-// postRefund sends a refund once, at endpoint (-1: the first dialable
-// authority).
+// postRefund sends auth's refund once, at endpoint (-1: the first dialable
+// authority). auth is nil for a refund that was frozen.
 //
 // A refund closes an authorization, so it must LEAVE, whatever has happened
 // to the request it belongs to. A draining gateway cancels in-flight
@@ -1705,14 +1718,14 @@ func buildRefundBody(
 // version-skew ones in this file). It is a property of a refund, so it
 // lives here: the request's values are kept, its cancellation is dropped,
 // and the call gets its own deadline.
-func (c *Client) postRefund(ctx context.Context, endpoint int, body []byte, bootAuth string) (*SettleResult, error) {
+func (c *Client) postRefund(ctx context.Context, auth *Authorization, endpoint int, body []byte, bootAuth string) (*SettleResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refundDeadline)
 	defer cancel()
 	if sealedRequest(ctx, nil) {
-		return c.postSealedRefund(ctx, endpoint, body, bootAuth)
+		return c.postSealedRefund(ctx, auth, endpoint, body, bootAuth)
 	}
 	var decoded struct {
 		Data SettleResult `json:"data"`

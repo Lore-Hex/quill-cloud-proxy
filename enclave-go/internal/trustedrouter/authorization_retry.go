@@ -50,8 +50,9 @@ type authorizationInvocation struct {
 }
 
 // WithAuthorizationInvocation marks a context as one public invocation. The
-// nonce itself is generated lazily at the authorize decode seam, remains
-// enclave-local, and is shared by every authorization made for that invocation.
+// nonce itself is generated lazily at the authorize decode seam, is sent to
+// the control plane only, and is shared by every authorization made for that
+// invocation. An item of a sealed job has another (sealedItemNonce).
 func WithAuthorizationInvocation(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

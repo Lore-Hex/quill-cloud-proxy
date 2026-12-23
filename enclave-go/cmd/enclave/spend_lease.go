@@ -26,8 +26,9 @@ func initializeSpendLeaseShadow(ctx context.Context, gateway *trustedrouter.Clie
 		}
 	}
 	// Configure even without a valid verifier so every authorize still carries
-	// the flag-on dormant echo and boot signature. Invalid issuer config can
-	// never accidentally become authority.
+	// the flag-on dormant echo and boot signature. (A sealed batch's item is
+	// signed too and never sends an echo.) Invalid issuer config can never
+	// accidentally become authority.
 	gateway.ConfigureSpendLeaseShadow(receiptSigner, verifier)
 	gateway.ConfigureSpendLeaseLocalAdmission(boot.SpendLeaseLocalAdmission)
 	gateway.StartSpendLeaseBootRegistration(ctx, receiptSigner, currentSpendLeaseEvidence)

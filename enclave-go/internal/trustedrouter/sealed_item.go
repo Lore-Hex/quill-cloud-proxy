@@ -3,7 +3,11 @@ package trustedrouter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -11,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -20,13 +25,95 @@ type sealedItem struct {
 	batchID string
 	index   int64
 	settled *sealedSettlementRecord
+	// nonce is the invocation nonce of the item's authorization
+	// (WithSealedItemJob). Without one the invocation has its own, as every
+	// other request has.
+	nonce string
+	// stopped reports whether the run that the item was marked in was stopped.
+	stopped func() bool
 }
 
 // WithSealedItem marks ctx as carrying the request of item index of the
 // sealed batch batchID (first launch design, "The idempotency key"). The
 // marker belongs to one worker attempt and must not be shared across items.
+// ctx is the run's: when it is canceled the run was stopped, and the item is
+// left to a later one (sealedItemStopped).
 func WithSealedItem(ctx context.Context, batchID string, index int64) context.Context {
-	return context.WithValue(ctx, sealedItemKey{}, sealedItem{batchID: batchID, index: index, settled: &sealedSettlementRecord{}})
+	return context.WithValue(ctx, sealedItemKey{}, sealedItem{
+		batchID: batchID, index: index, settled: &sealedSettlementRecord{},
+		stopped: func() bool { return errors.Is(ctx.Err(), context.Canceled) },
+	})
+}
+
+// WithSealedItemJob names the job of ctx's item by the digest of the job's
+// manifest, so that every attempt of the item is one invocation to the
+// control plane (sealedItemNonce).
+func WithSealedItemJob(ctx context.Context, manifest [sha256.Size]byte) context.Context {
+	item, ok := ctx.Value(sealedItemKey{}).(sealedItem)
+	if !ok {
+		return ctx
+	}
+	item.nonce = sealedItemNonce(manifest, item.index)
+	return context.WithValue(ctx, sealedItemKey{}, item)
+}
+
+// sealedItemNonce is the invocation nonce of item index of the job whose
+// manifest has the digest manifest. The control plane answers a second
+// authorization under the item's key with the first one and with the nonce
+// that was given then, and the client uses such an answer only when the nonce
+// is its own. An item that has no stored answer when its run ends can be run
+// again, here or by another gateway. It gives the same nonce, so it gets back
+// the authorization that it had, if it had one, and the control plane closes
+// that one time.
+//
+// The key alone would not do. A caller names a batch, and can give a new job
+// the id of one that was removed, or send an ordinary request under an item's
+// key. The job has another manifest and the request a nonce of its own, so
+// neither is let in on what the item was authorized for.
+func sealedItemNonce(manifest [sha256.Size]byte, index int64) string {
+	digest := sha256.New()
+	digest.Write([]byte("trustedrouter sealed batch item invocation v1\x00"))
+	digest.Write(manifest[:])
+	_ = binary.Write(digest, binary.BigEndian, index)
+	return hex.EncodeToString(digest.Sum(nil)[:16])
+}
+
+// sealedInvocationNonce is the nonce of ctx's item, or "" for a request that
+// has only the nonce of its own invocation.
+func sealedInvocationNonce(ctx context.Context) string {
+	item, _ := ctx.Value(sealedItemKey{}).(sealedItem)
+	return item.nonce
+}
+
+// sealedItemStopped reports whether ctx carries a sealed item whose run was
+// stopped: the process ends, the worker lost the job, or another item ended
+// the run. The item's own deadline and the job's hard end are not that: an
+// item that they end has failed.
+func sealedItemStopped(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	item, ok := ctx.Value(sealedItemKey{}).(sealedItem)
+	return ok && item.stopped != nil && item.stopped()
+}
+
+// unlessStopped is ctx, and for a sealed item one under which nothing leaves
+// once the item's run was stopped. That is asked with the job's own
+// permission, as each request leaves, and after it: the permission can be
+// waited for, and the run can be stopped meanwhile.
+func unlessStopped(ctx context.Context) context.Context {
+	if _, _, marked := SealedItem(ctx); !marked {
+		return ctx
+	}
+	return sendcheck.With(ctx, func() error {
+		if err := sendcheck.Check(ctx); err != nil {
+			return err
+		}
+		if sealedItemStopped(ctx) {
+			return context.Canceled
+		}
+		return nil
+	})
 }
 
 // SealedSettlement is what a settlement of a marked request charged: the
@@ -570,9 +657,11 @@ func marshalControlPlaneBody(ctx context.Context, auth *Authorization, path stri
 }
 
 // The outer handler needs only the error, but the sealed worker needs
-// the recorded outcome too. Make one request with the same budget and
-// endpoint as an ordinary refund. Never retry a charge to find its price.
-func (c *Client) postSealedRefund(ctx context.Context, endpoint int, body []byte, bootAuth string) (*SettleResult, error) {
+// the recorded outcome too. This makes one request, with the same budget and
+// endpoint as an ordinary refund. For an item's later attempt, a reply that
+// does not say how the authorization was closed is an error, and the refund
+// is sent again (untilAnswered).
+func (c *Client) postSealedRefund(ctx context.Context, auth *Authorization, endpoint int, body []byte, bootAuth string) (*SettleResult, error) {
 	var raw json.RawMessage
 	if _, err := c.postJSONBytesWithBootAuthAtEndpoint(ctx, refundPath, body, &raw, endpoint, bootAuth); err != nil {
 		noteUnansweredSealedSettlement(ctx, Usage{})
@@ -590,14 +679,15 @@ func (c *Client) postSealedRefund(ctx context.Context, endpoint int, body []byte
 		noteUnansweredSealedSettlement(ctx, Usage{})
 		return nil, fmt.Errorf("trustedrouter: invalid sealed refund")
 	}
-	confirmed := sealedBookingConfirmed(body, data, &result, nil)
-	if !confirmed && sealedDetached(ctx) {
+	if (sealedDetached(ctx) || auth.SealedItemAgain()) && !sealedAuthorizationClosed(body, data, &result, nil) {
+		noteUnansweredSealedSettlement(ctx, Usage{})
 		return nil, fmt.Errorf("trustedrouter: unconfirmed sealed refund")
 	}
-	if !confirmed || !sealedBound(ctx) {
-		noteUnansweredSealedSettlement(ctx, Usage{})
+	booked := sealedBound(ctx) && sealedBookingConfirmed(body, data, &result, nil)
+	if booked || auth.SealedItemAgain() {
+		recordSealedBilling(ctx, Usage{InputTokens: result.InputTokens, OutputTokens: result.OutputTokens}, &result, booked)
 	} else {
-		recordSealedBilling(ctx, Usage{InputTokens: result.InputTokens, OutputTokens: result.OutputTokens}, &result, true)
+		noteUnansweredSealedSettlement(ctx, Usage{})
 	}
 	return &result, nil
 }
@@ -638,27 +728,35 @@ func sealedBookingFields(raw []byte) (map[string]json.RawMessage, bool) {
 
 // postSealedSettlement shares the original frozen body, authority and
 // retry policy. Read terminal evidence from the billing reply itself,
-// before the gateway enriches usage for its caller.
+// before the gateway enriches usage for its caller. For an item's later
+// attempt, a reply that does not say how the authorization was closed is no
+// answer, and the settlement is sent again (untilAnswered).
 func (c *Client) postSealedSettlement(ctx context.Context, auth *Authorization, body []byte, usage Usage) (*SettleResult, error) {
-	var raw json.RawMessage
-	if err := c.postSettlementJSON(ctx, auth, body, &raw); err != nil {
+	counts, valid := sealedCounts(usage)
+	var result SettleResult
+	booked := false
+	err := c.untilAnswered(ctx, auth, func(ctx context.Context) error {
+		var raw json.RawMessage
+		if err := c.postSettlementJSON(ctx, auth, body, &raw); err != nil {
+			return err
+		}
+		defer clear(raw)
+		envelope, ok := sealedBookingFields(raw)
+		data := envelope["data"]
+		result = SettleResult{}
+		if !ok || len(envelope) != 1 || json.Unmarshal(data, &result) != nil {
+			return fmt.Errorf("trustedrouter: ambiguous sealed settlement")
+		}
+		if (sealedDetached(ctx) || auth.SealedItemAgain()) && !sealedAuthorizationClosed(body, data, &result, &counts) {
+			return fmt.Errorf("trustedrouter: unconfirmed sealed settlement")
+		}
+		booked = sealedBound(ctx) && valid && sealedBookingConfirmed(body, data, &result, &counts)
+		return nil
+	})
+	if err != nil {
 		noteUnansweredSealedSettlement(ctx, usage)
 		return nil, err
 	}
-	defer clear(raw)
-	envelope, ok := sealedBookingFields(raw)
-	data := envelope["data"]
-	var result SettleResult
-	if !ok || len(envelope) != 1 || json.Unmarshal(data, &result) != nil {
-		noteUnansweredSealedSettlement(ctx, usage)
-		return nil, fmt.Errorf("trustedrouter: ambiguous sealed settlement")
-	}
-	counts, valid := sealedCounts(usage)
-	confirmed := valid && sealedBookingConfirmed(body, data, &result, &counts)
-	if !confirmed && sealedDetached(ctx) {
-		return nil, fmt.Errorf("trustedrouter: unconfirmed sealed settlement")
-	}
-	booked := confirmed && sealedBound(ctx)
 	if valid {
 		usage = counts
 	}
@@ -675,6 +773,30 @@ func (c *Client) postSealedSettlement(ctx context.Context, auth *Authorization, 
 // The replay path currently defaults missing settlement amounts to zero,
 // so a zero on a replayed charge still requires the typed ledger read.
 func sealedBookingConfirmed(body, reply []byte, result *SettleResult, sent *Usage) bool {
+	if !sealedReplyComplete(body, reply, result, sent) {
+		return false
+	}
+	switch result.FinalizationOutcome {
+	case "refunded":
+		fresh := sent == nil && result.Disposition == "finalized" && result.Settled && !result.AlreadySettled
+		replay := result.Disposition == "already_finalized" && result.AlreadySettled && !result.Settled
+		return result.CostMicrodollars == 0 && (fresh || replay)
+	case "settled":
+		if sent != nil && result.Disposition == "finalized" && result.Settled && !result.AlreadySettled {
+			return result.CostMicrodollars >= 0
+		}
+		return result.Disposition == "already_finalized" && result.Settled && result.AlreadySettled && result.CostMicrodollars > 0
+	case "reaped_snapshot":
+		return result.Disposition == "reaped_snapshot" && result.Settled && result.AlreadySettled && result.CostMicrodollars > 0
+	default:
+		return false
+	}
+}
+
+// sealedReplyComplete reports whether reply names the authorization of body,
+// an amount, and the token counts that belong to it, sent's own if sent is
+// given.
+func sealedReplyComplete(body, reply []byte, result *SettleResult, sent *Usage) bool {
 	fields, ok := sealedBookingFields(reply)
 	if !ok || (string(fields["settled"]) != "true" && string(fields["settled"]) != "false") {
 		return false
@@ -712,21 +834,29 @@ func sealedBookingConfirmed(body, reply []byte, result *SettleResult, sent *Usag
 			return false
 		}
 	}
-	switch result.FinalizationOutcome {
-	case "refunded":
-		fresh := sent == nil && result.Disposition == "finalized" && result.Settled && !result.AlreadySettled
-		replay := result.Disposition == "already_finalized" && result.AlreadySettled && !result.Settled
-		return result.CostMicrodollars == 0 && (fresh || replay)
-	case "settled":
-		if sent != nil && result.Disposition == "finalized" && result.Settled && !result.AlreadySettled {
-			return result.CostMicrodollars >= 0
-		}
-		return result.Disposition == "already_finalized" && result.Settled && result.AlreadySettled && result.CostMicrodollars > 0
-	case "reaped_snapshot":
-		return result.Disposition == "reaped_snapshot" && result.Settled && result.AlreadySettled && result.CostMicrodollars > 0
-	default:
+	return true
+}
+
+// sealedAuthorizationClosed reports whether reply says that the authorization
+// that body settles or gives back is closed, and at what cost: by this very
+// terminal, or before it by the settlement or refund of another attempt of the
+// item, with that one's own counts and cost. A terminal that was left to be
+// sent later has nothing more to do then, and a later attempt of the item has
+// its price. A reply for another authorization, one that calls the outcome
+// pending and one without an amount leave both open.
+func sealedAuthorizationClosed(body, reply []byte, result *SettleResult, sent *Usage) bool {
+	if sealedBookingConfirmed(body, reply, result, sent) {
+		return true
+	}
+	if !result.AlreadySettled {
 		return false
 	}
+	// What a model without a price was charged is zero. The control plane
+	// answers a missing amount with zero too, and then with no tokens.
+	free := result.CostMicrodollars == 0 && result.Settled &&
+		result.FinalizationOutcome == "settled" && result.Disposition == "already_finalized"
+	return sealedBookingConfirmed(body, reply, result, nil) ||
+		(free && sealedReplyComplete(body, reply, result, nil))
 }
 
 // Compare the JSON dollar amount exactly, including exponent notation.
