@@ -17,32 +17,40 @@ func (a *Authorization) SealedItemAgain() bool {
 	return a.ForSealedItem() && a.IdempotentReplay
 }
 
-// untilAnswered sends auth's settlement or refund with send. When the answer
-// is the only source of a sealed item's price (SealedItemAgain), it is sent
-// again, with pauses, until it is answered: nobody waits for the item, and
-// the control plane answers a terminal sent twice with how the authorization
-// was closed. It is not sent again once the item's time is over, its run was
-// stopped, or its job may send nothing more. The last error is returned then,
-// and the item has no price.
-func (c *Client) untilAnswered(ctx context.Context, auth *Authorization, send func() error) error {
-	err := send()
+// untilAnswered sends auth's settlement or refund with send, under the context
+// that send is given. When the answer is the only source of a sealed item's
+// price (SealedItemAgain), it is sent again, with pauses, until it is
+// answered: nobody waits for the item, and the control plane answers a
+// terminal sent twice with how the authorization was closed. It is not sent
+// again once the item's time is over, its run was stopped, or its job may send
+// nothing more. The last error is returned then, and the item has no price.
+func (c *Client) untilAnswered(ctx context.Context, auth *Authorization, send func(context.Context) error) error {
+	err := send(ctx)
 	if !auth.SealedItemAgain() {
 		return err
 	}
+	run := unlessStopped(ctx)
+	repeat := sendcheck.With(run, func() error {
+		if err := sendcheck.Check(run); err != nil {
+			return err
+		}
+		return endOf(ctx)
+	})
 	policy := normalizeRetryPolicy(c.authorizeRetry)
 	policy.maxDelay = sealedAdmissionMaxDelay
 	for attempt := 1; unanswered(err); attempt++ {
 		delay := authorizationRetryDelay(attempt, policy, retryAfterDuration(err))
-		if policy.sleep(ctx, delay) != nil || endOf(ctx) != nil || sendcheck.Check(ctx) != nil {
+		if policy.sleep(ctx, delay) != nil || sendcheck.Check(repeat) != nil {
 			return err
 		}
-		err = send()
+		err = send(repeat)
 	}
 	return err
 }
 
 // unanswered reports whether err leaves open what became of a terminal. A
-// refusal of the terminal itself is an answer; one for the moment is not.
+// refusal of the terminal itself is an answer; one for the moment is not, and
+// neither is a reply that does not say how the authorization was closed.
 func unanswered(err error) bool {
 	if err == nil {
 		return false

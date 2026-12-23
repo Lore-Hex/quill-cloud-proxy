@@ -14,18 +14,20 @@ import (
 // plane did not accept.
 var refundHoldFailures atomic.Int64
 
-// refundHold sends one refund for auth: a single attempt with the client's own
-// deadline, exactly what the `_ = trGateway.Refund(...)` calls it replaces
-// did. The one difference is that a failure is no longer silent: it is
-// counted and logged, by request and authorization and never by customer.
+// refundHold sends one refund for auth with the client's own deadline, exactly
+// what the `_ = trGateway.Refund(...)` calls it replaces did. The one
+// difference is that a failure is no longer silent: it is counted and logged,
+// by request and authorization and never by customer.
 //
-// It does not retry and it queues nothing. A refund that fails leaves the hold
-// to the control plane's expiry sweep, as it always has. Retrying refunds
-// safely means they can never cost a settle its place in the retry queue, the
-// worker's time at shutdown, or its room in the outbox, and that is a change
-// of its own. The paths that already queued a failed refund for retry
-// (refundFailedStream on the chat and responses stream, and the Polyphemus
-// fallback) are untouched and do not come through here.
+// It adds no retry and it queues nothing. The client sends the refund once, or,
+// for the later attempt of a sealed batch's item, until it is answered or the
+// attempt is over. A refund that fails leaves the hold to the control plane's
+// expiry sweep, as it always has. Queueing refunds safely means they can never
+// cost a settle its place in the retry queue, the worker's time at shutdown,
+// or its room in the outbox, and that is a change of its own. The paths that
+// already queued a failed refund for retry (refundFailedStream on the chat and
+// responses stream, and the Polyphemus fallback) are untouched and do not come
+// through here.
 func refundHold(ctx context.Context, gateway *trustedrouter.Client, auth *trustedrouter.Authorization, status int, reason string, elapsedSeconds float64, metadata map[string]any) {
 	if gateway == nil || !gateway.Enabled() || auth == nil {
 		return

@@ -189,12 +189,13 @@ func TestSealedItemsLaterAttemptKeepsTheChargeItHad(t *testing.T) {
 	}
 	var states []itemState
 	for index, want := range []struct {
-		cost   int
-		failed bool
-	}{{51, false}, {31, false}, {31, true}} {
+		cost, input, output int
+		failed              bool
+	}{{51, 20, 8, false}, {31, 12, 4, false}, {31, 12, 4, true}} {
 		state := f.storedItemState(t, index)
-		if !state.finished || state.failed != want.failed || state.usage.CostMicrodollars != want.cost {
-			t.Fatalf("item %d has the state %+v, want a charge of %d, failed: %v", index, state, want.cost, want.failed)
+		if usage := state.usage; !state.finished || state.failed != want.failed ||
+			usage.CostMicrodollars != want.cost || usage.PromptTokens != want.input || usage.CompletionTokens != want.output {
+			t.Fatalf("item %d has the state %+v, want a charge of %d for %d tokens and %d, failed: %v", index, state, want.cost, want.input, want.output, want.failed)
 		}
 		states = append(states, state)
 

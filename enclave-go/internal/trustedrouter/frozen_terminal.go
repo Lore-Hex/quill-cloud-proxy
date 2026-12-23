@@ -166,7 +166,7 @@ func (c *Client) PostFrozenTerminal(ctx context.Context, t FrozenTerminal) (*Set
 			fields, ok := sealedBookingFields(raw)
 			var result SettleResult
 			sent := Usage{InputTokens: t.input, OutputTokens: t.output}
-			if !ok || len(fields) != 1 || json.Unmarshal(fields["data"], &result) != nil || !sealedSettlementClosed(t.Body, fields["data"], &result, &sent) {
+			if !ok || len(fields) != 1 || json.Unmarshal(fields["data"], &result) != nil || !sealedAuthorizationClosed(t.Body, fields["data"], &result, &sent) {
 				return nil, fmt.Errorf("trustedrouter: unconfirmed frozen settlement")
 			}
 			return &result, nil
@@ -179,7 +179,7 @@ func (c *Client) PostFrozenTerminal(ctx context.Context, t FrozenTerminal) (*Set
 		}
 		return &decoded.Data, nil
 	case refundPath:
-		return c.postRefund(ctx, endpoint, t.Body, t.BootAuth)
+		return c.postRefund(ctx, nil, endpoint, t.Body, t.BootAuth)
 	default:
 		return nil, fmt.Errorf("trustedrouter: frozen terminal path %q is not a settle or refund", t.Path)
 	}

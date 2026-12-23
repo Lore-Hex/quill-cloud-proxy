@@ -262,11 +262,16 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		// member of a caller's request can select the nonce.
 		body["invocation_nonce"] = invocationNonce
 	}
-	if plan == nil && !sealed && c.spendLease != nil && c.shadow == nil {
+	if plan == nil && c.spendLease != nil && c.shadow == nil {
+		echo := c.spendLease.state.BeforeRequest(lookupHash, estimateRequest, c.spendLease.now())
 		// The echo says how the lease stands now, and the control plane
 		// compares it when the request comes again under its key. A sealed
 		// item has to send the same request each time, so it sends no echo.
-		body["spend_lease_echo"] = c.spendLease.state.BeforeRequest(lookupHash, estimateRequest, c.spendLease.now())
+		// It counts in the echo of the key's next request, as every request
+		// does.
+		if !sealed {
+			body["spend_lease_echo"] = echo
+		}
 	}
 	// Marshal once: SignAuthorize and the retry transport share this exact
 	// slice, so the digest cannot drift from the bytes put on the wire.

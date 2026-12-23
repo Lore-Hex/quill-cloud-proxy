@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ type admissionControlPlane struct {
 	hints      []string
 	hosts      []string
 	bodies     []string
-	bootAuths  []string
+	headers    []http.Header
 	times      []time.Time
 	pauses     []time.Duration
 }
@@ -49,7 +50,7 @@ func (cp *admissionControlPlane) client(baseURLs string, ownClock bool) *Client 
 		}
 		cp.hosts = append(cp.hosts, r.URL.Host)
 		cp.bodies = append(cp.bodies, string(sent))
-		cp.bootAuths = append(cp.bootAuths, r.Header.Get("X-TR-Boot-Auth"))
+		cp.headers = append(cp.headers, r.Header.Clone())
 		cp.times = append(cp.times, time.Now())
 		status, body, err := cp.answer(len(cp.hosts), r)
 		if err != nil {
@@ -164,8 +165,8 @@ func TestSealedItemAsksUntilItIsLetIn(t *testing.T) {
 
 // TestSealedItemsPauseGoesByTheRefusalBeforeIt: each pause goes by the
 // Retry-After of the refusal it follows, and one that is no number of seconds
-// counts as none. Every attempt carries the boot's signature of the bytes
-// that they all send.
+// counts as none. Every attempt has the headers of the first one, with the
+// boot's signature of the bytes that they all send.
 func TestSealedItemsPauseGoesByTheRefusalBeforeIt(t *testing.T) {
 	signer, err := receipt.NewSignerFromSeed(bootCapabilitiesFixtureSeed)
 	if err != nil {
@@ -193,17 +194,17 @@ func TestSealedItemsPauseGoesByTheRefusalBeforeIt(t *testing.T) {
 			if _, err := authorize(WithSealedItem(t.Context(), admissionBatch, 4), client); err != nil {
 				t.Fatal(err)
 			}
-			if len(cp.pauses) != len(want) || len(cp.bootAuths) != len(want)+1 {
-				t.Fatalf("%d pauses and %d attempts, want %d and one more", len(cp.pauses), len(cp.bootAuths), len(want))
+			if len(cp.pauses) != len(want) || len(cp.headers) != len(want)+1 {
+				t.Fatalf("%d pauses and %d attempts, want %d and one more", len(cp.pauses), len(cp.headers), len(want))
 			}
 			for i, pause := range cp.pauses {
 				if pause < want[i].least || pause > want[i].most {
 					t.Fatalf("pause %d is %v, want between %v and %v", i+1, pause, want[i].least, want[i].most)
 				}
 			}
-			for i, signature := range cp.bootAuths {
-				if signature == "" || signature != cp.bootAuths[0] || cp.bodies[i] != cp.bodies[0] {
-					t.Fatalf("attempt %d sent %s signed %q, want what the first one sent: %s signed %q", i+1, cp.bodies[i], signature, cp.bodies[0], cp.bootAuths[0])
+			for i, header := range cp.headers {
+				if header.Get("X-TR-Boot-Auth") == "" || !reflect.DeepEqual(header, cp.headers[0]) || cp.bodies[i] != cp.bodies[0] {
+					t.Fatalf("attempt %d sent %s with %v, want what the first one sent: %s with %v", i+1, cp.bodies[i], header, cp.bodies[0], cp.headers[0])
 				}
 			}
 		})

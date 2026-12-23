@@ -124,11 +124,11 @@ func TestSealedItemsAttemptsAreOneInvocation(t *testing.T) {
 }
 
 // TestSealedItemsAttemptsAskForTheSame: the control plane compares the
-// request that comes again under a key with the first one, and leaves out
-// only the nonce and the id of the attempt's own request. So nothing else may
-// differ between two attempts, a lease's state that each gateway sees in its
-// own way included: an item does not send that. A request without the mark
-// does, as before.
+// request that comes again under a key with the first one. It leaves some
+// members out, the nonce and the id of the attempt's own request among them.
+// This asks for more than it does: nothing but that id differs between two
+// attempts. An item leaves out the state of a lease, which each gateway sees
+// in its own way. A request without the mark sends it, as before.
 func TestSealedItemsAttemptsAskForTheSame(t *testing.T) {
 	signer, err := receipt.NewSignerFromSeed(bootCapabilitiesFixtureSeed)
 	if err != nil {
@@ -187,7 +187,7 @@ func TestSealedItemNonce(t *testing.T) {
 	}
 }
 
-// TestStoppedSealedItemKeepsItsHold: an item whose run was stopped is run
+// TestStoppedSealedItemKeepsItsHold: an item whose run was stopped can be run
 // again, and that attempt closes the hold, so none is given back for it. An
 // item that failed, or that ended at its own deadline, or whose run ended at
 // a deadline, gives its hold back as long as its job may send it

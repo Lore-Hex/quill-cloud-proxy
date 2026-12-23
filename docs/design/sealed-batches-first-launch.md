@@ -209,9 +209,14 @@ managed deadline.
   whatever a provider client allows one attempt. No client's limit bounds
   an item: one allows an hour while a stream makes progress, and a
   request's candidates run one after another. An item the deadline cuts
-  ends as a request a provider failed ends: the gateway answers
-  `502 provider_error`, gives its hold back and settles nothing, and that
-  answer is sealed and stored as the item's. An item started at the
+  while a provider works on it ends as a request a provider failed ends:
+  the gateway answers `502 provider_error`, gives its hold back and
+  settles nothing, and that answer is sealed and stored as the item's. An
+  item that is cut while it asks for its authorization ends as a request
+  that got none. One that is cut while it waits for the answer to its
+  settlement may have been charged. Its hold is not given back, and it
+  ends as a request whose settlement was not answered. A refund may take
+  up to ten seconds more than the 50 minutes. An item started at the
   managed deadline ends ten minutes before the hard end, and its answer
   is sealed and stored in those ten minutes.
 - **An item waits for a key that is busy.** The control plane lets an
@@ -232,12 +237,14 @@ managed deadline.
   that every authorization has, and so is a limit that the key's owner
   set.
 - **All attempts of an item are one invocation, and one charge at
-  most.** An item that has no stored answer when its run ends is run
-  again: its instance stopped, or lost the job, or another item ended
-  the run. The control plane answers a second authorization under the
-  item's key with the first one, and says with which invocation nonce
-  that was made. A gateway uses such an answer only when the nonce is
-  its own, so every attempt of an item gives the same one: the first 16
+  most.** A run can end with an item in hand: its instance stopped, or
+  lost the job, or another item ended the run. The item has no stored
+  answer then and is run again, as long as the job can go on and an item
+  may still start. One that is not is answered `batch_item_not_run` when
+  the job is finished. The control plane answers a second authorization
+  under the item's key with the first one, and says with which invocation
+  nonce that was made. A gateway uses such an answer only when the nonce
+  is its own, so every attempt of an item gives the same one: the first 16
   bytes of the SHA-256 of a label, the digest of the job's manifest and
   the item's index. The key alone would not do. A caller names the
   batch, and can give a new job the id of one that was removed, or use
@@ -248,26 +255,36 @@ managed deadline.
   closed. So the item is charged once at most, whichever attempt that
   was for: the first one, when its settlement arrived before its answer
   was lost, and nobody, when it had given its hold back.
-- **A later attempt learns its price.** It works out none of its own,
-  because the charge may be that of another attempt with other usage. It
-  takes the cost from the control plane's answer to its settlement or
-  refund, and sends that again, with pauses as above, until it is
-  answered or the item's time is over. Without an answer the item ends
-  as a failed item whose cost the gateway never learned. A provider may
-  be paid for both attempts.
-- **A stopped item leaves its hold to the next attempt.** A run that is
-  stopped gives back no hold of the items it has in hand. Given back, a
-  hold would leave the next attempt an authorization that can no longer
-  be charged. What a run had sent for an item before it was stopped
-  counts all the same. An item that fails, or that its 50 minutes cut,
-  gives its hold back as every request does. From the job's hard end on
-  the gateway sends nothing for the job any more, and no refund either.
-  A hold that no attempt closes ends with the control plane's expiry
-  sweep.
-- **What the next attempt needs.** It has to be the same request. The
-  control plane refuses a key that comes back with another one, and for
-  an item's key only the region may differ, because the next attempt may
-  run in another one. An attempt that differs in more, because a release
+- **A later attempt learns its price.** An attempt that got back the
+  item's authorization works out no price of its own, because the charge
+  may be that of another attempt with other usage. It takes the cost from
+  the control plane's answer to its settlement or refund, and sends that
+  again, with pauses as above, until it has one. An answer says how this
+  authorization was closed, and at what cost. A reply that calls the
+  outcome pending, or names no amount, is none. The wait also ends when
+  the control plane refuses the settlement or refund itself, when the
+  item's time is over, when its run is stopped and when its job may send
+  nothing more. Without an answer the item ends as a failed item whose
+  cost the gateway never learned, or, if its run was stopped, is run
+  again. A provider may be paid for every attempt.
+- **A stopped item leaves its hold to the next attempt.** From the
+  moment a run is stopped it sends no refund for the items it has in
+  hand. Given back, a hold would leave the next attempt an authorization
+  that can no longer be charged. What the run had sent for an item before
+  that counts all the same. An item that fails, or that its 50 minutes
+  cut while a provider works on it, gives its hold back as every request
+  does. From the job's hard end on, an item in hand sends nothing any
+  more, and no refund either. A settlement that was left to be sent later
+  is for work that was done, and still goes out then, as S says. A hold
+  that no attempt closes ends with the control plane's expiry sweep. That
+  is also so when no later attempt gets as far as the item's
+  authorization.
+- **What the next attempt needs.** An item that had an authorization has
+  to come back with the same request. The control plane compares the two,
+  and refuses a key that comes back with another one. For an item's key
+  it lets the region differ, because the next attempt may run in another
+  one; before it has that rule, an item that comes back from another
+  region is refused. An attempt that differs in more, because a release
   between the two changed what a gateway sends for the same item, is
   refused. So is one of a build that does not give the nonce above,
   after one that does, and the other way round ("How far back"). The
