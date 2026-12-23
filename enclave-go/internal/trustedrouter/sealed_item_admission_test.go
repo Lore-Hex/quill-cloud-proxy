@@ -41,9 +41,14 @@ type admissionControlPlane struct {
 }
 
 // client is a client of cp whose pauses take no time, unless the test runs on
-// a clock of its own.
+// a clock of its own. Like Go's own transport it sends nothing for a request
+// that is over.
 func (cp *admissionControlPlane) client(baseURLs string, ownClock bool) *Client {
 	client := New(baseURLs, "internal", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		defer func() { _ = r.Body.Close() }()
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
 		sent, err := io.ReadAll(r.Body)
 		if err != nil {
 			return nil, err
