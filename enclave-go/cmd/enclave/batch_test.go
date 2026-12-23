@@ -128,6 +128,13 @@ func (routeBatchKeys) ValidateKey(_ context.Context, bearer, _ string) error {
 	return nil
 }
 
+func (keys routeBatchKeys) ValidateKeyInfo(ctx context.Context, bearer, route string) (*trustedrouter.KeyIdentity, error) {
+	if err := keys.ValidateKey(ctx, bearer, route); err != nil {
+		return nil, err
+	}
+	return &trustedrouter.KeyIdentity{WorkspaceID: "workspace of " + bearer}, nil
+}
+
 type routeBatchExecutor struct{}
 
 func (routeBatchExecutor) Execute(context.Context, string, string, []byte, string) (int, string, []byte, error) {
@@ -348,10 +355,10 @@ func TestBatchEnclaveExecutorUsesOrdinaryAuthorizeInvokeAndSettlePath(t *testing
 	}
 }
 
-func TestMaybeServeBatchRouteSealedOffMatchesTodaysUnknownField(t *testing.T) {
-	if sealedCreateMode != "off" {
-		t.Fatalf("sealedCreateMode = %q, want \"off\"", sealedCreateMode)
-	}
+// From anyone but the test workspace a seal block is what any unknown field
+// of today's create is, with the create switch at "test" as at "off". This
+// gateway knows no test workspace.
+func TestMaybeServeBatchRouteRefusesASealBlockAsAnUnknownField(t *testing.T) {
 	previous := batchGateway
 	batchGateway = testBatchGateway(t)
 	t.Cleanup(func() { batchGateway = previous })
@@ -427,8 +434,10 @@ func TestServeSealedCreateModes(t *testing.T) {
 		body []byte
 	}{
 		{"off with seal", "off", sealedBody},
-		{"test with seal", "test", sealedBody},
+		{"no mode with seal", "", sealedBody},
 		{"unknown mode with seal", "unknown", sealedBody},
+		{"mode in capitals with seal", "TEST", sealedBody},
+		{"test without seal", "test", plainBody},
 		{"accept without seal", "accept", plainBody},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

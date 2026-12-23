@@ -141,7 +141,7 @@ func (f *sealedFinishFixture) requireFinishedAnswer(t *testing.T, body []byte, s
 }
 
 // A create sent again for a job whose summary is stored is answered with the
-// batch as it is now, finished (S step 4): from the job's finished record
+// batch as it is now, finished: from the job's finished record
 // when it is there, and otherwise from the summary once it checks against
 // the job as a worker checks a stored summary, with the active record, or
 // with the header where no record is left. The answer is the same bytes

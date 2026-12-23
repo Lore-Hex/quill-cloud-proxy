@@ -330,8 +330,10 @@ func statusOfBatchResponse(response string) (int, error) {
 }
 
 // A read with the sealed headers is work of the batch service until it is
-// released, as a prepared read is: the route is the one caller of
-// ReadSealed, and it releases the read as soon as its error is answered.
+// released, as a prepared read is, and the route is the one caller of
+// ReadSealed. A refused read is released by the service, which returns no
+// read with its error. For any other the route defers the release right
+// after the error's branch, so that it runs once the answer is written.
 func TestSealedReadsAreReleased(t *testing.T) {
 	var calls []string
 	forEachAuctionSourceFile(t, func(relative string, parsed *ast.File) {
@@ -373,7 +375,7 @@ func TestSealedReadsAreReleased(t *testing.T) {
 		statements := fn.Body.List
 		if len(statements) < 3 || source(statements[0]) != "read, apiErr := batchGateway.ReadSealed(ctx, bearer, headers, id)" ||
 			!strings.HasPrefix(source(statements[1]), "if apiErr != nil {") || source(statements[2]) != "defer read.Release()" {
-			t.Fatal("the sealed read is not released as soon as its error is answered")
+			t.Fatal("the route does not defer the release of the sealed read right after the branch of its error")
 		}
 		return
 	}

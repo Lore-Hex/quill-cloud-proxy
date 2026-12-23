@@ -48,10 +48,12 @@ func (l *sealedRefusalLines) allow(stage string, now time.Time) bool {
 }
 
 // HasSealBlock reports whether a create's body has a member named seal
-// before its requests. It is the route's question under "accept", and it
-// is safe to be wrong in either direction: a body it says no to goes to
-// today's create, whose parser refuses every member named seal; a body it
-// says yes to is read by the sealed create's strict reader.
+// before its requests. It is the route's question under "test" and
+// "accept", and it is safe to be wrong in either direction: a body it says
+// no to goes to today's create, whose parser refuses every member named
+// seal; a body it says yes to is read by the sealed create's strict reader,
+// or, under "test" and from any other workspace than the test workspace, by
+// that same parser of today's create.
 func HasSealBlock(body []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
@@ -188,12 +190,56 @@ func (s *Service) CreateSealedAnswer(ctx context.Context, bearer string, raw []b
 		return SealedAnswer{Err: stoppedAPIError()}
 	}
 	defer s.work.leave()
+	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
+		s.sealedRefusedLine("auth")
+		return SealedAnswer{Err: controlPlaneAPIError(err)}
+	}
+	return s.createSealedValidated(ctx, bearer, raw)
+}
+
+// createSealedValidated is the sealed create after its key validation, with
+// its line. Its callers have just validated bearer.
+func (s *Service) createSealedValidated(ctx context.Context, bearer string, raw []byte) SealedAnswer {
 	answer, stage := s.createSealed(ctx, bearer, raw)
 	// A stage before the epoch's permission has its line here. The part
 	// under the permission wrote its own line before its way out, and
 	// returns no stage.
 	s.sealedRefusedLine(stage)
 	return answer
+}
+
+// UnderTestAnswer is the answer to a create with a seal block while the
+// create switch is at "test". Sealed is the sealed create's answer to the
+// test workspace. For everyone else it is nil, and Batch or Err is the
+// answer of today's create, as with the switch at "off".
+type UnderTestAnswer struct {
+	Sealed *SealedAnswer
+	Batch  *Batch
+	Err    *APIError
+}
+
+// CreateUnderTest answers a create with a seal block while the create switch
+// is at "test". The create's one key validation decides what it is: the
+// sealed create when the key belongs to the test workspace, and otherwise
+// today's create, which refuses the seal block as an unknown field. A
+// validation that fails is answered as today's create answers it. For any
+// caller but the test workspace nothing of the sealed create runs, not even
+// its log line.
+func (s *Service) CreateUnderTest(ctx context.Context, bearer string, raw []byte) UnderTestAnswer {
+	if !s.work.enter() {
+		return UnderTestAnswer{Err: stoppedAPIError()}
+	}
+	defer s.work.leave()
+	identity, err := s.keys.ValidateKeyInfo(ctx, bearer, "batch")
+	if err != nil {
+		return UnderTestAnswer{Err: controlPlaneAPIError(err)}
+	}
+	if identity == nil || s.sealedTestWorkspace == nil || !s.sealedTestWorkspace(identity.WorkspaceID) {
+		created, apiErr := s.createValidated(ctx, bearer, raw)
+		return UnderTestAnswer{Batch: created, Err: apiErr}
+	}
+	answer := s.createSealedValidated(ctx, bearer, raw)
+	return UnderTestAnswer{Sealed: &answer}
 }
 
 // sealedRefusedLine writes the create's line for an answer found at stage, at
@@ -205,10 +251,6 @@ func (s *Service) sealedRefusedLine(stage string) {
 }
 
 func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (SealedAnswer, string) {
-	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
-		return SealedAnswer{Err: controlPlaneAPIError(err)}, "auth"
-	}
-
 	create, err := sealedfmt.ParseCreate(raw)
 	if err != nil {
 		switch {

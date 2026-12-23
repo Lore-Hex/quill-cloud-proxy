@@ -36,8 +36,12 @@ const (
 	maxBatchPlaintextBytes = (maxGCSObjectSize * 3 / 4) - (1024 * 1024)
 )
 
+// KeyValidator validates a caller's key at the control plane, without a
+// hold. ValidateKeyInfo makes the same validation and also returns whose
+// key it is, by which CreateUnderTest decides.
 type KeyValidator interface {
 	ValidateKey(context.Context, string, string) error
+	ValidateKeyInfo(context.Context, string, string) (*trustedrouter.KeyIdentity, error)
 }
 
 type Executor interface {
@@ -69,6 +73,10 @@ type Options struct {
 	// by a rule about the clear part (first launch design, "A sealed item
 	// never enters a route that fans out"). Nil refuses none.
 	SealedFanOutModel func(model string) bool
+	// SealedTestWorkspace reports the one workspace whose sealed creates are
+	// taken while the create switch is at "test" (first launch design,
+	// "Where the test binding lives"). Nil reports none.
+	SealedTestWorkspace func(workspaceID string) bool
 }
 
 type Service struct {
@@ -107,6 +115,7 @@ type Service struct {
 	wake                  chan struct{}
 	scanPageToken         string
 	sealedFanOut          func(string) bool
+	sealedTestWorkspace   func(string) bool
 	sealedLines           sealedRefusalLines
 }
 
@@ -655,6 +664,7 @@ func New(options Options) (*Service, error) {
 		logf:                  options.Logf,
 		wake:                  make(chan struct{}, 1),
 		sealedFanOut:          options.SealedFanOutModel,
+		sealedTestWorkspace:   options.SealedTestWorkspace,
 	}, nil
 }
 
@@ -697,6 +707,12 @@ func (s *Service) Create(ctx context.Context, bearer string, raw []byte) (*Batch
 	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
 		return nil, controlPlaneAPIError(err)
 	}
+	return s.createValidated(ctx, bearer, raw)
+}
+
+// createValidated is Create after its key validation. Its callers have just
+// validated bearer.
+func (s *Service) createValidated(ctx context.Context, bearer string, raw []byte) (*Batch, *APIError) {
 	req, apiErr := parseCreate(raw, s.auction != nil)
 	if apiErr != nil {
 		return nil, apiErr

@@ -594,8 +594,9 @@ func (s *Service) loadSealedItemStatesAndPending(ctx context.Context, op *storag
 	return states, pending, nil
 }
 
-// sealedItemContext builds the context for executing one sealed batch item.
-// Line 9 wraps this function with its test-job binding.
+// sealedItemContext is the context in which one item of a sealed job is
+// executed: the job's operation, whose check every send asks, and the item's
+// own mark, under which the control plane's client authorizes and settles it.
 func sealedItemContext(ctx context.Context, op *storageOperation, id string, index int64) context.Context {
 	return trustedrouter.WithSealedItem(storageContext(ctx, op), id, index)
 }

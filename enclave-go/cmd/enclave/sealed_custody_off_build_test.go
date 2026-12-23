@@ -26,11 +26,52 @@ const (
 // with the switch at "off": a copy of the switch's file, in a temporary
 // directory, in which the literal is changed from "dark" to "off" and nothing
 // else, and an overlay file (the go command's -overlay flag) that puts that
-// copy in the place of the tree's own file. It returns the overlay file's
-// path. Nothing in the tree is written.
+// copy in the place of the tree's own file. Custody is "off" only with every
+// other switch at "off" (sealedSwitchRows), so where this tree has the create
+// on, the file of that switch is replaced in the same way. It returns the
+// overlay file's path. Nothing in the tree is written.
 func sealedCustodyOffOverlay(t *testing.T) string {
 	t.Helper()
-	return switchOverlay(t, sealedCustodySwitchFile, sealedCustodySwitchDark, sealedCustodySwitchOff)
+	off := switchOverlay(t, sealedCustodySwitchFile, sealedCustodySwitchDark, sealedCustodySwitchOff)
+	if sealedCreateMode == "off" {
+		return off
+	}
+	return joinedOverlay(t, off, sealedCreateOverlay(t, "off"))
+}
+
+// joinedOverlay is one overlay file for the replacements of several, since
+// the go command takes one. Each replaces one file, and no two the same.
+func joinedOverlay(t *testing.T, overlays ...string) string {
+	t.Helper()
+	replacements := make(map[string]string)
+	for _, file := range overlays {
+		data, err := os.ReadFile(file) // #nosec G304 -- created by switchOverlay in t.TempDir
+		if err != nil {
+			t.Fatal(err)
+		}
+		var overlay struct{ Replace map[string]string }
+		if err := json.Unmarshal(data, &overlay); err != nil {
+			t.Fatal(err)
+		}
+		if len(overlay.Replace) != 1 {
+			t.Fatalf("expected a single-file overlay in %s", file)
+		}
+		for original, replacement := range overlay.Replace {
+			if _, exists := replacements[original]; exists {
+				t.Fatalf("conflicting overlays for %s", original)
+			}
+			replacements[original] = replacement
+		}
+	}
+	data, err := json.Marshal(map[string]map[string]string{"Replace": replacements})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "joined.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 // switchOverlay prepares what makes the go command build this tree with one
@@ -69,8 +110,9 @@ func switchOverlay(t *testing.T, file, from, to string) string {
 }
 
 // TestSealedCustodyOffBuild checks what a gateway with the switch at "off" is:
-// this tree, built with the one file of the switch replaced by a copy whose
-// literal reads "off". It builds that gateway twice for the CI build tag set
+// this tree, built with the file of the switch replaced by a copy whose
+// literal reads "off", and the create switch at "off" with it
+// (sealedCustodyOffOverlay). It builds that gateway twice for the CI build tag set
 // this test binary was compiled with (never executing either) and inspects
 // both binaries with `go tool nm`; and it runs TestSealedCustodyOffIsOff built
 // the same way, where that test has the "off" switch it is about. When this
@@ -96,7 +138,7 @@ func TestSealedCustodyOffBuild(t *testing.T) {
 			args := append([]string{"-overlay", overlay}, b.extraArgs...)
 			symbols := builtGatewaySymbols(t, goBin, moduleRoot, tagSet, b.name, args)
 			requireStorageCustodySymbols(t, symbols, true)
-			requireSealedCreateSymbols(t, symbols, sealedCreateMode == "off")
+			requireSealedCreateSymbols(t, symbols, true)
 			requireOffGatewaySymbols(t, symbols, tagSet, b.name, expectedDataSyms)
 		})
 	}

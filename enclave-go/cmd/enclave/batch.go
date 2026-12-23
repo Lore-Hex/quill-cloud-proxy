@@ -59,11 +59,7 @@ func maybeServeBatchRoute(
 			}
 		}
 		created, apiErr := batchGateway.Create(ctx, bearer, body)
-		if apiErr != nil {
-			writeBatchError(conn, apiErr)
-			return true
-		}
-		writeBatchJSON(conn, http.StatusAccepted, created)
+		writeCreatedBatch(conn, created, apiErr)
 		return true
 	}
 	if method != http.MethodGet || strings.Contains(strings.TrimPrefix(routePath, base+"/"), "/") {
@@ -318,11 +314,36 @@ func writeBatchError(w io.Writer, apiErr *batchapi.APIError) {
 	writeOpenAIError(w, apiErr.Status, apiErr.Message, apiErr.Type, apiErr.Code, apiErr.Param)
 }
 
+// writeCreatedBatch writes the answer of today's create.
+func writeCreatedBatch(conn io.Writer, created *batchapi.Batch, apiErr *batchapi.APIError) {
+	if apiErr != nil {
+		writeBatchError(conn, apiErr)
+		return
+	}
+	writeBatchJSON(conn, http.StatusAccepted, created)
+}
+
+// serveSealedCreate answers a create with a seal block as the create
+// switch's mode says, and reports whether it answered. Under "accept" the
+// sealed create answers every caller. Under "test" it answers the test
+// workspace, and today's create answers everyone else, as with the switch at
+// "off"; the service decides which with the create's one key validation. A
+// body without a seal block, and any other mode, is left to the route:
+// nothing is written, and the service is not asked.
 func serveSealedCreate(ctx context.Context, conn io.Writer, mode, bearer string, body []byte) bool {
-	if mode != "accept" || !batchapi.HasSealBlock(body) {
+	if (mode != "test" && mode != "accept") || !batchapi.HasSealBlock(body) {
 		return false
 	}
-	writeSealedAnswer(conn, batchGateway.CreateSealedAnswer(ctx, bearer, body))
+	if mode == "accept" {
+		writeSealedAnswer(conn, batchGateway.CreateSealedAnswer(ctx, bearer, body))
+		return true
+	}
+	answer := batchGateway.CreateUnderTest(ctx, bearer, body)
+	if answer.Sealed != nil {
+		writeSealedAnswer(conn, *answer.Sealed)
+		return true
+	}
+	writeCreatedBatch(conn, answer.Batch, answer.Err)
 	return true
 }
 

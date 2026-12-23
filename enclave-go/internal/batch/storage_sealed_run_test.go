@@ -1338,7 +1338,7 @@ func TestProcessSealed(t *testing.T) {
 		}
 
 		// Active record is at finalizing with accurate counts, empty results and
-		// error; finished record is not written (line 7 finishes).
+		// error; the finished record is not written, which is the finisher's.
 		activeStored, err := f.store.Get(t.Context(), f.name)
 		if err != nil {
 			t.Fatal(err)

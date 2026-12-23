@@ -1274,9 +1274,9 @@ func TestSealedReadLooksForTheSummaryAgainBeforeALostJob(t *testing.T) {
 // failed renewal of the run's lease write the fixed text of a sealed job,
 // which names only a class; the store's error stays the cause, for
 // errors.Is. So do the reads of a claim from the moment the record it read
-// says that the job is sealed: the look for the job's lost marker and the
-// read of its manifest, which come before anything of the job is verified,
-// and a read later in the claim.
+// says that the job is sealed: the read of its manifest, before anything of
+// the job is verified, the look for the job's lost marker, once its record
+// and its manifest are, and a read later in the claim.
 func TestSealedWorkerLinesCarryNoErrorText(t *testing.T) {
 	const words = "words-of-the-stores-answer"
 	storeErr := gcsStatusError("put", &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(words))})
