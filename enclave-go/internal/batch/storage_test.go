@@ -39,6 +39,10 @@ func (k *unusedSealedKeyring) OpenCreate(format3.EpochID, HeldUntil, string, []b
 	k.t.Fatal("configuration called OpenCreate")
 	return nil, nil
 }
+func (k *unusedSealedKeyring) ResultSigningPublicKey(format3.EpochID, HeldUntil) ([]byte, error) {
+	k.t.Fatal("configuration called ResultSigningPublicKey")
+	return nil, nil
+}
 func (k *unusedSealedKeyring) Sign(format3.EpochID, HeldUntil, []byte) ([]byte, error) {
 	k.t.Fatal("configuration called Sign")
 	return nil, nil

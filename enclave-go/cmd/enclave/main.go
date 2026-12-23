@@ -889,7 +889,7 @@ func serveOneRequest(
 		)
 	}()
 
-	method, path, bearer, idempotencyKey, attribution, body, err := readRequestWithTiming(
+	method, path, bearer, idempotencyKey, attribution, sealedRead, body, err := readRequestWithSealedRead(
 		requestReader,
 		func() {
 			// Header slowloris protection must not become a blanket request-body
@@ -1303,7 +1303,7 @@ func serveOneRequest(
 		return
 	}
 
-	if maybeServeBatchRoute(ctx, conn, method, routePath, body, bearer) {
+	if maybeServeBatchRoute(ctx, conn, method, routePath, body, bearer, sealedRead) {
 		return
 	}
 

@@ -67,6 +67,10 @@ func TestAKeyOperationThatWaitedIsJudgedByTheTimeItHasTheKeyring(t *testing.T) {
 			_, err := w.a.keyring.UnwrapDEK(w.record.EpochID, lastingPermit, w.wrapped, nil)
 			return errors.Is(err, ErrEpochNotHeld)
 		}},
+		{"ResultSigningPublicKey", func(w *waitingKeyring) bool {
+			key, err := w.a.keyring.ResultSigningPublicKey(w.record.EpochID, lastingPermit)
+			return key == nil && errors.Is(err, ErrEpochNotHeld)
+		}},
 		{"Sign", func(w *waitingKeyring) bool {
 			_, err := w.a.keyring.Sign(w.record.EpochID, lastingPermit, []byte("m"))
 			return errors.Is(err, ErrEpochNotHeld)

@@ -50,6 +50,10 @@ func TestHeldAdapterHandsThePermissionsEndsToTheKeyring(t *testing.T) {
 					_, err := f.keys.MAC(epoch, until, []byte("message"))
 					return err
 				},
+				"ResultSigningPublicKey": func() error {
+					_, err := f.keys.ResultSigningPublicKey(epoch, until)
+					return err
+				},
 				"Sign": func() error {
 					_, err := f.keys.Sign(epoch, until, []byte("message"))
 					return err

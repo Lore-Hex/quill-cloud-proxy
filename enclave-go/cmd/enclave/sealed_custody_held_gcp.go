@@ -169,6 +169,15 @@ func (k *sealedCustodyHeldKeyring) OpenCreate(epoch format3.EpochID, until batch
 	}, nil
 }
 
+func (k *sealedCustodyHeldKeyring) ResultSigningPublicKey(epoch format3.EpochID, until batch.HeldUntil) ([]byte, error) {
+	ring := k.keyring()
+	if ring == nil {
+		return nil, batch.ErrHeldEpochNotHeld
+	}
+	key, err := ring.ResultSigningPublicKey(custody.EpochID(epoch), sealedCustodyPermit(until))
+	return key, sealedCustodyHeldError(err)
+}
+
 // Sign has no look of its own before the act: custody asks whether it holds
 // the epoch, and judges the permission's end, before it does anything else
 // with a signature.

@@ -3,7 +3,6 @@ package batch
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -336,13 +335,17 @@ func isKeyUnavailable(status int, apiErr *APIError) bool {
 func TestSealedCreateSendsNothingOnceThePermissionHasEnded(t *testing.T) {
 	for _, shape := range sealedCreateShapes() {
 		t.Run(shape.name, func(t *testing.T) {
-			_, store, _, status, answer, apiErr := sendSealedCreate(t, shape, nil, endBeforeSend)
+			_, store, info, status, answer, apiErr := sendSealedCreate(t, shape, nil, endBeforeSend)
 			if status != shape.answer && (apiErr == nil || apiErr.Status != shape.answer) {
 				t.Fatalf("while permitted, CreateSealed = (%d, %q, %#v), want %d", status, answer, apiErr, shape.answer)
 			}
 			permitted := store.requests()
-			if len(permitted) == 0 {
-				t.Fatal("the create asked nothing of the store")
+			// The first summary look precedes the permission, like the
+			// marker read on the fixture's store. Every request from
+			// the active name onward must carry the send check.
+			if len(permitted) < 2 || permitted[0] != (storeRequest{"GET", summaryNameOf(t, info.ID), true}) ||
+				permitted[1] != (storeRequest{"GET", activeJobName(info.ID), true}) {
+				t.Fatalf("want summary then active record, got %v", permitted)
 			}
 			t.Logf("the create's requests while permitted: %v", permitted)
 			for _, r := range permitted {
@@ -350,7 +353,7 @@ func TestSealedCreateSendsNothingOnceThePermissionHasEnded(t *testing.T) {
 					t.Fatalf("while permitted, a request was refused: %v", permitted)
 				}
 			}
-			for k := 1; k <= len(permitted); k++ {
+			for k := 2; k <= len(permitted); k++ {
 				for _, end := range []permissionEnd{endBeforeSend, endOnTheWay, endWithAnError} {
 					at := func(sealedfmt.Batch) func([]storeRequest, string, string) bool {
 						return func(asked []storeRequest, _, _ string) bool { return len(asked) == k-1 }
@@ -483,19 +486,21 @@ func TestSealedCreateSaysNothingOfTheJobOnceThePermissionHasEnded(t *testing.T) 
 		})
 	}
 
-	// While the permission lasts, a record write whose outcome is not known
-	// is answered as today, naming the batch, after both confirmation reads.
+	// While permission lasts, an unconfirmed write names the batch
+	// after checking both records and the summary.
 	f, store, batchInfo, status, answer, apiErr := sendSealedCreate(t, shape("the record write's outcome is not known"), nil, endBeforeSend)
 	if apiErr == nil || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != "batch_unavailable" ||
 		apiErr.Message != "could not confirm creation of batch "+batchInfo.ID || apiErr.RetryAfter != 0 {
 		t.Fatalf("CreateSealed = (%d, %q, %#v), want 503 batch_unavailable naming the batch", status, answer, apiErr)
 	}
 	asked := store.requests()
-	if got := fmt.Sprint(asked[len(asked)-2:]); got != fmt.Sprint([]storeRequest{
+	want := []storeRequest{
 		{method: "GET", name: activeJobName(batchInfo.ID), sent: true},
 		{method: "GET", name: terminalJobName(batchInfo.ID), sent: true},
-	}) {
-		t.Fatalf("requests %v, want both confirmation reads sent", asked)
+		{method: "GET", name: summaryNameOf(t, batchInfo.ID), sent: true},
+	}
+	if len(asked) < len(want) || !slices.Equal(asked[len(asked)-len(want):], want) {
+		t.Fatalf("requests %v, want confirmation reads %v", asked, want)
 	}
 	if lines := f.logLines(); !slices.Contains(lines, "batch.sealed_refused stage=storage") {
 		t.Fatalf("logs = %v, want the storage stage", lines)
@@ -529,14 +534,15 @@ func (s *tokenWaitEnding) Token(context.Context) (string, error) {
 // name, of the finished name or of a manifest to take up. The marker read
 // stays on the store it was made on: it comes before the permission.
 func TestSealedCreateSendsNothingAfterAPermissionThatEndedInATokenWait(t *testing.T) {
-	for n, read := range []string{"the active name", "the finished name", "a manifest to take up"} {
+	// The first token is for the summary look before the permission.
+	for n, read := range []string{"the active name", "the finished name", "the summary again", "a manifest to take up"} {
 		t.Run(read, func(t *testing.T) {
 			f := newSealedFixture(t)
 			body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
 			var mu sync.Mutex
 			ended := false
 			var sent, afterEnd []string
-			tokens := &tokenWaitEnding{n: n + 1, end: func() {
+			tokens := &tokenWaitEnding{n: n + 2, end: func() {
 				f.clocks.advanceRunning(heldPermissionFor)
 				mu.Lock()
 				ended = true
@@ -557,7 +563,7 @@ func TestSealedCreateSendsNothingAfterAPermissionThatEndedInATokenWait(t *testin
 			status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
 			mu.Lock()
 			defer mu.Unlock()
-			if !ended || len(sent) != n {
+			if !ended || len(sent) != n+1 || !strings.Contains(sent[0], "final") {
 				t.Fatalf("the permission ended: %v, after %d requests sent: %v", ended, len(sent), sent)
 			}
 			if len(afterEnd) != 0 {

@@ -74,16 +74,20 @@ func (l heldMarkerLook) givenUp() bool {
 	return l.state == markerMarked || l.state == markerClosed
 }
 
-// lookForMarker reads the marker of the job with this batch id. A storage
-// error other than "not found" is returned as it is: it is not a look, and
-// nothing follows from it.
+// lookForMarker reads the marker of the job with this batch id.
+// Only an exact not-found response with no object proves absence.
+// A failed look gives no clearance to read or create the job.
 func lookForMarker(ctx context.Context, store ObjectStore, batchID string) (heldMarkerLook, error) {
-	stored, err := store.Get(ctx, lostMarkerName(batchID))
-	if errors.Is(err, ErrNotFound) {
+	name := lostMarkerName(batchID)
+	stored, err := store.Get(ctx, name)
+	if err == ErrNotFound && stored.Name == "" && stored.Data == nil && stored.Generation == 0 {
 		return heldMarkerLook{state: markerAbsent}, nil
 	}
 	if err != nil {
 		return heldMarkerLook{}, err
+	}
+	if stored.Name != name {
+		return heldMarkerLook{}, errors.New("batch: marker returned under a different name")
 	}
 	return readMarkerObject(batchID, stored), nil
 }

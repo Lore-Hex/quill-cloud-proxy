@@ -81,7 +81,7 @@ func TestSteadyClockReaderWaitsForNoOtherReader(t *testing.T) {
 // refuses, and one that lasts through the same wait does not.
 func TestPermitIsJudgedOnceTheKeyringsLockIsHeld(t *testing.T) {
 	for _, ends := range []bool{true, false} {
-		for _, operation := range []string{"WrapDEK", "UnwrapDEK", "Sign", "MAC", "NewRecipient"} {
+		for _, operation := range []string{"WrapDEK", "UnwrapDEK", "ResultSigningPublicKey", "Sign", "MAC", "NewRecipient"} {
 			t.Run(operation, func(t *testing.T) {
 				// A new epoch, inside its seal window, so that only the
 				// permit can refuse.
@@ -103,6 +103,8 @@ func TestPermitIsJudgedOnceTheKeyringsLockIsHeld(t *testing.T) {
 						_, err = k.WrapDEK(record.EpochID, running.permit(), dek, nil)
 					case "UnwrapDEK":
 						_, err = k.UnwrapDEK(record.EpochID, running.permit(), wrapped, nil)
+					case "ResultSigningPublicKey":
+						_, err = k.ResultSigningPublicKey(record.EpochID, running.permit())
 					case "Sign":
 						_, err = k.Sign(record.EpochID, running.permit(), []byte("message"))
 					case "MAC":
