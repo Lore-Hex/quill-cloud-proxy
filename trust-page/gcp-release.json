@@ -1,18 +1,8 @@
 {
   "accepted_image_digests": [
-    "sha256:a1bb92c682d11b5cfd127ddbad4eb84c071a0315e77e7407fb203787ba98fe01",
-    "sha256:6a7a19eb74cc65ba3b920d13807dbaa073f4f41ad4890a10cbc7e99d5036af24",
-    "sha256:ca0121893b47c6ad0054f39f6b76d4de0206701efce04216b4f4c4c24eaac188",
-    "sha256:1f006c187e71cf91b12384d7aa3aa0e747c7cd52d0906f887d75e20b5e6cca49",
-    "sha256:6441881d6831c1239b9b234e42af584f88c8e308c815c349f3fd31b358039521",
     "sha256:8891055c6bfa42740c17ab28e80d695fed98de9d010b1b6849a1a53287fe45cc"
   ],
   "accepted_image_references": [
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-2056b00d",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-a05a4156",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-ec18840c",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-1319b640",
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-f0bad544",
     "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-9061ab2b"
   ],
   "api_base_url": "https://api.trustedrouter.com/v1",
@@ -53,7 +43,7 @@
     "key_log": "https://trustedrouter.com/.well-known/inference-receipt-keys",
     "spec": "inference-receipt/1"
   },
-  "release_state": "rolling",
+  "release_state": "current",
   "released_by": "github-actions:deploy-enclave-gcp",
   "source_commit": "9061ab2b",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
