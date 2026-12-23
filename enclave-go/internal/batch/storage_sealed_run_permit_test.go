@@ -229,21 +229,31 @@ func TestSealedSignatureDoesNotOutliveADroppedLease(t *testing.T) {
 	}
 }
 
-// The lease in force is the one that a signature is judged by. A renewal that
-// comes while the keyring's last question reads the clocks for the lease as it
-// was counts, also when the old lease ends meanwhile: the job is not lost. A
-// lease that no renewal replaced is.
+// The lease in force is the one that a signature is judged by. What replaces
+// it while the keyring's last question reads the clocks for the lease as it
+// was counts, whatever the old one says at the time that is read: with the
+// old lease past, a renewal that ends later keeps the job, and with the old
+// lease still good, one that ends earlier loses it. Here the lease ends an
+// hour from the start, and the clock is read at a time (at, in seconds from
+// the start) once the replacement has come.
 func TestSealedSignatureIsJudgedByTheLeaseInForce(t *testing.T) {
+	elapsed := func(after time.Duration) time.Time { return time.Now().Add(after) }
 	for _, tc := range []struct {
 		name  string
+		at    int64
 		come  func(op *storageOperation, now int64)
 		lasts bool
 		lost  bool
 	}{
-		{"renewed", func(op *storageOperation, now int64) { op.renewLease(now+7200, time.Now().Add(2*time.Hour)) }, true, false},
-		{"renewed to an end that is past", func(op *storageOperation, now int64) { op.renewLease(now+3600, time.Now().Add(2*time.Hour)) }, false, true},
-		{"dropped", func(op *storageOperation, _ int64) { op.dropLease() }, false, false},
-		{"not renewed", func(*storageOperation, int64) {}, false, true},
+		{"not replaced, and past", 3601, func(*storageOperation, int64) {}, false, true},
+		{"not replaced", 3599, func(*storageOperation, int64) {}, true, false},
+		{"renewed", 3601, func(op *storageOperation, now int64) { op.renewLease(now+7200, elapsed(2*time.Hour)) }, true, false},
+		{"renewed to an end that is past", 3601, func(op *storageOperation, now int64) { op.renewLease(now+3600, elapsed(2*time.Hour)) }, false, true},
+		{"shortened", 61, func(op *storageOperation, now int64) { op.shortenLease(now+120, elapsed(time.Hour)) }, true, false},
+		{"shortened to an end that is past", 61, func(op *storageOperation, now int64) { op.shortenLease(now+60, elapsed(time.Hour)) }, false, true},
+		{"shortened to an end that is past on the elapsed clock", 61, func(op *storageOperation, now int64) { op.shortenLease(now+3600, elapsed(-time.Second)) }, false, true},
+		{"dropped", 61, func(op *storageOperation, _ int64) { op.dropLease() }, false, false},
+		{"dropped, and past", 3601, func(op *storageOperation, _ int64) { op.dropLease() }, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSealedRunFixture(t)
@@ -268,7 +278,7 @@ func TestSealedSignatureIsJudgedByTheLeaseInForce(t *testing.T) {
 			}
 			come = func() {
 				tc.come(op, start)
-				at = start + 3601
+				at = start + tc.at
 			}
 			if got := until.lasts(); got != tc.lasts {
 				t.Errorf("the signature may be made: %v, want %v", got, tc.lasts)
@@ -276,8 +286,14 @@ func TestSealedSignatureIsJudgedByTheLeaseInForce(t *testing.T) {
 			if got := op.leaseLost.Load(); got != tc.lost {
 				t.Errorf("the job is lost: %v, want %v", got, tc.lost)
 			}
+			// A loss stays, also once the clock stepped back, and it is the
+			// refusal that the operation reports from then on.
+			at = start
 			if err := op.checkLease(); errors.Is(err, errLeaseLost) != tc.lost {
 				t.Errorf("the lease after it: %v, lost %v", err, tc.lost)
+			}
+			if first := op.stoppedError(); errors.Is(first, errLeaseLost) != tc.lost {
+				t.Errorf("the operation's refusal after it: %v, lost %v", first, tc.lost)
 			}
 		})
 	}

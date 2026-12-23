@@ -277,25 +277,26 @@ func (l operationLease) decide() error {
 
 // decideLease is the lease's part of an act's decision, by the lease in
 // force (operationLease.decide), and whether the operation holds one. It
-// takes no lock. A lease that was replaced while its clocks were read, by a
-// renewal that the store has written, is not the one in force any more, and
-// the new one is asked instead of it. A decision that finds the lease in
-// force past publishes the loss, so that the loss stays whatever the clocks
-// say later.
+// takes no lock. A lease that was replaced while it was decided is not the
+// one in force any more, whether it was found to last or to be past: a
+// renewal can end later, one that is about to be sent can end earlier
+// (shortenLease), and a refused claim leaves none. The one in force is then
+// asked instead. A decision that finds the lease in force past publishes the
+// loss, so that the loss stays whatever the clocks say later.
 func (o *storageOperation) decideLease() (held bool, err error) {
 	for {
 		lease := o.lease.Load()
 		if lease == nil {
 			return false, nil
 		}
-		err := lease.decide()
-		if err != errLeaseLost {
-			return true, err
+		err = lease.decide()
+		if o.lease.Load() != lease {
+			continue
 		}
-		if o.lease.Load() == lease {
+		if err == errLeaseLost {
 			lease.lost.Store(true)
-			return true, err
 		}
+		return true, err
 	}
 }
 
