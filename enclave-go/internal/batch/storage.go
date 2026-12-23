@@ -28,10 +28,16 @@ type HeldRuntime struct {
 	// fields of shadow beside them, or "held", creates in format 3.
 	Mode string
 	Keys HeldKeyring
-	// Sealed supplies the keys of the sealed create; nil in a build without
-	// custody and wherever no sealed create can be taken.
+	// Sealed supplies the keys that only the sealed create uses; nil in a
+	// build without custody and wherever no sealed create can be taken. A
+	// configuration with Sealed and without Signer is refused.
 	// ConfigureHeldStorage calls no method of it.
-	Sealed   SealedKeyring
+	Sealed SealedKeyring
+	// Signer supplies the epoch's signature wherever custody runs, whatever
+	// the create switch says: workers sign each answer and the summary of a
+	// sealed job, and a read of a running one signs its receipt.
+	// ConfigureHeldStorage calls no method of it.
+	Signer   SealedSigner
 	Clocks   HeldClocks
 	AskPeers func()
 	Ready    func() bool
@@ -43,6 +49,7 @@ type HeldRuntime struct {
 type storageRuntime struct {
 	protector *heldProtector
 	sealed    *permittedSealedKeys
+	signer    *permittedSealedSigner
 	marks     *heldMarks
 	judge     *heldJudge
 	giving    *heldGivingUp
@@ -62,6 +69,12 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 	// A failure here can leave the service running for old jobs. Select
 	// held first so that a failed setup still refuses new jobs.
 	s.createHeld = config.Mode == StorageModeHeld
+	// The create signs its receipts, refusals and rejections, so its keys
+	// come with the signer or not at all: the configuration is refused, and
+	// no held storage is set up.
+	if config.Sealed != nil && config.Signer == nil {
+		return errors.New("batch: the sealed create's keys need the signer")
+	}
 	if config.Keys == nil {
 		if s.createHeld {
 			return errors.New("batch: held storage needs a keyring")
@@ -95,6 +108,9 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 		jobs:    newHeldJobSearch(store, config.Keys, judge, giving),
 		markers: newHeldMarkerSearch(store, giving), ask: config.AskPeers, running: config.Clocks.Running,
 		custody: config.Clocks.Custody, ready: config.Ready,
+	}
+	if config.Signer != nil {
+		s.storage.signer = &permittedSealedSigner{signer: config.Signer, keys: &permittedKeys{keyring: config.Keys, permissions: permissions}}
 	}
 	if config.Sealed != nil {
 		s.storage.sealed = &permittedSealedKeys{keyring: config.Sealed, keys: &permittedKeys{keyring: config.Keys, permissions: permissions}}
@@ -183,8 +199,9 @@ func (r storageReleaser) ReleaseNative(ctx context.Context, id string) (bool, bo
 
 // storageOperation retains the single verified context through all helpers.
 // A read has no worker clearance: an already started read may finish.
-// A sealed worker's operation carries the job's hard end; every other
-// operation leaves it nil.
+// A sealed worker's operation carries the job's hard end and the lease under
+// which the worker holds the job; every other operation leaves both nil and
+// behaves unchanged.
 type storageOperation struct {
 	mu        sync.Mutex
 	stopped   atomic.Pointer[error]
@@ -192,7 +209,187 @@ type storageOperation struct {
 	protector *heldProtector
 	clear     *heldClearance
 	hardEnd   *HeldUntil
+	lease     *operationLease
+	// leaseLost is set, without a lock, once the worker is known to have
+	// lost the job: the store refused a write of the job's record under the
+	// lease (publishLoss), or a decision found the lease past
+	// (operationLease.decide). It is never cleared, whatever error the
+	// operation recorded first, and every decision of a lease that the
+	// operation holds reads it.
+	leaseLost atomic.Bool
 }
+
+// operationLease is a worker's lease on its job as the worker's operation
+// holds it (jobLease.holdOperation): the work done under the lease runs in
+// work, whose Done channel is done, and the lease ends at until on the
+// service clock (now) or at limit on the elapsed clock, whichever comes
+// first, or once the worker is known to have lost the job (lost, the
+// operation's leaseLost, which a release's view of the operation shares).
+// The lease gives the operation its bounds each time they change
+// (jobLease.setBounds, and storageOperation.shortenLease before a renewal
+// is sent), so that the operation never reads them from the lease and never
+// waits behind a paced write of the record, which holds the lease's lock.
+type operationLease struct {
+	work  context.Context
+	done  <-chan struct{}
+	now   func() time.Time
+	until int64
+	limit time.Time
+	lost  *atomic.Bool
+}
+
+// left is how long the lease still lasts, by whichever of its two clocks
+// ends it first.
+func (l operationLease) left() time.Duration {
+	at := leaseSample{elapsed: time.Now(), wall: l.now()}
+	return time.Until(leaseDeadline(at, l.until, l.limit))
+}
+
+// decide is the lease's part of an act's decision: errLeaseLost once the
+// lease is past or lost, the work's error once the work under the lease has
+// ended, and nil while the worker holds the job. Its bounds are values,
+// copied before it is asked. It reads the clocks, and then the two events
+// that end the lease without a clock, each published without a lock and
+// read without one: the loss of the job (lost) and the end of the work (the
+// work's Done channel, taken when the lease was bound). A decision that
+// finds the lease past publishes the loss, so that the loss stays whatever
+// the clocks say later. An event published after the decision does not
+// recall the act it decided (docs/design/sealed-batches.md, "A holder stops
+// itself").
+func (l operationLease) decide() error {
+	if l.left() <= 0 {
+		l.lost.Store(true)
+		return errLeaseLost
+	}
+	if l.lost.Load() {
+		return errLeaseLost
+	}
+	select {
+	case <-l.done:
+		if err := l.work.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// holdLease makes the operation hold a worker's lease, under which work is
+// done in work: from now on check refuses with errLeaseLost once the lease
+// is past or lost, and with work's error once the work has ended, so that a
+// worker that no longer holds the job signs, writes and deletes nothing of
+// it.
+func (o *storageOperation) holdLease(work context.Context, now func() time.Time, until int64, limit time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.lease = &operationLease{work: work, done: work.Done(), now: now, until: until, limit: limit, lost: &o.leaseLost}
+}
+
+// renewLease gives the operation the bounds of its lease as the store holds
+// them: those of the record that the store has just written, or, once every
+// attempt of a renewal was throttled, those of the record before it.
+func (o *storageOperation) renewLease(until int64, limit time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.lease != nil {
+		o.lease.until, o.lease.limit = until, limit
+	}
+}
+
+// shortenLease gives the operation, for each end of its lease, the earlier
+// of the end in force and that of a renewal that is about to be sent
+// (jobLease.writeManaged): a renewal that ends earlier is in force from
+// before it is sent, since the store can write it at any moment from then
+// on, and one that ends later is in force only once the store has written
+// it (renewLease). A zero limit is no bound on the elapsed clock.
+func (o *storageOperation) shortenLease(until int64, limit time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.lease == nil {
+		return
+	}
+	o.lease.until = min(o.lease.until, until)
+	if !limit.IsZero() && (o.lease.limit.IsZero() || limit.Before(o.lease.limit)) {
+		o.lease.limit = limit
+	}
+}
+
+// dropLease ends the operation's hold of a claim's proposed lease once the
+// write of the claim was refused or failed (Service.writeSealedClaim). It
+// is the operation's own: a write that the store committed although the
+// worker saw it fail leaves the stored record naming this worker until the
+// lease's end, and this worker sends nothing more under it.
+func (o *storageOperation) dropLease() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.lease = nil
+}
+
+// publishLoss publishes, without a lock, that the worker has lost the job:
+// the store refused a conditional write of its record, because another
+// write of the record came first. From then on every decision of the lease
+// refuses with errLeaseLost, whatever the clocks say, so that no act of the
+// work under the lease is decided after the refusal was known, before the
+// heartbeat has ended the work. The store's adapter publishes it as soon as
+// it knows of the refusal, before it closes the store's answer, which can
+// wait (jobLease.writeManaged). The loss is the operation's for good (a new
+// claim makes a new operation).
+func (o *storageOperation) publishLoss() {
+	if o != nil {
+		o.leaseLost.Store(true)
+	}
+}
+
+// loseLease publishes that the worker has lost the job (publishLoss), and
+// then records it as the operation's refusal. An operation that holds no
+// lease records no refusal.
+func (o *storageOperation) loseLease() {
+	if o == nil {
+		return
+	}
+	o.publishLoss()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.lease != nil {
+		o.stop(errLeaseLost)
+	}
+}
+
+// releasing is the operation under which a worker gives its lease on the job
+// back: the same job, permission and clearance, the same lease (its bounds on
+// both clocks, the cancellation of the work under it and the loss of the job,
+// which the view shares with the operation) and any refusal already recorded,
+// all but the hard end. A release writes nothing of
+// the job but its lease, and it may cross the hard end, so that another worker
+// can take the job from the time that the release names instead of waiting for
+// the lease to run out. Its check asks at the send what every write's asks, but
+// the hard end: a release once the lease is past is not sent, since it would
+// only free a job that is already free, and neither is one once the work under
+// the lease has ended or a refusal was recorded. The release is written at the
+// lease's generation (jobLease.writeManaged), and the lease's bounds do not
+// change while it is written: the record's lock is held. An operation without a
+// hard end is its own release.
+func (o *storageOperation) releasing() *storageOperation {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.hardEnd == nil {
+		return o
+	}
+	release := &storageOperation{job: o.job, protector: o.protector, clear: o.clear}
+	if first := o.stoppedError(); !errors.Is(first, errHardEnd) {
+		release.stop(first)
+	}
+	if o.lease != nil {
+		lease := *o.lease
+		release.lease = &lease
+	}
+	return release
+}
+
 type storageContextKey struct{}
 
 func storageContext(ctx context.Context, op *storageOperation) context.Context {
@@ -207,12 +404,17 @@ func storageFrom(ctx context.Context) *storageOperation {
 	return op
 }
 
-// setHardEnd fixes the deadline on both clocks for the whole run. Start
-// measuring elapsed time before reading custody so a wait there can only
-// shorten the remaining time. Never extend this bound on a later mark.
+// setHardEnd fixes the deadline on both clocks for the whole of the work
+// under the operation. Start measuring elapsed time before reading custody
+// so a wait there can only shorten the remaining time. Never extend this
+// bound on a later mark: a finisher that follows the run under the same
+// operation keeps the run's.
 func (o *storageOperation) setHardEnd(endBound int64, custody func() time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.hardEnd != nil {
+		return
+	}
 	end := &HeldUntil{Custody: time.Unix(endBound, 0)}
 	o.hardEnd = end
 	keys, ok := o.protector.keys.(*permittedKeys)
@@ -254,13 +456,24 @@ func (o *storageOperation) stoppedError() error {
 // Once an attempt is refused, later recovery cannot turn that refusal into
 // a stored item failure. A new claim or read creates a fresh operation.
 //
-// A read needs only the epoch's permission. A worker collects its
-// permission ends before waiting for the clearance and marker locks.
-// With those locks held only clocks remain to be read. The operation's
+// Every send of an operation asks check first: each write, deletion and
+// signature, and every request through the store's transport, which asks it
+// again when the request is given its connection. That last check is the
+// act's decision (docs/design/sealed-batches.md, "A holder stops itself").
+// Whatever can wait comes first: a read needs only the epoch's permission,
+// and a worker collects its permission ends before it waits for the
+// clearance and marker locks. With those locks held only clocks remain to
+// be read, for the permission, the clearance and the hard end; the lease
+// comes last (operationLease.decide), which reads, without a lock, whether
+// the job was lost or the work under the lease ended. The operation's own
 // lock is held throughout.
 func (o *storageOperation) check() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	return o.checkLocked()
+}
+
+func (o *storageOperation) checkLocked() error {
 	if err := o.stoppedError(); err != nil {
 		return err
 	}
@@ -300,9 +513,17 @@ func (o *storageOperation) checkItemStart() error {
 	return o.finishCheck(o.checkRunLocked(true))
 }
 
-// A peer can stop the run while this check waits for permission or
-// clearance. Read the first stop last, even on a successful check.
+// finishCheck ends a check whose other parts gave err. A worker's lease is
+// decided last, after every wait of the check, also when only the start
+// margin refused. A peer can stop the run while the check waits for
+// permission or clearance: read the first stop last, even on a successful
+// check. The caller holds o.mu.
 func (o *storageOperation) finishCheck(err error) error {
+	if (err == nil || err == errSealedTooLateToStart) && o.lease != nil {
+		if ended := o.lease.decide(); ended != nil {
+			err = ended
+		}
+	}
 	if err != nil && err != errSealedTooLateToStart {
 		o.stop(err)
 	}
@@ -352,6 +573,53 @@ func (o *storageOperation) checkRunLocked(starting bool) error {
 	return o.clear.maySendWith(decide)
 }
 
+// decideSignature is the operation's decision for a signature of its job
+// under a permission that ends at until (permittedSealedSigner.sign). It
+// returns, on each clock, the earliest end of the permission, the job's hard
+// end and the lease, which the keyring judges once more after a wait of its
+// own. A lease ends on the service clock and on the elapsed one: what is
+// left of it is carried over to the running clock, which is read first, so
+// that the end is never later than the lease's own. The operation's lock is
+// held from the first of those ends to the check, so that none changes in
+// between.
+func (o *storageOperation) decideSignature(until HeldUntil) (HeldUntil, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if end := o.hardEnd; end != nil {
+		until.Running = min(until.Running, end.Running)
+		if end.Custody.Before(until.Custody) {
+			until.Custody = end.Custody
+		}
+	}
+	if o.lease != nil && until.Clocks.Running != nil {
+		now := until.Clocks.Running()
+		until.Running = min(until.Running, now+min(o.lease.left(), runningClockFailed-now))
+	}
+	if err := o.checkLocked(); err != nil {
+		return HeldUntil{}, err
+	}
+	return until, nil
+}
+
+// checkLease is the lease's own decision, for an act that sends nothing: a
+// worker accepts what it read from the store only while it holds the job,
+// and asks this once the read, and whatever opened or checked what it read,
+// are done, right before what it read is accepted. It asks neither the
+// permission, nor the clearance, nor the hard end, which the read's own
+// path answers. A loss that it finds stops the operation, as check's does,
+// and a loss found before is found again (leaseLost), whatever error the
+// operation recorded first. An operation that holds no lease is not asked.
+func (o *storageOperation) checkLease() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.lease == nil {
+		return nil
+	}
+	err := o.lease.decide()
+	o.stop(err)
+	return err
+}
+
 // Publish the first stop without waiting for a send that holds o.mu.
 // A peer that detects damage must be able to stop that very send.
 func (o *storageOperation) stop(err error) {
@@ -371,12 +639,19 @@ func (o *storageOperation) rememberError(err error) error {
 	}
 	return err
 }
+
+// renew looks for the job's marker, as the heartbeat does before each
+// renewal of the lease, and then asks check. A look that would make the
+// job clear counts only once the lease is decided, after the look's answer
+// is there (heldClearance.lookUnder); one that finds the job's marker, or
+// something at its name that does not read as one, counts whatever the
+// lease says. An operation that holds no lease is not asked about one.
 func (o *storageOperation) renew(ctx context.Context) error {
 	if o == nil {
 		return nil
 	}
 	if o.clear != nil {
-		if err := o.clear.look(ctx); err != nil {
+		if err := o.clear.lookUnder(ctx, o.checkLease); err != nil {
 			// A sealed worker may have stopped the run during this look.
 			if o.job != nil && o.job.sealed {
 				if first := o.stoppedError(); first != nil {
@@ -575,10 +850,9 @@ func (s *Service) loadJobAs(ctx context.Context, stored StoredObject, caller str
 // errSealedConflict: a job of today's format, or a record of schema 1 or 2
 // that opens as another kind of job. A record that is not an envelope and
 // does not decode as a job of today's format is not a job at all: that is
-// check 1's failure, as for a read. It does not ask servesHeldJob: the
-// create answers for a sealed managed job before reads and workers serve
-// one. Whoever uses the job's epoch afterwards asks for the permission at
-// that act.
+// check 1's failure, as for a read. It does not ask servesHeldJob, and binds
+// no caller: the create answers with its own checks. Whoever uses the job's
+// epoch afterwards asks for the permission at that act.
 func (s *Service) loadSealedJob(ctx context.Context, stored StoredObject) (job, error) {
 	op, data, err := s.openRecord(ctx, stored, "")
 	if err != nil {
@@ -602,6 +876,59 @@ func (s *Service) loadSealedJob(ctx context.Context, stored StoredObject) (job, 
 	// A context is sealed only under schema 2, and a sealed one has its seal.
 	if op == nil || !op.job.sealed || op.job.manifest.Kind != format3.KindManaged {
 		return job{}, errSealedConflict
+	}
+	j.storage = op
+	return j, nil
+}
+
+// loadSealedRead opens the record that a read with the two sealed headers
+// found under the id they hash to (docs/design/sealed-batches-step-3.md,
+// "Reading", step 6). It makes the checks of loadJob for the caller: 1 to 4,
+// with an active job whose epoch is lost given up for its owner as loadJob
+// gives one up; then 5, errStorageOwner for anyone but the owner. A job of
+// schema 2 that this image does not serve, an unsealed one, is then passed
+// over as everywhere else, errFormatNewer: it is reserved for a later image
+// (docs/design/sealed-batches-first-launch.md, "The storage reader"). Only
+// then is the record judged against the headers: it has to be a sealed
+// managed job of schema 2, and the header that the caller sent has to hash
+// to the manifest's header_hash (check 6). Any other record under an id
+// that only a sealed header gives, a job of today's format or of schema 1
+// among them, is in no state that a job can be in, and is answered as a
+// failed check, with the batch.custody_invalid line of check 6. The read's
+// operation is bound as loadJob binds one.
+func (s *Service) loadSealedRead(ctx context.Context, stored StoredObject, caller string, headerHash [sealedfmt.HashSize]byte) (job, error) {
+	op, data, err := s.openRecord(ctx, stored, caller)
+	if err != nil {
+		return job{}, err
+	}
+	j, err := decodeJob(data)
+	if err != nil {
+		check := 4
+		if op == nil {
+			check = 1
+		}
+		return job{}, s.invalidRecord(stored.Name, op, check)
+	}
+	if op == nil {
+		if j.OwnerLookupHash != caller {
+			return job{}, errStorageOwner
+		}
+		return job{}, s.invalidRecord(stored.Name, nil, 6)
+	}
+	if !matchesManagedJob(j, data, op.job) {
+		return job{}, s.invalidRecord(stored.Name, op, 4)
+	}
+	if _, owner := op.job.forCaller(caller); !owner {
+		return job{}, errStorageOwner
+	}
+	if !servesHeldJob(op.job) {
+		return job{}, errFormatNewer
+	}
+	if !sealedManagedContext(op.job) || op.job.seal.HeaderHash != headerHash {
+		return job{}, s.invalidRecord(stored.Name, op, 6)
+	}
+	if err := s.bindOperation(ctx, op, caller); err != nil {
+		return job{}, err
 	}
 	j.storage = op
 	return j, nil
@@ -646,13 +973,19 @@ func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, cal
 }
 
 // servesHeldJob reports whether this image serves the job of a verified
-// context. A schema 2 job that is unsealed or a Pool job is reserved for a
-// later program and is passed over; a sealed managed job is passed over by
-// an image that does not have its operations yet (lines 6 and 7 of the order
-// of work in docs/design/sealed-batches-first-launch.md), and "How far back"
-// keeps such an image from running once a sealed job can exist.
+// context: every job of schema 1, and of schema 2 a sealed managed job with
+// its seal, which workers run, finish and give up and reads answer whatever
+// the switches say (docs/design/sealed-batches-first-launch.md). A schema 2
+// job that is unsealed, or a Pool job, is reserved for a later program and
+// is passed over.
 func servesHeldJob(job *heldJob) bool {
-	return job.schema == format3.RecordSchema
+	return job.schema == format3.RecordSchema || sealedManagedContext(job)
+}
+
+// sealedManagedContext reports whether a verified context is a sealed managed
+// job of schema 2 with its seal.
+func sealedManagedContext(job *heldJob) bool {
+	return job.schema == sealedfmt.RecordSchema && job.sealed && job.seal != nil && job.manifest.Kind == format3.KindManaged
 }
 
 func (s *Service) bindOperation(ctx context.Context, op *storageOperation, caller string) error {

@@ -142,6 +142,9 @@ type jobLease struct {
 	// A slow service clock must not restore time spent before a write,
 	// collecting completions or waiting for the store.
 	elapsedUntil time.Time
+	// holds: the lease's operation holds the lease (holdOperation), and is
+	// given the bounds under mu each time they change (setBounds).
+	holds bool
 }
 
 // Sample elapsed time first. A slow clock read, claim write or expiry
@@ -179,12 +182,62 @@ func (s *Service) newJobLease(meta job, generation int64, managed bool) *jobLeas
 	return l
 }
 
-func (l *jobLease) deadline() time.Time {
-	deadline := l.service.sampleLease().limit(l.job.LeaseUntil)
-	if !l.elapsedUntil.IsZero() && l.elapsedUntil.Before(deadline) {
-		return l.elapsedUntil
+// leaseDeadline is the end, on the elapsed clock, of a lease that ends at
+// until on the service clock and at elapsedUntil on the elapsed clock (zero:
+// no elapsed bound), as seen at the sample at: whichever comes first.
+func leaseDeadline(at leaseSample, until int64, elapsedUntil time.Time) time.Time {
+	deadline := at.limit(until)
+	if !elapsedUntil.IsZero() && elapsedUntil.Before(deadline) {
+		return elapsedUntil
 	}
 	return deadline
+}
+
+// deadline is the end of the lease on the elapsed clock. The heartbeat
+// replaces the record and its elapsed bound under mu while the work under
+// the lease goes on, so both bounds are read together under mu, and the
+// clocks are sampled after mu is let go. deadlineLocked is deadline for a
+// caller that holds mu.
+func (l *jobLease) deadline() time.Time {
+	l.mu.Lock()
+	until, elapsedUntil := l.job.LeaseUntil, l.elapsedUntil
+	l.mu.Unlock()
+	return leaseDeadline(l.service.sampleLease(), until, elapsedUntil)
+}
+
+func (l *jobLease) deadlineLocked() time.Time {
+	return leaseDeadline(l.service.sampleLease(), l.job.LeaseUntil, l.elapsedUntil)
+}
+
+// holdOperation has the lease's operation hold the lease while work is done
+// under it in ctx, whose cancellation the heartbeat calls when a renewal
+// fails: from now on the operation refuses every act once the lease is
+// past, the store has refused a write of the record (publishLoss) or ctx
+// has ended (storageOperation.check), and it is given the lease's bounds
+// each time they change (setBounds, and shortenLease before a renewal is
+// sent). A sealed run and a sealed finisher hold their operation from the
+// moment the lease is made.
+func (l *jobLease) holdOperation(ctx context.Context) {
+	if l.storage == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.holds = true
+	l.storage.holdLease(ctx, l.service.now, l.job.LeaseUntil, l.elapsedUntil)
+}
+
+// setBounds sets the lease's record and its elapsed bound, and gives both
+// bounds to the operation that holds the lease (holdOperation): the one
+// place where they change once the lease is made, but for a renewal's
+// shorter ends, which the operation is given before the renewal is sent
+// (writeManaged). The caller holds mu.
+func (l *jobLease) setBounds(next job, elapsedUntil time.Time) {
+	l.job = next
+	l.elapsedUntil = elapsedUntil
+	if l.holds {
+		l.storage.renewLease(next.LeaseUntil, elapsedUntil)
+	}
 }
 
 func (s *Service) heartbeatInterval() time.Duration {
@@ -230,7 +283,7 @@ func (l *jobLease) saveProgress(ctx context.Context, next job, elapsedUntil time
 	if err != nil {
 		return err
 	}
-	deadline := l.deadline()
+	deadline := l.deadlineLocked()
 	if time.Until(deadline) <= 0 {
 		return errLeaseLost
 	}
@@ -246,9 +299,8 @@ func (l *jobLease) saveProgress(ctx context.Context, next job, elapsedUntil time
 	if err != nil {
 		return err
 	}
-	l.job = next
+	l.setBounds(next, elapsedUntil)
 	l.generation = updated.Generation
-	l.elapsedUntil = elapsedUntil
 	l.wroteAt = l.service.now()
 	return nil
 }
@@ -258,7 +310,7 @@ func (l *jobLease) saveProgress(ctx context.Context, next job, elapsedUntil time
 // condition remains valid. Mutations run after waiting to collect ready items.
 func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error {
 	until := time.Unix(l.job.LeaseUntil, 0)
-	deadline := l.deadline()
+	deadline := l.deadlineLocked()
 	if time.Until(deadline) <= 0 {
 		return errLeaseLost
 	}
@@ -307,18 +359,39 @@ func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error
 		if !l.service.now().Before(until) || time.Until(limit) <= 0 {
 			return errLeaseLost
 		}
+		putCtx := writeCtx
+		if l.holds {
+			// The operation that holds the lease never has a longer lease in
+			// force than the store holds: a renewal that ends earlier than the
+			// lease in force is in force from before it is sent, and one that
+			// ends later only once the store has written it (setBounds). A
+			// refusal of the write is published as soon as the store's adapter
+			// knows of it, before it closes the store's answer.
+			if !change.release {
+				l.storage.shortenLease(next.LeaseUntil, elapsedUntil)
+			}
+			putCtx = noticeRefusal(writeCtx, l.storage.publishLoss)
+		}
 		// putObject, like saveProgress: a format 3 record is sealed under its
 		// job's operation, and its send permission is asked, on every attempt.
-		updated, err := l.service.putObject(writeCtx, activeJobName(next.ID), encoded, PutCondition{Generation: l.generation})
-		l.wroteAt = l.service.now()
+		updated, err := l.service.putObject(putCtx, activeJobName(next.ID), encoded, PutCondition{Generation: l.generation})
 		if errors.Is(err, ErrPrecondition) {
+			// Another write of the record came first: this worker has lost
+			// the job. An operation that holds the lease records the loss,
+			// which it has published already where the store's adapter knew
+			// of the refusal first. One that holds none is not asked, so that
+			// the heartbeat ends the work at once.
+			if l.holds {
+				l.storage.loseLease()
+			}
+			l.wroteAt = l.service.now()
 			return errLeaseLost
 		}
+		l.wroteAt = l.service.now()
 		if err != ErrThrottled {
 			if err == nil {
-				l.job = next
+				l.setBounds(next, elapsedUntil)
 				l.generation = updated.Generation
-				l.elapsedUntil = elapsedUntil
 			}
 			return err
 		}
@@ -329,8 +402,9 @@ func (l *jobLease) writeManaged(ctx context.Context, change managedChange) error
 			left := min(until.Sub(l.service.now()), time.Until(limit))
 			if change.progress != nil && next.Status == StatusInProgress &&
 				left > 2*l.service.heartbeatInterval() && writeCtx.Err() == nil {
-				l.job.RequestCounts = next.RequestCounts
-				l.elapsedUntil = limit
+				kept := l.job
+				kept.RequestCounts = next.RequestCounts
+				l.setBounds(kept, limit)
 				return nil
 			}
 			return err
@@ -388,10 +462,17 @@ func (l *jobLease) release(ctx context.Context) error {
 	return l.releaseAt(ctx, 0)
 }
 
+// releaseAt gives the lease back, with the time of the job's next attempt.
+// It writes nothing of the job but the lease, and asks what every write of
+// the record asks (the permission, the clearance, the lease's time and the
+// generation) but not the job's hard end: a lease given back at the hard end
+// lets another worker take the job at the next attempt, where a refused
+// release would keep it from the job until the lease ran out
+// (storageOperation.releasing).
 func (l *jobLease) releaseAt(ctx context.Context, nextAttemptAt int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	ctx = storageContext(ctx, l.storage)
+	ctx = storageContext(ctx, l.storage.releasing())
 	ctx = shadowContext(ctx, l.job.side, ShadowRewrite)
 	release := func(next *job) {
 		next.LeaseOwner = ""
@@ -430,8 +511,7 @@ func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func
 				}
 				l.renewedAt.Store(l.service.now().UnixNano())
 				if err := l.update(ctx, nil); err != nil {
-					current, _ := l.snapshot()
-					l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
+					l.renewalFailed(err)
 					cancel()
 					return
 				}
@@ -471,17 +551,27 @@ func (l *jobLease) maintainManaged(ctx context.Context, cancel context.CancelFun
 			l.renewedAt.Store(l.service.now().UnixNano())
 			if err := l.update(renewCtx, nil); err != nil {
 				if renewCtx.Err() == nil {
-					// Cancel first: the snapshot below waits for mu, which a paced
-					// write may hold for seconds.
+					// Cancel first: the snapshot in renewalFailed waits for mu,
+					// which a paced write may hold for seconds.
 					cancel()
-					current, _ := l.snapshot()
-					l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
+					l.renewalFailed(err)
 				}
 				return
 			}
 		}
 	}()
 	return func() { stop(); <-done }
+}
+
+// renewalFailed writes the line of a renewal of the lease that failed with
+// err. The error of a sealed managed job is written by the fixed text of
+// sealedJobFailure; every other job's by its own text.
+func (l *jobLease) renewalFailed(err error) {
+	current, _ := l.snapshot()
+	if sealedManagedJob(current) {
+		err = sealedJobFailure(err)
+	}
+	l.service.logf("batch.lease_renewal_failed id=%q err=%q", current.ID, err.Error())
 }
 
 func New(options Options) (*Service, error) {
@@ -726,6 +816,13 @@ func (s *Service) prepareGet(ctx context.Context, bearer, id string) (*PreparedB
 	if job.OwnerLookupHash != trustedrouter.LookupHash(bearer) {
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
 	}
+	// A job whose manifest says sealed is read with its two headers
+	// (ReadSealed). Without them the read ends here, at check six, after the
+	// owner's check and before anything of the job's results is listed or
+	// opened.
+	if job.storage != nil && job.storage.job.sealed {
+		return nil, sealedHeaderRequiredError()
+	}
 	ctx = storageContext(ctx, job.storage)
 	ctx = shadowContext(ctx, job.side, ShadowRead)
 	prepared := &PreparedBatch{Batch: job.Batch, service: s, batchID: id, storage: job.storage, side: job.side}
@@ -838,10 +935,48 @@ objectsLoop:
 	return ctx.Err()
 }
 
-func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, error) {
+// writeClaim is the claim's write of the record of j, which carries this
+// worker's proposed lease (setLease, which gave its bound on the elapsed
+// clock, limit), over the record at generation. A sealed job's claim
+// writes it as the claim of a finished sealed job does (writeSealedClaim):
+// the job's operation holds the proposed lease while it is written, so that
+// the write's send check refuses once that lease is past, after any wait
+// before the send, and nothing of the lease remains after a write that was
+// refused or failed. Any other job's claim is checked against the proposed
+// lease once, before the write.
+func (s *Service) writeClaim(ctx context.Context, name string, j job, generation int64, limit time.Time) (StoredObject, error) {
+	if sealedManagedJob(j) {
+		return s.writeSealedClaim(ctx, j, generation, limit)
+	}
+	encoded, err := json.Marshal(j)
+	if err != nil {
+		return StoredObject{}, err
+	}
+	if s.now().Unix() >= j.LeaseUntil || time.Until(limit) <= 0 {
+		return StoredObject{}, errLeaseLost
+	}
+	writeCtx, stopWrite := context.WithDeadline(ctx, limit)
+	defer stopWrite()
+	if err := writeCtx.Err(); err != nil {
+		return StoredObject{}, err
+	}
+	return s.putObject(writeCtx, name, encoded, PutCondition{Generation: generation})
+}
+
+func (s *Service) claim(ctx context.Context, name string) (claimed job, generation int64, ok bool, err error) {
 	stored, err := s.store.Get(ctx, name)
 	if err != nil {
+		// Nothing says yet what the job is: the read of its record keeps
+		// the text of its error, as every job's does.
 		return job{}, 0, false, err
+	}
+	if recordSaysSealed(stored.Data) {
+		// From here on the record says that the job is sealed, before
+		// anything of it is verified, and whatever error the claim returns
+		// is written out by its caller with the fixed text of
+		// sealedJobFailure: its loading's among them, the read of its
+		// manifest and the look for its lost marker.
+		defer func() { err = sealedJobFailure(err) }()
 	}
 	job, err := s.loadJob(ctx, stored, "")
 	if err != nil {
@@ -853,6 +988,9 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 	now := start.wall
 	if job.terminal() {
 		if job.storage != nil {
+			if sealedManagedJob(job) {
+				return s.finishSealedFound(ctx, job, stored.Generation)
+			}
 			return s.finishTerminal(ctx, job, stored.Generation, ShadowRecovery, time.Time{})
 		}
 		return job, stored.Generation, false, nil
@@ -860,27 +998,14 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 	if job.LeaseUntil > now.Unix() && job.LeaseOwner != s.workerID {
 		return job, stored.Generation, false, nil
 	}
-	if job.NextAttemptAt > now.Unix() {
+	if !s.attemptDue(job, now.Unix()) {
 		return job, stored.Generation, false, nil
 	}
 	expired := now.Unix() >= job.ExpiresAt
 	job.Status = StatusInProgress
 	limit := s.setLease(&job, start)
 	job.NextAttemptAt = 0
-	encoded, err := json.Marshal(job)
-	if err != nil {
-		return job, 0, false, err
-	}
-	if s.now().Unix() >= job.LeaseUntil || time.Until(limit) <= 0 {
-		return job, 0, false, errLeaseLost
-	}
-	writeCtx, stopWrite := context.WithDeadline(ctx, limit)
-	if err := writeCtx.Err(); err != nil {
-		stopWrite()
-		return job, 0, false, err
-	}
-	updated, err := s.putObject(writeCtx, name, encoded, PutCondition{Generation: stored.Generation})
-	stopWrite()
+	updated, err := s.writeClaim(ctx, name, job, stored.Generation, limit)
 	if errors.Is(err, ErrPrecondition) {
 		return job, 0, false, nil
 	}
@@ -891,6 +1016,9 @@ func (s *Service) claim(ctx context.Context, name string) (job, int64, bool, err
 		return job, updated.Generation, false, errLeaseLost
 	}
 	if expired {
+		if sealedManagedJob(job) {
+			return s.expireSealed(ctx, job, updated.Generation)
+		}
 		// Expiration can stream a large provider result file and reconcile many
 		// ledger rows. Maintain the same generation-guarded lease throughout so
 		// another region cannot settle and refund the same item concurrently.
@@ -1041,6 +1169,13 @@ func managedCompletionCapacity(pending, workers int) int {
 }
 
 func (s *Service) process(ctx context.Context, job job, generation int64) error {
+	// A sealed managed job takes the sealed run, which finishes it, before
+	// anything else of this pass. The run holds its own lease and heartbeat
+	// on the record, so this pass starts neither, and the job never reaches
+	// the provider-native path or today's execution of items.
+	if sealedManagedJob(job) {
+		return sealedJobFailure(s.processAndFinishSealed(ctx, job, job.storage, generation))
+	}
 	ctx = storageContext(ctx, job.storage)
 	// The claimed run's own work (its input, its results and states) is the
 	// claim's; the lease's writes of the record are rewrites.

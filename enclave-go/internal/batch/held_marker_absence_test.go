@@ -48,7 +48,7 @@ func TestSealedCreateAndReadRefuseAmbiguousMarkerAbsence(t *testing.T) {
 						t.Fatal("a failed marker look gave a create answer")
 					}
 				} else {
-					var read *SealedFinishedRead
+					var read *SealedRead
 					read, apiErr = f.service.ReadSealed(t.Context(), "owner", headers, b.ID)
 					if read != nil {
 						read.Release()

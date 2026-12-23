@@ -50,14 +50,14 @@ func TestSealedRunSignerAfterWait(t *testing.T) {
 		} {
 			t.Run(wait+"/"+tc.name, func(t *testing.T) {
 				f, op := runBeforeEnd(t, tc.nearHardEnd)
-				keys := f.service.storage.sealed
+				keys := f.service.storage.signer
 				entered, resume := make(chan struct{}), make(chan struct{})
 				if wait == "permission lookup" {
 					slow := &slowCheckKeyring{HeldKeyring: keys.keys.keyring}
 					slow.arm(func() { close(entered); <-resume })
 					keys.keys.keyring = slow
 				} else {
-					keys.keyring = &pausingSigner{SealedKeyring: keys.keyring, entered: entered, resume: resume}
+					keys.signer = &pausingSigner{SealedSigner: keys.signer, entered: entered, resume: resume}
 				}
 				_, _, _, before := f.sealed.counts()
 				msg := []byte("answer")

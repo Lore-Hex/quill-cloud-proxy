@@ -2,7 +2,6 @@ package batch
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,30 +111,26 @@ func sealedAnswerPlaintextAndState(result Result) ([]byte, itemState, error) {
 	return plaintext, state, nil
 }
 
-// sealedSigner checks the operation, then gives the keyring the earlier
-// of the job's hard end and the current permission on each clock.
+// sealedSigner has the epoch of op's job sign for the worker that holds op.
+// The operation decides each signature last (decideSignature), so a worker
+// that no longer holds the job, or whose job has reached its hard end, signs
+// nothing of it.
 func (s *Service) sealedSigner(op *storageOperation) sealedfmt.SignFunc {
 	return func(message []byte) ([]byte, error) {
 		if op == nil || op.job == nil {
 			return nil, errStorageInvalid
 		}
-		if err := op.check(); err != nil {
-			return nil, err
-		}
-		if s.storage == nil || s.storage.sealed == nil {
+		if s.storage == nil {
 			return nil, op.rememberError(errHeldKeyUnavailable)
 		}
-		keys := s.storage.sealed
-		end := op.hardEndBound()
-		if end == nil {
-			sig, err := keys.signer(op.job.epoch)(message)
-			return sig, op.rememberError(err)
-		}
-		sig, err := keys.signBefore(op.job.epoch, heldInstant{running: end.Running, custody: end.Custody}, message)
-		// Only classify a refusal here. A later clock reading never
-		// authorizes a signature or changes a successful one.
-		if errors.Is(err, errHeldKeyUnavailable) && !end.lasts() {
-			err = errHardEnd
+		sig, err := s.storage.signer.sign(op.job.epoch, message, op.decideSignature)
+		if errors.Is(err, errHeldKeyUnavailable) {
+			// The keyring does not say which end has come. The operation is
+			// asked again only to name it: a later reading never authorizes a
+			// signature or changes a successful one.
+			if stopped := op.check(); stopped != nil {
+				err = stopped
+			}
 		}
 		return sig, op.rememberError(err)
 	}
@@ -258,10 +253,17 @@ func (s *Service) putSealedAnswer(ctx context.Context, op *storageOperation, ind
 	return answerName, stateArtifact, err
 }
 
-// loadTakenSealedAnswerState reads the answer that took index's name, checks
-// it and counts its state. A separate state object missing beside it is then
+// loadTakenSealedAnswerState reads the answer that another write stored first
+// at the item's name, checks it and counts its state, which is the one that
+// counts for the item. A separate state object missing beside it is then
 // repaired as the listing repairs one, while op permits it: once op refuses,
 // the answer still counts, and a later run's listing repairs the state.
+//
+// The state is accepted only while the worker holds the job: the lease is
+// decided (checkLease) right before the state is returned. The hard end is
+// not asked: an answer stored first counts whenever it is read, and once the
+// hard end has come the worker's own answer, which was not stored, is logged
+// as dropped.
 //
 // An answer that does not check, or whose state does not open, stops op
 // (stopOnDamage): the run writes nothing further, its other items' answers
@@ -276,6 +278,9 @@ func (s *Service) loadTakenSealedAnswerState(ctx context.Context, op *storageOpe
 		return itemState{}, stopOnDamage(op, err)
 	}
 	if err := s.repairMissingSealedItemState(ctx, op, index, stateArtifact); err != nil && op.stoppedError() == nil {
+		return itemState{}, err
+	}
+	if err := op.checkLease(); err != nil {
 		return itemState{}, err
 	}
 	return state, nil
@@ -335,13 +340,7 @@ func (s *Service) checkStoredSealedAnswer(op *storageOperation, index int, data 
 	if !ok || answer.Index != int64(index) || answer.Run != "" || len(answer.Enc) != encSize {
 		return format3.Artifact{}, s.invalidSealedAnswer(op, 4)
 	}
-	if s.storage.sealed == nil {
-		return format3.Artifact{}, op.rememberError(errHeldKeyUnavailable)
-	}
-	key, err := s.storage.sealed.resultSigningKey(op.job.epoch)
-	if err == nil && len(key) != ed25519.PublicKeySize {
-		err = errHeldKeyUnavailable
-	}
+	key, err := s.storage.signer.resultSigningPublicKey(op.job.epoch)
 	if err != nil {
 		return format3.Artifact{}, op.rememberError(err)
 	}
@@ -386,12 +385,15 @@ func sealedAnswerPrefix(id string) string {
 	return sealedfmt.ManagedArtifactPrefix + id + "/answers/"
 }
 
-// listSealedAnswerPresence lists the answers/ prefix of a sealed managed job,
-// accepting only sealedfmt.AnswerName(batchID, i, "") for 0 <= i < total, each
-// at most once. Any other name or duplicate ends the run. A page token seen
-// before, or more than sealedAnswerEmptyPages pages in a row without a name,
-// ends the listing with a storage error.
-func (s *Service) listSealedAnswerPresence(ctx context.Context, batchID string, total int) ([]bool, error) {
+// listSealedAnswerPresence lists the answers/ prefix of op's sealed managed
+// job, accepting only sealedfmt.AnswerName(batchID, i, "") for 0 <= i <
+// total, the job's count, each at most once. Any other name or duplicate
+// ends the run. A page token seen before, or more than
+// sealedAnswerEmptyPages pages in a row without a name, ends the listing
+// with a storage error. The listing is accepted only while the worker holds
+// the job: after its last page the lease is decided (checkLease).
+func (s *Service) listSealedAnswerPresence(ctx context.Context, op *storageOperation) ([]bool, error) {
+	batchID, total := op.job.batchID, int(op.job.manifest.Count)
 	if total < 0 || total > sealedfmt.MaxRequests {
 		return nil, errSealedAnswerUnreadable
 	}
@@ -428,6 +430,9 @@ func (s *Service) listSealedAnswerPresence(ctx context.Context, batchID string, 
 			present[index] = true
 		}
 		if nextPageToken == "" {
+			if err := op.checkLease(); err != nil {
+				return nil, err
+			}
 			return present, nil
 		}
 		if len(objects) == 0 {
@@ -443,6 +448,9 @@ func (s *Service) listSealedAnswerPresence(ctx context.Context, batchID string, 
 	}
 }
 
+// openStoredSealedItemState opens an item's stored state object. The state is
+// accepted only while the worker holds the job: once it is open, the lease
+// is decided (checkLease) right before it is returned.
 func (s *Service) openStoredSealedItemState(op *storageOperation, index int, stored []byte) (itemState, error) {
 	if err := op.check(); err != nil {
 		return itemState{}, err
@@ -463,6 +471,9 @@ func (s *Service) openStoredSealedItemState(op *storageOperation, index int, sto
 	state, err := unmarshalItemStateCheckpoint(plaintext)
 	if err != nil {
 		return itemState{}, fmt.Errorf("%w: %w", errSealedAnswerUnreadable, err)
+	}
+	if err := op.checkLease(); err != nil {
+		return itemState{}, err
 	}
 	return state, nil
 }
@@ -511,6 +522,11 @@ func (s *Service) loadSealedItemStates(ctx context.Context, op *storageOperation
 			return nil, err
 		}
 	}
+	// The states are accepted once the last copy's write is answered, while
+	// the worker holds the job.
+	if err := op.checkLease(); err != nil {
+		return nil, err
+	}
 	return states, nil
 }
 
@@ -551,6 +567,9 @@ func (s *Service) loadOneSealedItemState(ctx context.Context, op *storageOperati
 	if err != nil {
 		return itemState{}, nil, stopOnDamage(op, err)
 	}
+	if err := op.checkLease(); err != nil {
+		return itemState{}, nil, err
+	}
 	return state, &stateArtifact, nil
 }
 
@@ -558,7 +577,7 @@ func (s *Service) loadOneSealedItemState(ctx context.Context, op *storageOperati
 // them (loadSealedItemStates). A listing that holds a name no answer of the
 // job may have stops op as a damaged answer does (stopOnDamage).
 func (s *Service) loadSealedItemStatesAndPending(ctx context.Context, op *storageOperation) ([]itemState, []int, error) {
-	present, err := s.listSealedAnswerPresence(ctx, op.job.batchID, int(op.job.manifest.Count))
+	present, err := s.listSealedAnswerPresence(ctx, op)
 	if err != nil {
 		return nil, nil, stopOnDamage(op, err)
 	}
@@ -685,20 +704,25 @@ func sealedRunFailReason(err error) string {
 // item has a stored answer and the active record moves to finalizing. It never
 // calls the provider-native path and never finishes the job.
 func (s *Service) processSealed(ctx context.Context, j job, op *storageOperation, generation int64) error {
-	if s.storage == nil || s.storage.protector == nil || s.storage.sealed == nil ||
+	if s.storage == nil || s.storage.protector == nil || s.storage.signer == nil ||
 		op == nil || op.job == nil || !op.job.sealed || op.job.seal == nil ||
 		op.job.manifest.Kind != format3.KindManaged || op.job.schema != sealedfmt.RecordSchema ||
 		j.ID != op.job.batchID {
 		return errSealedConflict
 	}
-	err := s.runSealed(ctx, j, op, generation)
+	err := s.runSealed(ctx, j, op, generation, false)
 	if err != nil {
 		s.logf("batch.sealed_run_failed id=%q reason=%s", op.job.batchID, sealedRunFailReason(err))
 	}
 	return err
 }
 
-func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, generation int64) error {
+// runSealed is the run of processSealed. With finish, it is the run of
+// processAndFinishSealed as well: before the input is read it looks for the
+// job's final summary and finishes the job from one that checks, running
+// nothing; and when every item has an answer it hands the states it holds to
+// finishSealed, under the same lease and heartbeat.
+func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, generation int64, finish bool) error {
 	op.setHardEnd(op.job.endBound, s.storage.custody)
 	if err := op.check(); err != nil {
 		return err
@@ -723,39 +747,33 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 	processCtx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
 
+	// The operation holds the lease: once the lease is past or lost, or the
+	// heartbeat has ended the work, no answer or state is signed or sent,
+	// and nothing read is accepted.
 	lease := s.newJobLease(j, generation, true)
+	lease.holdOperation(processCtx)
 	if time.Until(lease.deadline()) <= 0 {
 		return errLeaseLost
 	}
 	stopHeartbeat := lease.maintain(processCtx, cancel)
 	defer stopHeartbeat()
 
-	inputName := inputObjectName(op.job.batchID)
-	input, err := s.store.Get(processCtx, inputName)
-	if err != nil {
-		return err
-	}
-	if err := op.check(); err != nil {
-		return err
-	}
-	plaintext, err := s.storage.protector.open(processCtx, op.job, inputName, input.Data)
-	if err != nil {
-		err = op.rememberError(err)
-		if errors.Is(err, errHeldArtifact) {
-			return fmt.Errorf("%w: %w", errSealedInput, err)
+	if finish {
+		// A worker that takes a sealed job looks for its final summary before
+		// it reads the input or runs anything: a job whose summary checks is
+		// finished, whatever its record says, and steps 3 to 5 are completed
+		// from the summary (docs/design/sealed-batches-step-3.md, "Finishing
+		// a sealed job").
+		if finished, _, err := s.finishIfSummarized(processCtx, lease, stopHeartbeat); finished || err != nil {
+			return err
 		}
+	}
+
+	payload, err := s.openSealedInput(processCtx, op)
+	if err != nil {
 		return err
 	}
-	var payload encryptedPayload
-	if err := json.Unmarshal(plaintext, &payload); err != nil {
-		clear(plaintext)
-		return errSealedInput
-	}
-	clear(plaintext)
 	defer clearRequests(payload.Requests)
-	if payload.APIKeyLookupHash != op.job.manifest.Owner || int64(len(payload.Requests)) != op.job.manifest.Count {
-		return errSealedInput
-	}
 
 	states, pending, err := s.loadSealedItemStatesAndPending(processCtx, op)
 	if err != nil {
@@ -871,10 +889,62 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 			return err
 		}
 	}
-	stopHeartbeat()
+	if !finish {
+		stopHeartbeat()
+	}
 	finalJob, _ := lease.snapshot()
 	if finalJob.Status != StatusFinalizing {
 		return fmt.Errorf("batch: missing item answers")
 	}
-	return nil
+	if !finish {
+		return nil
+	}
+	notBefore, err := s.finishSealed(processCtx, lease, stopHeartbeat, states)
+	if err == nil && notBefore != 0 {
+		// The hard end came between the last answer and finishing. The run's
+		// operation refuses from then on; a worker finishes the job from the
+		// moment the finisher names.
+		err = errHardEnd
+	}
+	return err
+}
+
+// openSealedInput reads a sealed job's stored input, opens it under the
+// verified context, and checks it against the manifest: its owner and its
+// count. The input is accepted only while the worker holds the job: once it
+// is open and checked, the lease is decided (checkLease) right before it is
+// returned. The caller clears the requests.
+func (s *Service) openSealedInput(ctx context.Context, op *storageOperation) (encryptedPayload, error) {
+	inputName := inputObjectName(op.job.batchID)
+	input, err := s.store.Get(ctx, inputName)
+	if err != nil {
+		return encryptedPayload{}, err
+	}
+	if err := op.check(); err != nil {
+		return encryptedPayload{}, err
+	}
+	plaintext, err := s.storage.protector.open(ctx, op.job, inputName, input.Data)
+	if err != nil {
+		err = op.rememberError(err)
+		if errors.Is(err, errHeldArtifact) {
+			return encryptedPayload{}, fmt.Errorf("%w: %w", errSealedInput, err)
+		}
+		return encryptedPayload{}, err
+	}
+	var payload encryptedPayload
+	err = json.Unmarshal(plaintext, &payload)
+	clear(plaintext)
+	if err != nil {
+		clearRequests(payload.Requests)
+		return encryptedPayload{}, errSealedInput
+	}
+	if payload.APIKeyLookupHash != op.job.manifest.Owner || int64(len(payload.Requests)) != op.job.manifest.Count {
+		clearRequests(payload.Requests)
+		return encryptedPayload{}, errSealedInput
+	}
+	if err := op.checkLease(); err != nil {
+		clearRequests(payload.Requests)
+		return encryptedPayload{}, err
+	}
+	return payload, nil
 }

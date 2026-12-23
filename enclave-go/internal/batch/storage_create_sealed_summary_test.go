@@ -399,12 +399,12 @@ func TestSealedCreateFinishedAcrossRecordWrite(t *testing.T) {
 }
 
 type endingVerificationKeyring struct {
-	SealedKeyring
+	SealedSigner
 	after func()
 }
 
 func (k endingVerificationKeyring) ResultSigningPublicKey(epoch format3.EpochID, until HeldUntil) ([]byte, error) {
-	key, err := k.SealedKeyring.ResultSigningPublicKey(epoch, until)
+	key, err := k.SealedSigner.ResultSigningPublicKey(epoch, until)
 	k.after()
 	return key, err
 }
@@ -415,7 +415,7 @@ func TestSealedCreateFinishedChecksPermissionAfterPublicKeyLookup(t *testing.T) 
 	putUnseen(f.store, summaryNameOf(t, b.ID), signedRetrySummary(t, f, b, nil))
 	_, _, _, signed := f.sealed.counts()
 	called := false
-	f.service.storage.sealed.keyring = endingVerificationKeyring{SealedKeyring: f.sealed, after: func() {
+	f.service.storage.signer.signer = endingVerificationKeyring{SealedSigner: f.sealed, after: func() {
 		called = true
 		f.clocks.advanceRunning(heldPermissionFor)
 	}}

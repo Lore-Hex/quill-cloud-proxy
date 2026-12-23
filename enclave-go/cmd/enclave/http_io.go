@@ -1135,9 +1135,22 @@ func orNilString(value string) any {
 }
 
 func writeJSONResponse(w io.Writer, status int, body []byte) {
-	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n",
-		status, statusText(status), len(body), responseConnection(w))
+	_ = writeJSONHead(w, status, len(body))
 	w.Write(body)
+}
+
+// writeJSONHead writes the head of writeJSONResponse's answer of length
+// bytes.
+func writeJSONHead(w io.Writer, status, length int) error {
+	_, err := w.Write(jsonHead(w, status, length))
+	return err
+}
+
+// jsonHead is the head that writeJSONHead writes to w, made without writing
+// anything: the connection's state that it names is read here.
+func jsonHead(w io.Writer, status, length int) []byte {
+	return fmt.Appendf(nil, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n",
+		status, statusText(status), length, responseConnection(w))
 }
 
 func writeJSONResponseWithHeaders(w io.Writer, status int, body []byte, headers map[string]string) {

@@ -98,6 +98,17 @@ func (j finishedSealedJob) readHeaders() SealedReadHeaders {
 	return SealedReadHeaders{Header: header, Enc: enc, Sent: true}
 }
 
+// prepareSealedRead is the finished read of the job id alone: the two headers
+// are judged, and then the summary is looked for, without the lost marker and
+// the record that ReadSealed goes on to when there is no summary.
+func (s *Service) prepareSealedRead(ctx context.Context, owner string, headers SealedReadHeaders, id string) (*SealedFinishedRead, *APIError) {
+	batch, apiErr := sealedReadBatch(owner, headers, id)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	return s.readSealedSummary(ctx, batch)
+}
+
 // readSealedWhole reads the whole answer of a finished read: its opening, each
 // answer, and the close, joined as the gateway writes them.
 func readSealedWhole(t *testing.T, read *SealedFinishedRead) ([]byte, error) {

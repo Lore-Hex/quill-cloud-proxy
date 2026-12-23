@@ -143,7 +143,7 @@ func TestSealedCreateQuestionThatWaitsForThePermissionIsAnsweredAfterTheWait(t *
 	}{
 		{
 			name:    "the signature of the receipt",
-			asks:    func(asker string) bool { return strings.Contains(asker, ".signer.func") },
+			asks:    func(asker string) bool { return strings.HasSuffix(asker, ".(*permittedSealedSigner).until") },
 			nth:     1,
 			lasting: accepted,
 		},
@@ -185,7 +185,9 @@ func TestSealedCreateQuestionThatWaitsForThePermissionIsAnsweredAfterTheWait(t *
 				permissions := f.service.storage.marks.permissions
 				holding := make(chan struct{})
 				keys := f.service.storage.sealed.keys
-				keys.keyring = &lockingKeyring{HeldKeyring: keys.keyring, permissions: permissions, asks: tc.asks, nth: tc.nth, holding: holding}
+				locking := &lockingKeyring{HeldKeyring: keys.keyring, permissions: permissions, asks: tc.asks, nth: tc.nth, holding: holding}
+				keys.keyring = locking
+				f.service.storage.signer.keys.keyring = locking
 				read := readOnceHolding(permissions, holding)
 
 				answered := sealedCreateAnswered(t.Context(), f, body)

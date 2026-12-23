@@ -26,9 +26,13 @@ func (sign SignFunc) sign(message []byte) ([SignatureSize]byte, error) {
 	return out, nil
 }
 
+// SigningKeySize is the size of the Ed25519 public key that an epoch's
+// signatures verify under.
+const SigningKeySize = ed25519.PublicKeySize
+
 // verify reports whether sig is the Ed25519 signature of message by key.
 func verify(key ed25519.PublicKey, sig, message []byte) bool {
-	return len(key) == ed25519.PublicKeySize && len(sig) == SignatureSize && ed25519.Verify(key, message, sig)
+	return len(key) == SigningKeySize && len(sig) == SignatureSize && ed25519.Verify(key, message, sig)
 }
 
 // SignReceipt signs the receipt of a batch: the epoch's signature over the

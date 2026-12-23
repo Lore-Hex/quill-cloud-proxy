@@ -307,10 +307,7 @@ func TestSealedItemRunsUnderOneDeadline(t *testing.T) {
 		t.Fatal("the first item was not cut by its deadline")
 	}
 	for index, wantFailed := range []bool{true, false} {
-		state, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, index)
-		if err != nil {
-			t.Fatalf("item %d: %v", index, err)
-		}
+		state := f.storedItemState(t, index)
 		if !state.finished || state.failed != wantFailed {
 			t.Fatalf("item %d state = %+v, want finished with failed = %v", index, state, wantFailed)
 		}
@@ -446,7 +443,7 @@ func TestListSealedAnswerPresenceEndsAListingThatDoesNotAdvance(t *testing.T) {
 			f := newSealedRunFixture(t)
 			store := &scriptedListStore{fakeTimedStore: f.store, prefix: sealedAnswerPrefix(f.id), next: tc.next, limit: 64}
 			f.service.store = store
-			_, err := f.service.listSealedAnswerPresence(t.Context(), f.id, 3)
+			_, err := f.service.listSealedAnswerPresence(t.Context(), listingOperation(f.id, 3))
 			if tc.wantErr != errors.Is(err, errSealedAnswerListing) || (!tc.wantErr && err != nil) {
 				t.Fatalf("listSealedAnswerPresence = %v, want the listing refused: %v", err, tc.wantErr)
 			}

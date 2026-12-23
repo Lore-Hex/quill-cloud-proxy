@@ -1,8 +1,6 @@
 package custody
 
 import (
-	"bytes"
-	"crypto/ed25519"
 	"errors"
 	"slices"
 	"sync"
@@ -286,53 +284,5 @@ func TestEpochOfKeyClockAndExpiry(t *testing.T) {
 		if tc.wantOK && got != want {
 			t.Fatalf("%s: record = %+v, want %+v", tc.name, got, want)
 		}
-	}
-}
-
-// ResultSigningKey answers the key Sign's signatures verify under, as a copy,
-// from memory, for a live epoch only.
-func TestResultSigningKeyIsTheSigningEpochsPublicKey(t *testing.T) {
-	fleet, a := soloInstance(t)
-	first := a.mustCreate()
-	fleet.clock.Advance(time.Second)
-	second := a.mustCreate()
-
-	message := []byte("result signature check")
-	for _, record := range []EpochRecord{first, second} {
-		key, err := a.keyring.ResultSigningKey(record.EpochID)
-		if err != nil {
-			t.Fatalf("ResultSigningKey: %v", err)
-		}
-		if !bytes.Equal(key, a.keyring.epochs[record.EpochID].keys.resultPublic) {
-			t.Fatal("ResultSigningKey is not the epoch's result-signing key")
-		}
-		sig, err := a.keyring.Sign(record.EpochID, lastingPermit, message)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		if !ed25519.Verify(key, message, sig) {
-			t.Fatal("the epoch's signature does not verify under ResultSigningKey")
-		}
-		key[0] ^= 0xff
-		if again, _ := a.keyring.ResultSigningKey(record.EpochID); bytes.Equal(again, key) {
-			t.Fatal("ResultSigningKey returned the held key, not a copy")
-		}
-	}
-	firstKey, _ := a.keyring.ResultSigningKey(first.EpochID)
-	secondKey, _ := a.keyring.ResultSigningKey(second.EpochID)
-	if bytes.Equal(firstKey, secondKey) {
-		t.Fatal("two epochs answered the same key")
-	}
-
-	if key, err := a.keyring.ResultSigningKey(EpochID{}); !errors.Is(err, ErrEpochNotHeld) || key != nil {
-		t.Fatalf("an epoch not held: %x, %v; want nil, ErrEpochNotHeld", key, err)
-	}
-	fleet.clock.Set(first.OpenNotAfter - 1)
-	if _, err := a.keyring.ResultSigningKey(first.EpochID); err != nil {
-		t.Fatalf("one second before open_not_after: %v", err)
-	}
-	fleet.clock.Set(first.OpenNotAfter)
-	if key, err := a.keyring.ResultSigningKey(first.EpochID); !errors.Is(err, ErrEpochNotHeld) || key != nil {
-		t.Fatalf("at open_not_after: %x, %v; want nil, ErrEpochNotHeld", key, err)
 	}
 }

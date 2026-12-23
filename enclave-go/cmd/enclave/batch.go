@@ -23,6 +23,9 @@ type batchRuntimeConfig struct {
 	WIFProvider string
 }
 
+// maybeServeBatchRoute serves the batch routes. sealedRead holds the values
+// of TR-Sealed-Header and TR-Sealed-Enc: the batch route is the one route
+// that is handed them.
 func maybeServeBatchRoute(
 	ctx context.Context,
 	conn io.Writer,
@@ -186,8 +189,10 @@ func writePreparedBatch(ctx context.Context, w io.Writer, prepared *batchapi.Pre
 	return chunked.Complete()
 }
 
-// Keep the service admission until the final chunk or the interrupted
-// stream. After sending the head, a failed stream ends the connection.
+// serveSealedRead answers a read that carries either of the two sealed
+// headers: the finished answers of a finished sealed job, or the status of a
+// running one. The read is work of the batch service until it is released,
+// as a prepared read is: an orderly exit lets it finish, and waits for it.
 func serveSealedRead(ctx context.Context, conn io.Writer, bearer string, headers batchapi.SealedReadHeaders, id string) {
 	read, apiErr := batchGateway.ReadSealed(ctx, bearer, headers, id)
 	if apiErr != nil {
@@ -195,7 +200,51 @@ func serveSealedRead(ctx context.Context, conn io.Writer, bearer string, headers
 		return
 	}
 	defer read.Release()
-	if err := writeSealedFinishedRead(ctx, conn, read); err != nil {
+	if read.Finished != nil {
+		// After the head is sent, a failed stream ends the connection.
+		if err := writeSealedFinishedRead(ctx, conn, read.Finished); err != nil {
+			disableResponseReuse(conn)
+		}
+		return
+	}
+	writeSealedRunningRead(conn, read, read.Running)
+}
+
+// sealedRunningAnswer is what writeSealedRunningRead asks before it writes:
+// *batchapi.SealedRead.
+type sealedRunningAnswer interface {
+	CheckRead() *batchapi.APIError
+	Writer(io.Writer) io.Writer
+}
+
+var _ sealedRunningAnswer = (*batchapi.SealedRead)(nil)
+
+// writeSealedRunningRead writes the answer to a read of a running sealed job:
+// 200 with body, the job's status and counts and a receipt signed for this
+// answer. The receipt holds only while the instance may use the job's epoch,
+// so the permission is asked again immediately before the head
+// (read.CheckRead) and before the body (read.Writer), as a prepared read is
+// asked before each part. Each check is the last thing done before the call
+// that hands its part to the connection (conn.Write): the head, with the
+// connection's state that it names, is made before its check, and Writer
+// checks immediately before it writes. What happens below that call (the
+// connection's own lock, its write deadline and its socket) waits only on
+// other writes to the same connection, each bounded by its write deadline.
+// Refused before the head, the answer is the refusal, 503
+// sealing_key_unavailable. Refused after it, the body is not written and the
+// connection carries no other response: the client reads a body cut short
+// of its Content-Length, and never takes the head for an answer.
+func writeSealedRunningRead(conn io.Writer, read sealedRunningAnswer, body []byte) {
+	head := jsonHead(conn, http.StatusOK, len(body))
+	if apiErr := read.CheckRead(); apiErr != nil {
+		writeBatchError(conn, apiErr)
+		return
+	}
+	_, err := conn.Write(head)
+	if err == nil {
+		_, err = read.Writer(conn).Write(body)
+	}
+	if err != nil {
 		disableResponseReuse(conn)
 	}
 }

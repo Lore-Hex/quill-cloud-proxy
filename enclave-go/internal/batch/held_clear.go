@@ -286,9 +286,26 @@ func (l *heldLooks) clearance(batchID string) *heldClearance {
 // look it returns nil when the job is clear at that moment, and
 // errHeldNotClear when it is not.
 func (c *heldClearance) look(ctx context.Context) error {
+	return c.lookUnder(ctx, nil)
+}
+
+// lookUnder is look for a worker that holds a lease on the job: a look
+// that finds nothing at the marker's name, which would make the job clear,
+// counts only once decide, the lease's decision, has let it, after the
+// look's answer is there; when decide refuses, its error is returned and
+// the look gives the worker no clearance. A look that finds the job's
+// marker, or something at its name that does not read as one, counts
+// whatever decide says: it makes the job clear for no one. A nil decide
+// lets every look count.
+func (c *heldClearance) lookUnder(ctx context.Context, decide func() error) error {
 	counts, err := c.looks.look(ctx, c.batchID)
 	if err != nil {
 		return err
+	}
+	if decide != nil && counts.look.state == markerAbsent {
+		if err := decide(); err != nil {
+			return err
+		}
 	}
 	return c.count(counts)
 }

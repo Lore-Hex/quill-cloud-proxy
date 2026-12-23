@@ -1,10 +1,6 @@
 package custody
 
-import (
-	"bytes"
-	"crypto/ed25519"
-	"slices"
-)
+import "slices"
 
 // EpochHeld is a held epoch's record and the advertisement decision already
 // made by custody. It contains no key material.
@@ -84,25 +80,4 @@ func (k *Keyring) EpochOfKey(suite, keyID string) (EpochRecord, bool) {
 		}
 	}
 	return found, ok
-}
-
-// ResultSigningKey returns a copy of the result-signing public key of the
-// live epoch id, the key its Sign signatures verify under. It reads memory
-// and changes nothing, as EpochOfKey; an epoch not held, or at or after its
-// open_not_after, is ErrEpochNotHeld.
-func (k *Keyring) ResultSigningKey(id EpochID) (ed25519.PublicKey, error) {
-	// Copy the public key and its deadline together. As in Has, sample
-	// the clock after waiting for the keyring, with the lock released.
-	k.mu.RLock()
-	epoch, held := k.epochs[id]
-	var public ed25519.PublicKey
-	var end int64
-	if held {
-		public, end = bytes.Clone(epoch.keys.resultPublic), epoch.record.OpenNotAfter
-	}
-	k.mu.RUnlock()
-	if !held || k.now().Unix() >= end {
-		return nil, ErrEpochNotHeld
-	}
-	return public, nil
 }

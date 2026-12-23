@@ -190,15 +190,6 @@ func (k *sealedCustodyHeldKeyring) Sign(epoch format3.EpochID, until batch.HeldU
 	return sig, sealedCustodyHeldError(err)
 }
 
-func (k *sealedCustodyHeldKeyring) ResultSigningKey(epoch format3.EpochID) ([]byte, error) {
-	ring := k.keyring()
-	if ring == nil {
-		return nil, batch.ErrHeldEpochNotHeld
-	}
-	key, err := ring.ResultSigningKey(custody.EpochID(epoch))
-	return key, sealedCustodyHeldError(err)
-}
-
 func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *manager.Manager) error {
 	// Pass the compiled switch even when custody did not start. In held
 	// the service must refuse creates in that case.
@@ -207,9 +198,14 @@ func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *ma
 		return service.ConfigureHeldStorage(config)
 	}
 	config.Keys = sealedStorageKeys("dark", mgr)
-	// The sealed key interface is the sealed create's alone: storage and
-	// reads use Keys. With the create off it is not handed over, and the
-	// methods only the create calls are not linked into the gateway.
+	// The epoch's signature is handed over wherever custody runs: workers
+	// sign each answer and the summary of a sealed job, and a read of a
+	// running one signs its receipt, whatever the create switch says.
+	config.Signer = &sealedCustodyHeldKeyring{manager: mgr}
+	// The sealed key interface is the sealed create's alone: storage,
+	// workers and reads use Keys and Signer. With the create off it is not
+	// handed over, and the methods only the create calls are not linked into
+	// the gateway.
 	if sealedCreateMode != "off" {
 		config.Sealed = &sealedCustodyHeldKeyring{manager: mgr}
 	}

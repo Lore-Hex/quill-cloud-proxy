@@ -213,17 +213,14 @@ func requireStorageCustodySymbols(t *testing.T, symbols []nmSymbol, custodyOff b
 	}
 }
 
-// sealedCreateOnlySymbols are what only the sealed create links into the
-// gateway when the sealed GET call is absent: the create route and answers,
-// the opening of its requests, its checks,
-// its lookup and its writer, the signers of its receipts, refusals and
-// rejections, the fan-out rule, the sealed key interface with the methods
-// only the create calls, what of sealedfmt and of custody only the create
-// reaches, and what the compiler makes for these alone. Keep this whole
-// list for the control build without the GET call. In the real gateway the
-// only overlap permitted with GET is the exact set checked below. An entry
-// matches every symbol whose name holds it. One ending in "." stands for
-// every method of its type.
+// sealedCreateOnlySymbols are what only the sealed create reaches: its
+// route and answers, the opening of its requests, its checks and its writer,
+// the signers of its refusals and rejections, the fan-out rule, and the
+// sealed key interface with the methods only the create calls. With the
+// create off none of them may be linked. What reads and encodes the sealed
+// formats, reads a sealed job, or keeps storage keys is shared, and stays
+// allowed: a read of a running sealed job answers with a receipt as the
+// create does. An entry ending in "." stands for every method of its type.
 var sealedCreateOnlySymbols = []string{
 	"main.serveSealedCreate",
 	"main.writeSealedAnswer",
@@ -234,8 +231,6 @@ var sealedCreateOnlySymbols = []string{
 	"main.sealedFanOutModel",
 	"main.(*sealedCustodyHeldKeyring).EpochOfKey",
 	"main.(*sealedCustodyHeldKeyring).OpenCreate",
-	"main.(*sealedCustodyHeldKeyring).ResultSigningPublicKey",
-	"main.(*sealedCustodyHeldKeyring).Sign",
 	"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedKeyring",
 	sealedCustodyModulePath + "/internal/batch.HasSealBlock",
 	sealedCustodyModulePath + "/internal/batch.(*Service).CreateSealed",
@@ -243,12 +238,16 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch.(*Service).createSealed",
 	sealedCustodyModulePath + "/internal/batch.(*Service).writeSealedCreate",
 	sealedCustodyModulePath + "/internal/batch.(*Service).confirmSealedCreate",
-	sealedCustodyModulePath + "/internal/batch.(*Service).sealedAcceptedAnswer",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedFinishedCreate",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedCreateRecord",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedCreateSummary",
 	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusalAnswer",
 	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRejectedAnswer",
 	sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusedLine",
 	sealedCustodyModulePath + "/internal/batch.(*heldProtector).sealSealedManifest",
-	sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).",
+	sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).epochOfKey",
+	sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).mayUse",
+	sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).openCreate",
 	sealedCustodyModulePath + "/internal/batch.(*permittedOpener).",
 	"go:itab.*" + sealedCustodyModulePath + "/internal/batch.permittedOpener,",
 	sealedCustodyModulePath + "/internal/batch.(*sealedRefusalLines).",
@@ -281,9 +280,7 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseSealBlock",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseSealedRequest",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.Create.Header",
-	sealedCustodyModulePath + "/internal/batch/sealedfmt.NewBatch",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTermsFromCreate",
-	sealedCustodyModulePath + "/internal/batch/sealedfmt.SignReceipt",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.SignRefusal",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.SealDetail",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.RefusalAnswer",
@@ -422,6 +419,33 @@ func sealedCreateSymbolWithoutRead(name string) bool {
 	return slices.ContainsFunc(sealedCreateOnlySymbols, func(symbol string) bool {
 		return strings.Contains(name, symbol)
 	})
+}
+
+// sealedServedSymbols are what serves a sealed managed job in every
+// gateway, whatever the create switch says
+// (docs/design/sealed-batches-first-launch.md): the batch route's read with
+// the two sealed headers, and the sealed run that a worker's pass takes a
+// sealed job to. Every build has to link them.
+var sealedServedSymbols = []string{
+	"main.serveSealedRead",
+	sealedCustodyModulePath + "/internal/batch.(*Service).ReadSealed",
+	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedRead",
+	sealedCustodyModulePath + "/internal/batch.(*Service).processAndFinishSealed",
+}
+
+func requireSealedServedSymbols(t *testing.T, symbols []nmSymbol) {
+	t.Helper()
+	present := map[string]bool{}
+	for _, symbol := range symbols {
+		if symbol.typ == "T" || symbol.typ == "t" {
+			present[symbol.name] = true
+		}
+	}
+	for _, name := range sealedServedSymbols {
+		if !present[name] {
+			t.Errorf("the gateway does not link %s", name)
+		}
+	}
 }
 
 func sealedCreateOffSymbol(name string) bool {
@@ -678,13 +702,17 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 		sealedCustodyModulePath + "/internal/batch.(*Service).createSealed.func1",
 		sealedCustodyModulePath + "/internal/batch.(*Service).writeSealedCreate",
 		sealedCustodyModulePath + "/internal/batch.(*Service).confirmSealedCreate",
-		sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusalAnswer.signer.func1",
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedFinishedCreate",
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedCreateRecord",
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedCreateSummary.func1",
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusalAnswer.(*permittedSealedSigner).forEpoch.func1",
+		sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).epochOfKey",
+		sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).mayUse",
 		sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).openCreate",
 		sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).resultSigningPublicKey",
 		sealedCustodyModulePath + "/internal/batch.(*permittedOpener).Open",
 		"go:itab.*" + sealedCustodyModulePath + "/internal/batch.permittedOpener," + sealedCustodyModulePath + "/internal/batch/sealedfmt.Opener",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.OpenRequests",
-		sealedCustodyModulePath + "/internal/batch/sealedfmt.SignReceipt",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.SignRefusal",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.SealDetail",
 		sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
@@ -721,8 +749,37 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 			t.Errorf("symbol not recognized: %s", name)
 		}
 	}
-	// What storage, reads and custody share with the create stays allowed.
+	// What storage, reads and custody share with the create stays allowed,
+	// and so does the epoch's signature: finishing signs a job's summary
+	// whatever the create switch says, since turning the create off does not
+	// stop the workers (docs/design/sealed-batches-first-launch.md, "How far
+	// back").
 	for _, name := range []string{
+		"main.(*sealedCustodyHeldKeyring).Sign",
+		// The signer is handed over wherever custody runs, apart from the
+		// create's keys, so that workers sign with the create off.
+		"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedSigner",
+		// The one permitted signer, which asks the permission at each
+		// signature, is what workers sign through.
+		sealedCustodyModulePath + "/internal/batch.(*permittedSealedSigner).forEpoch",
+		sealedCustodyModulePath + "/internal/batch.(*permittedSealedSigner).forEpoch.func1",
+		// A read of a running sealed job answers with the job's status and a
+		// receipt signed for the answer, as the create's answer is made.
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedAcceptedAnswer",
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedAcceptedAnswer.(*permittedSealedSigner).forEpoch.func1",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.SignReceipt",
+		// A read with the two sealed headers takes the batch id and the
+		// header hash from them.
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.NewBatch",
+		// It asks the permission again before the head and the body of the
+		// answer to a running job, and looks for the summary once more before
+		// it answers a job as lost.
+		"main.writeSealedRunningRead",
+		sealedCustodyModulePath + "/internal/batch.(*SealedRead).CheckRead",
+		sealedCustodyModulePath + "/internal/batch.(*SealedRead).Writer",
+		sealedCustodyModulePath + "/internal/batch.(*Service).sealedReadStopped",
+		// A worker finishes a job from its active record and its summary.
+		sealedCustodyModulePath + "/internal/batch.sealedFinishedRecord",
 		"main.maybeServeBatchRoute",
 		"main.configureSealedStorage",
 		"main.(*sealedCustodyHeldKeyring).Has",

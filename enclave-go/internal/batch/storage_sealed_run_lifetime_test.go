@@ -34,9 +34,8 @@ func TestSealedRunCheckpointsAcrossTheManagedDeadline(t *testing.T) {
 		if !errors.Is(err, errSealedTooLateToStart) || len(f.executor.snapshotCalls()) != 1 {
 			t.Fatalf("processSealed = %v, want only the second item refused", err)
 		}
-		state, repair, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 0)
-		if err != nil || !state.finished || state.failed || repair != nil {
-			t.Fatalf("first item = %+v (%v), want a successful answer and its separate state", state, err)
+		if state := f.storedItemState(t, 0); !state.finished || state.failed {
+			t.Fatalf("first item = %+v, want a successful answer and its separate state", state)
 		}
 		record, _, _ := f.openWorkerOp(t, f.service)
 		if record.RequestCounts != (RequestCounts{Total: 2, Completed: 1}) {

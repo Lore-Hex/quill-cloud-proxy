@@ -3,12 +3,15 @@ package batch
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 // TestSealedItemStateKeepsItsSettlementsBillingDetails: the state stored for
@@ -18,15 +21,10 @@ import (
 // reports the tokens and cost only.
 func TestSealedItemStateKeepsItsSettlementsBillingDetails(t *testing.T) {
 	f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:1], 1)
-	client := trustedrouter.New("http://127.0.0.1:1", "internal-secret", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != "/internal/gateway/settle" {
-			return jsonResponse(http.StatusInternalServerError, `{"error":{"message":"unexpected call"}}`), nil
-		}
-		return jsonResponse(http.StatusOK, `{"data":{"settled":true,"generation_id":"gen-sealed-1","cost_microdollars":567,"provider":"provider-a","region":"region-a"}}`), nil
-	})})
+	client := settlingClient(`{"data":{"settled":true,"generation_id":"gen-sealed-1","cost_microdollars":567,"provider":"provider-a","region":"region-a"}}`)
 	f.executor.fn = func(ctx context.Context, _, _ string, _ []byte, _ string) (int, string, []byte, error) {
-		authorization := &trustedrouter.Authorization{AuthorizationID: "authz-sealed-1", RouteType: "chat.completions"}
-		if _, err := client.Settle(ctx, authorization, trustedrouter.Usage{InputTokens: 12, OutputTokens: 4, RequestID: "req-sealed-1"}); err != nil {
+		if err := settleSealedItem(ctx, client, "chat.completions", trustedrouter.Usage{InputTokens: 12, OutputTokens: 4, RequestID: "req-sealed-1"}); err != nil {
+			t.Errorf("the item's settlement: %v", err)
 			return 0, "", nil, err
 		}
 		return http.StatusOK, "req-sealed-1", []byte(`{"id":"chatcmpl-1","usage":{"prompt_tokens":12,"completion_tokens":4,"cost_microdollars":567}}`), nil
@@ -35,10 +33,7 @@ func TestSealedItemStateKeepsItsSettlementsBillingDetails(t *testing.T) {
 	if err := f.service.processSealed(t.Context(), j, op, gen); err != nil {
 		t.Fatalf("processSealed = %v, want the job finished", err)
 	}
-	state, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 0)
-	if err != nil {
-		t.Fatalf("the stored state does not open: %v", err)
-	}
+	state := f.storedItemState(t, 0)
 	want := Usage{
 		PromptTokens: 12, CompletionTokens: 4, TotalTokens: 16, Cost: 0.000567, CostMicrodollars: 567,
 		GenerationID: "gen-sealed-1", Provider: "provider-a", Region: "region-a",
@@ -92,10 +87,7 @@ func TestSealedRunKeepsTheChargeOfAResponseTooLargeToReturn(t *testing.T) {
 		if decoded.Response != nil || !reflect.DeepEqual(decoded.Error, wantErr) {
 			t.Fatalf("answer = %+v, want the response_too_large error", decoded)
 		}
-		state, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		state := f.storedItemState(t, 0)
 		if !state.finished || !state.failed || state.usage != charged {
 			t.Fatalf("stored state = %+v, want a failed item charged %+v", state, charged)
 		}
@@ -112,15 +104,40 @@ func TestSealedRunKeepsTheChargeOfAResponseTooLargeToReturn(t *testing.T) {
 	})
 }
 
-// settlingClient is a gateway client whose control plane answers every
-// settlement with answer.
+// settlingClient is a gateway client whose control plane authorizes every
+// request and answers every settlement with answer.
 func settlingClient(answer string) *trustedrouter.Client {
 	return trustedrouter.New("http://127.0.0.1:1", "internal-secret", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != "/internal/gateway/settle" {
-			return jsonResponse(http.StatusInternalServerError, `{"error":{"message":"unexpected call"}}`), nil
+		switch r.URL.Path {
+		case "/internal/gateway/authorize":
+			return jsonResponse(http.StatusOK, `{"data":{"authorization_id":"authz-sealed-1"}}`), nil
+		case "/internal/gateway/settle":
+			return jsonResponse(http.StatusOK, answer), nil
 		}
-		return jsonResponse(http.StatusOK, answer), nil
+		return jsonResponse(http.StatusInternalServerError, `{"error":{"message":"unexpected call"}}`), nil
 	})})
+}
+
+// settleSealedItem authorizes the request of the sealed item that ctx carries
+// under the item's own key, as the gateway does, and settles it with usage.
+func settleSealedItem(ctx context.Context, client *trustedrouter.Client, route string, usage trustedrouter.Usage) error {
+	id, index, ok := trustedrouter.SealedItem(ctx)
+	if !ok {
+		return errors.New("the request carries no sealed item")
+	}
+	key := fmt.Sprintf("tr-batch:%s:%d", id, index)
+	var authorization *trustedrouter.Authorization
+	var err error
+	if route == "embeddings" {
+		authorization, err = client.AuthorizeEmbeddingsWithRouteSync(ctx, "owner", &qtypes.EmbeddingRequest{Model: "openai/text-embedding-3-small", IdempotencyKey: key}, usage.InputTokens, route)
+	} else {
+		authorization, err = client.AuthorizeWithRoute(ctx, "owner", &qtypes.OpenAIChatRequest{Model: "openai/gpt-4o-mini", IdempotencyKey: key}, route)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = client.Settle(ctx, authorization, usage)
+	return err
 }
 
 // TestSealedRunKeepsTheChargeOfAFailedItem: an item whose request was settled
@@ -132,8 +149,8 @@ func TestSealedRunKeepsTheChargeOfAFailedItem(t *testing.T) {
 	f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:1], 1)
 	client := settlingClient(`{"data":{"settled":true,"generation_id":"gen-sealed-1","cost_microdollars":567,"provider":"provider-a","region":"region-a"}}`)
 	f.executor.fn = func(ctx context.Context, _, _ string, _ []byte, _ string) (int, string, []byte, error) {
-		authorization := &trustedrouter.Authorization{AuthorizationID: "authz-sealed-1", RouteType: "embeddings"}
-		if _, err := client.Settle(ctx, authorization, trustedrouter.Usage{InputTokens: 12, RequestID: "req-sealed-1"}); err != nil {
+		if err := settleSealedItem(ctx, client, "embeddings", trustedrouter.Usage{InputTokens: 12, RequestID: "req-sealed-1"}); err != nil {
+			t.Errorf("the item's settlement: %v", err)
 			return 0, "", nil, err
 		}
 		return http.StatusInternalServerError, "req-sealed-1", []byte(`{"error":{"message":"embeddings encoding error","type":"server_error"}}`), nil
@@ -142,10 +159,7 @@ func TestSealedRunKeepsTheChargeOfAFailedItem(t *testing.T) {
 	if err := f.service.processSealed(t.Context(), j, op, gen); err != nil {
 		t.Fatalf("processSealed = %v, want the job finished", err)
 	}
-	state, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 0)
-	if err != nil {
-		t.Fatalf("the stored state does not open: %v", err)
-	}
+	state := f.storedItemState(t, 0)
 	want := Usage{
 		PromptTokens: 12, TotalTokens: 12, Cost: 0.000567, CostMicrodollars: 567,
 		GenerationID: "gen-sealed-1", Provider: "provider-a", Region: "region-a",
@@ -178,8 +192,8 @@ func TestSealedRunKeepsAKnownCostOverAnUnknownOne(t *testing.T) {
 			f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:1], 1)
 			client := settlingClient(tc.answer)
 			f.executor.fn = func(ctx context.Context, _, _ string, _ []byte, _ string) (int, string, []byte, error) {
-				authorization := &trustedrouter.Authorization{AuthorizationID: "authz-sealed-1", RouteType: "chat.completions"}
-				if _, err := client.Settle(ctx, authorization, trustedrouter.Usage{InputTokens: 12, OutputTokens: 4, RequestID: "req-sealed-1"}); err != nil {
+				if err := settleSealedItem(ctx, client, "chat.completions", trustedrouter.Usage{InputTokens: 12, OutputTokens: 4, RequestID: "req-sealed-1"}); err != nil {
+					t.Errorf("the item's settlement: %v", err)
 					return 0, "", nil, err
 				}
 				return http.StatusOK, "req-sealed-1", []byte(`{"id":"chatcmpl-1","usage":{"prompt_tokens":12,"completion_tokens":4,"cost_microdollars":31}}`), nil
@@ -188,10 +202,7 @@ func TestSealedRunKeepsAKnownCostOverAnUnknownOne(t *testing.T) {
 			if err := f.service.processSealed(t.Context(), j, op, gen); err != nil {
 				t.Fatalf("processSealed = %v, want the job finished", err)
 			}
-			state, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 0)
-			if err != nil {
-				t.Fatalf("the stored state does not open: %v", err)
-			}
+			state := f.storedItemState(t, 0)
 			want := Usage{PromptTokens: 12, CompletionTokens: 4, TotalTokens: 16, CostMicrodollars: tc.want, Cost: float64(tc.want) / 1_000_000}
 			if !state.finished || state.failed || state.usage != want {
 				t.Fatalf("stored state = %+v, want a finished item that keeps the known cost, usage %+v", state, want)

@@ -215,6 +215,7 @@ func newSealedRunFixtureWith(t *testing.T, requests []Request, concurrency int) 
 	if err := f.service.ConfigureHeldStorage(HeldRuntime{
 		Keys:   f.keys,
 		Sealed: f.sealed,
+		Signer: f.sealed,
 		Clocks: f.clocks.clocks(),
 	}); err != nil {
 		t.Fatal(err)
@@ -314,8 +315,9 @@ func (f *sealedRunFixture) clearLogs() {
 }
 
 // openWorkerOp opens the stored sealed job record and gives the operation a
-// fresh clearance, mirroring openRecord plus bindOperation's worker half
-// without changing servesHeldJob.
+// fresh clearance, as loadJob does for a worker (openRecord, then
+// bindOperation's worker half), without the claim's lease, which a test
+// writes itself.
 func (f *sealedRunFixture) openWorkerOp(t *testing.T, svc *Service) (job, *storageOperation, int64) {
 	t.Helper()
 	stored, err := f.store.Get(t.Context(), f.name)
@@ -355,6 +357,22 @@ func (f *sealedRunFixture) claimForRun(t *testing.T, svc *Service) (job, *storag
 	return loaded, op, updated.Generation
 }
 
+// storedItemState opens the stored state of index as the worker that takes
+// the job next does, under an operation of its own: the run's operation ended
+// with the run's lease.
+func (f *sealedRunFixture) storedItemState(t *testing.T, index int) itemState {
+	t.Helper()
+	_, op, _ := f.openWorkerOp(t, f.service)
+	state, repair, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, index)
+	if err != nil {
+		t.Fatalf("the stored state of item %d does not open: %v", index, err)
+	}
+	if repair != nil {
+		t.Fatalf("item %d has no stored state", index)
+	}
+	return state
+}
+
 func (f *sealedRunFixture) newSecondService(t *testing.T, exec Executor, concurrency int) *Service {
 	t.Helper()
 	svc, err := New(Options{
@@ -378,6 +396,7 @@ func (f *sealedRunFixture) newSecondService(t *testing.T, exec Executor, concurr
 	if err := svc.ConfigureHeldStorage(HeldRuntime{
 		Keys:   f.keys,
 		Sealed: f.sealed,
+		Signer: f.sealed,
 		Clocks: f.clocks.clocks(),
 	}); err != nil {
 		t.Fatal(err)
@@ -1503,9 +1522,9 @@ func TestProcessSealed(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sf, j, op, gen := tc.setup(t)
-				sf.service.storage.sealed = &permittedSealedKeys{
-					keyring: newFakeSealedKeyring(t, sf.clocks.clocks().Custody().Unix()),
-					keys:    &permittedKeys{keyring: sf.keys, permissions: sf.service.storage.marks.permissions},
+				sf.service.storage.signer = &permittedSealedSigner{
+					signer: newFakeSealedKeyring(t, sf.clocks.clocks().Custody().Unix()),
+					keys:   &permittedKeys{keyring: sf.keys, permissions: sf.service.storage.marks.permissions},
 				}
 				var logs []string
 				sf.service.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
@@ -1909,6 +1928,14 @@ func (s *repeatedTokenListStore) List(ctx context.Context, prefix string, limit 
 	return nil, "page-2", nil
 }
 
+// listingOperation is an operation, without a lease, on the job id with this
+// many requests: what a listing of the job's answers asks of one.
+func listingOperation(id string, count int64) *storageOperation {
+	op := &storageOperation{job: &heldJob{batchID: id}}
+	op.job.manifest.Count = count
+	return op
+}
+
 // TestListSealedAnswerPresenceRefusals: a count over the largest is refused
 // before anything is listed, a name whose index is not spelled as the
 // answer's own name is not taken, and a repeated page token ends the listing.
@@ -1916,7 +1943,7 @@ func TestListSealedAnswerPresenceRefusals(t *testing.T) {
 	t.Run("index not spelled as the answer's name", func(t *testing.T) {
 		f := newSealedRunFixture(t)
 		f.putRaw(t, sealedAnswerPrefix(f.id)+"+0000001.json", []byte(`{}`))
-		if present, err := f.service.listSealedAnswerPresence(t.Context(), f.id, 3); !errors.Is(err, errSealedAnswerUnreadable) {
+		if present, err := f.service.listSealedAnswerPresence(t.Context(), listingOperation(f.id, 3)); !errors.Is(err, errSealedAnswerUnreadable) {
 			t.Fatalf("listSealedAnswerPresence = (%v, %v), want errSealedAnswerUnreadable", present, err)
 		}
 	})
@@ -1924,7 +1951,7 @@ func TestListSealedAnswerPresenceRefusals(t *testing.T) {
 	t.Run("count over the largest", func(t *testing.T) {
 		f := newSealedRunFixture(t)
 		clearStoreActivity(f.store)
-		if _, err := f.service.listSealedAnswerPresence(t.Context(), f.id, sealedfmt.MaxRequests+1); !errors.Is(err, errSealedAnswerUnreadable) {
+		if _, err := f.service.listSealedAnswerPresence(t.Context(), listingOperation(f.id, sealedfmt.MaxRequests+1)); !errors.Is(err, errSealedAnswerUnreadable) {
 			t.Fatalf("listSealedAnswerPresence(MaxRequests+1) = %v, want errSealedAnswerUnreadable", err)
 		}
 		f.store.mu.Lock()
@@ -1939,7 +1966,7 @@ func TestListSealedAnswerPresenceRefusals(t *testing.T) {
 		f := newSealedRunFixture(t)
 		store := &repeatedTokenListStore{fakeTimedStore: f.store, prefix: sealedAnswerPrefix(f.id)}
 		f.service.store = store
-		if _, err := f.service.listSealedAnswerPresence(t.Context(), f.id, 3); !errors.Is(err, errSealedAnswerListing) {
+		if _, err := f.service.listSealedAnswerPresence(t.Context(), listingOperation(f.id, 3)); !errors.Is(err, errSealedAnswerListing) {
 			t.Fatalf("listSealedAnswerPresence with a repeated page token = %v, want errSealedAnswerListing", err)
 		}
 		if store.pages != 2 {
@@ -2058,7 +2085,7 @@ func TestLoadOneSealedItemStateCases(t *testing.T) {
 }
 
 // TestProcessSealedRefusesBeforeRunning: a record of another job, or a
-// service without sealed keys, is refused with errSealedConflict before
+// service without the signer, is refused with errSealedConflict before
 // anything is read, run or logged.
 func TestProcessSealedRefusesBeforeRunning(t *testing.T) {
 	for _, tc := range []struct {
@@ -2066,7 +2093,7 @@ func TestProcessSealedRefusesBeforeRunning(t *testing.T) {
 		setup func(*sealedRunFixture, *job)
 	}{
 		{"record of another job", func(_ *sealedRunFixture, j *job) { j.ID = heldOtherID }},
-		{"service without sealed keys", func(f *sealedRunFixture, _ *job) { f.service.storage.sealed = nil }},
+		{"service without the signer", func(f *sealedRunFixture, _ *job) { f.service.storage.signer = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSealedRunFixture(t)
