@@ -101,6 +101,38 @@ type itemStateCheckpoint struct {
 	Region           string `json:"region,omitempty"`
 }
 
+// marshalItemStateCheckpoint is the one encoding of an item's state
+// checkpoint, for every kind of job that keeps one.
+func marshalItemStateCheckpoint(state itemState) ([]byte, error) {
+	return json.Marshal(itemStateCheckpoint{
+		Finished:         state.finished,
+		Failed:           state.failed,
+		Usage:            state.usage,
+		CostMicrodollars: state.usage.CostMicrodollars,
+		GenerationID:     state.usage.GenerationID,
+		Provider:         state.usage.Provider,
+		Region:           state.usage.Region,
+	})
+}
+
+// unmarshalItemStateCheckpoint reads a checkpoint that
+// marshalItemStateCheckpoint wrote.
+func unmarshalItemStateCheckpoint(plaintext []byte) (itemState, error) {
+	var checkpoint itemStateCheckpoint
+	if err := json.Unmarshal(plaintext, &checkpoint); err != nil {
+		return itemState{}, err
+	}
+	checkpoint.Usage.CostMicrodollars = checkpoint.CostMicrodollars
+	checkpoint.Usage.GenerationID = checkpoint.GenerationID
+	checkpoint.Usage.Provider = checkpoint.Provider
+	checkpoint.Usage.Region = checkpoint.Region
+	return itemState{
+		finished: checkpoint.Finished,
+		failed:   checkpoint.Failed,
+		usage:    checkpoint.Usage,
+	}, nil
+}
+
 type PoolInfo struct {
 	MaxPrice     string `json:"max_price"`
 	FinishWithin string `json:"finish_within"`

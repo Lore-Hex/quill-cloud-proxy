@@ -1421,6 +1421,19 @@ func TestSealedCreateRefusals(t *testing.T) {
 			wantStage:  "clear",
 		},
 		{
+			name:   "a service without the rule for models that fan out",
+			cfg:    sealedFixtureConfig{noFanOutRule: true},
+			bearer: "owner",
+			prepare: func(t *testing.T, f *sealedFixture) ([]byte, sealedfmt.Batch) {
+				b, info, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+				return b, info
+			},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "sealed_model_unavailable",
+			wantParam:  "model",
+			wantStage:  "clear",
+		},
+		{
 			name:   "no held runtime",
 			cfg:    sealedFixtureConfig{noHeld: true},
 			bearer: "owner",
@@ -3033,8 +3046,8 @@ func TestAReadDoesNotStartOnItsOwnLookBegunOnAFailedClock(t *testing.T) {
 			working := f.clocks.clocks().Running()
 			if !clockFails {
 				clearStoreActivity(f.store)
-				if apiErr := prepareGetAnswer(t, f, batchInfo.ID); apiErr == nil || apiErr.Code != "batch_format_newer" {
-					t.Fatalf("PrepareGet = %#v, want the answer for the job's record, batch_format_newer", apiErr)
+				if apiErr := prepareGetAnswer(t, f, batchInfo.ID); apiErr == nil || apiErr.Code != "sealed_header_required" {
+					t.Fatalf("PrepareGet = %#v, want the answer for the job's record, sealed_header_required", apiErr)
 				}
 				if !slices.Contains(f.store.gets, activeJobName(batchInfo.ID)) {
 					t.Fatalf("the read did not start: gets %v", f.store.gets)

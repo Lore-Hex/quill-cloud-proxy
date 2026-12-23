@@ -91,8 +91,8 @@ Consequences, each of which S or R said otherwise:
   when configured and the service clock otherwise. A different
   caller gets `404`. Once the summary is gone, there is no guarantee of
   results or status.
-- **Finishing removes the input and item states, then the active record
-  last.** Cleanup can stop partway through. A concurrent create of the
+- **Finishing removes the input, then the active record last.** Cleanup can
+  stop partway through. A concurrent create of the
   same body can also write the input again after cleanup and lose its
   record write. A finished read never opens that input. Leftover objects
   stay subject to the bucket's lifecycle.
@@ -126,20 +126,49 @@ Consequences, each of which S or R said otherwise:
   that exists, subject to the receipt rules below.
 - **Every charge a sealed item can make names its item.** The item's
   idempotency key is `tr-batch:<batch id>:<index>`. A path is open to a
-  sealed item only if every authorization and settlement it makes carries
-  that key, or a key that anyone can compute from it alone, as serial
-  selection computes its two (`polyphemus-select:` and
-  `polyphemus-generation:`, each followed by the SHA-256 of the item's
-  key). That holds for the first attempt, for every retry and for the
-  workers of an image that a release is taken back to.
-- **A sealed item never enters a route that fans out.** Those routes make
-  charges under request ids of their own, which name no item. The worker
-  marks a sealed item's request, and such a route refuses a marked request
-  before any provider is called. The item ends as a failed item that was
-  not charged. A create that names a model known to be such a route is
-  refused by a rule about the clear part. A test lists the paths a marked
-  request can take and fails for one that can charge without the item's
-  key.
+  sealed item only if every authorization it makes carries that key, and
+  no path open to one derives another key from it. A settlement or a
+  refund carries the id that the control plane gave the authorization it
+  closes, and no key; the control plane indexes each authorization by
+  the key it was made under, so a charge is found from the item's key
+  through its authorization. That holds for the first attempt, for every
+  retry and for the workers of an image that a release is taken back to.
+- **A sealed item never enters a route that fans out, serial selection or
+  web search.** The routes that fan out make charges under request ids of
+  their own, which name no item. Serial selection's request fingerprint is
+  a keyed digest whose key is in the source. Web search shows the item's
+  query to a search provider as well as to the model provider. The worker
+  marks a sealed item's request, and a marked request that asks for any of
+  them is refused before any provider or the control plane is called.
+  The route is read from the members that name it alone, so a body that
+  does not otherwise parse is refused all the same, and a marked request
+  whose body does not parse even for a lenient key is refused before
+  anything asks whether its key is lenient.
+  For a marked request the client also refuses, in any case, every
+  idempotency key but the item's and every route type but those of the
+  four batch endpoints. The item ends as a failed item that was not charged. A create whose model is known to fan out or to be serial
+  selection is refused by a rule about the clear part (`400
+  sealed_model_unavailable`). That refusal is a courtesy, not the
+  guarantee: an item's body can ask for any of the three in ways the
+  clear part does not show. A test lists the paths a marked request can
+  take and fails for one that can charge without the item's key.
+- **What the control plane is sent for a sealed item.** What prices and
+  routes it, as for any request: the model and the fallback models, the
+  estimates and token counts, the service tier, the names of the
+  parameters it uses and its input modalities, its routing wishes, the
+  route type, timing and the provider chosen. S listed fewer of these
+  ("What stays visible for a sealed job"); the rest decide its price or
+  its route. Not a label (the user, session, trace, metadata, tags,
+  referrer, categories, the client's context), not a digest of its
+  content (the request fingerprint, the cache affinity key), nothing
+  that key validation learned of the body, and not an image's address.
+  Each body the gateway sends for a sealed item is serialized from a
+  list of members, each with its type, nested members included; of its
+  routing wishes it keeps those the control plane defines. Every other
+  member is dropped, including one that a later change adds, and a
+  listed member of another type refuses the item. The enclave holds the
+  item to its routing wishes as it holds any request, and nothing of a
+  sealed item is copied to a broadcast destination.
 - **A sealed create never selects another path.** It has an entry point
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in
@@ -157,6 +186,73 @@ Consequences, each of which S or R said otherwise:
   summary is stored is a job that exists, and an instance that may not
   use the epoch says nothing of it and gives one of the two answers.
 
+## Sealed managed execution
+
+S's "The hard end" asks that a worker start no request that could not end
+in time, and leaves the time one managed request may take to the managed
+path. For the items of a sealed managed job the first launch fixes it, on
+the hard end's own timeline: the hard end is an hour after the job's
+managed deadline.
+
+- **No item starts after the managed deadline.** A sealed item is started
+  only while at least an hour is left before the job's hard end. The time
+  left is compared as an instant, not in whole seconds, on the custody
+  clock, at the last moment before the item goes to the executor: after
+  every wait of the executor's wrapper (its look at the keyring, the
+  permission and the clearance). Exactly an hour left starts the item. An
+  item refused there is not sent, and nothing is stored for it, no answer
+  and no state: the run stops with `reason=hard_end`, and the item is
+  answered `batch_item_not_run` when the job is finished at its hard end.
+- **An item runs at most 50 minutes.** Each sealed item's whole execution
+  runs under one deadline, 50 minutes from its start: every attempt and
+  every fallback candidate, and the wait for each one's first byte,
+  whatever a provider client allows one attempt. No client's limit bounds
+  an item: one allows an hour while a stream makes progress, and a
+  request's candidates run one after another. An item the deadline cuts
+  ends as a request a provider failed ends: the gateway answers
+  `502 provider_error`, gives its hold back and settles nothing, and that
+  answer is sealed and stored as the item's. An item started at the
+  managed deadline ends ten minutes before the hard end, and its answer
+  is sealed and stored in those ten minutes.
+- **An answer keeps the item's charge.** What an item's settlement charged
+  is kept in its answer and its state, for a failed item as for one that
+  succeeded: a request can be settled and still end in an error, as an
+  embedding that cannot be encoded does. The charge is the one the
+  gateway reports after it has priced the settlement, the price it
+  promised included when the settlement is left to be retried. A cost
+  that is not known never replaces a known one. The final summary's total
+  is the sum of the costs the answers carry. An item whose cost the
+  gateway never learned adds nothing to it, so the total can be less than
+  what was charged; what is owed is what the control plane's ledger says.
+- **An item's state stands in its answer, and nowhere else.** S keeps the
+  separate state object of today beside each answer, as an index that is
+  rebuilt when it is missing. A worker reads and checks every stored answer
+  of a sealed job in any case, so the first launch writes no such object
+  for one. The one create-only write of an answer stores the item's state
+  with it, and whoever reads the answer counts the same. There is no copy
+  that could say something else than the answer does, after a fault of the
+  store either.
+- **A run reads every listed answer before it adds to them.** A run starts
+  by listing the job's answers, and it checks every listed answer before it
+  writes an answer or publishes the progress it found. One answer that does
+  not check ends the run. Only the lease on the job is written while the
+  listing is read, as the next point says.
+- **Damage stops the run's writes.** When a run sees a stored answer that
+  does not check, or a state that does not open, in its listing or under
+  the name an item's answer was being written to, it writes nothing
+  after that: neither another item's answer nor a renewal of its lease.
+  That covers the damaged answer and every later write, not what was
+  written before the damage was seen: answers stored earlier, and the
+  lease's renewals, which go on while the run reads its listing and while
+  its items run. A run cannot do better without another protocol for the
+  store. It learns of a damaged answer only when it reads it, from a
+  listing or when a create-only write finds the name taken, and the store
+  cannot make a write wait on a read that comes after it. The renewals
+  are not held back until the listing has been read: they carry the
+  run's claim and nothing of an answer or a state, and a run that stopped
+  renewing while it read a long listing would let its claim lapse and the
+  job pass to another worker in the middle of the reading.
+
 ## The switches
 
 `sealedCreateMode` gains a position.
@@ -164,26 +260,26 @@ Consequences, each of which S or R said otherwise:
 | `sealedCreateMode` | A create with a `seal` block |
 | --- | --- |
 | `off` | refused exactly as an unknown field is today (`400`) |
-| `test` | taken from the load-test workspace only, as key validation classifies the caller (L, "The stand-in provider"); from anyone else refused exactly as under `off` |
+| `test` | taken from the test workspace only; from anyone else refused exactly as under `off` |
 | `accept` | taken from every caller |
 
 A create without a `seal` block is today's create in every position.
 
-**Where the test binding lives.** A test job is bound to the test
-workspace by its owner: the key hash that the header, the batch id, the
-manifest and the record already carry, and that no later write can change.
-Under `test` the create asks key validation for the caller's
-classification (L, "The stand-in provider") and takes a sealed create only
-from the test workspace. After the create the gateway stores no mark of
-its own. Every send for an item is authorized at the control plane under
-the job's owner, and the answer carries the same authenticated
-classification: the gateway sends an item to the stand-in only when the
-answer says test workspace, and sends an item whose answer says test
-workspace to nothing else, on the first attempt, on every retry and
-fallback and after a takeover. The control plane holds to the same rule on
-its side. A classification is never read from a job's objects, a header, a
-model name or the environment. So no create, item-state or finishing
-format has a member for the binding, and none is reserved.
+**Where the test binding lives.** Under `test` the create takes a sealed
+create only from the test workspace, one ordinary workspace of ours. The
+image names it by a compiled constant, the hash of its random id, and
+compares that with the workspace the control plane's key validation
+returns. That one validation decides the create. Anyone else's create
+goes on from it as today's, and is refused as under `off` before anything
+of the sealed create runs. After the create nothing depends on the
+binding, and no create, item-state or finishing format has a member for
+it: a test job runs, is charged, finishes and is read as a sealed job will
+be under `accept`, on the same providers and at the same prices. The test
+workspace's credit and its key's limit bound what a test can spend.
+Disabling the key stops new authorizations: the control plane authorizes
+every sealed item itself, never a gateway on its own, and refuses a
+disabled key. An item that was authorized before may still be sent, to a
+further provider too, until it ends; it is charged at most once.
 
 Allowed together for the first launch, and pinned by the test that
 refuses every other combination:
@@ -206,14 +302,39 @@ rollback target either. The table lists required capabilities.
 
 | Once this has been on in production | Every image that runs, or can be rolled back to, must |
 | --- | --- |
-| `test` (the first sealed job) | run custody and be on the custody list in force; read schema 2; run, finish and give up sealed jobs; refuse the provider-native path and forward no label for them; keep test jobs on the stand-in, on every takeover, retry and expiry; serve finished answers without a key and enforce the 28-day read boundary |
+| `test` (the first sealed job) | run custody and be on the custody list in force; read schema 2; serve finished answers without a key and enforce the 28-day read boundary; give up a job whose epoch is lost. All but the one image named below must also run and finish sealed jobs, refuse the provider-native path and forward no label for them |
+| `accept` | have every capability of the row above, without exception |
 
 Turning create back to `off` stops new sealed creates. It does not stop
 the workers, and it removes none of these capabilities. The jobs that
-exist are run, read and finished by that image. So the image that first
-carries `test` ships one release after an image with every capability in
-that row runs everywhere with custody on and sealed creates off, as R
-requires for readers before writers.
+exist are run, read and finished by that image.
+
+The first image with every capability may itself carry `test`. The one
+exception in the first row is the image that ran before it, so that a
+release that carries `test` can be taken back. Under `test` a sealed job
+can come only from the test workspace, which is ours, and it sends none
+before the first image that carries `test` runs everywhere with custody
+on. So what the image before it finds, if the gateway is rolled back to
+it, is at most our own test jobs. It runs no sealed job and finishes
+none. What becomes of one depends on how far it was:
+
+- **Its final summary is stored.** Its owner reads the whole job with the
+  two headers, as before, until the read window closes. What finishing had
+  not yet removed stays.
+- **It has no summary, and it is marked lost or its epoch is lost.** It is
+  given up as in every image: it is marked lost, if it is not yet, and a
+  read answers `410 sealing_key_lost`. The marker comes before the epoch: a
+  job that is marked stays given up on an instance that holds its epoch.
+- **It has no summary and no marker, and its epoch is available.** It is
+  passed over: the older image opens the record and the manifest, sees what
+  they are, writes nothing, runs nothing and answers a read with
+  `503 batch_format_newer`. The job waits for the next image with the
+  capabilities, or for the bucket's 30-day rule.
+
+With `accept` the exception ends, as R requires for readers before
+writers: `accept` ships only after an image with every capability has run
+everywhere with custody on, and from then on every image that runs, or
+can be rolled back to, is one.
 
 ## The storage reader
 
@@ -248,7 +369,8 @@ storage. What S and D leave open for it is settled here.
   `503 batch_format_newer`, no work, no rewrite, no finishing. An image
   that does not have every operation of a sealed managed job (lines 6 and
   7 of the order of work) passes that job over in the same way, and "How
-  far back" keeps such an image from running once a sealed job can exist.
+  far back" keeps such an image from running once a sealed job can exist,
+  but for the one image that it names, and that one only under `test`.
 - **A finished record of another schema is not replaced.** The finished
   name is the one name a job writes without having read what is there.
   When that name holds a record of a schema other than the job's own, the
@@ -569,14 +691,15 @@ mistakes and faults.
 
 ## Qualification
 
-One production run of sealed managed jobs with create at `test`, on the
-build that is to carry `accept` (below), against the stand-in provider
-and the real store. It passes on four kinds of evidence together:
+One production run of sealed managed jobs from the test workspace, with
+create at `test`, on the build that is to carry `accept` (below), against
+real providers and the real store. It passes on four kinds of evidence
+together:
 
 1. **The sealed client.** For every job: the attested key and a custody
    list the client verified itself, the receipt, an answer for every
    index, every signature, every decryption, the final summary, and the
-   expected synthetic content. Every refusal and every uncertain create
+   content each request asked for. Every refusal and every uncertain create
    is recorded. The same body sent again, a read through another
    instance, a missing answer and a signature that does not verify are
    each exercised.
@@ -586,10 +709,12 @@ and the real store. It passes on four kinds of evidence together:
    with the job's durable progress, the stop, the takeover by another
    verified boot and the completion; a rewrite that lost a conditional
    write and then went on. For normal finishing, the run must show the
-   final objects in place, the input and state objects removed, and the
-   active record removed last.
-3. **The control plane and the store.** Synthetic attempts, charges,
-   reservations and late work reconciled to zero; holder marks and no
+   final objects in place, the input removed, and the active record
+   removed last.
+3. **The control plane and the store.** The test workspace's attempts,
+   charges, reservations and late work reconciled: every authorization
+   settled or released, no reservation left, and the charges equal to the
+   costs the answers carry; holder marks and no
    unexpected loss decision; a finished read from an instance that holds
    no epoch.
 4. **Targeted failures**, in tests and reviews: an expired permission, a
@@ -605,7 +730,10 @@ and the real store. It passes on four kinds of evidence together:
    creates.
 
 L's target rate, plateau, bounded queues, spend ceiling and stops for
-customer impact stay. No fleet-wide facts collector, lifecycle ledger or
+customer impact stay. A stop for customer impact is the driver's own: it
+sends nothing more, and the test key is disabled, which refuses further
+authorizations for the jobs already accepted ("The switches" says what
+may still be sent). No fleet-wide facts collector, lifecycle ledger or
 signed archive is a condition of this launch, and no release runs in
 `shadow` for it.
 
@@ -620,7 +748,7 @@ toolchain. A change of behaviour in any of it needs the run again.
 
 **Before the first `test` release.**
 
-- An image with every capability of "How far back" runs everywhere.
+- The image that carries `test` has every capability of "How far back".
 - The interlock counts ("What has to be true first"), its checks block,
   and each has refused in a test with a fleet of its own: a list from
   before the release, a list that names one image, an instance that does
@@ -630,16 +758,20 @@ toolchain. A change of behaviour in any of it needs the run again.
   holders. The custody-list admission of R, 1b, stays a report: entry
   requires the same list on both hosts, and more, and it blocks.
 - The store's acceptance test has passed against the production store.
-- Test admission is authenticated, test jobs can reach only the stand-in,
-  on every fallback, retry and takeover, and ordinary work cannot reach
-  it. This binding is specified before the create, item-state and
-  finishing formats are frozen.
+- Test admission is authenticated: under `test` a sealed create is taken
+  only from the test workspace, as the control plane validates its key,
+  and from anyone else refused exactly as under `off`.
 - It is confirmed that the control plane ends an authorization that
   nobody settled (R, 2c). R's second confirmation is about Pool orders
   and waits for them.
 
+**Before the first test create.** That image runs everywhere, with custody
+on.
+
 **Before `accept`.**
 
+- An image with every capability of "How far back" runs everywhere, and
+  is the one that a rollback returns to.
 - One real rotation under the interlock's rule, with every instance
   holding every epoch of before and the new one.
 - The gateway's and the reference clients' vectors and negative tests
@@ -658,13 +790,13 @@ toolchain. A change of behaviour in any of it needs the run again.
   of its cases with a real ledger entry.
 
 **After `accept`, before anything is announced.** `accept` is a switch,
-not the launch. Under `test` only the test workspace is taken, and it
-reaches only the stand-in; so the first paid sealed job cannot come
-before `accept`. It is the first thing done under it, before the public
-text changes and before a preview label comes off:
+not the launch. Under `test` only the test workspace is taken, so no
+other workspace's sealed job can come before `accept`. These are the
+first things done under it, before the public text changes and before a
+preview label comes off:
 
-- A paid probe with the reference client through an ordinary provider,
-  approved by the owner for that probe.
+- A paid probe with the reference client from another workspace, approved
+  by the owner for that probe.
 - One batch from each SDK, sealed by one and read by another from its job
   file (R, stage 4).
 
@@ -686,13 +818,17 @@ as S already says of the hard end. Nothing automatic is a condition of
 
 The person finds the charges in the control plane's ledger by the item's
 idempotency key, which names the batch and the index and is bound to the
-owner, and by the keys computed from it ("The scope of the first
-launch"), gives back what is still outstanding, once, and records it. An
-amount is never taken from an object in the bucket. An authenticated
-owner's claim for an index is accepted: the item's state is sealed, so
-nobody else can say which item lost. This is a promise on request. It
-does not show that every such charge was found, and the public text does
-not say so.
+owner. Every authorization for the item was made under that key, and no
+other key names it ("The scope of the first launch"). The control plane
+indexes an authorization by the key it was made under, and each
+settlement or refund carries the id of the authorization it closes, so
+the item's charges are the settlements of the authorizations found under
+its key. The person gives back what is still outstanding, once, and
+records it. An amount is never taken from an object in the bucket. An
+authenticated owner's claim for an index is accepted: the item's state
+is sealed, so nobody else can say which item lost. This is a promise on
+request. It does not show that every such charge was found, and the
+public text does not say so.
 
 ## What is deferred
 
@@ -725,11 +861,11 @@ can proceed side by side; so can the work at the control plane.
 5. The sealed key interface and the managed sealed create, admission off.
 6. Sealed managed execution: answers, item state, the hard end, the
    refusal of orchestration routes.
-7. Finishing with input and state cleanup and the active record removed
+7. Finishing with the input's cleanup and the active record removed
    last, the finished-answers branch, and the read path with the 28-day
    read boundary and `410 batch_expired`.
 8. Deferred with owner deletion and the seven-day task.
-9. Test admission and the stand-in, and the settlement checks.
+9. Test admission, and the settlement checks.
 10. `test`, and the qualification run.
 11. `accept` for sealed managed jobs, and then what "Conditions" asks
     before anything is announced. The SDKs' previews and their labels
@@ -747,6 +883,7 @@ can proceed side by side; so can the work at the control plane.
 | S, "Schema 2", "Finishing a sealed job", "The seven days", "The hard end": what they say of an unsealed job of schema 2, and of a job of schema 1 | "The scope of the first launch" |
 | D, "Decisions", "What step 3 will need" and "Later steps" (retention and deletion of finished answers) | "The scope of the first launch". Ordinary batches keep their existing retention |
 | S, "The switches", "Reading", "Finishing a sealed job" and "The seven days" (deletion markers, delete route, fourth task and read window) | "The scope of the first launch" and "The switches". Delete stays `off`. Finished reads end at 28 days |
+| S, "Running a sealed job", "The item's state": the separate state object that stays as an index; "Finishing a sealed job", step 4, and every other place that names a sealed managed job's state objects | "Sealed managed execution": the state stands in the answer alone |
 | S, "Epochs": the change from 24 hours to 72 | Deferred with sealed Pool |
 | S, "The hard end", "A lost key and a sealed job" and every offer of `partial=1` or `"partial":true` | No partial read. Giving up leaves objects for bucket lifecycle cleanup |
 | S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |
@@ -758,10 +895,11 @@ can proceed side by side; so can the work at the control plane.
 | S, "The hard end", "Money at the hard end" and "What the customer owes"; R, 3c, and the rows of the owner's part about charged work that was not delivered: that it is detected, shown to be rare and settled from the instance's lines | "Compensation": on request. The line `batch.hard_end` stays; nothing is concluded from the absence of one |
 | S, "What a batch says about itself": the meaning of `sealed:false` | An unsealed batch, stored as today |
 | S, "Order of releases"; R, "The switches", "How far back", the stage table from 1c's third piece to 3c, the 45 days; D, "Conditions for held", and R, "2c. `held`", the paragraph "Before", as a gate for sealed creates; the owner's part, the rows "Before `held`" | "The switches", "How far back", "Conditions", "The order of work". Of that paragraph, the custody-list admission of 1b stays a report ("Conditions") |
+| R, "Readers before writers", for the first `test` release | "How far back": the first image with the capabilities may carry `test`. `accept` still waits for one release |
 | R, 1c, "The way back": before `held` the gate can be put back to reporting; "When something goes wrong", the column "In `dark`": nothing depends on an epoch, and a release is taken back to the image before it | From the first `test` release on, sealed jobs depend on the epochs. The interlock's checks stay blocking, the column "In `held` and after" is the one that applies to sealed jobs, and a release is taken back no further than "How far back" allows. One row of that column changes: if format 3 storage misbehaves, the way back is the current image with create at `off`, and the storage switch stays where it is |
 | R, 3b (live deletion checks and public text for jobs created under `held`) | Deferred. "Conditions" requires policy readback, finishing evidence and read-window tests before `accept` |
 | R, 3c: the Pool batch among the first sealed batches, and the 72-hour constant | Managed only |
-| L as a whole, as the gate of stage 2b | "Qualification". L's stand-in, test workspace and driver limits are used as written; its `shadow` facts are not a condition |
-| L, the forced cases: "for both managed and Pool"; the signed `closed=yes` facts and the verified archived closure of the stopped boot; the `ok[..]` witness cells | Managed jobs only. The stopped boot is shown by the cloud's own record of the orderly stop, by the stand-in's record that the requests from that instance's address ended, and by a lease that is not renewed after it. The takeover by a different verified boot, the store's generations and the reconciliation are as written |
+| L as a whole, as the gate of stage 2b | "Qualification". L's driver limits are used as written, from the test workspace of "The switches". Its stand-in provider and that provider's commitment, prices, key and receipts are not built for the first launch: test jobs run on real providers at real prices. Its `shadow` facts are not a condition |
+| L, the forced cases: "for both managed and Pool"; the signed `closed=yes` facts and the verified archived closure of the stopped boot; the `ok[..]` witness cells | Managed jobs only. The stopped boot is shown by the cloud's own record of the orderly stop and by a lease that is not renewed after it. The takeover by a different verified boot, the store's generations and the reconciliation are as written |
 | R, stage 4, and `sealed-batches-step-4.md`, "What ships, and in what order" | Unchanged: previews before `accept`; the labels come off after the runs that "Conditions" asks under `accept` |
 | `sealed-batches-step-4.md`, partial reads, owner deletion and expiry messages | Clients offer neither operation, report `sealing_key_lost` for loss and describe `batch_expired` as the end of the 28-day read window |

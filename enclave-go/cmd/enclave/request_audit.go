@@ -57,9 +57,9 @@ func (identity *requestAuditIdentity) resolveFailure(
 	route string,
 	status int,
 ) {
-	// A granted request makes no call to the control plane, so nothing is
-	// looked up for its failure.
-	if trustedrouter.HasAuctionGrant(ctx) {
+	// A granted or sealed request makes no post-failure validation call to the
+	// control plane, so nothing is looked up for its failure.
+	if _, _, sealed := trustedrouter.SealedItem(ctx); trustedrouter.HasAuctionGrant(ctx) || sealed {
 		return
 	}
 	if status > 0 && status < 400 {
@@ -90,6 +90,16 @@ func (identity *requestAuditIdentity) recordContractRejection(
 	identity.rejectionParameter = parameter
 	identity.rejectionValuePreview, identity.rejectionValueTruncated = trustedrouter.ContractParameterValue(body, parameter)
 	writeRequestContractRejection(w, requestLogID, route, status, parameter, identity.rejectionValuePreview, identity.rejectionValueTruncated)
+}
+
+func (identity *requestAuditIdentity) recordContractRejectionForContext(
+	ctx context.Context, w io.Writer, requestLogID string, route string, status int, parameter string, body []byte,
+) {
+	if _, _, sealed := trustedrouter.SealedItem(ctx); sealed {
+		fmt.Fprintf(w, "enclave.request_contract_rejected request_log_id=%q route=%q status=%d sealed=true\n", requestLogID, route, status)
+		return
+	}
+	identity.recordContractRejection(w, requestLogID, route, status, parameter, body)
 }
 
 func writeRequestStartLog(

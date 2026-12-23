@@ -588,7 +588,10 @@ refused has lost the job, as today, and writes no summary.
 Every write and every deletion of these steps asks first what step 2 asks
 of a worker: the permission, and that the job is clear. From this step on
 a job is **clear** only when it has neither a lost marker nor a deletion
-marker; the look that gives a worker its 90 seconds looks for both.
+marker; the look that gives a worker its 90 seconds looks for both. Each
+write, deletion and signature is decided, with the worker's lease, as
+`sealed-batches.md` says under "A holder stops itself", and what a read
+returns is accepted only once the lease is decided again.
 
 Once the summary exists, **nothing about the job's answers needs the
 epoch any more**. If the epoch is lost after the summary was written and

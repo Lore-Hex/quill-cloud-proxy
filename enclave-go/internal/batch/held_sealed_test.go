@@ -34,6 +34,10 @@ type fakeSealedKeyring struct {
 	openedRequests int
 	signatures     int
 
+	// resultKey, when set, is what ResultSigningPublicKey gives for the held
+	// epoch in place of its public key.
+	resultKey []byte
+
 	// afterOpenCreate, when set, runs when OpenCreate has made its answer,
 	// before any request of the context is opened.
 	afterOpenCreate func()
@@ -164,6 +168,9 @@ func (k *fakeSealedKeyring) ResultSigningPublicKey(epoch format3.EpochID, until 
 	if k.notHeld || epoch != k.epoch.ID || !until.lasts() {
 		return nil, ErrHeldEpochNotHeld
 	}
+	if k.resultKey != nil {
+		return bytes.Clone(k.resultKey), nil
+	}
 	return k.signingPublicKey(), nil
 }
 
@@ -191,7 +198,11 @@ type sealedFixture struct {
 }
 
 type sealedFixtureConfig struct {
-	fanOut   func(string) bool
+	// fanOut is the rule for models that fan out. Without one the fixture
+	// has a rule that names none; noFanOutRule leaves it out of the service.
+	fanOut       func(string) bool
+	noFanOutRule bool
+
 	noHeld   bool
 	noSealed bool
 	notReady bool
@@ -199,6 +210,10 @@ type sealedFixtureConfig struct {
 	// it.
 	ready func() bool
 }
+
+// noModelFansOut is the rule of a service whose models all run on one
+// provider's route.
+func noModelFansOut(string) bool { return false }
 
 func newSealedFixture(t *testing.T) *sealedFixture {
 	t.Helper()
@@ -216,6 +231,9 @@ func newSealedFixtureConfigured(t *testing.T, cfg sealedFixtureConfig) *sealedFi
 	}
 	// Both keyrings tell the epoch's end as its record has it.
 	f.keys.setOpenNotAfter(heldTestEpoch, f.sealed.epoch.OpenNotAfter)
+	if cfg.fanOut == nil && !cfg.noFanOutRule {
+		cfg.fanOut = noModelFansOut
+	}
 	var err error
 	f.service, err = New(Options{
 		Store:             f.store,
@@ -236,6 +254,7 @@ func newSealedFixtureConfigured(t *testing.T, cfg sealedFixtureConfig) *sealedFi
 		Mode:     StorageModeOff,
 		Keys:     f.keys,
 		Sealed:   f.sealed,
+		Signer:   f.sealed,
 		Clocks:   f.clocks.clocks(),
 		AskPeers: func() { f.asks.Add(1) },
 	}
@@ -301,6 +320,10 @@ func TestPermittedSealedKeysAskAtEachAct(t *testing.T) {
 		keyring: fake,
 		keys:    &permittedKeys{keyring: f.keyring, permissions: f.permissions},
 	}
+	signs := &permittedSealedSigner{
+		signer: fake,
+		keys:   &permittedKeys{keyring: f.keyring, permissions: f.permissions},
+	}
 
 	requests := [][]byte{
 		[]byte(`{"custom_id":"req-0","body":{"messages":[{"role":"user","content":"zero"}]}}`),
@@ -335,10 +358,10 @@ func TestPermittedSealedKeysAskAtEachAct(t *testing.T) {
 	if _, err := sealed.openCreate(heldTestEpoch, fake.sealingKeyID(), enc, headerBytes); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Fatalf("openCreate without permission = %v, want errHeldKeyUnavailable", err)
 	}
-	if key, err := sealed.resultSigningPublicKey(heldTestEpoch); key != nil || !errors.Is(err, errHeldKeyUnavailable) {
+	if key, err := signs.resultSigningPublicKey(heldTestEpoch); key != nil || !errors.Is(err, errHeldKeyUnavailable) {
 		t.Fatalf("resultSigningPublicKey without permission = %v, want errHeldKeyUnavailable", err)
 	}
-	signer := sealed.signer(heldTestEpoch)
+	signer := signs.forEpoch(heldTestEpoch)
 	if _, err := signer([]byte("msg")); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Fatalf("signer without permission = %v, want errHeldKeyUnavailable", err)
 	}
@@ -351,7 +374,7 @@ func TestPermittedSealedKeysAskAtEachAct(t *testing.T) {
 	if !sealed.mayUse(heldTestEpoch) {
 		t.Fatal("mayUse false with a permission")
 	}
-	if key, err := sealed.resultSigningPublicKey(heldTestEpoch); err != nil || !bytes.Equal(key, fake.signingPublicKey()) {
+	if key, err := signs.resultSigningPublicKey(heldTestEpoch); err != nil || !bytes.Equal(key, fake.signingPublicKey()) {
 		t.Fatalf("wrong result signing public key with permission, err = %v", err)
 	}
 	opener, err := sealed.openCreate(heldTestEpoch, fake.sealingKeyID(), enc, headerBytes)
@@ -373,7 +396,7 @@ func TestPermittedSealedKeysAskAtEachAct(t *testing.T) {
 	// Permission ends after the context was opened: the next Open and next
 	// signature are refused without touching the keyring.
 	f.clocks.advance(heldPermissionFor)
-	if key, err := sealed.resultSigningPublicKey(heldTestEpoch); key != nil || !errors.Is(err, errHeldKeyUnavailable) {
+	if key, err := signs.resultSigningPublicKey(heldTestEpoch); key != nil || !errors.Is(err, errHeldKeyUnavailable) {
 		t.Fatalf("resultSigningPublicKey after permission ended = %v, want errHeldKeyUnavailable", err)
 	}
 	if _, err := opener.Open(aad1, ciphertexts[1]); !errors.Is(err, errHeldKeyUnavailable) {
@@ -498,7 +521,7 @@ func TestPermittedSealedKeysRoundTrip(t *testing.T) {
 		}
 	}
 
-	receipt, err := sealedfmt.SignReceipt(f.service.storage.sealed.signer(epoch.ID), batchInfo.ID, batchInfo.HeaderHash)
+	receipt, err := sealedfmt.SignReceipt(f.service.storage.signer.forEpoch(epoch.ID), batchInfo.ID, batchInfo.HeaderHash)
 	if err != nil {
 		t.Fatalf("SignReceipt: %v", err)
 	}

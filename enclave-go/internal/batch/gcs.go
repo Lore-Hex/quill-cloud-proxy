@@ -27,6 +27,25 @@ var (
 	ErrThrottled    = errors.New("batch object write throttled")
 )
 
+type refusalNoticeKey struct{}
+
+// noticeRefusal has a store that finds a conditional write made in ctx
+// refused (ErrPrecondition) call refused as soon as it knows, before
+// anything else it does: before it closes the store's answer, which can
+// wait. A worker whose rewrite of its job's record under a lease is refused
+// has lost the job, and publishes the loss there (jobLease.writeManaged).
+func noticeRefusal(ctx context.Context, refused func()) context.Context {
+	return context.WithValue(ctx, refusalNoticeKey{}, refused)
+}
+
+// refusalNoticed is what a store calls once it knows that a conditional
+// write made in ctx was refused.
+func refusalNoticed(ctx context.Context) {
+	if refused, _ := ctx.Value(refusalNoticeKey{}).(func()); refused != nil {
+		refused()
+	}
+}
+
 // refusedGCSPut preserves the store's error text for existing callers.
 // Only a client error other than "already exists" is a definite refusal.
 type refusedGCSPut struct{ error }
@@ -187,6 +206,7 @@ func (s *GCSStore) put(ctx context.Context, name string, data []byte, condition 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusPreconditionFailed {
+		refusalNoticed(ctx)
 		return StoredObject{}, nil, ErrPrecondition
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {

@@ -11,11 +11,12 @@ import (
 	"time"
 )
 
-// runningPermit is a permit whose running clock the test moves. Its custody
-// end lies after every clock of the tests.
+// runningPermit is a permit whose running clock the test moves, and which the
+// test can give up. Its custody end lies after every clock of the tests.
 type runningPermit struct {
 	reading atomic.Int64
 	end     time.Duration
+	givenUp atomic.Bool
 }
 
 func (p *runningPermit) permit() Permit {
@@ -23,6 +24,7 @@ func (p *runningPermit) permit() Permit {
 		CustodyEnd: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC),
 		Running:    func() time.Duration { return time.Duration(p.reading.Load()) },
 		RunningEnd: p.end,
+		Stands:     func() bool { return !p.givenUp.Load() },
 	}
 }
 
@@ -77,12 +79,14 @@ func TestSteadyClockReaderWaitsForNoOtherReader(t *testing.T) {
 }
 
 // Each key operation that is given a permit judges it after the keyring's
-// lock is held: a permit that ends while the operation waits for the lock
-// refuses, and one that lasts through the same wait does not.
+// lock is held: a permit that ends, or that the caller gives up, while the
+// operation waits for the lock refuses, and one that lasts through the same
+// wait does not.
 func TestPermitIsJudgedOnceTheKeyringsLockIsHeld(t *testing.T) {
-	for _, ends := range []bool{true, false} {
+	for _, how := range []string{"ends", "given up", "lasts"} {
+		ends := how != "lasts"
 		for _, operation := range []string{"WrapDEK", "UnwrapDEK", "ResultSigningPublicKey", "Sign", "MAC", "NewRecipient"} {
-			t.Run(operation, func(t *testing.T) {
+			t.Run(how+"/"+operation, func(t *testing.T) {
 				// A new epoch, inside its seal window, so that only the
 				// permit can refuse.
 				_, a := soloInstance(t)
@@ -123,8 +127,11 @@ func TestPermitIsJudgedOnceTheKeyringsLockIsHeld(t *testing.T) {
 					t.Fatalf("%s returned %v while the keyring's lock was held", operation, err)
 				case <-time.After(100 * time.Millisecond):
 				}
-				if ends {
+				switch how {
+				case "ends":
 					running.pastEnd()
+				case "given up":
+					running.givenUp.Store(true)
 				}
 				k.mu.Unlock()
 				err = <-result
@@ -221,6 +228,33 @@ func TestPermitReadsTheRunningClockAfterTheKeyringsClock(t *testing.T) {
 	close(resume)
 	if err := <-result; !errors.Is(err, ErrPermitEnded) {
 		t.Errorf("MAC = %v, want ErrPermitEnded: the running clock reached the end while the keyring's clock was read", err)
+	}
+}
+
+// Whether the caller still stands by the act is asked last, once the running
+// clock has answered: an act given up during that reading is refused. A permit
+// that does not say is bound by its ends alone.
+func TestPermitAsksLastWhetherTheActStands(t *testing.T) {
+	w := newWaitingKeyring(t)
+	k := w.a.keyring
+	var givenUp atomic.Bool
+	permit := lastingPermit
+	permit.Running = func() time.Duration {
+		givenUp.Store(true)
+		return 0
+	}
+	if _, err := k.Sign(w.record.EpochID, permit, []byte("message")); err != nil {
+		t.Fatalf("Sign with a permit that does not say whether it stands: %v", err)
+	}
+	givenUp.Store(false)
+	permit.Stands = func() bool { return !givenUp.Load() }
+	if _, err := k.Sign(w.record.EpochID, permit, []byte("message")); !errors.Is(err, ErrPermitEnded) {
+		t.Errorf("Sign = %v, want ErrPermitEnded: the act was given up while the running clock was read", err)
+	}
+	permit.Running = lastingPermit.Running
+	givenUp.Store(false)
+	if _, err := k.Sign(w.record.EpochID, permit, []byte("message")); err != nil {
+		t.Errorf("Sign with the act standing: %v", err)
 	}
 }
 

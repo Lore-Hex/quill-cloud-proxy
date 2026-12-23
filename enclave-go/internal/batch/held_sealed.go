@@ -24,12 +24,11 @@ var (
 	errSealedManifest = errors.New("batch: the manifest is not a sealed managed manifest")
 )
 
-// SealedKeyring is what the sealed create asks of the held keys, beside
-// HeldKeyring. An epoch that is not held is ErrHeldEpochNotHeld from
-// OpenCreate, from the function it returns, from ResultSigningPublicKey
-// and from Sign. Each act also refuses an expired HeldUntil with that
-// error, judging the deadline after every wait of its own, right before
-// it uses a key.
+// SealedKeyring is what only the sealed create asks of the held keys, beside
+// HeldKeyring and SealedSigner. An epoch that is not held is
+// ErrHeldEpochNotHeld from OpenCreate and from the function it returns. Each
+// act also refuses an expired HeldUntil with that error, judging the deadline
+// after every wait of its own, right before it uses a key.
 type SealedKeyring interface {
 	// EpochOfKey returns the held epoch whose sealing key of the suite
 	// has the id, from memory. Advertised and Preferred are not set.
@@ -40,8 +39,19 @@ type SealedKeyring interface {
 	// HeldUntil it is given. Errors: ErrSealedKeyUnknown,
 	// ErrSealedWindowClosed, ErrSealedEncapsulation, ErrHeldEpochNotHeld.
 	OpenCreate(epoch format3.EpochID, until HeldUntil, keyID string, enc, header []byte) (func(until HeldUntil, aad, ciphertext []byte) ([]byte, error), error)
+}
+
+// SealedSigner is the epoch's result-signing key, which every signed part of
+// a sealed job needs: each stored answer and the summary, which workers make
+// and check, the receipt that a read of a running job carries, and the
+// receipt, refusal and rejection of the create. Workers and reads go on
+// whatever the create switch says, so the signer is handed over wherever
+// custody runs, and SealedKeyring only where the create is on. An epoch that
+// is not held is ErrHeldEpochNotHeld, and so is an expired HeldUntil, which
+// each act judges after every wait of its own.
+type SealedSigner interface {
 	// ResultSigningPublicKey returns a copy of the epoch's Ed25519
-	// public key for checking a final summary.
+	// public key for checking a stored answer or a final summary.
 	ResultSigningPublicKey(epoch format3.EpochID, until HeldUntil) ([]byte, error)
 	// Sign returns the epoch's signature over the message, 64 bytes.
 	Sign(epoch format3.EpochID, until HeldUntil, message []byte) ([]byte, error)
@@ -77,30 +87,66 @@ func (k *permittedSealedKeys) openCreate(epoch format3.EpochID, keyID string, en
 	return &permittedOpener{keys: k.keys, epoch: epoch, open: open}, nil
 }
 
-func (k *permittedSealedKeys) resultSigningPublicKey(epoch format3.EpochID) ([]byte, error) {
+// permittedSealedSigner puts the permission table of the storage keys in
+// front of every act of a SealedSigner, as permittedSealedKeys does for a
+// SealedKeyring. Without a signer every act is refused as one that the
+// epoch's permission refuses.
+type permittedSealedSigner struct {
+	signer SealedSigner
+	keys   *permittedKeys
+}
+
+// until returns the end of the epoch's permission for an act of the signer
+// that begins now.
+func (k *permittedSealedSigner) until(epoch format3.EpochID) (HeldUntil, bool) {
+	if k == nil || k.signer == nil || k.keys == nil {
+		return HeldUntil{}, false
+	}
 	until, ok := k.keys.until(epoch)
-	if !ok || !until.lasts() {
+	return until, ok && until.lasts()
+}
+
+// resultSigningPublicKey returns the key that the epoch's signatures verify
+// under.
+func (k *permittedSealedSigner) resultSigningPublicKey(epoch format3.EpochID) ([]byte, error) {
+	until, ok := k.until(epoch)
+	if !ok {
 		return nil, errHeldKeyUnavailable
 	}
-	key, err := k.keyring.ResultSigningPublicKey(epoch, until)
+	key, err := k.signer.ResultSigningPublicKey(epoch, until)
 	if err != nil {
 		return nil, keyringError(err)
 	}
-	if !k.mayUse(epoch) || !until.lasts() {
+	if len(key) != sealedfmt.SigningKeySize || !k.keys.MayUse(epoch) || !until.lasts() {
 		return nil, errHeldKeyUnavailable
 	}
 	return key, nil
 }
 
-func (k *permittedSealedKeys) signer(epoch format3.EpochID) sealedfmt.SignFunc {
-	return func(message []byte) ([]byte, error) {
-		until, ok := k.keys.until(epoch)
-		if !ok || !until.lasts() {
-			return nil, errHeldKeyUnavailable
-		}
-		sig, err := k.keyring.Sign(epoch, until, message)
-		return sig, keyringError(err)
+// forEpoch returns the function that signs with the epoch under its
+// permission alone, as the create and a read do.
+func (k *permittedSealedSigner) forEpoch(epoch format3.EpochID) sealedfmt.SignFunc {
+	return func(message []byte) ([]byte, error) { return k.sign(epoch, message, nil) }
+}
+
+// sign has the epoch sign the message. The end of the permission is taken
+// first, which can wait. Then decide, when it is given, decides whether the
+// signature may be made and returns the earliest end on each clock of the
+// permission and of its own limits. The keyring judges that end once more
+// with its own lock held, right before it signs.
+func (k *permittedSealedSigner) sign(epoch format3.EpochID, message []byte, decide func(HeldUntil) (HeldUntil, error)) ([]byte, error) {
+	until, ok := k.until(epoch)
+	if !ok {
+		return nil, errHeldKeyUnavailable
 	}
+	if decide != nil {
+		var err error
+		if until, err = decide(until); err != nil {
+			return nil, err
+		}
+	}
+	sig, err := k.signer.Sign(epoch, until, message)
+	return sig, keyringError(err)
 }
 
 type permittedOpener struct {

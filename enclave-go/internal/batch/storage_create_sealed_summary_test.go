@@ -1,6 +1,7 @@
 package batch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -399,14 +400,52 @@ func TestSealedCreateFinishedAcrossRecordWrite(t *testing.T) {
 }
 
 type endingVerificationKeyring struct {
-	SealedKeyring
+	SealedSigner
 	after func()
 }
 
 func (k endingVerificationKeyring) ResultSigningPublicKey(epoch format3.EpochID, until HeldUntil) ([]byte, error) {
-	key, err := k.SealedKeyring.ResultSigningPublicKey(epoch, until)
+	key, err := k.SealedSigner.ResultSigningPublicKey(epoch, until)
 	k.after()
 	return key, err
+}
+
+// The epoch's public key is handed on only while the permission still
+// stands once the signer has answered: a permission that ended on either
+// clock while the signer answered gives no key.
+func TestResultSigningPublicKeyAsksThePermissionAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after func(f *sealedFixture)
+		given bool
+	}{
+		{name: "the permission stands", after: func(*sealedFixture) {}, given: true},
+		{name: "it ended on the running clock", after: func(f *sealedFixture) { f.clocks.advanceRunning(heldPermissionFor) }},
+		{name: "it ended on the custody clock", after: func(f *sealedFixture) { f.clocks.advanceCustody(heldPermissionFor) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedFixture(t)
+			called := false
+			signs := f.service.storage.signer
+			signs.signer = endingVerificationKeyring{SealedSigner: f.sealed, after: func() {
+				called = true
+				tc.after(f)
+			}}
+			key, err := signs.resultSigningPublicKey(heldTestEpoch)
+			if !called {
+				t.Fatal("the signer was not asked")
+			}
+			if tc.given {
+				if err != nil || !bytes.Equal(key, f.sealed.signingPublicKey()) {
+					t.Fatalf("resultSigningPublicKey = (%x, %v), want the epoch's key", key, err)
+				}
+				return
+			}
+			if key != nil || !errors.Is(err, errHeldKeyUnavailable) {
+				t.Fatalf("resultSigningPublicKey = (%x, %v), want errHeldKeyUnavailable", key, err)
+			}
+		})
+	}
 }
 
 func TestSealedCreateFinishedChecksPermissionAfterPublicKeyLookup(t *testing.T) {
@@ -415,7 +454,7 @@ func TestSealedCreateFinishedChecksPermissionAfterPublicKeyLookup(t *testing.T) 
 	putUnseen(f.store, summaryNameOf(t, b.ID), signedRetrySummary(t, f, b, nil))
 	_, _, _, signed := f.sealed.counts()
 	called := false
-	f.service.storage.sealed.keyring = endingVerificationKeyring{SealedKeyring: f.sealed, after: func() {
+	f.service.storage.signer.signer = endingVerificationKeyring{SealedSigner: f.sealed, after: func() {
 		called = true
 		f.clocks.advanceRunning(heldPermissionFor)
 	}}

@@ -1772,6 +1772,34 @@ func TestProgressRecoveryReadsCompactStateInsteadOfResultBodies(t *testing.T) {
 	}
 }
 
+// stateReadFailingStore fails every read of an item's state object.
+type stateReadFailingStore struct {
+	ObjectStore
+}
+
+var errStateReadFailed = errors.New("state read failed")
+
+func (s *stateReadFailingStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	if strings.Contains(name, "/states/") {
+		return StoredObject{}, errStateReadFailed
+	}
+	return s.ObjectStore.Get(ctx, name)
+}
+
+// TestProgressRecoveryReturnsAFailedStateRead: loading the states of listed
+// items stops at a state read that fails and returns its error.
+func TestProgressRecoveryReturnsAFailedStateRead(t *testing.T) {
+	t.Parallel()
+
+	service := newNativeService(
+		t, &stateReadFailingStore{ObjectStore: newMemoryObjectStore()}, &fakeNativeAuthorizer{provider: "openai"},
+		&fakeNativeProvider{name: "openai"}, &fakeManagedExecutor{}, time.Now,
+	)
+	if _, err := service.loadListedItemStates(t.Context(), heldTestID, []bool{true, false}); !errors.Is(err, errStateReadFailed) {
+		t.Fatalf("load states with a failed state read = %v, want the read's error", err)
+	}
+}
+
 func TestNativeBatchPrivacyAndOrchestrationRequestsStayManaged(t *testing.T) {
 	t.Parallel()
 

@@ -78,7 +78,10 @@ func (c *keyLenienceCache) put(lookupHash string, lenient bool, now time.Time) {
 
 // lookupKeyLenience verifies the bearer with the control plane and returns
 // whether its key is lenient. valid is false for any failure, so the request
-// keeps the strict contract. A key's answer is cached for a minute.
+// keeps the strict contract. A key's answer is cached for a minute, under the
+// key's own identity as validation names it: a batch item reaches the gateway
+// under the one bearer every item shares and carries its own key's lookup
+// hash, so one item's key never answers for another's.
 //
 // The lookup carries rejection, the refusal a strict parse would return, when
 // one is given: a strict key records it there, as the failure path's own
@@ -96,7 +99,7 @@ func lookupKeyLenience(
 	if bearer == "" || gateway == nil || !gateway.Enabled() {
 		return false, false, nil
 	}
-	lookupHash := trustedrouter.LookupHash(bearer)
+	lookupHash := trustedrouter.RequestLookupHash(ctx, bearer)
 	now := time.Now()
 	if lenient, ok := keyLenience.get(lookupHash, now); ok {
 		return true, lenient, nil
@@ -150,17 +153,7 @@ func parseWithLenience[T any](
 	parse func([]byte) (T, error),
 	later func(T, []byte) error,
 ) (T, []byte, error) {
-	withLater := func(candidate []byte) (T, error) {
-		parsed, err := parse(candidate)
-		if err == nil && later != nil {
-			if laterErr := later(parsed, candidate); laterErr != nil {
-				if _, droppable := adapter.LenientDropPath(laterErr); droppable {
-					return parsed, laterErr
-				}
-			}
-		}
-		return parsed, err
-	}
+	withLater := lenientParseWithLater(parse, later)
 	result, err := parse(body)
 	if err == nil {
 		if later == nil {
@@ -205,6 +198,23 @@ func parseWithLenience[T any](
 		}
 	}
 	return finishLenientParse(log, statsConn, route, requestLogID, body, withLater)
+}
+
+// lenientParseWithLater is the parse a lenient parse runs: parse, and then
+// later, whose failure counts as the parse's when lenient mode may drop what
+// it names, so that the lenient parse drops it too.
+func lenientParseWithLater[T any](parse func([]byte) (T, error), later func(T, []byte) error) func([]byte) (T, error) {
+	return func(candidate []byte) (T, error) {
+		parsed, err := parse(candidate)
+		if err == nil && later != nil {
+			if laterErr := later(parsed, candidate); laterErr != nil {
+				if _, droppable := adapter.LenientDropPath(laterErr); droppable {
+					return parsed, laterErr
+				}
+			}
+		}
+		return parsed, err
+	}
 }
 
 func finishLenientParse[T any](

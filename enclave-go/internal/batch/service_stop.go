@@ -9,14 +9,14 @@ import (
 
 // The end of a service's batch work (design, "What shadow reports": the
 // closed fact). Everything that reads or writes a job is admitted here: each
-// request (a Create, and a read from PrepareGet until it is released), each
-// task that Start runs (the workers of managed and Pool jobs, the three held
-// tasks and the counts line) and each pass of a held judgement, which is not
-// tied to the caller who started it and which Stop ends. Whatever those start
-// in turn they wait for before they return. Stop refuses new work and waits
-// until every admitted piece has returned. After that nothing of the service
-// runs, and nothing can be admitted again: no shadow observation can happen,
-// so the boot's facts can be closed.
+// request (a Create, and a read from PrepareGet or ReadSealed until it is
+// released), each task that Start runs (the workers of managed and Pool
+// jobs, the three held tasks and the counts line) and each pass of a held
+// judgement, which is not tied to the caller who started it and which Stop
+// ends. Whatever those start in turn they wait for before they return. Stop
+// refuses new work and waits until every admitted piece has returned. After
+// that nothing of the service runs, and nothing can be admitted again: no
+// shadow observation can happen, so the boot's facts can be closed.
 //
 // The tasks end when the context Start was given ends; an orderly exit ends
 // it (the signal) before it stops the service. A job being worked on then

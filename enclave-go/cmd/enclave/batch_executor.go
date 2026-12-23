@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
+	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -171,7 +172,14 @@ func (e *batchEnclaveExecutor) execute(
 		return 0, "", nil, fmt.Errorf("batch internal response body: %w", err)
 	}
 	if len(responseBody) > batchInternalMaxResponseBytes {
-		return 0, "", nil, fmt.Errorf("batch internal response too large")
+		clear(responseBody)
+		// The request was settled before its response was written. The
+		// handler is let end first, so a settlement made under a sealed
+		// item's mark is read whole; the error carries what it charged.
+		_ = clientConn.Close()
+		<-serverDone
+		usage, _ := batchapi.SealedItemSettledUsage(ctx, batchapi.Usage{})
+		return 0, "", nil, &batchapi.ResponseTooLargeError{Usage: usage}
 	}
 	return response.StatusCode, response.Header.Get("X-Request-ID"), responseBody, nil
 }

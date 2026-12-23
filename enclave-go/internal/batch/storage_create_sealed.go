@@ -3,7 +3,6 @@ package batch
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,10 +48,12 @@ func (l *sealedRefusalLines) allow(stage string, now time.Time) bool {
 }
 
 // HasSealBlock reports whether a create's body has a member named seal
-// before its requests. It is the route's question under "accept", and it
-// is safe to be wrong in either direction: a body it says no to goes to
-// today's create, whose parser refuses every member named seal; a body it
-// says yes to is read by the sealed create's strict reader.
+// before its requests. It is the route's question under "test" and
+// "accept", and it is safe to be wrong in either direction: a body it says
+// no to goes to today's create, whose parser refuses every member named
+// seal; a body it says yes to is read by the sealed create's strict reader,
+// or, under "test" and from any other workspace than the test workspace, by
+// that same parser of today's create.
 func HasSealBlock(body []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
@@ -189,12 +190,56 @@ func (s *Service) CreateSealedAnswer(ctx context.Context, bearer string, raw []b
 		return SealedAnswer{Err: stoppedAPIError()}
 	}
 	defer s.work.leave()
+	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
+		s.sealedRefusedLine("auth")
+		return SealedAnswer{Err: controlPlaneAPIError(err)}
+	}
+	return s.createSealedValidated(ctx, bearer, raw)
+}
+
+// createSealedValidated is the sealed create after its key validation, with
+// its line. Its callers have just validated bearer.
+func (s *Service) createSealedValidated(ctx context.Context, bearer string, raw []byte) SealedAnswer {
 	answer, stage := s.createSealed(ctx, bearer, raw)
 	// A stage before the epoch's permission has its line here. The part
 	// under the permission wrote its own line before its way out, and
 	// returns no stage.
 	s.sealedRefusedLine(stage)
 	return answer
+}
+
+// UnderTestAnswer is the answer to a create with a seal block while the
+// create switch is at "test". Sealed is the sealed create's answer to the
+// test workspace. For everyone else it is nil, and Batch or Err is the
+// answer of today's create, as with the switch at "off".
+type UnderTestAnswer struct {
+	Sealed *SealedAnswer
+	Batch  *Batch
+	Err    *APIError
+}
+
+// CreateUnderTest answers a create with a seal block while the create switch
+// is at "test". The create's one key validation decides what it is: the
+// sealed create when the key belongs to the test workspace, and otherwise
+// today's create, which refuses the seal block as an unknown field. A
+// validation that fails is answered as today's create answers it. For any
+// caller but the test workspace nothing of the sealed create runs, not even
+// its log line.
+func (s *Service) CreateUnderTest(ctx context.Context, bearer string, raw []byte) UnderTestAnswer {
+	if !s.work.enter() {
+		return UnderTestAnswer{Err: stoppedAPIError()}
+	}
+	defer s.work.leave()
+	identity, err := s.keys.ValidateKeyInfo(ctx, bearer, "batch")
+	if err != nil {
+		return UnderTestAnswer{Err: controlPlaneAPIError(err)}
+	}
+	if identity == nil || s.sealedTestWorkspace == nil || !s.sealedTestWorkspace(identity.WorkspaceID) {
+		created, apiErr := s.createValidated(ctx, bearer, raw)
+		return UnderTestAnswer{Batch: created, Err: apiErr}
+	}
+	answer := s.createSealedValidated(ctx, bearer, raw)
+	return UnderTestAnswer{Sealed: &answer}
 }
 
 // sealedRefusedLine writes the create's line for an answer found at stage, at
@@ -206,10 +251,6 @@ func (s *Service) sealedRefusedLine(stage string) {
 }
 
 func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (SealedAnswer, string) {
-	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
-		return SealedAnswer{Err: controlPlaneAPIError(err)}, "auth"
-	}
-
 	create, err := sealedfmt.ParseCreate(raw)
 	if err != nil {
 		switch {
@@ -235,7 +276,7 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	if create.Model != strings.TrimSpace(create.Model) {
 		return SealedAnswer{Err: badRequest("model must not have space around it", "model", "bad_request")}, "clear"
 	}
-	if s.sealedFanOut != nil && s.sealedFanOut(create.Model) {
+	if s.sealedFanOut == nil || s.sealedFanOut(create.Model) {
 		return SealedAnswer{Err: badRequest("this model does not take sealed batches", "model", "sealed_model_unavailable")}, "clear"
 	}
 	owner := trustedrouter.LookupHash(bearer)
@@ -322,12 +363,29 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	return answer, ""
 }
 
+// sealedActiveBatch is the batch object that a sealed job's active record
+// shows. The status expired in an active record is the finisher's mark,
+// written before its error answers so that a takeover keeps the decision
+// (finishSealed): the job is not finished until its summary exists, and only
+// then does it show expired. Until then it shows finalizing, with no
+// finalized_at.
+func sealedActiveBatch(b Batch) Batch {
+	if b.Status == StatusExpired {
+		b.Status, b.FinalizedAt = StatusFinalizing, nil
+	}
+	return b
+}
+
 // loadSealedJobForAnswer keeps the epoch used to open a record even if
 // the opening ends in a conflict or a failed check. In those cases there
 // is no job to take it from. As in openRecord, only a known schema asks
-// for the envelope's epoch.
+// for the envelope's epoch. The job of an active record has the batch object
+// that such a record shows.
 func (s *Service) loadSealedJobForAnswer(ctx context.Context, stored StoredObject, epochs *sealedAnswerEpochs) (job, error) {
 	j, err := s.loadSealedJob(ctx, stored)
+	if stored.Name == activeJobName(j.ID) {
+		j.Batch = sealedActiveBatch(j.Batch)
+	}
 	var epoch format3.EpochID
 	if err == nil {
 		epoch = j.storage.job.epoch
@@ -352,12 +410,12 @@ func (s *Service) createSealedPermitted(
 	sealedBatch sealedfmt.Batch,
 	epoch HeldEpoch,
 	epochs *sealedAnswerEpochs,
-	summary []byte,
+	summary StoredObject,
 	found bool,
 ) (int, []byte, *APIError, string) {
 	id, header := sealedBatch.ID, sealedBatch.Header
 	if found {
-		final, apiErr, stage := s.checkedCreateSummary(summary, sealedBatch, epoch.ID)
+		final, apiErr, stage := s.checkedCreateSummary(summary.Data, sealedBatch, epoch.ID)
 		if apiErr != nil {
 			return 0, nil, apiErr, stage
 		}
@@ -374,7 +432,7 @@ func (s *Service) createSealedPermitted(
 		if !s.storage.sealed.mayUse(epoch.ID) {
 			return 0, nil, sealedKeyUnavailableError(), "key"
 		}
-		if err == ErrNotFound && stored.Name == "" && stored.Data == nil && stored.Generation == 0 {
+		if definitelyAbsent(stored, err) {
 			continue
 		}
 		if err != nil || stored.Name != name {
@@ -543,7 +601,7 @@ func (s *Service) recheckCreateSummary(ctx context.Context, b sealedfmt.Batch, e
 	if !keys.MayUse(epochs.create, epochs.records...) {
 		return nil, sealedKeyUnavailableError(), "key"
 	}
-	data, found, err := lookForSummary(ctx, s.store, b.ID)
+	summary, found, err := lookForSummary(ctx, s.store, b.ID)
 	if !keys.MayUse(epochs.create, epochs.records...) {
 		return nil, sealedKeyUnavailableError(), "key"
 	}
@@ -553,7 +611,7 @@ func (s *Service) recheckCreateSummary(ctx context.Context, b sealedfmt.Batch, e
 	if !found {
 		return nil, nil, ""
 	}
-	return s.checkedCreateSummary(data, b, epochs.create)
+	return s.checkedCreateSummary(summary.Data, b, epochs.create)
 }
 
 // checkedCreateSummary verifies the stored bytes with the epoch selected
@@ -561,8 +619,8 @@ func (s *Service) recheckCreateSummary(ctx context.Context, b sealedfmt.Batch, e
 // caller can sign a receipt only for a checked match. The 28-day limit
 // governs result reads, while a repeat asks for acceptance.
 func (s *Service) checkedCreateSummary(data []byte, b sealedfmt.Batch, epoch format3.EpochID) (*Batch, *APIError, string) {
-	key, err := s.storage.sealed.resultSigningPublicKey(epoch)
-	if err != nil || len(key) != ed25519.PublicKeySize {
+	key, err := s.storage.signer.resultSigningPublicKey(epoch)
+	if err != nil {
 		return nil, sealedKeyUnavailableError(), "key"
 	}
 	if sealedfmt.VerifySummary(key, data, b.ID) != nil {
@@ -702,7 +760,7 @@ func sealedRejectedIndex(param string) int64 {
 }
 
 func (s *Service) sealedRefusalAnswer(id string, headerHash [sealedfmt.HashSize]byte, epoch format3.EpochID, reason string) (int, []byte, *APIError, string) {
-	refusal, err := sealedfmt.SignRefusal(s.storage.sealed.signer(epoch), id, headerHash, epoch, reason)
+	refusal, err := sealedfmt.SignRefusal(s.storage.signer.forEpoch(epoch), id, headerHash, epoch, reason)
 	if err != nil {
 		return 0, nil, sealedKeyUnavailableError(), "key"
 	}
@@ -729,7 +787,7 @@ func (s *Service) sealedRejectedAnswer(
 		}
 	}
 	defer clear(plaintext)
-	detail, err := sealedfmt.SealDetail(header.ResultSuite, header.ResultKey, id, headerHash, plaintext, s.storage.sealed.signer(epoch))
+	detail, err := sealedfmt.SealDetail(header.ResultSuite, header.ResultKey, id, headerHash, plaintext, s.storage.signer.forEpoch(epoch))
 	if err != nil {
 		return 0, nil, sealedKeyUnavailableError(), "key"
 	}
@@ -741,7 +799,7 @@ func (s *Service) sealedRejectedAnswer(
 }
 
 func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.EpochID, headerHash [sealedfmt.HashSize]byte) (int, []byte, *APIError, string) {
-	receipt, err := sealedfmt.SignReceipt(s.storage.sealed.signer(epoch), batch.ID, headerHash)
+	receipt, err := sealedfmt.SignReceipt(s.storage.signer.forEpoch(epoch), batch.ID, headerHash)
 	if err != nil {
 		return 0, nil, sealedKeyUnavailableError(), "receipt"
 	}

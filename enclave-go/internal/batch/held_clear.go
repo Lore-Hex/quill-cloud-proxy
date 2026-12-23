@@ -83,12 +83,45 @@ type heldLooks struct {
 	kept *heldRemembered[heldKeptLook]
 	// turns counts the looks of this instance in the order they began.
 	turns uint64
+	// news is the place that the next marker takes that is seen.
+	news *heldMarkerNews
 	// flying: for each job that a look is on its way for, how many are, and
 	// the look that began last among those that were answered meanwhile.
 	// It is what tells an answer that arrives late that a later look has
 	// counted already, whatever kept still holds. A job is in it only while
 	// a look for it is on its way.
 	flying map[string]*heldFlying
+}
+
+// heldMarkerNews is a place in the order in which this instance sees markers.
+// Whoever keeps one can tell, without a lock, which markers were seen since;
+// what lies before every place that is kept is dropped.
+type heldMarkerNews struct {
+	// told is closed once a marker has taken the place: batchID is its job's
+	// and next the place after it, both set before.
+	told    chan struct{}
+	batchID string
+	next    *heldMarkerNews
+}
+
+func newHeldMarkerNews() *heldMarkerNews {
+	return &heldMarkerNews{told: make(chan struct{})}
+}
+
+// markedSince reports whether the job's marker has been seen since the place
+// was the next one. It takes no lock and waits for nothing.
+func (n *heldMarkerNews) markedSince(batchID string) bool {
+	for {
+		select {
+		case <-n.told:
+			if n.batchID == batchID {
+				return true
+			}
+			n = n.next
+		default:
+			return false
+		}
+	}
 }
 
 // heldFlying is the looks that are on their way for one job.
@@ -115,8 +148,26 @@ func newHeldLooks(store ObjectStore, running func() time.Duration) *heldLooks {
 		running: running,
 		seen:    newHeldRemembered[heldMarkerLook](heldMarkersSeenKept),
 		kept:    newHeldRemembered[heldKeptLook](heldLooksKept),
+		news:    newHeldMarkerNews(),
 		flying:  map[string]*heldFlying{},
 	}
+}
+
+// see remembers the job's marker as look saw it, and tells whoever keeps a
+// place (markedSince). The caller holds mu.
+func (l *heldLooks) see(batchID string, look heldMarkerLook) {
+	l.seen.put(batchID, 0, look)
+	place := l.news
+	l.news = newHeldMarkerNews()
+	place.batchID, place.next = batchID, l.news
+	close(place.told)
+}
+
+// place returns the place that the next marker takes that is seen.
+func (l *heldLooks) place() *heldMarkerNews {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.news
 }
 
 // forRead returns the look that a read of the job starts on: the look that
@@ -217,7 +268,7 @@ func (l *heldLooks) look(ctx context.Context, batchID string) (heldKeptLook, err
 			mine.look = seen
 			return mine, nil
 		}
-		l.seen.put(batchID, 0, look)
+		l.see(batchID, look)
 		return mine, nil
 	}
 	if wasSeen {
@@ -255,7 +306,11 @@ type heldClearance struct {
 	turn uint64
 	// until: the job is clear while the running clock reads less than this.
 	// Zero unless the look that counts found nothing at the marker's name.
+	// It changes in setUntil alone.
 	until time.Duration
+	// withdrawn is closed when until is set lower than it was. What is given
+	// after that has a new one.
+	withdrawn chan struct{}
 	// givenUp: this instance has seen the job's marker. until is zero from
 	// then on and no look raises it: the job is never clear again.
 	givenUp bool
@@ -264,7 +319,46 @@ type heldClearance struct {
 // clearance returns the state of a job that this instance begins to work on.
 // The job is not clear before its first look.
 func (l *heldLooks) clearance(batchID string) *heldClearance {
-	return &heldClearance{looks: l, batchID: batchID}
+	return &heldClearance{looks: l, batchID: batchID, withdrawn: make(chan struct{})}
+}
+
+// setUntil sets the end of the job's clearance. An end that is earlier than
+// it was takes a clearance back, and whoever watches it is told. The caller
+// holds mu.
+func (c *heldClearance) setUntil(until time.Duration) {
+	if until < c.until {
+		close(c.withdrawn)
+		c.withdrawn = make(chan struct{})
+	}
+	c.until = until
+}
+
+// heldClearanceWatch tells, without a lock, whether something has ended a
+// job's clearance before its time since the watch began: a look that counts
+// for the job has taken it back, or a look of this instance has seen the
+// job's marker, whether or not the job's worker has learned of it.
+type heldClearanceWatch struct {
+	withdrawn <-chan struct{}
+	markers   *heldMarkerNews
+	batchID   string
+}
+
+// watch begins a watch. The caller asks for the clearance (maySendWith) after
+// it, so that nothing comes between the two unseen.
+func (c *heldClearance) watch() *heldClearanceWatch {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &heldClearanceWatch{withdrawn: c.withdrawn, markers: c.looks.place(), batchID: c.batchID}
+}
+
+// ended takes no lock and waits for nothing.
+func (w *heldClearanceWatch) ended() bool {
+	select {
+	case <-w.withdrawn:
+		return true
+	default:
+		return w.markers.markedSince(w.batchID)
+	}
 }
 
 // look looks for the job's marker, as a worker does when it claims the job
@@ -286,9 +380,26 @@ func (l *heldLooks) clearance(batchID string) *heldClearance {
 // look it returns nil when the job is clear at that moment, and
 // errHeldNotClear when it is not.
 func (c *heldClearance) look(ctx context.Context) error {
+	return c.lookUnder(ctx, nil)
+}
+
+// lookUnder is look for a worker that holds a lease on the job: a look
+// that finds nothing at the marker's name, which would make the job clear,
+// counts only once decide, the lease's decision, has let it, after the
+// look's answer is there; when decide refuses, its error is returned and
+// the look gives the worker no clearance. A look that finds the job's
+// marker, or something at its name that does not read as one, counts
+// whatever decide says: it makes the job clear for no one. A nil decide
+// lets every look count.
+func (c *heldClearance) lookUnder(ctx context.Context, decide func() error) error {
 	counts, err := c.looks.look(ctx, c.batchID)
 	if err != nil {
 		return err
+	}
+	if decide != nil && counts.look.state == markerAbsent {
+		if err := decide(); err != nil {
+			return err
+		}
 	}
 	return c.count(counts)
 }
@@ -306,10 +417,12 @@ func (c *heldClearance) count(counts heldKeptLook) error {
 	case c.turn > counts.turn:
 		// A look that began later has counted already.
 	default:
-		c.turn, c.until = counts.turn, 0
+		var until time.Duration
 		if counts.look.state == markerAbsent {
-			c.until = counts.began + heldClearFor
+			until = counts.began + heldClearFor
 		}
+		c.turn = counts.turn
+		c.setUntil(until)
 	}
 	return c.clearLocked(counts.look.givenUp(), nil)
 }
@@ -320,17 +433,18 @@ func (c *heldClearance) count(counts heldKeptLook) error {
 // counted, and the instance's memory, for a marker that another look saw (a
 // read's, or that of another worker on the job). The job keeps the
 // knowledge by itself from then on, whatever the instance still remembers.
-// A worker's permission, if supplied, is judged by clocks alone with both
-// locks held. Its refusal takes precedence.
-func (c *heldClearance) clearLocked(sawMarker bool, lasts func() bool) error {
+// A worker judges its permission and clearance together by clocks alone
+// with both locks held. Its permission refusal takes precedence.
+func (c *heldClearance) clearLocked(sawMarker bool, decide func(time.Duration) error) error {
 	c.looks.mu.Lock()
 	defer c.looks.mu.Unlock()
 	_, seen := c.looks.seen.get(c.batchID, 0)
 	if !c.givenUp && (sawMarker || seen) {
-		c.givenUp, c.until = true, 0
+		c.givenUp = true
+		c.setUntil(0)
 	}
-	if lasts != nil && !lasts() {
-		return errHeldKeyUnavailable
+	if decide != nil {
+		return decide(c.until)
 	}
 	if c.looks.running() >= c.until {
 		return errHeldNotClear
@@ -345,10 +459,10 @@ func (c *heldClearance) maySend() error {
 	return c.maySendWith(nil)
 }
 
-func (c *heldClearance) maySendWith(lasts func() bool) error {
+func (c *heldClearance) maySendWith(decide func(time.Duration) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.clearLocked(false, lasts)
+	return c.clearLocked(false, decide)
 }
 
 // remember records a marker observed by either background search as soon as
@@ -362,5 +476,5 @@ func (l *heldLooks) remember(batchID string, look heldMarkerLook) {
 	if prior, ok := l.seen.get(batchID, 0); ok && prior.state == markerClosed {
 		return
 	}
-	l.seen.put(batchID, 0, look)
+	l.see(batchID, look)
 }

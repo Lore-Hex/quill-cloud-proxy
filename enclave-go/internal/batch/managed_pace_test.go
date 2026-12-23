@@ -842,6 +842,51 @@ func TestStorageManagedDeletePermission(t *testing.T) {
 	}
 }
 
+// A worker whose operation holds no lease, as on a held job of schema 1,
+// ends its work as soon as the store refuses a renewal of the record: the
+// refusal waits for no lock of the operation, which an act's check holds
+// while it asks the permission. The store refuses the renewal while such a
+// check holds the lock.
+func TestStorageManagedRefusedRenewalWaitsForNoOperationLock(t *testing.T) {
+	f := newStorageFixture(t, false)
+	claimed, generation, ok, err := f.service.claim(t.Context(), f.name)
+	if err != nil || !ok || claimed.storage == nil {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	lease := f.service.newJobLease(claimed, generation, true)
+	op := claimed.storage
+	f.service.managedWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	var locked atomic.Bool
+	f.store.beforePut = func(name string) error {
+		if name == f.name && locked.CompareAndSwap(false, true) {
+			op.mu.Lock()
+			return ErrPrecondition
+		}
+		return nil
+	}
+	unlock := sync.OnceFunc(func() {
+		if locked.Load() {
+			op.mu.Unlock()
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- lease.update(t.Context(), nil) }()
+	select {
+	case err := <-done:
+		unlock()
+		if !locked.Load() {
+			t.Fatalf("the renewal did not reach the store: %v", err)
+		}
+		if !errors.Is(err, errLeaseLost) {
+			t.Fatalf("the refused renewal: %v, want the lease lost", err)
+		}
+	case <-time.After(5 * time.Second):
+		unlock()
+		<-done
+		t.Fatal("the refused renewal waited for the operation's lock")
+	}
+}
+
 func TestStorageManagedRenewalWhilePaced(t *testing.T) {
 	f := newStorageFixture(t, false)
 	claimed, generation, ok, err := f.service.claim(t.Context(), f.name)

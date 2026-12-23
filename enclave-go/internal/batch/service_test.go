@@ -169,6 +169,13 @@ func (keys allowKeys) ValidateKey(_ context.Context, bearer, _ string) error {
 	return &trustedrouter.ControlPlaneError{StatusCode: 401, Message: "Invalid API key", Type: "invalid_api_key"}
 }
 
+func (keys allowKeys) ValidateKeyInfo(ctx context.Context, bearer, route string) (*trustedrouter.KeyIdentity, error) {
+	if err := keys.ValidateKey(ctx, bearer, route); err != nil {
+		return nil, err
+	}
+	return &trustedrouter.KeyIdentity{WorkspaceID: "workspace of " + bearer}, nil
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return fn(request) }

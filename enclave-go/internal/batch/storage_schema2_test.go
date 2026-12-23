@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -468,10 +469,19 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// A sealed managed job is served; every other job of schema 2
+			// is passed over.
+			served := tc.sealed && !tc.pool
 
-			// Owner's read answers 503 batch_format_newer with Retry-After 30.
 			_, ownerErr := f.service.PrepareGet(t.Context(), "owner", f.id)
-			if ownerErr == nil || ownerErr.Status != 503 || ownerErr.Code != "batch_format_newer" || ownerErr.RetryAfter != 30 {
+			if served {
+				// The owner's read without the two sealed headers ends at
+				// check six.
+				if ownerErr == nil || ownerErr.Status != 400 || ownerErr.Code != "sealed_header_required" {
+					t.Fatalf("owner read = %+v, want 400 sealed_header_required", ownerErr)
+				}
+			} else if ownerErr == nil || ownerErr.Status != 503 || ownerErr.Code != "batch_format_newer" || ownerErr.RetryAfter != 30 {
+				// Owner's read answers 503 batch_format_newer with Retry-After 30.
 				t.Fatalf("owner read = %+v, want 503 batch_format_newer RetryAfter=30", ownerErr)
 			}
 
@@ -483,14 +493,24 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 				t.Fatalf("other caller read = %+v, absent = %+v", otherErr, absentErr)
 			}
 
-			// A worker that meets the record does not claim it.
-			if tc.pool {
+			// A worker that meets a record that is passed over does not
+			// claim it. A sealed managed job is claimed for the sealed run,
+			// which this fixture, without a signer, cannot start: its record
+			// stays where it is.
+			switch {
+			case tc.pool:
 				if _, err := f.service.loadAuctionJob(t.Context(), before, ""); !errors.Is(err, errFormatNewer) {
 					t.Errorf("pool worker load = %v, want errFormatNewer", err)
 				}
 				f.service.scanAuctionObject(t.Context(), ObjectMeta{Name: f.name, Generation: before.Generation})
 				f.service.waitAuctionWorkerIdle()
-			} else {
+			case served:
+				claimed, _, ok, err := f.service.claim(t.Context(), f.name)
+				if !ok || err != nil || !sealedManagedJob(claimed) {
+					t.Errorf("sealed managed claim = ok:%v err:%v, want it claimed for the sealed run", ok, err)
+				}
+				_ = f.service.runAvailable(t.Context())
+			default:
 				_, _, ok, err := f.service.claim(t.Context(), f.name)
 				if ok || !errors.Is(err, errFormatNewer) {
 					t.Errorf("managed claim = ok:%v err:%v, want false, errFormatNewer", ok, err)
@@ -498,8 +518,11 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 				_ = f.service.runAvailable(t.Context())
 			}
 
-			after, _ := f.store.Get(t.Context(), f.name)
-			if before.Generation != after.Generation || !bytes.Equal(before.Data, after.Data) {
+			after, err := f.store.Get(t.Context(), f.name)
+			if served && err != nil {
+				t.Errorf("the sealed managed job's active record: %v", err)
+			}
+			if !served && (before.Generation != after.Generation || !bytes.Equal(before.Data, after.Data)) {
 				t.Error("schema 2 record changed after reads and worker pass")
 			}
 			if _, err := f.store.Get(t.Context(), lostMarkerName(f.id)); !errors.Is(err, ErrNotFound) {
@@ -519,8 +542,11 @@ func TestStorageSchema2ReadsWorkersAndSurvival(t *testing.T) {
 			f.service.storage.jobs.run(t.Context())
 			f.service.storage.markers.run(t.Context())
 
-			afterThreeHours, _ := f.store.Get(t.Context(), f.name)
-			if before.Generation != afterThreeHours.Generation || !bytes.Equal(before.Data, afterThreeHours.Data) {
+			afterThreeHours, err := f.store.Get(t.Context(), f.name)
+			if served && err != nil {
+				t.Errorf("the sealed managed job's active record after 3 hours: %v", err)
+			}
+			if !served && (before.Generation != afterThreeHours.Generation || !bytes.Equal(before.Data, afterThreeHours.Data)) {
 				t.Error("schema 2 record changed after 3 hours of workers and searches")
 			}
 			if _, err := f.store.Get(t.Context(), lostMarkerName(f.id)); !errors.Is(err, ErrNotFound) {
@@ -812,16 +838,36 @@ func TestStorageFinishedLossDiffersBySchema(t *testing.T) {
 }
 
 // A worker's gate comes before its look for a marker: a schema 2 job that a
-// worker meets first costs no read of the marker's name. A schema 1 job in the
+// worker passes over costs no read of the marker's name. A schema 1 job in the
 // same place is looked up, which is what makes the first statement mean
-// something.
+// something, and so is a sealed managed job, which workers serve.
 func TestWorkerPassesSchema2OverBeforeItLooksForAMarker(t *testing.T) {
+	t.Run("sealed managed", func(t *testing.T) {
+		f := newSchema2StorageFixture(t, false, true)
+		stored, err := f.store.Get(t.Context(), f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.store.mu.Lock()
+		from := len(f.store.gets)
+		f.store.mu.Unlock()
+		if _, err := f.service.loadJob(t.Context(), stored, ""); err != nil {
+			t.Fatalf("worker load = %v, want the job served", err)
+		}
+		f.store.mu.Lock()
+		gets := append([]string(nil), f.store.gets[from:]...)
+		f.store.mu.Unlock()
+		if !slices.Contains(gets, lostMarkerName(f.id)) {
+			t.Fatalf("reads = %q: the served job's marker was not looked for", gets)
+		}
+	})
 	for _, pool := range []bool{false, true} {
 		for _, schema2 := range []bool{true, false} {
 			t.Run(fmt.Sprintf("pool=%v/schema2=%v", pool, schema2), func(t *testing.T) {
 				f := newStorageFixture(t, pool)
 				if schema2 {
-					f = newSchema2StorageFixture(t, pool, !pool)
+					// An unsealed job, managed or Pool, is passed over.
+					f = newSchema2StorageFixture(t, pool, false)
 				}
 				stored, err := f.store.Get(t.Context(), f.name)
 				if err != nil {
@@ -1062,6 +1108,16 @@ func TestCheck4ReadsTheRecordsOwnSpelling(t *testing.T) {
 				case tc.fixture == schema1:
 					if apiErr != nil || loadErr != nil {
 						t.Errorf("the owner's read = %+v, worker load = %v; want both to pass", apiErr, loadErr)
+					}
+				case tc.fixture == sealed && !pool:
+					// Every check passed, and a sealed managed job is served:
+					// the owner's read without the two sealed headers ends at
+					// check six, and a worker takes the job.
+					if apiErr == nil || apiErr.Status != 400 || apiErr.Code != "sealed_header_required" {
+						t.Errorf("the owner's read = %+v, want 400 sealed_header_required", apiErr)
+					}
+					if loadErr != nil {
+						t.Errorf("worker load = %v, want the job served", loadErr)
 					}
 				default:
 					// Every check passed, and the job is passed over.

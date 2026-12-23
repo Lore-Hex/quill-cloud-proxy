@@ -23,6 +23,9 @@ type batchRuntimeConfig struct {
 	WIFProvider string
 }
 
+// maybeServeBatchRoute serves the batch routes. sealedRead holds the values
+// of TR-Sealed-Header and TR-Sealed-Enc: the batch route is the one route
+// that is handed them.
 func maybeServeBatchRoute(
 	ctx context.Context,
 	conn io.Writer,
@@ -56,11 +59,7 @@ func maybeServeBatchRoute(
 			}
 		}
 		created, apiErr := batchGateway.Create(ctx, bearer, body)
-		if apiErr != nil {
-			writeBatchError(conn, apiErr)
-			return true
-		}
-		writeBatchJSON(conn, http.StatusAccepted, created)
+		writeCreatedBatch(conn, created, apiErr)
 		return true
 	}
 	if method != http.MethodGet || strings.Contains(strings.TrimPrefix(routePath, base+"/"), "/") {
@@ -186,8 +185,10 @@ func writePreparedBatch(ctx context.Context, w io.Writer, prepared *batchapi.Pre
 	return chunked.Complete()
 }
 
-// Keep the service admission until the final chunk or the interrupted
-// stream. After sending the head, a failed stream ends the connection.
+// serveSealedRead answers a read that carries either of the two sealed
+// headers: the finished answers of a finished sealed job, or the status of a
+// running one. The read is work of the batch service until it is released,
+// as a prepared read is: an orderly exit lets it finish, and waits for it.
 func serveSealedRead(ctx context.Context, conn io.Writer, bearer string, headers batchapi.SealedReadHeaders, id string) {
 	read, apiErr := batchGateway.ReadSealed(ctx, bearer, headers, id)
 	if apiErr != nil {
@@ -195,7 +196,51 @@ func serveSealedRead(ctx context.Context, conn io.Writer, bearer string, headers
 		return
 	}
 	defer read.Release()
-	if err := writeSealedFinishedRead(ctx, conn, read); err != nil {
+	if read.Finished != nil {
+		// After the head is sent, a failed stream ends the connection.
+		if err := writeSealedFinishedRead(ctx, conn, read.Finished); err != nil {
+			disableResponseReuse(conn)
+		}
+		return
+	}
+	writeSealedRunningRead(conn, read, read.Running)
+}
+
+// sealedRunningAnswer is what writeSealedRunningRead asks before it writes:
+// *batchapi.SealedRead.
+type sealedRunningAnswer interface {
+	CheckRead() *batchapi.APIError
+	Writer(io.Writer) io.Writer
+}
+
+var _ sealedRunningAnswer = (*batchapi.SealedRead)(nil)
+
+// writeSealedRunningRead writes the answer to a read of a running sealed job:
+// 200 with body, the job's status and counts and a receipt signed for this
+// answer. The receipt holds only while the instance may use the job's epoch,
+// so the permission is asked again immediately before the head
+// (read.CheckRead) and before the body (read.Writer), as a prepared read is
+// asked before each part. Each check is the last thing done before the call
+// that hands its part to the connection (conn.Write): the head, with the
+// connection's state that it names, is made before its check, and Writer
+// checks immediately before it writes. What happens below that call (the
+// connection's own lock, its write deadline and its socket) waits only on
+// other writes to the same connection, each bounded by its write deadline.
+// Refused before the head, the answer is the refusal, 503
+// sealing_key_unavailable. Refused after it, the body is not written and the
+// connection carries no other response: the client reads a body cut short
+// of its Content-Length, and never takes the head for an answer.
+func writeSealedRunningRead(conn io.Writer, read sealedRunningAnswer, body []byte) {
+	head := jsonHead(conn, http.StatusOK, len(body))
+	if apiErr := read.CheckRead(); apiErr != nil {
+		writeBatchError(conn, apiErr)
+		return
+	}
+	_, err := conn.Write(head)
+	if err == nil {
+		_, err = read.Writer(conn).Write(body)
+	}
+	if err != nil {
 		disableResponseReuse(conn)
 	}
 }
@@ -269,11 +314,36 @@ func writeBatchError(w io.Writer, apiErr *batchapi.APIError) {
 	writeOpenAIError(w, apiErr.Status, apiErr.Message, apiErr.Type, apiErr.Code, apiErr.Param)
 }
 
+// writeCreatedBatch writes the answer of today's create.
+func writeCreatedBatch(conn io.Writer, created *batchapi.Batch, apiErr *batchapi.APIError) {
+	if apiErr != nil {
+		writeBatchError(conn, apiErr)
+		return
+	}
+	writeBatchJSON(conn, http.StatusAccepted, created)
+}
+
+// serveSealedCreate answers a create with a seal block as the create
+// switch's mode says, and reports whether it answered. Under "accept" the
+// sealed create answers every caller. Under "test" it answers the test
+// workspace, and today's create answers everyone else, as with the switch at
+// "off"; the service decides which with the create's one key validation. A
+// body without a seal block, and any other mode, is left to the route:
+// nothing is written, and the service is not asked.
 func serveSealedCreate(ctx context.Context, conn io.Writer, mode, bearer string, body []byte) bool {
-	if mode != "accept" || !batchapi.HasSealBlock(body) {
+	if (mode != "test" && mode != "accept") || !batchapi.HasSealBlock(body) {
 		return false
 	}
-	writeSealedAnswer(conn, batchGateway.CreateSealedAnswer(ctx, bearer, body))
+	if mode == "accept" {
+		writeSealedAnswer(conn, batchGateway.CreateSealedAnswer(ctx, bearer, body))
+		return true
+	}
+	answer := batchGateway.CreateUnderTest(ctx, bearer, body)
+	if answer.Sealed != nil {
+		writeSealedAnswer(conn, *answer.Sealed)
+		return true
+	}
+	writeCreatedBatch(conn, answer.Batch, answer.Err)
 	return true
 }
 

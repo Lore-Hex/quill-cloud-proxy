@@ -55,7 +55,7 @@ func TestHeldStorageConfigurationDoesNoKeyOperations(t *testing.T) {
 	}
 	keyring := &unusedHeldKeyring{t: t}
 	sealed := &unusedSealedKeyring{t: t}
-	if err := service.ConfigureHeldStorage(HeldRuntime{Keys: keyring, Sealed: sealed, Clocks: newFakeClocks().clocks()}); err != nil {
+	if err := service.ConfigureHeldStorage(HeldRuntime{Keys: keyring, Sealed: sealed, Signer: sealed, Clocks: newFakeClocks().clocks()}); err != nil {
 		t.Fatal(err)
 	}
 	if service.heldKeyring != keyring {
@@ -63,5 +63,8 @@ func TestHeldStorageConfigurationDoesNoKeyOperations(t *testing.T) {
 	}
 	if service.storage == nil || service.storage.sealed == nil || service.storage.sealed.keyring != sealed {
 		t.Fatal("service did not keep the supplied sealed keyring")
+	}
+	if service.storage.signer == nil || service.storage.signer.signer != sealed {
+		t.Fatal("service did not keep the supplied signer")
 	}
 }

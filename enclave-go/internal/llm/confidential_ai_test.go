@@ -201,6 +201,7 @@ func TestConfAITLSDispatch(t *testing.T) {
 	}{
 		{"stream", 200, 1}, {"wrong-leaf", 200, 0}, {"expired-at-dial", 200, 0}, {"refused", 503, 1}, {"redirect", 307, 1},
 		{"invalidated-after-tls", 200, 0}, {"permission-revoked", 200, 0},
+		{"invalidated-during-permission", 200, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -263,8 +264,9 @@ data: [DONE]
 			}
 			var out bytes.Buffer
 			ctx := t.Context()
-			var connected atomic.Bool
-			if tc.name == "invalidated-after-tls" || tc.name == "permission-revoked" {
+			var connected, invalidated atomic.Bool
+			hooked := tc.name == "invalidated-after-tls" || tc.name == "permission-revoked" || tc.name == "invalidated-during-permission"
+			if hooked {
 				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
 					connected.Store(true)
 					if tc.name == "invalidated-after-tls" {
@@ -279,10 +281,29 @@ data: [DONE]
 						return nil
 					})
 				}
+				if tc.name == "invalidated-during-permission" {
+					// A concurrent refusal invalidates the verdict while the
+					// final check asks the original permission: the request
+					// does not leave.
+					ctx = sendcheck.With(ctx, func() error {
+						if connected.Load() && invalidated.CompareAndSwap(false, true) {
+							done := make(chan struct{})
+							go func() {
+								defer close(done)
+								tr.cache.invalidate(tr.cache.last)
+							}()
+							<-done
+						}
+						return nil
+					})
+				}
 			}
 			err := m.InvokeStreaming(ctx, req, body, &out, confAITestRoute())
-			if (tc.name == "invalidated-after-tls" || tc.name == "permission-revoked") && !connected.Load() {
+			if hooked && !connected.Load() {
 				t.Fatal("fixture failed before the final send check")
+			}
+			if tc.name == "invalidated-during-permission" && !invalidated.Load() {
+				t.Fatal("the verdict was not invalidated during the permission")
 			}
 			if calls.Load() != tc.wantCalls {
 				t.Fatalf("saw %d calls, want %d", calls.Load(), tc.wantCalls)

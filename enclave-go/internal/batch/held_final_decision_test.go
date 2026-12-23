@@ -542,10 +542,10 @@ func TestCacheTakeDecidesAfterReadingItsClock(t *testing.T) {
 	}
 }
 
-// pausingSigner is a sealed keyring whose Sign pauses once, before it asks
-// the keyring under it, until the test lets it go.
+// pausingSigner is a signer whose Sign pauses once, before it asks the
+// keyring under it, until the test lets it go.
 type pausingSigner struct {
-	SealedKeyring
+	SealedSigner
 	entered, resume chan struct{}
 	once            sync.Once
 }
@@ -555,7 +555,7 @@ func (k *pausingSigner) Sign(epoch format3.EpochID, until HeldUntil, message []b
 		close(k.entered)
 		<-k.resume
 	})
-	return k.SealedKeyring.Sign(epoch, until, message)
+	return k.SealedSigner.Sign(epoch, until, message)
 }
 
 // The create's signature is decided inside the keyring, with the ends of
@@ -568,9 +568,9 @@ func TestCreateSignatureIsDecidedInsideTheKeyringAfterItsWait(t *testing.T) {
 		t.Run(fmt.Sprintf("the permission ends in the wait: %v", ends), func(t *testing.T) {
 			f := newSealedFixture(t)
 			body, _, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
-			sealed := f.service.storage.sealed
-			signer := &pausingSigner{SealedKeyring: sealed.keyring, entered: make(chan struct{}), resume: make(chan struct{})}
-			sealed.keyring = signer
+			signs := f.service.storage.signer
+			signer := &pausingSigner{SealedSigner: signs.signer, entered: make(chan struct{}), resume: make(chan struct{})}
+			signs.signer = signer
 			f.clocks.advance(heldPermissionFor - time.Second)
 			answered := sealedCreateAnswered(t.Context(), f, body)
 			select {
@@ -614,7 +614,7 @@ func TestSendCheckJudgesTheClearancesEndAfterThePermission(t *testing.T) {
 			holding := make(chan struct{})
 			keys.keyring = &lockingKeyring{
 				HeldKeyring: keys.keyring, permissions: permissions,
-				asks:    func(asker string) bool { return strings.HasSuffix(asker, ".(*storageOperation).check") },
+				asks:    func(asker string) bool { return strings.HasSuffix(asker, ".(*storageOperation).checkLocked") },
 				nth:     1,
 				holding: holding,
 			}

@@ -87,7 +87,9 @@ func sealedCustodyHeldError(err error) error {
 // keyring of the manager shares the one clock of the instance's custody
 // state. Custody judges the ends with its own lock held, after any
 // randomness, right before it uses the key, on one reading of its clock and
-// then the running clock, which reads the system and waits for nothing.
+// then the running clock, which reads the system and waits for nothing, and
+// asks last whether the act still stands (batch.HeldUntil.Stands), which
+// waits for nothing either.
 func sealedCustodyPermit(until batch.HeldUntil) custody.Permit {
 	// The keyring supplies its own custody time. Still require the
 	// complete pair of clocks promised by the batch permission.
@@ -98,6 +100,7 @@ func sealedCustodyPermit(until batch.HeldUntil) custody.Permit {
 		CustodyEnd: until.Custody,
 		Running:    until.Clocks.Running,
 		RunningEnd: until.Running,
+		Stands:     until.Stands,
 	}
 }
 
@@ -198,9 +201,14 @@ func configureSealedStorage(ctx context.Context, service *batch.Service, mgr *ma
 		return service.ConfigureHeldStorage(config)
 	}
 	config.Keys = sealedStorageKeys("dark", mgr)
-	// The sealed key interface is the sealed create's alone: storage and
-	// reads use Keys. With the create off it is not handed over, and the
-	// methods only the create calls are not linked into the gateway.
+	// The epoch's signature is handed over wherever custody runs: workers
+	// sign each answer and the summary of a sealed job, and a read of a
+	// running one signs its receipt, whatever the create switch says.
+	config.Signer = &sealedCustodyHeldKeyring{manager: mgr}
+	// The sealed key interface is the sealed create's alone: storage,
+	// workers and reads use Keys and Signer. With the create off it is not
+	// handed over, and the methods only the create calls are not linked into
+	// the gateway.
 	if sealedCreateMode != "off" {
 		config.Sealed = &sealedCustodyHeldKeyring{manager: mgr}
 	}

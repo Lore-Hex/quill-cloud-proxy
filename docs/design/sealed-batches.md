@@ -2018,6 +2018,53 @@ So the check for a send is made right before that call,
 after every wait of the gateway's own code, and a sealed create hands its
 whole answer to the connection in one such call.
 
+Sending a request to the store, to a provider or to the control plane is
+the moment the transport gives the request its connection, after the
+token, the dial, the TLS handshake and the hooks of the request's caller.
+The request's last decision is made at that moment. After it comes only
+the transport's own path for the request: checks of the connection and of
+the provider that can only refuse the request (the protocol the connection
+negotiated, a provider's attestation that it verified), and the write of
+the request to the connection. That path waits only for that connection or
+for a lock that is held only while the transport's own state is read or
+replaced, and none of it lasts longer than the transport's deadline for the
+request. The margin covers it as it covers a pause.
+
+Using a key of the epoch waits last for the lock that guards the epoch's
+keys. The last decision for it is made by the code that holds the keys,
+with that lock held, on the earliest end that bounds the act on each
+clock. For a signature that a worker makes for its job, those ends
+include the job's hard end and the end of its clearance ("Giving a job
+up"), and the worker is asked last whether it still stands by the act. It
+answers at once, without a lock, from its lease as it is at that moment,
+the end of the work done under it, the first refusal the worker met, and
+whether, since the worker's own check, a look has taken the clearance back
+or any look of the instance has seen the job's marker. So a refused
+renewal, an end of the work, something at the marker's name that does not
+read as a marker, or the job's marker, that comes while the signature waits
+for the lock, refuses it.
+
+For a worker that holds a job, the last decision before each act for the
+job also covers whether the job is clear ("Giving a job up") and the
+worker's lease on it: the lease's end on the service clock and on a clock
+of elapsed time, a loss of the lease that the worker knows of (the store
+refused a write of the record under it, or an earlier decision found it
+past), and the end of the work done under it. Where this design says that
+nothing new is sent for a job later than some moment (90 seconds after a
+look, the end of a lease), it means that nothing new is decided later than
+that moment. A loss of the lease, a refused renewal of it or an end of the
+work that is published after an act was decided does not recall the act.
+Such an act cannot rewrite the job's record, store a second answer for an
+item or a second summary for the job, or charge an item twice: the active
+record is written only at the generation that the worker last wrote;
+answers and the final summary are written only where nothing is yet, or a
+summary over an object at its name that is not the job's, at that object's
+generation; and every charge of an item carries the item's idempotency
+key. For a worker's read from the store, what counts is not when its
+request leaves but what is done with its answer: what the read returns is
+accepted only once the worker has decided its lease again, after the read
+and after whatever opened or checked what it returned.
+
 Without a permission the instance behaves as one without the epoch. It
 goes on trying to write the mark, and one acknowledged write gives it a
 permission again.
@@ -2161,10 +2208,11 @@ job is given up for good, whatever happens afterwards:
   the same places as for the permission: each item, each request to a
   provider or the control plane, retries inside helpers, the renewal of a
   Pool grant, each write. A job that is not clear sends nothing, also
-  while a new look is still on its way. So no new send for the job starts
-  later than 90 seconds after the last look that began before the marker
-  was written, whatever else the instance is doing. What a provider has
-  already accepted runs on there;
+  while a new look is still on its way. So no new send for the job is
+  decided later than 90 seconds after the last look that began before the
+  marker was written, whatever else the instance is doing ("A holder stops
+  itself" says what remains of a send after its decision). What a provider
+  has already accepted runs on there;
 - a read looks for the marker before it starts, with a look that is at
   most five minutes old. So reads can still start for up to five minutes
   after a marker is written, and a read that has started runs to its end:

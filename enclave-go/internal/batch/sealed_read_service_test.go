@@ -87,7 +87,7 @@ func TestSealedReadChecksSummaryBeforeLoss(t *testing.T) {
 					t.Fatalf("owner read failed: %v", apiErr)
 				}
 				defer read.Release()
-				body, err := readSealedWhole(t, read)
+				body, err := readSealedWhole(t, read.Finished)
 				expect, encodeErr := sealedfmt.ReadResponse(id, sealedfmt.StatusCompleted, job.summary, job.returned)
 				if err != nil || encodeErr != nil || !bytes.Equal(body, expect) {
 					t.Fatal("summary did not yield the complete result")
@@ -110,7 +110,9 @@ func TestSealedReadChecksSummaryBeforeLoss(t *testing.T) {
 	}
 }
 
-func TestSealedReadLeavesRunningJobsUnserved(t *testing.T) {
+// A read of a job that is still running is answered from its record alone,
+// with one receipt signed for the answer.
+func TestSealedReadAnswersARunningJobFromItsRecord(t *testing.T) {
 	f := newSealedFixture(t)
 	_, info, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
 	m := sealedCreateManifest(info, f.clocks.clocks().Custody().Unix())
@@ -121,19 +123,22 @@ func TestSealedReadLeavesRunningJobsUnserved(t *testing.T) {
 	clearStoreActivity(f.store)
 	header, enc := info.ReadHeaders()
 	read, apiErr := f.service.ReadSealed(t.Context(), "owner", SealedReadHeaders{Header: header, Enc: enc, Sent: true}, info.ID)
-	if read != nil {
-		t.Fatal("returned an unfinished job")
+	if apiErr != nil || read == nil || read.Finished != nil {
+		t.Fatalf("running job: %+v", apiErr)
 	}
-	wantAPIError(t, "running job", apiErr, 503, "batch_format_newer")
-	if len(f.store.puts)+len(f.store.deletes)+len(f.store.lists) != 0 || f.sealed.signatures != 0 {
-		t.Fatal("an unfinished read wrote, listed or signed")
+	defer read.Release()
+	if _, err := sealedfmt.CheckHandedOn(read.Running, info, f.sealed.signingPublicKey()); err != nil {
+		t.Fatalf("the client's check refuses the answer: %v", err)
+	}
+	if len(f.store.puts)+len(f.store.deletes)+len(f.store.lists) != 0 || f.sealed.signatures != 1 {
+		t.Fatal("an unfinished read wrote or listed, or did not sign once")
 	}
 }
 
 func TestStopWaitsForASealedRead(t *testing.T) {
 	f := newSealedFixture(t)
 	job := plantFinishedSealedJob(t, f, 2)
-	get := func() (*SealedFinishedRead, *APIError) {
+	get := func() (*SealedRead, *APIError) {
 		return f.service.ReadSealed(t.Context(), "owner", job.readHeaders(), job.batch.ID)
 	}
 	read, apiErr := get()
@@ -148,12 +153,12 @@ func TestStopWaitsForASealedRead(t *testing.T) {
 	if next, apiErr := get(); next != nil || apiErr == nil || apiErr.Status != 503 {
 		t.Fatal("accepted a new read while stopping")
 	}
-	if _, ok, err := read.Next(t.Context()); !ok || err != nil {
+	if _, ok, err := read.Finished.Next(t.Context()); !ok || err != nil {
 		t.Fatal("the admitted read could not continue")
 	}
 	read.Release()
 	read.Release()
-	if _, ok, err := read.Next(t.Context()); ok || !errors.Is(err, errReadReleased) {
+	if _, ok, err := read.Finished.Next(t.Context()); ok || !errors.Is(err, errReadReleased) {
 		t.Fatal("the released stream could continue")
 	}
 	if !f.service.Stop(done) {
@@ -207,7 +212,7 @@ func TestSealedReadRechecksAfterRecordRemoval(t *testing.T) {
 					t.Fatalf("owner read failed: %v", apiErr)
 				}
 				defer read.Release()
-				body, err := readSealedWhole(t, read)
+				body, err := readSealedWhole(t, read.Finished)
 				full, encodeErr := sealedfmt.ReadResponse(id, sealedfmt.StatusCompleted, job.summary, job.returned)
 				if err != nil || encodeErr != nil || !bytes.Equal(body, full) {
 					t.Fatal("the new summary did not yield the whole result")

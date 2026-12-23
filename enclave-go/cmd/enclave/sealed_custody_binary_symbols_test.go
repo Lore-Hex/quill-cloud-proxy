@@ -170,6 +170,7 @@ func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
 			built[b.name] = symbols
 			requireStorageCustodySymbols(t, symbols, !gcp)
 			requireSealedCreateSymbols(t, symbols, sealedCreateMode == "off")
+			requireSealedServedSymbols(t, symbols)
 			report := analyzeBuiltGatewaySymbols(symbols, darkCustodyDataSymbolsOutsideGCP)
 			if report.totalSymbols == 0 || !report.sawMainMain {
 				t.Fatalf("go tool nm output (%s) did not look like a gateway binary (parsed %d symbols, saw main.main=%v)",
