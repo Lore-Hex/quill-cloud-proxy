@@ -4,14 +4,16 @@
 // of the five CI build tag sets (cloud_aws,llm_bedrock; cloud_aws,llm_multi;
 // cloud_azure,llm_multi; cloud_gcp,llm_vertex; cloud_gcp,llm_multi).
 //
-// The "off" state, in a build of this tree whose switch reads "off"
-// (TestSealedCustodyOffBuild). Turning the switch back to "off" is the way out
-// if custody misbehaves in production, so what an image with the switch at
-// "off" contains has to be known before that image is needed. The test makes
-// a copy of the switch's one file in which the literal reads "off", has the
-// go command build this tree with that copy in the file's place (its -overlay
-// flag; nothing in the tree is written), and checks the result as this tree
-// was checked while its own switch was "off":
+// The "off" state, in a build of this tree whose switch reads "off", and with
+// it the sealed create's, since custody is "off" only with every other switch
+// at "off" (TestSealedCustodyOffBuild). It is a build for this test: once a
+// sealed job is stored, an image without custody may neither run nor be rolled
+// back to. To stop new sealed jobs and still finish those that exist,
+// sealedCreateMode alone goes to "off". The test makes a copy of each switch's
+// file in which the literal reads "off", has the go command build this tree
+// with the copies in the files' places (its -overlay flag; nothing in the tree
+// is written), and checks the result as this tree was checked while its own
+// switch was "off":
 //   (a) Work in the initialization of any of the five custody packages.
 //   (b) Any custody code linked into the gateway while sealedCustodyMode is
 //       "off", including when the caller is a function of package main (caught
@@ -50,9 +52,9 @@
 //     their own go.mod) and external modules are outside that walk.
 //   - They inspect gateway binaries and a package list built by the test in the
 //     test's own Go environment, not the stripped image the release ships.
-//   - The "off" build differs from this tree in the one literal only. It says
-//     nothing about a tree in which more than the literal was changed to turn
-//     custody off.
+//   - The "off" build differs from this tree in the literals of these switches
+//     only. It says nothing about a tree in which more than them was changed to
+//     turn custody off.
 //   - A change to the custody wiring files is still reviewed as code like any
 //     other change.
 
@@ -161,8 +163,8 @@ func TestSealedCustodyBuiltBinarySymbols(t *testing.T) {
 	goBin := findGoToolBinary(t)
 	moduleRoot := resolveEnclaveModuleRoot(t)
 
-	// The symbols of each build, for the sealed create's check below: the
-	// builds of this tree are its builds with the create off.
+	// The symbols of each build, for the sealed create's check below: these
+	// builds are the ones for the position sealedCreateMode has in this tree.
 	built := map[string][]nmSymbol{}
 	for _, b := range sealedCustodyGatewayBuilds {
 		t.Run(b.name, func(t *testing.T) {
