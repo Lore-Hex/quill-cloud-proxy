@@ -459,6 +459,19 @@ func TestSpendLeaseLocalAdmissionOffPreservesRawTierEcho(t *testing.T) {
 			if after := stageCCapacity(t, client); after != before-*matched.EnclaveEstimateMicro {
 				t.Fatalf("exact default capacity = %d, want %d", after, before-*matched.EnclaveEstimateMicro)
 			}
+			// An item of a sealed batch sends no echo. It spends as much, so the
+			// key's next request says what it would say after any other one.
+			item := WithSealedItem(fixedStageCContext(), admissionBatch, 4)
+			req.IdempotencyKey = admissionKey
+			if _, err := client.AuthorizeWithRoute(item, "sk-stage-c-fixture", req, route); err != nil {
+				t.Fatal(err)
+			}
+			if echo, echoed := bodies[3]["spend_lease_echo"]; echoed {
+				t.Fatalf("the item sent the echo %s", echo)
+			}
+			if after := stageCCapacity(t, client); after != before-2**matched.EnclaveEstimateMicro {
+				t.Fatalf("capacity after the item = %d, want %d", after, before-2**matched.EnclaveEstimateMicro)
+			}
 		})
 	}
 }
