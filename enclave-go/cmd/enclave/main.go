@@ -405,14 +405,7 @@ func main() {
 						},
 					}
 				}
-				// The fan-out rule and the test workspace are the sealed
-				// create's alone. With the create off the service is handed
-				// neither, and neither is linked into the gateway.
-				var sealedFanOut, sealedTestWorkspace func(string) bool
-				if sealedCreateMode != "off" {
-					sealedFanOut, sealedTestWorkspace = sealedFanOutModel, isSealedTestWorkspace
-				}
-				batchGateway, err = batchapi.New(batchapi.Options{
+				batchOptions := batchapi.Options{
 					Store:                 batchapi.NewGCSStoreWithTokenSource(batchConfig.Bucket, identity),
 					Protector:             &batchapi.EnvelopeProtector{KMS: kms, KeyName: batchConfig.KMSKey},
 					Keys:                  trGateway,
@@ -424,9 +417,15 @@ func main() {
 					Logf: func(format string, args ...any) {
 						fmt.Fprintf(os.Stderr, format+"\n", args...)
 					},
-					SealedFanOutModel:   sealedFanOut,
-					SealedTestWorkspace: sealedTestWorkspace,
-				})
+				}
+				// The fan-out rule and the test workspace are the sealed
+				// create's alone. With the create off the service is handed
+				// neither, and neither is linked into the gateway.
+				if sealedCreateMode != "off" {
+					batchOptions.SealedFanOutModel = sealedFanOutModel
+					batchOptions.SealedTestWorkspace = isSealedTestWorkspace
+				}
+				batchGateway, err = batchapi.New(batchOptions)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "batch.service_start_failed err=%q\n", err.Error())
 					batchGateway = nil

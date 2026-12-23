@@ -8,8 +8,9 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 )
 
-// heldItemStateName is the full name of a managed job's separate item state
-// object for index: the same layout that itemStateName builds.
+// heldItemStateName is the name that a managed job's item state for index is
+// sealed under, whether it stands in a stored answer or, for a job that is not
+// sealed, in an object of that name: the same layout that itemStateName builds.
 func heldItemStateName(batchID string, index int) (string, error) {
 	if index < 0 || index >= sealedfmt.MaxRequests {
 		return "", format3.ErrValue
@@ -18,10 +19,8 @@ func heldItemStateName(batchID string, index int) (string, error) {
 }
 
 // sealItemState seals an item state's plaintext for one index of a format 3
-// job, as seal does, under the name of the job's separate state object, and
-// returns it as an artifact. Because it is bound to that name, the same bytes
-// can stand in a stored answer's state member and at the separate object's
-// name, and rebuilding the separate object is a copy.
+// job, as seal does, under that index's name (heldItemStateName), and returns
+// it as an artifact, for a stored answer's state member.
 func (p *heldProtector) sealItemState(job *heldJob, index int, plaintext []byte) (format3.Artifact, error) {
 	if job == nil {
 		return format3.Artifact{}, errHeldArtifact
@@ -38,7 +37,7 @@ func (p *heldProtector) sealItemState(job *heldJob, index int, plaintext []byte)
 }
 
 // openItemState opens, as open does, the item state of one index of job that
-// a stored answer's state member or the separate state object holds.
+// a stored answer's state member holds.
 func (p *heldProtector) openItemState(job *heldJob, index int, artifact format3.Artifact) ([]byte, error) {
 	if job == nil {
 		return nil, errHeldArtifact

@@ -78,6 +78,32 @@ func TestSealedSignerRefusesAtTheHardEndItReads(t *testing.T) {
 	}
 }
 
+// TestSealedHardEndIsSetOnce: a second end for the same operation, as the
+// finisher that follows a run gives it, moves neither of the ends that the run
+// set, a later one or an earlier one.
+func TestSealedHardEndIsSetOnce(t *testing.T) {
+	f := newSealedRunFixture(t)
+	_, op, _ := f.openWorkerOp(t, f.service)
+	hardEnd := time.Unix(op.job.endBound, 0)
+	moveCustodyTo(t, f, op, hardEnd.Add(-time.Second))
+	custody := f.clocks.clocks().Custody
+	op.setHardEnd(op.job.endBound, custody)
+	set := *op.hardEnd
+	for _, other := range []int64{op.job.endBound + 3600, op.job.endBound - 3600} {
+		op.setHardEnd(other, custody)
+		if !op.hardEnd.Custody.Equal(set.Custody) || op.hardEnd.Running != set.Running {
+			t.Fatalf("the hard end moved from %v, %v to %v, %v", set.Custody, set.Running, op.hardEnd.Custody, op.hardEnd.Running)
+		}
+	}
+	if err := op.check(); err != nil {
+		t.Fatalf("a second before the hard end: %v", err)
+	}
+	f.clocks.advanceCustody(time.Second)
+	if err := op.check(); !errors.Is(err, errHardEnd) {
+		t.Fatalf("at the hard end: %v, want errHardEnd", err)
+	}
+}
+
 // TestSealedSignerRefusesWhenThePermissionEndsAtItsReading: the signature
 // act asks the permission at its own reading too. The operation's check finds
 // the permission current; the permission ends right after that check, before
@@ -160,10 +186,8 @@ func requireNotStarted(t *testing.T, f *sealedRunFixture, err error, calls int) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{answerName, itemStateName(f.id, 0)} {
-		if _, err := f.store.Get(context.Background(), name); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("%s: %v, want nothing stored for the item", name, err)
-		}
+	if _, err := f.store.Get(context.Background(), answerName); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("%s: %v, want nothing stored for the item", answerName, err)
 	}
 	for _, line := range f.logLines() {
 		if strings.HasPrefix(line, "batch.item_end ") {

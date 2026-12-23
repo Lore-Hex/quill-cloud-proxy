@@ -1074,3 +1074,59 @@ func TestAKeptLookWithNoKnownAgeIsLookedForAgain(t *testing.T) {
 		t.Errorf("a read a minute after a look on a clock that works: %+v, %v, %d looks", look, err, h.reads(heldTestID))
 	}
 }
+
+// Whoever kept the place of the last marker is told, for each job, whether
+// its marker was seen after that place: by a look of any kind, or by one of
+// the searches. A look that found no marker, or that says nothing of the
+// job, is no news.
+func TestHeldLooksTellWhichMarkersWereSeenSince(t *testing.T) {
+	f := newLooksFixture()
+	ctx := context.Background()
+	first, second, third := managedID(1), managedID(2), managedID(3)
+	told := func(place *heldMarkerNews) [3]bool {
+		return [3]bool{place.markedSince(first), place.markedSince(second), place.markedSince(third)}
+	}
+
+	start := f.looks.place()
+	if _, err := f.looks.forRead(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	f.looks.remember(second, heldMarkerLook{state: markerAbsent})
+	if got := told(start); got != [3]bool{} || f.looks.place() != start {
+		t.Fatalf("with no marker seen: %v", got)
+	}
+
+	f.mark(t, first, format3.PhaseMarked)
+	f.clocks.advance(heldReadLookFor + time.Second)
+	if look, err := f.looks.forRead(ctx, first); err != nil || !look.givenUp() {
+		t.Fatalf("the look = %+v, %v, want the marker", look, err)
+	}
+	afterFirst := f.looks.place()
+	f.looks.remember(second, heldMarkerLook{state: markerMarked})
+	afterSecond := f.looks.place()
+	f.mark(t, third, format3.PhaseClosed)
+	if err := f.looks.clearance(third).look(ctx); !errors.Is(err, errHeldNotClear) {
+		t.Fatalf("the worker's look = %v, want errHeldNotClear", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		place *heldMarkerNews
+		want  [3]bool
+	}{
+		{"the start", start, [3]bool{true, true, true}},
+		{"after the first", afterFirst, [3]bool{false, true, true}},
+		{"after the second", afterSecond, [3]bool{false, false, true}},
+		{"after the third", f.looks.place(), [3]bool{}},
+	} {
+		if got := told(tc.place); got != tc.want {
+			t.Errorf("since %s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// A marker known to be closed is not seen again.
+	last := f.looks.place()
+	f.looks.remember(third, heldMarkerLook{state: markerMarked})
+	if f.looks.place() != last {
+		t.Fatal("a marker that was seen closed was told again")
+	}
+}

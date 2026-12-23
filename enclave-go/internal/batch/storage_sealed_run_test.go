@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -363,12 +364,9 @@ func (f *sealedRunFixture) claimForRun(t *testing.T, svc *Service) (job, *storag
 func (f *sealedRunFixture) storedItemState(t *testing.T, index int) itemState {
 	t.Helper()
 	_, op, _ := f.openWorkerOp(t, f.service)
-	state, repair, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, index)
+	state, err := f.service.readSealedAnswerState(t.Context(), op, index)
 	if err != nil {
 		t.Fatalf("the stored state of item %d does not open: %v", index, err)
-	}
-	if repair != nil {
-		t.Fatalf("item %d has no stored state", index)
 	}
 	return state
 }
@@ -551,8 +549,8 @@ func TestSealedAnswerPlaintextAndState(t *testing.T) {
 	})
 }
 
-// TestHeldProtectorItemState: binding to job, index, owner, and the
-// separate state object's name, and refusal once permission ends.
+// TestHeldProtectorItemState: binding to job, index, owner, and the index's
+// state name, and refusal once permission ends.
 func TestHeldProtectorItemState(t *testing.T) {
 	f := newSealedRunFixture(t)
 	_, op, _ := f.openWorkerOp(t, f.service)
@@ -574,9 +572,9 @@ func TestHeldProtectorItemState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The held files build the state object's name themselves: it is the
-	// name itemStateName gives, for every index a job can have, and there is
-	// none outside them.
+	// The held files build the state's name themselves: it is the name
+	// itemStateName gives, for every index a job can have, and there is none
+	// outside them.
 	for _, index := range []int{0, 1, 9, 10, 4096, sealedfmt.MaxRequests - 1} {
 		gotName, err := heldItemStateName(f.id, index)
 		if err != nil || gotName != itemStateName(f.id, index) {
@@ -598,7 +596,7 @@ func TestHeldProtectorItemState(t *testing.T) {
 		t.Fatalf("openItemState = (%q, %v), want %q", opened, err, plain)
 	}
 
-	// Same encoded bytes stand at the separate state object's name.
+	// The state is bound to the index's state name.
 	encoded, err := artifact.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -663,6 +661,7 @@ func TestStoreSealedAnswer(t *testing.T) {
 	t.Run("seals signs verifies opens and keyring cannot open", func(t *testing.T) {
 		f := newSealedRunFixture(t)
 		_, op, _ := f.openWorkerOp(t, f.service)
+		clearStoreActivity(f.store)
 
 		res := Result{
 			ID:       resultID(f.id, "item-1"),
@@ -703,17 +702,17 @@ func TestStoreSealedAnswer(t *testing.T) {
 			t.Fatalf("parsed answer = index %d run %q, want 1 \"\"", ans.Index, ans.Run)
 		}
 
-		// Separate state object carries the exact same artifact bytes.
-		storedState, err := f.store.Get(t.Context(), itemStateName(f.id, 1))
-		if err != nil {
-			t.Fatalf("get separate state: %v", err)
+		// The state beside it is the one returned, and it has no copy: the
+		// answer is the one object written for the item.
+		besides, err := f.service.openSealedAnswerState(op, 1, stateArtifact)
+		if err != nil || besides != state {
+			t.Fatalf("the state in the answer = (%+v, %v), want %+v", besides, err, state)
 		}
-		wantStateBytes, err := stateArtifact.Encode()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(storedState.Data, wantStateBytes) {
-			t.Fatalf("separate state bytes differ from answer state member")
+		f.store.mu.Lock()
+		puts := slices.Clone(f.store.puts)
+		f.store.mu.Unlock()
+		if !slices.Equal(puts, []string{answerName}) {
+			t.Fatalf("writes = %q, want the answer alone", puts)
 		}
 
 		// Signature verifies with the double's public key and opens with the
@@ -878,9 +877,6 @@ func TestStoreSealedAnswer(t *testing.T) {
 		}
 		if _, err := f.store.Get(t.Context(), ansName); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("answer stored after hard end: %v", err)
-		}
-		if _, err := f.store.Get(t.Context(), itemStateName(f.id, 2)); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("state stored after hard end: %v", err)
 		}
 		wantLine := fmt.Sprintf("batch.hard_end id=%q kind=managed index=2 what=answer_dropped level=error", f.id)
 		if lines := f.logLines(); len(lines) != 1 || lines[0] != wantLine {
@@ -1074,10 +1070,10 @@ func TestHardEndOperationCheck(t *testing.T) {
 	}
 }
 
-// TestSealedAnswerListingAndStateRebuild: invalid names, out-of-range
-// indexes, and duplicates each end the run, while a missing separate state
-// object is rebuilt from the stored answer's state member by copy.
-func TestSealedAnswerListingAndStateRebuild(t *testing.T) {
+// TestSealedAnswerListingAndStates: invalid names, out-of-range indexes, and
+// duplicates each end the run, while the listed answers are counted by the
+// states stored in them, and nothing is written for them.
+func TestSealedAnswerListingAndStates(t *testing.T) {
 	t.Run("unexpected name ends run", func(t *testing.T) {
 		for _, badSuffix := range []string{
 			"unexpected.txt",
@@ -1149,7 +1145,7 @@ func TestSealedAnswerListingAndStateRebuild(t *testing.T) {
 		}
 	})
 
-	t.Run("missing state is rebuilt from answer by copy", func(t *testing.T) {
+	t.Run("states come from the answers and nothing is written", func(t *testing.T) {
 		f := newSealedRunFixture(t)
 		_, op, _ := f.openWorkerOp(t, f.service)
 		wantUsage := Usage{PromptTokens: 20, CompletionTokens: 10, TotalTokens: 30, Cost: 0.0025, CostMicrodollars: 2500}
@@ -1162,56 +1158,26 @@ func TestSealedAnswerListingAndStateRebuild(t *testing.T) {
 		if _, err := f.service.storeSealedAnswer(t.Context(), op, 0, res); err != nil {
 			t.Fatal(err)
 		}
-		ansName, err := sealedfmt.AnswerName(f.id, 0, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		storedAns, err := f.store.Get(t.Context(), ansName)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, ansStateArtifact, err := sealedfmt.ParseStoredAnswer(storedAns.Data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantStateBytes, err := ansStateArtifact.Encode()
-		if err != nil {
-			t.Fatal(err)
-		}
 
-		// Delete the separate state object to simulate a crash between writes.
-		stateObj, err := f.store.Get(t.Context(), itemStateName(f.id, 0))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.store.Delete(t.Context(), itemStateName(f.id, 0), stateObj.Generation); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.store.Get(t.Context(), itemStateName(f.id, 0)); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("state object still present: %v", err)
-		}
-
+		clearStoreActivity(f.store)
 		_, wrapsBefore, _, _ := f.keys.counts()
 		states, pending, err := f.service.loadSealedItemStatesAndPending(t.Context(), op)
 		if err != nil {
 			t.Fatalf("loadSealedItemStatesAndPending: %v", err)
 		}
-		_, wrapsAfter, _, _ := f.keys.counts()
-		if wrapsAfter != wrapsBefore {
-			t.Errorf("rebuilding state wrapped a new DEK (%d -> %d); want copy without re-sealing", wrapsBefore, wrapsAfter)
+		if _, wrapsAfter, _, _ := f.keys.counts(); wrapsAfter != wrapsBefore {
+			t.Errorf("reading the states wrapped a DEK (%d -> %d)", wrapsBefore, wrapsAfter)
 		}
 		if !reflect.DeepEqual(pending, []int{1, 2}) {
 			t.Fatalf("pending = %v, want [1 2]", pending)
 		}
 		if !states[0].finished || states[0].failed || states[0].usage != wantUsage {
-			t.Fatalf("rebuilt states[0] = %+v, want finished success %+v", states[0], wantUsage)
+			t.Fatalf("states[0] = %+v, want finished success %+v", states[0], wantUsage)
 		}
-		rebuilt, err := f.store.Get(t.Context(), itemStateName(f.id, 0))
-		if err != nil {
-			t.Fatalf("rebuilt state object missing: %v", err)
-		}
-		if !bytes.Equal(rebuilt.Data, wantStateBytes) {
-			t.Fatal("rebuilt state object bytes differ from answer's state member")
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		if len(f.store.puts) != 0 || len(f.store.deletes) != 0 {
+			t.Fatalf("the load wrote %q and deleted %q", f.store.puts, f.store.deletes)
 		}
 	})
 }
@@ -1296,7 +1262,7 @@ func TestProcessSealed(t *testing.T) {
 			}
 		}
 
-		// Every item has a valid signed and sealed answer and a separate state object.
+		// Every item has a valid signed and sealed answer.
 		for i := range 3 {
 			ansName, err := sealedfmt.AnswerName(f.id, int64(i), "")
 			if err != nil {
@@ -1331,9 +1297,6 @@ func TestProcessSealed(t *testing.T) {
 				}
 			} else if decoded.Response == nil || decoded.Error != nil {
 				t.Fatalf("answer %d should be success answer: %+v", i, decoded)
-			}
-			if _, err := f.store.Get(t.Context(), itemStateName(f.id, i)); err != nil {
-				t.Fatalf("separate state %d missing: %v", i, err)
 			}
 		}
 
@@ -1409,8 +1372,8 @@ func TestProcessSealed(t *testing.T) {
 			t.Fatalf("calls after run 1 = %d, want 1", got)
 		}
 
-		// Run 2 (service 2 taking over): rebuilds state 0, runs item 1, stops
-		// immediately after item 1's answer is stored.
+		// Run 2 (service 2 taking over): counts item 0 by its answer, runs
+		// item 1, stops immediately after item 1's answer is stored.
 		run2Ctx, cancel2 := context.WithCancel(t.Context())
 		defer cancel2()
 		f.store.afterPut = func(name string) error {
@@ -1775,61 +1738,6 @@ func TestSealSealedAnswerReportsARefusedSignature(t *testing.T) {
 	}
 }
 
-// TestStoreSealedAnswerKeepsAStateObjectWrittenMeanwhile: when another worker
-// rebuilds the separate state object by copy between this worker's two
-// writes, the run goes on: the answer is stored and its state counts.
-func TestStoreSealedAnswerKeepsAStateObjectWrittenMeanwhile(t *testing.T) {
-	f := newSealedRunFixture(t)
-	_, op, _ := f.openWorkerOp(t, f.service)
-	answerName, err := sealedfmt.AnswerName(f.id, 1, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateName := itemStateName(f.id, 1)
-	var copied []byte
-	f.store.afterPut = func(name string) error {
-		if name != answerName {
-			return nil
-		}
-		f.store.mu.Lock()
-		f.store.afterPut = nil
-		f.store.mu.Unlock()
-		stored, err := f.store.Get(context.Background(), answerName)
-		if err != nil {
-			return err
-		}
-		_, stateArtifact, err := sealedfmt.ParseStoredAnswer(stored.Data)
-		if err != nil {
-			return err
-		}
-		if copied, err = stateArtifact.Encode(); err != nil {
-			return err
-		}
-		_, err = f.store.Put(context.Background(), stateName, copied, PutCondition{Generation: 0})
-		return err
-	}
-	res := Result{
-		ID:       resultID(f.id, "item-1"),
-		CustomID: "item-1",
-		Response: &ResultResponse{StatusCode: http.StatusOK, RequestID: "req-1", Body: map[string]any{"ok": true}},
-		Usage:    Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7, Cost: 0.0001, CostMicrodollars: 100},
-	}
-	state, err := f.service.storeSealedAnswer(t.Context(), op, 1, res)
-	if err != nil {
-		t.Fatalf("storeSealedAnswer with the state object written meanwhile = %v, want success", err)
-	}
-	if !state.finished || state.failed || state.usage != res.Usage {
-		t.Fatalf("state = %+v, want finished success with %+v", state, res.Usage)
-	}
-	if copied == nil {
-		t.Fatal("the state object was not written meanwhile")
-	}
-	kept, err := f.store.Get(t.Context(), stateName)
-	if err != nil || !bytes.Equal(kept.Data, copied) {
-		t.Fatalf("state object = (%d bytes, %v), want the copy kept", len(kept.Data), err)
-	}
-}
-
 // TestSealedAnswerStateRefusesAMismatchedAnswer: a stored answer that names
 // another index or a run fails the job's check 4, and one whose state member
 // belongs to another index is an unreadable answer; none counts anything.
@@ -1866,8 +1774,12 @@ func TestSealedAnswerStateRefusesAMismatchedAnswer(t *testing.T) {
 			state  format3.Artifact
 		}{answer, state}
 	}
-	if _, _, err := f.service.parseAndOpenSealedAnswerState(op, 1, mustEncodeStoredAnswer(t, parsed[1].answer, parsed[1].state)); err != nil {
+	if _, err := f.service.readSealedAnswerState(t.Context(), op, 1); err != nil {
 		t.Fatalf("control: the stored answer of index 1 = %v, want it read", err)
+	}
+	name, err := sealedfmt.AnswerName(f.id, 1, "")
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	otherIndex := parsed[1].answer
@@ -1884,16 +1796,21 @@ func TestSealedAnswerStateRefusesAMismatchedAnswer(t *testing.T) {
 		{"state of another index", mustEncodeStoredAnswer(t, parsed[1].answer, parsed[2].state), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := f.service.parseAndOpenSealedAnswerState(op, 1, tc.stored)
+			f.putRaw(t, name, tc.stored)
+			_, op, _ := f.openWorkerOp(t, f.service)
+			state, err := f.service.readSealedAnswerState(t.Context(), op, 1)
+			if state != (itemState{}) || op.stoppedError() == nil {
+				t.Fatalf("state = %+v, the operation's stop = %v, want nothing counted and the operation stopped", state, op.stoppedError())
+			}
 			if tc.wantCheck == 0 {
 				if !errors.Is(err, errSealedAnswerUnreadable) {
-					t.Fatalf("parseAndOpenSealedAnswerState = %v, want errSealedAnswerUnreadable", err)
+					t.Fatalf("readSealedAnswerState = %v, want errSealedAnswerUnreadable", err)
 				}
 				return
 			}
 			var failed *heldCheckError
 			if !errors.As(err, &failed) || failed.check != tc.wantCheck {
-				t.Fatalf("parseAndOpenSealedAnswerState = %v, want check %d of the job failed", err, tc.wantCheck)
+				t.Fatalf("readSealedAnswerState = %v, want check %d of the job failed", err, tc.wantCheck)
 			}
 		})
 	}
@@ -1975,113 +1892,41 @@ func TestListSealedAnswerPresenceRefusals(t *testing.T) {
 	})
 }
 
-// TestLoadOneSealedItemStateCases: a stopped operation reads nothing; a
-// state object written meanwhile by another worker is kept; a failed read
-// is an error and rebuilds nothing; and a state object that does not open
-// for its index is an unreadable answer.
-func TestLoadOneSealedItemStateCases(t *testing.T) {
-	stored := func(t *testing.T) (*sealedRunFixture, *storageOperation, itemState) {
-		t.Helper()
-		f := newSealedRunFixture(t)
-		_, op, _ := f.openWorkerOp(t, f.service)
-		for _, index := range []int{1, 2} {
-			res := Result{
-				ID:       resultID(f.id, fmt.Sprintf("item-%d", index)),
-				CustomID: fmt.Sprintf("item-%d", index),
-				Response: &ResultResponse{StatusCode: http.StatusOK, RequestID: "req", Body: map[string]any{"ok": true}},
-				Usage:    Usage{PromptTokens: index, CompletionTokens: 1, TotalTokens: index + 1, Cost: 0.0001, CostMicrodollars: 100},
-			}
-			if _, err := f.service.storeSealedAnswer(t.Context(), op, index, res); err != nil {
-				t.Fatal(err)
-			}
-		}
-		want, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 1)
-		if err != nil {
-			t.Fatalf("control: loadOneSealedItemState = %v", err)
-		}
-		return f, op, want
+// TestLoadSealedItemStatesStops: a stopped operation reads no answer, and a
+// failed read of one ends the load with the read's error.
+func TestLoadSealedItemStatesStops(t *testing.T) {
+	f := newSealedRunFixture(t)
+	_, op, _ := f.openWorkerOp(t, f.service)
+	res := Result{
+		ID:       resultID(f.id, "item-1"),
+		CustomID: "item-1",
+		Response: &ResultResponse{StatusCode: http.StatusOK, RequestID: "req", Body: map[string]any{"ok": true}},
+		Usage:    Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2, Cost: 0.0001, CostMicrodollars: 100},
+	}
+	if _, err := f.service.storeSealedAnswer(t.Context(), op, 1, res); err != nil {
+		t.Fatal(err)
+	}
+	present := []bool{false, true, false}
+	states, err := f.service.loadSealedItemStates(t.Context(), op, present)
+	if err != nil || states[1].usage != res.Usage || states[0].finished || states[2].finished {
+		t.Fatalf("control: loadSealedItemStates = (%+v, %v), want item 1's state", states, err)
 	}
 
-	t.Run("stopped operation reads nothing", func(t *testing.T) {
-		f := newSealedRunFixture(t)
-		_, op, _ := f.openWorkerOp(t, f.service)
-		op.rememberError(errHardEnd)
-		clearStoreActivity(f.store)
-		if _, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 1); !errors.Is(err, errHardEnd) {
-			t.Fatalf("loadOneSealedItemState on a stopped operation = %v, want errHardEnd", err)
-		}
-		f.store.mu.Lock()
-		gets := len(f.store.gets)
-		f.store.mu.Unlock()
-		if gets != 0 {
-			t.Fatalf("stopped operation read %d objects", gets)
-		}
-	})
+	readErr := errors.New("answer read failed")
+	f.store.beforeGet = func(context.Context, string) error { return readErr }
+	if states, err := f.service.loadSealedItemStates(t.Context(), op, present); states != nil || !errors.Is(err, readErr) {
+		t.Fatalf("loadSealedItemStates after a failed read = (%+v, %v), want the read's error", states, err)
+	}
+	f.store.beforeGet = nil
 
-	t.Run("state object written meanwhile is kept", func(t *testing.T) {
-		f, op, want := stored(t)
-		stateName := itemStateName(f.id, 1)
-		object, err := f.store.Get(t.Context(), stateName)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := f.store.Delete(t.Context(), stateName, object.Generation); err != nil {
-			t.Fatal(err)
-		}
-		// The other worker's write lands after this worker read nothing
-		// and before its rebuild is written.
-		f.store.beforePut = func(name string) error {
-			if name != stateName {
-				return nil
-			}
-			f.store.mu.Lock()
-			f.store.beforePut = nil
-			f.store.mu.Unlock()
-			_, err := f.store.Put(context.Background(), stateName, object.Data, PutCondition{Generation: 0})
-			return err
-		}
-		states, err := f.service.loadSealedItemStates(t.Context(), op, []bool{false, true, false})
-		if err != nil {
-			t.Fatalf("loadSealedItemStates with the state written meanwhile = %v, want success", err)
-		}
-		if got := states[1]; got != want {
-			t.Fatalf("state = %+v, want %+v", got, want)
-		}
-	})
-
-	t.Run("failed read rebuilds nothing", func(t *testing.T) {
-		f, op, _ := stored(t)
-		stateName := itemStateName(f.id, 1)
-		readErr := errors.New("state read failed")
-		f.store.beforeGet = func(_ context.Context, name string) error {
-			if name == stateName {
-				return readErr
-			}
-			return nil
-		}
-		clearStoreActivity(f.store)
-		if _, err := f.service.loadSealedItemStates(t.Context(), op, []bool{false, true, false}); !errors.Is(err, readErr) {
-			t.Fatalf("loadSealedItemStates after a failed read = %v, want the read's error", err)
-		}
-		f.store.mu.Lock()
-		puts := len(f.store.puts)
-		f.store.mu.Unlock()
-		if puts != 0 {
-			t.Fatalf("a failed read wrote %d objects", puts)
-		}
-	})
-
-	t.Run("state object of another index", func(t *testing.T) {
-		f, op, _ := stored(t)
-		other, err := f.store.Get(t.Context(), itemStateName(f.id, 2))
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.putRaw(t, itemStateName(f.id, 1), other.Data)
-		if _, _, err := f.service.loadOneSealedItemState(t.Context(), op, f.id, 1); !errors.Is(err, errSealedAnswerUnreadable) {
-			t.Fatalf("loadOneSealedItemState of another index's state = %v, want errSealedAnswerUnreadable", err)
-		}
-	})
+	op.rememberError(errHardEnd)
+	clearStoreActivity(f.store)
+	if states, err := f.service.loadSealedItemStates(t.Context(), op, present); states != nil || !errors.Is(err, errHardEnd) {
+		t.Fatalf("loadSealedItemStates on a stopped operation = (%+v, %v), want errHardEnd", states, err)
+	}
+	if gets := storeGets(f.store); len(gets) != 0 {
+		t.Fatalf("a stopped operation read %q", gets)
+	}
 }
 
 // TestProcessSealedRefusesBeforeRunning: a record of another job, or a
@@ -2239,11 +2084,19 @@ func TestProcessSealedWithAnUnfinishedStateIsNotComplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unfinished, err := artifact.Encode()
+	name, err := sealedfmt.AnswerName(f.id, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.putRaw(t, itemStateName(f.id, 0), unfinished)
+	stored, err := f.store.Get(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, _, err := sealedfmt.ParseStoredAnswer(stored.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.putRaw(t, name, mustEncodeStoredAnswer(t, answer, artifact))
 
 	j, runOp, gen := f.claimForRun(t, f.service)
 	if err := f.service.processSealed(t.Context(), j, runOp, gen); err == nil {

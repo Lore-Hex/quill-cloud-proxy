@@ -198,7 +198,11 @@ type sealedFixture struct {
 }
 
 type sealedFixtureConfig struct {
-	fanOut   func(string) bool
+	// fanOut is the rule for models that fan out. Without one the fixture
+	// has a rule that names none; noFanOutRule leaves it out of the service.
+	fanOut       func(string) bool
+	noFanOutRule bool
+
 	noHeld   bool
 	noSealed bool
 	notReady bool
@@ -206,6 +210,10 @@ type sealedFixtureConfig struct {
 	// it.
 	ready func() bool
 }
+
+// noModelFansOut is the rule of a service whose models all run on one
+// provider's route.
+func noModelFansOut(string) bool { return false }
 
 func newSealedFixture(t *testing.T) *sealedFixture {
 	t.Helper()
@@ -223,6 +231,9 @@ func newSealedFixtureConfigured(t *testing.T, cfg sealedFixtureConfig) *sealedFi
 	}
 	// Both keyrings tell the epoch's end as its record has it.
 	f.keys.setOpenNotAfter(heldTestEpoch, f.sealed.epoch.OpenNotAfter)
+	if cfg.fanOut == nil && !cfg.noFanOutRule {
+		cfg.fanOut = noModelFansOut
+	}
 	var err error
 	f.service, err = New(Options{
 		Store:             f.store,

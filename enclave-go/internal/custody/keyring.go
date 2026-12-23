@@ -62,27 +62,30 @@ type KeyringOptions struct {
 // reading of the keyring's clock is before both the epoch's open_not_after
 // and CustodyEnd, and then a reading of the running clock is before
 // RunningEnd. The keyring's clock is read first, and the running clock
-// last, once the keyring's clock has answered. A permit can only refuse
+// once the keyring's clock has answered. Stands, when the caller gives it,
+// is asked last: whether the caller has learned of nothing since it decided
+// the act that ends its right to it at no set time. A permit can only refuse
 // what the keyring would otherwise do, and one without a running clock
 // permits nothing.
 //
-// The keyring calls nothing of the caller's but the running clock, and that
-// with its lock held: it must not wait for anything and must not take this
-// keyring's lock.
+// The keyring calls nothing of the caller's but the running clock and
+// Stands, and those with its lock held: they must not wait for anything and
+// must not take this keyring's lock.
 type Permit struct {
 	CustodyEnd time.Time
 	Running    func() time.Duration
 	RunningEnd time.Duration
+	Stands     func() bool
 }
 
 // lastsAt reports whether the permit holds at now, a reading of the
 // keyring's clock taken after every other wait of the operation. It reads
-// the running clock after that reading.
+// the running clock after that reading, and asks Stands last.
 func (p Permit) lastsAt(now time.Time) bool {
-	if p.Running == nil || !now.Before(p.CustodyEnd) {
+	if p.Running == nil || !now.Before(p.CustodyEnd) || p.Running() >= p.RunningEnd {
 		return false
 	}
-	return p.Running() < p.RunningEnd
+	return p.Stands == nil || p.Stands()
 }
 
 // Keyring is the set of epochs an instance holds. It only grows, by union,
@@ -463,8 +466,8 @@ func (k *Keyring) liveLocked(id EpochID, now int64) (*heldEpoch, error) {
 // one reading of the keyring's clock, taken now, with k.mu held and after
 // every other wait of the operation, is before the epoch's open_not_after
 // and before the permit's CustodyEnd, and then the running clock is before
-// the permit's RunningEnd. Nothing that waits comes between this and the
-// use of the key.
+// the permit's RunningEnd and the caller still stands by the act. Nothing
+// that waits comes between this and the use of the key.
 func (k *Keyring) usableLocked(id EpochID, permit Permit) (*heldEpoch, int64, error) {
 	now := k.now()
 	epoch, err := k.liveLocked(id, now.Unix())

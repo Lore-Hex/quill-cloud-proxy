@@ -91,8 +91,8 @@ Consequences, each of which S or R said otherwise:
   when configured and the service clock otherwise. A different
   caller gets `404`. Once the summary is gone, there is no guarantee of
   results or status.
-- **Finishing removes the input and item states, then the active record
-  last.** Cleanup can stop partway through. A concurrent create of the
+- **Finishing removes the input, then the active record last.** Cleanup can
+  stop partway through. A concurrent create of the
   same body can also write the input again after cleanup and lose its
   record write. A finished read never opens that input. Leftover objects
   stay subject to the bucket's lifecycle.
@@ -224,12 +224,17 @@ managed deadline.
   is the sum of the costs the answers carry. An item whose cost the
   gateway never learned adds nothing to it, so the total can be less than
   what was charged; what is owed is what the control plane's ledger says.
+- **An item's state stands in its answer, and nowhere else.** S keeps the
+  separate state object of today beside each answer, as an index that is
+  rebuilt when it is missing. A worker reads and checks every stored answer
+  of a sealed job in any case, so the first launch writes no such object
+  for one. The one create-only write of an answer stores the item's state
+  with it, and whoever reads the answer counts the same. There is no copy
+  that could say something else than the answer does, after a fault of the
+  store either.
 - **A run reads every listed answer before it writes.** A run starts by
   listing the job's answers, and it checks every listed answer before it
-  writes anything for them. A separate state object found missing beside
-  a checked answer is copied from the answer only once every listed
-  answer has passed. One answer that does not check ends the run with
-  nothing copied.
+  writes anything. One answer that does not check ends the run.
 - **Damage stops the run's writes.** When a run sees a stored answer that
   does not check, or a state that does not open, in its listing or under
   the name an item's answer was being written to, it writes nothing
@@ -268,8 +273,11 @@ of the sealed create runs. After the create nothing depends on the
 binding, and no create, item-state or finishing format has a member for
 it: a test job runs, is charged, finishes and is read as a sealed job will
 be under `accept`, on the same providers and at the same prices. The test
-workspace's credit and its key's limit bound what a test can spend, and
-disabling the key stops new sends.
+workspace's credit and its key's limit bound what a test can spend.
+Disabling the key stops new authorizations: the control plane authorizes
+every sealed item itself, never a gateway on its own, and refuses a
+disabled key. An item that was authorized before may still be sent, to a
+further provider too, until it ends; it is charged at most once.
 
 Allowed together for the first launch, and pinned by the test that
 refuses every other combination:
@@ -292,24 +300,38 @@ rollback target either. The table lists required capabilities.
 
 | Once this has been on in production | Every image that runs, or can be rolled back to, must |
 | --- | --- |
-| `test` (the first sealed job) | run custody and be on the custody list in force; read schema 2; run, finish and give up sealed jobs; refuse the provider-native path and forward no label for them; serve finished answers without a key and enforce the 28-day read boundary |
+| `test` (the first sealed job) | run custody and be on the custody list in force; read schema 2; serve finished answers without a key and enforce the 28-day read boundary; give up a job whose epoch is lost. All but the one image named below must also run and finish sealed jobs, refuse the provider-native path and forward no label for them |
+| `accept` | have every capability of the row above, without exception |
 
 Turning create back to `off` stops new sealed creates. It does not stop
 the workers, and it removes none of these capabilities. The jobs that
 exist are run, read and finished by that image.
 
-The first image with every capability in that row may itself carry
-`test`. Under `test` a sealed job can come only from the test workspace,
-which is ours, and it sends none before that image runs everywhere with
-custody on. If the gateway is later rolled back past that image, what the
-older one finds is at most our own test jobs. It passes over a job of
-schema 2: it opens the record and the manifest, sees what they are,
-writes nothing, runs nothing and answers a read with `503`. The jobs wait
-for the next image with the capabilities, or for the bucket's 30-day
-rule. With `accept` this ends, as R requires for readers before writers:
-`accept` ships only after an image with every capability in that row has
-run everywhere with custody on, and from then on every image that runs,
-or can be rolled back to, is one.
+The first image with every capability may itself carry `test`. The one
+exception in the first row is the image that ran before it, so that a
+release that carries `test` can be taken back. Under `test` a sealed job
+can come only from the test workspace, which is ours, and it sends none
+before the first image that carries `test` runs everywhere with custody
+on. So what the image before it finds, if the gateway is rolled back to
+it, is at most our own test jobs. It runs no sealed job and finishes
+none. What becomes of one depends on how far it was:
+
+- **Its final summary is stored.** Its owner reads the whole job with the
+  two headers, as before, until the read window closes. What finishing had
+  not yet removed stays.
+- **It has no summary, and its epoch is available.** It is passed over:
+  the older image opens the record and the manifest, sees what they are,
+  writes nothing, runs nothing and answers a read with
+  `503 batch_format_newer`. The job waits for the next image with the
+  capabilities, or for the bucket's 30-day rule.
+- **It has no summary, and its epoch is lost.** It is given up as in every
+  image: the job is marked lost, and a read answers
+  `410 sealing_key_lost`.
+
+With `accept` the exception ends, as R requires for readers before
+writers: `accept` ships only after an image with every capability has run
+everywhere with custody on, and from then on every image that runs, or
+can be rolled back to, is one.
 
 ## The storage reader
 
@@ -683,8 +705,8 @@ together:
    with the job's durable progress, the stop, the takeover by another
    verified boot and the completion; a rewrite that lost a conditional
    write and then went on. For normal finishing, the run must show the
-   final objects in place, the input and state objects removed, and the
-   active record removed last.
+   final objects in place, the input removed, and the active record
+   removed last.
 3. **The control plane and the store.** The test workspace's attempts,
    charges, reservations and late work reconciled: every authorization
    settled or released, no reservation left, and the charges equal to the
@@ -705,8 +727,9 @@ together:
 
 L's target rate, plateau, bounded queues, spend ceiling and stops for
 customer impact stay. A stop for customer impact is the driver's own: it
-sends nothing more, and the test key is disabled, which refuses the sends
-of the jobs already accepted. No fleet-wide facts collector, lifecycle ledger or
+sends nothing more, and the test key is disabled, which refuses further
+authorizations for the jobs already accepted ("The switches" says what
+may still be sent). No fleet-wide facts collector, lifecycle ledger or
 signed archive is a condition of this launch, and no release runs in
 `shadow` for it.
 
@@ -834,7 +857,7 @@ can proceed side by side; so can the work at the control plane.
 5. The sealed key interface and the managed sealed create, admission off.
 6. Sealed managed execution: answers, item state, the hard end, the
    refusal of orchestration routes.
-7. Finishing with input and state cleanup and the active record removed
+7. Finishing with the input's cleanup and the active record removed
    last, the finished-answers branch, and the read path with the 28-day
    read boundary and `410 batch_expired`.
 8. Deferred with owner deletion and the seven-day task.
@@ -856,6 +879,7 @@ can proceed side by side; so can the work at the control plane.
 | S, "Schema 2", "Finishing a sealed job", "The seven days", "The hard end": what they say of an unsealed job of schema 2, and of a job of schema 1 | "The scope of the first launch" |
 | D, "Decisions", "What step 3 will need" and "Later steps" (retention and deletion of finished answers) | "The scope of the first launch". Ordinary batches keep their existing retention |
 | S, "The switches", "Reading", "Finishing a sealed job" and "The seven days" (deletion markers, delete route, fourth task and read window) | "The scope of the first launch" and "The switches". Delete stays `off`. Finished reads end at 28 days |
+| S, "Running a sealed job", "The item's state": the separate state object that stays as an index; "Finishing a sealed job", step 4, and every other place that names a sealed managed job's state objects | "Sealed managed execution": the state stands in the answer alone |
 | S, "Epochs": the change from 24 hours to 72 | Deferred with sealed Pool |
 | S, "The hard end", "A lost key and a sealed job" and every offer of `partial=1` or `"partial":true` | No partial read. Giving up leaves objects for bucket lifecycle cleanup |
 | S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |

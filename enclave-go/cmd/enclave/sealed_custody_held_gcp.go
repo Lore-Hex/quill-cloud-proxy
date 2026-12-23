@@ -87,7 +87,9 @@ func sealedCustodyHeldError(err error) error {
 // keyring of the manager shares the one clock of the instance's custody
 // state. Custody judges the ends with its own lock held, after any
 // randomness, right before it uses the key, on one reading of its clock and
-// then the running clock, which reads the system and waits for nothing.
+// then the running clock, which reads the system and waits for nothing, and
+// asks last whether the act still stands (batch.HeldUntil.Stands), which
+// waits for nothing either.
 func sealedCustodyPermit(until batch.HeldUntil) custody.Permit {
 	// The keyring supplies its own custody time. Still require the
 	// complete pair of clocks promised by the batch permission.
@@ -98,6 +100,7 @@ func sealedCustodyPermit(until batch.HeldUntil) custody.Permit {
 		CustodyEnd: until.Custody,
 		Running:    until.Clocks.Running,
 		RunningEnd: until.Running,
+		Stands:     until.Stands,
 	}
 }
 

@@ -133,6 +133,11 @@ type HeldUntil struct {
 	// reads less than Running.
 	Custody time.Time
 	Running time.Duration
+	// Stands, when it is set, is asked last: whether nothing has come up,
+	// since the act was decided, that ends the right to it at no set time
+	// (storageOperation.decideSignature). The keyring asks it with its own
+	// lock held, so it takes no lock and waits for nothing.
+	Stands func() bool
 }
 
 // lasts reports whether the act may be made at this moment.
@@ -140,10 +145,10 @@ func (u HeldUntil) lasts() bool {
 	if u.Clocks.Custody == nil || u.Clocks.Running == nil {
 		return false
 	}
-	if !u.Clocks.Custody().Before(u.Custody) {
+	if !u.Clocks.Custody().Before(u.Custody) || u.Clocks.Running() >= u.Running {
 		return false
 	}
-	return u.Clocks.Running() < u.Running
+	return u.Stands == nil || u.Stands()
 }
 
 // heldPermissions holds, for each epoch, the end of the instance's

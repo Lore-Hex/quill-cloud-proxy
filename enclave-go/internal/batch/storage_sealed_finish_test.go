@@ -176,7 +176,6 @@ type sealedFinishFixture struct {
 	created   job
 	summaryAt string
 	answerAt  []string
-	stateAt   []string
 }
 
 // newSealedFinishWorld makes the services, the keys and the create's body,
@@ -212,7 +211,6 @@ func newSealedFinishWorld(t *testing.T, count int) *sealedFinishFixture {
 	f.summaryAt = summaryNameOf(t, f.id)
 	for i := range count {
 		f.answerAt = append(f.answerAt, answerNameOf(t, f.id, int64(i)))
-		f.stateAt = append(f.stateAt, itemStateName(f.id, i))
 	}
 	return f
 }
@@ -294,6 +292,7 @@ func (f *sealedFinishFixture) newWorkerWith(t *testing.T, workerID string, store
 		LeaseDuration:         2 * time.Minute,
 		Now:                   f.serviceClock.now,
 		Logf:                  f.logf,
+		SealedFanOutModel:     noModelFansOut,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -494,8 +493,8 @@ type sealedFinishWant struct {
 // requireFinished checks the stored state of a finished job: the summary is
 // the job's and says want, and its signature is the epoch's; the finished
 // record is the create's record with the summary's status, times, counts
-// and usage; the input, every state object and the active record are gone;
-// the manifest and one answer for every index stay; and a read with the two
+// and usage; the input and the active record are gone; the manifest and one
+// answer for every index stay, and nothing else does; and a read with the two
 // headers serves the stored summary and every answer, which the client's
 // checks accept. It returns the opened answers in index order.
 func (f *sealedFinishFixture) requireFinished(t *testing.T, want sealedFinishWant) []sealedfmt.OpenedAnswer {
@@ -646,9 +645,9 @@ func executorFailing(indexes ...int) func(context.Context, string, string, []byt
 
 // A worker that runs every item before the deadline finishes the job under
 // its own lease and heartbeat: the summary of the answers that count, the
-// finished record made from it, the input and the state objects removed and
-// the active record last. Each item runs once; batch.final is written once,
-// by the writer of the summary, and batch.completed never.
+// finished record made from it, the input removed and the active record
+// last. Each item runs once; batch.final is written once, by the writer of
+// the summary, and batch.completed never.
 func TestSealedFinishAfterTheRun(t *testing.T) {
 	f := newSealedFinishFixture(t, 3)
 	f.executor.fn = executorFailing(2)
@@ -688,17 +687,12 @@ func TestSealedFinishAfterTheRun(t *testing.T) {
 // the item by its state and writes nothing over it.
 func TestSealedFinishGivesEveryIndexAnAnswerThatCounts(t *testing.T) {
 	f := newSealedFinishFixture(t, 3)
-	ctx := t.Context()
 	f.storeAnswer(t, f.service, 0)
 	// Item 2's real answer, to land while the finisher writes its error
 	// answers.
 	f.storeAnswer(t, f.service, 2)
 	realAnswer, _ := f.data(t, f.answerAt[2])
-	realState, _ := f.data(t, f.stateAt[2])
-	if err := f.store.Delete(ctx, f.answerAt[2], 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.Delete(ctx, f.stateAt[2], 0); err != nil {
+	if err := f.store.Delete(t.Context(), f.answerAt[2], 0); err != nil {
 		t.Fatal(err)
 	}
 	f.passTo(t, f.end()+sealedFinishGraceSeconds)
@@ -707,7 +701,6 @@ func TestSealedFinishGivesEveryIndexAnAnswerThatCounts(t *testing.T) {
 	f.hooks.setBeforePut(func(name string) error {
 		if name == f.answerAt[2] && landed.CompareAndSwap(false, true) {
 			putUnseen(f.store, f.answerAt[2], realAnswer)
-			putUnseen(f.store, f.stateAt[2], realState)
 		}
 		return nil
 	})
@@ -757,6 +750,68 @@ func TestSealedFinishGivesEveryIndexAnAnswerThatCounts(t *testing.T) {
 	f.requireOneFinalLine(t, sealedfmt.StatusExpired, 2, 1)
 }
 
+// What counts for an item is what its stored answer says, for whoever
+// finishes the job. An item had run, its answer was lost from the store, and
+// an object with the state of that run stands where an ordinary job keeps an
+// item's state. The finisher answers the item with batch_item_not_run and
+// counts that answer, and so does a worker that takes the job over after the
+// finisher stopped before its summary: the object is not read by either.
+func TestSealedFinishCountsWhatTheStoredAnswersSay(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("taken over %v", stopped), func(t *testing.T) {
+			f := newSealedFinishFixture(t, 1)
+			f.storeAnswer(t, f.service, 0)
+			ran, _ := f.data(t, f.answerAt[0])
+			_, artifact, err := sealedfmt.ParseStoredAnswer(ran)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := artifact.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stray := itemStateName(f.id, 0)
+			putUnseen(f.store, stray, state)
+			if err := f.store.Delete(t.Context(), f.answerAt[0], 0); err != nil {
+				t.Fatal(err)
+			}
+			f.passTo(t, f.end()+sealedFinishGraceSeconds)
+			clearStoreActivity(f.store)
+			worker := f.service
+			if stopped {
+				f.hooks.setBeforePut(func(name string) error {
+					if name == f.summaryAt {
+						return errFinishStop
+					}
+					return nil
+				})
+				if err := f.work(t, worker); !errors.Is(err, errFinishStop) {
+					t.Fatalf("the worker did not stop at its summary: %v", err)
+				}
+				f.hooks.clearHooks()
+				if !f.has(f.answerAt[0]) {
+					t.Fatal("the item got no error answer before the stop")
+				}
+				worker = f.newWorker(t, "batch_worker_sealed_2")
+				f.passTo(t, f.now()+int64((2*time.Minute+time.Second)/time.Second), worker)
+			}
+			if err := f.work(t, worker); err != nil {
+				t.Fatalf("the worker: %v", err)
+			}
+			if slices.Contains(storeGets(f.store), stray) || !f.has(stray) {
+				t.Fatal("the object at the ordinary state's name was read or deleted")
+			}
+			if err := f.store.Delete(t.Context(), stray, 0); err != nil {
+				t.Fatal(err)
+			}
+			f.requireFinished(t, sealedFinishWant{
+				status: sealedfmt.StatusExpired, failed: 1, finalizedAt: f.now(), endedAt: f.end(),
+			})
+			f.requireOneFinalLine(t, sealedfmt.StatusExpired, 0, 1)
+		})
+	}
+}
+
 // A stop after any step leaves the active record, and the next worker takes
 // the job up from it and ends with the same stored state: in time from the
 // run's answers, and after the hard end with error answers. No answer
@@ -774,9 +829,6 @@ func TestSealedFinishStopAfterEachStepIsTakenUp(t *testing.T) {
 	}
 	answer := func(index int) func(*sealedFinishFixture) string {
 		return func(f *sealedFinishFixture) string { return f.answerAt[index] }
-	}
-	state := func(index int) func(*sealedFinishFixture) string {
-		return func(f *sealedFinishFixture) string { return f.stateAt[index] }
 	}
 	summary := func(f *sealedFinishFixture) string { return f.summaryAt }
 	finished := func(f *sealedFinishFixture) string { return terminalJobName(f.id) }
@@ -796,7 +848,6 @@ func TestSealedFinishStopAfterEachStepIsTakenUp(t *testing.T) {
 		stops = append(stops,
 			stop{name: "after step 2" + when, late: late, at: finished, put: true, summarized: true},
 			stop{name: "after step 3" + when, late: late, at: input, summarized: true},
-			stop{name: "during step 4" + when, late: late, at: state(1), summarized: true},
 			stop{name: "after step 4" + when, late: late, at: active, summarized: true},
 			stop{name: "after step 5" + when, late: late, summarized: true},
 		)
@@ -963,7 +1014,7 @@ func TestSealedFinishReplacesWhatIsNotTheJobsSummary(t *testing.T) {
 			if _, _, deletes := f.writes(); len(deletes) != 0 || f.has(terminalJobName(f.id)) {
 				t.Fatalf("the object finished the job: deletions %q", deletes)
 			}
-			for _, name := range append([]string{inputObjectName(f.id), f.name}, f.stateAt...) {
+			for _, name := range append([]string{inputObjectName(f.id), f.name}, f.answerAt...) {
 				if !f.has(name) {
 					t.Fatalf("%s was deleted", name)
 				}
@@ -1237,7 +1288,7 @@ func TestSealedFinishPassesOverAFinishedRecordOfAnotherSchema(t *testing.T) {
 				if data, at := f.data(t, terminalJobName(f.id)); at != generation || !bytes.Equal(data, incumbent) {
 					t.Fatalf("attempt %d changed the finished record of another schema", attempt)
 				}
-				for _, name := range append([]string{inputObjectName(f.id), f.name, f.summaryAt}, f.stateAt...) {
+				for _, name := range append([]string{inputObjectName(f.id), f.name, f.summaryAt}, f.answerAt...) {
 					if !f.has(name) {
 						t.Fatalf("attempt %d: %s is gone", attempt, name)
 					}
@@ -1454,97 +1505,88 @@ func TestSealedFinishAsksTheCheckBeforeEveryAct(t *testing.T) {
 	active := func(f *sealedFinishFixture) string { return f.name }
 	summary := func(f *sealedFinishFixture) string { return f.summaryAt }
 	finished := func(f *sealedFinishFixture) string { return terminalJobName(f.id) }
-	state := func(index int) func(*sealedFinishFixture) string {
-		return func(f *sealedFinishFixture) string { return f.stateAt[index] }
+	answer := func(index int) func(*sealedFinishFixture) string {
+		return func(f *sealedFinishFixture) string { return f.answerAt[index] }
 	}
-	names := func(f *sealedFinishFixture, answers []int, states []int, more ...string) []string {
+	input := func(f *sealedFinishFixture) string { return inputObjectName(f.id) }
+	names := func(f *sealedFinishFixture, answers []int, more ...string) []string {
 		left := append([]string{f.manifestName, f.name}, more...)
 		for _, i := range answers {
 			left = append(left, f.answerAt[i])
-		}
-		for _, i := range states {
-			left = append(left, f.stateAt[i])
 		}
 		return left
 	}
 	points := []point{
 		{
-			name: "the load of the item states", arm: afterPut(active, 1),
+			name: "the load of the answers", arm: afterPut(active, 1),
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0}, []int{0}, inputObjectName(f.id))
+				return names(f, []int{0}, inputObjectName(f.id))
 			},
 			status: StatusInProgress,
 		},
 		{
-			// The load asks the check before it reads a state and again
-			// before it opens one; the refusal comes in the wait that paces
-			// the record's writes, just before the mark is written.
+			// The load asks the check before it reads an answer; the refusal
+			// comes in the wait that paces the record's writes, just before
+			// the mark is written.
 			name: "the expired mark of the record", arm: beforeTheRecordsWrite,
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0}, []int{0}, inputObjectName(f.id))
+				return names(f, []int{0}, inputObjectName(f.id))
 			},
 			status: StatusInProgress,
 		},
 		{
 			name: "the open of the input for the error answers", arm: afterPut(active, 2),
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0}, []int{0}, inputObjectName(f.id))
+				return names(f, []int{0}, inputObjectName(f.id))
 			},
 			status: StatusExpired,
 		},
 		{
-			name: "the second error answer", arm: afterPut(state(1), 1),
+			name: "the second error answer", arm: afterPut(answer(1), 1),
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0, 1}, []int{0, 1}, inputObjectName(f.id))
+				return names(f, []int{0, 1}, inputObjectName(f.id))
 			},
 			status: StatusExpired,
 		},
 		{
-			name: "the summary", arm: afterPut(state(2), 1),
+			name: "the summary", arm: afterPut(answer(2), 1),
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0, 1, 2}, []int{0, 1, 2}, inputObjectName(f.id))
+				return names(f, []int{0, 1, 2}, inputObjectName(f.id))
 			},
 			status: StatusExpired,
 		},
 		{
 			name: "the write of the signed summary", arm: afterSummarySigned,
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0, 1, 2}, []int{0, 1, 2}, inputObjectName(f.id))
+				return names(f, []int{0, 1, 2}, inputObjectName(f.id))
 			},
 			status: StatusExpired,
 		},
 		{
 			name: "the finished record", arm: afterPut(summary, 1),
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0, 1, 2}, []int{0, 1, 2}, inputObjectName(f.id), f.summaryAt)
+				return names(f, []int{0, 1, 2}, inputObjectName(f.id), f.summaryAt)
 			},
 			status: StatusExpired,
 		},
 		{
 			name: "the deletion of the input", arm: afterPut(finished, 1),
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0, 1, 2}, []int{0, 1, 2}, inputObjectName(f.id), f.summaryAt, terminalJobName(f.id))
+				return names(f, []int{0, 1, 2}, inputObjectName(f.id), f.summaryAt, terminalJobName(f.id))
 			},
 			status: StatusExpired,
 		},
 		{
-			name: "the deletion of a state object", arm: beforeDelete(state(0)),
+			name: "the deletion of the active record", arm: beforeDelete(input),
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0, 1, 2}, []int{1, 2}, f.summaryAt, terminalJobName(f.id))
-			},
-			status: StatusExpired,
-		},
-		{
-			name: "the deletion of the active record", arm: beforeDelete(state(2)),
-			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0, 1, 2}, nil, f.summaryAt, terminalJobName(f.id))
+				return names(f, []int{0, 1, 2}, f.summaryAt, terminalJobName(f.id))
 			},
 			status: StatusExpired,
 		},
 		{
 			name: "the check of a stored summary", arm: afterPut(active, 1), planted: true,
 			left: func(f *sealedFinishFixture) []string {
-				return names(f, []int{0}, []int{0}, inputObjectName(f.id), f.summaryAt)
+				return names(f, []int{0}, inputObjectName(f.id), f.summaryAt)
 			},
 			status: StatusInProgress,
 		},
@@ -2261,7 +2303,7 @@ func TestSealedFinishStopsOnceTheLeaseIsPast(t *testing.T) {
 		if f.has(f.summaryAt) || f.has(terminalJobName(f.id)) {
 			t.Fatal("the summary or the finished record was written")
 		}
-		for _, name := range append([]string{inputObjectName(f.id), f.name}, f.stateAt...) {
+		for _, name := range append([]string{inputObjectName(f.id), f.name}, f.answerAt...) {
 			if !f.has(name) {
 				t.Fatalf("%s was deleted", name)
 			}
@@ -2275,7 +2317,7 @@ func TestSealedFinishStopsOnceTheLeaseIsPast(t *testing.T) {
 		first := f.service
 		second := f.newWorker(t, "batch_worker_sealed_2")
 		// The first worker waits right after its first error answer has
-		// landed, before it writes that item's state object.
+		// landed, before it writes the next one.
 		landed, resume := make(chan struct{}), make(chan struct{})
 		var once atomic.Bool
 		f.hooks.setAfterPut(func(name string) error {
@@ -2288,8 +2330,8 @@ func TestSealedFinishStopsOnceTheLeaseIsPast(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- f.work(t, first) }()
 		<-landed
-		// Its lease runs out; the second worker takes the job over, rebuilds
-		// item 1's state from its answer and finishes the job.
+		// Its lease runs out; the second worker takes the job over, counts
+		// item 1 by its answer and finishes the job.
 		f.serviceClock.advance(past)
 		if err := f.work(t, second); err != nil {
 			close(resume)
@@ -2379,8 +2421,8 @@ func TestSealedFinishStopsOnceTheLeaseIsPast(t *testing.T) {
 		}
 		f.requireNothingSentSince(t, marked.get(t))
 		for i := range 2 {
-			if f.has(f.answerAt[i]) || f.has(f.stateAt[i]) {
-				t.Fatalf("item %d's answer or state was written", i)
+			if f.has(f.answerAt[i]) {
+				t.Fatalf("item %d's answer was written", i)
 			}
 		}
 	})
@@ -3033,7 +3075,7 @@ func TestSealedFinishRefusesACompetingSummaryWithAStaleSignature(t *testing.T) {
 	if _, _, deletes := f.writes(); len(deletes) != 0 || f.has(terminalJobName(f.id)) {
 		t.Fatalf("the competing summary finished the job: deletions %q", deletes)
 	}
-	for _, name := range append([]string{inputObjectName(f.id), f.name}, f.stateAt...) {
+	for _, name := range append([]string{inputObjectName(f.id), f.name}, f.answerAt...) {
 		if !f.has(name) {
 			t.Fatalf("%s was deleted", name)
 		}
@@ -3054,9 +3096,9 @@ func TestSealedFinishRefusesACompetingSummaryWithAStaleSignature(t *testing.T) {
 
 // Before the hard end a job with an index that has no answer waits, and the
 // finisher returns at the first gap in the listing of the answers, before
-// it reads any state: it rebuilds no missing state object, writes nothing
-// but the release of its lease, and signs nothing, but to tell that a
-// summary at the summary's name, of the job, is not signed by the epoch.
+// it reads any of them: it writes nothing but the release of its lease, and
+// signs nothing, but to tell that a summary at the summary's name, of the
+// job, is not signed by the epoch.
 func TestSealedFinishDefersBeforeTheHardEnd(t *testing.T) {
 	requireDeferred := func(t *testing.T, f *sealedFinishFixture) {
 		t.Helper()
@@ -3070,7 +3112,7 @@ func TestSealedFinishDefersBeforeTheHardEnd(t *testing.T) {
 			t.Fatalf("%q were deleted", deletes)
 		}
 		for _, name := range storeGets(f.store) {
-			if slices.Contains(f.stateAt, name) {
+			if slices.Contains(f.answerAt, name) {
 				t.Fatalf("%s was read", name)
 			}
 		}
@@ -3079,13 +3121,10 @@ func TestSealedFinishDefersBeforeTheHardEnd(t *testing.T) {
 		}
 	}
 
-	t.Run("an answer without its state object", func(t *testing.T) {
+	t.Run("an index without an answer", func(t *testing.T) {
 		f := newSealedFinishFixture(t, 3)
 		f.storeAnswer(t, f.service, 0)
 		f.storeAnswer(t, f.service, 1)
-		if err := f.store.Delete(t.Context(), f.stateAt[1], 0); err != nil {
-			t.Fatal(err)
-		}
 		f.passTo(t, f.deadline()+60)
 		clearStoreActivity(f.store)
 		signatures := f.signatures()
@@ -3093,8 +3132,8 @@ func TestSealedFinishDefersBeforeTheHardEnd(t *testing.T) {
 			t.Fatalf("the worker: %v", err)
 		}
 		requireDeferred(t, f)
-		if f.has(f.stateAt[1]) || f.signatures() != signatures {
-			t.Fatal("the state object was rebuilt, or something was signed")
+		if f.signatures() != signatures {
+			t.Fatal("something was signed")
 		}
 	})
 

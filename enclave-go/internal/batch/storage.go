@@ -209,7 +209,13 @@ type storageOperation struct {
 	protector *heldProtector
 	clear     *heldClearance
 	hardEnd   *HeldUntil
-	lease     *operationLease
+	// lease is replaced as a whole, with mu held, whenever the worker's hold
+	// of the job changes. The keyring's last question for a signature
+	// (decideSignature) reads it as it is then, without a lock.
+	lease atomic.Pointer[operationLease]
+	// clearUntil is where, on the running clock, the clearance ends that the
+	// last check read.
+	clearUntil time.Duration
 	// leaseLost is set, without a lock, once the worker is known to have
 	// lost the job: the store refused a write of the job's record under the
 	// lease (publishLoss), or a decision found the lease past
@@ -283,7 +289,7 @@ func (l operationLease) decide() error {
 func (o *storageOperation) holdLease(work context.Context, now func() time.Time, until int64, limit time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.lease = &operationLease{work: work, done: work.Done(), now: now, until: until, limit: limit, lost: &o.leaseLost}
+	o.lease.Store(&operationLease{work: work, done: work.Done(), now: now, until: until, limit: limit, lost: &o.leaseLost})
 }
 
 // renewLease gives the operation the bounds of its lease as the store holds
@@ -292,8 +298,10 @@ func (o *storageOperation) holdLease(work context.Context, now func() time.Time,
 func (o *storageOperation) renewLease(until int64, limit time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.lease != nil {
-		o.lease.until, o.lease.limit = until, limit
+	if held := o.lease.Load(); held != nil {
+		next := *held
+		next.until, next.limit = until, limit
+		o.lease.Store(&next)
 	}
 }
 
@@ -306,13 +314,16 @@ func (o *storageOperation) renewLease(until int64, limit time.Time) {
 func (o *storageOperation) shortenLease(until int64, limit time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.lease == nil {
+	held := o.lease.Load()
+	if held == nil {
 		return
 	}
-	o.lease.until = min(o.lease.until, until)
-	if !limit.IsZero() && (o.lease.limit.IsZero() || limit.Before(o.lease.limit)) {
-		o.lease.limit = limit
+	next := *held
+	next.until = min(next.until, until)
+	if !limit.IsZero() && (next.limit.IsZero() || limit.Before(next.limit)) {
+		next.limit = limit
 	}
+	o.lease.Store(&next)
 }
 
 // dropLease ends the operation's hold of a claim's proposed lease once the
@@ -323,7 +334,7 @@ func (o *storageOperation) shortenLease(until int64, limit time.Time) {
 func (o *storageOperation) dropLease() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.lease = nil
+	o.lease.Store(nil)
 }
 
 // publishLoss publishes, without a lock, that the worker has lost the job:
@@ -351,7 +362,7 @@ func (o *storageOperation) loseLease() {
 	o.publishLoss()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.lease != nil {
+	if o.lease.Load() != nil {
 		o.stop(errLeaseLost)
 	}
 }
@@ -383,10 +394,7 @@ func (o *storageOperation) releasing() *storageOperation {
 	if first := o.stoppedError(); !errors.Is(first, errHardEnd) {
 		release.stop(first)
 	}
-	if o.lease != nil {
-		lease := *o.lease
-		release.lease = &lease
-	}
+	release.lease.Store(o.lease.Load())
 	return release
 }
 
@@ -488,6 +496,7 @@ func (o *storageOperation) checkLocked() error {
 			err = errHeldKeyUnavailable
 		} else {
 			err = o.clear.maySendWith(func(clearUntil time.Duration) error {
+				o.clearUntil = clearUntil
 				if !lasts() {
 					return errHeldKeyUnavailable
 				}
@@ -519,8 +528,8 @@ func (o *storageOperation) checkItemStart() error {
 // permission or clearance: read the first stop last, even on a successful
 // check. The caller holds o.mu.
 func (o *storageOperation) finishCheck(err error) error {
-	if (err == nil || err == errSealedTooLateToStart) && o.lease != nil {
-		if ended := o.lease.decide(); ended != nil {
+	if lease := o.lease.Load(); lease != nil && (err == nil || err == errSealedTooLateToStart) {
+		if ended := lease.decide(); ended != nil {
 			err = ended
 		}
 	}
@@ -551,6 +560,7 @@ func (o *storageOperation) checkRunLocked(starting bool) error {
 		return errHeldKeyUnavailable
 	}
 	decide := func(clearUntil time.Duration) error {
+		o.clearUntil = clearUntil
 		clear := o.clear == nil || o.clear.looks.running() < clearUntil
 		now := end.Clocks.read()
 		if !now.custody.Before(until.Custody) || now.running >= until.Running {
@@ -573,30 +583,47 @@ func (o *storageOperation) checkRunLocked(starting bool) error {
 	return o.clear.maySendWith(decide)
 }
 
-// decideSignature is the operation's decision for a signature of its job
-// under a permission that ends at until (permittedSealedSigner.sign). It
-// returns, on each clock, the earliest end of the permission, the job's hard
-// end and the lease, which the keyring judges once more after a wait of its
-// own. A lease ends on the service clock and on the elapsed one: what is
-// left of it is carried over to the running clock, which is read first, so
-// that the end is never later than the lease's own. The operation's lock is
-// held from the first of those ends to the check, so that none changes in
-// between.
+// decideSignature is the operation's part of the decision for a signature of
+// its job under a permission that ends at until (permittedSealedSigner.sign).
+// The keyring makes the decision, after a wait of its own, for its lock, and
+// so it is given all that the operation decides by. That is, on each clock,
+// the earliest end of the permission, the job's hard end and the clearance.
+// And it is what ends the right to the signature on another clock or at no
+// set time, which the keyring asks for last (HeldUntil.Stands), without a
+// lock: the lease as it is by then (operationLease.decide), renewed,
+// shortened, past, lost or dropped, with the end of the work under it; the
+// operation's first refusal; and the job's marker, seen by any look of this
+// instance. The place of the next marker is taken before the check, which
+// knows every marker up to there. The operation's lock is held throughout.
 func (o *storageOperation) decideSignature(until HeldUntil) (HeldUntil, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	var markers *heldMarkerNews
+	if o.clear != nil {
+		markers = o.clear.looks.place()
+	}
 	if end := o.hardEnd; end != nil {
 		until.Running = min(until.Running, end.Running)
 		if end.Custody.Before(until.Custody) {
 			until.Custody = end.Custody
 		}
 	}
-	if o.lease != nil && until.Clocks.Running != nil {
-		now := until.Clocks.Running()
-		until.Running = min(until.Running, now+min(o.lease.left(), runningClockFailed-now))
-	}
+	leased := o.lease.Load() != nil
 	if err := o.checkLocked(); err != nil {
 		return HeldUntil{}, err
+	}
+	if o.clear != nil {
+		until.Running = min(until.Running, o.clearUntil)
+	}
+	until.Stands = func() bool {
+		lease := o.lease.Load()
+		if leased && (lease == nil || lease.decide() != nil) {
+			return false
+		}
+		if markers != nil && markers.markedSince(o.job.batchID) {
+			return false
+		}
+		return o.stoppedError() == nil
 	}
 	return until, nil
 }
@@ -612,10 +639,11 @@ func (o *storageOperation) decideSignature(until HeldUntil) (HeldUntil, error) {
 func (o *storageOperation) checkLease() error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.lease == nil {
+	lease := o.lease.Load()
+	if lease == nil {
 		return nil
 	}
-	err := o.lease.decide()
+	err := lease.decide()
 	o.stop(err)
 	return err
 }

@@ -276,7 +276,7 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	if create.Model != strings.TrimSpace(create.Model) {
 		return SealedAnswer{Err: badRequest("model must not have space around it", "model", "bad_request")}, "clear"
 	}
-	if s.sealedFanOut != nil && s.sealedFanOut(create.Model) {
+	if s.sealedFanOut == nil || s.sealedFanOut(create.Model) {
 		return SealedAnswer{Err: badRequest("this model does not take sealed batches", "model", "sealed_model_unavailable")}, "clear"
 	}
 	owner := trustedrouter.LookupHash(bearer)

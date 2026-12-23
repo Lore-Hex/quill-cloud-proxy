@@ -28,9 +28,8 @@ type answerPlace struct {
 
 // storedAnswerSignedFor makes a stored answer for item index of f's job with
 // the job's own result key and the epoch's own signing key, sealed and
-// signed for place, with the item's own state stored beside it. It returns
-// the stored answer and that state as a separate state object.
-func storedAnswerSignedFor(t *testing.T, f *sealedRunFixture, op *storageOperation, index int, place answerPlace) (stored, state []byte) {
+// signed for place, with the item's own state stored beside it.
+func storedAnswerSignedFor(t *testing.T, f *sealedRunFixture, op *storageOperation, index int, place answerPlace) []byte {
 	t.Helper()
 	plaintext, itemState, err := sealedAnswerPlaintextAndState(Result{
 		ID:       resultID(f.id, fmt.Sprintf("item-%d", index)),
@@ -54,12 +53,7 @@ func storedAnswerSignedFor(t *testing.T, f *sealedRunFixture, op *storageOperati
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored = mustEncodeStoredAnswer(t, answer, artifact)
-	state, err = artifact.Encode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return stored, state
+	return mustEncodeStoredAnswer(t, answer, artifact)
 }
 
 // TestSealedRunCountsNoAnswerNotSignedForItsItem: an answer stored under an
@@ -70,12 +64,11 @@ func storedAnswerSignedFor(t *testing.T, f *sealedRunFixture, op *storageOperati
 // signature can name a run for a managed job's id, so it is the item's own
 // answer with a run written in), one with one byte of its signature changed,
 // or one with the other suite's encapsulation signed for its own place counts
-// nothing, whether the run finds it beside its separate state, finds it alone
-// and would copy its state, or finds it under the name its own answer was
-// being written to. The run stops with the failed check's
+// nothing, whether the run finds it in its listing or under the name its own
+// answer was being written to. The run stops with the failed check's
 // batch.custody_invalid line (check 4 for the index, run or encapsulation,
-// check 3 for the signature), writes neither the item's state nor the job's
-// record, and does not finish.
+// check 3 for the signature), does not write the job's record, and does not
+// finish.
 func TestSealedRunCountsNoAnswerNotSignedForItsItem(t *testing.T) {
 	same := func(own answerPlace) answerPlace { return own }
 	// otherSuite gives an encapsulation of the size of the other suite's.
@@ -102,17 +95,16 @@ func TestSealedRunCountsNoAnswerNotSignedForItsItem(t *testing.T) {
 		{"with the other suite's encapsulation", same, otherSuite, true, 4},
 	}
 	const (
-		withState    = "beside its separate state"
-		withoutState = "without its separate state"
-		takenName    = "under the name the run writes to"
+		listed    = "in its listing"
+		takenName = "under the name the run writes to"
 	)
 	for _, kind := range kinds {
-		for _, path := range []string{withState, withoutState, takenName} {
+		for _, path := range []string{listed, takenName} {
 			t.Run(kind.name+", "+path, func(t *testing.T) {
 				f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:2], 1)
 				_, op, _ := f.openWorkerOp(t, f.service)
 				own := answerPlace{index: 0, count: op.job.manifest.Count, header: op.job.seal.HeaderHash}
-				stored, state := storedAnswerSignedFor(t, f, op, 0, kind.place(own))
+				stored := storedAnswerSignedFor(t, f, op, 0, kind.place(own))
 				if kind.change != nil {
 					answer, artifact, err := sealedfmt.ParseStoredAnswer(stored)
 					if err != nil {
@@ -132,12 +124,8 @@ func TestSealedRunCountsNoAnswerNotSignedForItsItem(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				stateName := itemStateName(f.id, 0)
 				switch path {
-				case withState:
-					f.putRaw(t, answerName, stored)
-					f.putRaw(t, stateName, state)
-				case withoutState:
+				case listed:
 					f.putRaw(t, answerName, stored)
 				case takenName:
 					// The answer lands under the item's name after the run
@@ -173,13 +161,6 @@ func TestSealedRunCountsNoAnswerNotSignedForItsItem(t *testing.T) {
 				if record, err := f.store.Get(t.Context(), f.name); err != nil || record.Generation != gen {
 					t.Fatalf("the job's record was written: generation %d (%v), want %d", record.Generation, err, gen)
 				}
-				kept, err := f.store.Get(t.Context(), stateName)
-				switch {
-				case path == withState && (err != nil || !bytes.Equal(kept.Data, state)):
-					t.Fatalf("the separate state = (%d bytes, %v), want it as it was", len(kept.Data), err)
-				case path != withState && !errors.Is(err, ErrNotFound):
-					t.Fatalf("a separate state was written for the item: %v", err)
-				}
 				wantCalls := 0
 				if path == takenName {
 					wantCalls = 1
@@ -193,30 +174,23 @@ func TestSealedRunCountsNoAnswerNotSignedForItsItem(t *testing.T) {
 }
 
 // TestSealedRunCountsAnAnswerSignedForItsItem is the control of the test
-// above: the same answer, signed for its own item, is counted on each path,
-// and the job finishes.
+// above: the same answer, signed for its own item, is counted, and the job
+// finishes.
 func TestSealedRunCountsAnAnswerSignedForItsItem(t *testing.T) {
-	for _, path := range []string{"beside its separate state", "without its separate state"} {
-		t.Run(path, func(t *testing.T) {
-			f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:2], 1)
-			_, op, _ := f.openWorkerOp(t, f.service)
-			stored, state := storedAnswerSignedFor(t, f, op, 0, answerPlace{index: 0, count: op.job.manifest.Count, header: op.job.seal.HeaderHash})
-			answerName, err := sealedfmt.AnswerName(f.id, 0, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.putRaw(t, answerName, stored)
-			if path == "beside its separate state" {
-				f.putRaw(t, itemStateName(f.id, 0), state)
-			}
-			j, runOp, gen := f.claimForRun(t, f.service)
-			if err := f.service.processSealed(t.Context(), j, runOp, gen); err != nil {
-				t.Fatalf("processSealed = %v, want the job finished", err)
-			}
-			if calls := f.executor.snapshotCalls(); len(calls) != 1 || calls[0].sealedIndex != 1 {
-				t.Fatalf("executor calls = %+v, want item 1 only", calls)
-			}
-		})
+	f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:2], 1)
+	_, op, _ := f.openWorkerOp(t, f.service)
+	stored := storedAnswerSignedFor(t, f, op, 0, answerPlace{index: 0, count: op.job.manifest.Count, header: op.job.seal.HeaderHash})
+	answerName, err := sealedfmt.AnswerName(f.id, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.putRaw(t, answerName, stored)
+	j, runOp, gen := f.claimForRun(t, f.service)
+	if err := f.service.processSealed(t.Context(), j, runOp, gen); err != nil {
+		t.Fatalf("processSealed = %v, want the job finished", err)
+	}
+	if calls := f.executor.snapshotCalls(); len(calls) != 1 || calls[0].sealedIndex != 1 {
+		t.Fatalf("executor calls = %+v, want item 1 only", calls)
 	}
 }
 
@@ -242,13 +216,12 @@ func TestSealedRunStopsWhenItCannotReadTheResultSigningKey(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:2], 1)
 			_, op, _ := f.openWorkerOp(t, f.service)
-			stored, state := storedAnswerSignedFor(t, f, op, 0, answerPlace{index: 0, count: op.job.manifest.Count, header: op.job.seal.HeaderHash})
+			stored := storedAnswerSignedFor(t, f, op, 0, answerPlace{index: 0, count: op.job.manifest.Count, header: op.job.seal.HeaderHash})
 			answerName, err := sealedfmt.AnswerName(f.id, 0, "")
 			if err != nil {
 				t.Fatal(err)
 			}
 			f.putRaw(t, answerName, stored)
-			f.putRaw(t, itemStateName(f.id, 0), state)
 			j, runOp, gen := f.claimForRun(t, f.service)
 			f.sealed.mu.Lock()
 			tc.refuse(f.sealed)
@@ -280,12 +253,11 @@ func TestSealedRunStopsWhenItCannotReadTheResultSigningKey(t *testing.T) {
 	}
 }
 
-// TestTakenAnswerRepairsItsMissingSeparateState: a write that finds the
-// item's name taken by an answer whose separate state is missing counts the
-// standing answer and writes its state beside it, create-only, as the listing
-// does. Once the operation no longer permits writes, at the hard end, the
-// standing answer still counts and nothing is written.
-func TestTakenAnswerRepairsItsMissingSeparateState(t *testing.T) {
+// TestTakenAnswerCountsAndNothingIsWritten: a write that finds the item's
+// name taken counts the standing answer, before the hard end and at it, and
+// writes nothing for the item: the state is in the answer, and it has no copy
+// to be made.
+func TestTakenAnswerCountsAndNothingIsWritten(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		atHardEnd bool
@@ -295,14 +267,7 @@ func TestTakenAnswerRepairsItsMissingSeparateState(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, op, ansName, standing := takenAnswerFixture(t)
-			stateName := itemStateName(f.id, 0)
-			original, err := f.store.Get(t.Context(), stateName)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := f.store.Delete(t.Context(), stateName, original.Generation); err != nil {
-				t.Fatal(err)
-			}
+			before := nonHolderStoreNames(f.store)
 			if tc.atHardEnd {
 				f.store.beforePut = func(name string) error {
 					if name == ansName {
@@ -313,40 +278,24 @@ func TestTakenAnswerRepairsItsMissingSeparateState(t *testing.T) {
 			}
 			state, err := f.service.storeSealedAnswer(sealedItemContext(t.Context(), op, f.id, 0), op, 0, lateAnswer(f))
 			f.store.beforePut = nil
-			if err != nil || state.usage != standing {
+			if err != nil || !state.finished || state.failed || state.usage != standing {
 				t.Fatalf("storeSealedAnswer = (%+v, %v), want the standing answer's state", state, err)
 			}
-			repaired, err := f.store.Get(t.Context(), stateName)
-			if tc.atHardEnd {
-				if !errors.Is(err, ErrNotFound) {
-					t.Fatalf("a separate state was written at the hard end: %v", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("the separate state was not repaired: %v", err)
-			}
-			if !bytes.Equal(repaired.Data, original.Data) {
-				t.Fatal("the repaired state is not the standing answer's state")
-			}
-			if reopened, err := f.service.openStoredSealedItemState(op, 0, repaired.Data); err != nil || reopened.usage != standing {
-				t.Fatalf("the repaired state opens as (%+v, %v), want the standing answer's state", reopened, err)
+			if after := nonHolderStoreNames(f.store); !slices.Equal(after, before) {
+				t.Fatalf("the store holds %q, want %q", after, before)
 			}
 		})
 	}
 }
 
-// TestSealedRunRepairsNothingUntilEveryListedAnswerChecks: a separate state
-// found missing beside a listed answer is copied from the answer only once
-// every listed answer has checked. Item 0's answer checks and has no
-// separate state. The run reads item 0's answer first, and then item 1's:
-// when item 1's is signed for another header, the run stops on it (check 3)
-// having written nothing, and so it does when item 1's cannot be read for
-// now: item 0's separate state is still missing, the job's record is as it
+// TestSealedRunWritesNothingUntilEveryListedAnswerChecks: a run reads and
+// checks every listed answer before it writes anything. It reads item 0's
+// answer first, which checks, and then item 1's: when item 1's is signed for
+// another header, the run stops on it (check 3) having written nothing, and
+// so it does when item 1's cannot be read for now: the job's record is as it
 // was, and no item is sent. The control: with item 1's answer signed for its
-// own item and read, item 0's state is copied from its answer and the job
-// finishes.
-func TestSealedRunRepairsNothingUntilEveryListedAnswerChecks(t *testing.T) {
+// own item and read, both count and the job finishes.
+func TestSealedRunWritesNothingUntilEveryListedAnswerChecks(t *testing.T) {
 	unread := errors.New("the store did not answer the read")
 	for _, tc := range []struct {
 		name        string
@@ -360,25 +309,19 @@ func TestSealedRunRepairsNothingUntilEveryListedAnswerChecks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:2], 1)
 			_, op, _ := f.openWorkerOp(t, f.service)
-			own := func(index int64) answerPlace {
-				return answerPlace{index: index, count: op.job.manifest.Count, header: op.job.seal.HeaderHash}
-			}
-			first, firstState := storedAnswerSignedFor(t, f, op, 0, own(0))
-			later := own(1)
-			if tc.otherHeader {
-				later.header[1] ^= 0xff
-			}
-			second, secondState := storedAnswerSignedFor(t, f, op, 1, later)
 			names := make([]string, 2)
-			for index, stored := range [][]byte{first, second} {
+			for index := range names {
+				place := answerPlace{index: int64(index), count: op.job.manifest.Count, header: op.job.seal.HeaderHash}
+				if index == 1 && tc.otherHeader {
+					place.header[1] ^= 0xff
+				}
 				name, err := sealedfmt.AnswerName(f.id, int64(index), "")
 				if err != nil {
 					t.Fatal(err)
 				}
 				names[index] = name
-				f.putRaw(t, name, stored)
+				f.putRaw(t, name, storedAnswerSignedFor(t, f, op, index, place))
 			}
-			f.putRaw(t, itemStateName(f.id, 1), secondState)
 			if tc.readErr != nil {
 				f.store.beforeGet = func(_ context.Context, name string) error {
 					if name == names[1] {
@@ -397,14 +340,16 @@ func TestSealedRunRepairsNothingUntilEveryListedAnswerChecks(t *testing.T) {
 			puts := slices.Clone(f.store.puts[before:])
 			f.store.beforeGet = nil
 			f.store.mu.Unlock()
-			stateZero, stateErr := f.store.Get(t.Context(), itemStateName(f.id, 0))
+			if calls := f.executor.snapshotCalls(); len(calls) != 0 {
+				t.Fatalf("executor calls = %d, want none", len(calls))
+			}
 
 			if !tc.otherHeader && tc.readErr == nil {
 				if err != nil {
-					t.Fatalf("processSealed = %v, want the job finished, item 0's state copied", err)
+					t.Fatalf("processSealed = %v, want the job finished", err)
 				}
-				if stateErr != nil || !bytes.Equal(stateZero.Data, firstState) {
-					t.Fatalf("item 0's separate state = (%d bytes, %v), want a copy of its answer's", len(stateZero.Data), stateErr)
+				if record, _, _ := f.openWorkerOp(t, f.service); record.RequestCounts != (RequestCounts{Total: 2, Completed: 2}) {
+					t.Fatalf("counts = %+v, want both answers counted", record.RequestCounts)
 				}
 				return
 			}
@@ -415,14 +360,11 @@ func TestSealedRunRepairsNothingUntilEveryListedAnswerChecks(t *testing.T) {
 			if tc.readErr != nil && !errors.Is(err, tc.readErr) {
 				t.Fatalf("processSealed = %v, want the read's failure", err)
 			}
-			if !errors.Is(stateErr, ErrNotFound) || slices.Contains(puts, itemStateName(f.id, 0)) {
-				t.Fatalf("item 0's separate state was written before item 1's answer was checked (writes %q, read %v)", puts, stateErr)
+			if len(puts) != 0 {
+				t.Fatalf("%q were written before item 1's answer was checked", puts)
 			}
 			if record, err := f.store.Get(t.Context(), f.name); err != nil || record.Generation != gen {
 				t.Fatalf("the job's record was written before every listed answer was checked: generation %d (%v), want %d", record.Generation, err, gen)
-			}
-			if calls := f.executor.snapshotCalls(); len(calls) != 0 {
-				t.Fatalf("executor calls = %d, want none before every listed answer was checked", len(calls))
 			}
 		})
 	}
@@ -485,12 +427,11 @@ func (g *renewalGate) renewOnce(t *testing.T) bool {
 func TestSealedRunWritesNothingAfterItSeesDamage(t *testing.T) {
 	const (
 		badAnswer   = "an answer that does not check in its listing"
-		badState    = "a separate state that does not open in its listing"
-		badOwnState = "an answer's own state that does not open in its listing"
+		badState    = "an answer's state that does not open in its listing"
 		atTakenName = "an answer that does not check under the name an item's answer is written to"
 		unexpected  = "an unexpected name in its listing"
 	)
-	for _, where := range []string{badAnswer, badState, badOwnState, atTakenName, unexpected} {
+	for _, where := range []string{badAnswer, badState, atTakenName, unexpected} {
 		t.Run(where, func(t *testing.T) {
 			f := newSealedRunFixtureWith(t, defaultSealedRunRequests()[:2], 2)
 			_, op, _ := f.openWorkerOp(t, f.service)
@@ -533,23 +474,19 @@ func TestSealedRunWritesNothingAfterItSeesDamage(t *testing.T) {
 				return errors.Is(err, errSealedAnswerUnreadable) || errors.As(err, &failed)
 			}
 			switch where {
-			case badAnswer, badState, badOwnState:
+			case badAnswer, badState:
 				// Item 1's answer or state is damaged. The read of item 0's
 				// answer is held until the run has seen the damage, and the
 				// read of item 1's waits until it is held.
-				good, _ := storedAnswerSignedFor(t, f, op, 0, place(0, false))
-				f.putRaw(t, answerName(0), good)
-				bad, badStateObject := storedAnswerSignedFor(t, f, op, 1, place(1, where == badAnswer))
+				f.putRaw(t, answerName(0), storedAnswerSignedFor(t, f, op, 0, place(0, false)))
+				bad := storedAnswerSignedFor(t, f, op, 1, place(1, where == badAnswer))
 				switch where {
 				case badAnswer:
 					damage = func(err error) bool {
 						var failed *heldCheckError
 						return errors.As(err, &failed) && failed.check == 3
 					}
-					f.putRaw(t, itemStateName(f.id, 1), badStateObject)
 				case badState:
-					f.putRaw(t, itemStateName(f.id, 1), []byte("not a state"))
-				case badOwnState:
 					answer, artifact, err := sealedfmt.ParseStoredAnswer(bad)
 					if err != nil {
 						t.Fatal(err)
@@ -573,7 +510,7 @@ func TestSealedRunWritesNothingAfterItSeesDamage(t *testing.T) {
 				// Item 0's answer finds its name taken by an answer that does
 				// not check while item 1 is still running: item 0's call ends
 				// once item 1's is held.
-				bad, _ := storedAnswerSignedFor(t, f, op, 0, place(0, true))
+				bad := storedAnswerSignedFor(t, f, op, 0, place(0, true))
 				damage = func(err error) bool {
 					var failed *heldCheckError
 					return errors.As(err, &failed) && failed.check == 3

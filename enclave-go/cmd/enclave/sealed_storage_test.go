@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"os"
@@ -964,6 +966,36 @@ func TestSealedCreateOpeningChainPinned(t *testing.T) {
 		"sendSealedAnswer")
 }
 
+// main hands the service the sealed create's two rules, each to the option of
+// its own name, together and only under the create switch.
+func TestSealedCreateRulesHandedOver(t *testing.T) {
+	fset := token.NewFileSet()
+	source, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `if sealedCreateMode != "off" {
+	batchOptions.SealedFanOutModel = sealedFanOutModel
+	batchOptions.SealedTestWorkspace = isSealedTestWorkspace
+}`
+	var found []string
+	ast.Inspect(source, func(node ast.Node) bool {
+		if branch, ok := node.(*ast.IfStmt); ok {
+			var text bytes.Buffer
+			if err := format.Node(&text, fset, branch); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(text.String(), "if sealedCreateMode") {
+				found = append(found, text.String())
+			}
+		}
+		return true
+	})
+	if len(found) != 1 || found[0] != want {
+		t.Fatalf("main.go hands the rules over in %q, want once\n%s", found, want)
+	}
+}
+
 // The service knows the test workspace only by the rule main hands it, once,
 // by name: a service without one takes no sealed create under "test".
 func TestSealedTestWorkspaceHandedOver(t *testing.T) {
@@ -976,9 +1008,9 @@ func TestSealedTestWorkspaceHandedOver(t *testing.T) {
 	}, "SealedTestWorkspace", "isSealedTestWorkspace")
 }
 
-// A sealed create refuses a model that fans out only if the service was
-// handed the rule: a service without one refuses none. main hands it once,
-// by name, and nothing else names the option or the rule.
+// A sealed create asks the service's rule whether its model fans out, and a
+// service without the rule takes no sealed create. main hands it once, by
+// name, and nothing else names the option or the rule.
 func TestSealedCreateFanOutRuleHandedOver(t *testing.T) {
 	requireAuctionGrantReferences(t, []auctionGrantReference{
 		{name: "SealedFanOutModel", file: "cmd/enclave/main.go", function: "main"},

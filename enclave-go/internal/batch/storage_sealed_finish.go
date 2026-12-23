@@ -281,11 +281,9 @@ func (s *Service) sealedFinishWindow(op *storageOperation) (notBefore int64, lat
 //     summary there that names the job, but whose signature is not the
 //     epoch's, costs one signature to tell (checkSealedSummary). It then
 //     returns at the first gap in the listing of the answers, before it
-//     reads or rebuilds any item state.
-//   - A deferral after the states are read, which comes only when every
-//     index has an answer and a state does not count, may have rebuilt a
-//     missing state object from its answer, as every load of the states
-//     does.
+//     reads any of them.
+//   - A deferral after the answers are read comes only when every index has
+//     one and a state does not count.
 //
 // It looks for the job's final summary first: one that checks is the job's
 // end, and steps 3 to 5 are completed from it. Without one, step 1 gives
@@ -553,8 +551,8 @@ func (s *Service) storeNotRunAnswers(ctx context.Context, op *storageOperation, 
 }
 
 // finishSealedFrom completes steps 3 to 5 from a stored summary that checks:
-// the finished record, the input and the separate state objects, and the
-// active record, last. Each write and deletion asks the operation's check
+// the finished record, the input, and the active record, last. Each write
+// and deletion asks the operation's check
 // first, as every write of a worker does: the permission, and that the job
 // is clear. A finished name that holds a record of another schema ends this
 // at step 3, and the active record stays
@@ -574,17 +572,10 @@ func (s *Service) finishSealedFrom(ctx context.Context, lease *jobLease, stop fu
 		return err
 	}
 
-	// Step 4: the input and every separate state object of the header's
-	// count, by name. Each was written create-only and a missing one is
-	// done, so a repeat deletes from the first name again. The manifest
-	// stays: a read through the record needs it.
+	// Step 4: the input, by name. It was written create-only, and a missing
+	// one is done. The manifest stays: a read through the record needs it.
 	if err := s.deleteObject(ctx, inputObjectName(id), 0); err != nil {
 		return err
-	}
-	for index := range int(op.job.manifest.Count) {
-		if err := s.deleteObject(ctx, itemStateName(id, index), 0); err != nil {
-			return err
-		}
 	}
 
 	// Step 5: the active record, last, at the generation of the lease's

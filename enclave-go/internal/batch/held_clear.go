@@ -83,12 +83,45 @@ type heldLooks struct {
 	kept *heldRemembered[heldKeptLook]
 	// turns counts the looks of this instance in the order they began.
 	turns uint64
+	// news is the place that the next marker takes that is seen.
+	news *heldMarkerNews
 	// flying: for each job that a look is on its way for, how many are, and
 	// the look that began last among those that were answered meanwhile.
 	// It is what tells an answer that arrives late that a later look has
 	// counted already, whatever kept still holds. A job is in it only while
 	// a look for it is on its way.
 	flying map[string]*heldFlying
+}
+
+// heldMarkerNews is a place in the order in which this instance sees markers.
+// Whoever keeps one can tell, without a lock, which markers were seen since;
+// what lies before every place that is kept is dropped.
+type heldMarkerNews struct {
+	// told is closed once a marker has taken the place: batchID is its job's
+	// and next the place after it, both set before.
+	told    chan struct{}
+	batchID string
+	next    *heldMarkerNews
+}
+
+func newHeldMarkerNews() *heldMarkerNews {
+	return &heldMarkerNews{told: make(chan struct{})}
+}
+
+// markedSince reports whether the job's marker has been seen since the place
+// was the next one. It takes no lock and waits for nothing.
+func (n *heldMarkerNews) markedSince(batchID string) bool {
+	for {
+		select {
+		case <-n.told:
+			if n.batchID == batchID {
+				return true
+			}
+			n = n.next
+		default:
+			return false
+		}
+	}
 }
 
 // heldFlying is the looks that are on their way for one job.
@@ -115,8 +148,26 @@ func newHeldLooks(store ObjectStore, running func() time.Duration) *heldLooks {
 		running: running,
 		seen:    newHeldRemembered[heldMarkerLook](heldMarkersSeenKept),
 		kept:    newHeldRemembered[heldKeptLook](heldLooksKept),
+		news:    newHeldMarkerNews(),
 		flying:  map[string]*heldFlying{},
 	}
+}
+
+// see remembers the job's marker as look saw it, and tells whoever keeps a
+// place (markedSince). The caller holds mu.
+func (l *heldLooks) see(batchID string, look heldMarkerLook) {
+	l.seen.put(batchID, 0, look)
+	place := l.news
+	l.news = newHeldMarkerNews()
+	place.batchID, place.next = batchID, l.news
+	close(place.told)
+}
+
+// place returns the place that the next marker takes that is seen.
+func (l *heldLooks) place() *heldMarkerNews {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.news
 }
 
 // forRead returns the look that a read of the job starts on: the look that
@@ -217,7 +268,7 @@ func (l *heldLooks) look(ctx context.Context, batchID string) (heldKeptLook, err
 			mine.look = seen
 			return mine, nil
 		}
-		l.seen.put(batchID, 0, look)
+		l.see(batchID, look)
 		return mine, nil
 	}
 	if wasSeen {
@@ -379,5 +430,5 @@ func (l *heldLooks) remember(batchID string, look heldMarkerLook) {
 	if prior, ok := l.seen.get(batchID, 0); ok && prior.state == markerClosed {
 		return
 	}
-	l.seen.put(batchID, 0, look)
+	l.see(batchID, look)
 }

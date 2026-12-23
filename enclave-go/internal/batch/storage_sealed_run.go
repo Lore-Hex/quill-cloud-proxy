@@ -193,122 +193,90 @@ func (s *Service) noteSealedAnswerDropped(op *storageOperation, index int) {
 	}
 }
 
-// storeSealedAnswer seals and stores one managed sealed item's answer and its
-// companion state object, returning the state that counts for the item.
+// storeSealedAnswer seals one managed sealed item's answer, with the item's
+// state beside it, and stores both in one create-only write under the item's
+// one name. It returns the state that counts for the item: its own, or, when
+// an answer is there already, the one stored in that answer.
 func (s *Service) storeSealedAnswer(ctx context.Context, op *storageOperation, index int, result Result) (itemState, error) {
 	if s.storage == nil || s.storage.protector == nil ||
 		op == nil || op.job == nil || !op.job.sealed || op.job.seal == nil {
 		return itemState{}, errStorageInvalid
 	}
 	answer, state, err := s.sealSealedAnswer(op, index, result)
-	if err != nil {
-		s.noteSealedAnswerDropped(op, index)
-		return itemState{}, err
+	if err == nil {
+		err = s.putSealedAnswer(ctx, op, index, answer, state)
 	}
-	answerName, stateArtifact, err := s.putSealedAnswer(ctx, op, index, answer, state)
+	if err == nil {
+		return state, nil
+	}
+	// The answer is dropped. Past the hard end that is logged here, once,
+	// before the read of a standing answer.
+	s.noteSealedAnswerDropped(op, index)
 	if errors.Is(err, ErrPrecondition) {
-		// The answer that stands counts and this one is dropped. Past the
-		// hard end the drop is logged here, once, before the read of the
-		// standing answer, which the hard end may refuse.
-		s.noteSealedAnswerDropped(op, index)
-		return s.loadTakenSealedAnswerState(ctx, op, index, answerName)
+		return s.readSealedAnswerState(ctx, op, index)
 	}
-	if err != nil {
-		s.noteSealedAnswerDropped(op, index)
-		return itemState{}, err
-	}
-	writeCtx := storageContext(ctx, op)
-	stateBytes, err := stateArtifact.Encode()
-	if err != nil {
-		return itemState{}, err
-	}
-	if _, err := s.putObject(writeCtx, itemStateName(op.job.batchID, index), stateBytes, PutCondition{Generation: 0}); err != nil && !errors.Is(err, ErrPrecondition) {
-		return itemState{}, err
-	}
-	return state, nil
+	return itemState{}, err
 }
 
 // putSealedAnswer writes one sealed answer, with the item's state sealed
-// beside it, create-only under the item's one name, and returns the name and
-// the state artifact. Nothing is written before the state is sealed.
-func (s *Service) putSealedAnswer(ctx context.Context, op *storageOperation, index int, answer sealedfmt.Answer, state itemState) (string, format3.Artifact, error) {
+// beside it, create-only under the item's one name. Nothing is written before
+// the state is sealed.
+func (s *Service) putSealedAnswer(ctx context.Context, op *storageOperation, index int, answer sealedfmt.Answer, state itemState) error {
 	statePlain, err := marshalItemStateCheckpoint(state)
 	if err != nil {
-		return "", format3.Artifact{}, err
+		return err
 	}
 	stateArtifact, err := s.storage.protector.sealItemState(op.job, index, statePlain)
 	clear(statePlain)
 	if err != nil {
-		return "", format3.Artifact{}, op.rememberError(err)
+		return op.rememberError(err)
 	}
 	storedAnswer, err := answer.EncodeStored(stateArtifact)
 	if err != nil {
-		return "", format3.Artifact{}, err
+		return err
 	}
-	answerName, err := sealedfmt.AnswerName(op.job.batchID, int64(index), "")
+	name, err := sealedfmt.AnswerName(op.job.batchID, int64(index), "")
 	if err != nil {
-		return "", format3.Artifact{}, err
+		return err
 	}
-	_, err = s.putObject(storageContext(ctx, op), answerName, storedAnswer, PutCondition{Generation: 0})
-	return answerName, stateArtifact, err
+	_, err = s.putObject(storageContext(ctx, op), name, storedAnswer, PutCondition{Generation: 0})
+	return err
 }
 
-// loadTakenSealedAnswerState reads the answer that another write stored first
-// at the item's name, checks it and counts its state, which is the one that
-// counts for the item. A separate state object missing beside it is then
-// repaired as the listing repairs one, while op permits it: once op refuses,
-// the answer still counts, and a later run's listing repairs the state.
+// readSealedAnswerState reads the stored answer of index, checks it
+// (checkStoredSealedAnswer) and opens the state stored in it. That state is
+// the one that counts for the item, and it has no copy: the one create-only
+// write of the answer stores both, so whoever reads the answer counts the
+// same. Nothing is written.
 //
 // The state is accepted only while the worker holds the job: the lease is
 // decided (checkLease) right before the state is returned. The hard end is
-// not asked: an answer stored first counts whenever it is read, and once the
-// hard end has come the worker's own answer, which was not stored, is logged
-// as dropped.
+// not asked here: an answer stored first counts whenever it is read.
 //
 // An answer that does not check, or whose state does not open, stops op
 // (stopOnDamage): the run writes nothing further, its other items' answers
 // and its lease's renewals included.
-func (s *Service) loadTakenSealedAnswerState(ctx context.Context, op *storageOperation, index int, answerName string) (itemState, error) {
-	stored, err := s.store.Get(ctx, answerName)
+func (s *Service) readSealedAnswerState(ctx context.Context, op *storageOperation, index int) (itemState, error) {
+	name, err := sealedfmt.AnswerName(op.job.batchID, int64(index), "")
+	if err != nil {
+		return itemState{}, errSealedAnswerUnreadable
+	}
+	stored, err := s.store.Get(ctx, name)
 	if err != nil {
 		return itemState{}, err
 	}
-	state, stateArtifact, err := s.parseAndOpenSealedAnswerState(op, index, stored.Data)
+	stateArtifact, err := s.checkStoredSealedAnswer(op, index, stored.Data)
 	if err != nil {
 		return itemState{}, stopOnDamage(op, err)
 	}
-	if err := s.repairMissingSealedItemState(ctx, op, index, stateArtifact); err != nil && op.stoppedError() == nil {
-		return itemState{}, err
+	state, err := s.openSealedAnswerState(op, index, stateArtifact)
+	if err != nil {
+		return itemState{}, stopOnDamage(op, err)
 	}
 	if err := op.checkLease(); err != nil {
 		return itemState{}, err
 	}
 	return state, nil
-}
-
-// repairMissingSealedItemState writes the separate state object of index from
-// a checked answer's state artifact when the object is missing.
-func (s *Service) repairMissingSealedItemState(ctx context.Context, op *storageOperation, index int, stateArtifact format3.Artifact) error {
-	_, err := s.store.Get(ctx, itemStateName(op.job.batchID, index))
-	if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	return s.repairSealedItemState(ctx, op, index, stateArtifact)
-}
-
-// repairSealedItemState writes the separate state object of index as a copy
-// of the checked answer's state artifact, create-only: a state object written
-// meanwhile stands. The write goes through op, so it is made only while op
-// permits it.
-func (s *Service) repairSealedItemState(ctx context.Context, op *storageOperation, index int, stateArtifact format3.Artifact) error {
-	stateBytes, err := stateArtifact.Encode()
-	if err != nil {
-		return fmt.Errorf("%w: %w", errSealedAnswerUnreadable, err)
-	}
-	if _, err := s.putObject(storageContext(ctx, op), itemStateName(op.job.batchID, index), stateBytes, PutCondition{Generation: 0}); err != nil && !errors.Is(err, ErrPrecondition) {
-		return err
-	}
-	return nil
 }
 
 // Stop the run before a slow diagnostic can let another item or the lease
@@ -348,18 +316,6 @@ func (s *Service) checkStoredSealedAnswer(op *storageOperation, index int, data 
 		return format3.Artifact{}, s.invalidSealedAnswer(op, 3)
 	}
 	return stateArtifact, nil
-}
-
-func (s *Service) parseAndOpenSealedAnswerState(op *storageOperation, index int, data []byte) (itemState, format3.Artifact, error) {
-	stateArtifact, err := s.checkStoredSealedAnswer(op, index, data)
-	if err != nil {
-		return itemState{}, format3.Artifact{}, err
-	}
-	state, err := s.openSealedAnswerState(op, index, stateArtifact)
-	if err != nil {
-		return itemState{}, format3.Artifact{}, err
-	}
-	return state, stateArtifact, nil
 }
 
 // openSealedAnswerState opens the state artifact stored beside a checked
@@ -448,36 +404,6 @@ func (s *Service) listSealedAnswerPresence(ctx context.Context, op *storageOpera
 	}
 }
 
-// openStoredSealedItemState opens an item's stored state object. The state is
-// accepted only while the worker holds the job: once it is open, the lease
-// is decided (checkLease) right before it is returned.
-func (s *Service) openStoredSealedItemState(op *storageOperation, index int, stored []byte) (itemState, error) {
-	if err := op.check(); err != nil {
-		return itemState{}, err
-	}
-	artifact, err := format3.ParseArtifact(stored)
-	if err != nil {
-		return itemState{}, fmt.Errorf("%w: %w", errSealedAnswerUnreadable, err)
-	}
-	plaintext, err := s.storage.protector.openItemState(op.job, index, artifact)
-	if err != nil {
-		err = op.rememberError(err)
-		if errors.Is(err, errHeldArtifact) {
-			return itemState{}, fmt.Errorf("%w: %w", errSealedAnswerUnreadable, err)
-		}
-		return itemState{}, err
-	}
-	defer clear(plaintext)
-	state, err := unmarshalItemStateCheckpoint(plaintext)
-	if err != nil {
-		return itemState{}, fmt.Errorf("%w: %w", errSealedAnswerUnreadable, err)
-	}
-	if err := op.checkLease(); err != nil {
-		return itemState{}, err
-	}
-	return state, nil
-}
-
 // stopOnDamage stops op when err says that a stored answer, or the state
 // stored with it, is damaged: a failed check of the job, or an answer or
 // state that cannot be read. Every later check of op then fails, so every
@@ -490,87 +416,25 @@ func stopOnDamage(op *storageOperation, err error) error {
 	return err
 }
 
-// loadSealedItemStates counts the listed answers of a sealed job in two
-// passes. The first reads and checks every listed answer, and opens the state
-// that counts for it, and writes nothing (loadOneSealedItemState). The second
-// runs only when every listed answer has passed: it writes, in index order,
-// each separate state object found missing, as a copy of its checked
-// answer's state (repairSealedItemState). One damaged answer anywhere in the
-// listing ends the run before any repair.
+// loadSealedItemStates counts the listed answers of a sealed job: each is
+// read and checked, and the state stored in it is opened
+// (readSealedAnswerState), while op permits it. Nothing is written, and one
+// damaged answer anywhere in the listing ends the run.
 func (s *Service) loadSealedItemStates(ctx context.Context, op *storageOperation, present []bool) ([]itemState, error) {
-	batchID := op.job.batchID
-	var mu sync.Mutex
-	missing := map[int]format3.Artifact{}
 	states, err := s.loadPresentItemStates(ctx, present, func(workCtx context.Context, index int) (itemState, error) {
-		state, repair, err := s.loadOneSealedItemState(workCtx, op, batchID, index)
-		if err == nil && repair != nil {
-			mu.Lock()
-			missing[index] = *repair
-			mu.Unlock()
+		if err := op.check(); err != nil {
+			return itemState{}, err
 		}
-		return state, err
+		return s.readSealedAnswerState(workCtx, op, index)
 	})
 	if err != nil {
 		return nil, err
 	}
-	for index := range present {
-		repair, ok := missing[index]
-		if !ok {
-			continue
-		}
-		if err := s.repairSealedItemState(ctx, op, index, repair); err != nil {
-			return nil, err
-		}
-	}
-	// The states are accepted once the last copy's write is answered, while
-	// the worker holds the job.
+	// The states are accepted together while the worker holds the job.
 	if err := op.checkLease(); err != nil {
 		return nil, err
 	}
 	return states, nil
-}
-
-// loadOneSealedItemState counts the stored answer of index and writes
-// nothing: the answer is read and checked first (checkStoredSealedAnswer),
-// and then the state that counts is the separate state object or, when that
-// is missing, the answer's own, whose artifact is returned for the repair
-// that copies it into the separate object (loadSealedItemStates). An answer
-// or state that does not check stops op (stopOnDamage), so that nothing is
-// written after it is seen, a renewal of the lease included.
-func (s *Service) loadOneSealedItemState(ctx context.Context, op *storageOperation, batchID string, index int) (itemState, *format3.Artifact, error) {
-	if err := op.check(); err != nil {
-		return itemState{}, nil, err
-	}
-	answerName, err := sealedfmt.AnswerName(batchID, int64(index), "")
-	if err != nil {
-		return itemState{}, nil, errSealedAnswerUnreadable
-	}
-	storedAnswer, err := s.store.Get(ctx, answerName)
-	if err != nil {
-		return itemState{}, nil, err
-	}
-	stateArtifact, err := s.checkStoredSealedAnswer(op, index, storedAnswer.Data)
-	if err != nil {
-		return itemState{}, nil, stopOnDamage(op, err)
-	}
-	stored, err := s.store.Get(ctx, itemStateName(batchID, index))
-	if err == nil {
-		state, err := s.openStoredSealedItemState(op, index, stored.Data)
-		return state, nil, stopOnDamage(op, err)
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return itemState{}, nil, err
-	}
-	// A missing separate state object beside a checked answer is rebuilt
-	// from the answer's state artifact, once every listed answer has passed.
-	state, err := s.openSealedAnswerState(op, index, stateArtifact)
-	if err != nil {
-		return itemState{}, nil, stopOnDamage(op, err)
-	}
-	if err := op.checkLease(); err != nil {
-		return itemState{}, nil, err
-	}
-	return state, &stateArtifact, nil
 }
 
 // loadSealedItemStatesAndPending lists a sealed job's answers and counts

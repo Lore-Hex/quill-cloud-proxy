@@ -35,7 +35,7 @@ func TestSealedRunCheckpointsAcrossTheManagedDeadline(t *testing.T) {
 			t.Fatalf("processSealed = %v, want only the second item refused", err)
 		}
 		if state := f.storedItemState(t, 0); !state.finished || state.failed {
-			t.Fatalf("first item = %+v, want a successful answer and its separate state", state)
+			t.Fatalf("first item = %+v, want a successful answer", state)
 		}
 		record, _, _ := f.openWorkerOp(t, f.service)
 		if record.RequestCounts != (RequestCounts{Total: 2, Completed: 1}) {
@@ -69,15 +69,13 @@ func TestSealedRunKeepsTheCallersEarlierDeadline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, object := range []string{name, itemStateName(f.id, 0)} {
-			if _, ok := f.store.object(object); ok {
-				t.Errorf("wrote %s after cancellation", object)
-			}
+		if _, ok := f.store.object(name); ok {
+			t.Error("wrote the item's answer after cancellation")
 		}
 	})
 }
 
-// The first answer needs repair. A second, damaged answer takes a whole
+// The first answer checks. A second, damaged answer takes a whole
 // heartbeat interval to read, and its diagnostic takes another. Only the
 // first renewal may write, and it must carry the original progress.
 func TestSealedRecoveryRenewsOnlyTheClaimUntilItSeesDamage(t *testing.T) {
@@ -107,8 +105,7 @@ func TestSealedRecoveryRenewsOnlyTheClaimUntilItSeesDamage(t *testing.T) {
 							place.index = 0
 						}
 					}
-					stored, _ := storedAnswerSignedFor(t, f, op, index, place)
-					f.putRaw(t, name, stored)
+					f.putRaw(t, name, storedAnswerSignedFor(t, f, op, index, place))
 				}
 				finishRead, finishLog := make(chan struct{}), make(chan struct{})
 				f.store.beforeGet = func(_ context.Context, name string) error {

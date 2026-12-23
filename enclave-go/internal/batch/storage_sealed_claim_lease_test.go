@@ -211,5 +211,5 @@ func requireClaimLeftRecord(t *testing.T, f *sealedFinishFixture, op *storageOpe
 func leaseHeldBy(op *storageOperation) *operationLease {
 	op.mu.Lock()
 	defer op.mu.Unlock()
-	return op.lease
+	return op.lease.Load()
 }

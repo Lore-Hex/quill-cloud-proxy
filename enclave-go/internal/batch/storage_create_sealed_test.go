@@ -1421,6 +1421,19 @@ func TestSealedCreateRefusals(t *testing.T) {
 			wantStage:  "clear",
 		},
 		{
+			name:   "a service without the rule for models that fan out",
+			cfg:    sealedFixtureConfig{noFanOutRule: true},
+			bearer: "owner",
+			prepare: func(t *testing.T, f *sealedFixture) ([]byte, sealedfmt.Batch) {
+				b, info, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+				return b, info
+			},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "sealed_model_unavailable",
+			wantParam:  "model",
+			wantStage:  "clear",
+		},
+		{
 			name:   "no held runtime",
 			cfg:    sealedFixtureConfig{noHeld: true},
 			bearer: "owner",

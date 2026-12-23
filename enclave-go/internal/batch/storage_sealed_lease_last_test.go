@@ -456,9 +456,8 @@ func TestSealedReleaseSendsNothingAfterALossAtTheHardEnd(t *testing.T) {
 // lease is decided right before what it read is accepted. In each case the
 // worker's operation holds the lease of its claim, and the service clock
 // passes the lease at the last wait before the acceptance: in the read, in
-// the open's lookup of the epoch, in the write of a rebuilt state, or in the
-// signature that checks a summary. The worker accepts nothing, and the
-// helper returns the lease lost.
+// the open's lookup of the epoch, or in the signature that checks a summary.
+// The worker accepts nothing, and the helper returns the lease lost.
 func TestSealedAcceptsWhatItReadOnlyUnderTheLease(t *testing.T) {
 	answerOf := func(f *sealedFinishFixture, index int) Result {
 		customID := fmt.Sprintf("item-%d", index)
@@ -515,37 +514,13 @@ func TestSealedAcceptsWhatItReadOnlyUnderTheLease(t *testing.T) {
 			func(t *testing.T, f *sealedFinishFixture) { f.storeAnswer(t, f.service, 0) },
 			func(_ *testing.T, _ *sealedFinishFixture, keys *lookupHookKeyring, step func()) {
 				keys.setLookup(func() {
-					if onStack(".(*Service).openStoredSealedItemState") && !onStack(".(*storageOperation).check") {
+					if onStack(".(*Service).openSealedAnswerState") && !onStack(".(*storageOperation).check") {
 						step()
 					}
 				})
 			},
 			func(_ *testing.T, f *sealedFinishFixture, w *Service, l leased) (bool, error) {
-				state, _, err := w.loadOneSealedItemState(l.ctx, l.op, f.id, 0)
-				return state.finished, err
-			},
-		},
-		{
-			"a state rebuilt from its answer, whose copy is written as the lease passes",
-			func(t *testing.T, f *sealedFinishFixture) {
-				f.storeAnswer(t, f.service, 0)
-				if err := f.store.Delete(t.Context(), f.stateAt[0], 0); err != nil {
-					t.Fatal(err)
-				}
-			},
-			func(_ *testing.T, f *sealedFinishFixture, _ *lookupHookKeyring, step func()) {
-				f.hooks.setBeforePut(func(name string) error {
-					if name == f.stateAt[0] {
-						step()
-					}
-					return nil
-				})
-			},
-			func(t *testing.T, f *sealedFinishFixture, w *Service, l leased) (bool, error) {
 				states, err := w.loadSealedItemStates(l.ctx, l.op, []bool{true, false})
-				if !f.has(f.stateAt[0]) {
-					t.Error("the state's copy was not written")
-				}
 				return len(states) != 0 && states[0].finished, err
 			},
 		},

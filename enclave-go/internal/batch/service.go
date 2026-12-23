@@ -71,7 +71,8 @@ type Options struct {
 	// SealedFanOutModel reports a model that is a route which fans out to
 	// several requests of its own; a sealed create that names one is refused
 	// by a rule about the clear part (first launch design, "A sealed item
-	// never enters a route that fans out"). Nil refuses none.
+	// never enters a route that fans out"). A service without the rule
+	// refuses every sealed create.
 	SealedFanOutModel func(model string) bool
 	// SealedTestWorkspace reports the one workspace whose sealed creates are
 	// taken while the create switch is at "test" (first launch design,

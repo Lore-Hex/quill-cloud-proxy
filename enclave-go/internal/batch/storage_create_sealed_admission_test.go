@@ -2,6 +2,7 @@ package batch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -198,6 +199,32 @@ func TestCreateUnderTestAnswersEveryoneElseAsToday(t *testing.T) {
 				t.Fatalf("CreateUnderTest = %+v, want today's %+v", answer, today)
 			}
 		})
+	}
+}
+
+// noIdentityKeys validates every key and does not say whose it is.
+type noIdentityKeys struct{ allowKeys }
+
+func (noIdentityKeys) ValidateKeyInfo(context.Context, string, string) (*trustedrouter.KeyIdentity, error) {
+	return nil, nil
+}
+
+// A validation that names nobody is nobody's in particular: today's create.
+func TestCreateUnderTestWithoutAnIdentity(t *testing.T) {
+	f, _ := newAdmissionFixture(t, "")
+	f.service.keys = noIdentityKeys{allowKeys{"owner": true}}
+	body, _, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+	before := traceAdmission(f)
+	answer := f.service.CreateUnderTest(t.Context(), "owner", body)
+	if after := traceAdmission(f); after != before {
+		t.Fatalf("the create asked or wrote something: before %+v, after %+v", before, after)
+	}
+	_, today := f.service.Create(t.Context(), "owner", body)
+	if today == nil || today.Status != http.StatusBadRequest {
+		t.Fatalf("today's create = %+v, want its 400", today)
+	}
+	if answer.Sealed != nil || answer.Batch != nil || answer.Err == nil || *answer.Err != *today {
+		t.Fatalf("CreateUnderTest = %+v, want today's %+v", answer, today)
 	}
 }
 

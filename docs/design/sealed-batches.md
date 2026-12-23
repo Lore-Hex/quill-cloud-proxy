@@ -2030,6 +2030,19 @@ for a lock that is held only while the transport's own state is read or
 replaced, and none of it lasts longer than the transport's deadline for the
 request. The margin covers it as it covers a pause.
 
+Using a key of the epoch waits last for the lock that guards the epoch's
+keys. The last decision for it is made by the code that holds the keys,
+with that lock held, on the earliest end that bounds the act on each
+clock. For a signature that a worker makes for its job, those ends
+include the job's hard end and the end of its clearance ("Giving a job
+up"), and the worker is asked last whether it still stands by the act. It
+answers at once, without a lock, from its lease as it is at that moment,
+the end of the work done under it, the first refusal the worker met and
+the markers that the instance has seen since the worker's own check. So a
+refused renewal, an end of the work, or the job's marker seen by any look
+of the instance, that comes while the signature waits for the lock,
+refuses it.
+
 For a worker that holds a job, the last decision before each act for the
 job also covers whether the job is clear ("Giving a job up") and the
 worker's lease on it: the lease's end on the service clock and on a clock

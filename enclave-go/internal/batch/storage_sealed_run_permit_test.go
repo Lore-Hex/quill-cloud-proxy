@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
@@ -91,6 +92,121 @@ func TestSealedRunSignerAfterWait(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// What ends a worker's right to a signature while the signature waits counts,
+// whether it has a time or not, and whichever wait it is: the operation's own,
+// before its decision, or the keyring's, after it. Nothing is signed, and the
+// operation is stopped by what ended it. With nothing ended, a renewal of the
+// lease or the marker of another job in the wait included, the signature is
+// made.
+func TestSealedRunSignerAfterALossInItsWait(t *testing.T) {
+	type loss struct {
+		f    *sealedRunFixture
+		op   *storageOperation
+		stop context.CancelFunc
+		now  int64
+	}
+	for _, wait := range []string{"permission lookup", "inside Sign"} {
+		for _, tc := range []struct {
+			name string
+			lose func(loss)
+			want error
+		}{
+			{"nothing", func(loss) {}, nil},
+			{"a renewal", func(l loss) { l.op.renewLease(l.now+7200, time.Now().Add(2*time.Hour)) }, nil},
+			{"a refused renewal", func(l loss) { l.op.publishLoss() }, errLeaseLost},
+			{"the end of the work", func(l loss) { l.stop() }, context.Canceled},
+			{"a shortened lease", func(l loss) { l.op.shortenLease(l.now, time.Time{}) }, errLeaseLost},
+			{"another act's refusal", func(l loss) { l.op.stop(errStorageLost) }, errStorageLost},
+			{"the end of the clearance", func(l loss) { l.f.clocks.advanceRunning(heldClearFor) }, errHeldNotClear},
+			{"the job's marker, seen by a search", func(l loss) {
+				l.op.clear.looks.remember(l.f.id, heldMarkerLook{state: markerMarked})
+			}, errHeldNotClear},
+			{"the job's marker, seen by a read's look", func(l loss) {
+				marker := format3.Marker{BatchID: l.f.id, Epoch: heldTestEpoch, Owner: heldTestOwner, Phase: format3.PhaseMarked, At: l.now}
+				if _, _, err := writeMarker(context.Background(), l.f.store, marker); err != nil {
+					t.Error(err)
+				}
+				l.f.clocks.advanceRunning(time.Second)
+				if look, err := l.op.clear.looks.startingLook(context.Background(), l.f.id); err != nil || !look.givenUp() {
+					t.Errorf("the read's look = %+v, %v, want the marker", look, err)
+				}
+			}, errHeldNotClear},
+			{"another job's marker", func(l loss) {
+				l.op.clear.looks.remember(managedID(7), heldMarkerLook{state: markerMarked})
+			}, nil},
+		} {
+			t.Run(wait+"/"+tc.name, func(t *testing.T) {
+				f := newSealedRunFixture(t)
+				_, op, _ := f.openWorkerOp(t, f.service)
+				op.setHardEnd(op.job.endBound, f.clocks.clocks().Custody)
+				work, stop := context.WithCancel(t.Context())
+				defer stop()
+				now := f.service.now().Unix()
+				op.holdLease(work, f.service.now, now+3600, time.Now().Add(time.Hour))
+				keys := f.service.storage.signer
+				entered, resume := make(chan struct{}), make(chan struct{})
+				if wait == "permission lookup" {
+					slow := &slowCheckKeyring{HeldKeyring: keys.keys.keyring}
+					slow.arm(func() { close(entered); <-resume })
+					keys.keys.keyring = slow
+				} else {
+					keys.signer = &pausingSigner{SealedSigner: keys.signer, entered: entered, resume: resume}
+				}
+				_, _, _, before := f.sealed.counts()
+				message := []byte("answer")
+				var sig []byte
+				result := make(chan error, 1)
+				go func() {
+					var err error
+					sig, err = f.service.sealedSigner(op)(message)
+					result <- err
+				}()
+				select {
+				case <-entered:
+				case err := <-result:
+					t.Fatalf("signer returned before the wait: %v", err)
+				}
+				tc.lose(loss{f: f, op: op, stop: stop, now: now})
+				close(resume)
+				err := <-result
+				_, _, _, after := f.sealed.counts()
+				if !errors.Is(err, tc.want) || !errors.Is(op.stoppedError(), tc.want) {
+					t.Fatalf("signer = %v, operation = %v, want %v", err, op.stoppedError(), tc.want)
+				}
+				if tc.want == nil {
+					if after != before+1 || !ed25519.Verify(f.sealed.signingPublicKey(), message, sig) {
+						t.Fatal("a signer that lost nothing did not make one valid signature")
+					}
+				} else if sig != nil || after != before {
+					t.Fatalf("signatures made = %d, want none", after-before)
+				}
+			})
+		}
+	}
+}
+
+// A lease that is no longer held at all, as after a refused claim, ends the
+// right to a signature that was decided under it.
+func TestSealedSignatureDoesNotOutliveADroppedLease(t *testing.T) {
+	f := newSealedRunFixture(t)
+	_, op, _ := f.openWorkerOp(t, f.service)
+	op.setHardEnd(op.job.endBound, f.clocks.clocks().Custody)
+	op.holdLease(t.Context(), f.service.now, f.service.now().Unix()+3600, time.Now().Add(time.Hour))
+	keys := f.service.storage.sealed.keys
+	until, ok := keys.until(op.job.epoch)
+	if !ok {
+		t.Fatal("no permission")
+	}
+	until, err := op.decideSignature(until)
+	if err != nil || !until.lasts() {
+		t.Fatalf("decideSignature: %v, lasts %v", err, until.lasts())
+	}
+	op.dropLease()
+	if until.lasts() {
+		t.Fatal("the signature may still be made once the lease was dropped")
 	}
 }
 

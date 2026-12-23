@@ -21,7 +21,7 @@ func damageWhilePaused(t *testing.T, f *sealedRunFixture, op *storageOperation, 
 	defer close(resume)
 	place := answerPlace{index: 1, count: op.job.manifest.Count, header: op.job.seal.HeaderHash}
 	place.header[0] ^= 1
-	bad, _ := storedAnswerSignedFor(t, f, op, 1, place)
+	bad := storedAnswerSignedFor(t, f, op, 1, place)
 	result := make(chan error, 1)
 	go func() {
 		_, err := f.service.checkStoredSealedAnswer(op, 1, bad)

@@ -559,7 +559,7 @@ func TestSealedFinishClaimsOnlyALiveLease(t *testing.T) {
 			t.Fatalf("the claim was written at %d over the record at %d", now, at)
 		}
 		op.mu.Lock()
-		lease := op.lease
+		lease := op.lease.Load()
 		op.mu.Unlock()
 		if lease != nil {
 			t.Fatal("the operation still holds the proposed lease")
@@ -666,7 +666,7 @@ func TestSealedSignsNothingOnceTheLeaseIsPast(t *testing.T) {
 		{
 			"an item's answer", ".(*Service).sealSealedAnswer",
 			func(*testing.T, *sealedFinishFixture, *Service) {},
-			func(f *sealedFinishFixture) []string { return append(slices.Clone(f.answerAt), f.stateAt...) },
+			func(f *sealedFinishFixture) []string { return f.answerAt },
 		},
 		{
 			"the summary", ".(*Service).makeSealedSummary",

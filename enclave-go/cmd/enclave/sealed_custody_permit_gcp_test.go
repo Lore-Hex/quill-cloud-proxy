@@ -16,9 +16,9 @@ import (
 
 // The adapter hands the ends of the batch permission to the keyring, which
 // judges them with its own lock held, right before it uses a key: an act
-// whose permission has ended, on either clock, uses no key, and the
-// keyring's refusal is the batch package's "not held". The same acts with a
-// lasting permission are made.
+// whose permission has ended, on either clock or by its own word, uses no key,
+// and the keyring's refusal is the batch package's "not held". The same acts
+// with a lasting permission are made.
 func TestHeldAdapterHandsThePermissionsEndsToTheKeyring(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newHeldAdapterFixture(t)
@@ -71,6 +71,10 @@ func TestHeldAdapterHandsThePermissionsEndsToTheKeyring(t *testing.T) {
 		ended := map[string]batch.HeldUntil{
 			"on the running clock": {Clocks: heldAdapterLasting.Clocks, Custody: heldAdapterLasting.Custody, Running: 0},
 			"on the custody clock": {Clocks: heldAdapterLasting.Clocks, Custody: time.Unix(record.CreatedAt, 0), Running: heldAdapterLasting.Running},
+			"by its own word": {
+				Clocks: heldAdapterLasting.Clocks, Custody: heldAdapterLasting.Custody, Running: heldAdapterLasting.Running,
+				Stands: func() bool { return false },
+			},
 			"without a running clock": {
 				Clocks:  batch.HeldClocks{Custody: heldAdapterLasting.Clocks.Custody},
 				Custody: heldAdapterLasting.Custody, Running: heldAdapterLasting.Running,
