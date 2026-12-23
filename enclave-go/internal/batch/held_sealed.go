@@ -26,10 +26,10 @@ var (
 
 // SealedKeyring is what the sealed create asks of the held keys, beside
 // HeldKeyring. An epoch that is not held is ErrHeldEpochNotHeld from
-// OpenCreate, from the function it returns and from Sign, and so is a
-// HeldUntil that has ended: each of these acts judges the HeldUntil it is
-// given after every wait of its own, right before it uses a key, as
-// HeldUntil says.
+// OpenCreate, from the function it returns, from ResultSigningPublicKey
+// and from Sign. Each act also refuses an expired HeldUntil with that
+// error, judging the deadline after every wait of its own, right before
+// it uses a key.
 type SealedKeyring interface {
 	// EpochOfKey returns the held epoch whose sealing key of the suite
 	// has the id, from memory. Advertised and Preferred are not set.
@@ -40,6 +40,9 @@ type SealedKeyring interface {
 	// HeldUntil it is given. Errors: ErrSealedKeyUnknown,
 	// ErrSealedWindowClosed, ErrSealedEncapsulation, ErrHeldEpochNotHeld.
 	OpenCreate(epoch format3.EpochID, until HeldUntil, keyID string, enc, header []byte) (func(until HeldUntil, aad, ciphertext []byte) ([]byte, error), error)
+	// ResultSigningPublicKey returns a copy of the epoch's Ed25519
+	// public key for checking a final summary.
+	ResultSigningPublicKey(epoch format3.EpochID, until HeldUntil) ([]byte, error)
 	// Sign returns the epoch's signature over the message, 64 bytes.
 	Sign(epoch format3.EpochID, until HeldUntil, message []byte) ([]byte, error)
 }
@@ -72,6 +75,21 @@ func (k *permittedSealedKeys) openCreate(epoch format3.EpochID, keyID string, en
 		return nil, keyringError(err)
 	}
 	return &permittedOpener{keys: k.keys, epoch: epoch, open: open}, nil
+}
+
+func (k *permittedSealedKeys) resultSigningPublicKey(epoch format3.EpochID) ([]byte, error) {
+	until, ok := k.keys.until(epoch)
+	if !ok || !until.lasts() {
+		return nil, errHeldKeyUnavailable
+	}
+	key, err := k.keyring.ResultSigningPublicKey(epoch, until)
+	if err != nil {
+		return nil, keyringError(err)
+	}
+	if !k.mayUse(epoch) || !until.lasts() {
+		return nil, errHeldKeyUnavailable
+	}
+	return key, nil
 }
 
 func (k *permittedSealedKeys) signer(epoch format3.EpochID) sealedfmt.SignFunc {

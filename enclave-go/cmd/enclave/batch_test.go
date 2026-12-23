@@ -179,7 +179,7 @@ func TestMaybeServeBatchRouteCreateAndGet(t *testing.T) {
 
 	body := []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[{"custom_id":"one","body":{"messages":[{"role":"user","content":"hello"}]}}]}`)
 	var create bytes.Buffer
-	if !maybeServeBatchRoute(t.Context(), &create, http.MethodPost, "/api/beta/batches", body, "owner-key") {
+	if !maybeServeBatchRoute(t.Context(), &create, http.MethodPost, "/api/beta/batches", body, "owner-key", batchapi.SealedReadHeaders{}) {
 		t.Fatal("batch create route was not handled")
 	}
 	if !strings.Contains(create.String(), "HTTP/1.1 202 Accepted") {
@@ -194,7 +194,7 @@ func TestMaybeServeBatchRouteCreateAndGet(t *testing.T) {
 	}
 
 	var get bytes.Buffer
-	if !maybeServeBatchRoute(t.Context(), &get, http.MethodGet, "/api/beta/batches/"+created.ID, nil, "owner-key") {
+	if !maybeServeBatchRoute(t.Context(), &get, http.MethodGet, "/api/beta/batches/"+created.ID, nil, "owner-key", batchapi.SealedReadHeaders{}) {
 		t.Fatal("batch get route was not handled")
 	}
 	if !strings.Contains(get.String(), "HTTP/1.1 200 OK") {
@@ -245,7 +245,7 @@ func TestCompletedBatchRouteStreamsValidOrderedJSON(t *testing.T) {
 	var response bytes.Buffer
 	if !maybeServeBatchRoute(
 		t.Context(), &response, http.MethodGet,
-		"/api/beta/batches/"+created.ID, nil, "owner-key",
+		"/api/beta/batches/"+created.ID, nil, "owner-key", batchapi.SealedReadHeaders{},
 	) {
 		t.Fatal("completed batch route was not handled")
 	}
@@ -284,7 +284,7 @@ func TestMaybeServeBatchRouteReturnsStableErrors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			batchGateway = test.service
 			var response bytes.Buffer
-			if !maybeServeBatchRoute(t.Context(), &response, test.method, test.path, test.body, "owner-key") {
+			if !maybeServeBatchRoute(t.Context(), &response, test.method, test.path, test.body, "owner-key", batchapi.SealedReadHeaders{}) {
 				t.Fatal("route was not handled")
 			}
 			if !strings.Contains(response.String(), "HTTP/1.1 "+test.status) || !bytes.Contains(batchHTTPBody(t, response.String()), []byte(`"code":"`+test.code+`"`)) {
@@ -367,7 +367,7 @@ func TestMaybeServeBatchRouteSealedOffMatchesTodaysUnknownField(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var got bytes.Buffer
-			if !maybeServeBatchRoute(t.Context(), &got, http.MethodPost, "/api/beta/batches", tc.body, "owner-key") {
+			if !maybeServeBatchRoute(t.Context(), &got, http.MethodPost, "/api/beta/batches", tc.body, "owner-key", batchapi.SealedReadHeaders{}) {
 				t.Fatal("route was not handled")
 			}
 			_, apiErr := batchGateway.Create(t.Context(), "owner-key", tc.body)
@@ -403,7 +403,7 @@ func TestBatchRouteEmbeddingsTotalAnswerIsTodays(t *testing.T) {
 		`{"custom_id":"first","body":{"input":` + inputs(50000) + `}},` +
 		`{"custom_id":"second","body":{"input":` + inputs(1) + `}}]}`)
 	var got bytes.Buffer
-	if !maybeServeBatchRoute(t.Context(), &got, http.MethodPost, "/api/beta/batches", body, "owner-key") {
+	if !maybeServeBatchRoute(t.Context(), &got, http.MethodPost, "/api/beta/batches", body, "owner-key", batchapi.SealedReadHeaders{}) {
 		t.Fatal("route was not handled")
 	}
 	const want = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 166\r\nConnection: close\r\n\r\n" +

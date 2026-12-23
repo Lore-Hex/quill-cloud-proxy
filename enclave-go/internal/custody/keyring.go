@@ -685,6 +685,19 @@ func (k *Keyring) UnwrapDEK(id EpochID, permit Permit, wrapped, aad []byte) ([]b
 	return dek, nil
 }
 
+// ResultSigningPublicKey returns a copy of the public key for verifying
+// the result signatures of this held epoch. Reading one key leaves the
+// advertisement decision alone.
+func (k *Keyring) ResultSigningPublicKey(id EpochID, permit Permit) ([]byte, error) {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	epoch, _, err := k.usableLocked(id, permit)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(epoch.keys.resultPublic), nil
+}
+
 // Sign signs message with the epoch's Ed25519 result-signing key, within
 // the caller's permit. The caller builds the message; bytes chosen by a
 // party outside the enclave are never passed here as they are.

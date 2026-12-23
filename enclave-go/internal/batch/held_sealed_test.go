@@ -158,6 +158,15 @@ func (k *fakeSealedKeyring) OpenCreate(epoch format3.EpochID, until HeldUntil, k
 	}, nil
 }
 
+func (k *fakeSealedKeyring) ResultSigningPublicKey(epoch format3.EpochID, until HeldUntil) ([]byte, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.notHeld || epoch != k.epoch.ID || !until.lasts() {
+		return nil, ErrHeldEpochNotHeld
+	}
+	return k.signingPublicKey(), nil
+}
+
 func (k *fakeSealedKeyring) Sign(epoch format3.EpochID, until HeldUntil, message []byte) ([]byte, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -326,6 +335,9 @@ func TestPermittedSealedKeysAskAtEachAct(t *testing.T) {
 	if _, err := sealed.openCreate(heldTestEpoch, fake.sealingKeyID(), enc, headerBytes); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Fatalf("openCreate without permission = %v, want errHeldKeyUnavailable", err)
 	}
+	if key, err := sealed.resultSigningPublicKey(heldTestEpoch); key != nil || !errors.Is(err, errHeldKeyUnavailable) {
+		t.Fatalf("resultSigningPublicKey without permission = %v, want errHeldKeyUnavailable", err)
+	}
 	signer := sealed.signer(heldTestEpoch)
 	if _, err := signer([]byte("msg")); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Fatalf("signer without permission = %v, want errHeldKeyUnavailable", err)
@@ -338,6 +350,9 @@ func TestPermittedSealedKeysAskAtEachAct(t *testing.T) {
 	f.marks.writeAll(t.Context())
 	if !sealed.mayUse(heldTestEpoch) {
 		t.Fatal("mayUse false with a permission")
+	}
+	if key, err := sealed.resultSigningPublicKey(heldTestEpoch); err != nil || !bytes.Equal(key, fake.signingPublicKey()) {
+		t.Fatalf("wrong result signing public key with permission, err = %v", err)
 	}
 	opener, err := sealed.openCreate(heldTestEpoch, fake.sealingKeyID(), enc, headerBytes)
 	if err != nil {
@@ -358,6 +373,9 @@ func TestPermittedSealedKeysAskAtEachAct(t *testing.T) {
 	// Permission ends after the context was opened: the next Open and next
 	// signature are refused without touching the keyring.
 	f.clocks.advance(heldPermissionFor)
+	if key, err := sealed.resultSigningPublicKey(heldTestEpoch); key != nil || !errors.Is(err, errHeldKeyUnavailable) {
+		t.Fatalf("resultSigningPublicKey after permission ended = %v, want errHeldKeyUnavailable", err)
+	}
 	if _, err := opener.Open(aad1, ciphertexts[1]); !errors.Is(err, errHeldKeyUnavailable) {
 		t.Fatalf("Open after permission ended = %v, want errHeldKeyUnavailable", err)
 	}

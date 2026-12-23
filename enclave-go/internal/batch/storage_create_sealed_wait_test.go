@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -266,12 +267,14 @@ func TestSealedCreateSendsNothingAfterAWaitBeforeTheConnectionsCheck(t *testing.
 				return near, nil
 			}}
 			f.service.store = NewGCSStoreForTest("bucket", &http.Client{Transport: transport}, fixedAccessToken("token"))
-			var first sync.Once
+			// The first connection reads the summary before permission
+			// is asked. Pause the first permitted connection as before.
+			var connections atomic.Int32
 			ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
-				first.Do(func() {
+				if connections.Add(1) == 2 {
 					permissions.mu.Lock()
 					close(holding)
-				})
+				}
 			}})
 
 			answered := sealedCreateAnswered(ctx, f, body)
@@ -296,12 +299,19 @@ func TestSealedCreateSendsNothingAfterAWaitBeforeTheConnectionsCheck(t *testing.
 
 			mu.Lock()
 			defer mu.Unlock()
+			summaryRead := "GET /storage/v1/b/bucket/o/" + url.PathEscape(summaryNameOf(t, batchInfo.ID))
+			if len(received) == 0 || received[0] != summaryRead {
+				t.Fatalf("want the summary first, got %v", received)
+			}
 			if !ends {
 				activeRead := "GET /storage/v1/b/bucket/o/" + url.PathEscape(activeJobName(batchInfo.ID))
-				if len(received) == 0 || received[0] != activeRead {
-					t.Fatalf("with the permission lasting through the wait the store read %v, want the read of the active name first", received)
+				if len(received) < 2 || received[1] != activeRead {
+					t.Fatalf("with permission, want the active name immediately after the summary, got %v", received)
 				}
 				return
+			}
+			if len(received) != 1 {
+				t.Fatalf("permission ended, want only the first summary read, got %v", received)
 			}
 			if len(afterEnd) != 0 {
 				t.Fatalf("the store read %v after the permission ended", afterEnd)

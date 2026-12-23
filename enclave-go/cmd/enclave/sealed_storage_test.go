@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -212,16 +213,16 @@ func requireStorageCustodySymbols(t *testing.T, symbols []nmSymbol, custodyOff b
 }
 
 // sealedCreateOnlySymbols are what only the sealed create links into the
-// gateway: its route and answers, the opening of its requests, its checks,
+// gateway when the sealed GET call is absent: the create route and answers,
+// the opening of its requests, its checks,
 // its lookup and its writer, the signers of its receipts, refusals and
 // rejections, the fan-out rule, the sealed key interface with the methods
 // only the create calls, what of sealedfmt and of custody only the create
-// reaches, and what the compiler makes for these alone. With the create off
-// none of them may be linked, and with it at "accept" every symbol that no
-// build with it off links has to be one of them
-// (requireSealedCreateRecognized). What storage and the reads share with the
-// create stays allowed. An entry matches every symbol whose name holds it;
-// one ending in "." stands for every method of its type.
+// reaches, and what the compiler makes for these alone. Keep this whole
+// list for the control build without the GET call. In the real gateway the
+// only overlap permitted with GET is the exact set checked below. An entry
+// matches every symbol whose name holds it. One ending in "." stands for
+// every method of its type.
 var sealedCreateOnlySymbols = []string{
 	"main.serveSealedCreate",
 	"main.writeSealedAnswer",
@@ -232,6 +233,7 @@ var sealedCreateOnlySymbols = []string{
 	"main.sealedFanOutModel",
 	"main.(*sealedCustodyHeldKeyring).EpochOfKey",
 	"main.(*sealedCustodyHeldKeyring).OpenCreate",
+	"main.(*sealedCustodyHeldKeyring).ResultSigningPublicKey",
 	"main.(*sealedCustodyHeldKeyring).Sign",
 	"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedKeyring",
 	sealedCustodyModulePath + "/internal/batch.HasSealBlock",
@@ -259,6 +261,14 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
 	sealedCustodyModulePath + "/internal/batch.(*heldProtector).openSealedManifest",
 	sealedCustodyModulePath + "/internal/batch.sealedJobMatchesCreate",
+	// A repeated create verifies a finished job's summary before issuing
+	// a receipt. GET parses the summary and leaves verification to the client.
+	sealedCustodyModulePath + "/internal/batch.(*Service).checkedCreateSummary",
+	sealedCustodyModulePath + "/internal/batch.(*Service).recheckCreateSummary",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.VerifySummary",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SummarySignatureInput",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.SummaryUnsigned",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.verify",
 	sealedCustodyModulePath + "/internal/batch.sealedFormError",
 	sealedCustodyModulePath + "/internal/batch.sealedIDConflictError",
 	sealedCustodyModulePath + "/internal/batch.sealedKeyUnavailableError",
@@ -344,6 +354,7 @@ var sealedCreateOnlySymbols = []string{
 	// the opening of a create's requests, and the signing of its answers.
 	sealedCustodyModulePath + "/internal/custody.(*Keyring).EpochOfKey",
 	sealedCustodyModulePath + "/internal/custody.(*Keyring).NewRecipient",
+	sealedCustodyModulePath + "/internal/custody.(*Keyring).ResultSigningPublicKey",
 	sealedCustodyModulePath + "/internal/custody.(*Keyring).Sign",
 	sealedCustodyModulePath + "/internal/custody.(*Recipient).Open",
 	// What the compiler makes for the create alone: the method value of
@@ -355,6 +366,7 @@ var sealedCreateOnlySymbols = []string{
 	"type:.eq.[2]error",
 	"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTerms",
 	"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.RequestError",
+	"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.Usage",
 	"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.nameAt",
 }
 
@@ -371,10 +383,48 @@ var sealedCreateOnlySymbolsOutsideGCP = []string{
 	sealedCustodyModulePath + "/internal/batch.keyringError",
 }
 
-func sealedCreateOffSymbol(name string) bool {
+// GET derives the batch ID and header hash from the two read headers and
+// checks the spelling of the stored answers. NewBatch only reconstructs
+// these identifiers. No request opener, signer, key operation or writer is
+// shared. Match complete nm names, including the five individual canonical
+// methods. In particular, (*canonical).hash remains guarded.
+const sealedFormatPrefix = sealedCustodyModulePath + "/internal/batch/sealedfmt."
+
+var sealedReadSharedSymbols = []string{
+	sealedFormatPrefix + "(*canonical).bytes",
+	sealedFormatPrefix + "(*canonical).encoded",
+	sealedFormatPrefix + "(*canonical).length",
+	sealedFormatPrefix + "(*canonical).text",
+	sealedFormatPrefix + "(*canonical).u64",
+	sealedFormatPrefix + "(*reader).fixedBase64",
+	sealedFormatPrefix + "Header.Encode",
+	sealedFormatPrefix + "Header.valid",
+	sealedFormatPrefix + "HeaderHash",
+	sealedFormatPrefix + "NewBatch",
+	sealedFormatPrefix + "ParseHeader",
+	sealedFormatPrefix + "PoolTerms.block",
+	sealedFormatPrefix + "PoolTerms.valid",
+	sealedFormatPrefix + "appendBase64",
+	sealedFormatPrefix + "appendInteger",
+	sealedFormatPrefix + "batchIDInput",
+	sealedFormatPrefix + "batchIDOf",
+	sealedFormatPrefix + "newCanonical",
+	sealedFormatPrefix + "splitCanonical",
+	sealedFormatPrefix + "validBatchID",
+	sealedFormatPrefix + "validEnc",
+	sealedFormatPrefix + "validHex",
+	sealedFormatPrefix + "validSuite",
+	"type:.eq." + sealedFormatPrefix + "PoolTerms",
+}
+
+func sealedCreateSymbolWithoutRead(name string) bool {
 	return slices.ContainsFunc(sealedCreateOnlySymbols, func(symbol string) bool {
 		return strings.Contains(name, symbol)
 	})
+}
+
+func sealedCreateOffSymbol(name string) bool {
+	return sealedCreateSymbolWithoutRead(name) && !slices.Contains(sealedReadSharedSymbols, name)
 }
 
 // sealedCreateOffSymbolOn is sealedCreateOffSymbol for a build of tagSet.
@@ -417,6 +467,102 @@ type gatewayBuild struct {
 	extraArgs []string
 }
 
+// The go command takes one overlay. Combine the two single-file overlays
+// for the control that links the create without the sealed GET call.
+func sealedCreateWithoutReadOverlay(t *testing.T, accept, withoutRead string) string {
+	t.Helper()
+	replacements := make(map[string]string)
+	for _, file := range []string{accept, withoutRead} {
+		data, err := os.ReadFile(file) // #nosec G304 -- created by switchOverlay in t.TempDir
+		if err != nil {
+			t.Fatal(err)
+		}
+		var overlay struct{ Replace map[string]string }
+		if err := json.Unmarshal(data, &overlay); err != nil {
+			t.Fatal(err)
+		}
+		if len(overlay.Replace) != 1 {
+			t.Fatalf("expected a single-file overlay in %s", file)
+		}
+		for original, replacement := range overlay.Replace {
+			if _, exists := replacements[original]; exists {
+				t.Fatalf("conflicting overlays for %s", original)
+			}
+			replacements[original] = replacement
+		}
+	}
+	data, err := json.Marshal(map[string]map[string]string{"Replace": replacements})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "create-without-read.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Compare all four combinations without inlining. The real gateway and
+// its accept build already link GET. Remove just the GET call in two
+// controls, leaving the header branch and its return intact. Every shared
+// symbol must disappear with both paths absent and be linked by each path
+// independently. Neither control contributes names to the real build delta.
+func requireSealedReadSharing(t *testing.T, goBin, moduleRoot, tagSet, accept string, read, both []nmSymbol) map[string]bool {
+	t.Helper()
+	withoutRead := switchOverlay(t, "batch.go",
+		"serveSealedRead(ctx, conn, bearer, sealedRead, id)", "/* omit the sealed GET call */")
+	control := func(name, overlay string) []nmSymbol {
+		args := append([]string{"-overlay", overlay}, sealedCreateAllNoInline.extraArgs...)
+		return builtGatewaySymbols(t, goBin, moduleRoot, tagSet, name, args)
+	}
+	neither := control("without_read", withoutRead)
+	create := control("create_without_read", sealedCreateWithoutReadOverlay(t, accept, withoutRead))
+	for _, symbol := range neither {
+		if sealedCreateSymbolWithoutRead(symbol.name) || sealedCreateOffSymbolOn(tagSet, symbol.name) {
+			t.Errorf("with both paths absent the gateway (tags=%s) links %s", tagSet, symbol.name)
+		}
+	}
+	shared := make(map[string]bool)
+	for _, build := range []struct {
+		name         string
+		symbols      []nmSymbol
+		read, create bool
+	}{
+		{"neither", neither, false, false},
+		{"read", read, true, false},
+		{"create", create, false, true},
+		{"both", both, true, true},
+	} {
+		text := make(map[string]bool)
+		for _, symbol := range build.symbols {
+			if symbol.typ == "T" || symbol.typ == "t" {
+				text[symbol.name] = true
+			}
+		}
+		check := func(name string, want bool) {
+			if text[name] != want {
+				t.Errorf("%s (tags=%s) links %s: %v, want %v", build.name, tagSet, name, text[name], want)
+			}
+		}
+		check("main.main", true)
+		check("main.serveSealedRead", build.read)
+		check(sealedCustodyModulePath+"/internal/batch.(*Service).ReadSealed", build.read)
+		check(sealedFormatPrefix+"BatchFromReadHeaders", build.read)
+		check("main.serveSealedCreate", build.create)
+		check(sealedFormatPrefix+"OpenRequests", build.create)
+		check(sealedCustodyModulePath+"/internal/batch.(*Service).checkedCreateSummary", build.create)
+		check(sealedCustodyModulePath+"/internal/batch.(*Service).recheckCreateSummary", build.create)
+		check(sealedFormatPrefix+"VerifySummary", build.create)
+		for _, name := range sealedReadSharedSymbols {
+			check(name, build.read || build.create)
+			if build.create && !build.read && text[name] {
+				shared[name] = true
+			}
+		}
+	}
+	return shared
+}
+
 // requireSealedCreateRecognized makes what the create links and the lists
 // above omit a failure. Each of the builds of sealedCustodyGatewayBuilds,
 // and sealedCreateAllNoInline, is made of this tree, whose create switch is
@@ -425,10 +571,10 @@ type gatewayBuild struct {
 // tree the caller has already made; a build it does not hold, as when this
 // check runs alone, is made here. No symbol of a build with the create off
 // may be recognized as the create's, and every symbol that a build with it
-// at "accept" links and no build with it off does has to be. Every entry has
-// to match one of those where it applies, so that the lists name nothing no
-// build links: sealedCreateOnlySymbols on the GCP tag sets, where the create
-// has its keyring, and sealedCreateOnlySymbolsOutsideGCP on the others.
+// at "accept" links and no build with it off does has to be. Every exclusive
+// entry must match that delta where it applies (the GCP list on GCP and the
+// additional list outside GCP). The exact shared entries instead have to
+// match the independent builds of each path in requireSealedReadSharing.
 func requireSealedCreateRecognized(t *testing.T, goBin, moduleRoot, tagSet string, off map[string][]nmSymbol) {
 	t.Helper()
 	if sealedCreateMode != "off" {
@@ -440,6 +586,7 @@ func requireSealedCreateRecognized(t *testing.T, goBin, moduleRoot, tagSet strin
 		builds = append(builds, gatewayBuild{name: b.name, extraArgs: b.extraArgs})
 	}
 	offNames, acceptNames := map[string]bool{}, map[string]bool{}
+	var shared map[string]bool
 	for _, b := range builds {
 		symbols, made := off[b.name]
 		if made {
@@ -455,8 +602,12 @@ func requireSealedCreateRecognized(t *testing.T, goBin, moduleRoot, tagSet strin
 			}
 		}
 		args := append([]string{"-overlay", accept}, b.extraArgs...)
-		for _, symbol := range builtGatewaySymbols(t, goBin, moduleRoot, tagSet, "create_accept_"+b.name, args) {
+		accepted := builtGatewaySymbols(t, goBin, moduleRoot, tagSet, "create_accept_"+b.name, args)
+		for _, symbol := range accepted {
 			acceptNames[symbol.name] = true
+		}
+		if b.name == sealedCreateAllNoInline.name {
+			shared = requireSealedReadSharing(t, goBin, moduleRoot, tagSet, accept, symbols, accepted)
 		}
 	}
 	var added []string
@@ -479,9 +630,35 @@ func requireSealedCreateRecognized(t *testing.T, goBin, moduleRoot, tagSet strin
 		entries, list = sealedCreateOnlySymbolsOutsideGCP, "sealedCreateOnlySymbolsOutsideGCP"
 	}
 	for _, entry := range entries {
+		// Only a full symbol linked by the independent create control and
+		// the real GET can account for an entry outside the active delta.
+		// Prefixes, including (*canonical)., still need an exclusive match.
+		if shared[entry] && offNames[entry] && acceptNames[entry] {
+			continue
+		}
 		if !slices.ContainsFunc(added, func(name string) bool { return strings.Contains(name, entry) }) {
 			t.Errorf("%s matches nothing that only the create links (tags=%s): take it off %s", entry, tagSet, list)
 		}
+	}
+}
+
+func TestSealedCreateReadSharing(t *testing.T) {
+	seen := make(map[string]bool)
+	for _, name := range sealedReadSharedSymbols {
+		if seen[name] || !sealedCreateSymbolWithoutRead(name) || sealedCreateOffSymbol(name) {
+			t.Errorf("unexpected shared symbol %s", name)
+		}
+		seen[name] = true
+		// Reclassifying a function does not reclassify its closures,
+		// wrappers, or other symbols containing the same text.
+		for _, other := range []string{name + ".func1", name + "-fm", "other." + name} {
+			if !sealedCreateOffSymbol(other) {
+				t.Errorf("shared name also allowed %s", other)
+			}
+		}
+	}
+	if len(seen) != 24 {
+		t.Fatalf("got %d shared symbols, want 24", len(seen))
 	}
 }
 
@@ -492,6 +669,7 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 		"main.sealedFanOutModel",
 		"main.(*sealedCustodyHeldKeyring).OpenCreate",
 		"main.(*sealedCustodyHeldKeyring).OpenCreate.func1",
+		"main.(*sealedCustodyHeldKeyring).ResultSigningPublicKey",
 		"go:itab.*main.sealedCustodyHeldKeyring," + sealedCustodyModulePath + "/internal/batch.SealedKeyring",
 		sealedCustodyModulePath + "/internal/batch.HasSealBlock",
 		sealedCustodyModulePath + "/internal/batch.(*Service).CreateSealed",
@@ -500,6 +678,7 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 		sealedCustodyModulePath + "/internal/batch.(*Service).confirmSealedCreate",
 		sealedCustodyModulePath + "/internal/batch.(*Service).sealedRefusalAnswer.signer.func1",
 		sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).openCreate",
+		sealedCustodyModulePath + "/internal/batch.(*permittedSealedKeys).resultSigningPublicKey",
 		sealedCustodyModulePath + "/internal/batch.(*permittedOpener).Open",
 		"go:itab.*" + sealedCustodyModulePath + "/internal/batch.permittedOpener," + sealedCustodyModulePath + "/internal/batch/sealedfmt.Opener",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.OpenRequests",
@@ -507,6 +686,12 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.SignRefusal",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.SealDetail",
 		sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
+		sealedCustodyModulePath + "/internal/batch.(*Service).checkedCreateSummary",
+		sealedCustodyModulePath + "/internal/batch.(*Service).recheckCreateSummary",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.VerifySummary",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.SummarySignatureInput",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.SummaryUnsigned",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.verify",
 		sealedCustodyModulePath + "/internal/batch.(*heldProtector).openSealedManifest",
 		sealedCustodyModulePath + "/internal/batch.sealedJobMatchesCreate",
 		sealedCustodyModulePath + "/internal/batch.sealedFormError",
@@ -516,12 +701,18 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 		sealedCustodyModulePath + "/internal/batch.sealedStorageAPIError",
 		sealedCustodyModulePath + "/internal/batch.sealedTooLargeError",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.CheckResultKey",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.(*canonical).hash",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.(*canonical).anotherMethod",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.suite.publicKey",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.EncodeDetailPlaintext",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.Manifest.Encode",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseCreate.func1",
 		sealedCustodyModulePath + "/internal/custody.(*Keyring).EpochOfKey",
 		sealedCustodyModulePath + "/internal/custody.(*Keyring).EpochOfKey.deferwrap1",
+		sealedCustodyModulePath + "/internal/custody.(*Keyring).ResultSigningPublicKey",
+		sealedCustodyModulePath + "/internal/custody.(*Keyring).ResultSigningPublicKey.deferwrap1",
 		sealedCustodyModulePath + "/internal/custody.(*Keyring).Sign",
+		"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.Usage",
 		"type:.eq." + sealedCustodyModulePath + "/internal/batch/sealedfmt.nameAt",
 	} {
 		if !sealedCreateOffSymbol(name) {
@@ -541,6 +732,7 @@ func TestSealedCreateOffSymbolGuard(t *testing.T) {
 		"type:.eq." + sealedCustodyModulePath + "/internal/batch.permittedSealedKeys",
 		sealedCustodyModulePath + "/internal/batch/format3.Manifest.Encode",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseManifest",
+		sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseSummary",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.Manifest.valid",
 		sealedCustodyModulePath + "/internal/batch/sealedfmt.(*reader).base64",
 		sealedCustodyModulePath + "/internal/custody.(*Keyring).Has",
@@ -633,7 +825,7 @@ func TestSealedCreateOffSymbolsAreDeclared(t *testing.T) {
 			}
 		}
 	}
-	for _, symbol := range slices.Concat(sealedCreateOnlySymbols, sealedCreateOnlySymbolsOutsideGCP) {
+	for _, symbol := range slices.Concat(sealedCreateOnlySymbols, sealedCreateOnlySymbolsOutsideGCP, sealedReadSharedSymbols) {
 		var names []string
 		switch {
 		case strings.HasPrefix(symbol, "go:itab.*"):

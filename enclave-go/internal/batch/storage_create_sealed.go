@@ -3,6 +3,7 @@ package batch
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -259,34 +260,30 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	}
 	id := sealedBatch.ID
 
-	if s.storage == nil {
+	// A summary takes precedence even over a lost marker. Both looks
+	// precede the keys, including on an instance without a ready keyring.
+	// A second look after a marker covers a holder finishing meanwhile.
+	summary, found, err := lookForSummary(ctx, s.store, id)
+	var look heldMarkerLook
+	if err == nil && !found {
+		look, err = s.looks.startingLook(ctx, id)
+		if err == nil && look.givenUp() {
+			summary, found, err = lookForSummary(ctx, s.store, id)
+			if err == nil && !found {
+				return SealedAnswer{Err: sealedStorageAPIError(markerError(look, ""))}, "stored"
+			}
+		}
+	}
+	if s.storage == nil || s.storage.sealed == nil || !s.storage.ready() {
 		return SealedAnswer{Err: sealedKeyUnavailableError()}, "key"
 	}
-	keysReady := s.storage.sealed != nil && s.storage.ready()
-
-	// The first launch design's order under an id is: the deletion marker,
-	// the final summary, the lost marker. The first two are looked for here,
-	// in front of this look, by the changes that write those objects (lines
-	// 8 and 7 of that design's order of work). The markers come before the
-	// keys (step 3 design, the create's step 4): a batch that was given up
-	// is answered as such while the keyring is not ready yet too.
-	// Any other look, and a look that fails, leaves a keyring that is not
-	// ready with its own answer, the one it gave before markers were looked
-	// for. The look is held to the rule a read's look is held to: the look
-	// that counts after it can be another call's, and one that found no
-	// marker and has no age a read can trust, as one begun while the
-	// running clock could not be read, is as a look that failed.
-	look, err := s.looks.startingLook(ctx, id)
-	switch {
-	case err == nil && look.givenUp():
-		return SealedAnswer{Err: sealedStorageAPIError(markerError(look, ""))}, "stored"
-	case !keysReady:
-		return SealedAnswer{Err: sealedKeyUnavailableError()}, "key"
-	case err != nil:
+	if err != nil {
 		return SealedAnswer{Err: internalAPIError("batch storage unavailable")}, "storage"
 	}
-	if err := markerError(look, ""); err != nil {
-		return SealedAnswer{Err: sealedStorageAPIError(err)}, "stored"
+	if !found {
+		if err := markerError(look, ""); err != nil {
+			return SealedAnswer{Err: sealedStorageAPIError(err)}, "stored"
+		}
 	}
 
 	epoch, ok := s.storage.sealed.epochOfKey(create.Seal.Suite, create.Seal.KeyID)
@@ -301,12 +298,12 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	// From here on the create acts under the epoch's permission. Every
 	// store request it makes carries the permission's check, and the store
 	// asks it as the request is sent, after any wait for a token: no
-	// request is sent once the permission has ended. The marker reads above
+	// request is sent once the permission has ended. The looks above
 	// carry no check: they come before the permission on purpose.
 	p := s.storage.protector
 	permitted := heldFor(sendcheck.With(ctx, func() error { return p.usable(epoch.ID) }), epoch.ID)
 	epochs := sealedAnswerEpochs{create: epoch.ID}
-	status, body, apiErr, stage := s.createSealedPermitted(permitted, create, header, headerBytes, sealedBatch, epoch, owner, &epochs)
+	status, body, apiErr, stage := s.createSealedPermitted(permitted, create, sealedBatch, epoch, &epochs, summary, found)
 	// The line of the part under the permission is written before the way
 	// out asks for the permission: whatever the logger waits for comes
 	// before that question, never between it and the answer. The line
@@ -352,39 +349,52 @@ func (s *Service) loadSealedJobForAnswer(ctx context.Context, stored StoredObjec
 func (s *Service) createSealedPermitted(
 	ctx context.Context,
 	create sealedfmt.Create,
-	header sealedfmt.Header,
-	headerBytes []byte,
 	sealedBatch sealedfmt.Batch,
 	epoch HeldEpoch,
-	owner string,
 	epochs *sealedAnswerEpochs,
+	summary []byte,
+	found bool,
 ) (int, []byte, *APIError, string) {
-	id := sealedBatch.ID
+	id, header := sealedBatch.ID, sealedBatch.Header
+	if found {
+		final, apiErr, stage := s.checkedCreateSummary(summary, sealedBatch, epoch.ID)
+		if apiErr != nil {
+			return 0, nil, apiErr, stage
+		}
+		return s.sealedAcceptedAnswer(http.StatusOK, *final, epoch.ID, sealedBatch.HeaderHash)
+	}
 
-	// A read of the store can outlast the epoch's permission. After each
-	// read, before any answer that rests on what it found, the permission
-	// is asked for again: an instance that may no longer use the epoch says
-	// nothing of the job (step 3 design, the create's step 4), reads
-	// nothing more and writes nothing.
-	stored, err := s.store.Get(ctx, activeJobName(id))
-	if !s.storage.sealed.mayUse(epoch.ID) {
-		return 0, nil, sealedKeyUnavailableError(), "key"
-	}
-	if errors.Is(err, ErrNotFound) {
-		stored, err = s.store.Get(ctx, terminalJobName(id))
+	// A read can outlast permission. Only a definite absence permits
+	// looking under another name or starting a new job.
+	var existing job
+	var loadErr error
+	var hasRecord bool
+	for _, name := range []string{activeJobName(id), terminalJobName(id)} {
+		stored, err := s.store.Get(ctx, name)
 		if !s.storage.sealed.mayUse(epoch.ID) {
 			return 0, nil, sealedKeyUnavailableError(), "key"
 		}
-	}
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return 0, nil, internalAPIError("batch storage unavailable"), "storage"
-	}
-	if err == nil {
-		existing, loadErr := s.loadSealedJobForAnswer(ctx, stored, epochs)
-		// Opening a record reads its manifest.
-		if !s.storage.sealed.mayUse(epoch.ID) {
-			return 0, nil, sealedKeyUnavailableError(), "key"
+		if err == ErrNotFound && stored.Name == "" && stored.Data == nil && stored.Generation == 0 {
+			continue
 		}
+		if err != nil || stored.Name != name {
+			return 0, nil, internalAPIError("batch storage unavailable"), "storage"
+		}
+		hasRecord = true
+		existing, loadErr = s.loadSealedJobForAnswer(ctx, stored, epochs)
+		break
+	}
+
+	// Another holder may have finished during a record or manifest
+	// read, even removing the active record after the first look.
+	final, apiErr, stage := s.recheckCreateSummary(ctx, sealedBatch, epochs)
+	if apiErr != nil {
+		return 0, nil, apiErr, stage
+	}
+	if final != nil {
+		return s.sealedAcceptedAnswer(http.StatusOK, *final, epoch.ID, sealedBatch.HeaderHash)
+	}
+	if hasRecord {
 		if loadErr != nil {
 			if errors.Is(loadErr, errSealedConflict) {
 				return 0, nil, sealedIDConflictError(), "stored"
@@ -401,10 +411,8 @@ func (s *Service) createSealedPermitted(
 		return s.sealedAcceptedAnswer(http.StatusOK, existing.Batch, epoch.ID, sealedBatch.HeaderHash)
 	}
 
-	// The step 3 design lets an instance sign a refusal only when it found
-	// neither a record nor a final summary under the id; the look for the
-	// summary arrives with line 7 of the first launch design's order of
-	// work.
+	// Only a create that found neither a record nor a final summary can
+	// give a signed refusal or open the requests.
 	if s.storage.custody().Unix() >= epoch.SealNotAfter+sealedCreateGraceSeconds {
 		return s.sealedRefusalAnswer(id, sealedBatch.HeaderHash, epoch.ID, sealedfmt.ReasonSealWindowClosed)
 	}
@@ -413,7 +421,7 @@ func (s *Service) createSealedPermitted(
 		return s.sealedRefusalAnswer(id, sealedBatch.HeaderHash, epoch.ID, sealedfmt.ReasonHardEndBeyondEpoch)
 	}
 
-	opener, err := s.storage.sealed.openCreate(epoch.ID, create.Seal.KeyID, create.Seal.Enc, headerBytes)
+	opener, err := s.storage.sealed.openCreate(epoch.ID, create.Seal.KeyID, create.Seal.Enc, sealedBatch.HeaderRaw)
 	if err != nil {
 		switch {
 		case errors.Is(err, errHeldKeyUnavailable):
@@ -500,7 +508,7 @@ func (s *Service) createSealedPermitted(
 		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, int64(bad), notItem.Code, notItem.Message)
 	}
 
-	payload, err := json.Marshal(encryptedPayload{APIKeyLookupHash: owner, Requests: req.Requests})
+	payload, err := json.Marshal(encryptedPayload{APIKeyLookupHash: header.Owner, Requests: req.Requests})
 	if err != nil {
 		return 0, nil, internalAPIError("could not encode batch"), "clear"
 	}
@@ -510,11 +518,11 @@ func (s *Service) createSealedPermitted(
 		// under the limit, so this is not reached. Should it be, the
 		// answer is about opened requests, and it is sealed as any other.
 		over := sealedTooLargeError()
-		at := sealedInputPassesAt(owner, req.Requests, maxBatchPlaintextBytes)
+		at := sealedInputPassesAt(header.Owner, req.Requests, maxBatchPlaintextBytes)
 		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, at, over.Code, over.Message)
 	}
 
-	created, wrote, apiErr, stage := s.writeSealedCreate(ctx, id, epochs, header, sealedBatch.HeaderHash, createdAt, req, payload)
+	created, wrote, apiErr, stage := s.writeSealedCreate(ctx, sealedBatch, epochs, createdAt, req, payload)
 	if apiErr != nil {
 		return 0, nil, apiErr, stage
 	}
@@ -525,6 +533,65 @@ func (s *Service) createSealedPermitted(
 		status = http.StatusAccepted
 	}
 	return s.sealedAcceptedAnswer(status, created.Batch, epoch.ID, sealedBatch.HeaderHash)
+}
+
+// recheckCreateSummary runs only under the create's permission. A nil
+// batch with no error is a definite miss. A failed look cannot justify
+// opening the create or signing an answer from an earlier record.
+func (s *Service) recheckCreateSummary(ctx context.Context, b sealedfmt.Batch, epochs *sealedAnswerEpochs) (*Batch, *APIError, string) {
+	keys := s.storage.sealed.keys
+	if !keys.MayUse(epochs.create, epochs.records...) {
+		return nil, sealedKeyUnavailableError(), "key"
+	}
+	data, found, err := lookForSummary(ctx, s.store, b.ID)
+	if !keys.MayUse(epochs.create, epochs.records...) {
+		return nil, sealedKeyUnavailableError(), "key"
+	}
+	if err != nil {
+		return nil, internalAPIError("batch storage unavailable"), "storage"
+	}
+	if !found {
+		return nil, nil, ""
+	}
+	return s.checkedCreateSummary(data, b, epochs.create)
+}
+
+// checkedCreateSummary verifies the stored bytes with the epoch selected
+// by the create's sealing key. Nothing from storage selects a key. The
+// caller can sign a receipt only for a checked match. The 28-day limit
+// governs result reads, while a repeat asks for acceptance.
+func (s *Service) checkedCreateSummary(data []byte, b sealedfmt.Batch, epoch format3.EpochID) (*Batch, *APIError, string) {
+	key, err := s.storage.sealed.resultSigningPublicKey(epoch)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return nil, sealedKeyUnavailableError(), "key"
+	}
+	if sealedfmt.VerifySummary(key, data, b.ID) != nil {
+		return nil, storageAPIError(errStorageInvalid), "stored"
+	}
+	final, err := sealedfmt.ParseSummary(data)
+	if err != nil || final.BatchID != b.ID || final.HeaderHash != b.HeaderHash ||
+		final.Count != b.Header.Count || final.Epoch != epoch || final.Kept != nil ||
+		final.Completed+final.Failed != final.Count {
+		return nil, storageAPIError(errStorageInvalid), "stored"
+	}
+	usage := final.Usage
+	total := usage.PromptTokens + usage.CompletionTokens
+	if total > math.MaxInt || usage.CostMicrodollars > math.MaxInt {
+		return nil, storageAPIError(errStorageInvalid), "stored"
+	}
+	return &Batch{
+		ID: b.ID, Endpoint: b.Header.Endpoint, Model: b.Header.Model,
+		Status: final.Status, CreatedAt: final.CreatedAt, FinalizedAt: &final.FinalizedAt,
+		RequestCounts: RequestCounts{
+			Total: int(final.Count), Completed: int(final.Completed), Failed: int(final.Failed),
+		},
+		Usage: &Usage{
+			PromptTokens: int(usage.PromptTokens), CompletionTokens: int(usage.CompletionTokens),
+			TotalTokens: int(total), IsBYOK: usage.IsBYOK,
+			CostMicrodollars: int(usage.CostMicrodollars),
+			Cost:             float64(usage.CostMicrodollars) / 1_000_000,
+		},
+	}, nil, ""
 }
 
 // sealedJobMatchesCreate reports whether a stored job, whose manifest
@@ -721,16 +788,15 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 
 func (s *Service) writeSealedCreate(
 	ctx context.Context,
-	id string,
+	sealedBatch sealedfmt.Batch,
 	epochs *sealedAnswerEpochs,
-	header sealedfmt.Header,
-	headerHash [sealedfmt.HashSize]byte,
 	createdAt int64,
 	req CreateRequest,
 	payload []byte,
 ) (job, bool, *APIError, string) {
 	const unavailable = "batch storage unavailable"
 	epoch := epochs.create
+	id, header, headerHash := sealedBatch.ID, sealedBatch.Header, sealedBatch.HeaderHash
 	p := s.storage.protector
 	manifestName := manifestObjectName(id)
 
@@ -889,6 +955,15 @@ func (s *Service) writeSealedCreate(
 		}
 	}
 
+	// A competing create can have finished and removed its record
+	// while we prepared the input. Never recreate a job found finished.
+	final, apiErr, stage := s.recheckCreateSummary(ctx, sealedBatch, epochs)
+	if apiErr != nil {
+		return job{}, false, apiErr, stage
+	}
+	if final != nil {
+		return job{Batch: *final}, false, nil, ""
+	}
 	data, err := p.sealRecord(h, activeName, plain)
 	if err != nil {
 		if errors.Is(err, errHeldKeyUnavailable) {
@@ -903,17 +978,42 @@ func (s *Service) writeSealedCreate(
 		return job{}, false, internalAPIError(unavailable), "storage"
 	}
 	_, err = s.store.Put(writeCtx, activeName, data, PutCondition{Generation: 0})
-	if err == nil {
-		return j, true, nil, ""
+	wrote := err == nil
+	confirmed, ok := j, wrote
+	if !wrote {
+		if errors.Is(err, errHeldKeyUnavailable) {
+			return job{}, false, sealedKeyUnavailableError(), "key"
+		}
+		if _, refused := err.(refusedGCSPut); refused || err == ErrThrottled {
+			return job{}, false, internalAPIError(unavailable), "storage"
+		}
+		confirmed, ok = s.confirmSealedCreate(ctx, id, epochs, header, headerHash)
 	}
-	if errors.Is(err, errHeldKeyUnavailable) {
-		return job{}, false, sealedKeyUnavailableError(), "key"
+
+	// A competitor can publish the summary and remove its active record
+	// between our last look and a successful create-only write. Check
+	// before waking a worker or answering 202. A worker must also check
+	// before it runs a job, since the two names cannot be read and
+	// written atomically. Leave cleanup to the finisher.
+	if sendcheck.Check(ctx) != nil {
+		if wrote {
+			return job{}, false, sealedKeyUnavailableError(), "receipt"
+		}
+		return job{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
 	}
-	if _, refused := err.(refusedGCSPut); refused || err == ErrThrottled {
-		return job{}, false, internalAPIError(unavailable), "storage"
+	// Like the confirmation reads, this last look retains the send
+	// check through caller cancellation, even if both records vanished.
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	final, apiErr, stage = s.recheckCreateSummary(readCtx, sealedBatch, epochs)
+	cancel()
+	if apiErr != nil {
+		return job{}, false, apiErr, stage
 	}
-	if confirmed, ok := s.confirmSealedCreate(ctx, id, epochs, header, headerHash); ok {
-		return confirmed, false, nil, ""
+	if final != nil {
+		return job{Batch: *final}, false, nil, ""
+	}
+	if ok {
+		return confirmed, wrote, nil, ""
 	}
 	return job{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
 }

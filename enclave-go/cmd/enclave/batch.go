@@ -30,6 +30,7 @@ func maybeServeBatchRoute(
 	routePath string,
 	body []byte,
 	bearer string,
+	sealedRead batchapi.SealedReadHeaders,
 ) bool {
 	const base = "/api/beta/batches"
 	if routePath != base && !strings.HasPrefix(routePath, base+"/") {
@@ -67,6 +68,12 @@ func maybeServeBatchRoute(
 		return true
 	}
 	id := strings.TrimPrefix(routePath, base+"/")
+	// Either header selects only the sealed read path, even an empty or
+	// repeated field. Turning off creates leaves finished results readable.
+	if sealedRead != (batchapi.SealedReadHeaders{}) {
+		serveSealedRead(ctx, conn, bearer, sealedRead, id)
+		return true
+	}
 	result, apiErr := batchGateway.PrepareGet(ctx, bearer, id)
 	if apiErr != nil {
 		writeBatchError(conn, apiErr)
@@ -177,6 +184,20 @@ func writePreparedBatch(ctx context.Context, w io.Writer, prepared *batchapi.Pre
 		return err
 	}
 	return chunked.Complete()
+}
+
+// Keep the service admission until the final chunk or the interrupted
+// stream. After sending the head, a failed stream ends the connection.
+func serveSealedRead(ctx context.Context, conn io.Writer, bearer string, headers batchapi.SealedReadHeaders, id string) {
+	read, apiErr := batchGateway.ReadSealed(ctx, bearer, headers, id)
+	if apiErr != nil {
+		writeBatchError(conn, apiErr)
+		return
+	}
+	defer read.Release()
+	if err := writeSealedFinishedRead(ctx, conn, read); err != nil {
+		disableResponseReuse(conn)
+	}
 }
 
 // sealedFinishedAnswers is what writeSealedFinishedRead writes from:

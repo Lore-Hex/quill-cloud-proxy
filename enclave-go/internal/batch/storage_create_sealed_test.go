@@ -2827,7 +2827,7 @@ func TestSealedCreateWriterRefusesARecordThatIsNotTheHeaders(t *testing.T) {
 	clearStoreActivity(f.store)
 
 	epochs := sealedAnswerEpochs{create: heldTestEpoch}
-	_, wrote, apiErr, _ := f.service.writeSealedCreate(t.Context(), batchInfo.ID, &epochs, header, batchInfo.HeaderHash, f.clocks.clocks().Custody().Unix(), req, payload)
+	_, wrote, apiErr, _ := f.service.writeSealedCreate(t.Context(), batchInfo, &epochs, f.clocks.clocks().Custody().Unix(), req, payload)
 	if apiErr == nil || wrote {
 		t.Fatalf("writeSealedCreate = (wrote %v, %#v), want a refusal", wrote, apiErr)
 	}
@@ -3181,10 +3181,10 @@ func TestSealedCreatePermissionEndingDuringTheLookupSaysNothingOfTheJob(t *testi
 		p.mu.Unlock()
 	}
 	nothing := func(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch) {}
-	// reads is the lost marker's name and then the names given.
+	// reads begins with the summary and lost marker, then the names given.
 	reads := func(names ...func(string) string) func(string) []string {
 		return func(id string) []string {
-			out := []string{lostMarkerName(id)}
+			out := []string{summaryNameOf(t, id), lostMarkerName(id)}
 			for _, name := range names {
 				out = append(out, name(id))
 			}

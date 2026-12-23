@@ -474,6 +474,9 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 			if open, err := sealed.OpenCreate(format3.EpochID{}, heldAdapterLasting, "00112233445566778899aabbccddeeff", nil, nil); open != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 				t.Errorf("unavailable OpenCreate = %v, %v; want nil, ErrHeldEpochNotHeld", open != nil, err)
 			}
+			if key, err := sealed.ResultSigningPublicKey(format3.EpochID{}, heldAdapterLasting); key != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+				t.Errorf("unavailable ResultSigningPublicKey = %v, want ErrHeldEpochNotHeld", err)
+			}
 			if sig, err := sealed.Sign(format3.EpochID{}, heldAdapterLasting, []byte("message")); sig != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 				t.Errorf("unavailable Sign = %x, %v; want nil, ErrHeldEpochNotHeld", sig, err)
 			}
@@ -554,6 +557,21 @@ func TestSealedAdapterUnavailableAndRoundTrip(t *testing.T) {
 			t.Fatalf("changed ciphertext: err = %v, want unnamed open error", err)
 		}
 
+		// Both epochs are held. The result key must be a copy for the
+		// requested epoch even after a new one arrives.
+		for _, candidate := range ring.Public() {
+			id := format3.EpochID(candidate.Record.EpochID)
+			public, err := f.keys.ResultSigningPublicKey(id, heldAdapterLasting)
+			if err != nil || !bytes.Equal(public, candidate.ResultSigningKey) {
+				t.Fatalf("wrong verification key for held epoch, err = %v", err)
+			}
+			clear(public)
+			public, err = f.keys.ResultSigningPublicKey(id, heldAdapterLasting)
+			if err != nil || !bytes.Equal(public, candidate.ResultSigningKey) {
+				t.Fatal("caller changed the held public key")
+			}
+		}
+
 		// A signature verifies under the epoch's ResultSigningKey.
 		msg := []byte("receipt message")
 		sig, err := f.keys.Sign(epoch, heldAdapterLasting, msg)
@@ -609,6 +627,9 @@ func TestSealedAdapterWindowAndExpiry(t *testing.T) {
 		setTime(record.OpenNotAfter)
 		if _, err := lateOpen(heldAdapterLasting, aad, ciphertextLate); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("at OpenNotAfter: open = %v, want ErrHeldEpochNotHeld", err)
+		}
+		if key, err := f.keys.ResultSigningPublicKey(epoch, heldAdapterLasting); key != nil || !errors.Is(err, batch.ErrHeldEpochNotHeld) {
+			t.Fatalf("at OpenNotAfter: ResultSigningPublicKey = %v, want ErrHeldEpochNotHeld", err)
 		}
 		if _, err := f.keys.Sign(epoch, heldAdapterLasting, []byte("msg")); !errors.Is(err, batch.ErrHeldEpochNotHeld) {
 			t.Fatalf("at OpenNotAfter: Sign = %v, want ErrHeldEpochNotHeld", err)

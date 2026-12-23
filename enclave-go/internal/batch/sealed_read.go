@@ -3,9 +3,12 @@ package batch
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 // The finished-answers branch of a read of a sealed job
@@ -45,11 +48,25 @@ type SealedReadHeaders struct {
 // holds the stored summary, then one returned answer at a time from index 0
 // to the header's count minus 1, then sealedfmt.ReadResponseClose.
 type SealedFinishedRead struct {
-	store   ObjectStore
-	batchID string
-	count   int64
-	opening []byte
-	next    int64
+	store    ObjectStore
+	batchID  string
+	count    int64
+	opening  []byte
+	next     int64
+	released bool
+	release  func()
+}
+
+// Release ends a read after the last write or on an interrupted stream.
+// The caller uses the read serially, as for PreparedBatch.
+func (r *SealedFinishedRead) Release() {
+	if r == nil || r.released {
+		return
+	}
+	r.released = true
+	if r.release != nil {
+		r.release()
+	}
 }
 
 // Opening returns what the answer writes before its first stored answer.
@@ -61,6 +78,9 @@ func (r *SealedFinishedRead) Opening() []byte {
 // answer that is missing or cannot be handed on is an error at its index, and
 // the read goes no further: it never ends as if it were whole.
 func (r *SealedFinishedRead) Next(ctx context.Context) ([]byte, bool, error) {
+	if r.released {
+		return nil, false, errReadReleased
+	}
 	if r.next >= r.count {
 		return nil, false, nil
 	}
@@ -91,6 +111,83 @@ func (r *SealedFinishedRead) Next(ctx context.Context) ([]byte, bool, error) {
 	return returned, true, nil
 }
 
+// ReadSealed authenticates a request carrying either sealed header. A
+// successful read holds the work admission until its caller calls Release.
+// This image serves only finished results. It cannot answer for a running
+// schema 2 job until it has every managed operation (first launch, "The
+// storage reader").
+func (s *Service) ReadSealed(ctx context.Context, bearer string, headers SealedReadHeaders, id string) (*SealedFinishedRead, *APIError) {
+	if !s.work.enter() {
+		return nil, stoppedAPIError()
+	}
+	read, apiErr := s.readSealed(ctx, bearer, headers, id)
+	if apiErr != nil {
+		s.work.leave()
+		return nil, apiErr
+	}
+	read.release = sync.OnceFunc(s.work.leave)
+	return read, nil
+}
+
+func (s *Service) readSealed(ctx context.Context, bearer string, headers SealedReadHeaders, id string) (*SealedFinishedRead, *APIError) {
+	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
+		return nil, controlPlaneAPIError(err)
+	}
+	owner := trustedrouter.LookupHash(bearer)
+	read, apiErr := s.prepareSealedRead(ctx, owner, headers, id)
+	if apiErr != nil || read != nil {
+		return read, apiErr
+	}
+
+	// Another holder can finish between the first look and the observation
+	// of a lost marker or record. A fresh summary takes precedence, even
+	// when opening a record was what discovered the loss.
+	again := func(otherwise *APIError) (*SealedFinishedRead, *APIError) {
+		finished, apiErr := s.prepareSealedRead(ctx, owner, headers, id)
+		if finished != nil || apiErr != nil {
+			return finished, apiErr
+		}
+		return nil, otherwise
+	}
+	if err := s.readMarker(ctx, id, owner); err != nil {
+		if errors.Is(err, errStorageLost) {
+			return again(storageAPIError(err))
+		}
+		return nil, storageAPIError(err)
+	}
+
+	for _, name := range []string{activeJobName(id), terminalJobName(id)} {
+		stored, err := s.store.Get(ctx, name)
+		if err == ErrNotFound && stored.Name == "" && stored.Data == nil && stored.Generation == 0 {
+			continue
+		}
+		if err != nil || stored.Name != name {
+			return nil, internalAPIError("batch storage unavailable")
+		}
+		// Never enter the ordinary or shadow reader with sealed headers.
+		if _, ok := format3.ParseEnvelope(stored.Data); !ok {
+			return nil, storageAPIError(errStorageInvalid)
+		}
+		j, err := s.loadJob(ctx, stored, owner)
+		if errors.Is(err, errStorageOwner) {
+			return nil, unknownBatchAPIError()
+		}
+		if err == nil {
+			// Only schema 1 is currently served through the record path.
+			// It cannot satisfy a sealed read. Keep the refusal explicit
+			// if service support for schema 2 changes in another image.
+			err = errFormatNewer
+			if j.storage == nil || !j.storage.job.sealed {
+				err = s.invalidRecord(name, j.storage, 6)
+			}
+		}
+		return again(storageAPIError(err))
+	}
+	// Finishing can publish the summary and remove the active record
+	// after the first look. Check again before reporting an unknown job.
+	return again(unknownBatchAPIError())
+}
+
 // prepareSealedRead takes a read of the job id that carries the two headers,
 // by the caller whose key hashes to owner (as trustedrouter.LookupHash gives
 // it). It returns the read of the finished job; or nil and no answer when the
@@ -104,7 +201,7 @@ func (r *SealedFinishedRead) Next(ctx context.Context) ([]byte, bool, error) {
 // here: a sealed create with a pool block is refused, so no sealed Pool job
 // exists in the first launch.
 func (s *Service) prepareSealedRead(ctx context.Context, owner string, headers SealedReadHeaders, id string) (*SealedFinishedRead, *APIError) {
-	if headers.Repeated || headers.Header == "" || headers.Enc == "" {
+	if !headers.Sent || headers.Repeated || headers.Header == "" || headers.Enc == "" {
 		return nil, unknownBatchAPIError()
 	}
 	batch, err := sealedfmt.BatchFromReadHeaders(headers.Header, headers.Enc)
