@@ -6,10 +6,8 @@ package main
 // image digest.
 //
 // Only the exact value "dark" enables key custody: the manager runs in the
-// background and GET /sealing-key and /sealing-key/proof answer. The keys
-// serve sealed batches and any other job stored in format 3. Whether a new
-// sealed batch is taken is up to sealedCreateMode; in "test", only with a
-// key of the workspace that sealedTestWorkspaceHash names.
+// background and GET /sealing-key and /sealing-key/proof answer, while the gateway
+// does not use the key yet.
 // "off" and any other value behave as off: nothing of key custody is
 // constructed or started and both sealing routes are unknown on every
 // hostname tier.
