@@ -25,9 +25,11 @@ const (
 	confAIBase        = "https://" + confAIHost + "/v1"
 	confAIModel       = "deepseek/deepseek-v4.1-flash-1017"
 	confAINative      = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-	confAIPolicy      = "7b1a86d9273687c4df67f630192c9d652f93a3918a90ef24760dc2c06f066f97"
-	confAIMinRevision = 1797892072
-	confAIHead        = "02f6d917a4696b3458034e83015dec4d58318d9435abbc65d648898d45211c0c"
+	confAIModel1214   = "deepseek/deepseek-v4.1-flash-1214"
+	confAINative1214  = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+	confAIPolicy      = "8f76959869bf341ff1f127f462149d4af0cc649263ddcd8b249d3f02bd432ec0"
+	confAIMinRevision = 1798016380
+	confAIHead        = "a4b0810725c8404ecd256b656996f8e673caa8ef541323ac5bdb4800d9bd781f"
 )
 
 var errConfAI = errors.New("confidential-ai: attested session unavailable")
@@ -66,9 +68,19 @@ func confAIText(content any) bool {
 	return true
 }
 
+func confAIModelFor(native string) string {
+	switch native {
+	case confAINative:
+		return confAIModel
+	case confAINative1214:
+		return confAIModel1214
+	}
+	return ""
+}
+
 func confAIRoute(o InvokeOptions, body *qtypes.AnthropicMessagesRequest) bool {
-	if o.Provider != "confidential-ai" || o.Model != confAIModel || o.UpstreamModel != confAINative ||
-		o.ProviderAPIKey != "" || o.UsageType != "Credits" || o.EndpointID != confAIModel+"@confidential-ai/prepaid" ||
+	if o.Provider != "confidential-ai" || o.Model == "" || o.Model != confAIModelFor(o.UpstreamModel) ||
+		o.ProviderAPIKey != "" || o.UsageType != "Credits" || o.EndpointID != o.Model+"@confidential-ai/prepaid" ||
 		body == nil || len(body.Messages) == 0 {
 		return false
 	}

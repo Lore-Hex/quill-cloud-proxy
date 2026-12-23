@@ -13,8 +13,8 @@ import (
 
 const example = `{
   "schema": "c8s.routes/v1",
-  "revision": 1797892072,
-  "notBefore": "2026-12-21T22:27:52Z",
+  "revision": 1798016380,
+  "notBefore": "2026-12-23T08:59:40Z",
   "maxAgeSeconds": 86400,
   "hosts": {
     "api.candidate.confidential.ai": {
@@ -62,7 +62,7 @@ func TestTRPolicy(t *testing.T) {
 		}
 	}
 	check(v, meshHash, nodesHash, example, now, true)
-	updated := strings.ReplaceAll(strings.Replace(example, "1797892072", "1797892073", 1), "gateway-a", "gateway-b")
+	updated := strings.ReplaceAll(strings.Replace(example, "1798016380", "1798016381", 1), "gateway-a", "gateway-b")
 	newPolicy := []byte("next reviewed shape")
 	next := v
 	next.RouteDigest = trHash([]byte(updated))
@@ -131,7 +131,7 @@ func TestTRPolicy(t *testing.T) {
 		modify(&bad)
 		check(bad, meshHash, nodesHash, example, now, false)
 	}
-	renewal := strings.Replace(example, "1797892072", "1797892073", 1)
+	renewal := strings.Replace(example, "1798016380", "1798016381", 1)
 	v.RouteDigest = trHash([]byte(renewal))
 	check(v, meshHash, nodesHash, renewal, now, true)
 	for _, changed := range []string{
@@ -141,7 +141,7 @@ func TestTRPolicy(t *testing.T) {
 		strings.Replace(renewal, "api.candidate.confidential.ai", "c7360ed7-6a99-4ed4-ac74-901f79b287cc.stg.api.confidential.ai", 1),
 		strings.ReplaceAll(renewal, "confidential-inference-candidate", "confidential-inference-production"),
 		strings.Replace(renewal, "{", `{"newRoutingField":true,`, 1),
-		strings.Replace(renewal, "1797892073", "1797892071", 1),
+		strings.Replace(renewal, "1798016381", "1798016379", 1),
 		strings.Replace(renewal, "86400", "99999", 1),
 	} {
 		v.RouteDigest = trHash([]byte(changed))
@@ -177,12 +177,12 @@ func TestTRRotation(t *testing.T) {
 		return r.advance(cdschain.Body{Type: cdschain.TypeRoutes, Payload: payload})
 	}
 	// Candidate can move before production, but only to an admitted slot.
-	staged := strings.Replace(strings.Replace(example, "1797892072", "1797892073", 1), "gateway-a", "gateway-b", 2)
+	staged := strings.Replace(strings.Replace(example, "1798016380", "1798016381", 1), "gateway-a", "gateway-b", 2)
 	if !rotate(staged) || rotate(staged) || rotate(example) {
 		t.Fatal("expected a strictly newer revision only")
 	}
-	oldStg := strings.Replace(strings.Replace(staged, "1797892073", "1797892074", 1), "api.candidate.confidential.ai", "c7360ed7-6a99-4ed4-ac74-901f79b287cc.stg.api.confidential.ai", 1)
-	oldNS := strings.ReplaceAll(strings.Replace(staged, "1797892073", "1797892074", 1), "confidential-inference-candidate", "confidential-inference-production")
+	oldStg := strings.Replace(strings.Replace(staged, "1798016381", "1798016382", 1), "api.candidate.confidential.ai", "c7360ed7-6a99-4ed4-ac74-901f79b287cc.stg.api.confidential.ai", 1)
+	oldNS := strings.ReplaceAll(strings.Replace(staged, "1798016381", "1798016382", 1), "confidential-inference-candidate", "confidential-inference-production")
 	if rotate(oldStg) || rotate(oldNS) {
 		t.Fatal("accepted retired host or namespace")
 	}
@@ -195,11 +195,11 @@ func TestTRRotation(t *testing.T) {
 
 func TestTRReleaseFields(t *testing.T) {
 	const pricing = "https://ci-admin-next-loki.centralus.cloudapp.azure.com/api/gateway/pricing"
-	const workload = `{"containers":[{"digest":"` + firstImage + `","image":"ghcr.io/confidential-dot-ai/confidential-inference/gateway@` + firstImage + `","env":{"values":{"GATEWAY_PRICING_URL":"` + pricing + `","CI_FRAMEWORK_RELEASE":"v0.26.2","CI_FRAMEWORK_RELEASE_BUNDLE_SHA256":"` + firstBundle + `"}}}],"egress":[]}`
+	const workload = `{"containers":[{"digest":"` + firstImage + `","image":"ghcr.io/confidential-dot-ai/confidential-inference/gateway@` + firstImage + `","env":{"values":{"GATEWAY_PRICING_URL":"` + pricing + `","CI_FRAMEWORK_RELEASE":"v0.26.5","CI_FRAMEWORK_RELEASE_BUNDLE_SHA256":"` + firstBundle + `"}}}],"egress":[]}`
 	// The real collector configuration is a single argument. The deployment label
 	// is fixed to "candidate" and pinned by the base shape; only the single
 	// framework release label is normalized.
-	const arg = `--config=yaml:{"deployment_name":"candidate","attributes":[{"key":"k8s.cluster.name","value":"candidate"}],"log_statements":["set(log.cache[\"b\"][\"deployment\"], \"candidate\") where log.cache[\"keep\"] == true","set(log.cache[\"b\"][\"framework_release\"], \"v0.26.2\") where log.cache[\"keep\"] == true"]}`
+	const arg = `--config=yaml:{"deployment_name":"candidate","attributes":[{"key":"k8s.cluster.name","value":"candidate"}],"log_statements":["set(log.cache[\"b\"][\"deployment\"], \"candidate\") where log.cache[\"keep\"] == true","set(log.cache[\"b\"][\"framework_release\"], \"v0.26.5\") where log.cache[\"keep\"] == true"]}`
 	quoted, _ := json.Marshal(arg)
 	collector := `"telemetry-collector":{"containers":[{"args":{"argv":[` + string(quoted) + `]}}]}`
 	raw := `{"workloads":{"gateway-a":` + workload + `,"gateway-b":` + workload + `,` + collector + `}}`
@@ -208,8 +208,8 @@ func TestTRReleaseFields(t *testing.T) {
 	accept := func(doc string) bool {
 		return len(trSlots([]byte(doc), gateway, base)) == 2
 	}
-	next := strings.ReplaceAll(strings.ReplaceAll(workload, "v0.26.2", "v0.26.3"), firstImage, "sha256:"+strings.Repeat("a", 64))
-	nextLabel := strings.NewReplacer("v0.26.2", "v0.26.3")
+	next := strings.ReplaceAll(strings.ReplaceAll(workload, "v0.26.5", "v0.26.6"), firstImage, "sha256:"+strings.Repeat("a", 64))
+	nextLabel := strings.NewReplacer("v0.26.5", "v0.26.6")
 	overlap := strings.Replace(raw, workload, next, 1)
 	updated := strings.ReplaceAll(nextLabel.Replace(raw), firstImage, "sha256:"+strings.Repeat("a", 64))
 	if !accept(raw) || !accept(updated) || !accept(overlap) || !accept(strings.Replace(overlap, collector, nextLabel.Replace(collector), 1)) {
@@ -219,7 +219,7 @@ func TestTRReleaseFields(t *testing.T) {
 	if got := trSlots([]byte(single), gateway, base); !slices.Equal(got, []string{"gateway-a"}) {
 		t.Fatalf("single slot = %v, want [gateway-a]", got)
 	}
-	dupArg := strings.Replace(arg, `\"v0.26.2\")`, `\"v0.26.2\"), set(log.cache[\"b\"][\"framework_release\"], \"v0.26.2\")`, 1)
+	dupArg := strings.Replace(arg, `\"v0.26.5\")`, `\"v0.26.5\"), set(log.cache[\"b\"][\"framework_release\"], \"v0.26.5\")`, 1)
 	dupQuoted, _ := json.Marshal(dupArg)
 	dupCollector := `"telemetry-collector":{"containers":[{"args":{"argv":[` + string(dupQuoted) + `]}}]}`
 	dupDoc := `{"workloads":{"gateway-a":` + workload + `,"gateway-b":` + workload + `,` + dupCollector + `}}`
@@ -240,7 +240,7 @@ func TestTRReleaseFields(t *testing.T) {
 		strings.Replace(updated, pricing, pricing+"?other=1", 1),
 		strings.Replace(raw, `"GATEWAY_PRICING_URL":"`+pricing+`",`, "", 1),
 		strings.Replace(raw, `"values":{`, `"values":{"NEW_FIELD":"1",`, 1),
-		strings.Replace(raw, "v0.26.2", "v0.26.1", 1),
+		strings.Replace(raw, "v0.26.5", "v0.26.4", 1),
 		strings.Replace(raw, firstImage, firstBundle, 1),
 		strings.Replace(raw, firstImage, "sha256:"+strings.Repeat("a", 64), 2),
 		strings.Replace(raw, firstBundle, firstImage, 1),

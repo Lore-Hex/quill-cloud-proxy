@@ -91,10 +91,13 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		}
 		return strings.Replace(cloudflare, old, replacement, 1)
 	}
-	run := func(provider string, policy chatStreamPolicy, lines ...string) (string, error) {
+	runForModel := func(provider, model string, policy chatStreamPolicy, lines ...string) (string, error) {
 		var out bytes.Buffer
-		err := translateChatStream(strings.NewReader(strings.Join(lines, "\n\n")+"\n\n"), &out, provider, policy)
+		err := translateChatStreamForModel(strings.NewReader(strings.Join(lines, "\n\n")+"\n\n"), &out, provider, policy, model)
 		return out.String(), err
+	}
+	run := func(provider string, policy chatStreamPolicy, lines ...string) (string, error) {
+		return runForModel(provider, "", policy, lines...)
 	}
 	data := func(frames ...string) []string {
 		lines := make([]string, 0, len(frames)+1)
@@ -283,6 +286,7 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 		policy          chatStreamPolicy
 	}{
 		{"wafer", "m", strictChatStream}, {"confidential-ai", confAINative, strictChatStream},
+		{"confidential-ai", confAINative1214, strictChatStream},
 		{"onton", ontonNative, standardChatStream}, {"maple", "m", mapleToolStream},
 	} {
 		t.Run("reject for "+tc.provider, func(t *testing.T) {
@@ -290,10 +294,10 @@ func TestStrictStreamEmptyChoiceUsageTrailer(t *testing.T) {
 			end := strings.Replace(stop, `{`, `{"model":"`+tc.model+`",`, 1)
 			trailer := change(`"model":"m"`, `"model":"`+tc.model+`"`)
 			usage := strings.Replace(trailer, `[{"index":0,"delta":{},"finish_reason":null}]`, `[]`, 1)
-			if _, err := run(tc.provider, tc.policy, data(start, end, usage)...); err != nil {
+			if _, err := runForModel(tc.provider, tc.model, tc.policy, data(start, end, usage)...); err != nil {
 				t.Fatalf("rejected the ordinary trailer: %v", err)
 			}
-			if out, err := run(tc.provider, tc.policy, data(start, end, trailer)...); err == nil || strings.Contains(out, "event: message_stop") {
+			if out, err := runForModel(tc.provider, tc.model, tc.policy, data(start, end, trailer)...); err == nil || strings.Contains(out, "event: message_stop") {
 				t.Fatal("accepted the empty-choice trailer")
 			}
 		})

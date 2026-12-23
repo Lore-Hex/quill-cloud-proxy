@@ -23,17 +23,17 @@ import (
 const (
 	nodesHash     = "747dac5b8cdd2e627c84218c783a3dc78342b0f6e55adae1a9309819f97d6a8a"
 	meshHash      = "2700bccc12fa5aff66baf9d8a368f69752fb39efae8b60c62de80338a07b214a"
-	currentPolicy = "7b1a86d9273687c4df67f630192c9d652f93a3918a90ef24760dc2c06f066f97"
-	firstRoute    = "edc28719ce1963fe12e1a597746cc04266af8e76df6bd0c5d1b8695510426d51"
-	firstRevision = 1797892072
-	firstSeq      = 14
-	firstHead     = "02f6d917a4696b3458034e83015dec4d58318d9435abbc65d648898d45211c0c"
-	// Canonical JSON of the reviewed seq 13 allowlist minus its gateway,
-	// and that gateway minus only the four release fields checked below.
-	baseShape    = "a77d9b1e3d3ad45e940218285fdc0716fcb0c8792915d5a45c1e79ef3989ca58"
-	gatewayShape = "d7fcc3089a1d63f5fe01edafaba446ae3b166b11bec5b7edf53276eab5b7b164"
-	firstImage   = "sha256:4b4911e164ecf9207f5dc74ce79e3ed755153cb6aafe011da2534cca5251eac4"
-	firstBundle  = "sha256:43e681480268d4d668de24462debde5ae8d8c7fe2da0d5e0b23931353541d4a1"
+	currentPolicy = "8f76959869bf341ff1f127f462149d4af0cc649263ddcd8b249d3f02bd432ec0"
+	firstRoute    = "1ab1c6765fc395aa1f6e73c39f54ac0dd9f6376ef5491d0a854281955f1db8c5"
+	firstRevision = 1798016380
+	firstSeq      = 26
+	firstHead     = "a4b0810725c8404ecd256b656996f8e673caa8ef541323ac5bdb4800d9bd781f"
+	// Canonical JSON of the reviewed seq 24 allowlist minus its gateways,
+	// and dual-model gateway-a minus only the four release fields checked below.
+	baseShape    = "2be3959077f3ce5d3cc0307a19c1509af81730e2f08e5d48794a7458d571a096"
+	gatewayShape = "b22b09ed9fe15ad1d0f6237146b1b6f80a66e1d09353a409bdc7c709378ba794"
+	firstImage   = "sha256:9e9693428b1b64bf63b6894ef1ecc5304855f80d1c0e28249902d3b69feb6186"
+	firstBundle  = "sha256:a0d6afa72c304850661b025a013a0425673bca15a4d1d6f69e6f10a532f290c1"
 )
 
 var history = []string{
@@ -42,6 +42,12 @@ var history = []string{
 	"sha256:77ad5d3732737837d6df3c053d1640053b6758a5b052f2fdb4649c6bf10296ac",
 	"sha256:2308d337fe335e9324a0abca5e9cb46dd7f4201542801c538a1eccf39e9f3e49",
 	"sha256:9bd70e58e4690787e98df65e9a23526c0f1aa563826f8ec5f1a6527d7d828a30",
+	"sha256:7b1a86d9273687c4df67f630192c9d652f93a3918a90ef24760dc2c06f066f97",
+	"sha256:c6a0fdee7b53e94aee6288e47bdfaf63bd5ecf7b770f780fcff9635a2e6b4400",
+	"sha256:688d6a29a77140f3f0539ddc55035541ab57335175d12bd9aa2211db7b25734e",
+	"sha256:9b0b4011a67c894b01a603d2f29b9bdebccee715f9727c266a8c734437dd6597",
+	"sha256:6735051a8c2d69c4173146b325f46190dad4cfda3308361a6cde48754896cccd",
+	"sha256:f2490c8c454d7a86df6b2a34ed7dc16446250acf569ff03fad766aa18e613a6d",
 	"sha256:" + currentPolicy,
 }
 
@@ -105,7 +111,7 @@ func (e *EndpointAttester) TRProof(ctx context.Context, previous string) (TRSess
 	}
 	// Attest has verified genesis, every signed transition, the TA and
 	// the quote. Never derive these inputs from an independent HTTP fetch.
-	slots := trSlots(s.chain.Allowlist, gatewayShape, baseShape)
+	slots := trApprovedSlots(s.chain.Allowlist)
 	policies := trJournal(s.chain.Policies, s.chain.Allowlist)
 	if len(slots) == 0 || policies == nil {
 		return TRSession{}, errTRPolicy
@@ -176,11 +182,20 @@ func trCollector(workloads map[string]any, releases []string) bool {
 	for _, release := range releases {
 		label := prefix + release + `\")`
 		if strings.Count(config, label) == 1 {
-			argv[0] = strings.Replace(config, label, prefix+`v0.26.2\")`, 1)
+			argv[0] = strings.Replace(config, label, prefix+`v0.26.5\")`, 1)
 			return true
 		}
 	}
 	return false
+}
+
+func trApprovedSlots(raw []byte) []string {
+	// The exact rollout policy retains the 1017-only gateway-b. Neither
+	// host may route there. New policies must use the dual-model shape.
+	if trHash(raw) == currentPolicy {
+		return []string{"gateway-a"}
+	}
+	return trSlots(raw, gatewayShape, baseShape)
 }
 
 // Keep the rest of the policy byte-for-byte equivalent after JSON
@@ -210,10 +225,10 @@ func trSlots(raw []byte, gateway, base string) []string {
 		tag, _ := values["CI_FRAMEWORK_RELEASE"].(string)
 		bundle, _ := values["CI_FRAMEWORK_RELEASE_BUNDLE_SHA256"].(string)
 		image, _ := c["digest"].(string)
-		if !releaseTag.MatchString(tag) || !semver.IsValid(tag) || semver.Compare(tag, "v0.26.2") < 0 ||
+		if !releaseTag.MatchString(tag) || !semver.IsValid(tag) || semver.Compare(tag, "v0.26.5") < 0 ||
 			!releaseDigest.MatchString(bundle) || !releaseDigest.MatchString(image) ||
 			c["image"] != "ghcr.io/confidential-dot-ai/confidential-inference/gateway@"+image ||
-			(tag == "v0.26.2" && (image != firstImage || bundle != firstBundle)) {
+			(tag == "v0.26.5" && (image != firstImage || bundle != firstBundle)) {
 			return nil
 		}
 		delete(c, "digest")
@@ -245,7 +260,7 @@ func (r *trRotation) advance(body cdschain.Body) bool {
 		if cdschain.DecodeStrict(body.Payload, &p) != nil {
 			return false
 		}
-		r.slots = trSlots(p.Allowlist, gatewayShape, baseShape)
+		r.slots = trApprovedSlots(p.Allowlist)
 		return len(r.slots) != 0
 	case cdschain.TypeRoutes:
 		var p cdschain.Routes

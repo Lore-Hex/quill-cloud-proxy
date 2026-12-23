@@ -22,12 +22,18 @@ func TestConfidentialNeverUsesLocalSpendLeaseAdmission(t *testing.T) {
 
 func TestConfidentialAIManagedTextRoute(t *testing.T) {
 	const provider, model, native = "confidential-ai", "deepseek/deepseek-v4.1-flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+	const next, nextNative = "deepseek/deepseek-v4.1-flash-1214", "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 	noFallback := false
 	for _, tc := range []struct {
 		floor, model, upstream, usage string
 		want                          bool
 	}{
 		{"confidential", model, native, "Credits", wantConfidentialAI},
+		{"confidential", next, nextNative, "Credits", wantConfidentialAI},
+		{"confidential", model, nextNative, "Credits", false},
+		{"confidential", next, native, "Credits", false},
+		{"confidential", next, nextNative, "BYOK", false},
+		{"trusted", next, nextNative, "Credits", false},
 		{"trusted", model, native, "Credits", false},
 		{"trusted", model, native, "BYOK", false},
 		{"confidential", model, native, "BYOK", false},
