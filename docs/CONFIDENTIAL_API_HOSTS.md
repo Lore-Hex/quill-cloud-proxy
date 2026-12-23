@@ -6,8 +6,10 @@ Every inference request runs at `provider.min_privacy="confidential"` (or
 out, or sends `"provider": null`, the hostname supplies its own level, so a
 standard OpenAI-style request works unchanged. Only the `provider` value is
 rewritten; the receipt's request hash still covers the body as sent. An explicit
-lower or empty value, or a case variant of the `provider` key, is still refused
-with `400`. Neither ZDR alone nor the `e2e` model alias substitutes for the level.
+lower or empty value is still refused with `400`. A body the gateway could read
+two ways (a duplicate `provider` key, or a case variant of `provider` or
+`min_privacy`) is left exactly as sent and validated as before. Neither ZDR
+alone nor the `e2e` model alias substitutes for the level.
 
 ## Enforcement
 

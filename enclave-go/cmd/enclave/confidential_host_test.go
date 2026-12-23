@@ -215,7 +215,7 @@ func TestPrivacyHostsDefaultMissingMinPrivacy(t *testing.T) {
 			`{"model":"m","provider":null}`,
 			`{"model":"m","provider":{}}`,
 			`{"model":"m","provider":{"allow_fallbacks":false,"order":["tinfoil"]}}`,
-			`{"provider":{"min_privacy":"open"},"model":"m","provider":{"only":["tinfoil"]}}`,
+			`{"\u0070rovider":{}}`,
 		} {
 			for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
 				out := applyHostPrivacyDefault(tc.ctx, "POST", path, []byte(body))
@@ -272,6 +272,15 @@ func TestPrivacyHostsKeepExplicitOrUnparseableRouting(t *testing.T) {
 		{confidential, `{"model":"m"} {"provider":{"min_privacy":"confidential"}}`, "invalid_request_error"},
 		{confidential, `[]`, "invalid_request_error"},
 		{confidential, `{"PROVIDER":null}`, "confidential_privacy_required"},
+		// A case-variant min_privacy key is left for validation, which reads
+		// keys case-insensitively, instead of gaining a second spelling.
+		{confidential, `{"provider":{"MIN_PRIVACY":"zdr"}}`, "confidential_privacy_required"},
+		{trusted, `{"provider":{"Min_Privacy":"open","only":["tinfoil"]}}`, "trusted_privacy_required"},
+		// Duplicate provider keys are left untouched: encoding/json merges them,
+		// and a first-wins reader would see a different value.
+		{confidential, `{"provider":{"min_privacy":"open"},"model":"m","provider":{"only":["tinfoil"]}}`, "confidential_privacy_required"},
+		{confidential, `{"provider":{"only":["tinfoil"]},"provider":null}`, "confidential_privacy_required"},
+		{trusted, `{"provider":{},"provider":{}}`, "trusted_privacy_required"},
 	} {
 		out := applyHostPrivacyDefault(tc.ctx, "POST", "/v1/chat/completions", []byte(tc.body))
 		if string(out) != tc.body {
@@ -289,6 +298,14 @@ func TestPrivacyHostsKeepExplicitOrUnparseableRouting(t *testing.T) {
 	if out := applyHostPrivacyDefault(confidential, "POST", "/v1/audio/transcriptions", []byte(`{}`)); string(out) != `{}` {
 		t.Fatalf("multipart route rewritten: %s", out)
 	}
+	for _, path := range []string{"/v1/embeddings", "/v1/responses/input_tokens"} {
+		if out := applyHostPrivacyDefault(trusted, "POST", path, []byte(`{}`)); string(out) != `{}` {
+			t.Fatalf("trusted host rewrote %s, which it refuses: %s", path, out)
+		}
+		if out := applyHostPrivacyDefault(confidential, "POST", path, []byte(`{}`)); string(out) == `{}` {
+			t.Fatalf("confidential host did not default %s", path)
+		}
+	}
 }
 
 func TestTrustedHostAcceptsStandardOpenAIRequest(t *testing.T) {
@@ -297,8 +314,11 @@ func TestTrustedHostAcceptsStandardOpenAIRequest(t *testing.T) {
 		raw := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s", host, len(body), body)
 		conn := &confidentialSNIConn{newScriptedConn(raw, nil), host}
 		serveOne(context.Background(), conn, auth.New(nil), nil, nil, nil, nil, nil)
-		if got := conn.writes.String(); strings.Contains(got, "privacy_required") {
-			t.Fatalf("%s refused a standard request: %s", host, got)
+		// With no control plane configured, a request that passes the privacy
+		// check stops at the routing-availability check; anything else means
+		// it failed earlier, for whatever reason.
+		if got := conn.writes.String(); !strings.Contains(got, `"code":"confidential_routing_unavailable"`) {
+			t.Fatalf("%s did not pass the privacy check: %s", host, got)
 		}
 	}
 }

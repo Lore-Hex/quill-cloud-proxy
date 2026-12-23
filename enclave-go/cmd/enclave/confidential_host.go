@@ -70,16 +70,24 @@ func validatePrivacyHostRequestWithCustodyMode(ctx context.Context, method, path
 // hostnames. Any value the caller does send is kept and validated as before,
 // so an explicit lower tier is still refused. Only the provider value is
 // rewritten; every other byte of the body is left as the caller sent it.
+// Bodies a second reader could interpret differently (a duplicate or
+// case-variant "provider" key, or a case-variant min_privacy key) are left
+// untouched, so validation sees exactly what the caller sent.
 func applyHostPrivacyDefault(ctx context.Context, method, path string, body []byte) []byte {
 	if method != "POST" || !trustedrouter.ConfidentialOnly(ctx) {
 		return body
 	}
+	level := "confidential"
 	switch path {
-	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/responses/input_tokens", "/v1/embeddings":
+	case "/v1/chat/completions", "/v1/responses", "/v1/messages":
+	case "/v1/responses/input_tokens", "/v1/embeddings":
+		if trustedrouter.TrustedOnly(ctx) {
+			// Refused on the trusted hostname anyway; skip the work.
+			return body
+		}
 	default:
 		return body
 	}
-	level := "confidential"
 	if trustedrouter.TrustedOnly(ctx) {
 		level = "trusted"
 	}
@@ -108,8 +116,10 @@ func applyHostPrivacyDefault(ctx context.Context, method, path string, body []by
 		if json.Unmarshal(value, &provider) != nil || provider == nil {
 			return body
 		}
-		if _, ok := provider["min_privacy"]; ok {
-			return body
+		for name := range provider {
+			if strings.EqualFold(name, "min_privacy") {
+				return body
+			}
 		}
 		trimmed := bytes.TrimSpace(value[1:])
 		separator := ","
@@ -118,14 +128,22 @@ func applyHostPrivacyDefault(ctx context.Context, method, path string, body []by
 		}
 		replacement = append([]byte(`{"min_privacy":"`+level+`"`+separator), value[1:]...)
 	}
-	out := make([]byte, 0, len(body)+len(replacement))
+	out := make([]byte, 0, len(body)-(end-start)+len(replacement))
 	out = append(out, body[:start]...)
 	out = append(out, replacement...)
 	return append(out, body[end:]...)
 }
 
-// topLevelValueSpan returns the byte span of the last top-level value for key,
-// matching encoding/json, which keeps the last duplicate key.
+// skipJSONValue lets the decoder validate and step over a value without
+// copying it; json.Decoder hands UnmarshalJSON a view of its own buffer.
+type skipJSONValue struct{}
+
+func (*skipJSONValue) UnmarshalJSON([]byte) error { return nil }
+
+// topLevelValueSpan returns the byte span of the top-level value for key. A
+// duplicate key is an error: encoding/json merges repeated objects into one
+// value, and other readers keep the first or last copy, so no single span
+// would match every reader.
 func topLevelValueSpan(body []byte, key string) (start, end int, found bool, err error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -138,23 +156,30 @@ func topLevelValueSpan(body []byte, key string) (start, end int, found bool, err
 		}
 		name, _ := tok.(string)
 		before := int(dec.InputOffset())
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return 0, 0, false, err
-		}
-		after := int(dec.InputOffset())
 		if name != key && strings.EqualFold(name, key) {
 			// encoding/json matches keys case-insensitively; leave such bodies
 			// to validation rather than guess which spelling a reader uses.
 			return 0, 0, false, errors.New("ambiguous key spelling")
 		}
-		if name == key {
-			offset := bytes.Index(body[before:after], raw)
-			if offset < 0 {
-				return 0, 0, false, errors.New("value not found")
+		if name != key {
+			if err := dec.Decode(&skipJSONValue{}); err != nil {
+				return 0, 0, false, err
 			}
-			start, end, found = before+offset, before+offset+len(raw), true
+			continue
 		}
+		if found {
+			return 0, 0, false, errors.New("duplicate key")
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return 0, 0, false, err
+		}
+		after := int(dec.InputOffset())
+		offset := bytes.Index(body[before:after], raw)
+		if offset < 0 {
+			return 0, 0, false, errors.New("value not found")
+		}
+		start, end, found = before+offset, before+offset+len(raw), true
 	}
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
 		return 0, 0, false, errors.New("unterminated JSON object")

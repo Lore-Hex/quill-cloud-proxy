@@ -1014,6 +1014,8 @@ func serveOneRequest(
 		ctx = trustedrouter.WithConfidentialOnly(ctx)
 	}
 	confidential := trustedrouter.ConfidentialOnly(ctx)
+	// Log the size the caller sent, not the size after the privacy default.
+	startLogBodyBytes := len(body)
 	if confidential {
 		body = applyHostPrivacyDefault(ctx, method, routePath, body)
 	}
@@ -1059,7 +1061,7 @@ func serveOneRequest(
 		requestLogID,
 		method,
 		routePath,
-		len(body),
+		startLogBodyBytes,
 		requestIdentity,
 	)
 	// Discovery must work before authentication and confidential-origin policy.
