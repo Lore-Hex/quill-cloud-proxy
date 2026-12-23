@@ -297,13 +297,13 @@ managed deadline.
   The charge is the one the gateway reports after it has priced the
   settlement, the price it promised included when the settlement of an
   item's first attempt is left to be retried. A cost that is not known
-  never replaces a known one. The customer sees a cost in the response
-  of an item that succeeded, and the sum of all of them, those of failed
-  items too, in the final summary. The answer of a failed item has its
-  error and no cost. The sum can differ from what was charged: a cost
-  that the gateway never learned is not in it, and a promised price can
-  be booked as another one. What is owed is what the control plane's
-  ledger says.
+  never replaces a known one. The customer sees a cost that is known in
+  the response of an item that succeeded, and the sum of all of them,
+  those of failed items too, in the final summary. The answer of a
+  failed item has its error and no cost. The sum can differ from what
+  was charged: a cost that the gateway never learned is not in it, and a
+  promised price can be booked as another one. What is owed is what the
+  control plane's ledger says.
 - **An item's state stands in its answer, and nowhere else.** S keeps the
   separate state object of today beside each answer, as an index that is
   rebuilt when it is missing. A worker reads and checks every stored answer
@@ -392,11 +392,11 @@ exist are run, read and finished by that image.
 The first images that carried `test` gave each attempt of an item a nonce
 of its own. They run and finish sealed jobs. But when such an image and one
 with the common nonce take a job over from each other, in either direction,
-the items that were in hand are refused and end as failed items. Under
-`test` that can happen only to our own jobs, and no job that was running
-then is evidence for "Qualification". Under `accept` it must not happen, so
-both the image that runs and the one that a rollback returns to have the
-common nonce by then.
+the items in hand that have an authorization are refused and end as failed
+items. Under `test` that can happen only to our own jobs, and no job that
+was running then is evidence for "Qualification". Under `accept` it must
+not happen, so both the image that runs and the one that a rollback returns
+to have the common nonce by then.
 
 The first image with every capability may itself carry `test`. The one
 exception in the first row is the image that ran before it, so that a
@@ -920,11 +920,14 @@ indexes an authorization by the key it was made under, and each
 settlement or refund carries the id of the authorization it closes, so
 the item's charges are the settlements of the authorizations found under
 its key. The person gives back what is still outstanding, once, and
-records it. An amount is never taken from an object in the bucket. An
-authenticated owner's claim for an index is accepted: the item's state
-is sealed, so nobody else can say which item lost. This is a promise on
-request. It does not show that every such charge was found, and the
-public text does not say so.
+records it. An amount is never taken from an object in the bucket. The
+control plane may delete its record of a charge from 30 days after it
+settled (its runbook, "Sealed batch compensation"). Where the ledger no
+longer shows a charge, the person and the customer agree on an amount
+instead, and the record says so. An authenticated owner's claim for an
+index is accepted: the item's state is sealed, so nobody else can say
+which item lost. This is a promise on request. It does not show that
+every such charge was found, and the public text does not say so.
 
 ## What is deferred
 

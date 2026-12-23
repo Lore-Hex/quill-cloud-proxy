@@ -1717,7 +1717,10 @@ func buildRefundBody(
 // not done it three rounds running (Fusion's, the key-resolution one, the
 // version-skew ones in this file). It is a property of a refund, so it
 // lives here: the request's values are kept, its cancellation is dropped,
-// and the call gets its own deadline.
+// and the call gets its own deadline. An item of a sealed batch is the
+// exception. Nothing leaves for it when its job may send nothing more, and no
+// refund once its run was stopped (unlessStopped): the item's next attempt
+// needs the hold.
 func (c *Client) postRefund(ctx context.Context, auth *Authorization, endpoint int, body []byte, bootAuth string) (*SettleResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
