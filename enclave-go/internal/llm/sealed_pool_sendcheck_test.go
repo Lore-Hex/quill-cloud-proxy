@@ -190,8 +190,11 @@ func chutesForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Clien
 }
 
 // tinfoilForSealedPool is the tinfoil client over its attested transport. The
-// provider's certificate has changed since the last verification, so the item
-// is sent once more, over the transport of the new one.
+// provider's certificate has changed since the last verification, so the
+// provider is verified again and the item is sent once more, over the transport
+// of the new one. The two verifications ask the check of the context that they
+// are given, as the real ones do
+// (TestSealedPoolItemAsksBeforeTinfoilIsVerifiedAgain).
 func tinfoilForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Client {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -201,10 +204,18 @@ func tinfoilForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Clie
 	}))
 	t.Cleanup(server.Close)
 	proof := validTestSidecarPayload()
-	current := func(context.Context) (*sidecarPayload, error) { return proof, nil }
+	verify := func(event string) func(context.Context) (*sidecarPayload, error) {
+		return func(ctx context.Context) (*sidecarPayload, error) {
+			if err := sendcheck.Check(ctx); err != nil {
+				return nil, err
+			}
+			log.add(event)
+			return proof, nil
+		}
+	}
 	transport := &attestedRoundTripper{
 		expected: proof.FP, policy: proof.Policy, verifiedAt: proof.VerifiedAt, expiresAt: proof.ExpiresAt, codeDigest: proof.CodeDigest,
-		check: current, resolve: current,
+		check: verify("the last proof"), resolve: verify("a new proof"),
 		transport: &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
 			log.add(eventConnected)
 			return nil, errCertFingerprintMismatch
@@ -270,7 +281,7 @@ func TestSealedPoolItemAsksBeforeEveryRequestToAProvider(t *testing.T) {
 		}},
 		// The first connection is not to the provider that was verified.
 		{sealedPoolRoute("tinfoil", "z-ai/glm-5.3", "glm-5-3"), tinfoilForSealedPool, []string{
-			eventConnected, eventConnected, "the item",
+			"the last proof", eventConnected, "a new proof", eventConnected, "the item",
 		}},
 		{confAITestRoute(), confidentialAIForSealedPool, []string{eventConnected, "the item"}},
 	} {
@@ -311,6 +322,28 @@ func TestSealedPoolItemAsksBeforeEveryRequestToAProvider(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestSealedPoolItemAsksBeforeTinfoilIsVerifiedAgain: an item's own invocation
+// verifies tinfoil again when the last proof has ended or the certificate has
+// changed. For that the gateway fetches a document from the provider, and has a
+// local process verify it as well. Both requests ask the item's check. It
+// refuses here, so nothing is connected to.
+func TestSealedPoolItemAsksBeforeTinfoilIsVerifiedAgain(t *testing.T) {
+	log := &sendLog{refuseAt: 1}
+	ctx, _, sends := sealedPoolSendContext(t, sealedPoolRoute("tinfoil", "z-ai/glm-5.3", "glm-5-3"), log)
+	if _, _, err := fetchExpectedTLSPubkeyFPWithPolicy(ctx); !errors.Is(err, errClaimEnded) || !sends.Refused() {
+		t.Fatalf("the provider's document: %v, refused %v", err, sends.Refused())
+	}
+	if _, err := fetchTinfoilProof(ctx, true); !errors.Is(err, errClaimEnded) {
+		t.Fatalf("the local process: %v", err)
+	}
+	if proof, err := resolveExpectedAttestation(ctx); err == nil || proof != nil {
+		t.Fatalf("a new proof although both were refused: %v, %v", proof, err)
+	}
+	if want := []string{eventRefused, eventRefused, eventRefused, eventRefused}; !reflect.DeepEqual(log.events, want) {
+		t.Fatalf("asked %q, want one refusal for each of the four requests", log.events)
 	}
 }
 
