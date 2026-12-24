@@ -562,13 +562,14 @@ four things more.
    way to the trust hosts. And a release of the image that is already
    the only one listed leaves the list naming one image, under which
    every instance may still make an epoch. It is refused at entry.
-   Machines of that image are replaced with the next image.
+   Machines of that image are replaced by the guarded removal by name
+   (below), or with the next image.
 2. **Every instance's attested document names that list**, by its time of
    issue and its hash.
 3. **No machine that could hold a key is outside the inventory.** A
    gateway that runs outside the inventoried groups (a standby group, a
    machine made by hand) with an image the list names refuses the entry,
-   until it is removed, by name and after its check (below), or taken
+   until it is removed, for which there is no procedure yet (below), or taken
    into the inventory. That its traffic is kept apart does not keep it
    apart from custody. A reference that cannot be resolved to a digest
    counts as one the list names.
@@ -723,37 +724,33 @@ the incoming image and proves every epoch, those of E0 that have not
 expired among them. Only then is the list narrowed, and with that
 instances may make epochs again.
 
-**Removals outside a release** are by name, and there are two: the tool
-that moves a group out of a zone, or takes one named gateway out of an
-enlarged group, and a person who removes a machine that is not meant to
-exist. Straight before either, a read-only check asks every gateway for
-its signed proof. Two gateways that stay have to prove every epoch that
-any gateway proves; as before the last wave, a gateway counts only while
-nothing is replacing or draining it. Otherwise nothing is removed.
+**Removals outside a release** are by name, and one thing makes them: the
+tool that moves a group out of a zone without capacity, or takes one named
+instance out of an enlarged group. Its workflow waits in the release
+workflow's queue, so no release of this repository runs beside it. Straight
+before the tool deletes, it asks every instance of the inventory for its
+signed answer. Two instances that stay have to prove every epoch that any
+instance has proven to it and whose open window has not ended. As before
+the last wave, an instance counts only while nothing is replacing or
+draining it. The deletion follows within five minutes or not at all. An
+epoch that is made in the meantime is advertised thirty minutes later at the
+earliest, so the instances that go are not put into the drain state first.
 
-A gateway that is to go may be broken and give no answer. Entry asks
-every gateway, so no release starts while it is there, and it has to be
-removable. What it alone holds cannot be told. After five looks without
-an answer from it, every gateway that stays and answers has to prove
-every epoch that any of them proves. An epoch is first advertised only
-when a holder is known in every region that was heard from (D, "The
-keyring"), so an epoch that a client has used is then among the proven
-ones, unless the broken gateway was cut off from all others when it began
-to advertise it. That loss is one that D names, and leaving the gateway
-in place does not undo it.
+An instance that is to go and gives no answer is not removed: which epochs
+it holds cannot be told. No release starts while it is there. So a person
+can decide to let it go all the same, when it cannot be repaired. It then
+goes after five looks without an answer from it. An epoch that only it
+still holds is lost with it (D, "When an epoch counts as lost"). An instance
+first advertises an epoch when it knows of a holder in every region it hears
+from. So for a client to have sealed to such an epoch, all those holders
+must have lost it since, or the instance heard from no other region when it
+began to advertise it. Neither is proven not to have happened.
 
-The tool's workflow runs under the release workflow's lock, so no
-release runs beside it. It takes no reservation. The one of a release
-that failed may still be held then, and what that release left half
-replaced counts no holder that is not settled. It also writes no drain
-state. A drain would only keep a gateway that is about to go from making
-an epoch after the check, and such an epoch is advertised to nobody for
-thirty minutes, so no batch is sealed to it when its maker goes.
-
-A removal that lets the platform choose is not used, and nothing but a
-release replaces a gateway. The runbooks give no command for it, and a
-source test fails when a script, a workflow or a runbook holds a call
-that removes or replaces gateways outside the guarded places.
+A machine outside the inventory (3, at entry) is not covered: its removal
+waits for a procedure of its own. A removal that lets the platform choose is
+not used. The runbooks have no command that removes or replaces a gateway,
+and a source test fails when a script, a workflow or a runbook holds a call
+it knows for that outside the guarded places.
 
 **What has to be true first.** Every image that runs or can be rolled
 back to applies the rule. So the rule ships, then one more release, and

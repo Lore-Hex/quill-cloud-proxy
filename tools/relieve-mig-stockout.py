@@ -47,8 +47,13 @@ safe -- it serves from more VMs than it needs -- and the run says what to do:
              pass that at least `target` of the others attest. For the VM a
              failed run added. Never a bare resize: Compute would choose.
 
-It asks who SERVES, not who holds the keys of sealed batches: the workflow runs
-tools/removal_check.py for that before either deletion.
+Only the gateways hold the keys that open sealed batches. So before either
+deletion tools/removal_check.py has to prove, for exactly the VMs that are about
+to be deleted, that two gateways that stay hold every such key. That can take
+minutes. So everything above is asked once more after it, and the VMs are deleted
+within five minutes of that proof or not at all. A slot of the group that has no
+VM holds no key and needs no proof. A VM that gives no signed answer is not
+deleted, unless --silent true says that a person has decided it.
 
 It must run with no rollout in flight; the workflow that calls it shares the
 deploy's concurrency group. It also needs a group with no autoscaler: it
@@ -72,6 +77,7 @@ from typing import Any
 PROJECT = "quill-cloud-proxy"
 ATTEST_HOST = "api.trustedrouter.com"
 STOCKOUT = "ZONE_RESOURCE_POOL_EXHAUSTED"
+PROOF_SECONDS = 300
 TOLERANT_SHAPES = {"BALANCED", "ANY", "ANY_SINGLE_ZONE"}
 AUTOSCALED = (
     "the group is autoscaled and this tool assumes a fixed size: detach the autoscaler first "
@@ -189,6 +195,39 @@ def _running(instance: dict[str, Any]) -> bool:
     return instance["status"] == "RUNNING" and instance["action"] in ("NONE", "VERIFYING")
 
 
+def keys_stay(going: set[tuple[str, str]], silent: bool) -> float:
+    """When it was last seen that two gateways that stay hold every sealing key.
+
+    The import is here because it needs packages that --prepare-only does without.
+    """
+    import removal_check
+
+    try:
+        return removal_check.prove(going, silent=silent, log=log)
+    except removal_check.NotProven as problem:
+        raise Refused(f"the sealing keys are not proven to stay: {problem}") from problem
+
+
+def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[], Any]) -> None:
+    """The only deletion: first who holds the keys, then `once_more` who serves, then these names."""
+
+    def with_a_vm() -> set[tuple[str, str]]:
+        # Compute leaves the status empty while the VM of a slot does not exist.
+        return {(i["zone"], i["name"]) for i in group.instances() if i["name"] in names and i["status"]}
+
+    going, proven = with_a_vm(), time.monotonic()
+    if going:
+        proven = keys_stay(going, silent)
+        # Asking can take minutes. A VM that comes only now is too new to be the one holder of a key in use.
+        if unasked := with_a_vm() - going:
+            raise Refused(f"{sorted(unasked)} got a VM while the sealing keys were being asked for")
+    once_more()
+    if time.monotonic() - proven > PROOF_SECONDS:
+        raise Refused(f"the proof of the sealing keys is more than {PROOF_SECONDS} seconds old")
+    log(f"deleting {names}")
+    group.delete(names)
+
+
 def relieve(
     group: Group,
     zone: str,
@@ -196,6 +235,7 @@ def relieve(
     *,
     probe: Probe = attests,
     prepare_only: bool = False,
+    silent: bool = False,
     wait_seconds: int = 600,
     attest_seconds: int = 900,
     stable_seconds: int = 900,
@@ -237,9 +277,15 @@ def relieve(
         log(f"ready: {dead} can be deleted once {zone}'s region is drained; nothing was deleted")
         return "ready"
 
-    # Immediately after that pass. From here on the replacements ARE the group.
-    log(f"deleting {dead} in {zone}: size returns to {target}")
-    group.delete(dead)
+    def once_more() -> None:
+        _await_running_outside(group, zone, dead, target, 0, poll_seconds, sleep)
+        _await_one_pass_in_which_all_attest(group, zone, target, probe, 0, poll_seconds, sleep)
+
+    # Immediately after one more such pass. From then on the replacements ARE the group.
+    try:
+        _delete(group, dead, silent, once_more)
+    except Refused as refusal:
+        raise Failed(f"{refusal}. Nothing was deleted; the group is enlarged, which is safe") from refusal
     group.wait_until_stable(stable_seconds)
     after, size = group.instances(), int(group.describe()["targetSize"])
     left = [i["name"] for i in after if i["zone"] == zone]
@@ -332,8 +378,8 @@ def _await_one_pass_in_which_all_attest(
     )
 
 
-def remove_vm(group: Group, name: str, target: int, *, probe: Probe = attests, stable_seconds: int = 900) -> str:
-    """Delete ONE operator-named VM from an enlarged group, if `target` others attest right now."""
+def _may_go(group: Group, name: str, target: int, probe: Probe) -> int:
+    """The size of an enlarged group in which `target` VMs other than this one attest right now."""
     vms, described = group.instances(), group.describe()
     size = int(described["targetSize"])
     # As relieve does: an attached autoscaler could add back the VM this deletes.
@@ -350,8 +396,16 @@ def remove_vm(group: Group, name: str, target: int, *, probe: Probe = attests, s
     attesting = _attesting_now(group, others, probe)
     if len(attesting) < target:
         raise Refused(f"only {sorted(attesting)} attest without {name}; {target} are needed. Nothing was deleted")
-    log(f"{sorted(attesting)} attest; deleting {name}: size {size} -> {size - 1}")
-    group.delete([name])
+    log(f"{sorted(attesting)} attest without {name}; size {size}")
+    return size
+
+
+def remove_vm(
+    group: Group, name: str, target: int, *, silent: bool = False, probe: Probe = attests, stable_seconds: int = 900
+) -> str:
+    """Delete ONE operator-named VM from an enlarged group, if `target` others attest right now."""
+    size = _may_go(group, name, target, probe)
+    _delete(group, [name], silent, lambda: _may_go(group, name, target, probe))
     group.wait_until_stable(stable_seconds)
     after, now = group.instances(), int(group.describe()["targetSize"])
     if now != size - 1 or name in {i["name"] for i in after} or len(after) != now:
@@ -367,6 +421,9 @@ def main(argv: list[str] | None = None, make_group: Callable[[str, str], Group] 
     parser.add_argument("what", help="relieve: the zone with no capacity. remove-vm: the VM's name")
     parser.add_argument("--target-size", type=int, required=True, help="the size the group is meant to have")
     parser.add_argument("--prepare-only", action="store_true", help="relieve: stop before the deletion")
+    parser.add_argument("--silent", choices=("true", "false"), default="false",
+                        help="true: a VM that has to go and gives no signed answer goes all the same, "
+                             "and a sealing key that only it still holds is lost with it")
     args = parser.parse_args(argv)
     if args.prepare_only and args.command != "relieve":
         parser.error("--prepare-only belongs to relieve")
@@ -375,12 +432,12 @@ def main(argv: list[str] | None = None, make_group: Callable[[str, str], Group] 
     if args.target_size < 1:
         parser.error("--target-size must be at least 1")
 
-    group = make_group(args.mig, args.region)
+    group, silent = make_group(args.mig, args.region), args.silent == "true"
     try:
         if args.command == "relieve":
-            outcome = relieve(group, args.what, args.target_size, prepare_only=args.prepare_only)
+            outcome = relieve(group, args.what, args.target_size, prepare_only=args.prepare_only, silent=silent)
         else:
-            outcome = remove_vm(group, args.what, args.target_size)
+            outcome = remove_vm(group, args.what, args.target_size, silent=silent)
         print(outcome)  # the ONLY line on stdout: nothing | ready | relieved | removed
         return 0
     except Refused as refusal:

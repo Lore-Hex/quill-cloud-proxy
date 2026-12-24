@@ -1,43 +1,35 @@
 #!/usr/bin/env python3
-"""Before a gateway is removed by name: do those that stay hold every sealing key?
+"""Before a gateway is deleted by name: do two that stay hold every sealing key?
 
 A sealed batch can be opened only with the key of its epoch, and only the
 gateways hold those keys. A release replaces gateways under checks of its own
-(tools/release_continuity.py). Outside a release a gateway is removed only by
-name, and only straight after this check has passed
-(docs/runbooks/enclave-deploy-debugging.md, section 11):
+(tools/release_continuity.py). Outside a release tools/relieve-mig-stockout.py
+deletes them, and it calls ``prove`` first. This module changes nothing.
 
-  removal_check.py --zone us-central1-c       every gateway in the zone goes
-  removal_check.py quill-enclave-mig-us-ab12  the gateways named here go
-  removal_check.py                            no gateway goes: what is to be
-                                              removed is another machine
+A look reads the inventory and asks every gateway in it for a fresh signed proof
+of the keys it holds, with the release's own code. A look that broke off, or that
+found no custody list which verifies on both trust hosts, does not count. There
+are five looks at most. Two things have to hold in one of them:
 
-It reads the inventory and asks every gateway for a fresh signed proof of the
-keys it holds, as the release's checks do. It passes when two gateways that
-stay hold every key that any gateway has proven. A gateway counts as one that
-stays only while nothing is replacing or draining it, also after a release that
-failed. It changes nothing.
+* Two gateways that stay hold every key that any gateway has proven in this look
+  or an earlier one, except a key whose open window has ended. A gateway counts as
+  one that stays only while nothing is replacing or draining it.
+* Every gateway that is to go has given a signed answer, now or in an earlier
+  look. Which keys one holds that gives none cannot be told. Only a person can
+  let it go all the same (``silent``). It then goes after five looks in which it
+  gave no answer, and a key that only it still holds is lost with it.
 
-A gateway that is to go may be broken and give no answer that verifies. No
-release can start while it is there, so it has to be removable, and what it
-alone holds cannot be told. If it stays silent through all five looks, more is
-asked of the others: every gateway that stays and answers has to hold every key
-that any has proven. A gateway starts to offer a key to clients only when it
-knows of a holder in every region it hears from. So a key that clients have used
-is then among the proven ones, unless the silent gateway was cut off from all
-others when it began to offer it.
-
-A key that is made after the check is no concern of it. A gateway offers a new
-key to clients only after holding it for thirty minutes, so no batch is sealed
-to it when its maker goes.
+A key made after a gateway's answer is not looked for. A gateway offers a new key
+to clients only thirty minutes after it was made
+(enclave-go/internal/custody/spread.go). The last look begins at most fifteen
+minutes after the first, and the tool deletes within five minutes of it.
 """
 
 from __future__ import annotations
 
-import argparse
 import secrets
-import sys
 import time
+from collections import Counter
 
 try:
     from tools import release_continuity as continuity
@@ -46,75 +38,76 @@ except ModuleNotFoundError:
 
 gate = continuity.gate
 HOLDERS = 2
-ROUNDS = 5
-PAUSE_SECONDS = 30
+LOOKS, TRIES, PAUSE_SECONDS = 5, 10, 30
+LAST_LOOK_SECONDS = 15 * 60
 
 
-def leaving(fleet, zone, names):
-    """The inventory's keys of the gateways that are to go."""
-    chosen = {key for key, member in fleet.members.items()
-              if member.vm.zone == zone or member.vm.name in names}
-    missing = names - {fleet.members[key].vm.name for key in chosen}
-    if missing or (zone and not any(fleet.members[key].vm.zone == zone for key in chosen)):
-        raise ValueError(f"no such gateway: {sorted(missing) or zone}")
-    return chosen
+class NotProven(Exception):
+    """Nothing may be deleted."""
 
 
-def problems(fleet, answers, going):
-    """What speaks against removing the gateways ``going``; empty when nothing does."""
+def lacking(fleet, answers, leaving, seen):
+    """What the gateways that stay lack in this look; empty when they lack nothing."""
     stay = [answer for key, answer in answers.items()
-            if key not in going and answer["draining"] == 0
+            if key not in leaving and answer["draining"] == 0
             and continuity._settled(fleet.members[key], fleet.targets)]
     found = []
     if len(stay) < HOLDERS:
-        found.append(f"{len(stay)} of the gateways that stay gave a verified answer, {HOLDERS} are needed")
-    needed = max(HOLDERS, len(stay)) if going - answers.keys() else HOLDERS
-    for epoch in sorted({epoch for answer in answers.values() for epoch in answer["epochs"]}):
+        found.append(f"{len(stay)} of the gateways that stay gave a signed answer, {HOLDERS} are needed")
+    now = time.time()
+    for epoch, open_until in sorted(seen.items()):
         held = sum(epoch in answer["epochs"] for answer in stay)
-        if held < needed:
-            found.append(f"epoch {epoch}: {held} of the gateways that stay hold its key, {needed} are needed")
+        if held < HOLDERS and now < open_until:
+            found.append(f"epoch {epoch}: {held} of the gateways that stay hold its key, {HOLDERS} are needed")
     return found
 
 
-def look(reader, zone, names, known):
-    """One look: what speaks against the removal, and who is to go and has said nothing yet.
+def prove(going, *, silent, log):
+    """Return when the look began that proves it (time.monotonic), or raise NotProven.
 
-    ``known`` keeps the last answer of each gateway that is to go, so a key that
-    it has proven once counts even if it says nothing in a later look.
+    ``going`` has the (zone, name) of every gateway that is to go.
     """
-    fleet = gate.inventory(strict=False)
-    going = leaving(fleet, zone, names)
-    rows, _ = reader.collect(fleet.members, secrets.token_hex(32), gate.ROUND_SECONDS, custody=True)
-    answers = {key: answer for key, answer in rows.items() if answer}
-    known.update({key: answers[key] for key in going & answers.keys()})
-    answers.update({key: known[key] for key in going & known.keys()})
-    return problems(fleet, answers, going), sorted(fleet.members[key].vm.name for key in going - answers.keys())
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("names", nargs="*", metavar="NAME", help="a gateway that is to go")
-    parser.add_argument("--zone", help="every gateway in this zone is to go")
-    args = parser.parse_args(argv)
-    reader, known, whole = gate.ProofReader(), {}, True
-    for left in reversed(range(ROUNDS)):
-        try:
-            found, silent = look(reader, args.zone, set(args.names), known)
-        except Exception as error:  # a read that broke off proves nothing
-            found, silent, whole = [f"the look broke off: {type(error).__name__}: {error}"], [], False
-        for name in silent:
-            print(f"{name} is to go and has given no verified answer", file=sys.stderr)
-        for problem in found:
-            print(problem, file=sys.stderr)
-        if not found and not (silent and (left or not whole)):
-            who = "every gateway that stays and answers holds" if silent else f"{HOLDERS} gateways that stay hold"
-            print(f"{who} every sealing key that was proven")
-            return 0
-        if left:
+    reader, seen, heard, unheard = gate.ProofReader(), {}, set(), Counter()
+    looks, found, began = 0, ["the inventory or the custody list could not be read"], time.monotonic()
+    for attempt in range(TRIES):
+        if attempt:
             time.sleep(PAUSE_SECONDS)
-    print("REFUSED: remove nothing", file=sys.stderr)
-    return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        looked = time.monotonic()
+        if looked - began > LAST_LOOK_SECONDS:
+            break
+        try:
+            fleet = gate.inventory(strict=False)
+            rows, lists = reader.collect(fleet.members, secrets.token_hex(32), gate.ROUND_SECONDS, custody=True)
+        except gate.EpochConflict as conflict:  # about the fleet, not a read that failed
+            raise NotProven(str(conflict)) from conflict
+        except Exception as error:
+            log(f"this look broke off and does not count: {type(error).__name__}: {error}")
+            continue
+        if lists is None:
+            log("this look found no custody list that verifies on both trust hosts and does not count")
+            continue
+        looks += 1
+        answers = {key: answer for key, answer in rows.items() if answer}
+        for answer in answers.values():
+            for epoch, open_until in answer["open_not_after"].items():
+                seen[epoch] = max(open_until, seen.get(epoch, 0))
+        leaving = {key: member.vm for key, member in fleet.members.items()
+                   if (member.vm.zone, member.vm.name) in going}
+        heard |= leaving.keys() & answers.keys()
+        unheard.update(leaving.keys() - answers.keys())
+        found = lacking(fleet, answers, leaving, seen)
+        for zone, name in sorted(going - {(vm.zone, vm.name) for vm in leaving.values()}):
+            found.append(f"{name} in {zone} is to go and is not in the inventory")
+        for key in sorted(leaving.keys() - heard):
+            if not silent:
+                found.append(f"{leaving[key].name} is to go and gives no signed answer, so which keys it holds "
+                             "cannot be told; only the input `silent` lets it go")
+            elif unheard[key] < LOOKS:
+                found.append(f"{leaving[key].name} gave no signed answer in {unheard[key]} looks, {LOOKS} are needed")
+        if not found:
+            return looked
+        for problem in found:
+            log(problem)
+        if looks == LOOKS:
+            break
+    raise NotProven("; ".join(found))

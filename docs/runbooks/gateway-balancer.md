@@ -507,8 +507,9 @@ Log lines (the address is shown as `<balancer>`):
 | `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3, or 1 if the pass ended before the rest of the check was in |
 
 A withdrawal that lasts is alerted on. The usual cause is an instance that
-does not attest: the reasons name it. Either drain its region (below), after
-which the balancer is publishable on the others, or delete the instance.
+does not attest: the reasons name it. Drain its region (below), after which
+the balancer is publishable on the others. The instance itself goes only as
+[enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says.
 
 ### Below the floor
 
@@ -1244,8 +1245,15 @@ it`).
   seen by a pass. Harmless for correctness, less capacity behind the balancer.
 - A set that cannot change the capacity fails before the drain is recorded.
 
-To take a region out of everything by hand: an operator drain
-(`--set-drain-region <region>`). To put it back: `--clear-drain-region`.
+To take a region out of everything by hand, set an operator drain. To put it
+back, clear it. The next scheduled pass changes the records.
+
+```bash
+# Without both variables the command works on the drain record of another name.
+export QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com
+uv run --script tools/reconcile-enclave-dns.py --set-drain-region <region>
+uv run --script tools/reconcile-enclave-dns.py --clear-drain-region <region>
+```
 
 ## Rollouts
 
@@ -1268,14 +1276,15 @@ and the clear after its gates puts it back.
   first region restored after a release is the canary for it ("Before a
   clear", above, which also says which designs for such a test do not work).
 
-### Going back to the code of before
+### Rollback
 
-A rollback is a release, and drains and clears each region as any release does
-([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)). If
-the image it goes back to is from before the floor, the clear leaves the
-region out of the balancer, which is right: such an image closes every
-connection from the balancer. Being from before readiness as well, it answers
-`/ready` with `ok`, so the balancer's check also reports it unhealthy.
+A rollback is a release
+([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)): it
+drains and clears each region like any other. If the image it goes back to is
+from before the floor, the clear leaves the region out of the balancer, which
+is right: such an image closes every connection from the balancer. Being from
+before readiness as well, it answers `/ready` with `ok`, so the balancer's
+check also reports it unhealthy.
 
 ### The image floor
 

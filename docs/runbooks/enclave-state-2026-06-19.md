@@ -42,12 +42,11 @@ live trust page == `a2394d67`.
 
 ## Known gotchas
 
-- **us-central1 CVMs are flaky.** They sometimes come up wedged
-  (connection-refused on `/attestation`) after churn. It is **not**
-  digest-related. The reconciler keeps such a VM out of DNS. (In June it was
-  recreated by hand. Since the gateways hold the keys of sealed batches that is
-  no longer done: [enclave-deploy-debugging.md](./enclave-deploy-debugging.md),
-  section 11, says how it goes.)
+- **us-central1 CVMs are flaky but recreate-curable.** They sometimes come up
+  wedged (connection-refused on `/attestation`) after churn; in June a clean
+  replacement onto a stable template fixed it. It is **not** digest-related.
+  Gateways are no longer replaced by hand
+  ([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11).
 - **The eu canary watchdog over-triggers** during a surge (fresh-instance cert /
   regional-DNS lag reads as `down`).
 - **No passthrough LB.** Ignore any `gcloud compute backend-services
@@ -107,7 +106,6 @@ gcloud compute instances describe "$(gcloud compute instances list --project=$P 
 
 ## Manual deploy procedure: withdrawn
 
-A canary that misfires is a reason to release again, not to roll regions by
-hand: only the gateways hold the keys that open sealed batches, and only a
-release checks that they are handed on
-([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)).
+A region is rolled by a release and in no other way
+([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)). When
+the pipeline's canary mis-fires, release again.

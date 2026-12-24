@@ -81,10 +81,12 @@ built, and prints which rule broke:
 
 - **`production MIG <region>:<mig> is in neither inventory`** — someone created
   a MIG by hand, or a retired one was never deleted. If it is meant to exist,
-  list it (pending if it is being bootstrapped). If it is not, delete it as
-  section 11 says under "Removing or replacing a gateway machine": after the
-  check of the sealing keys that stands there, because its instances may run
-  an image that the custody list names and hold keys.
+  list it (pending if it is being bootstrapped). Do not delete it directly:
+  its instances may run an image that the custody list names and hold a key
+  that no check sees. It is removed only as section 11 says under
+  "Removing or replacing a gateway machine": by the guarded removal by
+  name. While that procedure is not available, defer the removal: the
+  group stays, and so does this refusal.
 - **`main inventory MIG <region>:<mig> does not exist in production`** — a
   serving region's MIG is gone, or a region was added to
   `tools/gcp-enclave-migs.txt` before its first deploy. Only
@@ -127,7 +129,7 @@ Check both directly:
 
 ```bash
 # A) Does the reconciler see + accept it? (its log lists each instance ok/FAIL)
-gcloud run jobs execute enclave-dns-reconciler --region=us-central1 --project=quill-cloud-proxy --wait
+gcloud run jobs execute enclave-dns-reconciler --region=us-east4 --project=quill-cloud-proxy --wait
 gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="enclave-dns-reconciler"' \
   --project=quill-cloud-proxy --limit=20 --freshness=10m --format='value(textPayload)'
 
@@ -221,16 +223,12 @@ zone) — check
 fix that first (see #6).
 
 Neither a stockout nor a wedged launcher is a reason to remove or replace
-gateways by hand: the gateways hold the keys of sealed batches (section 11,
-"Removing or replacing a gateway machine").
-
-- **A zone without capacity:** dispatch the workflow "Relieve enclave MIG
-  zone stockout" with the region and the zone. It adds a gateway in another
-  zone, checks who holds the sealing keys, and only then deletes the ones in
-  the zone by name. Then release again.
-- **A wedged launcher:** the reconciler keeps the VM out of DNS, but no
-  release starts while a gateway gives no signed answer. If it does not come
-  back, dispatch the same workflow with its region and zone.
+gateways by hand: `recreate-instances` replaces the VMs it is given and
+asks nobody which epochs' keys they hold. Wait until the cause is gone and
+the zone has capacity again, and release again. Or let the workflow
+"Relieve enclave MIG zone stockout" take the gateways out of the zone.
+Section 11, "Removing or replacing a gateway machine", says what it needs
+and what it cannot repair.
 
 ### 8. Smoke test: `provider error` HTTP 502
 
@@ -343,12 +341,9 @@ minutes.
 - **`proof_incomplete`**: an instance gave no complete signed answer, or
   one is draining. Or two answers described one epoch differently, or
   the end of an epoch's open window changed from one round to the next:
-  either ends the check at once. A gateway that stays silent stops every
-  release here until it is removed ("Removing or replacing a gateway
-  machine", below).
+  either ends the check at once.
 - **`invalid_fleet`**: a group was not settled, or the inventory could
-  not be read whole. A gateway that a rollout left on an older template
-  stops every release here, and is removed in the same way.
+  not be read whole.
 - **`fleet_changed`**: the inventory at the end of a round could not be
   read, or was not the one of its start.
 - **`list_unavailable`**, **`list_expired`**: the two trust hosts did not
@@ -439,8 +434,8 @@ gcloud compute instance-groups managed list-instances <group> --region=<region> 
 A row of the listing that is no instance of these groups is a machine
 outside the inventory.
 
-That the rule lists a machine is no reason to remove it at once. It is
-removed as "Removing or replacing a gateway machine" below says. A group
+That the rule lists a machine is no reason to remove it. It is removed
+only as "Removing or replacing a gateway machine" below says. A group
 that has to stay cannot simply be written into the inventory either:
 the inventory takes one group for a region and only names of the
 gateway's form (`tools/gcp_enclave_inventory.py`), so taking a second
@@ -469,64 +464,71 @@ in the same session or another, and reads interrupted by a forced
 step timeout or job cancellation. The observer settings disable
 gcloud's separate usage report.
 
-**Removing or replacing a gateway machine.** Only the gateways hold the
-keys that open sealed batches, and they hand them on only to an image that
-the custody list names. So a gateway is **replaced** by a release, which
-checks who holds every key at its entry, before the last region and at its
-exit. This is the one rule for every route of this runbook that would
-replace a gateway, a rollback (Recovery, below) included. No group is given a
-template by hand, none is replaced or recreated by hand, and
-`tools/deploy-gcp-mig.sh` runs in the release only.
+**Removing or replacing a gateway machine.** A gateway machine may hold
+the key of an epoch. So none is removed or replaced by hand, and this
+runbook has no command for it. A gateway of an inventoried group is
+replaced by a release that passes the interlock: its rollout replaces the
+group under the checks at entry, before the last wave and at the exit.
+Outside a release, one thing removes such a gateway: the workflow "Relieve
+enclave MIG zone stockout", the guarded removal by name of the design
+(`docs/design/sealed-batches-first-launch.md`, "Removals outside a
+release"). For a machine outside the inventory there is no such procedure
+yet, and its removal waits. This is the one rule for every route of this
+runbook that removes or replaces a gateway: a machine outside the
+inventory (above), a MIG in neither inventory (4b), a wedged launcher
+(6, 7), a zone without capacity (7) and a rollback (Recovery, below). No
+other way is safe.
 
-A machine is **removed** without a release in two cases only. In both,
-`tools/removal_check.py` comes first. It asks every gateway for a fresh
-signed proof of the keys it holds, and passes only when two gateways that
-stay, and that nothing is replacing, hold every key that any gateway has
-proven.
+The workflow deletes a gateway only after every gateway was asked for a
+fresh proof of the keys it holds, and only if two that stay hold every key
+that was proven and has not expired. No release of this repository runs
+beside it.
 
-- **A gateway that keeps releases from rolling:** it is in a zone without
-  capacity (7), it gives no signed answer (6, 7, and `proof_incomplete`
-  above), or a rollout left it on an older template (`invalid_fleet` above).
-  Dispatch the workflow "Relieve enclave MIG zone stockout" with its region,
-  its zone and the group's size. It adds a gateway elsewhere, waits until
-  that one serves, runs the check, and deletes the gateways in the zone by
-  name. When the check refuses, it deletes nothing. When the group puts the
-  new gateway into the same zone, the run ends there: dispatch it again in
-  the mode `remove-vm` with the name of the gateway that has to go. It shares
-  the release's workflow lock, so no release runs beside it.
-- **A machine that is not meant to exist:** one outside the inventory (4b, and
-  "Machines outside the inventory" above), or the group that the failed first
-  rollout of a pending region left behind, which serves nothing. See that no
-  release is running
-  (`gh run list --workflow deploy-enclave-gcp.yml --limit 3`), and run the
-  check from a checkout of `main`, with `cosign` installed and an account
-  that may read the project:
+- **`relieve`** empties one zone. It adds as many gateways to the group as
+  the zone has, and deletes those of the zone once all others attest. It
+  starts only when the group is stable and all its VMs are `RUNNING` with
+  no action pending. So it cannot repair a group whose rollout is stuck, or
+  one with failures in two zones: there is no guarded way for these yet.
+- **`remove-vm`** deletes one named VM of a group that is larger than
+  `target_size`, if as many others attest. It also takes back a VM that
+  was added and landed in the full zone. While that VM was never created,
+  its place in the group holds no key and needs no proof.
 
-  ```
-  python3 tools/release_possession.py prepare-runtime /tmp/proof-verifier
-  /tmp/proof-verifier/bin/python tools/removal_check.py [<gateway that goes> ...]
-  ```
+A run that fails before it deletes leaves the group enlarged, which is
+safe. Run it again with the same inputs, the size the group is meant to
+have included. The workflow takes the region out of the canonical answer
+before it deletes, and puts it back only when the group is stable and all
+its VMs attest, also after a run that was refused. Until then the other
+regions serve.
 
-  Name the gateways of a pending region's group. A machine outside the
-  inventory needs no name: the check never counts it as one that holds a
-  key. When the check has passed, delete the machine or the group by name:
+**A gateway that gives no signed answer.** No release starts while there
+is one. Which keys it holds cannot be told, so the workflow refuses to
+delete it. If it cannot be repaired, a person can decide to let it go,
+with the input `silent`. The workflow then asks it in five looks. If it
+stays silent and two gateways that stay hold every key that the others
+prove, it is deleted. A key that only it still holds is lost with it, and so is
+every unfinished batch that was sealed to that key. A gateway offers a key
+to clients only once it knows of a holder in every region it hears from.
+So for clients to have used such a key, all those holders must have lost
+it since, or the silent gateway heard from no other region when it began
+to offer it. Nothing here proves that neither has happened.
 
-  ```
-  gcloud compute instances delete <name> --zone=<zone> --project=quill-cloud-proxy
-  gcloud compute instance-groups managed delete <group> --region=<region> --project=quill-cloud-proxy
-  ```
+**A gateway that carries an old drain.** A release writes the metadata
+value `tr-sealing-drain` to the gateways it replaces, and clears at its
+end what is left. A value that is left all the same makes entry refuse
+(`invalid_fleet`), and the job that would clear it runs only after entry.
+That needs no removal. See that no release is running
+(`gh run list --workflow deploy-enclave-gcp.yml --limit 3`), then run in a
+checkout of `main`, with an account that may set the metadata:
 
-What a silent gateway alone holds cannot be told. When one that is to go gives
-no answer in five looks, the check asks more of the others: every gateway that
-stays and answers has to hold every key. A gateway starts to offer a key to
-clients only when it knows of a holder in every region it hears from, so a key
-that clients have used is then held by those that stay, unless the silent
-gateway was cut off from all others when it began to offer it.
+```
+python3 tools/release_custody.py drain-cleanup --run-id <the release that wrote it>
+```
 
-When the check refuses, it says which key has too few holders. A key that was
-made in the last twenty minutes, or a gateway that has just started, may still
-be waiting for its turn: run it again later. If a key stays with too few
-holders, remove nothing.
+It clears the values that releases wrote, on VMs of a stable group that run
+the group's template with no action pending. It prints which it cleared and
+which not, and ends with status 0 either way. A value that no release wrote
+is named and never cleared.
 
 **Exit, `continuity-after`.** Every region is rolled. The job reads the
 baseline that the entry wrote and waits at most four minutes. It can end
@@ -555,12 +557,10 @@ Do not roll a MIG by hand. `tools/deploy-gcp-mig.sh` run outside the
 release workflow replaces every gateway of a group without the
 interlock: nothing is checked at entry, before the last wave or at the
 exit, so the key of an epoch that only the replaced machines held can
-be lost. A rollback is a release of the code to go back to, dispatched
+be lost. A rollback is a release of the image to go back to, dispatched
 once GHA can deploy again, and it passes the interlock like any other.
-Until then a region that serves badly can be taken out of the answers with
-an operator drain, which replaces nothing
-([gateway-balancer.md](./gateway-balancer.md), "Drains"), as long as the
-other regions serve.
+Until then the rollback waits (section 11, "Removing or replacing a
+gateway machine").
 
 ## After fixing
 

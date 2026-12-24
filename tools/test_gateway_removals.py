@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""A gateway goes with a release, or by name after a check that its keys stay.
+"""A gateway goes with a release, or by name after a proof that its keys stay.
 
 Only the gateways hold the keys that open sealed batches. These tests hold
-tools/removal_check.py to its rule, the workflow that removes gateways to
-running it first, and every script, workflow and runbook to the places where a
-gateway may be removed or replaced at all.
+tools/removal_check.py to its rule and the workflow that removes gateways to
+calling the tool that asks for it. A text scan holds the calls that remove or
+replace gateways to the places that may have one (SourceTests says what it finds).
 """
 
 from __future__ import annotations
 
-import contextlib
-import io
 import re
 import unittest
 from collections import Counter
@@ -24,6 +22,7 @@ import removal_check as tool
 ROOT = Path(__file__).resolve().parents[1]
 gate, release = tool.gate, tool.gate.release
 ONE, TWO = "1" * 32, "2" * 32
+NOW = 1_800_000_000
 
 
 def member(name, zone, number, **changes):
@@ -32,18 +31,18 @@ def member(name, zone, number, **changes):
     return gate.Member(vm, region, changes.pop("template", f"template-{region}"), **changes)
 
 
-def fleet_of(*members):
+def fleet_of(members):
     regions = {m.region for m in members}
     return gate.Fleet({m.key: m for m in members}, {r: f"template-{r}" for r in regions},
                       {r: True for r in regions})
 
 
-def answer(*epochs, draining=0):
-    return {"verification": "ok", "draining": draining, "epochs": list(epochs)}
+def answer(*epochs, draining=0, until=NOW + 1):
+    return {"draining": draining, "epochs": list(epochs), "open_not_after": dict.fromkeys(epochs, until)}
 
 
-class KeyCheckTests(unittest.TestCase):
-    """Two gateways in the zone that is emptied, two elsewhere in the region, one abroad."""
+class ProofTests(unittest.TestCase):
+    """Two gateways that are to go, a1 and a2; two elsewhere in the region, one abroad."""
 
     def setUp(self):
         self.members = {
@@ -52,240 +51,231 @@ class KeyCheckTests(unittest.TestCase):
             "e": member("e", "us-east4-a", 5),
         }
         self.answers = {name: answer(ONE) for name in self.members}
+        self.going = {("us-central1-a", "a1"), ("us-central1-a", "a2")}
 
-    def problems(self, going=("a1", "a2")):
-        fleet = fleet_of(*self.members.values())
-        keys = {name: m.key for name, m in self.members.items()}
-        return tool.problems(fleet, {keys[name]: value for name, value in self.answers.items()},
-                             {keys[name] for name in going})
+    def prove(self, *looks, silent=False, inventory_takes=0):
+        """What comes of these looks: when the last one began, or why nothing may be deleted.
+
+        A look is what each gateway answers, None for one without a custody list, or
+        an exception for one that breaks off. The clock starts at 1000.
+        """
+        self.asked, self.log, clock = [], [], [1000.0]
+        rest = list(looks) + [AssertionError("one look too many")]
+
+        def inventory(*, strict):
+            self.assertIs(strict, False)  # a group that cannot be read costs its holders and no more
+            clock[0] += inventory_takes
+            return fleet_of(self.members.values())
+
+        class Reader:
+            def collect(reader, members, nonce, seconds, *, custody):
+                self.asked.append((sorted(m.vm.name for m in members.values()), nonce, custody))
+                look = rest.pop(0)
+                if isinstance(look, AssertionError):
+                    raise SystemExit(look)
+                if isinstance(look, Exception):
+                    raise look
+                if look is None:
+                    return {}, None
+                return {key: look.get(m.vm.name) for key, m in members.items()}, "list"
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (mock.patch.object(gate, "inventory", inventory), mock.patch.object(gate, "ProofReader", Reader),
+              mock.patch.object(tool.time, "sleep", sleep), mock.patch.object(tool.time, "time", lambda: NOW),
+              mock.patch.object(tool.time, "monotonic", lambda: clock[0])):
+            try:
+                return tool.prove(self.going, silent=silent, log=self.log.append)
+            except tool.NotProven as problem:
+                return str(problem)
+
+    def without(self, *names, **changes):
+        return {name: changes.get(name, value) for name, value in self.answers.items() if name not in names}
+
+    @staticmethod
+    def few(epoch, held):
+        return f"epoch {epoch}: {held} of the gateways that stay hold its key, 2 are needed"
 
     def test_two_that_stay_are_enough(self):
-        self.assertEqual(self.problems(), [])
-        # Which two does not matter, nor that the third gave no answer.
-        for name in "bce":
+        self.assertEqual(self.prove(self.answers), 1000)
+        for name in "bce":  # which two does not matter
             with self.subTest(silent=name):
-                kept = self.answers.pop(name)
-                self.assertEqual(self.problems(), [])
-                self.answers[name] = kept
-        # With one more that stays and is silent, two of the three are still enough.
-        self.members["f"] = member("f", "us-east4-b", 6)
-        self.answers.update(b=answer(ONE, TWO), c=answer(ONE, TWO))
-        self.assertEqual(self.problems(), [])
+                self.assertEqual(self.prove(self.without(name)), 1000)
+        self.assertEqual(self.prove(self.without(e=answer(ONE, TWO), b=answer(ONE, TWO), a1=answer(ONE, TWO))), 1000)
 
-    def test_a_key_that_fewer_than_two_that_stay_hold_is_named(self):
-        self.answers.update(a1=answer(ONE, TWO), a2=answer(ONE, TWO), b=answer(ONE, TWO))
-        self.assertEqual(self.problems(),
-                         [f"epoch {TWO}: 1 of the gateways that stay hold its key, 2 are needed"])
-        self.answers.update(b=answer(ONE))
-        self.assertEqual(self.problems(),
-                         [f"epoch {TWO}: 0 of the gateways that stay hold its key, 2 are needed"])
-
-    def test_a_key_that_only_one_gateway_that_stays_holds_is_named_too(self):
-        self.answers.update(b=answer(ONE, TWO))
-        self.assertEqual(self.problems(),
-                         [f"epoch {TWO}: 1 of the gateways that stay hold its key, 2 are needed"])
+    def test_a_key_that_any_gateway_has_proven_needs_two_that_stay(self):
+        for names, held in (("a1",), 0), (("a1", "a2"), 0), (("a1", "b"), 1), (("b",), 1):
+            with self.subTest(names=names):
+                look = self.without(**dict.fromkeys(names, answer(ONE, TWO)))
+                self.assertEqual(self.prove(*[look] * 5), self.few(TWO, held))
+                self.assertEqual(self.log, [self.few(TWO, held)] * 5)
 
     def test_a_gateway_that_is_being_replaced_or_drained_is_no_holder(self):
-        self.answers.update(a1=answer(ONE, TWO), b=answer(ONE, TWO), c=answer(ONE, TWO))
-        self.assertEqual(self.problems(), [])
+        both = self.without(a1=answer(ONE, TWO), b=answer(ONE, TWO), c=answer(ONE, TWO))
+        self.assertEqual(self.prove(both), 1000)
         settled = self.members["b"]
         for label, changes in {
             "the platform is deleting it": {"action": "DELETING"},
             "the platform is making it anew": {"action": "RECREATING"},
-            "it runs a template its group has left": {"template": "template-of-before"},
+            "its group has left its template": {"template": "template-of-before"},
+            "its group could not be read": {"template": "", "action": "UNKNOWN"},
             "the inventory shows a drain value on it": {"drain": "release:1"},
         }.items():
             with self.subTest(label):
                 self.members["b"] = member("b", "us-central1-b", 3, **changes)
-                self.assertEqual(len(self.problems()), 1)
+                self.assertEqual(self.prove(*[both] * 5), self.few(TWO, 1))
         self.members["b"] = settled
-        self.answers.update(b=answer(ONE, TWO, draining=1))
-        self.assertEqual(len(self.problems()), 1)
+        self.assertEqual(self.prove(*[{**both, "b": answer(ONE, TWO, draining=1)}] * 5), self.few(TWO, 1))
 
-    def test_when_one_that_is_to_go_is_silent_all_that_stay_have_to_hold_every_key(self):
-        del self.answers["a2"]
-        self.assertEqual(self.problems(), [])
-        self.answers.update(a1=answer(ONE, TWO), b=answer(ONE, TWO), c=answer(ONE, TWO))
-        self.assertEqual(self.problems(),
-                         [f"epoch {TWO}: 2 of the gateways that stay hold its key, 3 are needed"])
-        # One that stays and is silent, too, keeps whatever it holds.
-        del self.answers["e"]
-        self.assertEqual(self.problems(), [])
-        # Two are needed however few answer.
-        del self.answers["c"]
-        self.assertEqual(self.problems(), [
-            "1 of the gateways that stay gave a verified answer, 2 are needed",
-            f"epoch {ONE}: 1 of the gateways that stay hold its key, 2 are needed",
-            f"epoch {TWO}: 1 of the gateways that stay hold its key, 2 are needed"])
+    def test_a_key_that_was_proven_once_counts_in_the_later_looks(self):
+        first = self.without(a1=answer(ONE, TWO))
+        for who in ("a1", "e"):  # one that is to go, and one that stays, prove it and fall silent
+            with self.subTest(who=who):
+                self.assertEqual(self.prove(self.without(**{who: answer(ONE, TWO)}), *[self.without(who)] * 4),
+                                 self.few(TWO, 0))
+        # Until two that stay hold it, or its open window has ended, by the latest end that was given.
+        self.assertEqual(self.prove(first, self.without("a1", b=answer(ONE, TWO), c=answer(ONE, TWO))), 1030)
+        ended = self.without(a1=answer(ONE, TWO, until=NOW))
+        self.assertEqual(self.prove(ended), 1000)
+        self.assertEqual(self.prove(first, *[ended] * 4), self.few(TWO, 0))
 
-    def test_a_round_without_answers_proves_nothing(self):
-        self.answers = {}
-        for going in ((), ("a1", "a2")):
-            with self.subTest(going=going):
-                self.assertEqual(self.problems(going),
-                                 ["0 of the gateways that stay gave a verified answer, 2 are needed"])
+    def test_two_that_stay_have_to_answer_even_when_no_key_was_proven(self):
+        keyless = {name: answer() for name in self.members}
+        self.assertEqual(self.prove(keyless), 1000)
+        for name in "bc":
+            del keyless[name]
+        self.assertEqual(self.prove(*[keyless] * 5), "1 of the gateways that stay gave a signed answer, 2 are needed")
 
-    def test_a_fleet_that_holds_no_key_loses_none(self):
-        self.answers = {name: answer() for name in self.members}
-        self.assertEqual(self.problems(), [])
+    def test_a_silent_gateway_does_not_go(self):
+        refusal = self.prove(*[self.without("a2")] * 5)
+        self.assertTrue(refusal.startswith("a2 is to go and gives no signed answer, so which keys it holds cannot be told"))
+        # It is asked in five looks, and one answer is enough.
+        self.assertEqual(self.prove(*[self.without("a2")] * 4, self.answers), 1120)
+        self.assertEqual(self.prove(self.without("b", "c"), self.without("a1", "a2")), 1030)
 
-    def test_when_another_machine_is_to_go_the_gateways_hold_every_key_twice(self):
-        self.assertEqual(self.problems(going=()), [])
-        self.answers.update(e=answer(ONE, TWO))
-        self.assertEqual(len(self.problems(going=())), 1)
+    def test_a_person_can_let_a_silent_gateway_go_after_five_looks(self):
+        silent = self.without("a2")
+        self.assertEqual(self.prove(*[silent] * 5, silent=True), 1120)
+        self.assertEqual(self.log, [f"a2 gave no signed answer in {n} looks, 5 are needed" for n in range(1, 5)])
+        # What the others prove still has to stay.
+        alone = {**silent, "a1": answer(ONE, TWO)}
+        self.assertEqual(self.prove(alone, *[silent] * 4, silent=True), self.few(TWO, 0))
+        # One that answers needs no decision and no five looks.
+        self.assertEqual(self.prove(self.answers, silent=True), 1000)
 
-    def test_the_gateways_that_are_to_go_are_found_by_zone_or_by_name(self):
-        fleet = fleet_of(*self.members.values())
+    def test_only_whole_looks_count(self):
+        silent, broken = self.without("a2"), RuntimeError("no inventory")
+        self.assertEqual(self.prove(None, silent, broken, silent, silent, None, silent, silent, silent=True), 1210)
+        self.assertEqual(self.prove(None, broken, None, silent, silent, None, silent, silent, None, broken, silent=True),
+                         "a2 gave no signed answer in 4 looks, 5 are needed")
+        self.assertEqual(self.prove(*[None, broken] * 5), "the inventory or the custody list could not be read")
+        self.assertEqual(len(self.asked), 10)
 
-        def names(zone, *chosen):
-            return sorted(fleet.members[key].vm.name for key in tool.leaving(fleet, zone, set(chosen)))
+    def test_no_look_begins_after_fifteen_minutes(self):
+        self.assertEqual(self.prove(*[None] * 4, self.answers, inventory_takes=195), 1900)
+        self.assertEqual(self.prove(*[None] * 4, inventory_takes=196), "the inventory or the custody list could not be read")
 
-        self.assertEqual(names("us-central1-a"), ["a1", "a2"])
-        self.assertEqual(names(None, "b"), ["b"])
-        self.assertEqual(names("us-central1-a", "b"), ["a1", "a2", "b"])
-        self.assertEqual(names(None), [])
-        for zone, chosen in (("us-central1-f", ()), (None, ("zz",)), ("us-central1-a", ("zz",)),
-                             ("us-central1-f", ("b",))):
-            with self.subTest(zone=zone, chosen=chosen), self.assertRaises(ValueError):
-                names(zone, *chosen)
+    def test_gateways_that_describe_one_epoch_differently_end_it_at_once(self):
+        self.assertEqual(self.prove(gate.EpochConflict("they disagree")), "they disagree")
 
-    def looks(self, *rounds, zone="us-central1-a"):
-        """What each look says when only the gateways of its round give the answers named there."""
-        fleet, known, said, self.asked = fleet_of(*self.members.values()), {}, [], []
-        names = {m.key: name for name, m in self.members.items()}
+    def test_what_is_to_go_has_to_be_in_the_inventory(self):
+        self.going = {("us-central1-a", "a1"), ("us-central1-b", "a2")}
+        self.assertEqual(self.prove(*[self.answers] * 5, silent=True),
+                         "a2 in us-central1-b is to go and is not in the inventory")
 
-        class Reader:
-            def collect(reader, members, nonce, seconds, *, custody):
-                self.asked.append((sorted(names[key] for key in members), nonce, custody))
-                return {key: rounds[len(self.asked) - 1].get(names[key]) for key in members}, "list"
+    def test_only_what_is_named_goes(self):
+        # Another gateway of the zone stays, and so does one of the same name in another zone.
+        self.going = {("us-central1-a", "a1")}
+        self.members["b"] = member("a1", "us-central1-b", 3)
+        both = self.without(a1=answer(ONE, TWO), a2=answer(ONE, TWO))
+        self.assertEqual(self.prove(both), 1000)
+        self.assertEqual(self.prove(*[{**both, "a2": answer(ONE)}] * 5), self.few(TWO, 1))
 
-        with mock.patch.object(gate, "inventory", return_value=fleet) as inventory:
-            for _ in rounds:
-                said.append(tool.look(Reader(), zone, set(), known))
-        # Without strict, a group that cannot be read costs its holders and no more.
-        self.assertEqual(inventory.call_args_list, [mock.call(strict=False)] * len(rounds))
-        return said
+    def test_a_gateway_that_is_made_anew_starts_anew(self):
+        looks = []
 
-    def test_a_look_asks_every_gateway_a_new_question(self):
-        self.assertEqual(self.looks(self.answers, self.answers), [([], [])] * 2)
-        self.assertEqual([(names, custody) for names, _, custody in self.asked],
-                         [(["a1", "a2", "b", "c", "e"], True)] * 2)
+        class Look(dict):  # the platform replaces a2 while the third look is under way
+            def get(look, name):
+                looks.append(name)
+                if len(looks) == 3 * len(self.members):
+                    self.members["a2"] = member("a2", "us-central1-a", 9)
+                return dict.get(look, name)
+
+        self.assertEqual(self.prove(*[Look(self.without("a2"))] * 5, silent=True),
+                         "a2 gave no signed answer in 2 looks, 5 are needed")
+
+    def test_every_look_asks_every_gateway_a_new_question(self):
+        self.prove(self.without("a2"), self.answers)
+        self.assertEqual([(names, custody) for names, _, custody in self.asked], [(["a1", "a2", "b", "c", "e"], True)] * 2)
         self.assertNotEqual(self.asked[0][1], self.asked[1][1])
         self.assertRegex(self.asked[0][1], r"\A[0-9a-f]{64}\Z")
 
-    def test_a_look_names_those_that_are_to_go_and_have_said_nothing(self):
-        silent = {name: value for name, value in self.answers.items() if name != "a2"}
-        # One that stays is not named: it keeps what it holds.
-        self.assertEqual(self.looks({**silent, "e": None}), [([], ["a2"])])
-        self.assertEqual(self.looks(silent, self.answers, silent), [([], ["a2"]), ([], []), ([], [])])
-
-    def test_a_key_that_was_proven_once_counts_in_the_later_looks(self):
-        silent = {name: value for name, value in self.answers.items() if name != "a2"}
-        alone = [f"epoch {TWO}: 0 of the gateways that stay hold its key, 2 are needed"]
-        self.assertEqual(self.looks({**silent, "a2": answer(ONE, TWO)}, silent, silent), [(alone, [])] * 3)
-        # Its last answer is the one that counts.
-        self.assertEqual(self.looks({**silent, "a2": answer(ONE, TWO)}, self.answers, silent),
-                         [(alone, []), ([], []), ([], [])])
-
-    def run_main(self, *outcomes, argv=("--zone", "us-central1-a")):
-        out, err = io.StringIO(), io.StringIO()
-        with (mock.patch.object(tool, "look", side_effect=outcomes) as look,
-              mock.patch.object(tool.time, "sleep") as sleep,
-              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
-            status = tool.main(list(argv))
-        return status, look, sleep.call_count, out.getvalue(), err.getvalue()
-
-    GOOD, BAD, SILENT = ([], []), (["a problem"], []), ([], ["a2"])
-
-    def test_it_looks_again_until_nothing_speaks_against_it(self):
-        status, look, pauses, out, err = self.run_main(self.BAD, RuntimeError("no answer"), self.SILENT, self.GOOD)
-        self.assertEqual((status, look.call_count, pauses), (0, 4, 3))
-        self.assertEqual(out, "2 gateways that stay hold every sealing key that was proven\n")
-        self.assertEqual(err, "a problem\nthe look broke off: RuntimeError: no answer\n"
-                              "a2 is to go and has given no verified answer\n")
-        # The looks share what the gateways that are to go have answered.
-        self.assertEqual(len({id(call.args[3]) for call in look.call_args_list}), 1)
-
-    def test_it_refuses_when_the_last_look_still_finds_something(self):
-        for outcomes in ([self.BAD] * 5, [RuntimeError("no answer")] * 5, [self.SILENT] * 4 + [(["a problem"], ["a2"])]):
-            with self.subTest(outcomes=outcomes):
-                status, look, pauses, out, err = self.run_main(*outcomes)
-                self.assertEqual((status, look.call_count, pauses, out), (1, 5, 4, ""))
-                self.assertTrue(err.endswith("REFUSED: remove nothing\n"))
-
-    def test_a_silent_gateway_may_go_only_after_five_whole_looks(self):
-        status, look, pauses, out, err = self.run_main(*[self.SILENT] * 5)
-        self.assertEqual((status, look.call_count, pauses), (0, 5, 4))
-        self.assertEqual(out, "every gateway that stays and answers holds every sealing key that was proven\n")
-        self.assertEqual(err, "a2 is to go and has given no verified answer\n" * 5)
-        status, look, _, out, _ = self.run_main(RuntimeError("no answer"), *[self.SILENT] * 4)
-        self.assertEqual((status, look.call_count, out), (1, 5, ""))
-
-    def test_what_is_to_go_reaches_the_look(self):
-        _, look, _, _, _ = self.run_main(self.GOOD, argv=("--zone", "us-central1-a"))
-        self.assertEqual(look.call_args.args[1:], ("us-central1-a", set(), {}))
-        _, look, _, _, _ = self.run_main(self.GOOD, argv=("a1", "b"))
-        self.assertEqual(look.call_args.args[1:], (None, {"a1", "b"}, {}))
-
 
 class WorkflowTests(unittest.TestCase):
-    def test_the_check_stands_before_every_deletion(self):
+    def test_the_calls_of_the_tool_and_what_they_are_given(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/relieve-mig-stockout.yml").read_text())
-        steps = workflow["jobs"]["relieve"]["steps"]
+        inputs, job = workflow[True]["workflow_dispatch"]["inputs"], workflow["jobs"]["relieve"]
+        self.assertEqual((inputs["silent"]["type"], inputs["silent"]["default"]), ("boolean", False))
+        self.assertEqual(job["env"], {name.upper(): f"${{{{ inputs.{name} }}}}"
+                                      for name in ("region", "zone", "target_size", "silent")})
+        steps = job["steps"]
+        mig, ready = {"MIG": "${{ steps.group.outputs.mig }}"}, "${{ steps.prepare.outputs.outcome == 'ready' }}"
+        python = '"${RUNNER_TEMP}"/proof-verifier/bin/python3 tools/relieve-mig-stockout.py'
+        zone, size = '"${MIG}" "${REGION}" "${ZONE}"', '--target-size "${TARGET_SIZE}"'
+        self.assertEqual([(step["name"], step["if"], step["env"], " ".join(step["run"].replace("\\\n", " ").split()))
+                          for step in steps if "relieve-mig-stockout.py" in step.get("run", "")], [
+            ("Add the replacement and wait until it attests", "${{ inputs.mode == 'relieve' }}", mig,
+             f'set -euo pipefail outcome="$(python3 tools/relieve-mig-stockout.py relieve {zone} {size} --prepare-only)" '
+             'echo "outcome: ${outcome}" echo "outcome=${outcome}" >> "$GITHUB_OUTPUT"'),
+            ("Delete the VM in the zone", ready, mig, f'{python} relieve {zone} {size} --silent "${{SILENT}}"'),
+            ("Remove the named VM", "${{ inputs.mode == 'remove-vm' }}", {**mig, "VM": "${{ inputs.vm }}"},
+             f'{python} remove-vm "${{MIG}}" "${{REGION}}" "${{VM}}" {size} --silent "${{SILENT}}"')])
+        # What the proof runs on is there before the first change of the group.
         names = [step.get("name", "") for step in steps]
-        check = names.index("Check that the gateways that stay hold every sealing key")
-        deletions = [i for i, step in enumerate(steps)
-                     if "relieve-mig-stockout.py" in step.get("run", "") and "--prepare-only" not in step["run"]]
-        self.assertEqual([names[i] for i in deletions], ["Delete the VM in the zone", "Remove the named VM"])
-        # Straight after the check, and never when it failed or was passed over.
-        self.assertEqual(deletions, [check + 1, check + 2])
-        ready, named = "steps.prepare.outputs.outcome == 'ready'", "inputs.mode == 'remove-vm'"
-        self.assertEqual(steps[check]["if"], f"${{{{ {ready} || {named} }}}}")
-        self.assertEqual([steps[i]["if"] for i in deletions], [f"${{{{ {ready} }}}}", f"${{{{ {named} }}}}"])
-        for step in steps[check:deletions[-1] + 1]:
-            self.assertNotIn("continue-on-error", step)
-        # What the check runs on is there before the first change of the group.
-        prepared = names.index("Prepare the check of the sealing keys")
+        prepared = names.index("Prepare the proof of the sealing keys")
+        self.assertEqual(steps[prepared]["run"],
+                         'python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"')
         self.assertIn("/cosign-install@", steps[prepared - 1]["uses"])
         self.assertLess(prepared, names.index("Detach the autoscaler"))
-        for step in steps[prepared - 1:prepared + 1]:
-            self.assertFalse({"if", "continue-on-error"} & set(step))
-        runtime = '"${RUNNER_TEMP}/proof-verifier'
-        self.assertEqual(steps[prepared]["run"], f'python3 tools/release_possession.py prepare-runtime {runtime}"')
-        run = steps[check]["run"]
-        self.assertTrue(run.startswith("set -euo pipefail\n"))
-        self.assertIn('going=(--zone "${ZONE}")\nif [ "${MODE}" = "remove-vm" ]; then\n  going=("${VM}")\nfi\n', run)
-        self.assertTrue(run.endswith(f'\n{runtime}/bin/python" tools/removal_check.py "${{going[@]}}"\n'), run)
+        self.assertEqual([step for step in steps if "continue-on-error" in step], [])
+        self.assertFalse(["if" for step in steps[prepared - 1:prepared + 1] if "if" in step])
 
 
 VERB = "rolling-action|(?:recreate|delete|abandon|update)-instances|set-instance-template|resize|delete"
+SCRIPT = r"(?:deploy-gcp-mig|roll-secondary-region|roll-secondary-wave|recover-gcp-region)\.sh"
 CALL = re.compile(
     # gcloud's group commands, on a shell line or as a list of arguments
-    rf"managed\W+(?:{VERB})(?![\w-])"
+    rf"(?<![a-z])managed\W+(?:{VERB})(?![\w-])"
     r"|\binstances\W+(?:delete|stop|reset|suspend)(?![\w-])"
     # the same, asked of the API
     r"|/(?:(?:recreate|delete|abandon)Instances|applyUpdatesToInstances|setInstanceTemplate)\b"
-    # the scripts that roll a region or take it back
-    r"|(?:\b(?:bash|sh|source)|BASH\}\"?|\.)[ /]+(?:tools/)?"
-    r"(?:deploy-gcp-mig|roll-secondary-region|roll-secondary-wave|recover-gcp-region)\.sh\b")
+    # the scripts that roll a region or take it back, and the tool that deletes by name
+    rf"|(?:\b(?:bash|sh|source)|BASH\}}\"?|\.)[ /]+(?:tools/)?{SCRIPT}(?![\w-])"
+    rf"|^\s*(?:-?\s*run:\s*)?tools/{SCRIPT}(?=\s)"
+    r"|relieve-mig-stockout\.py\W+(?:relieve|remove-vm)(?![\w-])", re.MULTILINE)
+COMMENT = re.compile(r"(?:^|[ \t])#.*", re.MULTILINE)
 
 
 def calls(text):
-    """The calls of a file that remove or replace gateways, comments aside."""
-    lines = [line for line in text.replace("\\\n", " ").splitlines() if not line.lstrip().startswith("#")]
-    return Counter(re.split(r"[\s\"'(,/]+", match)[-1] for line in lines for match in CALL.findall(line))
+    """The calls of a file that remove or replace gateways; what follows a # is a comment."""
+    return Counter(re.split(r"[\s\"'(,/]+", match)[-1] for match in CALL.findall(COMMENT.sub("", text)))
 
 
 class SourceTests(unittest.TestCase):
+    """It finds the spellings that the second test lists, in the places that the first
+    one reads. A call that is put together another way passes it, and so does one more
+    that is moved within a file or whose arguments change."""
+
     maxDiff = None
 
-    # A release replaces gateways between its own checks. The workflow above
-    # removes them by name after the check of the keys, and so does a person,
-    # for a machine that is no gateway of ours. Nothing else does either.
+    # A release replaces gateways between its own checks, and the relief tool deletes
+    # them by name after the proof of the keys. Nothing else does either.
     GUARDED = {
         ".github/workflows/deploy-enclave-gcp.yml": {
             "deploy-gcp-mig.sh": 1, "recover-gcp-region.sh": 1,
             "roll-secondary-wave.sh": 1, "roll-secondary-region.sh": 1},
+        ".github/workflows/relieve-mig-stockout.yml": {"relieve": 2, "remove-vm": 1},
         "tools/deploy-gcp-mig.sh": {"set-instance-template": 1, "resize": 1},
         "tools/recover-gcp-region.sh": {"set-instance-template": 1},
         "tools/roll-secondary-region.sh": {"deploy-gcp-mig.sh": 1, "recover-gcp-region.sh": 1},
@@ -293,7 +283,6 @@ class SourceTests(unittest.TestCase):
         "tools/relieve-mig-stockout.py": {"resize": 1, "delete-instances": 1},
         # Nothing calls this one (docs/design/sealed-batches-rollout.md).
         "tools/replacement_dispatch.py": {"setInstanceTemplate": 1},
-        "docs/runbooks/enclave-deploy-debugging.md": {"delete": 2},
     }
 
     def test_gateways_are_removed_or_replaced_in_the_guarded_places_only(self):
@@ -310,7 +299,7 @@ class SourceTests(unittest.TestCase):
                          "gateways hold the keys of sealed batches: see docs/runbooks/"
                          "enclave-deploy-debugging.md, section 11, before adding a call here")
 
-    def test_the_scan_sees_every_spelling(self):
+    def test_the_spellings_that_the_scan_finds(self):
         for text, call in {
             "gcloud compute instance-groups managed rolling-action replace g": "rolling-action",
             "gc beta compute instance-groups managed \\\n  recreate-instances g --instances=a": "recreate-instances",
@@ -318,22 +307,31 @@ class SourceTests(unittest.TestCase):
             'self.run([*self._managed("abandon-instances"), names])': "abandon-instances",
             "gcloud compute instance-groups managed delete g --region=r": "delete",
             "gcloud compute instance-groups managed update-instances g": "update-instances",
+            "gcloud compute instance-groups managed set-instance-template g": "set-instance-template",
             "gcloud compute instances stop a --zone=z": "stop",
             'gc("compute", "instances", "delete", name)': "delete",
             'post(f"{group}/applyUpdatesToInstances")': "applyUpdatesToInstances",
             "  run: bash tools/deploy-gcp-mig.sh us-east4": "deploy-gcp-mig.sh",
             '"${BASH}" tools/roll-secondary-region.sh us-east4': "roll-secondary-region.sh",
             "./tools/recover-gcp-region.sh us-east4": "recover-gcp-region.sh",
+            "echo\ntools/deploy-gcp-mig.sh us-east4": "deploy-gcp-mig.sh",
+            "      - run: tools/deploy-gcp-mig.sh us-east4": "deploy-gcp-mig.sh",
+            "python3 tools/relieve-mig-stockout.py remove-vm g r a --target-size 2": "remove-vm",
         }.items():
             with self.subTest(text):
                 self.assertEqual(calls(text), {call: 1})
         for text in (
             "# gcloud compute instance-groups managed rolling-action replace g",
+            "true  # not gcloud compute instances delete a",
+            "gcloud compute instance-groups unmanaged delete g",
             "gcloud compute instance-groups managed list-instances g",
+            "gcloud compute instance-groups managed resize-requests list g",
             "gcloud compute instance-groups managed update g --update-policy-max-surge=3",
             "gcloud compute instances describe a",
             '      - "tools/deploy-gcp-mig.sh"',
+            "tools/deploy-gcp-mig.sh: line 64: API_HOST",
             "`tools/deploy-gcp-mig.sh` clears autohealing",
+            "tools/relieve-mig-stockout.py deletes by name",
         ):
             with self.subTest(text):
                 self.assertEqual(calls(text), {})
