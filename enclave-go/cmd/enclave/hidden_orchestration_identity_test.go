@@ -335,9 +335,9 @@ type hiddenOrchCase struct {
 	webSearch bool
 	// subagentController is the subagent controller model to script.
 	subagentController string
-	// dropSettle fails the hidden step's settlement; the enclave then retries
-	// it in the background, so settle bodies are not compared.
-	dropSettle bool
+	// dropSettle is how many hidden steps lose their settlement; the enclave
+	// then retries it in the background, so settle bodies are not compared.
+	dropSettle int
 	serve      func(t *testing.T, gateway *trustedrouter.Client, provider llm.Client) (int, []byte)
 	// publicMember is published unchanged next to the hidden step.
 	publicMember string
@@ -450,13 +450,13 @@ func hiddenOrchCases() []hiddenOrchCase {
 		{name: "synth/stream-final-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", `{"analysis_models":["model/b"],"judge_models":["model/judge"],"final_models":[`+fmt.Sprintf("%q", hiddenOrchModel)+`],"max_completion_tokens":64}`, true)), failed: true},
 		{name: "advisor/stream-worker-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: advisor(true), failed: true},
 		{name: "advisor/stream-adviser-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: advisorWith(true, "model/b", hiddenOrchModel, true)},
-		{name: "advisor/stream-worker-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisor(true), failed: true},
-		{name: "advisor/stream-worker-settle-failure-after-refusal", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisorWith(true, hiddenOrchModel, "model/refuser", false), failed: true},
-		{name: "advisor/stream-worker-and-final-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: advisorWith(true, hiddenOrchModel, hiddenOrchModel, false), failed: true},
+		{name: "advisor/stream-worker-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: 1, serve: advisor(true), failed: true},
+		{name: "advisor/stream-worker-settle-failure-after-refusal", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: 1, serve: advisorWith(true, hiddenOrchModel, "model/refuser", false), failed: true},
+		{name: "advisor/stream-worker-and-final-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: 2, serve: advisorWith(true, hiddenOrchModel, hiddenOrchModel, false), failed: true},
 		{name: "synth/stream-panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", panelFails, true))},
 		{name: "synth/json-panel-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", panelFails, false))},
 		{name: "synth/stream-judge-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthModel, "trustedrouter:synth", judgeFails, true)), failed: true},
-		{name: "selector/panel-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: true, serve: httpCase("/v1/chat/completions", selector), failed: true, promptOnly: true},
+		{name: "selector/panel-settle-failure", fail: map[string]string{hiddenOrchBacking: "partial"}, dropSettle: 1, serve: httpCase("/v1/chat/completions", selector), failed: true, promptOnly: true},
 		{name: "subagent/stream-worker-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, subagentController: "model/b", serve: subagentWith(true, "model/b", hiddenOrchModel), promptOnly: true},
 		{name: "subagent/stream-controller-transport-error", fail: map[string]string{hiddenOrchBacking: "transport"}, serve: subagent(true), failed: true},
 		{name: "chat-web-search/stream-final-body-error", webSearch: true, fail: map[string]string{hiddenOrchBacking: "body"}, serve: httpCase("/v1/chat/completions", chatSearch(true)), failed: true},
@@ -490,7 +490,7 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]b
 		t.Cleanup(func() { enclaveWebSearchClient = previous })
 	}
 	gateway, recorder, closeGateway := newHiddenOrchGateway(t, hide)
-	recorder.dropSettle = tc.dropSettle
+	recorder.dropSettle = tc.dropSettle > 0
 	recorder.byokMissingKey = tc.byokMissingKey
 	recorder.bare = tc.bare
 	t.Cleanup(closeGateway)
@@ -504,12 +504,12 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]b
 		provider.rescueTextByModel = map[string]string{hiddenOrchBacking: "rescued " + hiddenOrchAnswer}
 	}
 	status, body := tc.serve(t, gateway, provider)
-	if tc.dropSettle {
+	if tc.dropSettle > 0 {
 		recorder.mu.Lock()
 		dropped := maps.Clone(recorder.dropped)
 		recorder.mu.Unlock()
-		if len(dropped) == 0 {
-			t.Fatal("no settlement was dropped")
+		if len(dropped) != tc.dropSettle {
+			t.Fatalf("%d steps lost their settlement, want %d", len(dropped), tc.dropSettle)
 		}
 		for id, attempts := range dropped {
 			if attempts < 3 { // the queue sends it again later
@@ -546,7 +546,7 @@ func hiddenOrchPrompts(provider *hiddenOrchLLM) string {
 // settlement bills: the prompts and the settle bodies match the public run.
 func assertHiddenOrchSameWork(t *testing.T, tc hiddenOrchCase, hiddenLLM, publicLLM *hiddenOrchLLM, hiddenGateway, publicGateway *hiddenOrchGateway) {
 	t.Helper()
-	if !tc.dropSettle {
+	if tc.dropSettle == 0 {
 		hiddenSettles, publicSettles := hiddenGateway.normalizedSettles(t), publicGateway.normalizedSettles(t)
 		if strings.Join(hiddenSettles, "\n") != strings.Join(publicSettles, "\n") {
 			t.Fatalf("settle bodies differ with hiding:\nhidden=%s\npublic=%s", hiddenSettles, publicSettles)
@@ -706,7 +706,7 @@ func TestBareHiddenStepNeverPublishesEmptyModel(t *testing.T) {
 // so a prompt that differs with hiding would bill differently.
 func TestHiddenOrchestrationSettlesMatchWithoutProviderUsage(t *testing.T) {
 	for _, tc := range hiddenOrchCases() {
-		if tc.dropSettle {
+		if tc.dropSettle > 0 {
 			continue
 		}
 		t.Run(tc.name, func(t *testing.T) {

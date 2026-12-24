@@ -92,19 +92,19 @@ func TestAuthorizeRetriesReuseIdenticalBodySignedForEachPath(t *testing.T) {
 		attempts++
 		status := http.StatusServiceUnavailable
 		responseBody := `{"error":{"type":"service_unavailable"}}`
-		if attempts == 2 {
+		if attempts == 3 {
 			status = http.StatusOK
 			responseBody = `{"data":{"authorization_id":"auth-1","workspace_id":"ws-1"}}`
 		}
 		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewBufferString(responseBody)), Request: request}, nil
 	})})
-	client.authorizeRetry = retryPolicy{attempts: 2, sleep: func(_ context.Context, _ time.Duration) error { return nil }}
+	client.authorizeRetry = retryPolicy{attempts: 3, sleep: func(_ context.Context, _ time.Duration) error { return nil }}
 	client.ConfigureSpendLeaseShadow(signer, nil)
 	if _, err := client.Authorize(t.Context(), "sk-test", &qtypes.OpenAIChatRequest{Model: "model-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
-		t.Fatalf("retry bodies differ:\n%s\n%s", bodyAt(bodies, 0), bodyAt(bodies, 1))
+	if len(bodies) != 3 || !bytes.Equal(bodies[0], bodies[1]) || !bytes.Equal(bodies[0], bodies[2]) {
+		t.Fatalf("retry bodies differ:\n%s\n%s\n%s", bodyAt(bodies, 0), bodyAt(bodies, 1), bodyAt(bodies, 2))
 	}
 	for i, r := range sent {
 		requireAttempt(t, signer, r, i+1, spendlease.AuthorizePath, bodies[i])

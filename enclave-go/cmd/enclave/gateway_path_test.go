@@ -45,7 +45,8 @@ func routerPaths(t testing.TB, client *http.Client) *http.Client {
 		mu.Lock()
 		before := failed[key]
 		mu.Unlock()
-		if around := mode == "sync" || before > 0; around != (path != r.URL.Path) {
+		snapshot := mode == "sync" && path == "/internal/gateway/settle"
+		if around := snapshot || before > 0; around != (path != r.URL.Path) {
 			t.Errorf("%s was sent after %d failed attempts of its loop (settlement mode %q)", r.URL.Path, before, mode)
 		}
 		plain := r.Clone(r.Context())
