@@ -502,13 +502,20 @@ func (r *OpenAIChatRequest) NormalizeFallbackRouting() error {
 		// carries the canonical value for authorization and invocation policy.
 		r.AllowFallbacks = nil
 	}
-	if !r.FallbacksAllowed() {
-		if strings.TrimSpace(r.Model) == "" && len(r.Models) > 0 {
-			r.Model = strings.TrimSpace(r.Models[0])
-		}
-		r.Models = nil
-	}
+	r.Model, r.Models = r.RunnableModels()
 	return nil
+}
+
+// RunnableModels returns the model and the fallbacks that the request can run.
+// Without fallbacks that is one model: its own, or else the first that it lists.
+func (r *OpenAIChatRequest) RunnableModels() (string, []string) {
+	if r.FallbacksAllowed() {
+		return r.Model, r.Models
+	}
+	if strings.TrimSpace(r.Model) == "" && len(r.Models) > 0 {
+		return strings.TrimSpace(r.Models[0]), nil
+	}
+	return r.Model, nil
 }
 
 // FallbacksAllowed returns the effective caller policy. The default remains

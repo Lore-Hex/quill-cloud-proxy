@@ -138,6 +138,7 @@ func TestSealedPoolRegistersAgain(t *testing.T) {
 			return func(context.Context, trustedrouter.AuctionOrderRegisterRequest) (*result, error) { return nil, nil }
 		}},
 		"429":                  {answer: refuses(429, "rate_limited")},
+		"429 without a type":   {answer: refuses(429, "")},
 		"503":                  {answer: refuses(503, "pool_unavailable")},
 		"503 without a type":   {answer: refuses(503, "")},
 		"500":                  {answer: refuses(500, "")},
@@ -262,6 +263,8 @@ func TestSealedPoolRefusedOrderEndsTheJob(t *testing.T) {
 		"a 403 without a type":          {answer: refusedBy(403, ""), code: "forbidden"},
 		"a 409 with a type":             {answer: refusedBy(409, "order_conflict"), code: "order_conflict"},
 		"a 422 with a type":             {answer: refusedBy(422, "order_too_large"), code: "order_too_large"},
+		"a limit of the key in all":     {answer: refusedBy(403, "key_limit_exceeded"), code: "key_limit_exceeded"},
+		"a limit of the key for a day":  {answer: refusedBy(429, "key_window_limit_exceeded"), code: "key_window_limit_exceeded"},
 		"a code that is not one":        {answer: refusedBy(400, "See \"the\" docs\n"), code: sealedPoolRefusedCode},
 		"a code with a capital":         {answer: refusedBy(400, "Bad_code"), code: sealedPoolRefusedCode},
 		"a code of the greatest length": {answer: refusedBy(400, long), code: long},

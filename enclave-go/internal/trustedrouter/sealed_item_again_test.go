@@ -194,7 +194,7 @@ func TestSealedItemsWaitForItsPriceEnds(t *testing.T) {
 	type attempt struct {
 		answer func() (int, string, error)
 		ctx    func(context.Context) (context.Context, context.CancelFunc)
-		took   time.Duration // at least; and at most a pause more
+		took   time.Duration // at least; and at most a pause more, and the quick repeats of a settlement before it
 	}
 	asItIs := func(ctx context.Context) (context.Context, context.CancelFunc) { return context.WithCancel(ctx) }
 	cases := map[string]attempt{
@@ -247,8 +247,8 @@ func TestSealedItemsWaitForItsPriceEnds(t *testing.T) {
 					if last := cp.times[len(cp.times)-1].Sub(started); tc.took > 0 && last >= tc.took {
 						t.Fatalf("the terminal was sent after %v, want nothing sent from %v on", last, tc.took)
 					}
-					if took := time.Since(started); took < tc.took || took > tc.took+20*time.Second {
-						t.Fatalf("the attempt went on for %v, want %v and a pause at most", took, tc.took)
+					if took := time.Since(started); took < tc.took || took > tc.took+21*time.Second {
+						t.Fatalf("the attempt went on for %v, want %v and a pause at most after the last try", took, tc.took)
 					}
 				})
 			})

@@ -1204,7 +1204,7 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 		c.retainShadowAuthorization(decoded, req, routeType)
 		startupStart.record(decoded.shadowSettlement != nil)
 	}
-	if err := keepSealedItemRoutes(ctx, decoded, req.FallbacksAllowed(), "/internal/gateway/authorize"); err != nil {
+	if err := keepUsableRoutes(ctx, decoded, req.FallbacksAllowed(), "/internal/gateway/authorize"); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
 	}
@@ -1408,7 +1408,7 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 		startupStart.record(decoded.shadowSettlement != nil)
 	}
 	fallbacks := req.Provider == nil || req.Provider.AllowFallbacks == nil || *req.Provider.AllowFallbacks
-	if err := keepSealedItemRoutes(ctx, decoded, fallbacks, "/internal/gateway/authorize"); err != nil {
+	if err := keepUsableRoutes(ctx, decoded, fallbacks, "/internal/gateway/authorize"); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
 	}
