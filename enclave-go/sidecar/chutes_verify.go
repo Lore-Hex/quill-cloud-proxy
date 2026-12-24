@@ -18,6 +18,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -135,6 +136,14 @@ func newChutesVerifier() (*chutesVerifier, error) {
 	}, nil
 }
 
+// chutesBindsWorkload says whether the pinned VM release binds the workload and
+// device evidence through the quote's report-data hash. Releases are named one
+// by one: a new one needs a review of its attestation source, not only a new
+// measurement.
+func chutesBindsWorkload(version string) bool {
+	return version == "1.6.0" || version == "1.6.1" || version == "1.6.2"
+}
+
 func validateChutesMeasurements(measurements []chutesMeasurement) error {
 	if len(measurements) == 0 {
 		return errors.New("pinned Chutes measurement list is empty")
@@ -158,14 +167,14 @@ func validateChutesMeasurements(measurements []chutesMeasurement) error {
 		if measurement.GPUCount < 1 || measurement.GPUCount > 8 || len(measurement.ExpectedGPUs) == 0 {
 			return fmt.Errorf("pinned Chutes measurement %q has invalid GPU policy", measurement.Name)
 		}
-		switch measurement.Version {
-		case "1.3.0", "1.3.1", "1.4.1", "1.5.0":
-			if measurement.SwitchCount != nil {
-				return errors.New("legacy Chutes measurement cannot bind switches")
-			}
-		case "1.6.0":
+		switch {
+		case chutesBindsWorkload(measurement.Version):
 			if measurement.SwitchCount == nil || *measurement.SwitchCount < 0 || *measurement.SwitchCount > 4 {
 				return errors.New("missing or invalid pinned Chutes switch count")
+			}
+		case slices.Contains([]string{"1.3.0", "1.3.1", "1.4.1", "1.5.0"}, measurement.Version):
+			if measurement.SwitchCount != nil {
+				return errors.New("legacy Chutes measurement cannot bind switches")
 			}
 		default:
 			return errors.New("unsupported pinned Chutes VM version")
@@ -282,7 +291,7 @@ func (v *chutesVerifier) verify(ctx context.Context, request *chutesVerification
 	expectedBinding := deviceNonce
 	gpuRaw := signed.Evidence.NVTrustEvidence
 	var switches []chutesGPUEvidence
-	if measurement.Version == "1.6.0" {
+	if chutesBindsWorkload(measurement.Version) {
 		expectedBinding, err = chutesWorkloadBinding(deviceNonce, request, &signed, &evidence)
 		if err != nil {
 			return nil, err
@@ -310,7 +319,7 @@ func (v *chutesVerifier) verify(ctx context.Context, request *chutesVerification
 	if len(gpuEvidence) < 1 || len(gpuEvidence) > measurement.GPUCount {
 		return nil, fmt.Errorf("NVIDIA instance evidence count %d is outside pinned server capacity 1..%d", len(gpuEvidence), measurement.GPUCount)
 	}
-	if measurement.Version == "1.6.0" && len(gpuEvidence) != request.GPUCount {
+	if chutesBindsWorkload(measurement.Version) && len(gpuEvidence) != request.GPUCount {
 		return nil, errors.New("Chutes GPU evidence count does not match chute allocation")
 	}
 	nonce := hex.EncodeToString(deviceNonce[:])
@@ -325,7 +334,7 @@ func (v *chutesVerifier) verify(ctx context.Context, request *chutesVerification
 
 	verifiedAt := v.now().UTC()
 	expires := verifiedAt.Add(chutesProofTTL)
-	if measurement.Version != "1.6.0" {
+	if !chutesBindsWorkload(measurement.Version) {
 		// Chutes retires the platform-only fleet on December 31, 2026.
 		retirement := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 		if !verifiedAt.Before(retirement) {
