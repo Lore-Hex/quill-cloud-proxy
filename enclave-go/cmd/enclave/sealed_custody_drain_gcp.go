@@ -28,8 +28,9 @@ type sealingDrainHTTP interface {
 
 // applySealingDrain is what a reading of the drain attribute does here. While
 // a release has the attribute set, because it is about to replace this
-// gateway, the keyring makes no epoch, and the batch workers (nil when there
-// are none) leave new work to other gateways.
+// gateway, the keyring makes no epoch. The batch workers (nil when there are
+// none) leave new work to other gateways, but for two hours at most: that the
+// instance's signed answer says it is draining is no word on them.
 func applySealingDrain(keys *manager.Manager, workers *batch.Service) func(bool) {
 	return func(draining bool) {
 		keys.SetDraining(draining)

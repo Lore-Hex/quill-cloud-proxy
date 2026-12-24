@@ -163,16 +163,18 @@ func (r drainPanicBody) Close() error {
 }
 
 // The drain attribute is for the keys: a gateway that carries it makes no
-// epoch.
+// epoch, whether it has batch workers or not.
 func TestSealedCustodyDrainReachesTheKeyring(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newHeldAdapterFixture(t)
 		f.start(t)
-		apply := applySealingDrain(f.mgr, nil)
-		for _, draining := range []bool{true, false, true} {
-			apply(draining)
-			if f.mgr.Keyring().Draining() != draining {
-				t.Fatalf("the attribute was read as %t, and the keyring did not get it", draining)
+		for _, workers := range []*batchapi.Service{nil, testBatchGateway(t)} {
+			apply := applySealingDrain(f.mgr, workers)
+			for _, draining := range []bool{true, false} {
+				apply(draining)
+				if f.mgr.Keyring().Draining() != draining {
+					t.Fatalf("the attribute was read as %t, and the keyring did not get it (batch workers: %t)", draining, workers != nil)
+				}
 			}
 		}
 	})

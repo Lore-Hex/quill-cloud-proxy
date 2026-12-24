@@ -18,8 +18,9 @@ func expiredOrderStatus(_ context.Context, req trustedrouter.AuctionOrderStatusR
 
 // A request at the spot price is charged when it runs. When its result could
 // not be kept, the batch is not given up a day after its deadline: the request
-// is run again under the same key, which charges nothing more, and the buyer
-// gets the result.
+// is asked for again under the same key, which charges nothing more, until it
+// has a result. (The provider here answers it again. The gateway would refuse
+// it, and the refusal would be the result: service_draining.go.)
 func TestAuctionBatchBegunAtTheSpotPriceIsNotGivenUp(t *testing.T) {
 	t.Parallel()
 	for _, pause := range []time.Duration{time.Minute + time.Second, 3 * auctionGiveUpAfter} {

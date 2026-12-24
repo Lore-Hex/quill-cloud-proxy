@@ -704,9 +704,9 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 	work := make(chan int)
 	var wg sync.WaitGroup
 	// tooLate: a worker found too little time left to start an item. It sent
-	// nothing and took no more work; items already sent are let end. left is
-	// the same for a gateway that a release is about to replace: the job is
-	// for another one then (service_draining.go).
+	// nothing and took no more work; items already sent are let end. left: a
+	// worker left at least one item to another gateway, because a release is
+	// about to replace this one (service_draining.go).
 	var tooLate, left atomic.Bool
 	for range workerCount {
 		wg.Add(1)

@@ -127,14 +127,13 @@ func startSealedCustodyWithMode(
 	} else {
 		go mgr.Run(ctx)
 	}
-	// main has made the batch service by now, if this gateway has one.
-	drain := applySealingDrain(mgr, batchGateway)
+	startDrain := startSealingDrain
 	if hooks != nil {
-		if hooks.runDrain != nil {
-			hooks.runDrain(ctx, drain)
-		}
-	} else {
-		startSealingDrain(ctx, drain)
+		startDrain = hooks.runDrain
+	}
+	if startDrain != nil {
+		// main has made the batch service by now, if this gateway has one.
+		startDrain(ctx, applySealingDrain(mgr, batchGateway))
 	}
 	return mgr
 }

@@ -97,12 +97,14 @@ artifact store checkpoints its opaque handle. Native execution uses only the
 customer's first selected route; it never skips a preferred route to find a
 later native-capable provider. At most 1,000 items enter one provider-native job,
 which bounds simultaneous holds and authorization handles. Larger public jobs
-remain supported through the managed path. Submission streams JSONL directly
-into the multipart upload instead of materializing duplicate batch-sized
-buffers. It sends a deterministic provider idempotency token where accepted,
-but does not rely on providers to honor it. A restart or ambiguous authorization
-or create retries the same deterministic identity and recovers checkpointed
-state or opaque provider metadata instead of creating another hold or job. If
+remain supported through the managed path. A job that has results from that
+path stays on it, also when another worker takes it over with fewer items left.
+Submission streams JSONL directly into the multipart upload instead of
+materializing duplicate batch-sized buffers. It sends a deterministic provider
+idempotency token where accepted, but does not rely on providers to honor it. A
+restart or ambiguous authorization or create retries the same deterministic
+identity and recovers checkpointed state or opaque provider metadata instead of
+creating another hold or job. If
 repeated recovery misses span 30 minutes, the batch fails those items closed and
 refunds them; it never risks a second provider submission. Successful provider
 items settle exactly once;
@@ -137,9 +139,9 @@ key, `tr-batch:<batch-id>:<item-index>`, so restart recovery cannot
 double-charge it. Provider rollover remains inside the ordinary gateway path.
 After that path settles or refunds its authorization, a final HTTP or transport
 failure becomes the item's error result; the batch worker does not replay a
-terminal authorization. An item that a stop broke off before its result was
-stored therefore gets an error result as well (see "When a release replaces a
-gateway").
+terminal authorization. An item whose run was broken off after it was
+authorized, or whose result was not stored, can therefore end with an error
+result as well (see "When a release replaces a gateway").
 
 Each completed item is encrypted and checkpointed before job progress advances.
 A restarted worker recovers checkpoints instead of invoking the provider again.
@@ -158,7 +160,9 @@ Checkpoints and heartbeats share one serialized generation cursor. Loss of the
 lease cancels the worker before it can finalize the job. Expiry errors use
 bounded exponential backoff instead of hot-looping provider and ledger calls.
 Expired batches expose every durably settled result plus explicit failed-item
-records for refunded work, so a customer never pays for a hidden completion.
+records for refunded work, so expiry hides no completion that a customer pays
+for. (An item that was settled and whose result could not be stored is another
+matter: see "When a release replaces a gateway".)
 
 Terminal metadata and encrypted artifacts are automatically deleted after 30
 days. Strict EU artifact residency is not part of the first beta and must be
@@ -168,39 +172,52 @@ documented as unsupported until regional stores are implemented.
 
 A release marks each gateway some minutes before it deletes it: the drain
 attribute of [sealed-batches.md](sealed-batches.md), "Operations". From the
-moment a gateway reads the mark, its batch workers begin nothing that another
-gateway can begin:
+moment a gateway reads the mark, its batch workers leave to other gateways
+what they have not begun:
 
-- They claim no managed job, and they start no pass over a Pool job.
+- They claim no managed job, and they start no pass over a stored Pool job. A
+  Pool job that the gateway has itself just accepted still gets its first
+  pass. That pass places the order of a sealed job, and the time for it can be
+  over within a minute.
 - They start no further request of a job that they hold, except the requests
   of a grant that they have claimed. Those are charged with the grant, and are
   worked off.
-- They claim no further grant while the order is open. At the job's deadline a
-  pass that is under way still claims what is on offer, which could lapse
-  before another gateway takes the job.
+- They hand no job to a provider's own batch API: they make no further
+  authorization for it, and they do not submit. A submission that has begun is
+  followed up, and the answers that a provider has are still taken in. An item
+  without one would have to run as an ordinary request, and is left.
+- They claim no further grant before the job's deadline. After it, a pass that
+  winds the order up still claims what the book has on offer, which could
+  lapse before another gateway takes the job.
 
 The requests in work go on to their end, and their results are stored. Then
-the job is let go at once, without the delay that follows a failed pass, and
-the next scan of another gateway takes it up. A worker that has a job's last
-requests in work finishes the job.
+the job is let go: it has no lease any more, and there is no delay as after a
+failed pass. Another gateway takes it up when it comes to it: a managed job in
+its scan of the stored jobs, a Pool job when the book has something on offer
+for it or when its deadline has come. A worker that has a job's last requests
+in work finishes the job.
 
 The mark counts for two hours from its first reading. The step of a release
 that replaces a region's gateways may not take longer. A release that was
 stopped can leave a mark behind, and a gateway that stays then works on jobs
-again. A mark that is taken away ends its effect at once.
+again, although its signed answer still says that it is draining. A mark that
+is taken away ends its effect at once. A release begins only when every
+gateway has answered that it is not draining, so its own marks count afresh.
 
-An ordinary request depends on this: an item of a managed job, and a request
-that a Pool job runs at the spot price. When its run is broken off, or its
-result cannot be stored, the job's next worker asks for it again under the
-same idempotency key, in an invocation of its own. The control plane has given
-that key's authorization to the first invocation, so the gateway refuses the
-second one with `409 idempotency_replay`, and that refusal becomes the
-request's result. A charge that the first invocation settled stands. The mark
-does not prevent this for a request that takes longer than the time between
-the mark and the gateway's stop, nor when a machine disappears, when a worker
-loses its lease, or when storage fails. A sealed item goes on with the
-authorization that it was given first, and a request under a grant has none of
-its own, so both are run again.
+An ordinary request depends on this: an item of a managed job that the gateway
+runs itself, and a request that a Pool job runs at the spot price. A stop can
+break it off after it was authorized, or its result can fail to be stored. The
+job's next worker then asks for it again under the same idempotency key, in an
+invocation of its own. The control plane has given that key's authorization to
+the first invocation, so the gateway refuses the second one with
+`409 idempotency_replay`, and the refusal becomes the request's result. If the
+first invocation was settled, its charge stands, and the customer gets only
+the refusal. The mark does not prevent this for a request that takes longer
+than the time between the mark and the gateway's stop, nor when a machine
+disappears, when a worker loses its lease, or when storage fails. A sealed
+item goes on with the authorization that it was given first, and a request
+under a grant has none of its own. Both can be run again while the job has
+time left.
 
 ## Limits
 
@@ -976,7 +993,9 @@ makes to a provider or to the control plane before it notices, remain:
   of the two is not paid for it. The buyer is charged once. Under grants, a
   settlement counts only results that the job names, and the job names one
   result for each request. At the spot price both runs carry the request's
-  key, under which a request is not charged twice, as on the ordinary lane.
+  key, under which a request is not charged twice, as on the ordinary lane:
+  the run that asks for its authorization second is refused, and not run (see
+  "When a release replaces a gateway").
 - One run of each kind, under a grant and at the spot price, would be charged
   twice, because a granted run makes no control-plane call under the
   request's key. It is ruled out as long as the control plane's count is

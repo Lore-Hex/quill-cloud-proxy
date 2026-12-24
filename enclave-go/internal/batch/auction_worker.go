@@ -120,11 +120,22 @@ func (w *auctionWorkerState) close() {
 	w.inFlightMu.Unlock()
 }
 
-// tryStartAuctionBatch is where every pass over a Pool job starts. A gateway
-// that a release is about to replace starts none (service_draining.go): the
-// scan or the ready pass of another gateway takes the job.
+// tryStartAuctionBatch starts a pass over a stored Pool job, for the scan and
+// for an order that the book lists as ready. A gateway that a release is about
+// to replace starts none (service_draining.go): another gateway takes the job.
 func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn func(context.Context)) auctionStartStatus {
-	if ctx == nil || ctx.Err() != nil || s.draining() {
+	if s.draining() {
+		return auctionStartContextDone
+	}
+	return s.startAuctionPass(ctx, batchID, fn)
+}
+
+// startAuctionPass is tryStartAuctionBatch for a job that this gateway has
+// just created. Its first pass starts on every gateway: before it, the book
+// does not list the order of a sealed job, and the time to place the order can
+// be over when the scan of another gateway comes.
+func (s *Service) startAuctionPass(ctx context.Context, batchID string, fn func(context.Context)) auctionStartStatus {
+	if ctx == nil || ctx.Err() != nil {
 		return auctionStartContextDone
 	}
 	w := s.auctionWorker
@@ -172,7 +183,7 @@ func (s *Service) startInstantAuctionDeadline(stored StoredObject, aj auctionJob
 	if ctx == nil || closed {
 		return auctionStartContextDone
 	}
-	return s.tryStartAuctionBatch(ctx, aj.ID, func(runCtx context.Context) {
+	return s.startAuctionPass(ctx, aj.ID, func(runCtx context.Context) {
 		s.processAuctionDeadline(runCtx, stored, aj)
 	})
 }
@@ -1220,9 +1231,9 @@ func (s *Service) claimAndRunAuctionGrants(
 		if len(*pending) == 0 {
 			return false, nil
 		}
-		// While the order is open, a gateway that a release is about to
-		// replace leaves what is on offer to another one. At the deadline
-		// the pass that is under way works it off: it could lapse meanwhile.
+		// Before the deadline, a gateway that a release is about to replace
+		// leaves what is on offer to another one. A pass that winds the order
+		// up works it off: it could lapse before another gateway comes.
 		if stopAtDeadline && (auctionJobDeadlineDue(aj, now()) || s.draining()) {
 			return false, nil
 		}

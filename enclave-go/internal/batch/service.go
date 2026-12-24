@@ -1276,6 +1276,10 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 		outcome, err := s.tryNative(
 			processCtx, job, payload.APIKeyLookupHash, pending, payload.Requests,
 		)
+		if errors.Is(err, errItemLeft) {
+			stopHeartbeat()
+			return lease.release(processCtx)
+		}
 		if err != nil {
 			if outcome == nativePending {
 				stopHeartbeat()
@@ -1346,19 +1350,18 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	completed := make(chan completedItem, managedCompletionCapacity(len(pending), workerCount))
 	work := make(chan int)
 	var wg sync.WaitGroup
-	// left: a release is about to replace the gateway, and a worker left its
-	// item, and every later one, to the gateway that takes the job next.
+	// left: at least one item was left in this pass (errItemLeft).
 	var left atomic.Bool
 	for range workerCount {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for index := range work {
-				if s.draining() {
+				state, err := s.executeAndCheckpoint(workerCtx, job, payload.APIKeyLookupHash, index, payload.Requests[index])
+				if errors.Is(err, errItemLeft) {
 					left.Store(true)
 					return
 				}
-				state, err := s.executeAndCheckpoint(workerCtx, job, payload.APIKeyLookupHash, index, payload.Requests[index])
 				select {
 				case completed <- completedItem{index: index, state: state, err: err}:
 				case <-workerCtx.Done():
@@ -1450,6 +1453,9 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	return err
 }
 
+// executeAndCheckpoint runs an item as an ordinary request and stores its
+// result. Every such request of a managed job begins here, also one that a
+// provider-native batch did not answer. errItemLeft: it was not begun.
 func (s *Service) executeAndCheckpoint(
 	ctx context.Context,
 	job job,
@@ -1457,6 +1463,9 @@ func (s *Service) executeAndCheckpoint(
 	index int,
 	request Request,
 ) (itemState, error) {
+	if s.draining() {
+		return itemState{}, errItemLeft
+	}
 	result := s.executeItem(ctx, job, apiKeyLookupHash, index, request)
 	err := s.storeItemCheckpoint(ctx, job.ID, index, result)
 	if errors.Is(err, ErrPrecondition) {

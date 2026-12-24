@@ -113,7 +113,7 @@ func (s *Service) startSealedPoolJob(stored StoredObject, aj auctionJob) {
 	s.auctionWorker.inFlightMu.Lock()
 	ctx := s.auctionWorker.workerCtx
 	s.auctionWorker.inFlightMu.Unlock()
-	s.tryStartAuctionBatch(ctx, aj.ID, func(runCtx context.Context) {
+	s.startAuctionPass(ctx, aj.ID, func(runCtx context.Context) {
 		current, err := s.store.Get(runCtx, stored.Name)
 		if err != nil {
 			return

@@ -75,6 +75,19 @@ type managedByTwo struct {
 	ended func(t *testing.T) (string, RequestCounts)
 }
 
+// requireLetGo checks that the job has done results, that nobody has it, and
+// that any gateway may take it at once.
+func (j managedByTwo) requireLetGo(t *testing.T, done int) {
+	t.Helper()
+	record, _ := j.record(t)
+	if record.Status != StatusInProgress || record.RequestCounts != (RequestCounts{Total: record.RequestCounts.Total, Completed: done}) {
+		t.Fatalf("the record says %s, %+v, want %d results", record.Status, record.RequestCounts, done)
+	}
+	if record.LeaseOwner != "" || record.LeaseUntil != 0 || record.NextAttemptAt != 0 {
+		t.Fatalf("the job is kept by %q until %d, next attempt at %d; want it let go", record.LeaseOwner, record.LeaseUntil, record.NextAttemptAt)
+	}
+}
+
 // managedKinds are the two kinds of managed job, each with count requests to
 // the provider that answer is.
 var managedKinds = []struct {
@@ -90,11 +103,7 @@ var managedKinds = []struct {
 			return svc
 		}
 		j := managedByTwo{marked: gateway("gateway-1"), other: gateway("gateway-2")}
-		var requests []string
-		for i := range count {
-			requests = append(requests, fmt.Sprintf(`{"custom_id":"item-%d","body":{"messages":[{"role":"user","content":"item %d"}]}}`, i, i))
-		}
-		created, apiErr := j.marked.Create(t.Context(), "sk-tr-owner", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[`+strings.Join(requests, ",")+`]}`))
+		created, apiErr := j.marked.Create(t.Context(), "sk-tr-owner", ordinaryBatchOf(count))
 		if apiErr != nil {
 			t.Fatalf("Create: %#v", apiErr)
 		}
@@ -168,16 +177,12 @@ func TestMarkedGatewayHandsItsManagedJobOver(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// It has the two requests that were in work.
 			provider.requireOnce(t, 2)
-			record, generation := j.record(t)
-			if record.Status != StatusInProgress || record.RequestCounts != (RequestCounts{Total: 5, Completed: 2}) {
-				t.Fatalf("the record says %s, %+v, want the two requests that were in work", record.Status, record.RequestCounts)
-			}
-			if record.LeaseOwner != "" || record.LeaseUntil != 0 || record.NextAttemptAt != 0 {
-				t.Fatalf("the job is kept by %q until %d, next attempt at %d; want it let go", record.LeaseOwner, record.LeaseUntil, record.NextAttemptAt)
-			}
+			j.requireLetGo(t, 2)
 
 			// The marked gateway does not take it back.
+			_, generation := j.record(t)
 			if err := j.marked.runAvailable(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -194,6 +199,103 @@ func TestMarkedGatewayHandsItsManagedJobOver(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A pass that has left an item lets the job go, also when the mark is gone
+// before the pass ends: it goes on then with the items that come after, and
+// must not finish the job without the one that it left.
+func TestJobIsLetGoAlsoWhenTheMarkIsGone(t *testing.T) {
+	t.Parallel()
+	type passes struct {
+		svc   *Service
+		look  func(t *testing.T) error
+		letGo func(t *testing.T, done int)
+		ended func(t *testing.T) (string, RequestCounts)
+	}
+	kinds := map[string]func(t *testing.T, provider *oneUse) passes{
+		"requests at the ordinary price of a Pool job": func(t *testing.T, provider *oneUse) passes {
+			t.Helper()
+			h := newWorkerHarness(t)
+			created := h.createPoolBatch(t, makeNItemPoolBody(5))
+			markAuctionJob(t, h, created.ID, func(aj *auctionJob) { aj.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+			h.orders.statusFn, h.ordExec.fn = expiredOrderStatus, provider.run
+			return passes{
+				svc: h.service,
+				look: func(t *testing.T) error {
+					t.Helper()
+					h.clock.Advance(2 * defaultAuctionScanInterval)
+					runAuctionTickAndWait(t.Context(), h.service)
+					return nil
+				},
+				letGo: func(t *testing.T, done int) { t.Helper(); h.requirePoolJobLetGo(t, created.ID, done) },
+				ended: func(t *testing.T) (string, RequestCounts) {
+					t.Helper()
+					got, apiErr := getBatchForTest(t.Context(), h.service, "sk-tr-owner", created.ID)
+					if apiErr != nil {
+						t.Fatalf("the batch: %#v", apiErr)
+					}
+					return got.Status, got.RequestCounts
+				},
+			}
+		},
+	}
+	for _, kind := range managedKinds {
+		kinds[kind.name+" managed job"] = func(t *testing.T, provider *oneUse) passes {
+			t.Helper()
+			j := kind.make(t, 5, provider.run)
+			return passes{
+				svc:   j.marked,
+				look:  func(t *testing.T) error { t.Helper(); return j.marked.runAvailable(t.Context()) },
+				letGo: j.requireLetGo,
+				ended: j.ended,
+			}
+		}
+	}
+	for name, make := range kinds {
+		for how, gone := range map[string]func(*Service){
+			"it is taken away": func(s *Service) { s.SetDraining(false) },
+			"its time is over": func(s *Service) {
+				since := time.Now().Add(-2 * time.Hour)
+				s.drainingSince.Store(&since)
+			},
+		} {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					provider := newOneUse()
+					p := make(t, provider)
+					looked := pass(func() error { return p.look(t) })
+					synctest.Wait()
+					p.svc.SetDraining(true)
+					provider.goOn <- struct{}{}
+					synctest.Wait()
+					provider.requireOnce(t, 2) // One of them is still in work.
+					gone(p.svc)
+					close(provider.goOn)
+					if err := <-looked; err != nil {
+						t.Fatal(err)
+					}
+					provider.requireOnce(t, 4)
+					p.letGo(t, 4)
+
+					if err := p.look(t); err != nil {
+						t.Fatal(err)
+					}
+					provider.requireOnce(t, 5)
+					if status, counts := p.ended(t); status != StatusCompleted || counts != (RequestCounts{Total: 5, Completed: 5}) {
+						t.Fatalf("the job ended %s with %+v, want five answers", status, counts)
+					}
+				})
+			})
+		}
+	}
+}
+
+// pass makes a pass in the background and says how it ended.
+func pass(look func() error) <-chan error {
+	looked := make(chan error, 1)
+	go func() { looked <- look() }()
+	return looked
 }
 
 // A marked gateway that has a job's last requests in work finishes the job.
@@ -252,9 +354,254 @@ func TestMarkedGatewayTakesNoManagedJob(t *testing.T) {
 	}
 }
 
+// markAfter has the gateway marked once holds authorizations were made.
+type markAfter struct {
+	*fakeNativeAuthorizer
+	holds  int
+	marked *Service
+}
+
+func (a *markAfter) Authorize(ctx context.Context, owner, endpoint string, body []byte, key string) (NativeAuthorization, error) {
+	authorization, err := a.fakeNativeAuthorizer.Authorize(ctx, owner, endpoint, body, key)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.authorized) == a.holds {
+		a.marked.SetDraining(true)
+	}
+	return authorization, err
+}
+
+// nativeAnswer is a provider's answer to an item of its own batch.
+func nativeAnswer(index int) NativeProviderResult {
+	return NativeProviderResult{Index: index, StatusCode: http.StatusOK, Body: json.RawMessage(`{"id":"native","usage":{"prompt_tokens":1,"completion_tokens":1}}`)}
+}
+
+// requireLetGo checks that nobody has the managed job and any gateway may take
+// it at once.
+func requireLetGo(t *testing.T, store ObjectStore, id string) {
+	t.Helper()
+	active, err := store.Get(t.Context(), activeJobName(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := decodeJob(active.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.LeaseOwner != "" || record.LeaseUntil != 0 || record.NextAttemptAt != 0 {
+		t.Fatalf("the job is kept by %q until %d, next attempt at %d; want it let go", record.LeaseOwner, record.LeaseUntil, record.NextAttemptAt)
+	}
+}
+
+// A marked gateway hands no job to a provider's own batch service, wherever
+// the mark finds it on the way there. The next gateway uses what there is.
+func TestMarkedGatewayHandsNoJobToAProvider(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		holds int // authorizations when the mark comes
+	}{{"after the claim", 0}, {"between two authorizations", 1}, {"before the submission", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, executor := newMemoryObjectStore(), &fakeManagedExecutor{}
+			provider := &fakeNativeProvider{name: "openai", results: []NativeProviderResult{nativeAnswer(0), nativeAnswer(1), nativeAnswer(2)}}
+			authorizer := &markAfter{fakeNativeAuthorizer: &fakeNativeAuthorizer{provider: "openai"}, holds: tc.holds}
+			marked := newNativeService(t, store, authorizer, provider, executor, time.Now)
+			other := newNativeService(t, store, authorizer.fakeNativeAuthorizer, provider, executor, time.Now)
+			authorizer.marked, other.workerID = marked, "gateway-2"
+			marked.concurrency = 1
+			created, apiErr := marked.Create(t.Context(), "sk-tr-owner", ordinaryBatchOf(3))
+			if apiErr != nil {
+				t.Fatalf("Create: %#v", apiErr)
+			}
+			claimed, generation, ok, err := marked.claim(t.Context(), activeJobName(created.ID))
+			if err != nil || !ok {
+				t.Fatalf("claim: %t, %v", ok, err)
+			}
+			marked.SetDraining(tc.holds == 0)
+			if err := marked.process(t.Context(), claimed, generation); err != nil {
+				t.Fatal(err)
+			}
+			if len(authorizer.authorized) != tc.holds || provider.submitCalls != 0 || executor.calls != 0 {
+				t.Fatalf("authorized %v, submitted %d times, %d ordinary requests, want %d authorizations and no more",
+					authorizer.authorized, provider.submitCalls, executor.calls, tc.holds)
+			}
+			requireLetGo(t, store, created.ID)
+
+			if err := other.runAvailable(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got, apiErr := getBatchForTest(t.Context(), other, "sk-tr-owner", created.ID)
+			if apiErr != nil || got.Status != StatusCompleted || got.RequestCounts != (RequestCounts{Total: 3, Completed: 3}) {
+				t.Fatalf("batch = %#v err = %#v, want three answers", got, apiErr)
+			}
+			slices.Sort(authorizer.authorized)
+			slices.Sort(authorizer.settleCalls)
+			if all := []int{0, 1, 2}; !slices.Equal(authorizer.authorized, all) || !slices.Equal(authorizer.settleCalls, all) ||
+				len(authorizer.refundCalls) != 0 || provider.submitCalls != 1 || executor.calls != 0 {
+				t.Fatalf("authorized %v, settled %v, refunded %v, submitted %d times, %d ordinary requests",
+					authorizer.authorized, authorizer.settleCalls, authorizer.refundCalls, provider.submitCalls, executor.calls)
+			}
+		})
+	}
+}
+
+// A job that a gateway has begun on the managed path stays there when it has
+// changed hands, although a provider's batch would take what is left of it.
+func TestManagedJobStaysManagedWhenItIsHandedOver(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		total  int
+		native bool // whether the first gateway gives jobs to providers' batches
+	}{
+		{"it was too large for a provider's batch", nativeMaxProviderItems + 1, true},
+		{"the first gateway gave no job to a provider's batch", 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				store, ordinary := newMemoryObjectStore(), newOneUse()
+				ordinary.began = make(chan struct{}, tc.total)
+				authorizer, provider := &fakeNativeAuthorizer{provider: "openai"}, &fakeNativeProvider{name: "openai"}
+				first := newNativeService(t, store, authorizer, provider, &sealedRunExecutor{fn: ordinary.run}, time.Now)
+				other := newNativeService(t, store, authorizer, provider, &sealedRunExecutor{fn: ordinary.run}, time.Now)
+				other.workerID = "gateway-2"
+				if !tc.native {
+					first.nativeSubmitProviders = nil
+				}
+				created, apiErr := first.Create(t.Context(), "sk-tr-owner", ordinaryBatchOf(tc.total))
+				if apiErr != nil {
+					t.Fatalf("Create: %#v", apiErr)
+				}
+				looked := pass(func() error { return first.runAvailable(t.Context()) })
+				synctest.Wait()
+				first.SetDraining(true)
+				close(ordinary.goOn)
+				if err := <-looked; err != nil {
+					t.Fatal(err)
+				}
+				requireLetGo(t, store, created.ID)
+				ordinary.requireOnce(t, 2)
+
+				if err := other.runAvailable(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				ordinary.requireOnce(t, tc.total)
+				if len(authorizer.authorized) != 0 || provider.submitCalls != 0 {
+					t.Fatalf("%d authorizations for a provider's batch, submitted %d times, want none", len(authorizer.authorized), provider.submitCalls)
+				}
+			})
+		})
+	}
+}
+
+// An item that a provider's own batch did not answer runs as an ordinary
+// request. A marked gateway takes in the provider's answers, ends the ordinary
+// requests that it has in work, and leaves the other items to another gateway.
+func TestMarkedGatewayLeavesWhatAProvidersBatchDidNotAnswer(t *testing.T) {
+	t.Parallel()
+	failed := func(index int) NativeProviderResult {
+		return NativeProviderResult{Index: index, StatusCode: http.StatusTooManyRequests, Error: json.RawMessage(`{"message":"busy"}`)}
+	}
+	for _, tc := range []struct {
+		name     string
+		results  []NativeProviderResult
+		answered []int // by the provider's batch
+		inWork   int   // ordinary requests when the mark comes
+		stored   []int // items with a result when the job is let go
+	}{
+		{"failed items", []NativeProviderResult{failed(0), failed(1), failed(2), nativeAnswer(3), nativeAnswer(4)}, []int{3, 4}, 2, []int{0, 1, 3, 4}},
+		{"missing items", []NativeProviderResult{nativeAnswer(0)}, []int{0}, 1, []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				store, ordinary := newMemoryObjectStore(), newOneUse()
+				authorizer := &fakeNativeAuthorizer{provider: "openai"}
+				provider := &fakeNativeProvider{name: "openai", results: tc.results}
+				gateway := func(id string) *Service {
+					svc := newNativeService(t, store, authorizer, provider, &sealedRunExecutor{fn: ordinary.run}, time.Now)
+					svc.workerID = id
+					return svc
+				}
+				marked, other := gateway("gateway-1"), gateway("gateway-2")
+				const total = 5
+				created, apiErr := marked.Create(t.Context(), "sk-tr-owner", ordinaryBatchOf(total))
+				if apiErr != nil {
+					t.Fatalf("Create: %#v", apiErr)
+				}
+				looked := make(chan error, 1)
+				go func() { looked <- marked.runAvailable(t.Context()) }()
+				synctest.Wait()
+				marked.SetDraining(true)
+				for range tc.inWork {
+					// One request ends, and the pass goes on as far as it can.
+					select {
+					case ordinary.goOn <- struct{}{}:
+					default:
+						t.Fatal("a request that was in work has been broken off")
+					}
+					synctest.Wait()
+				}
+				if err := <-looked; err != nil {
+					t.Fatal(err)
+				}
+
+				ordinary.requireOnce(t, tc.inWork)
+				present, err := marked.listItemResultPresence(t.Context(), created.ID, total)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stored []int
+				for index, found := range present {
+					if found {
+						stored = append(stored, index)
+					}
+				}
+				if !slices.Equal(stored, tc.stored) {
+					t.Fatalf("items with a result = %v, want %v", stored, tc.stored)
+				}
+				requireLetGo(t, store, created.ID)
+
+				close(ordinary.goOn)
+				if err := other.runAvailable(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				ordinary.requireOnce(t, total-len(tc.answered))
+				got, apiErr := getBatchForTest(t.Context(), other, "sk-tr-owner", created.ID)
+				if apiErr != nil || got.Status != StatusCompleted || got.RequestCounts != (RequestCounts{Total: total, Completed: total}) {
+					t.Fatalf("batch = %#v err = %#v, want %d answers", got, apiErr, total)
+				}
+				var holdsBack []int
+				for index := range total {
+					if !slices.Contains(tc.answered, index) {
+						holdsBack = append(holdsBack, index)
+					}
+				}
+				slices.Sort(authorizer.refundCalls)
+				slices.Sort(authorizer.settleCalls)
+				if !slices.Equal(authorizer.settleCalls, tc.answered) || !slices.Equal(authorizer.refundCalls, holdsBack) {
+					t.Fatalf("holds settled = %v, given back = %v, want %v and %v, each once",
+						authorizer.settleCalls, authorizer.refundCalls, tc.answered, holdsBack)
+				}
+			})
+		})
+	}
+}
+
+// ordinaryBatchOf is the create of an ordinary managed batch of count items.
+func ordinaryBatchOf(count int) []byte {
+	requests := make([]string, 0, count)
+	for i := range count {
+		requests = append(requests, fmt.Sprintf(`{"custom_id":"item-%d","body":{"messages":[{"role":"user","content":"item %d"}]}}`, i, i))
+	}
+	return []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[` + strings.Join(requests, ",") + `]}`)
+}
+
 // A mark that a release left behind does not keep a gateway from the jobs for
-// good: it counts for drainingLimit from its first reading, however often it
-// is read, and a new one counts afresh once the old one is gone.
+// good: it counts for two hours from its first reading, however often it is
+// read, and a new one counts afresh once the old one is gone.
 func TestMarkCountsFromItsFirstReading(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -262,7 +609,8 @@ func TestMarkCountsFromItsFirstReading(t *testing.T) {
 		if s.draining() {
 			t.Fatal("a gateway without a mark is draining")
 		}
-		for read := time.Duration(0); read < drainingLimit; read += time.Minute {
+		const limit = 2 * time.Hour
+		for read := time.Duration(0); read < limit; read += time.Minute {
 			s.SetDraining(true)
 			if !s.draining() {
 				t.Fatalf("the mark does not count after %s", read)
@@ -272,7 +620,7 @@ func TestMarkCountsFromItsFirstReading(t *testing.T) {
 		for range 3 {
 			s.SetDraining(true)
 			if s.draining() {
-				t.Fatalf("a mark that is still there counts after %s", drainingLimit)
+				t.Fatalf("a mark that is still there counts after %s", limit)
 			}
 			time.Sleep(time.Hour)
 		}
@@ -361,6 +709,64 @@ func TestMarkedGatewayStartsNoPassOverAPoolJob(t *testing.T) {
 			runAuctionTickAndWait(t.Context(), h.service)
 			h.requirePoolJobCompleted(t, h.service, created.ID, 1)
 		})
+	}
+}
+
+// A marked gateway starts the first pass over an Instant batch that it has
+// accepted, as any gateway does.
+func TestMarkedGatewayStartsTheInstantBatchItAccepts(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t)
+	startParkedAuctionWorker(t, h)
+	h.service.SetDraining(true)
+	h.orders.statusFn = expiredOrderStatus
+	h.grants.claimFn = func(_ context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+		if len(h.grants.claimReqs) > 1 {
+			return &trustedrouter.AuctionGrantsClaimResult{}, nil
+		}
+		return &trustedrouter.AuctionGrantsClaimResult{Grants: []trustedrouter.AuctionClaimedGrant{routableClaimedGrant("grant-1", req.OrderID, 2)}}, nil
+	}
+	created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 2))
+	h.service.waitAuctionWorkerIdle()
+	if len(h.grantExec.calls) != 2 || len(h.ordExec.calls) != 0 {
+		t.Fatalf("requests under a grant = %d, at the ordinary price = %d, want two and none", len(h.grantExec.calls), len(h.ordExec.calls))
+	}
+	h.requirePoolJobCompleted(t, h.service, created.ID, 2)
+}
+
+// The first pass over a sealed Pool job places its order. Before that the book
+// lists nothing by which another gateway could find the job, and for an order
+// of a minute the look through the stored jobs can come too late. So a marked
+// gateway places the order of a job that it has accepted. The work it leaves
+// to another one.
+func TestMarkedGatewayPlacesTheOrderItAccepts(t *testing.T) {
+	w := newPoolWayOf(t, 2, `{"max_price":"85%","finish_within":"60s","on_deadline":"cancel"}`)
+	b := w.open(t)
+	place := w.orders.registerFn
+	w.orders.registerFn = func(ctx context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+		answer, err := place(ctx, req)
+		b.match()
+		return answer, err
+	}
+	marked, other := w.start(t, "gateway-1", true), w.start(t, "gateway-2", true)
+	marked.SetDraining(true)
+	if status, _ := w.create(t, marked); status != http.StatusAccepted {
+		t.Fatalf("the create is answered %d", status)
+	}
+	w.requireOneOrder(t)
+	if _, aj := w.loaded(t, w.service); len(b.runs) != 0 || aj.State != auctionStateRegistered || aj.LeaseOwner != "" || aj.LeaseUntil != 0 || aj.NextAttemptAt != 0 {
+		t.Fatalf("items run = %v, the job is %q, kept by %q until %d, next attempt at %d; want its order placed, no item run and the job let go",
+			b.runs, aj.State, aj.LeaseOwner, aj.LeaseUntil, aj.NextAttemptAt)
+	}
+
+	other.goRound(t)
+	w.requireRead(t, other, sealedPoolEnd{
+		status: StatusCompleted, codes: []string{"", ""}, prompt: 2 * bookInputTokens, completion: 2 * bookOutputTokens, cost: b.charged,
+	})
+	w.requireCleanedUp(t)
+	w.requireOneOrder(t)
+	if len(b.runs) != 2 || b.runs[0] != 1 || b.runs[1] != 1 {
+		t.Fatalf("items run = %v, want each of the two once", b.runs)
 	}
 }
 
