@@ -22,9 +22,9 @@ var (
 	// errAuctionGrantLost refuses a send for an item of a sealed job once the
 	// claim on the grant that the item runs under is not held any more.
 	errAuctionGrantLost = errors.New("batch: the claim on the item's grant has ended")
-	// errSealedPoolOtherSettlement says that the book's answer to a settlement
-	// does not name the grant that was settled, so that nothing is known of it.
-	errSealedPoolOtherSettlement = errors.New("batch: the answer to a settlement does not name its grant")
+	// errSealedPoolNotSettled says that the book's answer to a settlement does
+	// not say that this grant is settled, so that nothing is known of it.
+	errSealedPoolNotSettled = errors.New("batch: the answer to a settlement does not say that its grant is settled")
 )
 
 // work goes on with a job whose order is registered: with the grants that its

@@ -1220,12 +1220,15 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 		}
 	}()
 	if h.manifest.Kind == format3.KindPool {
-		// Read as pairs, a bound with one number would have a 0 beside it.
+		// Read as pairs, a bound with one number would have a 0 beside it, and
+		// one with a null a 0 in its place.
 		var bounds struct {
-			Bounds [][]int64 `json:"bounds"`
+			Bounds [][]*int64 `json:"bounds"`
 		}
 		if err := json.Unmarshal(plain, &bounds); err != nil || int64(len(bounds.Bounds)) != count ||
-			slices.ContainsFunc(bounds.Bounds, func(bound []int64) bool { return len(bound) != len(trustedrouter.AuctionRequestBound{}) }) {
+			slices.ContainsFunc(bounds.Bounds, func(bound []*int64) bool {
+				return len(bound) != len(trustedrouter.AuctionRequestBound{}) || slices.Contains(bound, nil)
+			}) {
 			return false, nil
 		}
 	}

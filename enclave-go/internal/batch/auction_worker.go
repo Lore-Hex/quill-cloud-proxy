@@ -2338,8 +2338,8 @@ func (s *Service) trySettleAuctionGrant(
 	if err != nil && !definite {
 		return true, err
 	}
-	if err == nil && sealedPoolJob(aj) && (res == nil || res.GrantID != entry.ID) {
-		return true, errSealedPoolOtherSettlement
+	if err == nil && sealedPoolJob(aj) && (res == nil || res.GrantID != entry.ID || res.Status != "settled") {
+		return true, errSealedPoolNotSettled
 	}
 	var charged int64
 	if err == nil && res != nil {

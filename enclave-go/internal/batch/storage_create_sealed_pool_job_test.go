@@ -538,6 +538,8 @@ func TestSealedPoolCreateInputThatStands(t *testing.T) {
 		{"a number too few in a bound", withBounds(`[[16],[16,5]]`), false},
 		{"a number too many in a bound", withBounds(`[[16,5],[16,5,1]]`), false},
 		{"a bound without a number", withBounds(`[[16,5],[]]`), false},
+		{"null for the first number of a bound", withBounds(`[[null,5],[16,5]]`), false},
+		{"null for the second number of a bound", withBounds(`[[16,null],[16,5]]`), false},
 		{"no bound at all in one place", withBounds(`[[16,5],null]`), false},
 		{"bounds that are no list", withBounds(`"none"`), false},
 	} {

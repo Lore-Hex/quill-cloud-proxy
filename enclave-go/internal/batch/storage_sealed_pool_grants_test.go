@@ -1137,8 +1137,9 @@ func TestSealedPoolOutcomes(t *testing.T) {
 
 // The book's answers to a settlement. One that decides nothing leaves the
 // numbers in the record, to be sent again, and no item runs before that. An
-// answer that does not name the grant is one of them, whatever else it says: the
-// book may have made that very settlement, and says so when it is asked again. A
+// answer that does not name the grant, or does not say that it is settled, is
+// one of them, whatever else it says: the book may have made that very
+// settlement, and says so when it is asked again. A
 // refusal for certain ends the matter: the grant is charged with nothing, and
 // its items keep their answers.
 func TestSealedPoolSettlements(t *testing.T) {
@@ -1149,6 +1150,8 @@ func TestSealedPoolSettlements(t *testing.T) {
 			return &right, nil
 		},
 		"it names no grant": func(right settled) (*settled, error) { right.GrantID = ""; return &right, nil },
+		"it is pending":     func(right settled) (*settled, error) { right.Status = "pending"; return &right, nil },
+		"it has no status":  func(right settled) (*settled, error) { right.Status = ""; return &right, nil },
 		"it says nothing":   func(settled) (*settled, error) { return nil, nil },
 		"the Pool is off":   nil,
 	} {
