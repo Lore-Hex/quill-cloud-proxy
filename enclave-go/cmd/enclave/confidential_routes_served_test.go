@@ -1,0 +1,165 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+)
+
+const (
+	confidentialChatModel      = "deepseek/deepseek-v4.1-flash-1214"
+	confidentialEmbeddingModel = "qwen/qwen3-embedding-4b"
+)
+
+// downAtLLM is routesFakeLLM with providers that fail.
+type downAtLLM struct {
+	routesFakeLLM
+	down []string
+}
+
+func (f *downAtLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
+	if len(options) > 0 && slices.Contains(f.down, options[0].Provider) {
+		f.note(options)
+		return &upstreamerror.Error{Status: 529, Body: `{"error":{"message":"overloaded"}}`}
+	}
+	return f.routesFakeLLM.InvokeStreaming(ctx, req, body, out, options...)
+}
+
+// offeredFor are the control plane's candidates for model, from "provider upstream-model" each.
+func offeredFor(model string, routes ...string) []any {
+	offered := []any{}
+	for _, route := range routes {
+		provider, upstream, _ := strings.Cut(route, " ")
+		offered = append(offered, map[string]any{
+			"endpoint_id": model + "@" + provider + "/prepaid", "model": model, "upstream_model": upstream,
+			"provider": provider, "usage_type": "Credits",
+		})
+	}
+	return offered
+}
+
+// TestAConfidentialRequestGoesToTheAdmittedRoutes: a request that asks for
+// confidential providers alone is served when the control plane's catalog has a
+// route that this build does not admit as one. Nothing goes to that route, also
+// when the others fail, and the request is settled as the provider's that
+// answered. When no route is admitted, or the request allows no fallbacks and is
+// given several routes, it is refused as before.
+func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
+	const (
+		tinfoil, maple    = "tinfoil deepseek-v4-1-flash-1214", "maple deepseek-v4-1-flash-1214"
+		newRoute          = "chutes deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
+		open              = "parasail parasail-deepseek"
+		embedding, openly = "privatemode qwen3-embedding-4b", "deepinfra Qwen/Qwen3-Embedding-4B"
+	)
+	pause := sleepBeforeTransientRetry
+	t.Cleanup(func() { sleepBeforeTransientRetry = pause })
+	sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return nil }
+	chat := `{"model":"` + confidentialChatModel + `","stream":%t,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"provider":{"min_privacy":"confidential"%s}}`
+	responses := `{"model":"` + confidentialChatModel + `","stream":%t,"max_output_tokens":32,"input":"hello","provider":{"min_privacy":"confidential"%s}}`
+	embeddings := `{"model":"` + confidentialEmbeddingModel + `","input":"hello","provider":{"min_privacy":"confidential"%s}}`
+
+	send := func(t *testing.T, path, body string, offered, down []string) (status int, answer string, given []string, calls []recordedCPCall) {
+		t.Helper()
+		isolateProviderCircuits(t)
+		model := confidentialChatModel
+		if path == "/v1/embeddings" {
+			model = confidentialEmbeddingModel
+		}
+		first, _, _ := strings.Cut(offered[0], " ")
+		cp := newSealedRecordingControlPlane(t, first, model, false)
+		cp.answerRouteCandidates(offeredFor(model, offered...))
+		backend := &downAtLLM{down: down}
+		backend.inputTokens, backend.outputTokens, backend.text = 11, 13, "fine"
+		server, client := net.Pipe()
+		defer client.Close()
+		_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+		go serveOne(context.Background(), server, auth.New(nil), backend, nil, nil, cp.gateway(), nil)
+		if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nAuthorization: Bearer confidential-routes-bearer\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+			path, len(body), body); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(raw), slices.Compact(slices.Concat(backend.given...)), cp.snapshot()
+	}
+
+	for _, request := range []struct {
+		name, path, body string
+		offered, down    []string
+		given            []string
+		settled          string
+	}{
+		{"chat", "/v1/chat/completions", fmt.Sprintf(chat, false, ""), []string{tinfoil, newRoute, maple}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"chat, a stream", "/v1/chat/completions", fmt.Sprintf(chat, true, ""), []string{tinfoil, newRoute, maple}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"chat, the new route first", "/v1/chat/completions", fmt.Sprintf(chat, false, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"chat, the first provider fails", "/v1/chat/completions", fmt.Sprintf(chat, false, ""), []string{tinfoil, newRoute, open, maple}, []string{"tinfoil"}, []string{"tinfoil", "maple"}, "maple"},
+		{"chat, only one is left", "/v1/chat/completions", fmt.Sprintf(chat, false, ""), []string{newRoute, maple}, nil, []string{"maple"}, "maple"},
+		{"responses", "/v1/responses", fmt.Sprintf(responses, false, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"responses, a stream", "/v1/responses", fmt.Sprintf(responses, true, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"messages", "/v1/messages", fmt.Sprintf(chat, false, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"messages, a stream", "/v1/messages", fmt.Sprintf(chat, true, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"embeddings", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly, embedding}, nil, []string{"privatemode"}, "privatemode"},
+	} {
+		t.Run(request.name, func(t *testing.T) {
+			status, answer, given, calls := send(t, request.path, request.body, request.offered, request.down)
+			if status != http.StatusOK || !slices.Equal(given, request.given) {
+				t.Fatalf("status = %d, given to %v, want 200 and %v: %s", status, given, request.given, answer)
+			}
+			var paths []string
+			for _, call := range calls {
+				paths = append(paths, call.path)
+			}
+			if want := []string{"/internal/gateway/authorize", "/internal/gateway/settle"}; !slices.Equal(paths, want) {
+				t.Fatalf("control-plane calls = %v, want %v", paths, want)
+			}
+			endpoint, _ := calls[1].body["selected_endpoint"].(string)
+			if model, provider, _ := strings.Cut(endpoint, "@"); provider != request.settled+"/prepaid" || calls[1].body["selected_model"] != model {
+				t.Fatalf("settled as %q of %v, want %s's", endpoint, calls[1].body["selected_model"], request.settled)
+			}
+		})
+	}
+	alone := `,"allow_fallbacks":false`
+	for _, request := range []struct {
+		name, path, body string
+		offered          []string
+	}{
+		{"chat, none is admitted", "/v1/chat/completions", fmt.Sprintf(chat, false, ""), []string{newRoute, open}},
+		{"messages, none is admitted", "/v1/messages", fmt.Sprintf(chat, false, ""), []string{newRoute, open}},
+		{"embeddings, none is admitted", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly}},
+		{"chat without fallbacks, given two routes", "/v1/chat/completions", fmt.Sprintf(chat, false, alone), []string{newRoute, tinfoil}},
+		{"responses without fallbacks, given two routes", "/v1/responses", fmt.Sprintf(responses, false, alone), []string{tinfoil, newRoute}},
+		{"messages without fallbacks, given two routes", "/v1/messages", fmt.Sprintf(chat, false, alone), []string{newRoute, tinfoil}},
+		{"embeddings without fallbacks, given two routes", "/v1/embeddings", fmt.Sprintf(embeddings, alone), []string{openly, embedding}},
+	} {
+		t.Run(request.name, func(t *testing.T) {
+			status, answer, given, calls := send(t, request.path, request.body, request.offered, nil)
+			if status != http.StatusServiceUnavailable || len(given) != 0 || len(calls) != 2 ||
+				calls[1].path != "/internal/gateway/refund" || calls[1].body["error_type"] != "confidential_route_unavailable" {
+				t.Fatalf("status = %d, given to %v, %d control-plane calls, want 503, none, and a refund: %s", status, given, len(calls), answer)
+			}
+			first, _, _ := strings.Cut(request.offered[0], " ")
+			if endpoint, _ := calls[1].body["selected_endpoint"].(string); !strings.HasSuffix(endpoint, "@"+first+"/prepaid") {
+				t.Fatalf("the refund names %q, want the authorization's own", endpoint)
+			}
+		})
+	}
+}

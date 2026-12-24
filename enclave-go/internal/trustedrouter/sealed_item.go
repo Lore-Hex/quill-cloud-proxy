@@ -426,33 +426,35 @@ func validateSealedEmbeddingsAuthorization(ctx context.Context, req *qtypes.Embe
 	return true, nil
 }
 
-// keepSealedItemRoutes leaves in auth, when ctx carries a sealed item, only
-// the routes that the item can take, in the control plane's order, and makes
-// the first of them the authorization's own. The control plane's catalog does
-// not know which routes those are. An item does not take
+// keepUsableRoutes leaves in auth only the routes that this build can use for
+// the request, in the control plane's order, and makes the first of them the
+// authorization's own. The control plane's catalog does not know which routes
+// those are. Two kinds are taken out:
 //
-//   - a route through a separate process where the batch's check cannot be
-//     asked (HelperRoute). The provider's client refuses a request that carries
-//     the check, and that refusal stops all of the job's work, not only the
-//     item's: every later pass would begin with the same route and stop again,
-//     until the job's time is over.
 //   - for a request that asks for confidential or trusted providers alone, a
-//     route that this build does not admit as one (privateRouteAllowed). For an
-//     ordinary request one such route has the whole authorization refused
-//     (validateConfidentialAuthorization). An item goes to the admitted ones.
+//     route that this build does not admit as one (privateRouteAllowed). The
+//     catalog can gain such a route before a release of the gateway admits it.
+//     The request goes to the admitted ones.
+//   - for a sealed item, a route through a separate process where the batch's
+//     check cannot be asked (HelperRoute). The provider's client refuses a
+//     request that carries the check, and that refusal stops all of the job's
+//     work, not only the item's: every later pass would begin with the same
+//     route and stop again, until the job's time is over.
 //
-// What is left still passes every check that an ordinary authorization passes.
-// When the first rule leaves nothing the item is refused, and its answer says
-// so. When no route is admitted at all, the authorization stays as it is, and
-// validateConfidentialAuthorization refuses it.
+// What is left still passes every check that an authorization passes. When no
+// route is admitted at all, the authorization stays as it is, and
+// validateConfidentialAuthorization refuses it. When only the second rule leaves
+// nothing, the item is refused, and its answer says so.
 //
 // A request that allows no fallbacks is given one route by the control plane.
-// With several, the item is refused on every endpoint. Taking routes out could
-// otherwise leave one, which the caller did not allow, and the gateway's own
-// check of the number (cmd/enclave, validateAuthorizationRouting) would see
-// nothing wrong.
-func keepSealedItemRoutes(ctx context.Context, auth *Authorization, fallbacks bool, path string) *ControlPlaneError {
-	if _, _, sealed := SealedItem(ctx); !sealed {
+// With several, nothing is taken out: that could leave one, which the caller did
+// not allow, and the gateway's own check of the number (cmd/enclave,
+// validateAuthorizationRouting) would see nothing wrong. An item is refused then
+// on every endpoint. An ordinary request is judged as it came.
+func keepUsableRoutes(ctx context.Context, auth *Authorization, fallbacks bool, path string) *ControlPlaneError {
+	_, _, sealed := SealedItem(ctx)
+	floor := ConfidentialOnly(ctx)
+	if !sealed && !floor {
 		return nil
 	}
 	routes := auth.RouteCandidates
@@ -460,6 +462,9 @@ func keepSealedItemRoutes(ctx context.Context, auth *Authorization, fallbacks bo
 		routes = []RouteCandidate{auth.ownRoute()}
 	}
 	if !fallbacks && len(routes) > 1 {
+		if !sealed {
+			return nil
+		}
 		return &ControlPlaneError{
 			Path:       path,
 			StatusCode: http.StatusBadGateway,
@@ -470,13 +475,13 @@ func keepSealedItemRoutes(ctx context.Context, auth *Authorization, fallbacks bo
 	admitted := 0
 	var kept []RouteCandidate
 	for _, route := range routes {
-		if ConfidentialOnly(ctx) && !auth.privateRoute(ctx, route) {
+		if floor && !auth.privateRoute(ctx, route) {
 			continue
 		}
 		admitted++
 		// An omitted member is the authorization's own, as it is when the
 		// route is used.
-		if !HelperRoute(cmp.Or(route.Provider, auth.Provider), cmp.Or(route.Model, auth.Model), route.UpstreamModel) {
+		if !sealed || !HelperRoute(cmp.Or(route.Provider, auth.Provider), cmp.Or(route.Model, auth.Model), route.UpstreamModel) {
 			kept = append(kept, route)
 		}
 	}

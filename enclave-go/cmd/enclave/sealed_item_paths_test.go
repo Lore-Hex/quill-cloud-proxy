@@ -887,7 +887,7 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		{name: "SealedItem", file: sealedFile, function: "validateSealedEmbeddingsAuthorization"},
 		{name: "SealedItem", file: sealedFile, function: "sealedRequest"},
 		{name: "SealedItem", file: sealedFile, function: "unlessStopped"},
-		{name: "SealedItem", file: sealedFile, function: "keepSealedItemRoutes"},
+		{name: "SealedItem", file: sealedFile, function: "keepUsableRoutes"},
 		{name: "SealedItem", file: "internal/trustedrouter/client.go", function: "CheckCredential"},
 		{name: "SealedItem", file: "internal/trustedrouter/client.go", function: "FetchImage"},
 		{name: "SealedItem", file: "internal/trustedrouter/spend_lease.go", function: "authorizeAtDecodeSeamWithAdmission"},
