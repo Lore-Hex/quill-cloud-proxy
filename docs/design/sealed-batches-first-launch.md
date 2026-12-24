@@ -736,9 +736,9 @@ issue of one image that had begun can still appear after that policy is
 written. When none does, the list goes on naming more than one image
 through that release too. An epoch that is made is not sealed to at
 once either: an instance advertises it after it has held it for thirty
-minutes and the epoch has spread (D, "The keyring"), and when its
-document names it. An alert fires when the newest epoch has less than
-twelve hours of seal window left.
+minutes (or the epoch is twelve hours old) and the epoch has spread (D,
+"The keyring"), and when its document names it. An alert fires when the
+newest epoch has less than twelve hours of seal window left.
 
 If that state lasted until every epoch had expired, five weeks after
 the last seal window closed, no instance would hold anything and no
@@ -766,9 +766,9 @@ while the release runs. The checks cover such an epoch only where they
 see it: the check before the last wave if an instance of the last
 region holds it then, and the exit check if any instance proves it
 then. One that is made and lost between them is not covered. No client
-seals to it before an instance has held it for thirty minutes and knows
-a holder of it in every region it has heard from in that time, which
-need not include the last region.
+seals to it before an instance has held it for thirty minutes (or it is
+twelve hours old) and knows a holder of it in every region it has heard
+from in the last thirty minutes, which need not include the last region.
 
 **What this gives up.** D's authority design signed each boot's
 clearance with a key in separately administered hands and kept an

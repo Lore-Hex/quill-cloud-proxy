@@ -514,8 +514,8 @@ func TestWithdrawalOnShutdown(t *testing.T) {
 
 // F03/R01: A completed document mint whose content changed while in flight is
 // dropped without installing, keeps the previous published answer (or none) at
-// the exact instant of completion, and waits out the five-minute launcher
-// budget before starting the next document mint.
+// the exact instant of completion, and, with the repeat already used, waits out
+// the five-minute launcher budget before starting the next document mint.
 func TestCompletedMintRecheckedAndDroppedWhenStale(t *testing.T) {
 	t.Run("no prior published answer", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -558,6 +558,7 @@ func TestCompletedMintRecheckedAndDroppedWhenStale(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			mgr.tokensState.docRepeated = true // the repeat that does not count was used before
 			// Compile-time check for F10: SealingKey returns (string, bool).
 			var _ func() (string, bool) = mgr.SealingKey
 
