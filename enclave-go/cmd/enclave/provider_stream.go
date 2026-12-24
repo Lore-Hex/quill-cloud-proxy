@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -272,11 +273,19 @@ func invokeProviderStream(
 			// A granted request notes whether this invocation asked the
 			// network for a connection, so that a refusal the adapter made
 			// before sending anything is not held against the provider.
-			// Other requests get exactly the context they had.
+			// Other requests get exactly the context they had. An item of a
+			// sealed batch is sent only while the batch worker's check on its
+			// context allows it, and notes as well when that check refused a
+			// send: an adapter may have marked the provider as asked before
+			// it sent anything, and may reword the refusal.
 			var connections *upstreamtrace.Watch
+			var sends *sendcheck.Watch
 			invokeCtx := redactedCtx
 			if authorization.AuctionGranted() {
 				invokeCtx, connections = upstreamtrace.WithConnectionWatch(redactedCtx)
+				if authorization.ForSealedItem() {
+					invokeCtx, sends = sendcheck.WithWatch(invokeCtx)
+				}
 			}
 			err = redactError(br.InvokeStreaming(invokeCtx, req, anthropicReq, candidateWriter, option))
 			if authorization.AuctionGranted() {
@@ -287,7 +296,13 @@ func invokeProviderStream(
 				// write is read from the writer, since an adapter may reword
 				// the error it got.
 				cancelled, refused := ctx.Err() != nil, candidateWriter.WriteRefused()
-				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused, connections.Asked()); counted {
+				counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused, connections.Asked())
+				if sends.Refused() && candidateWriter.BytesWritten() == 0 {
+					// The gateway kept the request back. That is no attempt on
+					// the provider, as a refusal of the adapter's own is none.
+					counted = false
+				}
+				if counted {
 					authorization.RecordAuctionProviderAttempt(attempt)
 				}
 			}

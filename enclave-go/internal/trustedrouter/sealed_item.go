@@ -179,7 +179,8 @@ func UnansweredSealedSettlement(ctx context.Context) (SealedSettlement, bool) {
 }
 
 // SealedItemSettlement returns the last settlement Client.Settle made under
-// ctx's mark.
+// ctx's mark. An item that runs under a grant has none: the item is not billed,
+// and what it used is in the outcome of the grant's run (AuctionGrantOutcome).
 func SealedItemSettlement(ctx context.Context) (SealedSettlement, bool) {
 	if ctx == nil {
 		return SealedSettlement{}, false
@@ -345,15 +346,62 @@ func sealedRequest(ctx context.Context, auth *Authorization) bool {
 	return sealed || auth.ForSealedItem() || sealedDetached(ctx)
 }
 
+// sealedItemOrder is the id of the order that the sealed batch batchID works
+// off, and false for a batch that is not a Pool batch. The two ids carry the
+// same digits (internal/batch makes both), so an item and a grant can be
+// compared here.
+func sealedItemOrder(batchID string) (string, bool) {
+	digits, pooled := strings.CutPrefix(batchID, "batch_pool_")
+	return "pool_" + digits, pooled && digits != ""
+}
+
+// sealedItemGrantAllowed reports whether an item of the sealed batch batchID
+// may be authorized under run, or without a grant if run is nil
+// (docs/design/sealed-pool-orders.md, "Running"). An item of a Pool batch runs
+// under a grant of its own batch's order and in no other way, so nothing but
+// the settlement of a portion ever charges for it. The grant is not an open
+// one, which could name a provider without a confidential grade. An item of a
+// managed batch has no grant.
+//
+// Nor is the grant one of a provider that is reached through a separate process
+// (HelperProvider). That provider's client would refuse the item too, but its
+// refusal stops everything that the job does, giving the portion back included,
+// so the job's next pass would go on with the same portion. Refused here, the
+// portion ends unused and the job goes on to another one.
+//
+// That the request asks for confidential providers, is pinned to the grant's
+// provider alone and names the grant's model is checked for it as for every
+// grant that is not open (authorizeAuctionGrant).
+func sealedItemGrantAllowed(batchID string, run *AuctionGrantRun) bool {
+	order, pooled := sealedItemOrder(batchID)
+	if run == nil {
+		return !pooled
+	}
+	grant := run.Grant()
+	return pooled && grant.OrderID == order && !grant.Open && !HelperProvider(grant.Provider)
+}
+
 func validateSealedChatAuthorization(ctx context.Context, req *qtypes.OpenAIChatRequest, routeType, path string) (bool, error) {
 	batchID, index, sealed := SealedItem(ctx)
 	if !sealed {
 		return false, nil
 	}
-	if auctionGrantRunFromContext(ctx) != nil || req == nil || !sealedChatRouteAllowed(routeType) || !sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) {
+	if !sealedChatRouteAllowed(routeType) {
 		return true, sealedRouteUnavailableError(path)
 	}
-	return true, nil
+	run := auctionGrantRunFromContext(ctx)
+	if req != nil && sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) && sealedItemGrantAllowed(batchID, run) {
+		return true, nil
+	}
+	refused := sealedRouteUnavailableError(path)
+	if run != nil {
+		// The batch worker chose the key and the grant, so this refusal says
+		// nothing about the request. The run notes it, and the item stays
+		// open. A refusal that the run does not know of is read as one of the
+		// request itself, and would become the item's answer.
+		run.recordAuthorizeFailureIfUnclaimed(refused.StatusCode, refused.Type)
+	}
+	return true, refused
 }
 
 func validateSealedEmbeddingsAuthorization(ctx context.Context, req *qtypes.EmbeddingRequest, routeType, path string) (bool, error) {
@@ -361,7 +409,10 @@ func validateSealedEmbeddingsAuthorization(ctx context.Context, req *qtypes.Embe
 	if !sealed {
 		return false, nil
 	}
-	if auctionGrantRunFromContext(ctx) != nil || req == nil || !sealedEmbeddingsRouteAllowed(routeType) || !sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) {
+	// No grant is one for embeddings, so an item of a Pool batch, which runs
+	// under a grant alone, has no embeddings request.
+	if auctionGrantRunFromContext(ctx) != nil || !sealedItemGrantAllowed(batchID, nil) ||
+		req == nil || !sealedEmbeddingsRouteAllowed(routeType) || !sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) {
 		return true, sealedRouteUnavailableError(path)
 	}
 	return true, nil
@@ -934,6 +985,12 @@ func sealedBound(ctx context.Context) bool { return ctx != nil && ctx.Value(boun
 // An authorization belongs to the exact mark that created it. A detached
 // retry may use the same transport restrictions but cannot certify a result
 // for any caller. No job data goes in the retry or the billing body.
+//
+// One that was made under a grant belongs to that grant's run as well: its
+// settlement and its refund are noted there and nowhere else, so they are
+// taken only from the invocation that was authorized, with its mark and its
+// run. It has no detached retry. One that the control plane made is not
+// settled where a grant is.
 func bindBilling(ctx context.Context, auth *Authorization, path string) (context.Context, error) {
 	if !sealedRequest(ctx, auth) {
 		return ctx, nil
@@ -942,7 +999,10 @@ func bindBilling(ctx context.Context, auth *Authorization, path string) (context
 		ctx = context.Background()
 	}
 	item, marked := ctx.Value(sealedItemKey{}).(sealedItem)
-	if auth.auctionRun != nil || (marked && (!auth.sealed || auth.sealedMark == nil || auth.sealedMark != item.settled)) {
+	if marked && (!auth.sealed || auth.sealedMark == nil || auth.sealedMark != item.settled) {
+		return nil, sealedRouteUnavailableError(path)
+	}
+	if run := auctionGrantRunFromContext(ctx); run != auth.auctionRun || (run != nil && !marked) {
 		return nil, sealedRouteUnavailableError(path)
 	}
 	if !marked {

@@ -206,7 +206,15 @@ func (c *Client) SetCredentialGuard(guard CredentialGuard) {
 // CheckCredential applies the cheap pre-control-plane half of the guard. The
 // public request router uses it for missing-bearer failures that never call an
 // authorization method; individual client methods repeat it defensively.
+//
+// An item of a sealed Pool batch passes without it. It runs under its order,
+// which goes on when the key that placed it is disabled
+// (docs/design/sealed-pool-orders.md, "The buyer's key"), so a refusal of that
+// key that this gateway still remembers says nothing about the item.
 func (c *Client) CheckCredential(ctx context.Context, bearer string) error {
+	if _, _, sealed := SealedItem(ctx); sealed && auctionGrantRunFromContext(ctx) != nil {
+		return nil
+	}
 	_, err := c.beforeCredentialCheck(ctx, bearer)
 	return err
 }
@@ -1418,6 +1426,9 @@ func (c *Client) Settle(ctx context.Context, auth *Authorization, usage Usage) (
 	}
 	auth.noteTerminalAttempt()
 	if auth.auctionRun != nil {
+		if auth.sealed {
+			usage = sealedAuctionUsage(usage)
+		}
 		auth.auctionRun.recordSettled(usage)
 		return &SettleResult{Model: auth.Model, Provider: auth.Provider}, nil
 	}
