@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -58,6 +59,11 @@ func (e *batchEnclaveExecutor) Execute(
 // grant's pinned provider with zero per-item control-plane calls and returns
 // the HTTP response together with the recorded execution outcome. It enforces
 // the confidential privacy floor unless the grant is Open.
+//
+// An item of a sealed batch runs the same way when ctx carries its mark
+// (trustedrouter.WithSealedItem), under a grant of its own batch's order alone.
+// The outcome then says what it says for an ordinary item, so the batch worker
+// reads both by the same rules.
 func (e *batchEnclaveExecutor) ExecuteGranted(
 	ctx context.Context,
 	apiKeyLookupHash string,
@@ -94,16 +100,22 @@ func (e *batchEnclaveExecutor) ExecuteGranted(
 	}
 	ctx = trustedrouter.WithRequestPrivacy(ctx, validated.Model, nil, routing)
 	status, requestID, responseBody, err := e.execute(ctx, apiKeyLookupHash, endpoint, rewrittenBody, idempotencyKey)
-	return status, requestID, responseBody, run.Outcome(), err
+	outcome := run.Outcome()
+	var tooLarge *batchapi.ResponseTooLargeError
+	if errors.As(err, &tooLarge) {
+		// Nothing was billed for the item, so what its answer used is known
+		// from the run alone.
+		prompt, output := outcome.Tokens()
+		tooLarge.Usage = batchapi.Usage{PromptTokens: prompt, CompletionTokens: output, TotalTokens: prompt + output}
+	}
+	return status, requestID, responseBody, outcome, err
 }
 
 func replaceTopLevelModel(body []byte, model string) ([]byte, error) {
 	var raw map[string]json.RawMessage
 	decoder := json.NewDecoder(bytes.NewReader(body))
-	if err := decoder.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("pool grant: request body must be a JSON object: %w", err)
-	}
-	if raw == nil {
+	// The decoder's own error can quote the body, so it is not passed on.
+	if err := decoder.Decode(&raw); err != nil || raw == nil {
 		return nil, fmt.Errorf("pool grant: request body must be a JSON object")
 	}
 	var trailing any

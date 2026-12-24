@@ -528,3 +528,42 @@ func TestSealedPoolItemDoesNotNeedItsKey(t *testing.T) {
 		})
 	}
 }
+
+// TestAuctionGrantOutcomeTokens: the tokens of an outcome are the whole
+// prompt, whichever way the provider's stream reports its cached part, and the
+// output; counts that cannot be right are none.
+func TestAuctionGrantOutcomeTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		usage          Usage
+		prompt, output int
+	}{
+		{"nothing cached", Usage{InputTokens: 12, OutputTokens: 15}, 12, 15},
+		{"a prompt that counts its cached part", Usage{InputTokens: 12, OutputTokens: 15, CacheReadInputTokens: 5}, 12, 15},
+		{"a prompt without its cached part", Usage{InputTokens: 12, OutputTokens: 15, CacheReadInputTokens: 5, CacheCreationInputTokens: 3, InputExcludesCache: true}, 20, 15},
+		{"a negative count", Usage{InputTokens: 12, OutputTokens: -1}, 0, 0},
+		{"no settlement", Usage{}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if prompt, output := (AuctionGrantOutcome{Usage: tc.usage}).Tokens(); prompt != tc.prompt || output != tc.output {
+				t.Fatalf("Tokens() = %d, %d, want %d, %d", prompt, output, tc.prompt, tc.output)
+			}
+		})
+	}
+}
+
+// TestSealedPoolProvidersHaveASendTest: an item of a sealed Pool batch may be
+// sent to every provider with a confidential route, and each of them is
+// reached over a transport of its own, which has to ask the batch worker's
+// check before every request (docs/design/sealed-pool-orders.md, "Running").
+// internal/llm (sealed_pool_sendcheck_test.go) and, for its helper process,
+// internal/privatemode show that for the providers listed here. A provider
+// that is added to the routes needs its own such test first.
+func TestSealedPoolProvidersHaveASendTest(t *testing.T) {
+	shown := map[string]bool{"chutes": true, "tinfoil": true, "confidential-ai": true, "maple": true, "privatemode": true}
+	for route := range confidentialRoutes {
+		if !shown[route[0]] {
+			t.Errorf("no test shows that a request to %s asks the check", route[0])
+		}
+	}
+}

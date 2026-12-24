@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 )
 
 type key struct{}
@@ -63,6 +64,41 @@ func RefuseHelper(ctx context.Context) error {
 	}
 	return ErrHelperUnavailable
 }
+
+// Watch notes whether a send was refused while it was on a context: by the
+// check, or by a route through a separate process (RefuseHelper).
+type Watch struct{ refused atomic.Bool }
+
+// WithWatch returns ctx with the check and the refusal callback that it has,
+// and a Watch that notes every refusal of either. A provider client may
+// reword the error that a refused send gave it, and may have noted before the
+// send that it reached its provider. A caller that must not take a refused
+// send for a failure of the provider asks the Watch. Without a check nothing
+// is refused, and ctx is returned as it is.
+func WithWatch(ctx context.Context) (context.Context, *Watch) {
+	w := &Watch{}
+	ask, _ := ctx.Value(key{}).(check)
+	if ask == nil {
+		return ctx, w
+	}
+	remember, _ := ctx.Value(refusalKey{}).(func(error))
+	ctx = With(ctx, func() error {
+		err := ask()
+		if err != nil {
+			w.refused.Store(true)
+		}
+		return err
+	})
+	return OnRefusal(ctx, func(err error) {
+		w.refused.Store(true)
+		if remember != nil {
+			remember(err)
+		}
+	}), w
+}
+
+// Refused reports whether a send was refused. A nil Watch saw none.
+func (w *Watch) Refused() bool { return w != nil && w.refused.Load() }
 
 // Transport isolates checked requests on an HTTP/1 connection owned by that
 // attempt. Custom transports must apply Transport to their underlying
