@@ -184,7 +184,7 @@ func TestSealedPoolStepsOfAJob(t *testing.T) {
 		// An item can start while the one before it is being named. Here it
 		// waits, so that there is one order to compare.
 		if index := bookIndex(t, key); index > 0 {
-			eventually(t, func() bool {
+			waitUntil(t, func() bool {
 				return slices.ContainsFunc(steps(), func(step string) bool {
 					return strings.HasPrefix(step, "record: ") && strings.Contains(step, fmt.Sprintf(", item %d", index-1))
 				})
@@ -299,7 +299,7 @@ func TestSealedPoolStopBetweenAnswerAndRecord(t *testing.T) {
 					return false
 				}
 				// The first answer is named while the second item runs.
-				eventually(t, func() bool { return w.named()[0] != "" })
+				waitUntil(t, func() bool { return w.named()[0] != "" })
 				return true
 			})
 			if named := w.named(); named[0] == "" || named[1] != "" || named[2] != "" {
