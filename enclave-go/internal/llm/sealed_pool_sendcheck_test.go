@@ -595,44 +595,63 @@ func TestSealedItemKeepsItsRefusalToItself(t *testing.T) {
 // context of the first invocation is over. Its client has left, its nine
 // minutes have passed, or its run was stopped. The provider has not failed then
 // either: the first ends with its cancellation, and the one that waited gets
-// its answer.
+// its answer. When it is the one that waits whose context is over, it does not
+// stay for the end of the fetch, which goes on for the first.
 func TestCanceledInvocationEndsItsFetchAlone(t *testing.T) {
 	for fetch, name := range sharedByChutes {
 		for _, over := range []error{context.Canceled, context.DeadlineExceeded} {
-			t.Run(name+"/"+over.Error(), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					held := make(chan struct{})
-					var sent atomic.Int64
-					provider := &chutesInMemory{before: func(ctx context.Context, _ string) (int, error) {
-						if sent.Add(1) == int64(fetch+1) {
-							close(held)
-							<-ctx.Done()
+			for _, waits := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%v/the one that waits %v", name, over, waits), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						held, answerNow := make(chan struct{}), make(chan struct{})
+						var sent atomic.Int64
+						provider := &chutesInMemory{before: func(ctx context.Context, _ string) (int, error) {
+							if sent.Add(1) == int64(fetch+1) {
+								close(held)
+								select {
+								case <-ctx.Done():
+								case <-answerNow:
+								}
+							}
+							return http.StatusOK, ctx.Err()
+						}}
+						client := provider.client(t)
+						ends, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
+						defer cancel()
+						ctxs := []context.Context{ends, t.Context()}
+						if waits {
+							slices.Reverse(ctxs)
 						}
-						return http.StatusOK, ctx.Err()
-					}}
-					client := provider.client(t)
-					ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
-					defer cancel()
-					first := startChutes(ctx, client)
-					<-held
-					second := startChutes(t.Context(), client)
-					synctest.Wait()
-					if got := len(provider.received.sent()); got != fetch || len(second) != 0 {
-						t.Fatalf("control: %d requests, want %d, and the second invocation still waiting", got, fetch)
-					}
-					if over == context.Canceled {
-						cancel()
-					} else {
-						time.Sleep(9 * time.Minute)
-					}
-					if got := <-first; !errors.Is(got.err, over) || got.answer != "" {
-						t.Errorf("the first = %q, %v; want %v", got.answer, got.err, over)
-					}
-					if got := <-second; !got.answered() {
-						t.Errorf("the second = %q, %v; want an answer", got.answer, got.err)
-					}
+						first := startChutes(ctxs[0], client)
+						<-held
+						second := startChutes(ctxs[1], client)
+						synctest.Wait()
+						if got := len(provider.received.sent()); got != fetch || len(second) != 0 {
+							t.Fatalf("control: %d requests, want %d, and the second invocation still waiting", got, fetch)
+						}
+						if over == context.Canceled {
+							cancel()
+						} else {
+							time.Sleep(9 * time.Minute)
+						}
+						synctest.Wait()
+						ended, other := first, second
+						if waits {
+							ended, other = second, first
+						}
+						if len(ended) != 1 {
+							t.Error("the one whose context is over still waits")
+						}
+						close(answerNow)
+						if got := <-ended; !errors.Is(got.err, over) || got.answer != "" {
+							t.Errorf("the one whose context is over = %q, %v; want %v", got.answer, got.err, over)
+						}
+						if got := <-other; !got.answered() {
+							t.Errorf("the other = %q, %v; want an answer", got.answer, got.err)
+						}
+					})
 				})
-			})
+			}
 		}
 	}
 }
@@ -681,6 +700,120 @@ func TestChutesItemsDoNotWaitForEachOtherAgain(t *testing.T) {
 		}
 		if got := <-third; !got.answered() || got.at.Sub(start) != 2*takes {
 			t.Errorf("the third ended after %v with %q, %v, want an answer after %v", got.at.Sub(start), got.answer, got.err, 2*takes)
+		}
+	})
+}
+
+// TestChutesItemsEndWithTheirOwnTime: two items wait for the same evidence, and
+// a third asks for the instances again meanwhile. The check refuses the first
+// item when the evidence comes, and the time of the second ends while it gets
+// the evidence itself. Neither looks for another instance then, which would make
+// it wait for the third one's fetch. That one goes on, and the third gets its
+// answer.
+func TestChutesItemsEndWithTheirOwnTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit, takes, listTakes = 5 * time.Minute, 4*time.Minute + 45*time.Second, 40 * time.Second
+		start := time.Now()
+		provider := &chutesInMemory{before: func(ctx context.Context, request string) (int, error) {
+			var wait time.Duration
+			switch {
+			case request == chutesEvidence && time.Since(start) < limit:
+				wait = takes
+			case request == chutesInstances && time.Since(start) > 0:
+				wait = listTakes
+			}
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+			}
+			return http.StatusOK, ctx.Err()
+		}}
+		client := provider.client(t)
+		item := func(check func() error) <-chan invocationEnd {
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			t.Cleanup(cancel)
+			end := startChutes(sendcheck.With(ctx, check), client)
+			synctest.Wait()
+			return end
+		}
+		allowed := func() error { return nil }
+		first := item(func() error {
+			if time.Since(start) >= takes {
+				return errClaimEnded
+			}
+			return nil
+		})
+		second := item(allowed)
+		time.Sleep(takes - 5*time.Second)
+		third := item(allowed)
+
+		if got := <-first; !errors.Is(got.err, errClaimEnded) || got.at.Sub(start) != takes {
+			t.Errorf("the first ended after %v with %v, want the refusal after %v", got.at.Sub(start), got.err, takes)
+		}
+		if got := <-second; !errors.Is(got.err, context.DeadlineExceeded) || got.refused || got.at.Sub(start) != limit {
+			t.Errorf("the second ended after %v with %v, want the end of its own time after %v", got.at.Sub(start), got.err, limit)
+		}
+		if got, want := <-third, takes-5*time.Second+listTakes; !got.answered() || got.at.Sub(start) != want {
+			t.Errorf("the third ended after %v with %q, %v, want an answer after %v", got.at.Sub(start), got.answer, got.err, want)
+		}
+		want := []string{chutesListing, chutesInstances, chutesEvidence, chutesInstances, chutesEvidence, chutesItem}
+		if got := provider.received.sent(); !slices.Equal(got, want) {
+			t.Errorf("sent %q, want %q", got, want)
+		}
+	})
+}
+
+// TestChutesStopsAtARefusal: when the check has refused something, whatever it
+// was, the client asks for nothing more. Another question would be refused as
+// well, and it could wait for somebody else's fetch first.
+func TestChutesStopsAtARefusal(t *testing.T) {
+	// The check is asked for each of these once, and between the evidence and
+	// the item for the local process that verifies the evidence.
+	questions := []string{chutesListing, chutesInstances, chutesEvidence, "the verification", chutesItem}
+	for allowed, name := range questions {
+		t.Run(name, func(t *testing.T) {
+			provider := &chutesInMemory{}
+			var asked atomic.Int64
+			got := <-startChutes(sendcheck.With(t.Context(), func() error {
+				if asked.Add(1) > int64(allowed) {
+					return errClaimEnded
+				}
+				return nil
+			}), provider.client(t))
+			if !errors.Is(got.err, errClaimEnded) || !got.refused || !got.heldBack || asked.Load() != int64(allowed)+1 {
+				t.Errorf("ended with %v after %d questions, refused %v, held back %v; want the refusal after %d", got.err, asked.Load(), got.refused, got.heldBack, allowed+1)
+			}
+		})
+	}
+}
+
+// TestChutesLeavesWhileItsCheckIsAsked: an item's time can end while its check
+// is still asked for a fetch that it began. The client does not wait for the
+// answer, and nothing is sent when that comes. The provider had no time, and the
+// Watch of the provider loop says so at once.
+func TestChutesLeavesWhileItsCheckIsAsked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 5 * time.Minute
+		provider := &chutesInMemory{}
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		defer cancel()
+		start, answerNow := time.Now(), make(chan struct{})
+		end := startChutes(sendcheck.With(ctx, func() error {
+			<-answerNow
+			return nil
+		}), provider.client(t))
+		time.Sleep(limit)
+		synctest.Wait()
+		if len(end) != 1 {
+			t.Error("the client waits for the answer")
+		}
+		close(answerNow)
+		if got := <-end; !errors.Is(got.err, context.DeadlineExceeded) || got.refused || !got.heldBack || got.at.Sub(start) != limit {
+			t.Errorf("ended after %v with %v, refused %v, held back %v; want the end of its time, held back", got.at.Sub(start), got.err, got.refused, got.heldBack)
+		}
+		synctest.Wait()
+		if got := provider.received.sent(); len(got) != 0 {
+			t.Errorf("sent %q after the item's time", got)
 		}
 	})
 }
@@ -848,25 +981,103 @@ func TestChutesPoolOutlivesOneInvocation(t *testing.T) {
 	}
 }
 
-// TestFetchOnceForACanceledInvocation: nothing changes for an invocation that is
-// canceled itself. When the one that fetched is canceled with it, both get the
-// very error of the fetch, and there is no second fetch. When the fetch was
-// refused, that is not the refusal of the one that waited, which ends with its
-// own cancellation.
+// TestFetchOnceGoesOnWithoutItsCallers: each caller leaves when its own context
+// is over, the one that began the fetch too, even if the fetch itself does not
+// look at the context. The fetch is made once, and those who are still there get
+// what it brings.
+func TestFetchOnceGoesOnWithoutItsCallers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var group singleflight.Group
+		start, fetches := time.Now(), 0
+		const takes = time.Hour
+		type end struct {
+			value any
+			err   error
+			at    time.Duration
+		}
+		call := func(limit time.Duration) <-chan end {
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			t.Cleanup(cancel)
+			done := make(chan end, 1)
+			go func() {
+				value, err := fetchOnce(ctx, &group, "key", func(context.Context) (any, error) {
+					fetches++
+					time.Sleep(takes)
+					return "fetched", nil
+				})
+				done <- end{value, err, time.Since(start)}
+			}()
+			synctest.Wait()
+			return done
+		}
+		began, waited, stayed := call(time.Minute), call(2*time.Minute), call(2*takes)
+		for _, tc := range []struct {
+			name string
+			got  end
+			want end
+		}{
+			{"the one that began it", <-began, end{nil, context.DeadlineExceeded, time.Minute}},
+			{"one that waited", <-waited, end{nil, context.DeadlineExceeded, 2 * time.Minute}},
+			{"one that is still there", <-stayed, end{"fetched", nil, takes}},
+		} {
+			if tc.got != tc.want {
+				t.Errorf("%s: %+v, want %+v", tc.name, tc.got, tc.want)
+			}
+		}
+		if fetches != 1 {
+			t.Errorf("%d fetches, want 1", fetches)
+		}
+	})
+}
+
+// TestFetchOncePanics: the fetch has a goroutine of its own, so a panic in it
+// would end the process. It is an error of the fetch, for everyone who waits,
+// and the next one fetches again.
+func TestFetchOncePanics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var group singleflight.Group
+		fetches, results := 0, make(chan error, 2)
+		call := func() {
+			_, err := fetchOnce(t.Context(), &group, "key", func(context.Context) (any, error) {
+				fetches++
+				time.Sleep(time.Second) // for both to be there
+				if fetches == 1 {
+					panic("a value of the panic")
+				}
+				return nil, nil
+			})
+			results <- err
+		}
+		go call()
+		go call()
+		for range 2 {
+			if err := <-results; err == nil || strings.Contains(err.Error(), "a value of the panic") {
+				t.Errorf("fetchOnce = %v, want an error without the value of the panic", err)
+			}
+		}
+		go call()
+		if err := <-results; err != nil || fetches != 2 {
+			t.Errorf("after the panic: %v with %d fetches, want a new one", err, fetches)
+		}
+	})
+}
+
+// TestFetchOnceForACanceledInvocation: when the one that fetches is canceled
+// together with one that waits, each ends with its own cancellation, and there
+// is no second fetch. When the fetch was refused, that is not the refusal of the
+// one that waited, which ends with its own cancellation too.
 func TestFetchOnceForACanceledInvocation(t *testing.T) {
 	t.Run("both canceled", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			var group singleflight.Group
-			var ended error
 			fetches, results := 0, make(chan error, 2)
 			for range 2 {
 				go func() {
 					_, err := fetchOnce(ctx, &group, "key", func(ctx context.Context) (any, error) {
 						fetches++
 						<-ctx.Done()
-						ended = fmt.Errorf("the fetch: %w", ctx.Err())
-						return nil, ended
+						return nil, fmt.Errorf("the fetch: %w", ctx.Err())
 					})
 					results <- err
 				}()
@@ -874,8 +1085,8 @@ func TestFetchOnceForACanceledInvocation(t *testing.T) {
 			synctest.Wait()
 			cancel()
 			for range 2 {
-				if err := <-results; err != ended {
-					t.Errorf("fetchOnce = %v, want the error of the fetch itself, %v", err, ended)
+				if err := <-results; err != context.Canceled {
+					t.Errorf("fetchOnce = %v, want the caller's own cancellation", err)
 				}
 			}
 			if fetches != 1 {

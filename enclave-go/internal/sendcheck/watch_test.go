@@ -3,6 +3,7 @@ package sendcheck
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,6 +105,37 @@ func TestWatchNotesALatePermission(t *testing.T) {
 			}
 			if err := Check(ctx); err != nil || watch.Refused() || watch.HeldBack() != tc.during {
 				t.Fatalf("Check() = %v, Refused() = %v, HeldBack() = %v, want %v", err, watch.Refused(), watch.HeldBack(), tc.during)
+			}
+		})
+	}
+}
+
+// A client can leave at the end of its context while the check is still asked
+// for it on another goroutine. The send was held back then as well. A question
+// that is asked after that end says nothing, here too.
+func TestWatchCountsAnOpenQuestion(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("asked after the end %v", late), func(t *testing.T) {
+			ctx, end := context.WithCancel(t.Context())
+			defer end()
+			asking, answerNow, answered := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			ctx, watch := WithWatch(With(ctx, func() error {
+				close(asking)
+				<-answerNow
+				return nil
+			}))
+			if late {
+				end()
+			}
+			go func() { answered <- Check(ctx) }()
+			<-asking
+			end()
+			if watch.HeldBack() == late || watch.Refused() {
+				t.Errorf("while the check is asked: HeldBack() = %v, Refused() = %v, want %v and false", watch.HeldBack(), watch.Refused(), !late)
+			}
+			close(answerNow)
+			if err := <-answered; err != nil || watch.HeldBack() == late {
+				t.Errorf("after its answer %v: HeldBack() = %v, want %v", err, watch.HeldBack(), !late)
 			}
 		})
 	}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/url"
@@ -156,6 +157,10 @@ func (c *chutesE2EEClient) InvokeStreaming(
 	// provider's, as it is when this invocation does the fetch itself.
 	upstreamtrace.MarkAsked(ctx)
 	ctx, sends := sendcheck.WithWatch(ctx)
+	// over reports that the invocation has nothing more to do: the check on its
+	// context refused a send, or the context ended. That says nothing about the
+	// pool or about another instance.
+	over := func() bool { return sends.Refused() || ctx.Err() != nil }
 	chuteID, err := c.resolveChuteID(ctx, apiKey, upstreamID)
 	if err != nil {
 		return err
@@ -174,13 +179,8 @@ func (c *chutesE2EEClient) InvokeStreaming(
 		invocation, takeErr := c.takeInvocation(ctx, apiKey, chuteID, poolKey, excluded, refreshed)
 		if takeErr != nil {
 			lastErr = takeErr
-			if !refreshed {
-				// That the check on this invocation's context refused the send, or
-				// that its own time was over, says nothing about the pool. Another
-				// invocation may have filled it by now.
-				if !sends.Refused() && ctx.Err() == nil {
-					c.dropNoncePool(poolKey)
-				}
+			if !refreshed && !over() {
+				c.dropNoncePool(poolKey)
 				refreshed = true
 				continue
 			}
@@ -194,6 +194,9 @@ func (c *chutesE2EEClient) InvokeStreaming(
 			lastErr = err
 			lastVerificationErr, verificationSent = err, !sends.HeldBack()
 			failures = append(failures, "attestation")
+			if over() {
+				break
+			}
 			continue
 		}
 		RecordProviderProof(ctx, verification.Policy, verification.VerifiedAt, verification.ExpiresAt, verification.evidence)
@@ -208,6 +211,9 @@ func (c *chutesE2EEClient) InvokeStreaming(
 		lastErr = err
 		lastInvokeErr, invokeSent = err, !sends.HeldBack()
 		failures = append(failures, "invoke")
+		if over() {
+			break
+		}
 	}
 	if len(failures) == 0 {
 		failures = append(failures, "no_instances")
@@ -304,40 +310,53 @@ func (c *chutesE2EEClient) resolveChuteID(ctx context.Context, apiKey, model str
 }
 
 // endedFetch is the error of a shared fetch that ended with the invocation that
-// made it: the check on that one's context refused a send, or the context was
+// began it: the check on that one's context refused a send, or the context was
 // over.
-type endedFetch struct {
-	error
-	refused bool
-}
+type endedFetch struct{ error }
 
 // fetchOnce makes one fetch for all invocations that want key at the same time,
-// on the context of the one that came first. The fetch can end with that one
-// alone: it was canceled or its time was over, or the check on its context
-// (internal/sendcheck) refused the send, as for an item of a sealed batch that
-// its worker may not go on with. That is no failure of the provider, so each of
-// the others then fetches for itself. They do not share again: an invocation
-// that waits for another one's fetch cannot leave when its own time is over. One
-// that was canceled along with the first makes no fetch and gets the same error.
+// on the context of the one that came first. The fetch runs beside them, and
+// each waits for it until its own context is over; for the others it goes on.
+//
+// The fetch can end with the first one alone: that one was canceled or its time
+// was over, or the check on its context (internal/sendcheck) refused the send,
+// as for an item of a sealed batch that its worker may not go on with. That is
+// no failure of the provider, so each of the others then fetches for itself.
+// They do not share again: one of them could spend all its time on fetches that
+// end with somebody else.
 func fetchOnce(ctx context.Context, group *singleflight.Group, key string, fetch func(context.Context) (any, error)) (any, error) {
 	own := false
-	value, err, _ := group.Do(key, func() (any, error) {
+	fetched := group.DoChan(key, func() (value any, err error) {
 		own = true
 		watched, sends := sendcheck.WithWatch(ctx)
-		value, err := fetch(watched)
-		if err != nil && (sends.Refused() || ctx.Err() != nil) {
-			return nil, endedFetch{err, sends.Refused()}
-		}
-		return value, err
+		defer func() {
+			// Nothing else on this goroutine would catch a panic, and it would
+			// end the process.
+			if recover() != nil {
+				log.Printf("chutes.shared_fetch outcome=panic")
+				err = errors.New("llm/chutes: a shared fetch panicked")
+			}
+			if err != nil && (sends.Refused() || ctx.Err() != nil) {
+				err = endedFetch{err}
+			}
+		}()
+		return fetch(watched)
 	})
-	ended, ok := err.(endedFetch)
-	if !ok {
-		return value, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-fetched:
+		ended, ok := result.Err.(endedFetch)
+		switch {
+		case !ok:
+			return result.Val, result.Err
+		case own:
+			return nil, ended.error
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		}
+		return fetch(ctx)
 	}
-	if own || (!ended.refused && ctx.Err() != nil) {
-		return nil, ended.error
-	}
-	return fetch(ctx)
 }
 
 func (c *chutesE2EEClient) refreshModelMap(ctx context.Context, apiKey string) error {
