@@ -297,9 +297,11 @@ func TestTheFirstDroppedDocumentIsMintedAgainAtOnce(t *testing.T) {
 			f.failing.Store(true)
 			time.Sleep(docTokenWithdrawAge)
 			synctest.Wait()
+			// Read before the two stores, which order it before the loop's next write.
+			retry := time.Until(f.m.tokensState.docRetryAfter)
 			f.failing.Store(false)
 			f.calls.Store(1) // the failed ones are not of interest here
-			f.after(time.Until(f.m.tokensState.docRetryAfter)+droppedMintTime, 2, false)
+			f.after(retry+droppedMintTime, 2, false)
 			f.after(justBefore, 2, false)
 			f.after(time.Second, 3, false)
 		}},
