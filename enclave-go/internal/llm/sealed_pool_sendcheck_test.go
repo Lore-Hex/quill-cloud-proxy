@@ -33,9 +33,11 @@ import (
 
 var errClaimEnded = errors.New("the claim has ended")
 
-// sendLog keeps the order of two kinds of events: the questions that the batch
-// worker's check was asked, and the requests that the provider received. From
-// question refuseAt on, counted from 1, the check refuses; 0 is never.
+// sendLog keeps the order of three kinds of events: the questions that the batch
+// worker's check was asked, the connections that were made, and the requests
+// that the provider received. Making a connection takes time, so an answer from
+// before it says nothing about the request that follows. From question refuseAt
+// on, counted from 1, the check refuses; 0 is never.
 type sendLog struct {
 	mu       sync.Mutex
 	refuseAt int
@@ -44,8 +46,9 @@ type sendLog struct {
 }
 
 const (
-	eventAllowed = "allowed"
-	eventRefused = "refused"
+	eventAllowed   = "allowed"
+	eventRefused   = "refused"
+	eventConnected = "a connection"
 )
 
 func (l *sendLog) check() error {
@@ -60,21 +63,22 @@ func (l *sendLog) check() error {
 	return nil
 }
 
-func (l *sendLog) receive(request string) {
+func (l *sendLog) add(event string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.events = append(l.events, request)
+	l.events = append(l.events, event)
 }
 
-func (l *sendLog) received() (requests []string) {
+// sent is the log without the questions.
+func (l *sendLog) sent() (events []string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, event := range l.events {
 		if event != eventAllowed && event != eventRefused {
-			requests = append(requests, event)
+			events = append(events, event)
 		}
 	}
-	return requests
+	return events
 }
 
 // sealedPoolSendContext is the context that an adapter gets for an item of a
@@ -111,8 +115,9 @@ func sealedPoolRoute(provider, model, upstream string) InvokeOptions {
 }
 
 // dialTo makes a transport connect to server, whatever address is asked for.
-func dialTo(server *httptest.Server) func(context.Context, string, string) (net.Conn, error) {
+func dialTo(server *httptest.Server, log *sendLog) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
+		log.add(eventConnected)
 		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
 	}
 }
@@ -143,16 +148,16 @@ func chutesForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Clien
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch instance := r.Header.Get("X-Instance-Id"); {
 		case r.URL.Path == "/v1/models":
-			log.receive("the listing")
+			log.add("the listing")
 			_, _ = fmt.Fprintf(w, `{"data":[{"id":%q,"chute_id":%q,"confidential_compute":true}]}`, option.UpstreamModel, chuteID)
 		case r.URL.Path == "/e2e/instances/"+chuteID:
-			log.receive("the instances")
+			log.add("the instances")
 			_ = json.NewEncoder(w).Encode(chutesDiscoveryResponse{NonceExpiresIn: 60, Instances: instances})
 		case strings.HasSuffix(r.URL.Path, "/evidence"):
-			log.receive("evidence")
+			log.add("evidence")
 			_, _ = io.WriteString(w, `{}`)
 		case r.URL.Path == "/e2e/invoke":
-			log.receive("the item")
+			log.add("the item")
 			blob, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Errorf("read the item: %v", err)
@@ -174,7 +179,7 @@ func chutesForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Clien
 		t.Fatalf("control: the client's transport is a %T", client.httpc.Transport)
 	}
 	client.httpc = &http.Client{Transport: &providerEgressTransport{base: &upstreamcert.Transport{
-		Registry: new(upstreamcert.Registry), Base: &http.Transport{DialTLSContext: dialTo(server)},
+		Registry: new(upstreamcert.Registry), Base: &http.Transport{DialTLSContext: dialTo(server, log)},
 	}}}
 	client.verifyEvidence = func(context.Context, *chutesEvidenceEnvelope) (*chutesVerificationResult, error) {
 		now := time.Now()
@@ -189,7 +194,7 @@ func chutesForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Clien
 func tinfoilForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Client {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		log.receive("the item")
+		log.add("the item")
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprintf(w, sealedPoolChatStream, option.UpstreamModel)
 	}))
@@ -200,12 +205,12 @@ func tinfoilForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Clie
 		expected: proof.FP, policy: proof.Policy, verifiedAt: proof.VerifiedAt, expiresAt: proof.ExpiresAt, codeDigest: proof.CodeDigest,
 		check: current, resolve: current,
 		transport: &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
-			log.receive("a connection that is not the verified one")
+			log.add(eventConnected)
 			return nil, errCertFingerprintMismatch
 		}},
 		buildTransport: func(fp string, strict bool) http.RoundTripper {
 			base := buildPinnedTransport(fp, strict)
-			base.DialTLSContext = dialTo(server)
+			base.DialTLSContext = dialTo(server, log)
 			return base
 		},
 	}
@@ -220,7 +225,7 @@ func tinfoilForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Clie
 func confidentialAIForSealedPool(t *testing.T, option InvokeOptions, log *sendLog) Client {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		log.receive("the item")
+		log.add("the item")
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprintf(w, sealedPoolChatStream, option.UpstreamModel)
 	}))
@@ -235,30 +240,38 @@ func confidentialAIForSealedPool(t *testing.T, option InvokeOptions, log *sendLo
 		proof.Leaf = fmt.Sprintf("%x", sha256.Sum256(server.Certificate().Raw))
 		return json.Marshal(proof)
 	}}
-	transport.dial = dialTo(server)
+	transport.dial = dialTo(server, log)
 	return client
 }
 
 // TestSealedPoolItemAsksBeforeEveryRequestToAProvider: for each transport over
 // which a confidential Pool provider is reached from this process, the check
 // that the batch worker put on an item's context is asked before everything
-// that the provider receives, with nothing between the answer and the request:
-// before what is fetched to verify the provider, before the item, and before
-// the item is sent again. The check is then made to refuse at each of its
-// questions in turn: nothing is received after that, the adapter ends in an
-// error, and the Watch of the provider loop says that a send was refused.
+// that the provider receives: before what is fetched to verify the provider,
+// before the item, and before the item is sent again. It is asked before the
+// connection is made, and again when it is there, so that nothing lies between
+// that answer and the request. The check is then made to refuse at each of its
+// questions in turn: nothing is connected to or received after that, the
+// adapter ends in an error, and the Watch of the provider loop says that a send
+// was refused.
 func TestSealedPoolItemAsksBeforeEveryRequestToAProvider(t *testing.T) {
 	for _, tc := range []struct {
 		option InvokeOptions
 		client func(*testing.T, InvokeOptions, *sendLog) Client
-		// received is what the provider receives when nothing is refused.
-		received []string
+		// sent is what the adapter does when nothing is refused: the
+		// connections that it makes and the requests that arrive.
+		sent []string
 	}{
-		{sealedPoolRoute("chutes", "deepseek/deepseek-v3.2", "deepseek-ai/DeepSeek-V3.2-TEE"), chutesForSealedPool,
-			[]string{"the listing", "the instances", "evidence", "the item", "evidence", "the item"}},
-		{sealedPoolRoute("tinfoil", "z-ai/glm-5.3", "glm-5-3"), tinfoilForSealedPool,
-			[]string{"a connection that is not the verified one", "the item"}},
-		{confAITestRoute(), confidentialAIForSealedPool, []string{"the item"}},
+		{sealedPoolRoute("chutes", "deepseek/deepseek-v3.2", "deepseek-ai/DeepSeek-V3.2-TEE"), chutesForSealedPool, []string{
+			eventConnected, "the listing", eventConnected, "the instances",
+			eventConnected, "evidence", eventConnected, "the item",
+			eventConnected, "evidence", eventConnected, "the item",
+		}},
+		// The first connection is not to the provider that was verified.
+		{sealedPoolRoute("tinfoil", "z-ai/glm-5.3", "glm-5-3"), tinfoilForSealedPool, []string{
+			eventConnected, eventConnected, "the item",
+		}},
+		{confAITestRoute(), confidentialAIForSealedPool, []string{eventConnected, "the item"}},
 	} {
 		t.Run(tc.option.Provider, func(t *testing.T) {
 			run := func(t *testing.T, refuseAt int) (*sendLog, *sendcheck.Watch, string, error) {
@@ -275,12 +288,12 @@ func TestSealedPoolItemAsksBeforeEveryRequestToAProvider(t *testing.T) {
 			if err != nil || !strings.Contains(answer, "PONG") || sends.Refused() {
 				t.Fatalf("InvokeStreaming = %v, refused %v, answer %.300q", err, sends.Refused(), answer)
 			}
-			if got := allowed.received(); !reflect.DeepEqual(got, tc.received) {
-				t.Fatalf("the provider received %q, want %q", got, tc.received)
+			if got := allowed.sent(); !reflect.DeepEqual(got, tc.sent) {
+				t.Fatalf("connected and received: %q, want %q", got, tc.sent)
 			}
 			for i, event := range allowed.events {
 				if event != eventAllowed && (i == 0 || allowed.events[i-1] != eventAllowed) {
-					t.Fatalf("%q was received without a question just before it: %q", event, allowed.events)
+					t.Fatalf("%q without a question just before it: %q", event, allowed.events)
 				}
 			}
 			for refuseAt := 1; refuseAt <= allowed.asked; refuseAt++ {
