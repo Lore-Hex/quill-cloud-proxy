@@ -870,6 +870,7 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		mainFile       = "cmd/enclave/main.go"
 		auditFile      = "cmd/enclave/request_audit.go"
 		settlementFile = "cmd/enclave/settlement.go"
+		circuitFile    = "cmd/enclave/provider_circuit.go"
 	)
 
 	want := []auctionGrantReference{
@@ -886,6 +887,7 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		{name: "SealedItem", file: sealedFile, function: "validateSealedEmbeddingsAuthorization"},
 		{name: "SealedItem", file: sealedFile, function: "sealedRequest"},
 		{name: "SealedItem", file: sealedFile, function: "unlessStopped"},
+		{name: "SealedItem", file: sealedFile, function: "keepSealedItemRoutes"},
 		{name: "SealedItem", file: "internal/trustedrouter/client.go", function: "CheckCredential"},
 		{name: "SealedItem", file: "internal/trustedrouter/client.go", function: "FetchImage"},
 		{name: "SealedItem", file: "internal/trustedrouter/spend_lease.go", function: "authorizeAtDecodeSeamWithAdmission"},
@@ -901,6 +903,7 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		{name: "SealedItem", file: auditFile, function: "recordContractRejectionForContext"},
 		{name: "SealedItem", file: settlementFile, function: "settleAndBroadcast"},
 		{name: "SealedItem", file: settlementFile, function: "settleFailureText"},
+		{name: "SealedItem", file: circuitFile, function: "providerRouteMemoryKey"},
 		// What a settlement under the mark charged: its declaration, the
 		// batch package's one reader, and that reader's two callers.
 		{name: "SealedItemSettlement", file: sealedFile, function: "SealedItemSettlement"},

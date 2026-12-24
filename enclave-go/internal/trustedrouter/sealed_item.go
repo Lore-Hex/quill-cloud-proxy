@@ -2,6 +2,7 @@ package trustedrouter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -422,6 +423,87 @@ func validateSealedEmbeddingsAuthorization(ctx context.Context, req *qtypes.Embe
 		return true, sealedRouteUnavailableError(path)
 	}
 	return true, nil
+}
+
+// keepSealedItemRoutes leaves in auth, when ctx carries a sealed item, only
+// the routes that the item can take, in the control plane's order, and makes
+// the first of them the authorization's own. The control plane's catalog does
+// not know which routes those are. An item does not take
+//
+//   - a route through a separate process (HelperRoute). The provider's client
+//     refuses a request that carries the batch's check, and that refusal stops
+//     all of the job's work, not only the item's: every later pass would begin
+//     with the same route and stop again, until the job's time is over.
+//   - for a request that asks for confidential or trusted providers alone, a
+//     route that this build does not admit as one (privateRouteAllowed). For an
+//     ordinary request one such route has the whole authorization refused
+//     (validateConfidentialAuthorization). An item goes to the admitted ones.
+//
+// What is left still passes every check that an ordinary authorization passes.
+// When the first rule leaves nothing the item is refused, and its answer says
+// so. When no route is admitted at all, the authorization stays as it is, and
+// validateConfidentialAuthorization refuses it.
+//
+// A request that allows no fallbacks is given one route by the control plane.
+// With several, the item is refused on every endpoint. Taking routes out could
+// otherwise leave one, which the caller did not allow, and the gateway's own
+// check of the number (cmd/enclave, validateAuthorizationRouting) would see
+// nothing wrong.
+func keepSealedItemRoutes(ctx context.Context, auth *Authorization, fallbacks bool, path string) *ControlPlaneError {
+	if _, _, sealed := SealedItem(ctx); !sealed {
+		return nil
+	}
+	routes := auth.RouteCandidates
+	if len(routes) == 0 {
+		routes = []RouteCandidate{auth.ownRoute()}
+	}
+	if !fallbacks && len(routes) > 1 {
+		return &ControlPlaneError{
+			Path:       path,
+			StatusCode: http.StatusBadGateway,
+			Type:       "routing_integrity_error",
+			Message:    "routing integrity check failed",
+		}
+	}
+	admitted := 0
+	var kept []RouteCandidate
+	for _, route := range routes {
+		if ConfidentialOnly(ctx) && !auth.privateRoute(ctx, route) {
+			continue
+		}
+		admitted++
+		// An omitted member is the authorization's own, as it is when the
+		// route is used.
+		if !HelperRoute(cmp.Or(route.Provider, auth.Provider), cmp.Or(route.Model, auth.Model), route.UpstreamModel) {
+			kept = append(kept, route)
+		}
+	}
+	switch {
+	case admitted == 0 || len(kept) == len(routes):
+		return nil
+	case len(kept) == 0:
+		return &ControlPlaneError{
+			Path:          path,
+			StatusCode:    http.StatusBadRequest,
+			Type:          "sealed_route_unavailable",
+			Message:       "no provider that takes sealed batch items offers this model under the request's routing preferences",
+			noSealedRoute: true,
+		}
+	}
+	auth.RouteCandidates = kept
+	auth.setOwnRoute(kept[0])
+	return nil
+}
+
+// SealedItemHasNoRoute reports whether err is this client's refusal of a sealed
+// item because no route was left for it, and gives the message. A reply of the
+// control plane is never taken for one, whatever status and type it has.
+func SealedItemHasNoRoute(err error) (message string, ok bool) {
+	var refused *ControlPlaneError
+	if !errors.As(err, &refused) || !refused.noSealedRoute {
+		return "", false
+	}
+	return refused.Message, true
 }
 
 // What a body sent to the control plane keeps for a sealed item: the members

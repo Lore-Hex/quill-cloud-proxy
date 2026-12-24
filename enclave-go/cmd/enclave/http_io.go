@@ -1094,6 +1094,12 @@ func writeGatewayAuthorizationError(w io.Writer, err error) {
 		)
 		return
 	}
+	if message, ok := trustedrouter.SealedItemHasNoRoute(err); ok {
+		// The shape of a closed route's refusal on every endpoint
+		// (writeSealedRouteUnavailable).
+		writeOpenAIError(w, http.StatusBadRequest, message, "invalid_request_error", "sealed_route_unavailable", "")
+		return
+	}
 	writeErrorWithSourceHeaders(
 		w,
 		statusFromControlPlaneError(err),
@@ -1116,6 +1122,12 @@ func writeAnthropicGatewayAuthorizationError(w io.Writer, err error) {
 			},
 		})
 		writeJSONResponse(w, http.StatusConflict, body)
+		return
+	}
+	if message, ok := trustedrouter.SealedItemHasNoRoute(err); ok {
+		// The shape of a closed route's refusal on every endpoint
+		// (writeSealedRouteUnavailable).
+		writeOpenAIError(w, http.StatusBadRequest, message, "invalid_request_error", "sealed_route_unavailable", "")
 		return
 	}
 	writeAnthropicErrorWithSourceHeaders(

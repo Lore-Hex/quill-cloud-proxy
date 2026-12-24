@@ -850,6 +850,9 @@ func providerRouteMemoryKey(ctx context.Context, bearer, routeType string, req *
 		Receipt        bool                   `json:"inference_receipt"`
 		Stream         bool                   `json:"stream"`
 		HostedTools    bool                   `json:"hosted_tools"`
+		// A sealed item is offered fewer routes than an ordinary request with
+		// the same policy, so neither goes by what the other one met.
+		Sealed bool `json:"sealed_item,omitempty"`
 	}{
 		Version:        1,
 		Credential:     credential,
@@ -867,6 +870,7 @@ func providerRouteMemoryKey(ctx context.Context, bearer, routeType string, req *
 		Stream:         req.Stream,
 		HostedTools:    req.AdditionalCostReservationMicrodollars > 0,
 	}
+	_, _, policy.Sealed = trustedrouter.SealedItem(ctx)
 	encoded, err := json.Marshal(policy)
 	if err != nil {
 		return ""
