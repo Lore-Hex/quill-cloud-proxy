@@ -146,6 +146,36 @@ func TestCreateUnderTestTakesTheTestWorkspace(t *testing.T) {
 	}
 }
 
+// Under "accept" the workspace that a key belongs to decides nothing: a
+// well-formed create is written and answered with a receipt, and the same
+// body sent again is answered without a second job.
+func TestCreateSealedAnswerTakesEveryWorkspace(t *testing.T) {
+	for name, members := range map[string]string{
+		"another workspace": `,"workspace_id":"22222222-2222-4222-8222-222222222222"`,
+		"no workspace":      "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, cp := newAdmissionFixture(t, members)
+			body, batchInfo, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+			want := []string{activeJobName(batchInfo.ID), inputObjectName(batchInfo.ID), manifestObjectName(batchInfo.ID)}
+			slices.Sort(want)
+			for _, status := range []int{http.StatusAccepted, http.StatusOK} {
+				answer := f.service.CreateSealedAnswer(t.Context(), "owner", body)
+				cp.requireOneValidation(t)
+				if answer.Err != nil || answer.Status != status || !answer.Held() {
+					t.Fatalf("CreateSealedAnswer = %+v, want %d", answer, status)
+				}
+				if _, err := sealedfmt.CheckHandedOn(answer.Body, batchInfo, f.sealed.signingPublicKey()); err != nil {
+					t.Fatalf("CheckHandedOn of the %d: %v", status, err)
+				}
+				if got := nonHolderStoreNames(f.store); !slices.Equal(got, want) {
+					t.Fatalf("stored objects after the %d = %v, want %v", status, got, want)
+				}
+			}
+		})
+	}
+}
+
 // Under "test" everyone else's create with a seal block is today's create,
 // after its one validation: it answers with today's error, asks nothing of
 // the store, the keyrings or the peers, and writes no line. A validation
