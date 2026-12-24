@@ -78,7 +78,7 @@ func TestStageCReserveCommitThenResponseLostRouterReplay(t *testing.T) {
 			allocations, attempts, finalizations := 0, 0, 0
 			checkRetryState := func() {
 				t.Helper()
-				if remaining := stageCCapacity(t, c); remaining != afterPrepare || observed.messages.Load() != 1 || observed.digests.Load() != int32(attempts) {
+				if remaining := stageCCapacity(t, c); remaining != afterPrepare || observed.messages.Load() != 1 || int(observed.digests.Load()) != 2*attempts-1 {
 					t.Fatalf("retry spent capacity or signed another receipt: remaining=%d want=%d receipt=%d boot=%d", remaining, afterPrepare, observed.messages.Load(), observed.digests.Load())
 				}
 			}

@@ -80,7 +80,7 @@ func TestAuthorizeRetriesReuseIdenticalBodySignedForEachPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	var bodies [][]byte
-	var bootAuthHeaders []string
+	var sent []*http.Request
 	attempts := 0
 	client := New("http://127.0.0.1:18080", "internal", &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		body, readErr := io.ReadAll(request.Body)
@@ -88,7 +88,7 @@ func TestAuthorizeRetriesReuseIdenticalBodySignedForEachPath(t *testing.T) {
 			t.Fatal(readErr)
 		}
 		bodies = append(bodies, body)
-		bootAuthHeaders = append(bootAuthHeaders, request.Header.Get(spendlease.BootAuthHeader))
+		sent = append(sent, request)
 		attempts++
 		status := http.StatusServiceUnavailable
 		responseBody := `{"error":{"type":"service_unavailable"}}`
@@ -106,8 +106,8 @@ func TestAuthorizeRetriesReuseIdenticalBodySignedForEachPath(t *testing.T) {
 	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
 		t.Fatalf("retry bodies differ:\n%s\n%s", bodyAt(bodies, 0), bodyAt(bodies, 1))
 	}
-	for i, header := range bootAuthHeaders {
-		requireSignedFor(t, signer, header, attemptPath(i+1, spendlease.AuthorizePath), bodies[i])
+	for i, r := range sent {
+		requireAttempt(t, signer, r, i+1, spendlease.AuthorizePath, bodies[i])
 	}
 }
 

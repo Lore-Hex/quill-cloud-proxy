@@ -3,7 +3,6 @@ package trustedrouter
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 )
@@ -36,15 +35,22 @@ func sentPath(ctx context.Context, path string) string {
 }
 
 // aroundNodes returns the context and the boot signature for a retry. The
-// signature covers the path, so it is made again. A terminal that another boot
-// signed cannot be signed here and keeps the path it was signed for.
+// signature covers the path, so it is made again, and only in the place of one
+// that this boot made for this path and body: a saved terminal may carry another
+// boot's, or one that does not verify. It keeps that one, and its path with it,
+// for the router to judge.
 func (c *Client) aroundNodes(ctx context.Context, path string, body []byte, bootAuthHeader string) (context.Context, string) {
 	around := aroundNodesContext(ctx)
 	if bootAuthHeader == "" || sentPath(around, path) == path {
 		return around, bootAuthHeader
 	}
 	signer := c.stageDBootDigestSigner()
-	if signer == nil || !strings.HasPrefix(bootAuthHeader, "kid="+signer.Kid()+",") {
+	if signer == nil {
+		return ctx, bootAuthHeader
+	}
+	// Ed25519 gives one key one signature for one message.
+	own, err := spendlease.SignAuthorize(signer, http.MethodPost, path, body)
+	if err != nil || own.HeaderValue() != bootAuthHeader {
 		return ctx, bootAuthHeader
 	}
 	bootAuth, err := spendlease.SignAuthorize(signer, http.MethodPost, sentPath(around, path), body)

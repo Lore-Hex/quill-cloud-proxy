@@ -22,6 +22,16 @@ func attemptPath(attempt int, path string) string {
 	return "/v1" + path
 }
 
+// requireAttempt holds the attempt of that number of a request for path to where
+// it goes and to this boot's signature for the path it was sent to.
+func requireAttempt(t *testing.T, signer *receipt.Signer, r *http.Request, attempt int, path string, body []byte) {
+	t.Helper()
+	if want := attemptPath(attempt, path); r.URL.Path != want {
+		t.Fatalf("attempt %d went to %s, want %s", attempt, r.URL.Path, want)
+	}
+	requireSignedFor(t, signer, r.Header.Get(spendlease.BootAuthHeader), r.URL.Path, body)
+}
+
 func requireSignedFor(t *testing.T, signer *receipt.Signer, header, path string, body []byte) {
 	t.Helper()
 	want, err := spendlease.SignAuthorize(signer, http.MethodPost, path, body)
@@ -56,30 +66,44 @@ func sentPaths(sent []*http.Request) []string {
 	return paths
 }
 
-func TestATerminalSignedByAnotherBootKeepsItsPath(t *testing.T) {
+// A retry never puts this boot's signature in the place of one that it did not
+// make for this path and body: the router would then take what it refuses.
+func TestASavedTerminalsOtherSignatureStaysWithItsPath(t *testing.T) {
+	client, signer := stageDTestClient(t, nil)
 	other, err := receipt.NewSigner()
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := []byte(`{"authorization_id":"auth_once"}`)
-	signed, err := spendlease.SignAuthorize(other, http.MethodPost, settlePath, body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sent []*http.Request
-	client, _ := stageDTestClient(t, nil)
-	client.httpc = goneNodes(t, &sent, "")
-	_, err = client.PostFrozenTerminal(t.Context(), FrozenTerminal{Path: settlePath, Body: body, BaseURL: client.baseURLs[0], BootAuth: signed.HeaderValue()})
-	if err == nil {
-		t.Fatal("the settle was answered on a path that its signature does not cover")
-	}
-	if got, want := sentPaths(sent), []string{settlePath, settlePath, settlePath}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("paths = %v, want %v", got, want)
-	}
-	for _, r := range sent {
-		if r.Header.Get(spendlease.BootAuthHeader) != signed.HeaderValue() {
-			t.Fatal("the signature changed")
+	header := func(signer *receipt.Signer, path string, body []byte) string {
+		signed, err := spendlease.SignAuthorize(signer, http.MethodPost, path, body)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return signed.HeaderValue()
+	}
+	for name, bootAuth := range map[string]string{
+		"another boot": header(other, settlePath, body),
+		"another body": header(signer, settlePath, []byte(`{"authorization_id":"auth_two"}`)),
+		"another path": header(signer, refundPath, body),
+		"damaged":      "kid=" + signer.Kid() + ",sig=AAAA",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sent []*http.Request
+			client.httpc = goneNodes(t, &sent, "")
+			_, err := client.PostFrozenTerminal(t.Context(), FrozenTerminal{Path: settlePath, Body: body, BaseURL: client.baseURLs[0], BootAuth: bootAuth})
+			if err == nil {
+				t.Fatal("the settle was answered on a path that its signature does not cover")
+			}
+			if got, want := sentPaths(sent), []string{settlePath, settlePath, settlePath}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("paths = %v, want %v", got, want)
+			}
+			for _, r := range sent {
+				if r.Header.Get(spendlease.BootAuthHeader) != bootAuth {
+					t.Fatal("the signature changed")
+				}
+			}
+		})
 	}
 }
 

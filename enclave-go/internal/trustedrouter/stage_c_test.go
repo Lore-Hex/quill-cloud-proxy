@@ -202,12 +202,12 @@ func TestStageCReserveRetriesIdenticalReceiptBytesSignedForEachPath(t *testing.T
 	client, signer, _ := stageCAdmissionClient(t, "admission_accepted_response.json", http.StatusOK, nil)
 	client.authorizeRetry = retryPolicy{attempts: 2, totalBudget: spendlease.ReserveBudget, sleep: func(context.Context, time.Duration) error { return nil }}
 	var bodies [][]byte
-	var proofs []string
+	var sent []*http.Request
 	attempt := 0
 	client.httpc.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(request.Body)
 		bodies = append(bodies, append([]byte(nil), body...))
-		proofs = append(proofs, request.Header.Get(spendlease.BootAuthHeader))
+		sent = append(sent, request)
 		attempt++
 		status := http.StatusServiceUnavailable
 		responseBody := []byte(`{"error":{"message":"retry","type":"service_unavailable"}}`)
@@ -233,8 +233,8 @@ func TestStageCReserveRetriesIdenticalReceiptBytesSignedForEachPath(t *testing.T
 	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
 		t.Fatalf("retry drift: bodies=%q", bodies)
 	}
-	for i, proof := range proofs {
-		requireSignedFor(t, signer, proof, attemptPath(i+1, spendlease.AuthorizePath), bodies[i])
+	for i, r := range sent {
+		requireAttempt(t, signer, r, i+1, spendlease.AuthorizePath, bodies[i])
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(bodies[0], &payload); err != nil {

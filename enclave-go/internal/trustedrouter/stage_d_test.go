@@ -181,12 +181,12 @@ func TestHeartbeatRetryReusesExactDuplicatePinnedBytesSignedForEachPath(t *testi
 		t.Fatal(err)
 	}
 	var bodies [][]byte
-	var headers []string
+	var sent []*http.Request
 	attempt := 0
 	client, signer := stageDTestClient(t, func(req *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(req.Body)
 		bodies = append(bodies, body)
-		headers = append(headers, req.Header.Get(spendlease.BootAuthHeader))
+		sent = append(sent, req)
 		attempt++
 		if attempt == 1 {
 			return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(bytes.NewBufferString(`{"error":{"type":"unavailable"}}`)), Request: req}, nil
@@ -200,8 +200,8 @@ func TestHeartbeatRetryReusesExactDuplicatePinnedBytesSignedForEachPath(t *testi
 	if len(bodies) != 2 || !bytes.Equal(bodies[0], want) || !bytes.Equal(bodies[0], bodies[1]) {
 		t.Fatalf("retry bodies are not pinned duplicates: %q", bodies)
 	}
-	for i, header := range headers {
-		requireSignedFor(t, signer, header, attemptPath(i+1, HeartbeatPath), bodies[i])
+	for i, r := range sent {
+		requireAttempt(t, signer, r, i+1, HeartbeatPath, bodies[i])
 	}
 }
 

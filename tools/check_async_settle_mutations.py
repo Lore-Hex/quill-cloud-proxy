@@ -63,8 +63,8 @@ mutations = [
      'return &SettleResult{CostMicrodollars: 2, CostMicrodollarsKnown: true}, false, ""',
      "TestAsyncAllSyncRequiredReasons"),
     ("E_changed_retry_payload", source,
-     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {",
-     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {\n"
+     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tattemptCtx := retryCtx\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {",
+     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tattemptCtx := retryCtx\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {\n"
      "if attempt > 1 { raw = []byte(strings.Replace(string(raw), `\"input_tokens\":1`, `\"input_tokens\":2`, 1)) }",
      "TestAsyncResponseDecisionsAndRetryIdentity/server_error"),
     ("F_catalog_reprice", source,

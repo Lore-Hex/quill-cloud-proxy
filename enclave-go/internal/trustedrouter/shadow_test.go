@@ -72,7 +72,7 @@ func TestShadowRetryTimingAndByteParity(t *testing.T) {
 		} else if !bytes.Equal(body, original) {
 			t.Fatal("retry bytes changed")
 		}
-		requireSignedFor(t, signer, req.Header.Get(spendlease.BootAuthHeader), attemptPath(attempt, spendlease.AuthorizePath), body)
+		requireAttempt(t, signer, req, attempt, spendlease.AuthorizePath, body)
 		status := 200
 		response := `{"data":{"authorization_id":"auth","workspace_id":"w","api_key_hash":"k","timing":{"total_ms":8,"key_lookup_ms":1,"routing_ms":1,"store_ms":2,"post_commit_ms":1,"spanner_rpcs":5}}}`
 		if attempt == 1 {
