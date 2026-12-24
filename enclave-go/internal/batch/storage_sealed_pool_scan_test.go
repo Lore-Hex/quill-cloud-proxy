@@ -750,9 +750,9 @@ func TestSealedPoolLookReadsAnOrdinaryJobOnce(t *testing.T) {
 }
 
 // passesOf makes the ticks of w.service for a time, each as long after the last
-// one as that one says, while each pass over a job holds its worker for 50
-// seconds. It returns at which second the workers took which jobs.
-func (w *sealedPoolWork) passesOf(t *testing.T, until time.Duration) string {
+// one as that one says. Each pass over a job holds its worker for the time holds,
+// up to the next tick. It returns at which second the workers took which jobs.
+func (w *sealedPoolWork) passesOf(t *testing.T, until, holds time.Duration) string {
 	t.Helper()
 	var mu sync.Mutex
 	over, writes := map[string]chan struct{}{}, map[string]bool{}
@@ -797,7 +797,7 @@ func (w *sealedPoolWork) passesOf(t *testing.T, until time.Duration) string {
 	var passes []string
 	for at := time.Duration(0); at <= until; {
 		for digit, since := range began {
-			if at-since >= 50*time.Second {
+			if at-since >= holds {
 				end(digit)
 			}
 		}
@@ -865,7 +865,7 @@ func TestPoolScanAndReadyOrdersTakeTurns(t *testing.T) {
 			w.grants.readyFn = w.readyOrders(t, c.ready)
 			// The time that an ordinary create has is over by then.
 			w.wait(t, 10*time.Minute)
-			if passes := w.passesOf(t, 195*time.Second); passes != c.want {
+			if passes := w.passesOf(t, 195*time.Second, 50*time.Second); passes != c.want {
 				t.Fatalf("the workers took %q, want %q", passes, c.want)
 			}
 		})
@@ -932,7 +932,9 @@ func TestPoolScanAfterTheReadyOrdersMovesNoQuestion(t *testing.T) {
 // The book answers every second question only. While it does not, the look finds
 // the sealed jobs that are due. That takes no turn from the scan: it comes first
 // when the book answers, or right after the ready orders when the last scan has
-// started a sealed job, and it finds the ordinary jobs that are due.
+// started a sealed job, and it finds the ordinary jobs that are due. That is so
+// whether the book lists an order or none, and also when the look's job still has
+// one of the two workers.
 func TestPoolScanComesWhenTheBookAnswersNowAndThen(t *testing.T) {
 	for name, c := range map[string]struct {
 		// first says whether the book answers the first question.
@@ -940,11 +942,22 @@ func TestPoolScanComesWhenTheBookAnswersNowAndThen(t *testing.T) {
 		// The jobs that are due, by the digit of their names. Job 8 has nothing
 		// due but its order, when the book lists that.
 		sealed, ordinary, ready string
-		want                    string
+		// holds is how long a pass over a job lasts.
+		holds time.Duration
+		want  string
 	}{
-		"the look is first":                 {sealed: "1", ordinary: "23", ready: "8", want: "0:1 60:23 135:8 150:1 210:23"},
-		"the look is first, no order ready": {sealed: "1", ordinary: "23", want: "0:1 60:23 150:1 210:23"},
-		"the scan is first":                 {first: true, sealed: "12", ordinary: "3", ready: "8", want: "0:12 75:38 150:8 165:1 225:23"},
+		"the look is first": {sealed: "1", ordinary: "23", ready: "8", holds: 50 * time.Second,
+			want: "0:1 60:23 135:8 150:1 210:23"},
+		"the look is first, no order ready": {sealed: "1", ordinary: "23", holds: 50 * time.Second,
+			want: "0:1 60:23 150:1 210:23"},
+		"the look's job goes on": {sealed: "1", ordinary: "23", ready: "8", holds: 70 * time.Second,
+			want: "0:1 60:2 135:38 210:12"},
+		"the look's job goes on, no order ready": {sealed: "1", ordinary: "23", holds: 70 * time.Second,
+			want: "0:1 60:2 135:3 150:1 210:2"},
+		"the scan is first": {first: true, sealed: "12", ordinary: "3", ready: "8", holds: 50 * time.Second,
+			want: "0:12 75:38 150:8 165:1 225:23"},
+		"the scan is first, no order ready": {first: true, sealed: "12", ordinary: "3", holds: 50 * time.Second,
+			want: "0:12 75:3 150:12 225:3"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newSealedPoolWork(t, nil)
@@ -965,7 +978,7 @@ func TestPoolScanComesWhenTheBookAnswersNowAndThen(t *testing.T) {
 				return silent(ctx, req)
 			}
 			w.wait(t, 10*time.Minute)
-			if passes := w.passesOf(t, 225*time.Second); passes != c.want {
+			if passes := w.passesOf(t, 225*time.Second, c.holds); passes != c.want {
 				t.Fatalf("the workers took %q, want %q", passes, c.want)
 			}
 		})
