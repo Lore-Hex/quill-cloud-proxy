@@ -79,6 +79,11 @@ type poolItemRun struct {
 // the executor on, and checks that the control plane was never called.
 func runPoolItem(t *testing.T, ctx context.Context, sealed bool, request poolItemRequest, backend llm.Client) poolItemRun {
 	t.Helper()
+	return runPoolItemUnder(t, ctx, sealed, request, backend, sealedPoolGrant())
+}
+
+func runPoolItemUnder(t *testing.T, ctx context.Context, sealed bool, request poolItemRequest, backend llm.Client, grant trustedrouter.AuctionGrant) poolItemRun {
+	t.Helper()
 	isolateProviderCircuits(t)
 	retries := isolateSettlementRetries(t)
 	cp := newAuctionControlPlaneSpy(t)
@@ -90,7 +95,7 @@ func runPoolItem(t *testing.T, ctx context.Context, sealed bool, request poolIte
 	run.logs = captureStderr(t, func() {
 		var body []byte
 		run.status, _, body, run.outcome, run.err = executor.ExecuteGranted(
-			ctx, trustedrouter.LookupHash("buyer-secret-bearer"), request.endpoint, []byte(request.body), sealedPoolItemKey, sealedPoolGrant(),
+			ctx, trustedrouter.LookupHash("buyer-secret-bearer"), request.endpoint, []byte(request.body), sealedPoolItemKey, grant,
 		)
 		run.body = string(body)
 	})
@@ -653,6 +658,54 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 					t.Fatalf("a log line shows content: %s", logs)
 				}
 				cp.assertZeroCalls(t)
+			})
+		}
+	}
+}
+
+// helperPoolLLM stands in for a provider that is reached through a separate
+// process. Its client refuses a request that carries the batch worker's check
+// and reports that to the job, as those of maple and privatemode do.
+type helperPoolLLM struct{ calls atomic.Int64 }
+
+func (f *helperPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
+	f.calls.Add(1)
+	if err := sendcheck.RefuseHelper(ctx); err != nil {
+		return err
+	}
+	return (&auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}).InvokeStreaming(ctx, req, anthropicReq, out, options...)
+}
+
+// TestSealedPoolItemUnderAPortionOfAHelperProvider: the client of a provider
+// that is reached through a separate process is not even asked for an item of a
+// sealed Pool batch, since the refusal that it reports stops the whole job. The
+// run notes a refusal that is not the request's own, so the batch worker gives
+// the portion back and leaves the item open. An ordinary Pool item runs there.
+func TestSealedPoolItemUnderAPortionOfAHelperProvider(t *testing.T) {
+	for _, provider := range []struct{ name, model, upstream string }{
+		{"maple", "amazon/ergo", "ergo"},
+		{"privatemode", "z-ai/glm-5.3", "glm-5.3"},
+	} {
+		grant := sealedPoolGrant()
+		grant.Provider, grant.Model, grant.UpstreamModel = provider.name, provider.model, provider.upstream
+		grant.EndpointID = provider.model + "@" + provider.name + "/prepaid"
+		for _, request := range poolItemRequests {
+			t.Run(provider.name+"/"+request.name, func(t *testing.T) {
+				stops := 0
+				ctx := sendcheck.OnRefusal(sendcheck.With(context.Background(), func() error { return nil }), func(error) { stops++ })
+				client := &helperPoolLLM{}
+				run := runPoolItemUnder(t, ctx, true, request, client, grant)
+				if got, want := evidenceOf(run.outcome), (poolEvidence{failed: true}); got != want || run.outcome.ErrorType != "sealed_route_unavailable" || run.err != nil {
+					t.Errorf("outcome = %+v, %q, %v, want a refusal by the gateway alone", got, run.outcome.ErrorType, run.err)
+				}
+				if client.calls.Load() != 0 || stops != 0 {
+					t.Errorf("the provider's client was called %d times, and stopped the job %d times", client.calls.Load(), stops)
+				}
+
+				run = runPoolItemUnder(t, context.Background(), false, request, client, grant)
+				if run.status != http.StatusOK || !run.outcome.Settled || client.calls.Load() != 1 {
+					t.Errorf("an ordinary Pool item: %d after %d calls, %+v", run.status, client.calls.Load(), run.outcome)
+				}
 			})
 		}
 	}

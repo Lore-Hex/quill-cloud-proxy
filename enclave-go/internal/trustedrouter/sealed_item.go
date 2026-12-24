@@ -363,6 +363,12 @@ func sealedItemOrder(batchID string) (string, bool) {
 // one, which could name a provider without a confidential grade. An item of a
 // managed batch has no grant.
 //
+// Nor is the grant one of a provider that is reached through a separate process
+// (HelperProvider). That provider's client would refuse the item too, but its
+// refusal stops everything that the job does, giving the portion back included,
+// so the job's next pass would go on with the same portion. Refused here, the
+// portion ends unused and the job goes on to another one.
+//
 // That the request asks for confidential providers, is pinned to the grant's
 // provider alone and names the grant's model is checked for it as for every
 // grant that is not open (authorizeAuctionGrant).
@@ -372,7 +378,7 @@ func sealedItemGrantAllowed(batchID string, run *AuctionGrantRun) bool {
 		return !pooled
 	}
 	grant := run.Grant()
-	return pooled && grant.OrderID == order && !grant.Open
+	return pooled && grant.OrderID == order && !grant.Open && !HelperProvider(grant.Provider)
 }
 
 func validateSealedChatAuthorization(ctx context.Context, req *qtypes.OpenAIChatRequest, routeType, path string) (bool, error) {
@@ -403,7 +409,10 @@ func validateSealedEmbeddingsAuthorization(ctx context.Context, req *qtypes.Embe
 	if !sealed {
 		return false, nil
 	}
-	if auctionGrantRunFromContext(ctx) != nil || req == nil || !sealedEmbeddingsRouteAllowed(routeType) || !sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) {
+	// No grant is one for embeddings, so an item of a Pool batch, which runs
+	// under a grant alone, has no embeddings request.
+	if auctionGrantRunFromContext(ctx) != nil || !sealedItemGrantAllowed(batchID, nil) ||
+		req == nil || !sealedEmbeddingsRouteAllowed(routeType) || !sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) {
 		return true, sealedRouteUnavailableError(path)
 	}
 	return true, nil
