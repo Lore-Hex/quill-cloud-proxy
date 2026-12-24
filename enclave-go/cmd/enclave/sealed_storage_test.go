@@ -274,11 +274,30 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch.sealedInputPassesAt",
 	sealedCustodyModulePath + "/internal/batch.sealedRequestInvalidError",
 	sealedCustodyModulePath + "/internal/batch.sealedRejectedIndex",
+	// A create with a pool block: what its header and its plaintext say of
+	// the order, the bounds of its sums, the manifest and the job that are
+	// written, and the first pass over the job.
+	sealedCustodyModulePath + "/internal/batch.(*Service).takesSealedPool",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedPoolOfCreate",
+	sealedCustodyModulePath + "/internal/batch.(*Service).fromSealedTestWorkspace",
+	sealedCustodyModulePath + "/internal/batch.(*Service).startSealedPoolJob",
+	sealedCustodyModulePath + "/internal/batch.parseSealedPoolBlock",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolHeaderTerms",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolInputBound",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolSumPassesAt",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolManifest",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolUnavailableError",
+	sealedCustodyModulePath + "/internal/batch.newSealedPoolJob",
+	sealedCustodyModulePath + "/internal/batch.newSealedRecord",
+	sealedCustodyModulePath + "/internal/batch.marshalSealedInput",
 	// The create's lookup of what is stored under its id, and its answers.
 	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
 	sealedCustodyModulePath + "/internal/batch.(*heldProtector).openSealedManifest",
 	sealedCustodyModulePath + "/internal/batch.sealedJobManifest",
 	sealedCustodyModulePath + "/internal/batch.sealedJobMatchesCreate",
+	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedPoolJob",
+	sealedCustodyModulePath + "/internal/batch.sealedKindMatchesCreate",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolSummaryBatch",
 	// A repeated create verifies a finished job's summary before issuing
 	// a receipt. GET parses the summary and leaves verification to the client.
 	sealedCustodyModulePath + "/internal/batch.(*Service).checkedCreateSummary",
@@ -306,6 +325,7 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.HeaderHash",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseHeader",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.Encode",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.Kind",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.valid",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.SealBlock.valid",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTerms.block",
