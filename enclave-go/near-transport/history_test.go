@@ -83,8 +83,10 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 	if got := historyDigest(t, actions); got != histories[0] {
 		t.Fatalf("reviewed history digest %s, want %s", got, histories[0])
 	}
-	// The deployed record of the GLM file is commit 5a6e910a, and its anchor the
-	// last compose_up of that commit (index 112, as prune_actions searches).
+	// The report does not carry the manager's deployed records. These anchors
+	// take the last compose_up of each file as the one that succeeded; for the
+	// GLM file that is the registrar's (index 112). If it did not succeed, NEAR's
+	// report ages into states that are not listed here, and is refused.
 	want := []string{}
 	anchors := map[string]int{
 		"prod/GLM-5.3-Flash-SGL-TP4.yaml":        0,
@@ -148,8 +150,22 @@ func TestUnreviewedHistoryRefused(t *testing.T) {
 	}
 }
 
-// Seven days after the capture, a failed deployment or a restart made since
-// could have left the report again, so nothing is accepted from then on.
+func goodGateway() near.VerifiedAttestation {
+	gw := near.VerifiedAttestation{SPKIFingerprint: "spki", TCBStatus: "UpToDate"}
+	gw.Deployment.RuntimeMeasurements.ComposeHash = gateway
+	return gw
+}
+
+func goodWorker(t *testing.T) near.VerifiedAttestation {
+	w := near.VerifiedAttestation{ModelName: model, TCBStatus: "UpToDate"}
+	w.Report.KeyMode = "ephemeral"
+	w.Deployment = reviewedDeployment(reviewedActions(t))
+	w.BootMeasurements = reviewedBoot(t)
+	return w
+}
+
+// Seven days after our last read, a failed deployment or a restart made since
+// could have left the report again. Nothing is accepted from shortly before.
 func TestReviewExpires(t *testing.T) {
 	for at, pass := range map[time.Time]bool{
 		reviewedUntil.Add(-time.Second): true, reviewedUntil: false, reviewedUntil.AddDate(1, 0, 0): false,
@@ -157,6 +173,15 @@ func TestReviewExpires(t *testing.T) {
 		policy := options("synthetic", nil, func() time.Time { return at }).DeploymentPolicy
 		if (policy(t.Context(), model, reviewedDeployment(reviewedActions(t))) == nil) != pass {
 			t.Fatalf("at %s: want accepted=%v", at, pass)
+		}
+		asked := false
+		catalog := verifyCatalog(near.GoldenMeasurementsVerifierFunc(func(context.Context, near.VerifiedAttestation, []near.VerifiedAttestation) (*near.GoldenMeasurementsResult, error) {
+			asked = true
+			return &near.GoldenMeasurementsResult{}, nil
+		}), func() time.Time { return at })
+		_, err := catalog.Verify(t.Context(), goodGateway(), []near.VerifiedAttestation{goodWorker(t)})
+		if (err == nil) != pass || asked != pass {
+			t.Fatalf("catalog at %s: want accepted=%v, asked=%v", at, pass, asked)
 		}
 	}
 	captured := time.Date(2026, 12, 24, 19, 35, 0, 0, time.UTC) // Last live read.
@@ -166,8 +191,8 @@ func TestReviewExpires(t *testing.T) {
 }
 
 // The report of December 24 is that of December 23 without the four entries
-// that had aged out, plus seven new ones: the same machine, with nothing in
-// between unseen. Those four include the start of both pairs' engines.
+// that had aged out, plus seven new ones. Together they show the last recorded
+// compose_up of each pair's engines.
 func TestReviewsOverlap(t *testing.T) {
 	before, after := attestedActions(t, "2026-12-23", 112), reviewedActions(t)
 	if got := historyDigest(t, before); got != "0d8c2d1e184de1103e18481a0edf4b04a10de1536ee7b56a1e4ae85569218df0" {
@@ -179,7 +204,7 @@ func TestReviewsOverlap(t *testing.T) {
 	if len(kept) != 108 || historyDigest(t, kept) != historyDigest(t, after[:108]) {
 		t.Fatalf("%d entries kept from December 23", len(kept))
 	}
-	started := func(a near.ComposeManagerAction, service string) bool {
+	ups := func(a near.ComposeManagerAction, service string) bool {
 		services, _ := a["services"].([]string)
 		return a["action"] == "compose_up" && slices.Contains(services, service)
 	}
@@ -189,12 +214,12 @@ func TestReviewsOverlap(t *testing.T) {
 	} {
 		file := ""
 		for _, a := range append(slices.Clone(before), after[108:]...) {
-			if started(a, service) {
+			if ups(a, service) {
 				file = a["file_sha256"].(string)
 			}
 		}
 		if file[:min(8, len(file))] != want {
-			t.Fatalf("%s last started from %q, want %s", service, file, want)
+			t.Fatalf("%s: last compose_up of %q, want %s", service, file, want)
 		}
 	}
 }
@@ -203,15 +228,7 @@ func TestReviewsOverlap(t *testing.T) {
 // engine pair: one or two workers reach the signed catalog, and only when each
 // of them passes every check. The catalog sees all of them and can refuse.
 func TestEveryOfferedWorkerIsChecked(t *testing.T) {
-	gw := near.VerifiedAttestation{SPKIFingerprint: "spki", TCBStatus: "UpToDate"}
-	gw.Deployment.RuntimeMeasurements.ComposeHash = gateway
-	good := func() near.VerifiedAttestation {
-		w := near.VerifiedAttestation{ModelName: model, TCBStatus: "UpToDate"}
-		w.Report.KeyMode = "ephemeral"
-		w.Deployment = reviewedDeployment(reviewedActions(t))
-		w.BootMeasurements = reviewedBoot(t)
-		return w
-	}
+	gw := goodGateway()
 	bad := map[string]func(*near.VerifiedAttestation){
 		"model":   func(w *near.VerifiedAttestation) { w.ModelName = "z-ai/other" },
 		"key":     func(w *near.VerifiedAttestation) { w.Report.KeyMode = "static" },
@@ -234,7 +251,7 @@ func TestEveryOfferedWorkerIsChecked(t *testing.T) {
 	for count, pass := range []bool{false, true, true, false} {
 		workers, names := []near.VerifiedAttestation{}, []string{}
 		for i := range count {
-			w := good()
+			w := goodWorker(t)
 			w.InstanceID = string(rune('a' + i))
 			workers, names = append(workers, w), append(names, w.InstanceID)
 		}
@@ -253,7 +270,7 @@ func TestEveryOfferedWorkerIsChecked(t *testing.T) {
 	answer = nil
 	for name, spoil := range bad {
 		for position := range 2 {
-			workers := []near.VerifiedAttestation{good(), good()}
+			workers := []near.VerifiedAttestation{goodWorker(t), goodWorker(t)}
 			spoil(&workers[position])
 			seen = nil
 			if _, err := catalog.Verify(t.Context(), gw, workers); err == nil || seen != nil {

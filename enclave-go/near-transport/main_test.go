@@ -44,7 +44,7 @@ func TestSignedStream(t *testing.T) {
 		{"short namespace", strings.Replace(request, salt, "ab", 1), chunk + done, "provider_tee", worker, 0, false},
 		{"invalid namespace", strings.Replace(request, salt, strings.Repeat("x", 64), 1), chunk + done, "provider_tee", worker, 0, false},
 		{"gateway-only", request, chunk + done, "gateway", worker, 1, false},
-		{"wrong signer", request, chunk + done, "provider_tee", gateway, 1, false},
+		{"receipt from another deployment", request, chunk + done, "provider_tee", gateway, 1, false},
 		{"wrong model", strings.Replace(request, model, "other", 1), chunk + done, "provider_tee", worker, 0, false},
 		{"missing usage", request, strings.Replace(chunk, "usage", "omitted", 1) + done, "provider_tee", worker, 1, false},
 		{"usage mismatch", request, strings.Replace(chunk, "tokens\":3", "tokens\":7", 1) + done, "provider_tee", worker, 1, false},
@@ -63,6 +63,27 @@ func TestSignedStream(t *testing.T) {
 				t.Fatalf("calls=%d err=%v bytes=%d", s.calls, err, len(data))
 			}
 		})
+	}
+}
+
+// The receipt must be for this answer and name one worker of the dedicated host.
+func TestReceiptNamesOneDedicatedWorker(t *testing.T) {
+	var dedicated near.VerifiedAttestation
+	dedicated.Deployment.RuntimeMeasurements.ComposeHash = worker
+	for name, tc := range map[string]struct {
+		id      string
+		workers []near.VerifiedAttestation
+		pass    bool
+	}{
+		"one worker":     {"test", []near.VerifiedAttestation{dedicated}, true},
+		"no worker":      {"test", nil, false},
+		"two workers":    {"test", []near.VerifiedAttestation{dedicated, dedicated}, false},
+		"another answer": {"other", []near.VerifiedAttestation{dedicated}, false},
+	} {
+		s := &fakeSession{response: chunk + done, proof: near.VerifiedCompletionResult{ID: tc.id, SignatureKind: "provider_tee", Attestations: tc.workers}}
+		if data, err := invoke(t.Context(), s, []byte(request)); (err == nil) != tc.pass || (len(data) > 0) != tc.pass {
+			t.Errorf("%s: err=%v, %d bytes", name, err, len(data))
+		}
 	}
 }
 

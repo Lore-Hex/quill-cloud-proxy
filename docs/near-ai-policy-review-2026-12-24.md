@@ -21,8 +21,9 @@ hash (`d7871cce...`), boot measurements, TCB status and NVIDIA evidence did not.
 `bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040`, equal to
 the quote-bound `actions_hash`, last read at 19:35Z on 12-24. The first 108 are
 those of the December 23 report less four entries of 12-16 that aged out, and
-the other seven are newer, so nothing between the two reports is unseen
-(`TestReviewsOverlap`, both reports in `testdata`). Since 12-18:
+the other seven are newer (`TestReviewsOverlap`, both reports in `testdata`).
+The manager records an action when it begins, so the list says what NEAR asked
+for, not that it succeeded. Since 12-18:
 
 - 12-23 05:41Z to 07:01Z: the move to one proxy and registrar per pair
   ([commit b79a9595](https://github.com/nearai/cvm-compose-files/blob/b79a959588d118d9e8b7408b06543f12d8ab5ae5/prod/glm-5.3-flash-vllm-pd2x2.yaml),
@@ -32,15 +33,15 @@ the other seven are newer, so nothing between the two reports is unseen
   ([commit 5a6e910a](https://github.com/nearai/cvm-compose-files/blob/5a6e910af719473f4d2b3170defe9dd81fa1c6f7/prod/glm-5.3-flash-vllm-pd2x2.yaml),
   file `0baa3380...`). Staging starts nothing.
 
-What runs now:
+The last recorded `compose_up` of each pair, and its file:
 
-| | Engines started | From file | Proxy started | From file |
+| | Engines | File | Proxy | File |
 | --- | --- | --- | --- | --- |
 | Pair A | 12-16 19:43Z | `49391737...` ([commit 955b371a](https://github.com/nearai/cvm-compose-files/blob/955b371a192d46352909002d64f8c75ea3be28c5/prod/glm-5.3-flash-vllm-pd2x2.yaml)) | 12-23 06:00Z | `46d1111c...` |
 | Pair B | 12-23 18:32Z | `0baa3380...` | 12-23 18:32Z | `0baa3380...` |
 
-The start of pair A's engines is in the December 23 report and has since aged
-out of NEAR's. The definitions of pair A's engines, router and sidecar, with
+The one of pair A's engines is in the December 23 report and has since aged out
+of NEAR's. The definitions of pair A's engines, router and sidecar, with
 YAML references resolved, are equal in `49391737...`, `41e6a743...` (reviewed on
 12-19) and `46d1111c...`. NEAR's signed catalog `prod-2026-12-23.1` lists all
 four files.
@@ -54,18 +55,18 @@ of `prune_actions`. Each accepted state holds reviewed actions only.
 
 An aged state does not prove by itself that nothing else happened. The report
 always keeps the last manager start, and later ups and downs of a deployed
-file. It drops after seven days a restart of a container or of the guest agent,
-a prune, an eviction, a staging, and an up of any other file that did not
-succeed. So a reviewed state seen seven days after the capture could hide one
-of those. The policy therefore refuses every
-state from 2026-12-31 19:00Z (`reviewedUntil`), and **the route stops then
-unless it has been reviewed again**. A new action refuses it sooner.
+file. After seven days it drops, among others, a restart, a staging, and an up
+of another file that did not succeed. So a reviewed state seen seven days after
+our last read could hide one of those. The policy therefore verifies no worker
+from 2026-12-31 19:00Z (`reviewedUntil`), and **the route stops then unless it
+has been reviewed again**. That is 35 minutes before the seven days are over,
+which covers a request that was verified just before. A new action refuses the
+state sooner.
 
-The seven days are counted on the CVM's clock, which the host supplies. A host
-that falsifies it can make an entry age out early, and the running manager
-accepts any commit that GitHub serves for NEAR's repository, not only its
-default branch. So this policy does not prove that a host and an operator who
-work together hid no failed deployment. Neither did the single pin before it.
+All of this counts on the CVM's clock, which the host supplies. If that clock is
+false, the manager's log and report can lose any entry. So this policy does not
+prove that a host and an operator who work together hid nothing. Neither did the
+single pin before it.
 
 The policy also pins the reviewed machine's instance ID, which its measured
 boot events carry, so this history is accepted from that machine only.
@@ -77,7 +78,9 @@ boot events carry, so this history is accepted from that machine only.
 - The only image change is `nearaidev/vllm-proxy-rs`, now
   `da494a7dc83f9e686d1f0d5b3d4fdf493d58e4a9bc8d7a442c74d3635c273a90`.
 - `proxy-glm53` becomes `-a` and `-b`, each on one engine network with one
-  backend. The environment is otherwise the same. No new external host.
+  backend. The two settings that spread conversations over backends are gone,
+  and each proxy adds its pair to `REPLICA_STATE_HOST_ID`. The environment is
+  otherwise the same. No new external host.
 - The registrar waits for a real completion before registering and
   unregisters on stop and on three failures. It talks only to the host's
   published ports and the existing registration URL.
