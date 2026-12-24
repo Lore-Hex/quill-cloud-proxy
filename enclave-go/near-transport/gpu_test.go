@@ -171,7 +171,7 @@ func TestNVIDIAEvidenceNeedsANonce(t *testing.T) {
 }
 
 func TestModelPolicyUsesTheClockAllowance(t *testing.T) {
-	if options("synthetic", nil).ModelVerification.GPU.NVIDIA == nil {
+	if options("synthetic", nil, time.Now).ModelVerification.GPU.NVIDIA == nil {
 		t.Fatal("the SDK's NVIDIA check refuses every verdict on a slow clock")
 	}
 }

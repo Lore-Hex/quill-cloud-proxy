@@ -67,7 +67,7 @@ func TestSignedStream(t *testing.T) {
 }
 
 func TestGatewayReleasePin(t *testing.T) {
-	verify := options("synthetic", nil).GatewayVerification.DeploymentVerifier
+	verify := options("synthetic", nil, reviewDay).GatewayVerification.DeploymentVerifier
 	var deployment near.MeasuredDeployment
 	deployment.RuntimeMeasurements.ComposeHash = "a01a501d51f8f4873c6498fe1bf895d545af7146d4dbff3c4d8ef10b4920b790"
 	if verify(t.Context(), deployment) != nil {
@@ -80,7 +80,7 @@ func TestGatewayReleasePin(t *testing.T) {
 }
 
 func TestPolicyCannotDowngrade(t *testing.T) {
-	o := options("synthetic", nil)
+	o := options("synthetic", nil, reviewDay)
 	if !o.E2EE || o.E2EEVersion != near.E2EEVersion4 || o.ModelKeyMode != "ephemeral" || o.DisableTLSBinding || o.MaxRetries != 0 || !o.ModelVerification.Policy.RequireGPUEvidence || o.GoldenMeasurements == nil {
 		t.Fatal("insecure transport")
 	}
@@ -90,12 +90,13 @@ func TestPolicyCannotDowngrade(t *testing.T) {
 		}
 	}
 	var d near.MeasuredDeployment
-	if o.GatewayVerification.DeploymentVerifier(t.Context(), d) == nil || dedicated(t.Context(), model, d) == nil {
+	if o.GatewayVerification.DeploymentVerifier(t.Context(), d) == nil || dedicated(reviewDay)(t.Context(), model, d) == nil {
 		t.Fatal("unknown deployment accepted")
 	}
 	d.RuntimeMeasurements.ComposeHash = worker
+	d.RuntimeMeasurements.InstanceID = instance
 	d.ComposeManager = &near.VerifiedComposeManagerAttestation{TCBStatus: "UpToDate"}
-	if dedicated(t.Context(), model, d) == nil {
+	if dedicated(reviewDay)(t.Context(), model, d) == nil {
 		t.Fatal("unreviewed history")
 	}
 	if _, err := o.GoldenMeasurements.Verify(t.Context(), near.VerifiedAttestation{}, nil); err == nil {

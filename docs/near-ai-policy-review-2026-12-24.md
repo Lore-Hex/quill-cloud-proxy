@@ -6,8 +6,9 @@ hash (`d7871cce...`), boot measurements, TCB status and NVIDIA evidence did not.
 
 1. The pinned action history stopped matching by itself. compose-manager's
    report drops entries older than seven days unless they anchor what is
-   deployed ([`prune_actions`](https://github.com/nearai/compose-manager/blob/main/src/main.rs),
-   README "Retention"), so the 12-19 pin aged out.
+   deployed ([`prune_actions`](https://github.com/nearai/compose-manager/blob/77abaec8bd6822462714855e1a39c33bf0ff542d/src/main.rs)
+   at the commit that the running image's provenance names), so the 12-19 pin
+   aged out.
 2. NEAR now runs one inference proxy, and so one attested ephemeral key, per
    prefill/decode pair. The dedicated host offers two workers; our check
    required exactly one.
@@ -18,9 +19,10 @@ hash (`d7871cce...`), boot measurements, TCB status and NVIDIA evidence did not.
 
 115 actions, digest
 `bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040`, equal to
-the quote-bound `actions_hash`, the same in five reports. The first 108 are
-those of the December 23 report less four entries of 12-16 that aged out.
-Since 12-18:
+the quote-bound `actions_hash`, last read at 19:35Z on 12-24. The first 108 are
+those of the December 23 report less four entries of 12-16 that aged out, and
+the other seven are newer, so nothing between the two reports is unseen
+(`TestReviewsOverlap`, both reports in `testdata`). Since 12-18:
 
 - 12-23 05:41Z to 07:01Z: the move to one proxy and registrar per pair
   ([commit b79a9595](https://github.com/nearai/cvm-compose-files/blob/b79a959588d118d9e8b7408b06543f12d8ab5ae5/prod/glm-5.3-flash-vllm-pd2x2.yaml),
@@ -28,19 +30,45 @@ Since 12-18:
 - 12-23 18:23Z to 19:43Z: staging for both pairs, then down of pair B's
   registrar and up of pair B (engines, router, proxy, registrar) from `v0.0.756`
   ([commit 5a6e910a](https://github.com/nearai/cvm-compose-files/blob/5a6e910af719473f4d2b3170defe9dd81fa1c6f7/prod/glm-5.3-flash-vllm-pd2x2.yaml),
-  file `0baa3380...`). Pair A still runs `46d1111c...`. Staging starts nothing.
+  file `0baa3380...`). Staging starts nothing.
 
-Both files are listed in NEAR's signed catalog `prod-2026-12-23.1`.
+What runs now:
 
-### Retention
+| | Engines started | From file | Proxy started | From file |
+| --- | --- | --- | --- | --- |
+| Pair A | 12-16 19:43Z | `49391737...` ([commit 955b371a](https://github.com/nearai/cvm-compose-files/blob/955b371a192d46352909002d64f8c75ea3be28c5/prod/glm-5.3-flash-vllm-pd2x2.yaml)) | 12-23 06:00Z | `46d1111c...` |
+| Pair B | 12-23 18:32Z | `0baa3380...` | 12-23 18:32Z | `0baa3380...` |
 
-The pin is the reviewed history plus each state it ages into, oldest entry
+The start of pair A's engines is in the December 23 report and has since aged
+out of NEAR's. The definitions of pair A's engines, router and sidecar, with
+YAML references resolved, are equal in `49391737...`, `41e6a743...` (reviewed on
+12-19) and `46d1111c...`. NEAR's signed catalog `prod-2026-12-23.1` lists all
+four files.
+
+### Retention, and when this review ends
+
+The pin is the reviewed report plus each state it ages into, oldest entry
 first: two entries on 12-25 from 19:37Z, the rest on 12-30 from 05:41Z.
-`history_test.go` derives every accepted digest from the reviewed fixture with
-a model of `prune_actions`. Each accepted state is a subset of reviewed
-actions; no new action is accepted. The CVM's clock is host-supplied, so a
-host can bring these states forward, but not hide an anchor or add an action.
-Any new NEAR deployment on this host needs a new review.
+`history_test.go` derives every accepted digest from the fixture with a model
+of `prune_actions`. Each accepted state holds reviewed actions only.
+
+An aged state does not prove by itself that nothing else happened. The report
+always keeps the last manager start, and later ups and downs of a deployed
+file. It drops after seven days a restart of a container or of the guest agent,
+a prune, an eviction, a staging, and an up of any other file that did not
+succeed. So a reviewed state seen seven days after the capture could hide one
+of those. The policy therefore refuses every
+state from 2026-12-31 19:00Z (`reviewedUntil`), and **the route stops then
+unless it has been reviewed again**. A new action refuses it sooner.
+
+The seven days are counted on the CVM's clock, which the host supplies. A host
+that falsifies it can make an entry age out early, and the running manager
+accepts any commit that GitHub serves for NEAR's repository, not only its
+default branch. So this policy does not prove that a host and an operator who
+work together hid no failed deployment. Neither did the single pin before it.
+
+The policy also pins the reviewed machine's instance ID, which its measured
+boot events carry, so this history is accepted from that machine only.
 
 ## Compose files
 
@@ -53,6 +81,9 @@ Any new NEAR deployment on this host needs a new review.
 - The registrar waits for a real completion before registering and
   unregisters on stop and on three failures. It talks only to the host's
   published ports and the existing registration URL.
+
+`41e6a743...` differs from the `49391737...` file that pair A's engines started
+from only in the proxy image and its `VLLM_PROXY_DISABLED_ROUTES` setting.
 
 `0baa3380...` against `46d1111c...`: the engine image, one environment
 setting (`VLLM_LATTICE_E8_MLA_CUDA=1`), `--attention-backend CUSTOM` and
@@ -87,10 +118,26 @@ images are the same.
 
 ## Two workers
 
-`verifyCatalog` accepts one or two workers instead of exactly one, and every
-worker offered must pass every check: model, ephemeral key, TCB status, boot
-measurements, dedicated compose hash and reviewed history, and then NEAR's
-signed catalog. One bad worker refuses the request. A third is refused.
+`verifyCatalog` accepts one or two workers instead of exactly one. How a worker
+is chosen, in the pinned SDK:
+
+1. The SDK verifies each report NEAR returns: quote, TCB status, NVIDIA
+   evidence, ephemeral key, and our deployment policy (model, dedicated compose
+   hash, instance ID, reviewed history). A worker that fails any of these is
+   dropped. This is how the shared hosts are refused.
+2. `verifyCatalog` checks those that are left again, all of them, and then
+   NEAR's signed catalog. If one fails here, or there are none or more than
+   two, the request is refused.
+3. The SDK encrypts to one of them, and the receipt must be signed by the same
+   key.
+
+So a request is never encrypted to a worker that failed a check, but it can
+still be served while the other pair is refused.
+
+Each pair has its own ephemeral key, bound into its quote. NEAR's default key
+mode returns one key for all five workers, dedicated and shared, and so cannot
+say which of them answered. We require `ephemeral` in the request options and
+again in `verifyCatalog`.
 
 ## Unchanged
 
@@ -100,7 +147,8 @@ per response) and clock handling are unchanged.
 
 ## Checks
 
-A credential-free SDK verification of the live service on December 24 passed:
-the gateway, both dedicated workers, NVIDIA evidence and the signed catalog,
-with the three shared attestations refused. After release, make one managed
+Credential-free SDK verifications of the live service on December 24 passed:
+the gateway, both dedicated workers, NVIDIA evidence and the signed catalog. The
+last one, at 19:35Z with this policy, accepted the two dedicated workers and
+refused the three shared ones. After release, make one managed
 request and check its receipt.

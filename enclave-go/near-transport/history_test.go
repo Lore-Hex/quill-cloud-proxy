@@ -13,18 +13,32 @@ import (
 	near "github.com/nearai/inference-sdk/go"
 )
 
-// The dedicated worker's compose-manager history as attested on 2026-12-24.
-func reviewedActions(t *testing.T) []near.ComposeManagerAction {
+func reviewDay() time.Time { return time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC) }
+
+// The dedicated worker's compose-manager report as attested on that day.
+func attestedActions(t *testing.T, day string, count int) []near.ComposeManagerAction {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/glm-actions-2026-12-24.json")
+	raw, err := os.ReadFile("testdata/glm-actions-" + day + ".json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var actions []near.ComposeManagerAction
-	if err := json.Unmarshal(raw, &actions); err != nil || len(actions) != 115 {
+	if err := json.Unmarshal(raw, &actions); err != nil || len(actions) != count {
 		t.Fatalf("fixture: %v, %d actions", err, len(actions))
 	}
 	return actions
+}
+
+func reviewedActions(t *testing.T) []near.ComposeManagerAction {
+	return attestedActions(t, "2026-12-24", 115)
+}
+
+func reviewedDeployment(actions []near.ComposeManagerAction) near.MeasuredDeployment {
+	var d near.MeasuredDeployment
+	d.RuntimeMeasurements.ComposeHash = worker
+	d.RuntimeMeasurements.InstanceID = instance
+	d.ComposeManager = &near.VerifiedComposeManagerAttestation{TCBStatus: "UpToDate", Actions: actions}
+	return d
 }
 
 func historyDigest(t *testing.T, actions []near.ComposeManagerAction) string {
@@ -37,10 +51,12 @@ func historyDigest(t *testing.T, actions []near.ComposeManagerAction) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// A model of compose-manager's report pruning (prune_actions): keep entries
-// inside seven days, the last compose_manager_started, and for each deployed
-// file the compose_up that deployed it plus later compose_up/compose_down
-// entries for that file. anchors maps each file to that compose_up's index.
+// A model of the running compose-manager's report pruning (prune_actions at
+// commit 77abaec8, the source of its attested image): keep entries inside
+// seven days, the last compose_manager_started, and for each successfully
+// deployed file the compose_up that deployed it plus later
+// compose_up/compose_down entries for that file. anchors maps each file to
+// that compose_up's index.
 func pruned(actions []near.ComposeManagerAction, cutoff time.Time, anchors map[string]int) []near.ComposeManagerAction {
 	started := -1
 	for i, a := range actions {
@@ -79,9 +95,12 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 	for _, a := range actions {
 		at, _ := time.Parse(time.RFC3339Nano, a["timestamp"].(string))
 		for _, cutoff := range []time.Time{at, at.Add(time.Nanosecond)} {
-			digest := historyDigest(t, pruned(actions, cutoff, anchors))
-			if !slices.Contains(want, digest) {
+			state := pruned(actions, cutoff, anchors)
+			if digest := historyDigest(t, state); !slices.Contains(want, digest) {
 				want = append(want, digest)
+			}
+			if err := dedicated(reviewDay)(t.Context(), model, reviewedDeployment(state)); err != nil {
+				t.Fatalf("a state of %d actions refused", len(state))
 			}
 		}
 	}
@@ -94,13 +113,10 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 
 func TestUnreviewedHistoryRefused(t *testing.T) {
 	actions := reviewedActions(t)
-	manager := func(actions []near.ComposeManagerAction) near.MeasuredDeployment {
-		var d near.MeasuredDeployment
-		d.RuntimeMeasurements.ComposeHash = worker
-		d.ComposeManager = &near.VerifiedComposeManagerAttestation{TCBStatus: "UpToDate", Actions: actions}
-		return d
+	accepts := func(d near.MeasuredDeployment) bool {
+		return dedicated(reviewDay)(t.Context(), model, d) == nil
 	}
-	if dedicated(t.Context(), model, manager(actions)) != nil {
+	if !accepts(reviewedDeployment(actions)) {
 		t.Fatal("reviewed history refused")
 	}
 	next := near.ComposeManagerAction{"action": "compose_up", "timestamp": "2026-12-24T12:00:00+00:00", "tag": "v0.0.749",
@@ -114,27 +130,85 @@ func TestUnreviewedHistoryRefused(t *testing.T) {
 		actions[:114], // truncation
 		append(slices.Clone(actions[:105]), actions[106:]...), // a gap
 	} {
-		if dedicated(t.Context(), model, manager(bad)) == nil {
+		if accepts(reviewedDeployment(bad)) {
 			t.Fatal("unreviewed history accepted")
 		}
 	}
-	other := manager(actions)
+	other := reviewedDeployment(actions)
 	other.RuntimeMeasurements.ComposeHash = "13c4fa81a54fa5744f004aa82ee8ce299deb45f0fdc25dac138db2f741930905"
-	if dedicated(t.Context(), model, other) == nil {
+	if accepts(other) {
 		t.Fatal("shared compose accepted")
+	}
+	for _, id := range []string{"", "78ca8618fdb9"} {
+		other = reviewedDeployment(actions)
+		other.RuntimeMeasurements.InstanceID = id
+		if accepts(other) {
+			t.Fatalf("another machine accepted: %q", id)
+		}
+	}
+}
+
+// Seven days after the capture, a failed deployment or a restart made since
+// could have left the report again, so nothing is accepted from then on.
+func TestReviewExpires(t *testing.T) {
+	for at, pass := range map[time.Time]bool{
+		reviewedUntil.Add(-time.Second): true, reviewedUntil: false, reviewedUntil.AddDate(1, 0, 0): false,
+	} {
+		policy := options("synthetic", nil, func() time.Time { return at }).DeploymentPolicy
+		if (policy(t.Context(), model, reviewedDeployment(reviewedActions(t))) == nil) != pass {
+			t.Fatalf("at %s: want accepted=%v", at, pass)
+		}
+	}
+	captured := time.Date(2026, 12, 24, 19, 35, 0, 0, time.UTC) // Last live read.
+	if reviewedUntil.Sub(captured) > 7*24*time.Hour {
+		t.Fatal("the review outlives the report's seven days")
+	}
+}
+
+// The report of December 24 is that of December 23 without the four entries
+// that had aged out, plus seven new ones: the same machine, with nothing in
+// between unseen. Those four include the start of both pairs' engines.
+func TestReviewsOverlap(t *testing.T) {
+	before, after := attestedActions(t, "2026-12-23", 112), reviewedActions(t)
+	if got := historyDigest(t, before); got != "0d8c2d1e184de1103e18481a0edf4b04a10de1536ee7b56a1e4ae85569218df0" {
+		t.Fatalf("attested digest of December 23: %s", got)
+	}
+	kept := slices.DeleteFunc(slices.Clone(before), func(a near.ComposeManagerAction) bool {
+		return a["timestamp"].(string) >= "2026-12-16" && a["timestamp"].(string) < "2026-12-17"
+	})
+	if len(kept) != 108 || historyDigest(t, kept) != historyDigest(t, after[:108]) {
+		t.Fatalf("%d entries kept from December 23", len(kept))
+	}
+	started := func(a near.ComposeManagerAction, service string) bool {
+		services, _ := a["services"].([]string)
+		return a["action"] == "compose_up" && slices.Contains(services, service)
+	}
+	for service, want := range map[string]string{
+		"model-vllm-glm53-a-prefill0": "49391737", "model-vllm-glm53-a-decode0": "49391737",
+		"model-vllm-glm53-b-prefill0": "0baa3380", "model-vllm-glm53-b-decode0": "0baa3380",
+	} {
+		file := ""
+		for _, a := range append(slices.Clone(before), after[108:]...) {
+			if started(a, service) {
+				file = a["file_sha256"].(string)
+			}
+		}
+		if file[:min(8, len(file))] != want {
+			t.Fatalf("%s last started from %q, want %s", service, file, want)
+		}
 	}
 }
 
 // The dedicated host runs one proxy, and so offers one attested key, per
-// engine pair: one or two workers pass, and only when each passes every check.
+// engine pair: one or two workers reach the signed catalog, and only when each
+// of them passes every check. The catalog sees all of them and can refuse.
 func TestEveryOfferedWorkerIsChecked(t *testing.T) {
 	gw := near.VerifiedAttestation{SPKIFingerprint: "spki", TCBStatus: "UpToDate"}
 	gw.Deployment.RuntimeMeasurements.ComposeHash = gateway
 	good := func() near.VerifiedAttestation {
 		w := near.VerifiedAttestation{ModelName: model, TCBStatus: "UpToDate"}
 		w.Report.KeyMode = "ephemeral"
-		w.Deployment.RuntimeMeasurements.ComposeHash = worker
-		w.Deployment.ComposeManager = &near.VerifiedComposeManagerAttestation{TCBStatus: "UpToDate", Actions: reviewedActions(t)}
+		w.Deployment = reviewedDeployment(reviewedActions(t))
 		w.BootMeasurements = reviewedBoot(t)
 		return w
 	}
@@ -143,32 +217,46 @@ func TestEveryOfferedWorkerIsChecked(t *testing.T) {
 		"key":     func(w *near.VerifiedAttestation) { w.Report.KeyMode = "static" },
 		"tcb":     func(w *near.VerifiedAttestation) { w.TCBStatus = "OutOfDate" },
 		"boot":    func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR2 = make([]byte, 48) },
+		"machine": func(w *near.VerifiedAttestation) { w.Deployment.RuntimeMeasurements.InstanceID = "78ca8618" },
 		"compose": func(w *near.VerifiedAttestation) { w.Deployment.RuntimeMeasurements.ComposeHash = "13c4fa81" },
 		"history": func(w *near.VerifiedAttestation) {
 			w.Deployment.ComposeManager.Actions = w.Deployment.ComposeManager.Actions[:114]
 		},
 	}
-	asked := 0
-	catalog := verifyCatalog(near.GoldenMeasurementsVerifierFunc(func(context.Context, near.VerifiedAttestation, []near.VerifiedAttestation) (*near.GoldenMeasurementsResult, error) {
-		asked++
-		return &near.GoldenMeasurementsResult{}, nil
-	}))
-	for count, pass := range []bool{false, true, true, false} {
-		workers := []near.VerifiedAttestation{}
-		for range count {
-			workers = append(workers, good())
+	var seen []string
+	var answer error
+	catalog := verifyCatalog(near.GoldenMeasurementsVerifierFunc(func(_ context.Context, _ near.VerifiedAttestation, workers []near.VerifiedAttestation) (*near.GoldenMeasurementsResult, error) {
+		for _, w := range workers {
+			seen = append(seen, w.InstanceID)
 		}
-		asked = 0
-		if _, err := catalog.Verify(t.Context(), gw, workers); (err == nil) != pass || (asked == 1) != pass {
-			t.Fatalf("%d workers: err=%v catalog asked %d times", count, err, asked)
+		return &near.GoldenMeasurementsResult{}, answer
+	}), reviewDay)
+	for count, pass := range []bool{false, true, true, false} {
+		workers, names := []near.VerifiedAttestation{}, []string{}
+		for i := range count {
+			w := good()
+			w.InstanceID = string(rune('a' + i))
+			workers, names = append(workers, w), append(names, w.InstanceID)
+		}
+		if !pass {
+			names = nil
+		}
+		seen, answer = nil, nil
+		if _, err := catalog.Verify(t.Context(), gw, workers); (err == nil) != pass || !slices.Equal(seen, names) {
+			t.Fatalf("%d workers: err=%v catalog saw %q", count, err, seen)
+		}
+		seen, answer = nil, refused
+		if _, err := catalog.Verify(t.Context(), gw, workers); err == nil {
+			t.Fatalf("%d workers accepted against the catalog", count)
 		}
 	}
+	answer = nil
 	for name, spoil := range bad {
 		for position := range 2 {
 			workers := []near.VerifiedAttestation{good(), good()}
 			spoil(&workers[position])
-			asked = 0
-			if _, err := catalog.Verify(t.Context(), gw, workers); err == nil || asked != 0 {
+			seen = nil
+			if _, err := catalog.Verify(t.Context(), gw, workers); err == nil || seen != nil {
 				t.Fatalf("worker %d with a bad %s accepted", position, name)
 			}
 		}

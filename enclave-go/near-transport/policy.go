@@ -20,16 +20,23 @@ const (
 	endpoint = "https://cloud-api.near.ai/v1/chat/completions"
 	gateway  = "a01a501d51f8f4873c6498fe1bf895d545af7146d4dbff3c4d8ef10b4920b790"
 	worker   = "d7871cce53c04f1ceae14ec277e2c33b83d275ce0ee8158bac3362113d67f19b"
+	// The machine whose history was reviewed, from its measured boot events.
+	instance = "19aea1693533dc2d529db03e3f725f20bde8d66d"
 	// The reviewed compose file runs two pairs, each behind its own proxy.
 	maxWorkers = 2
 )
 
-// SHA-256 of Go json.Marshal of the dedicated worker's complete verified
-// action history, reviewed on 2026-12-24 (115 actions, ending with the staged
-// v0.0.756; docs/near-ai-policy-review-2026-12-24.md). The compose manager's
-// report drops unanchored entries after seven days, so the same reviewed
-// history is also accepted in each state it ages into, oldest entry first;
-// history_test.go derives that list. Any new action needs review.
+// The compose manager's report drops entries after seven days unless they
+// anchor what is deployed. A failed deployment or a container restart after our
+// last read of the report (2026-12-24 19:35Z) could therefore be hidden again
+// seven days later, so the review ends before that.
+var reviewedUntil = time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC)
+
+// SHA-256 of Go json.Marshal of the dedicated worker's verified action
+// report, reviewed on 2026-12-24 (115 actions, ending with the staged
+// v0.0.756; docs/near-ai-policy-review-2026-12-24.md), and of each state that
+// report ages into, oldest entry first; history_test.go derives the list. Any
+// new action changes the digest and needs review.
 var histories = []string{
 	"bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040", // 115 actions, as reviewed
 	"04079f67c0cba90c2010435c3c0086a8d3f66b82bfbb7d9f7cb1113bd747cd4c", // 114 actions, from 12-25T19:37Z
@@ -55,19 +62,21 @@ var histories = []string{
 
 var refused = errors.New("unverified NEAR deployment")
 
-func dedicated(_ context.Context, name string, deployment near.MeasuredDeployment) error {
-	manager := deployment.ComposeManager
-	if name != model || deployment.RuntimeMeasurements.ComposeHash != worker || manager == nil || manager.TCBStatus != "UpToDate" {
-		return refused
+func dedicated(now func() time.Time) func(context.Context, string, near.MeasuredDeployment) error {
+	return func(_ context.Context, name string, deployment near.MeasuredDeployment) error {
+		manager, measured := deployment.ComposeManager, deployment.RuntimeMeasurements
+		if name != model || measured.ComposeHash != worker || measured.InstanceID != instance || manager == nil || manager.TCBStatus != "UpToDate" || !now().Before(reviewedUntil) {
+			return refused
+		}
+		// The SDK has already authenticated the manager and the actions it
+		// reports. Bind that report to the reviewed one, not just the last tag.
+		data, err := json.Marshal(manager.Actions)
+		digest := sha256.Sum256(data)
+		if err != nil || !slices.Contains(histories, hex.EncodeToString(digest[:])) {
+			return refused
+		}
+		return nil
 	}
-	// The SDK has already authenticated the manager and its complete action
-	// history. Bind that history to the reviewed deployment, not just the last tag.
-	data, err := json.Marshal(manager.Actions)
-	digest := sha256.Sum256(data)
-	if err != nil || !slices.Contains(histories, hex.EncodeToString(digest[:])) {
-		return refused
-	}
-	return nil
 }
 
 func validBoot(b near.TDXBootMeasurements) bool {
@@ -77,16 +86,18 @@ func validBoot(b near.TDXBootMeasurements) bool {
 		hex.EncodeToString(b.RTMR2) == "41800152afda682372d33b484e357002e2b179f64b7882e0f0529ad2373ad93898a3b4d3ffb9a433f406b986d4f4f291"
 }
 
-func verifyCatalog(catalog near.GoldenMeasurementsVerifier) near.GoldenMeasurementsVerifier {
+func verifyCatalog(catalog near.GoldenMeasurementsVerifier, now func() time.Time) near.GoldenMeasurementsVerifier {
 	return near.GoldenMeasurementsVerifierFunc(func(ctx context.Context, gw near.VerifiedAttestation, workers []near.VerifiedAttestation) (*near.GoldenMeasurementsResult, error) {
 		// Since 2026-12-23 the dedicated host runs one inference proxy, and so
-		// one attested ephemeral key, per prefill/decode pair. Every worker
-		// offered must pass every check; none may come from another deployment.
+		// one attested ephemeral key, per prefill/decode pair. The SDK has
+		// already dropped every worker that failed its own checks or the
+		// deployment policy, and encrypts to one of those listed here. All of
+		// them must pass; none may come from another deployment.
 		if gw.SPKIFingerprint == "" || gw.TCBStatus != "UpToDate" || gw.Deployment.RuntimeMeasurements.ComposeHash != gateway || len(workers) == 0 || len(workers) > maxWorkers {
 			return nil, refused
 		}
 		for _, w := range workers {
-			if w.ModelName != model || w.Report.KeyMode != "ephemeral" || w.TCBStatus != "UpToDate" || !validBoot(w.BootMeasurements) || dedicated(ctx, model, w.Deployment) != nil {
+			if w.ModelName != model || w.Report.KeyMode != "ephemeral" || w.TCBStatus != "UpToDate" || !validBoot(w.BootMeasurements) || dedicated(now)(ctx, model, w.Deployment) != nil {
 				return nil, refused
 			}
 		}
@@ -94,13 +105,13 @@ func verifyCatalog(catalog near.GoldenMeasurementsVerifier) near.GoldenMeasureme
 	})
 }
 
-func options(key string, catalog near.GoldenMeasurementsVerifier) near.InferenceOptions {
+func options(key string, catalog near.GoldenMeasurementsVerifier, now func() time.Time) near.InferenceOptions {
 	ttl := 2 * time.Minute
 	policy := near.AttestationPolicy{AcceptedTCBStatuses: []string{"UpToDate"}}
 	return near.InferenceOptions{
 		ClientOptions: near.ClientOptions{APIKey: key},
 		MaxRetries:    0, SigningAlgo: near.Ed25519, E2EE: true, E2EEVersion: near.E2EEVersion4, ModelKeyMode: "ephemeral",
-		AttestationTTL: &ttl, GoldenMeasurements: verifyCatalog(catalog),
+		AttestationTTL: &ttl, GoldenMeasurements: verifyCatalog(catalog, now),
 		GatewayVerification: near.VerificationOptions{Policy: policy, DeploymentVerifier: func(_ context.Context, d near.MeasuredDeployment) error {
 			if d.RuntimeMeasurements.ComposeHash != gateway {
 				return refused
@@ -109,8 +120,8 @@ func options(key string, catalog near.GoldenMeasurementsVerifier) near.Inference
 		}},
 		ModelVerification: near.VerificationOptions{
 			Policy: near.AttestationPolicy{AcceptedTCBStatuses: []string{"UpToDate"}, RequireGPUEvidence: true},
-			GPU:    near.GPUVerifiers{NVIDIA: nvidiaVerifier(http.DefaultTransport, time.Now)},
+			GPU:    near.GPUVerifiers{NVIDIA: nvidiaVerifier(http.DefaultTransport, now)},
 		},
-		DeploymentPolicy: dedicated,
+		DeploymentPolicy: dedicated(now),
 	}
 }
