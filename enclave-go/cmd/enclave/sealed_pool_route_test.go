@@ -13,6 +13,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"net/http"
 	"strings"
@@ -363,5 +364,29 @@ func TestSealedPoolJobIsStartedByItsCreate(t *testing.T) {
 	want := "startSealedPoolJob in internal/batch/storage_create_sealed.go (createSealedPermitted)"
 	if len(calls) != 1 || calls[0] != want {
 		t.Fatalf("startSealedPoolJob is called from %q, want %q", calls, want)
+	}
+
+	// It is handed the record that was written and the job in it, and only by
+	// the create whose write was acknowledged.
+	file, err := parser.ParseFile(token.NewFileSet(), "../../internal/batch/storage_create_sealed.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var starts []string
+	ast.Inspect(file, func(node ast.Node) bool {
+		branch, ok := node.(*ast.IfStmt)
+		if !ok || types.ExprString(branch.Cond) != "wrote" {
+			return true
+		}
+		ast.Inspect(branch.Body, func(node ast.Node) bool {
+			if call, ok := node.(*ast.CallExpr); ok && strings.HasSuffix(types.ExprString(call.Fun), ".startSealedPoolJob") {
+				starts = append(starts, types.ExprString(call))
+			}
+			return true
+		})
+		return false
+	})
+	if len(starts) != 1 || starts[0] != "s.startSealedPoolJob(created.stored, *created.pool)" {
+		t.Fatalf("after an acknowledged write the create calls %q", starts)
 	}
 }

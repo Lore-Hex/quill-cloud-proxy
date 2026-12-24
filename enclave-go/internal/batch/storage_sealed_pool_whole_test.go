@@ -100,6 +100,8 @@ type poolGateway struct {
 	goOn  chan struct{}
 	// pause is how long the loop waits before its next round.
 	pause time.Duration
+	// end is the end of the instance.
+	end context.CancelFunc
 }
 
 // start starts a gateway, with the Pool's clients or without them.
@@ -125,14 +127,8 @@ func (w *poolWay) start(t *testing.T, id string, clients bool) *poolGateway {
 		}
 	}
 	ctx, end := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		end()
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if !g.Stop(stopCtx) {
-			t.Errorf("%s does not stop", id)
-		}
-	})
+	g.end = end
+	t.Cleanup(func() { g.stop(t) })
 	mark, before := clockMarkName(id), w.generation(clockMarkName(id))
 	g.Start(ctx)
 	g.roundIsOver(t)
@@ -143,6 +139,17 @@ func (w *poolWay) start(t *testing.T, id string, clients bool) *poolGateway {
 		}
 	}
 	return g
+}
+
+// stop ends the instance and waits for all that it does.
+func (g *poolGateway) stop(t *testing.T) {
+	t.Helper()
+	g.end()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if !g.Stop(ctx) {
+		t.Errorf("%s does not stop", g.workerID)
+	}
 }
 
 func (g *poolGateway) roundIsOver(t *testing.T) {
@@ -159,17 +166,34 @@ func (g *poolGateway) roundIsOver(t *testing.T) {
 // round once. It waits for the work that the round started.
 func (g *poolGateway) goRound(t *testing.T) {
 	t.Helper()
+	g.beginRound(t)
+	g.roundIsOver(t)
+}
+
+// beginRound is goRound without the wait for what the round does.
+func (g *poolGateway) beginRound(t *testing.T) {
+	t.Helper()
 	g.way.wait(t, g.pause)
 	select {
 	case g.goOn <- struct{}{}:
 	case <-time.After(30 * time.Second):
 		t.Fatal("the loop does not go on")
 	}
-	g.roundIsOver(t)
 }
 
-// goRoundUntilTheEnd lets the loop go round until the job is finished. The look
-// for due jobs comes once a minute, so five rounds are enough for one of them.
+// reached waits until a gateway has come to a point of its work.
+func reached(t *testing.T, point <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-point:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the gateway does not get there")
+	}
+}
+
+// goRoundUntilTheEnd lets the loop go round until the job is finished. The scan
+// of the stored jobs comes once a minute, and at most a round later when it gave
+// a worker to a sealed job the last time. So five rounds are enough for one.
 func (g *poolGateway) goRoundUntilTheEnd(t *testing.T) {
 	t.Helper()
 	for range 5 {
@@ -435,6 +459,161 @@ func TestSealedPoolWayOfAnOrderThatIsFilledInPart(t *testing.T) {
 	}
 }
 
+// The book places the order, and its answer is lost. The order is filled before
+// the job's record says that it is registered. The same registration is sent
+// again, and the work goes on from the book's answer to it.
+func TestSealedPoolWayOfAnOrderFilledBeforeItsRecord(t *testing.T) {
+	w := newPoolWay(t, 2)
+	b := w.open(t)
+	place, answers := w.orders.registerFn, []string{}
+	w.orders.registerFn = func(ctx context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+		answer, err := place(ctx, req)
+		if answers = append(answers, answer.Status); len(answers) == 1 {
+			return nil, errors.New("the answer is lost")
+		}
+		return answer, err
+	}
+	g := w.start(t, "gateway-1", true)
+	if status, _ := w.create(t, g); status != http.StatusAccepted {
+		t.Fatalf("the create is answered %d", status)
+	}
+	b.match()
+	if _, aj := w.loaded(t, w.service); aj.State != auctionStateRegistering {
+		t.Fatalf("control: the record is %+v", aj)
+	}
+	w.wait(t, defaultAuctionRetryDelay)
+	g.goRoundUntilTheEnd(t)
+	w.requireRead(t, g, sealedPoolEnd{
+		status: StatusCompleted, codes: []string{"", ""}, prompt: 2 * bookInputTokens, completion: 2 * bookOutputTokens, cost: b.charged,
+	})
+	w.requireCleanedUp(t)
+	if got := w.registerRequests(); len(got) != 2 || !reflect.DeepEqual(got[0], got[1]) || !slices.Equal(answers, []string{"new", "filled"}) {
+		t.Fatalf("registered %+v\nanswered %q", got, answers)
+	}
+	if len(b.settled()) != 1 || b.charged == 0 || !maps.Equal(b.runs, map[int]int{0: 1, 1: 1}) {
+		t.Fatalf("settled %+v, charged %d, run %v", b.settled(), b.charged, b.runs)
+	}
+}
+
+// A gateway is stopped when the book has booked a settlement and before its
+// answer arrives. While the book can be asked, another gateway sends the same
+// numbers again, and the job ends with what was charged once. When nobody can
+// ask it any more, the job ends at its hard end without that charge: the
+// portion stays in the finished record with its numbers, and what the book has
+// charged is more than what the signed summary says.
+func TestSealedPoolWayOfASettlementThatWasNotNoted(t *testing.T) {
+	for name, clients := range map[string]bool{"another gateway asks again": true, "nobody can ask the book": false} {
+		t.Run(name, func(t *testing.T) {
+			w := newPoolWay(t, 2)
+			b := w.open(t)
+			first, other := w.start(t, "gateway-1", true), w.start(t, "gateway-2", clients)
+			if status, _ := w.create(t, first); status != http.StatusAccepted {
+				t.Fatalf("the create is answered %d", status)
+			}
+			b.match()
+			settle, booked := w.grants.settleFn, make(chan struct{})
+			w.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				if _, err := settle(ctx, req); err != nil {
+					t.Error(err)
+				}
+				close(booked)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			first.beginRound(t)
+			reached(t, booked)
+			first.stop(t)
+			w.grants.settleFn = settle
+			charge := b.charged
+			if charge == 0 {
+				t.Fatal("control: the book has charged nothing")
+			}
+
+			numbers := bookNumbers(2)
+			want := sealedPoolEnd{status: StatusCompleted, codes: []string{"", ""}, prompt: 2 * bookInputTokens, completion: 2 * bookOutputTokens}
+			if clients {
+				want.cost = charge
+				// Until then the job is the first gateway's.
+				w.wait(t, 2*time.Minute)
+			} else {
+				want.unresolved = []auctionJobGrant{{ID: "grant-1", State: auctionGrantStateUnresolved, Settle: &numbers}}
+				w.waitTo(t, w.endBound()+44-int64(other.pause/time.Second))
+				if other.goRound(t); !w.isActive() {
+					t.Fatal("the job is finished before the 45 seconds are over")
+				}
+			}
+			other.goRoundUntilTheEnd(t)
+			w.requireRead(t, other, want)
+			w.requireCleanedUp(t)
+			w.requireOneOrder(t)
+			stored, err := w.store.Get(t.Context(), auctionTerminalJobName(w.id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if finished, err := w.service.loadAuctionJob(t.Context(), stored, ""); err != nil || !reflect.DeepEqual(finished.Grants, want.unresolved) {
+				t.Fatalf("the finished record has the portions %+v, want %+v, %v", finished.Grants, want.unresolved, err)
+			}
+			if b.charged != charge || !maps.Equal(b.settled(), map[string]auctionGrantSettleNumbers{"grant-1": numbers}) || !maps.Equal(b.runs, map[int]int{0: 1, 1: 1}) {
+				t.Fatalf("charged %d and before %d, settled %+v, run %v", b.charged, charge, b.settled(), b.runs)
+			}
+		})
+	}
+}
+
+// A gateway has signed the job's summary, which is held up on its way to the
+// store until the gateway's lease is over. An answer that it names is lost
+// meanwhile. The gateway that takes the job up then signs the same selection.
+func TestSealedPoolWayOfASummaryOnItsWay(t *testing.T) {
+	w := newPoolWay(t, 2)
+	b := w.open(t)
+	first, second := w.start(t, "gateway-1", true), w.start(t, "gateway-2", true)
+	if status, _ := w.create(t, first); status != http.StatusAccepted {
+		t.Fatalf("the create is answered %d", status)
+	}
+	b.match()
+	signed, goOn := make(chan struct{}), make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(goOn) })
+	defer letGo()
+	var held atomic.Bool
+	w.hooks.setBeforePut(func(name string) error {
+		if name == w.summaryName() && held.CompareAndSwap(false, true) {
+			close(signed)
+			<-goOn
+		}
+		return nil
+	})
+	first.beginRound(t)
+	reached(t, signed)
+	w.remove(t, w.answerName(t, 0))
+	w.wait(t, 3*time.Minute)
+	second.goRoundUntilTheEnd(t)
+	w.requireCleanedUp(t)
+	later, _ := w.store.object(w.summaryName())
+
+	// The store has the second gateway's summary, so it would refuse the first
+	// one's. Without it, it takes that, and shows what the first gateway signed.
+	w.remove(t, w.summaryName())
+	letGo()
+	first.roundIsOver(t)
+	earlier, ok := w.store.object(w.summaryName())
+	if !ok || string(earlier.data) == string(later.data) {
+		t.Fatalf("control: the first gateway's summary is %s", earlier.data)
+	}
+	var signedBoth []sealedfmt.Summary
+	for _, data := range [][]byte{earlier.data, later.data} {
+		summary, err := sealedfmt.ParseSummary(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Each was signed at its own time.
+		summary.FinalizedAt, summary.EndedAt, summary.Sig = 0, 0, [sealedfmt.SignatureSize]byte{}
+		signedBoth = append(signedBoth, summary)
+	}
+	if !reflect.DeepEqual(signedBoth[0], signedBoth[1]) || signedBoth[0].Status != StatusCompleted || signedBoth[0].Usage.CostMicrodollars != b.charged {
+		t.Fatalf("one gateway signed %+v\nthe other one %+v", signedBoth[0], signedBoth[1])
+	}
+}
+
 // The book never answers. A gateway without the Pool's clients ends the job once
 // its order cannot be registered any more.
 func TestSealedPoolWayWithoutTheBook(t *testing.T) {
@@ -571,10 +750,10 @@ func TestSealedPoolWayOfACreateThatLandsLate(t *testing.T) {
 
 // The create whose write of the record was acknowledged starts the job's work,
 // once, and is answered without waiting for it. No other one starts anything:
-// the look for due jobs finds the job.
+// the scan of the stored jobs finds the job.
 func TestSealedPoolWorkIsStartedByOneCreate(t *testing.T) {
 	// due checks that nothing was started, and then that there was something to
-	// start: the next look registers the order.
+	// start: the next scan registers the order.
 	due := func(t *testing.T, w *poolWay, g *poolGateway, registered int, record int64) {
 		t.Helper()
 		if n := len(w.registerRequests()); n != registered || w.generation(w.name) != record {
@@ -584,7 +763,7 @@ func TestSealedPoolWorkIsStartedByOneCreate(t *testing.T) {
 		w.wait(t, time.Minute)
 		g.goRound(t)
 		if _, aj := w.loaded(t, w.service); len(w.registerRequests()) != registered+1 || aj.State != auctionStateRegistered {
-			t.Fatalf("after a look: %d registrations, the record is %+v", len(w.registerRequests()), aj)
+			t.Fatalf("after a scan: %d registrations, the record is %+v", len(w.registerRequests()), aj)
 		}
 	}
 	t.Run("an acknowledged write", func(t *testing.T) {
