@@ -148,14 +148,17 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
    answer since. An item can be run a second time when a worker stopped after a provider
    had answered and before the record named the item. Nothing is charged for the first run.
 9. **One check, at every step.** At the last moment before each write to the store,
-   each call to the book for the job, each request to a provider and each signature,
-   after every wait, the job's one operation is asked whether this worker still holds
-   the job's lease, may use the epoch, sees no marker and is before H, by both clocks
-   that a managed job goes by. That is the check of the managed worker; the lease of the
-   Pool's worker is not joined to it today and has to be. The pass that finishes a job
-   after H (rule 16) is asked the same, but for the time. Only letting go of the lease is
-   not asked for it. What was sent before one of these ended can still arrive after it.
-   Then the store's generation and the book decide whether it counts.
+   each call to the book for the job, each request that carries anything of an item to a
+   provider and each signature, after every wait, the job's one operation is asked
+   whether this worker still holds the job's lease, may use the epoch, sees no marker and
+   is before H, by both clocks that a managed job goes by. That is the check of the
+   managed worker; the lease of the Pool's worker is not joined to it today and has to
+   be. The pass that finishes a job after H (rule 16) is asked the same, but for the
+   time. Only letting go of the lease is not asked for it. What a gateway fetches to
+   check a provider, its public evidence, carries nothing of an item, is not paid and
+   serves all items, so it need not ask. What was sent before one of these ended can
+   still arrive after it. Then the store's generation and the book decide whether it
+   counts.
 10. **An item also needs its portion.** It is started, sent and sent again only while the
     worker holds the claim on the portion, and is started only while the longest time that
     an item takes, nine minutes today, is left before H. As today, its result counts if it
