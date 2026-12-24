@@ -301,6 +301,8 @@ func postDecideJSON(ctx context.Context, httpc *http.Client, provider, url, apiK
 		httpc = defaultHTTPClient()
 	}
 	if provider == "near-ai" {
+		// Only the exact, managed Sage route may request this egress exception.
+		httpReq = httpReq.WithContext(context.WithValue(ctx, sageDecisionKey{}, true))
 		client := *httpc
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpc = &client

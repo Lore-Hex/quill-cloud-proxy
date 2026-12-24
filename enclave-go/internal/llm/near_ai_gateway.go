@@ -15,7 +15,8 @@ import (
 )
 
 const nearGLM = "z-ai/glm-5.3-flash"
-const nearCloudAPI = "https://cloud-api.near.ai/v1"
+const nearCloudHost = "cloud-api.near.ai"
+const nearCloudAPI = "https://" + nearCloudHost + "/v1"
 
 var errNearGateway = errors.New("llm/near-ai: verified transport unavailable")
 
