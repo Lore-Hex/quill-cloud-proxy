@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -52,12 +54,15 @@ func TestSealedPoolClaimsOnlyAFreeJob(t *testing.T) {
 		until, next int64
 		want        bool
 	}{
-		"nobody holds it":         {want: true},
-		"another worker holds it": {owner: "worker-b", until: service + 1},
-		"another's lease is over": {owner: "worker-b", until: service, want: true},
-		"its own lease":           {owner: "worker-a", until: service + 60, want: true},
-		"before its next attempt": {next: custody + 1},
-		"at its next attempt":     {next: custody, want: true},
+		"nobody holds it":            {want: true},
+		"another worker holds it":    {owner: "worker-b", until: service + 1},
+		"another's lease is over":    {owner: "worker-b", until: service},
+		"... for 59 seconds":         {owner: "worker-b", until: service - 59},
+		"... for a minute":           {owner: "worker-b", until: service - 60, want: true},
+		"its own lease":              {owner: "worker-a", until: service + 60, want: true},
+		"before its next attempt":    {next: custody + 1},
+		"at its next attempt":        {next: custody, want: true},
+		"free, but not let go of it": {until: service + 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newSealedPoolWork(t, func(aj *auctionJob) { aj.LeaseOwner, aj.LeaseUntil, aj.NextAttemptAt = c.owner, c.until, c.next })
@@ -83,6 +88,47 @@ func TestSealedPoolClaimsOnlyAFreeJob(t *testing.T) {
 			w.serviceClock.advance(leasePast)
 			if err := aj.storage.check(); !errors.Is(err, errLeaseLost) {
 				t.Fatalf("the operation once the claim's lease is over: %v", err)
+			}
+		})
+	}
+}
+
+// Two workers whose service clocks are up to a minute apart do not send for one
+// job at the same time. The one whose heartbeat fails sends until its lease
+// ends on its clock, and not from then on. The other one waits a minute longer
+// than the lease, on its own clock: with a clock a minute ahead it takes the
+// job in the second in which the first one stops, and with one a minute behind
+// two minutes later. The look through the stored jobs waits as long as the claim.
+func TestSealedPoolTakeoverWaitsForTheOtherClock(t *testing.T) {
+	const lease = 120
+	for _, ahead := range []int{-60, -9, 0, 9, 60} {
+		t.Run(fmt.Sprintf("%d seconds ahead", ahead), func(t *testing.T) {
+			w := newSealedPoolWork(t, sealedPoolRegistered)
+			other := w.worker(t, "worker-b")
+			other.now = func() time.Time { return w.serviceClock.now().Add(time.Duration(ahead) * time.Second) }
+			first, ctx, _ := w.lease(t, w.service)
+			send := storageContext(ctx, first.held)
+			for second := 0; ; second++ {
+				if sends := sendcheck.Check(send) == nil; sends != (second < lease) {
+					t.Fatalf("the first worker may send after %d seconds: %t", second, sends)
+				}
+				stored, aj := w.loaded(t, other)
+				due := other.sealedPoolJobDue(aj)
+				_, takes, err := other.claimAuctionJob(t.Context(), stored, aj)
+				if err != nil || takes != due || takes != (second == lease+60-ahead) {
+					t.Fatalf("after %d seconds: due %t, taken %t, %v", second, due, takes, err)
+				}
+				if takes {
+					return
+				}
+				w.wait(t, time.Second)
+				if second+1 < lease {
+					// The first worker's heartbeat goes on looking for a
+					// marker: only its renewals fail.
+					if err := first.held.clear.lookUnder(t.Context(), first.held.checkLease); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 		})
 	}
@@ -443,6 +489,7 @@ func TestSealedPoolPassKeepsOutOfTheGraceSeconds(t *testing.T) {
 
 // Which jobs the look through the store starts a pass for.
 func TestSealedPoolJobDue(t *testing.T) {
+	const service = 1800000000 + int64(sealedServiceAhead/time.Second)
 	ending := func(aj *auctionJob) {
 		aj.Status, aj.Ending = StatusFinalizing, &sealedPoolEnding{Status: StatusExpired, Code: sealedNotRunCode}
 	}
@@ -467,6 +514,8 @@ func TestSealedPoolJobDue(t *testing.T) {
 		"registered, its next try to come":    {change: registered(func(aj *auctionJob) { aj.NextAttemptAt = 1800000001 })},
 		"registered, its worker gone":         {change: registered(func(aj *auctionJob) { aj.LeaseOwner, aj.LeaseUntil = "gone", 1 }), due: true},
 		"registered, a worker on it":          {change: registered(func(aj *auctionJob) { aj.LeaseOwner, aj.LeaseUntil = "worker-b", 1800000200 })},
+		"registered, its own lease just over": {change: registered(func(aj *auctionJob) { aj.LeaseOwner, aj.LeaseUntil = "worker-a", service }), due: true},
+		"registered, another's just over":     {change: registered(func(aj *auctionJob) { aj.LeaseOwner, aj.LeaseUntil = "worker-b", service })},
 		"registered, its deadline is there":   {change: registered(nil), at: func(w *sealedPoolWork) int64 { return w.pool.ExpiresAt }, due: true},
 		"registered, in the 45 seconds":       {change: registered(nil), at: func(w *sealedPoolWork) int64 { return w.endBound() + 44 }},
 		"registered, after the 45 seconds":    {change: registered(nil), at: func(w *sealedPoolWork) int64 { return w.endBound() + 45 }, due: true, alone: true},

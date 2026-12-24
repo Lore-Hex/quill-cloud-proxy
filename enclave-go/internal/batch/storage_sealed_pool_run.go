@@ -16,14 +16,31 @@ import (
 // clock ask for. A pass that cannot go on lets the job go, and a later one
 // starts again from the record, on this gateway or on another.
 
-// claimSealedPoolJob takes the lease of a sealed Pool job for this worker, by
-// the rules of a sealed managed job's claim: not while another worker's lease
-// is live, and not before the record's next attempt, which is a time of the
-// custody clock (attemptDue). The job's operation holds the proposed lease
-// while it is written (putSealedClaim).
+// sealedPoolLeaseMarginSeconds is how long after the end of a lease that its
+// worker did not let go another worker takes the job. Each of the two reads
+// that end on its own clock, and those can be a minute apart. The one before
+// sends nothing for the job after the end (storageOperation.checkLease), so with
+// the margin it has stopped before the next one starts an item.
+const sealedPoolLeaseMarginSeconds = 60
+
+// sealedPoolLeaseOver reports whether, at now on this worker's service clock,
+// the lease in the job's record keeps nobody from the job: it was let go, or it
+// has ended, another worker's by the margin.
+func (s *Service) sealedPoolLeaseOver(aj auctionJob, now int64) bool {
+	if aj.LeaseOwner != "" && aj.LeaseOwner != s.workerID {
+		return now >= aj.LeaseUntil+sealedPoolLeaseMarginSeconds
+	}
+	return now >= aj.LeaseUntil
+}
+
+// claimSealedPoolJob takes the lease of a sealed Pool job for this worker: not
+// while another worker's lease keeps it (sealedPoolLeaseOver), and not before
+// the record's next attempt, which is a time of the custody clock, as it is for
+// a sealed managed job (attemptDue). The job's operation holds the proposed
+// lease while it is written (putSealedClaim).
 func (s *Service) claimSealedPoolJob(ctx context.Context, stored StoredObject, aj auctionJob) (*auctionJobLease, bool, error) {
 	start := s.sampleLease()
-	if (aj.LeaseUntil > start.wall.Unix() && aj.LeaseOwner != s.workerID) || aj.NextAttemptAt > s.storage.custody().Unix() {
+	if (aj.LeaseOwner != s.workerID && !s.sealedPoolLeaseOver(aj, start.wall.Unix())) || aj.NextAttemptAt > s.storage.custody().Unix() {
 		return nil, false, nil
 	}
 	aj.LeaseOwner = s.workerID
@@ -420,16 +437,15 @@ func (p *sealedPoolPass) run(ctx context.Context) error {
 // pass over a sealed Pool job (design, "The end"). Times of the job are read
 // on the custody clock, and a lease on the service clock, as a claim does.
 //
-// No pass starts under a live lease, before the job's next attempt, or in the
-// 45 seconds after the hard end. After them every job is due, before the hard
-// end one that has something to do: its order is not registered, it is
-// ending, its deadline has come, a try is to be made again, or the worker that
-// held it has stopped. A gateway without the Pool's clients can only end a
-// job: one that is ending, or whose order was not registered in time.
+// No pass starts under a lease that keeps the job (sealedPoolLeaseOver), before
+// its next attempt, or in the 45 seconds after the hard end. After them every
+// job is due, before the hard end one that has something to do: its order is not
+// registered, it is ending, its deadline has come, a try is to be made again, or
+// the worker that held it has stopped. A gateway without the Pool's clients can
+// only end a job: one that is ending, or whose order was not registered in time.
 func (s *Service) sealedPoolJobDue(aj auctionJob) bool {
 	now, manifest := s.storage.custody().Unix(), aj.storage.job.manifest
-	leaseEnded := aj.LeaseUntil <= s.now().Unix()
-	if !leaseEnded || aj.NextAttemptAt > now {
+	if !s.sealedPoolLeaseOver(aj, s.now().Unix()) || aj.NextAttemptAt > now {
 		return false
 	}
 	if end := aj.storage.job.endBound; now >= end {

@@ -366,8 +366,8 @@ func TestSealedPoolJobIsStartedByItsCreate(t *testing.T) {
 		t.Fatalf("startSealedPoolJob is called from %q, want %q", calls, want)
 	}
 
-	// It is handed the record that was written and the job in it, and only by
-	// the create whose write was acknowledged.
+	// It is handed the record that this create wrote and the job in it. A
+	// create that found the job has no such record (sealedJob.stored).
 	file, err := parser.ParseFile(token.NewFileSet(), "../../internal/batch/storage_create_sealed.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -375,7 +375,7 @@ func TestSealedPoolJobIsStartedByItsCreate(t *testing.T) {
 	var starts []string
 	ast.Inspect(file, func(node ast.Node) bool {
 		branch, ok := node.(*ast.IfStmt)
-		if !ok || types.ExprString(branch.Cond) != "wrote" {
+		if !ok || types.ExprString(branch.Cond) != `created.pool != nil && created.stored.Name != ""` {
 			return true
 		}
 		ast.Inspect(branch.Body, func(node ast.Node) bool {
@@ -387,6 +387,6 @@ func TestSealedPoolJobIsStartedByItsCreate(t *testing.T) {
 		return false
 	})
 	if len(starts) != 1 || starts[0] != "s.startSealedPoolJob(created.stored, *created.pool)" {
-		t.Fatalf("after an acknowledged write the create calls %q", starts)
+		t.Fatalf("a create that wrote the record calls %q", starts)
 	}
 }

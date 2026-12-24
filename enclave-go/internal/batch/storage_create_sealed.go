@@ -422,11 +422,12 @@ func sealedPoolBatch(name string, aj auctionJob) Batch {
 type sealedJob struct {
 	Batch
 	storage *storageOperation
-	// The two are set for a job whose record this create has just written:
-	// the record as it is stored and, for a Pool job, the job. The work on a
-	// Pool job starts from them.
+	// stored is the job's first record as this create has written it, or the
+	// active record that it found after a write that was not acknowledged. It
+	// is not set for a job that was there before the create wrote.
 	stored StoredObject
-	pool   *auctionJob
+	// pool is the job in the record, for a Pool job.
+	pool *auctionJob
 }
 
 // loadSealedJobForAnswer opens the record that a create found under its id, a
@@ -441,7 +442,7 @@ func (s *Service) loadSealedJobForAnswer(ctx context.Context, stored StoredObjec
 	if id, ok := recordBatchID(stored.Name); ok && validAuctionBatchID(id) {
 		var aj auctionJob
 		aj, err = s.loadSealedPoolJob(ctx, stored)
-		found = sealedJob{Batch: sealedPoolBatch(stored.Name, aj), storage: aj.storage}
+		found = sealedJob{Batch: sealedPoolBatch(stored.Name, aj), storage: aj.storage, pool: &aj}
 	} else {
 		var j job
 		j, err = s.loadSealedJob(ctx, stored)
@@ -661,12 +662,15 @@ func (s *Service) createSealedPermitted(
 	status := http.StatusOK
 	if wrote {
 		s.logf("batch.sealed_created id=%q epoch=%s count=%d kind=%s", id, epoch.ID.String(), header.Count, header.Kind())
-		if created.pool != nil {
-			s.startSealedPoolJob(created.stored, *created.pool)
-		} else {
-			s.signalWorker()
-		}
 		status = http.StatusAccepted
+	}
+	// A Pool order can be so short that the next scan of the stored jobs
+	// comes too late to register it. So the work also starts when the create
+	// knows of its record only from reading it.
+	if created.pool != nil && created.stored.Name != "" {
+		s.startSealedPoolJob(created.stored, *created.pool)
+	} else if wrote {
+		s.signalWorker()
 	}
 	return s.sealedAcceptedAnswer(status, created.Batch, epoch.ID, sealedBatch.HeaderHash)
 }
@@ -1241,7 +1245,9 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 // cut short by the create's cancellation, and they keep the context's
 // values: the epoch's permission check goes with each, asked as it is sent.
 // A read or an opening that the permission refused, or a permission that
-// has ended since, ends the confirmation: nothing more is read.
+// has ended since, ends the confirmation: nothing more is read. Only a job
+// that it found active comes with its record (sealedJob.stored): a finished
+// one has no work left.
 func (s *Service) confirmSealedCreate(ctx context.Context, id string, epochs *sealedAnswerEpochs, header sealedfmt.Header, headerHash [sealedfmt.HashSize]byte) (sealedJob, bool) {
 	names := jobNamesOf(id)
 	for _, name := range []string{names.active, names.finished} {
@@ -1252,6 +1258,9 @@ func (s *Service) confirmSealedCreate(ctx context.Context, id string, epochs *se
 			loaded, err = s.loadSealedJobForAnswer(readCtx, stored, epochs)
 			if err == nil && loaded.storage.job.seal.HeaderHash == headerHash && sealedJobMatchesCreate(loaded.storage.job, epochs.create, header) {
 				cancel()
+				if name == names.active {
+					loaded.stored = stored
+				}
 				return loaded, true
 			}
 		}

@@ -46,6 +46,12 @@ type poolWay struct {
 // has no job yet.
 func newPoolWay(t *testing.T, n int) *poolWay {
 	t.Helper()
+	return newPoolWayOf(t, n, sealedPoolTestBlock)
+}
+
+// newPoolWayOf is newPoolWay for the order that the pool object block asks for.
+func newPoolWayOf(t *testing.T, n int, block string) *poolWay {
+	t.Helper()
 	w := &poolWay{sealedPoolWork: newSealedPoolWork(t, nil)}
 	for _, name := range []string{w.name, w.manifestName, auctionInputObjectName(w.id)} {
 		w.remove(t, name)
@@ -54,7 +60,7 @@ func newPoolWay(t *testing.T, n int) *poolWay {
 	for i := range requests {
 		requests[i] = fmt.Appendf(nil, `{"custom_id":"item-%d","body":{"messages":[{"role":"user","content":"question %d"}]}}`, i, i)
 	}
-	w.body, w.sealing, w.resultKey = makePoolSealedCreate(t, w.sealed, "/v1/chat/completions", sealedPoolTestModel, sealedPoolTestBlock, requests)
+	w.body, w.sealing, w.resultKey = makePoolSealedCreate(t, w.sealed, "/v1/chat/completions", sealedPoolTestModel, block, requests)
 	w.id, w.name, w.manifestName = w.sealing.ID, auctionActiveJobName(w.sealing.ID), auctionManifestObjectName(w.sealing.ID)
 	w.pool = sealedPoolJobOf(t, w.sealing, w.serviceClock.now().Unix())
 	w.hooks.setBeforeDelete(func(name string) error {
@@ -324,7 +330,7 @@ func (w *poolWay) requireOneOrder(t *testing.T) {
 	t.Helper()
 	want := trustedrouter.AuctionOrderRegisterRequest{
 		OrderID: strings.TrimPrefix(w.id, "batch_"), BatchID: w.id, APIKeyLookupHash: trustedrouter.LookupHash("owner"),
-		Grade: "professional", LimitBPS: 8500, LifetimeSeconds: 7200, OnDeadline: "cancel",
+		Grade: "professional", LimitBPS: 8500, LifetimeSeconds: w.pool.LifetimeSeconds, OnDeadline: "cancel",
 		Requests: slices.Repeat([]trustedrouter.AuctionRequestBound{{108, 4096}}, w.pool.RequestCounts.Total),
 	}
 	if got := w.registerRequests(); len(got) != 1 || !reflect.DeepEqual(got[0], want) {
@@ -748,24 +754,11 @@ func TestSealedPoolWayOfACreateThatLandsLate(t *testing.T) {
 	w.requireOneOrder(t)
 }
 
-// The create whose write of the record was acknowledged starts the job's work,
-// once, and is answered without waiting for it. No other one starts anything:
-// the scan of the stored jobs finds the job.
+// The create that wrote the record starts the job's work, once, and is answered
+// without waiting for it, also when it knows only from reading the record that
+// its write stands. A create that finds the job starts nothing: the scan of the
+// stored jobs finds the job.
 func TestSealedPoolWorkIsStartedByOneCreate(t *testing.T) {
-	// due checks that nothing was started, and then that there was something to
-	// start: the next scan registers the order.
-	due := func(t *testing.T, w *poolWay, g *poolGateway, registered int, record int64) {
-		t.Helper()
-		if n := len(w.registerRequests()); n != registered || w.generation(w.name) != record {
-			t.Fatalf("%d registrations, want %d; the record was written again: %t", n, registered, w.generation(w.name) != record)
-		}
-		w.open(t)
-		w.wait(t, time.Minute)
-		g.goRound(t)
-		if _, aj := w.loaded(t, w.service); len(w.registerRequests()) != registered+1 || aj.State != auctionStateRegistered {
-			t.Fatalf("after a scan: %d registrations, the record is %+v", len(w.registerRequests()), aj)
-		}
-	}
 	t.Run("an acknowledged write", func(t *testing.T) {
 		w := newPoolWay(t, 2)
 		w.open(t)
@@ -806,23 +799,40 @@ func TestSealedPoolWorkIsStartedByOneCreate(t *testing.T) {
 		if status, shown := w.create(t, g); status != http.StatusOK || shown.Status != StatusValidating {
 			t.Fatalf("sent again it is answered %d %+v", status, shown)
 		}
-		due(t, w, g, 1, record)
+		// Nothing was started, and there was something to start: the next scan
+		// registers the order.
+		g.waitAuctionWorkerIdle()
+		if n := len(w.registerRequests()); n != 1 || w.generation(w.name) != record {
+			t.Fatalf("%d registrations, want 1; the record was written again: %t", n, w.generation(w.name) != record)
+		}
+		w.open(t)
+		w.wait(t, time.Minute)
+		g.goRound(t)
+		if _, aj := w.loaded(t, w.service); len(w.registerRequests()) != 2 || aj.State != auctionStateRegistered {
+			t.Fatalf("after a scan: %d registrations, the record is %+v", len(w.registerRequests()), aj)
+		}
 	})
+	// An order of the shortest life can no longer be registered when the next
+	// scan comes, a minute later.
 	t.Run("the answer to its write was lost", func(t *testing.T) {
-		w := newPoolWay(t, 2)
-		w.silentBook()
+		w := newPoolWayOf(t, 2, `{"max_price":"85%","finish_within":"60s","on_deadline":"cancel"}`)
+		w.open(t)
 		g := w.start(t, "gateway-1", true)
-		record := int64(0)
+		lost := false
 		w.hooks.setAfterPut(func(name string) error {
-			if name != w.name || record != 0 {
+			if name != w.name || lost {
 				return nil
 			}
-			record = w.generation(w.name)
+			lost = true
 			return errors.New("no answer")
 		})
-		if status, shown := w.create(t, g); status != http.StatusOK || shown.Status != StatusValidating || record == 0 {
+		if status, shown := w.create(t, g); status != http.StatusOK || shown.Status != StatusValidating || !lost {
 			t.Fatalf("the create is answered %d %+v", status, shown)
 		}
-		due(t, w, g, 0, record)
+		g.waitAuctionWorkerIdle()
+		if _, aj := w.loaded(t, w.service); aj.State != auctionStateRegistered || aj.LeaseOwner != "" {
+			t.Fatalf("the record is %+v", aj)
+		}
+		w.requireOneOrder(t)
 	})
 }

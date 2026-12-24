@@ -173,14 +173,10 @@ func (p *heldProtector) sealSealedManifest(manifest sealedfmt.Manifest, name str
 	if !sealedJobManifest(manifest) {
 		return nil, nil, errSealedManifest
 	}
-	// Take an independent copy of the seal and of the Pool terms before
-	// anything else: what the caller does with its manifest afterwards
-	// changes nothing sealed or kept here.
+	// Take an independent copy of the seal before anything else: what the
+	// caller does with its manifest afterwards changes nothing sealed or
+	// kept here. Common makes the copy of the Pool terms.
 	manifest.Seal = copyManifestSeal(manifest.Seal)
-	if manifest.Pool != nil {
-		terms := *manifest.Pool
-		manifest.Pool = &terms
-	}
 	if err := p.usable(manifest.Epoch); err != nil {
 		return nil, nil, err
 	}

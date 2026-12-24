@@ -803,6 +803,48 @@ func TestSealedPoolCreateSentAgainInEveryState(t *testing.T) {
 	}
 }
 
+// A create that reads back what it wrote hands the work what an acknowledged
+// write would have: the record as it is stored, and the job. A job that is over
+// by then has no work left, and comes without its record.
+func TestSealedPoolCreateConfirmedByReadingHandsTheJobOver(t *testing.T) {
+	for _, state := range sealedPoolStates() {
+		if state.change != nil && !state.finished {
+			continue
+		}
+		t.Run(state.name, func(t *testing.T) {
+			f := newSealedPoolCreateFixture(t, "accept")
+			body, batchInfo, _ := makeDefaultPoolSealedCreate(t, f.sealed)
+			if answer := f.service.CreateSealedAnswer(t.Context(), "owner", body); answer.Err != nil || answer.Status != http.StatusAccepted {
+				t.Fatalf("answer = %d %s", answer.Status, errorJSON(t, answer.Err))
+			}
+			active := auctionActiveJobName(batchInfo.ID)
+			if state.finished {
+				aj := loadStoredSealedPoolJob(t, f.sealedFixture, batchInfo.ID)
+				state.change(&aj)
+				f.store.mu.Lock()
+				delete(f.store.objects, active)
+				f.store.mu.Unlock()
+				putSealedPoolRecord(t, f.sealedFixture, aj.storage.job, auctionTerminalJobName(aj.ID), aj)
+			}
+			epochs := sealedAnswerEpochs{create: heldTestEpoch}
+			job, ok := f.service.confirmSealedCreate(t.Context(), batchInfo.ID, &epochs, batchInfo.Header, batchInfo.HeaderHash)
+			if !ok || job.pool == nil || job.pool.ID != batchInfo.ID || job.Status != state.status {
+				t.Fatalf("read back = %+v, %t", job, ok)
+			}
+			if state.finished {
+				if job.stored.Name != "" {
+					t.Fatalf("a finished job comes with the record %q", job.stored.Name)
+				}
+				return
+			}
+			object, _ := f.store.object(active)
+			if job.stored.Name != active || job.stored.Generation != object.generation || !bytes.Equal(job.stored.Data, object.data) {
+				t.Fatalf("the record is %q at %d, stored at %d", job.stored.Name, job.stored.Generation, object.generation)
+			}
+		})
+	}
+}
+
 // signedPoolSummary is the signed summary of the job that a create of
 // batchInfo made, with one run for each of its two items.
 func signedPoolSummary(t *testing.T, f *sealedFixture, batchInfo sealedfmt.Batch, change func(*sealedfmt.Summary)) []byte {

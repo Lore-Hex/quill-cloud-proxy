@@ -101,9 +101,11 @@ func sealedPoolManifest(aj auctionJob, epoch format3.EpochID, seal sealedfmt.Man
 }
 
 // startSealedPoolJob starts the work on a sealed Pool job whose first record
-// this gateway has just written, and does not wait for it. The scan of any
-// worker would find the job too, so nothing is lost when no worker is free
-// here. The record is read again: the create's operation is not a worker's.
+// this gateway has just written, or has found after a write that was not
+// acknowledged, and does not wait for it. The scan of any worker would find the
+// job too, so nothing is lost when no worker is free here. The record is read
+// again: the create's operation is not a worker's. When another worker has the
+// job by then, its lease keeps this one away.
 func (s *Service) startSealedPoolJob(stored StoredObject, aj auctionJob) {
 	if s.auctionWorker == nil {
 		return

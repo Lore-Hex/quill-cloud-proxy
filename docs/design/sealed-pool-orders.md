@@ -92,8 +92,9 @@ would be a signed promise that the sweep breaks. For a sealed job **registering 
 order is the first step of its work instead**, and can be repeated:
 
 1. The record is written with the state `registering`. The gateway that wrote it
-   starts the work at once and does not wait for it with its answer to the caller.
-   Any worker that finds the job in that state goes on with it. The sweep of
+   starts the work at once, also when it knows of the record only from reading it after
+   a write that was not acknowledged, and does not wait for it with its answer to the
+   caller. Any worker that finds the job in that state goes on with it. The sweep of
    ordinary Pool jobs never takes a sealed one.
 2. Only the worker that holds the job's lease registers, and only after it has looked
    for the job's summary, as the managed worker does before it starts. It sends what
@@ -154,14 +155,14 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
    is before H, by both clocks that a managed job goes by. That is the check of the
    managed worker; the lease of the Pool's worker is not joined to it today and has to
    be. The pass that finishes a job after H (rule 16) is asked the same, but for the
-   time. There are two exceptions. Letting go of the lease is not asked for the time
-   either. And the request to cancel the order that rule 18 sends once the job's decision
-   is stored does not need the lease: it is an effort of its own, may go out after the
-   job's record is gone, and is still asked for the epoch, the marker and H. What a
-   gateway fetches to check a provider, its public evidence, carries nothing of an item,
-   is not paid and serves all items, so it need not ask. What was sent before one of
-   these ended can still arrive after it. Then the store's generation and the book decide
-   whether it counts.
+   time, and so is letting go of the lease. What a gateway fetches to check a provider,
+   its public evidence, carries nothing of an item, is not paid and serves all items, so
+   it need not ask. What was sent before one of these ended can still arrive after it.
+   Then the store's generation and the book decide whether it counts.
+
+   Each worker reads the end of a lease on its own service clock, and the clocks of two
+   gateways can be a minute apart. So a worker takes a job whose lease another one did not
+   let go only a minute after the lease's end. By then the one before sends nothing more.
 10. **An item also needs its portion.** It is started, sent and sent again only while the worker holds
     the claim on the portion, and is started only while the longest time that an item takes, nine
     minutes today, is left before H on the custody clock. The worker renews a claim as soon as it has
@@ -267,9 +268,10 @@ names them.
 
     A record that says that the job is ending is not a finished job: the ordinary paths that
     move, sweep, give up or claim a Pool job never take a sealed record, in any state. An order
-    that may still stand is cancelled once the decision is written, before H only. The end does
-    not wait for it, and it may go out when the worker has let the job go already: the decision
-    stands, whoever holds the job.
+    that may still stand is cancelled once the decision is written, before H only. That is an
+    effort. The end does not wait for it, so it can go out when the active record is gone, and
+    like everything else it does not go out once the worker's lease has ended on its own clock.
+    An order that was not cancelled ends with its life. The decision stands either way.
 19. A portion that the record names and that is not settled when the job ends stays in the active
     record, beside the final selection, as unresolved: with its closing numbers, or, if it was
     still open, with what is needed to count them. The finished record takes it over when it is
