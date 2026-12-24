@@ -678,8 +678,9 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 	if s.auctionWorker.sealedLook == nil || !readyFirst && !s.auctionWorker.scanUnlisted {
 		return wait
 	}
-	// What this tick still does for sealed jobs takes nothing from the time of
-	// the next question to the book.
+	// What this tick still does for sealed jobs is done during the wait for the
+	// next question to the book. It puts that off only when its calls take longer
+	// than the wait.
 	nextPoll := s.now().Add(wait)
 	if readyFirst {
 		s.scanAuctionJobsWhenDue(ctx)

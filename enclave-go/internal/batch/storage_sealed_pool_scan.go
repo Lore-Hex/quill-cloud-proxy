@@ -56,11 +56,13 @@ func newSealedPoolLook(store heldLister) *sealedPoolLook {
 //   - When it gives away the last free worker, its interval is used up.
 //
 // until, unless it is zero, is when the book is asked again: a read that is on
-// its way then is given up. That job is not finished, and the next look begins
-// with it, so that none is left out because its turn comes late every time. When
-// it was the first one after a question (afterPoll), it had all the time that
-// there is between two questions. Then it is passed over, so that one that cannot
-// be read does not hold up the others.
+// its way then is given up. Only one that waits for the store's sign-in to be
+// renewed cannot be, and the look ends as soon as that has ended. The job of such
+// a read is not finished, and the next look begins with it, so that none is left
+// out because its turn comes late every time. When it was the first one after a
+// question (afterPoll), it had all the time that there is between two questions.
+// Then it is passed over, so that one that cannot be read does not hold up the
+// others.
 //
 // It reports whether the next tick has to look, whatever the interval says.
 func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time, afterPoll bool) (goesOn bool) {
@@ -110,9 +112,9 @@ func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time, af
 
 // lookBeforeNextPoll looks for sealed jobs in a tick where no scan finds them,
 // and returns how long after it the next tick comes. The book is asked again at
-// nextPoll, however long the look takes. A look that has to go on does so
-// before that, in ticks that do not ask the book. afterPoll says that this tick
-// has asked it.
+// nextPoll, or right after the look when that could not end in time. A look that
+// has to go on does so before that, in ticks that do not ask the book. afterPoll
+// says that this tick has asked it.
 func (s *Service) lookBeforeNextPoll(ctx context.Context, nextPoll time.Time, afterPoll bool) time.Duration {
 	goesOn := !s.auctionWorker.isPoolFull() && s.lookForSealedPoolJobs(ctx, nextPoll, afterPoll)
 	wait := max(nextPoll.Sub(s.now()), 0)
