@@ -12,7 +12,7 @@ hash (`d7871cce...`), boot measurements, TCB status and NVIDIA evidence did not.
 2. NEAR now runs one inference proxy, and so one attested ephemeral key, per
    prefill/decode pair. The dedicated host offers two workers; our check
    required exactly one.
-3. NEAR restarted pair B on a new compose file and engine image.
+3. NEAR's history has an up of pair B with a new compose file and engine image.
 4. NEAR deployed a new Cloud API gateway compose.
 
 ## Dedicated worker history
@@ -22,8 +22,7 @@ hash (`d7871cce...`), boot measurements, TCB status and NVIDIA evidence did not.
 the quote-bound `actions_hash`, last read at 19:35Z on 12-24. The first 108 are
 those of the December 23 report less four entries of 12-16 that aged out, and
 the other seven are newer (`TestReviewsOverlap`, both reports in `testdata`).
-The manager records an action when it begins, so the list says what NEAR asked
-for, not that it succeeded. Since 12-18:
+An entry says what NEAR asked for, not that it succeeded. Since 12-18:
 
 - 12-23 05:41Z to 07:01Z: the move to one proxy and registrar per pair
   ([commit b79a9595](https://github.com/nearai/cvm-compose-files/blob/b79a959588d118d9e8b7408b06543f12d8ab5ae5/prod/glm-5.3-flash-vllm-pd2x2.yaml),
@@ -53,20 +52,18 @@ first: two entries on 12-25 from 19:37Z, the rest on 12-30 from 05:41Z.
 `history_test.go` derives every accepted digest from the fixture with a model
 of `prune_actions`. Each accepted state holds reviewed actions only.
 
-An aged state does not prove by itself that nothing else happened. The report
-always keeps the last manager start, and later ups and downs of a deployed
-file. After seven days it drops, among others, a restart, a staging, and an up
-of another file that did not succeed. So a reviewed state seen seven days after
-our last read could hide one of those. The policy therefore verifies no worker
-from 2026-12-31 19:00Z (`reviewedUntil`), and **the route stops then unless it
-has been reviewed again**. That is 35 minutes before the seven days are over,
-which covers a request that was verified just before. A new action refuses the
-state sooner.
+A report does not prove that nothing else happened. The manager does not record
+every operation that fails, and `prune_actions` drops entries after seven days
+unless it keeps them for what is deployed. So a reviewed state seen seven days
+after our last read could hide an entry made since. The policy therefore
+verifies no worker from 2026-12-31 19:00Z (`reviewedUntil`), 35 minutes before
+that, and **the route stops then unless it has been reviewed again**. A new
+entry in the report refuses it sooner.
 
-All of this counts on the CVM's clock, which the host supplies. If that clock is
-false, the manager's log and report can lose any entry. So this policy does not
-prove that a host and an operator who work together hid nothing. Neither did the
-single pin before it.
+The clock is the CVM's, which the host supplies. With a false clock an entry can
+be dropped early, also that of a deployment which then succeeds. So this policy
+does not prove that a host and an operator who work together hid nothing.
+Neither did the single pin before it.
 
 The policy also pins the reviewed machine's instance ID, which its measured
 boot events carry, so this history is accepted from that machine only.
@@ -79,14 +76,15 @@ boot events carry, so this history is accepted from that machine only.
   `da494a7dc83f9e686d1f0d5b3d4fdf493d58e4a9bc8d7a442c74d3635c273a90`.
 - `proxy-glm53` becomes `-a` and `-b`, each on one engine network with one
   backend. The two settings that spread conversations over backends are gone,
-  and each proxy adds its pair to `REPLICA_STATE_HOST_ID`. The environment is
+  and `REPLICA_STATE_HOST_ID`, when set, names the pair too. The environment is
   otherwise the same. No new external host.
-- The registrar waits for a real completion before registering and
-  unregisters on stop and on three failures. It talks only to the host's
+- The registrar waits for a test completion to answer before registering, and
+  unregisters on stop and after three failed checks in a row. It talks only to the host's
   published ports and the existing registration URL.
 
-`41e6a743...` differs from the `49391737...` file that pair A's engines started
-from only in the proxy image and its `VLLM_PROXY_DISABLED_ROUTES` setting.
+`41e6a743...` differs from `49391737...`, the file of the last recorded up of
+pair A's engines, only in the proxy image and its `VLLM_PROXY_DISABLED_ROUTES`
+setting.
 
 `0baa3380...` against `46d1111c...`: the engine image, one environment
 setting (`VLLM_LATTICE_E8_MLA_CUDA=1`), `--attention-backend CUSTOM` and

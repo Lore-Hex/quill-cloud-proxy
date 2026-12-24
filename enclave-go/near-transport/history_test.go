@@ -83,10 +83,9 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 	if got := historyDigest(t, actions); got != histories[0] {
 		t.Fatalf("reviewed history digest %s, want %s", got, histories[0])
 	}
-	// The report does not carry the manager's deployed records. These anchors
-	// take the last compose_up of each file as the one that succeeded; for the
-	// GLM file that is the registrar's (index 112). If it did not succeed, NEAR's
-	// report ages into states that are not listed here, and is refused.
+	// Assumed: the report does not carry the manager's deployed records, which
+	// decide these. With others it could age into a state that is not listed in
+	// policy.go, which is refused.
 	want := []string{}
 	anchors := map[string]int{
 		"prod/GLM-5.3-Flash-SGL-TP4.yaml":        0,
@@ -185,8 +184,8 @@ func TestReviewExpires(t *testing.T) {
 		}
 	}
 	captured := time.Date(2026, 12, 24, 19, 35, 0, 0, time.UTC) // Last live read.
-	if reviewedUntil.Sub(captured) > 7*24*time.Hour {
-		t.Fatal("the review outlives the report's seven days")
+	if margin := captured.Add(7 * 24 * time.Hour).Sub(reviewedUntil); margin < 30*time.Minute {
+		t.Fatalf("the review ends %s before an entry made since can age out", margin)
 	}
 }
 
@@ -233,7 +232,11 @@ func TestEveryOfferedWorkerIsChecked(t *testing.T) {
 		"model":   func(w *near.VerifiedAttestation) { w.ModelName = "z-ai/other" },
 		"key":     func(w *near.VerifiedAttestation) { w.Report.KeyMode = "static" },
 		"tcb":     func(w *near.VerifiedAttestation) { w.TCBStatus = "OutOfDate" },
-		"boot":    func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR2 = make([]byte, 48) },
+		"manager": func(w *near.VerifiedAttestation) { w.Deployment.ComposeManager.TCBStatus = "OutOfDate" },
+		"mrtd":    func(w *near.VerifiedAttestation) { w.BootMeasurements.MRTD = make([]byte, 48) },
+		"rtmr0":   func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR0 = make([]byte, 48) },
+		"rtmr1":   func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR1 = make([]byte, 48) },
+		"rtmr2":   func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR2 = make([]byte, 48) },
 		"machine": func(w *near.VerifiedAttestation) { w.Deployment.RuntimeMeasurements.InstanceID = "78ca8618" },
 		"compose": func(w *near.VerifiedAttestation) { w.Deployment.RuntimeMeasurements.ComposeHash = "13c4fa81" },
 		"history": func(w *near.VerifiedAttestation) {
