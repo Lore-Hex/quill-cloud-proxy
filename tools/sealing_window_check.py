@@ -20,10 +20,12 @@ This reads both without a credential:
   against that list, and its preferred key has to be good for another twelve
   hours.
 
-It looks up to four times in half an hour. A look that finds nothing ends it well.
-It fails for what the last two looks have both found, so that a few lost answers
-do not fail it. A region that has just come back from a drain can be missing: it is
-in the record some minutes later, and then the next hour's run asks it.
+It looks up to four times, with ten minutes between two looks. A look that finds
+nothing wrong ends it well. Otherwise it fails for what two looks found wrong, if
+none after the first of them saw it good. A gateway whose answer is lost is not seen
+good, and neither is one that a look could not ask. A region that has just come back
+from a drain can be missing: it is in the record some minutes later, and then the
+next hour's run asks it.
 
 Not judged here is whether a public key has the form of its suite and goes with
 its id: the tests of the gateways and of the clients hold both to shared vectors.
@@ -62,8 +64,8 @@ MAX_MARKER_AGE_SECONDS = 15 * 60
 MAX_MARKER_AHEAD_SECONDS = 5 * 60
 
 WHAT_TO_DO = """
-Once the key that a gateway hands out has run out, a client that reaches this
-gateway cannot submit a sealed batch. Jobs that were accepted before go on.
+Once the key that a gateway hands out has run out, a client that gets this
+gateway's answer cannot seal a new batch. Jobs that were accepted before go on.
 
 * A new key is due when the newest has a day left, and this can stall: it is made
   only while the custody list names a single image. After a release that did not
@@ -101,7 +103,9 @@ def fetch(url: str, limit: int) -> bytes:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), release_custody.NoRedirect())
     with opener.open(url, timeout=FILE_SECONDS) as response:
         data = response.read(limit + 1)
-    if response.status != 200 or len(data) > limit:
+        # Without a word, read() gives less when the connection ends too early.
+        whole = response.headers.get("Content-Length") in (None, str(len(data)))
+    if response.status != 200 or len(data) > limit or not whole:
         raise check.CheckError("unexpected_response")
     return data
 
@@ -162,14 +166,12 @@ def seal_seconds(ip: str, listing: release_custody.VerifiedList, keys: check.Key
     result = check.check_envelope(
         response.body, custody_list=listing.raw,
         custody_list_integrated_time=listing.integrated_time, keys=keys, clock=clock)
-    preferred = [epoch for epoch in result.document.epochs if epoch.preferred]
-    if not preferred:
-        raise check.CheckError("no preferred key")
-    return preferred[0].seal_not_after - clock()
+    # One key at most is preferred. Without one a client cannot seal at all.
+    return next((epoch.seal_not_after - clock() for epoch in result.document.epochs if epoch.preferred), 0)
 
 
 def look(clock: Callable[[], int] = wall_clock) -> dict[str, str]:
-    """What is wrong now, by what it is wrong with; empty when nothing is."""
+    """What is wrong now with each thing that could be looked at; "" when nothing is."""
     lists = custody_lists(clock)
     for host, listing in lists.items():
         if isinstance(listing, str):
@@ -178,49 +180,53 @@ def look(clock: Callable[[], int] = wall_clock) -> dict[str, str]:
     if not usable:
         return {"list": "no trust host serves a custody list that verifies and is within its times"}
     newest = max(usable, key=lambda listing: listing.parsed.issued_at)
-    wrong = {}
     age = clock() - newest.parsed.issued_at
-    print(f"custody list: issued {age / 3600:.1f} hours ago")
-    if age > MAX_LIST_AGE_SECONDS:
-        wrong["list"] = f"the newest custody list was issued {age / 3600:.1f} hours ago"
+    said = f"the newest custody list was issued {age / 3600:.1f} hours ago"
+    print(said)
+    seen = {"list": said if age > MAX_LIST_AGE_SECONDS else ""}
 
     names = ask({release_custody.HOST: api_addresses, MEMBERS: partial(serving_addresses, clock)}, 75)
-    wrong |= {name: f"{name}: {found}" for name, found in names.items() if isinstance(found, str)}
+    seen |= {name: f"{name}: {found}" if isinstance(found, str) else "" for name, found in names.items()}
     behind, members = (set() if isinstance(found, str) else found for found in names.values())
 
     keys = release_custody.SharedKeys()
     answers = ask({ip: partial(seal_seconds, ip, newest, keys, clock) for ip in sorted(behind | members)}, 75)
-    short = []
+    times = [left for left in answers.values() if not isinstance(left, str)]
     for ip, left in answers.items():
         # The balancer's address is not for a public log. It is never in the record.
         name = ip if ip in members else release_custody.HOST
-        if isinstance(left, str):
-            wrong[ip] = f"{name}: {left}"
-            print(wrong[ip])
-            continue
-        print(f"{name}: the preferred key can be sealed to for {left / 3600:.1f} hours more")
-        if left < MIN_SEAL_SECONDS:
-            short.append(left)
+        said = left if isinstance(left, str) else f"a client can seal for {left / 3600:.1f} hours more"
+        print(f"{name}: {said}")
+        if isinstance(left, str) or left < MIN_SEAL_SECONDS:
+            seen[name] = f"{name}: {said}"
+        else:
+            seen.setdefault(name, "")
+    # A short time is also looked for at all of them together: a release changes the addresses.
+    short = [left for left in times if left < MIN_SEAL_SECONDS]
     if short:
-        wrong["key"] = (f"{len(short)} of {len(answers)} addresses: the preferred key can be sealed to "
-                        f"for {min(short) / 3600:.1f} hours more")
-    return wrong
+        seen["key"] = (f"{len(short)} of {len(answers)} addresses: a client can seal for "
+                       f"{min(short) / 3600:.1f} hours more")
+    elif behind and members and len(times) == len(answers):
+        seen["key"] = ""
+    return seen
 
 
 def main() -> int:
-    found: dict[str, str] = {}
+    found: dict[str, list[str]] = {}  # what was wrong with each thing since a look last saw it good
     for left in reversed(range(LOOKS)):
-        before, found = found, look()
-        if not found:
+        seen = look()
+        for what, wrong in seen.items():
+            found[what] = [*found.get(what, []), wrong] if wrong else []
+        if not any(seen.values()):
             print("clients can go on sealing batches")
             return 0
-        print("found:", *found.values(), sep="\n  - ")
+        print("found:", *filter(None, seen.values()), sep="\n  - ")
         if left:
             print(f"looking again in {PAUSE_SECONDS // 60} minutes")
             time.sleep(PAUSE_SECONDS)
-    lasting = [said for what, said in found.items() if what in before]
+    lasting = [said[-1] for said in found.values() if len(said) > 1]
     if not lasting:
-        print("the last two looks found nothing in common")
+        print("nothing was found twice without having been seen good in between")
         return 0
     for said in lasting:
         print(f"::error::{said}")
