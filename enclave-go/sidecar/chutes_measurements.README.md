@@ -54,9 +54,9 @@ matches. The signed response nonce was checked. The device nonce was taken from
 NVIDIA evidence, so its derivation from the challenge and the instance's E2E key
 was not independently verified. For the 39 workload-bearing records, the
 collector took the config ID from the returned workload and looked up its digest
-among published versions of that chute. Authenticated discovery was not used to verify the instance's key, config ID or
-exact chute version. The two 1.5.0 records carried no workload. No inference was
-sent.
+among published versions of that chute. Authenticated discovery was not used to
+verify the instance's key, config ID or exact chute version. The two 1.5.0
+records carried no workload. No inference was sent.
 
 Fresh gateway verification checks the discovered E2E key and, for
 workload-binding releases, the discovered config ID and published digest for the
