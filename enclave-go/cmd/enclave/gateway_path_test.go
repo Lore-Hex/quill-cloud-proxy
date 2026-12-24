@@ -15,19 +15,19 @@ import (
 // authorize, a settle and a heartbeat under /v1 too. The test's own router
 // knows them by their first path only: this gives it each request on that one,
 // after holding the request to the path that the enclave must send it to
-// (internal/trustedrouter/around_nodes.go). The first request of a body goes
-// where the balancer sends it, the one after it, if that failed, around the
-// nodes, and a snapshot's sync settle always around them. One that ran out of
-// time is not sent again: what comes later for its body is a new first.
+// (internal/trustedrouter/around_nodes.go). In each loop of attempts the first
+// request of a body goes where the balancer sends it and the others around the
+// nodes; a snapshot's sync settle always goes around them. A loop ends with an
+// answer, with its last attempt, or with one that ran out of time.
 func routerPaths(t testing.TB, client *http.Client) *http.Client {
 	t.Helper()
 	next := client.Transport
 	if next == nil {
 		next = http.DefaultTransport
 	}
-	const first, around = 1, 2
+	const attempts = 3 // of one loop, in internal/trustedrouter
 	var mu sync.Mutex
-	failed := map[string]int{} // by path and body: where the last attempt failed
+	failed := map[string]int{} // by path, settlement mode and body: the loop's failed attempts so far
 	routed := *client
 	routed.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		path := strings.TrimPrefix(r.URL.Path, "/v1")
@@ -40,31 +40,24 @@ func routerPaths(t testing.TB, client *http.Client) *http.Client {
 		if err != nil {
 			return nil, err
 		}
-		sent := first
-		if path != r.URL.Path {
-			sent = around
-		}
-		key := path + "\n" + string(body)
+		mode := r.Header.Get("X-TR-Settlement-Mode")
+		key := path + "\n" + mode + "\n" + string(body)
 		mu.Lock()
-		last := failed[key]
+		before := failed[key]
 		mu.Unlock()
-		switch {
-		case r.Header.Get("X-TR-Settlement-Mode") == "sync":
-			if sent != around {
-				t.Errorf("a snapshot's sync settle went to %s", r.URL.Path)
-			}
-		case last == 0 && sent != first, last == first && sent != around:
-			t.Errorf("%s was sent after an attempt that failed at %d", r.URL.Path, last)
+		if around := mode == "sync" || before > 0; around != (path != r.URL.Path) {
+			t.Errorf("%s was sent after %d failed attempts of its loop (settlement mode %q)", r.URL.Path, before, mode)
 		}
 		plain := r.Clone(r.Context())
 		plain.URL.Path = path
 		plain.Body = io.NopCloser(bytes.NewReader(body))
 		response, err := next.RoundTrip(plain)
-		if errors.Is(err, context.DeadlineExceeded) || err == nil && response.StatusCode < http.StatusInternalServerError {
-			sent = 0
+		before++
+		if before == attempts || errors.Is(err, context.DeadlineExceeded) || err == nil && response.StatusCode < http.StatusInternalServerError {
+			before = 0
 		}
 		mu.Lock()
-		failed[key] = sent
+		failed[key] = before
 		mu.Unlock()
 		return response, err
 	})

@@ -14,7 +14,7 @@ func TestSettleRetriesTransientHTTPFailuresOnOriginalAuthority(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var bodies []string
 			client := New("https://trustedrouter.com", "internal", &http.Client{Transport: settlementTransport(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Host != "trustedrouter.com" || r.URL.Path != attemptPath(len(bodies)+1, settlePath) {
+				if r.URL.Host != "trustedrouter.com" || r.URL.Path != attemptPath(len(bodies)+1, "/internal/gateway/settle") {
 					t.Fatalf("settlement moved authority: %s", r.URL)
 				}
 				body, err := io.ReadAll(r.Body)

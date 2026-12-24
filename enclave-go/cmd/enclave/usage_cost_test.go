@@ -375,8 +375,11 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 					switch {
 					case r.URL.Path == trustedrouter.HeartbeatPath:
 						body = string(enclaveStageDFixture(t, "heartbeat_response_accepted.json"))
-					case r.URL.Path == "/internal/gateway/settle":
+					case strings.TrimPrefix(r.URL.Path, "/v1") == "/internal/gateway/settle":
 						settles++
+						if around := strings.HasPrefix(r.URL.Path, "/v1"); around != (settles > 1) {
+							t.Errorf("settle %d was sent to %s", settles, r.URL.Path)
+						}
 						if scenario == "late" || scenario == "reaped" {
 							<-r.Context().Done()
 							return nil, r.Context().Err()

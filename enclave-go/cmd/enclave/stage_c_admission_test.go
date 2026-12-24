@@ -404,6 +404,9 @@ func TestServeOneStageCLostAckReplayExecutesAndFinalizesOnce(t *testing.T) {
 					}
 					receipt, ok := body["spend_lease_admission"].(string)
 					if !ok {
+						if r.URL.Path != spendlease.AuthorizePath {
+							t.Errorf("the first authorize went to %s", r.URL.Path)
+						}
 						return stageCMarkerlessHTTPResponse(r, map[string]any{"data": prime})
 					}
 					if body["invocation_nonce"] != nil {
