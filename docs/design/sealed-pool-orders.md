@@ -176,10 +176,10 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
     may say and how it is stored follow the rules of sealed items.
 11. **A settlement needs no claim.** Its numbers are in the record before it is sent and never change
     after that. Until H, whoever holds the job sends them again until the book has decided. An answer
-    such as `503` decides nothing, and neither does one that names another portion. Then one write of
-    the record takes the portion out and adds what the book confirmed, once: its amount, or zero when
-    it refused for good. The book decides whether it still pays for the portion, books it once, and
-    refuses other numbers.
+    such as `503` decides nothing, and neither does one that names another portion or does not say that
+    the portion is settled. Then one write of the record takes the portion out and adds what the book
+    confirmed, once: its amount, or zero when it refused for good. The book decides whether it still
+    pays for the portion, books it once, and refuses other numbers.
 12. An item is marked as sealed for the whole of its way, so that the refusals and the
     content-free log lines of sealed items hold for it. Its local authorization is made
     only for the item's own key, a batch route and the one confidential provider of its
@@ -218,7 +218,8 @@ names them.
     D does so before anything else that it asks the book, also when a settlement is still undecided.
     What the book matched before it closed the order, also between D and the cancellation, is brought
     to its end and settled as for an ordinary order with `"cancel"` today, up to H. Then the job is
-    finished. If the book does not answer, the worker tries again later. The day after which an
+    finished. If the book does not answer, the worker tries again later. A pass that D comes in and
+    that breaks off asks for the cancellation before it lets the job go. The day after which an
     ordinary job is given up has no meaning here; H takes its place.
 16. **At H everything stops**, also a pass that is under way and one that is finishing: no request to a
     provider, no settlement, no answer is sent from then on (rule 9). What was sent before is cut off
