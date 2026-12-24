@@ -1355,18 +1355,15 @@ func TestConfAIProofOutlivesOneItem(t *testing.T) {
 	}
 }
 
-// endedContext is over for everyone who asks as soon as it was ended. It
-// interrupts nobody, so a test can end it at an exact point of a call.
-type endedContext struct {
-	context.Context
-	ended atomic.Bool
+// closingConn calls closing just before it is closed.
+type closingConn struct {
+	net.Conn
+	closing func()
 }
 
-func (c *endedContext) Err() error {
-	if c.ended.Load() {
-		return context.Canceled
-	}
-	return c.Context.Err()
+func (c closingConn) Close() error {
+	c.closing()
+	return c.Conn.Close()
 }
 
 // TestConfAIOtherCertificateEndsTheProof: a connection shows a certificate that
@@ -1395,11 +1392,17 @@ func TestConfAIOtherCertificateEndsTheProof(t *testing.T) {
 				}
 				return json.Marshal(proof)
 			}
-			first := &endedContext{Context: t.Context()}
-			connect := transport.dial
-			transport.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-				first.ended.Store(canceled)
-				return connect(ctx, network, address)
+			first, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ended := errConfAI
+			if connect := transport.dial; canceled {
+				ended = context.Canceled
+				transport.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+					conn, err := connect(ctx, network, address)
+					// The connection is closed when its certificate has been read,
+					// and before the send is over.
+					return closingConn{conn, cancel}, err
+				}
 			}
 			invoke := func(ctx context.Context) invocationEnd {
 				ctx, sends := sendcheck.WithWatch(sendcheck.With(ctx, func() error { return nil }))
@@ -1408,8 +1411,8 @@ func TestConfAIOtherCertificateEndsTheProof(t *testing.T) {
 				err := client.InvokeStreaming(ctx, req, body, &out, option)
 				return invocationEnd{answer: out.String(), refused: sends.Refused(), err: err}
 			}
-			if got := invoke(first); got.err == nil || got.answer != "" || verified != 1 || !slices.Equal(log.sent(), []string{eventConnected}) {
-				t.Fatalf("control: the first item = %q, %v after %d proofs and %q", got.answer, got.err, verified, log.sent())
+			if got := invoke(first); !errors.Is(got.err, ended) || got.answer != "" || verified != 1 || !slices.Equal(log.sent(), []string{eventConnected}) {
+				t.Fatalf("control: the first item = %q, %v after %d proofs and %q; want %v", got.answer, got.err, verified, log.sent(), ended)
 			}
 			if got := invoke(t.Context()); !got.answered() || verified != 2 {
 				t.Errorf("the second item = %q, %v after %d proofs; want its answer under a new one", got.answer, got.err, verified)
