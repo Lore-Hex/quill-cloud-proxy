@@ -47,8 +47,8 @@ safe -- it serves from more VMs than it needs -- and the run says what to do:
              pass that at least `target` of the others attest. For the VM a
              failed run added. Never a bare resize: Compute would choose.
 
-Only the gateways hold the keys that open sealed batches. So before either
-deletion tools/removal_check.py has to find that every key which any gateway has
+Only the gateways hold the keys that open sealed batches. So before a VM is
+deleted tools/removal_check.py has to find that every key which any gateway has
 just proven, and which has not expired, is held by two gateways that stay. That can
 take minutes. So what is said above is asked once more after it, and the deletion
 is asked for within five minutes of that proof or not at all. A VM that gives no
@@ -197,18 +197,15 @@ def _running(instance: dict[str, Any]) -> bool:
     return instance["status"] == "RUNNING" and instance["action"] in ("NONE", "VERIFYING")
 
 
-Slots = dict[tuple[str, str], str]  # (zone, name) -> the id of the VM there, "" while there is none
+VMs = set[tuple[str, str, str]]  # (zone, name, id)
 
 
-def keys_stay(slots: Callable[[], Slots], silent: bool) -> tuple[float, Slots]:
-    """When every sealing key was seen to be held by two gateways that stay, and the slots that was about.
-
-    The import is here because it needs packages that --prepare-only does without.
-    """
+def keys_stay(names: list[str], vms: Callable[[], VMs], silent: bool) -> tuple[float, VMs]:
+    """removal_check.prove, whose refusal is ours. It needs packages that --prepare-only does without."""
     import removal_check
 
     try:
-        return removal_check.prove(slots, silent=silent, log=log)
+        return removal_check.prove(names, vms, silent=silent, log=log)
     except removal_check.NotProven as problem:
         raise Refused(f"the sealing keys are not proven to stay: {problem}") from problem
 
@@ -216,19 +213,20 @@ def keys_stay(slots: Callable[[], Slots], silent: bool) -> tuple[float, Slots]:
 def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[], Any]) -> None:
     """The only deletion. While a VM is to go: first who holds the keys, then `once_more` who serves."""
 
-    def slots() -> Slots:
+    def vms() -> VMs:
         # Compute leaves both the id and the status empty while the VM of a slot does not exist.
-        return {(i["zone"], i["name"]): i["id"] or i["status"] for i in group.instances() if i["name"] in names}
+        return {(i["zone"], i["name"], i["id"] or i["status"]) for i in group.instances()
+                if i["name"] in names and (i["id"] or i["status"])}
 
-    proven, asked = 0.0, slots()
-    if any(asked.values()):
-        proven, asked = keys_stay(slots, silent)
-    if any(asked.values()):
+    proven, asked = 0.0, vms()
+    if asked:
+        proven, asked = keys_stay(names, vms, silent)
+    if asked:
         once_more()
     log(f"about to delete {names}")
-    there = {slot: vm for slot, vm in slots().items() if vm}
-    if other := sorted(slot for slot, vm in there.items() if vm != asked.get(slot)):
-        raise Refused(f"{other} got a VM that was not asked for its sealing keys")
+    there = vms()
+    if other := sorted(there - asked):
+        raise Refused(f"{other} was not asked for its sealing keys")
     if there and time.monotonic() - proven > PROOF_SECONDS:
         raise Refused(f"the proof of the sealing keys is more than {PROOF_SECONDS} seconds old")
     group.delete(names)
@@ -287,7 +285,8 @@ def relieve(
         _await_running_outside(group, zone, dead, target, 0, poll_seconds, sleep)
         _await_one_pass_in_which_all_attest(group, zone, target, probe, 0, poll_seconds, sleep)
 
-    # Immediately after one more such pass. From then on the replacements ARE the group.
+    # Immediately after that pass, or after the one that follows the proof of the keys.
+    # From here on the replacements ARE the group.
     try:
         _delete(group, dead, silent, once_more)
     except Refused as refusal:

@@ -34,7 +34,7 @@ relieve = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(relieve)
 # The proof of the sealing keys asks the real gateways (tools/removal_check.py, tested in
 # tools/test_gateway_removals.py). Whoever uses this simulator gets one that passes at once.
-keys_stay, relieve.keys_stay = relieve.keys_stay, lambda slots, silent: (time.monotonic(), slots())
+keys_stay, relieve.keys_stay = relieve.keys_stay, lambda names, vms, silent: (time.monotonic(), vms())
 
 ZONE_URL = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/zones/"
 DEAD = "us-central1-c"
@@ -508,8 +508,8 @@ class RelieveMigStockoutTests(unittest.TestCase):
         return relieve.remove_vm(self.group(fake), "mig-us-new101", 2, probe=kwargs.pop("probe", fake.probe), **kwargs)
 
     def test_the_keys_are_asked_for_between_two_passes_and_for_exactly_the_vms_that_go(self) -> None:
-        for mode, slot, others in (("relieve", {(DEAD, "mig-us-cccc"): "90"}, ["mig-us-aaaa", "mig-us-new101"]),
-                                   ("remove-vm", {("us-central1-f", "mig-us-new101"): "101"}, ["mig-us-aaaa", "mig-us-cccc"])):
+        for mode, vm, others in (("relieve", (DEAD, "mig-us-cccc", "90"), ["mig-us-aaaa", "mig-us-new101"]),
+                                 ("remove-vm", ("us-central1-f", "mig-us-new101", "101"), ["mig-us-aaaa", "mig-us-cccc"])):
             for silent in (False, True):
                 with self.subTest(mode=mode, silent=silent):
                     fake, events = self.three(), []
@@ -518,14 +518,14 @@ class RelieveMigStockoutTests(unittest.TestCase):
                         events.append(ip.removeprefix("ip-of-"))
                         return fake.probe(ip)
 
-                    def proof(slots, silent, fake=fake, events=events):
-                        events.append((slots(), silent, fake.mutations()))
-                        return time.monotonic(), slots()
+                    def proof(names, vms, silent, fake=fake, events=events):
+                        events.append((names, vms(), silent, fake.mutations()))
+                        return time.monotonic(), vms()
 
                     with mock.patch.object(relieve, "keys_stay", proof):
                         self.delete(mode, fake, silent=silent, probe=probe)
-                    self.assertEqual(events, [*others, (slot, silent, ["resize"]), *others])
-                    self.assertEqual(fake.calls[1], f"delete-instances quill-enclave-mig-us --instances={next(iter(slot))[1]}")
+                    self.assertEqual(events, [*others, ([vm[1]], {vm}, silent, ["resize"]), *others])
+                    self.assertEqual(fake.calls[1], f"delete-instances quill-enclave-mig-us --instances={vm[1]}")
 
     def test_a_run_that_only_prepares_asks_for_no_keys(self) -> None:
         # It has not the packages for that, and it deletes nothing.
@@ -536,9 +536,9 @@ class RelieveMigStockoutTests(unittest.TestCase):
         """`last` happens after everything has been asked, when the tool says what it is about to delete."""
         fake = self.three()
 
-        def proof(slots, silent):
+        def proof(names, vms, silent):
             began = during_the_proof(fake) or time.monotonic()
-            return began, slots()
+            return began, vms()
 
         def log(line: str) -> None:
             if line.startswith("about to delete"):
@@ -563,7 +563,7 @@ class RelieveMigStockoutTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assert_the_group_stays_enlarged(mode, lambda fake: time.monotonic() - 301, "more than 300 seconds old")
                 fake = self.three()
-                with mock.patch.object(relieve, "keys_stay", lambda slots, silent: (time.monotonic() - 290, slots())):
+                with mock.patch.object(relieve, "keys_stay", lambda names, vms, silent: (time.monotonic() - 290, vms())):
                     self.delete(mode, fake)
                 self.assertEqual(fake.mutations(), ["resize", "delete-instances", "wait-until"])
 
@@ -587,14 +587,14 @@ class RelieveMigStockoutTests(unittest.TestCase):
     def test_a_vm_made_anew_under_the_same_name_has_to_be_asked(self) -> None:
         for mode, name in (("relieve", "mig-us-cccc"), ("remove-vm", "mig-us-new101")):
             with self.subTest(mode=mode):
-                self.assert_the_group_stays_enlarged(mode, lambda fake: None, f"{name}.* got a VM that was not asked",
+                self.assert_the_group_stays_enlarged(mode, lambda fake: None, f"{name}.* was not asked",
                                                      last=lambda fake, name=name: fake.vms[name].update(created=300))
                 # It was asked if the look that proved it saw the new one.
                 fake = self.three()
 
-                def proof(slots, silent, fake=fake, name=name):
+                def proof(names, vms, silent, fake=fake, name=name):
                     fake.vms[name].update(created=300)
-                    return time.monotonic(), slots()
+                    return time.monotonic(), vms()
 
                 with mock.patch.object(relieve, "keys_stay", proof):
                     self.delete(mode, fake)
@@ -606,11 +606,11 @@ class RelieveMigStockoutTests(unittest.TestCase):
                 with self.subTest(mode=mode, goes=goes):
                     fake, passes = self.three(), []
 
-                    def proof(slots, silent, fake=fake, name=name, goes=goes, passes=passes):
+                    def proof(names, vms, silent, fake=fake, name=name, goes=goes, passes=passes):
                         if goes == "before the look":
                             fake.vms[name]["status"] = ""
                         passes.clear()
-                        return time.monotonic() - 400, slots()
+                        return time.monotonic() - 400, vms()
 
                     def log(line: str, fake=fake, name=name) -> None:
                         if line.startswith("about to delete"):
@@ -632,8 +632,8 @@ class RelieveMigStockoutTests(unittest.TestCase):
                 fake, asked = self.three(), []
                 fake.vms[name]["created"] = ""
 
-                def proof(slots, silent, asked=asked):
-                    asked.extend(slots().values())
+                def proof(names, vms, silent, asked=asked):
+                    asked.extend(vm for _, _, vm in vms())
                     raise relieve.Refused("not in the inventory")
 
                 with (mock.patch.object(relieve, "keys_stay", proof),
@@ -668,13 +668,13 @@ class RelieveMigStockoutTests(unittest.TestCase):
                 fake.vms["mig-us-new101"]["status"] = "STAGING"
 
         fake = group()
-        with mock.patch.object(relieve, "log", log), self.assertRaisesRegex(relieve.Refused, "mig-us-new101.* got a VM"):
+        with mock.patch.object(relieve, "log", log), self.assertRaisesRegex(relieve.Refused, "mig-us-new101.* was not asked"):
             self.delete("remove-vm", fake)
         self.assertEqual(fake.mutations(), ["resize"])
 
     def test_every_slot_of_the_zone_is_named_to_the_proof(self) -> None:
-        # Two slots go, and one of them has no VM. The proof has to know both: a VM that
-        # the empty one gets is none that stays, and it has to be asked before it goes.
+        # Two slots go, and one of them has no VM. The proof has to know both names: a VM
+        # that the empty one gets is none that stays, and it has to be asked before it goes.
         # For the other there is the pass after the proof.
         for gets_a_vm in (False, True):
             with self.subTest(gets_a_vm=gets_a_vm):
@@ -687,17 +687,17 @@ class RelieveMigStockoutTests(unittest.TestCase):
                     passes.append(ip)
                     return fake.probe(ip)
 
-                def proof(slots, silent, fake=fake, gets_a_vm=gets_a_vm, passes=passes):
+                def proof(names, vms, silent, fake=fake, gets_a_vm=gets_a_vm, passes=passes):
                     passes.clear()
-                    asked = slots()
-                    self.assertEqual(asked, {(DEAD, "mig-us-aaaa"): "", (DEAD, "mig-us-cccc"): "90"})
+                    asked = vms()
+                    self.assertEqual((names, asked), (["mig-us-aaaa", "mig-us-cccc"], {(DEAD, "mig-us-cccc", "90")}))
                     if gets_a_vm:
                         fake.vms["mig-us-aaaa"]["status"] = "STAGING"
                     return time.monotonic(), asked
 
                 with mock.patch.object(relieve, "keys_stay", proof):
                     if gets_a_vm:
-                        with self.assertRaisesRegex(relieve.Failed, "mig-us-aaaa.* got a VM"):
+                        with self.assertRaisesRegex(relieve.Failed, "mig-us-aaaa.* was not asked"):
                             self.relieve(fake, probe=probe)
                         self.assertEqual(fake.mutations(), ["resize"])
                     else:
@@ -707,13 +707,13 @@ class RelieveMigStockoutTests(unittest.TestCase):
     def test_the_proof_is_the_checks_and_so_is_the_refusal(self) -> None:
         import removal_check
 
-        slots = mock.Mock()
-        with mock.patch.object(removal_check, "prove", return_value=(12.5, {})) as prove:
-            self.assertEqual(keys_stay(slots, True), (12.5, {}))
-        prove.assert_called_once_with(slots, silent=True, log=relieve.log)
+        vms = mock.Mock()
+        with mock.patch.object(removal_check, "prove", return_value=(12.5, set())) as prove:
+            self.assertEqual(keys_stay(["a"], vms, True), (12.5, set()))
+        prove.assert_called_once_with(["a"], vms, silent=True, log=relieve.log)
         with (mock.patch.object(removal_check, "prove", side_effect=removal_check.NotProven("one holder")),
               self.assertRaisesRegex(relieve.Refused, "one holder")):
-            keys_stay(slots, False)
+            keys_stay(["a"], vms, False)
 
     def test_a_silent_vm_goes_only_when_the_command_line_says_true(self) -> None:
         import contextlib
@@ -729,7 +729,7 @@ class RelieveMigStockoutTests(unittest.TestCase):
                     fake = self.three()
                     self.assertEqual(relieve.main([*what, "--target-size", "2", *option],
                                                   make_group=lambda mig, region: self.group(fake)), 0)
-                    self.assertEqual([call.args[1] for call in proof.call_args_list], [silent])
+                    self.assertEqual([call.args[2] for call in proof.call_args_list], [silent])
 
     def test_the_command_line_refuses_a_zone_of_another_region(self) -> None:
         with self.assertRaises(SystemExit):

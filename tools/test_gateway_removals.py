@@ -44,7 +44,7 @@ def answer(*epochs, draining=0, until=NOW + 1):
 class ProofTests(unittest.TestCase):
     """Two gateways that are to go, a1 and a2; two elsewhere in the region, one abroad."""
 
-    A1, A2 = ("us-central1-a", "a1"), ("us-central1-a", "a2")
+    A1, A2 = ("us-central1-a", "a1", "1"), ("us-central1-a", "a2", "2")
 
     def setUp(self):
         self.members = {
@@ -53,7 +53,7 @@ class ProofTests(unittest.TestCase):
             "e": member("e", "us-east4-a", 5),
         }
         self.answers = {name: answer(ONE) for name in self.members}
-        self.slots = {self.A1: "1", self.A2: "2"}
+        self.names, self.going = ["a1", "a2"], {self.A1, self.A2}
 
     def prove(self, *looks, silent=False, inventory_takes=0):
         """What comes of these looks: when the last one began, or why nothing may be deleted.
@@ -65,10 +65,10 @@ class ProofTests(unittest.TestCase):
         self.asked, self.log, clock = [], [], [1000.0]
         rest = list(looks)
 
-        def slots():
+        def vms():
             while callable(rest[0] if rest else None):
                 rest.pop(0)()
-            return dict(self.slots)
+            return set(self.going)
 
         def inventory(*, strict):
             if not rest:
@@ -96,10 +96,10 @@ class ProofTests(unittest.TestCase):
               mock.patch.object(tool.time, "sleep", sleep), mock.patch.object(tool.time, "time", lambda: NOW),
               mock.patch.object(tool.time, "monotonic", lambda: clock[0])):
             try:
-                looked, about = tool.prove(slots, silent=silent, log=self.log.append)
+                looked, about = tool.prove(self.names, vms, silent=silent, log=self.log.append)
             except tool.NotProven as problem:
                 return str(problem)
-        self.assertEqual(about, self.slots)
+        self.assertEqual(about, self.going)
         return looked
 
     def without(self, *names, **changes):
@@ -107,10 +107,12 @@ class ProofTests(unittest.TestCase):
 
     @staticmethod
     def few(epoch, held):
-        return f"epoch {epoch}: {held} of the gateways that stay hold its key, 2 are needed"
+        return f"epoch {epoch}: {held} of the gateways that stay hold its key, 2 are needed until 2027-01-15T08:00:01Z"
 
     @staticmethod
-    def silence(name):
+    def silence(name, looks=None):
+        if looks is not None:
+            return f"{name} gave no signed answer in {looks} looks in which 2 gateways that stay did, 5 are needed"
         return (f"{name} is to go and gives no signed answer, so which keys it holds cannot be told; "
                 "only the input `silent` lets it go")
 
@@ -159,12 +161,9 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.prove(ended), 1000)
         self.assertEqual(self.prove(first, *[ended] * 4), self.few(TWO, 0))
 
-    def test_two_that_stay_have_to_answer_even_when_no_key_was_proven(self):
-        keyless = {name: answer() for name in self.members}
-        self.assertEqual(self.prove(keyless), 1000)
-        for name in "bc":
-            del keyless[name]
-        self.assertEqual(self.prove(*[keyless] * 5), "1 of the gateways that stay gave a signed answer, 2 are needed")
+    def test_where_no_live_key_was_proven_none_has_to_be_held(self):
+        for left in answer(), answer(ONE, until=NOW):
+            self.assertEqual(self.prove({"a1": left, "a2": left}), 1000)
 
     def test_a_silent_gateway_does_not_go(self):
         self.assertEqual(self.prove(*[self.without("a2")] * 5), self.silence("a2"))
@@ -175,18 +174,26 @@ class ProofTests(unittest.TestCase):
     def test_a_person_can_let_a_silent_gateway_go_after_five_looks(self):
         silent = self.without("a2")
         self.assertEqual(self.prove(*[silent] * 5, silent=True), 1120)
-        self.assertEqual(self.log, [f"a2 gave no signed answer in {n} looks, 5 are needed" for n in range(1, 5)])
+        self.assertEqual(self.log, [self.silence("a2", looks) for looks in range(1, 5)])
         # What the others prove still has to stay.
         alone = {**silent, "a1": answer(ONE, TWO)}
         self.assertEqual(self.prove(alone, *[silent] * 4, silent=True), self.few(TWO, 0))
         # One that answers needs no decision and no five looks.
         self.assertEqual(self.prove(self.answers, silent=True), 1000)
 
+    def test_silence_counts_only_while_two_that_stay_answer(self):
+        silent = self.without("a2")
+        self.assertEqual(self.prove(*[self.without("a2", "b")] * 5, silent=True), 1120)
+        self.assertEqual(self.prove(*[silent] * 4, {}, silent=True),
+                         f"{self.few(ONE, 0)}; {self.silence('a2', 4)}")
+        self.assertEqual(self.prove(self.without("a2", "b", "c"), *[silent] * 4, silent=True), self.silence("a2", 4))
+        self.assertEqual(self.prove(*[{}] * 5, silent=True), f"{self.silence('a1', 0)}; {self.silence('a2', 0)}")
+
     def test_a_look_without_an_inventory_or_a_list_does_not_count(self):
         silent = self.without("a2")
         self.assertEqual(self.prove(None, silent, "unread", silent, silent, None, silent, silent, silent=True), 1210)
         self.assertEqual(self.prove(None, "unread", None, *[silent, "unread"] * 3, silent, silent=True),
-                         "a2 gave no signed answer in 4 looks, 5 are needed")
+                         self.silence("a2", 4))
         self.assertEqual(self.prove(*[None, "unread"] * 5), "the inventory or the custody list could not be read")
         self.assertEqual(len(self.asked), 5)
 
@@ -202,40 +209,42 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.prove(*[None] * 4, inventory_takes=196), "the inventory or the custody list could not be read")
 
     def test_only_what_is_named_goes(self):
-        # Another gateway of the zone stays, and so does one of the same name in another zone.
-        self.slots = {self.A1: "1"}
-        self.members["b"] = member("a1", "us-central1-b", 3)
-        both = self.without(a1=answer(ONE, TWO), a2=answer(ONE, TWO))
+        self.names, self.going = ["a1"], {self.A1}  # another gateway of the zone stays
+        both = self.without(a1=answer(ONE, TWO), a2=answer(ONE, TWO), b=answer(ONE, TWO))
         self.assertEqual(self.prove(both), 1000)
         self.assertEqual(self.prove(*[{**both, "a2": answer(ONE)}] * 5), self.few(TWO, 1))
 
     def test_a_vm_that_is_to_go_has_to_be_in_the_inventory(self):
-        self.slots[self.A2] = "7"
+        self.going = {self.A1, ("us-central1-a", "a2", "7")}
         self.assertEqual(self.prove(*[self.answers] * 5, silent=True),
                          "a2 in us-central1-a is to go and is not in the inventory")
 
     def test_a_vm_that_is_made_anew_starts_anew(self):
         def anew():
-            self.members["a2"], self.slots[self.A2] = member("a2", "us-central1-a", 9), "9"
+            self.members["a2"] = member("a2", "us-central1-a", 9)
+            self.going = {self.A1, ("us-central1-a", "a2", "9")}
 
         # The answer of the one before is not its answer, and the silence of the one before not its silence.
         first = self.without("b", "c")
         self.assertEqual(self.prove(first, anew, *[self.without("a2")] * 4), self.silence("a2"))
         self.setUp()
         self.assertEqual(self.prove(*[self.without("a2")] * 3, anew, *[self.without("a2")] * 2, silent=True),
-                         "a2 gave no signed answer in 2 looks, 5 are needed")
+                         self.silence("a2", 2))
 
-    def test_a_slot_without_a_vm_needs_no_answer_and_gives_none(self):
-        self.slots[self.A2] = ""
+    def test_a_name_without_a_vm_needs_no_answer_and_never_stays(self):
+        self.going = {self.A1}
         self.assertEqual(self.prove(self.without("a2")), 1000)
-        # Its VM came after the slots were read: it is no holder that stays.
+        # It got a VM after the names were read, and the inventory has it.
         two = answer(ONE, TWO)
         self.assertEqual(self.prove(*[self.without(a1=two, a2=two, b=two)] * 5), self.few(TWO, 1))
 
-    def test_a_slot_that_loses_its_vm_needs_no_answer_any_more(self):
+    def test_a_vm_that_has_gone_needs_no_answer_any_more(self):
         def gone():
             del self.members["a2"]
-            self.slots[self.A2] = ""
+            self.going = {self.A1}
+
+        def both_gone():
+            self.going = set()
 
         self.assertEqual(self.prove(self.without("a2"), gone, self.answers), 1030)
         # What it proved before still counts while another VM is to go.
@@ -244,7 +253,7 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.prove(proved, gone, *[self.answers] * 4), self.few(TWO, 0))
         # When none is left, no key goes with them.
         self.setUp()
-        self.assertEqual(self.prove(proved, gone, lambda: self.slots.update({self.A1: ""})), 1030)
+        self.assertEqual(self.prove(proved, both_gone), 1030)
         self.assertEqual(len(self.asked), 1)
 
     def test_every_look_asks_every_gateway_a_new_question(self):

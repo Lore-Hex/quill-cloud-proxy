@@ -13,8 +13,9 @@
 # The tool keeps no state and never CHOOSES a VM to delete. If a run fails, is
 # cancelled, or its runner dies before the deletion, the group is simply left
 # one VM larger, which is safe. Run this again with the same region, zone and
-# size and it resumes; or use mode "remove-vm" to delete the extra VM you name,
-# which it does only after proving that the VMs left behind attest.
+# size and it resumes, unless the extra VM landed in the full zone too; or use
+# mode "remove-vm" to delete the extra VM you name, which it does only after
+# proving that the VMs left behind attest.
 #
 # It shares the deploy workflow's concurrency group, so it can never run while a
 # rollout (or a scheduled DNS reconcile) is touching the same groups.
@@ -198,8 +199,8 @@ jobs:
         env:
           MIG: ${{ steps.group.outputs.mig }}
         # The same command without --prepare-only: it resumes, proves afresh
-        # that every VM outside the zone attests and that every sealing key is
-        # held by two gateways that stay, deletes, and verifies.
+        # that every VM outside the zone attests, asks who holds the sealing
+        # keys, deletes, and verifies.
         run: |
           "${RUNNER_TEMP}"/proof-verifier/bin/python3 tools/relieve-mig-stockout.py relieve \
             "${MIG}" "${REGION}" "${ZONE}" --target-size "${TARGET_SIZE}" --silent "${SILENT}"

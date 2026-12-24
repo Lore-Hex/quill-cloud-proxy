@@ -480,9 +480,9 @@ inventory (above), a MIG in neither inventory (4b), a wedged launcher
 other way is safe.
 
 The workflow waits until no release of this repository runs. Before it
-deletes, it asks every gateway for a fresh proof of the keys it holds. Every
-key that one of them proved, and that has not expired, must be held by two
-gateways that stay.
+deletes a gateway, it asks the gateways of the inventory for a fresh proof
+of the keys they hold. Every key that one of them proved, and that has not
+expired, must be held by two gateways that stay.
 
 - **`relieve`** empties one zone. It adds as many gateways as the group has
   in that zone, and deletes those of the zone once all others attest. It is
@@ -494,43 +494,49 @@ gateways that stay.
   holds no key.
 
 A run that fails before it deletes can leave the group enlarged, which is
-safe. Run it again with the same mode, zone and size. The workflow takes the
-region out of the canonical answer before it deletes. The region does not
-come back before its group is stable and all its VMs attest, also when the
-run was refused.
+safe. Run it again with the same mode, zone and size, and it goes on from
+there. If the added VM landed in the full zone as well, that is refused:
+take this VM back with `remove-vm` first. The workflow takes the region out
+of the canonical answer before it deletes.
+`tools/cleanup-enclave-rollout-drains.sh` puts it back, also after a
+refusal, once the group is stable and the addresses that it finds there
+attest.
 
-**A gateway that gives no signed answer.** No release gets past entry while
-there is one, and the workflow does not delete it, because it cannot be told
-which keys it holds. If it cannot be repaired, a person can decide to let it
-go, with the input `silent`, which counts for every gateway that the run
-deletes. It then goes after five looks without an answer that verifies, if
-every key that the others proved is held by two gateways that stay. A key
-that nobody else holds is lost with it, and so is every unfinished batch
-that was sealed to that key. A gateway offers a key to clients only once it
-knows of a holder in every region it hears from. So for a key in use to be
-lost this way, all those holders must have lost it since or go in the same
-run, or the silent gateway heard from no other region when it began to offer
-it. Nothing here proves that neither has happened.
+**A gateway that gives no signed answer**, or that cannot be asked for one.
+No release gets past entry while there is one, and the workflow does not
+delete it, because it cannot be told which keys it holds. If it cannot be
+repaired, a person can decide to let it go, with the input `silent`, which
+counts for every gateway that the run deletes. It then goes after five looks
+in which it gave no answer that verifies and two gateways that stay did, if
+every key that the others proved is held by two that stay. A key that nobody
+else holds is lost with it, and so is every unfinished batch that was sealed
+to that key. A gateway offers a key to clients only once it knows of a
+holder in every region it hears from. So for a key in use to be lost this
+way, all those holders must have lost it since or go in the same run, or the
+silent gateway heard from no other region when it began to offer it. Nothing
+here proves that neither has happened.
 
 A run knows nothing of the runs before it. If one of them was refused
-because fewer than two of the gateways that stay hold a key, the gateway
-that proved that key may be the one that is silent now. Then do not set
-`silent` before two that stay hold the key or it has expired.
-`tools/sealing_key_check.py monitor` shows who holds what (read-only).
+because too few of the gateways that stay hold a key, the gateway that
+proved it may be the one that is silent now, and `silent` would lose that
+key. So wait until it has expired (the refusal says when), or decide to lose
+it.
 
 **A gateway that carries an old drain.** A release writes the metadata value
 `tr-sealing-drain` to the gateways that it replaces, and clears what is left
 when it ends. A value that is left all the same makes entry refuse
 (`invalid_fleet`), and the job that would clear it runs only after entry.
-That needs no removal. When this prints nothing, so that no release runs or
-waits,
+That needs no removal. Let nobody start or re-run a release until this is
+done (a merge to `main` can start one), and see that none is under way: this
+has to list no run, and no error.
 
 ```
-gh run list --workflow deploy-enclave-gcp.yml --limit 100 \
-  --json url,status --jq '.[] | select(.status != "completed")'
+for status in requested queued waiting pending in_progress; do
+  gh run list --workflow deploy-enclave-gcp.yml --status "$status"
+done
 ```
 
-run in a checkout of `main`, with an account that may set the metadata:
+Then, in a checkout of `main`, with an account that may set the metadata:
 
 ```
 python3 tools/release_custody.py drain-cleanup --run-id <the release that wrote it>
@@ -539,8 +545,8 @@ python3 tools/release_custody.py drain-cleanup --run-id <the release that wrote 
 It clears what any release wrote, not only the one that is named, on VMs of a
 stable group that run the group's template with no action pending. It ends
 with status 0 in any case: read what it prints, and repeat it when what kept
-it from a VM is over. It names, and never clears, a value in a pending region
-and one that no release wrote.
+it from a VM is over. A value that no release wrote is named and never
+cleared.
 
 **Exit, `continuity-after`.** Every region is rolled. The job reads the
 baseline that the entry wrote and waits at most four minutes. It can end

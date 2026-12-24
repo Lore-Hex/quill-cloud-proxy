@@ -507,8 +507,9 @@ Log lines (the address is shown as `<balancer>`):
 | `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3, or 1 if the pass ended before the rest of the check was in |
 
 A withdrawal that lasts is alerted on. The usual cause is an instance that
-does not attest: the reasons name it. Drain its region (below), after which
-the balancer is publishable on the others. The instance itself goes only as
+does not attest: the reasons name it. If enough instances of the other regions
+attest, drain its region (below), after which the balancer is publishable on
+the others. The instance itself goes only as
 [enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says.
 
 ### Below the floor
@@ -1246,9 +1247,11 @@ it`).
 - A set that cannot change the capacity fails before the drain is recorded.
 
 To take a region out of the canonical answer and the balancer by hand, set an
-operator drain. The next scheduled pass changes the records, unless too few
-attested instances would be left ("Below the floor", above). The region's own
-name (`api-<region>.quillrouter.com`) stays.
+operator drain. First see that enough instances of the other regions attest:
+with the setting on, the drain takes the region's backend to capacity 0
+whatever is left elsewhere. The next scheduled pass changes the records,
+unless too few attested instances are left ("Below the floor", above). The
+region's own name (`api-<region>.quillrouter.com`) stays.
 
 ```bash
 QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
