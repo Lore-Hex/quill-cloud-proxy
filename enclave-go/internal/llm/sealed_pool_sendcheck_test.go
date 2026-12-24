@@ -967,6 +967,32 @@ func TestChutesHandsOutANonceOnce(t *testing.T) {
 	}
 }
 
+// TestChutesNonceBelongsToItsInstance: two instances can have a nonce with the
+// same text. Each of them hands out its own once, and neither hands it out again
+// when it comes back with another pool.
+func TestChutesNonceBelongsToItsInstance(t *testing.T) {
+	client := newChutesE2EE("fixture")
+	for i, key := range []string{"one pool", "another pool"} {
+		client.noncePools[key] = &chutesNoncePool{expiresAt: time.Now().Add(time.Minute), instances: []chutesInstance{
+			{InstanceID: "first", Nonces: []string{"same"}},
+			{InstanceID: "second", Nonces: []string{"same"}},
+		}}
+		var got []string
+		for range 3 {
+			if invocation := client.takeCachedInvocation(key, nil); invocation != nil {
+				got = append(got, invocation.instanceID+" "+invocation.nonce)
+			}
+		}
+		want := []string{"first same", "second same"}
+		if i > 0 {
+			want = nil
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s handed out %q, want %q", key, got, want)
+		}
+	}
+}
+
 // TestChutesPoolOutlivesOneInvocation: an invocation whose fetch of the
 // instances failed throws the pool away before it asks once more. When its own
 // check refused the fetch, or its context was over, the pool stays: another
