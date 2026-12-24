@@ -193,7 +193,7 @@ func run(ctx context.Context, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	c, err := near.NewInferenceClient(options(key, catalog))
+	c, err := near.NewInferenceClient(options(key, catalog, time.Now))
 	if err != nil {
 		return err
 	}

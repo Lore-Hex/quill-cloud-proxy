@@ -44,7 +44,7 @@ func TestSignedStream(t *testing.T) {
 		{"short namespace", strings.Replace(request, salt, "ab", 1), chunk + done, "provider_tee", worker, 0, false},
 		{"invalid namespace", strings.Replace(request, salt, strings.Repeat("x", 64), 1), chunk + done, "provider_tee", worker, 0, false},
 		{"gateway-only", request, chunk + done, "gateway", worker, 1, false},
-		{"wrong signer", request, chunk + done, "provider_tee", gateway, 1, false},
+		{"receipt from another deployment", request, chunk + done, "provider_tee", gateway, 1, false},
 		{"wrong model", strings.Replace(request, model, "other", 1), chunk + done, "provider_tee", worker, 0, false},
 		{"missing usage", request, strings.Replace(chunk, "usage", "omitted", 1) + done, "provider_tee", worker, 1, false},
 		{"usage mismatch", request, strings.Replace(chunk, "tokens\":3", "tokens\":7", 1) + done, "provider_tee", worker, 1, false},
@@ -66,21 +66,42 @@ func TestSignedStream(t *testing.T) {
 	}
 }
 
+// The receipt must be for this answer and name one worker of the dedicated host.
+func TestReceiptNamesOneDedicatedWorker(t *testing.T) {
+	var dedicated near.VerifiedAttestation
+	dedicated.Deployment.RuntimeMeasurements.ComposeHash = worker
+	for name, tc := range map[string]struct {
+		id      string
+		workers []near.VerifiedAttestation
+		pass    bool
+	}{
+		"one worker":     {"test", []near.VerifiedAttestation{dedicated}, true},
+		"no worker":      {"test", nil, false},
+		"two workers":    {"test", []near.VerifiedAttestation{dedicated, dedicated}, false},
+		"another answer": {"other", []near.VerifiedAttestation{dedicated}, false},
+	} {
+		s := &fakeSession{response: chunk + done, proof: near.VerifiedCompletionResult{ID: tc.id, SignatureKind: "provider_tee", Attestations: tc.workers}}
+		if data, err := invoke(t.Context(), s, []byte(request)); (err == nil) != tc.pass || (len(data) > 0) != tc.pass {
+			t.Errorf("%s: err=%v, %d bytes", name, err, len(data))
+		}
+	}
+}
+
 func TestGatewayReleasePin(t *testing.T) {
-	verify := options("synthetic", nil).GatewayVerification.DeploymentVerifier
+	verify := options("synthetic", nil, reviewDay).GatewayVerification.DeploymentVerifier
 	var deployment near.MeasuredDeployment
-	deployment.RuntimeMeasurements.ComposeHash = "38f2b5bb0a6d02b3639073dd833913122dc43fc30afcb874c23ad60db7c895c1"
+	deployment.RuntimeMeasurements.ComposeHash = "a01a501d51f8f4873c6498fe1bf895d545af7146d4dbff3c4d8ef10b4920b790"
 	if verify(t.Context(), deployment) != nil {
 		t.Fatal("reviewed Cloud API deployment refused")
 	}
-	deployment.RuntimeMeasurements.ComposeHash = "f8d01d5b5d8ba4b1f594a7bb92a9283f339435fd1da044860febaa9dc4a95e5d"
+	deployment.RuntimeMeasurements.ComposeHash = "38f2b5bb0a6d02b3639073dd833913122dc43fc30afcb874c23ad60db7c895c1"
 	if verify(t.Context(), deployment) == nil {
 		t.Fatal("superseded Cloud API deployment accepted")
 	}
 }
 
 func TestPolicyCannotDowngrade(t *testing.T) {
-	o := options("synthetic", nil)
+	o := options("synthetic", nil, reviewDay)
 	if !o.E2EE || o.E2EEVersion != near.E2EEVersion4 || o.ModelKeyMode != "ephemeral" || o.DisableTLSBinding || o.MaxRetries != 0 || !o.ModelVerification.Policy.RequireGPUEvidence || o.GoldenMeasurements == nil {
 		t.Fatal("insecure transport")
 	}
@@ -90,12 +111,13 @@ func TestPolicyCannotDowngrade(t *testing.T) {
 		}
 	}
 	var d near.MeasuredDeployment
-	if o.GatewayVerification.DeploymentVerifier(t.Context(), d) == nil || dedicated(t.Context(), model, d) == nil {
+	if o.GatewayVerification.DeploymentVerifier(t.Context(), d) == nil || dedicated(reviewDay)(t.Context(), model, d) == nil {
 		t.Fatal("unknown deployment accepted")
 	}
 	d.RuntimeMeasurements.ComposeHash = worker
+	d.RuntimeMeasurements.InstanceID = instance
 	d.ComposeManager = &near.VerifiedComposeManagerAttestation{TCBStatus: "UpToDate"}
-	if dedicated(t.Context(), model, d) == nil {
+	if dedicated(reviewDay)(t.Context(), model, d) == nil {
 		t.Fatal("unreviewed history")
 	}
 	if _, err := o.GoldenMeasurements.Verify(t.Context(), near.VerifiedAttestation{}, nil); err == nil {
