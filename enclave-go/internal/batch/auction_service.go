@@ -201,6 +201,9 @@ type auctionJob struct {
 	// record's.
 	Sealed   bool   `json:"sealed,omitempty"`
 	EndBound *int64 `json:"end_bound,omitempty"`
+	// Ending is set in the active record of a sealed job alone, once it is
+	// decided that the job ends.
+	Ending *sealedPoolEnding `json:"ending,omitempty"`
 }
 
 func (j auctionJob) storedPoolInfo() *PoolInfo {
@@ -227,7 +230,7 @@ func (j auctionJob) publicBatch() Batch {
 		MinPrivacy:   j.MinPrivacy,
 		OrderID:      j.OrderID,
 	}
-	if j.State == auctionStateRegistering {
+	if j.State == auctionStateRegistering && j.Ending == nil {
 		b.Status = StatusValidating
 	}
 	return b
@@ -332,6 +335,9 @@ func decodeAuctionJob(data []byte) (auctionJob, error) {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
 	if _, err := decodeAuctionKeptResults(aj.KeptResults, aj.RequestCounts.Total); err != nil {
+		return aj, fmt.Errorf("invalid auction batch metadata")
+	}
+	if !validSealedPoolEnding(aj) {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
 	seenGrants := make(map[string]struct{}, len(aj.Grants))
@@ -1240,6 +1246,11 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 	}
 	if aj.OwnerLookupHash != trustedrouter.LookupHash(bearer) {
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
+	}
+	// A sealed job is read with its two headers, a Pool job as a managed one
+	// (PrepareGet): without them the read ends here.
+	if sealedPoolJob(aj) {
+		return nil, sealedHeaderRequiredError()
 	}
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowRead)

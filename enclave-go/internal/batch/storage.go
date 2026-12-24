@@ -1016,13 +1016,14 @@ func (s *Service) loadAuctionJobAs(ctx context.Context, stored StoredObject, cal
 }
 
 // servesHeldJob reports whether this image serves the job of a verified
-// context: every job of schema 1, and of schema 2 a sealed managed job with
+// context: every job of schema 1, and of schema 2 a sealed managed job
+// (docs/design/sealed-batches-first-launch.md) and a sealed Pool job with
+// terms of the first version (docs/design/sealed-pool-orders.md), each with
 // its seal, which workers run, finish and give up and reads answer whatever
-// the switches say (docs/design/sealed-batches-first-launch.md). A schema 2
-// job that is unsealed, or a Pool job, is reserved for a later program and
-// is passed over.
+// the switches say. A schema 2 job that is unsealed, or a sealed Pool job
+// with other terms, is reserved for a later program and is passed over.
 func servesHeldJob(job *heldJob) bool {
-	return job.schema == format3.RecordSchema || sealedManagedContext(job)
+	return job.schema == format3.RecordSchema || sealedManagedContext(job) || sealedPoolContext(job)
 }
 
 // sealedManagedContext reports whether a verified context is a sealed managed
@@ -1361,7 +1362,7 @@ func shadowRecordAgrees(data []byte, m format3.Manifest) bool {
 
 func validRecordFor(op *storageOperation, data []byte) bool {
 	if op.job.manifest.Kind == format3.KindPool {
-		if op.job.schema == sealedfmt.RecordSchema {
+		if op.job.schema == sealedfmt.RecordSchema && !sealedPoolContext(op.job) {
 			return false
 		}
 		j, err := decodeAuctionJob(data)

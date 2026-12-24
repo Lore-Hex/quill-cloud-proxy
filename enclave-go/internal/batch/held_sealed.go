@@ -19,9 +19,9 @@ var (
 	// key.
 	ErrSealedEncapsulation = errors.New("batch: the encapsulation is not valid for the sealing key")
 
-	// errSealedManifest: a manifest that is not a sealed managed manifest was
-	// given to sealSealedManifest.
-	errSealedManifest = errors.New("batch: the manifest is not a sealed managed manifest")
+	// errSealedManifest: a manifest that is not the manifest of a sealed job
+	// was given to sealSealedManifest.
+	errSealedManifest = errors.New("batch: the manifest is not a sealed job's manifest")
 )
 
 // SealedKeyring is what only the sealed create asks of the held keys, beside

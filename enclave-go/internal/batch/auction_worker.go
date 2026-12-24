@@ -815,6 +815,10 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 	aj, err := s.loadAuctionJob(ctx, stored, "")
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowClaim)
+	if err == nil && sealedPoolJob(aj) {
+		s.sealedPoolOrderReady(ctx, stored, aj)
+		return
+	}
 	if err != nil || !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
@@ -2351,19 +2355,7 @@ func (s *Service) storeAuctionItemStateCheckpoint(
 	run string,
 	state auctionItemState,
 ) error {
-	encoded, err := json.Marshal(auctionItemStateCheckpoint{
-		Finished:          state.finished,
-		Failed:            state.failed,
-		Usage:             state.usage,
-		CostMicrodollars:  state.usage.CostMicrodollars,
-		GenerationID:      state.usage.GenerationID,
-		Provider:          state.usage.Provider,
-		Region:            state.usage.Region,
-		GrantID:           state.grantID,
-		GrantInputTokens:  state.capped.Input,
-		GrantCachedTokens: state.capped.Cached,
-		GrantOutputTokens: state.capped.Output,
-	})
+	encoded, err := marshalAuctionItemState(state)
 	if err != nil {
 		return err
 	}
@@ -2417,26 +2409,7 @@ func (s *Service) openAuctionItemState(
 		return auctionItemState{}, err
 	}
 	defer clear(plaintext)
-	var cp auctionItemStateCheckpoint
-	if err := json.Unmarshal(plaintext, &cp); err != nil {
-		return auctionItemState{}, err
-	}
-	cp.Usage.CostMicrodollars = cp.CostMicrodollars
-	cp.Usage.GenerationID = cp.GenerationID
-	cp.Usage.Provider = cp.Provider
-	cp.Usage.Region = cp.Region
-	return auctionItemState{
-		finished: cp.Finished,
-		failed:   cp.Failed,
-		usage:    cp.Usage,
-		grantID:  cp.GrantID,
-		capped: auctionCappedTokens{
-			Input:  cp.GrantInputTokens,
-			Cached: cp.GrantCachedTokens,
-			Output: cp.GrantOutputTokens,
-		},
-		run: run,
-	}, nil
+	return unmarshalAuctionItemState(plaintext, run)
 }
 
 func auctionStateForCheckpoint(cp auctionItemCheckpoint, run string) auctionItemState {
@@ -2687,6 +2660,9 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if err != nil {
 		return true
 	}
+	if sealedPoolJob(aj) {
+		return s.scanSealedPoolJob(ctx, stored, aj)
+	}
 	if aj.State == auctionStateRegisteredOld {
 		s.logf("batch.auction_old_format id=%q", aj.ID)
 		return true
@@ -2818,7 +2794,8 @@ func (s *Service) logAuctionDeadlineWait(aj auctionJob, res *trustedrouter.Aucti
 func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) {
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowClaim)
-	if aj.State != auctionStateRegistering {
+	// A sealed job was accepted by its record: no sweep takes one.
+	if aj.State != auctionStateRegistering || sealedPoolJob(aj) {
 		return
 	}
 	lease, ok, err := s.claimAuctionJob(ctx, stored, aj)
@@ -2903,7 +2880,7 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObject, aj auctionJob) {
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowClaim)
-	if !auctionStateIsRegistered(aj.State) || aj.terminal() {
+	if !auctionStateIsRegistered(aj.State) || aj.terminal() || sealedPoolJob(aj) {
 		return
 	}
 	lease, ok, err := s.claimAuctionJob(ctx, stored, aj)
