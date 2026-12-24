@@ -81,7 +81,7 @@ func TestSettlementFailureAfterGenerationIsNotRetryable(t *testing.T) {
 	}))
 	defer server.Close()
 
-	trGateway := trustedrouter.New(server.URL, "internal-token", server.Client())
+	trGateway := trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client()))
 	streamer := &fakeStreamingLLM{}
 	serverConn, client := net.Pipe()
 	defer client.Close()

@@ -193,6 +193,11 @@ func inMemoryGateway(rt func(*http.Request) (*http.Response, error)) *trustedrou
 	return trustedrouter.New("https://trustedrouter.com", "internal-test", &http.Client{Transport: roundTripFunc(rt)})
 }
 
+// inMemoryRouter is inMemoryGateway for a test whose requests are sent again.
+func inMemoryRouter(t testing.TB, rt func(*http.Request) (*http.Response, error)) *trustedrouter.Client {
+	return trustedrouter.New("https://trustedrouter.com", "internal-test", routerPaths(t, &http.Client{Transport: roundTripFunc(rt)}))
+}
+
 func jsonResponse(r *http.Request, status int, body string) *http.Response {
 	return &http.Response{
 		StatusCode: status,
@@ -720,7 +725,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(releaseSettle) }) }
 			defer release()
-			gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+			gateway := inMemoryRouter(t, func(r *http.Request) (*http.Response, error) {
 				close(settleEntered)
 				<-releaseSettle
 				return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
@@ -1442,7 +1447,7 @@ func TestASettleOutOfTimeIsSavedWhenItsGatewayDies(t *testing.T) {
 				syncCalls := 0
 				var began time.Time // of the settle, which tries async-v1 first
 				var older []time.Duration
-				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+				gateway := inMemoryRouter(t, func(r *http.Request) (*http.Response, error) {
 					if r.URL.Path == "/internal/gateway/settle" && r.Header.Get("X-TR-Settlement-Mode") == "" {
 						mu.Lock()
 						older = append(older, time.Since(began))

@@ -249,8 +249,10 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 	policy := normalizeRetryPolicy(retryPolicy{attempts: 3, baseDelay: 250 * time.Millisecond, maxDelay: time.Second})
 	reason := "ticket_expiry_margin"
 	if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {
+		attemptCtx := retryCtx
 		for attempt := 1; attempt <= policy.attempts; attempt++ {
-			result, retry, why := c.asyncSettlementAttempt(retryCtx, endpoint, raw, hash, a.charge, auth)
+			result, retry, why := c.asyncSettlementAttempt(attemptCtx, endpoint, raw, hash, a.charge, auth)
+			attemptCtx = aroundNodesContext(retryCtx)
 			reason = why
 			if result != nil {
 				a.accepted = result
@@ -266,7 +268,8 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 		}
 	}
 	asyncLog("fallback", reason)
-	result, hard, err := c.snapshotSyncSettlement(retryCtx, endpoint, raw, hash, a.charge, auth)
+	// The nodes read no snapshot sync settle: they only pass it on.
+	result, hard, err := c.snapshotSyncSettlement(aroundNodesContext(retryCtx), endpoint, raw, hash, a.charge, auth)
 	if hard {
 		a.legacy = true
 		asyncLog("legacy_fallback", "snapshot_sync_"+err.Error())

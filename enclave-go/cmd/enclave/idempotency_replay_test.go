@@ -52,10 +52,10 @@ func newReplayRouterDouble() *replayRouterDouble {
 	}
 }
 
-func (r *replayRouterDouble) client() *trustedrouter.Client {
-	return trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{
+func (r *replayRouterDouble) client(t testing.TB) *trustedrouter.Client {
+	return trustedrouter.New("https://trustedrouter.com", "internal-token", routerPaths(t, &http.Client{
 		Transport: roundTripFunc(r.roundTrip),
-	})
+	}))
 }
 
 func (r *replayRouterDouble) roundTrip(request *http.Request) (*http.Response, error) {
@@ -219,11 +219,11 @@ func TestPQIdempotencyReplay(t *testing.T) {
 			r := newReplayRouterDouble()
 			p := &replayPQFactory{}
 			const header = "Idempotency-Key: one-invocation"
-			a := runReplayRequest(r.client(), p, header, modes[0])
+			a := runReplayRequest(r.client(t), p, header, modes[0])
 			if a.err != nil || a.status != http.StatusOK {
 				t.Fatalf("first: %d %v %s", a.status, a.err, a.body)
 			}
-			assertReplayConflict(t, runReplayRequest(r.client(), p, header, modes[1]))
+			assertReplayConflict(t, runReplayRequest(r.client(t), p, header, modes[1]))
 			n, settled, nonces, problems := r.snapshot("one-invocation")
 			assertNoReplayRouterProblems(t, problems)
 			if n != 2 || settled != 1 || len(nonces) != 2 || nonces[0] == nonces[1] || p.strict.dispatches.Load()+p.dispatches.Load() != 1 || (p.strict.dispatches.Load() == 1) != modes[0] {
@@ -234,7 +234,7 @@ func TestPQIdempotencyReplay(t *testing.T) {
 	for _, h := range []string{"Idempotency-Key: ", "Idempotency-Key: first\r\niDeMpOtEnCy-KeY: second"} {
 		r := newReplayRouterDouble()
 		p := &replayPQFactory{}
-		res := runReplayRequest(r.client(), p, h, true)
+		res := runReplayRequest(r.client(t), p, h, true)
 		if res.err != nil || res.status != 400 || !strings.Contains(string(res.body), "invalid_idempotency_key") || len(r.authorizeAttempts) != 0 || p.strict.dispatches.Load() != 0 || p.dispatches.Load() != 0 {
 			t.Fatalf("ambiguous key: %d %s", res.status, res.body)
 		}
@@ -277,8 +277,8 @@ func TestPublicIdempotencyReplayGuard(t *testing.T) {
 	t.Run("sequential requests dispatch and settle once", func(t *testing.T) {
 		router := newReplayRouterDouble()
 		provider := &replayCountingProvider{}
-		first := runReplayPublicRequest(router.client(), provider, "sequential-key")
-		second := runReplayPublicRequest(router.client(), provider, "sequential-key")
+		first := runReplayPublicRequest(router.client(t), provider, "sequential-key")
+		second := runReplayPublicRequest(router.client(t), provider, "sequential-key")
 		if first.err != nil || first.status != http.StatusOK {
 			t.Fatalf("first response status=%d err=%v body=%s", first.status, first.err, first.body)
 		}
@@ -303,7 +303,7 @@ func TestPublicIdempotencyReplayGuard(t *testing.T) {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				responses <- runReplayPublicRequest(router.client(), provider, "concurrent-key")
+				responses <- runReplayPublicRequest(router.client(t), provider, "concurrent-key")
 			}()
 		}
 		workers.Wait()
@@ -338,7 +338,7 @@ func TestPublicIdempotencyReplayGuard(t *testing.T) {
 		router.records["existing-key"] = replayAuthorizationRecord{authorizationID: "auth-existing", nonce: originalNonce}
 		router.firstAttempt503 = true
 		provider := &replayCountingProvider{}
-		response := runReplayPublicRequest(router.client(), provider, "existing-key")
+		response := runReplayPublicRequest(router.client(t), provider, "existing-key")
 		assertReplayConflict(t, response)
 		attempts, settlements, nonces, problems := router.snapshot("existing-key")
 		assertNoReplayRouterProblems(t, problems)
@@ -353,7 +353,7 @@ func TestPublicIdempotencyReplayGuard(t *testing.T) {
 		router.firstAttempt503 = true
 		router.storeBeforeFirst503 = true
 		provider := &replayCountingProvider{}
-		response := runReplayPublicRequest(router.client(), provider, "new-retry-key")
+		response := runReplayPublicRequest(router.client(t), provider, "new-retry-key")
 		if response.err != nil || response.status != http.StatusOK {
 			t.Fatalf("response status=%d err=%v body=%s", response.status, response.err, response.body)
 		}
@@ -369,7 +369,7 @@ func TestPublicIdempotencyReplayGuard(t *testing.T) {
 		router := newReplayRouterDouble()
 		router.records["old-router-key"] = replayAuthorizationRecord{authorizationID: "auth-old"}
 		provider := &replayCountingProvider{}
-		response := runReplayPublicRequest(router.client(), provider, "old-router-key")
+		response := runReplayPublicRequest(router.client(t), provider, "old-router-key")
 		assertReplayConflict(t, response)
 		attempts, settlements, _, problems := router.snapshot("old-router-key")
 		assertNoReplayRouterProblems(t, problems)

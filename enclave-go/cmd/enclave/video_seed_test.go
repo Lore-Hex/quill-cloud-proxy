@@ -166,7 +166,7 @@ func TestVideoUnseededAuthorizationErrorBytesUnchanged(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"error":{"message":"legacy unavailable","type":%q,"code":"legacy_code"}}`, errorType)
 			}))
 			defer control.Close()
-			s := &videoService{control: trustedrouter.New(control.URL, "internal", control.Client()), providers: video.NewRegistryWithProviders(video.NewFALVideoClientAt("test", control.URL, control.Client()))}
+			s := &videoService{control: trustedrouter.New(control.URL, "internal", routerPaths(t, control.Client())), providers: video.NewRegistryWithProviders(video.NewFALVideoClientAt("test", control.URL, control.Client()))}
 			var got, want bytes.Buffer
 			s.serveCreate(t.Context(), &got, []byte(`{"model":"minimax/h3-max","prompt":"cube"}`), "test", "idem")
 			writeErrorWithSourceHeaders(&want, 503, "legacy unavailable", "router", map[string]string{"Retry-After": "1"})

@@ -47,9 +47,9 @@ func TestAuthorizeRetryStaysOnAuthorityThatReceivedFirstAttempt(t *testing.T) {
 						switch request.URL.Path {
 						case "/internal/gateway/authorize":
 							fallbackAuthorizeAttempts++
-							if fallbackAuthorizeAttempts == 1 {
-								return response(request, status, `{"error":{"message":"retry here","type":"service_unavailable"}}`), nil
-							}
+							return response(request, status, `{"error":{"message":"retry here","type":"service_unavailable"}}`), nil
+						case "/v1/internal/gateway/authorize":
+							fallbackAuthorizeAttempts++
 							return response(request, http.StatusOK, `{"data":{"authorization_id":"auth_fallback"}}`), nil
 						case "/internal/gateway/settle":
 							return response(request, http.StatusOK, `{"data":{"generation_id":"gen_fallback","settled":true}}`), nil

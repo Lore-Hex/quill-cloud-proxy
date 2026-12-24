@@ -286,7 +286,7 @@ func TestBatchNativeSettleClassifiesTerminalControlPlaneErrors(t *testing.T) {
 				}, nil
 			})}
 			authorizer := &batchNativeAuthorizer{
-				gateway: trustedrouter.New("https://trustedrouter.com", "internal", httpClient),
+				gateway: trustedrouter.New("https://trustedrouter.com", "internal", routerPaths(t, httpClient)),
 			}
 			handle, err := json.Marshal(batchNativeAuthorizationHandle{
 				AuthorizationID: "auth-1",

@@ -441,7 +441,7 @@ func TestRequestEndPhaseTimings(t *testing.T) {
 			ctx, checkGrowth := captureGrowthPair(ctx)
 			router := newReplayRouterDouble()
 			router.firstAttempt503 = tc.retry
-			gateway := trustedrouter.New("https://trustedrouter.com", "private-internal-key", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gateway := trustedrouter.New("https://trustedrouter.com", "private-internal-key", routerPaths(t, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path == "/internal/gateway/authorize" || r.URL.Path == "/internal/gateway/settle" {
 					clock.advance(10)
 				}
@@ -454,7 +454,7 @@ func TestRequestEndPhaseTimings(t *testing.T) {
 					}
 				}
 				return router.roundTrip(r)
-			})})
+			})}))
 			if tc.noGateway {
 				gateway = nil
 			}

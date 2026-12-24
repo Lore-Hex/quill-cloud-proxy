@@ -86,7 +86,7 @@ func (f *faultyControlPlane) serve(t *testing.T) *trustedrouter.Client {
 		}
 	}))
 	t.Cleanup(server.Close)
-	return trustedrouter.New(server.URL, "internal-token", server.Client())
+	return trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client()))
 }
 
 const hostedBody = `{"model":"typesafe-ai/jev",%s"state":"` + privateState + `","questions":{

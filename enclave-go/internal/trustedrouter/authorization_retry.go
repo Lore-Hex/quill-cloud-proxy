@@ -220,12 +220,16 @@ func (c *Client) postJSONBytesWithRetryFromEndpoint(
 		shouldRetry = retryableAuthorizationError
 	}
 	var lastRetryableErr error
-	// body and bootAuthHeader were produced together before the loop and are
-	// reused verbatim for every attempt.
+	// body is reused verbatim for every attempt. A retry goes around the fast
+	// path's nodes, signed for the path that it is sent to.
 	for attempt := 1; attempt <= policy.attempts; attempt++ {
 		attemptCtx, completeShadowAttempt := c.beginShadowAttempt(retryCtx, path)
+		attemptBootAuth := bootAuthHeader
+		if attempt > 1 {
+			attemptCtx, attemptBootAuth = c.aroundNodes(attemptCtx, path, body, bootAuthHeader)
+		}
 		selectedEndpoint, err := c.postJSONBytesWithBootAuthAtEndpoint(
-			attemptCtx, path, body, out, pinnedEndpoint, bootAuthHeader,
+			attemptCtx, path, body, out, pinnedEndpoint, attemptBootAuth,
 		)
 		if completeShadowAttempt != nil {
 			completeShadowAttempt(err, err != nil && shouldRetry(err))
