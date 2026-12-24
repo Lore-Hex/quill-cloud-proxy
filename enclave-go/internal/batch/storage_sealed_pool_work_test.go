@@ -28,6 +28,8 @@ type sealedPoolWork struct {
 	signs        *signHookKeyring
 	serviceClock *fakeServiceClock
 	workers      []*Service
+	// batch is the job as its client knows it.
+	batch sealedfmt.Batch
 	// book is the control plane's book when the test has one that keeps
 	// account (openBook), and nil when the fakes answer for themselves.
 	book *sealedPoolBook
@@ -45,12 +47,57 @@ func newSealedPoolWork(t *testing.T, change func(*auctionJob)) *sealedPoolWork {
 		signs:             &signHookKeyring{fakeSealedKeyring: f.sealed},
 		serviceClock:      &fakeServiceClock{at: f.clocks.clocks().Custody().Add(sealedServiceAhead)},
 	}
+	w.batch = sealedfmt.Batch{ID: w.id, HeaderHash: [sealedfmt.HashSize]byte{0x33}, Header: sealedfmt.Header{
+		Suite: sealedfmt.SuiteX25519, KeyID: strings.Repeat("0", 32), Endpoint: w.pool.Endpoint, Model: w.pool.Model,
+		Count: int64(w.pool.RequestCounts.Total), Owner: w.pool.OwnerLookupHash,
+		ResultSuite: sealedfmt.SuiteX25519, ResultKey: w.resultKey.PublicKey().Bytes(),
+		Pool: &sealedfmt.PoolTerms{MaxPrice: "50%", FinishWithin: "3d", OnDeadline: "cancel", MinPrivacy: "confidential"},
+	}}
 	w.orders.registerFn = w.placed("new", nil)
 	w.service = w.worker(t, "worker-a")
 	// What the tests write themselves is sealed with this gateway's
 	// permission, which wait renews.
 	w.writer = &heldProtector{keys: &permittedKeys{keyring: w.keys, permissions: w.service.storage.marks.permissions}}
 	return w
+}
+
+// createdSealedPool is the work on a job of three items that a gateway took from
+// its client as a sealed create. That gateway is returned too. It reads the job
+// for its owner, and no work is done there.
+func createdSealedPool(t *testing.T) (*sealedPoolWork, *Service) {
+	t.Helper()
+	w := newSealedPoolWork(t, nil)
+	front, err := New(Options{
+		Store: w.hooks, Protector: noCloudProtector{t}, Keys: allowKeys{"owner": true}, Executor: &fakeOrdinaryExecutor{},
+		Now: w.clocks.clocks().Custody, Logf: w.logf, SealedFanOutModel: noModelFansOut, SealedPoolCreate: sealedPoolCreateAccept,
+		Auction: &AuctionOptions{Orders: w.orders, Grants: w.grants, Executor: w.executor, Route: trustedrouter.ConfidentialAuctionRoute},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := front.ConfigureHeldStorage(HeldRuntime{Keys: w.keys, Sealed: w.signs, Signer: w.signs, Clocks: w.clocks.clocks()}); err != nil {
+		t.Fatal(err)
+	}
+	front.storage.marks.writeAll(t.Context())
+	w.workers = append(w.workers, front)
+
+	var requests [][]byte
+	for _, item := range defaultSealedRunRequests() {
+		request, err := json.Marshal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requests = append(requests, request)
+	}
+	var body []byte
+	body, w.batch, w.resultKey = makePoolSealedCreate(t, w.sealed, "/v1/chat/completions", sealedPoolTestModel, sealedPoolTestBlock, requests)
+	if answer := front.CreateSealedAnswer(t.Context(), "owner", body); answer.Err != nil || answer.Status != http.StatusAccepted {
+		t.Fatalf("the create = %d %s; logged %q", answer.Status, errorJSON(t, answer.Err), w.logged(""))
+	}
+	w.id, w.name, w.manifestName = w.batch.ID, auctionActiveJobName(w.batch.ID), auctionManifestObjectName(w.batch.ID)
+	_, w.pool = w.loaded(t, w.service)
+	w.held = w.pool.storage.job
+	return w, front
 }
 
 // worker is another gateway over the same store.
@@ -128,6 +175,31 @@ func (w *sealedPoolWork) wait(t *testing.T, d time.Duration) {
 func (w *sealedPoolWork) waitTo(t *testing.T, at int64) {
 	t.Helper()
 	w.wait(t, time.Unix(at, 0).Sub(w.clocks.clocks().Custody()))
+}
+
+// waitWorking is wait while a gateway works on the job in ctx and looks for a
+// marker of it, as its heartbeat does.
+func (w *sealedPoolWork) waitWorking(ctx context.Context, t *testing.T, d time.Duration) {
+	t.Helper()
+	for ; d > 0; d -= time.Minute {
+		w.wait(t, min(d, time.Minute))
+		if op := storageFrom(ctx); op != nil {
+			if err := op.clear.lookUnder(t.Context(), op.checkLease); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+}
+
+// waitUntil waits for what another goroutine of the test brings about.
+func waitUntil(t *testing.T, came func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !came(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Error("waited for ten seconds")
+			return
+		}
+	}
 }
 
 // The times of the job, on the custody clock.
@@ -335,13 +407,7 @@ func (w *sealedPoolWork) requireFinished(t *testing.T, want sealedPoolEnd) seale
 		}
 		answers = append(answers, answer)
 	}
-	batch := sealedfmt.Batch{ID: w.id, HeaderHash: [sealedfmt.HashSize]byte{0x33}, Header: sealedfmt.Header{
-		Suite: sealedfmt.SuiteX25519, KeyID: strings.Repeat("0", 32), Endpoint: w.pool.Endpoint, Model: w.pool.Model,
-		Count: int64(w.pool.RequestCounts.Total), Owner: w.pool.OwnerLookupHash,
-		ResultSuite: sealedfmt.SuiteX25519, ResultKey: w.resultKey.PublicKey().Bytes(),
-		Pool: &sealedfmt.PoolTerms{MaxPrice: "50%", FinishWithin: "3d", OnDeadline: "cancel", MinPrivacy: "confidential"},
-	}}
-	opened, err := sealedfmt.CheckFinished(object.data, answers, batch, heldTestEpoch, w.resultKey, w.sealed.signingPublicKey())
+	opened, err := sealedfmt.CheckFinished(object.data, answers, w.batch, heldTestEpoch, w.resultKey, w.sealed.signingPublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}

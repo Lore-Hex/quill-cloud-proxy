@@ -241,10 +241,17 @@ type sealedPoolPass struct {
 	replaceSummary int64
 	// input is the job's opened input, once the pass needed it (openInput).
 	input *auctionEncryptedPayload
-	// orderEnded says that the book has told this pass that the job's order
-	// has ended, and canceling waits for a cancellation that it asked for.
-	orderEnded bool
-	canceling  sync.WaitGroup
+	// cancelAsked says that this pass has asked the book at the job's deadline
+	// to cancel its order (askToCancel), cancelErr is the error that came back,
+	// and orderEnded says that the book has told the pass that the order has
+	// ended. canceling waits for the cancellation that the end asks for.
+	cancelAsked bool
+	cancelErr   error
+	orderEnded  bool
+	canceling   sync.WaitGroup
+	// gone are, in order, the items whose named answer was gone when this pass
+	// last looked. A line was written about each of them (loadStates).
+	gone []int
 	// finished says that the job's active record is gone, and again that the
 	// pass did not fail and still wants another one after the usual delay.
 	finished, again bool
@@ -381,12 +388,12 @@ func (p *sealedPoolPass) run(ctx context.Context) error {
 		job, _ = p.lease.snapshot()
 	}
 	if job.Ending != nil || p.late {
-		return p.finish(ctx, nil)
+		return p.finish(ctx)
 	}
 	if job.State != auctionStateRegistered || p.service.auction == nil {
 		return nil
 	}
-	states, ended, err := p.work(ctx)
+	ended, err := p.work(ctx)
 	if (errors.Is(err, errAuctionGrantWaiting) || errors.Is(err, errAuctionDeadlineWait)) && p.op.stoppedError() == nil && ctx.Err() == nil {
 		// The book has not decided a settlement, or work of the order is still
 		// under a grant after the job's deadline, and a line says so. It is
@@ -397,7 +404,7 @@ func (p *sealedPoolPass) run(ctx context.Context) error {
 	if err != nil || !ended {
 		return err
 	}
-	return p.finish(ctx, states)
+	return p.finish(ctx)
 }
 
 // sealedPoolJobDue reports whether the look through the stored jobs starts a

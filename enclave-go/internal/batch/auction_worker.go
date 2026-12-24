@@ -1282,7 +1282,11 @@ func (s *Service) recordAndRunClaimedAuctionGrants(
 	active := make([]activeAuctionGrant, 0, len(newGrants))
 	defer func() { stopAuctionGrantRenewers(active) }()
 	for _, g := range newGrants {
-		renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, g.GrantID, claimSentAt)
+		claimedAt := claimSentAt
+		if sealedPoolJob(aj) {
+			claimedAt = sealedPoolClaimedAt(g, claimSentAt, time.Duration(s.auction.GrantLeaseSeconds)*time.Second)
+		}
+		renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, g.GrantID, claimedAt)
 		active = append(active, activeAuctionGrant{grant: g, renewer: renewer})
 	}
 
@@ -1584,12 +1588,18 @@ type auctionGrantRenewer struct {
 // end as this gateway knows it less the margin. A run without a renewer has
 // no lease to watch.
 func (r *auctionGrantRenewer) heldAt(now time.Time) bool {
+	return r.heldBy(func() time.Time { return now })
+}
+
+// heldBy is heldAt for the moment at which it answers: it reads the clock once
+// it has the lock, so that the time it waited for the lock counts.
+func (r *auctionGrantRenewer) heldBy(clock func() time.Time) bool {
 	if r == nil {
 		return true
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return !r.isLost && now.Before(r.giveUpAt)
+	return !r.isLost && clock().Before(r.giveUpAt)
 }
 
 func (r *auctionGrantRenewer) setGiveUpAt(at time.Time) {
@@ -2229,7 +2239,6 @@ func (s *Service) closeAndSettleAuctionGrant(
 			return true, err
 		}
 		entry = auctionJobGrant{ID: grantID, State: auctionGrantStateClosing, Settle: &numbers}
-		s.logGoneSealedAnswers(aj.ID, grantID, states)
 	}
 	return s.settleListedAuctionGrant(ctx, cancelLease, lease, aj, entry)
 }
@@ -2288,6 +2297,9 @@ func (s *Service) trySettleAuctionGrant(
 	refusal, definite := isAuctionControlPlaneDefiniteRefusal(err)
 	if err != nil && !definite {
 		return true, err
+	}
+	if err == nil && sealedPoolJob(aj) && (res == nil || res.GrantID != entry.ID) {
+		return true, errSealedPoolOtherSettlement
 	}
 	var charged int64
 	if err == nil && res != nil {

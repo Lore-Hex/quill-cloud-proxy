@@ -18,9 +18,10 @@ import (
 
 // sealedPoolBook is the control plane's book for the one order of a job, as
 // far as a worker sees it. It keeps a claim for as long as it is renewed, names
-// the claimed grants with every claim, gives the work of a claim that has run
-// out back to the order, and books each settlement once. An order that has ended
-// is not matched any more, and what was matched before goes on.
+// the claimed grants and their ends with every claim, without making them last
+// longer, gives the work of a claim that has run out back to the order, and
+// books each settlement once. An order that has ended is not matched any more,
+// and what was matched before goes on.
 type sealedPoolBook struct {
 	w *sealedPoolWork
 	t *testing.T
@@ -201,6 +202,7 @@ func (b *sealedPoolBook) answerClaim(_ context.Context, req trustedrouter.Auctio
 			grant.claimed, grant.until = true, b.w.serviceClock.now().Add(time.Duration(req.LeaseSeconds)*time.Second)
 		}
 		if grant.settled == nil && !grant.lapsed {
+			grant.LeaseExpiresAt = grant.until.UTC().Format(time.RFC3339Nano)
 			claimed = append(claimed, grant.AuctionClaimedGrant)
 		}
 	}
@@ -570,14 +572,7 @@ func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T
 						// Until then the gateway keeps its lease and looks for
 						// a marker of the job, as its heartbeat does: the hard
 						// end alone stops it.
-						for w.custody() < w.endBound() {
-							w.waitTo(t, min(w.custody()+60, w.endBound()))
-							if op := storageFrom(ctx); op != nil {
-								if err := op.clear.lookUnder(t.Context(), op.checkLease); err != nil {
-									t.Error(err)
-								}
-							}
-						}
+						w.waitWorking(ctx, t, time.Duration(w.endBound()-w.custody())*time.Second)
 						return
 					}
 					w.wait(t, 3*time.Minute)

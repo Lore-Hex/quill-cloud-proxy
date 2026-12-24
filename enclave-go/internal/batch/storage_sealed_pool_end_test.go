@@ -9,7 +9,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -183,6 +185,111 @@ func TestSealedPoolOrderAtTheDeadline(t *testing.T) {
 	})
 }
 
+// calls has every call of the book for the job's order and its grants written
+// down, in order, from now on. A later test double of one of them is not seen.
+func (w *sealedPoolWork) calls() func() []string {
+	var mu sync.Mutex
+	var calls []string
+	note := func(call string) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, call)
+	}
+	status, cancel, claim, renew, settle := w.orders.statusFn, w.orders.cancelFn, w.grants.claimFn, w.grants.renewFn, w.grants.settleFn
+	w.orders.statusFn = func(ctx context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+		note("status")
+		return status(ctx, req)
+	}
+	w.orders.cancelFn = func(ctx context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+		note("cancel")
+		return cancel(ctx, req)
+	}
+	w.grants.claimFn = func(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+		note("claim")
+		return claim(ctx, req)
+	}
+	w.grants.renewFn = func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		note("renew")
+		return renew(ctx, req)
+	}
+	w.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+		note("settle")
+		return settle(ctx, req)
+	}
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := calls
+		calls = nil
+		return out
+	}
+}
+
+// While a settlement stays undecided no pass gets any further than that. The
+// order is cancelled all the same: a pass that begins at the job's deadline or
+// later asks for that before it asks the book for anything else, and once.
+// What comes of it holds nothing up.
+func TestSealedPoolCancelsBeforeItGoesOn(t *testing.T) {
+	for name, c := range map[string]struct {
+		grant   int
+		refusal error
+		// last are the calls of the pass in which the settlement is decided.
+		last []string
+	}{
+		"some items are open":             {1, nil, []string{"cancel", "settle", "claim", "status"}},
+		"every item is answered":          {3, nil, []string{"cancel", "settle"}},
+		"the cancellation is refused":     {1, bookRefusal(http.StatusNotFound, "invalid_api_key"), []string{"cancel", "settle", "claim"}},
+		"it is refused, and all answered": {3, bookRefusal(http.StatusNotFound, "invalid_api_key"), []string{"cancel", "settle", "cancel"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, b := runningSealedPool(t, c.grant)
+			// Left alone, the book would go on with the order.
+			b.expires = b.expires.Add(2 * time.Hour)
+			var undecided error = bookRefusal(http.StatusServiceUnavailable, "pool_unavailable")
+			w.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				if undecided != nil {
+					return nil, undecided
+				}
+				return b.answerSettle(ctx, req)
+			}
+			if c.refusal != nil {
+				w.orders.cancelFn = func(context.Context, trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+					return nil, c.refusal
+				}
+			}
+			calls := w.calls()
+			b.match()
+			w.waitTo(t, w.deadline()-60)
+			for _, want := range [][]string{{"claim", "settle", "renew"}, {"cancel", "settle", "renew"}, {"cancel", "settle", "renew"}, c.last} {
+				if want[len(want)-1] != "renew" {
+					undecided = nil
+				}
+				stored, aj := w.loaded(t, w.service)
+				if want[0] == "cancel" && !w.service.sealedPoolJobDue(aj) {
+					t.Fatal("the job is not due")
+				}
+				w.service.runSealedPoolJob(t.Context(), stored, aj)
+				if got := calls(); !slices.Equal(got, want) {
+					t.Fatalf("the book was asked %q, want %q", got, want)
+				}
+				if b.ended != "" != (c.refusal == nil && want[0] == "cancel") {
+					t.Fatalf("the order is %q", b.ended)
+				}
+				w.wait(t, time.Minute)
+			}
+			if want := map[string]auctionGrantSettleNumbers{"grant-1": bookNumbers(c.grant)}; !reflect.DeepEqual(b.settled(), want) {
+				t.Fatalf("settled for %+v, want %+v", b.settled(), want)
+			}
+			if _, open := w.store.object(w.name); open {
+				// The book never said what became of the order.
+				w.waitTo(t, w.endBound()+45)
+				w.look(t.Context(), w.service)
+			}
+			b.requireEnd(t)
+		})
+	}
+}
+
 // An order that had ended before its job could be registered has no life left:
 // the pass that registers the job brings it to its end as well.
 func TestSealedPoolOrderThatEndedBeforeItsRecord(t *testing.T) {
@@ -312,19 +419,21 @@ func TestSealedPoolSettlementUndecidedAtTheHardEnd(t *testing.T) {
 // It is cancelled and has not timed out, so that nothing says that who was asked
 // took too long, and the numbers stay in the record.
 func TestSealedPoolHardEndCutsOffACall(t *testing.T) {
+	synctest.Test(t, theHardEndCutsOffACall)
+}
+
+func theHardEndCutsOffACall(t *testing.T) {
 	w, b := runningSealedPool(t)
 	w.lookUntil(t, w.service, func(name string) bool {
 		grants := w.grantsNow(t)
 		return name == w.name && len(grants) == 1 && grants[0].State == auctionGrantStateClosing
 	})
-	const left = 50 * time.Millisecond
 	w.waitTo(t, w.endBound()-1)
-	w.wait(t, time.Second-left)
 	var ended error
 	w.grants.settleFn = func(ctx context.Context, _ trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 		<-ctx.Done()
 		ended = ctx.Err()
-		w.wait(t, left)
+		w.wait(t, time.Second)
 		return nil, ended
 	}
 	if err := w.pass(t, w.service); !errors.Is(err, errHardEnd) || !errors.Is(ended, context.Canceled) {
@@ -368,6 +477,11 @@ func TestSealedPoolLastStart(t *testing.T) {
 			w.look(t.Context(), w.service)
 			if n := asked()["claim"]; n != c.claims || len(b.runs) != c.filled {
 				t.Fatalf("%d claims, runs %v", n, b.runs)
+			}
+			// An item that did not start has not ended, and a pass that comes
+			// too late for one has not failed.
+			if ended, failed := w.logged("batch.item_end"), w.logged("batch.sealed_run_failed"); len(ended) != c.filled || len(failed) != 0 {
+				t.Fatalf("logged %q and %q", ended, failed)
 			}
 			w.waitTo(t, max(w.custody(), w.endBound()+45))
 			w.drive(t, w.service)
@@ -469,6 +583,79 @@ func TestSealedPoolNothingGoesOutAfterAnEnd(t *testing.T) {
 				w.waitTo(t, max(w.custody(), w.endBound()+45))
 				w.serviceClock.advance(leasePast)
 				w.drive(t, w.worker(t, "worker-b"))
+			})
+		}
+	}
+}
+
+// The hard end is a time on the custody clock and on the running clock, and a
+// send goes out while neither has come to it. Here a send waits until the
+// running clock alone is there. The custody clock has time left, and the
+// permission, the clearance, the job's lease and the grant's claim are good. A
+// second earlier the same send goes out.
+func TestSealedPoolHardEndOnTheRunningClock(t *testing.T) {
+	for what, left := range map[string]time.Duration{"a request": 9*time.Minute + 20*time.Second, "a settlement": 10 * time.Minute} {
+		for early, sent := range map[time.Duration]bool{0: false, time.Second: true} {
+			t.Run(fmt.Sprintf("%s, %s before it", what, early), func(t *testing.T) {
+				w, b := runningSealedPool(t)
+				w.service.lease = time.Hour
+				b.match()
+				w.waitTo(t, w.endBound()-int64(left/time.Second))
+				waited := false
+				wait := func(ctx context.Context) error {
+					if waited {
+						return sendcheck.Check(ctx)
+					}
+					waited = true
+					op := storageFrom(ctx)
+					for rest := left - early; rest > 0; rest -= time.Minute {
+						w.clocks.advanceRunning(min(rest, time.Minute))
+						if err := op.clear.lookUnder(t.Context(), op.checkLease); err != nil {
+							t.Error(err)
+						}
+					}
+					if err := op.checkLease(); err != nil || w.custody() >= w.endBound() {
+						t.Errorf("the lease: %v; %d s are left on the custody clock", err, w.endBound()-w.custody())
+					}
+					// The reason says that the permission and the clearance,
+					// which are asked first, were good.
+					err := sendcheck.Check(ctx)
+					if sent != (err == nil) || err != nil && !errors.Is(err, errHardEnd) {
+						t.Errorf("the check says %v", err)
+					}
+					return err
+				}
+				if what == "a request" {
+					w.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+						if err := wait(ctx); err != nil {
+							return 0, "", nil, trustedrouter.AuctionGrantOutcome{Authorized: true}, err
+						}
+						return b.run(ctx, owner, endpoint, body, key, grant)
+					}
+				} else {
+					w.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+						if err := wait(ctx); err != nil {
+							return nil, err
+						}
+						return b.answerSettle(ctx, req)
+					}
+				}
+				w.look(t.Context(), w.service)
+				if !waited {
+					t.Fatal("the pass did not get there")
+				}
+				if ran := len(b.runs) > 0; ran != (sent || what == "a settlement") || len(b.settled()) > 0 != sent {
+					t.Fatalf("the items ran %v times; settled for %+v", b.runs, b.settled())
+				}
+				if !sent {
+					w.executor.fn, w.grants.settleFn = b.run, b.answerSettle
+					w.waitTo(t, w.endBound()+45)
+					w.serviceClock.advance(time.Hour)
+					w.drive(t, w.worker(t, "worker-b"))
+				}
+				if _, ok := w.store.object(w.summaryName()); !ok {
+					t.Fatal("the job is not finished")
+				}
 			})
 		}
 	}
