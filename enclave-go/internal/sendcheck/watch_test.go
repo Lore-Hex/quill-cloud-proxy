@@ -81,15 +81,23 @@ func TestWatchNotesEveryRefusal(t *testing.T) {
 
 // A permission that comes after the end of the context is too late: the send
 // was held back, though it was not refused. A question that is asked after that
-// end says nothing, since a request before it may have taken the time.
+// end does not say what the time went to, since that may have been a request
+// before it. So a refusal then holds the send back, but it is not what the time
+// ended with when the call ends with that request.
 func TestWatchNotesALatePermission(t *testing.T) {
+	refused := errors.New("refused")
 	for _, tc := range []struct {
-		name           string
-		before, during bool // when the context ends
+		name            string
+		before, during  bool  // when the context ends
+		answer          error // what the check says
+		heldBack, later bool  // what the Watch says, without and with an earlier outcome
 	}{
 		{name: "in time"},
-		{name: "the context ends while the check is asked", during: true},
+		{name: "the context ends while the check is asked", during: true, heldBack: true, later: true},
 		{name: "the context had ended before", before: true},
+		{name: "refused in time", answer: refused, heldBack: true, later: true},
+		{name: "refused, and the context ends while the check is asked", during: true, answer: refused, heldBack: true, later: true},
+		{name: "refused, and the context had ended before", before: true, answer: refused, heldBack: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, end := context.WithCancel(t.Context())
@@ -98,21 +106,25 @@ func TestWatchNotesALatePermission(t *testing.T) {
 				if tc.during {
 					end()
 				}
-				return nil
+				return tc.answer
 			}))
 			if tc.before {
 				end()
 			}
-			if err := Check(ctx); err != nil || watch.Refused() || watch.HeldBack() != tc.during {
-				t.Fatalf("Check() = %v, Refused() = %v, HeldBack() = %v, want %v", err, watch.Refused(), watch.HeldBack(), tc.during)
+			if err := Check(ctx); err != tc.answer || watch.Refused() != (tc.answer != nil) || watch.HeldBack() != tc.heldBack || watch.HeldBackLater() {
+				t.Fatalf("Check() = %v, Refused() = %v, HeldBack() = %v, HeldBackLater() = %v, want held back %v", err, watch.Refused(), watch.HeldBack(), watch.HeldBackLater(), tc.heldBack)
+			}
+			if NoteOutcome(ctx); watch.HeldBack() || watch.HeldBackLater() != tc.later {
+				t.Fatalf("with an earlier outcome: HeldBack() = %v, HeldBackLater() = %v, want false and %v", watch.HeldBack(), watch.HeldBackLater(), tc.later)
 			}
 		})
 	}
 }
 
 // A client can leave at the end of its context while the check is still asked
-// for it on another goroutine. The send was held back then as well. A question
-// that is asked after that end says nothing, here too.
+// for it on another goroutine. The send was held back then as well, also when
+// the client returns how an earlier request ended. A question that is asked
+// after that end says nothing, here too.
 func TestWatchCountsAnOpenQuestion(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		t.Run(fmt.Sprintf("asked after the end %v", late), func(t *testing.T) {
@@ -133,9 +145,12 @@ func TestWatchCountsAnOpenQuestion(t *testing.T) {
 			if watch.HeldBack() == late || watch.Refused() {
 				t.Errorf("while the check is asked: HeldBack() = %v, Refused() = %v, want %v and false", watch.HeldBack(), watch.Refused(), !late)
 			}
+			if NoteOutcome(ctx); watch.HeldBack() || watch.HeldBackLater() == late {
+				t.Errorf("after an earlier outcome: HeldBack() = %v, HeldBackLater() = %v, want false and %v", watch.HeldBack(), watch.HeldBackLater(), !late)
+			}
 			close(answerNow)
-			if err := <-answered; err != nil || watch.HeldBack() == late {
-				t.Errorf("after its answer %v: HeldBack() = %v, want %v", err, watch.HeldBack(), !late)
+			if err := <-answered; err != nil || watch.HeldBackLater() == late {
+				t.Errorf("after its answer %v: HeldBackLater() = %v, want %v", err, watch.HeldBackLater(), !late)
 			}
 		})
 	}
@@ -150,14 +165,14 @@ func TestWatchTakesAnEarlierOutcome(t *testing.T) {
 	call, outer := WithWatch(With(t.Context(), func() error { return refused }))
 	client, inner := WithWatch(call)
 	part, innermost := WithWatch(client)
-	if err := Check(part); !errors.Is(err, refused) || !outer.HeldBack() || !inner.HeldBack() || !innermost.HeldBack() {
-		t.Fatalf("control: Check() = %v, held back %v, %v, %v", err, outer.HeldBack(), inner.HeldBack(), innermost.HeldBack())
+	if err := Check(part); !errors.Is(err, refused) || !outer.HeldBack() || !inner.HeldBack() || !innermost.HeldBack() || outer.HeldBackLater() {
+		t.Fatalf("control: Check() = %v, held back %v, %v, %v, later %v", err, outer.HeldBack(), inner.HeldBack(), innermost.HeldBack(), outer.HeldBackLater())
 	}
 	NoteOutcome(context.WithoutCancel(client))
 	if outer.HeldBack() || inner.HeldBack() || !innermost.HeldBack() {
 		t.Fatalf("held back %v, %v, %v; want only the part of the call", outer.HeldBack(), inner.HeldBack(), innermost.HeldBack())
 	}
-	if !outer.Refused() || !inner.Refused() {
+	if !outer.Refused() || !outer.HeldBackLater() || !inner.Refused() || !inner.HeldBackLater() || innermost.HeldBackLater() {
 		t.Fatal("the refusal itself was forgotten")
 	}
 	NoteOutcome(t.Context()) // without a Watch there is nobody to tell
@@ -171,7 +186,7 @@ func TestWatchWithoutACheck(t *testing.T) {
 	if watched != ctx {
 		t.Fatal("a context without a check was changed")
 	}
-	if err := RefuseHelper(watched); err != nil || watch.HeldBack() || (*Watch)(nil).Refused() || (*Watch)(nil).HeldBack() {
+	if err := RefuseHelper(watched); err != nil || watch.HeldBack() || (*Watch)(nil).Refused() || (*Watch)(nil).HeldBack() || (*Watch)(nil).HeldBackLater() {
 		t.Fatalf("RefuseHelper = %v, refused %v", err, watch.Refused())
 	}
 }

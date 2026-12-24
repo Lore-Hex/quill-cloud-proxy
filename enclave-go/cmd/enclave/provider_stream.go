@@ -326,11 +326,17 @@ func invokeProviderStream(
 			ttfbTimer.Stop()
 			cancelAttempt()
 			ttfbExpired = ttfbFired.Load() && err != nil
+			adapterErr := err
 			if ttfbExpired {
 				err = fmt.Errorf("llm/upstream: time-to-first-byte exceeded %s: %w", budget, err)
 			}
 			if !withheld {
 				sentErr, sentWriter, sentExpired = err, candidateWriter, ttfbExpired
+				if sends.HeldBackLater() {
+					// The error is that of an earlier request in this call. If the
+					// time has ended, it ended with the check for the next one.
+					sentErr, sentExpired = adapterErr, false
+				}
 			}
 
 			ttfbMs = int64(-1)

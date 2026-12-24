@@ -1751,8 +1751,20 @@ func validateSidecarEvidence(v *sidecarPayload) error {
 // enclave already uses, so they show up cleanly in the regional
 // log dataset.
 func resolveExpectedAttestation(ctx context.Context) (*sidecarPayload, error) {
-	rawFP, rawPolicy, rawErr := fetchExpectedTLSPubkeyFPWithPolicy(ctx)
+	return resolveTinfoilAttestation(ctx, fetchExpectedTLSPubkeyFPWithPolicy)
+}
+
+// resolveTinfoilAttestation is resolveExpectedAttestation, given how the raw
+// document is fetched from the provider.
+func resolveTinfoilAttestation(ctx context.Context, fetchRaw func(context.Context) (string, string, error)) (*sidecarPayload, error) {
+	rawCtx, sends := sendcheck.WithWatch(ctx)
+	rawFP, rawPolicy, rawErr := fetchRaw(rawCtx)
 	verified, sidecarErr := fetchTinfoilProof(ctx, true)
+	if rawErr != nil && !sends.HeldBack() {
+		// The provider failed. That is the error returned below, whatever the
+		// check on ctx said to the request for the full verifier.
+		sendcheck.NoteOutcome(ctx)
+	}
 	return resolveExpectedAttestationFromResults(rawFP, rawPolicy, rawErr, verified, sidecarErr)
 }
 

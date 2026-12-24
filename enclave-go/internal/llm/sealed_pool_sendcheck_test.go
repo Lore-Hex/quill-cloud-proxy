@@ -351,11 +351,78 @@ func TestSealedPoolItemAsksBeforeTinfoilIsVerifiedAgain(t *testing.T) {
 	if _, err := fetchTinfoilProof(ctx, true); !errors.Is(err, errClaimEnded) {
 		t.Fatalf("the local process: %v", err)
 	}
-	if proof, err := resolveExpectedAttestation(ctx); err == nil || proof != nil {
-		t.Fatalf("a new proof although both were refused: %v, %v", proof, err)
+	if proof, err := resolveExpectedAttestation(ctx); err == nil || proof != nil || !sends.HeldBack() {
+		t.Fatalf("both were refused: %v, %v, held back %v", proof, err, sends.HeldBack())
 	}
 	if want := []string{eventRefused, eventRefused, eventRefused, eventRefused}; !reflect.DeepEqual(log.events, want) {
 		t.Fatalf("asked %q, want one refusal for each of the four requests", log.events)
+	}
+}
+
+// TestTinfoilSaysHowItsDocumentEnded: tinfoil's last proof has ended, so the
+// item's own invocation has the provider verified again. It asks the provider
+// for a document, and then the local process, whatever became of the document.
+// When the provider failed and the check refuses the second request, the client
+// returns the failure. It is the provider's, and the Watch of the provider loop
+// takes the invocation for that, as it does without a check. When the refusal is
+// what the client returns, the invocation was held back.
+func TestTinfoilSaysHowItsDocumentEnded(t *testing.T) {
+	const limit, document = time.Minute, "the document"
+	option, failed := sealedPoolRoute("tinfoil", "z-ai/glm-5.3", "glm-5-3"), errors.New("no document")
+	for _, tc := range []struct {
+		name     string
+		refuseAt int           // question 1 is about the item itself, before 2 and 3 about these requests
+		takes    time.Duration // until the provider's document comes, or fails
+		failure  error
+		sent     []string
+		ended    error
+		heldBack bool
+		later    bool // whether the time, if it has ended, ended with the check
+	}{
+		{"both are refused", 2, 0, failed, nil, errClaimEnded, true, false},
+		{"the document comes", 3, 0, nil, []string{document}, errClaimEnded, true, false},
+		{"the document fails", 3, 10 * time.Second, failed, []string{document}, failed, false, true},
+		{"the document takes all the time", 3, time.Hour, failed, []string{document}, context.DeadlineExceeded, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				log, proof := &sendLog{refuseAt: tc.refuseAt}, validTestSidecarPayload()
+				client := &openAICompatibleClient{
+					provider: "tinfoil", apiKey: "fixture", baseURL: "https://inference.tinfoil.sh/v1",
+					httpcGetter: func() (*http.Client, error) {
+						return &http.Client{Transport: &attestedRoundTripper{
+							expected: proof.FP, policy: proof.Policy, codeDigest: proof.CodeDigest,
+							verifiedAt: proof.VerifiedAt.Add(-time.Minute), expiresAt: proof.VerifiedAt,
+							resolve: func(ctx context.Context) (*sidecarPayload, error) {
+								return resolveTinfoilAttestation(ctx, func(ctx context.Context) (string, string, error) {
+									if err := sendcheck.Check(ctx); err != nil {
+										return "", "", err
+									}
+									log.add(document)
+									select {
+									case <-time.After(tc.takes):
+										return testTinfoilFP, proof.Policy, tc.failure
+									case <-ctx.Done():
+										return "", "", ctx.Err()
+									}
+								})
+							},
+						}}, nil
+					},
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), limit)
+				defer cancel()
+				ctx, sends := sendcheck.WithWatch(sendcheck.With(ctx, log.check))
+				req, body := sealedPoolSendRequest(option.Model)
+				err := client.InvokeStreaming(ctx, req, body, io.Discard, option)
+				if err == nil || !strings.Contains(err.Error(), tc.ended.Error()) || log.asked != 3 || !slices.Equal(log.sent(), tc.sent) {
+					t.Fatalf("control: InvokeStreaming = %v after %d questions and %q, want %v after 3 and %q", err, log.asked, log.sent(), tc.ended, tc.sent)
+				}
+				if sends.HeldBack() != tc.heldBack || sends.HeldBackLater() != tc.later {
+					t.Errorf("held back %v, later %v, want %v and %v", sends.HeldBack(), sends.HeldBackLater(), tc.heldBack, tc.later)
+				}
+			})
+		})
 	}
 }
 
@@ -470,11 +537,12 @@ func (p *chutesInMemory) client(t *testing.T) *chutesE2EEClient {
 
 // invocationEnd is how one invocation of a client ended.
 type invocationEnd struct {
-	answer   string
-	refused  bool
-	heldBack bool
-	err      error
-	at       time.Time
+	answer        string
+	refused       bool
+	heldBack      bool
+	heldBackLater bool
+	err           error
+	at            time.Time
 }
 
 func (e invocationEnd) answered() bool {
@@ -489,7 +557,7 @@ func startChutes(ctx context.Context, client *chutesE2EEClient) <-chan invocatio
 		req, body := sealedPoolSendRequest(chutesTestRoute.Model)
 		var out bytes.Buffer
 		err := client.InvokeStreaming(ctx, req, body, &out, chutesTestRoute)
-		done <- invocationEnd{out.String(), sends.Refused(), sends.HeldBack(), err, time.Now()}
+		done <- invocationEnd{out.String(), sends.Refused(), sends.HeldBack(), sends.HeldBackLater(), err, time.Now()}
 	}()
 	return done
 }
@@ -498,30 +566,45 @@ func startChutes(ctx context.Context, client *chutesE2EEClient) <-chan invocatio
 // it was asked for its evidence, and the check refuses the next request, which
 // is for another list. The client returns the failure. It is the provider's, and
 // the Watch of the provider loop takes the invocation for that, as it does
-// without a check.
+// without a check. It also says that something was held back after it, whether
+// the check refuses at once or is still asked at the end of the item's time.
 func TestChutesSaysHowTheItemEnded(t *testing.T) {
+	const limit, almost = 10 * time.Second, 9900 * time.Millisecond
 	all := []string{chutesListing, chutesInstances, chutesEvidence, chutesItem}
 	for last := 2; last < len(all); last++ {
-		t.Run(all[last], func(t *testing.T) {
-			provider := &chutesInMemory{before: func(_ context.Context, request string) (int, error) {
-				if request == all[last] {
-					return http.StatusServiceUnavailable, nil
-				}
-				return http.StatusOK, nil
-			}}
-			end := <-startChutes(sendcheck.With(t.Context(), func() error {
-				if slices.Contains(provider.received.sent(), all[last]) {
-					return errClaimEnded
-				}
-				return nil
-			}), provider.client(t))
-			if status, _ := HTTPStatusFromError(end.err); status != http.StatusServiceUnavailable || !end.refused || end.heldBack {
-				t.Errorf("ended with %v, refused %v, held back %v; want the failure of the provider", end.err, end.refused, end.heldBack)
-			}
-			if got, want := provider.received.sent(), all[:last+1]; !slices.Equal(got, want) {
-				t.Errorf("sent %q, want %q", got, want)
-			}
-		})
+		for _, takes := range []time.Duration{0, 120 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%s/the check takes %v", all[last], takes), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					provider := &chutesInMemory{before: func(_ context.Context, request string) (int, error) {
+						if request == all[last] {
+							time.Sleep(almost)
+							return http.StatusTooManyRequests, nil
+						}
+						return http.StatusOK, nil
+					}}
+					ctx, cancel := context.WithTimeout(t.Context(), limit)
+					defer cancel()
+					start := time.Now()
+					end := <-startChutes(sendcheck.With(ctx, func() error {
+						if slices.Contains(provider.received.sent(), all[last]) {
+							time.Sleep(takes)
+							return errClaimEnded
+						}
+						return nil
+					}), provider.client(t))
+					if status, _ := HTTPStatusFromError(end.err); status != http.StatusTooManyRequests || end.refused != (takes == 0) || end.heldBack || !end.heldBackLater {
+						t.Errorf("ended with %v, refused %v, held back %v, later %v; want the failure of the provider", end.err, end.refused, end.heldBack, end.heldBackLater)
+					}
+					if got, want := end.at.Sub(start), min(almost+takes, limit); got != want {
+						t.Errorf("ended after %v, want %v", got, want)
+					}
+					if got, want := provider.received.sent(), all[:last+1]; !slices.Equal(got, want) {
+						t.Errorf("sent %q, want %q", got, want)
+					}
+					time.Sleep(takes) // a question that the client left open ends first
+				})
+			})
+		}
 	}
 }
 
@@ -1272,18 +1355,15 @@ func TestConfAIProofOutlivesOneItem(t *testing.T) {
 	}
 }
 
-// endedContext is over for everyone who asks as soon as it was ended. It
-// interrupts nobody, so a test can end it at an exact point of a call.
-type endedContext struct {
-	context.Context
-	ended atomic.Bool
+// closingConn calls closing just before it is closed.
+type closingConn struct {
+	net.Conn
+	closing func()
 }
 
-func (c *endedContext) Err() error {
-	if c.ended.Load() {
-		return context.Canceled
-	}
-	return c.Context.Err()
+func (c closingConn) Close() error {
+	c.closing()
+	return c.Conn.Close()
 }
 
 // TestConfAIOtherCertificateEndsTheProof: a connection shows a certificate that
@@ -1312,11 +1392,17 @@ func TestConfAIOtherCertificateEndsTheProof(t *testing.T) {
 				}
 				return json.Marshal(proof)
 			}
-			first := &endedContext{Context: t.Context()}
-			connect := transport.dial
-			transport.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-				first.ended.Store(canceled)
-				return connect(ctx, network, address)
+			first, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ended := errConfAI
+			if connect := transport.dial; canceled {
+				ended = context.Canceled
+				transport.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+					conn, err := connect(ctx, network, address)
+					// The connection is closed when its certificate has been read,
+					// and before the send is over.
+					return closingConn{conn, cancel}, err
+				}
 			}
 			invoke := func(ctx context.Context) invocationEnd {
 				ctx, sends := sendcheck.WithWatch(sendcheck.With(ctx, func() error { return nil }))
@@ -1325,8 +1411,8 @@ func TestConfAIOtherCertificateEndsTheProof(t *testing.T) {
 				err := client.InvokeStreaming(ctx, req, body, &out, option)
 				return invocationEnd{answer: out.String(), refused: sends.Refused(), err: err}
 			}
-			if got := invoke(first); got.err == nil || got.answer != "" || verified != 1 || !slices.Equal(log.sent(), []string{eventConnected}) {
-				t.Fatalf("control: the first item = %q, %v after %d proofs and %q", got.answer, got.err, verified, log.sent())
+			if got := invoke(first); !errors.Is(got.err, ended) || got.answer != "" || verified != 1 || !slices.Equal(log.sent(), []string{eventConnected}) {
+				t.Fatalf("control: the first item = %q, %v after %d proofs and %q; want %v", got.answer, got.err, verified, log.sent(), ended)
 			}
 			if got := invoke(t.Context()); !got.answered() || verified != 2 {
 				t.Errorf("the second item = %q, %v after %d proofs; want its answer under a new one", got.answer, got.err, verified)
