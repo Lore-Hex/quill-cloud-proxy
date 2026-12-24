@@ -109,6 +109,28 @@ func TestWatchNotesALatePermission(t *testing.T) {
 	}
 }
 
+// A client that sends more than once in one call can return how an earlier
+// request ended although a later one was refused. Every Watch that the client's
+// context has takes the call for that request then. One further in, for a part
+// of the call alone, is not told.
+func TestWatchTakesAnEarlierOutcome(t *testing.T) {
+	refused := errors.New("refused")
+	call, outer := WithWatch(With(t.Context(), func() error { return refused }))
+	client, inner := WithWatch(call)
+	part, innermost := WithWatch(client)
+	if err := Check(part); !errors.Is(err, refused) || !outer.HeldBack() || !inner.HeldBack() || !innermost.HeldBack() {
+		t.Fatalf("control: Check() = %v, held back %v, %v, %v", err, outer.HeldBack(), inner.HeldBack(), innermost.HeldBack())
+	}
+	NoteOutcome(context.WithoutCancel(client))
+	if outer.HeldBack() || inner.HeldBack() || !innermost.HeldBack() {
+		t.Fatalf("held back %v, %v, %v; want only the part of the call", outer.HeldBack(), inner.HeldBack(), innermost.HeldBack())
+	}
+	if !outer.Refused() || !inner.Refused() {
+		t.Fatal("the refusal itself was forgotten")
+	}
+	NoteOutcome(t.Context()) // without a Watch there is nobody to tell
+}
+
 // A context without a check is returned as it is, so an adapter gets exactly
 // the context it had; and a caller that took no Watch may still ask.
 func TestWatchWithoutACheck(t *testing.T) {

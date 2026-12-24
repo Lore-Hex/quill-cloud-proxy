@@ -473,10 +473,13 @@ func TestSealedPoolItemAnswerTooLarge(t *testing.T) {
 // checkedPoolLLM sends each invocation to a local server as the adapters do:
 // through sendcheck, on the invocation's context. asksFirst marks the provider
 // as asked before anything is sent, and rewords the error of a refused send,
-// as some adapters do. asksMore sends once more in the middle of the answer.
+// as some adapters do. repeats sends once more itself when the provider failed,
+// as the chutes client does with another instance, and returns the failure when
+// that is refused. asksMore sends once more in the middle of the answer.
 type checkedPoolLLM struct {
 	url       string
 	asksFirst bool
+	repeats   bool
 	asksMore  bool
 	calls     atomic.Int64
 	sending   atomic.Pointer[checkedSend]
@@ -507,7 +510,14 @@ func (f *checkedPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIC
 		upstreamtrace.MarkAsked(ctx)
 	}
 	if err := f.send(ctx); err != nil {
-		return err
+		var failed *upstreamerror.Error
+		if !f.repeats || !errors.As(err, &failed) {
+			return err
+		}
+		if f.send(ctx) != nil {
+			sendcheck.NoteOutcome(ctx)
+			return err
+		}
 	}
 	if f.asksMore {
 		begins := &auctionScriptedLLM{steps: []auctionStep{{partial: true, empty: true}}}
@@ -558,6 +568,7 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 		refuseAt  int64
 		statuses  []int // what the provider answers, in turn; the last one again
 		asksFirst bool
+		repeats   bool
 		asksMore  bool
 		received  int64
 		want      poolEvidence
@@ -578,6 +589,8 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 			want: poolEvidence{authorized: true, failed: true, attempts: 1, raw: 503, providerFailed: true}},
 		{name: "refused when the second connection is there", refuseAt: 4, statuses: []int{503}, received: 1,
 			want: poolEvidence{authorized: true, failed: true, attempts: 1, raw: 503, providerFailed: true}},
+		{name: "refused before the adapter sends it again", refuseAt: 3, statuses: []int{503}, repeats: true, received: 1,
+			want: poolEvidence{authorized: true, failed: true, attempts: 1, raw: 503, providerFailed: true}},
 		{name: "refused after the provider began to answer", refuseAt: 3, statuses: []int{200}, asksMore: true, received: 1,
 			want: poolEvidence{authorized: true, failed: true, attempts: 1, answered: true, providerFailed: true}},
 	} {
@@ -595,7 +608,7 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 					}
 					return nil
 				})
-				provider := &checkedPoolLLM{url: server.URL, asksFirst: tc.asksFirst, asksMore: tc.asksMore}
+				provider := &checkedPoolLLM{url: server.URL, asksFirst: tc.asksFirst, repeats: tc.repeats, asksMore: tc.asksMore}
 				run := runPoolItem(t, ctx, true, request, provider)
 				if got := evidenceOf(run.outcome); got != tc.want {
 					t.Errorf("outcome = %+v, want %+v (status %d, %.300s)", got, tc.want, run.status, run.body)
@@ -620,6 +633,7 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 		check       func(ctx context.Context, send, question int) error
 		firstOutput time.Duration // the gateway's own limit for a first output, if not the usual one
 		asksFirst   bool
+		repeats     bool
 		closed      bool
 	}{
 		{name: "refused", check: func(context.Context, int, int) error { return refusal }},
@@ -640,6 +654,12 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 		{name: "allowed, and the provider fails", closed: true, check: func(context.Context, int, int) error { return nil }},
 		{name: "allowed, and refused before it is sent again", closed: true, check: func(_ context.Context, send, _ int) error {
 			if send == 1 {
+				return nil
+			}
+			return refusal
+		}},
+		{name: "allowed, and refused before the adapter sends it again", repeats: true, closed: true, check: func(_ context.Context, send, question int) error {
+			if send == 1 && question <= 2 {
 				return nil
 			}
 			return refusal
@@ -667,7 +687,7 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 					finalCandidateFirstByteBudget = tc.firstOutput
 				}
 				circuits := isolateProviderCircuits(t)
-				provider := &checkedPoolLLM{url: server.URL, asksFirst: tc.asksFirst}
+				provider := &checkedPoolLLM{url: server.URL, asksFirst: tc.asksFirst, repeats: tc.repeats}
 				run := batch.start(t, provider)
 				for range circuits.threshold + 1 {
 					before := provider.calls.Load()

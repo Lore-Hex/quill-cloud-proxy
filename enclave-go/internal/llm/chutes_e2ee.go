@@ -167,6 +167,8 @@ func (c *chutesE2EEClient) InvokeStreaming(
 	var lastErr error
 	var lastInvokeErr error
 	var lastVerificationErr error
+	// Whether these two are how something ended that was sent, not a refusal.
+	var invokeSent, verificationSent bool
 	refreshed := false
 	for len(excluded) < chutesMaxInstanceTries {
 		invocation, takeErr := c.takeInvocation(ctx, apiKey, chuteID, poolKey, excluded, refreshed)
@@ -190,7 +192,7 @@ func (c *chutesE2EEClient) InvokeStreaming(
 		verification, err := c.verifyInvocation(ctx, apiKey, chuteID, invocation)
 		if err != nil {
 			lastErr = err
-			lastVerificationErr = err
+			lastVerificationErr, verificationSent = err, !sends.HeldBack()
 			failures = append(failures, "attestation")
 			continue
 		}
@@ -204,20 +206,25 @@ func (c *chutesE2EEClient) InvokeStreaming(
 			return err
 		}
 		lastErr = err
-		lastInvokeErr = err
+		lastInvokeErr, invokeSent = err, !sends.HeldBack()
 		failures = append(failures, "invoke")
 	}
 	if len(failures) == 0 {
 		failures = append(failures, "no_instances")
 	}
-	terminalErr := lastInvokeErr
+	terminalErr, sent := lastInvokeErr, invokeSent
 	if terminalErr == nil {
 		// Exhausting an excluded pool is a consequence, not the reason its
 		// instances failed. Preserve the attestation error for diagnostics.
-		terminalErr = lastVerificationErr
+		terminalErr, sent = lastVerificationErr, verificationSent
 	}
 	if terminalErr == nil {
 		terminalErr = lastErr
+	}
+	if sent {
+		// An instance failed, whatever the check on the invocation's context said
+		// to the requests after that.
+		sendcheck.NoteOutcome(ctx)
 	}
 	if terminalErr != nil {
 		return fmt.Errorf(

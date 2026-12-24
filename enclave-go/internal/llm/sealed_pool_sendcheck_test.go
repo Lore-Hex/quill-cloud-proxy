@@ -271,7 +271,8 @@ func confidentialAIForSealedPool(t *testing.T, option InvokeOptions, log *sendLo
 // that answer and the request. The check is then made to refuse at each of its
 // questions in turn: nothing is connected to or received after that, the
 // adapter ends in an error, and the Watch of the provider loop says that a send
-// was refused.
+// was refused. It was held back as well, unless the adapter returns how an
+// earlier send of the item ended.
 func TestSealedPoolItemAsksBeforeEveryRequestToAProvider(t *testing.T) {
 	for _, tc := range []struct {
 		option InvokeOptions
@@ -325,6 +326,11 @@ func TestSealedPoolItemAsksBeforeEveryRequestToAProvider(t *testing.T) {
 				}
 				if !reflect.DeepEqual(log.events[:first], allowed.events[:first]) {
 					t.Fatalf("refused at question %d: %q, want the way of the allowed item until then, %q", refuseAt, log.events, allowed.events)
+				}
+				next := allowed.events[first+slices.IndexFunc(allowed.events[first:], func(event string) bool { return event != eventAllowed && event != eventConnected })]
+				earlier := slices.Contains(log.events[:first], "the item") && next != "the item"
+				if _, failed := HTTPStatusFromError(err); failed != earlier || sends.HeldBack() == earlier {
+					t.Fatalf("%q was refused after %q: held back %v, with the error %v", next, log.sent(), sends.HeldBack(), err)
 				}
 			}
 		})
@@ -464,10 +470,11 @@ func (p *chutesInMemory) client(t *testing.T) *chutesE2EEClient {
 
 // invocationEnd is how one invocation of a client ended.
 type invocationEnd struct {
-	answer  string
-	refused bool
-	err     error
-	at      time.Time
+	answer   string
+	refused  bool
+	heldBack bool
+	err      error
+	at       time.Time
 }
 
 func (e invocationEnd) answered() bool {
@@ -482,9 +489,40 @@ func startChutes(ctx context.Context, client *chutesE2EEClient) <-chan invocatio
 		req, body := sealedPoolSendRequest(chutesTestRoute.Model)
 		var out bytes.Buffer
 		err := client.InvokeStreaming(ctx, req, body, &out, chutesTestRoute)
-		done <- invocationEnd{out.String(), sends.Refused(), err, time.Now()}
+		done <- invocationEnd{out.String(), sends.Refused(), sends.HeldBack(), err, time.Now()}
 	}()
 	return done
+}
+
+// TestChutesSaysHowTheItemEnded: the only instance failed, on the item or when
+// it was asked for its evidence, and the check refuses the next request, which
+// is for another list. The client returns the failure. It is the provider's, and
+// the Watch of the provider loop takes the invocation for that, as it does
+// without a check.
+func TestChutesSaysHowTheItemEnded(t *testing.T) {
+	all := []string{chutesListing, chutesInstances, chutesEvidence, chutesItem}
+	for last := 2; last < len(all); last++ {
+		t.Run(all[last], func(t *testing.T) {
+			provider := &chutesInMemory{before: func(_ context.Context, request string) (int, error) {
+				if request == all[last] {
+					return http.StatusServiceUnavailable, nil
+				}
+				return http.StatusOK, nil
+			}}
+			end := <-startChutes(sendcheck.With(t.Context(), func() error {
+				if slices.Contains(provider.received.sent(), all[last]) {
+					return errClaimEnded
+				}
+				return nil
+			}), provider.client(t))
+			if status, _ := HTTPStatusFromError(end.err); status != http.StatusServiceUnavailable || !end.refused || end.heldBack {
+				t.Errorf("ended with %v, refused %v, held back %v; want the failure of the provider", end.err, end.refused, end.heldBack)
+			}
+			if got, want := provider.received.sent(), all[:last+1]; !slices.Equal(got, want) {
+				t.Errorf("sent %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 // TestSealedItemKeepsItsRefusalToItself: when the check on the first
