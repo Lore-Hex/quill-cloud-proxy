@@ -50,10 +50,12 @@ const (
 
 	// peerTokenRefreshInterval is how often the peer attestation token is minted again.
 	peerTokenRefreshInterval = 30 * time.Minute
-	// docTokenRefreshInterval is the longest interval between sealing-key document mints.
+	// docTokenRefreshInterval is the refresh target: how old a published sealing-key
+	// document's token gets before the next mint is due.
 	docTokenRefreshInterval = 30 * time.Minute
-	// docChangeMinInterval is the shortest interval between sealing-key document mints
-	// when the document's content changes. One drop per start is excepted
+	// docChangeMinInterval is the wait from the end of a sealing-key document mint that
+	// counts to the start of the next one. A failed mint does not count and is repeated
+	// sooner (mintBackoffInitial). One dropped mint in a process does not count either
 	// (tokensLoopState.docRepeated).
 	docChangeMinInterval = 5 * time.Minute
 	// docCheckInterval is how often the document content is checked for changes.

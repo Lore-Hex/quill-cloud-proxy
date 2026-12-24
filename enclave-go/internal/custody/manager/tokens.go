@@ -298,8 +298,10 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 
 			// Every document mint that Mint completed without error counts
 			// against the five-minute launcher budget and resets failed-mint
-			// backoff, whether its result is installed or dropped. The one
-			// exception is the first drop before anything was published.
+			// backoff, whether its result is installed or dropped. Only the
+			// first content mismatch between two valid snapshots before the
+			// first publication does not count, see below. A result with
+			// nothing left to publish is no such mismatch.
 			s.docLastMintEnd = mintEnd
 			s.docBackoff = 0
 			s.docRetryAfter = time.Time{}

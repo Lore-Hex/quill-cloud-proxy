@@ -42,9 +42,9 @@ const (
 	recipientGraceSeconds int64 = 2 * 60
 
 	// advertiseAfterSeconds: an instance advertises an epoch for sealing no
-	// sooner than 30 minutes after it made or first imported it, the time a
-	// new epoch is given to spread. An old epoch has had that time
-	// (oldEpochSeconds).
+	// sooner than 30 minutes after it made or first imported it, unless the
+	// epoch is already 12 hours old (oldEpochSeconds). The 30 minutes are the
+	// time a new epoch is given to spread.
 	advertiseAfterSeconds int64 = 30 * 60
 
 	// oldEpochSeconds: an epoch that was made at least 12 hours ago is old.

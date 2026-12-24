@@ -581,7 +581,8 @@ func TestNoncooperativeMintJoinedAndNotPublished(t *testing.T) {
 }
 
 // =============================================================================
-// R01: Every completed document mint counts against the five-minute budget
+// R01: Every completed document mint counts against the five-minute budget,
+// with the repeat already used
 // =============================================================================
 
 // R01: Content changes occurring during a document mint cannot cause repeated

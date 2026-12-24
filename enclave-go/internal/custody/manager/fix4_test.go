@@ -206,8 +206,8 @@ func TestFrozenClockRejectsExpiredOperations(t *testing.T) {
 }
 
 // =============================================================================
-// R01: Completed document mints survive loop panic restarts and never evade
-// the five-minute launcher budget.
+// R01: Completed document mints survive loop panic restarts and, with the
+// repeat already used, never evade the five-minute launcher budget.
 // =============================================================================
 
 // R01: Both when a clock panic strikes after result receipt and when it strikes

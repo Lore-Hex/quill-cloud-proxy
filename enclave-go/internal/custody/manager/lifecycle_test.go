@@ -430,10 +430,10 @@ func TestReplacementOffersAnOldEpochInItsFirstDocument(t *testing.T) {
 // instances and get new ones at the same moment. Each new instance reads the
 // other's first request before either holds the epoch. That request lists
 // nothing, nobody can answer it yet, and it is judged only once. So neither
-// knows of a holder in the other region before the next request, one steady
-// interval later, and the condition on the regions holds the offer back until
-// then. The times hold for this test: its custody list stays the same, and no
-// poll is late and no mint fails.
+// knows of a holder in the other region before that region's next request, one
+// steady interval later, and the condition on the regions holds the offer back
+// until then. The times hold for this test: its custody list stays the same,
+// and no poll is late and no mint fails.
 func TestTwoRegionsReplacedAtOnceOfferAnOldEpochAfterTheNextRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newOldEpochFleet(t)

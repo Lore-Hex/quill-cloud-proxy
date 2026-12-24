@@ -813,10 +813,11 @@ token is minted, the document is dropped and the next one is made at once
 ("Launcher"). If it becomes advertised later, the document lists it as
 `pending`, and the next one normally follows after five minutes. It takes
 longer when a region it hears has no holder yet to answer its request, as
-when two regions are replaced at once: the condition is then normally met
-with the next request of either side, up to 16.5 minutes later. Another
-change of the document in the five minutes before, a late poll or a failed
-mint adds to these times.
+when two regions are replaced at once: each new instance then normally
+learns of a holder there from the other region's next request. The longest
+planned time between two requests is 16 minutes 30 seconds, and asking and
+minting come on top. Another change of the document in the five minutes
+before, a late poll or a failed mint adds to these times.
 
 The **preferred** epoch is the one clients should seal to: among advertised
 epochs with `now < seal_not_after` the newest, ties broken by the lowest
@@ -1560,9 +1561,11 @@ as interfaces.
   only that rule; key rotation; an unknown `kid`; oversized answers.
 - **Launcher lane**: a full public queue does not refuse a custody mint; a
   second custody mint is told to come back.
-- **The document**: byte-exact binding; no document without its token; none
-  whose content changed while its token was minted; only the first such drop
-  is free of the budget.
+- **The document**: byte-exact binding; no document without its token; a
+  minted document is dropped if its content is no longer that of the
+  current snapshot. Only the first such mismatch between two valid
+  snapshots before the first publication does not count against the budget;
+  a result with nothing left to publish, or a failed call, is not one.
 - **The publisher**: a digest that is not the incoming one and not in the
   previous signed list cannot enter a list; issue times only rise.
 - Every refusing test is shown to fail when its check is removed.
