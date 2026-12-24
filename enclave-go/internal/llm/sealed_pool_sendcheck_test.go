@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,6 +31,7 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamtrace"
+	"golang.org/x/sync/singleflight"
 )
 
 var errClaimEnded = errors.New("the claim has ended")
@@ -347,16 +349,85 @@ func TestSealedPoolItemAsksBeforeTinfoilIsVerifiedAgain(t *testing.T) {
 	}
 }
 
-// TestSealedItemKeepsItsRefusalToItself: invocations of the chutes client that
-// need the listing, the instances or the evidence of one at the same time share
-// a fetch, which the first of them makes. When the check on the first one's
-// context refuses that send, the provider has not failed and the others were not
-// refused. An invocation that waited for the fetch gets its answer all the same,
-// or the refusal of its own check, which the Watch of its provider loop notes.
+// chutesInMemory is the chutes client over a provider with one instance that is
+// reached without a connection. received notes what arrives there. before is
+// asked for each request when it is sent, and can hold it back or fail it.
+func chutesInMemory(t *testing.T, option InvokeOptions, received *sendLog, before func(context.Context) error) *chutesE2EEClient {
+	t.Helper()
+	const chuteID = "aac09863-35b4-5d9b-9b67-6e6a9d54273a"
+	key, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			received.add("the listing")
+			_, _ = fmt.Fprintf(w, `{"data":[{"id":%q,"chute_id":%q,"confidential_compute":true}]}`, option.UpstreamModel, chuteID)
+		case r.URL.Path == "/e2e/instances/"+chuteID:
+			received.add("the instances")
+			_ = json.NewEncoder(w).Encode(chutesDiscoveryResponse{NonceExpiresIn: 60, Instances: []chutesInstance{{
+				InstanceID: "only", E2EPubkey: base64.StdEncoding.EncodeToString(key.EncapsulationKey().Bytes()), Nonces: []string{"1", "2", "3"},
+			}}})
+		case strings.HasSuffix(r.URL.Path, "/evidence"):
+			received.add("evidence")
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			received.add("the item")
+			blob, _ := io.ReadAll(r.Body)
+			responsePK, _ := decryptChutesTestRequest(t, blob, key)["e2e_response_pk"].(string)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, chutesTestEncryptedStream(t, responsePK, `data: {"choices":[{"delta":{"content":"PONG"},"finish_reason":"stop"}]}`))
+		}
+	})
+	client := newChutesE2EE("fixture")
+	client.httpc = &http.Client{Transport: sendcheck.Transport{Base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if err := before(r.Context()); err != nil {
+			return nil, err
+		}
+		answer := httptest.NewRecorder()
+		provider.ServeHTTP(answer, r)
+		return answer.Result(), nil
+	})}}
+	client.verifyEvidence = func(context.Context, *chutesEvidenceEnvelope) (*chutesVerificationResult, error) {
+		return &chutesVerificationResult{VerifiedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), Policy: "chutes-tdx-nvidia-e2e-v1"}, nil
+	}
+	return client
+}
+
+// chutesEnd is how one invocation of the chutes client ended.
+type chutesEnd struct {
+	answer  string
+	refused bool
+	err     error
+}
+
+// startChutes starts an invocation on ctx, with the Watch of the provider loop.
+func startChutes(ctx context.Context, client *chutesE2EEClient, option InvokeOptions) <-chan chutesEnd {
+	done := make(chan chutesEnd, 1)
+	go func() {
+		ctx, sends := sendcheck.WithWatch(ctx)
+		req, body := sealedPoolSendRequest(option.Model)
+		var out bytes.Buffer
+		err := client.InvokeStreaming(ctx, req, body, &out, option)
+		done <- chutesEnd{out.String(), sends.Refused(), err}
+	}()
+	return done
+}
+
+// sharedByChutes names the fetches that invocations of the chutes client share
+// when they need them at the same time, in the order in which one invocation
+// makes them. The first invocation makes the fetch, on its own context.
+var sharedByChutes = []string{"the listing", "the instances", "evidence"}
+
+// TestSealedItemKeepsItsRefusalToItself: when the check on the first
+// invocation's context refuses a shared fetch, the provider has not failed and
+// the others were not refused. An invocation that waited for the fetch gets its
+// answer all the same, or the refusal of its own check, which the Watch of its
+// provider loop notes.
 func TestSealedItemKeepsItsRefusalToItself(t *testing.T) {
-	const model, chuteID = "deepseek-ai/DeepSeek-V3.2-TEE", "aac09863-35b4-5d9b-9b67-6e6a9d54273a"
-	option := sealedPoolRoute("chutes", "deepseek/deepseek-v3.2", model)
-	for fetch, name := range []string{"the listing", "the instances", "evidence"} {
+	option := sealedPoolRoute("chutes", "deepseek/deepseek-v3.2", "deepseek-ai/DeepSeek-V3.2-TEE")
+	for fetch, name := range sharedByChutes {
 		for _, waiting := range []struct {
 			name    string
 			check   func() error
@@ -368,62 +439,13 @@ func TestSealedItemKeepsItsRefusalToItself(t *testing.T) {
 		} {
 			t.Run(name+"/"+waiting.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					key, err := mlkem.GenerateKey768()
-					if err != nil {
-						t.Fatal(err)
-					}
 					received := &sendLog{}
-					provider := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						switch {
-						case r.URL.Path == "/v1/models":
-							received.add("the listing")
-							_, _ = fmt.Fprintf(w, `{"data":[{"id":%q,"chute_id":%q,"confidential_compute":true}]}`, model, chuteID)
-						case r.URL.Path == "/e2e/instances/"+chuteID:
-							received.add("the instances")
-							_ = json.NewEncoder(w).Encode(chutesDiscoveryResponse{NonceExpiresIn: 60, Instances: []chutesInstance{{
-								InstanceID: "only", E2EPubkey: base64.StdEncoding.EncodeToString(key.EncapsulationKey().Bytes()), Nonces: []string{"1", "2", "3"},
-							}}})
-						case strings.HasSuffix(r.URL.Path, "/evidence"):
-							received.add("evidence")
-							_, _ = io.WriteString(w, `{}`)
-						default:
-							received.add("the item")
-							blob, _ := io.ReadAll(r.Body)
-							responsePK, _ := decryptChutesTestRequest(t, blob, key)["e2e_response_pk"].(string)
-							w.Header().Set("Content-Type", "text/event-stream")
-							_, _ = io.WriteString(w, chutesTestEncryptedStream(t, responsePK, `data: {"choices":[{"delta":{"content":"PONG"},"finish_reason":"stop"}]}`))
-						}
-					})
-					client := newChutesE2EE("fixture")
-					client.httpc = &http.Client{Transport: sendcheck.Transport{Base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-						answer := httptest.NewRecorder()
-						provider.ServeHTTP(answer, r)
-						return answer.Result(), nil
-					})}}
-					client.verifyEvidence = func(context.Context, *chutesEvidenceEnvelope) (*chutesVerificationResult, error) {
-						return &chutesVerificationResult{VerifiedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), Policy: "chutes-tdx-nvidia-e2e-v1"}, nil
-					}
-					type outcome struct {
-						answer  string
-						refused bool
-						err     error
-					}
-					invoke := func(ctx context.Context) <-chan outcome {
-						done := make(chan outcome, 1)
-						go func() {
-							ctx, sends := sendcheck.WithWatch(ctx)
-							req, body := sealedPoolSendRequest(option.Model)
-							var out bytes.Buffer
-							err := client.InvokeStreaming(ctx, req, body, &out, option)
-							done <- outcome{out.String(), sends.Refused(), err}
-						}()
-						return done
-					}
+					client := chutesInMemory(t, option, received, context.Context.Err)
 
 					// The check of the first allows what comes before the fetch, and
 					// refuses the fetch once the other invocation waits for it.
 					asked, asking, answerNow := 0, make(chan struct{}), make(chan struct{})
-					first := invoke(sendcheck.With(t.Context(), func() error {
+					first := startChutes(sendcheck.With(t.Context(), func() error {
 						if asked++; asked <= fetch {
 							return nil
 						}
@@ -432,13 +454,13 @@ func TestSealedItemKeepsItsRefusalToItself(t *testing.T) {
 							<-answerNow
 						}
 						return errClaimEnded
-					}))
+					}), client, option)
 					<-asking
 					ctx := t.Context()
 					if waiting.check != nil {
 						ctx = sendcheck.With(ctx, waiting.check)
 					}
-					second := invoke(ctx)
+					second := startChutes(ctx, client, option)
 					synctest.Wait()
 					if got := len(received.sent()); got != fetch || len(second) != 0 {
 						t.Fatalf("control: %d requests, want %d, and the second invocation still waiting", got, fetch)
@@ -460,6 +482,125 @@ func TestSealedItemKeepsItsRefusalToItself(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestCanceledInvocationEndsItsFetchAlone: a shared fetch also ends when the
+// context of the first invocation is over. Its client has left, its nine
+// minutes have passed, or its run was stopped. The provider has not failed then
+// either: the first ends with its cancellation, and the one that waited gets
+// its answer.
+func TestCanceledInvocationEndsItsFetchAlone(t *testing.T) {
+	option := sealedPoolRoute("chutes", "deepseek/deepseek-v3.2", "deepseek-ai/DeepSeek-V3.2-TEE")
+	for fetch, name := range sharedByChutes {
+		for _, over := range []error{context.Canceled, context.DeadlineExceeded} {
+			t.Run(name+"/"+over.Error(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					received, held := &sendLog{}, make(chan struct{})
+					var sent atomic.Int64
+					client := chutesInMemory(t, option, received, func(ctx context.Context) error {
+						if sent.Add(1) == int64(fetch+1) {
+							close(held)
+							<-ctx.Done()
+						}
+						return ctx.Err()
+					})
+					ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
+					defer cancel()
+					first := startChutes(ctx, client, option)
+					<-held
+					second := startChutes(t.Context(), client, option)
+					synctest.Wait()
+					if got := len(received.sent()); got != fetch || len(second) != 0 {
+						t.Fatalf("control: %d requests, want %d, and the second invocation still waiting", got, fetch)
+					}
+					if over == context.Canceled {
+						cancel()
+					} else {
+						time.Sleep(9 * time.Minute)
+					}
+					if got := <-first; !errors.Is(got.err, over) || got.answer != "" {
+						t.Errorf("the first = %q, %v; want %v", got.answer, got.err, over)
+					}
+					if got := <-second; got.err != nil || !strings.Contains(got.answer, "PONG") {
+						t.Errorf("the second = %q, %v; want an answer", got.answer, got.err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestFetchOnceForACanceledInvocation: nothing changes for an invocation that is
+// canceled itself. When the one that fetched is canceled with it, both get the
+// very error of the fetch, and there is no second fetch. When the fetch was
+// refused, that is still not the refusal of the one that waited, which ends with
+// its own cancellation.
+func TestFetchOnceForACanceledInvocation(t *testing.T) {
+	t.Run("both canceled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var group singleflight.Group
+			var ended error
+			fetches, results := 0, make(chan error, 2)
+			for range 2 {
+				go func() {
+					_, err := fetchOnce(ctx, &group, "key", func(ctx context.Context) (any, error) {
+						fetches++
+						<-ctx.Done()
+						ended = fmt.Errorf("the fetch: %w", ctx.Err())
+						return nil, ended
+					})
+					results <- err
+				}()
+			}
+			synctest.Wait()
+			cancel()
+			for range 2 {
+				if err := <-results; err != ended {
+					t.Errorf("fetchOnce = %v, want the error of the fetch itself, %v", err, ended)
+				}
+			}
+			if fetches != 1 {
+				t.Errorf("%d fetches, want 1", fetches)
+			}
+		})
+	})
+	t.Run("refused and canceled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var group singleflight.Group
+			start := func(ctx context.Context) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, err := fetchOnce(ctx, &group, "key", func(ctx context.Context) (any, error) {
+						if err := sendcheck.Check(ctx); err != nil {
+							return nil, err
+						}
+						return nil, ctx.Err()
+					})
+					done <- err
+				}()
+				return done
+			}
+			asking, answerNow := make(chan struct{}), make(chan struct{})
+			first := start(sendcheck.With(t.Context(), func() error {
+				close(asking)
+				<-answerNow
+				return errClaimEnded
+			}))
+			<-asking
+			ctx, cancel := context.WithCancel(t.Context())
+			second := start(ctx)
+			synctest.Wait()
+			cancel()
+			close(answerNow)
+			if err := <-first; err != errClaimEnded {
+				t.Errorf("the first = %v, want the refusal of its check", err)
+			}
+			if err := <-second; err != context.Canceled {
+				t.Errorf("the second = %v, want its own cancellation", err)
+			}
+		})
+	})
 }
 
 // TestSealedPoolItemIsNotGivenToAHelperProcess: a provider that is reached
