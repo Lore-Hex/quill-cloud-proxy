@@ -36,14 +36,17 @@ var (
 // A pass that begins at the deadline or later asks the book to cancel the order
 // before it asks for anything else (design, "The end", 15). No pass gets any
 // further than a settlement that stays undecided, and until the order is
-// cancelled the book can go on matching it.
-func (p *sealedPoolPass) work(ctx context.Context) (bool, error) {
+// cancelled the book can go on matching it. A pass that the deadline comes in
+// asks once it has worked off what it has. When it breaks off before that, it
+// asks before it lets the job go (cancelDue).
+func (p *sealedPoolPass) work(ctx context.Context) (ended bool, err error) {
 	s := p.service
 	job, _ := p.lease.snapshot()
 	atDeadline := func() bool { return s.storage.custody().Unix() >= job.ExpiresAt }
 	if atDeadline() {
 		p.askToCancel(ctx, job)
 	}
+	defer func() { p.cancelDue = err != nil && !p.cancelAsked && atDeadline() }()
 	states, err := p.loadStates(ctx, job)
 	if err != nil {
 		return false, err
