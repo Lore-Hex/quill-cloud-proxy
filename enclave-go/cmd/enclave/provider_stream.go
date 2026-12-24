@@ -217,7 +217,8 @@ func invokeProviderStream(
 		var ttfbMs int64
 		var ttfbExpired bool
 		// How the last request ended that was not held back, for the provider's
-		// circuit. sentWriter is nil as long as there was none.
+		// circuit: err, unless the check refused a later one. sentWriter is nil as
+		// long as there was none.
 		var sentErr error
 		var sentWriter *routeSelectingWriter
 		var sentExpired bool
@@ -384,6 +385,9 @@ func invokeProviderStream(
 				// Use the same failure/logging/billing path as an invocation that
 				// returns context cancellation, without starting another attempt.
 				err = retryErr
+				if !withheld {
+					sentErr = err
+				}
 				break
 			}
 		}

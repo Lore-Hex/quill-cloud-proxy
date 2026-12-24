@@ -718,6 +718,70 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 	}
 }
 
+// brokenPoolLLM asks the item's check and ends each request that it allows with
+// err. Without err the provider answers.
+type brokenPoolLLM struct {
+	auctionFakeLLM
+	err error
+}
+
+func (f *brokenPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
+	if err := sendcheck.Check(ctx); err != nil {
+		return err
+	}
+	upstreamtrace.MarkAsked(ctx)
+	if f.err == nil {
+		return f.auctionFakeLLM.InvokeStreaming(ctx, req, anthropicReq, out, options...)
+	}
+	return f.err
+}
+
+// TestCircuitTakesTheLastRequestThatWasSent: the provider's circuit gets how the
+// last request ended that was sent, and a repeat that the check refused changes
+// nothing about that. When the pause before a repeat was canceled, it gets the
+// cancellation, which is what the item gets. After more items like that than
+// open a circuit, one that is allowed shows whether they counted.
+func TestCircuitTakesTheLastRequestThatWasSent(t *testing.T) {
+	refused := func() error { return errors.New("the claim has ended") }
+	for _, tc := range []struct {
+		name   string
+		err    error        // how the request ended
+		repeat func() error // what the check says about the repeat
+		pause  error        // how the pause before the repeat ended
+		closed bool
+	}{
+		{name: "it broke off", err: io.ErrUnexpectedEOF, repeat: refused, closed: true},
+		{name: "it failed, and the pause was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, pause: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			circuits := isolateProviderCircuits(t)
+			original := sleepBeforeTransientRetry
+			t.Cleanup(func() { sleepBeforeTransientRetry = original })
+			sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return tc.pause }
+			provider := &brokenPoolLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}, err: tc.err}
+			run := startSealedPoolItems(t, provider)
+			synctest.Test(t, func(t *testing.T) {
+				for i := range circuits.threshold + 1 {
+					asked := 0
+					status, outcome := run(sendcheck.With(t.Context(), func() error {
+						if asked++; asked == 1 {
+							return nil
+						}
+						return tc.repeat()
+					}))
+					if status == http.StatusOK || i < circuits.threshold && outcome.ProviderAttempts != 1 {
+						t.Fatalf("control: item %d ended with status %d after %d requests, want one that failed", i+1, status, outcome.ProviderAttempts)
+					}
+				}
+				provider.err = nil
+				if status, _ := run(sendcheck.With(t.Context(), func() error { return nil })); (status == http.StatusOK) == tc.closed {
+					t.Errorf("the next item ended with status %d, want the provider closed off %v", status, tc.closed)
+				}
+			})
+		})
+	}
+}
+
 // startSealedPoolItems returns what runs an item of a sealed Pool batch, one
 // after the other, on one gateway.
 func startSealedPoolItems(t *testing.T, provider llm.Client) func(context.Context) (int, trustedrouter.AuctionGrantOutcome) {
