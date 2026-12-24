@@ -201,7 +201,7 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the second invocation never started")
 	}
-	waitForSingleflightWaiter(t, id)
+	waitForSharedFetch(t, id)
 	releaseFetch()
 	if err := within("the first invocation", first); err == nil {
 		t.Fatal("control: the shared fetch must fail")
@@ -227,21 +227,20 @@ func currentGoroutineID() string {
 	return id
 }
 
-// waitForSingleflightWaiter returns once goroutine id is waiting inside
-// singleflight.Group.Do for a call another goroutine is making: its stack
-// holds Do with a wait on the call's WaitGroup, and not doCall, which is the
-// caller doing the work. It fails the test after five seconds.
-func waitForSingleflightWaiter(t *testing.T, id string) {
+// waitForSharedFetch returns once goroutine id is waiting inside fetchOnce for
+// a fetch another goroutine is making: it is in a select, and its stack holds
+// fetchOnce, and not net/http, which is there while a goroutine makes a request
+// itself. It fails the test after five seconds.
+func waitForSharedFetch(t *testing.T, id string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	buf := make([]byte, 1<<20)
 	for time.Now().Before(deadline) {
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-			if strings.HasPrefix(stack, "goroutine "+id+" ") &&
-				strings.Contains(stack, "singleflight.(*Group).Do(") &&
-				strings.Contains(stack, "sync.(*WaitGroup).Wait(") &&
-				!strings.Contains(stack, "singleflight.(*Group).doCall(") {
+			if strings.HasPrefix(stack, "goroutine "+id+" [select") &&
+				strings.Contains(stack, "/llm.fetchOnce(") &&
+				!strings.Contains(stack, "net/http.") {
 				return
 			}
 		}

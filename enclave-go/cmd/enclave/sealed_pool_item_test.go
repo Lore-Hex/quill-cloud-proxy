@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -140,8 +139,10 @@ func sameAsOrdinary(t *testing.T, sealed, ordinary poolItemRun) {
 	if sealed.status != ordinary.status || poolAnswerIDs.ReplaceAllString(sealed.body, `"$1":0`) != poolAnswerIDs.ReplaceAllString(ordinary.body, `"$1":0`) {
 		t.Errorf("answer = %d %.600s\nan ordinary Pool item's = %d %.600s", sealed.status, sealed.body, ordinary.status, ordinary.body)
 	}
-	if fmt.Sprintf("%T %v", sealed.err, sealed.err) != fmt.Sprintf("%T %v", ordinary.err, ordinary.err) {
-		t.Errorf("error = %T %v, an ordinary Pool item's = %T %v", sealed.err, sealed.err, ordinary.err, ordinary.err)
+	// An error can carry more than its text: that of an answer too large to
+	// return has the usage.
+	if !reflect.DeepEqual(sealed.err, ordinary.err) {
+		t.Errorf("error = %#v, an ordinary Pool item's = %#v", sealed.err, ordinary.err)
 	}
 	want := ordinary.outcome
 	want.Usage = tokenCounts(want.Usage)
@@ -472,18 +473,63 @@ func TestSealedPoolItemAnswerTooLarge(t *testing.T) {
 // checkedPoolLLM sends each invocation to a local server as the adapters do:
 // through sendcheck, on the invocation's context. asksFirst marks the provider
 // as asked before anything is sent, and rewords the error of a refused send,
-// as some adapters do.
+// as some adapters do. repeats sends once more itself when the provider failed,
+// as the chutes client does with another instance, and returns the failure when
+// that is refused. asksMore sends once more in the middle of the answer.
 type checkedPoolLLM struct {
 	url       string
 	asksFirst bool
+	repeats   bool
+	asksMore  bool
 	calls     atomic.Int64
+	sending   atomic.Pointer[checkedSend]
+}
+
+// checkedSend is a send that is being made, and how often its check was asked.
+type checkedSend struct {
+	ctx   context.Context
+	asked int
+}
+
+// asks counts a question about the send that is being made and returns the
+// send's context, or nil if there is none.
+func (f *checkedPoolLLM) asks() (context.Context, int) {
+	send := f.sending.Load()
+	if send == nil {
+		return nil, 0
+	}
+	send.asked++
+	return send.ctx, send.asked
 }
 
 func (f *checkedPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
 	f.calls.Add(1)
+	f.sending.Store(&checkedSend{ctx: ctx})
+	defer f.sending.Store(nil)
 	if f.asksFirst {
 		upstreamtrace.MarkAsked(ctx)
 	}
+	if err := f.send(ctx); err != nil {
+		var failed *upstreamerror.Error
+		if !f.repeats || !errors.As(err, &failed) {
+			return err
+		}
+		if f.send(ctx) != nil {
+			sendcheck.NoteOutcome(ctx)
+			return err
+		}
+	}
+	if f.asksMore {
+		begins := &auctionScriptedLLM{steps: []auctionStep{{partial: true, empty: true}}}
+		if err := begins.InvokeStreaming(ctx, req, anthropicReq, out, options...); err != nil {
+			return err
+		}
+		return f.send(ctx)
+	}
+	return (&auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}).InvokeStreaming(ctx, req, anthropicReq, out, options...)
+}
+
+func (f *checkedPoolLLM) send(ctx context.Context) error {
 	send, err := http.NewRequestWithContext(ctx, http.MethodPost, f.url, strings.NewReader("{}"))
 	if err != nil {
 		return err
@@ -502,7 +548,7 @@ func (f *checkedPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIC
 		body, _ := io.ReadAll(resp.Body)
 		return &upstreamerror.Error{Status: resp.StatusCode, Body: string(body)}
 	}
-	return (&auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}).InvokeStreaming(ctx, req, anthropicReq, out, options...)
+	return nil
 }
 
 // TestSealedPoolItemAsksItsCheckBeforeEverySend: the check that the batch
@@ -510,7 +556,8 @@ func (f *checkedPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIC
 // it is sent again, at the last moment, when its connection is there. When it
 // refuses, the provider receives nothing. The outcome counts no attempt for
 // the send that was refused, so it is not reported as the provider's overload,
-// and the item stays open; and the provider's circuit does not count it.
+// and the item stays open. Nor does the provider's circuit count it, for an item
+// of a managed batch either. An attempt that was made stays counted.
 func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 	stubTransientRetrySleep(t)
 	refusal := errors.New("the claim has ended")
@@ -521,6 +568,8 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 		refuseAt  int64
 		statuses  []int // what the provider answers, in turn; the last one again
 		asksFirst bool
+		repeats   bool
+		asksMore  bool
 		received  int64
 		want      poolEvidence
 	}{
@@ -540,6 +589,10 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 			want: poolEvidence{authorized: true, failed: true, attempts: 1, raw: 503, providerFailed: true}},
 		{name: "refused when the second connection is there", refuseAt: 4, statuses: []int{503}, received: 1,
 			want: poolEvidence{authorized: true, failed: true, attempts: 1, raw: 503, providerFailed: true}},
+		{name: "refused before the adapter sends it again", refuseAt: 3, statuses: []int{503}, repeats: true, received: 1,
+			want: poolEvidence{authorized: true, failed: true, attempts: 1, raw: 503, providerFailed: true}},
+		{name: "refused after the provider began to answer", refuseAt: 3, statuses: []int{200}, asksMore: true, received: 1,
+			want: poolEvidence{authorized: true, failed: true, attempts: 1, answered: true, providerFailed: true}},
 	} {
 		for _, request := range poolItemRequests {
 			t.Run(tc.name+"/"+request.name, func(t *testing.T) {
@@ -555,7 +608,7 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 					}
 					return nil
 				})
-				provider := &checkedPoolLLM{url: server.URL, asksFirst: tc.asksFirst}
+				provider := &checkedPoolLLM{url: server.URL, asksFirst: tc.asksFirst, repeats: tc.repeats, asksMore: tc.asksMore}
 				run := runPoolItem(t, ctx, true, request, provider)
 				if got := evidenceOf(run.outcome); got != tc.want {
 					t.Errorf("outcome = %+v, want %+v (status %d, %.300s)", got, tc.want, run.status, run.body)
@@ -570,30 +623,225 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 		}
 	}
 
-	// More refused sends than open a provider's circuit, then one that is
-	// allowed: the provider is asked.
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	defer server.Close()
-	circuits := isolateProviderCircuits(t)
+	// More of these than open a provider's circuit, and then an item that is
+	// allowed: the provider is asked after sends that were held back, whatever
+	// their errors looked like, and is closed off after failures of its own.
+	for _, tc := range []struct {
+		name string
+		// check answers a question about a send of the item. The item's sends and
+		// the questions about each are counted from 1. ctx is the send's.
+		check       func(ctx context.Context, send, question int) error
+		firstOutput time.Duration // the gateway's own limit for a first output, if not the usual one
+		asksFirst   bool
+		repeats     bool
+		closed      bool
+	}{
+		{name: "refused", check: func(context.Context, int, int) error { return refusal }},
+		{name: "refused with the words of a timeout when the connection is there", check: func(_ context.Context, _, question int) error {
+			if question == 1 {
+				return nil
+			}
+			return context.DeadlineExceeded
+		}},
+		{name: "refused after the time for a first output", firstOutput: 20 * time.Millisecond, check: func(ctx context.Context, _, _ int) error {
+			<-ctx.Done()
+			return refusal
+		}},
+		{name: "allowed after the time for a first output", firstOutput: 20 * time.Millisecond, asksFirst: true, check: func(ctx context.Context, _, _ int) error {
+			<-ctx.Done()
+			return nil
+		}},
+		{name: "allowed, and the provider fails", closed: true, check: func(context.Context, int, int) error { return nil }},
+		{name: "allowed, and refused before it is sent again", closed: true, check: func(_ context.Context, send, _ int) error {
+			if send == 1 {
+				return nil
+			}
+			return refusal
+		}},
+		{name: "allowed, and refused before the adapter sends it again", repeats: true, closed: true, check: func(_ context.Context, send, question int) error {
+			if send == 1 && question <= 2 {
+				return nil
+			}
+			return refusal
+		}},
+	} {
+		for _, batch := range []struct {
+			name string
+			// start returns what runs one item of the batch.
+			start func(*testing.T, llm.Client) func(context.Context) (int, trustedrouter.AuctionGrantOutcome)
+		}{
+			{"a Pool batch", startSealedPoolItems},
+			{"a managed batch", startSealedManagedItems},
+		} {
+			t.Run("circuit/"+tc.name+"/"+batch.name, func(t *testing.T) {
+				var received, answer atomic.Int64
+				answer.Store(http.StatusServiceUnavailable)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					received.Add(1)
+					w.WriteHeader(int(answer.Load()))
+				}))
+				defer server.Close()
+				oldFinal := finalCandidateFirstByteBudget
+				defer func() { finalCandidateFirstByteBudget = oldFinal }()
+				if tc.firstOutput != 0 {
+					finalCandidateFirstByteBudget = tc.firstOutput
+				}
+				circuits := isolateProviderCircuits(t)
+				provider := &checkedPoolLLM{url: server.URL, asksFirst: tc.asksFirst, repeats: tc.repeats}
+				run := batch.start(t, provider)
+				for range circuits.threshold + 1 {
+					before := provider.calls.Load()
+					status, outcome := run(sendcheck.With(context.Background(), func() error {
+						// The control plane is asked for a managed item. That is allowed.
+						ctx, question := provider.asks()
+						if ctx == nil {
+							return nil
+						}
+						return tc.check(ctx, int(provider.calls.Load()-before), question)
+					}))
+					if status == http.StatusOK {
+						t.Fatal("control: the item got an answer")
+					}
+					if !tc.closed && (received.Load() != 0 || outcome.ProviderAttempts != 0 || outcome.ProviderFailed || outcome.ProviderInterrupted) {
+						t.Fatalf("a send that was held back reached the provider or the outcome: received %d, %+v", received.Load(), outcome)
+					}
+				}
+				finalCandidateFirstByteBudget = oldFinal
+				answer.Store(http.StatusOK)
+				calls := provider.calls.Load()
+				status, _ := run(sendcheck.With(context.Background(), func() error { return nil }))
+				if closed := provider.calls.Load() == calls; closed != tc.closed || (status == http.StatusOK) == tc.closed {
+					t.Fatalf("the next item: status %d, provider closed off %v, want %v", status, closed, tc.closed)
+				}
+			})
+		}
+	}
+}
+
+// brokenPoolLLM asks the item's check and ends each request that it allows with
+// err, if head is set after the provider's 2xx head. Without err the provider
+// answers.
+type brokenPoolLLM struct {
+	auctionFakeLLM
+	head bool
+	err  error
+}
+
+func (f *brokenPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
+	if err := sendcheck.Check(ctx); err != nil {
+		return err
+	}
+	upstreamtrace.MarkAsked(ctx)
+	if f.err == nil {
+		return f.auctionFakeLLM.InvokeStreaming(ctx, req, anthropicReq, out, options...)
+	}
+	if f.head {
+		upstreamerror.Answered(out)
+	}
+	return f.err
+}
+
+// TestCircuitTakesTheLastRequestThatWasSent: the provider's circuit gets how the
+// last request ended that was sent: its error, whether the provider had answered
+// it, and whether it used up the time for a first output. A repeat that the
+// check refused changes nothing about these. When the pause after that request
+// was canceled, the circuit gets the cancellation, which is what the item gets.
+// After more items like that than open a circuit, one that is allowed shows
+// whether they counted.
+func TestCircuitTakesTheLastRequestThatWasSent(t *testing.T) {
+	const firstOutput = 10 * time.Second
+	refused := func() error { return errors.New("the claim has ended") }
+	tooLong := func() error {
+		time.Sleep(firstOutput + time.Second)
+		return refused()
+	}
+	for _, tc := range []struct {
+		name   string
+		head   bool         // whether the provider's 2xx head came first
+		err    error        // how the request ended
+		repeat func() error // what the check says about the repeat
+		pauses []error      // how the pauses before each repeat ended, if not in peace
+		closed bool
+	}{
+		{name: "it broke off", err: io.ErrUnexpectedEOF, repeat: refused, closed: true},
+		{name: "it broke off after the provider had answered", head: true, err: io.ErrUnexpectedEOF, repeat: refused},
+		{name: "it failed, and the repeat used up the time", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, repeat: tooLong, closed: true},
+		// The circuit asks whether the time was used up when an error has these
+		// words. It was, but by the question about the repeat.
+		{name: "it failed with these words, and the repeat used up the time", err: errors.New("connection reset, time-to-first-byte exceeded"), repeat: tooLong},
+		{name: "it failed, and the pause was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, pauses: []error{context.Canceled}},
+		// The words of the refusal are why there is a second pause.
+		{name: "it failed, and the pause after a refused repeat was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable},
+			repeat: func() error { return errors.New("connection reset") }, pauses: []error{nil, context.Canceled}, closed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			circuits := isolateProviderCircuits(t)
+			original := sleepBeforeTransientRetry
+			t.Cleanup(func() { sleepBeforeTransientRetry = original })
+			var pauses []error
+			sleepBeforeTransientRetry = func(context.Context, time.Duration) (err error) {
+				if len(pauses) > 0 {
+					err, pauses = pauses[0], pauses[1:]
+				}
+				return err
+			}
+			oldFinal := finalCandidateFirstByteBudget
+			t.Cleanup(func() { finalCandidateFirstByteBudget = oldFinal })
+			finalCandidateFirstByteBudget = firstOutput
+			provider := &brokenPoolLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}, head: tc.head, err: tc.err}
+			run := startSealedPoolItems(t, provider)
+			synctest.Test(t, func(t *testing.T) {
+				for i := range circuits.threshold + 1 {
+					asked := 0
+					pauses = tc.pauses
+					status, outcome := run(sendcheck.With(t.Context(), func() error {
+						if asked++; asked == 1 {
+							return nil
+						}
+						return tc.repeat()
+					}))
+					if status == http.StatusOK || i < circuits.threshold && outcome.ProviderAttempts != 1 {
+						t.Fatalf("control: item %d ended with status %d after %d requests, want one that failed", i+1, status, outcome.ProviderAttempts)
+					}
+				}
+				provider.err = nil
+				if status, _ := run(sendcheck.With(t.Context(), func() error { return nil })); (status == http.StatusOK) == tc.closed {
+					t.Errorf("the next item ended with status %d, want the provider closed off %v", status, tc.closed)
+				}
+			})
+		})
+	}
+}
+
+// startSealedPoolItems returns what runs an item of a sealed Pool batch, one
+// after the other, on one gateway.
+func startSealedPoolItems(t *testing.T, provider llm.Client) func(context.Context) (int, trustedrouter.AuctionGrantOutcome) {
 	cp := newAuctionControlPlaneSpy(t)
-	provider := &checkedPoolLLM{url: server.URL}
 	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
-	for i := range circuits.threshold + 2 {
-		var allowed error
-		if i <= circuits.threshold {
-			allowed = refusal
-		}
-		ctx := sendcheck.With(markSealedPoolItem(context.Background()), func() error { return allowed })
-		status, _, body, _, err := executor.ExecuteGranted(ctx, trustedrouter.LookupHash("buyer-secret-bearer"),
+	return func(ctx context.Context) (int, trustedrouter.AuctionGrantOutcome) {
+		status, _, _, outcome, err := executor.ExecuteGranted(markSealedPoolItem(ctx), trustedrouter.LookupHash("buyer-secret-bearer"),
 			poolItemRequests[0].endpoint, []byte(poolItemRequests[0].body), sealedPoolItemKey, sealedPoolGrant())
-		if err != nil || (status == http.StatusOK) != (allowed == nil) {
-			t.Fatalf("run %d: (%d, %v) %s", i, status, err, body)
+		if err != nil {
+			t.Fatalf("ExecuteGranted: %v", err)
 		}
+		cp.assertZeroCalls(t)
+		return status, outcome
 	}
-	if calls := provider.calls.Load(); calls != int64(circuits.threshold+2) {
-		t.Fatalf("the adapter was called %d times, want %d: a refused send closed the provider off", calls, circuits.threshold+2)
+}
+
+// startSealedManagedItems is startSealedPoolItems for a sealed managed batch,
+// whose items have no outcome of their own.
+func startSealedManagedItems(t *testing.T, provider llm.Client) func(context.Context) (int, trustedrouter.AuctionGrantOutcome) {
+	cp := newSealedRecordingControlPlane(t, "", "", false)
+	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway()}
+	return func(ctx context.Context) (int, trustedrouter.AuctionGrantOutcome) {
+		status, _, _, err := executor.Execute(trustedrouter.WithSealedItem(ctx, "batch_managed", 0), trustedrouter.LookupHash("sealed-managed-bearer"), "/v1/chat/completions",
+			[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_managed:0")
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		return status, trustedrouter.AuctionGrantOutcome{}
 	}
-	cp.assertZeroCalls(t)
 }
 
 // TestSealedPoolItemUnderAWrongPairing: the batch worker chooses an item's key
@@ -606,8 +854,7 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 		mark func(context.Context) context.Context
 		key  string
 		// grant changes the grant of the item's own order.
-		grant  func(*trustedrouter.AuctionGrant)
-		reason string
+		grant func(*trustedrouter.AuctionGrant)
 	}{
 		{name: "the key of another item", key: "tr-batch:" + sealedPoolBatchID + ":6"},
 		{name: "the mark of another item", mark: func(ctx context.Context) context.Context {
@@ -615,7 +862,7 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 		}},
 		{name: "a grant of another order", grant: func(g *trustedrouter.AuctionGrant) { g.OrderID = "pool_" + strings.Repeat("e", 32) }},
 		{name: "an open grant", grant: func(g *trustedrouter.AuctionGrant) { g.Open = true }},
-		{name: "a provider without a confidential route for the model", reason: "confidential_route_unavailable",
+		{name: "a provider without a confidential route for the model",
 			grant: func(g *trustedrouter.AuctionGrant) {
 				g.Provider, g.EndpointID = "openai", "deepseek/deepseek-v3.2@openai/prepaid"
 			}},
@@ -626,7 +873,7 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 				cp := newAuctionControlPlaneSpy(t)
 				provider := &auctionFakeLLM{}
 				executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
-				ctx, key, grant, reason := markSealedPoolItem(context.Background()), sealedPoolItemKey, sealedPoolGrant(), "sealed_route_unavailable"
+				ctx, key, grant := markSealedPoolItem(context.Background()), sealedPoolItemKey, sealedPoolGrant()
 				if tc.mark != nil {
 					ctx = tc.mark(context.Background())
 				}
@@ -635,9 +882,6 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 				}
 				if tc.grant != nil {
 					tc.grant(&grant)
-				}
-				if tc.reason != "" {
-					reason = tc.reason
 				}
 				var status int
 				var outcome trustedrouter.AuctionGrantOutcome
@@ -651,8 +895,8 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 				if calls, _, _, _ := provider.snapshot(); calls != 0 || status < 400 {
 					t.Fatalf("status = %d after %d provider calls, want a refusal and none", status, calls)
 				}
-				if outcome.Authorized || !outcome.Failed || outcome.ProviderAttempts != 0 || outcome.ErrorType != reason {
-					t.Fatalf("outcome = %+v, want a refusal noted as %q", outcome, reason)
+				if outcome.Authorized || !outcome.Failed || outcome.ProviderAttempts != 0 || outcome.ErrorType != "sealed_route_unavailable" {
+					t.Fatalf("outcome = %+v, want a refusal of the pairing on the run", outcome)
 				}
 				if strings.Contains(logs, poolContentMark) {
 					t.Fatalf("a log line shows content: %s", logs)

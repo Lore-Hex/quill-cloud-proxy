@@ -158,13 +158,13 @@ func TestSealedPoolItemRefusals(t *testing.T) {
 				ctx, run := grantOn(t, marked(), g)
 				run.grant.Provider = ""
 				return ctx, run
-			}, status: 503, reason: "invalid_pool_grant", noted: true},
+			}, status: 400, reason: refused, noted: true},
 		{name: "a grant that names no model",
 			ctx: func(t *testing.T, g AuctionGrant) (context.Context, *AuctionGrantRun) {
 				ctx, run := grantOn(t, marked(), g)
 				run.grant.Model = ""
 				return ctx, run
-			}, status: 503, reason: "invalid_pool_grant", noted: true},
+			}, status: 400, reason: refused, noted: true},
 		{name: "a request for another model", req: func(r *qtypes.OpenAIChatRequest) { r.Model = "z-ai/glm-5.2" },
 			status: 400, reason: "pool_grant_model_mismatch", noted: true},
 		{name: "a request that does not demand confidential providers",
@@ -202,7 +202,11 @@ func TestSealedPoolItemRefusals(t *testing.T) {
 		{name: "a provider without a confidential route for the model",
 			grant: func(g *AuctionGrant) {
 				g.Provider, g.EndpointID = "openai", "deepseek/deepseek-v3.2@openai/prepaid"
-			}, status: 503, reason: "confidential_route_unavailable", noted: true},
+			}, status: 400, reason: refused, noted: true},
+		{name: "a confidential route that the Pool does not have", grant: outsideGrant(t),
+			status: 400, reason: refused, noted: true},
+		{name: "another upstream model than the route's", grant: func(g *AuctionGrant) { g.UpstreamModel += "-other" },
+			status: 400, reason: refused, noted: true},
 		{name: "maple, which is reached through a separate process", grant: helperGrant("maple"),
 			status: 400, reason: refused, noted: true},
 		{name: "privatemode, which is reached through a separate process", grant: helperGrant("privatemode"),
@@ -262,6 +266,34 @@ func helperGrant(provider string) func(*AuctionGrant) {
 		slices.SortFunc(rows, func(a, b [3]string) int { return strings.Compare(a[1], b[1]) })
 		g.Provider, g.Model, g.UpstreamModel, g.EndpointID = provider, rows[0][1], rows[0][2], rows[0][1]+"@"+provider+"/prepaid"
 	}
+}
+
+// outsideGrant makes a grant one for a route that is confidential and that the
+// Pool does not have. Which of these a build has depends on its tags, so the
+// test has one of its own.
+func outsideGrant(t *testing.T) func(*AuctionGrant) {
+	t.Helper()
+	route := [3]string{"outside", "outside/model", "outside-model"}
+	confidentialNonAuctionRoutes[route] = false
+	t.Cleanup(func() { delete(confidentialNonAuctionRoutes, route) })
+	return func(g *AuctionGrant) {
+		g.Provider, g.Model, g.UpstreamModel, g.EndpointID = route[0], route[1], route[2], route[1]+"@"+route[0]+"/prepaid"
+	}
+}
+
+// TestOrdinaryPoolItemOutsideThePoolsRoutes: a confidential route that the Pool
+// does not have is closed to the items of a sealed batch alone. An ordinary
+// Pool item is let in on it by the privacy that it asks for, as before.
+func TestOrdinaryPoolItemOutsideThePoolsRoutes(t *testing.T) {
+	cp := newZeroCallControlPlane(t)
+	grant := sealedPoolTestGrant()
+	outsideGrant(t)(&grant)
+	ctx, run := grantOn(t, context.Background(), grant)
+	auth, err := cp.client(true).AuthorizeWithRoute(ctx, "b", sealedPoolRequest(grant), "chat.completions")
+	if err != nil || auth.Provider != grant.Provider || auth.ForSealedItem() || !run.Outcome().Authorized {
+		t.Fatalf("an ordinary Pool item: (%+v, %v), want an authorization on that route", auth, err)
+	}
+	cp.assertZeroCalls(t)
 }
 
 // TestOrdinaryPoolItemOfAHelperProvider: a provider that is reached through a

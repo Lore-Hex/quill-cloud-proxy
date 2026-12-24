@@ -14,9 +14,11 @@ import (
 // At most one independent time sample per minute-long ACI binding. Never
 // change the system clock, trust a provider's Date header, or replay input.
 type phalaClock struct {
-	once   sync.Once
 	read   func(context.Context) (time.Time, time.Time, time.Time, error)
 	sample atomic.Pointer[phalaTimeSample]
+
+	mu   sync.Mutex // held during the reading
+	done bool       // the binding has had its reading
 }
 
 func newPhalaClock() *phalaClock {
@@ -39,19 +41,29 @@ func (s *phalaTimeSample) latest(t time.Time) time.Time {
 	return s.issued.Add(time.Second - time.Nanosecond + t.Sub(s.before))
 }
 
-func (c *phalaClock) calibrate(ctx context.Context) {
-	c.once.Do(func() {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		before, after, issued, err := c.read(ctx)
-		// A long or ambiguous sample cannot establish a slow guest clock.
-		// Only correct a proven lag; reject gross clock faults.
-		if err != nil || ctx.Err() != nil || after.Before(before) || after.Sub(before) > 2*time.Second ||
-			!issued.After(after) || issued.Sub(before) > 15*time.Second {
-			return
-		}
-		c.sample.Store(&phalaTimeSample{before, after, issued})
-	})
+// calibrate reads the clock once for the binding. A reading during which the
+// caller's own time ended says nothing about the clock: it does not count, and
+// the next caller that needs one makes it.
+func (c *phalaClock) calibrate(caller context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done {
+		return
+	}
+	ctx, cancel := context.WithTimeout(caller, 5*time.Second)
+	defer cancel()
+	before, after, issued, err := c.read(ctx)
+	if caller.Err() != nil {
+		return
+	}
+	c.done = true
+	// A long or ambiguous sample cannot establish a slow guest clock.
+	// Only correct a proven lag; reject gross clock faults.
+	if err != nil || ctx.Err() != nil || after.Before(before) || after.Sub(before) > 2*time.Second ||
+		!issued.After(after) || issued.Sub(before) > 15*time.Second {
+		return
+	}
+	c.sample.Store(&phalaTimeSample{before, after, issued})
 }
 
 func (p phalaBinding) live(now time.Time) bool {
