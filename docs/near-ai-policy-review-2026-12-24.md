@@ -1,8 +1,9 @@
 # NEAR GLM worker review, December 24, 2026 (UTC)
 
-The managed `z-ai/glm-5.3-flash` route has failed verification since
-December 23. Four things changed at NEAR; the dedicated host's own compose
-hash (`d7871cce...`), boot measurements, TCB status and NVIDIA evidence did not.
+The managed `z-ai/glm-5.3-flash` route has failed verification since December
+23. Four things changed at NEAR; the dedicated host's own compose hash
+(`d7871cce...`), boot measurements and TCB status were unchanged, and fresh
+NVIDIA evidence still verified.
 
 1. The pinned action history stopped matching by itself. compose-manager's
    report drops entries older than seven days unless they anchor what is
@@ -18,11 +19,12 @@ hash (`d7871cce...`), boot measurements, TCB status and NVIDIA evidence did not.
 ## Dedicated worker history
 
 115 actions, digest
-`bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040`, equal to
-the quote-bound `actions_hash`, last read at 19:35Z on 12-24. The first 108 are
+`bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040`, equal to the
+quote-bound `actions_hash`, last read at 19:35Z on 12-24. The first 108 are
 those of the December 23 report less four entries of 12-16 that aged out, and
 the other seven are newer (`TestReviewsOverlap`, both reports in `testdata`).
-An entry says what NEAR asked for, not that it succeeded. Since 12-18:
+The compose entries record requested operations without their final outcomes.
+Since 12-18:
 
 - 12-23 05:41Z to 07:01Z: the move to one proxy and registrar per pair
   ([commit b79a9595](https://github.com/nearai/cvm-compose-files/blob/b79a959588d118d9e8b7408b06543f12d8ab5ae5/prod/glm-5.3-flash-vllm-pd2x2.yaml),
@@ -57,12 +59,12 @@ manager holds.
 
 A report does not prove that nothing else happened. The manager does not record
 every operation that fails, and `prune_actions` drops entries after seven days
-unless it keeps them for what is deployed. So a reviewed state seen seven days
-after our last read could hide an entry made since. The policy therefore admits
-no worker from 2026-12-31 19:00Z (`reviewedUntil`), 35 minutes before that, and
-**the route stops then unless it has been reviewed again**. A request whose
-worker was admitted just before may still be sent. While a new entry is in the
-report, the report is refused.
+unless it keeps them for what is deployed. So more than seven days after our
+last read, a reviewed state could hide an entry made since. The policy therefore
+admits no worker from 2026-12-31 19:00Z (`reviewedUntil`), 35 minutes before
+that, and **the route stops then unless it has been reviewed again**. A request
+whose worker was admitted just before may still be sent. While a new entry is in
+the report, the report is refused.
 
 The manager's clock is the CVM's, which the host supplies. With a false clock an
 entry can be dropped early, also that of a deployment which then succeeds. So
@@ -83,18 +85,19 @@ boot events carry, so this history is accepted from that machine only.
   and `REPLICA_STATE_HOST_ID`, when set, names the pair too. The environment is
   otherwise the same. No new external host.
 - The registrar waits for a test completion to answer before registering, and
-  unregisters on stop and after three failed checks in a row. It talks only to the host's
-  published ports and the existing registration URL.
+  attempts to unregister on stop and after three consecutive failed health
+  checks while registered. It talks only to the host's published ports and the
+  existing registration URL.
 
 `41e6a743...` differs from `49391737...`, the file of the last recorded up of
 pair A's engines, only in the proxy image and its `VLLM_PROXY_DISABLED_ROUTES`
 setting.
 
-`0baa3380...` against `46d1111c...`: the engine image, one environment
-setting (`VLLM_LATTICE_E8_MLA_CUDA=1`), `--attention-backend CUSTOM` and
+`0baa3380...` against `46d1111c...`: the engine image, one environment setting
+(`VLLM_LATTICE_E8_MLA_CUDA=1`), `--attention-backend CUSTOM` and
 `--kv-cache-dtype lattice_e8_mla3` (NEAR's compressed key-value cache), and
-matching log and metrics labels. Nothing else. The cache format may affect answer quality;
-it does not affect who can read a request.
+matching log and metrics labels. Nothing else. The cache format may affect
+answer quality; it does not affect who can read a request.
 
 ## Images
 
@@ -107,10 +110,10 @@ it does not affect who can read a request.
 - Engine `2652c0481ca941da27dc9dea3557a6e671474dd627e78b0a26594b71b84242a2`:
   provenance verified for `nearai/cvm-compose-files`
   `publish-vllm-v0.34.0-glm53-e8-r1.yaml@main`, commit
-  `787a0ae00efaf84db4b1b157428ce21e960cbc55`. Its recipe lists the same 54
-  files with the same SHA-256 as the previous image's, plus the
-  `lattice-e8-mla` plugin and its test. The plugin has no network or file
-  access and logs only its configuration.
+  `787a0ae00efaf84db4b1b157428ce21e960cbc55`. Its recipe lists the same 54 files
+  with the same SHA-256 as the previous image's, plus the `lattice-e8-mla`
+  plugin and its test. The source review found no network or file I/O in the
+  plugin and only configuration logging.
 
 These are provider builds, not local rebuilds.
 
@@ -147,8 +150,8 @@ again in `verifyCatalog`.
 ## Unchanged
 
 The shared `13c4fa81...` and `696db829...` hosts answer for the same model and
-are still refused. Encryption, the receipt (exactly one dedicated attestation
-per response) and clock handling are unchanged.
+are still refused. Encryption, the one-attestation receipt requirement and the
+NVIDIA clock allowance are unchanged.
 
 ## Checks
 

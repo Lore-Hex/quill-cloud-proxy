@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,7 +136,7 @@ func TestUnreviewedHistoryRefused(t *testing.T) {
 		"file_sha256": "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145", "services": []string{"model-vllm-glm53-a-decode0"}}
 	for _, bad := range [][]near.ComposeManagerAction{
 		append(slices.Clone(actions), next),            // a new action needs review
-		slices.Delete(slices.Clone(actions), 112, 113), // the deployed compose_up never ages out
+		slices.Delete(slices.Clone(actions), 112, 113), // the assumed anchor at index 112 is retained in every listed state
 		slices.Delete(slices.Clone(actions), 0, 1),     // nor an older anchored entry
 		slices.Delete(slices.Clone(actions), 100, 101), // nor out of timestamp order
 		actions[:114], // truncation
@@ -150,7 +151,7 @@ func TestUnreviewedHistoryRefused(t *testing.T) {
 	if accepts(other) {
 		t.Fatal("shared compose accepted")
 	}
-	for _, id := range []string{"", "78ca8618fdb9"} {
+	for _, id := range []string{"", instance[:12], strings.Repeat("78ca", 10)} {
 		other = reviewedDeployment(actions)
 		other.RuntimeMeasurements.InstanceID = id
 		if accepts(other) {
@@ -173,8 +174,8 @@ func goodWorker(t *testing.T) near.VerifiedAttestation {
 	return w
 }
 
-// Seven days after our last read, a failed deployment or a restart made since
-// could have left the report again. Nothing is accepted from shortly before.
+// Once more than seven days have elapsed, an unanchored entry made since our
+// last read could have aged out. Nothing is accepted from shortly before that.
 func TestReviewExpires(t *testing.T) {
 	for at, pass := range map[time.Time]bool{
 		reviewedUntil.Add(-time.Second): true, reviewedUntil: false, reviewedUntil.AddDate(1, 0, 0): false,
@@ -247,7 +248,9 @@ func TestEveryOfferedWorkerIsChecked(t *testing.T) {
 		"rtmr0":   func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR0 = make([]byte, 48) },
 		"rtmr1":   func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR1 = make([]byte, 48) },
 		"rtmr2":   func(w *near.VerifiedAttestation) { w.BootMeasurements.RTMR2 = make([]byte, 48) },
-		"machine": func(w *near.VerifiedAttestation) { w.Deployment.RuntimeMeasurements.InstanceID = "78ca8618" },
+		"machine": func(w *near.VerifiedAttestation) {
+			w.Deployment.RuntimeMeasurements.InstanceID = strings.Repeat("78ca", 10)
+		},
 		"compose": func(w *near.VerifiedAttestation) { w.Deployment.RuntimeMeasurements.ComposeHash = "13c4fa81" },
 		"history": func(w *near.VerifiedAttestation) {
 			w.Deployment.ComposeManager.Actions = w.Deployment.ComposeManager.Actions[:114]

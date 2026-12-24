@@ -36,7 +36,8 @@ var reviewedUntil = time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC)
 // report, reviewed on 2026-12-24 (115 actions, ending with the staged
 // v0.0.756; docs/near-ai-policy-review-2026-12-24.md), and of each state that
 // report is expected to age into, oldest entry first; history_test.go derives
-// the list. Any new action changes the digest and needs review.
+// the list. A report containing an additional action is outside the reviewed
+// digests.
 var histories = []string{
 	"bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040", // 115 actions, as reviewed
 	"04079f67c0cba90c2010435c3c0086a8d3f66b82bfbb7d9f7cb1113bd747cd4c", // 114 actions, from 12-25T19:37Z
