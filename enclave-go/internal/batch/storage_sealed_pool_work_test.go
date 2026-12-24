@@ -130,6 +130,17 @@ func (w *sealedPoolWork) waitTo(t *testing.T, at int64) {
 	w.wait(t, time.Unix(at, 0).Sub(w.clocks.clocks().Custody()))
 }
 
+// eventually waits for what another goroutine of the test brings about.
+func eventually(t *testing.T, came func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !came(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Error("waited for ten seconds")
+			return
+		}
+	}
+}
+
 // The times of the job, on the custody clock.
 func (w *sealedPoolWork) registerBefore() int64 {
 	return sealedPoolRegisterBefore(w.pool.CreatedAt, int64(w.pool.LifetimeSeconds))

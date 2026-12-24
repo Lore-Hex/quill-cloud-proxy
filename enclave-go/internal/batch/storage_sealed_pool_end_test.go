@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -312,19 +313,21 @@ func TestSealedPoolSettlementUndecidedAtTheHardEnd(t *testing.T) {
 // It is cancelled and has not timed out, so that nothing says that who was asked
 // took too long, and the numbers stay in the record.
 func TestSealedPoolHardEndCutsOffACall(t *testing.T) {
+	synctest.Test(t, theHardEndCutsOffACall)
+}
+
+func theHardEndCutsOffACall(t *testing.T) {
 	w, b := runningSealedPool(t)
 	w.lookUntil(t, w.service, func(name string) bool {
 		grants := w.grantsNow(t)
 		return name == w.name && len(grants) == 1 && grants[0].State == auctionGrantStateClosing
 	})
-	const left = 50 * time.Millisecond
 	w.waitTo(t, w.endBound()-1)
-	w.wait(t, time.Second-left)
 	var ended error
 	w.grants.settleFn = func(ctx context.Context, _ trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 		<-ctx.Done()
 		ended = ctx.Err()
-		w.wait(t, left)
+		w.wait(t, time.Second)
 		return nil, ended
 	}
 	if err := w.pass(t, w.service); !errors.Is(err, errHardEnd) || !errors.Is(ended, context.Canceled) {

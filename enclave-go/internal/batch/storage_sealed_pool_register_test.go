@@ -122,7 +122,8 @@ func TestSealedPoolRegistersAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newSealedPoolWork(t, nil)
 			w.orders.registerFn, w.orders.statusFn = c.answer(w), c.status
-			if err := w.pass(t, w.service); err == nil || errors.Is(err, errLeaseLost) {
+			// The line of such a pass says that it was the book.
+			if err := w.pass(t, w.service); err == nil || sealedPoolFailReason(err) != "pool" {
 				t.Fatalf("pass = %v", err)
 			}
 			_, aj := w.loaded(t, w.service)
