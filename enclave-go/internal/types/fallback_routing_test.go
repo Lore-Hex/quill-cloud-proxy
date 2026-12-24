@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -86,5 +87,36 @@ func TestNormalizeFallbackRoutingUsesFirstModelAsPrimaryWhenFallbacksDisabled(t 
 	}
 	if len(req.Models) != 0 {
 		t.Fatalf("disabled fallback models survived normalization: %#v", req.Models)
+	}
+}
+
+// TestRunnableModelsAreWhatNormalizationLeaves: what is asked of a request
+// before it is normalized has to go by the models that it has afterwards.
+func TestRunnableModelsAreWhatNormalizationLeaves(t *testing.T) {
+	no, yes := false, true
+	for name, tc := range map[string]struct {
+		req    OpenAIChatRequest
+		model  string
+		models []string
+	}{
+		"nothing said":                   {OpenAIChatRequest{Model: "a", Models: []string{"b"}}, "a", []string{"b"}},
+		"allowed":                        {OpenAIChatRequest{Model: "a", Models: []string{"b"}, AllowFallbacks: &yes}, "a", []string{"b"}},
+		"only a list":                    {OpenAIChatRequest{Models: []string{"a", "b"}}, "", []string{"a", "b"}},
+		"switched off":                   {OpenAIChatRequest{Model: "a", Models: []string{"b"}, AllowFallbacks: &no}, "a", nil},
+		"switched off for the provider":  {OpenAIChatRequest{Model: "a", Models: []string{"b"}, Provider: &ProviderRouting{AllowFallbacks: &no}}, "a", nil},
+		"switched off, only a list":      {OpenAIChatRequest{Models: []string{" a ", "b"}, AllowFallbacks: &no}, "a", nil},
+		"switched off, no model at all":  {OpenAIChatRequest{AllowFallbacks: &no}, "", nil},
+		"switched off, one model, blank": {OpenAIChatRequest{Model: " ", Models: []string{"a"}, AllowFallbacks: &no}, "a", nil},
+	} {
+		model, models := tc.req.RunnableModels()
+		if model != tc.model || !slices.Equal(models, tc.models) {
+			t.Errorf("%s: %q and %q, want %q and %q", name, model, models, tc.model, tc.models)
+		}
+		if err := tc.req.NormalizeFallbackRouting(); err != nil {
+			t.Fatal(err)
+		}
+		if tc.req.Model != model || !slices.Equal(tc.req.Models, models) {
+			t.Errorf("%s: normalized to %q and %q, want %q and %q", name, tc.req.Model, tc.req.Models, model, models)
+		}
 	}
 }

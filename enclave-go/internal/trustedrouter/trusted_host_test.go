@@ -2,6 +2,8 @@ package trustedrouter
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -78,13 +80,53 @@ func TestRetiredMapleWorkloadIsNotTrusted(t *testing.T) {
 	}
 }
 
+// TestRequestPrivacyKnowsEveryNameOfAFloor: these are the names that the
+// control plane takes in provider.min_privacy, and the models that stand for a
+// floor. One that asks for less than Confidential is the control plane's alone.
+func TestRequestPrivacyKnowsEveryNameOfAFloor(t *testing.T) {
+	names := map[string][]string{
+		"trusted":      {"trusted"},
+		"confidential": {"verified", "confidential", "e2e", "e2ee", "max", "maximum"},
+		"":             {"", "open", "standard", "any", "no_store", "no-store", "nostore", "zdr", "zero_retention", "zero-retention"},
+	}
+	models := map[string][]string{
+		"trusted":      {"trustedrouter/trusted"},
+		"confidential": {"trustedrouter/verified", "trustedrouter/e2e", "trustedrouter/confidential"},
+		"":             {"trustedrouter/zdr", "trustedrouter/auto", "openai/gpt-oss-120b"},
+	}
+	want := func(floor, asked string, ctx context.Context) {
+		t.Helper()
+		if ConfidentialOnly(ctx) != (floor != "") || TrustedOnly(ctx) != (floor == "trusted") {
+			t.Errorf("%s: confidential %v, trusted %v, want the floor %q", asked, ConfidentialOnly(ctx), TrustedOnly(ctx), floor)
+		}
+	}
+	for floor, all := range names {
+		for _, name := range all {
+			for _, written := range []string{name, " " + strings.ToUpper(name)} {
+				want(floor, fmt.Sprintf("min_privacy %q", written), WithRequestPrivacy(t.Context(), "openai/gpt-oss-120b", nil, &qtypes.ProviderRouting{MinPrivacy: written}))
+			}
+		}
+	}
+	for floor, all := range models {
+		for _, model := range all {
+			own := strings.Replace(model, "trustedrouter/", "nyte/", 1)
+			for _, written := range []string{model, own, " " + strings.ToUpper(model), model + ":online"} {
+				want(floor, "the model "+written, WithRequestPrivacy(t.Context(), written, nil, nil))
+				want(floor, "the fallback "+written, WithRequestPrivacy(t.Context(), "openai/gpt-oss-120b", []string{written}, nil))
+			}
+		}
+	}
+}
+
 func TestRequestPrivacyAppliesToEveryCandidateAndInheritedCalls(t *testing.T) {
 	maple := RouteCandidate{Provider: "maple", Model: "dealignai/deepseek-v4.1-flash-1017-uncensored", UpstreamModel: "deepseek-v4-1-flash-1017-uncensored", UsageType: "Credits"}
 	for _, ctx := range []context.Context{
 		WithConfidentialOnly(t.Context()),
 		WithRequestPrivacy(t.Context(), "nyte/e2e", nil, nil),
+		WithRequestPrivacy(t.Context(), "nyte/verified", nil, nil),
 		WithRequestPrivacy(t.Context(), "other", []string{"nyte/confidential"}, nil),
 		WithRequestPrivacy(t.Context(), "other", nil, &qtypes.ProviderRouting{MinPrivacy: "maximum"}),
+		WithRequestPrivacy(t.Context(), "other", nil, &qtypes.ProviderRouting{MinPrivacy: "verified"}),
 	} {
 		a := &Authorization{Provider: maple.Provider, Model: maple.Model, UpstreamModel: maple.UpstreamModel, UsageType: "Credits"}
 		child := WithRequestPrivacy(ctx, "other", nil, nil)

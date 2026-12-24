@@ -103,14 +103,14 @@ func endpoints(routes []RouteCandidate) []string {
 	return ids
 }
 
-// TestSealedItemKeepsOnlyTheRoutesItCanTake: of the routes that the control
-// plane offers, an item keeps those that are not reached through a separate
-// process where the batch's check cannot be asked and, when the request asks
-// for confidential or trusted providers alone, that this build admits, in their
-// order; the first of them is the authorization's own. When there is none the hold is given back once and the
-// item is refused. An ordinary request keeps every route, and is refused, as
-// before, when one of them is not admitted.
-func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
+// TestARequestKeepsOnlyTheRoutesItCanUse: of the routes that the control plane
+// offers, a request that asks for confidential or trusted providers alone keeps
+// those that this build admits as such. A sealed item, whatever it asks for, also
+// leaves out those that are reached through a separate process where the batch's
+// check cannot be asked. The order stays, and the first route that is kept is the
+// authorization's own. When none is left the hold is given back once and the
+// request is refused.
+func TestARequestKeepsOnlyTheRoutesItCanUse(t *testing.T) {
 	type refusal struct {
 		status  int
 		kind    string
@@ -129,7 +129,9 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 		unlisted bool // the answer has no list, only its own route
 		want     []RouteCandidate
 		refused  *refusal
-		ordinary *refusal // what an ordinary request gets; nil when it is let in
+		// An ordinary request keeps every route, or these alone, or is refused.
+		others   []RouteCandidate
+		ordinary *refusal
 	}{
 		{name: "a separate process comes first", routes: []RouteCandidate{helperRoute, tinfoilRoute, openRoute}, want: []RouteCandidate{tinfoilRoute, openRoute}},
 		{name: "a separate process comes between", routes: []RouteCandidate{otherGLMRoute, privatemodeRoute, itemRoute("wafer", glmModel, "wafer-glm")}, want: []RouteCandidate{otherGLMRoute, itemRoute("wafer", glmModel, "wafer-glm")}},
@@ -145,19 +147,19 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 		{name: "only separate processes", routes: []RouteCandidate{privatemodeRoute, nearRoute}, refused: noRoute},
 		{name: "a candidate that leaves out what the authorization says", routes: []RouteCandidate{helperRoute, bare(helperRoute)}, refused: noRoute},
 		{name: "a candidate that leaves out its upstream model", routes: []RouteCandidate{nearRoute, {EndpointID: "e", Model: glmModel, Provider: "near-ai", UsageType: "Credits"}}, refused: noRoute},
-		{name: "confidential, a route not admitted first", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}, ordinary: notAdmitted},
-		{name: "confidential, a route not admitted and a separate process after", floor: "confidential", routes: []RouteCandidate{tinfoilRoute, unadmittedRoute, helperRoute}, want: []RouteCandidate{tinfoilRoute}, ordinary: notAdmitted},
-		{name: "confidential, an open provider among them", floor: "confidential", routes: []RouteCandidate{openRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}, ordinary: notAdmitted},
+		{name: "confidential, a route not admitted first", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}, others: []RouteCandidate{tinfoilRoute}},
+		{name: "confidential, a route not admitted and a separate process after", floor: "confidential", routes: []RouteCandidate{tinfoilRoute, unadmittedRoute, helperRoute}, want: []RouteCandidate{tinfoilRoute}, others: []RouteCandidate{tinfoilRoute, helperRoute}},
+		{name: "confidential, an open provider among them", floor: "confidential", routes: []RouteCandidate{openRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}, others: []RouteCandidate{tinfoilRoute}},
 		{name: "confidential, all admitted", floor: "confidential", routes: []RouteCandidate{tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
 		{name: "confidential, a separate process first", floor: "confidential", routes: []RouteCandidate{helperRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
-		{name: "confidential, only a separate process admitted", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, helperRoute}, refused: noRoute, ordinary: notAdmitted},
+		{name: "confidential, only a separate process admitted", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, helperRoute}, refused: noRoute, others: []RouteCandidate{helperRoute}},
 		{name: "confidential, none admitted", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, openRoute}, refused: notAdmitted, ordinary: notAdmitted},
 		{name: "trusted, a separate process first", floor: "trusted", routes: []RouteCandidate{helperRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
 		{name: "maple, whose process is asked for", routes: []RouteCandidate{mapleRoute, flashRoute}, want: []RouteCandidate{mapleRoute, flashRoute}},
 		{name: "maple alone and no list", routes: []RouteCandidate{mapleRoute}, unlisted: true, want: []RouteCandidate{}},
-		{name: "confidential, a route not admitted before maple's", floor: "confidential", routes: []RouteCandidate{flashRoute, newFlashRoute, mapleRoute}, want: []RouteCandidate{flashRoute, mapleRoute}, ordinary: notAdmitted},
+		{name: "confidential, a route not admitted before maple's", floor: "confidential", routes: []RouteCandidate{flashRoute, newFlashRoute, mapleRoute}, want: []RouteCandidate{flashRoute, mapleRoute}, others: []RouteCandidate{flashRoute, mapleRoute}},
 		{name: "confidential, maple first", floor: "confidential", routes: []RouteCandidate{mapleRoute, flashRoute}, want: []RouteCandidate{mapleRoute, flashRoute}},
-		{name: "trusted, a route that is confidential alone", floor: "trusted", routes: []RouteCandidate{chutesRoute, mapleRoute, tinfoilRoute}, want: []RouteCandidate{mapleRoute, tinfoilRoute}, ordinary: notTrusted},
+		{name: "trusted, a route that is confidential alone", floor: "trusted", routes: []RouteCandidate{chutesRoute, mapleRoute, tinfoilRoute}, want: []RouteCandidate{mapleRoute, tinfoilRoute}, others: []RouteCandidate{mapleRoute, tinfoilRoute}},
 		{name: "trusted, only a route that is confidential alone", floor: "trusted", routes: []RouteCandidate{chutesRoute}, refused: notTrusted, ordinary: notTrusted},
 		{name: "confidential, routes of several models", floor: "confidential", routes: []RouteCandidate{chutesRoute, helperRoute, flashRoute}, want: []RouteCandidate{chutesRoute, flashRoute}},
 	} {
@@ -197,21 +199,21 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 				check(auth, err, refunds, tc.want, tc.refused)
 
 				// The same answer to an ordinary request.
-				all := tc.routes
-				if tc.unlisted {
-					all = nil
+				others := tc.others
+				if others == nil && !tc.unlisted {
+					others = tc.routes
 				}
 				auth, err, refunds = authorizeOffered(t, t.Context(), kind, tc.floor, tc.routes, !tc.unlisted)
-				check(auth, err, refunds, all, tc.ordinary)
+				check(auth, err, refunds, others, tc.ordinary)
 			})
 		}
 	}
 }
 
-// TestSealedItemsKeptRouteBringsAllThatIsItsOwn: the route that becomes the
+// TestAKeptRouteBringsAllThatIsItsOwn: the route that becomes the
 // authorization's own brings everything that belongs to it, a caller's own key
 // included, and nothing of the route before it stays.
-func TestSealedItemsKeptRouteBringsAllThatIsItsOwn(t *testing.T) {
+func TestAKeptRouteBringsAllThatIsItsOwn(t *testing.T) {
 	first := helperRoute
 	first.WaferZDRRequired = true
 	first.InferenceLocation = &InferenceLocationMetadata{AdvertisedRegionScope: "of the helper"}
@@ -221,17 +223,30 @@ func TestSealedItemsKeptRouteBringsAllThatIsItsOwn(t *testing.T) {
 	second.InferenceLocation = &InferenceLocationMetadata{AdvertisedRegionScope: "of parasail"}
 	second.BYOKEncryptedSecret = &byokcache.EncryptedSecretEnvelope{Ciphertext: "of parasail"}
 	second.UsageType, second.BYOKSecretRef, second.BYOKCacheKey, second.BYOKProvider = "BYOK", "ref", "cache", "parasail"
+	// The same key at a provider that this build admits with one, for a request
+	// that asks for confidential providers alone, after a route that is not.
+	unadmitted := first
+	unadmitted.Provider, unadmitted.UpstreamModel = unadmittedRoute.Provider, unadmittedRoute.UpstreamModel
+	admitted := second
+	admitted.EndpointID, admitted.Provider, admitted.ProviderName, admitted.UpstreamModel = tinfoilRoute.EndpointID, "tinfoil", tinfoilRoute.ProviderName, tinfoilRoute.UpstreamModel
+	admitted.BYOKProvider = "tinfoil"
+	item := WithSealedItem(t.Context(), admissionBatch, 4)
 	for _, tc := range []struct {
-		name string
-		kept []RouteCandidate
+		name  string
+		ctx   context.Context
+		floor string
+		left  RouteCandidate
+		kept  []RouteCandidate
 	}{
-		{"a route with a key of the caller's own", []RouteCandidate{second, tinfoilRoute}},
-		{"a route without one", []RouteCandidate{tinfoilRoute, second}},
+		{"an item, a route with a key of the caller's own", item, "", first, []RouteCandidate{second, tinfoilRoute}},
+		{"an item, a route without one", item, "", first, []RouteCandidate{tinfoilRoute, second}},
+		{"a confidential request, a route with a key of the caller's own", t.Context(), "confidential", unadmitted, []RouteCandidate{admitted, tinfoilRoute}},
+		{"a confidential request, a route without one", t.Context(), "confidential", unadmitted, []RouteCandidate{tinfoilRoute, admitted}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			auth, err, _ := authorizeOffered(t, WithSealedItem(t.Context(), admissionBatch, 4), "chat.completions", "", append([]RouteCandidate{first}, tc.kept...), true)
+			auth, err, _ := authorizeOffered(t, tc.ctx, "chat.completions", tc.floor, append([]RouteCandidate{tc.left}, tc.kept...), true)
 			if err != nil || !reflect.DeepEqual(auth.RouteCandidates, tc.kept) || !reflect.DeepEqual(auth.ownRoute(), tc.kept[0]) {
-				t.Fatalf("authorize = (%+v, %v), want the two routes after the helper's, and the first of them as it came", auth, err)
+				t.Fatalf("authorize = (%+v, %v), want the two routes after the first, and the first of them as it came", auth, err)
 			}
 		})
 	}
@@ -240,7 +255,9 @@ func TestSealedItemsKeptRouteBringsAllThatIsItsOwn(t *testing.T) {
 // TestSealedItemWithoutFallbacksIsGivenOneRoute: a request that allows no
 // fallbacks gets one route from the control plane. With several an item is
 // refused on every endpoint, whichever of them it could take, and the hold is
-// given back. An ordinary request keeps the list, for the gateway's own check.
+// given back. An ordinary request keeps the list, for the gateway's own check. One
+// that asks for confidential providers alone is refused when a route of the list
+// is not admitted: nothing is left out for it.
 func TestSealedItemWithoutFallbacksIsGivenOneRoute(t *testing.T) {
 	no, yes := false, true
 	for _, kind := range []string{"chat.completions", "responses", "messages", "embeddings"} {
@@ -262,6 +279,16 @@ func TestSealedItemWithoutFallbacksIsGivenOneRoute(t *testing.T) {
 				if err != nil || len(refunds) != 0 || !slices.Equal(endpoints(auth.RouteCandidates), endpoints(routes)) {
 					t.Fatalf("an ordinary request: (%+v, %v) with %d refunds, want the whole list", auth, err, len(refunds))
 				}
+			}
+			confidential := &qtypes.ProviderRouting{AllowFallbacks: &no, MinPrivacy: "confidential"}
+			for _, routes := range [][]RouteCandidate{{unadmittedRoute, tinfoilRoute}, {tinfoilRoute, unadmittedRoute}} {
+				auth, err, refunds := authorizeOfferedFor(t, t.Context(), kind, confidential, routes, true)
+				if wantRefusal(t, auth, err, http.StatusServiceUnavailable, "confidential_route_unavailable"); len(refunds) != 1 || refunds[0]["selected_endpoint"] != routes[0].EndpointID {
+					t.Fatalf("refunds = %v, want one of the authorization as it came", refunds)
+				}
+			}
+			if auth, err, _ := authorizeOfferedFor(t, t.Context(), kind, confidential, []RouteCandidate{tinfoilRoute, helperRoute}, true); err != nil || len(auth.RouteCandidates) != 2 {
+				t.Fatalf("an ordinary request with admitted routes: (%+v, %v), want the whole list", auth, err)
 			}
 			for _, listed := range []bool{true, false} {
 				auth, err, _ := authorizeOfferedFor(t, marked, kind, alone, []RouteCandidate{tinfoilRoute}, listed)
