@@ -108,6 +108,83 @@ func TestSealedPoolCancelsAnOrderThatMayStand(t *testing.T) {
 	}
 }
 
+// An order is not cancelled as long as the job's record does not say that the job
+// ends, wherever that is decided: a worker that comes after a failed write can
+// still go on with the order.
+func TestSealedPoolCancelsNothingUndecided(t *testing.T) {
+	registering := func(t *testing.T) *sealedPoolWork {
+		w := newSealedPoolWork(t, nil)
+		w.orders.cancelFn = func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+			return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "canceled"}, nil
+		}
+		return w
+	}
+	for name, c := range map[string]struct {
+		job func(*testing.T) *sealedPoolWork
+		end func(*testing.T, *sealedPoolWork)
+	}{
+		"its registration was not confirmed in time": {
+			job: func(t *testing.T) *sealedPoolWork {
+				w := registering(t)
+				w.waitTo(t, w.registerBefore())
+				return w
+			},
+			end: func(t *testing.T, w *sealedPoolWork) {
+				w.requireFinished(t, sealedPoolEnd{status: StatusExpired, codes: notRun(3)})
+			},
+		},
+		"its registration was refused": {
+			job: func(t *testing.T) *sealedPoolWork {
+				w := registering(t)
+				w.orders.registerFn = refusedBy(403, "key_disabled")
+				return w
+			},
+			end: func(t *testing.T, w *sealedPoolWork) {
+				w.requireFinished(t, sealedPoolEnd{status: StatusFailed, codes: repeated("key_disabled", 3)})
+			},
+		},
+		"its items were worked off": {
+			job: func(t *testing.T) *sealedPoolWork {
+				w, b := runningSealedPool(t)
+				b.match()
+				return w
+			},
+			end: func(t *testing.T, w *sealedPoolWork) { w.book.requireFilled(t) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := c.job(t)
+			failed := 0
+			w.hooks.setBeforePut(func(name string) error {
+				if name != w.name {
+					return nil
+				}
+				// The decision is what the worker writes next, once it has the
+				// job and nothing is left to be registered, run or settled.
+				_, aj := w.loaded(t, w.service)
+				if aj.LeaseOwner == "" || len(aj.Grants) > 0 || aj.State != auctionStateRegistering && slices.Contains(w.named(), "") {
+					return nil
+				}
+				failed++
+				return errors.New("503")
+			})
+			if err := w.pass(t, w.service); err == nil || failed == 0 {
+				t.Fatalf("the pass ended with %v after %d failed writes", err, failed)
+			}
+			if _, aj := w.loaded(t, w.service); aj.Ending != nil || len(w.orders.cancelReqs) != 0 {
+				t.Fatalf("the record decides %+v, and the order was cancelled %d times", aj.Ending, len(w.orders.cancelReqs))
+			}
+			w.hooks.clearHooks()
+			w.wait(t, 3*time.Minute)
+			w.drive(t, w.worker(t, "worker-b"))
+			c.end(t, w)
+			if n := len(w.orders.cancelReqs); n != 1 {
+				t.Fatalf("the order was cancelled %d times", n)
+			}
+		})
+	}
+}
+
 // After the hard end and 45 seconds a job is finished from what is stored. The
 // grants that were not settled stay in the finished record: the one that was
 // closing with the numbers of its close, although one of its answers is gone
