@@ -355,42 +355,63 @@ func TestBatchEnclaveExecutorUsesOrdinaryAuthorizeInvokeAndSettlePath(t *testing
 	}
 }
 
-// From anyone but the test workspace a seal block is what any unknown field
-// of today's create is, with the create switch at "test" as at "off". This
-// gateway knows no test workspace.
-func TestMaybeServeBatchRouteRefusesASealBlockAsAnUnknownField(t *testing.T) {
+// To today's create a seal block is what any unknown field is. From anyone
+// but the test workspace that is the answer with the create switch at "test"
+// as at "off". At "accept" the sealed create answers, and says something
+// else, unless the seal block comes after the requests, where no sealed
+// create has it. This gateway knows no test workspace, and its route gives
+// what its switch says.
+func TestASealBlockIsAnUnknownFieldBelowAccept(t *testing.T) {
 	previous := batchGateway
 	batchGateway = testBatchGateway(t)
 	t.Cleanup(func() { batchGateway = previous })
 
 	cases := []struct {
-		name string
-		body []byte
+		name   string
+		body   []byte
+		sealed bool
 	}{
-		{"seal first", []byte(`{"seal":{},"endpoint":"/v1/chat/completions","model":"test/model","requests":[]}`)},
-		{"seal middle", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","seal":{},"requests":[]}`)},
-		{"seal last", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[{"custom_id":"one","body":{"messages":[{"role":"user","content":"hello"}]}}],"seal":{}}`)},
+		{"seal first", []byte(`{"seal":{},"endpoint":"/v1/chat/completions","model":"test/model","requests":[]}`), true},
+		{"seal middle", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","seal":{},"requests":[]}`), true},
+		{"seal last", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[{"custom_id":"one","body":{"messages":[{"role":"user","content":"hello"}]}}],"seal":{}}`), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var got bytes.Buffer
-			if !maybeServeBatchRoute(t.Context(), &got, http.MethodPost, "/api/beta/batches", tc.body, "owner-key", batchapi.SealedReadHeaders{}) {
-				t.Fatal("route was not handled")
-			}
 			_, apiErr := batchGateway.Create(t.Context(), "owner-key", tc.body)
 			if apiErr == nil {
 				t.Fatal("Create accepted a body with seal")
 			}
-			var want bytes.Buffer
-			writeBatchError(&want, apiErr)
-			if got.String() != want.String() {
-				t.Fatalf("response mismatch:\n got %q\nwant %q", got.String(), want.String())
-			}
-			respBody := batchHTTPBody(t, got.String())
+			var today bytes.Buffer
+			writeBatchError(&today, apiErr)
+			respBody := batchHTTPBody(t, today.String())
 			for _, fragment := range []string{`unknown field \"seal\"`, `"param":"seal"`, `"code":"bad_request"`} {
 				if !bytes.Contains(respBody, []byte(fragment)) {
 					t.Errorf("response body %s missing %s", respBody, fragment)
 				}
+			}
+			byMode := map[string]string{"off": today.String(), "test": today.String(), "accept": today.String()}
+			for _, mode := range []string{"test", "accept"} {
+				var got bytes.Buffer
+				if answered := serveSealedCreate(t.Context(), &got, mode, "owner-key", tc.body); answered != tc.sealed {
+					t.Fatalf("under %s: answered = %v, want %v", mode, answered, tc.sealed)
+				}
+				if !tc.sealed {
+					if got.Len() != 0 {
+						t.Fatalf("under %s: wrote %q and left the create to the route", mode, got.String())
+					}
+					continue
+				}
+				if same := got.String() == today.String(); same != (mode == "test") {
+					t.Errorf("under %s: %q, today's answer = %v", mode, got.String(), same)
+				}
+				byMode[mode] = got.String()
+			}
+			var route bytes.Buffer
+			if !maybeServeBatchRoute(t.Context(), &route, http.MethodPost, "/api/beta/batches", tc.body, "owner-key", batchapi.SealedReadHeaders{}) {
+				t.Fatal("route was not handled")
+			}
+			if want := byMode[sealedCreateMode]; route.String() != want {
+				t.Errorf("the route at %q:\n got %q\nwant %q", sealedCreateMode, route.String(), want)
 			}
 		})
 	}

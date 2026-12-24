@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,13 +22,11 @@ func (keys workspaceKeys) ValidateKeyInfo(context.Context, string, string) (*tru
 	return &trustedrouter.KeyIdentity{WorkspaceID: keys.workspace}, nil
 }
 
-// Under "test" the route gives the test workspace the bytes it gives under
-// "accept", and everyone else the bytes of today's create, which is all that
-// the route asks with the switch at "off".
+// Under "test" a sealed create gives the test workspace the bytes it gives
+// under "accept", and everyone else the bytes of today's create, which is
+// all that the route asks with the switch at "off". The route of this build
+// gives what its switch says.
 func TestServeSealedCreateUnderTest(t *testing.T) {
-	if sealedCreateMode != "test" {
-		t.Fatalf("sealedCreateMode = %q, want \"test\": the route of this build is one of the two compared", sealedCreateMode)
-	}
 	previous := batchGateway
 	t.Cleanup(func() { batchGateway = previous })
 	for _, body := range []string{
@@ -58,6 +57,13 @@ func TestServeSealedCreateUnderTest(t *testing.T) {
 					!maybeServeBatchRoute(t.Context(), &route, http.MethodPost, "/api/beta/batches", []byte(body), "owner-key", batchapi.SealedReadHeaders{}) {
 					t.Fatalf("%s: a create was not answered", body)
 				}
+				// Under "accept" the workspace decides nothing.
+				if form := strings.Contains(accept.String(), "the sealed create is not in its form"); form == stopped {
+					t.Errorf("%s from %q (stopped %v), under accept: %q", body, workspace, stopped, accept.String())
+				}
+				if stopped && accept.String() != off.String() {
+					t.Errorf("%s from %q, stopped: %q under accept, and %q as today", body, workspace, accept.String(), off.String())
+				}
 				want := off.String()
 				if workspace == "the test workspace" && !stopped {
 					want = accept.String()
@@ -65,10 +71,12 @@ func TestServeSealedCreateUnderTest(t *testing.T) {
 						t.Fatalf("%s: the sealed create answers as today's: %q", body, want)
 					}
 				}
-				for name, got := range map[string]string{"under test": underTest.String(), "by the route": route.String()} {
-					if got != want {
-						t.Errorf("%s from %q (stopped %v), %s:\n got %q\nwant %q", body, workspace, stopped, name, got, want)
-					}
+				if got := underTest.String(); got != want {
+					t.Errorf("%s from %q (stopped %v), under test:\n got %q\nwant %q", body, workspace, stopped, got, want)
+				}
+				byMode := map[string]string{"off": off.String(), "test": want, "accept": accept.String()}
+				if got, want := route.String(), byMode[sealedCreateMode]; got != want {
+					t.Errorf("%s from %q (stopped %v), by the route at %q:\n got %q\nwant %q", body, workspace, stopped, sealedCreateMode, got, want)
 				}
 			}
 		}

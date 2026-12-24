@@ -929,7 +929,7 @@ func TestSealedCreateSourceSeam(t *testing.T) {
 		t.Fatal(err)
 	}
 	constants := []struct{ name, value string }{
-		{"sealedCreateMode", `"test"`},
+		{"sealedCreateMode", `"accept"`},
 		{"sealedPoolCreateMode", `"off"`},
 	}
 	if len(parsed.Decls) != len(constants) {

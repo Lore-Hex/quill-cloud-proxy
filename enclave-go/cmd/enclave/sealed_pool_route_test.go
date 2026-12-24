@@ -184,14 +184,14 @@ func TestServeSealedPoolCreate(t *testing.T) {
 		t.Fatalf("%d combinations take one, want 6", taken)
 	}
 
-	if sealedCreateMode != "test" || sealedPoolCreateMode != "off" {
+	if sealedCreateMode != "accept" || sealedPoolCreateMode != "off" {
 		t.Fatalf("the switches are at %q and %q: what the route of this build answers has changed", sealedCreateMode, sealedPoolCreateMode)
 	}
-	for workspace, want := range map[string]string{"the test workspace": sealedPoolRefusalWire, "another workspace": sealUnknownWire} {
+	for _, workspace := range []string{"the test workspace", "another workspace"} {
 		serveSealedPoolGateway(t, workspace, sealedPoolCreateMode)
 		var route bytes.Buffer
-		if !maybeServeBatchRoute(t.Context(), &route, http.MethodPost, "/api/beta/batches", body, "owner-key", batchapi.SealedReadHeaders{}) || route.String() != want {
-			t.Errorf("the route answers %q with %q, want %q", workspace, route.String(), want)
+		if !maybeServeBatchRoute(t.Context(), &route, http.MethodPost, "/api/beta/batches", body, "owner-key", batchapi.SealedReadHeaders{}) || route.String() != sealedPoolRefusalWire {
+			t.Errorf("the route answers %q with %q, want %q", workspace, route.String(), sealedPoolRefusalWire)
 		}
 	}
 }
