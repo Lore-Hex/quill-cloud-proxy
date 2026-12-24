@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -140,8 +139,10 @@ func sameAsOrdinary(t *testing.T, sealed, ordinary poolItemRun) {
 	if sealed.status != ordinary.status || poolAnswerIDs.ReplaceAllString(sealed.body, `"$1":0`) != poolAnswerIDs.ReplaceAllString(ordinary.body, `"$1":0`) {
 		t.Errorf("answer = %d %.600s\nan ordinary Pool item's = %d %.600s", sealed.status, sealed.body, ordinary.status, ordinary.body)
 	}
-	if fmt.Sprintf("%T %v", sealed.err, sealed.err) != fmt.Sprintf("%T %v", ordinary.err, ordinary.err) {
-		t.Errorf("error = %T %v, an ordinary Pool item's = %T %v", sealed.err, sealed.err, ordinary.err, ordinary.err)
+	// An error can carry more than its text: that of an answer too large to
+	// return has the usage.
+	if !reflect.DeepEqual(sealed.err, ordinary.err) {
+		t.Errorf("error = %#v, an ordinary Pool item's = %#v", sealed.err, ordinary.err)
 	}
 	want := ordinary.outcome
 	want.Usage = tokenCounts(want.Usage)
