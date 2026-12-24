@@ -719,10 +719,12 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 }
 
 // brokenPoolLLM asks the item's check and ends each request that it allows with
-// err. Without err the provider answers.
+// err, if head is set after the provider's 2xx head. Without err the provider
+// answers.
 type brokenPoolLLM struct {
 	auctionFakeLLM
-	err error
+	head bool
+	err  error
 }
 
 func (f *brokenPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
@@ -733,36 +735,65 @@ func (f *brokenPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAICh
 	if f.err == nil {
 		return f.auctionFakeLLM.InvokeStreaming(ctx, req, anthropicReq, out, options...)
 	}
+	if f.head {
+		upstreamerror.Answered(out)
+	}
 	return f.err
 }
 
 // TestCircuitTakesTheLastRequestThatWasSent: the provider's circuit gets how the
-// last request ended that was sent, and a repeat that the check refused changes
-// nothing about that. When the pause before a repeat was canceled, it gets the
-// cancellation, which is what the item gets. After more items like that than
-// open a circuit, one that is allowed shows whether they counted.
+// last request ended that was sent: its error, whether the provider had answered
+// it, and whether it used up the time for a first output. A repeat that the
+// check refused changes nothing about these. When the pause after that request
+// was canceled, the circuit gets the cancellation, which is what the item gets.
+// After more items like that than open a circuit, one that is allowed shows
+// whether they counted.
 func TestCircuitTakesTheLastRequestThatWasSent(t *testing.T) {
+	const firstOutput = 10 * time.Second
 	refused := func() error { return errors.New("the claim has ended") }
+	tooLong := func() error {
+		time.Sleep(firstOutput + time.Second)
+		return refused()
+	}
 	for _, tc := range []struct {
 		name   string
+		head   bool         // whether the provider's 2xx head came first
 		err    error        // how the request ended
 		repeat func() error // what the check says about the repeat
-		pause  error        // how the pause before the repeat ended
+		pauses []error      // how the pauses before each repeat ended, if not in peace
 		closed bool
 	}{
 		{name: "it broke off", err: io.ErrUnexpectedEOF, repeat: refused, closed: true},
-		{name: "it failed, and the pause was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, pause: context.Canceled},
+		{name: "it broke off after the provider had answered", head: true, err: io.ErrUnexpectedEOF, repeat: refused},
+		{name: "it failed, and the repeat used up the time", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, repeat: tooLong, closed: true},
+		// The circuit asks whether the time was used up when an error has these
+		// words. It was, but by the question about the repeat.
+		{name: "it failed with these words, and the repeat used up the time", err: errors.New("connection reset, time-to-first-byte exceeded"), repeat: tooLong},
+		{name: "it failed, and the pause was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, pauses: []error{context.Canceled}},
+		// The words of the refusal are why there is a second pause.
+		{name: "it failed, and the pause after a refused repeat was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable},
+			repeat: func() error { return errors.New("connection reset") }, pauses: []error{nil, context.Canceled}, closed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			circuits := isolateProviderCircuits(t)
 			original := sleepBeforeTransientRetry
 			t.Cleanup(func() { sleepBeforeTransientRetry = original })
-			sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return tc.pause }
-			provider := &brokenPoolLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}, err: tc.err}
+			var pauses []error
+			sleepBeforeTransientRetry = func(context.Context, time.Duration) (err error) {
+				if len(pauses) > 0 {
+					err, pauses = pauses[0], pauses[1:]
+				}
+				return err
+			}
+			oldFinal := finalCandidateFirstByteBudget
+			t.Cleanup(func() { finalCandidateFirstByteBudget = oldFinal })
+			finalCandidateFirstByteBudget = firstOutput
+			provider := &brokenPoolLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}, head: tc.head, err: tc.err}
 			run := startSealedPoolItems(t, provider)
 			synctest.Test(t, func(t *testing.T) {
 				for i := range circuits.threshold + 1 {
 					asked := 0
+					pauses = tc.pauses
 					status, outcome := run(sendcheck.With(t.Context(), func() error {
 						if asked++; asked == 1 {
 							return nil
