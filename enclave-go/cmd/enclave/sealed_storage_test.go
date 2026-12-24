@@ -267,6 +267,7 @@ var sealedCreateOnlySymbols = []string{
 	// The create's lookup of what is stored under its id, and its answers.
 	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
 	sealedCustodyModulePath + "/internal/batch.(*heldProtector).openSealedManifest",
+	sealedCustodyModulePath + "/internal/batch.sealedJobManifest",
 	sealedCustodyModulePath + "/internal/batch.sealedJobMatchesCreate",
 	// A repeated create verifies a finished job's summary before issuing
 	// a receipt. GET parses the summary and leaves verification to the client.
