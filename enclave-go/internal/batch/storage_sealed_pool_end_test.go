@@ -159,7 +159,7 @@ func TestSealedPoolOrderAtTheDeadline(t *testing.T) {
 		if _, passed := w.look(t.Context(), w.service); !passed {
 			t.Fatal("no pass was made")
 		}
-		if got, want := calls(), []string{"claim", "settle", "cancel", "claim", "status"}; !slices.Equal(got, want) {
+		if got, want := calls(), []string{"claim", "renew", "settle", "cancel", "claim", "status"}; !slices.Equal(got, want) {
 			t.Fatalf("the book was asked %q, want %q", got, want)
 		}
 		b.requireEnd(t)
@@ -267,7 +267,7 @@ func TestSealedPoolCancelsBeforeItGoesOn(t *testing.T) {
 			calls := w.calls()
 			b.match()
 			w.waitTo(t, w.deadline()-60)
-			for _, want := range [][]string{{"claim", "settle", "renew"}, {"cancel", "settle", "renew"}, {"cancel", "settle", "renew"}, c.last} {
+			for _, want := range [][]string{{"claim", "renew", "settle", "renew"}, {"cancel", "settle", "renew"}, {"cancel", "settle", "renew"}, c.last} {
 				if want[len(want)-1] != "renew" {
 					undecided = nil
 				}

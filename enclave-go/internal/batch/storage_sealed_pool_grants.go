@@ -113,20 +113,23 @@ func (p *sealedPoolPass) endOrder(ctx context.Context, job auctionJob, input auc
 	return true, nil
 }
 
-// sealedPoolClaimedAt is the time from which the claim on a grant of a sealed
-// job counts, when the claim that was sent at sentAt was answered with the
-// grant. The book answers a claim with the grants that it gave out before as
-// well, and does not extend them. When its first answer was lost, the claim is
-// older than sentAt. Its age is then what the end that the book gives says: every
-// claim asks for the same lease. An end that cannot be read says nothing.
-func sealedPoolClaimedAt(grant trustedrouter.AuctionClaimedGrant, sentAt time.Time, lease time.Duration) time.Time {
-	end, ok := parseAuctionExpiresAt(grant.LeaseExpiresAt)
-	if !ok {
-		return sentAt
-	}
-	// Taken off sentAt, so that the claim goes on being measured on the clock
-	// that sentAt was read on, whatever becomes of the time of day.
-	return sentAt.Add(min(0, end.Add(-lease).Sub(sentAt)))
+// startSealedPoolGrantRenewer renews the claim on a grant of a sealed job, when
+// a claim that was sent at claimSentAt was answered with the grant.
+//
+// The book answers a claim with the grants that it gave out before as well, and
+// does not extend them: when its first answer was lost, a claim is older than
+// the call that brought it. So nothing starts under the grant before the book
+// has confirmed one renewal, which is sent at once. The book's own clock says
+// whether the claim still stood then, and a renewal gives it a whole lease from
+// a moment that is not before the renewal was sent. The claim counts from that
+// sending, as it does with every later renewal, and no clock is compared with
+// another one.
+//
+// A renewal that the book does not answer is sent again after the usual delay.
+// When it refuses one, or the time of a claim as young as claimSentAt is over,
+// the claim is lost.
+func (s *Service) startSealedPoolGrantRenewer(ctx context.Context, batchID, grantID string, claimSentAt time.Time) *auctionGrantRenewer {
+	return s.startGrantRenewer(ctx, batchID, grantID, claimSentAt, false)
 }
 
 // loadStates reads the answers that the job's record names

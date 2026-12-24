@@ -1281,16 +1281,19 @@ func (s *Service) recordAndRunClaimedAuctionGrants(
 
 	active := make([]activeAuctionGrant, 0, len(newGrants))
 	defer func() { stopAuctionGrantRenewers(active) }()
+	startRenewer := s.startAuctionGrantRenewer
+	if sealedPoolJob(aj) {
+		startRenewer = s.startSealedPoolGrantRenewer
+	}
 	for _, g := range newGrants {
-		claimedAt := claimSentAt
-		if sealedPoolJob(aj) {
-			claimedAt = sealedPoolClaimedAt(g, claimSentAt, time.Duration(s.auction.GrantLeaseSeconds)*time.Second)
-		}
-		renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, g.GrantID, claimedAt)
+		renewer := startRenewer(leaseCtx, aj.ID, g.GrantID, claimSentAt)
 		active = append(active, activeAuctionGrant{grant: g, renewer: renewer})
 	}
 
 	for _, item := range active {
+		if len(*pending) > 0 {
+			item.renewer.awaitConfirmed(leaseCtx)
+		}
 		if leaseCtx.Err() != nil {
 			return false, leaseCtx.Err()
 		}
@@ -1576,11 +1579,25 @@ type auctionGrantRenewer struct {
 	done       chan struct{}
 	stopOnce   sync.Once
 	onLostHook func(string)
+	// confirmed is closed once work may start under the grant: from the
+	// beginning, or, for a claim of a sealed job, when the book has confirmed a
+	// renewal of it (startSealedPoolGrantRenewer).
+	confirmed chan struct{}
 
-	mu       sync.Mutex
-	isLost   bool
-	onLost   func()
+	mu     sync.Mutex
+	isLost bool
+	onLost func()
+	// giveUpAt is zero as long as the claim is not confirmed.
 	giveUpAt time.Time
+}
+
+// awaitConfirmed waits until the claim is confirmed or lost, or ctx has ended.
+func (r *auctionGrantRenewer) awaitConfirmed(ctx context.Context) {
+	select {
+	case <-r.confirmed:
+	case <-r.done:
+	case <-ctx.Done():
+	}
 }
 
 // heldAt reports whether a request may start under the grant at now: the
@@ -1664,6 +1681,19 @@ func (s *Service) startAuctionGrantRenewer(
 	grantID string,
 	leaseObtainedAt time.Time,
 ) *auctionGrantRenewer {
+	return s.startGrantRenewer(ctx, batchID, grantID, leaseObtainedAt, true)
+}
+
+// startGrantRenewer renews a claim that was obtained at leaseObtainedAt. Unless
+// it is confirmed already, the first renewal is sent at once, and the claim is
+// held only from when one was confirmed.
+func (s *Service) startGrantRenewer(
+	ctx context.Context,
+	batchID string,
+	grantID string,
+	leaseObtainedAt time.Time,
+	confirmed bool,
+) *auctionGrantRenewer {
 	leaseDuration := time.Duration(s.auction.GrantLeaseSeconds) * time.Second
 	base := leaseObtainedAt
 	giveUpAt := base.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
@@ -1673,7 +1703,11 @@ func (s *Service) startAuctionGrantRenewer(
 		stopWait:   stopWait,
 		done:       make(chan struct{}),
 		onLostHook: s.auctionOnGrantLost,
-		giveUpAt:   giveUpAt,
+		confirmed:  make(chan struct{}),
+	}
+	if confirmed {
+		r.giveUpAt = giveUpAt
+		close(r.confirmed)
 	}
 	// A lease already at its end when the renewer starts (the claim's answer
 	// or the writing of its records took that long) is lost before anything
@@ -1689,7 +1723,7 @@ func (s *Service) startAuctionGrantRenewer(
 		if wait == nil {
 			wait = auctionSleepDefault
 		}
-		retrying := false
+		atOnce, retrying := !confirmed, false
 		for {
 			now := s.now()
 			if !now.Before(giveUpAt) {
@@ -1699,7 +1733,8 @@ func (s *Service) startAuctionGrantRenewer(
 			// A renewal is due one interval after the lease was last
 			// obtained, and no later than one retry delay before the grant
 			// is given up; a retry is due one retry delay after the failed
-			// try. No wait runs past the moment the grant is given up.
+			// try. No wait runs past the moment the grant is given up. The
+			// first renewal of a claim that is not confirmed does not wait.
 			var due time.Time
 			if retrying {
 				due = now.Add(s.auction.RetryDelay)
@@ -1710,7 +1745,9 @@ func (s *Service) startAuctionGrantRenewer(
 				}
 			}
 			waitDur := min(max(due.Sub(now), 0), giveUpAt.Sub(now))
-			if err := wait(waitCtx, waitDur); err != nil {
+			if atOnce {
+				atOnce = false
+			} else if err := wait(waitCtx, waitDur); err != nil {
 				return
 			}
 			renewSentAt := s.now()
@@ -1730,6 +1767,10 @@ func (s *Service) startAuctionGrantRenewer(
 				base = renewSentAt
 				giveUpAt = base.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
 				r.setGiveUpAt(giveUpAt)
+				if !confirmed {
+					confirmed = true
+					close(r.confirmed)
+				}
 				retrying = false
 				continue
 			}
@@ -1737,6 +1778,12 @@ func (s *Service) startAuctionGrantRenewer(
 				return
 			}
 			if _, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
+				r.markLost()
+				return
+			}
+			if !confirmed && storageCheck(ctx) != nil {
+				// The job is not this worker's any more, or its end has come. No
+				// renewal is sent, and nothing has to wait for one.
 				r.markLost()
 				return
 			}
