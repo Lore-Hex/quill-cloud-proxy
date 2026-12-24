@@ -2,7 +2,6 @@ package batch
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"strconv"
 
@@ -52,14 +51,12 @@ func sealedPoolUnavailableError(param, message string) *APIError {
 // sealedPoolOfCreate checks what a sealed create with a pool block says in the
 // clear, before anything is looked up or opened: whether such a create is
 // taken from this caller at all, then the pool block, then the endpoint and
-// the model. A gateway without the Pool's clients answers as its ordinary
-// create does, for which pool is an unknown field.
+// the model. A gateway without the Pool's clients takes one from nobody, and
+// says so with the same answer: the sealed form allows a pool block, and its
+// clients know this code.
 func (s *Service) sealedPoolOfCreate(create sealedfmt.Create, taken bool) (*auctionPoolConfig, *APIError) {
-	if !taken {
+	if !taken || s.auction == nil {
 		return nil, sealedPoolUnavailableError("pool", "a sealed create cannot carry a pool block")
-	}
-	if s.auction == nil {
-		return nil, badRequest(fmt.Sprintf("unknown field %q", "pool"), "pool", "bad_request")
 	}
 	cfg, apiErr := parseSealedPoolBlock(create.PoolObject)
 	if apiErr != nil {

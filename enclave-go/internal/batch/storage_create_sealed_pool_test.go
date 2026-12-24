@@ -385,25 +385,33 @@ func TestSealedPoolCreateRefusesAFanOutModel(t *testing.T) {
 	f.requireNothingAsked(t, before)
 }
 
-// A gateway without the Pool's clients answers as its ordinary create does,
-// for which pool is an unknown field, once the switch takes the create.
+// A gateway without the Pool's clients takes a create with a pool block from
+// nobody, wherever the switch stands, and says so as when the switch does not
+// take the caller: also to a repeat of a create that was taken, and before it
+// looks at what the pool block says.
 func TestSealedPoolCreateWithoutThePool(t *testing.T) {
 	f := newSealedPoolCreateFixture(t, "accept")
+	taken, _, _ := makeDefaultPoolSealedCreate(t, f.sealed)
+	if answer := f.service.CreateSealedAnswer(t.Context(), "owner", taken); answer.Err != nil || answer.Status != http.StatusAccepted {
+		t.Fatalf("with the Pool: %d %s, want 202", answer.Status, errorJSON(t, answer.Err))
+	}
 	f.service.auction, f.service.auctionWorker = nil, nil
 	body, _, _ := makeDefaultPoolSealedCreate(t, f.sealed)
-	_, today := f.service.Create(t.Context(), "owner", fmt.Appendf(nil, `{"endpoint":"/v1/chat/completions","model":%q,"pool":%s,"requests":[]}`, sealedPoolTestModel, sealedPoolTestBlock))
-	if today == nil || today.Message != `unknown field "pool"` {
-		t.Fatalf("an ordinary create = %s, want the unknown field", errorJSON(t, today))
+	badForm, _, _ := makePoolSealedCreate(t, f.sealed, "/v1/chat/completions", sealedPoolTestModel, `{"max_price":"0%","finish_within":"2h","on_deadline":"cancel"}`, defaultSealedRequests())
+	managed, _, _ := makeDefaultSealedCreate(t, f.sealed, defaultSealedRequests())
+	for _, mode := range []string{"off", "test", "accept"} {
+		f.service.sealedPoolCreate = mode
+		for name, body := range map[string][]byte{"a new create": body, "a repeat of one that was taken": taken, "one whose pool block is not valid": badForm} {
+			before := traceAdmission(f.sealedFixture)
+			if answer := f.service.CreateSealedAnswer(t.Context(), "owner", body); errorJSON(t, answer.Err) != sealedPoolGateRefusal {
+				t.Fatalf("switch %q, %s: %d %s, want %s", mode, name, answer.Status, errorJSON(t, answer.Err), sealedPoolGateRefusal)
+			}
+			f.requireNothingAsked(t, before)
+		}
 	}
-	before := traceAdmission(f.sealedFixture)
-	if answer := f.service.CreateSealedAnswer(t.Context(), "owner", body); answer.Err == nil || *answer.Err != *today {
-		t.Fatalf("answer = %s, want an ordinary create's %s", errorJSON(t, answer.Err), errorJSON(t, today))
-	}
-	f.requireNothingAsked(t, before)
-
-	f.service.sealedPoolCreate = "off"
-	if answer := f.service.CreateSealedAnswer(t.Context(), "owner", body); errorJSON(t, answer.Err) != sealedPoolGateRefusal {
-		t.Fatalf("with the switch off, answer = %s", errorJSON(t, answer.Err))
+	// The Pool's clients are the Pool's alone: the other sealed create goes on.
+	if answer := f.service.CreateSealedAnswer(t.Context(), "owner", managed); answer.Err != nil || answer.Status != http.StatusAccepted {
+		t.Fatalf("a managed create without the Pool: %d %s, want 202", answer.Status, errorJSON(t, answer.Err))
 	}
 }
 
