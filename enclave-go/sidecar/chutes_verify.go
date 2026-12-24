@@ -136,9 +136,10 @@ func newChutesVerifier() (*chutesVerifier, error) {
 	}, nil
 }
 
-// chutesBindsWorkload says whether a pinned VM release puts the workload and the
-// device evidence in the quote. Releases are named one by one: a new one needs a
-// review of its attestation source, not only a new measurement.
+// chutesBindsWorkload says whether the pinned VM release binds the workload and
+// device evidence through the quote's report-data hash. Releases are named one
+// by one: a new one needs a review of its attestation source, not only a new
+// measurement.
 func chutesBindsWorkload(version string) bool {
 	return version == "1.6.0" || version == "1.6.1" || version == "1.6.2"
 }

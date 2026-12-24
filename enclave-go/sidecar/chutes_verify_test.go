@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -978,7 +979,7 @@ func TestPinnedChutesRecentReleasesHoldOnlyReviewedProfiles(t *testing.T) {
 	}
 	seen := 0
 	for _, pinned := range verifier.measurements {
-		if pinned.Version < "1.5.0" {
+		if slices.Contains([]string{"1.3.0", "1.3.1", "1.4.1"}, pinned.Version) {
 			continue
 		}
 		seen++
