@@ -184,13 +184,13 @@ func TestServeSealedPoolCreate(t *testing.T) {
 		t.Fatalf("%d combinations take one, want 6", taken)
 	}
 
-	if sealedCreateMode != "accept" || sealedPoolCreateMode != "test" {
+	if sealedCreateMode != "accept" || sealedPoolCreateMode != "accept" {
 		t.Fatalf("the switches are at %q and %q: what the route of this build answers has changed", sealedCreateMode, sealedPoolCreateMode)
 	}
 	for _, caller := range []struct {
 		workspace string
 		taken     bool
-	}{{"the test workspace", true}, {"another workspace", false}} {
+	}{{"the test workspace", true}, {"another workspace", true}} {
 		serveSealedPoolGateway(t, caller.workspace, sealedPoolCreateMode)
 		route := func(body []byte) string {
 			var answer bytes.Buffer
