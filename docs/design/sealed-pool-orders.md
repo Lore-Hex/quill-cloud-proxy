@@ -222,11 +222,13 @@ names them.
 17. **The look for jobs that are due does not depend on the Pool being on.** Today a tick of the Pool's
     worker ends when the book does not answer its first question, before it has looked through the
     stored jobs. A sealed job would wait until the Pool is back. So when the book does not answer, the
-    tick looks through the stored jobs for sealed ones that are due, at the usual interval. A gateway
+    tick looks through the stored jobs for sealed ones that are due, at the usual interval. That does
+    not move the next question to the book, and a look that needs longer goes on until then. A gateway
     without the Pool's clients does nothing else. When the book answers, today's scan of the stored
-    jobs finds the sealed ones together with the ordinary ones. The scan has the first choice of the
-    free workers when it is due. When it has given one to a sealed job, the orders that the book lists
-    have the first choice the next time.
+    jobs finds the sealed ones together with the ordinary ones. While the scan cannot list them, the
+    look for sealed ones comes beside it. The scan has the first choice of the free workers when it is
+    due. When it has given one to a sealed job, the orders that the book lists have the first choice
+    the next time, and the scan has the second in the same tick.
 18. **Finishing** is that of a managed job, with these additions, in this order:
     - **The decision.** The record says that the job is ending, with the status that its summary will
       have and the code for every item without an answer. The status is `completed` when every item has

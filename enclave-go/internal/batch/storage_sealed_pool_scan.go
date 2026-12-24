@@ -12,9 +12,10 @@ import (
 // "The end", 17). In a tick that the book has answered, the scan of the stored
 // jobs finds them together with the ordinary ones. A tick that the book did
 // not answer has no scan, because an ordinary job has nothing to do without the
-// book. A sealed job has an end of its own, whatever the book says. So such a
-// tick looks for sealed jobs, and a gateway without the Pool's clients does
-// nothing else.
+// book, and a scan that cannot list the jobs finds none and begins at the
+// beginning the next time. A sealed job has an end of its own, whatever the
+// book says. So such ticks look for sealed jobs, and a gateway without the
+// Pool's clients does nothing else.
 
 // sealedPoolLookRemembered: this many jobs are remembered as ordinary ones.
 const sealedPoolLookRemembered = 10000
@@ -29,9 +30,9 @@ type sealedPoolLook struct {
 	// walk goes through the active Pool jobs in the order of their names. A
 	// look that stops goes on behind the last job it has dealt with.
 	walk *heldWalk
-	// ordinary has the names of the records that a look has read as those of
-	// ordinary jobs. An ordinary job never becomes a sealed one, so each of
-	// them is read once.
+	// ordinary has the records that a look has read as those of ordinary jobs,
+	// each at the generation it was read at. A record that is written again is
+	// read again: what stands there may be another job's by then.
 	ordinary *heldRemembered[struct{}]
 }
 
@@ -54,8 +55,11 @@ func newSealedPoolLook(store heldLister) *sealedPoolLook {
 //     with it.
 //   - When it gives away the last free worker, its interval is used up.
 //
+// until, unless it is zero, is when the worker has something else to do: a read
+// that is on its way then is given up, and the time of the look is over.
+//
 // It reports whether the next tick has to look, whatever the interval says.
-func (s *Service) lookForSealedPoolJobs(ctx context.Context) (goesOn bool) {
+func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time) (goesOn bool) {
 	look := s.auctionWorker.sealedLook
 	if look == nil {
 		return false
@@ -71,8 +75,17 @@ func (s *Service) lookForSealedPoolJobs(ctx context.Context) (goesOn bool) {
 	if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
 		return true
 	}
-	stopAt, dealtWithOne := began.Add(auctionScanTimeLimit), false
-	look.walk.run(ctx, func(ctx context.Context, _ string, object ObjectMeta) bool {
+	stopAt, reads := began.Add(auctionScanTimeLimit), ctx
+	if !until.IsZero() {
+		if until.Before(stopAt) {
+			stopAt = until
+		}
+		var cancel context.CancelFunc
+		reads, cancel = context.WithTimeout(ctx, until.Sub(began))
+		defer cancel()
+	}
+	dealtWithOne := false
+	look.walk.run(reads, func(reads context.Context, _ string, object ObjectMeta) bool {
 		if dealtWithOne && !s.now().Before(stopAt) {
 			goesOn = true
 			return false
@@ -81,27 +94,45 @@ func (s *Service) lookForSealedPoolJobs(ctx context.Context) (goesOn bool) {
 			return false
 		}
 		dealtWithOne = true
-		return s.lookAtPoolJob(ctx, look, object)
+		return s.lookAtPoolJob(ctx, reads, look, object)
 	})
+	if reads.Err() != nil && ctx.Err() == nil {
+		goesOn = true
+	}
 	if !goesOn {
 		look.last = began
 	}
 	return goesOn
 }
 
+// lookBeforeNextPoll looks for sealed jobs in a tick where no scan finds them,
+// and returns how long after it the next tick comes. The book is asked again at
+// nextPoll, however long the look takes. A look that has to go on does so
+// before that, in ticks that do not ask the book.
+func (s *Service) lookBeforeNextPoll(ctx context.Context, nextPoll time.Time) time.Duration {
+	goesOn := !s.auctionWorker.isPoolFull() && s.lookForSealedPoolJobs(ctx, nextPoll)
+	wait := max(nextPoll.Sub(s.now()), 0)
+	if goesOn && wait > s.auction.LivePollInterval {
+		s.auctionWorker.quietUntil = nextPoll
+		return s.auction.LivePollInterval
+	}
+	return wait
+}
+
 // lookAtPoolJob deals with one listed job. It reports false when no worker was
 // free for it, and the look has to stop there. A record that cannot be read,
 // or not by this image, is passed over until the next look: it does not hold
-// up the others, and nothing is remembered of it.
-func (s *Service) lookAtPoolJob(ctx context.Context, look *sealedPoolLook, object ObjectMeta) bool {
+// up the others, and nothing is remembered of it. reads is the context of the
+// look's own reads; a pass that is started goes on after the look and has ctx.
+func (s *Service) lookAtPoolJob(ctx, reads context.Context, look *sealedPoolLook, object ObjectMeta) bool {
 	batchID, ok := auctionBatchIDFromActiveObject(object.Name)
 	if !ok || s.auctionWorker.isInFlight(batchID) {
 		return true
 	}
-	if _, ordinary := look.ordinary.get(object.Name, 0); ordinary {
+	if _, ordinary := look.ordinary.get(object.Name, object.Generation); ordinary {
 		return true
 	}
-	stored, err := s.store.Get(ctx, object.Name)
+	stored, err := s.store.Get(reads, object.Name)
 	if err != nil {
 		return true
 	}
@@ -109,20 +140,15 @@ func (s *Service) lookAtPoolJob(ctx context.Context, look *sealedPoolLook, objec
 	if held && envelope.Schema == sealedfmt.RecordSchema {
 		// Only a record of this schema, that of sealed jobs, is loaded here,
 		// with its manifest and the look for a marker.
-		aj, err := s.loadAuctionJob(ctx, stored, "")
+		aj, err := s.loadAuctionJob(reads, stored, "")
 		if err != nil || !sealedPoolJob(aj) {
 			return true
 		}
-		return s.scanSealedPoolJob(storageContext(ctx, aj.storage), stored, aj)
+		_, dealtWith := s.startSealedPoolJobWhenDue(storageContext(ctx, aj.storage), stored, aj)
+		return dealtWith
 	}
-	ordinary := held && envelope.Schema == format3.RecordSchema
-	if !held {
-		// A gateway without held storage writes the job itself.
-		_, err := decodeAuctionJob(stored.Data)
-		ordinary = err == nil
-	}
-	if ordinary {
-		look.ordinary.put(object.Name, 0, struct{}{})
+	if held && envelope.Schema == format3.RecordSchema || !held && ordinaryPoolRecord(stored.Data) {
+		look.ordinary.put(object.Name, stored.Generation, struct{}{})
 	}
 	return true
 }

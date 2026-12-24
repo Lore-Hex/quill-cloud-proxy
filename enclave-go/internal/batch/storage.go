@@ -975,6 +975,14 @@ func (s *Service) loadSealedPoolJob(ctx context.Context, stored StoredObject) (a
 	return aj, nil
 }
 
+// ordinaryPoolRecord says whether data, a stored record that is no envelope, is
+// that of a Pool job, as a gateway without held storage writes it. The look for
+// sealed Pool jobs asks this, to pass over that job from then on.
+func ordinaryPoolRecord(data []byte) bool {
+	_, err := decodeAuctionJob(data)
+	return err == nil
+}
+
 // decodeSealedRead decodes the record that is stored under name, with the
 // decoder of the kind of job that the name holds. It returns the batch object
 // that a sealed job's record shows under that name, the record's owner, and

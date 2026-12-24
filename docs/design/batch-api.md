@@ -209,8 +209,8 @@ block and runs the Pool worker wherever the batch service runs. Whether Pool
 does anything is the control plane's decision (its own setting and its list
 of allowed workspaces). While the control plane does not serve Pool, a batch
 with a `pool` block is refused (`503 pool_unavailable`), the worker makes one
-quiet `orders/ready` call a minute and nothing else, and a request or batch
-without a `pool` block is handled as before.
+quiet `orders/ready` call a minute and does nothing else for ordinary jobs, and
+a request or batch without a `pool` block is handled as before.
 
 ### Request shape
 
@@ -561,8 +561,12 @@ per-poll log lines and does nothing for ordinary jobs. When the first call of a
 tick has no answer, a gateway that can work on sealed jobs goes through the
 stored jobs, once in 60 seconds and for five seconds at most, and starts the
 sealed ones that are due (`sealed-pool-orders.md`, 17). When that time is not
-enough, it goes on 15 seconds later. Such a gateway without the Pool's clients
-does nothing else. On success, the tick dispatches work without waiting for
+enough, it goes on 15 seconds later. The next call still comes 60 seconds after
+the one that had no answer. While the scan (below) cannot list the stored jobs,
+the gateway looks for sealed ones in this way at the end of the ticks that have
+an answer, and that does not move the next call either. A gateway that can work
+on sealed jobs and has no clients for the Pool does nothing but this look. On
+success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
@@ -579,9 +583,9 @@ when the pass does not begin at its head. A scan
 that is due (below) goes before the tick's ready orders, so that they cannot
 keep the scan's jobs from the free workers; it has five seconds. When it has
 given a worker to a sealed job, and no pass over the ready orders has begun
-since, such a pass comes first once, and the scan at the tick after it. These
-limits are looked at between calls. A call that is under way ends at its
-client's own time limit.
+since, such a pass comes first once. A scan that is due follows it in the same
+tick, with the workers that are left. These limits are looked at between calls.
+A call that is under way ends at its client's own time limit.
 
 Each batch runs under a generation-guarded job lease of two minutes, renewed
 by a heartbeat every 40 seconds. Every write of the job is made under the
