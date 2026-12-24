@@ -184,14 +184,30 @@ func TestServeSealedPoolCreate(t *testing.T) {
 		t.Fatalf("%d combinations take one, want 6", taken)
 	}
 
-	if sealedCreateMode != "accept" || sealedPoolCreateMode != "off" {
+	if sealedCreateMode != "accept" || sealedPoolCreateMode != "test" {
 		t.Fatalf("the switches are at %q and %q: what the route of this build answers has changed", sealedCreateMode, sealedPoolCreateMode)
 	}
-	for _, workspace := range []string{"the test workspace", "another workspace"} {
-		serveSealedPoolGateway(t, workspace, sealedPoolCreateMode)
-		var route bytes.Buffer
-		if !maybeServeBatchRoute(t.Context(), &route, http.MethodPost, "/api/beta/batches", body, "owner-key", batchapi.SealedReadHeaders{}) || route.String() != sealedPoolRefusalWire {
-			t.Errorf("the route answers %q with %q, want %q", workspace, route.String(), sealedPoolRefusalWire)
+	for _, caller := range []struct {
+		workspace string
+		taken     bool
+	}{{"the test workspace", true}, {"another workspace", false}} {
+		serveSealedPoolGateway(t, caller.workspace, sealedPoolCreateMode)
+		route := func(body []byte) string {
+			var answer bytes.Buffer
+			if !maybeServeBatchRoute(t.Context(), &answer, http.MethodPost, "/api/beta/batches", body, "owner-key", batchapi.SealedReadHeaders{}) {
+				t.Fatal("the route does not take a create")
+			}
+			return answer.String()
+		}
+		want := sealedPoolRefusalWire
+		if caller.taken {
+			// As far as a managed create gets on a gateway without the keys.
+			if want = route(managed); !strings.Contains(want, `"code":"sealing_key_unavailable"`) {
+				t.Fatalf("the route answers a managed create with %q", want)
+			}
+		}
+		if got := route(body); got != want {
+			t.Errorf("the route answers %q with %q, want %q", caller.workspace, got, want)
 		}
 	}
 }

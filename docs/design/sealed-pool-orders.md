@@ -92,15 +92,25 @@ tries to cancel its order, and deletes its record and input. A receipt for such 
 would be a signed promise that the sweep breaks. For a sealed job **registering the
 order is the first step of its work instead**, and can be repeated:
 
-1. The record is written with the state `registering`. The gateway that wrote it
-   starts the work at once and does not wait for it with its answer to the caller. It
-   also does so when it knows of the record only from reading it after a write that was
-   not acknowledged, and when it has to answer an error because its look for a summary
-   after the write failed. A create whose write is refused because the record is there
-   starts nothing: the job is another create's. When no worker is free, or the gateway
-   ends first, the next scan of the stored jobs finds the job. Any worker that finds it
-   in that state goes on with it. The sweep of ordinary Pool jobs never takes a sealed
-   one.
+1. The record is written with the state `registering`. Whichever worker takes the job up in
+   that state goes on with it. The gateways scan the stored jobs again and again. When a
+   scan has read a job's record, it tries to hand the job to a worker, provided that the
+   job is due, that no worker of that gateway has it already, and that one is free. Once
+   its lease and the time for the next try that its record may name allow it, a job whose
+   order is still to be registered is due before H if the gateway has the Pool's clients
+   or R has come (rule 5). Rule 16 covers H and later, and rule 17 says when the gateways
+   look. So that a short order need not wait for a scan, the create also tries to start
+   the work on its own gateway, and does not wait for it with its answer to the caller. It
+   tries when the store has acknowledged its write, and when it has read the job's active
+   record after a write that was not acknowledged. In both cases the epoch's permission
+   has to hold at the check that follows, and the create's last look must not have
+   confirmed the job's summary; a look that fails does not keep it from trying. In every
+   other case it starts nothing. So a create that is told that its write was refused,
+   because the record is there, starts nothing: the job is another create's. One whose
+   refusal got lost on the way, and that then reads the record, cannot tell whose write
+   that was. Under the same conditions it tries, by its own clocks, and a clock that is
+   far ahead can so end a short order before it was registered. Then nothing has run or
+   was charged. The sweep of ordinary Pool jobs never takes a sealed one.
 2. Only the worker that holds the job's lease registers, and only after it has looked
    for the job's summary, as the managed worker does before it starts. It sends what
    the stored manifest and input say, so the same every time, and runs the items from

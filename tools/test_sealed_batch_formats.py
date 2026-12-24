@@ -1069,6 +1069,23 @@ class ClientCheckTests(unittest.TestCase):
                 again = json.dumps(document, indent=2).encode()
                 self.assertEqual(sbf.read_response_parts(again), (summary, answers))
 
+    def test_the_jobs_that_the_gateway_answered(self) -> None:
+        """The gateway's Go code made gateway/pool-job.json. This client, made from the
+        design documents, finds in it what the file says."""
+        for case in vectors("gateway/pool-job.json")["cases"]:
+            with self.subTest(case=case["name"]):
+                expect = case["expect"]
+                sbf.check_create_reply(202, case["create_response_json"].encode(), header=b64(case["header_b64"]),
+                                       enc=b64(case["enc_b64"]), signing_public_key=epoch_public(case["signing_key"]))
+                summary, answers = sbf.read_response_parts(case["read_response_json"].encode())
+                opened = self.check_answers(case, summary, answers)
+                self.assertEqual([(o.index, o.run, o.plaintext.decode()) for o in opened],
+                                 [(a["index"], a["run"], a["plaintext"]) for a in expect["answers"]])
+                said = sbf.parse_final_summary(summary)
+                for name in ("status", "completed", "failed", "created_at", "finalized_at", "ended_at"):
+                    self.assertEqual(said[name], expect[name], name)
+                self.assertEqual(said["usage"], {**expect["usage"], "is_byok": False})
+
     def test_refusal_answers_and_the_job_file(self) -> None:
         for case in vectors("receipt-refusal-detail.json")["cases"]:
             this = case["this_batch"]
@@ -1504,6 +1521,7 @@ class VectorFileTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in VECTORS.glob("*.json")), sorted(sbf.VECTOR_FILES))
         self.assertEqual(sorted(p.name for p in PRIMITIVES.iterdir()),
                          ["hpke-pq.json", "hpke-rfc9180.json", "mlkem768-accumulated.json"])
+        self.assertEqual([p.name for p in (VECTORS / "gateway").iterdir()], ["pool-job.json"])
 
     def test_check_command(self) -> None:
         self.assertEqual(sbf.check_vector_files(VECTORS), [])
@@ -1511,7 +1529,7 @@ class VectorFileTests(unittest.TestCase):
     def test_readme_names_each_set_and_what_is_left_for_later(self) -> None:
         readme = (VECTORS / "README.md").read_text()
         for name in (*sbf.VECTOR_FILES, "primitives/hpke-rfc9180.json", "primitives/hpke-pq.json",
-                     "primitives/mlkem768-accumulated.json", "Key document", "Job file", "Tool",
+                     "primitives/mlkem768-accumulated.json", "gateway/pool-job.json", "Key document", "Job file", "Tool",
                      "python3 tools/sealed_batch_formats.py generate"):
             self.assertIn(name, readme)
 

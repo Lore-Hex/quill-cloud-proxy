@@ -20,4 +20,4 @@ const sealedCreateMode = "accept" // "off", "test" or "accept"
 //
 // It decides about creates only. Workers run and finish the sealed Pool jobs
 // that there are, and reads answer them, whatever it says.
-const sealedPoolCreateMode = "off" // "off", "test" or "accept"
+const sealedPoolCreateMode = "test" // "off", "test" or "accept"

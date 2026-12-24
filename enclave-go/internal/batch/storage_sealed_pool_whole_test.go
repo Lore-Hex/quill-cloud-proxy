@@ -52,15 +52,33 @@ func newPoolWay(t *testing.T, n int) *poolWay {
 // newPoolWayOf is newPoolWay for the order that the pool object block asks for.
 func newPoolWayOf(t *testing.T, n int, block string) *poolWay {
 	t.Helper()
+	w := newPoolWayWithoutACreate(t)
+	body, sealing, resultKey := makePoolSealedCreate(t, w.sealed, "/v1/chat/completions", sealedPoolTestModel, block, poolWayRequests(n))
+	w.hasSealed(t, body, sealing, resultKey)
+	return w
+}
+
+func newPoolWayWithoutACreate(t *testing.T) *poolWay {
+	t.Helper()
 	w := &poolWay{sealedPoolWork: newSealedPoolWork(t, nil)}
 	for _, name := range []string{w.name, w.manifestName, auctionInputObjectName(w.id)} {
 		w.remove(t, name)
 	}
+	return w
+}
+
+func poolWayRequests(n int) [][]byte {
 	requests := make([][]byte, n)
 	for i := range requests {
 		requests[i] = fmt.Appendf(nil, `{"custom_id":"item-%d","body":{"messages":[{"role":"user","content":"question %d"}]}}`, i, i)
 	}
-	w.body, w.sealing, w.resultKey = makePoolSealedCreate(t, w.sealed, "/v1/chat/completions", sealedPoolTestModel, block, requests)
+	return requests
+}
+
+// hasSealed gives w the create that its client has sealed.
+func (w *poolWay) hasSealed(t *testing.T, body []byte, sealing sealedfmt.Batch, resultKey hpke.PrivateKey) {
+	t.Helper()
+	w.body, w.sealing, w.resultKey = body, sealing, resultKey
 	w.id, w.name, w.manifestName = w.sealing.ID, auctionActiveJobName(w.sealing.ID), auctionManifestObjectName(w.sealing.ID)
 	w.pool = sealedPoolJobOf(t, w.sealing, w.serviceClock.now().Unix())
 	w.hooks.setBeforeDelete(func(name string) error {
@@ -74,7 +92,6 @@ func newPoolWayOf(t *testing.T, n int, block string) *poolWay {
 		}
 		return nil
 	})
-	return w
 }
 
 // jobPuts is how often an object of the job was written.
@@ -264,7 +281,7 @@ func (w *poolWay) requireRead(t *testing.T, g *poolGateway, want sealedPoolEnd) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, err := sealedfmt.CheckFinished(signed, answers, w.sealing, heldTestEpoch, w.resultKey, w.sealed.signingPublicKey())
+	opened, err := sealedfmt.CheckFinished(signed, answers, w.sealing, w.sealed.epoch.ID, w.resultKey, w.sealed.signingPublicKey())
 	if err != nil || len(opened) != len(want.codes) {
 		t.Fatalf("the client's checks: %d answers, %v", len(opened), err)
 	}
