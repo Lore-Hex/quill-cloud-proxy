@@ -538,6 +538,69 @@ func TestMarkedGatewayHandsNoJobToAProvider(t *testing.T) {
 	}
 }
 
+// slowRefund is a control plane that takes its time to give a hold back.
+type slowRefund struct {
+	*fakeNativeAuthorizer
+	takes time.Duration
+}
+
+func (a *slowRefund) Refund(ctx context.Context, authorization NativeAuthorization, status int, reason string, elapsed time.Duration) (NativeRefund, error) {
+	time.Sleep(a.takes)
+	return a.fakeNativeAuthorizer.Refund(ctx, authorization, status, reason, elapsed)
+}
+
+// A gateway that gives a job back to the managed path instead of a provider's
+// batch asks whether the job is still its own before it runs an item. If its
+// lease has ended meanwhile, another gateway has the job and makes the request.
+func TestPreparedJobIsRunByItsHolderAlone(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store, requests := newMemoryObjectStore(), newOneUse()
+		provider, executor := &fakeNativeProvider{name: "openai"}, &sealedRunExecutor{fn: requests.run}
+		holds := &fakeNativeAuthorizer{provider: "openai"}
+		marked := newNativeService(t, store, nil, provider, executor, time.Now)
+		marked.nativeAuthorizer = &markAfter{fakeNativeAuthorizer: holds, holds: 1, marked: marked}
+		slow := newNativeService(t, store, &slowRefund{holds, 200 * time.Millisecond}, provider, executor, time.Now)
+		other := newNativeService(t, store, holds, provider, executor, time.Now)
+		slow.workerID, slow.nativeSubmitProviders = "gateway-2", nil
+		other.workerID, other.nativeSubmitProviders = "gateway-3", nil
+		created, apiErr := marked.Create(t.Context(), "sk-tr-owner", ordinaryBatchOf(1))
+		if apiErr != nil {
+			t.Fatalf("Create: %#v", apiErr)
+		}
+		if err := marked.runAvailable(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		requireLetGo(t, store, created.ID)
+
+		claimed, generation, ok, err := slow.claim(t.Context(), activeJobName(created.ID))
+		if err != nil || !ok {
+			t.Fatalf("claim: %t, %v", ok, err)
+		}
+		// Most of the lease is over when the claim's answer comes, and its end
+		// comes while the hold is given back.
+		time.Sleep(slow.lease - 100*time.Millisecond)
+		late := make(chan error, 1)
+		go func() { late <- slow.process(t.Context(), claimed, generation) }()
+		time.Sleep(150 * time.Millisecond)
+		taken := make(chan error, 1)
+		go func() { taken <- other.runAvailable(t.Context()) }()
+		if err := <-late; !errors.Is(err, errLeaseLost) {
+			t.Fatalf("the gateway that lost the job ended with %v, want %v", err, errLeaseLost)
+		}
+		<-requests.began
+		close(requests.goOn)
+		if err := <-taken; err != nil {
+			t.Fatal(err)
+		}
+		requests.requireOnce(t, 1)
+		got, apiErr := getBatchForTest(t.Context(), other, "sk-tr-owner", created.ID)
+		if apiErr != nil || got.Status != StatusCompleted || got.RequestCounts != (RequestCounts{Total: 1, Completed: 1}) {
+			t.Fatalf("batch = %#v err = %#v, want one answer", got, apiErr)
+		}
+	})
+}
+
 // A job that a gateway has begun on the managed path stays there when it has
 // changed hands, although a provider's batch would take what is left of it.
 func TestManagedJobStaysManagedWhenItIsHandedOver(t *testing.T) {
@@ -832,8 +895,6 @@ func TestMarkedGatewayStartsNoPassOverAPoolJob(t *testing.T) {
 func TestMarkedGatewayStartsNoPassOverASealedPoolJob(t *testing.T) {
 	t.Parallel()
 	byItsCreate := func(_ context.Context, w *sealedPoolWork, stored StoredObject, aj auctionJob) {
-		// The create knows the record as it wrote it.
-		aj.State, aj.LeaseOwner, aj.LeaseUntil, aj.NextAttemptAt = auctionStateRegistering, "", 0, 0
 		w.service.startSealedPoolJob(stored, aj)
 	}
 	for name, tc := range map[string]struct {
@@ -849,15 +910,26 @@ func TestMarkedGatewayStartsNoPassOverASealedPoolJob(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			w := newSealedPoolWork(t, tc.change)
+			w := newSealedPoolWork(t, nil)
 			w.service.auctionWorker.setContext(t.Context())
+			// The create knows the record as it wrote it.
 			stored, aj := w.loaded(t, w.service)
+			if tc.change != nil {
+				now := w.pool
+				tc.change(&now)
+				data, err := json.Marshal(now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.writeRecord(t, data)
+			}
+			generation := w.generation(w.name)
 			for _, marked := range []bool{true, false} {
 				w.service.SetDraining(marked)
 				tc.start(t.Context(), w, stored, aj)
 				w.service.waitAuctionWorkerIdle()
 				// A pass begins with a write: it takes the job's lease.
-				if passed := w.generation(w.name) != stored.Generation; passed == marked {
+				if passed := w.generation(w.name) != generation; passed == marked {
 					t.Fatalf("marked = %t: a pass was made = %t", marked, passed)
 				}
 			}

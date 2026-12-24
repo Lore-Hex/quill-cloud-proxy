@@ -131,10 +131,10 @@ func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn f
 }
 
 // startAuctionPass is tryStartAuctionBatch for a job that this gateway has
-// just created. If a worker is free, the gateway makes the first pass also when
-// a release is about to replace it: before that pass, the book does not list
-// the order of a sealed job, and the time to place the order can be over when
-// the scan of another gateway comes.
+// just created and that no other gateway can have begun. If a worker is free,
+// the gateway makes the first pass also when a release is about to replace it:
+// before that pass, the book does not list the order of a sealed job, and the
+// time to place the order can be over when the scan of another gateway comes.
 func (s *Service) startAuctionPass(ctx context.Context, batchID string, fn func(context.Context)) auctionStartStatus {
 	if ctx == nil || ctx.Err() != nil {
 		return auctionStartContextDone

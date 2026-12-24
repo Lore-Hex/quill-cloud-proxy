@@ -10,13 +10,14 @@ import (
 // marks the gateway some minutes before it deletes it (the drain attribute,
 // docs/design/sealed-batches.md, "Operations"). From the moment the gateway
 // reads the mark, the service leaves to other gateways what it has not begun:
-// it claims no managed job, starts no pass over a stored Pool job (but makes the
-// immediate one that follows the create of a sealed or an Instant job, if a
-// worker is free), claims no further grant before a job's deadline, begins no
-// submission to a provider's own batch API, and starts no further request but
-// those of the grants it has claimed. The requests in work go on to their end
-// and are stored. Then their job is let go. A hand-over that succeeds leaves no
-// lease and adds no delay.
+// it claims no managed job, starts no pass over a stored Pool job, claims no
+// further grant before a job's deadline, begins no submission to a provider's
+// own batch API, and starts no further request but those of the grants it has
+// claimed. The immediate pass that follows the create of a sealed or an Instant
+// Pool job is still made if a worker is free, unless another gateway can have
+// begun the job by then. The requests in work go on to their end and are
+// stored. Then their job is let go. A hand-over that succeeds leaves no lease
+// and adds no delay.
 //
 // An ordinary request needs this. If the control plane has authorized it, a
 // stop breaks it off, and the job's next worker asks for it again under the

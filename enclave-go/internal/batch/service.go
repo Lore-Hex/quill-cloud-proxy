@@ -1280,7 +1280,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	if err != nil {
 		return err
 	}
-	managed := !hasNativeState
+	managed, givenBack := !hasNativeState, false
 	if len(pending) > 0 || hasNativeState {
 		outcome, err := s.tryNative(
 			processCtx, job, payload.APIKeyLookupHash, pending, payload.Requests,
@@ -1320,7 +1320,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 				return err
 			}
 		} else if outcome == nativeManagedFallback {
-			managed = true
+			managed, givenBack = true, true
 			// Native reconciliation may have checkpointed some provider results
 			// before falling back. Refresh the pending set so managed execution
 			// never repeats a result that was already settled and made durable.
@@ -1328,11 +1328,6 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 			if err != nil {
 				return err
 			}
-			// As above, the counts go out with the lease's next write, which is
-			// a paced one. The claim can have been a moment ago.
-			lease.mu.Lock()
-			lease.job.RequestCounts = countsForStates(states)
-			lease.mu.Unlock()
 		}
 	}
 
@@ -1345,6 +1340,16 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 		lease.paceWrites()
 		stopHeartbeat = lease.maintain(processCtx, cancel)
 		defer stopHeartbeat()
+	}
+	if givenBack {
+		// The way back from a provider's batch takes calls to the control plane
+		// and to storage. This write asks whether the job is still this
+		// worker's before an item is run.
+		if err := lease.update(processCtx, func(meta *jobMetadata) {
+			meta.RequestCounts = countsForStates(states)
+		}); err != nil {
+			return err
+		}
 	}
 
 	type completedItem struct {
