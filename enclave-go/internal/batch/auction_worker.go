@@ -222,6 +222,11 @@ type auctionItemState struct {
 	grantID  string
 	capped   auctionCappedTokens
 	run      string
+	// gone says that the job names an answer of run for the request, and that
+	// storage does not have it any more. Only a sealed job's states say so
+	// (docs/design/sealed-pool-orders.md, "Running", 8 and 13): the request is
+	// not run again, stays named, and counts for nothing.
+	gone bool
 }
 
 // auctionItemCheckpoint is a JSON superset of itemCheckpoint so PreparedBatch.Next
@@ -1084,7 +1089,7 @@ func (s *Service) resumeAuctionGrants(
 			continue
 		}
 		if _, definite := isAuctionControlPlaneDefiniteRefusal(err); !definite {
-			waiting = err
+			waiting = auctionPoolError{err}
 			continue
 		}
 		retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, entry.ID)
@@ -1129,6 +1134,12 @@ func (s *Service) claimAndRunAuctionGrants(
 	pending *[]int,
 	stopAtDeadline bool,
 ) (bool, error) {
+	now := s.now
+	if sealedPoolJob(aj) {
+		// The times of a sealed job are times of the custody clock.
+		now = s.storage.custody
+	}
+	claimedBefore := make(map[string]bool)
 	for range auctionClaimMaxRounds {
 		if leaseCtx.Err() != nil {
 			return false, leaseCtx.Err()
@@ -1140,8 +1151,17 @@ func (s *Service) claimAndRunAuctionGrants(
 		if len(*pending) == 0 {
 			return false, nil
 		}
-		if stopAtDeadline && auctionJobDeadlineDue(aj, s.now()) {
+		if stopAtDeadline && auctionJobDeadlineDue(aj, now()) {
 			return false, nil
+		}
+		if sealedPoolJob(aj) {
+			// A grant whose requests could not start any more before the
+			// job's hard end is not claimed.
+			if err := aj.storage.checkItemStart(); errors.Is(err, errSealedTooLateToStart) {
+				return false, nil
+			} else if err != nil {
+				return true, err
+			}
 		}
 		// No grant is claimed for a job whose lease is at its end as this
 		// instance knows it: another instance may hold the job by now.
@@ -1159,10 +1179,23 @@ func (s *Service) claimAndRunAuctionGrants(
 			if _, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
 				return false, nil
 			}
-			return true, err
+			return true, auctionPoolError{err}
 		}
 		if res == nil || len(res.Grants) == 0 {
 			return false, nil
+		}
+		if sealedPoolJob(aj) {
+			// The book answers a claim with every grant that is claimed for the
+			// order. One that a worker claimed and the job does not list does no
+			// work and lapses. When there is no other, this pass has all it gets.
+			fresh := false
+			for _, grant := range res.Grants {
+				fresh = fresh || !claimedBefore[grant.GrantID]
+				claimedBefore[grant.GrantID] = true
+			}
+			if !fresh {
+				return false, nil
+			}
 		}
 
 		if retry, err := s.recordAndRunClaimedAuctionGrants(
@@ -1278,6 +1311,13 @@ func (s *Service) runAuctionGrant(
 	model := strings.TrimSpace(grant.Model)
 	upstreamModel := strings.TrimSpace(grant.UpstreamModel)
 	upstream, ok := s.auction.Route(provider, model)
+	if sealedPoolJob(aj) && trustedrouter.HelperProvider(provider) {
+		// No item of a sealed job goes to a provider that is reached through a
+		// separate process (docs/design/sealed-pool-orders.md, "Providers that
+		// a sealed item does not go to"). For such a job this grant is one that
+		// the gateway cannot run: it is settled with nothing delivered.
+		ok = false
+	}
 	open := false
 	if !ok && aj.State == auctionStateRegisteredOpen && aj.MinPrivacy == auctionMinPrivacyOpen &&
 		provider != "" && model != "" && upstreamModel != "" &&
@@ -1409,7 +1449,11 @@ func (s *Service) runAuctionGrant(
 					triggerStop()
 					continue
 				}
-				state, storeErr := s.storeAuctionItemCheckpoint(
+				store := s.storeAuctionItemCheckpoint
+				if sealedPoolJob(aj) {
+					store = s.sealedPoolItemStore(aj.storage)
+				}
+				state, storeErr := store(
 					leaseCtx,
 					aj.ID,
 					index,
@@ -1706,6 +1750,13 @@ func (s *Service) invokeAuctionGrantedItem(
 	if err := storageCheck(ctx); err != nil {
 		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
 	}
+	// The handoff of a sealed item judges the start margin as well, after any
+	// wait of the check above (storageExecutor).
+	if op := storageFrom(ctx); op != nil && op.job.sealed {
+		if err := op.checkItemStart(); err != nil {
+			return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
+		}
+	}
 	return s.auction.Executor.ExecuteGranted(ctx, apiKeyLookupHash, endpoint, body, idempotencyKey, grant)
 }
 
@@ -1724,7 +1775,11 @@ func (s *Service) executeAuctionGrantedItem(
 	if makeItemCtx == nil {
 		makeItemCtx = context.WithTimeout
 	}
-	itemCtx, itemCancel := makeItemCtx(leaseCtx, s.auction.ItemTimeout)
+	runCtx, sealed := leaseCtx, (*sealedPoolItem)(nil)
+	if sealedPoolJob(aj) {
+		runCtx, sealed = s.sealedPoolItemContext(leaseCtx, aj.storage, index, renewer)
+	}
+	itemCtx, itemCancel := makeItemCtx(runCtx, s.auction.ItemTimeout)
 	defer itemCancel()
 
 	idempotencyKey := fmt.Sprintf("tr-batch:%s:%d", aj.ID, index)
@@ -1752,12 +1807,24 @@ func (s *Service) executeAuctionGrantedItem(
 	if leaseCtx.Err() != nil {
 		return auctionItemRunOutcome{ctxEnded: true}
 	}
+	// A sealed item that was not sent, or not sent again, because the check
+	// before each send refused it: that says nothing about the request or its
+	// provider. It stays open, and nothing further starts under the grant.
+	if sealed.refusedBy(execErr) && !outcome.Settled {
+		if outcome.ProviderAttempts > 0 {
+			s.logItemEnd(aj.ID, index, status, outcome.ProviderAttempts, "interrupted", s.now().Sub(started), Usage{})
+		}
+		return auctionItemRunOutcome{stopGrant: true}
+	}
 
 	result := Result{ID: resultID(aj.ID, item.CustomID), CustomID: item.CustomID}
 
 	// Step 1: settled -> delivered.
 	if outcome.Settled {
 		result = buildAuctionDeliveredResult(result, status, requestID, respBody, execErr)
+		if tooLarge := new(ResponseTooLargeError); sealed != nil && errors.As(execErr, &tooLarge) {
+			result = sealedResponseTooLarge(result, tooLarge.Usage)
+		}
 		capped := capAuctionTokens(outcome.Usage, bound)
 		logOutcome := "success"
 		if result.Response == nil {
@@ -2148,6 +2215,7 @@ func (s *Service) closeAndSettleAuctionGrant(
 			return true, err
 		}
 		entry = auctionJobGrant{ID: grantID, State: auctionGrantStateClosing, Settle: &numbers}
+		s.logGoneSealedAnswers(aj.ID, grantID, states)
 	}
 	return s.settleListedAuctionGrant(ctx, cancelLease, lease, aj, entry)
 }
@@ -2565,7 +2633,7 @@ func (s *Service) loadKeptAuctionItemStates(
 func pendingAuctionIndexes(states []auctionItemState) []int {
 	pending := make([]int, 0)
 	for index, st := range states {
-		if !st.finished {
+		if !st.finished && !st.gone {
 			pending = append(pending, index)
 		}
 	}

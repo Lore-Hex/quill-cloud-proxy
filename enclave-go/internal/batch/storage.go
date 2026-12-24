@@ -597,7 +597,7 @@ func (o *storageOperation) checkRunLocked(starting bool) error {
 		if !now.custody.Before(end.Custody) || now.running >= end.Running {
 			return errHardEnd
 		}
-		if starting && sealedTooLateToStart(now.custody, end.Custody) {
+		if starting && sealedTooLateToStart(now.custody, end.Custody, sealedStartMargin(o.job)) {
 			return errSealedTooLateToStart
 		}
 		return nil

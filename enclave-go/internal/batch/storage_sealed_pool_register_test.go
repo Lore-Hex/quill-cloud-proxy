@@ -433,7 +433,7 @@ func TestSealedPoolRegistrationAsksTheOperation(t *testing.T) {
 	for name, end := range map[string]func(w *sealedPoolWork, pass *sealedPoolPass){
 		"the lease is over":     func(w *sealedPoolWork, _ *sealedPoolPass) { w.serviceClock.advance(leasePast) },
 		"the job was lost":      func(_ *sealedPoolWork, pass *sealedPoolPass) { pass.op.publishLoss() },
-		"its work has ended":    func(_ *sealedPoolWork, pass *sealedPoolPass) { pass.cancelLease() },
+		"its work has ended":    func(_ *sealedPoolWork, pass *sealedPoolPass) { pass.endWork() },
 		"the permission is out": func(w *sealedPoolWork, _ *sealedPoolPass) { w.clocks.advance(31 * time.Minute) },
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -66,7 +66,7 @@ func (p *sealedPoolPass) register(ctx context.Context) error {
 		}
 		err = p.registerInTime(ctx, inTime)
 	}
-	if err == nil || inTime() == nil || p.lease.lost() {
+	if err == nil || inTime() == nil {
 		return err
 	}
 	return p.lease.update(ctx, sealedPoolEnds(StatusExpired, sealedNotRunCode))

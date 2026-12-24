@@ -228,9 +228,9 @@ type sealedPoolPass struct {
 	service *Service
 	op      *storageOperation
 	lease   *auctionJobLease
-	// cancelLease ends all work under the lease, and stopHeartbeat its
-	// renewals.
-	cancelLease   context.CancelFunc
+	// endWork ends the pass's work, and leaves the worker the lease to let the
+	// job go with. stopHeartbeat ends the lease's renewals.
+	endWork       context.CancelFunc
 	stopHeartbeat func()
 	// late says that the 45 seconds after the job's hard end were over when
 	// the pass began: it finishes the job from what is stored, and calls
@@ -302,17 +302,22 @@ func (s *Service) passSealedPoolJob(ctx context.Context, stored StoredObject, aj
 	workCtx, endWork := context.WithCancel(storageContext(leaseCtx, op))
 	defer endWork()
 	if !late {
-		workCtx, endWork = context.WithTimeout(workCtx, time.Unix(op.job.endBound, 0).Sub(s.storage.custody()))
-		defer endWork()
+		// The work is cancelled then, and does not run into a deadline: a
+		// request that the hard end cuts off has not timed out at its provider.
+		atEnd := time.AfterFunc(time.Unix(op.job.endBound, 0).Sub(s.storage.custody()), endWork)
+		defer atEnd.Stop()
 	}
-	pass := &sealedPoolPass{service: s, op: op, lease: lease, cancelLease: cancelLease, stopHeartbeat: stopHeartbeat, late: late}
+	pass := &sealedPoolPass{service: s, op: op, lease: lease, endWork: endWork, stopHeartbeat: stopHeartbeat, late: late}
 	err = pass.run(workCtx)
 	if pass.finished {
 		return err
 	}
-	if stopped := op.stoppedError(); err != nil && stopped != nil {
-		// What stopped the operation is why the pass ended.
-		err = stopped
+	if err != nil {
+		// What has stopped the operation by now is why the pass ended, also
+		// when it was the end of the work's context that the pass ran into.
+		if stopped := op.check(); stopped != nil {
+			err = stopped
+		}
 	}
 	stopHeartbeat()
 	// Once the lease was lost or its context has ended, nothing more is
@@ -375,10 +380,24 @@ func (p *sealedPoolPass) run(ctx context.Context) error {
 		}
 		job, _ = p.lease.snapshot()
 	}
-	if job.Ending == nil && !p.late {
+	if job.Ending != nil || p.late {
+		return p.finish(ctx, nil)
+	}
+	if job.State != auctionStateRegistered || p.service.auction == nil {
 		return nil
 	}
-	return p.finish(ctx, nil)
+	states, ended, err := p.work(ctx)
+	if (errors.Is(err, errAuctionGrantWaiting) || errors.Is(err, errAuctionDeadlineWait)) && p.op.stoppedError() == nil && ctx.Err() == nil {
+		// The book has not decided a settlement, or work of the order is still
+		// under a grant after the job's deadline, and a line says so. It is
+		// asked again after the usual delay.
+		p.again = true
+		return nil
+	}
+	if err != nil || !ended {
+		return err
+	}
+	return p.finish(ctx, states)
 }
 
 // sealedPoolJobDue reports whether the look through the stored jobs starts a

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -54,7 +55,7 @@ func (p *sealedPoolPass) selectAnswers(ctx context.Context, states []auctionItem
 	job, _ := p.lease.snapshot()
 	if states == nil {
 		var err error
-		if states, _, err = p.service.loadSealedPoolStates(ctx, job); err != nil {
+		if states, err = p.loadStates(ctx, job); err != nil {
 			return err
 		}
 	}
@@ -74,6 +75,7 @@ func (p *sealedPoolPass) selectAnswers(ctx context.Context, states []auctionItem
 		}
 		job, _ = p.lease.snapshot()
 	}
+	p.service.logGoneSealedAnswers(job.ID, "", states)
 	p.cancelOrder(ctx, *job.Ending)
 	if err := p.storeErrorAnswers(ctx, pending, states, job.Ending.Code); err != nil {
 		return err
@@ -279,11 +281,8 @@ func (p *sealedPoolPass) storeFinished(ctx context.Context, summary sealedfmt.Su
 	record := sealedPoolFinishedRecord(active, summary)
 	if active.Ending != nil && active.Ending.Selected && reflect.DeepEqual(active.KeptResults, record.KeptResults) {
 		if len(record.Grants) > 0 {
-			ids := make([]string, len(record.Grants))
-			for i, grant := range record.Grants {
-				ids[i] = grant.ID
-			}
-			p.service.logf("batch.hard_end id=%q kind=%s what=pool_grant_unsettled grants=%q level=error", p.op.job.batchID, p.op.job.manifest.Kind, strings.Join(ids, ","))
+			p.service.logf("batch.hard_end id=%q kind=%s what=pool_grant_unsettled grants=%q level=error",
+				p.op.job.batchID, p.op.job.manifest.Kind, sealedPoolUnsettled(record.Grants))
 		}
 	} else {
 		record.Grants = nil
@@ -296,6 +295,17 @@ func (p *sealedPoolPass) storeFinished(ctx context.Context, summary sealedfmt.Su
 		return err
 	}
 	return p.service.finishStoredRecord(ctx, name, encoded)
+}
+
+// sealedPoolUnsettled names grants with the numbers that they are to be settled
+// for. A person settles them, and cannot read them in the stored record.
+func sealedPoolUnsettled(grants []auctionJobGrant) string {
+	named := make([]string, len(grants))
+	for i, grant := range grants {
+		named[i] = fmt.Sprintf("%s delivered=%d input_tokens=%d cached_tokens=%d output_tokens=%d",
+			grant.ID, grant.Settle.DeliveredQuantity, grant.Settle.InputTokens, grant.Settle.CachedTokens, grant.Settle.OutputTokens)
+	}
+	return strings.Join(named, ", ")
 }
 
 // finishedStands reports whether the finished record of this job and this
