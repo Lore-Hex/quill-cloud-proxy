@@ -5,7 +5,7 @@
 live-verified 1.4.1 profiles and the reviewed 1.4.1, 1.5.0, 1.6.0, 1.6.1 and 1.6.2
 profiles described below.
 
-SHA-256: `11017f94fc2e9a0ad6eb1b1f5047516524469fa6fd5027817e660ec328ffc552`
+SHA-256: `34e3948295d12510ed21a51fde87c744ede93c3f271a06d8e8dc518296bad5b8`
 
 The verifier accepts only an exact MRTD and runtime RTMR0 through RTMR3 match
 from this file. A Chutes measurement change therefore fails closed until the
@@ -15,12 +15,11 @@ attested TrustedRouter image.
 ## December 24, 2026 review of VM 1.6.1 and 1.6.2
 
 Chutes began moving its machines to VM 1.6.1 (released December 21) and 1.6.2
-(December 23). At 21:32 UTC on December 24 the public evidence endpoint listed
-41 machines behind the 17 TEE models of the public catalog that we refused. Both
-Kimi K3 machines and the only gemma-4-31B-it-heretic machine were among them.
-The 41 machines use exactly these nine profiles:
+(December 23). The December 24 public-catalog check captured 41 previously
+unpinned evidence records across 12 model IDs, including two Kimi K3 records and
+one gemma-4-31B-it-heretic record. They match exactly these nine profiles:
 
-| VM | Profile | Machines verified |
+| VM | Profile | Records verified |
 | --- | --- | --- |
 | 1.5.0 | `8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]` | 1 |
 | 1.5.0 | `8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]` | 1 |
@@ -35,8 +34,8 @@ The 41 machines use exactly these nine profiles:
 Seven more were added that were not seen on a machine. Each joins a hardware
 layout (RTMR0) verified on a live 1.6 machine with a release (MRTD, RTMR1,
 RTMR2 and RTMR3) verified on another live machine, and Chutes publishes that
-exact combination. They let a reviewed machine take a reviewed release without
-an outage:
+exact combination. These pins avoid measurement-based refusal if those hardware
+and release combinations come online and pass verification:
 
 * 1.6.1: `8xb300 [10.2.1, flat-252c-1944g]` and
   `8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]`
@@ -49,24 +48,37 @@ The other 34 published 1.6.1 and 1.6.2 profiles stay refused. The source is
 `3a5e1da8ccd4de3f9ee6a5bfff3c0b76ff7aa4ef2c363d8652f0e71fb29fd909`. These are
 provider-published references, not a guest image rebuild.
 
-The nine were checked with fresh evidence, real Intel and NVIDIA verification
-and a candidate list that held only them. The image digest was compared with the
-published list. Two inputs come from authenticated discovery, which this check
-did not use: the instance's E2E public key and its config ID. The device nonce
-was read from the NVIDIA evidence and the config ID from the signed workload, so
-this check does not cover either binding to discovery. The gateway checks both on
-every request. No inference was sent.
+The nine candidate profiles were checked using newly requested evidence and real
+Intel and NVIDIA verification. The signed response nonce was checked. The device
+nonce was taken from NVIDIA evidence, so its derivation from the challenge and
+the instance's E2E key was not independently verified. For the 39
+workload-bearing records, the config ID came from the returned workload and the
+digest matched a published version of that chute. Authenticated discovery was
+not used to verify the instance's key, config ID or exact chute version. The two
+1.5.0 records carried no workload. No inference was sent.
 
-The signed evidence has the same layout in all three 1.6 releases:
-[attestation.py](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/src/sek8s/sek8s/services/attestation.py),
-[digest.py](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/src/sek8s/sek8s/workload/digest.py)
-and the
-[attestation proxy](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/src/attestation-proxy/attestation_proxy/service.py)
-are byte-identical at v1.6.0, v1.6.1 and v1.6.2. In `workload/runtime.py` only an
-error message changed. The other changes are listed in the
-[changelog](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/changelogs/vm/CHANGELOG.md).
-The verifier names each release it accepts, so a later one is refused until its
-attestation source has been reviewed.
+Fresh gateway verification checks the discovered E2E key and, for
+workload-binding releases, the discovered config ID and published digest for the
+discovered chute version. Ordinary requests may reuse an unexpired proof for the
+same discovery identity. Staple requests require fresh verification.
+
+The published verification guide and the live checks support the same
+workload-binding layout for all three releases. In the public
+[sek8s repository](https://github.com/chutesai/sek8s) these files have the same
+git blob at tags v1.6.0, v1.6.1 and v1.6.2:
+
+* `src/sek8s/sek8s/services/attestation.py`: `7bc890fa26032cfae5c4fe45f293c748c6ed2d03`
+* `src/sek8s/sek8s/workload/digest.py`: `f176972edaa9e59ae74c3d8c2d9299dd6660dc8e`
+* `src/attestation-proxy/attestation_proxy/service.py`: `9ba263b5dfc151df9576038ce070ce6e0a31b723`
+
+`src/sek8s/sek8s/workload/runtime.py` is the same at v1.6.0 and v1.6.1. Its
+v1.6.2 differences concern error reporting. The
+[changelog](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/changelogs/vm/CHANGELOG.md)
+lists the other changes.
+
+The verifier rejects unsupported release labels in the embedded list and rejects
+quotes whose measurements are absent from that list. Adding a release requires
+explicit review and a verifier update.
 
 ## December 20, 2026 live fleet review
 
@@ -295,9 +307,9 @@ and the [provider's live attestation example](https://docs.verda.com/cpu-and-gpu
 `TestLiveChutesEvidence` verifies an evidence envelope with the real Intel and
 NVIDIA services. Supply a JSON object with `chute_id`, `instance_id`, `nonce`,
 `e2e_pubkey`, and `evidence`, obtained using a newly generated challenge nonce.
-For 1.6.0 include `config_id` and `version` from E2E discovery, `gpu_count`
-from the chute's node selector and `image_digest` from the public version
-listing, not from the evidence being checked. Run from this directory:
+For 1.6.0, 1.6.1 and 1.6.2 include `config_id` and `version` from E2E discovery,
+`gpu_count` from the chute's node selector and `image_digest` from the public
+version listing, not from the evidence being checked. Run from this directory:
 
 ```sh
 TR_LIVE_CHUTES_EVIDENCE_PATH=/path/to/evidence.json \

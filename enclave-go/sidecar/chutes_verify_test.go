@@ -679,8 +679,22 @@ func TestPinnedChutesMeasurementsAreWellFormed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(verifier.measurements) < 20 {
-		t.Fatalf("pinned measurements = %d, want current complete snapshot", len(verifier.measurements))
+	// The reviewed list, byte for byte. Change this only with a review of every
+	// entry that differs, and record that review in the README.
+	const reviewed = "34e3948295d12510ed21a51fde87c744ede93c3f271a06d8e8dc518296bad5b8"
+	raw, err := chutesMeasurementFS.ReadFile("chutes_measurements.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != reviewed || len(verifier.measurements) != 58 {
+		t.Fatalf("pinned list is %s with %d entries, not the reviewed one", got, len(verifier.measurements))
+	}
+	notes, err := os.ReadFile("chutes_measurements.README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(notes), "\nSHA-256: `"+reviewed+"`\n") {
+		t.Fatal("the README does not name the pinned list's SHA-256")
 	}
 }
 
@@ -723,10 +737,14 @@ func TestPinnedChutes160H200(t *testing.T) {
 	if validateChutesMeasurements([]chutesMeasurement{*m, *m}) == nil {
 		t.Fatal("duplicate pin allowed")
 	}
-	next := *m
-	next.Version = "1.6.3"
-	if validateChutesMeasurements([]chutesMeasurement{next}) == nil {
-		t.Fatal("a release whose attestation source was not reviewed is allowed")
+	for _, version := range []string{"1.6.3", "1.7.0", "2.0.0", "1.6", ""} {
+		for _, switches := range []*int{nil, m.SwitchCount} {
+			next := *m
+			next.Version, next.SwitchCount = version, switches
+			if validateChutesMeasurements([]chutesMeasurement{next}) == nil {
+				t.Fatalf("release %q is allowed without a review", version)
+			}
+		}
 	}
 	for _, m.Version = range []string{"1.6.0", "1.6.1", "1.6.2"} {
 		if err := validateChutesMeasurements([]chutesMeasurement{*m}); err != nil {
