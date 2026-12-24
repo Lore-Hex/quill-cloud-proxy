@@ -235,6 +235,8 @@ type sealedPoolPass struct {
 	// the pass began: it finishes the job from what is stored, and calls
 	// neither the book nor a provider. Any other pass stops at the hard end.
 	late bool
+	// input is the job's opened input, once the pass needed it (openInput).
+	input *auctionEncryptedPayload
 	// finished says that the job's active record is gone, and again that the
 	// pass did not fail and still wants another one after the usual delay.
 	finished, again bool
@@ -340,11 +342,23 @@ func (p *sealedPoolPass) nextAttempt(err error) int64 {
 // summary, as the managed worker does: a job that has one is finished,
 // whatever its record says.
 func (p *sealedPoolPass) run(ctx context.Context) error {
+	defer func() {
+		if p.input != nil {
+			clearRequests(p.input.Requests)
+		}
+	}()
 	if err := p.op.check(); err != nil {
 		return err
 	}
-	_, _, _, err := p.service.lookForSealedSummary(ctx, p.op)
-	return err
+	if _, _, _, err := p.service.lookForSealedSummary(ctx, p.op); err != nil {
+		return err
+	}
+	if job, _ := p.lease.snapshot(); job.State == auctionStateRegistering && job.Ending == nil && !p.late {
+		if err := p.register(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sealedPoolJobDue reports whether the look through the stored jobs starts a

@@ -258,22 +258,31 @@ func TestSealedPoolRecordWriteWithoutAnAnswer(t *testing.T) {
 			t.Fatalf("check = %v", err)
 		}
 	})
-	t.Run("it never got there", func(t *testing.T) {
-		w := newSealedPoolWork(t, sealedPoolRegistered)
-		lease, ctx, _ := w.lease(t, w.service)
-		var tries atomic.Int32
-		w.hooks.setBeforePut(func(string) error { tries.Add(1); return lost })
-		if err := lease.update(ctx, note); !errors.Is(err, lost) || lease.lost() || tries.Load() != 1+auctionWriteRepeats {
-			t.Fatalf("update = %v after %d tries, lost %v", err, tries.Load(), lease.lost())
-		}
-		w.hooks.clearHooks()
-		if err := lease.update(ctx, nil); err != nil {
-			t.Fatal(err)
-		}
-		if _, aj := w.loaded(t, w.service); aj.CeilingPrice != 0 {
-			t.Fatal("a later write carried the change that had failed")
-		}
-	})
+	for name, update := range map[string]func(*auctionJobLease, context.Context, func(*auctionJob)) error{
+		"it never got there": func(l *auctionJobLease, ctx context.Context, change func(*auctionJob)) error {
+			return l.update(ctx, change)
+		},
+		"it never got there, with an end": func(l *auctionJobLease, ctx context.Context, change func(*auctionJob)) error {
+			return l.updateWhile(ctx, func() error { return nil }, change)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSealedPoolWork(t, sealedPoolRegistered)
+			lease, ctx, _ := w.lease(t, w.service)
+			var tries atomic.Int32
+			w.hooks.setBeforePut(func(string) error { tries.Add(1); return lost })
+			if err := update(lease, ctx, note); !errors.Is(err, lost) || lease.lost() || tries.Load() != 1+auctionWriteRepeats {
+				t.Fatalf("update = %v after %d tries, lost %v", err, tries.Load(), lease.lost())
+			}
+			w.hooks.clearHooks()
+			if err := lease.update(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, aj := w.loaded(t, w.service); aj.CeilingPrice != 0 {
+				t.Fatal("a later write carried the change that had failed")
+			}
+		})
+	}
 	t.Run("not once the lease is over", func(t *testing.T) {
 		w := newSealedPoolWork(t, sealedPoolRegistered)
 		lease, ctx, _ := w.lease(t, w.service)

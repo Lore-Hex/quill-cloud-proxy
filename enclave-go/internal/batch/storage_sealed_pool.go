@@ -100,17 +100,6 @@ func sealedPoolManifest(aj auctionJob, epoch format3.EpochID, seal sealedfmt.Man
 	}
 }
 
-// sealedPoolRegisterSeconds is how long after its create a job's order may be
-// registered at the latest.
-const sealedPoolRegisterSeconds int64 = 60 * 60
-
-// sealedPoolRegisterBefore is the time from which on a job's order is not
-// registered any more (design, "Names used below", R): the end of the order's
-// life after the create, or an hour if that is shorter.
-func sealedPoolRegisterBefore(createdAt, lifetimeSeconds int64) int64 {
-	return createdAt + min(lifetimeSeconds, sealedPoolRegisterSeconds)
-}
-
 // startSealedPoolJob starts the work on a sealed Pool job whose first record
 // this gateway has just written, and does not wait for it. The scan of any
 // worker would find the job too, so nothing is lost when no worker is free

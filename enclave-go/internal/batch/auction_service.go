@@ -230,7 +230,8 @@ func (j auctionJob) publicBatch() Batch {
 		MinPrivacy:   j.MinPrivacy,
 		OrderID:      j.OrderID,
 	}
-	if j.State == auctionStateRegistering && j.Ending == nil {
+	// A sealed job can end, and be finished, before its order was registered.
+	if j.State == auctionStateRegistering && j.Ending == nil && !(j.Sealed && j.terminal()) {
 		b.Status = StatusValidating
 	}
 	return b
@@ -811,7 +812,9 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 
 	outcome := *regRes
 	if outcome.Status == "pending_new" {
-		resolved, ok := s.pollAuctionPendingOrder(ctx, orderID, ownerLookupHash, outcome, req.pool.Instant)
+		resolved, ok := s.pollAuctionPendingOrder(ctx, orderID, ownerLookupHash, outcome, func(status string) bool {
+			return auctionRegisterStatusAccepted(status, req.pool.Instant)
+		})
 		if !ok {
 			return unknownOutcome("pending_unresolved")
 		}
@@ -934,8 +937,7 @@ func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []by
 }
 
 // repeatUnanswered makes a write again, as repeatAuctionWrite says, that try
-// makes in one go. A sealed job's operation that has refused once refuses
-// every later try, so no further one is made for it.
+// makes in one go.
 func repeatUnanswered[T any](ctx context.Context, s *Service, try func(context.Context) (T, error)) (T, error) {
 	var (
 		none T
@@ -951,9 +953,6 @@ func repeatUnanswered[T any](ctx context.Context, s *Service, try func(context.C
 		cancel()
 		if err == nil || errors.Is(err, ErrPrecondition) {
 			return written, err
-		}
-		if op := storageFrom(ctx); op != nil && op.job != nil && op.job.sealed && op.stoppedError() != nil {
-			break
 		}
 	}
 	return none, err
@@ -1064,12 +1063,15 @@ func auctionRegisterStatusAccepted(status string, instant bool) bool {
 	}
 }
 
+// pollAuctionPendingOrder asks for an order that is still being placed until
+// it has a status that says more: rejected, or one that accepted takes. It
+// reports false when none came, or the answer cannot be used.
 func (s *Service) pollAuctionPendingOrder(
 	ctx context.Context,
 	orderID string,
 	ownerLookupHash string,
 	initial trustedrouter.AuctionOrderRegisterResult,
-	instant bool,
+	accepted func(status string) bool,
 ) (trustedrouter.AuctionOrderRegisterResult, bool) {
 	sleep := s.auctionSleep
 	if sleep == nil {
@@ -1099,7 +1101,7 @@ func (s *Service) pollAuctionPendingOrder(
 			merged := initial
 			merged.Status = "rejected"
 			return merged, true
-		case auctionRegisterStatusAccepted(statusRes.Status, instant):
+		case accepted(statusRes.Status):
 			if statusRes.HoldMicrodollars < 0 {
 				return trustedrouter.AuctionOrderRegisterResult{}, false
 			}

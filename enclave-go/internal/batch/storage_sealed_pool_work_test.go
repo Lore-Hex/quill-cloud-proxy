@@ -152,12 +152,22 @@ func (w *sealedPoolWork) lease(t *testing.T, svc *Service) (*auctionJobLease, co
 	stored, aj := w.loaded(t, svc)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	lease, ok, err := svc.claimAuctionJob(ctx, stored, aj)
+	lease, ok, err := svc.claimAuctionJob(t.Context(), stored, aj)
 	if err != nil || !ok {
 		t.Fatalf("the claim: %v, %v", ok, err)
 	}
 	lease.holdOperation(ctx)
 	return lease, ctx, cancel
+}
+
+// begin has svc take the job and returns the pass that it would make, and the
+// context of its work, with nothing done yet.
+func (w *sealedPoolWork) begin(t *testing.T, svc *Service) (*sealedPoolPass, context.Context) {
+	t.Helper()
+	lease, ctx, cancel := w.lease(t, svc)
+	_, late := svc.sealedFinishWindow(lease.held)
+	return &sealedPoolPass{service: svc, op: lease.held, lease: lease, cancelLease: cancel, stopHeartbeat: func() {}, late: late},
+		storageContext(ctx, lease.held)
 }
 
 func (w *sealedPoolWork) logf(format string, args ...any) {
