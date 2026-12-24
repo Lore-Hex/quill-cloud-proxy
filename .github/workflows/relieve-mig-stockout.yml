@@ -19,6 +19,11 @@
 # It shares the deploy workflow's concurrency group, so it can never run while a
 # rollout (or a scheduled DNS reconcile) is touching the same groups.
 #
+# KEYS. Only the gateways hold the keys that open sealed batches. So before the
+# tool deletes a VM, tools/removal_check.py has to pass, which says what it asks.
+# What the input "silent" can lose, and when not to set it, is said in section 11
+# of docs/runbooks/enclave-deploy-debugging.md.
+#
 # DNS. A VM that is about to be deleted is first taken out of the canonical
 # answer, exactly the way a deploy does it: a ROLLOUT-origin drain of the region
 # (tools/reconcile-enclave-dns.py never lets one overwrite an operator's drain),
@@ -42,12 +47,12 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: Region whose group has a VM in a zone with no capacity
+        description: Region whose group has a VM in a zone with no capacity, or a VM that has to go
         required: true
         type: choice
         options: [us-central1, europe-west4, us-east4, us-west1]
       zone:
-        description: The zone with no capacity, e.g. us-central1-c
+        description: The zone with no capacity, or the zone of the VM that has to go, e.g. us-central1-c
         required: true
         type: string
       target_size:
@@ -65,6 +70,11 @@ on:
         description: "remove-vm only: the VM to delete, e.g. quill-enclave-mig-us-ab12"
         required: false
         type: string
+      silent:
+        description: "The gateway that has to go gives no signed answer and cannot be repaired: a key that only it still holds is lost with it"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: deploy-enclave-gcp
@@ -83,11 +93,12 @@ env:
 jobs:
   relieve:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     env:
       REGION: ${{ inputs.region }}
       ZONE: ${{ inputs.zone }}
       TARGET_SIZE: ${{ inputs.target_size }}
+      SILENT: ${{ inputs.silent }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Authenticate to GCP via WIF
@@ -102,6 +113,14 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: us-east-1
+
+      # What the proof of the sealing keys needs, before anything is changed: a
+      # download that fails ends the run here.
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Prepare the proof of the sealing keys
+        run: python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"
 
       - name: Resolve the group
         id: group
@@ -174,10 +193,11 @@ jobs:
         env:
           MIG: ${{ steps.group.outputs.mig }}
         # The same command without --prepare-only: it resumes, proves afresh
-        # that every VM outside the zone attests, deletes, and verifies.
+        # that every VM outside the zone attests, asks who holds the sealing
+        # keys, deletes, and verifies.
         run: |
-          python3 tools/relieve-mig-stockout.py relieve \
-            "${MIG}" "${REGION}" "${ZONE}" --target-size "${TARGET_SIZE}"
+          "${RUNNER_TEMP}"/proof-verifier/bin/python3 tools/relieve-mig-stockout.py relieve \
+            "${MIG}" "${REGION}" "${ZONE}" --target-size "${TARGET_SIZE}" --silent "${SILENT}"
 
       - name: Remove the named VM
         if: ${{ inputs.mode == 'remove-vm' }}
@@ -185,8 +205,8 @@ jobs:
           MIG: ${{ steps.group.outputs.mig }}
           VM: ${{ inputs.vm }}
         run: |
-          python3 tools/relieve-mig-stockout.py remove-vm \
-            "${MIG}" "${REGION}" "${VM}" --target-size "${TARGET_SIZE}"
+          "${RUNNER_TEMP}"/proof-verifier/bin/python3 tools/relieve-mig-stockout.py remove-vm \
+            "${MIG}" "${REGION}" "${VM}" --target-size "${TARGET_SIZE}" --silent "${SILENT}"
 
       - name: Refresh AWS credentials for the final DNS pass
         if: ${{ always() && steps.group.outcome == 'success' }}

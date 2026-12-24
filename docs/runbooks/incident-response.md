@@ -50,24 +50,15 @@ gh run list --workflow=deploy.yml --limit=3 --repo Lore-Hex/quill-router
 
 If the timing of the outage matches a recent deploy, the auto-rollback
 should have already tripped. If it didn't (e.g., the regression is
-slow-burning, takes >10 min to surface), trigger manual rollback:
+slow-burning, takes >10 min to surface):
+
+- **Enclave:** release the code of before
+  ([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md),
+  "Rollback"). Do not roll a MIG by hand: only the gateways hold the keys that
+  open sealed batches.
+- **Control plane:** roll Cloud Run traffic back to a prior revision:
 
 ```bash
-# Enclave: revert MIG to the previous template
-gcloud compute instance-groups managed describe quill-enclave-mig-us \
-  --region=us-central1 --project=quill-cloud-proxy \
-  --format="value(versions[0].instanceTemplate)"
-gcloud compute instance-templates list --project=quill-cloud-proxy \
-  --filter="name~quill-enclave-tpl-us" --sort-by="~creationTimestamp" --limit=5
-# Pick the previous tpl. If the reconciler's balancer setting is not off, set an
-# operator drain for the region first (docs/runbooks/gateway-balancer.md,
-# "Manual rollback"). Then:
-gcloud compute instance-groups managed set-instance-template quill-enclave-mig-us \
-  --region=us-central1 --project=quill-cloud-proxy --template=<prev>
-gcloud compute instance-groups managed rolling-action replace quill-enclave-mig-us \
-  --region=us-central1 --project=quill-cloud-proxy --max-unavailable=0 --max-surge=3
-
-# Control plane: roll Cloud Run traffic back to a prior revision
 gcloud run revisions list --service=trusted-router --region=us-central1 \
   --project=quill-cloud-proxy --limit=5
 gcloud run services update-traffic trusted-router \
@@ -124,8 +115,11 @@ done
 ```
 
 Compare each instance's image to `trust-page/image-reference-gcp.txt`.
-A drift means a stale instance survived a rollout — delete it and let
-the MIG provision a fresh one.
+During a release, and after one that failed, another image can be right:
+then compare with the `tee-image-reference` of the template that the
+instance's own MIG targets. Do not delete an instance that differs from that
+too: see [enclave-deploy-debugging.md](./enclave-deploy-debugging.md),
+section 11.
 
 ## After resolution
 

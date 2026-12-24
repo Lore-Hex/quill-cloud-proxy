@@ -43,12 +43,12 @@ live trust page == `a2394d67`.
 ## Known gotchas
 
 - **us-central1 CVMs are flaky but recreate-curable.** They sometimes come up
-  wedged (connection-refused on `/attestation`) after churn; a clean
-  `rolling-action replace` onto a stable template fixes it. It is **not**
-  digest-related. Don't exclude the region — recreate it.
+  wedged (connection-refused on `/attestation`) after churn; in June a clean
+  replacement onto a stable template fixed it. It is **not** digest-related.
+  Gateways are no longer replaced by hand
+  ([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11).
 - **The eu canary watchdog over-triggers** during a surge (fresh-instance cert /
-  regional-DNS lag reads as `down`). A *manual* region-by-region roll (verify
-  each region's `/attestation` directly, no watchdog) avoids the false abort.
+  regional-DNS lag reads as `down`).
 - **No passthrough LB.** Ignore any `gcloud compute backend-services
   get-health` step in old notes: those `quill-enclave-*` resources are gone and
   the script no longer makes them. (Since 2026-12 a different balancer exists,
@@ -104,21 +104,8 @@ gcloud compute instances describe "$(gcloud compute instances list --project=$P 
   --project=$P --account=$SA --format=json | python3 -c "import json,sys;d=json.load(sys.stdin);print(next(i['value'] for i in d['metadata']['items'] if i['key']=='tee-image-reference'))"
 ```
 
-## Manual deploy procedure (when the pipeline's canary mis-fires)
+## Manual deploy procedure: withdrawn
 
-Use the stripped `tools/deploy-gcp-mig.sh` from a clean `origin/main` checkout.
-Roll one region at a time; verify `/attestation` 200 on the new instances before
-the next region; publish the trust page last. Per-region env (preserve the live
-`c3-standard-4`/`TDX` and canonical-inclusive `API_HOST`):
-
-```bash
-export CLOUDSDK_CORE_ACCOUNT=tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-export PROJECT_ID=quill-cloud-proxy
-export IMAGE_REF="us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi@<DIGEST>"
-export MACHINE_TYPE=c3-standard-4 CONF_COMPUTE_TYPE=TDX MAX_SURGE=3 MAX_UNAVAILABLE=0
-# us-east4 first (most reliable), then eu, then us-central1 (flakiest) last:
-REGION_SHORT=useast4 API_HOST="api.quillrouter.com,api-us-east4.quillrouter.com,api.trustedrouter.com" bash tools/deploy-gcp-mig.sh us-east4
-REGION_SHORT=eu      API_HOST="api.quillrouter.com,api-europe-west4.quillrouter.com,api.trustedrouter.com" bash tools/deploy-gcp-mig.sh europe-west4
-REGION_SHORT=us      API_HOST="api.quillrouter.com,api-us-central1.quillrouter.com,api.trustedrouter.com" bash tools/deploy-gcp-mig.sh us-central1
-gh workflow run publish-trust-page.yml --ref main   # publish AFTER all 3 are healthy on the new digest
-```
+A region is rolled by a release and in no other way
+([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)). When
+the pipeline's canary mis-fires, release again.

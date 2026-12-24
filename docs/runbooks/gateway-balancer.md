@@ -508,7 +508,8 @@ Log lines (the address is shown as `<balancer>`):
 
 A withdrawal that lasts is alerted on. The usual cause is an instance that
 does not attest: the reasons name it. Either drain its region (below), after
-which the balancer is publishable on the others, or delete the instance.
+which the balancer is publishable on the others, or have the instance removed
+as [enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says.
 
 ### Below the floor
 
@@ -1268,10 +1269,11 @@ and the clear after its gates puts it back.
   first region restored after a release is the canary for it ("Before a
   clear", above, which also says which designs for such a test do not work).
 
-### Manual rollback
+### Rollback
 
-Set an operator drain for the region first, roll back, verify, then clear the
-drain. If the image you rolled back to is from before the floor, the clear
+A rollback is a release
+([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)).
+If the image you rolled back to is from before the floor, the clear
 leaves the region out of the balancer, which is right: such an image closes
 every connection from the balancer. Being from before readiness as well, it
 answers `/ready` with `ok`, so the balancer's check also reports it
