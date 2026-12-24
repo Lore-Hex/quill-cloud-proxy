@@ -738,8 +738,7 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 		mark func(context.Context) context.Context
 		key  string
 		// grant changes the grant of the item's own order.
-		grant  func(*trustedrouter.AuctionGrant)
-		reason string
+		grant func(*trustedrouter.AuctionGrant)
 	}{
 		{name: "the key of another item", key: "tr-batch:" + sealedPoolBatchID + ":6"},
 		{name: "the mark of another item", mark: func(ctx context.Context) context.Context {
@@ -747,7 +746,7 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 		}},
 		{name: "a grant of another order", grant: func(g *trustedrouter.AuctionGrant) { g.OrderID = "pool_" + strings.Repeat("e", 32) }},
 		{name: "an open grant", grant: func(g *trustedrouter.AuctionGrant) { g.Open = true }},
-		{name: "a provider without a confidential route for the model", reason: "confidential_route_unavailable",
+		{name: "a provider without a confidential route for the model",
 			grant: func(g *trustedrouter.AuctionGrant) {
 				g.Provider, g.EndpointID = "openai", "deepseek/deepseek-v3.2@openai/prepaid"
 			}},
@@ -758,7 +757,7 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 				cp := newAuctionControlPlaneSpy(t)
 				provider := &auctionFakeLLM{}
 				executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
-				ctx, key, grant, reason := markSealedPoolItem(context.Background()), sealedPoolItemKey, sealedPoolGrant(), "sealed_route_unavailable"
+				ctx, key, grant := markSealedPoolItem(context.Background()), sealedPoolItemKey, sealedPoolGrant()
 				if tc.mark != nil {
 					ctx = tc.mark(context.Background())
 				}
@@ -767,9 +766,6 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 				}
 				if tc.grant != nil {
 					tc.grant(&grant)
-				}
-				if tc.reason != "" {
-					reason = tc.reason
 				}
 				var status int
 				var outcome trustedrouter.AuctionGrantOutcome
@@ -783,8 +779,8 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 				if calls, _, _, _ := provider.snapshot(); calls != 0 || status < 400 {
 					t.Fatalf("status = %d after %d provider calls, want a refusal and none", status, calls)
 				}
-				if outcome.Authorized || !outcome.Failed || outcome.ProviderAttempts != 0 || outcome.ErrorType != reason {
-					t.Fatalf("outcome = %+v, want a refusal noted as %q", outcome, reason)
+				if outcome.Authorized || !outcome.Failed || outcome.ProviderAttempts != 0 || outcome.ErrorType != "sealed_route_unavailable" {
+					t.Fatalf("outcome = %+v, want a refusal of the pairing on the run", outcome)
 				}
 				if strings.Contains(logs, poolContentMark) {
 					t.Fatalf("a log line shows content: %s", logs)

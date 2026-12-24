@@ -363,6 +363,10 @@ func sealedItemOrder(batchID string) (string, bool) {
 // one, which could name a provider without a confidential grade. An item of a
 // managed batch has no grant.
 //
+// The grant names one of the Pool's confidential routes exactly. For any other
+// Pool item the privacy that the request asks for is checked, and that lets it
+// through on a confidential route that the Pool does not have.
+//
 // Nor is the grant one of a provider that is reached through a separate process
 // (HelperProvider). That provider's client would refuse the item too, but its
 // refusal stops everything that the job does, giving the portion back included,
@@ -378,7 +382,9 @@ func sealedItemGrantAllowed(batchID string, run *AuctionGrantRun) bool {
 		return !pooled
 	}
 	grant := run.Grant()
-	return pooled && grant.OrderID == order && !grant.Open && !HelperProvider(grant.Provider)
+	upstream, confidential := ConfidentialAuctionRoute(grant.Provider, grant.Model)
+	return pooled && grant.OrderID == order && !grant.Open &&
+		confidential && grant.UpstreamModel == upstream && !HelperProvider(grant.Provider)
 }
 
 func validateSealedChatAuthorization(ctx context.Context, req *qtypes.OpenAIChatRequest, routeType, path string) (bool, error) {
