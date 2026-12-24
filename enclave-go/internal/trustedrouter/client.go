@@ -1949,6 +1949,7 @@ func (c *Client) postToControlPlaneWithBootAuth(
 			httpc = &local
 		}
 		resp, err := sendcheck.Do(httpc, req)
+		nameFirstPath(err, sentPath(ctx, path), path)
 		if err == nil {
 			if pinnedEndpoint < 0 && i > 0 {
 				// A silent fallback reads as health: the primary could be down

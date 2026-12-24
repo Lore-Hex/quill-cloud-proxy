@@ -3,6 +3,7 @@ package trustedrouter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"reflect"
@@ -185,5 +186,40 @@ func TestOnlyTheNodesPathsHaveAnotherWay(t *testing.T) {
 		if got := sentPaths(sent); !reflect.DeepEqual(got, []string{path, want}) {
 			t.Fatalf("paths = %v, want %v then %v", got, path, want)
 		}
+	}
+}
+
+// What an attempt's failure says goes into later prompts, so it says the same
+// for each attempt: the request's own path, never the way around.
+func TestAFailedAttemptNamesTheFirstPath(t *testing.T) {
+	signer, err := receipt.NewSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent []string
+	client := New("https://trustedrouter.com", "internal", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent = append(sent, r.URL.Path)
+		return nil, io.ErrUnexpectedEOF
+	})})
+	client.ConfigureStageDBoot(signer)
+	for _, path := range []string{spendlease.AuthorizePath, settlePath, HeartbeatPath, "/internal/gateway/refund"} {
+		var said []string
+		for _, ctx := range []context.Context{t.Context(), aroundNodesContext(t.Context())} {
+			_, _, err := client.postToControlPlane(ctx, path, []byte("{}"), 0)
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("%s: %v", path, err)
+			}
+			said = append(said, err.Error())
+		}
+		if said[0] != said[1] || !strings.Contains(said[0], `"https://trustedrouter.com`+path+`"`) {
+			t.Fatalf("the attempts at %s failed with %q", path, said)
+		}
+	}
+	want := []string{
+		"/internal/gateway/authorize", "/v1/internal/gateway/authorize", "/internal/gateway/settle", "/v1/internal/gateway/settle",
+		HeartbeatPath, "/v1" + HeartbeatPath, "/internal/gateway/refund", "/internal/gateway/refund",
+	}
+	if !reflect.DeepEqual(sent, want) {
+		t.Fatalf("sent to %v, want %v", sent, want)
 	}
 }

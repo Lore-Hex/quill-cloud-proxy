@@ -2,7 +2,10 @@ package trustedrouter
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 )
@@ -31,6 +34,20 @@ func sentPath(ctx context.Context, path string) string {
 		return aroundNodesPrefix + path
 	default:
 		return path
+	}
+}
+
+// nameFirstPath puts path back into the text of a failed attempt that was sent
+// to sent. That text goes further than the attempt: a panel member's failure is
+// in the prompt of the call after it, whose tokens are counted and billed. It
+// must not say which way an attempt went.
+func nameFirstPath(err error, sent, path string) {
+	var failed *url.Error
+	if sent == path || !errors.As(err, &failed) {
+		return
+	}
+	if base, ok := strings.CutSuffix(failed.URL, sent); ok {
+		failed.URL = base + path
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,9 @@ type hiddenOrchGateway struct {
 	settle    []map[string]any
 	// dropSettle fails the hidden step's settlement by closing the connection.
 	dropSettle bool
+	// dropped counts the settles that it closed the connection on, by
+	// authorization.
+	dropped map[string]int
 	// byokMissingKey makes the hidden route a BYOK route with no key, so its
 	// setup fails after authorization with an error naming its endpoint.
 	byokMissingKey bool
@@ -64,7 +68,7 @@ type hiddenOrchGateway struct {
 // request for that model, is never hidden.
 func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hiddenOrchGateway, func()) {
 	t.Helper()
-	recorder := &hiddenOrchGateway{}
+	recorder := &hiddenOrchGateway{dropped: map[string]int{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var payload map[string]any
@@ -118,6 +122,10 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 			recorder.settle = append(recorder.settle, payload)
 			settleID := len(recorder.settle)
 			drop := recorder.dropSettle && model == hiddenOrchBacking
+			if drop {
+				id, _ := payload["authorization_id"].(string)
+				recorder.dropped[id]++
+			}
 			recorder.mu.Unlock()
 			if drop {
 				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
@@ -145,7 +153,7 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 			http.NotFound(w, r)
 		}
 	}))
-	return trustedrouter.New(server.URL, "internal-token", server.Client()), recorder, server.Close
+	return trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client())), recorder, server.Close
 }
 
 // normalizedSettles drops per-run values (IDs, timing) and sorts, so two runs
@@ -496,6 +504,19 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]b
 		provider.rescueTextByModel = map[string]string{hiddenOrchBacking: "rescued " + hiddenOrchAnswer}
 	}
 	status, body := tc.serve(t, gateway, provider)
+	if tc.dropSettle {
+		recorder.mu.Lock()
+		dropped := maps.Clone(recorder.dropped)
+		recorder.mu.Unlock()
+		if len(dropped) == 0 {
+			t.Fatal("no settlement was dropped")
+		}
+		for id, attempts := range dropped {
+			if attempts < 3 { // the queue sends it again later
+				t.Fatalf("%d settle attempts of %s were dropped, want all three", attempts, id)
+			}
+		}
+	}
 	if !tc.failed && status != http.StatusOK {
 		t.Fatalf("hide=%t status=%d body=%s", hide, status, body)
 	}
