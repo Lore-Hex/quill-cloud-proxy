@@ -983,33 +983,44 @@ func TestSealedPoolClaimsAreConfirmedTogether(t *testing.T) {
 	}
 }
 
-// The check before a send reads the clock when it has the lock of the claim. A
-// claim that ends while the check waits for that lock lets nothing be sent.
-func TestSealedPoolClaimEndsInTheWaitForItsLock(t *testing.T) {
-	for name, left := range map[string]time.Duration{"it ends": 0, "a second is left": time.Second} {
+// After what is asked about the job, the check before a send asks for the claim
+// and waits for nothing there: it answers while the claim's lock is held. So the
+// job cannot end between the two unseen, and neither can the claim.
+func TestSealedPoolCheckWaitsForNoClaim(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(w *sealedPoolWork, op *storageOperation)
+		want   error
+	}{
+		"a second before the end":     {func(w *sealedPoolWork, _ *storageOperation) { w.serviceClock.advance(4 * time.Second) }, nil},
+		"the claim's time is over":    {func(w *sealedPoolWork, _ *storageOperation) { w.serviceClock.advance(5 * time.Second) }, errAuctionGrantLost},
+		"the job's lease is over":     {func(w *sealedPoolWork, _ *storageOperation) { w.serviceClock.advance(2 * time.Minute) }, errLeaseLost},
+		"the job is another worker's": {func(_ *sealedPoolWork, op *storageOperation) { op.publishLoss() }, errLeaseLost},
+		"the job's hard end has come": {func(w *sealedPoolWork, _ *storageOperation) { w.clocks.advance(5 * time.Second) }, errHardEnd},
+		"it has on the running clock": {func(w *sealedPoolWork, _ *storageOperation) { w.clocks.advanceRunning(5 * time.Second) }, errHardEnd},
+	} {
 		t.Run(name, func(t *testing.T) {
 			w, _ := runningSealedPool(t)
+			w.waitTo(t, w.endBound()-5)
 			pass, ctx := w.begin(t, w.service)
-			claimedAt := w.serviceClock.now().Add(5*time.Second + left - 570*time.Second)
-			renewer := w.service.startAuctionGrantRenewer(ctx, w.id, "grant-1", claimedAt)
+			// Five seconds are left of the claim, as of the job.
+			renewer := w.service.startAuctionGrantRenewer(ctx, w.id, "grant-1", w.serviceClock.now().Add(-565*time.Second))
 			defer renewer.stop()
 			item, _ := w.service.sealedPoolItemContext(ctx, pass.op, 0, renewer)
 			if err := sendcheck.Check(item); err != nil {
 				t.Fatalf("five seconds before the end: %v", err)
 			}
-			id, answer := make(chan string, 1), make(chan error, 1)
 			renewer.mu.Lock()
-			go func() {
-				id <- goroutineID()
-				answer <- sendcheck.Check(item)
-			}()
-			if !waitInFunction(<-id, ".(*auctionGrantRenewer).held", 10*time.Second) {
-				t.Error("the check did not ask for the claim")
-			}
-			w.serviceClock.advance(5 * time.Second)
-			renewer.mu.Unlock()
-			if err := <-answer; left == 0 && !errors.Is(err, errAuctionGrantLost) || left > 0 && err != nil {
-				t.Fatalf("with %s left: %v", left, err)
+			defer renewer.mu.Unlock()
+			c.change(w, pass.op)
+			answer := make(chan error, 1)
+			go func() { answer <- sendcheck.Check(item) }()
+			select {
+			case err := <-answer:
+				if !errors.Is(err, c.want) {
+					t.Fatalf("the check says %v, want %v", err, c.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the check waits for the claim's lock")
 			}
 		})
 	}

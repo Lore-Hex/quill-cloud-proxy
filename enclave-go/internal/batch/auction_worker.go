@@ -1584,11 +1584,15 @@ type auctionGrantRenewer struct {
 	// renewal of it (startSealedPoolGrantRenewer).
 	confirmed chan struct{}
 
+	// Whether the claim is held is read without a lock (heldBy). giveUpAt is
+	// nil as long as the claim is not confirmed.
+	isLost   atomic.Bool
+	giveUpAt atomic.Pointer[time.Time]
+
+	// mu is for onLost: markLost and setOnLost agree under it on which of them
+	// calls the function.
 	mu     sync.Mutex
-	isLost bool
 	onLost func()
-	// giveUpAt is zero as long as the claim is not confirmed.
-	giveUpAt time.Time
 }
 
 // awaitConfirmed waits until the claim is confirmed or lost, or ctx has ended.
@@ -1608,30 +1612,24 @@ func (r *auctionGrantRenewer) heldAt(now time.Time) bool {
 	return r.heldBy(func() time.Time { return now })
 }
 
-// heldBy is heldAt for the moment at which it answers: it reads the clock once
-// it has the lock, so that the time it waited for the lock counts.
+// heldBy is heldAt for the moment at which it answers. It waits for nothing, and
+// reads the clock last. So what was asked right before it still holds.
 func (r *auctionGrantRenewer) heldBy(clock func() time.Time) bool {
 	if r == nil {
 		return true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return !r.isLost && clock().Before(r.giveUpAt)
+	giveUpAt := r.giveUpAt.Load()
+	return !r.isLost.Load() && giveUpAt != nil && clock().Before(*giveUpAt)
 }
 
-func (r *auctionGrantRenewer) setGiveUpAt(at time.Time) {
-	r.mu.Lock()
-	r.giveUpAt = at
-	r.mu.Unlock()
-}
+func (r *auctionGrantRenewer) setGiveUpAt(at time.Time) { r.giveUpAt.Store(&at) }
 
 func (r *auctionGrantRenewer) markLost() {
 	r.mu.Lock()
-	if r.isLost {
+	if r.isLost.Swap(true) {
 		r.mu.Unlock()
 		return
 	}
-	r.isLost = true
 	cb := r.onLost
 	hook := r.onLostHook
 	grantID := r.grantID
@@ -1645,12 +1643,7 @@ func (r *auctionGrantRenewer) markLost() {
 }
 
 func (r *auctionGrantRenewer) lost() bool {
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.isLost
+	return r != nil && r.isLost.Load()
 }
 
 func (r *auctionGrantRenewer) setOnLost(fn func()) bool {
@@ -1659,7 +1652,7 @@ func (r *auctionGrantRenewer) setOnLost(fn func()) bool {
 	}
 	r.mu.Lock()
 	r.onLost = fn
-	lost := r.isLost
+	lost := r.isLost.Load()
 	r.mu.Unlock()
 	if lost && fn != nil {
 		fn()
@@ -1706,7 +1699,7 @@ func (s *Service) startGrantRenewer(
 		confirmed:  make(chan struct{}),
 	}
 	if confirmed {
-		r.giveUpAt = giveUpAt
+		r.setGiveUpAt(giveUpAt)
 		close(r.confirmed)
 	}
 	// A lease already at its end when the renewer starts (the claim's answer
