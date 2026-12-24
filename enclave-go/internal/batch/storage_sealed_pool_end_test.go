@@ -146,7 +146,11 @@ func TestSealedPoolOrderAtTheDeadline(t *testing.T) {
 		}
 	})
 	t.Run("a pass is under way", func(t *testing.T) {
+		// That pass cancels the order, once its grant is settled. Left alone,
+		// the book would go on with it.
 		w, b := runningSealedPool(t, 1)
+		b.expires = b.expires.Add(time.Hour)
+		calls := w.calls()
 		w.waitTo(t, w.deadline()-5)
 		w.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 			w.wait(t, 5*time.Second)
@@ -155,9 +159,12 @@ func TestSealedPoolOrderAtTheDeadline(t *testing.T) {
 		if _, passed := w.look(t.Context(), w.service); !passed {
 			t.Fatal("no pass was made")
 		}
+		if got, want := calls(), []string{"claim", "settle", "cancel", "claim", "status"}; !slices.Equal(got, want) {
+			t.Fatalf("the book was asked %q, want %q", got, want)
+		}
 		b.requireEnd(t)
-		if b.filled != 1 {
-			t.Fatalf("%d items filled", b.filled)
+		if b.filled != 1 || b.ended != "canceled" {
+			t.Fatalf("%d items filled, the order is %q", b.filled, b.ended)
 		}
 	})
 	t.Run("work of it is under a claim that no record knows", func(t *testing.T) {

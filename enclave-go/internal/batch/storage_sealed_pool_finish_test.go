@@ -390,7 +390,9 @@ func TestSealedPoolUnsettledIsSaidBeforeTheSummary(t *testing.T) {
 		{after: errGatewayStopped, said: 2},
 		{},
 	} {
-		said, stopped := 0, false
+		said := 0
+		// Two error answers can be written at the same time.
+		var stopped atomic.Bool
 		w.hooks.setBeforePut(func(name string) error {
 			if name == w.summaryName() {
 				said = len(w.logged("batch.hard_end"))
@@ -399,7 +401,10 @@ func TestSealedPoolUnsettledIsSaidBeforeTheSummary(t *testing.T) {
 			return nil
 		})
 		w.hooks.setAfterPut(func(name string) error {
-			if stopped = stopped || name == w.summaryName(); stopped {
+			if name == w.summaryName() {
+				stopped.Store(true)
+			}
+			if stopped.Load() {
 				return c.after
 			}
 			return nil
