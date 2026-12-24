@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -262,6 +263,146 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			}
 		})
 	})
+}
+
+// What an instance hears from the other holders in its first seconds often
+// changes its first document while that is minted. Such a document is dropped,
+// and the next one is made at once instead of after five minutes: once per
+// start, and only before anything was published.
+func TestTheFirstDroppedDocumentIsMintedAgainAtOnce(t *testing.T) {
+	const justBefore = docChangeMinInterval - time.Second
+	for _, c := range []struct {
+		name    string
+		dropped []int32 // the document mints during which the content changes
+		run     func(f *droppedDocuments)
+	}{
+		{"once", []int32{1}, func(f *droppedDocuments) {
+			f.after(droppedMintTime, 2, false)
+			f.after(droppedMintTime, 2, true)
+			body, _ := f.m.SealingKey()
+			_, pending, _ := documentEpochIDs(f.t, verifySealingKeyEnvelope(f.t, f.launcher, []byte(body)).Document)
+			slices.Sort(pending)
+			if held := epochIDSet(f.m.Keyring()); len(held) != 2 || !slices.Equal(pending, held) {
+				f.t.Fatalf("the published document names %v, want the two epochs held, %v", pending, held)
+			}
+		}},
+		{"not a second time in a row", []int32{1, 2}, func(f *droppedDocuments) {
+			f.after(2*droppedMintTime, 2, false)
+			f.after(justBefore, 2, false)
+			f.after(time.Second, 3, false)
+			f.after(droppedMintTime, 3, true)
+		}},
+		{"not after a document was published, though it was withdrawn", []int32{2}, func(f *droppedDocuments) {
+			f.after(droppedMintTime, 1, true)
+			f.failing.Store(true)
+			time.Sleep(docTokenWithdrawAge)
+			synctest.Wait()
+			// Read before the two stores, which order it before the loop's next write.
+			retry := time.Until(f.m.tokensState.docRetryAfter)
+			f.failing.Store(false)
+			f.calls.Store(1) // the failed ones are not of interest here
+			f.after(retry+droppedMintTime, 2, false)
+			f.after(justBefore, 2, false)
+			f.after(time.Second, 3, false)
+		}},
+		{"not a second time after failed mints", []int32{1, 4}, func(f *droppedDocuments) {
+			f.after(4*time.Second, 1, false)
+			f.failing.Store(true)
+			f.after(6*time.Second, 3, false) // dropped at 5 s, failed at 5 s and 10 s
+			f.failing.Store(false)
+			f.after(15*time.Second, 4, false) // begun at 20 s, dropped at 25 s
+			f.after(justBefore, 4, false)
+			f.after(time.Second, 5, false)
+		}},
+		{"not again after the loop has started anew", []int32{1, 2}, func(f *droppedDocuments) {
+			f.after(droppedMintTime, 2, false)
+			f.panicNext.Store(true)
+			f.m.wakeDoc()
+			// The new loop takes the second result.
+			f.after(panicRestartDelay, 2, false)
+			f.after(justBefore, 2, false)
+			f.after(time.Second, 3, false)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { c.run(newDroppedDocuments(t, c.dropped)) })
+		})
+	}
+}
+
+// droppedDocuments is an instance that holds one epoch and mints its first
+// document. The content changes during the mints that are to be dropped.
+type droppedDocuments struct {
+	t         *testing.T
+	m         *Manager
+	launcher  *testLauncher
+	calls     atomic.Int32 // document mints begun, the failing ones too
+	failing   atomic.Bool  // they fail at once
+	panicNext atomic.Bool
+}
+
+// droppedMintTime is how long each of its document mints takes. The content
+// changes after two seconds of it.
+const droppedMintTime = 5 * time.Second
+
+func newDroppedDocuments(t *testing.T, dropped []int32) *droppedDocuments {
+	launcher, lists := newTestLauncher(), newTestListPublisher()
+	lists.publish(testDigest("v1"))
+	f := &droppedDocuments{t: t, launcher: launcher, m: newFix3Manager(t, newMemStore(), launcher, lists, "dropped")}
+	mint := f.m.opts.Mint
+	f.m.opts.Mint = func(ctx context.Context, audience string, binding [32]byte) ([]byte, error) {
+		if audience != custody.AudienceSealingKey {
+			return mint(ctx, audience, binding)
+		}
+		n := f.calls.Add(1)
+		if f.failing.Load() {
+			return nil, errors.New("no document token")
+		}
+		if !waitTimer(ctx, 2*time.Second) {
+			return nil, ctx.Err()
+		}
+		if slices.Contains(dropped, n) {
+			if _, err := f.m.Keyring().Create(); err != nil {
+				return nil, err
+			}
+		}
+		if !waitTimer(ctx, droppedMintTime-2*time.Second) {
+			return nil, ctx.Err()
+		}
+		return mint(ctx, audience, binding)
+	}
+	f.m.testLoopPass = func(loop string) {
+		if loop == "tokens" && f.panicNext.Swap(false) {
+			panic("the loop ends here")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.m.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	synctest.Wait()
+	if _, err := f.m.Keyring().Create(); err != nil {
+		t.Fatal(err)
+	}
+	f.m.wakeDoc()
+	return f
+}
+
+// after lets d pass and checks how many document mints have begun by then, and
+// whether a document is published.
+func (f *droppedDocuments) after(d time.Duration, calls int32, published bool) {
+	f.t.Helper()
+	time.Sleep(d)
+	synctest.Wait()
+	if _, ok := f.m.SealingKey(); f.calls.Load() != calls || ok != published {
+		f.t.Fatalf("%d document mints and published: %v, want %d and %v", f.calls.Load(), ok, calls, published)
+	}
 }
 
 // Test 10: Token schedule:

@@ -321,6 +321,7 @@ func TestStatusReplayResponseDuringMint(t *testing.T) {
 				digest := testDigest("import")
 				lists.publish(digest)
 				m := diagnosticPeer(t, store, launcher, lists, "import-holder", digest)
+				m.tokensState.docRepeated = true // the repeat that does not count was used before
 				donor := diagnosticPeer(t, store, launcher, lists, "import-donor", digest)
 				m.fetchAndOfferLists(context.Background())
 				donor.fetchAndOfferLists(context.Background())

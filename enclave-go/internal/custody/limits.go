@@ -42,9 +42,23 @@ const (
 	recipientGraceSeconds int64 = 2 * 60
 
 	// advertiseAfterSeconds: an instance advertises an epoch for sealing no
-	// sooner than 30 minutes after it made or first imported it, the time a
-	// new epoch is given to spread.
+	// sooner than 30 minutes after it made or first imported it, unless the
+	// epoch is already 12 hours old (oldEpochSeconds). The 30 minutes are the
+	// time a new epoch is given to spread.
 	advertiseAfterSeconds int64 = 30 * 60
+
+	// oldEpochSeconds: an epoch that was made at least 12 hours ago is old.
+	// It has had its time to spread, so an instance that has only just
+	// imported it does not hold it back for advertiseAfterSeconds.
+	//
+	// The next epoch is due when the newest one has 24 hours of its seal
+	// window left (rotationMarginSeconds), and is normally made within
+	// minutes. It is then old long before that window ends, so an instance
+	// that holds both has an old one to offer. If it is made about 12 hours
+	// late or later, there can be a time without one, as in the first 12
+	// hours after a cold start. A client also wants a minute of the window
+	// left.
+	oldEpochSeconds int64 = 12 * 60 * 60
 
 	// heardWindowSeconds: a region counts as heard from while a valid
 	// request from it was seen in the last 30 minutes. An epoch is not

@@ -206,8 +206,8 @@ func TestFrozenClockRejectsExpiredOperations(t *testing.T) {
 }
 
 // =============================================================================
-// R01: Completed document mints survive loop panic restarts and never evade
-// the five-minute launcher budget.
+// R01: Completed document mints survive loop panic restarts and, with the
+// repeat already used, never evade the five-minute launcher budget.
 // =============================================================================
 
 // R01: Both when a clock panic strikes after result receipt and when it strikes
@@ -376,6 +376,7 @@ func TestMintCompletedDuringRestartPauseAppliedAndPublished(t *testing.T) {
 			ls := newTestListPublisher()
 			ls.publish(testDigest("v1"))
 			m := newFix3Manager(t, newMemStore(), l, ls, "r01-pause-stale")
+			m.tokensState.docRepeated = true // the repeat that does not count was used before
 			if outcome := m.runStartAttempt(context.Background()); outcome != startDone {
 				t.Fatalf("runStartAttempt = %v, want startDone", outcome)
 			}

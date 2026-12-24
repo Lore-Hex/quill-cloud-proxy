@@ -91,6 +91,226 @@ func TestAnInstanceThatHearsNobodyAdvertisesAfterThirtyMinutes(t *testing.T) {
 	}
 }
 
+// takeIn has the instance import an epoch of the given age from a holder in
+// region, and returns its id.
+func takeIn(t *testing.T, i *testInstance, age time.Duration, region string) EpochID {
+	t.Helper()
+	now := i.fleet.clock.Now()
+	incoming := handleFor(t, recordAt(now.Add(-age).Unix(), 0x01), seedBytes(1))
+	if outcome := i.keyring.merge([]epochHandle{incoming}, region, now.Unix()); len(outcome.added) != 1 {
+		t.Fatalf("setup: import of an epoch made %v ago: %+v", age, outcome)
+	}
+	return incoming.record.EpochID
+}
+
+// An epoch that was made long ago has had its time to spread. A new instance
+// that takes it from a holder offers it at once, and does not hold it for 30
+// minutes first.
+func TestAnOldEpochIsAdvertisedAsSoonAsItIsImported(t *testing.T) {
+	fleet, holder := soloInstance(t)
+	id := holder.mustCreate().EpochID
+	fleet.clock.Advance(12 * hour)
+	document, bundle := fleet.publish(testDigest("a"))
+	fresh := fleet.startWith("new", testDigest("a"), "europe-west4-b", document, bundle)
+	if result := fresh.take(holder); !slices.Equal(result.NewEpochs, ids(id)) {
+		t.Fatalf("setup: %+v", result)
+	}
+	if !advertises(fresh, id) {
+		t.Fatalf("an epoch made 12 hours ago is not advertised right after its import")
+	}
+	if got, ok := preferredID(fresh); !ok || got != id {
+		t.Fatalf("the old epoch is advertised and not preferred")
+	}
+}
+
+// Any other epoch waits after its import, until the instance has held it for
+// 30 minutes or, if that comes first, until it is 12 hours old.
+func TestAnEpochThatIsNotOldWaitsAfterItsImport(t *testing.T) {
+	for _, c := range []struct{ age, wait time.Duration }{
+		{12*hour - time.Second, time.Second},
+		{12*hour - 29*minute, 29 * minute},
+		{12*hour - 30*minute, 30 * minute},
+		{11 * hour, 30 * minute},
+		{0, 30 * minute},
+		{-5 * minute, 30 * minute}, // its maker's clock is ahead
+	} {
+		t.Run(c.age.String(), func(t *testing.T) {
+			fleet, a := soloInstance(t)
+			id := takeIn(t, a, c.age, "europe-west4")
+			if advertises(a, id) {
+				t.Fatalf("the epoch is advertised right after its import")
+			}
+			fleet.clock.Advance(c.wait - time.Second)
+			if advertises(a, id) {
+				t.Fatalf("the epoch is advertised one second before %v have passed", c.wait)
+			}
+			fleet.clock.Advance(time.Second)
+			if !advertises(a, id) {
+				t.Fatalf("the epoch is not advertised %v after its import", c.wait)
+			}
+		})
+	}
+}
+
+// The instance that makes the next epoch waits with it as before, and goes
+// on offering the old one until the new one has spread.
+func TestTheMakerOfAnEpochOffersTheOldOneMeanwhile(t *testing.T) {
+	fleet, a := soloInstance(t)
+	old := takeIn(t, a, 6*day, "europe-west4")
+	made := a.mustCreate().EpochID
+	for _, wait := range []time.Duration{0, 30*minute - time.Second} {
+		fleet.clock.Advance(wait)
+		if advertises(a, made) {
+			t.Fatalf("the instance advertises the epoch it made %v ago", wait)
+		}
+		if id, ok := preferredID(a); !ok || id != old {
+			t.Fatalf("the old epoch is not preferred while the new one is pending")
+		}
+	}
+	fleet.clock.Advance(time.Second)
+	if id, ok := preferredID(a); !ok || id != made {
+		t.Fatalf("the new epoch is not preferred 30 minutes after it was made")
+	}
+}
+
+// Age stands in for the 30 minutes alone. The condition on the regions holds
+// for an old epoch as for any other.
+func TestAnOldEpochWaitsForEveryRegionHeardFrom(t *testing.T) {
+	t.Run("a region without a known holder", func(t *testing.T) {
+		fleet, a := soloInstance(t) // us-central1
+		a.keyring.heardRequest("europe-west4", nil, fleet.clock.Unix())
+		id := takeIn(t, a, day, "us-east4")
+		if advertises(a, id) {
+			t.Fatalf("the old epoch is advertised although europe-west4 is heard and holds no copy")
+		}
+		fleet.clock.Advance(30 * minute)
+		if advertises(a, id) {
+			t.Fatalf("a region heard exactly 30 minutes ago must still count for an old epoch")
+		}
+		a.keyring.heardRequest("europe-west4", ids(id), fleet.clock.Unix())
+		if !advertises(a, id) {
+			t.Fatalf("the old epoch is not advertised although every region heard from holds it")
+		}
+	})
+	t.Run("a region that could not be remembered", func(t *testing.T) {
+		fleet, a := soloInstance(t)
+		for i := range maxHeardRegions {
+			a.keyring.heardRequest(fmt.Sprintf("region-%02d", i), nil, fleet.clock.Unix())
+		}
+		fleet.clock.Advance(10 * minute)
+		a.keyring.heardRequest("one-too-many", nil, fleet.clock.Unix())
+		id := takeIn(t, a, day, "us-east4")
+		// The remembered regions were last heard 40 minutes ago then, and no
+		// longer count.
+		fleet.clock.Advance(30 * minute)
+		if advertises(a, id) {
+			t.Fatalf("the old epoch is advertised while a region heard from could not be checked")
+		}
+		fleet.clock.Advance(time.Second)
+		if !advertises(a, id) {
+			t.Fatalf("the old epoch is still not advertised 30 minutes and a second later")
+		}
+	})
+}
+
+// A drain and a boot hold keep an old epoch back like any other, and it is
+// offered as soon as they are over.
+func TestADrainAndABootHoldKeepAnOldEpochBack(t *testing.T) {
+	t.Run("drain", func(t *testing.T) {
+		fleet, a := soloInstance(t)
+		a.keyring.SetDraining(true)
+		id := takeIn(t, a, day, "europe-west4")
+		for _, wait := range []time.Duration{0, 31 * minute} {
+			fleet.clock.Advance(wait)
+			if advertises(a, id) {
+				t.Fatalf("the old epoch started to be advertised while draining, %v after its import", wait)
+			}
+		}
+		a.keyring.SetDraining(false)
+		if !advertises(a, id) {
+			t.Fatalf("the old epoch is not advertised after the drain was cleared")
+		}
+	})
+	t.Run("boot hold", func(t *testing.T) {
+		f := newBootHoldFixture(t)
+		id := takeIn(t, f.protected, day, "europe-west4")
+		if advertises(f.protected, id) {
+			t.Fatalf("the old epoch started to be advertised before the drain state was read")
+		}
+		f.protected.keyring.SetDraining(false)
+		if advertises(f.protected, id) {
+			t.Fatalf("the old epoch started to be advertised under a boot hold")
+		}
+		challenge, err := f.protected.keyring.IssueBootHoldChallenge()
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := f.fleet.clock.Unix()
+		permit := f.signPermit(t, f.permitFor(challenge, ids(id), now, now+60), f.priv)
+		if _, err := f.protected.keyring.ApplyBootHoldPermit(permit); err != nil {
+			t.Fatal(err)
+		}
+		if !advertises(f.protected, id) {
+			t.Fatalf("the old epoch is not advertised once the boot hold is cleared")
+		}
+	})
+}
+
+// Why an epoch is old at 12 hours: the next one is due while the newest one
+// has 24 hours of its seal window left. Made in the first 12 of them, it is
+// old when that window ends, and an instance that holds both has an old epoch
+// to offer at every second. These are cases of the keyring alone: a client
+// also wants a minute of the seal window left, which is not part of them.
+func TestAnInstanceThatStartsAtAnyTimeFindsAnOldEpochToOffer(t *testing.T) {
+	const halfDay = 12 * 60 * 60
+	newest := recordAt(testStart, 0x01)
+	due := newest.SealNotAfter - 2*halfDay
+
+	// offers is the epoch that an instance prefers which starts at the given
+	// time and takes the newest epoch and the next one, or no id.
+	offers := func(at int64, next EpochRecord) EpochID {
+		t.Helper()
+		fleet, a := soloInstance(t)
+		a.keyring.merge([]epochHandle{handleFor(t, newest, seedBytes(1))}, "europe-west4", testStart)
+		fleet.clock.Set(due - 1)
+		if a.keyring.NeedsRotation() {
+			t.Fatalf("setup: the next epoch is due earlier than 24 hours before the seal window ends")
+		}
+		fleet.clock.Set(due)
+		if !a.keyring.NeedsRotation() {
+			t.Fatalf("setup: the next epoch is not due 24 hours before the seal window ends")
+		}
+		fresh := fleet.start("new", testDigest("a"), "us-central1-a")
+		fleet.clock.Set(at)
+		fresh.keyring.merge([]epochHandle{handleFor(t, newest, seedBytes(1)), handleFor(t, next, seedBytes(2))}, "europe-west4", at)
+		id, _ := preferredID(fresh)
+		return id
+	}
+
+	for _, late := range []int64{0, 12 * 60, halfDay} {
+		next := recordAt(due+late, 0x02)
+		old := next.CreatedAt + halfDay
+		for _, c := range []struct {
+			at   int64
+			want EpochID
+		}{
+			{next.CreatedAt, newest.EpochID},
+			{old - 1, newest.EpochID},
+			{old, next.EpochID},
+			{newest.SealNotAfter, next.EpochID},
+		} {
+			if got := offers(c.at, next); got != c.want {
+				t.Errorf("the next epoch is made %d seconds after it is due: an instance that starts %d seconds later offers %v at once, want %v",
+					late, c.at-next.CreatedAt, got, c.want)
+			}
+		}
+	}
+	// One second more, and there is a second without an old epoch.
+	if got := offers(newest.SealNotAfter, recordAt(due+halfDay+1, 0x02)); got != (EpochID{}) {
+		t.Errorf("an epoch that is not old is offered at once: %v", got)
+	}
+}
+
 func TestACreatorThatHearsThreeRegionsWaitsForEachOfThem(t *testing.T) {
 	fleet, a := soloInstance(t) // us-central1
 	first := a.mustCreate().EpochID

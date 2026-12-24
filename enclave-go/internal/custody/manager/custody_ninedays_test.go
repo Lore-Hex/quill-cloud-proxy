@@ -26,7 +26,8 @@ const (
 	nineJoinGrace = ownRequestWatchDuration
 	// Existing holders ask at most 16m30s apart and watch answers for 2m.
 	nineSpreadGrace = requestIntervalSteady + requestIntervalSteady*requestJitterPercent/100 + ownRequestWatchDuration
-	// A replacement must itself hold an epoch for 30m before advertising it.
+	// A replacement must itself hold an epoch for 30m before advertising it,
+	// unless the epoch is 12 hours old.
 	// The design permits pending/no sealable offer on one new instance;
 	// normal import is within seconds and opening is possible while pending.
 	// This is not a promise of sealing readiness in its first few minutes.

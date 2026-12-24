@@ -169,9 +169,10 @@ owner's part, including these releases.
 A document is a cached attested snapshot, not a heartbeat. An initial 200
 may contain only `pending` epochs. An instance can open with an imported
 epoch at once, but offers it for sealing only after 30 minutes of local
-holding, the region condition and a document mint. Cleanup makes drop
-objects older than an hour eligible; bounded scans and deletes can take
-longer to clear a flooded prefix. More than one cold-start epoch is allowed.
+holding (unless the epoch was made at least 12 hours ago), the region
+condition and a document mint. Cleanup makes drop objects older than an
+hour eligible; bounded scans and deletes can take longer to clear a
+flooded prefix. More than one cold-start epoch is allowed.
 
 **What this stage is for.** "Ways the key is lost" in `sealed-batches.md`
 lists six. Dark mode exists to meet them before a job depends on the key.
@@ -769,9 +770,9 @@ leaves no instance able to accept creates while replacements warm. An
 instance first needs the epoch and the permission and create conditions
 in the design. A pending epoch can already open; an unsealed create can
 use it with a fresh mark from another holder. Offering it for sealing
-still needs 30 minutes of local
-holding, the region condition and a document mint. Going back means the
-current image with storage at `shadow`:
+still needs the region condition and a document mint, and 30 minutes of
+local holding unless the epoch was made at least 12 hours ago. Going back
+means the current image with storage at `shadow`:
 new jobs are stored as before, and the format 3 jobs that exist keep
 being served. That way exists until 2d and not after it ("How far
 back").
