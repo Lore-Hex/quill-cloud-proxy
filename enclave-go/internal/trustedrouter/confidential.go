@@ -12,7 +12,9 @@ type confidentialOnlyKey struct{}
 type requestFloorKey struct{}
 
 // WithRequestPrivacy carries the strongest requested floor through subcalls,
-// even when a dispatcher constructs a fresh request or chooses a fallback.
+// even when a dispatcher constructs a fresh request or chooses a fallback. It
+// knows a floor by every name that the control plane takes for it. Confidential
+// has the most: "verified" is the one the control plane prefers.
 func WithRequestPrivacy(ctx context.Context, model string, models []string, provider *qtypes.ProviderRouting) context.Context {
 	ctx = withProviderPin(ctx, provider, model == PeanutModel && len(models) == 0)
 	if TrustedOnly(ctx) {
@@ -23,7 +25,7 @@ func WithRequestPrivacy(ctx context.Context, model string, models []string, prov
 		switch strings.ToLower(strings.TrimSpace(provider.MinPrivacy)) {
 		case "trusted":
 			floor = "trusted"
-		case "confidential", "e2e", "e2ee", "max", "maximum":
+		case "verified", "confidential", "e2e", "e2ee", "max", "maximum":
 			floor = "confidential"
 		}
 	}
@@ -32,7 +34,7 @@ func WithRequestPrivacy(ctx context.Context, model string, models []string, prov
 		switch base {
 		case "trustedrouter/trusted":
 			floor = "trusted"
-		case "trustedrouter/e2e", "trustedrouter/confidential":
+		case "trustedrouter/verified", "trustedrouter/e2e", "trustedrouter/confidential":
 			if floor != "trusted" {
 				floor = "confidential"
 			}

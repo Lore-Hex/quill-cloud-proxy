@@ -61,8 +61,15 @@ func offeredFor(model string, routes ...string) []any {
 // route that this build does not admit as one. Nothing goes to that route, also
 // when the others fail, and the request is settled as the provider's that
 // answered. When no route is admitted, or the request allows no fallbacks and is
-// given several routes, it is refused as before.
+// given several routes, it is refused as before. The privacy level has two names
+// that the documentation uses, and both ask for the same.
 func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
+	for _, level := range []string{"confidential", "verified"} {
+		t.Run(level, func(t *testing.T) { requestsGoToTheAdmittedRoutes(t, level) })
+	}
+}
+
+func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 	const (
 		tinfoil, maple = "tinfoil deepseek-v4-1-flash-1214", "maple deepseek-v4-1-flash-1214"
 		newRoute       = "chutes deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
@@ -73,9 +80,10 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 	pause := sleepBeforeTransientRetry
 	t.Cleanup(func() { sleepBeforeTransientRetry = pause })
 	sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return nil }
-	chat := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"provider":{"min_privacy":"confidential"%s}}`
-	responses := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_output_tokens":32,"input":"hello","provider":{"min_privacy":"confidential"%s}}`
-	embeddings := `{"model":"%s","input":"hello","provider":{"min_privacy":"confidential"%s}}`
+	provider := `"provider":{"min_privacy":"` + level + `"%s}}`
+	chat := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],` + provider
+	responses := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_output_tokens":32,"input":"hello",` + provider
+	embeddings := `{"model":"%s","input":"hello",` + provider
 
 	send := func(t *testing.T, path, body string, offered, down []string) (status int, answer string, given []string, calls []recordedCPCall) {
 		t.Helper()
