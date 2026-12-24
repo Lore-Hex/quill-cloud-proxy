@@ -507,10 +507,9 @@ Log lines (the address is shown as `<balancer>`):
 | `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3, or 1 if the pass ended before the rest of the check was in |
 
 A withdrawal that lasts is alerted on. The usual cause is an instance that
-does not attest: the reasons name it. Drain its region ("Drains", below, which
-says what to see first), after which the balancer is publishable on the
-others. The instance itself goes only as
-[enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says.
+does not attest: the reasons name it. Either drain its region (below), after
+which the balancer is publishable on the others, or have the instance removed
+as [enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says.
 
 ### Below the floor
 
@@ -1247,21 +1246,7 @@ it`).
 - A set that cannot change the capacity fails before the drain is recorded.
 
 To take a region out of everything by hand: an operator drain
-(`--set-drain-region <region>`). To put it back:
-`--clear-drain-region <region>`. Both need the two variables ("The setting",
-above):
-
-```bash
-QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
-  uv run --script tools/reconcile-enclave-dns.py --set-drain-region <region>
-```
-
-The drain does not look at what is left without the region. So see first that
-at least two instances of other regions attest. While a record or a cache can
-still hold the balancer's address, at least two of them must also be `HEALTHY`
-behind backends with capacity above 0 (`gcloud compute backend-services
-get-health tr-gateway-backend --global --project=quill-cloud-proxy`;
-`describe` shows the capacity).
+(`--set-drain-region <region>`). To put it back: `--clear-drain-region`.
 
 ## Rollouts
 
@@ -1287,12 +1272,12 @@ and the clear after its gates puts it back.
 ### Rollback
 
 A rollback is a release
-([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)): it
-drains and clears each region like any other. If the image it goes back to is
-from before the floor, the clear leaves the region out of the balancer, which
-is right: such an image closes every connection from the balancer. Being from
-before readiness as well, it answers `/ready` with `ok`, so the balancer's
-check also reports it unhealthy.
+([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)).
+If the image you rolled back to is from before the floor, the clear
+leaves the region out of the balancer, which is right: such an image closes
+every connection from the balancer. Being from before readiness as well, it
+answers `/ready` with `ok`, so the balancer's check also reports it
+unhealthy.
 
 ### The image floor
 

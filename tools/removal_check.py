@@ -6,10 +6,10 @@ gateways hold those keys. A release replaces gateways under checks of its own
 (tools/release_continuity.py). Outside a release tools/relieve-mig-stockout.py
 deletes them, and it calls ``prove`` first. This module changes nothing.
 
-A look reads which VMs are to go and the inventory. The release's own code then asks
-every gateway of the inventory that it can reach for a fresh signed proof of the
-keys it holds, and waits thirty seconds for the answers. There are five looks at
-most, with thirty seconds between them. Two things have to hold in one of them:
+A look reads the inventory once and finds the names of the deletion in it. The
+release's own code then asks every gateway of the inventory that it can reach for a
+fresh signed proof of the keys it holds, and waits thirty seconds for the answers.
+Two things have to hold in one of at most five looks:
 
 * Every key that a gateway has proven in this look or an earlier one is held by two
   gateways that stay, except a key whose open window has ended. The two can be
@@ -23,15 +23,15 @@ most, with thirty seconds between them. Two things have to hold in one of them:
 
 When no VM is left to go, there is nothing to prove.
 
-A look that could not read the VMs or the inventory, or that found no custody list
-which verifies on both trust hosts, does not count. One that breaks off while the
-answers come in ends the check: it may have seen a proof.
+A look does not count when the inventory cannot be read, when no group in it lists a
+name of the deletion, or when no custody list verifies on both trust hosts. There are
+ten tries at most. One that breaks off while the answers come in ends the check: it
+may have seen a proof.
 
 Two holders are asked for, and not one, because what happens after the look is not
-seen: one of them can be lost before the deletion. The tool asks for the deletion
-within five minutes of the look. The last look begins at most fifteen minutes after
-the first. A key that a gateway makes after its answer is offered to clients thirty
-minutes later at the earliest (enclave-go/internal/custody/spread.go).
+seen: one of them can be lost before the deletion, which the tool asks for within
+five minutes of the look. A key that a gateway makes after its answer is offered to
+clients thirty minutes later at the earliest (enclave-go/internal/custody/spread.go).
 """
 
 from __future__ import annotations
@@ -48,7 +48,6 @@ except ModuleNotFoundError:
 gate = continuity.gate
 HOLDERS = 2
 LOOKS, TRIES, PAUSE_SECONDS = 5, 10, 30
-LAST_LOOK_SECONDS = 15 * 60
 
 
 class NotProven(Exception):
@@ -66,27 +65,29 @@ def lacking(stay, seen):
     return found
 
 
-def prove(names, vms, *, silent, log):
-    """Return when the look that proves it began (time.monotonic) and the VMs it was about, or raise NotProven.
-
-    ``names`` are those of the deletion. ``vms()`` reads which VMs have them now, as (zone, name, id).
-    """
+def prove(names, *, silent, log):
+    """Return when the look that proves it began (time.monotonic) and the VMs that it
+    found under these names, as (zone, name, id), or raise NotProven."""
     reader, seen, heard, shown = gate.ProofReader(), {}, set(), Counter()
-    looks, found, began = 0, ["the inventory or the custody list could not be read"], time.monotonic()
+    looks, found = 0, ["no look could be made"]
     for attempt in range(TRIES):
         if attempt:
             time.sleep(PAUSE_SECONDS)
         looked = time.monotonic()
-        if looked - began > LAST_LOOK_SECONDS:
-            break
         try:
-            going = vms()
-            if not going:
-                return looked, going
             fleet = gate.inventory(strict=False)
         except Exception as error:
             log(f"this look could not read the inventory and does not count: {type(error).__name__}: {error}")
             continue
+        # The inventory calls the action of a VM UNKNOWN when no group that it could read lists it.
+        going = {key: member.vm for key, member in fleet.members.items()
+                 if member.vm.name in names and member.action != "UNKNOWN"}
+        listed = {vm.name for vm in going.values()}.union(*fleet.without_vm.values())
+        if unlisted := sorted(set(names) - listed):
+            log(f"this look found no group that lists {unlisted} and does not count")
+            continue
+        if not going:
+            return looked, set()
         try:
             rows, lists = reader.collect(fleet.members, secrets.token_hex(32), gate.ROUND_SECONDS, custody=True)
         except Exception as error:
@@ -99,7 +100,6 @@ def prove(names, vms, *, silent, log):
         for answer in answers.values():
             for epoch, open_until in answer["open_not_after"].items():
                 seen[epoch] = max(open_until, seen.get(epoch, 0))
-        # A name of the deletion never stays, whatever VM has it by now.
         stay = [answers[key] for key, member in fleet.members.items()
                 if key in answers and answers[key]["draining"] == 0 and member.vm.name not in names
                 and continuity._settled(member, fleet.targets)]
@@ -107,21 +107,18 @@ def prove(names, vms, *, silent, log):
         heard |= answers.keys()
         if len(stay) >= HOLDERS:
             # Where hardly any gateway answers, the silence of one says nothing about it.
-            shown.update(fleet.members.keys())
-        for zone, name, vm in sorted(going):
-            key = f"{zone}/{vm}"
+            shown.update(going.keys())
+        for key, vm in sorted(going.items()):
             if key in heard:
                 continue
-            if key not in fleet.members:
-                found.append(f"{name} in {zone} is to go and is not in the inventory")
-            elif not silent:
-                found.append(f"{name} is to go and gives no signed answer, so which keys it holds cannot be told; "
+            if not silent:
+                found.append(f"{vm.name} is to go and gives no signed answer, so which keys it holds cannot be told; "
                              "only the input `silent` lets it go")
             elif shown[key] < LOOKS:
-                found.append(f"{name} gave no signed answer in {shown[key]} looks in which {HOLDERS} gateways "
+                found.append(f"{vm.name} gave no signed answer in {shown[key]} looks in which {HOLDERS} gateways "
                              f"that stay did, {LOOKS} are needed")
         if not found:
-            return looked, going
+            return looked, {(vm.zone, vm.name, vm.instance_id) for vm in going.values()}
         for problem in found:
             log(problem)
         if looks == LOOKS:

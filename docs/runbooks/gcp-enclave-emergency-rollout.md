@@ -19,7 +19,7 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
 
 ## Fastest Safe Path
 
-1. Commit and push the enclave fix. The push starts the release, and the release rolls nothing unless every gateway gives a signed answer. If you know of one that gives none, take it out first ([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11): the workflow that does it waits behind a release that has started.
+1. Commit and push the enclave fix. The push starts the release, and the release rolls nothing unless every gateway gives a signed answer. If you know of one that gives none, first see [enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11: the workflow that can take it out waits behind a release that has started.
 
    ```bash
    make enclave-go-test
@@ -84,4 +84,4 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
 
 A rollback is a release of the code to go back to: revert the commit on `main` and follow the path above. An image that cannot handle what is already stored must not run again. The design says how far back that allows ([sealed-batches-first-launch.md](../design/sealed-batches-first-launch.md), "How far back").
 
-Until that release has rolled it, keep a region that serves badly out of the canonical answer with an operator drain, if the others can serve without it ([gateway-balancer.md](./gateway-balancer.md), "Drains"). A release reads whether a region is drained before it rolls it, and puts that state back afterward, so it can clear a drain that you set while it runs: look again when it has ended. Clear yours once the region serves well.
+Until that release has rolled it, a region that serves badly can be drained ([gateway-balancer.md](./gateway-balancer.md), "Drains"), if the others can serve without it: first see [enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11. Clear the drain once the region serves well.

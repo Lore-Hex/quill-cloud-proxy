@@ -746,10 +746,10 @@ be repaired. It then goes after five looks in which it gave no answer
 and two instances that stay did. An epoch that only it still holds is
 lost with it (D, "When an epoch counts as lost"). An instance first
 advertises an epoch when it knows of a holder in every region it hears
-from. So for a client to have sealed to such an epoch, all those holders
-must have lost it since or go with it, or the instance heard from no
-other region when it began to advertise it. Neither is proven not to
-have happened.
+from. But such a holder can have lost its copy since it signed, even
+before that first time, or it goes in the same removal, or the instance
+was cut off from the other regions. That none of this has happened is
+not proven.
 
 A machine outside the inventory (3, at entry) is not covered: its removal
 waits for a procedure of its own. A removal that lets the platform choose is

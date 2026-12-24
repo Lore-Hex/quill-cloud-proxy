@@ -31,10 +31,10 @@ def member(name, zone, number, **changes):
     return gate.Member(vm, region, changes.pop("template", f"template-{region}"), **changes)
 
 
-def fleet_of(members):
+def fleet_of(members, empty):
     regions = {m.region for m in members}
     return gate.Fleet({m.key: m for m in members}, {r: f"template-{r}" for r in regions},
-                      {r: True for r in regions})
+                      {r: True for r in regions}, {"us-central1": empty} if empty else {})
 
 
 def answer(*epochs, draining=0, until=NOW + 1):
@@ -44,8 +44,6 @@ def answer(*epochs, draining=0, until=NOW + 1):
 class ProofTests(unittest.TestCase):
     """Two gateways that are to go, a1 and a2; two elsewhere in the region, one abroad."""
 
-    A1, A2 = ("us-central1-a", "a1", "1"), ("us-central1-a", "a2", "2")
-
     def setUp(self):
         self.members = {
             "a1": member("a1", "us-central1-a", 1), "a2": member("a2", "us-central1-a", 2),
@@ -53,39 +51,32 @@ class ProofTests(unittest.TestCase):
             "e": member("e", "us-east4-a", 5),
         }
         self.answers = {name: answer(ONE) for name in self.members}
-        self.names, self.going = ["a1", "a2"], {self.A1, self.A2}
+        self.names, self.empty = ["a1", "a2"], []
 
     def prove(self, *looks, silent=False, inventory_takes=0):
         """What comes of these looks: when the last one began, or why nothing may be deleted.
 
         A look is what each gateway answers, None for one without a custody list, "unread"
         for one without an inventory, or an exception that breaks off the answers. A
-        function changes the fleet before the look that follows, and one in a list does
-        so between its reading of the group and that of the inventory. The clock starts
-        at 1000.
+        function changes the fleet before the look that follows. The clock starts at 1000.
         """
         self.asked, self.log, clock = [], [], [1000.0]
         rest = list(looks)
 
-        def vms():
+        def inventory(*, strict):
             while callable(rest[0] if rest else None):
                 rest.pop(0)()
-            return set(self.going)
-
-        def inventory(*, strict):
-            if not rest:
-                raise SystemExit("one look too many")
             self.assertIs(strict, False)  # a group that cannot be read costs its holders and no more
-            if isinstance(rest[0], list):
-                rest.pop(0)[0]()
             clock[0] += inventory_takes
-            if rest[0] == "unread":
+            if rest and rest[0] == "unread":
                 raise RuntimeError(rest.pop(0))
-            return fleet_of(self.members.values())
+            return fleet_of(self.members.values(), self.empty)
 
         class Reader:
             def collect(reader, members, nonce, seconds, *, custody):
                 self.asked.append((sorted(m.vm.name for m in members.values()), nonce, custody))
+                if not rest:
+                    raise SystemExit("one look too many")
                 look = rest.pop(0)
                 if isinstance(look, Exception):
                     raise look
@@ -100,10 +91,11 @@ class ProofTests(unittest.TestCase):
               mock.patch.object(tool.time, "sleep", sleep), mock.patch.object(tool.time, "time", lambda: NOW),
               mock.patch.object(tool.time, "monotonic", lambda: clock[0])):
             try:
-                looked, about = tool.prove(self.names, vms, silent=silent, log=self.log.append)
+                looked, about = tool.prove(self.names, silent=silent, log=self.log.append)
             except tool.NotProven as problem:
                 return str(problem)
-        self.assertEqual(about, self.going)
+        self.assertEqual(about, {(m.vm.zone, m.vm.name, m.vm.instance_id) for m in self.members.values()
+                                 if m.vm.name in self.names})
         return looked
 
     def without(self, *names, **changes):
@@ -184,6 +176,8 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.prove(alone, *[silent] * 4, silent=True), self.few(TWO, 0))
         # One that answers needs no decision and no five looks.
         self.assertEqual(self.prove(self.answers, silent=True), 1000)
+        # It is the number of looks that counts, and not how long they take.
+        self.assertEqual(self.prove(*[silent] * 5, silent=True, inventory_takes=600), 1000 + 4 * 630)
 
     def test_silence_counts_only_while_two_that_stay_answer(self):
         silent = self.without("a2")
@@ -193,25 +187,12 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.prove(self.without("a2", "b", "c"), *[silent] * 4, silent=True), self.silence("a2", 4))
         self.assertEqual(self.prove(*[{}] * 5, silent=True), f"{self.silence('a1', 0)}; {self.silence('a2', 0)}")
 
-    def test_silence_counts_from_the_first_inventory_that_shows_the_vm(self):
-        def arrives():
-            self.members["a2"] = member("a2", "us-central1-a", 9)
-            self.going = {self.A1, ("us-central1-a", "a2", "9")}
-
-        # It took the place of another VM after the group was read, or that of none.
-        looks = [arrives], *[self.without("a1", "a2")] * 5
-        self.assertEqual(self.prove(*looks, silent=True), 1120)
-        self.setUp()
-        del self.members["a2"]
-        self.going = {self.A1}
-        self.assertEqual(self.prove(*looks, silent=True), 1120)
-
     def test_a_look_without_an_inventory_or_a_list_does_not_count(self):
         silent = self.without("a2")
         self.assertEqual(self.prove(None, silent, "unread", silent, silent, None, silent, silent, silent=True), 1210)
         self.assertEqual(self.prove(None, "unread", None, *[silent, "unread"] * 3, silent, silent=True),
                          self.silence("a2", 4))
-        self.assertEqual(self.prove(*[None, "unread"] * 5), "the inventory or the custody list could not be read")
+        self.assertEqual(self.prove(*[None, "unread"] * 5), "no look could be made")
         self.assertEqual(len(self.asked), 5)
 
     def test_answers_that_break_off_end_it_at_once(self):
@@ -221,25 +202,37 @@ class ProofTests(unittest.TestCase):
                 self.assertEqual(self.prove(self.without("a2"), broken),
                                  f"the answers could not be collected: {type(broken).__name__}: {broken}")
 
-    def test_no_look_begins_after_fifteen_minutes(self):
-        self.assertEqual(self.prove(*[None] * 4, self.answers, inventory_takes=195), 1900)
-        self.assertEqual(self.prove(*[None] * 4, inventory_takes=196), "the inventory or the custody list could not be read")
-
     def test_only_what_is_named_goes(self):
-        self.names, self.going = ["a1"], {self.A1}  # another gateway of the zone stays
+        self.names = ["a1"]  # another gateway of the zone stays
         both = self.without(a1=answer(ONE, TWO), a2=answer(ONE, TWO), b=answer(ONE, TWO))
         self.assertEqual(self.prove(both), 1000)
         self.assertEqual(self.prove(*[{**both, "a2": answer(ONE)}] * 5), self.few(TWO, 1))
 
-    def test_a_vm_that_is_to_go_has_to_be_in_the_inventory(self):
-        self.going = {self.A1, ("us-central1-a", "a2", "7")}
-        self.assertEqual(self.prove(*[self.answers] * 5, silent=True),
-                         "a2 in us-central1-a is to go and is not in the inventory")
+    def test_a_look_that_does_not_find_every_name_in_a_group_does_not_count(self):
+        there = self.members["a2"]
+
+        def lost():
+            del self.members["a2"]
+
+        def unlisted():  # the inventory has the VM, and no group that it could read lists it
+            self.members["a2"] = member("a2", "us-central1-a", 2, template="", action="UNKNOWN")
+
+        def back():
+            self.members["a2"] = there
+
+        silent = self.without("a2")
+        for gone in (lost, unlisted):
+            with self.subTest(gone.__name__):
+                back()
+                self.assertEqual(self.prove(gone, back, self.answers), 1000)
+                self.assertEqual(self.prove(gone), "no look could be made")
+                self.assertEqual((len(self.log), len(self.asked)), (10, 0))
+                back()
+                self.assertEqual(self.prove(*[silent] * 4, gone, silent=True), self.silence("a2", 4))
 
     def test_a_vm_that_is_made_anew_starts_anew(self):
         def anew():
             self.members["a2"] = member("a2", "us-central1-a", 9)
-            self.going = {self.A1, ("us-central1-a", "a2", "9")}
 
         # The answer of the one before is not its answer, and the silence of the one before not its silence.
         first = self.without("b", "c")
@@ -248,20 +241,13 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.prove(*[self.without("a2")] * 3, anew, *[self.without("a2")] * 2, silent=True),
                          self.silence("a2", 2))
 
-    def test_a_name_without_a_vm_needs_no_answer_and_never_stays(self):
-        self.going = {self.A1}
-        self.assertEqual(self.prove(self.without("a2")), 1000)
-        # It got a VM after the names were read, and the inventory has it.
-        two = answer(ONE, TWO)
-        self.assertEqual(self.prove(*[self.without(a1=two, a2=two, b=two)] * 5), self.few(TWO, 1))
-
-    def test_a_vm_that_has_gone_needs_no_answer_any_more(self):
+    def test_a_name_whose_vm_has_gone_needs_no_answer(self):
         def gone():
+            self.empty = ["a2"]
             del self.members["a2"]
-            self.going = {self.A1}
 
         def both_gone():
-            self.going = set()
+            self.empty, self.members = ["a1", "a2"], {name: m for name, m in self.members.items() if name in "bce"}
 
         self.assertEqual(self.prove(self.without("a2"), gone, self.answers), 1030)
         # What it proved before still counts while another VM is to go.

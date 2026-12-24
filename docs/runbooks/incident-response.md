@@ -52,8 +52,7 @@ If the timing of the outage matches a recent deploy, the auto-rollback
 should have already tripped. If it didn't (e.g., the regression is
 slow-burning, takes >10 min to surface):
 
-- **Enclave:** release the code of before, and drain a region that serves
-  badly meanwhile
+- **Enclave:** release the code of before
   ([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md),
   "Rollback"). Do not roll a MIG by hand: only the gateways hold the keys that
   open sealed batches.

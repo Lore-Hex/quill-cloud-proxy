@@ -198,12 +198,12 @@ def _running(instance: dict[str, Any]) -> bool:
 VMs = set[tuple[str, str, str]]  # (zone, name, id)
 
 
-def keys_stay(names: list[str], vms: Callable[[], VMs], silent: bool) -> tuple[float, VMs]:
+def keys_stay(names: list[str], silent: bool) -> tuple[float, VMs]:
     """removal_check.prove, whose refusal is ours. It needs packages that --prepare-only does without."""
     import removal_check
 
     try:
-        return removal_check.prove(names, vms, silent=silent, log=log)
+        return removal_check.prove(names, silent=silent, log=log)
     except removal_check.NotProven as problem:
         raise Refused(f"the sealing keys are not proven to stay: {problem}") from problem
 
@@ -213,14 +213,14 @@ def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[]
 
     def vms() -> VMs:
         named = [i for i in group.instances() if i["name"] in names]
-        if len(named) != len(names):
-            raise Refused(f"the group lists only {[i['name'] for i in named]} of {names}")
+        if unlisted := sorted(set(names) - {i["name"] for i in named}):
+            raise Refused(f"the group does not list {unlisted}")
         # Compute leaves both the id and the status empty while the VM of a slot does not exist.
         return {(i["zone"], i["name"], i["id"] or i["status"]) for i in named if i["id"] or i["status"]}
 
     proven, going = 0.0, vms()
     if going:
-        proven, going = keys_stay(names, vms, silent)  # those that the look which proved it was about
+        proven, going = keys_stay(names, silent)  # now those that the look which proved it found
     if going:
         once_more()
     log(f"about to delete {names}")
