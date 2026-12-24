@@ -928,22 +928,35 @@ func (s *Service) writePoolFormat2(ctx context.Context, aj *auctionJob, payload 
 // other error says that no try was answered, so the write may have landed and
 // may land later.
 func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	return repeatUnanswered(ctx, s, func(ctx context.Context) (StoredObject, error) {
+		return s.putObject(ctx, name, data, condition)
+	})
+}
+
+// repeatUnanswered makes a write again, as repeatAuctionWrite says, that try
+// makes in one go. A sealed job's operation that has refused once refuses
+// every later try, so no further one is made for it.
+func repeatUnanswered[T any](ctx context.Context, s *Service, try func(context.Context) (T, error)) (T, error) {
 	var (
-		stored StoredObject
-		err    error
+		none T
+		err  error
 	)
 	for range auctionWriteRepeats {
 		if waitErr := s.auctionWait(ctx, auctionWriteRepeatPause); waitErr != nil {
-			return StoredObject{}, waitErr
+			return none, waitErr
 		}
 		tryCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
-		stored, err = s.putObject(tryCtx, name, data, condition)
+		var written T
+		written, err = try(tryCtx)
 		cancel()
 		if err == nil || errors.Is(err, ErrPrecondition) {
-			return stored, err
+			return written, err
+		}
+		if op := storageFrom(ctx); op != nil && op.job != nil && op.job.sealed && op.stoppedError() != nil {
+			break
 		}
 	}
-	return StoredObject{}, err
+	return none, err
 }
 
 // confirmAuctionRegistered reports whether a batch is stored as registered

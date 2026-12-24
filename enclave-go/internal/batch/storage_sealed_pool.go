@@ -100,23 +100,62 @@ func sealedPoolManifest(aj auctionJob, epoch format3.EpochID, seal sealedfmt.Man
 	}
 }
 
+// sealedPoolRegisterSeconds is how long after its create a job's order may be
+// registered at the latest.
+const sealedPoolRegisterSeconds int64 = 60 * 60
+
+// sealedPoolRegisterBefore is the time from which on a job's order is not
+// registered any more (design, "Names used below", R): the end of the order's
+// life after the create, or an hour if that is shorter.
+func sealedPoolRegisterBefore(createdAt, lifetimeSeconds int64) int64 {
+	return createdAt + min(lifetimeSeconds, sealedPoolRegisterSeconds)
+}
+
 // startSealedPoolJob starts the work on a sealed Pool job whose first record
 // this gateway has just written, and does not wait for it. The scan of any
-// worker would find the job too.
-func (s *Service) startSealedPoolJob(_ StoredObject, _ auctionJob) {}
+// worker would find the job too, so nothing is lost when no worker is free
+// here. The record is read again: the create's operation is not a worker's.
+func (s *Service) startSealedPoolJob(stored StoredObject, aj auctionJob) {
+	if s.auctionWorker == nil {
+		return
+	}
+	s.auctionWorker.inFlightMu.Lock()
+	ctx := s.auctionWorker.workerCtx
+	s.auctionWorker.inFlightMu.Unlock()
+	s.tryStartAuctionBatch(ctx, aj.ID, func(runCtx context.Context) {
+		current, err := s.store.Get(runCtx, stored.Name)
+		if err != nil {
+			return
+		}
+		loaded, err := s.loadAuctionJob(runCtx, current, "")
+		if err != nil || !sealedPoolJob(loaded) {
+			return
+		}
+		s.runSealedPoolJob(runCtx, current, loaded)
+	})
+}
 
 // The worker's two ways to a sealed Pool job. The ordinary paths of the
 // Pool's worker (the sweep of registrations, the deadline, giving up and
 // finishing) never take one: a sealed job was accepted by its record, and it
 // ends with signed answers and a signed summary or with a marker.
 
-// scanSealedPoolJob deals with a sealed Pool job that the scan of the active
-// jobs found. It reports false when it could not, because no worker was free
-// or the scan was stopped, as scanAuctionObject does.
-func (s *Service) scanSealedPoolJob(_ context.Context, _ StoredObject, _ auctionJob) bool {
-	return true
+// scanSealedPoolJob starts a pass over a sealed Pool job that the scan of the
+// active jobs found, if one is due. It reports false when it could not,
+// because no worker was free or the scan was stopped, as scanAuctionObject
+// does.
+func (s *Service) scanSealedPoolJob(ctx context.Context, stored StoredObject, aj auctionJob) bool {
+	if !s.sealedPoolJobDue(aj) {
+		return true
+	}
+	status := s.tryStartAuctionBatch(ctx, aj.ID, func(runCtx context.Context) {
+		s.runSealedPoolJob(runCtx, stored, aj)
+	})
+	return status != auctionStartPoolFull && status != auctionStartContextDone
 }
 
-// sealedPoolOrderReady deals with a sealed Pool job whose order the book
-// lists as one that has work.
-func (s *Service) sealedPoolOrderReady(_ context.Context, _ StoredObject, _ auctionJob) {}
+// sealedPoolOrderReady makes a pass over a sealed Pool job whose order the
+// book lists as one that has work. It runs on a worker already.
+func (s *Service) sealedPoolOrderReady(ctx context.Context, stored StoredObject, aj auctionJob) {
+	s.runSealedPoolJob(ctx, stored, aj)
+}
