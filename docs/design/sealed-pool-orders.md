@@ -97,13 +97,14 @@ order is the first step of its work instead**, and can be repeated:
    also does so when it knows of the record only from reading it after a write that was
    not acknowledged, and when it has to answer an error because its look for a summary
    after the write failed. A create that is told that its write was refused, because the
-   record is there, starts nothing: the job is another create's. When that refusal gets
-   lost on the way, the create finds the record by reading and cannot tell whose it is.
-   It then starts the work too, by its own clocks, and one that is far ahead can end a
-   short order before it was registered; nothing has run or was charged then. When no
-   worker is free, or the gateway ends first, the next scan of the stored jobs finds the
-   job. Any worker that finds it in that state goes on with it. The sweep of ordinary
-   Pool jobs never takes a sealed one.
+   record is there, starts nothing: the job is another create's. If that refusal gets
+   lost on the way and the create then finds the job's active record, it cannot tell
+   whose write that was. Unless it also finds a summary, it starts the work too, by its
+   own clocks. A clock that is far ahead can so end a short order before it was
+   registered, and then nothing has run or was charged. When no worker is free, or the
+   gateway ends first, the next scan of the stored jobs finds the job. Any worker that
+   finds it in that state goes on with it. The sweep of ordinary Pool jobs never takes a
+   sealed one.
 2. Only the worker that holds the job's lease registers, and only after it has looked
    for the job's summary, as the managed worker does before it starts. It sends what
    the stored manifest and input say, so the same every time, and runs the items from
