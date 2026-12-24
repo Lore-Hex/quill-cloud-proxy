@@ -34,9 +34,9 @@ const (
 	chutesModelMapTTL       = 5 * time.Minute
 	chutesDiscoveryMaxBytes = 4 << 20
 	chutesMaxInstanceTries  = 5
-	// chutesNonceMemory is twice as long as a list of nonces is used
-	// (refreshNoncePool), since a list can come later than another one that has
-	// the same nonce.
+	// chutesNonceMemory is how long a nonce is remembered that was handed out.
+	// A list of nonces that was asked for before that is over sooner
+	// (refreshNoncePool), however long it was under way.
 	chutesNonceMemory = 2 * time.Minute
 )
 
@@ -447,6 +447,7 @@ func (c *chutesE2EEClient) takeCachedInvocation(poolKey string, excluded map[str
 func (c *chutesE2EEClient) refreshNoncePool(ctx context.Context, apiKey, chuteID, poolKey string) error {
 	_, err := fetchOnce(ctx, &c.nonceGroup, poolKey, func(ctx context.Context) (any, error) {
 		var discovered chutesDiscoveryResponse
+		asked := c.now()
 		endpoint := c.apiBase + "/e2e/instances/" + url.PathEscape(chuteID)
 		if err := c.getJSON(ctx, endpoint, apiKey, &discovered); err != nil {
 			return nil, fmt.Errorf("llm/chutes: discover E2E instances: %w", err)
@@ -484,11 +485,16 @@ func (c *chutesE2EEClient) refreshNoncePool(ctx context.Context, apiKey, chuteID
 		if ttl <= 0 {
 			return nil, errors.New("llm/chutes: discovery nonce lifetime is too short")
 		}
+		// The provider may have made the list as soon as it was asked, so the
+		// nonces' time runs from there and not from when the list came.
 		c.nonceMu.Lock()
-		now := c.now()
-		c.noncePools[poolKey] = &chutesNoncePool{instances: valid, expiresAt: now.Add(ttl)}
+		defer c.nonceMu.Unlock()
+		now, expiresAt := c.now(), asked.Add(ttl)
+		if !now.Before(expiresAt) {
+			return nil, errors.New("llm/chutes: the nonces had expired when their list came")
+		}
+		c.noncePools[poolKey] = &chutesNoncePool{instances: valid, expiresAt: expiresAt}
 		maps.DeleteFunc(c.takenNonces, func(_ [2]string, until time.Time) bool { return !now.Before(until) })
-		c.nonceMu.Unlock()
 		return nil, nil
 	})
 	return err

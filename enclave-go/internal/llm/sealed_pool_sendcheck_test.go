@@ -865,29 +865,70 @@ func TestChutesFailureIsSharedByAll(t *testing.T) {
 	}
 }
 
+// TestChutesListThatComesTooLate: chutes gives its nonces a minute, and the
+// client leaves five seconds of it. A list that was under way for longer than
+// the rest is not used. Its fetch has failed and says why, and the pool that is
+// there stays.
+func TestChutesListThatComesTooLate(t *testing.T) {
+	for _, takes := range []time.Duration{54 * time.Second, 55 * time.Second} {
+		t.Run(takes.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := (&chutesInMemory{before: func(context.Context, string) (int, error) {
+					time.Sleep(takes)
+					return http.StatusOK, nil
+				}}).client(t)
+				there := &chutesNoncePool{expiresAt: time.Now().Add(time.Hour)}
+				client.noncePools["key"] = there
+				err := client.refreshNoncePool(t.Context(), "fixture", "aac09863-35b4-5d9b-9b67-6e6a9d54273a", "key")
+				late, stays := err != nil && strings.Contains(err.Error(), "expired when their list came"), client.noncePools["key"] == there
+				if want := takes == 55*time.Second; late != want || stays != want || !late && err != nil {
+					t.Errorf("refreshNoncePool = %v, the pool that was there stays %v, want %v", err, stays, want)
+				}
+			})
+		})
+	}
+}
+
 // TestChutesHandsOutANonceOnce: when the first invocation's fetch of the
 // instances was refused, those that waited ask for them at the same time. Each
 // list replaces the pool, and may have nonces that were handed out from the one
-// before. The provider takes a nonce once, so the pool hands it out once.
+// before. The provider takes a nonce once, so the pool hands it out once. A list
+// can be under way for longer than nonces are remembered. It is not used then,
+// since its time runs from the question, and the invocation asks again.
 func TestChutesHandsOutANonceOnce(t *testing.T) {
+	same := []string{"1", "2", "3"}
 	for _, tc := range []struct {
 		name   string
 		nonces []string
+		second time.Duration // how long the second list is under way
+		lists  int64
 	}{
-		{name: "each list has its own"},
-		{name: "both lists have the same", nonces: []string{"1", "2", "3"}},
+		{name: "each list has its own", second: 2 * time.Second, lists: 2},
+		{name: "both lists have the same", nonces: same, second: 2 * time.Second, lists: 2},
+		{name: "both lists have the same, and the second is old", nonces: same, second: chutesNonceMemory + 2*time.Second, lists: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var lists atomic.Int64
-				provider := &chutesInMemory{nonces: tc.nonces, before: func(_ context.Context, request string) (int, error) {
+				provider := &chutesInMemory{nonces: tc.nonces}
+				provider.before = func(_ context.Context, request string) (int, error) {
 					if request == chutesInstances {
 						// The second list is asked for before the first is there, and
-						// comes when a nonce of that one has been handed out.
-						time.Sleep(time.Duration(lists.Add(1)) * time.Second)
+						// comes when a nonce of that one has been handed out. A later
+						// list has new nonces.
+						switch lists.Add(1) {
+						case 1:
+							time.Sleep(time.Second)
+						case 2:
+							time.Sleep(tc.second)
+						default:
+							provider.mu.Lock()
+							provider.nonces = nil
+							provider.mu.Unlock()
+						}
 					}
 					return http.StatusOK, nil
-				}}
+				}
 				client := provider.client(t)
 				asked, answerNow := 0, make(chan struct{})
 				first := startChutes(sendcheck.With(t.Context(), func() error {
@@ -909,13 +950,12 @@ func TestChutesHandsOutANonceOnce(t *testing.T) {
 						t.Errorf("an invocation that waited = %q, %v; want an answer", got.answer, got.err)
 					}
 				}
-				if got := lists.Load(); got != 2 {
-					t.Errorf("the instances were asked for %d times, want once by each that waited", got)
+				if got := lists.Load(); got != tc.lists {
+					t.Errorf("the instances were asked for %d times, want %d", got, tc.lists)
 				}
 
 				// A nonce is forgotten when no list that has it is used any more.
 				time.Sleep(chutesNonceMemory)
-				provider.nonces = []string{"later"}
 				if got := <-startChutes(t.Context(), client); !got.answered() {
 					t.Errorf("a later invocation = %q, %v; want an answer", got.answer, got.err)
 				}
