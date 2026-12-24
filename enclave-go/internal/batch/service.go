@@ -78,6 +78,13 @@ type Options struct {
 	// taken while the create switch is at "test" (first launch design,
 	// "Where the test binding lives"). Nil reports none.
 	SealedTestWorkspace func(workspaceID string) bool
+	// SealedPoolCreate is the switch for sealed creates with a pool block
+	// (docs/design/sealed-pool-orders.md, "The switch"): "test" takes the
+	// ones of the test workspace (SealedTestWorkspace), "accept" takes every
+	// one, and any other value takes none. It is asked about a create that
+	// the switch for sealed creates has let in, so it takes no caller whom
+	// that one leaves out. It decides about creates only.
+	SealedPoolCreate string
 }
 
 type Service struct {
@@ -117,6 +124,7 @@ type Service struct {
 	scanPageToken         string
 	sealedFanOut          func(string) bool
 	sealedTestWorkspace   func(string) bool
+	sealedPoolCreate      string
 	sealedLines           sealedRefusalLines
 }
 
@@ -666,6 +674,7 @@ func New(options Options) (*Service, error) {
 		wake:                  make(chan struct{}, 1),
 		sealedFanOut:          options.SealedFanOutModel,
 		sealedTestWorkspace:   options.SealedTestWorkspace,
+		sealedPoolCreate:      options.SealedPoolCreate,
 	}, nil
 }
 

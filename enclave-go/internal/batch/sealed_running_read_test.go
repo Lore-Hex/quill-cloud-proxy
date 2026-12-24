@@ -567,9 +567,9 @@ func TestSealedReadServes28DaysFromTheEnd(t *testing.T) {
 }
 
 // The headers are judged before anything is read: one of them alone, one
-// given twice, the headers of another job, a caller who is not the owner
-// they name and the header of a Pool job are each the 404 of an unknown
-// batch, and the store is not asked for anything.
+// given twice, the headers of another job, of either kind, and a caller who
+// is not the owner they name are each the 404 of an unknown batch, and the
+// store is not asked for anything.
 func TestSealedReadJudgesTheHeadersBeforeAnyRead(t *testing.T) {
 	f := newSealedFixtureConfigured(t, sealedFixtureConfig{noSealed: true})
 	job := plantFinishedSealedJob(t, f, 1)
@@ -612,7 +612,11 @@ func TestSealedReadJudgesTheHeadersBeforeAnyRead(t *testing.T) {
 		"another job's headers": {"owner", otherHeaders, job.batch.ID},
 		"another job's enc":     {"owner", SealedReadHeaders{Header: good.Header, Enc: otherHeaders.Enc, Sent: true}, job.batch.ID},
 		"another caller":        {"other", good, job.batch.ID},
-		"a Pool job's header":   {"owner", sealedReadHeadersOf(poolBatch), poolBatch.ID},
+
+		"a Pool job's headers, another caller":       {"other", sealedReadHeadersOf(poolBatch), poolBatch.ID},
+		"a Pool job's headers for a managed job":     {"owner", sealedReadHeadersOf(poolBatch), job.batch.ID},
+		"a managed job's headers for a Pool job":     {"owner", good, poolBatch.ID},
+		"a Pool job's header with another job's enc": {"owner", SealedReadHeaders{Header: sealedReadHeadersOf(poolBatch).Header, Enc: good.Enc, Sent: true}, poolBatch.ID},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
