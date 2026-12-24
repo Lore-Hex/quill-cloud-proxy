@@ -728,16 +728,16 @@ instances may make epochs again.
 the tool that moves a group out of a zone without capacity, or takes one
 named instance out of an enlarged group. Its workflow waits in the
 release workflow's queue, so no release of this repository runs beside
-it. Before the tool deletes an instance, it asks the instances of the
-inventory for their signed answers. Every epoch that one of them has
-proven in this run, and whose open window has not ended, has to be held
-by two instances that stay. As before the last wave, an instance counts
-only while nothing is replacing or draining it. What happens after that
-look is not seen. So the deletion is asked for within five minutes of it
-or not at all, and two holders are wanted because one can be lost in
-between. An epoch that an instance makes after its answer is advertised
-thirty minutes later at the earliest, so the instances that go are not
-put into the drain state first.
+it. Before the tool deletes an instance, it asks every instance of the
+inventory that it can reach for its signed answer. Every epoch that one
+of them has proven in this run, and whose open window has not ended, has
+to be held by two instances that stay. As before the last wave, an
+instance counts only while nothing is replacing or draining it. What
+happens after that look is not seen. So the deletion is asked for within
+five minutes of it or not at all, and two holders are wanted because one
+can be lost in between. An epoch that an instance makes after its answer
+is advertised thirty minutes later at the earliest, so the instances that
+go are not put into the drain state first.
 
 An instance that is to go and gives no answer is not removed: which
 epochs it holds cannot be told. No release gets past entry while it is

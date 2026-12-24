@@ -480,27 +480,27 @@ inventory (above), a MIG in neither inventory (4b), a wedged launcher
 other way is safe.
 
 The workflow waits until no release of this repository runs. Before it
-deletes a gateway, it asks the gateways of the inventory for a fresh proof
-of the keys they hold. Every key that one of them proved, and that has not
-expired, must be held by two gateways that stay.
+deletes a gateway, it asks every gateway of the inventory that it can reach
+for a fresh proof of the keys it holds. Every key that one of them proved,
+and that has not expired, must be held by two gateways that stay.
 
 - **`relieve`** empties one zone. It adds as many gateways as the group has
   in that zone, and deletes those of the zone once all others attest. It is
   made for a stable group whose VMs all run. For a group whose rollout is
   stuck, or that has failures in two zones, there is no guarded way yet.
 - **`remove-vm`** deletes one named VM of a group that is larger than
-  `target_size`, if `target_size` others attest. It also takes back a VM
-  that was added in the full zone and never created: a slot without a VM
-  holds no key.
+  `target_size`, if `target_size` others attest. It also takes back a slot
+  that never got a VM, which holds no key.
 
 A run that fails before it deletes can leave the group enlarged, which is
-safe. Run it again with the same mode, zone and size, and it goes on from
-there. If the added VM landed in the full zone as well, that is refused:
-take this VM back with `remove-vm` first. The workflow takes the region out
-of the canonical answer before it deletes.
-`tools/cleanup-enclave-rollout-drains.sh` puts it back, also after a
-refusal, once the group is stable and the addresses that it finds there
-attest.
+safe. The same run again goes on from there. It refuses because of the size
+when an added VM is in the full zone as well. Then take back each VM that
+was added, by its name with `remove-vm`, until the group has `target_size`
+again, and start anew.
+
+The workflow takes the region out of the canonical answer before it deletes.
+At its end, also after a refusal, it tries to put it back. Read in the log
+of that step whether the region is back, and its backend in the balancer.
 
 **A gateway that gives no signed answer**, or that cannot be asked for one.
 No release gets past entry while there is one, and the workflow does not
@@ -508,7 +508,7 @@ delete it, because it cannot be told which keys it holds. If it cannot be
 repaired, a person can decide to let it go, with the input `silent`, which
 counts for every gateway that the run deletes. It then goes after five looks
 in which it gave no answer that verifies and two gateways that stay did, if
-every key that the others proved is held by two that stay. A key that nobody
+the rule above holds for every key that the others proved. A key that nobody
 else holds is lost with it, and so is every unfinished batch that was sealed
 to that key. A gateway offers a key to clients only once it knows of a
 holder in every region it hears from. So for a key in use to be lost this
@@ -542,11 +542,11 @@ Then, in a checkout of `main`, with an account that may set the metadata:
 python3 tools/release_custody.py drain-cleanup --run-id <the release that wrote it>
 ```
 
-It clears what any release wrote, not only the one that is named, on VMs of a
-stable group that run the group's template with no action pending. It ends
-with status 0 in any case: read what it prints, and repeat it when what kept
-it from a VM is over. A value that no release wrote is named and never
-cleared.
+It clears every value of the form `release:<number>`, not only that of the
+run that is named, on VMs of a stable group that run the group's template
+with no action pending. A value of another form is named and stays. The
+command ends with status 0 in any case: read what it prints, and repeat it
+when what kept it from a VM is over.
 
 **Exit, `continuity-after`.** Every region is rolled. The job reads the
 baseline that the entry wrote and waits at most four minutes. It can end

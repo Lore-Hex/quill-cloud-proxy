@@ -507,9 +507,9 @@ Log lines (the address is shown as `<balancer>`):
 | `reconcile: EMERGENCY gateway path check failed (B7)` | see below | 3, or 1 if the pass ended before the rest of the check was in |
 
 A withdrawal that lasts is alerted on. The usual cause is an instance that
-does not attest: the reasons name it. If enough instances of the other regions
-attest, drain its region (below), after which the balancer is publishable on
-the others. The instance itself goes only as
+does not attest: the reasons name it. Drain its region ("Drains", below, which
+says what to see first), after which the balancer is publishable on the
+others. The instance itself goes only as
 [enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says.
 
 ### Below the floor
@@ -1246,20 +1246,22 @@ it`).
   seen by a pass. Harmless for correctness, less capacity behind the balancer.
 - A set that cannot change the capacity fails before the drain is recorded.
 
-To take a region out of the canonical answer and the balancer by hand, set an
-operator drain. First see that enough instances of the other regions attest:
-with the setting on, the drain takes the region's backend to capacity 0
-whatever is left elsewhere. The next scheduled pass changes the records,
-unless too few attested instances are left ("Below the floor", above). The
-region's own name (`api-<region>.quillrouter.com`) stays.
+To take a region out of everything by hand: an operator drain
+(`--set-drain-region <region>`). To put it back:
+`--clear-drain-region <region>`. Both need the two variables ("The setting",
+above):
 
 ```bash
 QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
   uv run --script tools/reconcile-enclave-dns.py --set-drain-region <region>
 ```
 
-To put it back, run the same with `--clear-drain-region <region>`. Without the
-two variables either command works on the drain record of another name.
+The drain does not look at what is left without the region. So see first that
+at least two instances of other regions attest. While a record or a cache can
+still hold the balancer's address, at least two of them must also be `HEALTHY`
+behind backends with capacity above 0 (`gcloud compute backend-services
+get-health tr-gateway-backend --global --project=quill-cloud-proxy`;
+`describe` shows the capacity).
 
 ## Rollouts
 

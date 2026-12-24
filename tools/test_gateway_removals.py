@@ -60,7 +60,9 @@ class ProofTests(unittest.TestCase):
 
         A look is what each gateway answers, None for one without a custody list, "unread"
         for one without an inventory, or an exception that breaks off the answers. A
-        function changes the fleet before the look that follows. The clock starts at 1000.
+        function changes the fleet before the look that follows, and one in a list does
+        so between its reading of the group and that of the inventory. The clock starts
+        at 1000.
         """
         self.asked, self.log, clock = [], [], [1000.0]
         rest = list(looks)
@@ -74,6 +76,8 @@ class ProofTests(unittest.TestCase):
             if not rest:
                 raise SystemExit("one look too many")
             self.assertIs(strict, False)  # a group that cannot be read costs its holders and no more
+            if isinstance(rest[0], list):
+                rest.pop(0)[0]()
             clock[0] += inventory_takes
             if rest[0] == "unread":
                 raise RuntimeError(rest.pop(0))
@@ -188,6 +192,19 @@ class ProofTests(unittest.TestCase):
                          f"{self.few(ONE, 0)}; {self.silence('a2', 4)}")
         self.assertEqual(self.prove(self.without("a2", "b", "c"), *[silent] * 4, silent=True), self.silence("a2", 4))
         self.assertEqual(self.prove(*[{}] * 5, silent=True), f"{self.silence('a1', 0)}; {self.silence('a2', 0)}")
+
+    def test_silence_counts_from_the_first_inventory_that_shows_the_vm(self):
+        def arrives():
+            self.members["a2"] = member("a2", "us-central1-a", 9)
+            self.going = {self.A1, ("us-central1-a", "a2", "9")}
+
+        # It took the place of another VM after the group was read, or that of none.
+        looks = [arrives], *[self.without("a1", "a2")] * 5
+        self.assertEqual(self.prove(*looks, silent=True), 1120)
+        self.setUp()
+        del self.members["a2"]
+        self.going = {self.A1}
+        self.assertEqual(self.prove(*looks, silent=True), 1120)
 
     def test_a_look_without_an_inventory_or_a_list_does_not_count(self):
         silent = self.without("a2")

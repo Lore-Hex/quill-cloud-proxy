@@ -6,10 +6,10 @@ gateways hold those keys. A release replaces gateways under checks of its own
 (tools/release_continuity.py). Outside a release tools/relieve-mig-stockout.py
 deletes them, and it calls ``prove`` first. This module changes nothing.
 
-A look reads which VMs are to go and the inventory, and asks the gateways of the
-inventory for a fresh signed proof of the keys they hold, with the release's own
-code, which waits thirty seconds for the answers. There are five looks at most.
-Two things have to hold in one of them:
+A look reads which VMs are to go and the inventory. The release's own code then asks
+every gateway of the inventory that it can reach for a fresh signed proof of the
+keys it holds, and waits thirty seconds for the answers. There are five looks at
+most, with thirty seconds between them. Two things have to hold in one of them:
 
 * Every key that a gateway has proven in this look or an earlier one is held by two
   gateways that stay, except a key whose open window has ended. The two can be
@@ -71,7 +71,7 @@ def prove(names, vms, *, silent, log):
 
     ``names`` are those of the deletion. ``vms()`` reads which VMs have them now, as (zone, name, id).
     """
-    reader, seen, heard, unheard = gate.ProofReader(), {}, set(), Counter()
+    reader, seen, heard, shown = gate.ProofReader(), {}, set(), Counter()
     looks, found, began = 0, ["the inventory or the custody list could not be read"], time.monotonic()
     for attempt in range(TRIES):
         if attempt:
@@ -105,20 +105,20 @@ def prove(names, vms, *, silent, log):
                 and continuity._settled(member, fleet.targets)]
         found = lacking(stay, seen)
         heard |= answers.keys()
+        if len(stay) >= HOLDERS:
+            # Where hardly any gateway answers, the silence of one says nothing about it.
+            shown.update(fleet.members.keys())
         for zone, name, vm in sorted(going):
             key = f"{zone}/{vm}"
             if key in heard:
                 continue
             if key not in fleet.members:
                 found.append(f"{name} in {zone} is to go and is not in the inventory")
-                continue
-            # Where hardly any gateway answers, the silence of this one says nothing about it.
-            unheard[key] += len(stay) >= HOLDERS
-            if not silent:
+            elif not silent:
                 found.append(f"{name} is to go and gives no signed answer, so which keys it holds cannot be told; "
                              "only the input `silent` lets it go")
-            elif unheard[key] < LOOKS:
-                found.append(f"{name} gave no signed answer in {unheard[key]} looks in which {HOLDERS} gateways "
+            elif shown[key] < LOOKS:
+                found.append(f"{name} gave no signed answer in {shown[key]} looks in which {HOLDERS} gateways "
                              f"that stay did, {LOOKS} are needed")
         if not found:
             return looked, going

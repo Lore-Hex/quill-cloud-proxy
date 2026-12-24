@@ -48,13 +48,11 @@ safe -- it serves from more VMs than it needs -- and the run says what to do:
              failed run added. Never a bare resize: Compute would choose.
 
 Only the gateways hold the keys that open sealed batches. So before a VM is
-deleted tools/removal_check.py has to find that every key which any gateway has
-just proven, and which has not expired, is held by two gateways that stay. That can
-take minutes. So what is said above is asked once more after it, and the deletion
-is asked for within five minutes of that proof or not at all. A VM that gives no
-signed answer is not deleted, unless --silent true says that a person has decided
-it. A slot of the group that has no VM holds no key: it goes as above, without a
-proof.
+deleted, tools/removal_check.py has to pass, which says what it asks and what
+--silent true changes. That can take minutes. So while a VM is to go, the pass
+above is made once more after it, and the deletion is asked for within five minutes
+of the look that passed, or not at all. A slot of the group that has no VM holds no
+key: it goes as above, without the check.
 
 It must run with no rollout in flight; the workflow that calls it shares the
 deploy's concurrency group. It also needs a group with no autoscaler: it
@@ -214,20 +212,21 @@ def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[]
     """The only deletion. While a VM is to go: first who holds the keys, then `once_more` who serves."""
 
     def vms() -> VMs:
+        named = [i for i in group.instances() if i["name"] in names]
+        if len(named) != len(names):
+            raise Refused(f"the group lists only {[i['name'] for i in named]} of {names}")
         # Compute leaves both the id and the status empty while the VM of a slot does not exist.
-        return {(i["zone"], i["name"], i["id"] or i["status"]) for i in group.instances()
-                if i["name"] in names and (i["id"] or i["status"])}
+        return {(i["zone"], i["name"], i["id"] or i["status"]) for i in named if i["id"] or i["status"]}
 
-    proven, asked = 0.0, vms()
-    if asked:
-        proven, asked = keys_stay(names, vms, silent)
-    if asked:
+    proven, going = 0.0, vms()
+    if going:
+        proven, going = keys_stay(names, vms, silent)  # those that the look which proved it was about
+    if going:
         once_more()
     log(f"about to delete {names}")
-    there = vms()
-    if other := sorted(there - asked):
-        raise Refused(f"{other} was not asked for its sealing keys")
-    if there and time.monotonic() - proven > PROOF_SECONDS:
+    if other := sorted(vms() - going):
+        raise Refused(f"the proof of the sealing keys was not about {other}")
+    if going and time.monotonic() - proven > PROOF_SECONDS:
         raise Refused(f"the proof of the sealing keys is more than {PROOF_SECONDS} seconds old")
     group.delete(names)
 
