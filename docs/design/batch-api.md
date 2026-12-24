@@ -549,7 +549,9 @@ called on the first configured control-plane endpoint only (the billing
 authority, where orders and grants live), one try per call: a Pool call never
 fails over to a later endpoint and writes no transport log line.
 Any error enters a quiet state that polls once every 60 seconds with no store
-calls or per-poll log lines. On success, the tick dispatches work without waiting for
+calls for ordinary jobs or per-poll log lines. Sealed Pool jobs are looked for in
+the store before that call, once in 60 seconds, whatever it answers
+(`sealed-pool-orders.md`, 17). On success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
