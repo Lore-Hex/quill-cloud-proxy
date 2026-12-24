@@ -142,6 +142,265 @@ def _eval_job_condition(
     return True
 
 
+class ClosingCommitTests(unittest.TestCase):
+    """The step that publishes the final set, as a whole, against a repository whose main moves.
+
+    GitHub refuses a push when main has moved since the fetch. The step has to
+    start again from the new main then: a run that ends there has rolled out
+    everywhere and keeps its deploy reservation.
+    """
+
+    IMAGE_REF = f"registry.example/enclave:gcp-release-{SYNTHETIC_SHA[:8]}"
+    FINAL = f"[bot] finalize enclave release {SYNTHETIC_DIGEST_NEW}"
+    # Counts the pushes, and moves main at the first ones.
+    MOVE = """#!/bin/sh
+n=$(($(cat "$PUSHES" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$PUSHES"
+[ "$n" -le "$MOVES" ] || exit 0
+unset $("$REAL_GIT" rev-parse --local-env-vars)
+cd "$OTHER" && "$REAL_GIT" pull -q origin main && echo "$n" > "merged-$n" || exit 0
+[ -z "$ALSO_CHANGE" ] || echo >> "$ALSO_CHANGE"
+"$REAL_GIT" add -A && "$REAL_GIT" commit -q -m "merged $n" && "$REAL_GIT" push -q origin HEAD:main
+exit 0
+"""
+    # git, except that main can move right before a push, and that the first
+    # fetches and the answers to the first pushes can be lost. THEN is what
+    # somebody else commits to main right after such a push.
+    GIT = """#!/bin/sh
+if [ "$1" = fetch ] && [ "${LOST_FETCHES:-0}" -gt "$(cat "$FETCHES" 2>/dev/null || echo 0)" ]; then
+  echo $(($(cat "$FETCHES" 2>/dev/null || echo 0) + 1)) > "$FETCHES"
+  exit 128
+fi
+[ "$1" != push ] || [ "$WHEN" != before ] || move
+"$REAL_GIT" "$@"
+code=$?
+if [ "$1" = push ] && [ "${LOST_ANSWERS:-0}" -ge "$(cat "$PUSHES")" ]; then
+  [ -z "${THEN:-}" ] || (cd "$OTHER" && "$REAL_GIT" pull -q origin main && sh -ec "$THEN" && "$REAL_GIT" push -q origin HEAD:main) >&2
+  exit 1
+fi
+exit $code
+"""
+
+    def setUp(self) -> None:
+        jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        self.script = _step_by_name(
+            jobs["finalize-trust-artifacts"],
+            "Publish only the fully rolled-out digest in source artifacts",
+        )["run"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.origin, self.work, self.other = (self.root / name for name in ("origin.git", "work", "other"))
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").symlink_to(sys.executable)
+        stand_ins = {
+            "git": self.GIT,
+            "move": self.MOVE,
+            "sleep": "#!/bin/sh\nexit 0\n",
+            # Where git has the deploy key, it goes to GitHub through ssh.
+            "ssh": '#!/bin/sh\necho "$@" > "$SSH_CALL"\nexec git-receive-pack "$ORIGIN"\n',
+        }
+        if shutil.which("sha256sum", path="/usr/bin:/bin") is None:
+            stand_ins["sha256sum"] = '#!/bin/sh\nexec shasum -a 256 "$@"\n'
+        for name, text in stand_ins.items():
+            (bin_dir / name).write_text(text, encoding="utf-8")
+            (bin_dir / name).chmod(0o755)
+        real_git = shutil.which("git", path="/usr/bin:/bin")
+        assert real_git is not None
+        self.env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(self.root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "REAL_GIT": real_git,
+            "GITHUB_SHA": SYNTHETIC_SHA,
+            "GITHUB_RUN_NUMBER": SYNTHETIC_RUN_NUMBER,
+            "GITHUB_OUTPUT": str(self.root / "output"),
+            "RUNNER_TEMP": str(self.root),
+            "IMAGE_REF": self.IMAGE_REF,
+            "IMAGE_DIGEST": SYNTHETIC_DIGEST_NEW,
+            "TR_TRUST_PUSH_DEPLOY_KEY": "",
+            "PUSHES": str(self.root / "pushes"),
+            "FETCHES": str(self.root / "fetches"),
+            "SSH_CALL": str(self.root / "ssh-call"),
+            "ORIGIN": str(self.origin),
+            "OTHER": str(self.other),
+            "MOVES": "0",
+            "WHEN": "during",
+            "ALSO_CHANGE": "",
+        }
+        self._git(self.root, "config", "--global", "user.name", "someone")
+        self._git(self.root, "config", "--global", "user.email", "someone@example.invalid")
+        self._git(self.root, "config", "--global", "init.defaultBranch", "main")
+        self._git(self.root, "init", "-q", "--bare", str(self.origin))
+        self._git(self.root, "clone", "-q", str(self.origin), str(self.work))
+        self._git(self.work, "checkout", "-q", "-B", "main")
+        (self.work / "tools").mkdir()
+        for tool in ("write-trust-artifacts.py", "write-stage-d-policy.py"):
+            shutil.copyfile(ROOT / "tools" / tool, self.work / "tools" / tool)
+        self._tool(
+            "write-trust-artifacts.py", "--out-dir", "trust-page", "--commit", SYNTHETIC_SHA[:8],
+            "--image-reference", self.IMAGE_REF, "--image-digest", SYNTHETIC_DIGEST_NEW,
+            "--accepted-image-digests", SYNTHETIC_DIGEST_OLD,
+            "--accepted-image-references", "registry.example/enclave:gcp-release-00000000",
+        )
+        self._tool(
+            "write-stage-d-policy.py", "--output", "trust-page/gcp/stage-d-accepted.json",
+            "--github-run-number", SYNTHETIC_RUN_NUMBER, "--kind", "transitional",
+            "--issued-at", "2026-12-13T00:00:00Z", "--incoming-digest", SYNTHETIC_DIGEST_NEW,
+            "--running-digest", SYNTHETIC_DIGEST_OLD,
+        )
+        policy = self.work / "trust-page" / "gcp" / "stage-d-accepted.json"
+        (self.work / "trust-page" / "trust" / "gcp").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(policy, self.work / "trust-page" / "trust" / "gcp" / policy.name)
+        self.env["EXPECTED_POLICY_SHA256"] = hashlib.sha256(policy.read_bytes()).hexdigest()
+        self._git(self.work, "add", "-A")
+        self._git(self.work, "commit", "-q", "-m", "transition")
+        self._git(self.work, "push", "-q", "origin", "main")
+        self._git(self.root, "clone", "-q", str(self.origin), str(self.other))
+        hook = self.work / ".git" / "hooks" / "pre-push"
+        hook.parent.mkdir(exist_ok=True)
+        # git runs it when it has read where main is, and before it sends.
+        hook.write_text('#!/bin/sh\n[ "$WHEN" != during ] || move\n', encoding="utf-8")
+        hook.chmod(0o755)
+
+    def _git(self, where: Path, *args: str) -> str:
+        return subprocess.run(
+            [self.env["REAL_GIT"], *args], cwd=where, env=self.env, check=True, capture_output=True, text=True, timeout=30
+        ).stdout
+
+    def _tool(self, name: str, *args: str) -> None:
+        subprocess.run([sys.executable, f"tools/{name}", *args], cwd=self.work, check=True, timeout=30)
+
+    def _close(self, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", self.script], cwd=self.work, env={**self.env, **env}, capture_output=True, text=True, timeout=60
+        )
+
+    def _subjects(self) -> list[str]:
+        return self._git(self.origin, "log", "--format=%s", "main").splitlines()
+
+    def _on_main(self, path: str) -> bytes:
+        return self._git(self.origin, "show", f"main:{path}").encode("utf-8")
+
+    def _assert_published(self, proc: subprocess.CompletedProcess[str], *, merged: int, pushes: int) -> None:
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((self.root / "pushes").read_text(encoding="utf-8").strip(), str(pushes))
+        self.assertEqual(
+            self._subjects(), [self.FINAL] + [f"merged {n}" for n in range(merged, 0, -1)] + ["transition"]
+        )
+        for n in range(1, merged + 1):
+            self.assertEqual(self._on_main(f"merged-{n}"), f"{n}\n".encode())
+        release_bytes = self._on_main("trust-page/gcp-release.json")
+        self.assertEqual(self._on_main("trust-page/trust/gcp-release.json"), release_bytes)
+        published = json.loads(release_bytes)
+        self.assertEqual(published["release_state"], "current")
+        self.assertEqual(published["accepted_image_digests"], [SYNTHETIC_DIGEST_NEW])
+        policy_bytes = self._on_main("trust-page/gcp/stage-d-accepted.json")
+        self.assertEqual(self._on_main("trust-page/trust/gcp/stage-d-accepted.json"), policy_bytes)
+        policy = json.loads(policy_bytes)
+        self.assertEqual((policy["kind"], policy["sequence"]), ("final", 2 * int(SYNTHETIC_RUN_NUMBER) + 1))
+        self.assertEqual(policy["image_digests"], [SYNTHETIC_DIGEST_NEW])
+        self.assertEqual(
+            (self.root / "output").read_text(encoding="utf-8"),
+            f"policy_sha256={hashlib.sha256(policy_bytes).hexdigest()}\n",
+        )
+
+    def _assert_not_published(self, proc: subprocess.CompletedProcess[str], *, merged: int, pushes: int) -> None:
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual((self.root / "pushes").read_text(encoding="utf-8").strip(), str(pushes))
+        self.assertEqual(self._subjects(), [f"merged {n}" for n in range(merged, 0, -1)] + ["transition"])
+        self.assertFalse((self.root / "output").exists())
+
+    def test_the_final_set_is_published_at_the_first_push_when_main_rests(self) -> None:
+        self._assert_published(self._close(), merged=0, pushes=1)
+
+    def test_a_merge_between_the_fetch_and_the_push_costs_one_more_attempt(self) -> None:
+        self._assert_published(self._close(MOVES="1", WHEN="before"), merged=1, pushes=2)
+
+    def test_a_merge_during_the_push_costs_one_more_attempt(self) -> None:
+        self._assert_published(self._close(MOVES="1"), merged=1, pushes=2)
+
+    def test_four_merges_in_a_row_are_survived(self) -> None:
+        self._assert_published(self._close(MOVES="4"), merged=4, pushes=5)
+
+    def test_after_five_refused_pushes_the_step_fails(self) -> None:
+        proc = self._close(MOVES="9")
+        self._assert_not_published(proc, merged=5, pushes=5)
+        self.assertIn("::error::it could not be confirmed", proc.stdout)
+
+    def test_the_release_is_checked_again_on_the_new_main(self) -> None:
+        proc = self._close(MOVES="1", ALSO_CHANGE="trust-page/trust/gcp-release.json")
+        self._assert_not_published(proc, merged=1, pushes=1)
+        self.assertIn("gcp-release.json drifted", proc.stderr)
+
+    def test_the_policy_is_checked_again_on_the_new_main(self) -> None:
+        proc = self._close(MOVES="1", ALSO_CHANGE="trust-page/trust/gcp/stage-d-accepted.json")
+        self._assert_not_published(proc, merged=1, pushes=1)
+        self.assertIn("stage-d-accepted.json drifted", proc.stderr)
+
+    def test_a_push_whose_answer_was_lost_is_not_made_twice(self) -> None:
+        self._assert_published(self._close(LOST_ANSWERS="1"), merged=0, pushes=1)
+
+    def test_the_last_push_is_looked_for_too(self) -> None:
+        self._assert_published(self._close(MOVES="4", LOST_ANSWERS="5"), merged=4, pushes=5)
+
+    def test_a_later_merge_does_not_hide_a_push_whose_answer_was_lost(self) -> None:
+        proc = self._close(LOST_ANSWERS="1", THEN="echo > later && git add later && git commit -q -m later")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._subjects(), ["later", self.FINAL, "transition"])
+        policy = self._on_main("trust-page/gcp/stage-d-accepted.json")
+        self.assertEqual(json.loads(policy)["kind"], "final")
+        self.assertEqual(
+            (self.root / "output").read_text(encoding="utf-8"), f"policy_sha256={hashlib.sha256(policy).hexdigest()}\n"
+        )
+
+    def test_a_final_set_that_was_taken_back_is_published_again(self) -> None:
+        proc = self._close(LOST_ANSWERS="1", THEN="git revert --no-edit HEAD && git commit -q --amend -m taken-back")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._subjects(), [self.FINAL, "taken-back", self.FINAL, "transition"])
+        policy = self._on_main("trust-page/gcp/stage-d-accepted.json")
+        self.assertEqual(json.loads(policy)["kind"], "final")
+        self.assertEqual(
+            (self.root / "output").read_text(encoding="utf-8"), f"policy_sha256={hashlib.sha256(policy).hexdigest()}\n"
+        )
+
+    def test_a_final_set_that_was_changed_on_main_fails_the_step(self) -> None:
+        # The commit leaves the second file as the transition had it.
+        for path in ("trust-page/gcp-release.json", "trust-page/trust/image-digest-gcp.txt"):
+            with self.subTest(path):
+                self.setUp()
+                proc = self._close(LOST_ANSWERS="1", THEN=f"echo >> {path}; git commit -q -a -m changed")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self._subjects(), ["changed", self.FINAL, "transition"])
+                self.assertFalse((self.root / "output").exists())
+
+    def test_the_step_names_every_file_of_the_final_set(self) -> None:
+        self._assert_published(self._close(), merged=0, pushes=1)
+        [line] = [line for line in self.script.splitlines() if line.startswith("final_set=(")]
+        named = subprocess.run(
+            ["bash", "-c", line + "\nprintf '%s\\n' \"${final_set[@]}\""], check=True, capture_output=True, text=True
+        ).stdout.split()
+        # Nothing but the two writers' files is below trust-page here.
+        self.assertEqual(
+            sorted(named), self._git(self.origin, "ls-tree", "-r", "--name-only", "main", "trust-page").splitlines()
+        )
+
+    def test_main_that_cannot_be_fetched_is_asked_again(self) -> None:
+        self._assert_published(self._close(LOST_FETCHES="4"), merged=0, pushes=1)
+
+    def test_the_deploy_key_pushes_and_is_tried_again_too(self) -> None:
+        proc = self._close(MOVES="1", TR_TRUST_PUSH_DEPLOY_KEY="stand-in")
+        self._assert_published(proc, merged=1, pushes=2)
+        key = self.root / "trust_push_key"
+        self.assertEqual(key.read_text(encoding="utf-8"), "stand-in\n")
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        call = (self.root / "ssh-call").read_text(encoding="utf-8")
+        for part in (f"-i {key}", "IdentitiesOnly=yes", f"UserKnownHostsFile={self.root}/trust_push_known_hosts",
+                     "git@github.com git-receive-pack 'Lore-Hex/quill-cloud-proxy.git'"):
+            self.assertIn(part, call)
+
+
 class ContinuityWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1075,12 +1334,12 @@ raise SystemExit(int(os.environ["STUB_EXIT"]))
             "Publish only the fully rolled-out digest in source artifacts",
         )
         run_script = step["run"]
-        pull_marker = "git pull --rebase origin main\n"
+        start_marker = "git reset --hard FETCH_HEAD\n"
         write_marker = "python3 tools/write-trust-artifacts.py"
-        pull_idx = run_script.index(pull_marker)
+        start_idx = run_script.index(start_marker)
         write_idx = run_script.index(write_marker)
-        self.assertLess(pull_idx, write_idx)
-        revalidation = "set -euo pipefail\n" + run_script[pull_idx + len(pull_marker) : write_idx]
+        self.assertLess(start_idx, write_idx)
+        revalidation = "set -euo pipefail\n" + run_script[start_idx + len(start_marker) : write_idx]
 
         short_commit = commit if commit is not None else source_sha[:7]
         ref = image_ref if image_ref is not None else f"registry.example/enclave:gcp-release-{short_commit}"

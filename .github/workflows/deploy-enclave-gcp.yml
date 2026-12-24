@@ -1839,9 +1839,46 @@ jobs:
           TR_TRUST_PUSH_DEPLOY_KEY: ${{ secrets.TR_TRUST_PUSH_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          git pull --rebase origin main
-          python3 tools/write-stage-d-policy.py --validate trust-page/gcp/stage-d-accepted.json
-          python3 - <<'PY'
+          push_remote=origin
+          if [[ -n "${TR_TRUST_PUSH_DEPLOY_KEY}" ]]; then
+            install -m 600 /dev/null "$RUNNER_TEMP/trust_push_key"
+            printf '%s\n' "$TR_TRUST_PUSH_DEPLOY_KEY" > "$RUNNER_TEMP/trust_push_key"
+            # Pinned from GitHub Docs, "GitHub's SSH key fingerprints":
+            # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+            printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/trust_push_known_hosts"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/trust_push_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/trust_push_known_hosts"
+            push_remote=git@github.com:Lore-Hex/quill-cloud-proxy.git
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Every file that the two writers below write.
+          final_set=(trust-page/index.html trust-page/{,trust/}{gcp-release.json,image-digest-gcp.txt,image-reference-gcp.txt,accepted-image-digests-gcp.txt,accepted-image-references-gcp.txt,gcp/stage-d-accepted.json})
+          # main can move between the fetch and the push, and GitHub then
+          # refuses the push. A run that stopped there would have rolled out
+          # everywhere and still keep its deploy reservation. So up to five
+          # attempts start from main as it is then, check the published
+          # transition there, make the commit anew and push it. Nothing is
+          # rebased. A sixth turn can only look at main after the last push.
+          made=""
+          published=""
+          for attempt in 1 2 3 4 5 6; do
+            if ! git fetch origin main; then
+              echo "main could not be fetched (attempt ${attempt})"
+              sleep 5
+              continue
+            fi
+            # The answer to a push that arrived can be lost. If main, as it was
+            # just fetched, has the final set as the commit has it, that is it.
+            if [[ -n "$made" ]] && git diff --quiet "$made" FETCH_HEAD -- "${final_set[@]}"; then
+              published=yes
+              break
+            fi
+            if [[ "$attempt" == 6 ]]; then
+              break
+            fi
+            git reset --hard FETCH_HEAD
+            python3 tools/write-stage-d-policy.py --validate trust-page/gcp/stage-d-accepted.json
+            python3 - <<'PY'
           import hashlib, json, os, re
           from pathlib import Path
 
@@ -1911,41 +1948,41 @@ jobs:
           if not isinstance(policy_digests, list) or image_digest not in policy_digests:
               raise SystemExit("published Stage D policy does not list IMAGE_DIGEST")
           PY
-          python3 tools/write-trust-artifacts.py \
-            --out-dir trust-page \
-            --commit "${IMAGE_REF##*gcp-release-}" \
-            --image-reference "${IMAGE_REF}" \
-            --image-digest "${IMAGE_DIGEST}"
-          python3 tools/write-stage-d-policy.py \
-            --output trust-page/gcp/stage-d-accepted.json \
-            --github-run-number "${GITHUB_RUN_NUMBER}" \
-            --kind final \
-            --issued-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --incoming-digest "${IMAGE_DIGEST}" \
-            --accepted-policy trust-page/gcp/stage-d-accepted.json
-          mkdir -p trust-page/trust/gcp
-          cp trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
-          cmp trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
-          echo "policy_sha256=$(sha256sum trust-page/gcp/stage-d-accepted.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add trust-page/image-digest-gcp.txt trust-page/image-reference-gcp.txt trust-page/accepted-image-digests-gcp.txt trust-page/accepted-image-references-gcp.txt trust-page/gcp-release.json trust-page/index.html trust-page/trust trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
-          if git diff --cached --quiet; then
-            echo "final trust-page artifacts unchanged"
-          else
-            git commit -m "[bot] finalize enclave release ${IMAGE_DIGEST}"
-            if [[ -n "${TR_TRUST_PUSH_DEPLOY_KEY}" ]]; then
-              install -m 600 /dev/null "$RUNNER_TEMP/trust_push_key"
-              printf '%s\n' "$TR_TRUST_PUSH_DEPLOY_KEY" > "$RUNNER_TEMP/trust_push_key"
-              # Pinned from GitHub Docs, "GitHub's SSH key fingerprints":
-              # https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
-              printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/trust_push_known_hosts"
-              export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/trust_push_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/trust_push_known_hosts"
-              git push git@github.com:Lore-Hex/quill-cloud-proxy.git HEAD:main
-            else
-              git push origin HEAD:main
+            python3 tools/write-trust-artifacts.py \
+              --out-dir trust-page \
+              --commit "${IMAGE_REF##*gcp-release-}" \
+              --image-reference "${IMAGE_REF}" \
+              --image-digest "${IMAGE_DIGEST}"
+            python3 tools/write-stage-d-policy.py \
+              --output trust-page/gcp/stage-d-accepted.json \
+              --github-run-number "${GITHUB_RUN_NUMBER}" \
+              --kind final \
+              --issued-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --incoming-digest "${IMAGE_DIGEST}" \
+              --accepted-policy trust-page/gcp/stage-d-accepted.json
+            mkdir -p trust-page/trust/gcp
+            cp trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
+            cmp trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
+            git add trust-page/image-digest-gcp.txt trust-page/image-reference-gcp.txt trust-page/accepted-image-digests-gcp.txt trust-page/accepted-image-references-gcp.txt trust-page/gcp-release.json trust-page/index.html trust-page/trust trust-page/gcp/stage-d-accepted.json trust-page/trust/gcp/stage-d-accepted.json
+            if git diff --cached --quiet; then
+              echo "final trust-page artifacts unchanged"
+              published=yes
+              break
             fi
+            git commit -m "[bot] finalize enclave release ${IMAGE_DIGEST}"
+            made="$(git rev-parse HEAD)"
+            if git push "$push_remote" HEAD:main; then
+              published=yes
+              break
+            fi
+            echo "the push was not confirmed (attempt ${attempt})"
+          done
+          if [[ -z "$published" ]]; then
+            echo "::error::it could not be confirmed that the final trust artifacts are on main"
+            exit 1
           fi
+          policy_sha256="$(sha256sum trust-page/gcp/stage-d-accepted.json | awk '{print $1}')"
+          echo "policy_sha256=${policy_sha256}" >> "$GITHUB_OUTPUT"
 
   # Trust-artifact commits trigger the standalone Pages publisher. Depend on
   # the public invariant instead of one particular publisher run: GitHub

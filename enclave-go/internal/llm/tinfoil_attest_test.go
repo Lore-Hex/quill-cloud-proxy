@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -30,6 +31,13 @@ const (
 	testTinfoilAttestationV2Format = "https://tinfoil.sh/predicate/sev-snp-guest/v2"
 	testTinfoilRetiredV2Policy     = "tinfoil-snp-dual-source-v1"
 )
+
+// onTestClock runs a test on a clock that moves only when the whole test waits.
+// Its times are exact then: a machine that stalls for some milliseconds cannot
+// change which of two of them comes first.
+func onTestClock(test func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) { synctest.Test(t, test) }
+}
 
 func validTestSidecarPayload() *sidecarPayload {
 	now := time.Now()
@@ -1509,7 +1517,7 @@ func TestAttestedRoundTripperEnforcesFreshnessAtSendBoundary(t *testing.T) {
 		}
 	})
 
-	t.Run("write_deadline_enforced_through_outbound_write_boundary", func(t *testing.T) {
+	t.Run("write_deadline_enforced_through_outbound_write_boundary", onTestClock(func(t *testing.T) {
 		verifiedAt := time.Now().Add(-time.Minute)
 		expiresAt := time.Now().Add(150 * time.Millisecond)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1614,9 +1622,9 @@ func TestAttestedRoundTripperEnforcesFreshnessAtSendBoundary(t *testing.T) {
 		if _, ok := FromContext(ctx); ok {
 			t.Fatal("write-deadline aborted request must not record proof into receipt context")
 		}
-	})
+	}))
 
-	t.Run("write_deadline_not_extended_by_clock_pause_on_production_path", func(t *testing.T) {
+	t.Run("write_deadline_not_extended_by_clock_pause_on_production_path", onTestClock(func(t *testing.T) {
 		verifiedAt := time.Now().Add(-time.Minute)
 		expiresAt := time.Now().Add(150 * time.Millisecond)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1734,9 +1742,9 @@ func TestAttestedRoundTripperEnforcesFreshnessAtSendBoundary(t *testing.T) {
 		if _, ok := FromContext(ctx); ok {
 			t.Fatal("write-deadline aborted request must not record proof into receipt context")
 		}
-	})
+	}))
 
-	t.Run("write_deadline_blocks_body_write_past_expiry", func(t *testing.T) {
+	t.Run("write_deadline_blocks_body_write_past_expiry", onTestClock(func(t *testing.T) {
 		verifiedAt := time.Now().Add(-time.Minute)
 		expiresAt := time.Now().Add(150 * time.Millisecond)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1828,7 +1836,7 @@ func TestAttestedRoundTripperEnforcesFreshnessAtSendBoundary(t *testing.T) {
 		if _, ok := FromContext(ctx); ok {
 			t.Fatal("write-deadline aborted request must not record proof into receipt context")
 		}
-	})
+	}))
 }
 
 type deadlineRecordingConn struct {
