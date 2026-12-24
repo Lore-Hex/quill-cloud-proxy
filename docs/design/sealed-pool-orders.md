@@ -299,12 +299,14 @@ is together at most that. A claim that comes earlier waits.
 
 A claim is made within a year of the create, and the public text says so before `accept`. The ledger keeps an
 order's hold for 400 days, and what was released and given back without an end. Whoever takes a claim writes down
-at once the owner, the batch, the order and its hold, and keeps that until the claim is settled. So a claim that
-came in time can still be settled when the hold's row is gone.
+at once the owner, the batch, the items, the order and its hold. That record is kept until no claim for the batch
+can come any more and the last one is settled. So a claim that came in time can still be settled when the hold's
+row is gone, and nobody pays for an item twice.
 
-The tool for this does not take a Pool job's id today. It does before `accept`, gives nothing back for an order
-that is not final, and notes what was given back for which item or for the whole order, so that it is given back
-once.
+The tool for this does not take a Pool job's id today. It does before `accept`, and gives nothing back for an order
+that is not final. It makes one payment for a claim, under the next number of the order's payments, and only when
+it was told how many there were before. So two people never make the same one, and all together stay within the
+charge. Which items a payment was for stands in the claim's record.
 
 ## Who sees what
 
@@ -375,9 +377,9 @@ workspace for both, found by the same check of the key.
 - The sums at 2^53, and one above it, which is refused at the create. A hold one above it is tried again.
 - The switches: sealed creates at `accept` with the Pool at `off` and at `test`; a finished job past its time
   and a job with a marker, read with the oldest release that a rollback could return to.
-- Money given back for one item, then for the whole order: together what the order was charged. For an order that
-  is not final yet, the tool refuses the payment, also when it sees only a hold. The claim stays open, with the
-  date it was made and what was written down.
+- Money given back for one item, then for the whole order: together what the order was charged. Of two payments
+  made at the same time, one is refused. For an order that is not final yet, the tool refuses the payment, also
+  when it sees only a hold. The claim stays open, with the date it was made and what was written down.
 - Nothing changes for other jobs: the bytes that an ordinary Pool job and a sealed managed job store are
   the same as before, by literal examples.
 - The clients read a job that the gateway's own code made, with several runs of one item, from the shared
