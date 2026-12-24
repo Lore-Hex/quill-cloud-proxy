@@ -1,0 +1,45 @@
+name: Check sealing keys (gcp)
+
+# Clients seal batches to a key that the gateways hand out, for seven days
+# each. This looks every hour, as a client would, whether the newest key still
+# has twelve hours and whether the signed custody list is renewed. What it
+# asks, and what to do when it fails: tools/sealing_window_check.py.
+#
+# A failure opens an issue, and the next pass closes it.
+
+on:
+  schedule:
+    - cron: "47 * * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: check-sealing-window
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy'
+    runs-on: ubuntu-latest
+    # Four looks with ten minutes between them.
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Look at the custody list and the sealing keys
+        id: check
+        run: python3 tools/sealing_window_check.py check --output "${RUNNER_TEMP}/problems.json"
+      - name: Keep the issue in step
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 tools/sealing_window_check.py report --result "${RUNNER_TEMP}/problems.json" --run-url "${RUN_URL}"

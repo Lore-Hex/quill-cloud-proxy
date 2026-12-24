@@ -471,6 +471,7 @@ jobs:
           python3 -m unittest tools.test_azure_build_witness
           python3 -m unittest tools.test_verify_release_oci tools.test_stage_qualified_oci
           python3 -m unittest tools.test_sealing_key_check
+          python3 -m unittest tools.test_sealing_window_check
           python3 -m unittest tools.test_sealed_batch_formats
           python3 -m unittest tools.test_shadow_facts
           python3 -m unittest tools.test_shadow_decision
