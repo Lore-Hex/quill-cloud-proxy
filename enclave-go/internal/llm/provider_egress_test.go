@@ -242,6 +242,48 @@ type providerResolver struct {
 	calls int
 }
 
+func TestSageDecisionTransportScope(t *testing.T) {
+	if approvedProviderHost("cloud-api.near.ai") {
+		t.Fatal("NEAR must not be a general provider destination")
+	}
+	guard := &providerEgressTransport{base: byokRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unapproved NEAR request reached transport")
+		return nil, nil
+	})}
+	for i, mutate := range []func(*http.Request){
+		func(r *http.Request) { *r = *r.WithContext(t.Context()) },
+		func(r *http.Request) { r.Method = http.MethodGet },
+		func(r *http.Request) { r.Host = "other.example" },
+		func(r *http.Request) { r.URL.Host = "other.near.ai" },
+		func(r *http.Request) { r.URL.Host = "cloud-api.near.ai:8443" },
+		func(r *http.Request) { r.URL.Scheme = "http" },
+		func(r *http.Request) { r.URL.Path = "/v1/chat/completions" },
+		func(r *http.Request) { r.URL.RawQuery = "debug=1" },
+		func(r *http.Request) { r.Response = &http.Response{} },
+		func(r *http.Request) { r.Trailer = http.Header{"X-Token": {"test"}} },
+		func(r *http.Request) { r.Header.Add("Authorization", "Bearer second") },
+		func(r *http.Request) { r.Header.Set("Authorization", "Bearer ") },
+		func(r *http.Request) { r.Header.Set("X-Api-Key", "test") },
+		func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") },
+	} {
+		ctx := context.WithValue(t.Context(), sageDecisionKey{}, true)
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://cloud-api.near.ai/v1/systemone", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer test")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("User-Agent", "TrustedRouter/1.0")
+		if !approvedSageDecisionRequest(r) {
+			t.Fatal("legitimate Sage decision rejected")
+		}
+		mutate(r)
+		if _, err := guard.RoundTrip(r); !errors.Is(err, errProviderEgress) {
+			t.Fatalf("mutation %d: expected egress refusal", i)
+		}
+	}
+}
+
 func TestScaleDownToolcallTransportScope(t *testing.T) {
 	for _, mutate := range []func(*http.Request){
 		func(r *http.Request) { r.Method = http.MethodGet },
@@ -270,6 +312,15 @@ func TestScaleDownToolcallTransportScope(t *testing.T) {
 }
 
 func TestScaleDownToolcallDialPinsOnlyPublicAddress(t *testing.T) {
+	checkRestrictedProviderDial(t, "api.scaledown.ai:443")
+}
+
+func TestSageDecisionDialPinsOnlyPublicAddress(t *testing.T) {
+	checkRestrictedProviderDial(t, "cloud-api.near.ai:443")
+}
+
+func checkRestrictedProviderDial(t *testing.T, address string) {
+	t.Helper()
 	for _, tc := range []struct {
 		ips     []netip.Addr
 		allowed bool
@@ -279,7 +330,7 @@ func TestScaleDownToolcallDialPinsOnlyPublicAddress(t *testing.T) {
 	} {
 		resolver := &providerResolver{ips: tc.ips}
 		dials := 0
-		_, err := providerDialWith(t.Context(), "tcp", "api.scaledown.ai:443", resolver, func(_ context.Context, _, addr string) (net.Conn, error) {
+		_, err := providerDialWith(t.Context(), "tcp", address, resolver, func(_ context.Context, _, addr string) (net.Conn, error) {
 			if addr != "8.8.8.8:443" {
 				t.Fatal("unvetted address")
 			}
