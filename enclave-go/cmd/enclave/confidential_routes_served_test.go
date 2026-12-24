@@ -92,6 +92,9 @@ func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 		if err := json.Unmarshal([]byte(body), &request); err != nil {
 			t.Fatal(err)
 		}
+		if request.Model == "" {
+			request.Model = "openai/gpt-oss-20b"
+		}
 		first, _, _ := strings.Cut(offered[0], " ")
 		cp := newSealedRecordingControlPlane(t, first, request.Model, false)
 		cp.answerRouteCandidates(offeredFor(request.Model, offered...))
@@ -189,5 +192,38 @@ func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 				t.Fatalf("the refund names %q, want the authorization's own", endpoint)
 			}
 		})
+	}
+
+	// The pool of the level asks for it too, but only when it can run: not as a
+	// fallback that the caller has switched off.
+	const own = "parasail parasail-gpt-oss-20b"
+	pool := `"trustedrouter/` + level + `"`
+	for _, request := range []struct {
+		name, models string
+		asks         bool
+	}{
+		{"the pool as a fallback", `"model":"openai/gpt-oss-20b","models":[` + pool + `]`, true},
+		{"the pool as a fallback that is switched off", `"model":"openai/gpt-oss-20b","models":[` + pool + `],"provider":{"allow_fallbacks":false}`, false},
+		{"the pool as a fallback, all switched off", `"model":"openai/gpt-oss-20b","models":[` + pool + `],"allow_fallbacks":false`, false},
+		{"the pool first in a list without fallbacks", `"models":[` + pool + `,"openai/gpt-oss-20b"],"provider":{"allow_fallbacks":false}`, true},
+		{"the pool second in a list without fallbacks", `"models":["openai/gpt-oss-20b",` + pool + `],"provider":{"allow_fallbacks":false}`, false},
+	} {
+		for path, content := range map[string]string{
+			"/v1/chat/completions": `"messages":[{"role":"user","content":"hello"}]`,
+			"/v1/responses":        `"input":"hello"`,
+		} {
+			if path == "/v1/responses" && (strings.HasSuffix(request.models, `,"allow_fallbacks":false`) || !strings.HasPrefix(request.models, `"model"`)) {
+				continue // Responses knows only the provider's field, and wants a model.
+			}
+			t.Run(request.name+", "+path, func(t *testing.T) {
+				status, answer, given, _ := send(t, path, "{"+request.models+","+content+"}", []string{own}, nil)
+				if request.asks && (status != http.StatusServiceUnavailable || len(given) != 0) {
+					t.Fatalf("status = %d, given to %v, want 503 and none: %s", status, given, answer)
+				}
+				if !request.asks && (status != http.StatusOK || !slices.Equal(given, []string{"parasail"})) {
+					t.Fatalf("status = %d, given to %v, want 200 and parasail: %s", status, given, answer)
+				}
+			})
+		}
 	}
 }

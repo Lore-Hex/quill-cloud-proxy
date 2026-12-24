@@ -110,7 +110,7 @@ func TestRequestPrivacyKnowsEveryNameOfAFloor(t *testing.T) {
 	for floor, all := range models {
 		for _, model := range all {
 			own := strings.Replace(model, "trustedrouter/", "nyte/", 1)
-			for _, written := range []string{model, own, strings.ToUpper(model), model + ":online"} {
+			for _, written := range []string{model, own, " " + strings.ToUpper(model), model + ":online"} {
 				want(floor, "the model "+written, WithRequestPrivacy(t.Context(), written, nil, nil))
 				want(floor, "the fallback "+written, WithRequestPrivacy(t.Context(), "openai/gpt-oss-120b", []string{written}, nil))
 			}
