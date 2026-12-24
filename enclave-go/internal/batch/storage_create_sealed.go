@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -195,14 +196,14 @@ func (s *Service) CreateSealedAnswer(ctx context.Context, bearer string, raw []b
 		s.sealedRefusedLine("auth")
 		return SealedAnswer{Err: controlPlaneAPIError(err)}
 	}
-	return s.createSealedValidated(ctx, bearer, raw, s.takesSealedPool(identity))
+	return s.createSealedValidated(ctx, bearer, raw, identity)
 }
 
 // createSealedValidated is the sealed create after its key validation, with
-// its line. Its callers have just validated bearer, and say whether a create
-// with a pool block is taken from that key.
-func (s *Service) createSealedValidated(ctx context.Context, bearer string, raw []byte, takesPool bool) SealedAnswer {
-	answer, stage := s.createSealed(ctx, bearer, raw, takesPool)
+// its line. Its callers have just validated bearer, and identity is what that
+// said of the key.
+func (s *Service) createSealedValidated(ctx context.Context, bearer string, raw []byte, identity *trustedrouter.KeyIdentity) SealedAnswer {
+	answer, stage := s.createSealed(ctx, bearer, raw, identity)
 	// A stage before the epoch's permission has its line here. The part
 	// under the permission wrote its own line before its way out, and
 	// returns no stage.
@@ -240,7 +241,7 @@ func (s *Service) CreateUnderTest(ctx context.Context, bearer string, raw []byte
 		created, apiErr := s.createValidated(ctx, bearer, raw)
 		return UnderTestAnswer{Batch: created, Err: apiErr}
 	}
-	answer := s.createSealedValidated(ctx, bearer, raw, s.takesSealedPool(identity))
+	answer := s.createSealedValidated(ctx, bearer, raw, identity)
 	return UnderTestAnswer{Sealed: &answer}
 }
 
@@ -252,7 +253,7 @@ func (s *Service) sealedRefusedLine(stage string) {
 	}
 }
 
-func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte, takesPool bool) (SealedAnswer, string) {
+func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte, identity *trustedrouter.KeyIdentity) (SealedAnswer, string) {
 	create, err := sealedfmt.ParseCreate(raw)
 	if err != nil {
 		switch {
@@ -273,7 +274,7 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte, t
 	// are among those that the checks after this one take.
 	var pool *auctionPoolConfig
 	if create.Pool != nil {
-		checked, apiErr := s.sealedPoolOfCreate(create, takesPool)
+		checked, apiErr := s.sealedPoolOfCreate(create, identity)
 		if apiErr != nil {
 			return SealedAnswer{Err: apiErr}, "clear"
 		}
@@ -1197,7 +1198,8 @@ func newSealedRecord(op *storageOperation, req CreateRequest) (sealedJob, []byte
 
 // sealedInputStands reports whether the stored input that an earlier attempt
 // left is the job's: it opens for the job, is the owner's and has as many
-// requests as the header says, and for a Pool job one bound for each request.
+// requests as the header says, and for a Pool job one bound of two numbers for
+// each request.
 func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputName string, stored []byte, owner string, count int64) (bool, error) {
 	plain, err := p.open(ctx, h, inputName, stored)
 	if err != nil {
@@ -1217,8 +1219,15 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 			clear(payload.Requests[i].Body)
 		}
 	}()
-	if h.manifest.Kind == format3.KindPool && int64(len(payload.Bounds)) != count {
-		return false, nil
+	if h.manifest.Kind == format3.KindPool {
+		// Read as pairs, a bound with one number would have a 0 beside it.
+		var bounds struct {
+			Bounds [][]int64 `json:"bounds"`
+		}
+		if err := json.Unmarshal(plain, &bounds); err != nil || int64(len(bounds.Bounds)) != count ||
+			slices.ContainsFunc(bounds.Bounds, func(bound []int64) bool { return len(bound) != len(trustedrouter.AuctionRequestBound{}) }) {
+			return false, nil
+		}
 	}
 	return payload.APIKeyLookupHash == owner && int64(len(payload.Requests)) == count, nil
 }

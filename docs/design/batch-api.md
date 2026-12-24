@@ -354,18 +354,26 @@ differs from the batches described here in these points:
 
 - The constant `sealedPoolCreateMode` in `cmd/enclave/sealed_create_config.go`
   decides who may make one: nobody (`off`), the test workspace (`test`) or
-  every caller (`accept`). `sealedCreateMode` is asked before it, so it never
-  lets in more than that one does. Anyone else is answered
-  `400 sealed_pool_unavailable`, param `pool`.
+  every caller (`accept`). `sealedCreateMode` is asked before it: a caller that
+  it does not take gets the answer to every `seal` block, that of an unknown
+  field. A caller whose sealed creates are taken and whose sealed Pool creates
+  are not is answered `400 sealed_pool_unavailable`, param `pool`.
 - `finish_within` is at most three days and not `"instant"`, `on_deadline` must
   say `"cancel"`, and `min_privacy` is `"confidential"`. Another value is
   answered `400 sealed_pool_unavailable`, param `pool.finish_within`,
   `pool.on_deadline` or `pool.min_privacy`.
-- The create is answered `202` once the job's record is stored. The order is
-  registered after that, by the job's worker. If the control plane refuses the
-  order, the batch ends as `failed` and every item's answer has the reason: the
-  create itself is never answered `402`.
-- The same create sent again is answered `200` with the batch as it is then.
+- The create is answered once the job's record is stored: with `202` when the
+  store has confirmed the write, and with `200` when the gateway had to read the
+  record back to know. The order is registered after that, by the job's worker.
+  If the control plane refuses the order for certain, as for too little credit,
+  the batch ends as `failed` and every item's answer has the reason: the create
+  itself is never answered `402`. After a `429`, a `503` or no answer the worker
+  registers again, until one hour after the create, or until the order's life
+  is over if that is earlier. A batch whose order is not registered by then
+  ends as `expired`.
+- The same create sent again is answered `200` with the batch as it is then, as
+  long as both constants take its caller. Otherwise it is refused like a new
+  one, and the batch can still be read by its id.
 - It is read with the two headers of a sealed read, until 25 days after its
   end.
 

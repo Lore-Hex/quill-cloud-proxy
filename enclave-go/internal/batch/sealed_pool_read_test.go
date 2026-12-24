@@ -201,6 +201,34 @@ func TestSealedPoolFinishedReadChecksTheListFirst(t *testing.T) {
 	}
 }
 
+// What the list has to cover is the header's count, not the summary's own. A
+// summary that counts other items than the header, with a list that is right
+// for that count, is not served either.
+func TestSealedPoolFinishedReadCountsTheHeadersItems(t *testing.T) {
+	for count, items := range map[int64]string{2: "0-1", 4: "0-3"} {
+		f := newSealedFixture(t)
+		job := plantFinishedSealedPoolJob(t, f, 3, []sealedfmt.Kept{{Run: "5-1", Items: "0-2"}}, sealedfmt.StatusCompleted)
+		summary, err := sealedfmt.ParseSummary(job.summary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary.Count, summary.Completed, summary.Kept = count, count, []sealedfmt.Kept{{Run: "5-1", Items: items}}
+		other, err := sealedfmt.MakeSummary(summary, f.signSealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		putUnseen(f.store, summaryNameOf(t, job.batch.ID), other)
+		read, apiErr := f.service.ReadSealed(t.Context(), "owner", sealedReadHeadersOf(job.batch), job.batch.ID)
+		if read != nil {
+			t.Fatalf("a read was made of a summary that counts %d of 3 items", count)
+		}
+		wantAPIError(t, fmt.Sprintf("a summary that counts %d of 3 items", count), apiErr, http.StatusServiceUnavailable, "batch_unavailable")
+		if gets := storeGets(f.store); !slices.Equal(gets, []string{summaryNameOf(t, job.batch.ID)}) {
+			t.Fatalf("the read got %q", gets)
+		}
+	}
+}
+
 // An answer that is missing or is not the one that the summary names for its
 // item ends the read where it stands: the answers before it were handed on,
 // nothing after it is fetched, and the response is never closed as a whole one.

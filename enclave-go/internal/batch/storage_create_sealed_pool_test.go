@@ -244,6 +244,37 @@ func TestSealedPoolCreateGateWithoutAnIdentity(t *testing.T) {
 	}
 }
 
+// The Pool's switch is asked about a create with a pool block that is in the
+// sealed form, and about no other. The one question of a gateway whose sealed
+// creates are at "test" comes before it.
+func TestSealedPoolCreateSwitchIsAskedOnlyForAPoolBlock(t *testing.T) {
+	f := newSealedPoolCreateFixture(t, "test")
+	asked := 0
+	f.service.sealedTestWorkspace = func(string) bool { asked++; return true }
+	pool, _, _ := makeDefaultPoolSealedCreate(t, f.sealed)
+	managed, _, _ := makeSealedCreate(t, f.sealed, "/v1/chat/completions", "model-a", nil, nil, defaultSealedRequests(), nil)
+	for name, tc := range map[string]struct {
+		body []byte
+		// want is how often it is asked by the create that takes everybody.
+		want, status int
+	}{
+		"a pool block":                {pool, 1, http.StatusAccepted},
+		"a managed job":               {managed, 0, http.StatusAccepted},
+		"a pool block, not in form":   {bytes.Replace(pool, []byte(`"pool":{`), []byte(`"pool":{"grade":"x",`), 1), 0, 0},
+		"a managed job, not in form":  {bytes.Replace(managed, []byte(`"model":`), []byte(`"grade":"x","model":`), 1), 0, 0},
+		"nothing that can be decoded": {[]byte("{"), 0, 0},
+	} {
+		asked = 0
+		if answer := f.service.CreateSealedAnswer(t.Context(), "owner", tc.body); answer.Status != tc.status || asked != tc.want {
+			t.Errorf("%s: status %d, asked %d times, want %d and %d; %s", name, answer.Status, asked, tc.status, tc.want, errorJSON(t, answer.Err))
+		}
+		asked = 0
+		if answer := f.service.CreateUnderTest(t.Context(), "owner", tc.body); answer.Sealed == nil || asked != 1+tc.want {
+			t.Errorf("%s: under test it was asked %d times, want %d", name, asked, 1+tc.want)
+		}
+	}
+}
+
 // The order of the refusals of a create with a pool block: the sealed form,
 // the Pool's gate, the form of the pool object and of each of its members, the
 // first of the three members whose value is not taken, the endpoint and the
