@@ -47,26 +47,27 @@ four files.
 
 ### Retention, and when this review ends
 
-The pin is the reviewed report plus each state it ages into, oldest entry
-first: two entries on 12-25 from 19:37Z, the rest on 12-30 from 05:41Z. This
-assumes which deployments the manager holds as current, which the report does
-not carry; if that is wrong, an aged state is refused, not accepted.
-`history_test.go` derives every accepted digest from the fixture with a model
-of `prune_actions`. Each accepted state holds reviewed actions only.
+The pin is the reviewed report plus the states it is expected to age into,
+oldest entry first: two entries on 12-25 from 19:37Z, the rest on 12-30 from
+05:41Z. `history_test.go` derives every accepted digest from the fixture with a
+model of `prune_actions`. Each accepted state holds reviewed actions only. Other
+deployed records in the manager can give other states. A report outside the
+listed digests is refused; one inside does not establish which records the
+manager holds.
 
 A report does not prove that nothing else happened. The manager does not record
 every operation that fails, and `prune_actions` drops entries after seven days
 unless it keeps them for what is deployed. So a reviewed state seen seven days
-after our last read could hide an entry made since. The policy therefore
-admits no worker from 2026-12-31 19:00Z (`reviewedUntil`), 35 minutes before
-that, and **the route stops then unless it has been reviewed again**. A request
-whose worker was admitted just before may still be sent. A new
-entry in the report refuses it sooner.
+after our last read could hide an entry made since. The policy therefore admits
+no worker from 2026-12-31 19:00Z (`reviewedUntil`), 35 minutes before that, and
+**the route stops then unless it has been reviewed again**. A request whose
+worker was admitted just before may still be sent. While a new entry is in the
+report, the report is refused.
 
-The clock is the CVM's, which the host supplies. With a false clock an entry can
-be dropped early, also that of a deployment which then succeeds. So this policy
-does not prove that a host and an operator who work together hid nothing.
-Neither did the single pin before it.
+The manager's clock is the CVM's, which the host supplies. With a false clock an
+entry can be dropped early, also that of a deployment which then succeeds. So
+this policy does not prove that a host and an operator who work together hid
+nothing. Neither did the single pin before it.
 
 The policy also pins the reviewed machine's instance ID, which its measured
 boot events carry, so this history is accepted from that machine only.

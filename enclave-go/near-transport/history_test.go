@@ -56,7 +56,8 @@ func historyDigest(t *testing.T, actions []near.ComposeManagerAction) string {
 // seven days, the last compose_manager_started, and for the file of each
 // deployed record an anchor plus later compose_up/compose_down entries for that
 // file. The anchor is the last compose_up with the record's commit and file
-// digest, else the last one of the file, whatever its services or outcome.
+// digest (those it has), else the last one of the file, whatever its services or
+// outcome.
 // anchors maps each file to that index.
 func pruned(actions []near.ComposeManagerAction, cutoff time.Time, anchors map[string]int) []near.ComposeManagerAction {
 	started := -1
@@ -85,8 +86,7 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 		t.Fatalf("reviewed history digest %s, want %s", got, histories[0])
 	}
 	// Assumed: the report does not carry the manager's deployed records, which
-	// decide these. With others it could age into a state that is not listed in
-	// policy.go, which is refused.
+	// decide these.
 	want := []string{}
 	anchors := map[string]int{
 		"prod/GLM-5.3-Flash-SGL-TP4.yaml":        0,
@@ -126,6 +126,9 @@ func TestUnreviewedHistoryRefused(t *testing.T) {
 	}
 	if !accepts(reviewedDeployment(actions)) {
 		t.Fatal("reviewed history refused")
+	}
+	if dedicated(reviewDay)(t.Context(), "z-ai/other", reviewedDeployment(actions)) == nil {
+		t.Fatal("another model accepted")
 	}
 	next := near.ComposeManagerAction{"action": "compose_up", "timestamp": "2026-12-24T12:00:00+00:00", "tag": "v0.0.749",
 		"commit": "b79a959588d118d9e8b7408b06543f12d8ab5ae5", "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
@@ -181,10 +184,10 @@ func TestReviewExpires(t *testing.T) {
 			t.Fatalf("at %s: want accepted=%v", at, pass)
 		}
 		asked := false
-		catalog := verifyCatalog(near.GoldenMeasurementsVerifierFunc(func(context.Context, near.VerifiedAttestation, []near.VerifiedAttestation) (*near.GoldenMeasurementsResult, error) {
+		catalog := options("synthetic", near.GoldenMeasurementsVerifierFunc(func(context.Context, near.VerifiedAttestation, []near.VerifiedAttestation) (*near.GoldenMeasurementsResult, error) {
 			asked = true
 			return &near.GoldenMeasurementsResult{}, nil
-		}), func() time.Time { return at })
+		}), func() time.Time { return at }).GoldenMeasurements
 		_, err := catalog.Verify(t.Context(), goodGateway(), []near.VerifiedAttestation{goodWorker(t)})
 		if (err == nil) != pass || asked != pass {
 			t.Fatalf("catalog at %s: want accepted=%v, asked=%v", at, pass, asked)
