@@ -693,6 +693,68 @@ func TestChutesFailureIsSharedByAll(t *testing.T) {
 	}
 }
 
+// TestChutesHandsOutANonceOnce: when the first invocation's fetch of the
+// instances was refused, those that waited ask for them at the same time. Each
+// list replaces the pool, and may have nonces that were handed out from the one
+// before. The provider takes a nonce once, so the pool hands it out once.
+func TestChutesHandsOutANonceOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		nonces []string
+	}{
+		{name: "each list has its own"},
+		{name: "both lists have the same", nonces: []string{"1", "2", "3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lists atomic.Int64
+				provider := &chutesInMemory{nonces: tc.nonces, before: func(_ context.Context, request string) (int, error) {
+					if request == chutesInstances {
+						// The second list is asked for before the first is there, and
+						// comes when a nonce of that one has been handed out.
+						time.Sleep(time.Duration(lists.Add(1)) * time.Second)
+					}
+					return http.StatusOK, nil
+				}}
+				client := provider.client(t)
+				asked, answerNow := 0, make(chan struct{})
+				first := startChutes(sendcheck.With(t.Context(), func() error {
+					if asked++; asked == 1 {
+						return nil // the listing
+					}
+					<-answerNow
+					return errClaimEnded
+				}), client)
+				synctest.Wait()
+				second, third := startChutes(t.Context(), client), startChutes(t.Context(), client)
+				synctest.Wait()
+				close(answerNow)
+				if got := <-first; !errors.Is(got.err, errClaimEnded) {
+					t.Errorf("control: the first ended with %v, want the refusal of its check", got.err)
+				}
+				for _, end := range []<-chan invocationEnd{second, third} {
+					if got := <-end; !got.answered() {
+						t.Errorf("an invocation that waited = %q, %v; want an answer", got.answer, got.err)
+					}
+				}
+				if got := lists.Load(); got != 2 {
+					t.Errorf("the instances were asked for %d times, want once by each that waited", got)
+				}
+
+				// A nonce is forgotten when no list that has it is used any more.
+				time.Sleep(chutesNonceMemory)
+				provider.nonces = []string{"later"}
+				if got := <-startChutes(t.Context(), client); !got.answered() {
+					t.Errorf("a later invocation = %q, %v; want an answer", got.answer, got.err)
+				}
+				if len(client.takenNonces) != 1 {
+					t.Errorf("%d nonces are remembered, want the last one", len(client.takenNonces))
+				}
+			})
+		})
+	}
+}
+
 // TestFetchOnceForACanceledInvocation: nothing changes for an invocation that is
 // canceled itself. When the one that fetched is canceled with it, both get the
 // very error of the fetch, and there is no second fetch. When the fetch was

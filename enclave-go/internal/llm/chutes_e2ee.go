@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -32,6 +33,10 @@ const (
 	chutesModelMapTTL       = 5 * time.Minute
 	chutesDiscoveryMaxBytes = 4 << 20
 	chutesMaxInstanceTries  = 5
+	// chutesNonceMemory is twice as long as a list of nonces is used
+	// (refreshNoncePool), since a list can come later than another one that has
+	// the same nonce.
+	chutesNonceMemory = 2 * time.Minute
 )
 
 var chutesUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
@@ -86,7 +91,11 @@ type chutesE2EEClient struct {
 
 	nonceMu    sync.Mutex
 	noncePools map[string]*chutesNoncePool
-	nonceGroup singleflight.Group
+	// takenNonces has the instance and the nonce of each invocation, and until
+	// when to remember them. A nonce is good for one invocation, and two lists
+	// that were asked for at the same time may both have it.
+	takenNonces map[[2]string]time.Time
+	nonceGroup  singleflight.Group
 
 	proofMu    sync.RWMutex
 	proofCache map[string]chutesVerificationResult
@@ -104,6 +113,7 @@ func newChutesE2EE(apiKey string) *chutesE2EEClient {
 		now:            time.Now,
 		modelMap:       make(map[string]string),
 		noncePools:     make(map[string]*chutesNoncePool),
+		takenNonces:    make(map[[2]string]time.Time),
 		proofCache:     make(map[string]chutesVerificationResult),
 		verifyEvidence: verifyChutesEvidenceWithSidecar,
 	}
@@ -380,17 +390,23 @@ func (c *chutesE2EEClient) takeCachedInvocation(poolKey string, excluded map[str
 	}
 	for index := range pool.instances {
 		instance := &pool.instances[index]
-		if _, skip := excluded[instance.InstanceID]; skip || len(instance.Nonces) == 0 {
+		if _, skip := excluded[instance.InstanceID]; skip {
 			continue
 		}
-		nonce := instance.Nonces[0]
-		instance.Nonces = instance.Nonces[1:]
-		return &chutesInvocation{
-			instanceID: instance.InstanceID,
-			configID:   instance.ConfigID,
-			version:    instance.Version,
-			e2ePubkey:  instance.E2EPubkey,
-			nonce:      nonce,
+		for len(instance.Nonces) > 0 {
+			nonce := instance.Nonces[0]
+			instance.Nonces = instance.Nonces[1:]
+			if _, taken := c.takenNonces[[2]string{instance.InstanceID, nonce}]; taken {
+				continue
+			}
+			c.takenNonces[[2]string{instance.InstanceID, nonce}] = c.now().Add(chutesNonceMemory)
+			return &chutesInvocation{
+				instanceID: instance.InstanceID,
+				configID:   instance.ConfigID,
+				version:    instance.Version,
+				e2ePubkey:  instance.E2EPubkey,
+				nonce:      nonce,
+			}
 		}
 	}
 	return nil
@@ -437,7 +453,9 @@ func (c *chutesE2EEClient) refreshNoncePool(ctx context.Context, apiKey, chuteID
 			return nil, errors.New("llm/chutes: discovery nonce lifetime is too short")
 		}
 		c.nonceMu.Lock()
-		c.noncePools[poolKey] = &chutesNoncePool{instances: valid, expiresAt: c.now().Add(ttl)}
+		now := c.now()
+		c.noncePools[poolKey] = &chutesNoncePool{instances: valid, expiresAt: now.Add(ttl)}
+		maps.DeleteFunc(c.takenNonces, func(_ [2]string, until time.Time) bool { return !now.Before(until) })
 		c.nonceMu.Unlock()
 		return nil, nil
 	})
