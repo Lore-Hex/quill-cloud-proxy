@@ -190,7 +190,10 @@ Consequences, each of which S or R said otherwise:
   not charged; if none was admitted, it gets the refusal that an ordinary
   request gets. A request that allows no fallbacks is given one route by
   the control plane; with several, an item is refused. An ordinary request
-  is offered, and refused, what it was before.
+  keeps the routes that only an item cannot take. When it asks for
+  confidential or trusted providers alone, a route that the gateway's list
+  does not admit is taken out for it in the same way, unless it allows no
+  fallbacks: then its list is judged as it came.
 - **A sealed create never selects another path.** It has an entry point
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in

@@ -125,9 +125,13 @@ order is the first step of its work instead**, and can be repeated:
    | The answer | The worker does |
    | --- | --- |
    | The order is new, filled, in part or in full, cancelled or expired, and the answer can be used: an expiry in today's form, the workspace, a ceiling price that is not negative, and a hold from 0 to 2^53 | Writes the record as registered, with D, the hold and the workspace, and goes on with the job. D is the record's deadline and what is compared with the manifest's bound: a book whose expiry is later than that bound is no reason to refuse its answer. A cancelled or expired order is brought to its end at once. One that is only filled has not ended yet |
-   | The order is rejected, which is too little credit, or the call is refused for certain with any code but `429` and `503` | Decides to end the job as `failed`, with the mapped code for every item (rule 18) |
-   | Anything else: the order is still being placed, a `429`, a `503`, which is also what a route that is not there is mapped to, an answer that cannot be used, or none | Lets the job go and tries again after the usual delay |
+   | The order is rejected, which is too little credit, or the call is refused for certain with any code but `429` and `503`, or with a `429` of the type `key_window_limit_exceeded` | Decides to end the job as `failed`, with the mapped code for every item (rule 18) |
+   | Anything else: the order is still being placed, another `429`, a `503`, which is also what a route that is not there is mapped to, an answer that cannot be used, or none | Lets the job go and tries again after the usual delay |
 
+   A `429` of the type `key_window_limit_exceeded` says that the order's hold is above
+   what is left of the key's daily, weekly or monthly limit. The control plane gives it
+   only for an order that the book has rejected, and a rejected order stays rejected: a
+   later registration of it could not succeed, also when the limit has room again.
 5. **From R on no registration is sent, and the job no longer leaves `registering`
    because of what the book said**, a refusal included. The custody clock is read for
    this right before each of the two is sent. A job that is still `registering` then is

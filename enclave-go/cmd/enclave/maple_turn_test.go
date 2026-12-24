@@ -113,6 +113,7 @@ func TestItemsTakeTurnsAtMaple(t *testing.T) {
 		{name: "the one after it is", open: "other", routes: []string{"maple", "other", "third"}, want: "model/a@third", after: quick, around: 2},
 		{name: "another model is nowhere to go", routes: []string{"maple", "model/b@other", "other"}, want: "model/a@maple", after: mapleTurnWindow},
 		{name: "another model at Maple is nowhere to go", routes: []string{"maple", "model/b@maple", "other"}, want: "model/a@maple", after: mapleTurnWindow},
+		{name: "the same model at Maple again is nowhere to go", routes: []string{"maple", "maple", "other"}, want: "model/a@maple", after: mapleTurnWindow},
 		{name: "nobody waits for a provider whose circuit is open", open: "maple", turn: true, routes: []string{"maple", "other"}, want: "model/a@other", after: quick, around: 1},
 		{name: "an item elsewhere", routes: []string{"other"}, want: "model/a@other", after: quick},
 		{name: "a request that is no item", ordinary: true, routes: []string{"maple", "other"}, want: "model/a@maple", after: quick},

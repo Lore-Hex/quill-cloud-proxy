@@ -1496,7 +1496,10 @@ func serveOneRequest(
 		return
 	}
 	req.NormalizeRouterModelAliases()
-	ctx = trustedrouter.WithRequestPrivacy(ctx, req.Model, req.Models, req.Provider)
+	// A fallback that the caller has switched off asks for no privacy level: it
+	// does not run, and NormalizeFallbackRouting drops it below.
+	runs, fallbacks := req.RunnableModels()
+	ctx = trustedrouter.WithRequestPrivacy(ctx, runs, fallbacks, req.Provider)
 	confidential = trustedrouter.ConfidentialOnly(ctx)
 	if trustedrouter.HasProviderPin(ctx) && (!trEnabled || bool(req.Deidentify) || req.Model == polyphemusModel) {
 		writeOpenAIError(conn, 400, "Provider pinning is unavailable for this operation.", "invalid_request_error", "provider_pin_unsupported", "provider.only")

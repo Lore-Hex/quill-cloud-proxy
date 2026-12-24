@@ -1,0 +1,38 @@
+name: Check sealing keys (gcp)
+
+# Clients seal batches to a key that the gateways hand out, until seven days
+# after it was made. This looks every hour whether the key that clients would use
+# now is good for another twelve hours, and how old the published custody list is.
+# What it asks, and what to do when it fails: tools/sealing_window_check.py.
+#
+# It only fails. infra/trust_check_alerts.tf in Lore-Hex/quill-router reads the
+# badge of such checks and notifies.
+
+on:
+  schedule:
+    - cron: "47 * * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: check-sealing-window
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Lore-Hex/quill-cloud-proxy'
+    runs-on: ubuntu-latest
+    # Four looks with ten minutes between them.
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Look at the custody list and the sealing keys
+        run: python3 tools/sealing_window_check.py
