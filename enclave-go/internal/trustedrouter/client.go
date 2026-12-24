@@ -5,6 +5,7 @@ package trustedrouter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -830,6 +831,43 @@ type RouteCandidate struct {
 	BYOKProvider        string                             `json:"byok_provider"`
 }
 
+// ownRoute is the route that the authorization names itself, the first of its
+// candidates when it has any.
+func (a *Authorization) ownRoute() RouteCandidate {
+	return RouteCandidate{
+		InferenceLocation:   a.InferenceLocation,
+		EndpointID:          a.EndpointID,
+		Model:               a.Model,
+		UpstreamModel:       a.UpstreamModel,
+		Provider:            a.Provider,
+		ProviderName:        a.ProviderName,
+		WaferZDRRequired:    a.WaferZDRRequired,
+		UsageType:           a.UsageType,
+		BYOKSecretRef:       a.BYOKSecretRef,
+		BYOKEncryptedSecret: a.BYOKEncryptedSecret,
+		BYOKCacheKey:        a.BYOKCacheKey,
+		BYOKProvider:        a.BYOKProvider,
+	}
+}
+
+// setOwnRoute makes route, one of the candidates, the one that the
+// authorization names itself. A member that the candidate leaves out stays as
+// it was, as it does when the candidate is used.
+func (a *Authorization) setOwnRoute(route RouteCandidate) {
+	a.InferenceLocation = route.InferenceLocation
+	a.EndpointID = cmp.Or(route.EndpointID, a.EndpointID)
+	a.Model = cmp.Or(route.Model, a.Model)
+	a.UpstreamModel = cmp.Or(route.UpstreamModel, a.Model)
+	a.Provider = cmp.Or(route.Provider, a.Provider)
+	a.ProviderName = route.ProviderName
+	a.WaferZDRRequired = route.WaferZDRRequired
+	a.UsageType = cmp.Or(route.UsageType, a.UsageType)
+	a.BYOKSecretRef = route.BYOKSecretRef
+	a.BYOKEncryptedSecret = route.BYOKEncryptedSecret
+	a.BYOKCacheKey = route.BYOKCacheKey
+	a.BYOKProvider = route.BYOKProvider
+}
+
 // InferenceLocationMetadata describes advertised availability, not proof of
 // the machine that served a request. Gateway Region is deliberately separate.
 type InferenceLocationMetadata struct {
@@ -1160,6 +1198,10 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 		c.retainShadowAuthorization(decoded, req, routeType)
 		startupStart.record(decoded.shadowSettlement != nil)
 	}
+	if err := keepSealedItemRoutes(ctx, decoded, req.FallbacksAllowed(), "/internal/gateway/authorize"); err != nil {
+		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
+		return nil, err
+	}
 	if err := validateConfidentialAuthorization(ctx, decoded); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
@@ -1358,6 +1400,10 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 		startupStart := c.recordStartupAdmissionStart(decoded, routeType)
 		c.retainShadowAuthorization(decoded, &qtypes.OpenAIChatRequest{}, routeType)
 		startupStart.record(decoded.shadowSettlement != nil)
+	}
+	if err := keepSealedItemRoutes(ctx, decoded, true, "/internal/gateway/authorize"); err != nil {
+		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
+		return nil, err
 	}
 	if err := validateConfidentialAuthorization(ctx, decoded); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)

@@ -150,6 +150,12 @@ var trustedManagedRoutes = map[[3]string]bool{
 	{"maple", "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"}:                   true,
 }
 
+// privateRoute is privateRouteAllowed for route, one of a's.
+func (a *Authorization) privateRoute(ctx context.Context, route RouteCandidate) bool {
+	return privateRouteAllowed(ctx, a.RouteType, route.Provider, route.Model, route.UpstreamModel, route.UsageType, route.BYOKProvider,
+		route.BYOKSecretRef != "" || route.BYOKEncryptedSecret != nil || route.BYOKCacheKey != "")
+}
+
 func privateRouteAllowed(ctx context.Context, routeType, provider, model, upstream, usage, keyProvider string, hasSecret bool) bool {
 	// RouteType is set locally, not decoded from the control-plane response.
 	if native := decide.TinfoilNative(model); native != "" {

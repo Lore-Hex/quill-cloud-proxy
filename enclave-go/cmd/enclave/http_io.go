@@ -1081,6 +1081,17 @@ func idempotencyReplayError(err error) (*trustedrouter.ControlPlaneError, bool) 
 	return controlErr, true
 }
 
+// sealedRouteRefusal is the message of a refusal that a sealed item's request
+// got at its authorization. It is written on every endpoint as a closed
+// route's refusal is (writeSealedRouteUnavailable), with the same code.
+func sealedRouteRefusal(err error) (string, bool) {
+	var refused *trustedrouter.ControlPlaneError
+	if !errors.As(err, &refused) || refused.StatusCode != http.StatusBadRequest || refused.Type != "sealed_route_unavailable" {
+		return "", false
+	}
+	return refused.Message, true
+}
+
 func writeGatewayAuthorizationError(w io.Writer, err error) {
 	if trustedrouter.IsVideoRoutingUnavailable(err) {
 		writeOpenAIError(w, http.StatusServiceUnavailable, messageFromControlPlaneError(err, "video routing unavailable"), "server_error", "video_routing_unavailable", "")
@@ -1092,6 +1103,10 @@ func writeGatewayAuthorizationError(w io.Writer, err error) {
 			w, http.StatusConflict, controlErr.Message,
 			"idempotency_replay", "idempotency_replay", "",
 		)
+		return
+	}
+	if message, ok := sealedRouteRefusal(err); ok {
+		writeOpenAIError(w, http.StatusBadRequest, message, "invalid_request_error", "sealed_route_unavailable", "")
 		return
 	}
 	writeErrorWithSourceHeaders(
@@ -1116,6 +1131,10 @@ func writeAnthropicGatewayAuthorizationError(w io.Writer, err error) {
 			},
 		})
 		writeJSONResponse(w, http.StatusConflict, body)
+		return
+	}
+	if message, ok := sealedRouteRefusal(err); ok {
+		writeOpenAIError(w, http.StatusBadRequest, message, "invalid_request_error", "sealed_route_unavailable", "")
 		return
 	}
 	writeAnthropicErrorWithSourceHeaders(

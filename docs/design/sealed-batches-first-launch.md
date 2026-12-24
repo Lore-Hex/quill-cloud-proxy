@@ -169,6 +169,20 @@ Consequences, each of which S or R said otherwise:
   listed member of another type refuses the item. The enclave holds the
   item to its routing wishes as it holds any request, and nothing of a
   sealed item is copied to a broadcast destination.
+- **An item goes only where it can be asked for.** The worker's check is
+  asked right before every request that carries anything of an item. Three
+  routes go through a separate process, where that cannot be done: Maple,
+  Privatemode and NEAR AI's GLM-5.3-Flash. Their clients refuse an item,
+  and such a refusal stops the job's work until a later pass, not the item
+  alone. The control plane does not know this, so the gateway takes those
+  routes out of what it is offered for an item and goes on with the rest,
+  in the order in which it was given. For a request that asks for
+  confidential or trusted providers alone it also takes out a route that
+  its own list does not admit, so that a route which the catalog has
+  gained since the release does not keep an item from the admitted ones.
+  An item for which nothing is left is answered with `400
+  sealed_route_unavailable` and is not charged. An ordinary request is
+  offered, and refused, what it was before.
 - **A sealed create never selects another path.** It has an entry point
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in

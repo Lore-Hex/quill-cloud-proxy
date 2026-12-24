@@ -54,6 +54,18 @@ var helperProviders = map[string]bool{"maple": true, "privatemode": true}
 // separate process. No item of a sealed batch goes to such a provider.
 func HelperProvider(provider string) bool { return helperProviders[provider] }
 
+// nearHelperModel is the one upstream model of near-ai that the gateway
+// reaches through a separate process (internal/llm, nearGLM). The provider's
+// other models are asked over the gateway's own connections.
+const nearHelperModel = "z-ai/glm-5.3-flash"
+
+// HelperRoute reports whether the gateway reaches the upstream model of
+// provider through a separate process, so that no item of a sealed batch can
+// be sent there.
+func HelperRoute(provider, upstreamModel string) bool {
+	return HelperProvider(provider) || provider == "near-ai" && upstreamModel == nearHelperModel
+}
+
 // ConfidentialAuctionRoute returns the unique compiled confidential upstream
 // model for the exact (provider, model) pair, or ok=false when no row or more
 // than one row matches.

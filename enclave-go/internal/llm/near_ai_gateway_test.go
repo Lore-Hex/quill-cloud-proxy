@@ -11,6 +11,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -63,6 +64,14 @@ func TestNearAIManagedRefusesCheckedOperations(t *testing.T) {
 	err := c.invokeManaged(ctx, &qtypes.OpenAIChatRequest{Model: nearGLM}, nil, io.Discard, InvokeOptions{UpstreamModel: nearGLM})
 	if !errors.Is(err, sendcheck.ErrHelperUnavailable) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// The rule by which a sealed batch item is kept off this route names the same
+// model.
+func TestNearAIManagedIsAHelperRoute(t *testing.T) {
+	if !trustedrouter.HelperRoute("near-ai", nearGLM) || trustedrouter.HelperRoute("near-ai", nearGLM+"-other") {
+		t.Fatalf("trustedrouter.HelperRoute does not name %s at near-ai alone", nearGLM)
 	}
 }
 
