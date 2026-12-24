@@ -775,25 +775,44 @@ carried it; each comes with an attestation token that names the sender's
 zone, and so its region. An instance starts to advertise an epoch when both
 of these hold:
 
-- it has held the epoch for at least 30 minutes;
+- it has held the epoch for at least 30 minutes, or the epoch was made at
+  least 12 hours ago;
 - for every region from which it has seen a valid request in the last 30
   minutes, it knows of a holder of the epoch in that region (itself, for
   its own region).
 
+The 30 minutes are the time that a new epoch is given to spread. An epoch
+made 12 hours ago has had that time, and a new instance that imports it
+does not wait it out again. The next epoch is due when the newest one has
+24 hours of its seal window left. If it is made in the first 12 of them, it
+is 12 hours old itself by the time that window ends, so a new instance
+always finds an epoch that it need not wait with. The exceptions are the
+first 12 hours after a cold start, and a next epoch that is made later than
+that (while the list is a release's transitional one, no epoch is made).
+
 Once it advertises an epoch it keeps doing so. Until then the epoch is
 `pending`: held, usable to open what a peer's client sealed, and not
 offered to clients by this instance. An instance that hears from nobody
-else meets the region condition after the 30 minutes too. The offer is
-visible only after a document mint. A new instance can open with an epoch
-as soon as it imports it, but its own 30-minute holding period starts at
-that import, however old the epoch is.
+else meets the region condition too. The offer is visible only after a
+document mint.
 
 This is evidence from the past. It shows that the epoch was held in those
-regions when their instances signed, not that those instances still run,
-and an instance that is kept from hearing the others advertises alone. Its
-purpose is that an epoch has normally spread before a client uses it. It is
-not what protects an epoch across a rollout; the gate and the drain state
-under "Operations" do that.
+regions when their instances signed, not that those instances still run.
+An instance that is kept from hearing the others advertises alone, and one
+that has just started can offer an old epoch before it has heard from every
+region. The purpose of the two conditions is that an epoch has normally
+spread before a client uses it. They are not what protects an epoch across
+a rollout; the gate and the drain state under "Operations" do that.
+
+A new instance can open with an epoch as soon as it imports it, and it can
+start to advertise an old one then. The answers that show a holder in each
+region arrive over a few seconds, though, and the first document is made in
+the same seconds. It often still lists the epoch as `pending`, or it is
+dropped because the epoch became advertised while its token was minted. The
+next document then waits for the launcher budget, five minutes. The wait is
+longest when a region it hears has no holder yet to answer its request, as
+when two regions are replaced at once: then the condition is met only with
+the next request of either side, up to 16.5 minutes later.
 
 The **preferred** epoch is the one clients should seal to: among advertised
 epochs with `now < seal_not_after` the newest, ties broken by the lowest
@@ -1507,10 +1526,13 @@ as interfaces.
   with one issue time; a clock that steps back.
 - **Creation and advertising**: no epoch is made by an instance its list
   does not name; a new epoch is `pending` for 30 minutes and until every
-  region heard from holds it; an instance whose answers everyone refuses
-  never advertises its own epoch while it hears the others; an instance
-  that hears nobody advertises after 30 minutes; advertising does not go
-  back.
+  region heard from holds it; an epoch that is 12 hours old is advertised
+  right after its import, unless a region heard from has no known holder,
+  the instance drains or it is under a boot hold; an instance that starts
+  at any time in a rotation finds such an epoch; an instance whose answers
+  everyone refuses never advertises its own epoch while it hears the
+  others; an instance that hears nobody advertises after 30 minutes;
+  advertising does not go back.
 - **A wrong recipient gets nothing.** The holder refuses when the digest is
   not in its accepted list, or only in an older or an unaccepted one; the
   list was signed by another workflow (for example the AWS one) or is in

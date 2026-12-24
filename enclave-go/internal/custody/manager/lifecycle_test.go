@@ -347,6 +347,157 @@ func TestRollingReplacementPreservesSingleEpoch(t *testing.T) {
 	})
 }
 
+// oldEpochFleet is what a test needs to start an instance beside one that has
+// run for more than 12 hours: a clock that can jump, and the stand-ins on it.
+type oldEpochFleet struct {
+	t        *testing.T
+	clock    *virtualClock
+	store    *memStore
+	launcher *testLauncher
+	lists    *testListPublisher
+}
+
+func newOldEpochFleet(t *testing.T) *oldEpochFleet {
+	f := &oldEpochFleet{t: t, clock: &virtualClock{}, store: newMemStore(), launcher: newTestLauncher(), lists: newTestListPublisher()}
+	f.store.nowFn, f.launcher.nowFn, f.lists.nowFn = f.clock.Now, f.clock.Now, f.clock.Now
+	return f
+}
+
+func (f *oldEpochFleet) start(store Store, name, digest, zone string) *testNode {
+	return startNodeWithClock(f.t, context.Background(), store, f.launcher, f.lists, f.clock.Now, name, digest, zone, nil)
+}
+
+// document returns the epochs that the instance's published document offers
+// for sealing and those it only holds.
+func (f *oldEpochFleet) document(n *testNode) (advertised, pending []string, published bool) {
+	body, ok := n.mgr.SealingKey()
+	if !ok {
+		return nil, nil, false
+	}
+	advertised, pending, _ = documentEpochIDs(f.t, verifySealingKeyEnvelope(f.t, f.launcher, []byte(body)).Document)
+	return advertised, pending, true
+}
+
+// Test 2b: A new instance beside a running fleet offers the fleet's epoch in
+// its first document when that epoch is old. A new epoch would be pending
+// there for 30 minutes. This fleet runs in one region, so the answer that
+// brings the epoch also shows a holder in every region that is heard.
+func TestReplacementOffersAnOldEpochInItsFirstDocument(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newOldEpochFleet(t)
+		v1, v2 := testDigest("v1"), testDigest("v2")
+		f.lists.publish(v1)
+		var fleet []*testNode
+		for _, zone := range []string{"us-central1-a", "us-central1-b"} {
+			n := f.start(f.store, "v1-"+zone, v1, zone)
+			defer n.stop()
+			fleet = append(fleet, n)
+		}
+
+		// Let the cold start make one epoch, after five minutes, and let it
+		// grow 12 hours old. The fleet renews its tokens after the jump.
+		time.Sleep(6 * time.Minute)
+		synctest.Wait()
+		epochs := epochIDSet(fleet[0].mgr.Keyring())
+		if len(epochs) != 1 || !slices.Equal(epochIDSet(fleet[1].mgr.Keyring()), epochs) {
+			t.Fatalf("the fleet holds %v and %v, want one epoch", epochs, epochIDSet(fleet[1].mgr.Keyring()))
+		}
+		f.clock.Jump(12 * time.Hour)
+		f.lists.publish(v1, v2)
+		time.Sleep(time.Minute)
+
+		replacement := f.start(f.store, "v2", v2, "us-east1-b")
+		defer replacement.stop()
+		for second := 1; ; second++ {
+			time.Sleep(time.Second)
+			synctest.Wait()
+			advertised, pending, published := f.document(replacement)
+			if !published {
+				if second == 60 {
+					t.Fatalf("no document a minute after the start; logs: %v", replacement.logs.snapshot())
+				}
+				continue
+			}
+			if !slices.Equal(advertised, epochs) || len(pending) != 0 {
+				t.Fatalf("the first document offers %v and holds %v back, want it to offer %v", advertised, pending, epochs)
+			}
+			return
+		}
+	})
+}
+
+// Test 2c: The longest wait for that offer. Two regions lose all their
+// instances and get new ones at the same moment. Each new instance reads the
+// other's first request before either holds the epoch. That request lists
+// nothing, nobody can answer it yet, and it is judged only once. So neither
+// knows of a holder in the other region before the next request, one steady
+// interval later, and the condition on the regions holds the offer back until
+// then.
+func TestTwoRegionsReplacedAtOnceOfferAnOldEpochAfterOneRequestInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newOldEpochFleet(t)
+		digest := testDigest("v1")
+		f.lists.publish(digest)
+
+		// The one holder that is left reads no request before the gate opens.
+		gate := make(chan struct{})
+		holder := f.start(gateListRequestsStore{Store: f.store, gate: gate}, "holder", digest, "us-central1-a")
+		defer holder.stop()
+		synctest.Wait()
+		record, err := holder.mgr.Keyring().Create()
+		if err != nil {
+			t.Fatalf("holder Create: %v", err)
+		}
+		epochs := []string{record.EpochID.String()}
+		f.clock.Jump(12 * time.Hour)
+		time.Sleep(time.Minute)
+
+		east := f.start(f.store, "east", digest, "us-east1-b")
+		defer east.stop()
+		europe := f.start(f.store, "europe", digest, "europe-west4-b")
+		defer europe.stop()
+		// No instance reads its own request, and the holder reads none yet.
+		// So if a request of one of the two was read, the other one read it.
+		wasRead := func(writer *testNode) bool {
+			f.store.mu.Lock()
+			defer f.store.mu.Unlock()
+			return slices.ContainsFunc(f.store.readCalls, func(read storeReadEvent) bool {
+				return writer.mgr.isOwnRequest(read.name)
+			})
+		}
+		for second := 1; ; second++ {
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if wasRead(east) && wasRead(europe) {
+				break
+			}
+			if second == 60 {
+				t.Fatal("the new instances have not read each other's request after a minute")
+			}
+		}
+
+		close(gate)
+		opened := time.Now()
+		time.Sleep(requestPollInterval + responsePollInterval)
+		synctest.Wait()
+		for _, n := range []*testNode{east, europe} {
+			if advertised, pending, _ := f.document(n); len(advertised) != 0 || !slices.Equal(pending, epochs) {
+				t.Fatalf("%s offers %v and holds %v back, want it to hold %v back while the other region has no known holder", n.name, advertised, pending, epochs)
+			}
+		}
+		// The other region's next request, the poll that finds it, and the
+		// next look at the document.
+		longest := requestIntervalSteady + requestIntervalSteady*requestJitterPercent/100 + requestPollInterval + docCheckInterval
+		time.Sleep(longest - time.Since(opened))
+		synctest.Wait()
+		for _, n := range []*testNode{east, europe} {
+			if advertised, _, _ := f.document(n); !slices.Equal(advertised, epochs) {
+				t.Fatalf("%s offers %v after %v, want %v", n.name, advertised, longest, epochs)
+			}
+		}
+	})
+}
+
 // pairedCreateLockStore holds the first lock attempt until both cold-start
 // creators have committed to attempting creation. A broken lock alone does
 // not force two creations: one node could otherwise import the other's epoch

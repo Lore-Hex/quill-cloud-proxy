@@ -21,17 +21,21 @@ func (k *Keyring) advertisedLocked(epoch *heldEpoch, now int64, canAdvertise boo
 }
 
 // spreadLocked reports whether an epoch may start to be advertised at now.
-// Both must hold: this instance has held it for at least 30 minutes; and
-// for every region from which a valid request was seen in the last 30
-// minutes, a holder of the epoch is known in that region, this instance's
-// own region being covered by itself. An instance that hears from nobody
-// therefore advertises after the 30 minutes.
+// Both must hold: this instance has held it for at least 30 minutes, or the
+// epoch was made at least 12 hours ago; and for every region from which a
+// valid request was seen in the last 30 minutes, a holder of the epoch is
+// known in that region, this instance's own region being covered by itself.
+// An instance that hears from nobody therefore advertises a new epoch after
+// the 30 minutes.
+//
+// The 30 minutes are the time a new epoch is given to spread. An old one has
+// had it, so a new instance that imports one does not wait them out again.
 //
 // What is known about holders is evidence from the past: it says that the
 // epoch was held in a region when an instance there signed, and it is kept
 // for as long as the epoch is. It does not expire, on purpose.
 func (k *Keyring) spreadLocked(epoch *heldEpoch, now int64) bool {
-	if now-epoch.heldSince < advertiseAfterSeconds {
+	if now-epoch.heldSince < advertiseAfterSeconds && now-epoch.record.CreatedAt < oldEpochSeconds {
 		return false
 	}
 	if k.unheard && now-k.unheardAt <= heardWindowSeconds {
