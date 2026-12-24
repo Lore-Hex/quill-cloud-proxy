@@ -274,7 +274,7 @@ func TestBatchNativeSettleClassifiesTerminalControlPlaneErrors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			httpClient := &http.Client{Transport: batchRoundTripFunc(func(request *http.Request) (*http.Response, error) {
-				if gatewayPath(request) != "/internal/gateway/settle" {
+				if request.URL.Path != "/internal/gateway/settle" {
 					t.Fatalf("path = %q", request.URL.Path)
 				}
 				return &http.Response{
@@ -286,7 +286,7 @@ func TestBatchNativeSettleClassifiesTerminalControlPlaneErrors(t *testing.T) {
 				}, nil
 			})}
 			authorizer := &batchNativeAuthorizer{
-				gateway: trustedrouter.New("https://trustedrouter.com", "internal", httpClient),
+				gateway: trustedrouter.New("https://trustedrouter.com", "internal", routerPaths(t, httpClient)),
 			}
 			handle, err := json.Marshal(batchNativeAuthorizationHandle{
 				AuthorizationID: "auth-1",

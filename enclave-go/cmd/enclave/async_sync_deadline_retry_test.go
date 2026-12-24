@@ -75,9 +75,9 @@ func serveAsyncSyncStream(t *testing.T, plane *asyncSyncPlane) string {
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case gatewayPath(r) == "/internal/gateway/authorize":
+		case r.URL.Path == "/internal/gateway/authorize":
 			_ = json.NewEncoder(w).Encode(f.Response)
-		case gatewayPath(r) != "/internal/gateway/settle":
+		case r.URL.Path != "/internal/gateway/settle":
 			t.Errorf("unexpected %s", r.URL.Path)
 			w.WriteHeader(http.StatusInternalServerError)
 		case r.Header.Get("X-TR-Settlement-Mode") == "async-v1":
@@ -101,7 +101,7 @@ func serveAsyncSyncStream(t *testing.T, plane *asyncSyncPlane) string {
 	t.Cleanup(func() { close(release) })
 	t.Setenv("TR_CONTROL_PLANE_BASE_URL", server.URL)
 	t.Setenv("TR_INTERNAL_GATEWAY_TOKEN", "test")
-	gateway := trustedrouter.New(server.URL, "test", server.Client())
+	gateway := trustedrouter.New(server.URL, "test", routerPaths(t, server.Client()))
 	req := &types.OpenAIChatRequest{Model: "openai/billing-v1", Stream: true, IdempotencyKey: "sync-deadline", StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}
 	auth, err := gateway.AuthorizeWithRoute(t.Context(), "key", req, "chat.completions")
 	if err != nil {

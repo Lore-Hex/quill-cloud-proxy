@@ -158,7 +158,7 @@ func TestVideoUnseededAuthorizationErrorBytesUnchanged(t *testing.T) {
 	for _, errorType := range []string{"legacy_type", "video_routing_unavailable"} {
 		t.Run(errorType, func(t *testing.T) {
 			control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if gatewayPath(r) != "/internal/gateway/authorize" || r.Header.Get("X-Quill-Video-Allowed-Providers") != "" {
+				if r.URL.Path != "/internal/gateway/authorize" || r.Header.Get("X-Quill-Video-Allowed-Providers") != "" {
 					t.Errorf("unexpected call: %s %v", r.URL.Path, r.Header)
 				}
 				w.Header().Set("Retry-After", "1")
@@ -166,7 +166,7 @@ func TestVideoUnseededAuthorizationErrorBytesUnchanged(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"error":{"message":"legacy unavailable","type":%q,"code":"legacy_code"}}`, errorType)
 			}))
 			defer control.Close()
-			s := &videoService{control: trustedrouter.New(control.URL, "internal", control.Client()), providers: video.NewRegistryWithProviders(video.NewFALVideoClientAt("test", control.URL, control.Client()))}
+			s := &videoService{control: trustedrouter.New(control.URL, "internal", routerPaths(t, control.Client())), providers: video.NewRegistryWithProviders(video.NewFALVideoClientAt("test", control.URL, control.Client()))}
 			var got, want bytes.Buffer
 			s.serveCreate(t.Context(), &got, []byte(`{"model":"minimax/h3-max","prompt":"cube"}`), "test", "idem")
 			writeErrorWithSourceHeaders(&want, 503, "legacy unavailable", "router", map[string]string{"Retry-After": "1"})

@@ -193,6 +193,11 @@ func inMemoryGateway(rt func(*http.Request) (*http.Response, error)) *trustedrou
 	return trustedrouter.New("https://trustedrouter.com", "internal-test", &http.Client{Transport: roundTripFunc(rt)})
 }
 
+// inMemoryRouter is inMemoryGateway for a test whose requests are sent again.
+func inMemoryRouter(t testing.TB, rt func(*http.Request) (*http.Response, error)) *trustedrouter.Client {
+	return trustedrouter.New("https://trustedrouter.com", "internal-test", routerPaths(t, &http.Client{Transport: roundTripFunc(rt)}))
+}
+
 func jsonResponse(r *http.Request, status int, body string) *http.Response {
 	return &http.Response{
 		StatusCode: status,
@@ -720,7 +725,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 			var releaseOnce sync.Once
 			release := func() { releaseOnce.Do(func() { close(releaseSettle) }) }
 			defer release()
-			gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
+			gateway := inMemoryRouter(t, func(r *http.Request) (*http.Response, error) {
 				close(settleEntered)
 				<-releaseSettle
 				return jsonResponse(r, http.StatusOK, `{"data":{"settled":true,"cost_microdollars":10}}`), nil
@@ -987,7 +992,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 					}
 					sent <- r.URL.Path + " " + body.IdempotencyKey + body.RequestID
 				}
-				switch gatewayPath(r) {
+				switch r.URL.Path {
 				case "/v1/models", "/models":
 					return jsonResponse(r, http.StatusOK, selectionTestCatalog), nil
 				case "/internal/gateway/authorize":
@@ -1442,8 +1447,8 @@ func TestASettleOutOfTimeIsSavedWhenItsGatewayDies(t *testing.T) {
 				syncCalls := 0
 				var began time.Time // of the settle, which tries async-v1 first
 				var older []time.Duration
-				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-					if gatewayPath(r) == "/internal/gateway/settle" && r.Header.Get("X-TR-Settlement-Mode") == "" {
+				gateway := inMemoryRouter(t, func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/internal/gateway/settle" && r.Header.Get("X-TR-Settlement-Mode") == "" {
 						mu.Lock()
 						older = append(older, time.Since(began))
 						mu.Unlock()
@@ -1455,9 +1460,9 @@ func TestASettleOutOfTimeIsSavedWhenItsGatewayDies(t *testing.T) {
 						return nil, err // as net/http.Transport does
 					}
 					switch {
-					case gatewayPath(r) == "/internal/gateway/authorize":
+					case r.URL.Path == "/internal/gateway/authorize":
 						return jsonResponse(r, http.StatusOK, authBody), nil
-					case gatewayPath(r) != "/internal/gateway/settle":
+					case r.URL.Path != "/internal/gateway/settle":
 						return nil, errors.New("unexpected path: " + r.URL.Path)
 					case r.Header.Get("X-TR-Settlement-Mode") == "async-v1":
 						mu.Lock()

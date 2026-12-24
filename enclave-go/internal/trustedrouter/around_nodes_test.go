@@ -1,6 +1,7 @@
 package trustedrouter
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -104,6 +105,36 @@ func TestASavedTerminalsOtherSignatureStaysWithItsPath(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// This boot's own saved terminal is sent around the nodes, signed for where it
+// goes: that is how the outbox clears while they are gone.
+func TestThisBootsSavedTerminalGoesAroundTheNodes(t *testing.T) {
+	client, signer := stageDTestClient(t, nil)
+	body := []byte(`{"authorization_id":"auth_once"}`)
+	saved, err := spendlease.SignAuthorize(signer, http.MethodPost, settlePath, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent []*http.Request
+	client.httpc = goneNodes(t, &sent, `{"data":{"settled":true}}`)
+	terminal := FrozenTerminal{Path: settlePath, Body: body, BaseURL: client.baseURLs[0], BootAuth: saved.HeaderValue()}
+	if _, err := client.PostFrozenTerminal(t.Context(), terminal); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 2 {
+		t.Fatalf("paths = %v, want two attempts", sentPaths(sent))
+	}
+	for i, r := range sent {
+		got, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("attempt %d sent %s, want %s", i+1, got, body)
+		}
+		requireAttempt(t, signer, r, i+1, settlePath, body)
 	}
 }
 

@@ -179,8 +179,8 @@ func TestRetryExhaustionParksTheFrozenTerminal(t *testing.T) {
 
 	posted := captured()
 	// Each attempt is 3 tries at the pinned authority; two attempts posted.
-	if len(posted) < 2 {
-		t.Fatalf("router saw %d posts", len(posted))
+	if len(posted) != 6 {
+		t.Fatalf("router saw %d posts, want 6", len(posted))
 	}
 	for i, capture := range posted {
 		// The first of the three goes where the balancer sends it, the others

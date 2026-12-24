@@ -33,7 +33,7 @@ func TestFusionPanelSettlementOwnership(t *testing.T) {
 	settleAttempts := map[string]int{}
 	charged := map[string]int{}
 	refunded := map[string]int{}
-	gateway := trustedrouter.New("https://trustedrouter.com", "internal", &http.Client{
+	gateway := trustedrouter.New("https://trustedrouter.com", "internal", routerPaths(t, &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -44,7 +44,7 @@ func TestFusionPanelSettlementOwnership(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			switch gatewayPath(r) {
+			switch r.URL.Path {
 			case "/internal/gateway/authorize":
 				model := fmt.Sprint(body["model"])
 				id := "auth_" + strings.ReplaceAll(model, "/", "_")
@@ -66,7 +66,7 @@ func TestFusionPanelSettlementOwnership(t *testing.T) {
 				return nil, errors.New("unexpected path")
 			}
 		}),
-	})
+	}))
 
 	ctx := trustedrouter.WithRequestLogID(t.Context(), "rlog_0123456789abcdef0123456789abcdef")
 	req := &types.OpenAIChatRequest{Model: "trustedrouter/synth", Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hello"}}}

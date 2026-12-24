@@ -159,7 +159,7 @@ func TestSettlementRetryQueueRetriesSettleAndBroadcast(t *testing.T) {
 	const retryRequestLogID = "rlog_0123456789abcdef0123456789abcdef"
 	var settleBodies []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if gatewayPath(r) != "/internal/gateway/settle" {
+		if r.URL.Path != "/internal/gateway/settle" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		settleCalls++
@@ -193,7 +193,7 @@ func TestSettlementRetryQueueRetriesSettleAndBroadcast(t *testing.T) {
 		UsageType:       "Credits",
 	}
 	job := settlementRetryJob{
-		trGateway:     trustedrouter.New(server.URL, "internal", server.Client()),
+		trGateway:     trustedrouter.New(server.URL, "internal", routerPaths(t, server.Client())),
 		authorization: authz,
 		requestLogID:  retryRequestLogID,
 		clientContext: &types.ClientContext{
@@ -7282,7 +7282,7 @@ func TestServeOneResponsesNonStreamingFailsClosedWhenSettleFails(t *testing.T) {
 	bearer := "test-user-bearer"
 	var settleCalled bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch gatewayPath(r) {
+		switch r.URL.Path {
 		case "/internal/gateway/authorize":
 			_, _ = fmt.Fprint(w, `{"data":{"authorization_id":"auth_resp","workspace_id":"ws_1","api_key_hash":"key_1","model":"openai/gpt-4o-mini","endpoint_id":"openai/gpt-4o-mini@openai/prepaid","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`)
 		case "/internal/gateway/settle":
@@ -7295,7 +7295,7 @@ func TestServeOneResponsesNonStreamingFailsClosedWhenSettleFails(t *testing.T) {
 	}))
 	defer server.Close()
 
-	trGateway := trustedrouter.New(server.URL, "internal-token", server.Client())
+	trGateway := trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client()))
 	serverConn, client := net.Pipe()
 	defer client.Close()
 	go serveOne(context.Background(), serverConn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, trGateway, nil)
@@ -8753,7 +8753,7 @@ func newFusionGatewayRecorder(t *testing.T) (*trustedrouter.Client, *fusionGatew
 		if err != nil {
 			t.Fatalf("read body: %v", err)
 		}
-		switch gatewayPath(r) {
+		switch r.URL.Path {
 		case "/internal/gateway/authorize":
 			var payload map[string]any
 			if err := json.Unmarshal(body, &payload); err != nil {
@@ -8829,7 +8829,7 @@ func newFusionGatewayRecorder(t *testing.T) (*trustedrouter.Client, *fusionGatew
 			t.Fatalf("unexpected control-plane path %s", r.URL.Path)
 		}
 	}))
-	return trustedrouter.New(server.URL, "internal-token", server.Client()), recorder, server.Close
+	return trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client())), recorder, server.Close
 }
 
 // callRendezvous holds each scripted provider call until the expected number

@@ -390,10 +390,10 @@ func TestServeOneStageCLostAckReplayExecutesAndFinalizesOnce(t *testing.T) {
 			var originalPath string
 			var stored map[string]any
 			gateway := trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				switch gatewayPath(r) {
+				switch r.URL.Path {
 				case spendlease.RegisterPath:
 					return replayHTTPResponse(r, 200, `{"data":{"verified":true}}`), nil
-				case spendlease.AuthorizePath:
+				case spendlease.AuthorizePath, "/v1" + spendlease.AuthorizePath:
 					raw, err := io.ReadAll(r.Body)
 					if err != nil {
 						return nil, err

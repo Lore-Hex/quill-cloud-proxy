@@ -52,7 +52,7 @@ func (f *faultyControlPlane) serve(t *testing.T) *trustedrouter.Client {
 			_, _ = fmt.Fprintf(w, `{"error":{"message":"control plane says %d","type":"test"}}`, status)
 			return true
 		}
-		switch gatewayPath(request) {
+		switch request.URL.Path {
 		case "/internal/gateway/authorize":
 			f.log.authorize = append(f.log.authorize, body)
 			if f.authorizeStatus != nil && fail(f.authorizeStatus(len(f.log.authorize))) {
@@ -86,7 +86,7 @@ func (f *faultyControlPlane) serve(t *testing.T) *trustedrouter.Client {
 		}
 	}))
 	t.Cleanup(server.Close)
-	return trustedrouter.New(server.URL, "internal-token", server.Client())
+	return trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client()))
 }
 
 const hostedBody = `{"model":"typesafe-ai/jev",%s"state":"` + privateState + `","questions":{

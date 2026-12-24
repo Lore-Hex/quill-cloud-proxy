@@ -47,10 +47,10 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 					var out bytes.Buffer
 					settles := 0
 					var billed trustedrouter.Usage
-					gateway := trustedrouter.New("http://127.0.0.1:18080", "test", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					gateway := trustedrouter.New("http://127.0.0.1:18080", "test", routerPaths(t, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 						body := ""
 						status := 200
-						switch gatewayPath(r) {
+						switch r.URL.Path {
 						case "/internal/gateway/authorize":
 							encoded, _ := json.Marshal(map[string]any{"data": auth})
 							body = string(encoded)
@@ -101,7 +101,7 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 							t.Fatalf("unexpected path %s", r.URL.Path)
 						}
 						return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
-					})})
+					})}))
 					req := &types.OpenAIChatRequest{Model: "test-model", Stream: stream, StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hi"}}}
 					options := []llm.InvokeOptions{{Model: "test-model", Provider: "anthropic", EndpointID: "served"}}
 					provider := &fakeStreamingLLM{}
@@ -540,9 +540,9 @@ func TestMessagesWriteFailureHasOneBillingOutcome(t *testing.T) {
 				out.failAt = "event: content_block_delta"
 			}
 			settles, refunds := 0, 0
-			gateway := trustedrouter.New("http://127.0.0.1:18080", "test", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gateway := trustedrouter.New("http://127.0.0.1:18080", "test", routerPaths(t, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				status, body := 200, ""
-				switch gatewayPath(r) {
+				switch r.URL.Path {
 				case "/internal/gateway/authorize":
 					encoded, _ := json.Marshal(map[string]any{"data": auth})
 					body = string(encoded)
@@ -561,7 +561,7 @@ func TestMessagesWriteFailureHasOneBillingOutcome(t *testing.T) {
 					t.Fatalf("unexpected control-plane path: %s", r.URL.Path)
 				}
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
-			})})
+			})}))
 			body := []byte(`{"model":"test-model","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 			serveMessages(t.Context(), out, &fakeStreamingLLM{}, body, gateway, nil, "test-key", "", "cost-write-failure", requestAttributionHeaders{})
 			wantSettles, wantRefunds, wantRetries := 1, 0, 0
