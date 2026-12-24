@@ -197,9 +197,9 @@ func TestTRReleaseFields(t *testing.T) {
 	const pricing = "https://ci-admin-next-loki.centralus.cloudapp.azure.com/api/gateway/pricing"
 	const workload = `{"containers":[{"digest":"` + firstImage + `","image":"ghcr.io/confidential-dot-ai/confidential-inference/gateway@` + firstImage + `","env":{"values":{"GATEWAY_PRICING_URL":"` + pricing + `","CI_FRAMEWORK_RELEASE":"v0.26.5","CI_FRAMEWORK_RELEASE_BUNDLE_SHA256":"` + firstBundle + `"}}}],"egress":[]}`
 	// The real collector configuration is a single argument. The deployment label
-	// is fixed to "candidate" and pinned by the base shape; only the single
+	// is fixed to "production" and pinned by the base shape; only the single
 	// framework release label is normalized.
-	const arg = `--config=yaml:{"deployment_name":"candidate","attributes":[{"key":"k8s.cluster.name","value":"candidate"}],"log_statements":["set(log.cache[\"b\"][\"deployment\"], \"candidate\") where log.cache[\"keep\"] == true","set(log.cache[\"b\"][\"framework_release\"], \"v0.26.5\") where log.cache[\"keep\"] == true"]}`
+	const arg = `--config=yaml:{"deployment_name":"production","attributes":[{"key":"k8s.cluster.name","value":"production"}],"log_statements":["set(log.cache[\"b\"][\"deployment\"], \"production\") where log.cache[\"keep\"] == true","set(log.cache[\"b\"][\"framework_release\"], \"v0.26.5\") where log.cache[\"keep\"] == true"]}`
 	quoted, _ := json.Marshal(arg)
 	collector := `"telemetry-collector":{"containers":[{"args":{"argv":[` + string(quoted) + `]}}]}`
 	raw := `{"workloads":{"gateway-a":` + workload + `,"gateway-b":` + workload + `,` + collector + `}}`
@@ -219,6 +219,11 @@ func TestTRReleaseFields(t *testing.T) {
 	if got := trSlots([]byte(single), gateway, base); !slices.Equal(got, []string{"gateway-a"}) {
 		t.Fatalf("single slot = %v, want [gateway-a]", got)
 	}
+	oldB := strings.Replace(workload, `"values":{`, `"values":{"MODEL":"1017",`, 1)
+	mixed := `{"workloads":{"gateway-a":` + workload + `,"gateway-b":` + oldB + `,` + collector + `}}`
+	if got := trSlots([]byte(mixed), gateway, base); len(got) != 0 {
+		t.Fatalf("mixed gateway-b = %v, want none", got)
+	}
 	dupArg := strings.Replace(arg, `\"v0.26.5\")`, `\"v0.26.5\"), set(log.cache[\"b\"][\"framework_release\"], \"v0.26.5\")`, 1)
 	dupQuoted, _ := json.Marshal(dupArg)
 	dupCollector := `"telemetry-collector":{"containers":[{"args":{"argv":[` + string(dupQuoted) + `]}}]}`
@@ -227,9 +232,9 @@ func TestTRReleaseFields(t *testing.T) {
 		t.Fatal("accepted multiple framework_release labels")
 	}
 	for _, bad := range []string{
-		strings.Replace(updated, "candidate", "production-0123456789af", 1),
-		strings.ReplaceAll(updated, "candidate", "production-0123456789af"),
-		strings.ReplaceAll(updated, "candidate", "production"),
+		strings.Replace(updated, "production", "production-0123456789af", 1),
+		strings.ReplaceAll(updated, "production", "production-0123456789af"),
+		strings.ReplaceAll(updated, "production", "candidate"),
 		strings.Replace(updated, nextLabel.Replace(collector), collector, 1),
 		strings.Replace(updated, "== true", "== false", 1),
 		strings.Replace(updated, "framework_release", "other", 1),
