@@ -103,11 +103,12 @@ order is the first step of its work instead**, and can be repeated:
    there is at most one order and one hold, however often and from wherever it is
    registered.
 4. What the answer means, after today's mapping of a registration's errors has been
-   applied to it:
+   applied to it. An answer that names another order cannot be used, whatever else it
+   says, a rejection included:
 
    | The answer | The worker does |
    | --- | --- |
-   | The order is new, filled, in part or in full, cancelled or expired, and the answer can be used: no other order's id, an expiry, the workspace, a hold from 0 to 2^53, and what else is checked today | Writes the record as registered, with D, the hold and the workspace, and goes on with the job. A cancelled or expired order is brought to its end at once. One that is only filled has not ended yet |
+   | The order is new, filled, in part or in full, cancelled or expired, and the answer can be used: an expiry in today's form, the workspace, a ceiling price that is not negative, and a hold from 0 to 2^53 | Writes the record as registered, with D, the hold and the workspace, and goes on with the job. D is the record's deadline and what is compared with the manifest's bound: a book whose expiry is later than that bound is no reason to refuse its answer. A cancelled or expired order is brought to its end at once. One that is only filled has not ended yet |
    | The order is rejected, which is too little credit, or the call is refused for certain with any code but `429` and `503` | Decides to end the job as `failed`, with the mapped code for every item (rule 18) |
    | Anything else: the order is still being placed, a `429`, a `503`, which is also what a route that is not there is mapped to, an answer that cannot be used, or none | Lets the job go and tries again after the usual delay |
 
@@ -121,10 +122,11 @@ order is the first step of its work instead**, and can be repeated:
 
 **What is different for the caller.** Too little credit is no longer an answer to
 the create. A new create is answered `202`, a repeated one, or one whose write was
-confirmed by reading, `200`. Moments later the job has ended as `failed`: every item says
-`pool_insufficient_balance`, signed, and nothing was charged. If the refusal was not
-decided on before R, every item says `batch_item_not_run` instead. The bytes are
-used up with either, as those of every job that has ended, so after adding credit the
+confirmed by reading, `200`. The worker then learns of the refusal, and the job ends. If the
+write that decides on the refusal stands, it ends as `failed`, and every item says
+`pool_insufficient_balance`. If the one made at R stands, it ends as `expired`, and every item
+says `batch_item_not_run`. The items are signed and nothing is charged in both cases. The bytes
+are used up with either, as those of every job that has ended, so after adding credit the
 requests are sealed again. The text of the error says so. A caller that does not know
 whether a create was accepted sends the same bytes again, or reads the batch by its id.
 The order's life counts from the moment at which the book has it.
@@ -237,9 +239,12 @@ the owner's reads, status checks and cancellation fail. Finishing needs no live 
     move, sweep, give up or claim a Pool job never take a sealed record, in any state. An order
     that may still stand is cancelled once the decision is written, before H only. The end does
     not wait for it.
-19. A portion that the record names and that is not settled when the job ends stays in the
-    finished record as unresolved, with its closing numbers, or, if it was still open, with what
-    is needed to count them. It is named in the job's error-level line. A charge that the book
+19. A portion that the record names and that is not settled when the job ends stays in the active
+    record, beside the final selection, as unresolved: with its closing numbers, or, if it was
+    still open, with what is needed to count them. The finished record takes it over when it is
+    written. If the key is lost between the summary and that write, the summary stands, and the
+    active record stays until the bucket removes it. The portion is named in the job's
+    error-level line. A charge that the book
     made and the record never heard of leaves the ledger higher than the summary. Work for a
     portion that was not settled can stay unpaid until a person settles it, as step 3 says under
     "Money at the hard end".
@@ -274,15 +279,18 @@ first launch says under "Compensation". The owner says for which batch, and ther
   portion as a whole, so the ledger does not say what one item cost, nor always in which portion it was.
   The amount is agreed with the customer, also when nobody knows the portion, and nobody opens anything
   stored for that.
-- **The whole order**, when its key was lost, or an answer of the final selection is gone for good, so that
-  the customer could verify nothing in the time for reading. The batch's id is enough. All that the order
-  was charged is given back, what is booked later included. One read that broke off does not show that an
-  answer is gone.
+- **The whole order**, when the customer could verify nothing in the time for reading: its key was lost, an
+  answer of the final selection is gone for good, or the results were there to be read only when that time
+  was over, whatever time the summary gives. The batch's id is enough. All that the order was charged is
+  given back, what is booked later included. One read that broke off does not show that an answer is gone.
 
-All that is given back for an order, in either way, is together at most what the order was charged. The
-ledger keeps the order's hold and its release for more than a year, so that this can still be checked when
-the job's objects are gone. The tool for it does not take a Pool job's id today. It does before `accept`,
-and notes what was given back for which item, so that it is given back once.
+All that is given back for an order, in either way, is together at most what the order was charged: its
+hold less what was released. A claim is made within a year of the create, and the public text says so before
+`accept`. The ledger keeps an order's hold for 400 days, and its release and all that was given back
+without an end, so both sums are there for every claim that came in time, also when the job's objects are
+gone. A claim for the whole order that was settled before the order had ended in the book is looked at once
+more after that. The tool for all this does not take a Pool job's id today. It does before `accept`, and
+notes what was given back for which item or for the whole order, so that it is given back once.
 
 ## Who sees what
 
@@ -326,9 +334,10 @@ workspace for both, found by the same check of the key.
   one hold; no portion is settled twice; each item that was charged was named when its portion closed, and
   counts for one portion at most.
 - Registration: too little credit, a certain refusal, an order that is still being placed, a route that is
-  not there for a moment, no answer until R, an answer that was lost, a refusal that comes after R, a
-  decision sent before R that lands on either side of the one at R, an order that was filled or has ended
-  before the record says that it is registered.
+  not there for a moment, no answer until R, an answer that was lost, an answer about another order, a
+  rejection among them, an expiry in the book that is later than the manifest's bound, a refusal that comes
+  after R, a decision sent before R that lands on either side of the one at R, an order that was filled or
+  has ended before the record says that it is registered.
 - The lease, the epoch's permission, the portion's claim and H each end while a request, a signature, a
   write and a settlement wait to go out. What needs the one that has ended does not go out after it. A
   settlement whose answer was lost goes out again without the claim.
@@ -339,8 +348,8 @@ workspace for both, found by the same check of the key.
   because the key was deleted, with a kept answer that is gone before and after its portion closed and
   before and after the selection, with a settlement that was confirmed and never noted, and after a stop
   between any two steps of finishing, across H too: the status and the codes are those of the first
-  decision, and a summary that was on its way names what every later worker would sign. A refusal ends the
-  job at once and not at H. A read that fails is no evidence that an answer is gone.
+  decision, and a summary that was on its way names what every later worker would sign. A refusal whose
+  write stands starts the finishing at once, with the same pause at H. A read that fails is no evidence that an answer is gone.
 - A second create that lands after the job was finished and cleaned up: the finished record keeps its
   unresolved portion, with the same numbers.
 - An API key that is disabled between the registration and the first item: the order goes on.
@@ -362,8 +371,8 @@ workspace for both, found by the same check of the key.
 - A gateway that is stopped in the middle of an order; the same create sent twice; a finished read from a
   gateway without the key; a release and a rollback with an order open.
 - For each order: the hold, the charges and the release, against the order's row in the book, and the
-  charges against the signed summary: equal when every settlement was confirmed, and else different by the
-  unresolved portions and nothing else.
+  charges against the signed summary: equal when the record had noted every charge before the selection.
+  Whatever the ledger has more belongs to portions that are unresolved in the record.
 
 The orders that are filled need a confidential provider that sells in the book at that time. Without one
 they cannot be shown, and the switch stays where it is.
