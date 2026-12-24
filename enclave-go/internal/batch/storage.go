@@ -969,57 +969,70 @@ func (s *Service) loadSealedPoolJob(ctx context.Context, stored StoredObject) (a
 	return aj, nil
 }
 
-// loadSealedRead opens the record that a read with the two sealed headers
-// found under the id they hash to (docs/design/sealed-batches-step-3.md,
-// "Reading", step 6). It makes the checks of loadJob for the caller: 1 to 4,
-// with an active job whose epoch is lost given up for its owner as loadJob
-// gives one up; then 5, errStorageOwner for anyone but the owner. A job of
-// schema 2 that this image does not serve, an unsealed one, is then passed
-// over as everywhere else, errFormatNewer: it is reserved for a later image
-// (docs/design/sealed-batches-first-launch.md, "The storage reader"). Only
-// then is the record judged against the headers: it has to be a sealed
-// managed job of schema 2, and the header that the caller sent has to hash
-// to the manifest's header_hash (check 6). Any other record under an id
-// that only a sealed header gives, a job of today's format or of schema 1
-// among them, is in no state that a job can be in, and is answered as a
-// failed check, with the batch.custody_invalid line of check 6. The read's
-// operation is bound as loadJob binds one.
-func (s *Service) loadSealedRead(ctx context.Context, stored StoredObject, caller string, headerHash [sealedfmt.HashSize]byte) (job, error) {
-	op, data, err := s.openRecord(ctx, stored, caller)
-	if err != nil {
-		return job{}, err
+// decodeSealedRead decodes the record that is stored under name, with the
+// decoder of the kind of job that the name holds. It returns the batch object
+// that a sealed job's record shows under that name, the record's owner, and
+// check 4's comparison of the record with a verified context.
+func decodeSealedRead(name string, data []byte) (shown Batch, owner string, matches func(*heldJob) bool, err error) {
+	if id, ok := recordBatchID(name); ok && validAuctionBatchID(id) {
+		aj, err := decodeAuctionJob(data)
+		return sealedPoolBatch(name, aj), aj.OwnerLookupHash, func(h *heldJob) bool { return matchesPoolJob(aj, data, h) }, err
 	}
 	j, err := decodeJob(data)
+	return sealedManagedBatch(name, j), j.OwnerLookupHash, func(h *heldJob) bool { return matchesManagedJob(j, data, h) }, err
+}
+
+// loadSealedRead opens the record that a read with the two sealed headers
+// found under the id they hash to (docs/design/sealed-batches-step-3.md,
+// "Reading", step 6), a managed job's or a Pool job's as the name says. It
+// makes the checks of loadJob for the caller: 1 to 4, with an active job whose
+// epoch is lost given up for its owner as loadJob gives one up; then 5,
+// errStorageOwner for anyone but the owner. A job of schema 2 that this image
+// does not serve, an unsealed one or a Pool job with other terms than the
+// first version's, is then passed over as everywhere else, errFormatNewer: it
+// is reserved for a later image (docs/design/sealed-batches-first-launch.md,
+// "The storage reader"). Only then is the record judged against the headers:
+// it has to be a sealed job of schema 2, and the header that the caller sent
+// has to hash to the manifest's header_hash (check 6). Any other record under
+// an id that only a sealed header gives, a job of today's format or of
+// schema 1 among them, is in no state that a job can be in, and is answered as
+// a failed check, with the batch.custody_invalid line of check 6. The read's
+// operation is bound as loadJob binds one.
+func (s *Service) loadSealedRead(ctx context.Context, stored StoredObject, caller string, headerHash [sealedfmt.HashSize]byte) (sealedJob, error) {
+	op, data, err := s.openRecord(ctx, stored, caller)
+	if err != nil {
+		return sealedJob{}, err
+	}
+	shown, recordOwner, matches, err := decodeSealedRead(stored.Name, data)
 	if err != nil {
 		check := 4
 		if op == nil {
 			check = 1
 		}
-		return job{}, s.invalidRecord(stored.Name, op, check)
+		return sealedJob{}, s.invalidRecord(stored.Name, op, check)
 	}
 	if op == nil {
-		if j.OwnerLookupHash != caller {
-			return job{}, errStorageOwner
+		if recordOwner != caller {
+			return sealedJob{}, errStorageOwner
 		}
-		return job{}, s.invalidRecord(stored.Name, nil, 6)
+		return sealedJob{}, s.invalidRecord(stored.Name, nil, 6)
 	}
-	if !matchesManagedJob(j, data, op.job) {
-		return job{}, s.invalidRecord(stored.Name, op, 4)
+	if !matches(op.job) {
+		return sealedJob{}, s.invalidRecord(stored.Name, op, 4)
 	}
 	if _, owner := op.job.forCaller(caller); !owner {
-		return job{}, errStorageOwner
+		return sealedJob{}, errStorageOwner
 	}
 	if !servesHeldJob(op.job) {
-		return job{}, errFormatNewer
+		return sealedJob{}, errFormatNewer
 	}
-	if !sealedManagedContext(op.job) || op.job.seal.HeaderHash != headerHash {
-		return job{}, s.invalidRecord(stored.Name, op, 6)
+	if (!sealedManagedContext(op.job) && !sealedPoolContext(op.job)) || op.job.seal.HeaderHash != headerHash {
+		return sealedJob{}, s.invalidRecord(stored.Name, op, 6)
 	}
 	if err := s.bindOperation(ctx, op, caller); err != nil {
-		return job{}, err
+		return sealedJob{}, err
 	}
-	j.storage = op
-	return j, nil
+	return sealedJob{Batch: shown, storage: op}, nil
 }
 
 func (s *Service) loadAuctionJob(ctx context.Context, stored StoredObject, caller string) (auctionJob, error) {

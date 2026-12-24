@@ -279,9 +279,9 @@ func TestSealedFinishedReadJudgesHeadersFirst(t *testing.T) {
 	}
 }
 
-// A sealed create with a pool block is refused, so there is no sealed Pool
-// job to read: a Pool header is the 404 of an unknown batch, before any read.
-func TestSealedFinishedReadRefusesAPoolHeader(t *testing.T) {
+// A header with Pool terms is a Pool job's, and is judged as a managed job's
+// is: what is looked for then has that job's name.
+func TestSealedFinishedReadTakesAPoolHeader(t *testing.T) {
 	f := newSealedFixture(t)
 	terms := &sealedfmt.PoolTerms{
 		MaxPrice:     "150%",
@@ -298,12 +298,11 @@ func TestSealedFinishedReadRefusesAPoolHeader(t *testing.T) {
 	clearStoreActivity(f.store)
 	read, apiErr := f.service.prepareSealedRead(t.Context(), trustedrouter.LookupHash("owner"),
 		SealedReadHeaders{Header: header, Enc: enc, Sent: true}, batchInfo.ID)
-	if read != nil {
-		t.Fatal("a read was prepared")
+	if read != nil || apiErr != nil {
+		t.Fatalf("a Pool job without a summary: %v %+v", read, apiErr)
 	}
-	wantAPIError(t, "a Pool header", apiErr, 404, "not_found")
-	if gets := storeGets(f.store); len(gets) != 0 {
-		t.Fatalf("the store was read: %q", gets)
+	if gets := storeGets(f.store); !slices.Equal(gets, []string{summaryNameOf(t, batchInfo.ID)}) {
+		t.Fatalf("the read got %q", gets)
 	}
 }
 

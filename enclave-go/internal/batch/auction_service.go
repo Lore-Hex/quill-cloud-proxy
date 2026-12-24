@@ -196,9 +196,9 @@ type auctionJob struct {
 	// Schema 2 members, which check 4 compares with the manifest as it does
 	// for a managed record (docs/design/sealed-batches-first-launch.md, "The
 	// storage reader"). Under schema 1 neither is set, so every existing
-	// record keeps its exact bytes, and no image writes a Pool record of
-	// schema 2. EndBound is a pointer for the reason given at the managed
-	// record's.
+	// record keeps its exact bytes. Only a sealed Pool job's record is of
+	// schema 2 (docs/design/sealed-pool-orders.md). EndBound is a pointer for
+	// the reason given at the managed record's.
 	Sealed   bool   `json:"sealed,omitempty"`
 	EndBound *int64 `json:"end_bound,omitempty"`
 	// Ending is set in the active record of a sealed job alone, once it is

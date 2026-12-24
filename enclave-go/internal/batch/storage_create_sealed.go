@@ -133,9 +133,9 @@ func sealedTooLargeError() *APIError {
 	}
 }
 
-// SealedAnswer is the answer to a managed sealed batch create, for the
-// caller to send: either a non-nil Err or an HTTP status with the exact JSON
-// response body.
+// SealedAnswer is the answer to a sealed batch create, for the caller to
+// send: either a non-nil Err or an HTTP status with the exact JSON response
+// body.
 //
 // An unsigned answer about the job needs permission for the create's
 // epoch and every record epoch it used. This includes a 200, whose signed
@@ -171,9 +171,9 @@ func (a SealedAnswer) Held() bool {
 	return a.keys != nil && a.keys.MayUse(a.epochs.create, a.epochs.records...)
 }
 
-// CreateSealed handles a managed sealed batch create. It returns either a
-// non-nil *APIError or an HTTP status with the exact JSON response body: the
-// answer of CreateSealedAnswer, with its permission asked as it returns.
+// CreateSealed handles a sealed batch create. It returns either a non-nil
+// *APIError or an HTTP status with the exact JSON response body: the answer
+// of CreateSealedAnswer, with its permission asked as it returns.
 func (s *Service) CreateSealed(ctx context.Context, bearer string, raw []byte) (int, []byte, *APIError) {
 	answer := s.CreateSealedAnswer(ctx, bearer, raw)
 	if !answer.Held() {
@@ -182,9 +182,9 @@ func (s *Service) CreateSealed(ctx context.Context, bearer string, raw []byte) (
 	return answer.Status, answer.Body, answer.Err
 }
 
-// CreateSealedAnswer handles a managed sealed batch create and returns its
-// answer, whose permission the caller asks for right before it sends it
-// (SealedAnswer).
+// CreateSealedAnswer handles a sealed batch create, of a managed job or, with
+// a pool block, of a Pool job. It returns the create's answer, whose
+// permission the caller asks for right before it sends it (SealedAnswer).
 func (s *Service) CreateSealedAnswer(ctx context.Context, bearer string, raw []byte) SealedAnswer {
 	if !s.work.enter() {
 		return SealedAnswer{Err: stoppedAPIError()}

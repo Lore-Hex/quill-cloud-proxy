@@ -18,19 +18,28 @@ import (
 // that carries the create's header and encapsulation in TR-Sealed-Header and
 // TR-Sealed-Enc is answered, once the job's final summary is stored, with the
 // summary as stored and every answer as returned, by index. It needs no epoch,
-// no manifest and no record, and it verifies nothing: the client does.
+// no manifest and no record, and it verifies nothing: the client does. A Pool
+// job is read in the same way, with the answers of the runs that its summary
+// names (docs/design/sealed-pool-orders.md, "Reading").
 
-// sealedServedFor is how long a finished sealed job is served after its
-// summary's ended_at. No object of a sealed managed job was written more than
-// 25 hours before its ended_at, so at the end of these 28 days the oldest is
-// at most 29 days and one hour old, and the bucket's 30-day rule has removed
-// none of them (docs/design/sealed-batches-first-launch.md, "No removal but
-// finishing's and the bucket's 30-day rule").
-const sealedServedFor = 28 * 24 * time.Hour
+// How long a finished sealed job is served after its summary's ended_at.
+const (
+	// No object of a sealed managed job was written more than 25 hours before
+	// its ended_at, so at the end of these 28 days the oldest is at most 29 days
+	// and one hour old, and the bucket's 30-day rule has removed none of them
+	// (docs/design/sealed-batches-first-launch.md, "No removal but finishing's
+	// and the bucket's 30-day rule").
+	sealedServedFor = 28 * 24 * time.Hour
+	// A sealed Pool job runs for up to three days and 25 hours, so its oldest
+	// object can be that old at its ended_at. 25 days later it is 29 days and
+	// one hour old, as for a managed job (docs/design/sealed-pool-orders.md,
+	// "What is taken").
+	sealedPoolServedFor = 25 * 24 * time.Hour
+)
 
 // errSealedAnswer is a stored answer that a finished read cannot hand on: it
-// is missing, not in its one spelling, or not the answer of the index whose
-// name it is stored under.
+// is missing, not in its one spelling, or not the answer of the index, and for
+// a Pool job of the run, whose name it is stored under.
 var errSealedAnswer = errors.New("batch: a sealed job's stored answer cannot be read")
 
 // SealedReadHeaders are the values of a read's TR-Sealed-Header and
@@ -52,6 +61,9 @@ type SealedFinishedRead struct {
 	store   ObjectStore
 	batchID string
 	count   int64
+	// runs is, for a Pool job, the run whose answer the summary names for
+	// each item, one for every index. A managed job's answers have no runs.
+	runs    []string
 	opening []byte
 	next    int64
 	// released says that the SealedRead that holds this read was released.
@@ -73,8 +85,11 @@ func (r *SealedFinishedRead) Next(ctx context.Context) ([]byte, bool, error) {
 	if r.next >= r.count {
 		return nil, false, nil
 	}
-	index := r.next
-	name, err := sealedfmt.AnswerName(r.batchID, index, "")
+	index, run := r.next, ""
+	if r.runs != nil {
+		run = r.runs[index]
+	}
+	name, err := sealedfmt.AnswerName(r.batchID, index, run)
 	if err != nil {
 		return nil, false, err
 	}
@@ -89,7 +104,7 @@ func (r *SealedFinishedRead) Next(ctx context.Context) ([]byte, bool, error) {
 		return nil, false, errSealedAnswer
 	}
 	answer, _, err := sealedfmt.ParseStoredAnswer(stored.Data)
-	if err != nil || answer.Index != index || answer.Run != "" {
+	if err != nil || answer.Index != index || answer.Run != run {
 		return nil, false, errSealedAnswer
 	}
 	returned, err := answer.EncodeReturned()
@@ -104,15 +119,15 @@ func (r *SealedFinishedRead) Next(ctx context.Context) ([]byte, bool, error) {
 // caller whose key hashes to owner, before anything is read: they must both
 // be there once each, hash to the id asked for and name the caller as the
 // owner. Anything else is the 404 of an unknown batch, so a read reveals
-// nothing of a job but to the one owner its id is bound to. Only a managed
-// job is read here: a sealed create with a pool block is refused, so no
-// sealed Pool job exists in the first launch.
+// nothing of a job but to the one owner its id is bound to. A header with Pool
+// terms hashes to a Pool job's id, and every name that is looked at after this
+// is a name of that kind of job.
 func sealedReadBatch(owner string, headers SealedReadHeaders, id string) (sealedfmt.Batch, *APIError) {
 	if !headers.Sent || headers.Repeated || headers.Header == "" || headers.Enc == "" {
 		return sealedfmt.Batch{}, unknownBatchAPIError()
 	}
 	batch, err := sealedfmt.BatchFromReadHeaders(headers.Header, headers.Enc)
-	if err != nil || batch.ID != id || batch.Header.Owner != owner || batch.Header.Pool != nil {
+	if err != nil || batch.ID != id || batch.Header.Owner != owner {
 		return sealedfmt.Batch{}, unknownBatchAPIError()
 	}
 	return batch, nil
@@ -121,8 +136,11 @@ func sealedReadBatch(owner string, headers SealedReadHeaders, id string) (sealed
 // readSealedSummary looks for the final summary of the batch whose headers
 // sealedReadBatch judged. It returns the read of the finished job; or nil and
 // no answer when there is no summary; or the answer to give: 410
-// batch_expired from 28 days after the summary's ended_at on, and a storage
-// failure for a look that fails or a summary that does not read.
+// batch_expired from 28 days after the summary's ended_at on, and from 25 days
+// for a Pool job, and a storage failure for a look that fails or a summary
+// that does not read. A Pool job's summary says for each item which run's
+// answer counts. It has to name every item once, or nothing of the job is
+// sent.
 func (s *Service) readSealedSummary(ctx context.Context, batch sealedfmt.Batch) (*SealedFinishedRead, *APIError) {
 	id := batch.ID
 	stored, found, err := lookForSummary(ctx, s.store, id)
@@ -137,14 +155,24 @@ func (s *Service) readSealedSummary(ctx context.Context, batch sealedfmt.Batch) 
 	if err != nil {
 		return nil, internalAPIError("batch results unavailable")
 	}
-	if !s.sealedClock().Before(time.Unix(summary.EndedAt, 0).Add(sealedServedFor)) {
+	servedFor := sealedServedFor
+	if batch.Header.Pool != nil {
+		servedFor = sealedPoolServedFor
+	}
+	if !s.sealedClock().Before(time.Unix(summary.EndedAt, 0).Add(servedFor)) {
 		return nil, &APIError{Status: 410, Message: "batch expired", Type: "invalid_request_error", Code: "batch_expired"}
+	}
+	var runs []string
+	if batch.Header.Pool != nil {
+		if runs, err = sealedfmt.KeptRuns(summary.Kept, batch.Header.Count); err != nil {
+			return nil, internalAPIError("batch results unavailable")
+		}
 	}
 	opening, err := sealedfmt.ReadResponseOpening(id, summary.Status, data)
 	if err != nil {
 		return nil, internalAPIError("batch results unavailable")
 	}
-	return &SealedFinishedRead{store: s.store, batchID: id, count: batch.Header.Count, opening: opening}, nil
+	return &SealedFinishedRead{store: s.store, batchID: id, count: batch.Header.Count, runs: runs, opening: opening}, nil
 }
 
 // SealedRead is the answer to a read of a sealed job that carries the two
@@ -230,7 +258,8 @@ func (r *SealedRead) Release() {
 //  1. the caller is authenticated as today;
 //  2. the headers are judged before anything is read (sealedReadBatch);
 //  3. a job whose final summary is stored is the finished-answers branch,
-//     served for 28 days from the summary's ended_at;
+//     served for 28 days from the summary's ended_at, and a Pool job for 25
+//     (docs/design/sealed-pool-orders.md, "Reading");
 //  4. the job's lost marker is the 410 sealing_key_lost of its owner;
 //  5. the record, active or finished, is opened with the checks of a read and
 //     the sixth (loadSealedRead). An active record is answered with its
@@ -292,7 +321,8 @@ func (s *Service) readSealed(ctx context.Context, bearer string, headers SealedR
 		}
 		return nil, storageAPIError(err)
 	}
-	for _, name := range []string{activeJobName(id), terminalJobName(id)} {
+	names := jobNamesOf(id)
+	for _, name := range []string{names.active, names.finished} {
 		stored, err := s.store.Get(ctx, name)
 		if definitelyAbsent(stored, err) {
 			continue
@@ -307,11 +337,11 @@ func (s *Service) readSealed(ctx context.Context, bearer string, headers SealedR
 		if err != nil {
 			return finishedOr(storageAPIError(err))
 		}
-		if name == terminalJobName(id) {
+		if name == names.finished {
 			return finishedOr(internalAPIError("batch results unavailable"))
 		}
 		h := j.storage.job
-		_, body, apiErr, _ := s.sealedAcceptedAnswer(http.StatusOK, sealedActiveBatch(j.Batch), h.epoch, h.seal.HeaderHash)
+		_, body, apiErr, _ := s.sealedAcceptedAnswer(http.StatusOK, j.Batch, h.epoch, h.seal.HeaderHash)
 		if apiErr != nil {
 			return nil, apiErr
 		}
@@ -331,7 +361,7 @@ func sealedHeaderRequiredError() *APIError {
 	}
 }
 
-// sealedClock is the clock that the 28 days of a finished sealed job are
+// sealedClock is the clock that the days of a finished sealed job are
 // measured on: the custody clock, which finishing writes ended_at by. An
 // instance that runs no custody has none, and uses the service's clock, as
 // the custody clock itself does until its keyring is ready.
