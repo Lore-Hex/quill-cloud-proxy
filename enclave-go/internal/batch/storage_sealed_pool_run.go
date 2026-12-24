@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -235,8 +236,15 @@ type sealedPoolPass struct {
 	// the pass began: it finishes the job from what is stored, and calls
 	// neither the book nor a provider. Any other pass stops at the hard end.
 	late bool
+	// replaceSummary is the generation of an object at the summary's name that
+	// is not the job's summary, 0 when nothing is there.
+	replaceSummary int64
 	// input is the job's opened input, once the pass needed it (openInput).
 	input *auctionEncryptedPayload
+	// orderEnded says that the book has told this pass that the job's order
+	// has ended, and canceling waits for a cancellation that it asked for.
+	orderEnded bool
+	canceling  sync.WaitGroup
 	// finished says that the job's active record is gone, and again that the
 	// pass did not fail and still wants another one after the usual delay.
 	finished, again bool
@@ -343,6 +351,7 @@ func (p *sealedPoolPass) nextAttempt(err error) int64 {
 // whatever its record says.
 func (p *sealedPoolPass) run(ctx context.Context) error {
 	defer func() {
+		p.canceling.Wait()
 		if p.input != nil {
 			clearRequests(p.input.Requests)
 		}
@@ -350,15 +359,26 @@ func (p *sealedPoolPass) run(ctx context.Context) error {
 	if err := p.op.check(); err != nil {
 		return err
 	}
-	if _, _, _, err := p.service.lookForSealedSummary(ctx, p.op); err != nil {
+	summary, found, replace, err := p.service.lookForSealedSummary(ctx, p.op)
+	if err != nil {
 		return err
 	}
-	if job, _ := p.lease.snapshot(); job.State == auctionStateRegistering && job.Ending == nil && !p.late {
+	if found {
+		return p.finishFrom(ctx, summary)
+	}
+	p.replaceSummary = replace
+
+	job, _ := p.lease.snapshot()
+	if job.State == auctionStateRegistering && job.Ending == nil && !p.late {
 		if err := p.register(ctx); err != nil {
 			return err
 		}
+		job, _ = p.lease.snapshot()
 	}
-	return nil
+	if job.Ending == nil && !p.late {
+		return nil
+	}
+	return p.finish(ctx, nil)
 }
 
 // sealedPoolJobDue reports whether the look through the stored jobs starts a

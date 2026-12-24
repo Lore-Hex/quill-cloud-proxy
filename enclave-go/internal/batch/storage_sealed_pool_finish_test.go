@@ -1,0 +1,477 @@
+package batch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+)
+
+func repeated(code string, n int) []string { return slices.Repeat([]string{code}, n) }
+
+// A refused order's job is finished in the pass that learned of the refusal:
+// every item has the refusal's code, nothing was charged, and no order is left
+// to be cancelled.
+func TestSealedPoolFinishesARefusedJob(t *testing.T) {
+	w := newSealedPoolWork(t, nil)
+	w.orders.registerFn = w.placed("rejected", nil)
+	if err := w.pass(t, w.service); err != nil {
+		t.Fatal(err)
+	}
+	summary := w.requireFinished(t, sealedPoolEnd{status: StatusFailed, codes: repeated("pool_insufficient_balance", 3)})
+	if summary.FinalizedAt != w.custody() || len(w.orders.cancelReqs) != 0 {
+		t.Fatalf("finalized at %d, %d cancellations", summary.FinalizedAt, len(w.orders.cancelReqs))
+	}
+	if lines := w.logged("batch.final"); len(lines) != 1 || lines[0] != `batch.final id="`+w.id+`" status=failed completed=0 failed=3` {
+		t.Fatalf("logged %q", lines)
+	}
+	if lines := w.logged("batch.hard_end"); len(lines) != 0 {
+		t.Fatalf("logged %q", lines)
+	}
+}
+
+// Whether a registration that was not confirmed got to the book is not known,
+// so the order is cancelled once the job is ending, and so it is after a
+// refusal that says nothing of an earlier try. The end does not wait for it.
+func TestSealedPoolCancelsAnOrderThatMayStand(t *testing.T) {
+	for name, c := range map[string]struct {
+		answer orderAnswer
+		end    sealedPoolEnd
+	}{
+		"not confirmed in time": {end: sealedPoolEnd{status: StatusExpired, codes: notRun(3)}},
+		"refused later":         {answer: refusedBy(403, "key_disabled"), end: sealedPoolEnd{status: StatusFailed, codes: repeated("key_disabled", 3)}},
+	} {
+		for _, answers := range []bool{true, false} {
+			t.Run(name, func(t *testing.T) {
+				w := newSealedPoolWork(t, nil)
+				w.orders.registerFn = c.answer
+				if c.answer == nil {
+					w.waitTo(t, w.registerBefore())
+				}
+				w.orders.cancelFn = func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+					if _, aj := w.loaded(t, w.service); aj.Ending == nil {
+						t.Error("cancelled before the decision was written")
+					}
+					if !answers {
+						return nil, errors.New("no answer")
+					}
+					return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "canceled"}, nil
+				}
+				// The end does not wait: the record is still there when the
+				// cancellation is asked for, and gone when the pass is over.
+				held := make(chan struct{})
+				w.hooks.setBeforeDelete(func(name string) error {
+					if name == w.name {
+						close(held)
+					}
+					return nil
+				})
+				if err := w.pass(t, w.service); err != nil {
+					t.Fatal(err)
+				}
+				<-held
+				w.requireFinished(t, c.end)
+				want := []trustedrouter.AuctionOrderCancelRequest{{OrderID: w.pool.OrderID, APIKeyLookupHash: trustedrouter.LookupHash("owner")}}
+				if !reflect.DeepEqual(w.orders.cancelReqs, want) {
+					t.Fatalf("cancelled %+v", w.orders.cancelReqs)
+				}
+			})
+		}
+	}
+}
+
+// After the hard end and 45 seconds a job is finished from what is stored. The
+// grants that were not settled stay in the finished record: the one that was
+// closing with the numbers of its close, although one of its answers is gone
+// since, and the one that was open with those of the answers that are there.
+// They are named in one line, and nobody asks the book or the owner's key.
+func TestSealedPoolFinishesLate(t *testing.T) {
+	closing := auctionGrantSettleNumbers{DeliveredQuantity: 2, InputTokens: 12, CachedTokens: 8, OutputTokens: 10}
+	for name, clients := range map[string]bool{"with the clients": true, "without them": false} {
+		t.Run(name, func(t *testing.T) {
+			w := newSealedPoolWork(t, func(aj *auctionJob) {
+				sealedPoolRegistered(aj)
+				aj.GrantCostMicrodollars, aj.GrantsSettled = 700, true
+			})
+			w.keep(t, map[int]string{0: "grant-a", 1: "grant-a", 2: "grant-b"},
+				auctionJobGrant{ID: "grant-a", State: auctionGrantStateClosing, Settle: &closing},
+				auctionJobGrant{ID: "grant-b", State: auctionGrantStateOpen})
+			w.remove(t, w.answerName(t, 1))
+			w.waitTo(t, w.endBound()+45)
+			svc := w.workerOn(t, "worker-b", w.hooks, clients)
+			if err := w.pass(t, svc); err != nil {
+				t.Fatal(err)
+			}
+			summary := w.requireFinished(t, sealedPoolEnd{
+				status: StatusExpired, codes: []string{"", sealedNotRunCode, ""}, prompt: 20, completion: 10, cost: 700,
+				unresolved: []auctionJobGrant{
+					{ID: "grant-a", State: auctionGrantStateUnresolved, Settle: &closing},
+					{ID: "grant-b", State: auctionGrantStateUnresolved, Settle: &auctionGrantSettleNumbers{DeliveredQuantity: 1, InputTokens: 6, CachedTokens: 4, OutputTokens: 5}},
+				},
+			})
+			if summary.EndedAt != w.endBound() || summary.FinalizedAt != w.endBound()+45 {
+				t.Fatalf("finalized at %d, ended at %d", summary.FinalizedAt, summary.EndedAt)
+			}
+			if n := len(w.orders.registerReqs) + len(w.orders.statusReqs) + len(w.orders.cancelReqs) + len(w.grants.claimReqs) + len(w.grants.renewReqs) + len(w.grants.settleReqs); n != 0 {
+				t.Fatalf("%d calls to the book", n)
+			}
+			want := `batch.hard_end id="` + w.id + `" kind=pool what=pool_grant_unsettled grants="grant-a,grant-b" level=error`
+			if lines := w.logged("batch.hard_end"); len(lines) != 1 || lines[0] != want {
+				t.Fatalf("logged %q, want %q", lines, want)
+			}
+		})
+	}
+}
+
+// A job whose every item has a kept answer completes, also when it is finished
+// late, and one that was never registered is one that was not run.
+func TestSealedPoolLateStatus(t *testing.T) {
+	t.Run("every item has an answer", func(t *testing.T) {
+		w := newSealedPoolWork(t, sealedPoolRegistered)
+		w.keep(t, map[int]string{0: "grant-a", 1: "grant-a", 2: "grant-a"})
+		w.waitTo(t, w.endBound()+45)
+		if err := w.pass(t, w.service); err != nil {
+			t.Fatal(err)
+		}
+		w.requireFinished(t, sealedPoolEnd{status: StatusCompleted, codes: []string{"", "", ""}, prompt: 30, completion: 15})
+	})
+	t.Run("never registered", func(t *testing.T) {
+		w := newSealedPoolWork(t, nil)
+		w.waitTo(t, w.endBound()+4000)
+		if err := w.pass(t, w.service); err != nil {
+			t.Fatal(err)
+		}
+		if summary := w.requireFinished(t, sealedPoolEnd{status: StatusExpired, codes: notRun(3)}); summary.EndedAt != w.endBound() {
+			t.Fatalf("ended at %d", summary.EndedAt)
+		}
+	})
+}
+
+// A gateway that stops at any step of finishing leaves a job that the next one
+// finishes: with the status and the code of the first decision, one answer for
+// every item, and its signed summary.
+func TestSealedPoolFinishesAfterAStop(t *testing.T) {
+	t.Run("a refused job", func(t *testing.T) {
+		stopAtEveryStep(t, 1, func(t *testing.T) *sealedPoolWork {
+			w := newSealedPoolWork(t, func(aj *auctionJob) {
+				aj.Status, aj.Ending = StatusFinalizing, &sealedPoolEnding{Status: StatusFailed, Code: "order_too_large"}
+			})
+			// Whatever the book would say now, the decision is written.
+			w.orders.registerFn = w.placed("new", nil)
+			return w
+		}, func(t *testing.T, w *sealedPoolWork) {
+			w.requireFinished(t, sealedPoolEnd{status: StatusFailed, codes: repeated("order_too_large", 3)})
+			if len(w.orders.registerReqs) != 0 {
+				t.Fatal("an ending job was registered")
+			}
+		})
+	})
+	t.Run("a job with unsettled grants", func(t *testing.T) {
+		closing := auctionGrantSettleNumbers{DeliveredQuantity: 1, InputTokens: 6, CachedTokens: 4, OutputTokens: 5}
+		stopAtEveryStep(t, 1, func(t *testing.T) *sealedPoolWork {
+			w := newSealedPoolWork(t, sealedPoolRegistered)
+			w.keep(t, map[int]string{0: "grant-a"}, auctionJobGrant{ID: "grant-a", State: auctionGrantStateClosing, Settle: &closing})
+			w.waitTo(t, w.endBound()+45)
+			return w
+		}, func(t *testing.T, w *sealedPoolWork) {
+			w.requireFinished(t, sealedPoolEnd{
+				status: StatusExpired, codes: []string{"", sealedNotRunCode, sealedNotRunCode}, prompt: 10, completion: 5,
+				unresolved: []auctionJobGrant{{ID: "grant-a", State: auctionGrantStateUnresolved, Settle: &closing}},
+			})
+		})
+	})
+}
+
+// Finishing that is under way at the hard end stops, whatever it was at, and
+// one that begins after the 45 seconds goes on from the first decision.
+func TestSealedPoolFinishingStopsAtTheHardEnd(t *testing.T) {
+	for writes := 1; writes <= 7; writes++ {
+		w := newSealedPoolWork(t, nil)
+		refused := func(aj *auctionJob) {
+			aj.Status, aj.Ending = StatusFinalizing, &sealedPoolEnding{Status: StatusFailed, Code: "order_too_large"}
+		}
+		w.waitTo(t, w.endBound()-30)
+		lease, ctx, _ := w.lease(t, w.service)
+		if err := lease.update(ctx, refused); err != nil {
+			t.Fatal(err)
+		}
+		if err := lease.releaseAt(ctx, 0); err != nil {
+			t.Fatal(err)
+		}
+		// The claim, three answers, the selection, the summary and the
+		// finished record. The hard end comes right after one of them.
+		var n atomic.Int32
+		w.hooks.setAfterPut(func(string) error {
+			if int(n.Add(1)) == writes {
+				w.clocks.advance(30 * time.Second)
+				w.service.storage.marks.writeAll(context.Background())
+			}
+			return nil
+		})
+		w.service.concurrency = 1
+		if err := w.pass(t, w.service); !errors.Is(err, errHardEnd) {
+			t.Fatalf("the pass after write %d = %v", writes, err)
+		}
+		w.hooks.clearHooks()
+		_, aj := w.loaded(t, w.service)
+		if aj.NextAttemptAt != w.endBound()+45 || aj.LeaseOwner != "" || int(n.Load()) < writes {
+			t.Fatalf("after %d of %d writes: owner %q, next attempt %d", n.Load(), writes, aj.LeaseOwner, aj.NextAttemptAt)
+		}
+		var answers int
+		for _, name := range w.puts() {
+			if strings.HasPrefix(name, sealedfmt.PoolArtifactPrefix+w.id+"/answers/") {
+				answers++
+			}
+		}
+		if want := min(max(writes-1, 0), 3); answers != want {
+			t.Fatalf("%d answers were sent after %d writes, want %d", answers, writes, want)
+		}
+
+		w.serviceClock.advance(30 * time.Second)
+		w.waitTo(t, w.endBound()+45)
+		if err := w.pass(t, w.worker(t, "worker-b")); err != nil {
+			t.Fatal(err)
+		}
+		ended := w.endBound()
+		if writes >= 6 {
+			// The summary was stored in time.
+			ended -= 30
+		}
+		if summary := w.requireFinished(t, sealedPoolEnd{status: StatusFailed, codes: repeated("order_too_large", 3)}); summary.EndedAt != ended {
+			t.Fatalf("after write %d: ended at %d, want %d", writes, summary.EndedAt, ended)
+		}
+	}
+}
+
+// Once the record names the selection nothing changes it: an answer that is
+// lost later is still the one that is named, and what a second worker signs is
+// what the first one signed. The summary that lands first stands.
+func TestSealedPoolSelectionStands(t *testing.T) {
+	build := func(t *testing.T) *sealedPoolWork {
+		w := newSealedPoolWork(t, sealedPoolRegistered)
+		w.keep(t, map[int]string{0: "grant-a", 1: "grant-a"})
+		w.waitTo(t, w.endBound()+45)
+		return w
+	}
+	t.Run("an answer is lost after it", func(t *testing.T) {
+		w := build(t)
+		pass, ctx := w.begin(t, w.service)
+		if err := pass.selectAnswers(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := pass.lease.releaseAt(ctx, 0); err != nil {
+			t.Fatal(err)
+		}
+		_, selected := w.loaded(t, w.service)
+		lost := w.answerName(t, 1)
+		w.remove(t, lost)
+		if err := w.pass(t, w.worker(t, "worker-b")); err != nil {
+			t.Fatal(err)
+		}
+		object, _ := w.store.object(w.summaryName())
+		summary, err := sealedfmt.ParseSummary(object.data)
+		if err != nil || summary.Completed != 2 || summary.Failed != 1 || len(summary.Kept) != len(selected.KeptResults) || summary.Usage.PromptTokens != 20 {
+			t.Fatalf("summary %+v, %v; the record had selected %+v", summary, err, selected.KeptResults)
+		}
+		if _, ok := w.store.object(lost); ok {
+			t.Fatal("the lost answer was written again")
+		}
+	})
+	t.Run("a summary on its way", func(t *testing.T) {
+		w := build(t)
+		other := w.worker(t, "worker-b")
+		var once atomic.Bool
+		w.hooks.setBeforePut(func(name string) error {
+			// The first worker's summary is on its way when its lease runs
+			// out. The second worker finishes the job.
+			if name == w.summaryName() && once.CompareAndSwap(false, true) {
+				w.wait(t, 3*time.Minute)
+				if err := w.pass(t, other); err != nil {
+					t.Error(err)
+				}
+			}
+			return nil
+		})
+		if err := w.pass(t, w.service); err == nil {
+			t.Fatal("the first worker's pass did not fail")
+		}
+		summary := w.requireFinished(t, sealedPoolEnd{status: StatusExpired, codes: []string{"", "", sealedNotRunCode}, prompt: 20, completion: 10})
+		if summary.FinalizedAt != w.endBound()+45+180 || len(w.logged("batch.final")) != 1 {
+			t.Fatalf("finalized at %d; logged %q", summary.FinalizedAt, w.logged("batch.final"))
+		}
+	})
+}
+
+// A read that fails says nothing about the answer: nothing is decided, and the
+// next pass finds it. An answer that the store does not have is replaced by an
+// error answer.
+func TestSealedPoolFailedReadIsNoEvidence(t *testing.T) {
+	w := newSealedPoolWork(t, sealedPoolRegistered)
+	w.keep(t, map[int]string{0: "grant-a", 1: "grant-a", 2: "grant-a"})
+	w.waitTo(t, w.endBound()+45)
+	name := w.answerName(t, 1)
+	for _, failure := range []error{errors.New("503"), errors.Join(ErrNotFound, errors.New("not sure"))} {
+		w.hooks.setBeforeGet(func(_ context.Context, asked string) error {
+			if asked == name {
+				return failure
+			}
+			return nil
+		})
+		if err := w.pass(t, w.service); err == nil {
+			t.Fatal("the pass went on without the answer")
+		}
+		if _, aj := w.loaded(t, w.service); aj.Ending != nil || aj.NextAttemptAt == 0 {
+			t.Fatalf("ending %+v, next attempt %d", aj.Ending, aj.NextAttemptAt)
+		}
+		w.hooks.clearHooks()
+		w.wait(t, defaultAuctionRetryDelay)
+	}
+	if err := w.pass(t, w.service); err != nil {
+		t.Fatal(err)
+	}
+	w.requireFinished(t, sealedPoolEnd{status: StatusCompleted, codes: []string{"", "", ""}, prompt: 30, completion: 15})
+}
+
+// A create that was on its way for a long time can put its first record, and
+// its input, back after the job was finished and cleaned up. They are removed
+// again, and the finished record keeps the grant that was not settled.
+func TestSealedPoolLateCreateChangesNothing(t *testing.T) {
+	closing := auctionGrantSettleNumbers{DeliveredQuantity: 1, InputTokens: 6, CachedTokens: 4, OutputTokens: 5}
+	end := sealedPoolEnd{
+		status: StatusExpired, codes: []string{"", sealedNotRunCode, sealedNotRunCode}, prompt: 10, completion: 5,
+		unresolved: []auctionJobGrant{{ID: "grant-a", State: auctionGrantStateUnresolved, Settle: &closing}},
+	}
+	finished := func(t *testing.T) (*sealedPoolWork, []byte) {
+		w := newSealedPoolWork(t, sealedPoolRegistered)
+		input, _ := w.store.object(auctionInputObjectName(w.id))
+		w.keep(t, map[int]string{0: "grant-a"}, auctionJobGrant{ID: "grant-a", State: auctionGrantStateClosing, Settle: &closing})
+		w.waitTo(t, w.endBound()+45)
+		if err := w.pass(t, w.service); err != nil {
+			t.Fatal(err)
+		}
+		w.requireFinished(t, end)
+		return w, input.data
+	}
+	comeBack := func(t *testing.T, w *sealedPoolWork, input []byte) {
+		w.put(t, auctionInputObjectName(w.id), input)
+		first := w.pool
+		first.State, first.WorkspaceID, first.Status = auctionStateRegistering, "", StatusValidating
+		record, err := json.Marshal(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.writeRecord(t, record)
+	}
+	t.Run("the finished record is there", func(t *testing.T) {
+		w, input := finished(t)
+		before := w.generation(auctionTerminalJobName(w.id))
+		comeBack(t, w, input)
+		w.wait(t, time.Hour)
+		if err := w.pass(t, w.worker(t, "worker-b")); err != nil {
+			t.Fatal(err)
+		}
+		w.requireFinished(t, end)
+		if after := w.generation(auctionTerminalJobName(w.id)); after != before {
+			t.Fatal("the finished record was written again")
+		}
+		if n := len(w.registerRequests()); n != 0 {
+			t.Fatalf("%d registrations", n)
+		}
+	})
+	t.Run("it cannot be read", func(t *testing.T) {
+		w, input := finished(t)
+		comeBack(t, w, input)
+		w.wait(t, time.Hour)
+		w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+			if name == auctionTerminalJobName(w.id) {
+				return errors.New("503")
+			}
+			return nil
+		})
+		if err := w.pass(t, w.service); err == nil {
+			t.Fatal("the pass went on")
+		}
+		if _, ok := w.store.object(w.name); !ok {
+			t.Fatal("the record was removed")
+		}
+		w.hooks.clearHooks()
+		w.wait(t, defaultAuctionRetryDelay)
+		if err := w.pass(t, w.service); err != nil {
+			t.Fatal(err)
+		}
+		w.requireFinished(t, end)
+	})
+	t.Run("it is gone", func(t *testing.T) {
+		w, input := finished(t)
+		w.remove(t, auctionTerminalJobName(w.id))
+		comeBack(t, w, input)
+		w.wait(t, time.Hour)
+		if err := w.pass(t, w.service); err != nil {
+			t.Fatal(err)
+		}
+		none := end
+		none.unresolved = nil
+		w.requireFinished(t, none)
+	})
+}
+
+// The numbers of a signed summary end at 2^53.
+func TestSealedPoolUsageAtTheLimit(t *testing.T) {
+	const limit = 1 << 53
+	state := func(input, cached, output int64) auctionItemState {
+		return auctionItemState{finished: true, grantID: "grant-a", run: "1-1", capped: auctionCappedTokens{Input: input, Cached: cached, Output: output}}
+	}
+	for name, c := range map[string]struct {
+		states             []auctionItemState
+		charged            int64
+		prompt, completion int64
+		cost               int64
+	}{
+		"below":       {states: []auctionItemState{state(1, 2, 3), state(4, 5, 6)}, charged: 7, prompt: 12, completion: 9, cost: 7},
+		"at it":       {states: []auctionItemState{state(limit-2, 1, limit-1), state(1, 0, 1)}, charged: limit, prompt: limit, completion: limit, cost: limit},
+		"one above":   {states: []auctionItemState{state(limit-2, 1, limit-1), state(2, 0, 2)}, charged: limit + 1, prompt: limit, completion: limit, cost: limit},
+		"no response": {states: []auctionItemState{{finished: true, failed: true, run: "1-1"}}},
+	} {
+		usage := sealedPoolUsage(c.states, c.charged)
+		if int64(usage.PromptTokens) != c.prompt || int64(usage.CompletionTokens) != c.completion || int64(usage.CostMicrodollars) != c.cost || usage.IsBYOK {
+			t.Errorf("%s: %+v", name, usage)
+		}
+	}
+}
+
+// Of two workers one finishes the job. What the other one still had on its way
+// when its lease ended changes nothing.
+func TestSealedPoolOneWorkerFinishes(t *testing.T) {
+	w := newSealedPoolWork(t, sealedPoolRegistered)
+	w.keep(t, map[int]string{0: "grant-a"})
+	w.waitTo(t, w.endBound()+45)
+	other := w.worker(t, "worker-b")
+	var writes atomic.Int32
+	var taken atomic.Bool
+	w.hooks.setBeforePut(func(name string) error {
+		// The first worker's selection waits until its lease is over and the
+		// other worker has finished the job.
+		if name == w.name && writes.Add(1) == 3 && taken.CompareAndSwap(false, true) {
+			w.wait(t, 3*time.Minute)
+			if err := w.pass(t, other); err != nil {
+				t.Error(err)
+			}
+		}
+		return nil
+	})
+	if err := w.pass(t, w.service); !errors.Is(err, errLeaseLost) {
+		t.Fatalf("the first worker's pass = %v", err)
+	}
+	w.requireFinished(t, sealedPoolEnd{status: StatusExpired, codes: []string{"", sealedNotRunCode, sealedNotRunCode}, prompt: 10, completion: 5})
+	if lines := w.logged("batch.final"); len(lines) != 1 {
+		t.Fatalf("logged %q", lines)
+	}
+}
