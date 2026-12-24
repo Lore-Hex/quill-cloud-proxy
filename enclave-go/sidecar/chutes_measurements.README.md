@@ -2,7 +2,8 @@
 
 `chutes_measurements.json` contains the release-pinned snapshot fetched from
 `https://api.chutes.ai/servers/tee/measurements` on 2026-08-15, plus the eight
-live-verified 1.4.1 profiles and the reviewed 1.4.1, 1.5.0 and 1.6.0 profiles described below.
+live-verified 1.4.1 profiles and the reviewed 1.4.1, 1.5.0, 1.6.0, 1.6.1 and 1.6.2
+profiles described below.
 
 SHA-256: `11017f94fc2e9a0ad6eb1b1f5047516524469fa6fd5027817e660ec328ffc552`
 
@@ -10,6 +11,62 @@ The verifier accepts only an exact MRTD and runtime RTMR0 through RTMR3 match
 from this file. A Chutes measurement change therefore fails closed until the
 new public snapshot is reviewed, tested, committed, and deployed in a newly
 attested TrustedRouter image.
+
+## December 24, 2026 review of VM 1.6.1 and 1.6.2
+
+Chutes began moving its machines to VM 1.6.1 (released December 21) and 1.6.2
+(December 23). At 21:32 UTC on December 24 the public evidence endpoint listed
+41 machines behind the 17 TEE models of the public catalog that we refused. Both
+Kimi K3 machines and the only gemma-4-31B-it-heretic machine were among them.
+The 41 machines use exactly these nine profiles:
+
+| VM | Profile | Machines verified |
+| --- | --- | --- |
+| 1.5.0 | `8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]` | 1 |
+| 1.5.0 | `8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]` | 1 |
+| 1.6.1 | `8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]` | 1 |
+| 1.6.1 | `8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]` | 3 |
+| 1.6.1 | `8xpro_6000 [10.2.1, flat-188c-768g]` | 7 |
+| 1.6.1 | `8xpro_6000 [10.2.1, numa-124c-672g]` (seven GPUs) | 6 |
+| 1.6.1 | `8xpro_6000 [10.2.1, numa-124c-768g] (58443435b208)` | 14 |
+| 1.6.2 | `8xb300 [10.2.1, flat-252c-1944g]` | 2 |
+| 1.6.2 | `8xpro_6000 [10.2.1, numa-124c-768g] (58443435b208)` | 6 |
+
+Seven more were added that were not seen on a machine. Each joins a hardware
+layout (RTMR0) verified on a live 1.6 machine with a release (MRTD, RTMR1,
+RTMR2 and RTMR3) verified on another live machine, and Chutes publishes that
+exact combination. They let a reviewed machine take a reviewed release without
+an outage:
+
+* 1.6.1: `8xb300 [10.2.1, flat-252c-1944g]` and
+  `8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]`
+* 1.6.2: the `numa-124c-1128g-nvsw-node1`, `numa-188c-1128g-nvsw-node0` and
+  `numa-188c-1128g-nvsw-node1` H200 profiles, and the `flat-188c-768g` and
+  `numa-124c-672g` PRO 6000 profiles
+
+The other 34 published 1.6.1 and 1.6.2 profiles stay refused. The source is
+`https://api.chutes.ai/servers/tdx/measurements`, SHA-256
+`3a5e1da8ccd4de3f9ee6a5bfff3c0b76ff7aa4ef2c363d8652f0e71fb29fd909`. These are
+provider-published references, not a guest image rebuild.
+
+The nine were checked with fresh evidence, real Intel and NVIDIA verification
+and a candidate list that held only them. The image digest was compared with the
+published list. Two inputs come from authenticated discovery, which this check
+did not use: the instance's E2E public key and its config ID. The device nonce
+was read from the NVIDIA evidence and the config ID from the signed workload, so
+this check does not cover either binding to discovery. The gateway checks both on
+every request. No inference was sent.
+
+The signed evidence has the same layout in all three 1.6 releases:
+[attestation.py](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/src/sek8s/sek8s/services/attestation.py),
+[digest.py](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/src/sek8s/sek8s/workload/digest.py)
+and the
+[attestation proxy](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/src/attestation-proxy/attestation_proxy/service.py)
+are byte-identical at v1.6.0, v1.6.1 and v1.6.2. In `workload/runtime.py` only an
+error message changed. The other changes are listed in the
+[changelog](https://github.com/chutesai/sek8s/blob/9cc25b07742307204c7a0e2c44bc231c32299272/changelogs/vm/CHANGELOG.md).
+The verifier names each release it accepts, so a later one is refused until its
+attestation source has been reviewed.
 
 ## December 20, 2026 live fleet review
 

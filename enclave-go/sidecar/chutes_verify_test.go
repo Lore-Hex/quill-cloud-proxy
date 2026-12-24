@@ -723,9 +723,20 @@ func TestPinnedChutes160H200(t *testing.T) {
 	if validateChutesMeasurements([]chutesMeasurement{*m, *m}) == nil {
 		t.Fatal("duplicate pin allowed")
 	}
-	m.SwitchCount = nil
-	if validateChutesMeasurements([]chutesMeasurement{*m}) == nil {
-		t.Fatal("unspecified switch count allowed")
+	next := *m
+	next.Version = "1.6.3"
+	if validateChutesMeasurements([]chutesMeasurement{next}) == nil {
+		t.Fatal("a release whose attestation source was not reviewed is allowed")
+	}
+	for _, m.Version = range []string{"1.6.0", "1.6.1", "1.6.2"} {
+		if err := validateChutesMeasurements([]chutesMeasurement{*m}); err != nil {
+			t.Fatal(err)
+		}
+		unbound := *m
+		unbound.SwitchCount = nil
+		if validateChutesMeasurements([]chutesMeasurement{unbound}) == nil {
+			t.Fatalf("%s: unspecified switch count allowed", m.Version)
+		}
 	}
 }
 
@@ -809,7 +820,7 @@ func TestPinnedChutesKimiK3Version150RequiresAllRegisters(t *testing.T) {
 	}
 }
 
-// Profiles seen on live machines on December 20, 2026. Each shares its release's
+// Profiles reviewed on December 20 and 24, 2026. Each shares its release's
 // reviewed firmware, kernel and root filesystem; only RTMR0 differs.
 func TestPinnedChutesLiveFleetProfilesRequireAllRegisters(t *testing.T) {
 	verifier, err := newChutesVerifier()
@@ -832,6 +843,16 @@ func TestPinnedChutesLiveFleetProfilesRequireAllRegisters(t *testing.T) {
 			"BF258939C66258BD1F3174DA42CA6FE306FA392864DA1F95AB3F0EFA444B2F3E28B253E5F5EDCCE3026104E458929431",
 			"6656C2BAAD6AE4191F0CD49449DA57C9EB1DD1247A7B2C405B6A749CD05BC90FD8ED2FD64E6D7C591CC8011582101431",
 		},
+		"1.6.1": {
+			"D715721ABACF639B21CDBEBC48EEC7872B0969938C40D542C005A964AA8ED4A1EFA7ED88326413C2158A45758EC30C54",
+			"2FFD2CB173CE25B71F940EAFC0EFF4BFD7DBC9EC9A97B4E5BFA804B2261977AFAD8857D94EECF7F2D6589D6D7349B8E9",
+			"5D0DAEE83876C6E9028AE83E47C2941D23591C6F9D8C2EA7A4F5FE2B47E76CFD7275EDCE9B7DE53CB3C21BEF0913B7D7",
+		},
+		"1.6.2": {
+			"D715721ABACF639B21CDBEBC48EEC7872B0969938C40D542C005A964AA8ED4A1EFA7ED88326413C2158A45758EC30C54",
+			"118969D210AFEBB40EB2CC46147E204A3F6DD441ABC95A22225BF57C06807B84AA5AB95F3AFAFC7EBC982A4E7D33B0B7",
+			"B4882BB2531FF7F6A7834B7B8B2868C6D6871E638BB7BE0564F7CD3B52B6ED3FEB6E5DC0C62F36D10739879D98BA0E9F",
+		},
 	}
 	for _, test := range []struct {
 		version, name, rtmr0, gpu string
@@ -845,6 +866,22 @@ func TestPinnedChutesLiveFleetProfilesRequireAllRegisters(t *testing.T) {
 		{"1.5.0", "8xpro_6000 [10.2.1, numa-124c-768g] (e934882e4c94)", "CC19BAF05A9A8FE10475112C4A3C3B1F293203BFE23D345A95D8D33215E10421575BB5B921C4BA60B4771C252BB8BAA0", "pro_6000", -1},
 		{"1.5.0", "8xpro_6000 [10.2.1, numa-204c-768g]", "A5488B5F4CF1484DA23001E013A5AD3FF177836BF2CFDBDE55DACDED21B3EECE5DE43D4C4A2D5279F8ED8D24B9E072D6", "pro_6000", -1},
 		{"1.6.0", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]", "E1DF7202F45CA19AE8CA7F07567604651D7DFAEA25B907AC2880AE028CD986113413CE213F9ED56A7D28682B8DBE75B4", "h200", 4},
+		{"1.5.0", "8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]", "5B509103A3BF3C10DBF27A7DA030A3D7BA93A81C0C8844DE20E5DFEE77611644A39CC7236313E9D0A99A8A8A703BBFC9", "h200", -1},
+		{"1.5.0", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]", "BA81DBF034D968FD4BE0975C031CBE6451295D63CB509CD857372FC915DADA1B24FC4E1B0486DB4A276A9EFB49D415E6", "h200", -1},
+		{"1.6.1", "8xb300 [10.2.1, flat-252c-1944g]", "FB5E97CCEE2A2C94852E6B3DAC20B540814D4B7DE4FED59F60EB93BCED63AE63AC6DC52066F24E91412ECF78D6116F32", "b300", 0},
+		{"1.6.1", "8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]", "58C724A0130B15A706CAD280220C6EBD30147C4573380BC7DA1A499DB516AD8A18E54016A12EDDE32824C33AC3364CC3", "h200", 4},
+		{"1.6.1", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]", "34207AB63949683CEEEDB37CD42F8482DB020961912B19CA21C4629B559638079EADF2446CA032BF90FEB9E362D25769", "h200", 4},
+		{"1.6.1", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]", "E1DF7202F45CA19AE8CA7F07567604651D7DFAEA25B907AC2880AE028CD986113413CE213F9ED56A7D28682B8DBE75B4", "h200", 4},
+		{"1.6.1", "8xpro_6000 [10.2.1, flat-188c-768g]", "7609475A664A6F7A3907F25D322AAF62A1EED85516140147AB88A8964CAAAE05C7B24BB0F5CDF8DCF415277B88ED4A70", "pro_6000", 0},
+		{"1.6.1", "8xpro_6000 [10.2.1, numa-124c-672g]", "5337EA5B841D450C58A60A4AF2E7D5C93A3F82FF5BD82EE15D96BC67D0874C0D97170A0CA4BA1F08C056987F8DCF6D13", "pro_6000", 0},
+		{"1.6.1", "8xpro_6000 [10.2.1, numa-124c-768g] (58443435b208)", "4D4A2E18CB73024F719F5FE88ABF329B739CD9A01BB66736DCCEC6A0BB8C5E57B2D1D59B8A183385D500AD4C3FFAC6C6", "pro_6000", 0},
+		{"1.6.2", "8xb300 [10.2.1, flat-252c-1944g]", "FB5E97CCEE2A2C94852E6B3DAC20B540814D4B7DE4FED59F60EB93BCED63AE63AC6DC52066F24E91412ECF78D6116F32", "b300", 0},
+		{"1.6.2", "8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]", "58C724A0130B15A706CAD280220C6EBD30147C4573380BC7DA1A499DB516AD8A18E54016A12EDDE32824C33AC3364CC3", "h200", 4},
+		{"1.6.2", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]", "34207AB63949683CEEEDB37CD42F8482DB020961912B19CA21C4629B559638079EADF2446CA032BF90FEB9E362D25769", "h200", 4},
+		{"1.6.2", "8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]", "E1DF7202F45CA19AE8CA7F07567604651D7DFAEA25B907AC2880AE028CD986113413CE213F9ED56A7D28682B8DBE75B4", "h200", 4},
+		{"1.6.2", "8xpro_6000 [10.2.1, flat-188c-768g]", "7609475A664A6F7A3907F25D322AAF62A1EED85516140147AB88A8964CAAAE05C7B24BB0F5CDF8DCF415277B88ED4A70", "pro_6000", 0},
+		{"1.6.2", "8xpro_6000 [10.2.1, numa-124c-672g]", "5337EA5B841D450C58A60A4AF2E7D5C93A3F82FF5BD82EE15D96BC67D0874C0D97170A0CA4BA1F08C056987F8DCF6D13", "pro_6000", 0},
+		{"1.6.2", "8xpro_6000 [10.2.1, numa-124c-768g] (58443435b208)", "4D4A2E18CB73024F719F5FE88ABF329B739CD9A01BB66736DCCEC6A0BB8C5E57B2D1D59B8A183385D500AD4C3FFAC6C6", "pro_6000", 0},
 	} {
 		t.Run(test.version+" "+test.name, func(t *testing.T) {
 			decode := func(value string) []byte {
@@ -864,7 +901,11 @@ func TestPinnedChutesLiveFleetProfilesRequireAllRegisters(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if measurement.Version != test.version || measurement.Name != test.name || measurement.GPUCount != 8 ||
+			count := 8
+			if strings.Contains(test.name, "-672g") {
+				count = 7 // 96 GB for each of seven GPUs
+			}
+			if measurement.Version != test.version || measurement.Name != test.name || measurement.GPUCount != count ||
 				len(measurement.ExpectedGPUs) != 1 || measurement.ExpectedGPUs[0] != test.gpu {
 				t.Fatalf("unexpected profile: %+v", measurement)
 			}
@@ -900,10 +941,26 @@ func TestPinnedChutesRecentReleasesHoldOnlyReviewedProfiles(t *testing.T) {
 		"1.5.0 8xpro_6000 [10.2.1, numa-124c-768g] (e934882e4c94)": true,
 		"1.5.0 8xpro_6000 [10.2.1, numa-204c-768g]":                true,
 		"1.6.0 8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]":        true,
+		"1.5.0 8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]":        true,
+		"1.5.0 8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]":        true,
+		"1.6.1 8xb300 [10.2.1, flat-252c-1944g]":                   true,
+		"1.6.1 8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]":        true,
+		"1.6.1 8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]":        true,
+		"1.6.1 8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]":        true,
+		"1.6.1 8xpro_6000 [10.2.1, flat-188c-768g]":                true,
+		"1.6.1 8xpro_6000 [10.2.1, numa-124c-672g]":                true,
+		"1.6.1 8xpro_6000 [10.2.1, numa-124c-768g] (58443435b208)": true,
+		"1.6.2 8xb300 [10.2.1, flat-252c-1944g]":                   true,
+		"1.6.2 8xh200 [10.2.1, numa-124c-1128g-nvsw-node1]":        true,
+		"1.6.2 8xh200 [10.2.1, numa-188c-1128g-nvsw-node0]":        true,
+		"1.6.2 8xh200 [10.2.1, numa-188c-1128g-nvsw-node1]":        true,
+		"1.6.2 8xpro_6000 [10.2.1, flat-188c-768g]":                true,
+		"1.6.2 8xpro_6000 [10.2.1, numa-124c-672g]":                true,
+		"1.6.2 8xpro_6000 [10.2.1, numa-124c-768g] (58443435b208)": true,
 	}
 	seen := 0
 	for _, pinned := range verifier.measurements {
-		if pinned.Version != "1.5.0" && pinned.Version != "1.6.0" {
+		if pinned.Version < "1.5.0" {
 			continue
 		}
 		seen++
