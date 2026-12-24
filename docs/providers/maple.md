@@ -243,6 +243,19 @@ What changes and what does not:
   local test). A GitHub rate limit or outage then fails those requests closed.
   Prompt re-pins keep this window short; serving a cached copy from the parent
   over a loopback URL is a possible follow-up.
+- Sessions: a try at Maple starts a helper that opens a session of its own,
+  always from the gateway's one address. The items of a batch come many at a
+  time, so they take turns there (`internal/maple/pace.go`): in any 65 seconds at
+  most 12 items have one, and only while fewer than 18 tries of any kind were
+  counted in the 65 seconds before. All other tries, an item's retries among
+  them, are counted and never wait. An item that Maple's circuit refuses is
+  skipped, as any request is. An item that finds no turn goes on if the next
+  candidates have its model at other providers and one of them can take it at
+  that moment. Otherwise it waits, in the order in which the items came, before
+  it takes up Maple's circuit and before the time for its first output begins
+  (`admitCandidate` in `cmd/enclave/provider_stream.go`). A session opens a
+  little after its try is counted, so this is an estimate of what Maple's front
+  counts.
 - Logs: a Maple start failure is labelled on `enclave.invoke_attempt` (for
   example `err="maple_attestation_rejected"`), while the error text callers
   and orchestration clients see stays "llm/maple: encrypted request

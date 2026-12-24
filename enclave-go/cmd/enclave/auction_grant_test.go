@@ -17,6 +17,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowcoord"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -159,6 +160,8 @@ func validAuctionGrant(reveal bool) trustedrouter.AuctionGrant {
 	}
 }
 
+// isolateProviderCircuits gives the test circuits of its own, and a fresh count
+// of the sessions opened with Maple.
 func isolateProviderCircuits(t *testing.T) *providerCircuitRegistry {
 	t.Helper()
 	reg := &providerCircuitRegistry{
@@ -171,9 +174,9 @@ func isolateProviderCircuits(t *testing.T) *providerCircuitRegistry {
 		routes:    map[string]providerRouteMemory{},
 		routeTTL:  30 * time.Second,
 	}
-	original := providerCircuits
-	providerCircuits = reg
-	t.Cleanup(func() { providerCircuits = original })
+	original, sessions := providerCircuits, mapleSessions
+	providerCircuits, mapleSessions = reg, maple.NewPace()
+	t.Cleanup(func() { providerCircuits, mapleSessions = original, sessions })
 	return reg
 }
 
