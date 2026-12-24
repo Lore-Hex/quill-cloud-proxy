@@ -50,24 +50,21 @@ gh run list --workflow=deploy.yml --limit=3 --repo Lore-Hex/quill-router
 
 If the timing of the outage matches a recent deploy, the auto-rollback
 should have already tripped. If it didn't (e.g., the regression is
-slow-burning, takes >10 min to surface), trigger manual rollback:
+slow-burning, takes >10 min to surface):
+
+- **Enclave, one region bad:** take the region out of the answers with an
+  operator drain ([gateway-balancer.md](./gateway-balancer.md), "Drains").
+  The other regions serve, and nothing is replaced.
+- **Enclave, back to the code of before:** revert the commit on `main` and let
+  the release roll it
+  ([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)).
+  Never replace gateways by hand: only they hold the keys that open sealed
+  batches, and a region rolled by hand to an image that the custody list does
+  not name comes up without them
+  ([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11).
+- **Control plane:** roll Cloud Run traffic back to a prior revision:
 
 ```bash
-# Enclave: revert MIG to the previous template
-gcloud compute instance-groups managed describe quill-enclave-mig-us \
-  --region=us-central1 --project=quill-cloud-proxy \
-  --format="value(versions[0].instanceTemplate)"
-gcloud compute instance-templates list --project=quill-cloud-proxy \
-  --filter="name~quill-enclave-tpl-us" --sort-by="~creationTimestamp" --limit=5
-# Pick the previous tpl. If the reconciler's balancer setting is not off, set an
-# operator drain for the region first (docs/runbooks/gateway-balancer.md,
-# "Manual rollback"). Then:
-gcloud compute instance-groups managed set-instance-template quill-enclave-mig-us \
-  --region=us-central1 --project=quill-cloud-proxy --template=<prev>
-gcloud compute instance-groups managed rolling-action replace quill-enclave-mig-us \
-  --region=us-central1 --project=quill-cloud-proxy --max-unavailable=0 --max-surge=3
-
-# Control plane: roll Cloud Run traffic back to a prior revision
 gcloud run revisions list --service=trusted-router --region=us-central1 \
   --project=quill-cloud-proxy --limit=5
 gcloud run services update-traffic trusted-router \
@@ -124,8 +121,10 @@ done
 ```
 
 Compare each instance's image to `trust-page/image-reference-gcp.txt`.
-A drift means a stale instance survived a rollout — delete it and let
-the MIG provision a fresh one.
+A drift means a stale instance survived a rollout. No release starts while it is
+there. Do not delete it by hand:
+[enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says
+how it goes.
 
 ## After resolution
 

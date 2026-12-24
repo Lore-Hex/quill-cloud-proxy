@@ -19,6 +19,16 @@
 # It shares the deploy workflow's concurrency group, so it can never run while a
 # rollout (or a scheduled DNS reconcile) is touching the same groups.
 #
+# It is also the way to take out a gateway that keeps releases from starting: one
+# that gives no signed answer, or that a rollout left on an older template
+# (docs/runbooks/enclave-deploy-debugging.md, section 11).
+#
+# KEYS. Only the gateways hold the keys that open sealed batches. So nothing is
+# deleted here unless two gateways that stay have just proven every key that any
+# gateway has proven (tools/removal_check.py, which also says what it asks when
+# the one that is to go is silent). A run that this check refuses ends with the
+# group enlarged, as after any failure, and can be run again.
+#
 # DNS. A VM that is about to be deleted is first taken out of the canonical
 # answer, exactly the way a deploy does it: a ROLLOUT-origin drain of the region
 # (tools/reconcile-enclave-dns.py never lets one overwrite an operator's drain),
@@ -42,12 +52,12 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: Region whose group has a VM in a zone with no capacity
+        description: Region whose group has a VM in a zone with no capacity, or one that keeps releases from starting
         required: true
         type: choice
         options: [us-central1, europe-west4, us-east4, us-west1]
       zone:
-        description: The zone with no capacity, e.g. us-central1-c
+        description: The zone with no capacity, or of the VM that has to go, e.g. us-central1-c
         required: true
         type: string
       target_size:
@@ -83,7 +93,7 @@ env:
 jobs:
   relieve:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     env:
       REGION: ${{ inputs.region }}
       ZONE: ${{ inputs.zone }}
@@ -102,6 +112,14 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: us-east-1
+
+      # What the check of the sealing keys needs, before anything is changed: a
+      # download that fails ends the run here.
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Prepare the check of the sealing keys
+        run: python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"
 
       - name: Resolve the group
         id: group
@@ -168,6 +186,22 @@ jobs:
           source tools/enclave-rollout-drain-lib.sh
           reconcile_and_copy_backup_dns
           bash tools/wait-canonical-drained.sh "${REGION}"
+
+      - name: Check that the gateways that stay hold every sealing key
+        if: ${{ steps.prepare.outputs.outcome == 'ready' || inputs.mode == 'remove-vm' }}
+        timeout-minutes: 15
+        env:
+          MODE: ${{ inputs.mode }}
+          VM: ${{ inputs.vm }}
+        # When it refuses, the deletions below do not run. The drain is cleared
+        # all the same, by the finalizer.
+        run: |
+          set -euo pipefail
+          going=(--zone "${ZONE}")
+          if [ "${MODE}" = "remove-vm" ]; then
+            going=("${VM}")
+          fi
+          "${RUNNER_TEMP}/proof-verifier/bin/python" tools/removal_check.py "${going[@]}"
 
       - name: Delete the VM in the zone
         if: ${{ steps.prepare.outputs.outcome == 'ready' }}

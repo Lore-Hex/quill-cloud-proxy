@@ -176,8 +176,10 @@ publishing VMs that failed that gate. The region's own rollout step clears it
 when the gate passes. The serving regions have already rolled; the deploy
 is red and the transitional trust set stays published. A MIG that was already
 created stays too, which puts the retry under the rule below: after fixing the
-cause, either delete the half-made MIG (it serves nothing, and the next deploy
-is a first deployment again) or get the region into state 2 before retrying.
+cause, get the region into state 2 before retrying, or delete the half-made MIG
+(it serves nothing, and the next deploy is a first deployment again). Its
+gateways may already hold keys of sealed batches, so delete it only as
+[enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11, says.
 
 **Then the control plane learns the region (state 2).** Add the region to
 quill-router's `ENCLAVE_REGIONS` and deploy the control plane, so the synthetic
@@ -214,12 +216,13 @@ it by hand, or Terraform will try to put the cold CNAME back.
 
 | Runbook | When to use |
 |---|---|
-| [enclave-state-2026-06-19.md](./enclave-state-2026-06-19.md) | Current-state snapshot + copy-paste verification checklist + manual-deploy procedure. Start here to confirm the fleet is healthy. |
+| [enclave-state-2026-06-19.md](./enclave-state-2026-06-19.md) | State snapshot + copy-paste verification checklist. Start here to confirm the fleet is healthy. |
 | [azure-enclave.md](./azure-enclave.md) | Azure SEV-SNP/MAA enclaves: stand up a region from scratch, deploy, audit, verify. The only Azure source of truth. |
 | [incident-response.md](./incident-response.md) | Status page is red right now. First response. |
 | [historical-outage-investigation.md](./historical-outage-investigation.md) | Status-page bucket > 1h ago is red and you need to figure out why. |
 | [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checklist.md) | Checklist to run during every enclave deploy so public API, attestation, digest, and debug state are checked at each step. |
-| [enclave-deploy-debugging.md](./enclave-deploy-debugging.md) | A GHA enclave deploy failed or rolled back. |
+| [enclave-deploy-debugging.md](./enclave-deploy-debugging.md) | A GHA enclave deploy failed or rolled back, or a gateway machine has to go (section 11). |
+| [gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md) | A fix of the gateway, or the way back, has to serve as fast as it safely can. |
 | [settle-outbox.md](./settle-outbox.md) | The settle outbox alert fired (dead/quarantined objects or the sweeper refused), or you are about to set `QUILL_SETTLE_OUTBOX_SWEEP=on`. |
 | [provider-onboarding.md](./provider-onboarding.md) | Adding a new upstream LLM provider (Together, Fireworks, …). |
 

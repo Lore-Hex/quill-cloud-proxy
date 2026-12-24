@@ -216,8 +216,10 @@ curl -sS --max-time 45 \
 
 ## Stop Conditions
 
-Stop the rollout and either roll back or use the emergency path if any
-of these happen:
+If any of these happen, stop trusting the rollout: drain a region that
+serves badly, and release the fix or the code of before
+([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)).
+Never replace gateways by hand.
 
 - Public `/attestation` is not `200`.
 - The verifier reports a digest mismatch.

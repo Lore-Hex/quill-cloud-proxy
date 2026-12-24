@@ -1268,14 +1268,14 @@ and the clear after its gates puts it back.
   first region restored after a release is the canary for it ("Before a
   clear", above, which also says which designs for such a test do not work).
 
-### Manual rollback
+### Going back to the code of before
 
-Set an operator drain for the region first, roll back, verify, then clear the
-drain. If the image you rolled back to is from before the floor, the clear
-leaves the region out of the balancer, which is right: such an image closes
-every connection from the balancer. Being from before readiness as well, it
-answers `/ready` with `ok`, so the balancer's check also reports it
-unhealthy.
+A rollback is a release, and drains and clears each region as any release does
+([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)). If
+the image it goes back to is from before the floor, the clear leaves the
+region out of the balancer, which is right: such an image closes every
+connection from the balancer. Being from before readiness as well, it answers
+`/ready` with `ok`, so the balancer's check also reports it unhealthy.
 
 ### The image floor
 

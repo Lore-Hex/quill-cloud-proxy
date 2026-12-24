@@ -47,6 +47,9 @@ safe -- it serves from more VMs than it needs -- and the run says what to do:
              pass that at least `target` of the others attest. For the VM a
              failed run added. Never a bare resize: Compute would choose.
 
+It asks who SERVES, not who holds the keys of sealed batches: the workflow runs
+tools/removal_check.py for that before either deletion.
+
 It must run with no rollout in flight; the workflow that calls it shares the
 deploy's concurrency group. It also needs a group with no autoscaler: it
 resizes the group and deletes VMs by name, and an attached autoscaler, even

@@ -484,6 +484,7 @@ jobs:
           python3 tools/test_azure_seal_bundle_expiry.py
           python3 tools/test_quill_secret_sources.py
           python3 tools/test_relieve_mig_stockout.py
+          python3 tools/test_gateway_removals.py
           python3 tools/test_ensure_trustedrouter_control_host_cert.py
           python3 -m unittest discover -s tools -p 'test_maple*.py'
       - name: Test Stage D publication and streaming gates (offline)
