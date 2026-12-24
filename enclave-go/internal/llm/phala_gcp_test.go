@@ -154,6 +154,44 @@ func TestPhalaReceiptBindsExactExchange(t *testing.T) {
 			t.Fatal("canceled exchange accepted")
 		}
 	})
+	// Every receipt here is ten seconds ahead of the guest, and needs the clock.
+	r["served_at"] = now.Unix() + 10
+	for _, tc := range []struct {
+		name     string
+		canceled bool // the first caller, during its reading; which gives nothing
+		later    error
+		calls    int
+	}{
+		{name: "a reading that its caller's end cut off does not count", canceled: true, calls: 2},
+		{name: "a reading that failed counts", later: phalaReceiptLate, calls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls, before := 0, now.Add(time.Second)
+			b := phalaBinding{phalaProof: p, expires: now.Add(time.Minute), clock: &phalaClock{read: func(ctx context.Context) (time.Time, time.Time, time.Time, error) {
+				if calls++; calls > 1 {
+					return before, before.Add(time.Second), time.Unix(now.Unix()+11, 0), nil
+				}
+				if tc.canceled {
+					cancel()
+				}
+				return time.Time{}, time.Time{}, time.Time{}, errors.Join(errPhalaACI, ctx.Err())
+			}}}
+			for i, want := range []error{phalaReceiptLate, tc.later, tc.later} {
+				ctx := t.Context()
+				if i == 0 {
+					ctx = first
+				}
+				if err := b.verifyExchange(ctx, sign(), "rid", req, res, now, now.Add(500*time.Millisecond)); err != want {
+					t.Errorf("exchange %d: got %q, want %q", i+1, PhalaEmbeddingFailure(err), PhalaEmbeddingFailure(want))
+				}
+			}
+			if calls != tc.calls {
+				t.Errorf("the clock was read %d times, want %d", calls, tc.calls)
+			}
+		})
+	}
 }
 
 func TestPhalaVectorValidation(t *testing.T) {
