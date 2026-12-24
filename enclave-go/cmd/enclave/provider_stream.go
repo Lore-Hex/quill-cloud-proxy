@@ -105,6 +105,50 @@ func providerInvocationFromContext(ctx context.Context) *providerInvocation {
 	return invocation
 }
 
+// mapleSessions paces the sessions that this gateway's requests open with Maple.
+var mapleSessions = maple.NewPace()
+
+// admitCandidate asks a candidate's circuit for an attempt. An item of a batch
+// needs its turn at Maple first. If it has none right now it goes on
+// (maple.ErrCapacityExhausted) to another provider of the same model. If none
+// can take it now it waits here: before it takes up the circuit, whose one probe
+// it would hold, and before the provider's time begins. If ctx ends first, the
+// error is ctx's.
+func admitCandidate(ctx context.Context, option llm.InvokeOptions, later []llm.InvokeOptions, tenant string) (*providerCircuitTicket, time.Duration, bool, error) {
+	if option.Provider == "maple" && isBatchExecutionContext(ctx) {
+		// This refusal is final. The circuit may admit an attempt a moment later,
+		// but the item would have no turn for it.
+		if wait, blocked := providerCircuits.Blocked(option, tenant); blocked {
+			return nil, wait, false, nil
+		}
+		turn := mapleSessions.Wait
+		if sameModelElsewhere(option, later, tenant) {
+			turn = mapleSessions.Try
+		}
+		if err := turn(ctx); err != nil {
+			return nil, 0, false, err
+		}
+	}
+	ticket, wait, admitted := providerCircuits.Admit(option, tenant)
+	return ticket, wait, admitted, nil
+}
+
+// sameModelElsewhere reports whether the candidates that come right after this
+// one have its model at other providers, one of which can take an attempt now.
+// It does not look beyond a candidate with another model or at the same provider,
+// which would come first.
+func sameModelElsewhere(option llm.InvokeOptions, later []llm.InvokeOptions, tenant string) bool {
+	for _, next := range later {
+		if next.Model != option.Model || next.Provider == option.Provider {
+			return false
+		}
+		if _, blocked := providerCircuits.Blocked(next, tenant); !blocked {
+			return true
+		}
+	}
+	return false
+}
+
 func invokeProviderStream(
 	ctx context.Context,
 	br llm.Client,
@@ -176,7 +220,16 @@ func invokeProviderStream(
 		}
 		// A candidate whose circuit refuses is skipped without calling the
 		// provider; the next candidate takes over as if this one failed fast.
-		circuitTicket, wait, admitted := providerCircuits.Admit(option, tenant)
+		// So is Maple, for an item of a batch that goes on without a turn there.
+		circuitTicket, wait, admitted, turnErr := admitCandidate(ctx, option, options[i+1:], tenant)
+		if errors.Is(turnErr, maple.ErrCapacityExhausted) {
+			selectedRoute.RecordCircuitSkip(option, turnErr)
+			continue
+		}
+		if turnErr != nil {
+			finishFailure(turnErr)
+			return
+		}
 		if !admitted {
 			providerCircuits.skips.Add(1)
 			if circuitWait < 0 || wait < circuitWait {
@@ -232,6 +285,11 @@ func invokeProviderStream(
 				if attemptBudget <= 0 {
 					break
 				}
+			}
+			// Every try at Maple opens a session. An item of a batch had its turn
+			// for the first one. All others are counted and do not wait.
+			if option.Provider == "maple" && (tryN > 0 || !isBatchExecutionContext(ctx)) {
+				mapleSessions.Count()
 			}
 			// A failed attested candidate must not lend its verification tier to a
 			// later plain-TLS fallback that actually serves the response.
@@ -763,8 +821,9 @@ func (t *selectedRouteTracker) RecordFallbackFailure(option llm.InvokeOptions, e
 }
 
 // RecordCircuitSkip records a candidate skipped because its provider circuit
-// refused. It is listed with the fallback failures, so settlement analytics
-// see what was routed around.
+// refused, or because an item of a batch went on without a turn there. It is
+// listed with the fallback failures, so settlement analytics see what was routed
+// around.
 func (t *selectedRouteTracker) RecordCircuitSkip(option llm.InvokeOptions, err error) {
 	if t == nil {
 		return
