@@ -336,8 +336,9 @@ What the header binds, and why:
 8. Fixes the job's hard end and checks it against the epoch ("The hard
    end", "Epochs").
 9. Writes the manifest, the input and the record, and for a Pool job
-   registers the order, in the order and under the rules of step 2,
-   "Creating a job", with one difference. Step 2's ids are random, so an
+   registers the order (in the first version of `sealed-pool-orders.md`
+   the job's worker does that instead), in the order and under the rules of
+   step 2, "Creating a job", with one difference. Step 2's ids are random, so an
    object of a create that never got its record is simply left. Here the
    id is fixed by the body, and the same create comes again:
    - A manifest that is already there is **adopted** if it opens under the

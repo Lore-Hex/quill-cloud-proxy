@@ -164,7 +164,7 @@ documented as unsupported until regional stores are implemented.
 
 ## Limits
 
-- 32 MiB batch-create HTTP body
+- 10 MiB batch-create HTTP body
 - 64 MiB response body per item
 - 256-byte `custom_id`
 - 50,000 requests per batch
