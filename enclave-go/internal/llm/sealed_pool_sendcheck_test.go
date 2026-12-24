@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -751,6 +752,60 @@ func TestChutesHandsOutANonceOnce(t *testing.T) {
 					t.Errorf("%d nonces are remembered, want the last one", len(client.takenNonces))
 				}
 			})
+		})
+	}
+}
+
+// TestChutesPoolOutlivesOneInvocation: an invocation whose fetch of the
+// instances failed throws the pool away before it asks once more. When its own
+// check refused the fetch, or its context was over, the pool stays: another
+// invocation may have filled it meanwhile.
+func TestChutesPoolOutlivesOneInvocation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		check  func(cancel func()) error
+		status int
+		keeps  bool
+	}{
+		{name: "refused", check: func(func()) error { return errClaimEnded }, status: http.StatusOK, keeps: true},
+		{name: "canceled", check: func(cancel func()) error { cancel(); return nil }, status: http.StatusOK, keeps: true},
+		{name: "the provider fails", check: func(func()) error { return nil }, status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &chutesInMemory{before: func(_ context.Context, request string) (int, error) {
+				if request == chutesInstances {
+					return tc.status, nil
+				}
+				return http.StatusOK, nil
+			}}
+			client := provider.client(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			filled := &chutesNoncePool{expiresAt: time.Now().Add(time.Minute)}
+			pool := func(fill bool) (pools []*chutesNoncePool) {
+				client.nonceMu.Lock()
+				defer client.nonceMu.Unlock()
+				if fill {
+					client.noncePools[chutesPoolKey("fixture", "aac09863-35b4-5d9b-9b67-6e6a9d54273a")] = filled
+				}
+				return slices.Collect(maps.Values(client.noncePools))
+			}
+			asked := 0
+			end := <-startChutes(sendcheck.With(ctx, func() error {
+				if asked++; asked == 1 {
+					return nil // the listing
+				}
+				if asked == 2 {
+					pool(true)
+				}
+				return tc.check(cancel)
+			}), client)
+			if end.err == nil || asked < 2 {
+				t.Fatalf("control: the invocation ended with %v after %d questions", end.err, asked)
+			}
+			if got := slices.Contains(pool(false), filled); got != tc.keeps {
+				t.Errorf("the pool of the others is still there: %v, want %v", got, tc.keeps)
+			}
 		})
 	}
 }

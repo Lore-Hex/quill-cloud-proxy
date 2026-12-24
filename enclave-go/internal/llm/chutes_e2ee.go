@@ -155,6 +155,7 @@ func (c *chutesE2EEClient) InvokeStreaming(
 	// marked as having reached the provider: a failure from here on is the
 	// provider's, as it is when this invocation does the fetch itself.
 	upstreamtrace.MarkAsked(ctx)
+	ctx, sends := sendcheck.WithWatch(ctx)
 	chuteID, err := c.resolveChuteID(ctx, apiKey, upstreamID)
 	if err != nil {
 		return err
@@ -172,7 +173,12 @@ func (c *chutesE2EEClient) InvokeStreaming(
 		if takeErr != nil {
 			lastErr = takeErr
 			if !refreshed {
-				c.dropNoncePool(poolKey)
+				// That the check on this invocation's context refused the send, or
+				// that its own time was over, says nothing about the pool. Another
+				// invocation may have filled it by now.
+				if !sends.Refused() && ctx.Err() == nil {
+					c.dropNoncePool(poolKey)
+				}
 				refreshed = true
 				continue
 			}
