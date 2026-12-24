@@ -23,7 +23,8 @@ func TestNearSageDecision(t *testing.T) {
 	valid = strings.Replace(valid, `"output_tokens":3`, `"output_tokens":0`, 1)
 	body := valid
 	calls := 0
-	client.httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+	// Stub the network below the real request policy, not the policy itself.
+	client.httpc = lockProviderHTTPClient(&http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
 		var wire DecideRequest
 		if r.Method != "POST" || r.URL.String() != "https://cloud-api.near.ai/v1/systemone" ||
@@ -32,7 +33,7 @@ func TestNearSageDecision(t *testing.T) {
 			t.Fatal("wrong Sage protocol")
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}
+	})})
 	resp, err := m.InvokeDecide(t.Context(), req, opt)
 	if err != nil || resp.InputTokens != 231 || resp.OutputTokens != 0 || calls != 1 {
 		t.Fatalf("valid Sage reply: %v", err)

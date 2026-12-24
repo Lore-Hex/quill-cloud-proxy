@@ -137,6 +137,23 @@ func approvedBFLRegionalPoll(req *http.Request) bool {
 	return true
 }
 
+// Do not admit the NEAR origin as a general provider. In particular its
+// private chat route must continue to use the separate verified transport.
+type sageDecisionKey struct{}
+
+func approvedSageDecisionRequest(req *http.Request) bool {
+	if req.URL.Host != nearCloudHost || req.Method != http.MethodPost || req.URL.Opaque != "" ||
+		req.URL.String() != nearCloudAPI+"/systemone" || req.Context().Value(sageDecisionKey{}) != true ||
+		req.Body == nil || req.Body == http.NoBody || len(req.Trailer) != 0 ||
+		len(req.Header) != 3 || len(req.Header.Values("Authorization")) != 1 ||
+		len(req.Header.Values("Content-Type")) != 1 || req.Header.Get("Content-Type") != "application/json" ||
+		len(req.Header.Values("User-Agent")) != 1 || req.Header.Get("User-Agent") != "TrustedRouter/1.0" {
+		return false
+	}
+	key, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	return ok && key != "" && !strings.ContainsAny(key, " \r\n\t")
+}
+
 func approvedScaleDownToolcallRequest(req *http.Request) bool {
 	if req.Method != http.MethodPost || req.URL.Opaque != "" || req.URL.String() != scaleDownToolcallURL ||
 		len(req.Header.Values("X-Api-Key")) != 1 || req.Header.Get("X-Api-Key") == "" ||
@@ -169,7 +186,8 @@ func (t *providerEgressTransport) RoundTrip(req *http.Request) (*http.Response, 
 	// replaces CheckRedirect. Never log a URL, query, body, or credential here.
 	if req == nil || req.URL == nil || req.Response != nil ||
 		(req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host)) ||
-		(!approvedProviderURL(req.URL) && !approvedMetadataRequest(req) && !approvedScaleDownToolcallRequest(req) && !approvedBFLRegionalPoll(req)) {
+		(!approvedProviderURL(req.URL) && !approvedMetadataRequest(req) && !approvedScaleDownToolcallRequest(req) &&
+			!approvedSageDecisionRequest(req) && !approvedBFLRegionalPoll(req)) {
 		if req != nil && req.Body != nil {
 			_ = req.Body.Close()
 		}
@@ -237,7 +255,8 @@ func providerDialWith(ctx context.Context, network, address string, resolver IPR
 	if host == "metadata.google.internal" && port == "80" {
 		return dial(ctx, network, address)
 	}
-	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost && host != confAIHost && host != phalaACIHost && !bflPollOnlyHost(host)) {
+	if port != "443" || (!approvedProviderHost(host) && host != scaleDownToolcallHost && host != nearCloudHost &&
+		host != confAIHost && host != phalaACIHost && !bflPollOnlyHost(host)) {
 		return nil, errProviderEgress
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
