@@ -138,6 +138,9 @@ func TestSealedPoolCreateNewJobAndRepeat(t *testing.T) {
 	if first.Err != nil || first.Status != http.StatusAccepted || first.Unheld != nil {
 		t.Fatalf("answer = %d %s, want 202", first.Status, errorJSON(t, first.Err))
 	}
+	if len(f.service.wake) != 0 {
+		t.Fatal("the worker of managed jobs was woken for a Pool job")
+	}
 	_, receipt := answeredBatch(t, f.sealedFixture, first.Body, batchInfo)
 	id, order := batchInfo.ID, strings.TrimPrefix(batchInfo.ID, "batch_")
 	want := `{"id":"` + id + `","object":"batch","endpoint":"/v1/chat/completions","model":"trustedrouter/professional",` +
@@ -718,6 +721,13 @@ func sealedPoolStates() []struct {
 			aj.Status, aj.Ending = StatusFinalizing, ending(StatusExpired)
 			aj.KeptResults, aj.RequestCounts.Completed = one, 1
 		}, status: StatusFinalizing, counts: RequestCounts{Total: 2, Completed: 1}},
+		// No record of a sealed Pool job says so before its summary exists. One
+		// that did would not make the job a finished one.
+		{name: "an active record that says expired", change: func(aj *auctionJob) {
+			at := aj.CreatedAt + 60
+			registered(aj)
+			aj.Status, aj.FinalizedAt = StatusExpired, &at
+		}, status: StatusFinalizing, counts: RequestCounts{Total: 2}},
 		{name: "a finished record, of a job that was never registered", change: func(aj *auctionJob) {
 			at := aj.CreatedAt + 60
 			aj.Status, aj.FinalizedAt, aj.RequestCounts.Failed, aj.Usage = StatusFailed, &at, 2, &Usage{}
