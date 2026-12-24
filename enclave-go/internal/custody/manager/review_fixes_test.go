@@ -558,6 +558,7 @@ func TestCompletedMintRecheckedAndDroppedWhenStale(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			mgr.tokensState.docRepeated = true // the repeat that does not count was used before
 			// Compile-time check for F10: SealingKey returns (string, bool).
 			var _ func() (string, bool) = mgr.SealingKey
 

@@ -31,6 +31,9 @@ type tokensLoopState struct {
 	docRetryAfter  time.Time
 	docBackoff     time.Duration
 	docCheckDue    time.Time
+	// docRepeated: the one dropped document mint that does not use up the
+	// five-minute budget has happened. A restart of the loop keeps it.
+	docRepeated bool
 
 	// Lasting mint attempt state across tokensLoop panic restarts.
 	// No second worker may start while either field is non-nil.
@@ -295,7 +298,8 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 
 			// Every document mint that Mint completed without error counts
 			// against the five-minute launcher budget and resets failed-mint
-			// backoff, whether its result is installed or dropped.
+			// backoff, whether its result is installed or dropped. The one
+			// exception is the first drop before anything was published.
 			s.docLastMintEnd = mintEnd
 			s.docBackoff = 0
 			s.docRetryAfter = time.Time{}
@@ -333,6 +337,14 @@ func (m *Manager) tokensLoop(ctx context.Context) {
 				// Content changed while mint was in flight: drop without
 				// installing. docLastMintEnd was already recorded above, so
 				// the next document mint waits out the five-minute budget.
+				// Once per start, before anything was published, it does not:
+				// what a new instance hears from the others often changes its
+				// first document while that is minted, and it would have none
+				// for five minutes.
+				if s.docIssuedAt.IsZero() && !s.docRepeated {
+					s.docRepeated = true
+					s.docLastMintEnd = time.Time{}
+				}
 				s.pendingResult = nil
 				return
 			}

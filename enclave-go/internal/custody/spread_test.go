@@ -258,9 +258,9 @@ func TestADrainAndABootHoldKeepAnOldEpochBack(t *testing.T) {
 
 // Why an epoch is old at 12 hours: the next one is due while the newest one
 // has 24 hours of its seal window left. Made in the first 12 of them, it is
-// old when that window ends. So an instance that starts at any time and takes
-// what the others hold has an old epoch to offer at once, except in the first
-// 12 hours after a cold start.
+// old when that window ends, and an instance that holds both has an old epoch
+// to offer at every second. These are cases of the keyring alone: a client
+// also wants a minute of the seal window left, which is not part of them.
 func TestAnInstanceThatStartsAtAnyTimeFindsAnOldEpochToOffer(t *testing.T) {
 	const halfDay = 12 * 60 * 60
 	newest := recordAt(testStart, 0x01)

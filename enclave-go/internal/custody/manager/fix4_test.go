@@ -376,6 +376,7 @@ func TestMintCompletedDuringRestartPauseAppliedAndPublished(t *testing.T) {
 			ls := newTestListPublisher()
 			ls.publish(testDigest("v1"))
 			m := newFix3Manager(t, newMemStore(), l, ls, "r01-pause-stale")
+			m.tokensState.docRepeated = true // the repeat that does not count was used before
 			if outcome := m.runStartAttempt(context.Background()); outcome != startDone {
 				t.Fatalf("runStartAttempt = %v, want startDone", outcome)
 			}

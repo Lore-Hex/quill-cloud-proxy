@@ -595,6 +595,7 @@ func TestDroppedMintsRespectLauncherBudget(t *testing.T) {
 
 		var calls atomic.Int32
 		m := newFix3Manager(t, s, l, ls, "dropped-budget")
+		m.tokensState.docRepeated = true // the repeat that does not count was used before
 		base := m.opts.Mint
 		m.opts.Mint = func(ctx context.Context, aud string, b [32]byte) ([]byte, error) {
 			if aud == custody.AudienceSealingKey {
@@ -790,6 +791,7 @@ func TestDocumentMintEarliestStartByReason(t *testing.T) {
 					ls := newTestListPublisher()
 					ls.publish(testDigest("v1"))
 					m := newFix3Manager(t, newMemStore(), l, ls, "reason-dropped")
+					m.tokensState.docRepeated = true // the repeat that does not count was used before
 					var docCalls atomic.Int32
 					base := m.opts.Mint
 					m.opts.Mint = func(ctx context.Context, aud string, b [32]byte) ([]byte, error) {

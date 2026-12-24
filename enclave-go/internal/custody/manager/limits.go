@@ -53,7 +53,8 @@ const (
 	// docTokenRefreshInterval is the longest interval between sealing-key document mints.
 	docTokenRefreshInterval = 30 * time.Minute
 	// docChangeMinInterval is the shortest interval between sealing-key document mints
-	// when the document's content changes.
+	// when the document's content changes. One drop per start is excepted
+	// (tokensLoopState.docRepeated).
 	docChangeMinInterval = 5 * time.Minute
 	// docCheckInterval is how often the document content is checked for changes.
 	docCheckInterval = 15 * time.Second

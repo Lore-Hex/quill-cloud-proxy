@@ -784,11 +784,12 @@ of these hold:
 The 30 minutes are the time that a new epoch is given to spread. An epoch
 made 12 hours ago has had that time, and a new instance that imports it
 does not wait it out again. The next epoch is due when the newest one has
-24 hours of its seal window left. If it is made in the first 12 of them, it
-is 12 hours old itself by the time that window ends, so a new instance
-always finds an epoch that it need not wait with. The exceptions are the
-first 12 hours after a cold start, and a next epoch that is made later than
-that (while the list is a release's transitional one, no epoch is made).
+24 hours of its seal window left, and is normally made within minutes. It is
+then old long before that window ends, so an instance that holds both has an
+old one to offer. There can be a time without one in the first 12 hours
+after a cold start, and when the next epoch is made about 12 hours late or
+later (while the list is a release's transitional one, no epoch is made). A
+client also wants a minute of the window left.
 
 Once it advertises an epoch it keeps doing so. Until then the epoch is
 `pending`: held, usable to open what a peer's client sealed, and not
@@ -807,12 +808,15 @@ a rollout; the gate and the drain state under "Operations" do that.
 A new instance can open with an epoch as soon as it imports it, and it can
 start to advertise an old one then. The answers that show a holder in each
 region arrive over a few seconds, though, and the first document is made in
-the same seconds. It often still lists the epoch as `pending`, or it is
-dropped because the epoch became advertised while its token was minted. The
-next document then waits for the launcher budget, five minutes. The wait is
-longest when a region it hears has no holder yet to answer its request, as
-when two regions are replaced at once: then the condition is met only with
-the next request of either side, up to 16.5 minutes later.
+the same seconds. If the epoch becomes advertised while that document's
+token is minted, the document is dropped and the next one is made at once
+("Launcher"). If it becomes advertised later, the document lists it as
+`pending`, and the next one normally follows after five minutes. It takes
+longer when a region it hears has no holder yet to answer its request, as
+when two regions are replaced at once: the condition is then normally met
+with the next request of either side, up to 16.5 minutes later. Another
+change of the document in the five minutes before, a late poll or a failed
+mint adds to these times.
 
 The **preferred** epoch is the one clients should seal to: among advertised
 epochs with `now < seal_not_after` the newest, ties broken by the lowest
@@ -922,7 +926,9 @@ up to 15 seconds, and the anonymous `/attestation` route shares that queue.
   that is waiting goes before the second of them.
 - Budget: the peer token and the document token every 30 minutes each, and
   the document token again when the document changes, at most once in five
-  minutes. Failed mints and drop credential exchanges back off from 5
+  minutes. Once per start, before anything was published, a document that
+  changed while its token was minted does not count, and the next one is
+  made at once. Failed mints and drop credential exchanges back off from 5
   seconds to a minute, each token on its own.
 - Asking begins at the custody epoch reading under the queue mutex, in the
   same critical section as nonblocking admission. A caller paused before
@@ -1184,7 +1190,7 @@ short compiled names, never identifiers, counts, times, digests, object names or
 | `no_list` | No list has ever been accepted. Investigate after eight minutes: two work-and-delay cycles allow 2 × (45-second fetch + 2 × 30-second verification + 120-second delay) = 7½ minutes for the two trust hosts. Use the outside reference check below, then investigate the instance's fetch and verifier. |
 | `no_request` | A list was accepted, but no own request was written and no epoch was observed. Beyond 75 seconds after acceptance, the request is late or incomplete: ordinary peer-list adoption can leave a 45-second retry + 20-second successful write = 65 seconds. Check current list validity, peer token and drop write access. |
 | `no_epoch` | A request was written, but no unexpired epoch was observed. Five minutes from the first write and three written requests permit creation, not completion: polling/store work and 45-second creation retries can extend this. Check peers, creation eligibility and the create lock; a fresh lock delays creation until ten minutes old, and replacement can extend that wait. |
-| `no_document` | An unexpired epoch was observed, but no document is published. Investigate after ten minutes (five-minute budget after a successful mint, 90-second attempts, retries capped at a minute); ongoing content changes can extend this. Check the launcher/document token and peer-token renewal that shares its lane. |
+| `no_document` | An unexpired epoch was observed, but no document is published. Investigate after ten minutes (two dropped mints of 90 seconds, the five-minute budget and a third mint are 9½ minutes; retries are capped at a minute); ongoing content changes can extend this. Check the launcher/document token and peer-token renewal that shares its lane. |
 
 For `no_list`, the list and its signature are public: use the reference check
 (`tools/sealing_key_check.py`) from outside to verify the signature and validity
@@ -1529,10 +1535,10 @@ as interfaces.
   region heard from holds it; an epoch that is 12 hours old is advertised
   right after its import, unless a region heard from has no known holder,
   the instance drains or it is under a boot hold; an instance that starts
-  at any time in a rotation finds such an epoch; an instance whose answers
-  everyone refuses never advertises its own epoch while it hears the
-  others; an instance that hears nobody advertises after 30 minutes;
-  advertising does not go back.
+  during a rotation finds such an epoch if the next one was made in time;
+  an instance whose answers everyone refuses never advertises its own epoch
+  while it hears the others; an instance that hears nobody advertises a new
+  epoch after 30 minutes; advertising does not go back.
 - **A wrong recipient gets nothing.** The holder refuses when the digest is
   not in its accepted list, or only in an older or an unaccepted one; the
   list was signed by another workflow (for example the AWS one) or is in
@@ -1554,7 +1560,9 @@ as interfaces.
   only that rule; key rotation; an unknown `kid`; oversized answers.
 - **Launcher lane**: a full public queue does not refuse a custody mint; a
   second custody mint is told to come back.
-- **The document**: byte-exact binding; no document without its token.
+- **The document**: byte-exact binding; no document without its token; none
+  whose content changed while its token was minted; only the first such drop
+  is free of the budget.
 - **The publisher**: a digest that is not the incoming one and not in the
   previous signed list cannot enter a list; issue times only rise.
 - Every refusing test is shown to fail when its check is removed.
