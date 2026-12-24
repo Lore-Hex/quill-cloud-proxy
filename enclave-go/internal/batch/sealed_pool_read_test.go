@@ -575,10 +575,11 @@ func TestSealedPoolReadLooksForTheSummaryAgain(t *testing.T) {
 }
 
 // The record that a read with the headers of a Pool job finds is judged as a
-// managed job's is, by the sixth check of a read: only a sealed Pool job of the
-// first version whose manifest names the hash of the header that was sent is
-// answered. A sealed Pool job of a later version is kept for a later release.
-func TestSealedPoolReadMakesTheSixthCheck(t *testing.T) {
+// managed job's is: it has to say what its manifest says (check 4), and only a
+// sealed Pool job of the first version whose manifest names the hash of the
+// header that was sent is answered (check 6). A sealed Pool job of a later
+// version is kept for a later release.
+func TestSealedPoolReadChecksTheRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		change   func(*auctionJob)
@@ -586,16 +587,19 @@ func TestSealedPoolReadMakesTheSixthCheck(t *testing.T) {
 		form     string // of the record: schema 2 when empty
 		status   int
 		code     string
-		epoch    string // in the line of the failed check, when there is one
+		check    int    // that failed, when one did
+		epoch    string // in its line
 	}{
 		{name: "the job itself", status: http.StatusOK},
+		{name: "another price than its manifest's", manifest: func(m *sealedfmt.Manifest) { m.Pool.MaxPrice, m.Pool.LimitBPS = "86%", 8600 },
+			status: http.StatusInternalServerError, code: "batch_state_invalid", check: 4, epoch: heldTestEpoch.String()},
 		{name: "another header", manifest: func(m *sealedfmt.Manifest) { m.Seal.HeaderHash[0] ^= 1 },
-			status: http.StatusInternalServerError, code: "batch_state_invalid", epoch: heldTestEpoch.String()},
+			status: http.StatusInternalServerError, code: "batch_state_invalid", check: 6, epoch: heldTestEpoch.String()},
 		{name: "terms of a later version", form: "later", change: func(aj *auctionJob) { aj.OnDeadline, aj.Pool.OnDeadline = auctionOnDeadlineSpot, auctionOnDeadlineSpot },
 			status: http.StatusServiceUnavailable, code: "batch_format_newer"},
 		{name: "not sealed, of schema 2", form: "unsealed", status: http.StatusServiceUnavailable, code: "batch_format_newer"},
-		{name: "schema 1", form: "schema 1", status: http.StatusInternalServerError, code: "batch_state_invalid", epoch: heldTestEpoch.String()},
-		{name: "today's format", form: "today", status: http.StatusInternalServerError, code: "batch_state_invalid", epoch: invalidFieldUnavailable},
+		{name: "schema 1", form: "schema 1", status: http.StatusInternalServerError, code: "batch_state_invalid", check: 6, epoch: heldTestEpoch.String()},
+		{name: "today's format", form: "today", status: http.StatusInternalServerError, code: "batch_state_invalid", check: 6, epoch: invalidFieldUnavailable},
 		{name: "another owner's, of another header", change: func(aj *auctionJob) { aj.OwnerLookupHash = trustedrouter.LookupHash("other") },
 			manifest: func(m *sealedfmt.Manifest) { m.Seal.HeaderHash[0] ^= 1 }, status: http.StatusNotFound, code: "not_found"},
 		{name: "another owner's, in today's format", form: "today", change: func(aj *auctionJob) { aj.OwnerLookupHash = trustedrouter.LookupHash("other") },
@@ -648,8 +652,8 @@ func TestSealedPoolReadMakesTheSixthCheck(t *testing.T) {
 				wantAPIError(t, tc.name, apiErr, tc.status, tc.code)
 			}
 			var want []string
-			if tc.epoch != "" {
-				want = []string{fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=6", id, tc.epoch)}
+			if tc.check != 0 {
+				want = []string{fmt.Sprintf("batch.custody_invalid level=error id=%q epoch=%s check=%d", id, tc.epoch, tc.check)}
 			}
 			if got := f.logLines(); !slices.Equal(got, want) {
 				t.Fatalf("lines %q, want %q", got, want)
