@@ -122,6 +122,12 @@ func (s *Service) startSealedPoolJob(stored StoredObject, aj auctionJob) {
 		if err != nil || !sealedPoolJob(loaded) {
 			return
 		}
+		// A gateway that is being replaced places the order. A job that
+		// another gateway has begun by now is left to the others.
+		begun := loaded.State != auctionStateRegistering || loaded.LeaseOwner != "" || loaded.NextAttemptAt != 0
+		if begun && s.draining() {
+			return
+		}
 		s.runSealedPoolJob(runCtx, current, loaded)
 	})
 }

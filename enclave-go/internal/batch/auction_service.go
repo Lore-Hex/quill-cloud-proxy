@@ -855,7 +855,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			return unknownOutcome("encode_registered")
 		}
 		registeredObj, err := s.putObject(ctx, activeObject.Name, updatedData, PutCondition{Generation: activeObject.Generation})
-		confirmedAJ := aj
+		confirmedAJ, readBack := aj, err != nil
 		if err != nil {
 			// The write may have landed with its answer lost, and a job
 			// stored as registered is worked on. For a caller that has gone
@@ -881,7 +881,10 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		}
 		s.logf("batch.auction_created id=%q order_id=%q endpoint=%q grade=%q request_count=%d", id, orderID, req.Endpoint, aj.Grade, len(req.Requests))
 		publicBatch := aj.publicBatch()
-		if confirmedAJ.Instant && !confirmedAJ.terminal() {
+		// A record that was read back can have been worked on since it was
+		// written: its order may be handled as an ordinary one by now, and a
+		// gateway that is being replaced leaves it to the others.
+		if confirmedAJ.Instant && !confirmedAJ.terminal() && auctionJobDeadlineDue(confirmedAJ, s.now()) && !(readBack && s.draining()) {
 			s.startInstantAuctionDeadline(registeredObj, confirmedAJ)
 		}
 		return &publicBatch, nil

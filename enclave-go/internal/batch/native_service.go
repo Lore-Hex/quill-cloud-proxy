@@ -183,6 +183,10 @@ func (s *Service) tryNative(
 			return nativeNotHandled, nil
 		}
 	}
+	if found && state.Stage == nativeStagePreparing && len(s.nativeSubmitProviders) == 0 {
+		// Another gateway began this, and this one could submit it nowhere.
+		return s.disableNative(ctx, job, pending, requests, state, generation, "native_submit_disabled")
+	}
 	if !found || state.Stage == nativeStagePreparing {
 		state, generation, err = s.prepareNative(ctx, job, apiKeyLookupHash, pending, requests)
 		if err != nil {
@@ -258,6 +262,9 @@ func (s *Service) tryNative(
 			}
 			if errors.Is(err, errNativeSubmitExhausted) {
 				return s.disableNative(ctx, job, pending, requests, state, generation, "native_submit_retry_exhausted")
+			}
+			if errors.Is(err, errNativeSubmitDisabled) {
+				return s.disableNative(ctx, job, pending, requests, state, generation, "native_submit_disabled")
 			}
 			if errors.Is(err, errItemLeft) {
 				return nativePending, err
@@ -686,6 +693,10 @@ func (s *Service) ensureNativeSubmitted(
 		}
 		if s.draining() {
 			return state, generation, errItemLeft
+		}
+		// The gateway that prepared the job can have had other settings.
+		if _, allowed := s.nativeSubmitProviders[strings.ToLower(state.Provider)]; !allowed {
+			return state, generation, errNativeSubmitDisabled
 		}
 		// Persist intent before the provider create call. A crash after the
 		// provider accepts the request must recover by token rather than submit
@@ -1986,9 +1997,10 @@ func (s *Service) loadOrAuthorizeNative(
 	}
 	if err != nil {
 		// Keep the deterministic authorization live. A retry uses the same
-		// idempotency key, receives the same hold, and checkpoints it once storage
-		// recovers. Refunding here would make that replay terminal and impossible
-		// to settle; the authorization TTL remains the bounded crash fallback.
+		// idempotency key, and checkpoints the hold once storage recovers, if it
+		// is given the hold again: it is another invocation. Refunding here would
+		// make that replay terminal and impossible to settle; the authorization
+		// TTL remains the bounded crash fallback.
 		return NativeAuthorization{}, fmt.Errorf("%w: %v", errNativeAuthorizationCheckpoint, err)
 	}
 	return authorization, nil

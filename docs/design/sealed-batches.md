@@ -173,7 +173,7 @@ answers as an unknown route does.
    There is no emergency override. The one thing custody reads from the
    platform is the drain attribute (see "Operations"), which can only make
    an instance do less: it stops the instance from making new epochs, and
-   for two hours at most its batch workers from taking new work.
+   for two hours at most its batch workers from taking up most new work.
 2. **One function serializes a seed**, and only the hand-off calls it. A
    source test pins that.
 3. **Bounded, and apart from serving.** The manager runs in its own
@@ -1344,8 +1344,8 @@ Options, which combine:
     state**, by an attribute of the virtual machine that only the project's
     administrators can set and that the instance reads from the platform.
     A draining instance makes no epoch and does not start to advertise one.
-    Its batch workers finish the requests that they have in work and leave
-    new ones to other instances, for two hours at most (see
+    Its batch workers finish what they have begun and leave the rest to other
+    instances, for two hours at most and with a few exceptions (see
     [batch-api.md](batch-api.md), "When a release replaces a gateway"). The
     instance's answer says nothing about the workers: it goes on saying that
     the instance is draining when those two hours are over.

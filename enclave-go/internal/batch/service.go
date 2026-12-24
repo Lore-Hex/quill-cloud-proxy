@@ -259,6 +259,15 @@ func (l *jobLease) setBounds(next job, elapsedUntil time.Time) {
 	}
 }
 
+// paceWrites puts every later write of the record on the managed path
+// (writeManaged): it waits what is left of the gap since the last write, and a
+// throttling answer is retried. No heartbeat of the original path may run.
+func (l *jobLease) paceWrites() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.managed = true
+}
+
 func (s *Service) heartbeatInterval() time.Duration {
 	return max(time.Second, s.lease/3)
 }
@@ -1277,7 +1286,10 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 			processCtx, job, payload.APIKeyLookupHash, pending, payload.Requests,
 		)
 		if errors.Is(err, errItemLeft) {
+			// The claim can have been a moment ago, and storage throttles
+			// writes of one object that follow each other so soon.
 			stopHeartbeat()
+			lease.paceWrites()
 			return lease.release(processCtx)
 		}
 		if err != nil {
@@ -1330,9 +1342,7 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	// of the gap.
 	if !lease.managed {
 		stopHeartbeat()
-		lease.mu.Lock()
-		lease.managed = true
-		lease.mu.Unlock()
+		lease.paceWrites()
 		stopHeartbeat = lease.maintain(processCtx, cancel)
 		defer stopHeartbeat()
 	}
