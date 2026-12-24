@@ -987,7 +987,7 @@ func TestShutdownFlushParksInflightSettles(t *testing.T) {
 					}
 					sent <- r.URL.Path + " " + body.IdempotencyKey + body.RequestID
 				}
-				switch r.URL.Path {
+				switch gatewayPath(r) {
 				case "/v1/models", "/models":
 					return jsonResponse(r, http.StatusOK, selectionTestCatalog), nil
 				case "/internal/gateway/authorize":
@@ -1443,7 +1443,7 @@ func TestASettleOutOfTimeIsSavedWhenItsGatewayDies(t *testing.T) {
 				var began time.Time // of the settle, which tries async-v1 first
 				var older []time.Duration
 				gateway := inMemoryGateway(func(r *http.Request) (*http.Response, error) {
-					if r.URL.Path == "/internal/gateway/settle" && r.Header.Get("X-TR-Settlement-Mode") == "" {
+					if gatewayPath(r) == "/internal/gateway/settle" && r.Header.Get("X-TR-Settlement-Mode") == "" {
 						mu.Lock()
 						older = append(older, time.Since(began))
 						mu.Unlock()
@@ -1455,9 +1455,9 @@ func TestASettleOutOfTimeIsSavedWhenItsGatewayDies(t *testing.T) {
 						return nil, err // as net/http.Transport does
 					}
 					switch {
-					case r.URL.Path == "/internal/gateway/authorize":
+					case gatewayPath(r) == "/internal/gateway/authorize":
 						return jsonResponse(r, http.StatusOK, authBody), nil
-					case r.URL.Path != "/internal/gateway/settle":
+					case gatewayPath(r) != "/internal/gateway/settle":
 						return nil, errors.New("unexpected path: " + r.URL.Path)
 					case r.Header.Get("X-TR-Settlement-Mode") == "async-v1":
 						mu.Lock()

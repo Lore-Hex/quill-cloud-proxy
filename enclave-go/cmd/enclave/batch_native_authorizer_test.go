@@ -274,7 +274,7 @@ func TestBatchNativeSettleClassifiesTerminalControlPlaneErrors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			httpClient := &http.Client{Transport: batchRoundTripFunc(func(request *http.Request) (*http.Response, error) {
-				if request.URL.Path != "/internal/gateway/settle" {
+				if gatewayPath(request) != "/internal/gateway/settle" {
 					t.Fatalf("path = %q", request.URL.Path)
 				}
 				return &http.Response{

@@ -74,15 +74,14 @@ func TestStageCReserveCommitThenResponseLostRouterReplay(t *testing.T) {
 			if before != claims.CapMicro || afterPrepare != before-p.admission.EstimateMicro || observed.messages.Load() != 1 || observed.digests.Load() != 0 {
 				t.Fatalf("prepare capacity/signing: before=%d after=%d estimate=%d receipt=%d boot=%d", before, afterPrepare, p.admission.EstimateMicro, observed.messages.Load(), observed.digests.Load())
 			}
+			var firstBody []byte
+			allocations, attempts, finalizations := 0, 0, 0
 			checkRetryState := func() {
 				t.Helper()
-				if remaining := stageCCapacity(t, c); remaining != afterPrepare || observed.messages.Load() != 1 || observed.digests.Load() != 1 {
-					t.Fatalf("retry spent capacity or re-signed: remaining=%d want=%d receipt=%d boot=%d", remaining, afterPrepare, observed.messages.Load(), observed.digests.Load())
+				if remaining := stageCCapacity(t, c); remaining != afterPrepare || observed.messages.Load() != 1 || observed.digests.Load() != int32(attempts) {
+					t.Fatalf("retry spent capacity or signed another receipt: remaining=%d want=%d receipt=%d boot=%d", remaining, afterPrepare, observed.messages.Load(), observed.digests.Load())
 				}
 			}
-			var firstBody []byte
-			var firstProof string
-			allocations, attempts, finalizations := 0, 0, 0
 			var committedID string
 			c.httpc.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				b, _ := io.ReadAll(r.Body)
@@ -92,15 +91,15 @@ func TestStageCReserveCommitThenResponseLostRouterReplay(t *testing.T) {
 					}
 					return nil, &dialFailure{err: errors.New("connection refused")}
 				}
-				if r.URL.Path == spendlease.AuthorizePath {
-					checkRetryState()
+				if r.URL.Path == attemptPath(attempts+1, spendlease.AuthorizePath) {
 					attempts++
+					checkRetryState()
+					requireSignedFor(t, signer, r.Header.Get(spendlease.BootAuthHeader), r.URL.Path, b)
 					if attempts == 1 {
 						if !bytes.Equal(b, stageCFixture(t, "receipt_bearing_authorize_request.json")) {
 							t.Fatalf("noncanonical reserve: %s", b)
 						}
 						firstBody = append([]byte(nil), b...)
-						firstProof = r.Header.Get(spendlease.BootAuthHeader)
 						allocations++
 						committedID = "gwa-stage-c-fixture"
 						// Commit, then lose the acknowledgement at the selected boundary.
@@ -111,8 +110,8 @@ func TestStageCReserveCommitThenResponseLostRouterReplay(t *testing.T) {
 						}
 						return nil, io.ErrUnexpectedEOF
 					}
-					if !bytes.Equal(b, firstBody) || firstProof == "" || firstProof != r.Header.Get(spendlease.BootAuthHeader) {
-						t.Fatal("retry body/proof changed")
+					if !bytes.Equal(b, firstBody) {
+						t.Fatal("retry body changed")
 					}
 					return replayResponse(r, stageCReplayFixture(t)), nil
 				}

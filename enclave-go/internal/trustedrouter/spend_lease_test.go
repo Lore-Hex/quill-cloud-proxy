@@ -74,7 +74,7 @@ func TestAuthorizeBootAuthSignsExactWireBody(t *testing.T) {
 	}
 }
 
-func TestAuthorizeRetriesReuseIdenticalBodyAndBootAuthHeader(t *testing.T) {
+func TestAuthorizeRetriesReuseIdenticalBodySignedForEachPath(t *testing.T) {
 	signer, err := receipt.NewSigner()
 	if err != nil {
 		t.Fatal(err)
@@ -106,8 +106,8 @@ func TestAuthorizeRetriesReuseIdenticalBodyAndBootAuthHeader(t *testing.T) {
 	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
 		t.Fatalf("retry bodies differ:\n%s\n%s", bodyAt(bodies, 0), bodyAt(bodies, 1))
 	}
-	if len(bootAuthHeaders) != 2 || bootAuthHeaders[0] == "" || bootAuthHeaders[0] != bootAuthHeaders[1] {
-		t.Fatalf("retry boot auth headers differ: %q", bootAuthHeaders)
+	for i, header := range bootAuthHeaders {
+		requireSignedFor(t, signer, header, attemptPath(i+1, spendlease.AuthorizePath), bodies[i])
 	}
 }
 

@@ -52,7 +52,7 @@ func (f *faultyControlPlane) serve(t *testing.T) *trustedrouter.Client {
 			_, _ = fmt.Fprintf(w, `{"error":{"message":"control plane says %d","type":"test"}}`, status)
 			return true
 		}
-		switch request.URL.Path {
+		switch gatewayPath(request) {
 		case "/internal/gateway/authorize":
 			f.log.authorize = append(f.log.authorize, body)
 			if f.authorizeStatus != nil && fail(f.authorizeStatus(len(f.log.authorize))) {

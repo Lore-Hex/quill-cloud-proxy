@@ -174,7 +174,7 @@ func TestHeartbeatUsesPinnedRequestBytesAndBootSignature(t *testing.T) {
 	}
 }
 
-func TestHeartbeatRetryReusesExactDuplicatePinnedBytes(t *testing.T) {
+func TestHeartbeatRetryReusesExactDuplicatePinnedBytesSignedForEachPath(t *testing.T) {
 	want := stageDFixture(t, "heartbeat_request_duplicate.json")
 	var request HeartbeatRequest
 	if err := json.Unmarshal(want, &request); err != nil {
@@ -183,7 +183,7 @@ func TestHeartbeatRetryReusesExactDuplicatePinnedBytes(t *testing.T) {
 	var bodies [][]byte
 	var headers []string
 	attempt := 0
-	client, _ := stageDTestClient(t, func(req *http.Request) (*http.Response, error) {
+	client, signer := stageDTestClient(t, func(req *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(req.Body)
 		bodies = append(bodies, body)
 		headers = append(headers, req.Header.Get(spendlease.BootAuthHeader))
@@ -200,8 +200,8 @@ func TestHeartbeatRetryReusesExactDuplicatePinnedBytes(t *testing.T) {
 	if len(bodies) != 2 || !bytes.Equal(bodies[0], want) || !bytes.Equal(bodies[0], bodies[1]) {
 		t.Fatalf("retry bodies are not pinned duplicates: %q", bodies)
 	}
-	if len(headers) != 2 || headers[0] == "" || headers[0] != headers[1] {
-		t.Fatalf("retry signatures differ: %q", headers)
+	for i, header := range headers {
+		requireSignedFor(t, signer, header, attemptPath(i+1, HeartbeatPath), bodies[i])
 	}
 }
 

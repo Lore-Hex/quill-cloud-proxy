@@ -442,10 +442,10 @@ func TestRequestEndPhaseTimings(t *testing.T) {
 			router := newReplayRouterDouble()
 			router.firstAttempt503 = tc.retry
 			gateway := trustedrouter.New("https://trustedrouter.com", "private-internal-key", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == "/internal/gateway/authorize" || r.URL.Path == "/internal/gateway/settle" {
+				if gatewayPath(r) == "/internal/gateway/authorize" || gatewayPath(r) == "/internal/gateway/settle" {
 					clock.advance(10)
 				}
-				if r.URL.Path == "/internal/gateway/settle" {
+				if gatewayPath(r) == "/internal/gateway/settle" {
 					switch tc.settle {
 					case "failed":
 						return replayHTTPResponse(r, 400, `{"error":{"message":"synthetic failure"}}`), nil

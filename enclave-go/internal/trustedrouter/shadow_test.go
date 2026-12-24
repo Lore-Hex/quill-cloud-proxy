@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -61,17 +62,17 @@ func TestShadowBootOnlyFrozenWire(t *testing.T) {
 }
 func TestShadowRetryTimingAndByteParity(t *testing.T) {
 	var original []byte
-	var signature string
 	attempt := 0
-	c, _ := stageDTestClient(t, func(req *http.Request) (*http.Response, error) {
+	var signer *receipt.Signer
+	c, signer := stageDTestClient(t, func(req *http.Request) (*http.Response, error) {
 		attempt++
 		body, _ := io.ReadAll(req.Body)
 		if attempt == 1 {
 			original = body
-			signature = req.Header.Get(spendlease.BootAuthHeader)
-		} else if !bytes.Equal(body, original) || signature != req.Header.Get(spendlease.BootAuthHeader) {
+		} else if !bytes.Equal(body, original) {
 			t.Fatal("retry bytes changed")
 		}
+		requireSignedFor(t, signer, req.Header.Get(spendlease.BootAuthHeader), attemptPath(attempt, spendlease.AuthorizePath), body)
 		status := 200
 		response := `{"data":{"authorization_id":"auth","workspace_id":"w","api_key_hash":"k","timing":{"total_ms":8,"key_lookup_ms":1,"routing_ms":1,"store_ms":2,"post_commit_ms":1,"spanner_rpcs":5}}}`
 		if attempt == 1 {

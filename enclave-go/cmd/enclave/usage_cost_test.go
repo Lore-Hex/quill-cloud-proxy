@@ -50,7 +50,7 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 					gateway := trustedrouter.New("http://127.0.0.1:18080", "test", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 						body := ""
 						status := 200
-						switch r.URL.Path {
+						switch gatewayPath(r) {
 						case "/internal/gateway/authorize":
 							encoded, _ := json.Marshal(map[string]any{"data": auth})
 							body = string(encoded)
@@ -542,7 +542,7 @@ func TestMessagesWriteFailureHasOneBillingOutcome(t *testing.T) {
 			settles, refunds := 0, 0
 			gateway := trustedrouter.New("http://127.0.0.1:18080", "test", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				status, body := 200, ""
-				switch r.URL.Path {
+				switch gatewayPath(r) {
 				case "/internal/gateway/authorize":
 					encoded, _ := json.Marshal(map[string]any{"data": auth})
 					body = string(encoded)

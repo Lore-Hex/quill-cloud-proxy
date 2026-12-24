@@ -63,7 +63,7 @@ func TestFusionSettlementFinalization(t *testing.T) {
 						response := func(status int, body string) (*http.Response, error) {
 							return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 						}
-						switch r.URL.Path {
+						switch gatewayPath(r) {
 						case "/internal/gateway/authorize":
 							authorizations++
 							if body["idempotency_key"] != key || body["route_type"] != routeType {

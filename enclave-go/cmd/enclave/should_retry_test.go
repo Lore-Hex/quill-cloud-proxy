@@ -68,7 +68,7 @@ func TestSettlementFailureAfterGenerationIsNotRetryable(t *testing.T) {
 	settleCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
-		switch r.URL.Path {
+		switch gatewayPath(r) {
 		case "/internal/gateway/authorize":
 			_, _ = fmt.Fprint(w, `{"data":{"authorization_id":"auth_chat","workspace_id":"ws_1","api_key_hash":"key_1","model":"openai/gpt-4o-mini","endpoint_id":"openai/gpt-4o-mini@openai/prepaid","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`)
 		case "/internal/gateway/settle":

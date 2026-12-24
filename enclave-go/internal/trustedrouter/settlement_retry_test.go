@@ -28,7 +28,7 @@ func TestSettleRecoversLostAcknowledgementWithoutChangingAuthorityOrBody(t *test
 			var bodies []string
 			commits := make(map[string]bool)
 			client := New("https://trustedrouter.com", "internal", &http.Client{Transport: settlementTransport(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Host != "trustedrouter.com" || r.URL.Path != "/internal/gateway/settle" {
+				if r.URL.Host != "trustedrouter.com" || r.URL.Path != attemptPath(len(bodies)+1, settlePath) {
 					t.Fatalf("wrong endpoint: %s", r.URL)
 				}
 				body, err := io.ReadAll(r.Body)

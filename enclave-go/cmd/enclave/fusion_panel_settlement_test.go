@@ -44,7 +44,7 @@ func TestFusionPanelSettlementOwnership(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			switch r.URL.Path {
+			switch gatewayPath(r) {
 			case "/internal/gateway/authorize":
 				model := fmt.Sprint(body["model"])
 				id := "auth_" + strings.ReplaceAll(model, "/", "_")

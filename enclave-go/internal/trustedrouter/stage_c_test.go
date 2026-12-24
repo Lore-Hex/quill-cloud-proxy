@@ -196,10 +196,10 @@ func TestStageCReserveUsesPinnedReceiptBodyAndReturnsBoundMarker(t *testing.T) {
 	}
 }
 
-func TestStageCReserveRetriesIdenticalReceiptBytesAndBootProof(t *testing.T) {
+func TestStageCReserveRetriesIdenticalReceiptBytesSignedForEachPath(t *testing.T) {
 	const trace = "rlog_00112233445566778899aabbccddeeff"
 	ctx := WithRequestLogID(fixedStageCContext(), trace)
-	client, _, _ := stageCAdmissionClient(t, "admission_accepted_response.json", http.StatusOK, nil)
+	client, signer, _ := stageCAdmissionClient(t, "admission_accepted_response.json", http.StatusOK, nil)
 	client.authorizeRetry = retryPolicy{attempts: 2, totalBudget: spendlease.ReserveBudget, sleep: func(context.Context, time.Duration) error { return nil }}
 	var bodies [][]byte
 	var proofs []string
@@ -230,8 +230,11 @@ func TestStageCReserveRetriesIdenticalReceiptBytesAndBootProof(t *testing.T) {
 	if _, marked, reserveErr := client.ReserveSpendLeaseAdmission(ctx, plan, req); reserveErr != nil || !marked {
 		t.Fatalf("marked=%t err=%v", marked, reserveErr)
 	}
-	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) || len(proofs) != 2 || proofs[0] == "" || proofs[0] != proofs[1] {
-		t.Fatalf("retry drift: bodies=%q proofs=%q", bodies, proofs)
+	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
+		t.Fatalf("retry drift: bodies=%q", bodies)
+	}
+	for i, proof := range proofs {
+		requireSignedFor(t, signer, proof, attemptPath(i+1, spendlease.AuthorizePath), bodies[i])
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(bodies[0], &payload); err != nil {

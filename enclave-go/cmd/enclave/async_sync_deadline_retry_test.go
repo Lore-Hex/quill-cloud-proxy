@@ -75,9 +75,9 @@ func serveAsyncSyncStream(t *testing.T, plane *asyncSyncPlane) string {
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/internal/gateway/authorize":
+		case gatewayPath(r) == "/internal/gateway/authorize":
 			_ = json.NewEncoder(w).Encode(f.Response)
-		case r.URL.Path != "/internal/gateway/settle":
+		case gatewayPath(r) != "/internal/gateway/settle":
 			t.Errorf("unexpected %s", r.URL.Path)
 			w.WriteHeader(http.StatusInternalServerError)
 		case r.Header.Get("X-TR-Settlement-Mode") == "async-v1":

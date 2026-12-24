@@ -32,8 +32,8 @@ func capturingAuthorizeClient(t *testing.T, statuses ...int) (*Client, *authoriz
 	t.Helper()
 	capture := &authorizeCapture{}
 	client := New("http://127.0.0.1:18080", "internal", &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Path != spendlease.AuthorizePath {
-			t.Errorf("path = %q", request.URL.Path)
+		if want := attemptPath(len(capture.bodies)+1, spendlease.AuthorizePath); request.URL.Path != want {
+			t.Errorf("path = %q, want %q", request.URL.Path, want)
 		}
 		body, _ := io.ReadAll(request.Body)
 		capture.bodies = append(capture.bodies, body)
@@ -206,7 +206,7 @@ func TestStageCAdmissionBodyCarriesTheMintedMark(t *testing.T) {
 }
 
 // The mark is inside the bytes an authorize retry replays, byte for byte,
-// and inside the boot-signed digest over them: the router fingerprints the
+// and inside the boot-signed digest of each attempt over them: the router fingerprints the
 // body minus the field, so a retry that carried the field only on its second
 // attempt would 409 on a router that does not know it.
 func TestAuthorizeRetryReplaysTheMarkedBytesExactly(t *testing.T) {
@@ -225,20 +225,13 @@ func TestAuthorizeRetryReplaysTheMarkedBytesExactly(t *testing.T) {
 	if !bytes.Equal(capture.bodies[0], capture.bodies[1]) {
 		t.Fatalf("retry bytes differ:\nfirst  %s\nsecond %s", capture.bodies[0], capture.bodies[1])
 	}
-	if capture.bootAuth[0] == "" || capture.bootAuth[0] != capture.bootAuth[1] {
-		t.Fatalf("boot auth differs across the retry: %q vs %q", capture.bootAuth[0], capture.bootAuth[1])
-	}
 	for attempt, body := range capture.bodies {
 		if _, source, marked := decodedAuthorize(t, body); !marked || string(source) != `"gateway"` {
 			t.Fatalf("attempt %d idempotency_key_source = %s", attempt+1, source)
 		}
 	}
-	bootAuth, err := spendlease.SignAuthorize(signer, http.MethodPost, spendlease.AuthorizePath, capture.bodies[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bootAuth.HeaderValue() != capture.bootAuth[0] {
-		t.Fatal("boot auth does not sign the marked bytes")
+	for attempt, signed := range capture.bootAuth {
+		requireSignedFor(t, signer, signed, attemptPath(attempt+1, spendlease.AuthorizePath), capture.bodies[attempt])
 	}
 }
 

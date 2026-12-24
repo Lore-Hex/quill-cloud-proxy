@@ -58,7 +58,7 @@ func (p *replayControlPlane) gateway(t *testing.T) *trustedrouter.Client {
 			}
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			switch r.URL.Path {
+			switch gatewayPath(r) {
 			case "/internal/gateway/validate":
 				return respond(200, `{"data":{"workspace_id":"ws_1","api_key_hash":"key_1"}}`)
 			case "/internal/gateway/authorize":

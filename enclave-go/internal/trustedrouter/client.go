@@ -1904,7 +1904,7 @@ func (c *Client) postToControlPlaneWithBootAuth(
 	}
 	for i := start; i < end; i++ {
 		base := c.baseURLs[i]
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+sentPath(ctx, path), bytes.NewReader(body))
 		if err != nil {
 			return nil, -1, err
 		}

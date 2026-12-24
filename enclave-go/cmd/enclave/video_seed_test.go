@@ -158,7 +158,7 @@ func TestVideoUnseededAuthorizationErrorBytesUnchanged(t *testing.T) {
 	for _, errorType := range []string{"legacy_type", "video_routing_unavailable"} {
 		t.Run(errorType, func(t *testing.T) {
 			control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/internal/gateway/authorize" || r.Header.Get("X-Quill-Video-Allowed-Providers") != "" {
+				if gatewayPath(r) != "/internal/gateway/authorize" || r.Header.Get("X-Quill-Video-Allowed-Providers") != "" {
 					t.Errorf("unexpected call: %s %v", r.URL.Path, r.Header)
 				}
 				w.Header().Set("Retry-After", "1")

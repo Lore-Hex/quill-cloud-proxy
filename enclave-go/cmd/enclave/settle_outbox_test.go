@@ -182,8 +182,14 @@ func TestRetryExhaustionParksTheFrozenTerminal(t *testing.T) {
 	if len(posted) < 2 {
 		t.Fatalf("router saw %d posts", len(posted))
 	}
-	for _, capture := range posted {
-		if capture.path != "/internal/gateway/settle" || capture.body != posted[0].body {
+	for i, capture := range posted {
+		// The first of the three goes where the balancer sends it, the others
+		// around the nodes.
+		path := "/v1/internal/gateway/settle"
+		if i%3 == 0 {
+			path = "/internal/gateway/settle"
+		}
+		if capture.path != path || capture.body != posted[0].body {
 			t.Fatalf("router posts differ: %+v", posted)
 		}
 	}

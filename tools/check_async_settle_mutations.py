@@ -79,7 +79,7 @@ mutations = [
      '(!ed25519.Verify(key, parts.SigningInput, parts.Signature) && false)',
      "TestAsyncTicketSignatureVerification/zero_signature"),
     ("legacy-fallback-when-snapshot-sync-available", source,
-     'result, hard, err := c.snapshotSyncSettlement(retryCtx, endpoint, raw, hash, a.charge, auth)',
+     'result, hard, err := c.snapshotSyncSettlement(aroundNodesContext(retryCtx), endpoint, raw, hash, a.charge, auth)',
      'result, hard, err := (*SettleResult)(nil), true, errors.New("network")',
      "TestAsyncSnapshotSyncRecovery/finalized_fixture"),
     ("refund-on-cleanup-timeout", "cmd/enclave/main.go",

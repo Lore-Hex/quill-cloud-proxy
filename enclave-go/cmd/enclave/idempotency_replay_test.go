@@ -59,7 +59,7 @@ func (r *replayRouterDouble) client() *trustedrouter.Client {
 }
 
 func (r *replayRouterDouble) roundTrip(request *http.Request) (*http.Response, error) {
-	switch request.URL.Path {
+	switch gatewayPath(request) {
 	case "/internal/gateway/authorize":
 		return r.authorize(request)
 	case "/internal/gateway/settle":

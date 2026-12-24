@@ -159,7 +159,7 @@ func TestSettlementRetryQueueRetriesSettleAndBroadcast(t *testing.T) {
 	const retryRequestLogID = "rlog_0123456789abcdef0123456789abcdef"
 	var settleBodies []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/internal/gateway/settle" {
+		if gatewayPath(r) != "/internal/gateway/settle" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		settleCalls++
@@ -7282,7 +7282,7 @@ func TestServeOneResponsesNonStreamingFailsClosedWhenSettleFails(t *testing.T) {
 	bearer := "test-user-bearer"
 	var settleCalled bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
+		switch gatewayPath(r) {
 		case "/internal/gateway/authorize":
 			_, _ = fmt.Fprint(w, `{"data":{"authorization_id":"auth_resp","workspace_id":"ws_1","api_key_hash":"key_1","model":"openai/gpt-4o-mini","endpoint_id":"openai/gpt-4o-mini@openai/prepaid","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`)
 		case "/internal/gateway/settle":
@@ -8753,7 +8753,7 @@ func newFusionGatewayRecorder(t *testing.T) (*trustedrouter.Client, *fusionGatew
 		if err != nil {
 			t.Fatalf("read body: %v", err)
 		}
-		switch r.URL.Path {
+		switch gatewayPath(r) {
 		case "/internal/gateway/authorize":
 			var payload map[string]any
 			if err := json.Unmarshal(body, &payload); err != nil {
