@@ -210,7 +210,8 @@ func TestSealedItemWithoutFallbacksNeedsOneRoute(t *testing.T) {
 // TestSealedEmbeddingsSettleWhereTheyWereInvoked: a route that needs a key of
 // the caller's own is left out when that key cannot be read, and the embeddings
 // client asks the next one. An item's settlement names that one. An ordinary
-// request's still names the authorization's own.
+// request's still names the authorization's own, unless it asked for confidential
+// providers alone (TestAConfidentialRequestGoesToTheAdmittedRoutes).
 func TestSealedEmbeddingsSettleWhereTheyWereInvoked(t *testing.T) {
 	unreadable := map[string]any{
 		"endpoint_id": "test/model@tinfoil/prepaid", "model": "test/model", "upstream_model": "upstream-of-tinfoil", "provider": "tinfoil",

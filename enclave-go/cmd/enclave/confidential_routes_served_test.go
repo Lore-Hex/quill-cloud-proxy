@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
@@ -20,7 +21,7 @@ import (
 
 const (
 	confidentialChatModel      = "deepseek/deepseek-v4.1-flash-1214"
-	confidentialEmbeddingModel = "qwen/qwen3-embedding-4b"
+	confidentialEmbeddingModel = "nomic-ai/nomic-embed-text"
 )
 
 // downAtLLM is routesFakeLLM with providers that fail.
@@ -37,15 +38,24 @@ func (f *downAtLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRe
 	return f.routesFakeLLM.InvokeStreaming(ctx, req, body, out, options...)
 }
 
-// offeredFor are the control plane's candidates for model, from "provider upstream-model" each.
+// offeredFor are the control plane's candidates for model, from "provider
+// upstream-model" each. One with " byok" after that needs a key of the caller's,
+// which cannot be read here.
 func offeredFor(model string, routes ...string) []any {
 	offered := []any{}
 	for _, route := range routes {
 		provider, upstream, _ := strings.Cut(route, " ")
-		offered = append(offered, map[string]any{
+		upstream, byok := strings.CutSuffix(upstream, " byok")
+		candidate := map[string]any{
 			"endpoint_id": model + "@" + provider + "/prepaid", "model": model, "upstream_model": upstream,
 			"provider": provider, "usage_type": "Credits",
-		})
+		}
+		if byok {
+			candidate["endpoint_id"], candidate["usage_type"] = model+"@"+provider+"/byok", "BYOK"
+			candidate["byok_provider"], candidate["byok_secret_ref"] = provider, "ref"
+			candidate["byok_encrypted_secret"] = map[string]any{"algorithm": byokcache.AlgorithmV2}
+		}
+		offered = append(offered, candidate)
 	}
 	return offered
 }
@@ -61,7 +71,7 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 		tinfoil, maple    = "tinfoil deepseek-v4-1-flash-1214", "maple deepseek-v4-1-flash-1214"
 		newRoute          = "chutes deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
 		open              = "parasail parasail-deepseek"
-		embedding, openly = "privatemode qwen3-embedding-4b", "deepinfra Qwen/Qwen3-Embedding-4B"
+		embedding, openly = "tinfoil nomic-embed-text", "deepinfra nomic-ai/nomic-embed-text-v1.5"
 	)
 	pause := sleepBeforeTransientRetry
 	t.Cleanup(func() { sleepBeforeTransientRetry = pause })
@@ -85,7 +95,11 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 		server, client := net.Pipe()
 		defer client.Close()
 		_ = client.SetDeadline(time.Now().Add(15 * time.Second))
-		go serveOne(context.Background(), server, auth.New(nil), backend, nil, nil, cp.gateway(), nil)
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			serveOne(context.Background(), server, auth.New(nil), backend, nil, nil, cp.gateway(), nil)
+		}()
 		if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nAuthorization: Bearer confidential-routes-bearer\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 			path, len(body), body); err != nil {
 			t.Fatal(err)
@@ -99,7 +113,15 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return resp.StatusCode, string(raw), slices.Compact(slices.Concat(backend.given...)), cp.snapshot()
+		_ = client.Close()
+		select {
+		case <-served:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the request was answered but did not end")
+		}
+		// Once a refusal is answered, its key's account is looked up for the log.
+		calls = slices.DeleteFunc(cp.snapshot(), func(call recordedCPCall) bool { return call.path == "/internal/gateway/validate" })
+		return resp.StatusCode, string(raw), slices.Compact(slices.Concat(backend.given...)), calls
 	}
 
 	for _, request := range []struct {
@@ -117,7 +139,8 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 		{"responses, a stream", "/v1/responses", fmt.Sprintf(responses, true, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
 		{"messages", "/v1/messages", fmt.Sprintf(chat, false, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
 		{"messages, a stream", "/v1/messages", fmt.Sprintf(chat, true, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
-		{"embeddings", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly, embedding}, nil, []string{"privatemode"}, "privatemode"},
+		{"embeddings", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly, embedding}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"embeddings, the caller's own key cannot be read", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly, embedding + " byok", embedding}, nil, []string{"tinfoil"}, "tinfoil"},
 	} {
 		t.Run(request.name, func(t *testing.T) {
 			status, answer, given, calls := send(t, request.path, request.body, request.offered, request.down)
@@ -152,7 +175,7 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 	} {
 		t.Run(request.name, func(t *testing.T) {
 			status, answer, given, calls := send(t, request.path, request.body, request.offered, nil)
-			if status != http.StatusServiceUnavailable || len(given) != 0 || len(calls) != 2 ||
+			if status != http.StatusServiceUnavailable || len(given) != 0 || len(calls) != 2 || calls[0].path != "/internal/gateway/authorize" ||
 				calls[1].path != "/internal/gateway/refund" || calls[1].body["error_type"] != "confidential_route_unavailable" {
 				t.Fatalf("status = %d, given to %v, %d control-plane calls, want 503, none, and a refund: %s", status, given, len(calls), answer)
 			}
