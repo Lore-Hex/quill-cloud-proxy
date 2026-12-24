@@ -171,7 +171,26 @@ func TestNVIDIAEvidenceNeedsANonce(t *testing.T) {
 }
 
 func TestModelPolicyUsesTheClockAllowance(t *testing.T) {
-	if options("synthetic", nil).ModelVerification.GPU.NVIDIA == nil {
-		t.Fatal("the SDK's NVIDIA check refuses every verdict on a slow clock")
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := time.Unix(1_800_000_000, 0)
+	token := jwt.NewWithClaims(jwt.SigningMethodES384, jwt.MapClaims{"iss": nvidiaIssuer, "iat": signed.Unix(), "nbf": signed.Unix(), "exp": signed.Add(time.Hour).Unix(), "eat_nonce": salt, "x-nvidia-overall-att-result": true})
+	token.Header["kid"] = "k1"
+	text, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usual := http.DefaultTransport
+	defer func() { http.DefaultTransport = usual }()
+	http.DefaultTransport = nvidiaStub{t: t, status: http.StatusOK, verdict: `[["JWT","` + text + `"],{}]`,
+		keys: `{"keys":[{"kty":"EC","crv":"P-384","kid":"k1","alg":"ES384","use":"sig","x":"` + b64(key.X) + `","y":"` + b64(key.Y) + `"}]}`}
+	// The verifier that the options carry, not only one built here.
+	for behind, pass := range map[time.Duration]bool{9 * time.Second: true, 61 * time.Second: false} {
+		verify := options("synthetic", nil, func() time.Time { return signed.Add(-behind) }).ModelVerification.GPU.NVIDIA
+		if err := verify(t.Context(), `{"nonce":"`+salt+`"}`); (err == nil) != pass {
+			t.Errorf("a clock %s behind NVIDIA's: %v", behind, err)
+		}
 	}
 }
