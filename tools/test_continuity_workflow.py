@@ -151,6 +151,7 @@ class ClosingCommitTests(unittest.TestCase):
     """
 
     IMAGE_REF = f"registry.example/enclave:gcp-release-{SYNTHETIC_SHA[:8]}"
+    FINAL = f"[bot] finalize enclave release {SYNTHETIC_DIGEST_NEW}"
     # Counts the pushes, and moves main at the first ones.
     MOVE = """#!/bin/sh
 n=$(($(cat "$PUSHES" 2>/dev/null || echo 0) + 1))
@@ -162,8 +163,9 @@ cd "$OTHER" && "$REAL_GIT" pull -q origin main && echo "$n" > "merged-$n" || exi
 "$REAL_GIT" add -A && "$REAL_GIT" commit -q -m "merged $n" && "$REAL_GIT" push -q origin HEAD:main
 exit 0
 """
-    # git, except that main can move right before a push, and that the answer of
-    # a push or the first fetches can be lost.
+    # git, except that main can move right before a push, and that the first
+    # fetches and the answers to the first pushes can be lost. THEN is what
+    # somebody else commits to main right after such a push.
     GIT = """#!/bin/sh
 if [ "$1" = fetch ] && [ "${LOST_FETCHES:-0}" -gt "$(cat "$FETCHES" 2>/dev/null || echo 0)" ]; then
   echo $(($(cat "$FETCHES" 2>/dev/null || echo 0) + 1)) > "$FETCHES"
@@ -172,7 +174,10 @@ fi
 [ "$1" != push ] || [ "$WHEN" != before ] || move
 "$REAL_GIT" "$@"
 code=$?
-[ "$1" != push ] || [ -z "${LOSE_ANSWER:-}" ] || exit 1
+if [ "$1" = push ] && [ "${LOST_ANSWERS:-0}" -ge "$(cat "$PUSHES")" ]; then
+  [ -z "${THEN:-}" ] || (cd "$OTHER" && "$REAL_GIT" pull -q origin main && sh -ec "$THEN" && "$REAL_GIT" push -q origin HEAD:main) >&2
+  exit 1
+fi
 exit $code
 """
 
@@ -272,6 +277,9 @@ exit $code
             ["bash", "-c", self.script], cwd=self.work, env={**self.env, **env}, capture_output=True, text=True, timeout=60
         )
 
+    def _subjects(self) -> list[str]:
+        return self._git(self.origin, "log", "--format=%s", "main").splitlines()
+
     def _on_main(self, path: str) -> bytes:
         return self._git(self.origin, "show", f"main:{path}").encode("utf-8")
 
@@ -279,10 +287,7 @@ exit $code
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual((self.root / "pushes").read_text(encoding="utf-8").strip(), str(pushes))
         self.assertEqual(
-            self._git(self.origin, "log", "--format=%s", "main").splitlines(),
-            [f"[bot] finalize enclave release {SYNTHETIC_DIGEST_NEW}"]
-            + [f"merged {n}" for n in range(merged, 0, -1)]
-            + ["transition"],
+            self._subjects(), [self.FINAL] + [f"merged {n}" for n in range(merged, 0, -1)] + ["transition"]
         )
         for n in range(1, merged + 1):
             self.assertEqual(self._on_main(f"merged-{n}"), f"{n}\n".encode())
@@ -304,10 +309,7 @@ exit $code
     def _assert_not_published(self, proc: subprocess.CompletedProcess[str], *, merged: int, pushes: int) -> None:
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual((self.root / "pushes").read_text(encoding="utf-8").strip(), str(pushes))
-        self.assertEqual(
-            self._git(self.origin, "log", "--format=%s", "main").splitlines(),
-            [f"merged {n}" for n in range(merged, 0, -1)] + ["transition"],
-        )
+        self.assertEqual(self._subjects(), [f"merged {n}" for n in range(merged, 0, -1)] + ["transition"])
         self.assertFalse((self.root / "output").exists())
 
     def test_the_final_set_is_published_at_the_first_push_when_main_rests(self) -> None:
@@ -325,7 +327,7 @@ exit $code
     def test_after_five_refused_pushes_the_step_fails(self) -> None:
         proc = self._close(MOVES="9")
         self._assert_not_published(proc, merged=5, pushes=5)
-        self.assertIn("::error::the final trust artifacts could not be pushed", proc.stdout)
+        self.assertIn("::error::it could not be confirmed", proc.stdout)
 
     def test_the_release_is_checked_again_on_the_new_main(self) -> None:
         proc = self._close(MOVES="1", ALSO_CHANGE="trust-page/trust/gcp-release.json")
@@ -338,7 +340,51 @@ exit $code
         self.assertIn("stage-d-accepted.json drifted", proc.stderr)
 
     def test_a_push_whose_answer_was_lost_is_not_made_twice(self) -> None:
-        self._assert_published(self._close(LOSE_ANSWER="yes"), merged=0, pushes=1)
+        self._assert_published(self._close(LOST_ANSWERS="1"), merged=0, pushes=1)
+
+    def test_the_last_push_is_looked_for_too(self) -> None:
+        self._assert_published(self._close(MOVES="4", LOST_ANSWERS="5"), merged=4, pushes=5)
+
+    def test_a_later_merge_does_not_hide_a_push_whose_answer_was_lost(self) -> None:
+        proc = self._close(LOST_ANSWERS="1", THEN="echo > later && git add later && git commit -q -m later")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._subjects(), ["later", self.FINAL, "transition"])
+        policy = self._on_main("trust-page/gcp/stage-d-accepted.json")
+        self.assertEqual(json.loads(policy)["kind"], "final")
+        self.assertEqual(
+            (self.root / "output").read_text(encoding="utf-8"), f"policy_sha256={hashlib.sha256(policy).hexdigest()}\n"
+        )
+
+    def test_a_final_set_that_was_taken_back_is_published_again(self) -> None:
+        proc = self._close(LOST_ANSWERS="1", THEN="git revert --no-edit HEAD && git commit -q --amend -m taken-back")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._subjects(), [self.FINAL, "taken-back", self.FINAL, "transition"])
+        policy = self._on_main("trust-page/gcp/stage-d-accepted.json")
+        self.assertEqual(json.loads(policy)["kind"], "final")
+        self.assertEqual(
+            (self.root / "output").read_text(encoding="utf-8"), f"policy_sha256={hashlib.sha256(policy).hexdigest()}\n"
+        )
+
+    def test_a_final_set_that_was_changed_on_main_fails_the_step(self) -> None:
+        # The commit leaves the second file as the transition had it.
+        for path in ("trust-page/gcp-release.json", "trust-page/trust/image-digest-gcp.txt"):
+            with self.subTest(path):
+                self.setUp()
+                proc = self._close(LOST_ANSWERS="1", THEN=f"echo >> {path}; git commit -q -a -m changed")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(self._subjects(), ["changed", self.FINAL, "transition"])
+                self.assertFalse((self.root / "output").exists())
+
+    def test_the_step_names_every_file_of_the_final_set(self) -> None:
+        self._assert_published(self._close(), merged=0, pushes=1)
+        [line] = [line for line in self.script.splitlines() if line.startswith("final_set=(")]
+        named = subprocess.run(
+            ["bash", "-c", line + "\nprintf '%s\\n' \"${final_set[@]}\""], check=True, capture_output=True, text=True
+        ).stdout.split()
+        # Nothing but the two writers' files is below trust-page here.
+        self.assertEqual(
+            sorted(named), self._git(self.origin, "ls-tree", "-r", "--name-only", "main", "trust-page").splitlines()
+        )
 
     def test_main_that_cannot_be_fetched_is_asked_again(self) -> None:
         self._assert_published(self._close(LOST_FETCHES="4"), merged=0, pushes=1)

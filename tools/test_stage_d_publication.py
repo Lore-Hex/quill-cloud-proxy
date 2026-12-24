@@ -202,9 +202,10 @@ class StageDPublicationTests(unittest.TestCase):
             RUNNING_REFERENCES=running_references,
             TR_TRUST_PUSH_DEPLOY_KEY="",
         )
-        # Run real local Git, but never contact a remote from these workflow steps.
+        # Run real local Git, but never contact a remote from these workflow steps:
+        # this directory, as a test leaves it, stands for main as it was fetched.
         self.env["REAL_GIT"] = shutil.which("git")
-        self.stub("git", 'case "$1" in pull|push) exit 0 ;; esac\nexec "$REAL_GIT" "$@"\n')
+        self.stub("git", 'case "$1" in pull|fetch|reset|push) exit 0 ;; esac\nexec "$REAL_GIT" "$@"\n')
         self.stub("cosign", 'echo "deploy must not sign" >&2; exit 99\n')
         # Keep the host's real sha256sum when installed; supply a portable local
         # fallback only on systems where sha256sum is absent.

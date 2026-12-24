@@ -1851,22 +1851,29 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Every file that the two writers below write.
+          final_set=(trust-page/index.html trust-page/{,trust/}{gcp-release.json,image-digest-gcp.txt,image-reference-gcp.txt,accepted-image-digests-gcp.txt,accepted-image-references-gcp.txt,gcp/stage-d-accepted.json})
           # main can move between the fetch and the push, and GitHub then
           # refuses the push. A run that stopped there would have rolled out
-          # everywhere and still keep its deploy reservation. So every attempt
-          # starts from main as it is then, checks the published transition
-          # again and makes its commit anew. Nothing is rebased.
+          # everywhere and still keep its deploy reservation. So up to five
+          # attempts start from main as it is then, check the published
+          # transition there, make the commit anew and push it. Nothing is
+          # rebased. A sixth turn can only look at main after the last push.
           made=""
           published=""
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2 3 4 5 6; do
             if ! git fetch origin main; then
               echo "main could not be fetched (attempt ${attempt})"
               sleep 5
               continue
             fi
-            # The answer to a push that went through can be lost.
-            if [[ -n "$made" ]] && git merge-base --is-ancestor "$made" FETCH_HEAD; then
+            # The answer to a push that arrived can be lost. If main, as it was
+            # just fetched, has the final set as the commit has it, that is it.
+            if [[ -n "$made" ]] && git diff --quiet "$made" FETCH_HEAD -- "${final_set[@]}"; then
               published=yes
+              break
+            fi
+            if [[ "$attempt" == 6 ]]; then
               break
             fi
             git reset --hard FETCH_HEAD
@@ -1968,13 +1975,14 @@ jobs:
               published=yes
               break
             fi
-            echo "push refused (attempt ${attempt}); starting again from main"
+            echo "the push was not confirmed (attempt ${attempt})"
           done
           if [[ -z "$published" ]]; then
-            echo "::error::the final trust artifacts could not be pushed"
+            echo "::error::it could not be confirmed that the final trust artifacts are on main"
             exit 1
           fi
-          echo "policy_sha256=$(sha256sum trust-page/gcp/stage-d-accepted.json | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          policy_sha256="$(sha256sum trust-page/gcp/stage-d-accepted.json | awk '{print $1}')"
+          echo "policy_sha256=${policy_sha256}" >> "$GITHUB_OUTPUT"
 
   # Trust-artifact commits trigger the standalone Pages publisher. Depend on
   # the public invariant instead of one particular publisher run: GitHub
