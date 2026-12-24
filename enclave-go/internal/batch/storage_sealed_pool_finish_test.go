@@ -423,10 +423,10 @@ func TestSealedPoolFromCreateToRead(t *testing.T) {
 }
 
 // What a grant that was not settled is to be settled for is said before the
-// summary is written: when the job's key is lost right after that write, nobody
-// can read the numbers in the active record any more, and no worker comes back
-// to the job. Every pass that is about to write the summary says it. One that
-// finds the summary has nothing to add.
+// summary is written: when the job's key is lost right after that write, no
+// worker can check the active record any more, and none comes back to the job.
+// Every pass that is about to write the summary says it. One that finds the
+// summary has nothing to add.
 func TestSealedPoolUnsettledIsSaidBeforeTheSummary(t *testing.T) {
 	w := newSealedPoolWork(t, sealedPoolRegistered)
 	w.keep(t, map[int]string{0: "grant-a"}, auctionJobGrant{ID: "grant-a", State: auctionGrantStateOpen})

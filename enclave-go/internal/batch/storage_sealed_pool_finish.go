@@ -38,8 +38,8 @@ func (p *sealedPoolPass) finish(ctx context.Context) error {
 	}
 	if len(job.Grants) > 0 {
 		// The line comes before the summary: when the key is lost between the
-		// summary and the finished record, nobody can read the numbers in the
-		// active record any more, and no worker comes here again.
+		// summary and the finished record, no worker can check the active
+		// record any more, and none comes here again.
 		s.logf("batch.hard_end id=%q kind=%s what=pool_grant_unsettled grants=%q level=error",
 			p.op.job.batchID, p.op.job.manifest.Kind, sealedPoolUnsettled(job.Grants))
 	}
@@ -299,7 +299,8 @@ func (p *sealedPoolPass) storeFinished(ctx context.Context, summary sealedfmt.Su
 }
 
 // sealedPoolUnsettled names grants with the numbers that they are to be settled
-// for. A person settles them, and cannot read them in the stored record.
+// for. A person settles them, and has them in the log also when no worker can
+// check the active record any more.
 func sealedPoolUnsettled(grants []auctionJobGrant) string {
 	named := make([]string, len(grants))
 	for i, grant := range grants {
