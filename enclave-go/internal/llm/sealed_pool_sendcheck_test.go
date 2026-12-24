@@ -351,11 +351,78 @@ func TestSealedPoolItemAsksBeforeTinfoilIsVerifiedAgain(t *testing.T) {
 	if _, err := fetchTinfoilProof(ctx, true); !errors.Is(err, errClaimEnded) {
 		t.Fatalf("the local process: %v", err)
 	}
-	if proof, err := resolveExpectedAttestation(ctx); err == nil || proof != nil {
-		t.Fatalf("a new proof although both were refused: %v, %v", proof, err)
+	if proof, err := resolveExpectedAttestation(ctx); err == nil || proof != nil || !sends.HeldBack() {
+		t.Fatalf("both were refused: %v, %v, held back %v", proof, err, sends.HeldBack())
 	}
 	if want := []string{eventRefused, eventRefused, eventRefused, eventRefused}; !reflect.DeepEqual(log.events, want) {
 		t.Fatalf("asked %q, want one refusal for each of the four requests", log.events)
+	}
+}
+
+// TestTinfoilSaysHowItsDocumentEnded: tinfoil's last proof has ended, so the
+// item's own invocation has the provider verified again. It asks the provider
+// for a document, and then the local process, whatever became of the document.
+// When the provider failed and the check refuses the second request, the client
+// returns the failure. It is the provider's, and the Watch of the provider loop
+// takes the invocation for that, as it does without a check. When the refusal is
+// what the client returns, the invocation was held back.
+func TestTinfoilSaysHowItsDocumentEnded(t *testing.T) {
+	const limit, document = time.Minute, "the document"
+	option, failed := sealedPoolRoute("tinfoil", "z-ai/glm-5.3", "glm-5-3"), errors.New("no document")
+	for _, tc := range []struct {
+		name     string
+		refuseAt int           // question 1 is about the item itself, before 2 and 3 about these requests
+		takes    time.Duration // until the provider's document comes, or fails
+		failure  error
+		sent     []string
+		ended    error
+		heldBack bool
+		later    bool // whether the time, if it has ended, ended with the check
+	}{
+		{"both are refused", 2, 0, failed, nil, errClaimEnded, true, false},
+		{"the document comes", 3, 0, nil, []string{document}, errClaimEnded, true, false},
+		{"the document fails", 3, 10 * time.Second, failed, []string{document}, failed, false, true},
+		{"the document takes all the time", 3, time.Hour, failed, []string{document}, context.DeadlineExceeded, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				log, proof := &sendLog{refuseAt: tc.refuseAt}, validTestSidecarPayload()
+				client := &openAICompatibleClient{
+					provider: "tinfoil", apiKey: "fixture", baseURL: "https://inference.tinfoil.sh/v1",
+					httpcGetter: func() (*http.Client, error) {
+						return &http.Client{Transport: &attestedRoundTripper{
+							expected: proof.FP, policy: proof.Policy, codeDigest: proof.CodeDigest,
+							verifiedAt: proof.VerifiedAt.Add(-time.Minute), expiresAt: proof.VerifiedAt,
+							resolve: func(ctx context.Context) (*sidecarPayload, error) {
+								return resolveTinfoilAttestation(ctx, func(ctx context.Context) (string, string, error) {
+									if err := sendcheck.Check(ctx); err != nil {
+										return "", "", err
+									}
+									log.add(document)
+									select {
+									case <-time.After(tc.takes):
+										return testTinfoilFP, proof.Policy, tc.failure
+									case <-ctx.Done():
+										return "", "", ctx.Err()
+									}
+								})
+							},
+						}}, nil
+					},
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), limit)
+				defer cancel()
+				ctx, sends := sendcheck.WithWatch(sendcheck.With(ctx, log.check))
+				req, body := sealedPoolSendRequest(option.Model)
+				err := client.InvokeStreaming(ctx, req, body, io.Discard, option)
+				if err == nil || !strings.Contains(err.Error(), tc.ended.Error()) || log.asked != 3 || !slices.Equal(log.sent(), tc.sent) {
+					t.Fatalf("control: InvokeStreaming = %v after %d questions and %q, want %v after 3 and %q", err, log.asked, log.sent(), tc.ended, tc.sent)
+				}
+				if sends.HeldBack() != tc.heldBack || sends.HeldBackLater() != tc.later {
+					t.Errorf("held back %v, later %v, want %v and %v", sends.HeldBack(), sends.HeldBackLater(), tc.heldBack, tc.later)
+				}
+			})
+		})
 	}
 }
 
