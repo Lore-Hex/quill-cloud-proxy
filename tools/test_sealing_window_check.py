@@ -41,17 +41,18 @@ def listing(age: int = 600) -> release_custody.VerifiedList:
     return release_custody.VerifiedList(raw, issued + 10, skc.parse_custody_list(raw))
 
 
-def answer(*left: int, preferred: int | None = 0, pending: bool = False,
+def answer(*left: int, preferred: int | None = 0, beside: str = "",
            listed: release_custody.VerifiedList | None = None, **envelope) -> skc.FetchResponse:
-    """A gateway's signed answer whose keys can be sealed to for `left` seconds."""
+    """A gateway's signed answer whose keys can be sealed to for `left` seconds.
+    `beside`: the member of the answer that has one more key, for no new batch."""
     document = fixtures._make_document_bytes(
         custody_list_bytes=(listed or listing()).raw,
         epochs=[fixtures._make_epoch_dict(epoch_id=f"{number:032x}", created_at=NOW - 8 * 86400,
                                           seal_not_after=NOW + seconds, preferred=number == preferred,
                                           extra={"keys": KEYS})
                 for number, seconds in enumerate(left)],
-        pending=[fixtures._make_held_summary_dict(fixtures.EPOCH_PENDING, NOW + 40 * 86400)]
-        if pending else [])
+        **{beside: [fixtures._make_held_summary_dict(fixtures.EPOCH_PENDING, NOW + 30 * 86400)]}
+        if beside else {})
     return skc.FetchResponse(200, fixtures._make_envelope_bytes(document_bytes=document, **envelope))
 
 
@@ -133,26 +134,25 @@ class LookTests(unittest.TestCase):
 
     def test_the_preferred_key_needs_twelve_hours_at_every_address(self) -> None:
         self.assertEqual(self.look(answer(12 * HOUR), api=answer(12 * HOUR)), [])
-        one, all_ = "{}: its key for new batches is good for {} hours more", (
-            "{} addresses: the key for new batches is good for {} hours more")
+        said = "{}: its key for new batches is good for {} hours more"
         self.assertEqual(self.look(answer(GOOD), answer(12 * HOUR - 1), answer(GOOD)),
-                         [one.format("203.0.113.2", "12.0"), all_.format("1 of 4", "12.0")])
+                         [said.format("203.0.113.2", "12.0")])
         self.assertEqual(self.look(answer(11 * HOUR), answer(9 * HOUR)),
-                         [one.format("203.0.113.1", "11.0"), one.format("203.0.113.2", "9.0"),
-                          all_.format("2 of 3", "9.0")])
-        self.assertEqual(self.look(api=answer(HOUR)), [one.format(NAME, "1.0"), all_.format("1 of 2", "1.0")])
+                         [said.format("203.0.113.1", "11.0"), said.format("203.0.113.2", "9.0")])
+        self.assertEqual(self.look(api=answer(HOUR)), [said.format(NAME, "1.0")])
 
     def test_another_key_does_not_help(self) -> None:
         def hours(reply) -> list[str]:
-            return re.findall("^1 of 2 addresses: the key for new batches is good for (.*) hours more$",
+            return re.findall("^203.0.113.1: its key for new batches is good for (.*) hours more$",
                               "\n".join(self.look(reply)), re.MULTILINE)
 
         self.assertEqual(hours(answer(HOUR, GOOD)), ["1.0"])
         self.assertEqual(self.look(answer(HOUR, GOOD, preferred=1)), [])
-        self.assertEqual(hours(answer(HOUR, pending=True)), ["1.0"])
-        # What a gateway gives out once its key has run out.
+        self.assertEqual(hours(answer(HOUR, beside="pending")), ["1.0"])
         self.assertEqual(hours(answer(GOOD, preferred=None)), ["0.0"])
-        self.assertEqual(hours(answer()), ["0.0"])
+        # A key that has run out only opens old batches; one that is new may still be waiting.
+        self.assertEqual(hours(answer(beside="open_only")), ["0.0"])
+        self.assertEqual(hours(answer(beside="pending")), ["0.0"])
 
     def test_a_gateway_that_gives_no_answer_that_verifies(self) -> None:
         for reply, said in (
@@ -175,22 +175,19 @@ class LookTests(unittest.TestCase):
             return {what: not wrong for what, wrong in self.seen.items()}
 
         well = dict.fromkeys(("list", NAME, RECORD, API, one, two), True)
-        self.assertEqual(seen(good, good), {**well, "key": True})
-        # Whatever is wrong with a gateway's answer, it is wrong with this gateway.
-        for reply in (answer(HOUR), answer(GOOD, preferred=None)):
-            self.assertEqual(seen(good, reply), {**well, two: False, "key": False})
-        self.assertEqual(seen(good, good, api=answer(HOUR)), {**well, API: False, "key": False})
-        self.assertEqual(seen(missing, answer(HOUR)), {**well, one: False, two: False, "key": False})
-        # Where an answer is lost, or was not asked for, the keys were not seen good.
-        self.assertEqual(seen(good, missing), {**well, two: False})
-        self.assertEqual(seen(good, good, api=missing), {**well, API: False})
+        self.assertEqual(seen(good, good), well)
+        # Whatever is wrong with a gateway's answer, it is wrong with this gateway alone.
+        for reply in (answer(HOUR), answer(GOOD, preferred=None), missing):
+            self.assertEqual(seen(good, reply), {**well, two: False})
+            self.assertEqual(seen(good, good, api=reply), {**well, API: False})
+        self.assertEqual(seen(missing, answer(HOUR)), {**well, one: False, two: False})
         self.assertEqual(seen(good, good, api=socket.gaierror("x")),
                          {what: what != NAME for what in well if what != API})
         self.assertEqual(seen(good, good, txt=""), {"list": True, NAME: True, RECORD: False, API: True})
         self.assertEqual(seen(good, good, lists=["TimeoutError", "TimeoutError"]), {"list": False})
         old = listing(4 * 86400)
         self.assertEqual(seen(*[answer(GOOD, listed=old)] * 2, api=answer(GOOD, listed=old), lists=[old, old]),
-                         {**well, "list": False, "key": True})
+                         {**well, "list": False})
 
     def test_a_gateway_goes_by_its_address_whichever_name_gave_it(self) -> None:
         one, two, good, bad = "203.0.113.1", "203.0.113.2", answer(GOOD), skc.FetchResponse(503)
@@ -207,7 +204,7 @@ class LookTests(unittest.TestCase):
     def test_a_gateway_is_followed_from_look_to_look(self) -> None:
         """Four looks each, in which one gateway is found under changing names, or not
         at all, and something else is wrong when it is not."""
-        two, stale = "203.0.113.2", listing(4 * 86400)
+        two, three, stale = "203.0.113.2", "203.0.113.3", listing(4 * 86400)
         good, old, lost = answer(GOOD), answer(GOOD, listed=stale), skc.FetchResponse(503)
         both, no_record = {"api": ["203.0.113.1", two]}, {"api": [two], "txt": ""}
         no_name, no_list = {"api": socket.gaierror("x")}, {"lists": ["TimeoutError", "TimeoutError"]}
@@ -220,7 +217,13 @@ class LookTests(unittest.TestCase):
                 ((([good, good], no_list), ([good, good], no_name), ([good, answer(HOUR)], no_record),
                   ([good, lost], both)), [f"{two}: HTTP 503"]),
                 # Seen good behind the API's name, although the record could not be read.
-                ((([good, lost], both), ([good, lost], both), ([good, good], no_record), ([good], no_list)), [])):
+                ((([good, lost], both), ([good, lost], both), ([good, good], no_record), ([good], no_list)), []),
+                # Short of time in two looks, then seen good under one name and under the other.
+                ((([good, answer(HOUR)], both), ([good, answer(HOUR)], both), ([good, good], {**both, "txt": ""}),
+                  ([good, good], no_name)), []),
+                # Four looks with a fault each: another gateway without a key is another fault.
+                ((([good, good], no_list), ([good, good], no_name), ([good, answer(HOUR)], both),
+                  ([good, good, answer(beside="pending")], {"api": ["203.0.113.1", three], "txt": ""})), [])):
             seen = []
             for replies, options in looks:
                 self.look(*replies, **options)

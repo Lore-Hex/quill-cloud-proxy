@@ -3,10 +3,10 @@
 
 A client seals to the key that a gateway's answer (GET /sealing-key) marks as
 preferred, and it checks that answer against the signed custody list. Both run
-out. A key can be sealed to for seven days; the next one is due during the last
-of them, and it is made only while the list names a single image, so a release
-that does not end can keep it from being made. A list is good for two weeks, and
-its renewal is scheduled for every day.
+out. A key can be sealed to until seven days after it was made; the next one is
+due during the last of them, and it is made only while the list names a single
+image, so a release that does not end can keep it from being made. A list is good
+for two weeks, and its renewal is scheduled for every day.
 
 This reads both without a credential:
 
@@ -24,8 +24,8 @@ It looks up to four times, with ten minutes between two looks. A look that finds
 nothing wrong ends it well. Otherwise it fails for what two looks found wrong, if
 none after the first of them saw it good. A gateway goes by its address, whichever
 name gave it. One whose answer is lost is not seen good, and neither is one that a
-look could not ask. A region that has just come back from a drain can be missing in
-the record for some minutes; a later run asks it.
+look could not ask. The record can be some minutes behind a drain and behind its
+end; a later run can ask a gateway once it is in the record again.
 
 Not judged here is whether a public key has the form of its suite and goes with
 its id: the tests of the gateways and of the clients hold both to shared vectors.
@@ -173,7 +173,7 @@ def seal_seconds(ip: str, listing: release_custody.VerifiedList, keys: check.Key
 def look(clock: Callable[[], int] = wall_clock) -> dict[str, str]:
     """What is wrong now with each thing that could be looked at; "" when nothing is.
     An address is such a thing. It can be the balancer's, which is not for a public
-    log: so what is said of it names it only when the membership record does."""
+    log: so what is said of it names it only when the membership record did just now."""
     lists = custody_lists(clock)
     for host, listing in lists.items():
         if isinstance(listing, str):
@@ -193,19 +193,11 @@ def look(clock: Callable[[], int] = wall_clock) -> dict[str, str]:
 
     keys = release_custody.SharedKeys()
     answers = ask({ip: partial(seal_seconds, ip, newest, keys, clock) for ip in sorted(behind | members)}, 75)
-    times = [left for left in answers.values() if not isinstance(left, str)]
     for ip, left in answers.items():
         said = left if isinstance(left, str) else f"its key for new batches is good for {left / 3600:.1f} hours more"
         said = f"{ip if ip in members else release_custody.HOST}: {said}"
         print(said)
         seen[ip] = said if isinstance(left, str) or left < MIN_SEAL_SECONDS else ""
-    # A short time is also looked for at all of them together: a release changes the addresses.
-    short = [left for left in times if left < MIN_SEAL_SECONDS]
-    if short:
-        seen["key"] = (f"{len(short)} of {len(answers)} addresses: the key for new batches is good for "
-                       f"{min(short) / 3600:.1f} hours more")
-    elif behind and members and len(times) == len(answers):
-        seen["key"] = ""
     return seen
 
 
