@@ -48,7 +48,9 @@ four files.
 ### Retention, and when this review ends
 
 The pin is the reviewed report plus each state it ages into, oldest entry
-first: two entries on 12-25 from 19:37Z, the rest on 12-30 from 05:41Z.
+first: two entries on 12-25 from 19:37Z, the rest on 12-30 from 05:41Z. This
+assumes which deployments the manager holds as current, which the report does
+not carry; if that is wrong, an aged state is refused, not accepted.
 `history_test.go` derives every accepted digest from the fixture with a model
 of `prune_actions`. Each accepted state holds reviewed actions only.
 
@@ -56,8 +58,9 @@ A report does not prove that nothing else happened. The manager does not record
 every operation that fails, and `prune_actions` drops entries after seven days
 unless it keeps them for what is deployed. So a reviewed state seen seven days
 after our last read could hide an entry made since. The policy therefore
-verifies no worker from 2026-12-31 19:00Z (`reviewedUntil`), 35 minutes before
-that, and **the route stops then unless it has been reviewed again**. A new
+admits no worker from 2026-12-31 19:00Z (`reviewedUntil`), 35 minutes before
+that, and **the route stops then unless it has been reviewed again**. A request
+whose worker was admitted just before may still be sent. A new
 entry in the report refuses it sooner.
 
 The clock is the CVM's, which the host supplies. With a false clock an entry can
@@ -89,7 +92,7 @@ setting.
 `0baa3380...` against `46d1111c...`: the engine image, one environment
 setting (`VLLM_LATTICE_E8_MLA_CUDA=1`), `--attention-backend CUSTOM` and
 `--kv-cache-dtype lattice_e8_mla3` (NEAR's compressed key-value cache), and
-matching log labels. Nothing else. The cache format may affect answer quality;
+matching log and metrics labels. Nothing else. The cache format may affect answer quality;
 it does not affect who can read a request.
 
 ## Images

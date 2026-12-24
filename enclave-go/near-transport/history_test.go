@@ -53,10 +53,11 @@ func historyDigest(t *testing.T, actions []near.ComposeManagerAction) string {
 
 // A model of the running compose-manager's report pruning (prune_actions at
 // commit 77abaec8, the source of its attested image): keep entries inside
-// seven days, the last compose_manager_started, and for each successfully
-// deployed file the compose_up that deployed it plus later
-// compose_up/compose_down entries for that file. anchors maps each file to
-// that compose_up's index.
+// seven days, the last compose_manager_started, and for the file of each
+// deployed record an anchor plus later compose_up/compose_down entries for that
+// file. The anchor is the last compose_up with the record's commit and file
+// digest, else the last one of the file, whatever its services or outcome.
+// anchors maps each file to that index.
 func pruned(actions []near.ComposeManagerAction, cutoff time.Time, anchors map[string]int) []near.ComposeManagerAction {
 	started := -1
 	for i, a := range actions {
@@ -104,6 +105,12 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 				t.Fatalf("a state of %d actions refused", len(state))
 			}
 		}
+	}
+	// An entry exactly seven days old is still reported.
+	staged := slices.IndexFunc(actions, func(a near.ComposeManagerAction) bool { return a["action"] == "compose_stage" })
+	at, _ := time.Parse(time.RFC3339Nano, actions[staged]["timestamp"].(string))
+	if kept, dropped := len(pruned(actions, at, anchors)), len(pruned(actions, at.Add(time.Nanosecond), anchors)); kept != dropped+1 {
+		t.Fatalf("%d entries at the boundary, %d after it", kept, dropped)
 	}
 	slices.Sort(want)
 	got := slices.Sorted(slices.Values(histories))
