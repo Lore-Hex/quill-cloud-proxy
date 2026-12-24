@@ -292,30 +292,29 @@ type endedFetch struct {
 // on the context of the one that came first. The fetch can end with that one
 // alone: it was canceled or its time was over, or the check on its context
 // (internal/sendcheck) refused the send, as for an item of a sealed batch that
-// its worker may not go on with. That is no failure of the provider, so one of
-// the others then fetches on its own context. Whoever fetched does not wait
-// again, so this ends. An invocation that was canceled along with the one that
-// fetched makes no fetch of its own and gets the same error.
+// its worker may not go on with. That is no failure of the provider, so each of
+// the others then fetches for itself. They do not share again: an invocation
+// that waits for another one's fetch cannot leave when its own time is over. One
+// that was canceled along with the first makes no fetch and gets the same error.
 func fetchOnce(ctx context.Context, group *singleflight.Group, key string, fetch func(context.Context) (any, error)) (any, error) {
-	for {
-		own := false
-		value, err, _ := group.Do(key, func() (any, error) {
-			own = true
-			watched, sends := sendcheck.WithWatch(ctx)
-			value, err := fetch(watched)
-			if err != nil && (sends.Refused() || ctx.Err() != nil) {
-				return nil, endedFetch{err, sends.Refused()}
-			}
-			return value, err
-		})
-		ended, ok := err.(endedFetch)
-		if !ok {
-			return value, err
+	own := false
+	value, err, _ := group.Do(key, func() (any, error) {
+		own = true
+		watched, sends := sendcheck.WithWatch(ctx)
+		value, err := fetch(watched)
+		if err != nil && (sends.Refused() || ctx.Err() != nil) {
+			return nil, endedFetch{err, sends.Refused()}
 		}
-		if own || (!ended.refused && ctx.Err() != nil) {
-			return nil, ended.error
-		}
+		return value, err
+	})
+	ended, ok := err.(endedFetch)
+	if !ok {
+		return value, err
 	}
+	if own || (!ended.refused && ctx.Err() != nil) {
+		return nil, ended.error
+	}
+	return fetch(ctx)
 }
 
 func (c *chutesE2EEClient) refreshModelMap(ctx context.Context, apiKey string) error {
