@@ -131,6 +131,52 @@ func (w *sealedPoolWork) tick(t *testing.T, svc *Service) poolTick {
 	return seen
 }
 
+// timeline runs the ticks of svc as the worker's loop does, each as long after
+// the last one as that one says, up to a time. The store takes the time read
+// for the record of each job in slow. It returns what each tick did, behind the
+// second at which it began: whether it asked the book and had an answer (a) or
+// none (-), the digits of the jobs whose records it read, and behind a + those
+// of the jobs that a worker began to take.
+func (w *sealedPoolWork) timeline(t *testing.T, svc *Service, until time.Duration, slow string, read time.Duration) string {
+	t.Helper()
+	var askedAgain time.Time
+	w.hooks.setBeforeGet(func(ctx context.Context, name string) error {
+		if digit, ok := poolDigitOf(name); ok && strings.Contains(slow, digit) {
+			return readFor(ctx, w.serviceClock, read, askedAgain)
+		}
+		return nil
+	})
+	asked, book := "", w.grants.readyFn
+	w.grants.readyFn = func(ctx context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		result, err := &trustedrouter.AuctionOrdersReadyResult{}, error(nil)
+		if book != nil {
+			result, err = book(ctx, req)
+		}
+		if err != nil {
+			asked, askedAgain = asked+"-", w.serviceClock.now().Add(time.Minute)
+		} else {
+			asked, askedAgain = asked+"a", w.serviceClock.now().Add(15*time.Second)
+		}
+		return result, err
+	}
+	defer func() { w.grants.readyFn = book }()
+	var ticks []string
+	for began := w.serviceClock.now(); ; {
+		at := w.serviceClock.now().Sub(began)
+		if at > until {
+			return strings.Join(ticks, " ")
+		}
+		asked = ""
+		seen := w.tick(t, svc)
+		did := asked + seen.read
+		if seen.started != "" {
+			did += "+" + seen.started
+		}
+		ticks = append(ticks, fmt.Sprintf("%v:%s", at.Seconds(), did))
+		w.wait(t, seen.wait)
+	}
+}
+
 // A tick asks the book before it lists or reads anything in the store. A
 // sealed job that is due is then started whatever the book answers: by the
 // scan when it does, and by the look when it does not.
@@ -299,7 +345,8 @@ func TestSealedPoolLookWaitsForAFreeWorker(t *testing.T) {
 
 // Once in the interval of the scan the jobs are listed, whether the book
 // answers or not, also when a listing failed. The look keeps its own time, and
-// comes only when the first question of a tick had no answer.
+// comes only when the first question of a tick had no answer, or beside a scan
+// that could not list the jobs.
 func TestSealedPoolLookKeepsItsInterval(t *testing.T) {
 	for name, c := range map[string]struct {
 		// book says for each tick, one every 15 seconds, whether the book
@@ -315,6 +362,7 @@ func TestSealedPoolLookKeepsItsInterval(t *testing.T) {
 		"it falls silent":                 {book: "a--------", want: "110001000"},
 		"it answers again":                {book: "--aaaaaaa", want: "101000100"},
 		"it is silent, no listing either": {book: "---------", broken: true, want: "100010001"},
+		"it answers, and no listing":      {book: "aaaaaaaaa", broken: true, want: "200020002"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newSealedPoolWork(t, sealedPoolRegistered)
@@ -425,6 +473,7 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 		"of a newer format":          {spoil: envelope(func(e *format3.Envelope) { e.Schema = unknownSchema })},
 		"not as it was written":      {spoil: envelope(func(e *format3.Envelope) { e.MAC[0] ^= 1 })},
 		"in an epoch not held here":  {spoil: envelope(func(e *format3.Envelope) { e.Epoch[0] ^= 1 })},
+		"marked as an ordinary one":  {spoil: envelope(func(e *format3.Envelope) { e.Schema = format3.RecordSchema })},
 		"no record":                  {spoil: func(t *testing.T, w *sealedPoolWork) { w.put(t, first, []byte("{")) }},
 		"no job":                     {spoil: func(t *testing.T, w *sealedPoolWork) { w.put(t, first, []byte("{}")) }},
 		"without its manifest": {spoil: func(_ *testing.T, w *sealedPoolWork) {
@@ -469,18 +518,35 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 }
 
 // A look ends at its time limit, with one job dealt with at least, and goes on
-// from there at the next tick. That tick comes soon, also while the book is
-// silent.
+// from there 15 seconds later. While the book is silent it does so between two
+// questions, in ticks that do not ask the book: that is asked a minute after the
+// question that it did not answer, however long the look takes. A read that is
+// on its way then is given up, and the look goes on behind that job. A look that
+// has reached the last job comes again when its interval is over.
 func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 	for name, c := range map[string]struct {
+		// Each listing takes the time list, and the record of each of the jobs
+		// in slow the time read.
 		list, read time.Duration
-		want       []string
+		slow       string
+		// What the ticks do while the book is silent, and on a gateway without
+		// the Pool's clients.
+		silent, alone string
 	}{
-		"within the limit":          {read: time.Second - time.Millisecond, want: []string{"12345"}},
-		"over it on the way":        {read: 2 * time.Second, want: []string{"123", "45"}},
-		"at the limit":              {read: 2500 * time.Millisecond, want: []string{"12", "34", "5"}},
-		"the listing takes it all":  {list: 6 * time.Second, want: []string{"1", "2", "3", "4", "5"}},
-		"over it with the last one": {read: 1001 * time.Millisecond, want: []string{"12345"}},
+		"within the limit": {slow: "12345", read: 900 * time.Millisecond,
+			silent: "0:-12345+5 60:-1234 120:-1234", alone: "0:12345+5 64.5:1234"},
+		"over it with the last one": {slow: "12345", read: 1200 * time.Millisecond,
+			silent: "0:-12345+5 60:-1234 120:-1234", alone: "0:12345+5 66:1234"},
+		"over it on the way": {slow: "12345", read: 2 * time.Second,
+			silent: "0:-123 21:45+5 60:- 120:-123", alone: "0:123 21:45+5 85:123 106:4"},
+		"at the limit": {slow: "12345", read: 2500 * time.Millisecond,
+			silent: "0:-12 20:34 40:5+5 60:- 120:-12", alone: "0:12 20:34 40:5+5 102.5:12"},
+		"the listing takes it all": {list: 6 * time.Second,
+			silent: "0:-1 21:2 42:3 60:-4 81:5+5 120:-", alone: "0:1 21:2 42:3 63:4 84:5+5"},
+		"longer than the last tick before the book is asked": {slow: "12345", read: 13 * time.Second,
+			silent: "0:-1 28:2 56:3 60:-4 88:5+5 120:-", alone: "0:1 28:2 56:3 84:4 112:5+5"},
+		"one read longer than a minute": {slow: "2", read: 100 * time.Second,
+			silent: "0:-12 60:-345+5 120:-12", alone: "0:12 115:345+5"},
 	} {
 		for gateway, clients := range map[string]bool{"the book is silent": true, "without the Pool's clients": false} {
 			t.Run(name+", "+gateway, func(t *testing.T) {
@@ -491,32 +557,150 @@ func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 				plantSealed(t, w, "5", sealedPoolEndingNow)
 				w.silentBook()
 				svc := w.workerOn(t, "worker-b", w.hooks, clients)
-				w.hooks.setBeforeGet(func(_ context.Context, name string) error {
-					if _, ok := poolDigitOf(name); ok {
-						w.serviceClock.advance(c.read)
-					}
-					return nil
-				})
 				w.store.beforeList = func(context.Context, string) error {
 					w.serviceClock.advance(c.list)
 					return nil
 				}
-				for tick, read := range c.want {
-					want := poolTick{read: read, lists: 1, wait: 15 * time.Second}
-					if tick == len(c.want)-1 {
-						want.started, want.wait = "5", time.Minute
-					}
-					if seen := w.tick(t, svc); seen != want {
-						t.Fatalf("tick %d = %+v, want %+v", tick, seen, want)
-					}
+				want := c.alone
+				if clients {
+					want = c.silent
 				}
-				// Now its interval is used up.
-				if seen := w.tick(t, svc); seen.read != "" || seen.lists != 0 {
-					t.Fatalf("after the last job: %+v", seen)
+				if did := w.timeline(t, svc, 2*time.Minute, c.slow, c.read); did != want {
+					t.Fatalf("the ticks did %q, want %q", did, want)
 				}
 			})
 		}
 	}
+}
+
+// A look is over when the book is asked again. A read without an end is given
+// up then, and the look goes on behind that job in the next tick.
+func TestSealedPoolLookEndsWhenTheBookIsAsked(t *testing.T) {
+	w := newSealedPoolWork(t, nil)
+	endless := plantOrdinary(t, w, "0", false, sealedPoolRegistered)
+	w.silentBook()
+	w.hooks.setBeforeGet(func(ctx context.Context, name string) error {
+		if name != endless {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(30 * time.Second):
+			t.Error("the read was not given up")
+			return errors.New("no answer")
+		}
+	})
+	// This much time really passes in the first tick.
+	w.service.auction.QuietPollInterval = 10 * time.Millisecond
+	first := w.tick(t, w.service)
+	w.service.auction.QuietPollInterval = time.Minute
+	second := w.tick(t, w.service)
+	if first.read != "0" || first.started != "" || second.read != "1" || second.started != "1" {
+		t.Fatalf("the ticks = %+v and %+v", first, second)
+	}
+}
+
+// The time that a look has for its reads is not that of the passes that it
+// starts: they go on when it is over.
+func TestSealedPoolPassGoesOnAfterItsLook(t *testing.T) {
+	w := newSealedPoolWork(t, sealedPoolRegistered)
+	w.silentBook()
+	w.waitTo(t, w.endBound()+45)
+	over := make(chan struct{})
+	w.hooks.setBeforePut(func(name string) error {
+		if name == w.name {
+			<-over
+		}
+		return nil
+	})
+	w.service.runAuctionTick(t.Context())
+	if !w.service.auctionWorker.isInFlight(w.id) {
+		t.Error("control: no pass is on its way")
+	}
+	close(over)
+	w.service.waitAuctionWorkerIdle()
+	w.requireFinished(t, sealedPoolEnd{status: StatusExpired, codes: notRun(3)})
+}
+
+// While the scan cannot list the stored jobs, the look finds the sealed ones
+// that are due. It keeps its own place, so it gets on although each listing
+// that fails has the scan begin at the beginning. The book is asked every 15
+// seconds as before, and a look that has to go on does so in the next ticks.
+// Once the scan has listed the jobs again no look comes any more.
+func TestSealedPoolLookStandsInForAScanWithoutAListing(t *testing.T) {
+	for name, c := range map[string]struct {
+		// ordinary are the jobs whose records take 6 seconds each.
+		ordinary string
+		// fails says whether the listing of this number, from 1 on, fails.
+		// scan tells that it is one of the scan's.
+		fails func(n int, scan bool, at time.Duration) bool
+		until time.Duration
+		// want is what the ticks do. listed has all listings, each with its
+		// second: s and l are those of the scan and the look, and a ! says that
+		// it failed.
+		want, listed string
+	}{
+		"every other listing fails": {
+			ordinary: "0", fails: func(n int, _ bool, _ time.Duration) bool { return n%2 == 0 }, until: 105 * time.Second,
+			want:   "0:a0 21:a0 36:a 51:a 66:a 81:a0 102:a1+1",
+			listed: "0s 21s! 21l 36l! 81s 102s! 102l",
+		},
+		"the scan's fail for a time": {
+			ordinary: "023", fails: func(_ int, scan bool, at time.Duration) bool { return scan && at < 100*time.Second }, until: 195 * time.Second,
+			want:   "0:a0 15:a12+1 30:a3 45:a 60:a 75:a 90:a 105:a 120:a0 141:a2 162:a3 183:a",
+			listed: "0s! 0l 15l 30l 60s! 90l 120s 141s 162s",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSealedPoolWork(t, sealedPoolRegistered)
+			for _, digit := range strings.Split(c.ordinary, "") {
+				plantOrdinary(t, w, digit, false, sealedPoolRegistered)
+			}
+			// The end of the sealed job was 45 seconds ago.
+			w.waitTo(t, w.endBound()+45)
+			began := w.serviceClock.now()
+			since := func() time.Duration { return w.serviceClock.now().Sub(began) }
+			var listed []string
+			refuse := func(scan bool) error {
+				listing := fmt.Sprintf("%v%s", since().Seconds(), map[bool]string{true: "s", false: "l"}[scan])
+				if c.fails(len(listed)+1, scan, since()) {
+					listed = append(listed, listing+"!")
+					return errors.New("no listing")
+				}
+				listed = append(listed, listing)
+				return nil
+			}
+			svc := w.workerOn(t, "worker-b", &listingStore{finishHookStore: w.hooks, refuse: refuse}, true)
+			if did := w.timeline(t, svc, c.until, c.ordinary, 6*time.Second); did != c.want {
+				t.Errorf("the ticks did %q, want %q", did, c.want)
+			}
+			if listings := strings.Join(listed, " "); listings != c.listed {
+				t.Errorf("the listings were %q, want %q", listings, c.listed)
+			}
+		})
+	}
+}
+
+// listingStore asks refuse for each listing whether it fails, and tells whether
+// it is one of the scan's, which goes page by page.
+type listingStore struct {
+	*finishHookStore
+	refuse func(scan bool) error
+}
+
+func (s *listingStore) List(ctx context.Context, prefix string, limit int, pageToken string) ([]ObjectMeta, string, error) {
+	if err := s.refuse(true); err != nil {
+		return nil, "", err
+	}
+	return s.finishHookStore.List(ctx, prefix, limit, pageToken)
+}
+
+func (s *listingStore) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectMeta, bool, error) {
+	if err := s.refuse(false); err != nil {
+		return nil, false, err
+	}
+	return s.finishHookStore.ListAfter(ctx, prefix, after, limit)
 }
 
 // A look does not read the record of a job that a worker of this gateway has in
@@ -539,19 +723,24 @@ func TestSealedPoolLookLeavesAJobInHand(t *testing.T) {
 	}
 }
 
-// A look reads the record of an ordinary job once, however often it is written
-// after that, and the record of a sealed one every time. The scan reads all of
-// them, whatever a look has read.
+// A look reads the record of an ordinary job once, and again when it was
+// written since, and the record of a sealed one every time. The scan reads all
+// of them, whatever a look has read.
 func TestSealedPoolLookReadsAnOrdinaryJobOnce(t *testing.T) {
 	w := newSealedPoolWork(t, sealedPoolRegistered)
 	plantOrdinary(t, w, "2", false, sealedPoolRegistered)
 	plantOrdinary(t, w, "3", true, sealedPoolRegistered)
 	w.silentBook()
-	for look, want := range []string{"123", "1", "1"} {
+	for look, want := range []string{"123", "12", "1", "13", "1"} {
 		if seen := w.tick(t, w.service); seen.read != want {
 			t.Fatalf("look %d = %+v, want %q read", look, seen, want)
 		}
-		plantOrdinary(t, w, "2", false, sealedPoolRegistered)
+		switch look {
+		case 0:
+			plantOrdinary(t, w, "2", false, sealedPoolRegistered)
+		case 2:
+			plantOrdinary(t, w, "3", true, sealedPoolRegistered)
+		}
 		w.wait(t, time.Minute)
 	}
 	w.grants.readyFn = nil
@@ -560,9 +749,9 @@ func TestSealedPoolLookReadsAnOrdinaryJobOnce(t *testing.T) {
 	}
 }
 
-// passesOf makes the ticks of w.service for a time, one every 15 seconds, while
-// each pass over a job holds its worker for 50 seconds. It returns at which
-// second the workers took which jobs.
+// passesOf makes the ticks of w.service for a time, each as long after the last
+// one as that one says, while each pass over a job holds its worker for 50
+// seconds. It returns at which second the workers took which jobs.
 func (w *sealedPoolWork) passesOf(t *testing.T, until time.Duration) string {
 	t.Helper()
 	var mu sync.Mutex
@@ -606,16 +795,13 @@ func (w *sealedPoolWork) passesOf(t *testing.T, until time.Duration) string {
 	}
 	digits := strings.Split("0123456789", "")
 	var passes []string
-	for at := time.Duration(0); at <= until; at += 15 * time.Second {
-		if at > 0 {
-			w.wait(t, 15*time.Second)
-		}
+	for at := time.Duration(0); at <= until; {
 		for digit, since := range began {
 			if at-since >= 50*time.Second {
 				end(digit)
 			}
 		}
-		w.service.runAuctionTick(t.Context())
+		wait := w.service.runAuctionTick(t.Context())
 		// A pass that has nothing to do ends without a write.
 		until30s("a pass does not begin", func() bool {
 			mu.Lock()
@@ -632,6 +818,8 @@ func (w *sealedPoolWork) passesOf(t *testing.T, until time.Duration) string {
 		if took != "" {
 			passes = append(passes, fmt.Sprintf("%d:%s", int(at.Seconds()), took))
 		}
+		at += wait
+		w.wait(t, wait)
 	}
 	for digit := range began {
 		end(digit)
@@ -640,46 +828,196 @@ func (w *sealedPoolWork) passesOf(t *testing.T, until time.Duration) string {
 	return strings.Join(passes, " ")
 }
 
-// Six jobs that the scan finds due, each of which holds one of the two workers
-// for so long that both are free again only when the next scan is due, and one
-// ready order. After a scan that has given workers to sealed jobs, the order has
-// the next free one, and the scan goes on at the tick after that. After a scan
-// that has given none to a sealed job, the next scan comes first as before.
+// Jobs that the scan finds due, each of which holds one of the two workers for
+// so long that both are free again only when the next scan is due, and orders
+// that the book lists at every question. After a scan that has given a worker to
+// a sealed job, the orders come first, and the scan that is due has the workers
+// that they leave, in the same tick. When they leave none, the scan comes first
+// at the next one. After a scan that has given no worker to a sealed job, the
+// next scan comes first as before, also when there was one that had to wait.
 func TestPoolScanAndReadyOrdersTakeTurns(t *testing.T) {
 	for name, c := range map[string]struct {
-		sealed bool
-		until  time.Duration
-		want   string
+		// The jobs that are due, by the digit of their names, and those whose
+		// orders the book lists.
+		ordinary, sealed, ready string
+		want                    string
 	}{
-		"sealed jobs":   {sealed: true, until: 195 * time.Second, want: "0:12 60:8 75:3 120:8 135:4 180:8 195:5"},
-		"ordinary jobs": {until: 75 * time.Second, want: "0:23 60:45"},
+		"sealed jobs":                      {sealed: "123456", ready: "8", want: "0:12 60:38 120:48 180:58"},
+		"ordinary jobs":                    {ordinary: "23456", ready: "8", want: "0:23 60:45 120:68 180:23"},
+		"sealed jobs behind ordinary ones": {ordinary: "23", sealed: "456", ready: "8", want: "0:23 60:45 120:68 180:8"},
+		"an ordinary job behind sealed":    {ordinary: "3", sealed: "12", ready: "8", want: "0:12 60:38 120:8 180:12"},
+		"as many orders as workers":        {sealed: "1234", ready: "89", want: "0:12 60:89 120:34 180:89"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newSealedPoolWork(t, func(aj *auctionJob) {
-				if !c.sealed {
-					// The scan meets a sealed job then too, which is not due.
+				if !strings.HasPrefix(c.sealed, "1") {
+					// The scan meets a sealed job first then too, which is not due.
 					sealedPoolRegistered(aj)
 				}
 			})
-			for _, digit := range []string{"2", "3", "4", "5", "6"} {
-				if c.sealed {
-					plantSealed(t, w, digit, nil)
-				} else {
-					plantOrdinary(t, w, digit, false, nil)
-				}
+			for _, digit := range strings.Split(strings.TrimPrefix(c.sealed, "1"), "") {
+				plantSealed(t, w, digit, nil)
 			}
-			plantOrdinary(t, w, "8", true, sealedPoolRegistered)
+			for _, digit := range strings.Split(c.ordinary, "") {
+				plantOrdinary(t, w, digit, false, nil)
+			}
 			w.silentBook()
-			w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-				return &trustedrouter.AuctionOrdersReadyResult{Orders: []trustedrouter.AuctionReadyOrder{
-					{OrderID: auctionOrderIDForBatch(poolIDOf("8")), BatchID: poolIDOf("8")},
-				}}, nil
-			}
+			w.grants.readyFn = w.readyOrders(t, c.ready)
 			// The time that an ordinary create has is over by then.
 			w.wait(t, 10*time.Minute)
-			if passes := w.passesOf(t, c.until); passes != c.want {
+			if passes := w.passesOf(t, 195*time.Second); passes != c.want {
 				t.Fatalf("the workers took %q, want %q", passes, c.want)
 			}
 		})
+	}
+}
+
+// readyOrders stores an ordinary job for each of these digits and has the book
+// list its order.
+func (w *sealedPoolWork) readyOrders(t *testing.T, digits string) func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+	t.Helper()
+	var orders []trustedrouter.AuctionReadyOrder
+	for _, digit := range strings.Split(digits, "") {
+		plantOrdinary(t, w, digit, true, sealedPoolRegistered)
+		orders = append(orders, trustedrouter.AuctionReadyOrder{OrderID: auctionOrderIDForBatch(poolIDOf(digit)), BatchID: poolIDOf(digit)})
+	}
+	return func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		return &trustedrouter.AuctionOrdersReadyResult{Orders: orders}, nil
+	}
+}
+
+// The scan that comes after the ready orders reads a record for six seconds. The
+// next question to the book comes as long after the ready orders as without it.
+func TestPoolScanAfterTheReadyOrdersMovesNoQuestion(t *testing.T) {
+	for name, c := range map[string]struct {
+		// pages is how many questions of the tick the book answers.
+		pages int
+		wait  time.Duration
+	}{
+		"the book answers":                    {pages: 2, wait: 9 * time.Second},
+		"it does not answer for the 2nd page": {pages: 1, wait: 54 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSealedPoolWork(t, sealedPoolRegistered)
+			w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+				if name == w.name {
+					w.serviceClock.advance(6 * time.Second)
+				}
+				return nil
+			})
+			asked := 0
+			w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+				if asked++; asked > c.pages {
+					return nil, errors.New("no answer")
+				}
+				result := &trustedrouter.AuctionOrdersReadyResult{}
+				if asked == 1 {
+					// A whole page has another behind it.
+					for i := range auctionReadyLimit {
+						result.Orders = append(result.Orders, trustedrouter.AuctionReadyOrder{OrderID: fmt.Sprintf("order-%03d", i)})
+					}
+				}
+				return result, nil
+			}
+			// As after a scan that has given a worker to a sealed job.
+			w.service.auctionWorker.readyFirst = true
+			want := poolTick{read: "1", lists: 1, wait: c.wait}
+			if seen := w.tick(t, w.service); seen != want || asked != 2 {
+				t.Fatalf("the tick = %+v, want %+v, the book was asked %d times", seen, want, asked)
+			}
+		})
+	}
+}
+
+// The book answers every second question only. While it does not, the look finds
+// the sealed jobs that are due. That takes no turn from the scan: it comes first
+// when the book answers, or right after the ready orders when the last scan has
+// started a sealed job, and it finds the ordinary jobs that are due.
+func TestPoolScanComesWhenTheBookAnswersNowAndThen(t *testing.T) {
+	for name, c := range map[string]struct {
+		// first says whether the book answers the first question.
+		first bool
+		// The jobs that are due, by the digit of their names. Job 8 has nothing
+		// due but its order, when the book lists that.
+		sealed, ordinary, ready string
+		want                    string
+	}{
+		"the look is first":                 {sealed: "1", ordinary: "23", ready: "8", want: "0:1 60:23 135:8 150:1 210:23"},
+		"the look is first, no order ready": {sealed: "1", ordinary: "23", want: "0:1 60:23 150:1 210:23"},
+		"the scan is first":                 {first: true, sealed: "12", ordinary: "3", ready: "8", want: "0:12 75:38 150:8 165:1 225:23"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSealedPoolWork(t, nil)
+			for _, digit := range strings.Split(strings.TrimPrefix(c.sealed, "1"), "") {
+				plantSealed(t, w, digit, nil)
+			}
+			for _, digit := range strings.Split(c.ordinary, "") {
+				plantOrdinary(t, w, digit, false, nil)
+			}
+			plantOrdinary(t, w, "8", true, sealedPoolRegistered)
+			w.silentBook()
+			silent, ready, answers := w.grants.readyFn, w.readyOrders(t, c.ready), c.first
+			w.grants.readyFn = func(ctx context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+				defer func() { answers = !answers }()
+				if answers {
+					return ready(ctx, req)
+				}
+				return silent(ctx, req)
+			}
+			w.wait(t, 10*time.Minute)
+			if passes := w.passesOf(t, 225*time.Second); passes != c.want {
+				t.Fatalf("the workers took %q, want %q", passes, c.want)
+			}
+		})
+	}
+}
+
+// Only a sealed job that was given a worker has the ready orders come before
+// the next scan. This one is due, and while the scan reads its record the last
+// free workers get other work.
+func TestPoolScanThatStartsNoSealedJobKeepsItsTurn(t *testing.T) {
+	w := newSealedPoolWork(t, nil)
+	w.silentBook()
+	w.grants.readyFn = w.readyOrders(t, "8")
+	other := map[string]chan struct{}{"one": make(chan struct{}), "two": make(chan struct{})}
+	w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+		for id, over := range other {
+			if name == w.name {
+				w.service.tryStartAuctionBatch(t.Context(), id, func(context.Context) { <-over })
+			}
+		}
+		return nil
+	})
+	w.service.runAuctionTick(t.Context())
+	defer w.service.waitAuctionWorkerIdle()
+	defer close(other["two"])
+	if w.service.auctionWorker.isInFlight(w.id) || !w.service.auctionWorker.isPoolFull() {
+		t.Error("control: the workers do not have other work")
+	}
+	w.hooks.setBeforeGet(nil)
+	w.wait(t, time.Minute)
+	// One of the two is free when the next scan is due.
+	close(other["one"])
+	for w.service.auctionWorker.isInFlight("one") {
+		time.Sleep(time.Millisecond)
+	}
+	took := make(chan string, 1)
+	w.hooks.setBeforePut(func(name string) error {
+		if digit, ok := poolDigitOf(name); ok {
+			select {
+			case took <- digit:
+			default:
+			}
+		}
+		return nil
+	})
+	w.service.runAuctionTick(t.Context())
+	select {
+	case digit := <-took:
+		if digit != "1" {
+			t.Errorf("the free worker took job %s", digit)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("no worker took a job")
 	}
 }
