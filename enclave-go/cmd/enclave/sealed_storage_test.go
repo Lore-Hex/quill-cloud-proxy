@@ -930,7 +930,7 @@ func TestSealedCreateSourceSeam(t *testing.T) {
 	}
 	constants := []struct{ name, value string }{
 		{"sealedCreateMode", `"accept"`},
-		{"sealedPoolCreateMode", `"test"`},
+		{"sealedPoolCreateMode", `"accept"`},
 	}
 	if len(parsed.Decls) != len(constants) {
 		t.Fatalf("sealed_create_config.go has %d declarations, want %d", len(parsed.Decls), len(constants))
