@@ -181,8 +181,10 @@ Consequences, each of which S or R said otherwise:
   its own list does not admit, so that a route which the catalog has
   gained since the release does not keep an item from the admitted ones.
   An item for which nothing is left is answered with `400
-  sealed_route_unavailable` and is not charged. An ordinary request is
-  offered, and refused, what it was before.
+  sealed_route_unavailable` and is not charged. A request that allows no
+  fallbacks is given one route by the control plane; with several, an item
+  is refused. An ordinary request is offered, and refused, what it was
+  before.
 - **A sealed create never selects another path.** It has an entry point
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in

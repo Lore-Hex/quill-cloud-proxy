@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -169,13 +171,14 @@ func TestSealedItemThatCanGoNowhereIsAnswered(t *testing.T) {
 	}
 }
 
-// TestSealedItemWithoutFallbacksStillNeedsOneRoute: a list of several routes
-// for a request that allows no fallbacks is a fault of the control plane, and
-// stays one for an item, whatever the item could not take of the list.
-func TestSealedItemWithoutFallbacksStillNeedsOneRoute(t *testing.T) {
+// TestSealedItemWithoutFallbacksNeedsOneRoute: a list of several routes for a
+// request that allows no fallbacks is a fault of the control plane. An item is
+// refused then on every endpoint, whatever it could not take of the list, the
+// hold is given back, and no provider is called.
+func TestSealedItemWithoutFallbacksNeedsOneRoute(t *testing.T) {
 	const itemKey = "tr-batch:batch_routes:3"
 	lookupHash := trustedrouter.LookupHash("sealed-routes-bearer")
-	for _, item := range itemRequests[:2] {
+	for _, item := range itemRequests {
 		isolateProviderCircuits(t)
 		cp := newSealedRecordingControlPlane(t, "maple", "test/model", false)
 		cp.answerRouteCandidates(offeredRoutes("maple", "test"))
@@ -183,8 +186,90 @@ func TestSealedItemWithoutFallbacksStillNeedsOneRoute(t *testing.T) {
 		executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
 		status, _, body, err := executor.Execute(trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3), lookupHash, item.endpoint,
 			[]byte(strings.Replace(item.body, "%s", `,"provider":{"allow_fallbacks":false}`, 1)), itemKey)
-		if err != nil || status != http.StatusBadGateway || len(backend.given) != 0 {
+		if err != nil || status != http.StatusBadGateway || !strings.Contains(string(body), "routing integrity check failed") || len(backend.given) != 0 {
 			t.Fatalf("%s: Execute = (%d, %s, %v) with %d provider calls, want 502 and none", item.endpoint, status, body, err, len(backend.given))
+		}
+		var paths []string
+		for _, call := range cp.snapshot() {
+			paths = append(paths, call.path)
+		}
+		if want := []string{"/internal/gateway/authorize", "/internal/gateway/refund"}; !slices.Equal(paths, want) {
+			t.Fatalf("%s: control-plane calls = %v, want %v", item.endpoint, paths, want)
+		}
+	}
+}
+
+// TestSealedEmbeddingsSettleWhereTheyWereInvoked: a route that needs a key of
+// the caller's own is left out when that key cannot be read, and the embeddings
+// client asks the next one. An item's settlement names that one. An ordinary
+// request's still names the authorization's own.
+func TestSealedEmbeddingsSettleWhereTheyWereInvoked(t *testing.T) {
+	unreadable := map[string]any{
+		"endpoint_id": "test/model@tinfoil/prepaid", "model": "test/model", "upstream_model": "upstream-of-tinfoil", "provider": "tinfoil",
+		"usage_type": "BYOK", "byok_provider": "tinfoil", "byok_secret_ref": "ref",
+		"byok_encrypted_secret": map[string]any{"algorithm": byokcache.AlgorithmV2},
+	}
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		routes  []any
+		settled string
+	}{
+		{"an ordinary request", context.Background(), append([]any{unreadable}, offeredRoutes("test")...), "test/model@tinfoil/prepaid"},
+		{"an item", trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3), append([]any{unreadable}, offeredRoutes("test")...), "test/model@test/prepaid"},
+		{"an item after a route that it cannot take", trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3), append(append(offeredRoutes("privatemode"), unreadable), offeredRoutes("test")...), "test/model@test/prepaid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateProviderCircuits(t)
+			cp := newSealedRecordingControlPlane(t, tc.routes[0].(map[string]any)["provider"].(string), "test/model", false)
+			cp.answerRouteCandidates(tc.routes)
+			backend := &routesFakeLLM{}
+			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
+			status, _, body, err := executor.Execute(tc.ctx, trustedrouter.LookupHash("sealed-routes-bearer"), "/v1/embeddings", []byte(`{"model":"test/model","input":"hello"}`), "tr-batch:batch_routes:3")
+			if err != nil || status != http.StatusOK || len(backend.given) != 1 || !slices.Equal(backend.given[0], []string{"test"}) {
+				t.Fatalf("Execute = (%d, %s, %v), given to %v; want 200 from test alone", status, body, err, backend.given)
+			}
+			settled := []any{}
+			for _, call := range cp.snapshot() {
+				if call.path == "/internal/gateway/settle" {
+					settled = append(settled, call.body["selected_endpoint"], call.body["selected_model"])
+				}
+			}
+			if want := []any{tc.settled, "test/model"}; !slices.Equal(settled, want) {
+				t.Fatalf("settled as %v, want %v", settled, want)
+			}
+		})
+	}
+}
+
+// TestControlPlanesRefusalKeepsItsShape: a refusal by the control plane that
+// has the type of an item's own refusal is answered like every other one, for
+// an ordinary request and for an item.
+func TestControlPlanesRefusalKeepsItsShape(t *testing.T) {
+	control := func(errorType string) string {
+		return `{"error":{"type":"` + errorType + `","message":"as the control plane says it"}}`
+	}
+	for _, item := range itemRequests {
+		for _, ctx := range []context.Context{context.Background(), trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3)} {
+			var answers []string
+			for _, errorType := range []string{"bad_request", "sealed_route_unavailable"} {
+				isolateProviderCircuits(t)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Retry-After", "7")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, control(errorType))
+				}))
+				defer server.Close()
+				executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: &routesFakeLLM{}, gateway: trustedrouter.New(server.URL, "internal-token", server.Client())}
+				status, _, body, err := executor.Execute(ctx, trustedrouter.LookupHash("sealed-routes-bearer"), item.endpoint, []byte(strings.Replace(item.body, "%s", "", 1)), "tr-batch:batch_routes:3")
+				if err != nil || status != http.StatusBadRequest {
+					t.Fatalf("%s: Execute = (%d, %s, %v), want 400", item.endpoint, status, body, err)
+				}
+				answers = append(answers, string(body))
+			}
+			if answers[0] != answers[1] || strings.Contains(answers[1], "sealed_route_unavailable") {
+				t.Fatalf("%s: the control plane's refusals were answered %s and %s, want the same", item.endpoint, answers[0], answers[1])
+			}
 		}
 	}
 }

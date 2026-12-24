@@ -178,6 +178,15 @@ func serveEmbeddings(
 		if billedInput <= 0 {
 			billedInput = inputTokens
 		}
+		// The client asks the first option. That is another route than the
+		// authorization's own when the own one needs a key of the caller's that
+		// could not be read (invokeOptionsForAuthorization leaves it out). A
+		// sealed item is settled as the route that was asked. An ordinary
+		// request names the authorization's own, as it always has.
+		settledEndpoint := authorization.EndpointID
+		if authorization.ForSealedItem() && len(invokeOptions) > 0 && invokeOptions[0].EndpointID != "" {
+			settledEndpoint = invokeOptions[0].EndpointID
+		}
 		usage := trustedrouter.Usage{
 			RequestID:        newRequestID(),
 			InputTokens:      billedInput,
@@ -188,7 +197,7 @@ func serveEmbeddings(
 			Streamed:         false,
 			RouteType:        "embeddings",
 			SelectedModel:    req.Model,
-			SelectedEndpoint: authorization.EndpointID,
+			SelectedEndpoint: settledEndpoint,
 			User:             req.User,
 			SessionID:        req.SessionID,
 			Trace:            req.Trace,

@@ -1,5 +1,7 @@
 package trustedrouter
 
+import "strings"
+
 // Reviewed upstream routes at router catalog 89b9e58cc. Additions require a
 // measured enclave release, not just a new control-plane catalog entry.
 // The value permits BYOK in addition to managed credentials.
@@ -54,16 +56,28 @@ var helperProviders = map[string]bool{"maple": true, "privatemode": true}
 // separate process. No item of a sealed batch goes to such a provider.
 func HelperProvider(provider string) bool { return helperProviders[provider] }
 
-// nearHelperModel is the one upstream model of near-ai that the gateway
-// reaches through a separate process (internal/llm, nearGLM). The provider's
-// other models are asked over the gateway's own connections.
+// nearHelperModel is the one model of near-ai that the gateway reaches through
+// a separate process (internal/llm, nearGLM). The provider's other models are
+// asked over the gateway's own connections.
 const nearHelperModel = "z-ai/glm-5.3-flash"
 
-// HelperRoute reports whether the gateway reaches the upstream model of
-// provider through a separate process, so that no item of a sealed batch can
-// be sent there.
-func HelperRoute(provider, upstreamModel string) bool {
-	return HelperProvider(provider) || provider == "near-ai" && upstreamModel == nearHelperModel
+// HelperRoute reports whether the gateway reaches a route through a separate
+// process, so that no item of a sealed batch can be sent there. The provider's
+// name is read as the provider loop reads it (internal/llm,
+// normalizeDirectProvider). For near-ai either of the route's two model names
+// can lead to that process (directModelID), so either one is enough here.
+func HelperRoute(provider, model, upstreamModel string) bool {
+	provider = strings.NewReplacer(" ", "-", "_", "-").Replace(strings.ToLower(strings.TrimSpace(provider)))
+	switch provider {
+	case "near", "near-ai", "nearai":
+		for _, id := range []string{model, upstreamModel} {
+			if id, _, _ = strings.Cut(strings.TrimSpace(id), ":"); id == nearHelperModel {
+				return true
+			}
+		}
+		return false
+	}
+	return HelperProvider(provider)
 }
 
 // ConfidentialAuctionRoute returns the unique compiled confidential upstream

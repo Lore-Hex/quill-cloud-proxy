@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -44,6 +46,15 @@ var (
 // what came of it and the refunds that were sent.
 func authorizeOffered(t *testing.T, ctx context.Context, kind, floor string, routes []RouteCandidate, listed bool) (*Authorization, error, []map[string]any) {
 	t.Helper()
+	var routing *qtypes.ProviderRouting
+	if floor != "" {
+		routing = &qtypes.ProviderRouting{MinPrivacy: floor}
+	}
+	return authorizeOfferedFor(t, ctx, kind, routing, routes, listed)
+}
+
+func authorizeOfferedFor(t *testing.T, ctx context.Context, kind string, routing *qtypes.ProviderRouting, routes []RouteCandidate, listed bool) (*Authorization, error, []map[string]any) {
+	t.Helper()
 	offered := Authorization{AuthorizationID: "auth_routes", WorkspaceID: "ws_1", LimitUsageType: "Credits"}
 	offered.setOwnRoute(routes[0])
 	if listed {
@@ -60,10 +71,6 @@ func authorizeOffered(t *testing.T, ctx context.Context, kind, floor string, rou
 		return http.StatusOK, string(encoded), nil
 	}}
 	client := cp.client("http://127.0.0.1:18081", false)
-	var routing *qtypes.ProviderRouting
-	if floor != "" {
-		routing = &qtypes.ProviderRouting{MinPrivacy: floor}
-	}
 	var auth *Authorization
 	if kind == "embeddings" {
 		auth, err = client.AuthorizeEmbeddings(ctx, "sk-test", &qtypes.EmbeddingRequest{Model: routes[0].Model, Provider: routing, IdempotencyKey: admissionKey}, 10)
@@ -122,6 +129,8 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 		{name: "a separate process comes between", routes: []RouteCandidate{otherGLMRoute, privatemodeRoute, itemRoute("wafer", glmModel, "wafer-glm")}, want: []RouteCandidate{otherGLMRoute, itemRoute("wafer", glmModel, "wafer-glm")}},
 		{name: "a separate process comes last", routes: []RouteCandidate{openRoute, mapleRoute}, want: []RouteCandidate{openRoute}},
 		{name: "near-ai's one model behind a separate process", routes: []RouteCandidate{nearRoute, otherGLMRoute}, want: []RouteCandidate{otherGLMRoute}},
+		{name: "near-ai's one model under its bare upstream name", routes: []RouteCandidate{itemRoute("near-ai", glmModel, "glm-5.3-flash"), otherGLMRoute}, want: []RouteCandidate{otherGLMRoute}},
+		{name: "near-ai's one model known by its upstream name alone", routes: []RouteCandidate{itemRoute("near", "another/name", glmModel), otherGLMRoute}, want: []RouteCandidate{otherGLMRoute}},
 		{name: "near-ai's other models", routes: []RouteCandidate{nearDirectRoute}, want: []RouteCandidate{nearDirectRoute}},
 		{name: "nothing to leave out", routes: []RouteCandidate{openRoute, tinfoilRoute}, want: []RouteCandidate{openRoute, tinfoilRoute}},
 		{name: "nothing to leave out and no list", routes: []RouteCandidate{openRoute}, unlisted: true, want: []RouteCandidate{}},
@@ -147,6 +156,9 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 						got := wantRefusal(t, auth, err, refused.status, refused.kind)
 						if got.Message != refused.message {
 							t.Fatalf("message = %q, want %q", got.Message, refused.message)
+						}
+						if message, none := SealedItemHasNoRoute(err); none != (refused == noRoute) || none && message != noItemRoute {
+							t.Fatalf("SealedItemHasNoRoute = (%q, %v) for %v", message, none, err)
 						}
 						if len(refunds) != 1 || refunds[0]["authorization_id"] != "auth_routes" || refunds[0]["error_type"] != refused.kind ||
 							refunds[0]["selected_endpoint"] != tc.routes[0].EndpointID {
@@ -183,22 +195,89 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 	}
 }
 
-// TestSealedItemsKeptRouteBringsItsOwnKey: the route that becomes the
+// TestSealedItemsKeptRouteBringsAllThatIsItsOwn: the route that becomes the
 // authorization's own brings everything that belongs to it, a caller's own key
 // included, and nothing of the route before it stays.
-func TestSealedItemsKeptRouteBringsItsOwnKey(t *testing.T) {
+func TestSealedItemsKeptRouteBringsAllThatIsItsOwn(t *testing.T) {
 	first := mapleRoute
 	first.WaferZDRRequired = true
+	first.InferenceLocation = &InferenceLocationMetadata{AdvertisedRegionScope: "of maple"}
+	first.BYOKEncryptedSecret = &byokcache.EncryptedSecretEnvelope{Ciphertext: "of maple"}
 	first.BYOKSecretRef, first.BYOKCacheKey, first.BYOKProvider = "ref of maple", "cache of maple", "maple"
 	second := openRoute
+	second.InferenceLocation = &InferenceLocationMetadata{AdvertisedRegionScope: "of parasail"}
+	second.BYOKEncryptedSecret = &byokcache.EncryptedSecretEnvelope{Ciphertext: "of parasail"}
 	second.UsageType, second.BYOKSecretRef, second.BYOKCacheKey, second.BYOKProvider = "BYOK", "ref", "cache", "parasail"
-	auth, err, _ := authorizeOffered(t, WithSealedItem(t.Context(), admissionBatch, 4), "chat.completions", "", []RouteCandidate{first, second, tinfoilRoute}, true)
-	if err != nil || auth.ownRoute() != second {
-		t.Fatalf("authorize = (%+v, %v), want the second route as it came", auth, err)
+	for _, tc := range []struct {
+		name string
+		kept []RouteCandidate
+	}{
+		{"a route with a key of the caller's own", []RouteCandidate{second, tinfoilRoute}},
+		{"a route without one", []RouteCandidate{tinfoilRoute, second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth, err, _ := authorizeOffered(t, WithSealedItem(t.Context(), admissionBatch, 4), "chat.completions", "", append([]RouteCandidate{first}, tc.kept...), true)
+			if err != nil || !reflect.DeepEqual(auth.RouteCandidates, tc.kept) || !reflect.DeepEqual(auth.ownRoute(), tc.kept[0]) {
+				t.Fatalf("authorize = (%+v, %v), want the two routes after maple's, and the first of them as it came", auth, err)
+			}
+		})
 	}
-	auth, err, _ = authorizeOffered(t, WithSealedItem(t.Context(), admissionBatch, 4), "chat.completions", "", []RouteCandidate{first, tinfoilRoute, second}, true)
-	if err != nil || auth.ownRoute() != tinfoilRoute {
-		t.Fatalf("authorize = (%+v, %v), want nothing of the first route left", auth, err)
+}
+
+// TestSealedItemWithoutFallbacksIsGivenOneRoute: a request that allows no
+// fallbacks gets one route from the control plane. With several an item is
+// refused on every endpoint, whichever of them it could take, and the hold is
+// given back. An ordinary request keeps the list, for the gateway's own check.
+func TestSealedItemWithoutFallbacksIsGivenOneRoute(t *testing.T) {
+	no, yes := false, true
+	for _, kind := range []string{"chat.completions", "responses", "messages", "embeddings"} {
+		t.Run(kind, func(t *testing.T) {
+			alone := &qtypes.ProviderRouting{AllowFallbacks: &no}
+			marked := WithSealedItem(t.Context(), admissionBatch, 4)
+			for _, routes := range [][]RouteCandidate{{mapleRoute, tinfoilRoute}, {tinfoilRoute, openRoute}, {mapleRoute, privatemodeRoute}} {
+				auth, err, refunds := authorizeOfferedFor(t, marked, kind, alone, routes, true)
+				if got := wantRefusal(t, auth, err, http.StatusBadGateway, "routing_integrity_error"); got.Message != "routing integrity check failed" {
+					t.Fatalf("message = %q", got.Message)
+				}
+				if _, none := SealedItemHasNoRoute(err); none {
+					t.Fatal("the refusal says that no route was left")
+				}
+				if len(refunds) != 1 || refunds[0]["selected_endpoint"] != routes[0].EndpointID || refunds[0]["error_type"] != "routing_integrity_error" {
+					t.Fatalf("refunds = %v, want one of the authorization as it came", refunds)
+				}
+				auth, err, refunds = authorizeOfferedFor(t, t.Context(), kind, alone, routes, true)
+				if err != nil || len(refunds) != 0 || !slices.Equal(endpoints(auth.RouteCandidates), endpoints(routes)) {
+					t.Fatalf("an ordinary request: (%+v, %v) with %d refunds, want the whole list", auth, err, len(refunds))
+				}
+			}
+			for _, listed := range []bool{true, false} {
+				auth, err, _ := authorizeOfferedFor(t, marked, kind, alone, []RouteCandidate{tinfoilRoute}, listed)
+				if err != nil || auth.ownRoute() != tinfoilRoute {
+					t.Fatalf("one route: (%+v, %v), want it let in", auth, err)
+				}
+			}
+			auth, err, _ := authorizeOfferedFor(t, marked, kind, &qtypes.ProviderRouting{AllowFallbacks: &yes}, []RouteCandidate{mapleRoute, tinfoilRoute}, true)
+			if err != nil || auth.ownRoute() != tinfoilRoute {
+				t.Fatalf("fallbacks allowed: (%+v, %v), want tinfoil", auth, err)
+			}
+		})
+	}
+}
+
+// TestControlPlanesReplyIsNotTheItemsRefusal: a refusal by the control plane
+// with the same status, type and message is not the client's own, for an item
+// neither.
+func TestControlPlanesReplyIsNotTheItemsRefusal(t *testing.T) {
+	cp := &admissionControlPlane{answer: func(int, *http.Request) (int, string, error) {
+		return http.StatusBadRequest, `{"error":{"type":"sealed_route_unavailable","message":"` + noItemRoute + `"}}`, nil
+	}}
+	for _, ctx := range []context.Context{t.Context(), WithSealedItem(t.Context(), admissionBatch, 4)} {
+		auth, err := cp.client("http://127.0.0.1:18081", false).AuthorizeWithRoute(ctx, "sk-test",
+			&qtypes.OpenAIChatRequest{Model: routesModel, IdempotencyKey: admissionKey}, "chat.completions")
+		wantRefusal(t, auth, err, http.StatusBadRequest, "sealed_route_unavailable")
+		if message, none := SealedItemHasNoRoute(err); none {
+			t.Fatalf("the control plane's reply was taken for the client's own refusal: %q", message)
+		}
 	}
 }
 
@@ -232,12 +311,12 @@ func TestHelperRoutesAreTheClientsThatRefuseTheCheck(t *testing.T) {
 		t.Fatalf("clients that refuse the check: %v, want %v", found, want)
 	}
 	for _, route := range []RouteCandidate{mapleRoute, privatemodeRoute, nearRoute} {
-		if !HelperRoute(route.Provider, route.UpstreamModel) {
+		if !HelperRoute(route.Provider, route.Model, route.UpstreamModel) {
 			t.Errorf("%s at %s is not known as a route through a separate process", route.UpstreamModel, route.Provider)
 		}
 	}
 	for _, route := range []RouteCandidate{tinfoilRoute, unadmittedRoute, openRoute, otherGLMRoute, nearDirectRoute} {
-		if HelperRoute(route.Provider, route.UpstreamModel) {
+		if HelperRoute(route.Provider, route.Model, route.UpstreamModel) {
 			t.Errorf("%s at %s is said to go through a separate process", route.UpstreamModel, route.Provider)
 		}
 	}

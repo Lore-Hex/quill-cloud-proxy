@@ -67,11 +67,35 @@ func TestNearAIManagedRefusesCheckedOperations(t *testing.T) {
 	}
 }
 
-// The rule by which a sealed batch item is kept off this route names the same
-// model.
+// The rule by which a sealed batch item is kept off this route
+// (trustedrouter.HelperRoute) knows every spelling of it that invokeManaged
+// takes to the helper, and none of the provider's other models.
 func TestNearAIManagedIsAHelperRoute(t *testing.T) {
-	if !trustedrouter.HelperRoute("near-ai", nearGLM) || trustedrouter.HelperRoute("near-ai", nearGLM+"-other") {
-		t.Fatalf("trustedrouter.HelperRoute does not name %s at near-ai alone", nearGLM)
+	ids := []string{"", nearGLM, nearGLM + ":nitro", "glm-5.3-flash", "zai-org/GLM-5.3-Flash", "unknown/model"}
+	for id, upstream := range nearAIModelMap {
+		ids = append(ids, id, upstream)
+	}
+	managed := 0
+	for _, provider := range []string{"near-ai", "near", "nearai", " Near AI ", "near_ai"} {
+		if normalizeDirectProvider(provider) != "near-ai" {
+			t.Fatalf("control: %q is not a name of near-ai", provider)
+		}
+		for _, model := range ids {
+			for _, upstream := range ids {
+				helper := directModelID("near-ai", model, upstream) == nearGLM
+				if helper {
+					managed++
+				}
+				if rule := trustedrouter.HelperRoute(provider, model, upstream); helper && !rule {
+					t.Errorf("%q at %q with the upstream model %q goes to the helper, and the rule does not say so", model, provider, upstream)
+				} else if rule && !helper && !strings.HasPrefix(model, nearGLM) && !strings.HasPrefix(upstream, nearGLM) {
+					t.Errorf("%q at %q with the upstream model %q does not go to the helper, and the rule says so", model, provider, upstream)
+				}
+			}
+		}
+	}
+	if managed == 0 {
+		t.Fatal("control: nothing goes to the helper")
 	}
 }
 

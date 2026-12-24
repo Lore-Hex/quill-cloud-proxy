@@ -907,6 +907,9 @@ type ControlPlaneError struct {
 	// 429 carries seconds-until-the-window-resets). Relayed to the client so
 	// agents can back off precisely instead of guessing.
 	RetryAfter string
+	// noSealedRoute marks this client's own refusal of a sealed item that has
+	// no route left (SealedItemHasNoRoute). No reply of the control plane sets it.
+	noSealedRoute bool
 }
 
 func (e *ControlPlaneError) Error() string {
@@ -1401,7 +1404,8 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 		c.retainShadowAuthorization(decoded, &qtypes.OpenAIChatRequest{}, routeType)
 		startupStart.record(decoded.shadowSettlement != nil)
 	}
-	if err := keepSealedItemRoutes(ctx, decoded, true, "/internal/gateway/authorize"); err != nil {
+	fallbacks := req.Provider == nil || req.Provider.AllowFallbacks == nil || *req.Provider.AllowFallbacks
+	if err := keepSealedItemRoutes(ctx, decoded, fallbacks, "/internal/gateway/authorize"); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
 	}
