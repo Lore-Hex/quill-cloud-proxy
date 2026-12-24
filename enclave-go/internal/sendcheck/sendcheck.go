@@ -66,8 +66,9 @@ func RefuseHelper(ctx context.Context) error {
 }
 
 // Watch notes whether a send was refused while it was on a context: by the
-// check, or by a route through a separate process (RefuseHelper).
-type Watch struct{ refused atomic.Bool }
+// check, or by a route through a separate process (RefuseHelper). It also notes
+// a permission that came too late, after the end of the context.
+type Watch struct{ refused, late atomic.Bool }
 
 // WithWatch returns ctx with the check and the refusal callback that it has,
 // and a Watch that notes every refusal of either. A provider client may
@@ -82,10 +83,14 @@ func WithWatch(ctx context.Context) (context.Context, *Watch) {
 		return ctx, w
 	}
 	remember, _ := ctx.Value(refusalKey{}).(func(error))
+	watched := ctx
 	ctx = With(ctx, func() error {
+		inTime := watched.Err() == nil
 		err := ask()
 		if err != nil {
 			w.refused.Store(true)
+		} else if inTime && watched.Err() != nil {
+			w.late.Store(true)
 		}
 		return err
 	})
@@ -99,6 +104,12 @@ func WithWatch(ctx context.Context) (context.Context, *Watch) {
 
 // Refused reports whether a send was refused. A nil Watch saw none.
 func (w *Watch) Refused() bool { return w != nil && w.refused.Load() }
+
+// HeldBack reports whether a send was refused, or was allowed too late: the
+// context ended while the check was asked, which left the provider no time. A
+// question after that end is not noted, since the time may have gone to a
+// request before it. A nil Watch saw neither.
+func (w *Watch) HeldBack() bool { return w.Refused() || w != nil && w.late.Load() }
 
 // Transport isolates checked requests on an HTTP/1 connection owned by that
 // attempt. Custom transports must apply Transport to their underlying

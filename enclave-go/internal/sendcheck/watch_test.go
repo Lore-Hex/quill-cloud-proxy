@@ -1,6 +1,7 @@
 package sendcheck
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -64,14 +65,45 @@ func TestWatchNotesEveryRefusal(t *testing.T) {
 			if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
 				t.Fatalf("the send ended with %v, want %v", err, tc.want)
 			}
-			if watch.Refused() != (tc.want != nil) {
-				t.Fatalf("Refused() = %v, want %v", watch.Refused(), tc.want != nil)
+			if watch.Refused() != (tc.want != nil) || watch.HeldBack() != watch.Refused() {
+				t.Fatalf("Refused() = %v, HeldBack() = %v, want %v for both", watch.Refused(), watch.HeldBack(), tc.want != nil)
 			}
 			if received.Load() != tc.sent {
 				t.Fatalf("the server received %d requests, want %d", received.Load(), tc.sent)
 			}
 			if tc.helper && (len(told) != 1 || !errors.Is(told[0], ErrHelperUnavailable)) {
 				t.Fatalf("the caller was told %v, want the refusal once", told)
+			}
+		})
+	}
+}
+
+// A permission that comes after the end of the context is too late: the send
+// was held back, though it was not refused. A question that is asked after that
+// end says nothing, since a request before it may have taken the time.
+func TestWatchNotesALatePermission(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		before, during bool // when the context ends
+	}{
+		{name: "in time"},
+		{name: "the context ends while the check is asked", during: true},
+		{name: "the context had ended before", before: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, end := context.WithCancel(t.Context())
+			defer end()
+			ctx, watch := WithWatch(With(ctx, func() error {
+				if tc.during {
+					end()
+				}
+				return nil
+			}))
+			if tc.before {
+				end()
+			}
+			if err := Check(ctx); err != nil || watch.Refused() || watch.HeldBack() != tc.during {
+				t.Fatalf("Check() = %v, Refused() = %v, HeldBack() = %v, want %v", err, watch.Refused(), watch.HeldBack(), tc.during)
 			}
 		})
 	}
@@ -85,7 +117,7 @@ func TestWatchWithoutACheck(t *testing.T) {
 	if watched != ctx {
 		t.Fatal("a context without a check was changed")
 	}
-	if err := RefuseHelper(watched); err != nil || watch.Refused() || (*Watch)(nil).Refused() {
+	if err := RefuseHelper(watched); err != nil || watch.HeldBack() || (*Watch)(nil).Refused() || (*Watch)(nil).HeldBack() {
 		t.Fatalf("RefuseHelper = %v, refused %v", err, watch.Refused())
 	}
 }
