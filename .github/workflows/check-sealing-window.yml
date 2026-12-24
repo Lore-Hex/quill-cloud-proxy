@@ -1,11 +1,12 @@
 name: Check sealing keys (gcp)
 
 # Clients seal batches to a key that the gateways hand out, for seven days
-# each. This looks every hour, as a client would, whether the newest key still
-# has twelve hours and whether the signed custody list is renewed. What it
-# asks, and what to do when it fails: tools/sealing_window_check.py.
+# each. This looks every hour whether the key that clients would use now is good
+# for another twelve hours, and whether the signed custody list is renewed. What
+# it asks, and what to do when it fails: tools/sealing_window_check.py.
 #
-# A failure opens an issue, and the next pass closes it.
+# It only fails. infra/trust_check_alerts.tf in Lore-Hex/quill-router reads the
+# badge of such checks and notifies.
 
 on:
   schedule:
@@ -26,7 +27,6 @@ jobs:
     timeout-minutes: 55
     permissions:
       contents: read
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,11 +35,4 @@ jobs:
         with:
           cosign-release: v2.6.5
       - name: Look at the custody list and the sealing keys
-        id: check
-        run: python3 tools/sealing_window_check.py check --output "${RUNNER_TEMP}/problems.json"
-      - name: Keep the issue in step
-        if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 tools/sealing_window_check.py report --result "${RUNNER_TEMP}/problems.json" --run-url "${RUN_URL}"
+        run: python3 tools/sealing_window_check.py

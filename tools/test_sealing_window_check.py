@@ -1,14 +1,16 @@
-"""Tests for tools/sealing_window_check.py. No network, no GitHub."""
+"""Tests for tools/sealing_window_check.py. No network."""
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import re
 import socket
 import ssl
-import tempfile
+import subprocess
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,8 +25,9 @@ from tools import test_sealing_key_check as fixtures
 ROOT = Path(__file__).resolve().parents[1]
 NOW = fixtures.NOW
 HOUR = 3600
-REGIONS = ("us-central1", "europe-west4", "us-east4", "us-west1")
-FIRST_HOST, SECOND_HOST = release_custody.TRUST_HOSTS
+GOOD = 100 * HOUR
+API = "198.51.100.1"
+HOSTS = release_custody.TRUST_HOSTS
 
 
 def listing(age: int = 600) -> release_custody.VerifiedList:
@@ -33,134 +36,228 @@ def listing(age: int = 600) -> release_custody.VerifiedList:
     return release_custody.VerifiedList(raw, issued + 10, skc.parse_custody_list(raw))
 
 
-def answer(*left: int, listed: release_custody.VerifiedList | None = None,
-           pending: bool = False, **envelope) -> skc.FetchResponse:
+def answer(*left: int, preferred: int | None = 0, pending: bool = False,
+           listed: release_custody.VerifiedList | None = None, **envelope) -> skc.FetchResponse:
     """A gateway's signed answer whose keys can be sealed to for `left` seconds."""
     document = fixtures._make_document_bytes(
         custody_list_bytes=(listed or listing()).raw,
         epochs=[fixtures._make_epoch_dict(epoch_id=f"{number:032x}", created_at=NOW - 8 * 86400,
-                                          seal_not_after=NOW + seconds, preferred=number == 0)
+                                          seal_not_after=NOW + seconds, preferred=number == preferred)
                 for number, seconds in enumerate(left)],
         pending=[fixtures._make_held_summary_dict(fixtures.EPOCH_PENDING, NOW + 40 * 86400)]
         if pending else [])
     return skc.FetchResponse(200, fixtures._make_envelope_bytes(document_bytes=document, **envelope))
 
 
-GOOD = 100 * HOUR
+def marker(addresses, at: int = NOW - 60) -> str:
+    digest = hashlib.sha256("\n".join(sorted(addresses)).encode()).hexdigest()[:16]
+    return f'"v2 at={at} set={digest}"\n'
 
 
 class LookTests(unittest.TestCase):
-    """What one look at the lists and the gateways finds."""
+    """What one look at the list and the gateways finds."""
 
-    def look(self, fleet: dict[str, list], lists: dict | None = None) -> list[str]:
-        """`fleet` holds each region's answers; a region that is left out is well."""
-        fleet = {**{region: [answer(GOOD)] for region in REGIONS}, **fleet}
-        replies, names = {}, {}
-        for number, (region, answers) in enumerate(fleet.items()):
-            names[f"api-{region}.quillrouter.com"] = ips = []
-            for index, reply in enumerate(answers):
-                ips.append(f"203.0.113.{number * 16 + index}")
-                replies[ips[-1]] = reply
-        lists = {FIRST_HOST: listing(), SECOND_HOST: listing()} if lists is None else lists
+    def look(self, *replies, api=None, lists=None, txt=None, names=True) -> list[str]:
+        """`replies`: what each gateway of the membership record answers; `api`: what
+        answers behind the API's name; `lists`: each trust host's list; `txt`: the
+        record's marker; `names`: whether the record names any address. An exception
+        in place of an answer is raised."""
+        gateways = {f"203.0.113.{number}": reply for number, reply in enumerate(replies or [answer(GOOD)], 1)}
+        served = {API: api or answer(GOOD), **gateways}
+        lists = [listing(), listing()] if lists is None else lists
+        self.asked, self.output = [], io.StringIO()
 
-        def resolve(name, port, family, kind):
-            self.assertEqual((port, family, kind), (443, socket.AF_INET, socket.SOCK_STREAM))
-            if not names[name]:
-                raise socket.gaierror("no address")
-            return [(family, kind, 6, "", (ip, port)) for ip in names[name] * 2]
+        def result(value):
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def resolve(*query):
+            self.assertEqual(query, ("api.trustedrouter.com", 443, socket.AF_INET, socket.SOCK_STREAM))
+            result(served[API])
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (API, 443))] * 2
+
+        def dig(command, **options):
+            self.assertEqual((command[0], command[-1]), ("dig", "_gateway-vms.api.trustedrouter.com"))
+            self.assertTrue(options["check"] and options["timeout"])
+            text = {"A": "".join(f"{ip}\n" for ip in reversed(gateways) if names),
+                    "TXT": marker(gateways) if txt is None else result(txt)}[command[-2]]
+            return subprocess.CompletedProcess(command, 0, stdout=text)
 
         def fetch(ip, host):
             self.assertEqual(host, "api.trustedrouter.com")
             self.asked.append(ip)
-            if isinstance(replies[ip], Exception):
-                raise replies[ip]
-            return replies[ip]
+            return result(served[ip])
 
-        self.asked, self.output = [], io.StringIO()
         keys = skc.StaticKeySource({fixtures._KEY_PRIMARY.kid: fixtures._KEY_PRIMARY.public})
-        with (mock.patch.object(release_custody, "list_attempt", lists.__getitem__),
+        with (mock.patch.object(window, "custody_list", lambda host: result(lists[HOSTS.index(host)])),
               mock.patch.object(socket, "getaddrinfo", resolve),
+              mock.patch.object(subprocess, "run", dig),
               mock.patch.object(skc, "fetch_sealing_key", fetch),
               mock.patch.object(skc, "GoogleKeys", lambda issuer: keys),
               contextlib.redirect_stdout(self.output)):
             return window.look(fixtures.FIXED_CLOCK)
 
-    def test_every_gateway_is_asked_once_and_nothing_is_wrong(self) -> None:
-        self.assertEqual(self.look({"us-west1": [answer(GOOD), answer(GOOD)]}), [])
-        self.assertEqual(len(self.asked), 5)
-        self.assertEqual(len(set(self.asked)), 5)
-        self.assertEqual(self.output.getvalue().count("newest key good for 100.0 hours"), 5)
+    def test_every_address_is_asked_once_and_nothing_is_wrong(self) -> None:
+        self.assertEqual(self.look(answer(GOOD), answer(GOOD), answer(GOOD)), [])
+        self.assertEqual(sorted(self.asked), [API, "203.0.113.1", "203.0.113.2", "203.0.113.3"])
+        self.assertEqual(self.output.getvalue().count("can be sealed to for 100.0 hours more"), 4)
 
-    def test_a_key_needs_twelve_hours(self) -> None:
-        self.assertEqual(self.look({"us-east4": [answer(12 * HOUR)]}), [])
-        self.assertEqual(self.look({"us-east4": [answer(12 * HOUR - 1)]}),
-                         ["us-east4: the newest key can be sealed to for 12.0 hours more"])
-        self.assertEqual(self.look({region: [answer(11 * HOUR)] for region in REGIONS}),
-                         [f"{region}: the newest key can be sealed to for 11.0 hours more"
-                          for region in REGIONS])
+    def test_the_preferred_key_needs_twelve_hours_at_every_address(self) -> None:
+        self.assertEqual(self.look(answer(12 * HOUR), api=answer(12 * HOUR)), [])
+        short = "the preferred key can be sealed to for {} hours more"
+        self.assertEqual(self.look(answer(GOOD), answer(12 * HOUR - 1), answer(GOOD)),
+                         ["1 of 4 addresses: " + short.format("12.0")])
+        self.assertEqual(self.look(answer(11 * HOUR), answer(11 * HOUR)),
+                         ["2 of 3 addresses: " + short.format("11.0")])
+        self.assertEqual(self.look(api=answer(HOUR)), ["1 of 2 addresses: " + short.format("1.0")])
 
-    def test_a_key_whose_window_has_closed(self) -> None:
-        self.assertEqual(self.look({"us-east4": [answer(-2 * HOUR)]}),
-                         ["us-east4: the newest key can be sealed to for -2.0 hours more"])
+    def test_another_key_does_not_help(self) -> None:
+        self.assertEqual(self.look(answer(HOUR, GOOD)),
+                         ["1 of 2 addresses: the preferred key can be sealed to for 1.0 hours more"])
+        self.assertEqual(self.look(answer(HOUR, GOOD, preferred=1)), [])
+        self.assertEqual(self.look(answer(HOUR, pending=True)),
+                         ["1 of 2 addresses: the preferred key can be sealed to for 1.0 hours more"])
+        self.assertEqual(self.look(answer(GOOD, preferred=None)), ["1 of 2 addresses: no preferred key"])
 
-    def test_the_newest_key_counts(self) -> None:
-        self.assertEqual(self.look({"us-east4": [answer(HOUR, GOOD)]}), [])
-        self.assertEqual(self.look({"us-east4": [answer(GOOD, HOUR)]}), [])
+    def test_a_gateway_that_gives_no_answer_that_verifies(self) -> None:
+        for reply, said in (
+                (answer(), "no preferred key"),
+                (skc.FetchResponse(503), "HTTP 503"),
+                (skc.FetchResponse(200, b"{}"), "envelope_missing_field"),
+                (answer(GOOD, key=fixtures._KEY_OTHER), "unknown_kid"),
+                (answer(GOOD, image_digest=fixtures.DIGEST_UNLISTED), "image_digest_not_in_custody_list"),
+                (ssl.SSLCertVerificationError("x"), "SSLCertVerificationError"),
+                (TimeoutError("x"), "TimeoutError"),
+                (skc.CheckError("envelope_too_large"), "envelope_too_large")):
+            with self.subTest(said):
+                self.assertEqual(self.look(answer(GOOD), reply, reply), [f"2 of 4 addresses: {said}"])
 
-    def test_a_key_that_is_not_handed_out_yet_does_not_count(self) -> None:
-        self.assertEqual(self.look({"us-east4": [answer(HOUR, pending=True)]}),
-                         ["us-east4: the newest key can be sealed to for 1.0 hours more"])
+    def test_the_name_of_the_api_has_to_resolve(self) -> None:
+        self.assertEqual(self.look(api=socket.gaierror("x")), ["api.trustedrouter.com: gaierror"])
+        self.assertEqual(self.asked, ["203.0.113.1"])
 
-    def test_one_good_gateway_is_enough_for_a_region(self) -> None:
-        refused = skc.FetchResponse(503)
-        self.assertEqual(self.look({"us-east4": [answer(HOUR), refused, answer(GOOD), answer()]}), [])
-
-    def test_a_region_whose_gateways_hand_out_nothing_that_verifies(self) -> None:
-        unsigned = skc.FetchResponse(200, b"{}")
-        for name, reply, said in (
-                ("no key", answer(), "no key"),
-                ("refused", skc.FetchResponse(503), "HTTP 503"),
-                ("not served", skc.FetchResponse(404), "HTTP 404"),
-                ("not an answer", unsigned, "envelope_missing_field"),
-                ("another signer", answer(GOOD, key=fixtures._KEY_OTHER), "unknown_kid"),
-                ("an image that is not listed", answer(GOOD, image_digest=fixtures.DIGEST_UNLISTED),
-                 "image_digest_not_in_custody_list"),
-                ("wrong certificate", ssl.SSLCertVerificationError("x"), "SSLCertVerificationError"),
-                ("too slow", TimeoutError("x"), "TimeoutError"),
-                ("too big", skc.CheckError("envelope_too_large"), "envelope_too_large")):
-            with self.subTest(name):
-                self.assertEqual(self.look({"us-east4": [reply, reply]}),
-                                 ["us-east4: none of 2 gateways hands out a key that verifies"])
-                self.assertEqual(self.output.getvalue().count(f": {said}\n"), 2)
-
-    def test_a_region_without_gateways_is_left_out(self) -> None:
-        self.assertEqual(self.look({"us-east4": []}), [])
-        self.assertIn("us-east4: public DNS names no gateway\n", self.output.getvalue())
-        self.assertEqual(self.look({region: [] for region in REGIONS}),
-                         ["public DNS names no gateway"])
+    def test_the_membership_record_has_to_be_kept_up(self) -> None:
+        one = ["203.0.113.1"]
+        name = "_gateway-vms.api.trustedrouter.com: "
+        differ = name + "the membership record and its marker do not agree"
+        self.assertEqual(self.look(txt=marker(one, NOW - 15 * 60)), [])
+        for txt, said in (
+                (marker(one, NOW - 15 * 60 - 1), name + "the membership record is not kept up"),
+                (marker([*one, "203.0.113.9"]), differ), (marker([]), differ), ("", differ),
+                (marker(one) * 2, differ), ("other.example.\n" + marker(one), differ),
+                (marker(one).replace("v2", "v1"), differ),
+                (subprocess.CalledProcessError(9, "dig"), name + "CalledProcessError")):
+            with self.subTest(txt=txt):
+                self.assertEqual(self.look(txt=txt), [said])
+                self.assertEqual(self.asked, [API])
+        self.assertEqual(self.look(txt=marker([]), names=False), [differ])
 
     def test_the_list_may_be_three_days_old(self) -> None:
-        for age, problems in ((3 * 86400, []),
-                              (3 * 86400 + 1, ["the newest custody list was issued 72.0 hours ago"])):
+        for age, found in ((3 * 86400, []),
+                           (3 * 86400 + 1, ["the newest custody list was issued 72.0 hours ago"])):
             old = listing(age)
-            fleet = {region: [answer(GOOD, listed=old)] for region in REGIONS}
             with self.subTest(age):
-                self.assertEqual(self.look(fleet, {FIRST_HOST: old, SECOND_HOST: old}), problems)
+                self.assertEqual(self.look(answer(GOOD, listed=old), api=answer(GOOD, listed=old),
+                                           lists=[old, old]), found)
 
-    def test_the_newer_list_counts(self) -> None:
-        failure = release_custody.ListFailure("host_unavailable")
-        for other in (listing(4 * 86400), failure):
-            for lists in ({FIRST_HOST: listing(), SECOND_HOST: other},
-                          {FIRST_HOST: other, SECOND_HOST: listing()}):
-                self.assertEqual(self.look({}, lists), [])
-        self.assertIn("no custody list (host_unavailable)", self.output.getvalue())
-
-    def test_no_list_verifies(self) -> None:
-        failure = release_custody.ListFailure("verification_failed")
-        self.assertEqual(self.look({}, {FIRST_HOST: failure, SECOND_HOST: failure}),
+    def test_the_newest_list_that_verifies_counts(self) -> None:
+        for other in (listing(4 * 86400), skc.CheckError("custody_list_signature")):
+            self.assertEqual(self.look(lists=[listing(), other]), [])
+            self.assertEqual(self.look(lists=[other, listing()]), [])
+        self.assertIn(f"{HOSTS[0]}: no custody list (custody_list_signature)\n", self.output.getvalue())
+        self.assertEqual(self.look(lists=[TimeoutError(), TimeoutError()]),
                          ["no trust host serves a custody list that verifies"])
         self.assertEqual(self.asked, [])
 
+
+class RuleTests(unittest.TestCase):
+    def test_it_refuses_what_a_client_refuses(self) -> None:
+        vectors = json.loads((ROOT / "testdata/sealed-batches/sealing-document.json").read_text(encoding="utf-8"))
+        keys = skc.StaticKeySource({key["kid"]: skc.parse_rsa_jwk(key)
+                                    for key in json.loads(vectors["jwks_json"])["keys"]})
+        judged = set()
+        for case in vectors["cases"]:
+            given, rule = {**vectors["valid"], **case}, case["expect"].get("rule", "accepted")
+            if rule.startswith("bundle_"):
+                continue  # cosign judges the list's signature, before any gateway is asked.
+            listed = release_custody.VerifiedList(
+                given["custody_list_json"].encode(),
+                skc._extract_bundle_integrated_time(given["custody_bundle_json"].encode()), None)
+            reply = skc.FetchResponse(200, given["answer_json"].encode())
+            with (self.subTest(case["variant"]),
+                  mock.patch.object(skc, "fetch_sealing_key", lambda ip, host: reply)):
+                try:
+                    left = window.seal_seconds(API, listed, keys, lambda: vectors["now"])
+                except skc.CheckError:
+                    left = 0
+                self.assertEqual(left > vectors["policy"]["seal_window_margin_seconds"],
+                                 case["expect"]["accepted"])
+            judged.add(rule)
+        self.assertGreater(len(judged), 30)
+        self.assertLessEqual({"accepted", "preferred_epoch", "seal_window_margin", "document_form"}, judged)
+
+    def test_the_list_is_fetched_as_a_client_fetches_it(self) -> None:
+        good, asked = listing(), []
+        files = {HOSTS[0] + "/gcp/custody-accepted.json": good.raw,
+                 HOSTS[0] + "/gcp/custody-accepted.json.bundle": b"bundle"}
+
+        def opened(url, timeout):
+            asked.append(url)
+            self.assertLessEqual(timeout, 10)
+            return contextlib.nullcontext(mock.Mock(status=self.status, read=io.BytesIO(files[url]).read))
+
+        def verify(listed, bundle):
+            self.assertEqual(bundle.read_bytes(), b"bundle")
+            return listed.read_bytes(), good.integrated_time
+
+        with (mock.patch.object(window.urllib.request, "build_opener",
+                                lambda *handlers: mock.Mock(open=opened)),
+              mock.patch.object(skc, "verify_custody_list_files", verify)):
+            self.status = 200
+            self.assertEqual(window.custody_list(HOSTS[0]), good)
+            # Plain addresses, with no request object that could carry a cache header.
+            self.assertEqual(asked, list(files))
+            self.status = 206
+            with self.assertRaisesRegex(skc.CheckError, "unexpected_response"):
+                window.custody_list(HOSTS[0])
+            self.status, files[asked[0]] = 200, b" " * (skc.MAX_CUSTODY_LIST_BYTES + 1)
+            with self.assertRaisesRegex(skc.CheckError, "unexpected_response"):
+                window.custody_list(HOSTS[0])
+
+    def test_a_call_that_hangs_holds_nothing_up(self) -> None:
+        never = threading.Event()
+        self.addCleanup(never.set)
+        self.assertEqual(window.ask({"slow": never.wait, "quick": lambda: 7}, 0.2),
+                         {"slow": "no answer in time", "quick": 7})
+
+
+class CommandTests(unittest.TestCase):
+    def run_main(self, *looks: list[str]) -> tuple[int, str]:
+        self.pauses, output = [], io.StringIO()
+        with (mock.patch.object(window, "look", mock.Mock(side_effect=looks)) as look,
+              mock.patch.object(window.time, "sleep", self.pauses.append),
+              contextlib.redirect_stdout(output)):
+            code = window.main()
+        self.assertEqual(look.call_count, len(looks))
+        return code, output.getvalue()
+
+    def test_a_good_look_ends_it(self) -> None:
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.pauses, [])
+        code, output = self.run_main(["one"], ["two"], ["three"], [])
+        self.assertEqual((code, self.pauses), (0, [600, 600, 600]))
+        self.assertIn("\n  - three\n", output)
+        self.assertNotIn("::error::", output)
+
+    def test_four_bad_looks_fail_with_what_the_last_one_found(self) -> None:
+        code, output = self.run_main(["one"], ["two"], ["three"], ["four", "five"])
+        self.assertEqual((code, self.pauses), (1, [600, 600, 600]))
+        self.assertEqual(re.findall("^::error::(.*)$", output, re.MULTILINE), ["four", "five"])
+        self.assertIn(window.WHAT_TO_DO, output)
+
+
+class RepositoryTests(unittest.TestCase):
     def test_the_limits_are_those_of_the_design(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "write_custody_list", ROOT / "tools" / "write-custody-list.py")
@@ -172,103 +269,32 @@ class LookTests(unittest.TestCase):
                       " ".join(design.split()))
         self.assertEqual(window.MIN_SEAL_SECONDS, 12 * HOUR)
 
+    def test_the_membership_record_is_the_one_that_the_dns_job_writes(self) -> None:
+        source = (ROOT / "tools/reconcile-enclave-dns.py").read_text(encoding="utf-8")
+        self.assertIn('MEMBERSHIP_PREFIX = "_gateway-vms."\n', source)
+        self.assertIn('re.compile(r"v2 at=([0-9]{1,12}) set=([0-9a-f]{16})")', source)
 
-class CommandTests(unittest.TestCase):
-    def check(self, looks: list[list[str]]) -> tuple[int, list[str], str]:
-        """Exit code, the saved result and the output of `check` for what each look finds."""
-        self.pauses = []
-        output = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory:
-            result = Path(directory) / "result.json"
-            with (mock.patch.object(window, "look", mock.Mock(side_effect=looks)) as look,
-                  mock.patch.object(window.time, "sleep", self.pauses.append),
-                  contextlib.redirect_stdout(output)):
-                code = window.main(["check", "--output", str(result)])
-            self.assertEqual(look.call_count, len(looks))
-            return code, json.loads(result.read_text(encoding="utf-8")), output.getvalue()
-
-    def test_a_good_look_ends_the_check(self) -> None:
-        self.assertEqual(self.check([[]])[:2], (0, []))
-        self.assertEqual(self.pauses, [])
-        self.assertEqual(self.check([["one"], ["two"], ["three"], []])[:2], (0, []))
-        self.assertEqual(self.pauses, [600, 600, 600])
-
-    def test_four_bad_looks_fail_with_what_the_last_one_found(self) -> None:
-        code, saved, output = self.check([["one"], ["two"], ["three"], ["four", "five"]])
-        self.assertEqual((code, saved), (1, ["four", "five"]))
-        self.assertEqual(self.pauses, [600, 600, 600])
-        self.assertEqual(re.findall("^::error::(.*)$", output, re.MULTILINE), ["four", "five"])
-
-    def report(self, problems: list[str] | None, issues: list[tuple[int, str]]) -> list[list[str]]:
-        """What `report` asks of GitHub, beside the one search for its open issue."""
-        calls = []
-
-        def run(command, **options):
-            self.assertTrue(options["check"])
-            self.assertEqual(command[0], "gh")
-            self.assertEqual(command[-2:], ["--repo", "Lore-Hex/quill-cloud-proxy"])
-            calls.append(command[1:-2])
-            rows = [{"number": number, "title": title} for number, title in issues]
-            return mock.Mock(stdout=json.dumps(rows) if command[1:3] == ["issue", "list"] else "url\n")
-
-        with tempfile.TemporaryDirectory() as directory:
-            result = Path(directory) / "result.json"
-            if problems is not None:
-                result.write_text(json.dumps(problems), encoding="utf-8")
-            with (mock.patch.object(window.subprocess, "run", run),
-                  contextlib.redirect_stdout(io.StringIO())):
-                self.assertEqual(window.main(["report", "--result", str(result), "--run-url", "RUN"]), 0)
-        search = calls.pop(0)
-        self.assertEqual(search[:2], ["issue", "list"])
-        self.assertEqual(search[search.index("--app") + 1], "github-actions")
-        self.assertEqual(search[search.index("--state") + 1], "open")
-        return calls
-
-    def test_a_failure_opens_one_issue(self) -> None:
-        (call,) = self.report(["one", "two"], [(7, "Another title")])
-        self.assertEqual(call[:4], ["issue", "create", "--title", window.ISSUE_TITLE])
-        self.assertEqual(call[4], "--body")
-        self.assertIn("\n* one\n* two\n", call[5])
-        self.assertTrue(call[5].endswith("\nRun: RUN\n"))
-        self.assertEqual(self.report(["one"], [(7, "Another title"), (8, window.ISSUE_TITLE)]), [])
-
-    def test_a_check_without_a_result_opens_the_issue(self) -> None:
-        (call,) = self.report(None, [])
-        self.assertIn("\n* the check broke off; its log says where\n", call[5])
-
-    def test_a_pass_closes_the_issue(self) -> None:
-        self.assertEqual(self.report([], [(7, "Another title")]), [])
-        self.assertEqual(self.report([], [(7, "Another title"), (8, window.ISSUE_TITLE)]),
-                         [["issue", "close", "8", "--comment", "Passing again: RUN"]])
-
-
-class RepositoryTests(unittest.TestCase):
-    def test_the_regions_are_those_of_the_releases(self) -> None:
-        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror):
-            self.assertEqual(sorted(window.gateways()), sorted(REGIONS))
-
-    def test_the_workflow_looks_every_hour_and_reports_a_failure(self) -> None:
+    def test_the_workflow_looks_every_hour_and_only_reads(self) -> None:
         workflow = yaml.safe_load(
             (ROOT / ".github/workflows/check-sealing-window.yml").read_text(encoding="utf-8"))
         # PyYAML reads the key "on" as true.
         self.assertRegex(workflow[True]["schedule"][0]["cron"], r"^\d+ \* \* \* \*$")
         self.assertEqual(workflow["permissions"], {})
         (job,) = workflow["jobs"].values()
-        self.assertEqual(job["permissions"], {"contents": "read", "issues": "write"})
+        self.assertEqual(job["permissions"], {"contents": "read"})
         self.assertIn("github.ref == 'refs/heads/main'", job["if"])
         waits = (window.LOOKS - 1) * window.PAUSE_SECONDS
         self.assertGreaterEqual(job["timeout-minutes"] * 60, waits + window.LOOKS * 5 * 60)
-        checking, reporting = job["steps"][-2:]
-        self.assertIn("sealing_window_check.py check ", checking["run"])
-        self.assertNotIn("continue-on-error", checking)
-        self.assertIn("sealing_window_check.py report ", reporting["run"])
-        self.assertIn("!cancelled()", reporting["if"])
+        self.assertEqual(job["steps"][-1]["run"], "python3 tools/sealing_window_check.py")
+        for step in job["steps"]:
+            self.assertFalse({"if", "continue-on-error"} & step.keys())
 
-    def test_the_issue_names_files_that_exist(self) -> None:
-        for name in re.findall(r"\b(?:tools|docs/runbooks)/[a-z_-]+\.(?:py|md)", window.ISSUE_BODY):
+    def test_what_to_do_names_files_that_exist(self) -> None:
+        names = re.findall(r"\b(?:tools|docs/runbooks)/[a-z_-]+\.(?:py|md)", window.WHAT_TO_DO)
+        names += [".github/workflows/" + name for name in re.findall(r"[a-z0-9-]+\.yml", window.WHAT_TO_DO)]
+        self.assertEqual(len(names), 6)
+        for name in names:
             self.assertTrue((ROOT / name).is_file(), name)
-        for name in re.findall(r"\b[a-z-]+\.yml", window.ISSUE_BODY):
-            self.assertTrue((ROOT / ".github/workflows" / name).is_file(), name)
 
 
 if __name__ == "__main__":

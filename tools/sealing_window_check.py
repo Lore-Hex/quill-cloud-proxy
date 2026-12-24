@@ -1,32 +1,43 @@
 #!/usr/bin/env python3
 """Fail early when clients may soon be unable to seal a batch.
 
-A client seals to a key that a gateway hands out (GET /sealing-key), and it
-checks that key against the signed custody list. Both run out. A key can be
-sealed to for seven days; the next one is made during the last of them, and
-only while the list names a single image, so a release that does not end can
-keep it from being made. A list is good for two weeks and is renewed every day.
+A client seals to the key that a gateway's answer (GET /sealing-key) marks as
+preferred, and it checks that answer against the signed custody list. Both run
+out. A key can be sealed to for seven days; the next one is made during the last
+of them, and only while the list names a single image, so a release that does not
+end can keep it from being made. A list is good for two weeks and is renewed
+every day.
 
-`check` reads both as a client does, from public addresses and without a
-credential. It fails when
+This reads both without a credential, by the rules of a client:
 
-* the newest list that verifies was issued more than three days ago, or
-* a region has gateways, and none of them hands out a key that verifies and
-  can be sealed to for another twelve hours.
+* The list and its bundle, with the plain requests that clients and gateways
+  send, so that a cache that keeps an old file is seen. The newest list that
+  verifies may be three days old.
+* The answer behind the API's name, and that of every gateway that serves it.
+  Each has to verify against that list, and its preferred key has to be good for
+  another twelve hours.
 
-It looks up to four times in half an hour and fails only when the last look
-still finds something. `report` keeps one GitHub issue in step with the outcome.
+Which gateways serve is read from the membership record that the DNS job keeps
+beside the API's name (docs/runbooks/gateway-balancer.md, "The membership
+record"). A region that a release has drained is not in it.
+
+It looks up to four times in half an hour, and fails when the last look still
+finds something. The public keys themselves are not judged here: the tests of
+the gateways and of the clients hold them to the same vectors.
 """
 from __future__ import annotations
 
-import argparse
-import http.client
-import json
+import hashlib
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
+from collections import Counter
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 try:
@@ -40,28 +51,22 @@ MAX_LIST_AGE_SECONDS = 3 * 86400
 MIN_SEAL_SECONDS = 12 * 3600
 LOOKS = 4
 PAUSE_SECONDS = 600
-# One "region:group" on each line: the regions whose gateways a release replaces.
-GROUPS = Path(__file__).with_name("gcp-enclave-migs.txt")
 
-REPOSITORY = "Lore-Hex/quill-cloud-proxy"
-ISSUE_TITLE = "Sealing keys (gcp) need attention"
-ISSUE_BODY = """The scheduled check of the sealing keys failed (tools/sealing_window_check.py):
+LIST_PATH = "/gcp/custody-accepted.json"
+MEMBERS = "_gateway-vms." + release_custody.HOST
+MAX_MARKER_AGE_SECONDS = 15 * 60
 
-{problems}
+WHAT_TO_DO = """
+When the preferred key runs out, no client can submit a sealed batch. Jobs that
+were accepted before go on.
 
-When the newest key can no longer be sealed to, no client can submit a sealed
-batch. Jobs that were accepted before go on.
-
-* The next key is made when the newest has a day left, and only while the
-  custody list names a single image. After a release that did not end it names
-  more: read what the last run of deploy-enclave-gcp.yml left, and let the next
-  release end (docs/runbooks/enclave-deploy-debugging.md).
-* A list that is too old means that custody-list-gcp.yml does not renew it.
-* What each gateway holds: `tools/sealing_key_check.py monitor`.
-
-This issue closes itself when the check passes again.
-
-Run: {run_url}
+* The next key is due when the newest has a day left. It is made only while the
+  custody list names a single image, and after a release that did not end the
+  list names more: read what the last run of deploy-enclave-gcp.yml left, and let
+  the next release end (docs/runbooks/enclave-deploy-debugging.md).
+* A list that is too old was not renewed (custody-list-gcp.yml, every day) or not
+  published (publish-trust-page.yml, publish-trust-s3.yml).
+* What each gateway holds: tools/sealing_key_check.py monitor
 """
 
 
@@ -69,139 +74,126 @@ def wall_clock() -> int:
     return int(time.time())
 
 
-def newest_list() -> release_custody.VerifiedList | None:
-    found = []
-    for host in release_custody.TRUST_HOSTS:
-        listing = release_custody.list_attempt(host)
-        if isinstance(listing, release_custody.VerifiedList):
-            found.append(listing)
-        else:
-            print(f"{host}: no custody list ({listing.reason})")
-    return max(found, key=lambda listing: listing.parsed.issued_at, default=None)
-
-
-def gateways() -> dict[str, list[str]]:
-    """The addresses that public DNS names for each region."""
-    found = {}
-    for line in GROUPS.read_text(encoding="utf-8").split():
-        region = line.partition(":")[0]
+def ask(calls: dict, seconds: float) -> dict:
+    """What each call returns, or a word for why it returned nothing, in `seconds`
+    at most for all of them."""
+    def attempt(call):
         try:
-            rows = socket.getaddrinfo(f"api-{region}.quillrouter.com", 443,
-                                      socket.AF_INET, socket.SOCK_STREAM)
-        except socket.gaierror:
-            rows = []
-        found[region] = sorted({row[4][0] for row in rows})
-    return found
+            return call()
+        except check.CheckError as error:
+            return error.reason
+        except Exception as error:
+            return type(error).__name__
+
+    answers = release_custody.parallel(
+        {key: partial(attempt, call) for key, call in calls.items()}, seconds)
+    return {key: "no answer in time" if answer is None else answer
+            for key, answer in answers.items()}
+
+
+def fetch(url: str, limit: int) -> bytes:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), release_custody.NoRedirect())
+    with opener.open(url, timeout=10) as response:
+        data = response.read(limit + 1)
+    if response.status != 200 or len(data) > limit:
+        raise check.CheckError("unexpected_response")
+    return data
+
+
+def custody_list(host: str) -> release_custody.VerifiedList:
+    with tempfile.TemporaryDirectory(prefix="sealing-window-") as directory:
+        listed, bundle = Path(directory, "list.json"), Path(directory, "list.json.bundle")
+        listed.write_bytes(fetch(host + LIST_PATH, check.MAX_CUSTODY_LIST_BYTES))
+        bundle.write_bytes(fetch(host + LIST_PATH + ".bundle", check.MAX_CUSTODY_BUNDLE_BYTES))
+        raw, logged = check.verify_custody_list_files(listed, bundle)
+    return release_custody.VerifiedList(raw, logged, check.parse_custody_list(raw))
+
+
+def api_addresses() -> set[str]:
+    return {row[4][0] for row in socket.getaddrinfo(release_custody.HOST, 443, socket.AF_INET,
+                                                    socket.SOCK_STREAM)}
+
+
+def serving_addresses(clock: Callable[[], int]) -> set[str]:
+    """The addresses of the membership record, if its marker says that the DNS job
+    verified just these a short time ago."""
+    addresses, marker = (
+        subprocess.run(["dig", "+short", "+time=5", "+tries=2", kind, MEMBERS], capture_output=True,
+                       check=True, text=True, timeout=30).stdout.split("\n")[:-1]
+        for kind in ("A", "TXT"))
+    digest = hashlib.sha256("\n".join(sorted(set(addresses))).encode()).hexdigest()[:16]
+    said = re.fullmatch(r'"v2 at=([0-9]{1,12}) set=([0-9a-f]{16})"', "\n".join(marker))
+    if not addresses or not said or said[2] != digest:
+        raise check.CheckError("the membership record and its marker do not agree")
+    if clock() - int(said[1]) > MAX_MARKER_AGE_SECONDS:
+        raise check.CheckError("the membership record is not kept up")
+    return set(addresses)
 
 
 def seal_seconds(ip: str, listing: release_custody.VerifiedList, keys: check.KeySource,
-                 clock: Callable[[], int]) -> int | str:
-    """How long the newest key that a gateway hands out can still be sealed to,
-    or why it hands out none that verifies."""
-    try:
-        response = check.fetch_sealing_key(ip, release_custody.HOST)
-        if response.status != 200:
-            return f"HTTP {response.status}"
-        result = check.check_envelope(
-            response.body, custody_list=listing.raw,
-            custody_list_integrated_time=listing.integrated_time, keys=keys, clock=clock)
-    except check.CheckError as error:
-        return error.reason
-    except (OSError, ValueError, http.client.HTTPException) as error:
-        return type(error).__name__
-    ends = [epoch.seal_not_after for epoch in result.document.epochs]
-    return max(ends) - clock() if ends else "no key"
+                 clock: Callable[[], int]) -> int:
+    """How long a client that gets this gateway's answer now can go on sealing."""
+    response = check.fetch_sealing_key(ip, release_custody.HOST)
+    if response.status != 200:
+        raise check.CheckError(f"HTTP {response.status}")
+    result = check.check_envelope(
+        response.body, custody_list=listing.raw,
+        custody_list_integrated_time=listing.integrated_time, keys=keys, clock=clock)
+    preferred = [epoch for epoch in result.document.epochs if epoch.preferred]
+    if not preferred:
+        raise check.CheckError("no preferred key")
+    return preferred[0].seal_not_after - clock()
 
 
 def look(clock: Callable[[], int] = wall_clock) -> list[str]:
     """What is wrong now; empty when nothing is."""
-    listing = newest_list()
-    if listing is None:
+    lists = ask({host: partial(custody_list, host) for host in release_custody.TRUST_HOSTS}, 60)
+    for host, answer in lists.items():
+        if isinstance(answer, str):
+            print(f"{host}: no custody list ({answer})")
+    verified = [answer for answer in lists.values() if not isinstance(answer, str)]
+    if not verified:
         return ["no trust host serves a custody list that verifies"]
+    newest = max(verified, key=lambda listing: listing.parsed.issued_at)
     problems = []
-    age = clock() - listing.parsed.issued_at
+    age = clock() - newest.parsed.issued_at
     print(f"custody list: issued {age / 3600:.1f} hours ago")
     if age > MAX_LIST_AGE_SECONDS:
         problems.append(f"the newest custody list was issued {age / 3600:.1f} hours ago")
 
-    keys = check.GoogleKeys(check.PRODUCTION_POLICY.issuer)
-    regions = gateways()
-    if not any(regions.values()):
-        problems.append("public DNS names no gateway")
-    for region, ips in regions.items():
-        if not ips:
-            print(f"{region}: public DNS names no gateway")
-            continue
-        left = []
-        for ip in ips:
-            answer = seal_seconds(ip, listing, keys, clock)
-            if isinstance(answer, int):
-                left.append(answer)
-                print(f"{region} {ip}: newest key good for {answer / 3600:.1f} hours")
-            else:
-                print(f"{region} {ip}: {answer}")
-        if not left:
-            problems.append(f"{region}: none of {len(ips)} gateways hands out a key that verifies")
-        elif max(left) < MIN_SEAL_SECONDS:
-            problems.append(f"{region}: the newest key can be sealed to for "
-                            f"{max(left) / 3600:.1f} hours more")
-    return problems
+    names = ask({release_custody.HOST: api_addresses, MEMBERS: partial(serving_addresses, clock)}, 75)
+    addresses: set[str] = set()
+    for name, found in names.items():
+        if isinstance(found, str):
+            problems.append(f"{name}: {found}")
+        else:
+            addresses |= found
+
+    keys = release_custody.SharedKeys()
+    answers = ask({ip: partial(seal_seconds, ip, newest, keys, clock) for ip in sorted(addresses)}, 75)
+    wrong: Counter = Counter()
+    for ip, left in answers.items():
+        said = left if isinstance(left, str) else (
+            f"the preferred key can be sealed to for {left / 3600:.1f} hours more")
+        print(f"{ip}: {said}")
+        if isinstance(left, str) or left < MIN_SEAL_SECONDS:
+            wrong[said] += 1
+    return problems + [f"{count} of {len(answers)} addresses: {said}" for said, count in wrong.items()]
 
 
-def run_check() -> list[str]:
-    for attempt in range(1, LOOKS + 1):
+def main() -> int:
+    for left in reversed(range(LOOKS)):
         problems = look()
         if not problems:
-            return []
-        print(f"look {attempt} of {LOOKS}:", *problems, sep="\n  - ")
-        if attempt < LOOKS:
+            print("clients can go on sealing batches")
+            return 0
+        if left:
+            print(f"looking again in {PAUSE_SECONDS // 60} minutes:", *problems, sep="\n  - ")
             time.sleep(PAUSE_SECONDS)
-    return problems
-
-
-def gh(*args: str) -> str:
-    return subprocess.run(["gh", *args, "--repo", REPOSITORY], capture_output=True,
-                          check=True, text=True, timeout=120).stdout
-
-
-def report(problems: list[str], run_url: str) -> str:
-    # Anyone can open an issue with this title; only the workflow's own counts.
-    rows = json.loads(gh("issue", "list", "--state", "open", "--app", "github-actions",
-                         "--search", f"{ISSUE_TITLE} in:title", "--json", "number,title"))
-    number = next((row["number"] for row in rows if row["title"] == ISSUE_TITLE), None)
-    if not problems:
-        if number is None:
-            return "passing, and no issue is open"
-        gh("issue", "close", str(number), "--comment", f"Passing again: {run_url}")
-        return f"closed issue {number}"
-    if number is not None:
-        return f"issue {number} is open already"
-    listed = "\n".join(f"* {problem}" for problem in problems)
-    return gh("issue", "create", "--title", ISSUE_TITLE,
-              "--body", ISSUE_BODY.format(problems=listed, run_url=run_url)).strip()
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest="command", required=True)
-    checking = commands.add_parser("check")
-    checking.add_argument("--output", type=Path, required=True)
-    reporting = commands.add_parser("report")
-    reporting.add_argument("--result", type=Path, required=True)
-    reporting.add_argument("--run-url", required=True)
-    args = parser.parse_args(argv)
-
-    if args.command == "report":
-        problems = (json.loads(args.result.read_text(encoding="utf-8")) if args.result.exists()
-                    else ["the check broke off; its log says where"])
-        print(report(problems, args.run_url))
-        return 0
-    problems = run_check()
-    args.output.write_text(json.dumps(problems), encoding="utf-8")
     for problem in problems:
         print(f"::error::{problem}")
-    return 1 if problems else 0
+    print(WHAT_TO_DO)
+    return 1
 
 
 if __name__ == "__main__":
