@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -59,18 +60,32 @@ def marker(addresses, at: int = NOW - 60) -> str:
     return f'"v2 at={at} set={digest}"\n'
 
 
+def run_main(case: unittest.TestCase, *looks: dict[str, str]) -> tuple[int, str, list[int]]:
+    """What the command does when its looks find these: its exit code, its log and its pauses."""
+    pauses, output = [], io.StringIO()
+    with (mock.patch.object(window, "look", mock.Mock(side_effect=looks)) as look,
+          mock.patch.object(window.time, "sleep", pauses.append),
+          contextlib.redirect_stdout(output)):
+        code = window.main()
+    case.assertEqual(look.call_count, len(looks))
+    # A subject can be an address that is not for the public log.
+    for subject in {subject for found in looks for subject in found}:
+        case.assertNotIn(subject, output.getvalue())
+    return code, output.getvalue(), pauses
+
+
 class LookTests(unittest.TestCase):
     """What one look at the list and the gateways finds."""
 
     def look(self, *replies, api=None, lists=None, txt=None, names=True) -> list[str]:
         """`replies`: what each gateway of the membership record answers; `api`: what
-        answers behind the API's name, or a list of what does; `lists`: each trust host's list, or a word for
-        why it has none; `txt`: the record's marker; `names`: whether the record names
-        any address. An exception in place of an answer is raised."""
+        answers behind the API's name, at an address of its own, or the addresses of
+        gateways that do; `lists`: each trust host's list, or a word for why it has
+        none; `txt`: the record's marker; `names`: whether the record names any
+        address. An exception in place of an answer is raised."""
         gateways = {f"203.0.113.{number}": reply for number, reply in enumerate(replies or [answer(GOOD)], 1)}
-        behind = {f"198.51.100.{number}": reply for number, reply in enumerate(api, 1)} if isinstance(api, list) else {
-            API: api or answer(GOOD)}
-        served = {**behind, **gateways}
+        behind = api if isinstance(api, list) else [API]
+        served = {API: api or answer(GOOD), **gateways}
         lists = [listing(), listing()] if lists is None else lists
         self.asked, self.output = [], io.StringIO()
 
@@ -105,31 +120,31 @@ class LookTests(unittest.TestCase):
               contextlib.redirect_stdout(self.output)):
             self.seen = window.look(fixtures.FIXED_CLOCK)
         # What answers behind the API's name can be the balancer, and the log is public.
-        self.assertNotIn("198.51.100.", self.output.getvalue() + str(self.seen))
+        self.assertNotIn(API, self.output.getvalue() + str([*self.seen.values()]))
         return [said for said in self.seen.values() if said]
 
     def test_every_address_is_asked_once_and_nothing_is_wrong(self) -> None:
         self.assertEqual(self.look(answer(GOOD), answer(GOOD), answer(GOOD)), [])
         self.assertEqual(sorted(self.asked), [API, "203.0.113.1", "203.0.113.2", "203.0.113.3"])
         self.assertEqual(
-            sorted(re.findall("^(.*): a client can seal for 100.0 hours more$",
+            sorted(re.findall("^(.*): its key for new batches is good for 100.0 hours more$",
                               self.output.getvalue(), re.MULTILINE)),
             ["203.0.113.1", "203.0.113.2", "203.0.113.3", NAME])
 
     def test_the_preferred_key_needs_twelve_hours_at_every_address(self) -> None:
         self.assertEqual(self.look(answer(12 * HOUR), api=answer(12 * HOUR)), [])
-        left = "a client can seal for {} hours more"
+        one, all_ = "{}: its key for new batches is good for {} hours more", (
+            "{} addresses: the key for new batches is good for {} hours more")
         self.assertEqual(self.look(answer(GOOD), answer(12 * HOUR - 1), answer(GOOD)),
-                         ["203.0.113.2: " + left.format("12.0"), "1 of 4 addresses: " + left.format("12.0")])
+                         [one.format("203.0.113.2", "12.0"), all_.format("1 of 4", "12.0")])
         self.assertEqual(self.look(answer(11 * HOUR), answer(9 * HOUR)),
-                         ["203.0.113.1: " + left.format("11.0"), "203.0.113.2: " + left.format("9.0"),
-                          "2 of 3 addresses: " + left.format("9.0")])
-        self.assertEqual(self.look(api=answer(HOUR)),
-                         [f"{NAME}: " + left.format("1.0"), "1 of 2 addresses: " + left.format("1.0")])
+                         [one.format("203.0.113.1", "11.0"), one.format("203.0.113.2", "9.0"),
+                          all_.format("2 of 3", "9.0")])
+        self.assertEqual(self.look(api=answer(HOUR)), [one.format(NAME, "1.0"), all_.format("1 of 2", "1.0")])
 
     def test_another_key_does_not_help(self) -> None:
         def hours(reply) -> list[str]:
-            return re.findall("^1 of 2 addresses: a client can seal for (.*) hours more$",
+            return re.findall("^1 of 2 addresses: the key for new batches is good for (.*) hours more$",
                               "\n".join(self.look(reply)), re.MULTILINE)
 
         self.assertEqual(hours(answer(HOUR, GOOD)), ["1.0"])
@@ -159,23 +174,63 @@ class LookTests(unittest.TestCase):
             self.look(*replies, **options)
             return {what: not wrong for what, wrong in self.seen.items()}
 
-        well = dict.fromkeys(("list", NAME, RECORD, one, two), True)
+        well = dict.fromkeys(("list", NAME, RECORD, API, one, two), True)
         self.assertEqual(seen(good, good), {**well, "key": True})
         # Whatever is wrong with a gateway's answer, it is wrong with this gateway.
         for reply in (answer(HOUR), answer(GOOD, preferred=None)):
             self.assertEqual(seen(good, reply), {**well, two: False, "key": False})
-        for api in (answer(HOUR), [answer(HOUR), good], [good, answer(HOUR)]):
-            self.assertEqual(seen(good, good, api=api), {**well, NAME: False, "key": False})
+        self.assertEqual(seen(good, good, api=answer(HOUR)), {**well, API: False, "key": False})
         self.assertEqual(seen(missing, answer(HOUR)), {**well, one: False, two: False, "key": False})
         # Where an answer is lost, or was not asked for, the keys were not seen good.
         self.assertEqual(seen(good, missing), {**well, two: False})
-        self.assertEqual(seen(good, good, api=missing), {**well, NAME: False})
-        self.assertEqual(seen(good, good, api=socket.gaierror("x")), {**well, NAME: False})
-        self.assertEqual(seen(good, good, txt=""), {"list": True, NAME: True, RECORD: False})
+        self.assertEqual(seen(good, good, api=missing), {**well, API: False})
+        self.assertEqual(seen(good, good, api=socket.gaierror("x")),
+                         {what: what != NAME for what in well if what != API})
+        self.assertEqual(seen(good, good, txt=""), {"list": True, NAME: True, RECORD: False, API: True})
         self.assertEqual(seen(good, good, lists=["TimeoutError", "TimeoutError"]), {"list": False})
         old = listing(4 * 86400)
         self.assertEqual(seen(*[answer(GOOD, listed=old)] * 2, api=answer(GOOD, listed=old), lists=[old, old]),
                          {**well, "list": False, "key": True})
+
+    def test_a_gateway_goes_by_its_address_whichever_name_gave_it(self) -> None:
+        one, two, good, bad = "203.0.113.1", "203.0.113.2", answer(GOOD), skc.FetchResponse(503)
+        for reply, said in ((good, []), (bad, [f"{two}: HTTP 503"])):
+            self.assertEqual(self.look(good, reply, api=[two, one]), said)
+            self.assertEqual(sorted(self.asked), [one, two])
+            self.assertEqual(self.seen[two], "".join(said))
+        # Without the record it is not known to be a gateway, and the log does not name it.
+        for reply, said in ((good, ""), (bad, f"{NAME}: HTTP 503")):
+            self.look(good, reply, api=[two], txt="")
+            self.assertEqual((self.asked, self.seen[two]), ([two], said))
+            self.assertNotIn(two, self.output.getvalue())
+
+    def test_a_gateway_is_followed_from_look_to_look(self) -> None:
+        """Four looks each, in which one gateway is found under changing names, or not
+        at all, and something else is wrong when it is not."""
+        two, stale = "203.0.113.2", listing(4 * 86400)
+        good, old, lost = answer(GOOD), answer(GOOD, listed=stale), skc.FetchResponse(503)
+        both, no_record = {"api": ["203.0.113.1", two]}, {"api": [two], "txt": ""}
+        no_name, no_list = {"api": socket.gaierror("x")}, {"lists": ["TimeoutError", "TimeoutError"]}
+        without = {"api": ["203.0.113.1"], "lists": [stale, stale]}
+        for looks, lasting in (
+                # Short of time, gone from both names, then back behind the API's name alone.
+                ((([old, answer(HOUR, listed=stale)], {**both, "lists": [stale, stale]}), ([old], without),
+                  ([old], without), ([good, answer(HOUR)], no_record)), ["key for new batches is good for 1.0"]),
+                # Three looks that each miss something, then an answer that is lost.
+                ((([good, good], no_list), ([good, good], no_name), ([good, answer(HOUR)], no_record),
+                  ([good, lost], both)), [f"{two}: HTTP 503"]),
+                # Seen good behind the API's name, although the record could not be read.
+                ((([good, lost], both), ([good, lost], both), ([good, good], no_record), ([good], no_list)), [])):
+            seen = []
+            for replies, options in looks:
+                self.look(*replies, **options)
+                seen.append({f"<{subject}>": said for subject, said in self.seen.items()})
+            with self.subTest(lasting=lasting):
+                code, output, _ = run_main(self, *seen)
+                errors = re.findall("^::error::(.*)$", output, re.MULTILINE)
+                self.assertEqual((code, len(errors)), (len(lasting), len(lasting)))
+                for error, said in zip(errors, lasting, strict=True):
+                    self.assertIn(said, error)
 
     def test_the_name_of_the_api_has_to_resolve(self) -> None:
         self.assertEqual(self.look(api=socket.gaierror("x")), [f"{NAME}: gaierror"])
@@ -219,16 +274,16 @@ class LookTests(unittest.TestCase):
 
 class RuleTests(unittest.TestCase):
     def test_the_preferred_key_is_judged_as_in_the_shared_vectors(self) -> None:
-        """Each case that is about more than the list's signature: with the minute's
-        margin of a client in place of the twelve hours, the check takes the answers
-        that a client takes, and no other."""
+        """Each case that is not about the list's bundle: with the minute's margin of a
+        client in place of the twelve hours, the check takes the answers that a
+        client takes, and no other."""
         keys = skc.StaticKeySource({key["kid"]: skc.parse_rsa_jwk(key)
                                     for key in json.loads(VECTORS["jwks_json"])["keys"]})
         judged = set()
         for case in VECTORS["cases"]:
             given, rule = {**VECTORS["valid"], **case}, case["expect"].get("rule", "accepted")
             if rule.startswith("bundle_"):
-                continue  # cosign judges the list's signature, before any gateway is asked.
+                continue  # The bundle is judged before any gateway is asked.
             listed = release_custody.VerifiedList(
                 given["custody_list_json"].encode(),
                 skc._extract_bundle_integrated_time(given["custody_bundle_json"].encode()), None)
@@ -255,9 +310,14 @@ class RuleTests(unittest.TestCase):
             self.assertLessEqual(timeout, 10)
             given = served[url]
             body, length = given if isinstance(given, tuple) else (given, None)
-            read = body if callable(body) else io.BytesIO(body if isinstance(body, bytes) else b"x").read
-            return contextlib.nullcontext(mock.Mock(status=given if isinstance(given, int) else 200, read=read,
-                                                    headers={"Content-Length": length} if length else {}))
+            head = f"HTTP/1.1 {given if isinstance(given, int) else 200} said\r\n"
+            head += f"Content-Length: {length}\r\n\r\n" if length else "\r\n"
+            wire = io.BytesIO(head.encode() + (body if isinstance(body, bytes) else b"x"))
+            response = http.client.HTTPResponse(mock.Mock(makefile=lambda mode: wire))
+            response.begin()
+            if callable(body):
+                response.read = body
+            return response
 
         def verify(listed, bundle):
             self.assertEqual(bundle.read_bytes(), b"bundle")
@@ -274,8 +334,9 @@ class RuleTests(unittest.TestCase):
                   HOSTS[1] + path: good.raw, HOSTS[1] + path + ".bundle": b"bundle"}
         taken = release_custody.VerifiedList(good.raw, NOW - 500, good.parsed)
         self.assertEqual(self.custody_lists(served), {HOSTS[0]: taken, HOSTS[1]: taken})
-        self.assertEqual(self.custody_lists({url: (data, str(len(data))) for url, data in served.items()}),
-                         {HOSTS[0]: taken, HOSTS[1]: taken})
+        for spelling in "{}", "0{}", "{} ":
+            whole = {url: (data, spelling.format(len(data))) for url, data in served.items()}
+            self.assertEqual(self.custody_lists(whole), {HOSTS[0]: taken, HOSTS[1]: taken})
         # Plain addresses, with no request object that could carry a cache header.
         self.assertEqual(sorted(self.asked), sorted(served))
         never = threading.Event()
@@ -285,6 +346,7 @@ class RuleTests(unittest.TestCase):
                 # The connection ended one byte too early.
                 (path, (good.raw, str(len(good.raw) + 1)), "unexpected_response"),
                 (path + ".bundle", (b"bundle", "7"), "unexpected_response"),
+                (path + ".bundle", (b"", "6"), "unexpected_response"),
                 (path, b" " * (skc.MAX_CUSTODY_LIST_BYTES + 1), "unexpected_response"),
                 (path + ".bundle", b" " * (skc.MAX_CUSTODY_BUNDLE_BYTES + 1), "unexpected_response"),
                 # No single wait is long, but the last byte comes too late.
@@ -320,37 +382,32 @@ class RuleTests(unittest.TestCase):
 
 class CommandTests(unittest.TestCase):
     def run_main(self, *looks: dict[str, str]) -> tuple[int, str]:
-        self.pauses, output = [], io.StringIO()
-        with (mock.patch.object(window, "look", mock.Mock(side_effect=looks)) as look,
-              mock.patch.object(window.time, "sleep", self.pauses.append),
-              contextlib.redirect_stdout(output)):
-            code = window.main()
-        self.assertEqual(look.call_count, len(looks))
-        return code, output.getvalue()
+        code, output, self.pauses = run_main(self, *looks)
+        return code, output
 
     def test_a_good_look_ends_it(self) -> None:
-        good = {"list": "", "key": ""}
+        good = {"<a>": "", "<b>": ""}
         self.assertEqual(self.run_main(good)[0], 0)
         self.assertEqual(self.pauses, [])
-        code, output = self.run_main({"list": "", "key": "one"}, {"list": "", "key": "two"},
-                                     {"key": "three", "list": "four"}, good)
+        code, output = self.run_main({"<a>": "", "<b>": "one"}, {"<a>": "", "<b>": "two"},
+                                     {"<b>": "three", "<a>": "four"}, good)
         self.assertEqual((code, self.pauses), (0, [600, 600, 600]))
         self.assertIn("\n  - three\n  - four\n", output)
         self.assertNotIn("::error::", output)
 
     def test_it_fails_for_what_was_found_twice_and_not_seen_good_since(self) -> None:
+        a, b, c, d = "<a>", "<b>", "<c>", "<d>"
         for looks, lasting in (
                 # The same gateway each time, whatever was wrong with its answer.
-                ([{"a": "one", "b": ""}, {"a": "two", "b": ""}, {"a": "three", "b": ""}, {"a": "four", "b": "five"}],
-                 ["four"]),
+                ([{a: "one", b: ""}, {a: "two", b: ""}, {a: "three", b: ""}, {a: "four", b: "five"}], ["four"]),
                 # A look that could not ask it does not clear it, wherever it comes.
-                ([{"a": "one"}, {"a": "two"}, {"a": "three"}, {"b": "four"}], ["three"]),
-                ([{"a": "one"}, {"b": "two"}, {"a": "three", "b": ""}, {"b": "four"}], ["three"]),
-                ([{"b": "one"}, {"b": "", "a": "two"}, {"b": "", "c": "three"}, {"b": "", "a": "four"}], ["four"]),
+                ([{a: "one"}, {a: "two"}, {a: "three"}, {b: "four"}], ["three"]),
+                ([{a: "one"}, {b: "two"}, {a: "three", b: ""}, {b: "four"}], ["three"]),
+                ([{b: "one"}, {b: "", a: "two"}, {b: "", c: "three"}, {b: "", a: "four"}], ["four"]),
                 # Found before and after a good look, and found once: neither has lasted.
-                ([{"a": "one", "b": ""}, {"a": "", "b": "two"}, {"a": "three", "b": ""}, {"a": "", "b": "four"}], []),
-                ([{"a": "one", "b": ""}, {"a": "two", "b": ""}, {"a": "", "b": "three"}, {"a": "four", "b": ""}], []),
-                ([{"a": "one"}, {"b": "two"}, {"c": "three"}, {"d": "four"}], [])):
+                ([{a: "one", b: ""}, {a: "", b: "two"}, {a: "three", b: ""}, {a: "", b: "four"}], []),
+                ([{a: "one", b: ""}, {a: "two", b: ""}, {a: "", b: "three"}, {a: "four", b: ""}], []),
+                ([{a: "one"}, {b: "two"}, {c: "three"}, {d: "four"}], [])):
             with self.subTest(looks=looks):
                 code, output = self.run_main(*looks)
                 self.assertEqual((code, self.pauses), (int(bool(lasting)), [600, 600, 600]))

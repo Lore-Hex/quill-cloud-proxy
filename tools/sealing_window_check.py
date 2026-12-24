@@ -3,10 +3,10 @@
 
 A client seals to the key that a gateway's answer (GET /sealing-key) marks as
 preferred, and it checks that answer against the signed custody list. Both run
-out. A key can be sealed to for seven days; the next one is made during the last
-of them, and only while the list names a single image, so a release that does not
-end can keep it from being made. A list is good for two weeks and is renewed
-every day.
+out. A key can be sealed to for seven days; the next one is due during the last
+of them, and it is made only while the list names a single image, so a release
+that does not end can keep it from being made. A list is good for two weeks, and
+its renewal is scheduled for every day.
 
 This reads both without a credential:
 
@@ -22,10 +22,10 @@ This reads both without a credential:
 
 It looks up to four times, with ten minutes between two looks. A look that finds
 nothing wrong ends it well. Otherwise it fails for what two looks found wrong, if
-none after the first of them saw it good. A gateway whose answer is lost is not seen
-good, and neither is one that a look could not ask. A region that has just come back
-from a drain can be missing: it is in the record some minutes later, and then the
-next hour's run asks it.
+none after the first of them saw it good. A gateway goes by its address, whichever
+name gave it. One whose answer is lost is not seen good, and neither is one that a
+look could not ask. A region that has just come back from a drain can be missing in
+the record for some minutes; a later run asks it.
 
 Not judged here is whether a public key has the form of its suite and goes with
 its id: the tests of the gateways and of the clients hold both to shared vectors.
@@ -103,9 +103,9 @@ def fetch(url: str, limit: int) -> bytes:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), release_custody.NoRedirect())
     with opener.open(url, timeout=FILE_SECONDS) as response:
         data = response.read(limit + 1)
-        # Without a word, read() gives less when the connection ends too early.
-        whole = response.headers.get("Content-Length") in (None, str(len(data)))
-    if response.status != 200 or len(data) > limit or not whole:
+    # When the connection ends too early, read() gives what came, without a word.
+    # `length` then still counts the bytes that are missing.
+    if response.status != 200 or len(data) > limit or response.length:
         raise check.CheckError("unexpected_response")
     return data
 
@@ -159,7 +159,7 @@ def serving_addresses(clock: Callable[[], int]) -> set[str]:
 
 def seal_seconds(ip: str, listing: release_custody.VerifiedList, keys: check.KeySource,
                  clock: Callable[[], int]) -> int:
-    """How long a client that gets this gateway's answer now can go on sealing."""
+    """How long the key that this gateway gives out for new batches is still good."""
     response = check.fetch_sealing_key(ip, release_custody.HOST)
     if response.status != 200:
         raise check.CheckError(f"HTTP {response.status}")
@@ -171,7 +171,9 @@ def seal_seconds(ip: str, listing: release_custody.VerifiedList, keys: check.Key
 
 
 def look(clock: Callable[[], int] = wall_clock) -> dict[str, str]:
-    """What is wrong now with each thing that could be looked at; "" when nothing is."""
+    """What is wrong now with each thing that could be looked at; "" when nothing is.
+    An address is such a thing. It can be the balancer's, which is not for a public
+    log: so what is said of it names it only when the membership record does."""
     lists = custody_lists(clock)
     for host, listing in lists.items():
         if isinstance(listing, str):
@@ -193,18 +195,14 @@ def look(clock: Callable[[], int] = wall_clock) -> dict[str, str]:
     answers = ask({ip: partial(seal_seconds, ip, newest, keys, clock) for ip in sorted(behind | members)}, 75)
     times = [left for left in answers.values() if not isinstance(left, str)]
     for ip, left in answers.items():
-        # The balancer's address is not for a public log. It is never in the record.
-        name = ip if ip in members else release_custody.HOST
-        said = left if isinstance(left, str) else f"a client can seal for {left / 3600:.1f} hours more"
-        print(f"{name}: {said}")
-        if isinstance(left, str) or left < MIN_SEAL_SECONDS:
-            seen[name] = f"{name}: {said}"
-        else:
-            seen.setdefault(name, "")
+        said = left if isinstance(left, str) else f"its key for new batches is good for {left / 3600:.1f} hours more"
+        said = f"{ip if ip in members else release_custody.HOST}: {said}"
+        print(said)
+        seen[ip] = said if isinstance(left, str) or left < MIN_SEAL_SECONDS else ""
     # A short time is also looked for at all of them together: a release changes the addresses.
     short = [left for left in times if left < MIN_SEAL_SECONDS]
     if short:
-        seen["key"] = (f"{len(short)} of {len(answers)} addresses: a client can seal for "
+        seen["key"] = (f"{len(short)} of {len(answers)} addresses: the key for new batches is good for "
                        f"{min(short) / 3600:.1f} hours more")
     elif behind and members and len(times) == len(answers):
         seen["key"] = ""
@@ -218,7 +216,7 @@ def main() -> int:
         for what, wrong in seen.items():
             found[what] = [*found.get(what, []), wrong] if wrong else []
         if not any(seen.values()):
-            print("clients can go on sealing batches")
+            print("this look found nothing wrong")
             return 0
         print("found:", *filter(None, seen.values()), sep="\n  - ")
         if left:
@@ -226,7 +224,7 @@ def main() -> int:
             time.sleep(PAUSE_SECONDS)
     lasting = [said[-1] for said in found.values() if len(said) > 1]
     if not lasting:
-        print("nothing was found twice without having been seen good in between")
+        print("nothing has been found wrong twice since a look last saw it good")
         return 0
     for said in lasting:
         print(f"::error::{said}")
