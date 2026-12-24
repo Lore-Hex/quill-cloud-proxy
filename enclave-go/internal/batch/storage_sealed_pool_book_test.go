@@ -411,6 +411,8 @@ type stepper struct {
 	stopped bool
 	stop    context.CancelFunc
 	holdUp  func(ctx context.Context)
+	// after is how many steps there were when the gateway went on.
+	after int
 }
 
 var errGatewayStopped = errors.New("the gateway has stopped")
@@ -433,19 +435,22 @@ func (s *stepper) step(ctx context.Context, what string) (done, answered bool) {
 	s.mu.Unlock()
 	if here && !stops {
 		s.holdUp(ctx)
+		s.mu.Lock()
+		s.after = len(s.steps)
+		s.mu.Unlock()
 	}
 	return !stops || s.how == stopsAfter, !stops
 }
 
 // reached reports whether the gateway got as far as the step, and what it did
-// after it.
+// after it had been held up there.
 func (s *stepper) reached() (after []string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.steps) <= s.at {
 		return nil, false
 	}
-	return slices.Clone(s.steps[s.at+1:]), true
+	return slices.Clone(s.steps[s.after:]), true
 }
 
 func stepped[T any](ctx context.Context, s *stepper, what string, do func() (T, error)) (T, error) {
@@ -548,8 +553,8 @@ func (e steppedExecutor) ExecuteGranted(ctx context.Context, owner, endpoint str
 
 // atEveryStep goes through the work on the job that build builds, once for each
 // way in how and every step that a gateway takes in looks looks at it, with that
-// step disturbed in that way. between is called with what the gateway did after
-// the step. Then another gateway finishes the job, and check checks it.
+// step disturbed in that way. between is called with what the gateway did once
+// it went on. Then another gateway finishes the job, and check checks it.
 func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T) *sealedPoolWork, between func(t *testing.T, w *sealedPoolWork, after []string), check func(t *testing.T, w *sealedPoolWork)) {
 	t.Helper()
 	for _, how := range hows {
@@ -562,13 +567,15 @@ func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T
 				other := w.worker(t, "worker-after")
 				step := &stepper{at: at, how: how, stop: cancel, holdUp: func(ctx context.Context) {
 					if how == isCutOff {
-						// Until then the gateway has kept its lease and looked
-						// for a marker of the job, as its heartbeat does: the
-						// hard end alone stops it.
-						w.waitTo(t, w.endBound())
-						if op := storageFrom(ctx); op != nil {
-							if err := op.clear.lookUnder(t.Context(), op.checkLease); err != nil {
-								t.Error(err)
+						// Until then the gateway keeps its lease and looks for
+						// a marker of the job, as its heartbeat does: the hard
+						// end alone stops it.
+						for w.custody() < w.endBound() {
+							w.waitTo(t, min(w.custody()+60, w.endBound()))
+							if op := storageFrom(ctx); op != nil {
+								if err := op.clear.lookUnder(t.Context(), op.checkLease); err != nil {
+									t.Error(err)
+								}
 							}
 						}
 						return
@@ -585,8 +592,8 @@ func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T
 					Orders: steppedOrders{w.orders, step}, Grants: steppedGrants{w.grants, step},
 					Executor: steppedExecutor{w.executor, step}, Route: trustedrouter.ConfidentialAuctionRoute,
 				})
-				// One item after the other, so that the same step is the same
-				// one in every run.
+				// One item after the other, so that the steps come in much the
+				// same order every time.
 				first.concurrency = 1
 				if how == isCutOff {
 					first.lease = time.Hour

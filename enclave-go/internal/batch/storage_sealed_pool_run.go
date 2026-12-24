@@ -387,8 +387,9 @@ func (p *sealedPoolPass) run(ctx context.Context) error {
 		return nil
 	}
 	states, ended, err := p.work(ctx)
-	if errors.Is(err, errAuctionGrantWaiting) && p.op.stoppedError() == nil && ctx.Err() == nil {
-		// The book has not decided a settlement, and a line says so. It is
+	if (errors.Is(err, errAuctionGrantWaiting) || errors.Is(err, errAuctionDeadlineWait)) && p.op.stoppedError() == nil && ctx.Err() == nil {
+		// The book has not decided a settlement, or work of the order is still
+		// under a grant after the job's deadline, and a line says so. It is
 		// asked again after the usual delay.
 		p.again = true
 		return nil

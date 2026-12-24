@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 // The grants of a sealed Pool job (docs/design/sealed-pool-orders.md,
@@ -20,10 +21,10 @@ import (
 var errAuctionGrantLost = errors.New("batch: the claim on the item's grant has ended")
 
 // work goes on with a job whose order is registered: with the grants that its
-// record lists, and then with those that the book has for it, until the job's
-// deadline. It returns the states of the job's items, and whether the job has
-// nothing more to wait for: every item has an answer, and every grant is
-// settled.
+// record lists, and then with those that the book has for it. From the job's
+// deadline on it brings the order to its end. It returns the states of the
+// job's items, and whether the job has nothing more to wait for: every grant is
+// settled, and either every item has an answer or the order has ended.
 func (p *sealedPoolPass) work(ctx context.Context) (states []auctionItemState, ended bool, err error) {
 	s := p.service
 	job, _ := p.lease.snapshot()
@@ -45,7 +46,45 @@ func (p *sealedPoolPass) work(ctx context.Context) (states []auctionItemState, e
 	if _, err := s.claimAndRunAuctionGrants(ctx, p.endWork, p.lease, job, input, states, &pending, true); err != nil {
 		return nil, false, err
 	}
-	return states, len(pending) == 0, nil
+	if len(pending) == 0 || s.storage.custody().Unix() < job.ExpiresAt {
+		return states, len(pending) == 0, nil
+	}
+	ended, err = p.endOrder(ctx, job, input, states, &pending)
+	return states, ended, err
+}
+
+// endOrder brings the order of a job to its end once the job's deadline has
+// come (design, "The end", 15). The book is asked to cancel it, so that it
+// matches nothing more for it, and what it has matched is worked off as at the
+// deadline of an ordinary Pool job (endAuctionGrants). That does not depend on
+// the cancellation: the book asks for the owner's key there, which can be gone,
+// and a claim needs none. It reports whether the job can be finished: no item is
+// open any more, or the book says that the order has ended and that none of its
+// work is under a grant.
+func (p *sealedPoolPass) endOrder(ctx context.Context, job auctionJob, input auctionEncryptedPayload, states []auctionItemState, pending *[]int) (bool, error) {
+	s := p.service
+	answer, canceled := s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
+		OrderID: job.OrderID, APIKeyLookupHash: job.OwnerLookupHash,
+	})
+	p.orderEnded = auctionOrderCancelEnded(job.OrderID, answer, canceled)
+	if _, err := s.claimAndRunAuctionGrants(ctx, p.endWork, p.lease, job, input, states, pending, false); err != nil {
+		return false, err
+	}
+	switch {
+	case len(*pending) == 0 || isAuctionOrderNotFound(canceled):
+		return true, nil
+	case canceled != nil:
+		return false, auctionPoolError{canceled}
+	}
+	status, err := s.auctionOrderStatus(ctx, job)
+	if err != nil {
+		return false, auctionPoolError{err}
+	}
+	if reason := auctionDeadlineWaitReason(status); reason != "" {
+		s.logAuctionDeadlineWait(job, status, reason)
+		return false, errAuctionDeadlineWait
+	}
+	return true, nil
 }
 
 // loadStates reads the answers that the job's record names
