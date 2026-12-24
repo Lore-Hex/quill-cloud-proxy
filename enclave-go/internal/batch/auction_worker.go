@@ -43,8 +43,13 @@ type auctionWorkerState struct {
 	// reached.
 	scanAfterName   string
 	readyAfterOrder string
-	// sealedLook is the look for sealed jobs that are due. nil on a gateway
-	// that cannot work on them.
+	// readyFirst: a sealed job was given a worker by the scan, and no pass
+	// over the ready orders has begun since. The next one then comes before
+	// the next scan, so that sealed jobs that are due again every time cannot
+	// take each free worker before a ready order gets one.
+	readyFirst bool
+	// sealedLook is the look for sealed jobs that are due in a tick that the
+	// book did not answer. nil on a gateway that cannot work on them.
 	sealedLook *sealedPoolLook
 
 	// Bounded per-batch goroutine pool shared across ticks and scans.
@@ -613,11 +618,10 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 	if s.auctionWorker == nil {
 		return defaultAuctionQuietPollInterval
 	}
-	// Sealed jobs are looked for whatever the book answers, so before it is
-	// asked. Without the Pool's clients that is all.
-	goesOn := s.lookForSealedPoolJobs(ctx)
 	if s.auction == nil {
-		if goesOn {
+		// Without the Pool's clients the worker only looks for sealed jobs
+		// that are due.
+		if s.lookForSealedPoolJobs(ctx) {
 			return defaultAuctionLivePollInterval
 		}
 		return defaultAuctionScanInterval
@@ -635,6 +639,12 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 		if err != nil {
 			if ctx.Err() == nil {
 				s.enterAuctionQuiet(err)
+				// No scan comes in this tick, so sealed jobs are looked for
+				// on their own. Only a look that ran out of time has the next
+				// tick come sooner than a quiet one does.
+				if page == 0 && !s.auctionWorker.isPoolFull() && s.lookForSealedPoolJobs(ctx) {
+					return s.auction.LivePollInterval
+				}
 			}
 			return s.auction.QuietPollInterval
 		}
@@ -647,9 +657,12 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 			// could take every free worker each time a scan is due, and the work
 			// only the scan finds (registrations left unfinished, deadlines, jobs
 			// to take up again) would never start. In the other ticks the ready
-			// pass has the free workers to itself.
+			// pass has the free workers to itself. It also has them first once
+			// after a scan that gave the last one to a sealed job; the scan
+			// stays due and comes first at the tick after that.
 			now := s.now()
-			if s.auctionWorker.lastScan.IsZero() || now.Sub(s.auctionWorker.lastScan) >= s.auction.ScanInterval {
+			scanDue := s.auctionWorker.lastScan.IsZero() || now.Sub(s.auctionWorker.lastScan) >= s.auction.ScanInterval
+			if scanDue && !s.auctionWorker.readyFirst {
 				if s.runAuctionScan(ctx) {
 					s.auctionWorker.lastScan = now
 				}
@@ -657,6 +670,7 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 			if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
 				return s.auction.LivePollInterval
 			}
+			s.auctionWorker.readyFirst = false
 		}
 		if len(orders) > 0 {
 			last := orders[len(orders)-1].OrderID
@@ -2757,16 +2771,9 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if batchID, ok := auctionBatchIDFromActiveObject(object.Name); ok && s.auctionWorker.isInFlight(batchID) {
 		return true
 	}
-	look := s.auctionWorker.sealedLook
-	if look.has(object.Name) {
+	stored, err := s.store.Get(ctx, object.Name)
+	if err != nil {
 		return true
-	}
-	stored, ok := look.take(object)
-	if !ok {
-		var err error
-		if stored, err = s.store.Get(ctx, object.Name); err != nil {
-			return true
-		}
 	}
 	aj, err := s.loadAuctionJob(ctx, stored, "")
 	ctx = storageContext(ctx, aj.storage)
@@ -2777,7 +2784,6 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if sealedPoolJob(aj) {
 		return s.scanSealedPoolJob(ctx, stored, aj)
 	}
-	look.notSealed(object.Name)
 	if aj.State == auctionStateRegisteredOld {
 		s.logf("batch.auction_old_format id=%q", aj.ID)
 		return true

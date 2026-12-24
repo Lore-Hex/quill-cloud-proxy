@@ -510,13 +510,17 @@ func TestSealedPoolCreateTwiceAtOnce(t *testing.T) {
 }
 
 // An input that an earlier attempt left is the job's only if it opens for the
-// job, is the owner's, and has one request and one bound for each that the
-// header counts. Any other is replaced, at the generation that was read.
+// job, is the owner's, and has one request and one bound of two numbers for
+// each that the header counts. Any other is replaced, at the generation that
+// was read.
 func TestSealedPoolCreateInputThatStands(t *testing.T) {
 	owner := trustedrouter.LookupHash("owner")
 	item := func(id string) Request { return Request{CustomID: id, Body: json.RawMessage(`{"max_tokens":5}`)} }
 	two := []Request{item("a"), item("b")}
 	bound := trustedrouter.AuctionRequestBound{16, 5}
+	withBounds := func(bounds string) json.RawMessage {
+		return json.RawMessage(`{"api_key_lookup_hash":"` + owner + `","requests":[{"custom_id":"a","body":{}},{"custom_id":"b","body":{}}],"bounds":` + bounds + `}`)
+	}
 	for _, tc := range []struct {
 		name   string
 		input  any
@@ -530,7 +534,12 @@ func TestSealedPoolCreateInputThatStands(t *testing.T) {
 		{"one request too few", auctionEncryptedPayload{owner, two[:1], []trustedrouter.AuctionRequestBound{bound, bound}}, false},
 		{"one request more, with its bound", auctionEncryptedPayload{owner, append(slices.Clone(two), item("c")), []trustedrouter.AuctionRequestBound{bound, bound, bound}}, false},
 		{"another owner's", auctionEncryptedPayload{trustedrouter.LookupHash("other"), two, []trustedrouter.AuctionRequestBound{bound, bound}}, false},
-		{"a number too few in a bound", json.RawMessage(`{"api_key_lookup_hash":"` + owner + `","requests":[{"custom_id":"a","body":{}},{"custom_id":"b","body":{}}],"bounds":"none"}`), false},
+		{"one bound with both numbers, as text", withBounds(`[[16,5],[16,5]]`), true},
+		{"a number too few in a bound", withBounds(`[[16],[16,5]]`), false},
+		{"a number too many in a bound", withBounds(`[[16,5],[16,5,1]]`), false},
+		{"a bound without a number", withBounds(`[[16,5],[]]`), false},
+		{"no bound at all in one place", withBounds(`[[16,5],null]`), false},
+		{"bounds that are no list", withBounds(`"none"`), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSealedPoolCreateFixture(t, "accept")

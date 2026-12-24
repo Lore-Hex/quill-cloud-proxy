@@ -32,7 +32,8 @@ func (s *Service) fromSealedTestWorkspace(identity *trustedrouter.KeyIdentity) b
 
 // takesSealedPool reports whether the switch for sealed creates with a pool
 // block takes one from the caller with this validated key. It is asked only
-// about a caller whose sealed creates are taken.
+// about a caller whose sealed creates are taken, and only when a create in the
+// sealed form has a pool block.
 func (s *Service) takesSealedPool(identity *trustedrouter.KeyIdentity) bool {
 	switch s.sealedPoolCreate {
 	case sealedPoolCreateAccept:
@@ -54,8 +55,8 @@ func sealedPoolUnavailableError(param, message string) *APIError {
 // the model. A gateway without the Pool's clients takes one from nobody, and
 // says so with the same answer: the sealed form allows a pool block, and its
 // clients know this code.
-func (s *Service) sealedPoolOfCreate(create sealedfmt.Create, taken bool) (*auctionPoolConfig, *APIError) {
-	if !taken || s.auction == nil {
+func (s *Service) sealedPoolOfCreate(create sealedfmt.Create, identity *trustedrouter.KeyIdentity) (*auctionPoolConfig, *APIError) {
+	if !s.takesSealedPool(identity) || s.auction == nil {
 		return nil, sealedPoolUnavailableError("pool", "a sealed create cannot carry a pool block")
 	}
 	cfg, apiErr := parseSealedPoolBlock(create.PoolObject)

@@ -30,8 +30,9 @@ func poolDigitOf(name string) (string, bool) {
 }
 
 // plantOrdinary stores an ordinary Pool job beside the sealed one, created at
-// the same time: held, with a manifest of its own, or in the format that a
-// gateway without held storage writes. It returns the name of its record.
+// the same time: held, with a manifest of its own and its input, or only the
+// record in the format that a gateway without held storage writes. It returns
+// the name of its record.
 func plantOrdinary(t *testing.T, w *sealedPoolWork, digit string, held bool, change func(*auctionJob)) string {
 	t.Helper()
 	id, owner := poolIDOf(digit), w.pool.OwnerLookupHash
@@ -67,6 +68,18 @@ func plantOrdinary(t *testing.T, w *sealedPoolWork, digit string, held bool, cha
 		t.Fatal(err)
 	}
 	w.put(t, manifestName, manifest)
+	requests := defaultSealedRunRequests()
+	input, err := json.Marshal(auctionEncryptedPayload{
+		APIKeyLookupHash: owner, Requests: requests, Bounds: slices.Repeat([]trustedrouter.AuctionRequestBound{{100, 16}}, len(requests)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := w.writer.seal(h, auctionInputObjectName(id), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.put(t, auctionInputObjectName(id), encrypted)
 	encoded, err := w.writer.sealRecord(h, name, record)
 	if err != nil {
 		t.Fatal(err)

@@ -402,7 +402,8 @@ workspace for both, found by the same check of the key.
 
 - An order that is filled, one that is filled in part, one that nobody fills, and one without enough credit.
 - A gateway that is stopped in the middle of an order; the same create sent twice; a finished read from a
-  gateway without the key; a release and a rollback with an order open.
+  gateway without the key; and a release with an order open: gateways of the release before it, at `off`, work on an
+  order that one at `test` took. A rollback asks nothing else of them.
 - For each order: the hold, the charges and the release, against the order's row in the book, and the
   charges against the signed summary: equal when the record had noted every charge before the selection.
   Whatever the ledger has more belongs to portions that are unresolved in the record.

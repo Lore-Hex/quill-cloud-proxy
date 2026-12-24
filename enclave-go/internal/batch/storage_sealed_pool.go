@@ -132,7 +132,8 @@ func (s *Service) startSealedPoolJob(stored StoredObject, aj auctionJob) {
 // scanSealedPoolJob starts a pass over a sealed Pool job that the scan of the
 // active jobs found, if one is due. It reports false when it could not,
 // because no worker was free or the scan was stopped, as scanAuctionObject
-// does.
+// does. When it gives the job a worker, the ready orders come before the next
+// scan (readyFirst).
 func (s *Service) scanSealedPoolJob(ctx context.Context, stored StoredObject, aj auctionJob) bool {
 	if !s.sealedPoolJobDue(aj) {
 		return true
@@ -140,6 +141,9 @@ func (s *Service) scanSealedPoolJob(ctx context.Context, stored StoredObject, aj
 	status := s.tryStartAuctionBatch(ctx, aj.ID, func(runCtx context.Context) {
 		s.runSealedPoolJob(runCtx, stored, aj)
 	})
+	if status == auctionStartStarted {
+		s.auctionWorker.readyFirst = true
+	}
 	return status != auctionStartPoolFull && status != auctionStartContextDone
 }
 

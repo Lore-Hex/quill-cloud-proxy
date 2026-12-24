@@ -354,18 +354,26 @@ differs from the batches described here in these points:
 
 - The constant `sealedPoolCreateMode` in `cmd/enclave/sealed_create_config.go`
   decides who may make one: nobody (`off`), the test workspace (`test`) or
-  every caller (`accept`). `sealedCreateMode` is asked before it, so it never
-  lets in more than that one does. Anyone else is answered
-  `400 sealed_pool_unavailable`, param `pool`.
+  every caller (`accept`). `sealedCreateMode` is asked before it: a caller that
+  it does not take gets the answer to every `seal` block, that of an unknown
+  field. A caller whose sealed creates are taken and whose sealed Pool creates
+  are not is answered `400 sealed_pool_unavailable`, param `pool`.
 - `finish_within` is at most three days and not `"instant"`, `on_deadline` must
   say `"cancel"`, and `min_privacy` is `"confidential"`. Another value is
   answered `400 sealed_pool_unavailable`, param `pool.finish_within`,
   `pool.on_deadline` or `pool.min_privacy`.
-- The create is answered `202` once the job's record is stored. The order is
-  registered after that, by the job's worker. If the control plane refuses the
-  order, the batch ends as `failed` and every item's answer has the reason: the
-  create itself is never answered `402`.
-- The same create sent again is answered `200` with the batch as it is then.
+- The create is answered once the job's record is stored: with `202` when the
+  store has confirmed the write, and with `200` when the gateway had to read the
+  record back to know. The order is registered after that, by the job's worker.
+  If the control plane refuses the order for certain, as for too little credit,
+  the batch ends as `failed` and every item's answer has the reason: the create
+  itself is never answered `402`. After a `429`, a `503` or no answer the worker
+  registers again, until one hour after the create, or until the order's life
+  is over if that is earlier. A batch whose order is not registered by then
+  ends as `expired`.
+- The same create sent again is answered `200` with the batch as it is then, as
+  long as both constants take its caller. Otherwise it is refused like a new
+  one, and the batch can still be read by its id.
 - It is read with the two headers of a sealed read, until 25 days after its
   end.
 
@@ -548,10 +556,13 @@ When enabled, a dedicated worker goroutine polls the control plane's
 called on the first configured control-plane endpoint only (the billing
 authority, where orders and grants live), one try per call: a Pool call never
 fails over to a later endpoint and writes no transport log line.
-Any error enters a quiet state that polls once every 60 seconds with no store
-calls for ordinary jobs or per-poll log lines. Sealed Pool jobs are looked for in
-the store before that call, once in 60 seconds, whatever it answers
-(`sealed-pool-orders.md`, 17). On success, the tick dispatches work without waiting for
+Any error enters a quiet state that polls once every 60 seconds, writes no
+per-poll log lines and does nothing for ordinary jobs. When the first call of a
+tick has no answer, a gateway that can work on sealed jobs goes through the
+stored jobs, once in 60 seconds and for five seconds at most, and starts the
+sealed ones that are due (`sealed-pool-orders.md`, 17). When that time is not
+enough, it goes on 15 seconds later. Such a gateway without the Pool's clients
+does nothing else. On success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
@@ -566,9 +577,11 @@ length is reached, orders at the head cannot keep the later ones from being
 started, and a list of less than one page costs one call per tick, or two
 when the pass does not begin at its head. A scan
 that is due (below) goes before the tick's ready orders, so that they cannot
-keep the scan's jobs from the free workers; it has five seconds. These limits
-are looked at between calls. A call that is under way ends at its client's
-own time limit.
+keep the scan's jobs from the free workers; it has five seconds. When it has
+given a worker to a sealed job, and no pass over the ready orders has begun
+since, such a pass comes first once, and the scan at the tick after it. These
+limits are looked at between calls. A call that is under way ends at its
+client's own time limit.
 
 Each batch runs under a generation-guarded job lease of two minutes, renewed
 by a heartbeat every 40 seconds. Every write of the job is made under the
