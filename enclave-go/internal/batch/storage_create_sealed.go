@@ -424,7 +424,7 @@ type sealedJob struct {
 	storage *storageOperation
 	// stored is the job's first record as this create has written it, or the
 	// active record that it found after a write that was not acknowledged. It
-	// is not set for a job that was there before the create wrote.
+	// is not set for a job whose record another create wrote before.
 	stored StoredObject
 	// pool is the job in the record, for a Pool job.
 	pool *auctionJob
@@ -656,9 +656,6 @@ func (s *Service) createSealedPermitted(
 	}
 
 	created, wrote, apiErr, stage := s.writeSealedCreate(ctx, sealedBatch, epochs, createdAt, req, payload)
-	if apiErr != nil {
-		return 0, nil, apiErr, stage
-	}
 	status := http.StatusOK
 	if wrote {
 		s.logf("batch.sealed_created id=%q epoch=%s count=%d kind=%s", id, epoch.ID.String(), header.Count, header.Kind())
@@ -666,11 +663,15 @@ func (s *Service) createSealedPermitted(
 	}
 	// A Pool order can be so short that the next scan of the stored jobs
 	// comes too late to register it. So the work also starts when the create
-	// knows of its record only from reading it.
+	// knows of its record only from reading it, and before the caller gets an
+	// error because the look after the write failed.
 	if created.pool != nil && created.stored.Name != "" {
 		s.startSealedPoolJob(created.stored, *created.pool)
 	} else if wrote {
 		s.signalWorker()
+	}
+	if apiErr != nil {
+		return 0, nil, apiErr, stage
 	}
 	return s.sealedAcceptedAnswer(status, created.Batch, epoch.ID, sealedBatch.HeaderHash)
 }
@@ -945,7 +946,8 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 // job. It is the same for both kinds; a request with Pool terms makes a Pool
 // job, under the Pool's names. It takes over what an attempt that did not get
 // to its record left, and reports whether this call's write of the record was
-// acknowledged.
+// acknowledged. An error of the look after that write comes with the job, whose
+// record stands; every other error comes without one.
 func (s *Service) writeSealedCreate(
 	ctx context.Context,
 	sealedBatch sealedfmt.Batch,
@@ -1150,6 +1152,10 @@ func (s *Service) writeSealedCreate(
 			return sealedJob{}, false, internalAPIError(unavailable), "storage"
 		}
 		confirmed, ok = s.confirmSealedCreate(ctx, id, epochs, header, headerHash)
+		if errors.Is(err, ErrPrecondition) {
+			// The record is another create's, and that one starts the work.
+			confirmed.stored = StoredObject{}
+		}
 	}
 
 	// A competitor can publish the summary and remove its active record
@@ -1169,7 +1175,7 @@ func (s *Service) writeSealedCreate(
 	final, apiErr, stage = s.recheckCreateSummary(readCtx, sealedBatch, epochs)
 	cancel()
 	if apiErr != nil {
-		return sealedJob{}, false, apiErr, stage
+		return confirmed, false, apiErr, stage
 	}
 	if final != nil {
 		return sealedJob{Batch: *final}, false, nil, ""

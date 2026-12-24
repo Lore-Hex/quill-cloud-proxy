@@ -812,12 +812,85 @@ func TestSealedPoolWorkIsStartedByOneCreate(t *testing.T) {
 			t.Fatalf("after a scan: %d registrations, the record is %+v", len(w.registerRequests()), aj)
 		}
 	})
+	// The one whose record is there first starts the work, and no other one.
+	t.Run("another create's record came first", func(t *testing.T) {
+		w := newPoolWay(t, 2)
+		w.silentBook()
+		first, g := w.start(t, "gateway-1", true), w.start(t, "gateway-2", true)
+		came := false
+		w.hooks.setBeforePut(func(name string) error {
+			if name != w.name || came {
+				return nil
+			}
+			came = true
+			if status, _ := w.create(t, first); status != http.StatusAccepted {
+				t.Errorf("the first create is answered %d", status)
+			}
+			// The job is due again: there is something to start.
+			w.wait(t, defaultAuctionRetryDelay)
+			return nil
+		})
+		if status, shown := w.create(t, g); status != http.StatusOK || shown.Status != StatusValidating || !came {
+			t.Fatalf("the second create is answered %d %+v", status, shown)
+		}
+		if n := len(w.registerRequests()); n != 1 {
+			t.Fatalf("%d registrations, want 1", n)
+		}
+		w.open(t)
+		w.wait(t, time.Minute)
+		g.goRound(t)
+		if _, aj := w.loaded(t, w.service); len(w.registerRequests()) != 2 || aj.State != auctionStateRegistered {
+			t.Fatalf("after a scan: %d registrations, the record is %+v", len(w.registerRequests()), aj)
+		}
+	})
 	// An order of the shortest life can no longer be registered when the next
 	// scan comes, a minute later.
-	t.Run("the answer to its write was lost", func(t *testing.T) {
+	shortest := func(t *testing.T) (*poolWay, *poolGateway) {
 		w := newPoolWayOf(t, 2, `{"max_price":"85%","finish_within":"60s","on_deadline":"cancel"}`)
+		// The create reads its time on the service clock, and the end of the
+		// time for registering is on the custody clock. Here they agree.
+		w.serviceClock.advance(-sealedServiceAhead)
+		w.pool = sealedPoolJobOf(t, w.sealing, w.serviceClock.now().Unix())
+		if left := w.registerBefore() - w.custody(); left != 60 {
+			t.Fatalf("%d seconds are left to register the order", left)
+		}
 		w.open(t)
-		g := w.start(t, "gateway-1", true)
+		return w, w.start(t, "gateway-1", true)
+	}
+	t.Run("the look after its write failed", func(t *testing.T) {
+		w, g := shortest(t)
+		var written, failed atomic.Bool
+		w.hooks.setAfterPut(func(name string) error {
+			if name == w.name {
+				written.Store(true)
+			}
+			return nil
+		})
+		w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+			if name == w.summaryName() && written.Load() && failed.CompareAndSwap(false, true) {
+				return errors.New("no answer")
+			}
+			return nil
+		})
+		answer := g.CreateSealedAnswer(t.Context(), "owner", w.body)
+		if answer.Err == nil || answer.Err.Status != http.StatusServiceUnavailable || !failed.Load() {
+			t.Fatalf("the create is answered %d %s", answer.Status, errorJSON(t, answer.Err))
+		}
+		if lines := w.logged("batch.sealed_created"); len(lines) != 0 {
+			t.Fatalf("a create that answers an error logs %q", lines)
+		}
+		g.waitAuctionWorkerIdle()
+		if _, aj := w.loaded(t, w.service); aj.State != auctionStateRegistered || aj.LeaseOwner != "" {
+			t.Fatalf("the record is %+v", aj)
+		}
+		w.requireOneOrder(t)
+		if status, _ := w.create(t, g); status != http.StatusOK {
+			t.Fatalf("sent again it is answered %d", status)
+		}
+		w.requireOneOrder(t)
+	})
+	t.Run("the answer to its write was lost", func(t *testing.T) {
+		w, g := shortest(t)
 		lost := false
 		w.hooks.setAfterPut(func(name string) error {
 			if name != w.name || lost {

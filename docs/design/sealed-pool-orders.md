@@ -13,8 +13,9 @@ live). **Where this text says nothing, a sealed Pool job follows the rules of a
 sealed managed job of the first launch.** Where step 3 says something else about
 Pool jobs, this text holds.
 
-Nothing here is built yet. The formats and the clients' checks for Pool jobs
-exist.
+The gateway's code follows this text. A switch of its own in that code
+(`sealedPoolCreateMode`) says from whom such a create is taken: from nobody, from
+the test workspace or from everybody.
 
 Names used below. **The book** is the control plane's record of all orders. *C* is
 the job's create time and *L* its order's life, both from the manifest. From them
@@ -92,10 +93,14 @@ would be a signed promise that the sweep breaks. For a sealed job **registering 
 order is the first step of its work instead**, and can be repeated:
 
 1. The record is written with the state `registering`. The gateway that wrote it
-   starts the work at once, also when it knows of the record only from reading it after
-   a write that was not acknowledged, and does not wait for it with its answer to the
-   caller. Any worker that finds the job in that state goes on with it. The sweep of
-   ordinary Pool jobs never takes a sealed one.
+   starts the work at once and does not wait for it with its answer to the caller. It
+   also does so when it knows of the record only from reading it after a write that was
+   not acknowledged, and when it has to answer an error because its look for a summary
+   after the write failed. A create whose write is refused because the record is there
+   starts nothing: the job is another create's. When no worker is free, or the gateway
+   ends first, the next scan of the stored jobs finds the job. Any worker that finds it
+   in that state goes on with it. The sweep of ordinary Pool jobs never takes a sealed
+   one.
 2. Only the worker that holds the job's lease registers, and only after it has looked
    for the job's summary, as the managed worker does before it starts. It sends what
    the stored manifest and input say, so the same every time, and runs the items from
@@ -153,12 +158,12 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
    provider and each signature, after every wait, the job's one operation is asked
    whether this worker still holds the job's lease, may use the epoch, sees no marker and
    is before H, by both clocks that a managed job goes by. That is the check of the
-   managed worker; the lease of the Pool's worker is not joined to it today and has to
-   be. The pass that finishes a job after H (rule 16) is asked the same, but for the
-   time, and so is letting go of the lease. What a gateway fetches to check a provider,
-   its public evidence, carries nothing of an item, is not paid and serves all items, so
-   it need not ask. What was sent before one of these ended can still arrive after it.
-   Then the store's generation and the book decide whether it counts.
+   managed worker, with the lease of the Pool's worker joined to it. The pass that
+   finishes a job after H (rule 16) is asked the same, but for the time, and so is
+   letting go of the lease. What a gateway fetches to check a provider, its public
+   evidence, carries nothing of an item, is not paid and serves all items, so it need
+   not ask. What was sent before one of these ended can still arrive after it. Then the
+   store's generation and the book decide whether it counts.
 
    Each worker reads the end of a lease on its own service clock, and the clocks of two
    gateways can be a minute apart. So a worker takes a job whose lease another one did not
