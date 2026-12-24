@@ -436,27 +436,36 @@ func requireLetGo(t *testing.T, store ObjectStore, id string) {
 	}
 }
 
-// throttleOnce is a store that throttles the first write of a job's record
-// after the gateway has been marked: the one that lets the job go.
-type throttleOnce struct {
+// oneASecond is a store that takes one write of a job's record in a second and
+// throttles the others, as storage can.
+type oneASecond struct {
 	ObjectStore
-	marked    *Service
-	name      string
-	throttled atomic.Bool
+	name string
+	mu   sync.Mutex
+	last time.Time
 }
 
-func (s *throttleOnce) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
-	if name == s.name && s.marked.draining() && s.throttled.CompareAndSwap(false, true) {
+func (s *oneASecond) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	if name != s.name {
+		return s.ObjectStore.Put(ctx, name, data, condition)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if time.Since(s.last) < time.Second {
 		return StoredObject{}, ErrThrottled
 	}
-	return s.ObjectStore.Put(ctx, name, data, condition)
+	stored, err := s.ObjectStore.Put(ctx, name, data, condition)
+	if err == nil {
+		s.last = time.Now()
+	}
+	return stored, err
 }
 
 // A marked gateway hands no job to a provider's own batch service, wherever
-// the mark finds it on the way there, and lets the job go, although storage
-// throttles the write. The next gateway uses the authorizations that there
-// are. One that gives no job to the provider gives them back and runs the
-// items itself.
+// the mark finds it on the way there, and lets the job go, also when its claim
+// was a moment ago. The next gateway uses the authorizations that there are.
+// One that gives no job to the provider gives them back and runs the items
+// itself, in the same pass.
 func TestMarkedGatewayHandsNoJobToAProvider(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -481,8 +490,11 @@ func TestMarkedGatewayHandsNoJobToAProvider(t *testing.T) {
 					if apiErr != nil {
 						t.Fatalf("Create: %#v", apiErr)
 					}
-					throttle := &throttleOnce{ObjectStore: store, marked: marked, name: activeJobName(created.ID)}
-					marked.store = throttle
+					slow := &oneASecond{ObjectStore: store, name: activeJobName(created.ID)}
+					marked.store = slow
+					if !submits {
+						other.store = slow
+					}
 					claimed, generation, ok, err := marked.claim(t.Context(), activeJobName(created.ID))
 					if err != nil || !ok {
 						t.Fatalf("claim: %t, %v", ok, err)
@@ -495,11 +507,9 @@ func TestMarkedGatewayHandsNoJobToAProvider(t *testing.T) {
 						t.Fatalf("authorized %v, submitted %d times, %d ordinary requests, want %d authorizations and no more",
 							authorizer.authorized, provider.submitCalls, executor.calls, tc.holds)
 					}
-					if !throttle.throttled.Load() {
-						t.Fatal("no write was throttled")
-					}
 					requireLetGo(t, store, created.ID)
 
+					time.Sleep(time.Second)
 					if err := other.runAvailable(t.Context()); err != nil {
 						t.Fatal(err)
 					}
@@ -822,6 +832,8 @@ func TestMarkedGatewayStartsNoPassOverAPoolJob(t *testing.T) {
 func TestMarkedGatewayStartsNoPassOverASealedPoolJob(t *testing.T) {
 	t.Parallel()
 	byItsCreate := func(_ context.Context, w *sealedPoolWork, stored StoredObject, aj auctionJob) {
+		// The create knows the record as it wrote it.
+		aj.State, aj.LeaseOwner, aj.LeaseUntil, aj.NextAttemptAt = auctionStateRegistering, "", 0, 0
 		w.service.startSealedPoolJob(stored, aj)
 	}
 	for name, tc := range map[string]struct {
@@ -855,16 +867,18 @@ func TestMarkedGatewayStartsNoPassOverASealedPoolJob(t *testing.T) {
 
 // The create of an Instant batch can know from reading the record alone that
 // the batch is stored as registered. Another gateway can have worked on it by
-// then. So the create starts no pass over an order that is handled as an
-// ordinary one by now, and a marked gateway starts none at all.
+// then. So the create starts no pass before the deadline over an order that is
+// handled as an ordinary one by now, and a marked gateway starts none at all. A
+// registration that storage takes at the second try is not one of these.
 func TestInstantBatchThatItsCreateReadBack(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
-		marked, fallenBack, passed bool
+		marked, refused, fallenBack, passed bool
 	}{
 		"nobody has begun it":                     {passed: true},
 		"its order is handled as an ordinary one": {fallenBack: true},
 		"the gateway is marked":                   {marked: true},
+		"the first write was refused":             {marked: true, refused: true, passed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -874,6 +888,9 @@ func TestInstantBatchThatItsCreateReadBack(t *testing.T) {
 				opts.Store = &hookPutObjectStore{ObjectStore: recording, onPut: func(ctx context.Context, name string, data []byte, cond PutCondition) (StoredObject, error) {
 					if cond.Generation == 0 || !strings.HasPrefix(name, auctionActivePrefix) || !lost.CompareAndSwap(false, true) {
 						return recording.Put(ctx, name, data, cond)
+					}
+					if tc.refused {
+						return StoredObject{}, ErrThrottled
 					}
 					// The write lands, and its answer is lost.
 					registered, err := decodeAuctionJob(data)
@@ -897,7 +914,7 @@ func TestInstantBatchThatItsCreateReadBack(t *testing.T) {
 			created := h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
 			h.service.waitAuctionWorkerIdle()
 			if passed := len(h.orders.statusReqs)+len(h.grants.claimReqs)+len(h.ordExec.calls) != 0; !lost.Load() || passed != tc.passed {
-				t.Fatalf("an answer was lost = %t, the create started a pass = %t, want %t", lost.Load(), passed, tc.passed)
+				t.Fatalf("a write failed = %t, the create started a pass = %t, want %t", lost.Load(), passed, tc.passed)
 			}
 			if tc.fallenBack {
 				markAuctionJob(t, h, created.ID, func(aj *auctionJob) { aj.ExpiresAt = h.clock.Now().Unix() })
@@ -970,45 +987,62 @@ func TestMarkedGatewayPlacesTheOrderItAccepts(t *testing.T) {
 	}
 }
 
-// markInQuestion is a store through which the mark comes while a worker asks
-// whether a Pool job is still its own (stillOwned).
-type markInQuestion struct {
+// lastQuestion is a store that tells when a worker asks whether a Pool job is
+// still its own (stillOwned).
+type lastQuestion struct {
 	ObjectStore
-	svc  *Service
-	name string
+	name  string
+	asked func() error
 }
 
-func (s *markInQuestion) List(ctx context.Context, prefix string, limit int, page string) ([]ObjectMeta, string, error) {
+func (s *lastQuestion) List(ctx context.Context, prefix string, limit int, page string) ([]ObjectMeta, string, error) {
 	if prefix == s.name {
-		s.svc.SetDraining(true)
+		if err := s.asked(); err != nil {
+			return nil, "", err
+		}
 	}
 	return s.ObjectStore.List(ctx, prefix, limit, page)
 }
 
 // The last thing before a request at the ordinary price is the question
 // whether the job is still the worker's own. A mark that comes before its
-// answer counts.
-func TestMarkDuringTheLastQuestionLeavesTheRequest(t *testing.T) {
+// answer counts. With a mark that is there already storage is not asked: an
+// error of its would put the job off.
+func TestMarkBeforeARequestAtTheOrdinaryPrice(t *testing.T) {
 	t.Parallel()
-	h := newWorkerHarness(t)
-	created := h.createPoolBatch(t, makeNItemPoolBody(1))
-	markAuctionJob(t, h, created.ID, func(aj *auctionJob) { aj.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
-	h.orders.statusFn = expiredOrderStatus
-	provider := newOneUse()
-	close(provider.goOn)
-	h.ordExec.fn = provider.run
-	h.service.store = &markInQuestion{ObjectStore: h.service.store, svc: h.service, name: auctionActiveJobName(created.ID)}
-	runAuctionTickAndWait(t.Context(), h.service)
-	if !h.service.draining() {
-		t.Fatal("the worker did not ask whether the job is still its own")
-	}
-	provider.requireOnce(t, 0)
-	h.requirePoolJobLetGo(t, created.ID, 0)
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("before the last question=%t", before), func(t *testing.T) {
+			t.Parallel()
+			h := newWorkerHarness(t)
+			created := h.createPoolBatch(t, makeNItemPoolBody(1))
+			markAuctionJob(t, h, created.ID, func(aj *auctionJob) { aj.ExpiresAt = h.clock.Now().Add(-time.Second).Unix() })
+			h.orders.statusFn = func(ctx context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				h.service.SetDraining(before)
+				return expiredOrderStatus(ctx, req)
+			}
+			provider := newOneUse()
+			close(provider.goOn)
+			h.ordExec.fn = provider.run
+			h.service.store = &lastQuestion{ObjectStore: h.service.store, name: auctionActiveJobName(created.ID), asked: func() error {
+				if before {
+					return errors.New("no answer")
+				}
+				h.service.SetDraining(true)
+				return nil
+			}}
+			runAuctionTickAndWait(t.Context(), h.service)
+			if !h.service.draining() {
+				t.Fatal("the worker did not get to the request")
+			}
+			provider.requireOnce(t, 0)
+			h.requirePoolJobLetGo(t, created.ID, 0)
 
-	other := h.besides(t)
-	runAuctionTickAndWait(t.Context(), other)
-	provider.requireOnce(t, 1)
-	h.requirePoolJobCompleted(t, other, created.ID, 1)
+			other := h.besides(t)
+			runAuctionTickAndWait(t.Context(), other)
+			provider.requireOnce(t, 1)
+			h.requirePoolJobCompleted(t, other, created.ID, 1)
+		})
+	}
 }
 
 func (s *recordingObjectStore) writes() int {
@@ -1041,7 +1075,7 @@ func (h *workerHarness) twoGrants(orderID string, quantity int) {
 }
 
 // A marked gateway works the grant off that it has, its requests that have not
-// begun included: they are charged with the grant. While the order is open it
+// begun included: they are charged with the grant. Before the job's deadline it
 // claims no other, and lets the job go at once.
 func TestMarkedGatewayWorksOffTheGrantItHas(t *testing.T) {
 	t.Parallel()

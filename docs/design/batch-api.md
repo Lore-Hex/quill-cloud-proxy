@@ -222,12 +222,11 @@ invocation. The control plane has given the key's authorization to the first
 one, so the gateway refuses the second with `409 idempotency_replay`, and the
 refusal becomes the request's result. If the first invocation was settled, its
 charge stands, and the customer gets only the refusal. (A job that has expired
-runs nothing again.) The mark does not prevent this for a request that takes
-longer than the time between the mark and the gateway's stop, nor when a
-machine disappears, when a worker loses its lease, or when storage fails. A
-sealed item goes on with the authorization that it was given first, and a
-request under a grant has none of its own. Both can be run again while the job
-has time left.
+runs nothing again.) The mark does not prevent this for a request that is still
+in progress when the gateway stops, nor when a machine disappears, when a
+worker loses its lease, or when storage fails. A sealed item goes on with the
+authorization that it was given first, and a request under a grant has none of
+its own. Both can be run again while the job has time left.
 
 ## Limits
 

@@ -1328,11 +1328,11 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 			if err != nil {
 				return err
 			}
-			if err := lease.update(processCtx, func(meta *jobMetadata) {
-				meta.RequestCounts = countsForStates(states)
-			}); err != nil {
-				return err
-			}
+			// As above, the counts go out with the lease's next write, which is
+			// a paced one. The claim can have been a moment ago.
+			lease.mu.Lock()
+			lease.job.RequestCounts = countsForStates(states)
+			lease.mu.Unlock()
 		}
 	}
 

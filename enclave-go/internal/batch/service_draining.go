@@ -11,17 +11,18 @@ import (
 // docs/design/sealed-batches.md, "Operations"). From the moment the gateway
 // reads the mark, the service leaves to other gateways what it has not begun:
 // it claims no managed job, starts no pass over a stored Pool job (but makes the
-// immediate one that follows a create), claims no further grant before a job's
-// deadline, begins no submission to a provider's own batch API, and starts no
-// further request but those of the grants it has claimed. The requests in work
-// go on to their end and are stored. Then their job is let go: when that write
-// has succeeded, no lease and no delay keep another gateway from it.
+// immediate one that follows the create of a sealed or an Instant job, if a
+// worker is free), claims no further grant before a job's deadline, begins no
+// submission to a provider's own batch API, and starts no further request but
+// those of the grants it has claimed. The requests in work go on to their end
+// and are stored. Then their job is let go. A hand-over that succeeds leaves no
+// lease and adds no delay.
 //
-// An ordinary request needs this. If the control plane has authorized it and a
-// stop breaks it off, the job's next worker asks for it again under the same
-// idempotency key, in an invocation of its own. The authorization is the first
-// one's, so the gateway refuses the second, and the refusal becomes the
-// request's result.
+// An ordinary request needs this. If the control plane has authorized it, a
+// stop breaks it off, and the job's next worker asks for it again under the
+// same idempotency key, then that is an invocation of its own. The authorization
+// is the first one's, so the gateway refuses the second, and the refusal becomes
+// the request's result.
 
 // drainingLimit is how long a mark counts, from its first reading: as long as
 // a release's step that replaces a region's gateways may take at most. A

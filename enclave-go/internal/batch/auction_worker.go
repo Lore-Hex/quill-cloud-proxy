@@ -131,9 +131,10 @@ func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn f
 }
 
 // startAuctionPass is tryStartAuctionBatch for a job that this gateway has
-// just created. If a worker is free, the first pass starts on every gateway:
-// before it, the book does not list the order of a sealed job, and the time to
-// place the order can be over when the scan of another gateway comes.
+// just created. If a worker is free, the gateway makes the first pass also when
+// a release is about to replace it: before that pass, the book does not list
+// the order of a sealed job, and the time to place the order can be over when
+// the scan of another gateway comes.
 func (s *Service) startAuctionPass(ctx context.Context, batchID string, fn func(context.Context)) auctionStartStatus {
 	if ctx == nil || ctx.Err() != nil {
 		return auctionStartContextDone
@@ -3482,6 +3483,10 @@ func (s *Service) runAuctionSpotFallback(
 				if dispatchCtx.Err() != nil {
 					return
 				}
+				if s.draining() {
+					left.Store(true)
+					return
+				}
 				// As under a grant, nothing starts once the job's lease is
 				// at its end as this instance knows it: another instance
 				// may have taken the job and may run the same request.
@@ -3499,7 +3504,7 @@ func (s *Service) runAuctionSpotFallback(
 				if !owned || dispatchCtx.Err() != nil {
 					return
 				}
-				// Asked last: the mark can come while storage answers.
+				// Asked again: the mark can have come while storage answered.
 				if s.draining() {
 					left.Store(true)
 					return
