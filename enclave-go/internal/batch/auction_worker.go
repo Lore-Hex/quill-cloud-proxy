@@ -43,6 +43,9 @@ type auctionWorkerState struct {
 	// reached.
 	scanAfterName   string
 	readyAfterOrder string
+	// sealedLook is the look for sealed jobs that are due. nil on a gateway
+	// that cannot work on them.
+	sealedLook *sealedPoolLook
 
 	// Bounded per-batch goroutine pool shared across ticks and scans.
 	maxWorkers int
@@ -582,7 +585,7 @@ func (s *Service) auctionWait(ctx context.Context, d time.Duration) error {
 }
 
 func (s *Service) auctionWorkerLoop(ctx context.Context) {
-	if s.auction == nil || s.auctionWorker == nil {
+	if s.auctionWorker == nil {
 		return
 	}
 	s.auctionWorker.setContext(ctx)
@@ -602,8 +605,17 @@ func (s *Service) auctionWorkerLoop(ctx context.Context) {
 }
 
 func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
-	if s.auction == nil || s.auctionWorker == nil {
+	if s.auctionWorker == nil {
 		return defaultAuctionQuietPollInterval
+	}
+	// Sealed jobs are looked for whatever the book answers, so before it is
+	// asked. Without the Pool's clients that is all.
+	goesOn := s.lookForSealedPoolJobs(ctx)
+	if s.auction == nil {
+		if goesOn {
+			return defaultAuctionLivePollInterval
+		}
+		return defaultAuctionScanInterval
 	}
 	tickStart := s.now()
 	startPlace := s.auctionWorker.readyAfterOrder
@@ -2665,9 +2677,16 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if batchID, ok := auctionBatchIDFromActiveObject(object.Name); ok && s.auctionWorker.isInFlight(batchID) {
 		return true
 	}
-	stored, err := s.store.Get(ctx, object.Name)
-	if err != nil {
+	look := s.auctionWorker.sealedLook
+	if look.has(object.Name) {
 		return true
+	}
+	stored, ok := look.take(object)
+	if !ok {
+		var err error
+		if stored, err = s.store.Get(ctx, object.Name); err != nil {
+			return true
+		}
 	}
 	aj, err := s.loadAuctionJob(ctx, stored, "")
 	ctx = storageContext(ctx, aj.storage)
@@ -2678,6 +2697,7 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	if sealedPoolJob(aj) {
 		return s.scanSealedPoolJob(ctx, stored, aj)
 	}
+	look.notSealed(object.Name)
 	if aj.State == auctionStateRegisteredOld {
 		s.logf("batch.auction_old_format id=%q", aj.ID)
 		return true

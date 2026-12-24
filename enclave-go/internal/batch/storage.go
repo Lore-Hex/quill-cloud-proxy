@@ -111,6 +111,12 @@ func (s *Service) ConfigureHeldStorage(config HeldRuntime) error {
 	}
 	if config.Signer != nil {
 		s.storage.signer = &permittedSealedSigner{signer: config.Signer, keys: &permittedKeys{keyring: config.Keys, permissions: permissions}}
+		// A gateway that can sign can end a sealed Pool job, also without the
+		// Pool's clients. It then has the Pool's worker for that alone.
+		if s.auctionWorker == nil {
+			s.auctionWorker = newAuctionWorkerState(s.jobWorkers)
+		}
+		s.auctionWorker.sealedLook = newSealedPoolLook(store)
 	}
 	if config.Sealed != nil {
 		s.storage.sealed = &permittedSealedKeys{keyring: config.Sealed, keys: &permittedKeys{keyring: config.Keys, permissions: permissions}}

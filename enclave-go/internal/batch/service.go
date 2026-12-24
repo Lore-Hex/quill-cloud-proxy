@@ -703,7 +703,9 @@ func (s *Service) Start(ctx context.Context) {
 		run(func(ctx context.Context) { s.shadow.logCounts(ctx, shadowCountsEvery, s.logf) })
 	}
 	run(s.workerLoop)
-	if s.auction != nil {
+	// A gateway without the Pool's clients has this worker for sealed jobs
+	// alone (ConfigureHeldStorage).
+	if s.auctionWorker != nil {
 		s.auctionWorker.setContext(ctx)
 		run(s.auctionWorkerLoop)
 	}
