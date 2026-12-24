@@ -336,9 +336,10 @@ What the header binds, and why:
 8. Fixes the job's hard end and checks it against the epoch ("The hard
    end", "Epochs").
 9. Writes the manifest, the input and the record, and for a Pool job
-   registers the order (in the first version of `sealed-pool-orders.md`
-   the job's worker does that instead), in the order and under the rules of
-   step 2, "Creating a job", with one difference. Step 2's ids are random, so an
+   registers the order, in the order and under the rules of
+   step 2, "Creating a job", with one difference. (The first version of
+   sealed Pool jobs, `sealed-pool-orders.md`, writes the three in that
+   order and leaves the registration to the worker that holds the job.) Step 2's ids are random, so an
    object of a create that never got its record is simply left. Here the
    id is fixed by the body, and the same create comes again:
    - A manifest that is already there is **adopted** if it opens under the
@@ -351,8 +352,9 @@ What the header binds, and why:
      replaced at its generation.
    - The record is written create-only. If it is already there, another
      attempt got there first, and this one answers from it.
-   - Only the attempt whose write created a Pool job's registering record
-     registers the order. Any other answers from the record as it is.
+   - Where the create registers the order, only the attempt whose write
+     created a Pool job's registering record does. Any other answers from
+     the record as it is.
    Two attempts at once settle by these create-only writes, and neither
    removes an object of the other. The input is the opened requests under
    the held key, as an unsealed job's input is. The recipient context and
