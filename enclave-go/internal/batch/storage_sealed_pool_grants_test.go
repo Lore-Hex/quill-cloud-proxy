@@ -813,6 +813,48 @@ func TestSealedPoolClaimOfALostJobIsNotWaitedFor(t *testing.T) {
 	b.requireFilled(t)
 }
 
+// When the claim on a grant ran out before its settlement, the book gives all its
+// items to other grants, also the ones that have their answers. So a claim can
+// bring more than is left to run. A grant that nothing runs under is settled with
+// nothing delivered, and nothing waits until its claim is confirmed.
+func TestSealedPoolClaimWithNothingToRun(t *testing.T) {
+	w, b := runningSealedPool(t, 3, 1, 2)
+	w.lookUntil(t, w.service, func(name string) bool {
+		if !strings.HasPrefix(name, w.answers()+"00000002/") {
+			return false
+		}
+		waitUntil(t, func() bool { return w.named()[1] != "" })
+		return true
+	})
+	b.endClaims()
+	b.match()
+	b.match()
+	w.wait(t, 3*time.Minute)
+	w.grants.renewFn = func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		if req.GrantID == "grant-3" {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(10 * time.Second):
+				t.Error("the settlement waits until the claim is confirmed")
+			}
+		}
+		return b.answerRenew(ctx, req)
+	}
+	if n := w.drive(t, w.worker(t, "worker-b")); n != 1 {
+		t.Fatalf("%d more passes", n)
+	}
+	if want := map[string]auctionGrantSettleNumbers{"grant-2": bookNumbers(1), "grant-3": bookNumbers(0)}; !reflect.DeepEqual(b.settled(), want) {
+		t.Fatalf("settled for %+v, want %+v", b.settled(), want)
+	}
+	if want := map[int]int{0: 1, 1: 1, 2: 2}; !maps.Equal(b.runs, want) {
+		t.Fatalf("the items ran %v times, want %v", b.runs, want)
+	}
+	w.requireFinished(t, sealedPoolEnd{
+		status: StatusCompleted, codes: make([]string, 3), prompt: 3 * bookInputTokens, completion: 3 * bookOutputTokens, cost: b.charged,
+	})
+}
+
 // Until a renewal is confirmed the check before a send refuses, and from then on
 // the claim counts from when that renewal was sent: not from the claim, and not
 // from the answer. Here the claim's records take five seconds and the answer to
@@ -1021,6 +1063,38 @@ func TestSealedPoolCheckWaitsForNoClaim(t *testing.T) {
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("the check waits for the claim's lock")
+			}
+		})
+	}
+}
+
+// The function that a run gives for the loss of its claim is called once, whether
+// it comes before the loss or after it, and a later time does not bring the claim
+// back.
+func TestAuctionGrantRenewerSaysALossOnce(t *testing.T) {
+	for name, lostFirst := range map[string]bool{"the function comes first": false, "the loss comes first": true} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Unix(1_900_000_000, 0)
+			called, reported := 0, 0
+			r := &auctionGrantRenewer{onLostHook: func(string) { reported++ }}
+			r.setGiveUpAt(now.Add(time.Second))
+			if !r.heldAt(now) || r.lost() {
+				t.Fatal("the claim is not held")
+			}
+			if lostFirst {
+				r.markLost()
+			}
+			if lost := r.setOnLost(func() { called++ }); lost != lostFirst {
+				t.Fatalf("the run is told that the claim is lost: %t, want %t", lost, lostFirst)
+			}
+			r.markLost()
+			r.markLost()
+			r.setGiveUpAt(now.Add(time.Hour))
+			if called != 1 || reported != 1 {
+				t.Errorf("the function was called %d times and the loss reported %d times", called, reported)
+			}
+			if r.heldAt(now) || !r.lost() {
+				t.Error("the claim is held again")
 			}
 		})
 	}

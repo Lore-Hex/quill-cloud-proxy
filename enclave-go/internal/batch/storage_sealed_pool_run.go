@@ -244,11 +244,8 @@ type sealedPoolPass struct {
 	// cancelAsked says that this pass has asked the book at the job's deadline
 	// to cancel its order (askToCancel), cancelErr is the error that came back,
 	// and orderEnded says that the book has told the pass that the order has
-	// ended. cancelDue says that the pass broke off its work after the deadline
-	// and has not asked yet. canceling waits for the cancellation that the end
-	// asks for.
+	// ended. canceling waits for the cancellation that the end asks for.
 	cancelAsked bool
-	cancelDue   bool
 	cancelErr   error
 	orderEnded  bool
 	canceling   sync.WaitGroup
@@ -329,11 +326,13 @@ func (s *Service) passSealedPoolJob(ctx context.Context, stored StoredObject, aj
 			err = stopped
 		}
 	}
-	if pass.cancelDue {
-		// Not in the work's context, which can have ended. As long as the
-		// worker holds the job the request goes out, and whatever comes of it
-		// the pass ends as it would have.
-		pass.askToCancel(storageContext(leaseCtx, op), aj)
+	brokeOff := s.storage.custody()
+	if job, _ := lease.snapshot(); leaseCtx.Err() == nil && pass.leavesOrder(job, err) {
+		// Before the job is let go (design, "The end", 15), and not in the
+		// work's context, which can have ended. As long as the worker holds the
+		// job the request goes out. Whatever comes of it, and however long it
+		// takes, the pass ends as it would have.
+		pass.askToCancel(storageContext(leaseCtx, op), job)
 	}
 	stopHeartbeat()
 	// Once the lease was lost or its context has ended, nothing more is
@@ -342,7 +341,7 @@ func (s *Service) passSealedPoolJob(ctx context.Context, stored StoredObject, aj
 	if lease.lost() || leaseCtx.Err() != nil {
 		return err
 	}
-	released := lease.releaseAt(leaseCtx, pass.nextAttempt(err))
+	released := lease.releaseAt(leaseCtx, pass.nextAttempt(err, brokeOff))
 	if err == nil {
 		err = released
 	}
@@ -351,8 +350,9 @@ func (s *Service) passSealedPoolJob(ctx context.Context, stored StoredObject, aj
 
 // nextAttempt is the time on the custody clock before which no worker takes
 // the job again, 0 for none: after the hard end the end of the 45 seconds,
-// and otherwise the usual delay, when the pass failed or has more to ask.
-func (p *sealedPoolPass) nextAttempt(err error) int64 {
+// and otherwise the usual delay after brokeOff, when the pass failed or has
+// more to ask.
+func (p *sealedPoolPass) nextAttempt(err error, brokeOff time.Time) int64 {
 	s := p.service
 	if p.op.pastHardEnd() {
 		return p.op.job.endBound + sealedFinishGraceSeconds
@@ -364,7 +364,7 @@ func (p *sealedPoolPass) nextAttempt(err error) int64 {
 	if s.auction != nil {
 		delay = s.auction.RetryDelay
 	}
-	return s.storage.custody().Add(delay).Unix()
+	return brokeOff.Add(delay).Unix()
 }
 
 // run does the pass's work. Before anything else it looks for the job's final

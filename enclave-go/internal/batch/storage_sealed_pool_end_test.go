@@ -297,28 +297,29 @@ func TestSealedPoolCancelsBeforeItGoesOn(t *testing.T) {
 	}
 }
 
-// The deadline comes while a pass is at work, and then the pass breaks off. It
-// asks for the cancellation before it lets the job go, as long as it holds the
-// job. Why it broke off, and when the next pass comes, stays the same whatever
-// the book says to that.
+// The deadline comes while a pass is under way, and then the pass breaks off,
+// wherever it is by then. It asks for the cancellation before it lets the job go,
+// as long as it holds the job. Why it broke off, and when the next pass comes,
+// stays the same whatever the book says to that.
 func TestSealedPoolCancelsWhenAPassBreaksOff(t *testing.T) {
 	undecided := bookRefusal(http.StatusServiceUnavailable, "pool_unavailable")
-	settlement := func(takes time.Duration) func(*testing.T, *sealedPoolWork) {
-		return func(t *testing.T, w *sealedPoolWork) {
+	settlement := func(takes time.Duration) func(*testing.T, *sealedPoolWork, context.CancelFunc) {
+		return func(t *testing.T, w *sealedPoolWork, _ context.CancelFunc) {
 			w.grants.settleFn = func(context.Context, trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 				w.wait(t, takes)
 				return nil, undecided
 			}
 		}
 	}
-	claim := func(t *testing.T, w *sealedPoolWork) {
+	claim := func(t *testing.T, w *sealedPoolWork, _ context.CancelFunc) {
 		w.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
 			w.wait(t, 2*time.Second)
 			return nil, errors.New("no answer")
 		}
 	}
 	for name, c := range map[string]struct {
-		breakOff func(*testing.T, *sealedPoolWork)
+		// breakOff has the gateway's pass break off, or stops the gateway.
+		breakOff func(*testing.T, *sealedPoolWork, context.CancelFunc)
 		refused  bool
 		calls    []string
 		// at is when the pass is over, in seconds after the deadline, and reason
@@ -331,7 +332,16 @@ func TestSealedPoolCancelsWhenAPassBreaksOff(t *testing.T) {
 		"a settlement is not decided": {breakOff: settlement(2 * time.Second), calls: []string{"claim", "renew", "settle", "renew", "cancel"}, at: 1},
 		"a claim has no answer":       {breakOff: claim, calls: []string{"claim", "cancel"}, at: 1, reason: "pool"},
 		"nor has the cancellation":    {breakOff: claim, refused: true, calls: []string{"claim", "cancel"}, at: 1, reason: "pool"},
-		"the record is not written": {breakOff: func(t *testing.T, w *sealedPoolWork) {
+		"the summary cannot be read": {breakOff: func(t *testing.T, w *sealedPoolWork, _ context.CancelFunc) {
+			w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+				if name != w.summaryName() {
+					return nil
+				}
+				w.wait(t, 2*time.Second)
+				return errors.New("503")
+			})
+		}, calls: []string{"cancel"}, at: 1, reason: "storage"},
+		"the record is not written": {breakOff: func(t *testing.T, w *sealedPoolWork, _ context.CancelFunc) {
 			answered, failed := false, 0
 			w.hooks.setBeforePut(func(name string) error {
 				switch {
@@ -347,7 +357,14 @@ func TestSealedPoolCancelsWhenAPassBreaksOff(t *testing.T) {
 		}, calls: []string{"claim", "renew", "cancel"}, at: 1, reason: "storage"},
 		"the deadline comes at its end":    {breakOff: settlement(time.Second), calls: []string{"claim", "renew", "settle", "renew", "cancel"}},
 		"the deadline comes only after it": {breakOff: settlement(0), calls: []string{"claim", "renew", "settle", "renew"}, at: -1},
-		"the job is another worker's": {breakOff: func(t *testing.T, w *sealedPoolWork) {
+		"the gateway stops": {breakOff: func(t *testing.T, w *sealedPoolWork, stop context.CancelFunc) {
+			w.grants.claimFn = func(ctx context.Context, _ trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+				w.wait(t, 2*time.Second)
+				stop()
+				return nil, ctx.Err()
+			}
+		}, calls: []string{"claim"}, at: 1, taken: true},
+		"the job is another worker's": {breakOff: func(t *testing.T, w *sealedPoolWork, _ context.CancelFunc) {
 			w.grants.settleFn = func(ctx context.Context, _ trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 				w.wait(t, 2*time.Second)
 				storageFrom(ctx).publishLoss()
@@ -361,7 +378,9 @@ func TestSealedPoolCancelsWhenAPassBreaksOff(t *testing.T) {
 			b.expires = b.expires.Add(time.Hour)
 			b.match()
 			w.waitTo(t, w.deadline()-1)
-			c.breakOff(t, w)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			c.breakOff(t, w, stop)
 			w.orders.cancelFn = func(ctx context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
 				if err := ctx.Err(); err != nil {
 					t.Errorf("the request goes out in a context that has ended: %v", err)
@@ -372,7 +391,7 @@ func TestSealedPoolCancelsWhenAPassBreaksOff(t *testing.T) {
 				return b.answerCancel(ctx, req)
 			}
 			calls := w.calls()
-			w.look(t.Context(), w.service)
+			w.look(ctx, w.service)
 			if got := calls(); !slices.Equal(got, c.calls) || w.custody() != w.deadline()+c.at {
 				t.Fatalf("the book was asked %q, want %q; %d s after the deadline", got, c.calls, w.custody()-w.deadline())
 			}
@@ -389,9 +408,159 @@ func TestSealedPoolCancelsWhenAPassBreaksOff(t *testing.T) {
 			if asked := slices.Contains(c.calls, "cancel"); (b.ended == "canceled") != (asked && !c.refused) {
 				t.Fatalf("the order is %q", b.ended)
 			}
-			w.wait(t, time.Minute)
+			w.wait(t, 3*time.Minute)
 			w.finishElsewhere(t)
 			b.requireEnd(t)
+		})
+	}
+}
+
+// Here the deadline comes while the gateway looks for the job's summary, before
+// it has asked the book for anything, and the store does not answer. The book
+// would keep the order for 45 seconds more, and match the rest of it before the
+// next pass. The cancellation takes five seconds, and the next pass still comes
+// half a minute after the read that failed.
+func TestSealedPoolCancelsBeforeItComesToItsWork(t *testing.T) {
+	w, b := runningSealedPool(t, 1)
+	b.expires = b.expires.Add(45 * time.Second)
+	b.match()
+	w.waitTo(t, w.deadline()-1)
+	unread := errors.New("503")
+	w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+		if name != w.summaryName() {
+			return nil
+		}
+		w.wait(t, 2*time.Second)
+		return unread
+	})
+	w.orders.cancelFn = func(ctx context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+		if _, aj := w.loaded(t, w.service); aj.LeaseOwner == "" {
+			t.Error("the job was let go before the cancellation")
+		}
+		w.wait(t, 5*time.Second)
+		return b.answerCancel(ctx, req)
+	}
+	calls := w.calls()
+	if err := w.pass(t, w.service); !errors.Is(err, unread) {
+		t.Fatalf("the pass ended with %v", err)
+	}
+	if got := calls(); !slices.Equal(got, []string{"cancel"}) {
+		t.Fatalf("the book was asked %q", got)
+	}
+	if _, aj := w.loaded(t, w.service); aj.LeaseOwner != "" || aj.NextAttemptAt != w.deadline()+31 {
+		t.Fatalf("owner %q, next attempt %d s after the deadline", aj.LeaseOwner, aj.NextAttemptAt-w.deadline())
+	}
+	if id := b.offer(bookProvider, bookModel, 0); id != "" {
+		t.Fatalf("the book matched %s after the deadline", id)
+	}
+	w.waitTo(t, w.deadline()+31)
+	w.finishElsewhere(t)
+	if want := map[string]auctionGrantSettleNumbers{"grant-1": bookNumbers(1)}; !reflect.DeepEqual(b.settled(), want) {
+		t.Fatalf("settled for %+v, want %+v", b.settled(), want)
+	}
+	b.requireEnd(t)
+}
+
+// What counts is the record as it is when the pass breaks off. Here the order was
+// registered in the same pass, a second before the deadline.
+func TestSealedPoolCancelsAnOrderOfTheSamePass(t *testing.T) {
+	w := newSealedPoolWork(t, sealedPoolLasting(60, "60s"))
+	b := w.openBook(t)
+	w.waitTo(t, w.deadline()-1)
+	w.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+		w.wait(t, 2*time.Second)
+		return nil, errors.New("no answer")
+	}
+	calls := w.calls()
+	if err := w.pass(t, w.service); err == nil {
+		t.Fatal("the pass did not break off")
+	}
+	if got := calls(); !slices.Equal(got, []string{"claim", "cancel"}) || len(w.registerRequests()) != 1 {
+		t.Fatalf("the book was asked %q after %d registrations", got, len(w.registerRequests()))
+	}
+	if _, aj := w.loaded(t, w.service); aj.State != auctionStateRegistered || aj.NextAttemptAt != w.deadline()+31 {
+		t.Fatalf("state %q, next attempt %d s after the deadline", aj.State, aj.NextAttemptAt-w.deadline())
+	}
+	w.wait(t, time.Minute)
+	w.finishElsewhere(t)
+	b.requireEnd(t)
+}
+
+// A pass that breaks off after the deadline asks for no cancellation when the
+// record does not say that an order stands, when it has asked already, and when
+// it is there only to finish the job.
+func TestSealedPoolCancelsNothingElse(t *testing.T) {
+	for name, c := range map[string]struct {
+		// job is a job after its deadline, with the gateway that takes it.
+		job   func(*testing.T) (*sealedPoolWork, *Service)
+		calls []string
+	}{
+		"the job is ending": {job: func(t *testing.T) (*sealedPoolWork, *Service) {
+			w, _ := runningSealedPool(t)
+			w.lookUntil(t, w.service, func(name string) bool {
+				if name != w.name {
+					return false
+				}
+				_, aj := w.loaded(t, w.service)
+				return aj.Ending != nil
+			})
+			w.waitTo(t, w.deadline()+1)
+			return w, w.service
+		}},
+		"its hard end is 45 seconds past": {job: func(t *testing.T) (*sealedPoolWork, *Service) {
+			w, _ := runningSealedPool(t)
+			w.waitTo(t, w.endBound()+45)
+			return w, w.service
+		}},
+		"the pass asked when it began": {job: func(t *testing.T) (*sealedPoolWork, *Service) {
+			w, _ := runningSealedPool(t)
+			w.waitTo(t, w.deadline()+1)
+			w.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+				return nil, errors.New("no answer")
+			}
+			return w, w.service
+		}, calls: []string{"cancel", "claim"}},
+		"its registration had no answer": {job: func(t *testing.T) (*sealedPoolWork, *Service) {
+			w := newSealedPoolWork(t, nil)
+			w.openBook(t)
+			place := w.orders.registerFn
+			w.orders.registerFn = func(ctx context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
+				_, _ = place(ctx, req)
+				return nil, errors.New("no answer")
+			}
+			w.look(t.Context(), w.service)
+			w.waitTo(t, w.deadline()+1)
+			return w, w.service
+		}},
+		"the gateway has no clients for the Pool": {job: func(t *testing.T) (*sealedPoolWork, *Service) {
+			w, _ := runningSealedPool(t)
+			w.waitTo(t, w.deadline()+1)
+			return w, w.workerOn(t, "worker-b", w.hooks, false)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, svc := c.job(t)
+			if c.calls == nil {
+				w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+					if name == w.summaryName() {
+						return errors.New("503")
+					}
+					return nil
+				})
+			}
+			calls, at := w.calls(), w.custody()
+			if err := w.pass(t, svc); err == nil {
+				t.Fatal("the pass did not break off")
+			}
+			if got := calls(); !slices.Equal(got, c.calls) {
+				t.Fatalf("the book was asked %q, want %q", got, c.calls)
+			}
+			if _, aj := w.loaded(t, w.service); aj.LeaseOwner != "" || aj.NextAttemptAt != at+30 {
+				t.Fatalf("owner %q, next attempt after %d s", aj.LeaseOwner, aj.NextAttemptAt-at)
+			}
+			w.wait(t, time.Minute)
+			w.finishElsewhere(t)
+			w.book.requireEnd(t)
 		})
 	}
 }

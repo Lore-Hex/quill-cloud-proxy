@@ -386,7 +386,7 @@ func TestSealedPoolReleaseCrossesTheHardEnd(t *testing.T) {
 			t.Fatalf("a renewal at the hard end = %v, lost %v", err, lease.lost())
 		}
 		pass := &sealedPoolPass{service: w.service, op: lease.held, lease: lease}
-		next := pass.nextAttempt(errHardEnd)
+		next := pass.nextAttempt(errHardEnd, w.clocks.clocks().Custody())
 		if next != w.endBound()+45 {
 			t.Fatalf("next attempt = %d", next)
 		}
