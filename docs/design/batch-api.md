@@ -137,7 +137,9 @@ key, `tr-batch:<batch-id>:<item-index>`, so restart recovery cannot
 double-charge it. Provider rollover remains inside the ordinary gateway path.
 After that path settles or refunds its authorization, a final HTTP or transport
 failure becomes the item's error result; the batch worker does not replay a
-terminal authorization.
+terminal authorization. An item that a stop broke off before its result was
+stored therefore gets an error result as well (see "When a release replaces a
+gateway").
 
 Each completed item is encrypted and checkpointed before job progress advances.
 A restarted worker recovers checkpoints instead of invoking the provider again.
@@ -161,6 +163,44 @@ records for refunded work, so a customer never pays for a hidden completion.
 Terminal metadata and encrypted artifacts are automatically deleted after 30
 days. Strict EU artifact residency is not part of the first beta and must be
 documented as unsupported until regional stores are implemented.
+
+### When a release replaces a gateway
+
+A release marks each gateway some minutes before it deletes it: the drain
+attribute of [sealed-batches.md](sealed-batches.md), "Operations". From the
+moment a gateway reads the mark, its batch workers begin nothing that another
+gateway can begin:
+
+- They claim no managed job, and they start no pass over a Pool job.
+- They start no further request of a job that they hold, except the requests
+  of a grant that they have claimed. Those are charged with the grant, and are
+  worked off.
+- They claim no further grant while the order is open. At the job's deadline a
+  pass that is under way still claims what is on offer, which could lapse
+  before another gateway takes the job.
+
+The requests in work go on to their end, and their results are stored. Then
+the job is let go at once, without the delay that follows a failed pass, and
+the next scan of another gateway takes it up. A worker that has a job's last
+requests in work finishes the job.
+
+The mark counts for two hours from its first reading. The step of a release
+that replaces a region's gateways may not take longer. A release that was
+stopped can leave a mark behind, and a gateway that stays then works on jobs
+again. A mark that is taken away ends its effect at once.
+
+An ordinary request depends on this: an item of a managed job, and a request
+that a Pool job runs at the spot price. When its run is broken off, or its
+result cannot be stored, the job's next worker asks for it again under the
+same idempotency key, in an invocation of its own. The control plane has given
+that key's authorization to the first invocation, so the gateway refuses the
+second one with `409 idempotency_replay`, and that refusal becomes the
+request's result. A charge that the first invocation settled stands. The mark
+does not prevent this for a request that takes longer than the time between
+the mark and the gateway's stop, nor when a machine disappears, when a worker
+loses its lease, or when storage fails. A sealed item goes on with the
+authorization that it was given first, and a request under a grant has none of
+its own, so both are run again.
 
 ## Limits
 
@@ -901,9 +941,10 @@ the first page next time and forgets its place inside the page:
 - A batch that is still open one day after its deadline is given up, whatever
   it was waiting for (a settlement, an order's status, its own input). The
   day is looked at when a pass starts; a pass that is under way goes on to
-  its end. Not given up is a batch begun at the spot price: one of its
-  requests may have been charged without its result being kept, and running
-  it again under its key gets the buyer the result without a second charge.
+  its end. Not given up is a batch begun at the spot price. (A request of it
+  that was charged, and whose result was not kept, is not charged again under
+  its key. It is refused then, and the refusal is its result: see "When a
+  release replaces a gateway".)
   Such a batch waits for nothing but storage and goes on until every request
   has a result; only when storage says that its input is gone is it given up
   after the day like any other. Of a batch that is given up, the

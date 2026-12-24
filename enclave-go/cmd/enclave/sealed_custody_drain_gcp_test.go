@@ -12,6 +12,10 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/gcsdrop"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
 
 type drainHTTPFunc func(*http.Request) (*http.Response, error)
@@ -156,4 +160,66 @@ func (r drainPanicBody) Close() error {
 		panic("body close")
 	}
 	return nil
+}
+
+// The drain attribute is for the keys: a gateway that carries it makes no
+// epoch.
+func TestSealedCustodyDrainReachesTheKeyring(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newHeldAdapterFixture(t)
+		f.start(t)
+		apply := applySealingDrain(f.mgr, nil)
+		for _, draining := range []bool{true, false, true} {
+			apply(draining)
+			if f.mgr.Keyring().Draining() != draining {
+				t.Fatalf("the attribute was read as %t, and the keyring did not get it", draining)
+			}
+		}
+	})
+}
+
+// It is for the batch workers too: from the start of custody on, a gateway
+// that carries it takes no job, and takes them again once it is gone.
+func TestSealedCustodyDrainReachesTheBatchWorkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		oldGateway, oldError := batchGateway, sealedCustodyStartError
+		defer func() { batchGateway, sealedCustodyStartError = oldGateway, oldError }()
+		batchGateway = testBatchGateway(t)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var apply func(bool)
+		if startSealedCustodyWithMode(ctx, "dark", func(string, ...any) {}, &sealedCustodyStartHooks{
+			newTokenSource: func(string) (gcsdrop.TokenSource, error) { return nil, nil },
+			newDropStore:   func(string, gcsdrop.TokenSource) (manager.Store, error) { return &inMemDropStore{}, nil },
+			runManager:     func(*manager.Manager, context.Context) {},
+			runDrain:       func(_ context.Context, fn func(bool)) { apply = fn },
+		}) == nil || apply == nil {
+			t.Fatal("custody did not start")
+		}
+		created, apiErr := batchGateway.Create(ctx, "owner-key", []byte(`{"endpoint":"/v1/chat/completions","model":"test/model","requests":[{"custom_id":"one","body":{"messages":[{"role":"user","content":"hello"}]}}]}`))
+		if apiErr != nil {
+			t.Fatalf("create: %#v", apiErr)
+		}
+		status := func() string {
+			t.Helper()
+			prepared, apiErr := batchGateway.PrepareGet(ctx, "owner-key", created.ID)
+			if apiErr != nil {
+				t.Fatalf("get: %#v", apiErr)
+			}
+			return prepared.Batch.Status
+		}
+
+		// The workers look at the jobs when they start, and every hour here.
+		apply(true)
+		batchGateway.Start(ctx)
+		time.Sleep(time.Minute)
+		if got := status(); got != batchapi.StatusValidating {
+			t.Fatalf("the job is %s under the drain attribute, want it left alone", got)
+		}
+		apply(false)
+		time.Sleep(time.Hour)
+		if got := status(); got != batchapi.StatusCompleted {
+			t.Fatalf("the job is %s after the drain attribute was cleared, want it done", got)
+		}
+	})
 }

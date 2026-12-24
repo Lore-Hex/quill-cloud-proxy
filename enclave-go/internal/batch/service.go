@@ -121,6 +121,7 @@ type Service struct {
 	now                   func() time.Time
 	logf                  func(string, ...any)
 	wake                  chan struct{}
+	drainingSince         atomic.Pointer[time.Time] // service_draining.go
 	scanPageToken         string
 	sealedFanOut          func(string) bool
 	sealedTestWorkspace   func(string) bool
@@ -992,6 +993,9 @@ func (s *Service) writeClaim(ctx context.Context, name string, j job, generation
 }
 
 func (s *Service) claim(ctx context.Context, name string) (claimed job, generation int64, ok bool, err error) {
+	if s.draining() {
+		return job{}, 0, false, nil
+	}
 	stored, err := s.store.Get(ctx, name)
 	if err != nil {
 		// Nothing says yet what the job is: the read of its record keeps
@@ -1342,11 +1346,18 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	completed := make(chan completedItem, managedCompletionCapacity(len(pending), workerCount))
 	work := make(chan int)
 	var wg sync.WaitGroup
+	// left: a release is about to replace the gateway, and a worker left its
+	// item, and every later one, to the gateway that takes the job next.
+	var left atomic.Bool
 	for range workerCount {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for index := range work {
+				if s.draining() {
+					left.Store(true)
+					return
+				}
 				state, err := s.executeAndCheckpoint(workerCtx, job, payload.APIKeyLookupHash, index, payload.Requests[index])
 				select {
 				case completed <- completedItem{index: index, state: state, err: err}:
@@ -1411,6 +1422,11 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	}
 	if processErr != nil {
 		return processErr
+	}
+	if left.Load() {
+		// The items in work have ended and are stored.
+		stopHeartbeat()
+		return lease.release(processCtx)
 	}
 	if len(pending) == 0 {
 		// A recovered job can already have every checkpoint.

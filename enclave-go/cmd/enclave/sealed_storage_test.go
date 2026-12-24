@@ -1079,14 +1079,25 @@ func TestSealedStorageConfiguredBeforeWorkersAndListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var configured, started, listener token.Pos
+	var made, custody, configured, started, listener token.Pos
 	ast.Inspect(file, func(n ast.Node) bool {
+		if assign, ok := n.(*ast.AssignStmt); ok && len(assign.Rhs) == 1 {
+			if call, ok := assign.Rhs[0].(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "New" {
+					if id, ok := assign.Lhs[0].(*ast.Ident); ok && id.Name == "batchGateway" {
+						made = call.Pos()
+					}
+				}
+			}
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
 		if id, ok := call.Fun.(*ast.Ident); ok {
 			switch id.Name {
+			case "startSealedCustody":
+				custody = call.Pos()
 			case "configureSealedStorage":
 				configured = call.Pos()
 			case "newRawListener":
@@ -1105,5 +1116,10 @@ func TestSealedStorageConfiguredBeforeWorkersAndListener(t *testing.T) {
 	})
 	if configured == 0 || started <= configured || listener <= started {
 		t.Fatal("held storage must be configured before workers and listener")
+	}
+	// Custody's start hands the batch service to the reader of the drain
+	// attribute (applySealingDrain).
+	if made == 0 || custody <= made {
+		t.Fatal("the batch service must be made before custody starts")
 	}
 }

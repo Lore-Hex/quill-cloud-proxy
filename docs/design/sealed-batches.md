@@ -172,7 +172,8 @@ answers as an unknown route does.
    signer identity, the trust hosts and the bucket are compiled constants.
    There is no emergency override. The one thing custody reads from the
    platform is the drain attribute (see "Operations"), which can only make
-   an instance do less: it stops the instance from making new epochs.
+   an instance do less: it stops the instance from making new epochs, and
+   its batch workers from beginning work that another instance can begin.
 2. **One function serializes a seed**, and only the hand-off calls it. A
    source test pins that.
 3. **Bounded, and apart from serving.** The manager runs in its own
@@ -1343,6 +1344,9 @@ Options, which combine:
     state**, by an attribute of the virtual machine that only the project's
     administrators can set and that the instance reads from the platform.
     A draining instance makes no epoch and does not start to advertise one.
+    Its batch workers finish the requests that they have in work and leave
+    the rest to other instances ([batch-api.md](batch-api.md), "When a
+    release replaces a gateway").
     Draining is never an input to who may receive a key; whoever can set
     it can delete the instance anyway. An instance's answer says, under
     its identity key, whether it is draining (the state it has applied,

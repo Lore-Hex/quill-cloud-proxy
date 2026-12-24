@@ -120,8 +120,11 @@ func (w *auctionWorkerState) close() {
 	w.inFlightMu.Unlock()
 }
 
+// tryStartAuctionBatch is where every pass over a Pool job starts. A gateway
+// that a release is about to replace starts none (service_draining.go): the
+// scan or the ready pass of another gateway takes the job.
 func (s *Service) tryStartAuctionBatch(ctx context.Context, batchID string, fn func(context.Context)) auctionStartStatus {
-	if ctx == nil || ctx.Err() != nil {
+	if ctx == nil || ctx.Err() != nil || s.draining() {
 		return auctionStartContextDone
 	}
 	w := s.auctionWorker
@@ -1217,7 +1220,10 @@ func (s *Service) claimAndRunAuctionGrants(
 		if len(*pending) == 0 {
 			return false, nil
 		}
-		if stopAtDeadline && auctionJobDeadlineDue(aj, now()) {
+		// While the order is open, a gateway that a release is about to
+		// replace leaves what is on offer to another one. At the deadline
+		// the pass that is under way works it off: it could lapse meanwhile.
+		if stopAtDeadline && (auctionJobDeadlineDue(aj, now()) || s.draining()) {
 			return false, nil
 		}
 		if sealedPoolJob(aj) {
@@ -3152,10 +3158,11 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 	}
 	// The day after the deadline is looked at when a pass starts; a pass that
 	// is under way goes on to its end. A batch that has begun at the spot
-	// price is not given up: a request may have been charged whose result was
-	// not kept, and running it again, under the same key, gets the buyer the
-	// result without a second charge. Only one whose input is gone is given
-	// up, since nothing of it can be run again.
+	// price is not given up: it goes on until every request has a result. One
+	// that was charged and whose result was not kept is not charged again
+	// under its key, but it is refused then, and the refusal is its result
+	// (service_draining.go). Only a batch whose input is gone is given up,
+	// since nothing of it can be run again.
 	late := !s.now().Before(time.Unix(aj.ExpiresAt, 0).Add(auctionGiveUpAfter))
 	if late && !claimedJob.SpotStarted {
 		giveUp()
@@ -3194,7 +3201,7 @@ func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObjec
 			terminalStatus = StatusExpired
 		} else {
 			if err := s.runAuctionSpotFallback(leaseCtx, cancelLease, lease, aj, payload, states); err != nil {
-				releaseLease(true)
+				releaseLease(!errors.Is(err, errAuctionSpotLeft))
 				return
 			}
 			if leaseCtx.Err() != nil {
@@ -3409,6 +3416,11 @@ func (s *Service) giveUpAuctionBatch(
 	return true
 }
 
+// errAuctionSpotLeft says that a release is about to replace the gateway: the
+// requests in work have ended and are stored, and the others are for the
+// gateway that takes the job next, at once (service_draining.go).
+var errAuctionSpotLeft = errors.New("auction spot requests left to another gateway")
+
 func (s *Service) runAuctionSpotFallback(
 	leaseCtx context.Context,
 	cancelLease context.CancelFunc,
@@ -3450,12 +3462,17 @@ func (s *Service) runAuctionSpotFallback(
 	completed := make(chan completedItem, workerCount)
 	work := make(chan int)
 	var wg sync.WaitGroup
+	var left atomic.Bool
 	for range workerCount {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for index := range work {
 				if dispatchCtx.Err() != nil {
+					return
+				}
+				if s.draining() {
+					left.Store(true)
 					return
 				}
 				// As under a grant, nothing starts once the job's lease is
@@ -3553,6 +3570,9 @@ func (s *Service) runAuctionSpotFallback(
 				cancelLease()
 			}
 		}
+	}
+	if processErr == nil && left.Load() {
+		processErr = errAuctionSpotLeft
 	}
 	return processErr
 }
