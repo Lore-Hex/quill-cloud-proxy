@@ -358,8 +358,9 @@ workspace for both, found by the same check of the key.
 - An item's deadline on either side of the provider's first response: which of the two gives an answer, and
   which leaves the item to a later portion.
 - A match between D and a cancellation that took long.
-- A portion at a provider that sealed items do not go to: nothing is sent, charged or reported, and a later
-  portion elsewhere fills the order.
+- A portion at Maple or Privatemode: the worker sends the provider no item and the book no overload report. It
+  settles the portion with nothing delivered, no tokens and no charge, and a later portion elsewhere fills the
+  order.
 - The end with the Pool switched off, with a book that does not answer, with a status check that is refused
   because the key was deleted, with a kept answer that is gone before and after its portion closed and
   before and after the selection, with a settlement that was confirmed and never noted, and after a stop
@@ -374,8 +375,9 @@ workspace for both, found by the same check of the key.
 - The sums at 2^53, and one above it, which is refused at the create. A hold one above it is tried again.
 - The switches: sealed creates at `accept` with the Pool at `off` and at `test`; a finished job past its time
   and a job with a marker, read with the oldest release that a rollback could return to.
-- Money given back for one item, then for the whole order: together what the order was charged. A claim for an
-  order that is not final in the book is refused by the tool, also when all that it knows of is a hold.
+- Money given back for one item, then for the whole order: together what the order was charged. For an order that
+  is not final yet, the tool refuses the payment, also when it sees only a hold. The claim stays open, with the
+  date it was made and what was written down.
 - Nothing changes for other jobs: the bytes that an ordinary Pool job and a sealed managed job store are
   the same as before, by literal examples.
 - The clients read a job that the gateway's own code made, with several runs of one item, from the shared
