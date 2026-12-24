@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -60,6 +61,45 @@ func TestSealedPoolRegistersItsOrder(t *testing.T) {
 			}
 			if lines := w.logged("batch.auction_registered"); len(lines) != 1 || !strings.Contains(lines[0], w.id) || !strings.Contains(lines[0], status) {
 				t.Fatalf("logged %q", lines)
+			}
+		})
+	}
+}
+
+// The book can take an order and still be placing it when it answers. The pass
+// then asks for the order until that is over, and what it is told of this order
+// makes the job a registered one in the same pass, also when the order has ended
+// by then.
+func TestSealedPoolRegistersAnOrderThatWasBeingPlaced(t *testing.T) {
+	for status, ended := range map[string]bool{"new": false, "expired": true} {
+		t.Run(status, func(t *testing.T) {
+			w := newSealedPoolWork(t, nil)
+			w.orders.registerFn = w.placed("pending_new", func(r *trustedrouter.AuctionOrderRegisterResult) { r.HoldMicrodollars = 0 })
+			w.orders.statusFn = func(_ context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
+				answer := &trustedrouter.AuctionOrderStatusResult{OrderID: req.OrderID, Status: "pending_new"}
+				if len(w.orders.statusReqs) > 1 {
+					answer.Status, answer.HoldMicrodollars = status, 1234
+					answer.ExpiresAt = time.Unix(w.deadline()-60, 0).UTC().Format(time.RFC3339)
+				}
+				return answer, nil
+			}
+			w.wait(t, time.Minute)
+			pass, ctx := w.begin(t, w.service)
+			if err := pass.register(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want := trustedrouter.AuctionOrderStatusRequest{OrderID: w.pool.OrderID, APIKeyLookupHash: trustedrouter.LookupHash("owner")}
+			if got := w.orders.statusReqs; len(w.registerRequests()) != 1 || !slices.Equal(got, []trustedrouter.AuctionOrderStatusRequest{want, want}) {
+				t.Fatalf("%d registrations, and asked for %+v", len(w.registerRequests()), got)
+			}
+			deadline := w.deadline() - 60
+			if ended {
+				deadline = w.custody()
+			}
+			_, aj := w.loaded(t, w.service)
+			if aj.State != auctionStateRegistered || aj.Status != StatusInProgress || aj.ExpiresAt != deadline || aj.HoldMicrodollars != 1234 ||
+				aj.WorkspaceID != "workspace-test" || aj.Ending != nil {
+				t.Fatalf("record = %+v", aj)
 			}
 		})
 	}

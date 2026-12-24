@@ -141,6 +141,8 @@ func (s *ordinaryPoolSteps) requireSteps(t *testing.T, id, want string) {
 // answer and the log lines.
 func TestOrdinaryPoolJobIsAsBefore(t *testing.T) {
 	unavailable := &trustedrouter.ControlPlaneError{StatusCode: http.StatusServiceUnavailable, Type: "pool_unavailable", Message: "not now"}
+	// An ordinary job does not look at the end that a claim is answered with. In
+	// the second test it is long over when the grant is claimed.
 	grant := func(id, orderID string) trustedrouter.AuctionGrantsClaimResult {
 		return trustedrouter.AuctionGrantsClaimResult{Grants: []trustedrouter.AuctionClaimedGrant{{
 			GrantID: id, OrderID: orderID, Quantity: 1, Price: 2500, Model: "moonshotai/kimi-k3", Provider: "chutes", LeaseExpiresAt: "2026-08-04T12:10:00Z",
@@ -206,8 +208,10 @@ func TestOrdinaryPoolJobIsAsBefore(t *testing.T) {
 		renewals := ordinaryPoolAnswers[trustedrouter.AuctionGrantRenewRequest, trustedrouter.AuctionGrantRenewResult](steps, "renew",
 			unavailable, trustedrouter.AuctionGrantRenewResult{}, trustedrouter.AuctionGrantRenewResult{})
 		h.grants.renewFn = renewals
+		// The last answer does not name its grant, which an ordinary job does
+		// not look at.
 		h.grants.settleFn = ordinaryPoolAnswers[trustedrouter.AuctionGrantSettleRequest, settled](steps, "settle",
-			unavailable, settled{GrantID: "grant-1", Status: "settled", ChargedMicrodollars: 7500}, settled{GrantID: "grant-2", Status: "settled"})
+			unavailable, settled{GrantID: "grant-1", Status: "settled", ChargedMicrodollars: 7500}, settled{Status: "settled"})
 
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()

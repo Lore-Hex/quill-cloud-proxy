@@ -26,16 +26,22 @@ import (
 const sealedPoolMaxInteger int64 = 1 << 53
 
 // finish brings a job to its end, from whatever its record says was done
-// before. states are the states of the items when the pass has read them, and
-// nil otherwise.
-func (p *sealedPoolPass) finish(ctx context.Context, states []auctionItemState) error {
+// before.
+func (p *sealedPoolPass) finish(ctx context.Context) error {
 	s := p.service
 	job, _ := p.lease.snapshot()
 	if job.Ending == nil || !job.Ending.Selected {
-		if err := p.selectAnswers(ctx, states); err != nil {
+		if err := p.selectAnswers(ctx); err != nil {
 			return err
 		}
 		job, _ = p.lease.snapshot()
+	}
+	if len(job.Grants) > 0 {
+		// The line comes before the summary: when the key is lost between the
+		// summary and the finished record, nobody can read the numbers in the
+		// active record any more, and no worker comes here again.
+		s.logf("batch.hard_end id=%q kind=%s what=pool_grant_unsettled grants=%q level=error",
+			p.op.job.batchID, p.op.job.manifest.Kind, sealedPoolUnsettled(job.Grants))
 	}
 	summary, wrote, err := s.writeSealedSummary(ctx, p.op, p.summaryOf(job), p.replaceSummary)
 	if err != nil {
@@ -50,14 +56,15 @@ func (p *sealedPoolPass) finish(ctx context.Context, states []auctionItemState) 
 }
 
 // selectAnswers writes the decision, if the record has none, gives every item
-// without a kept answer an error answer, and writes the selection.
-func (p *sealedPoolPass) selectAnswers(ctx context.Context, states []auctionItemState) error {
+// without a kept answer an error answer, and writes the selection. All three go
+// by one look at the stored answers, right before the decision. What the pass
+// knew of them before does not count: an answer can be gone since its grant was
+// closed, and a summary that names it could not be read.
+func (p *sealedPoolPass) selectAnswers(ctx context.Context) error {
 	job, _ := p.lease.snapshot()
-	if states == nil {
-		var err error
-		if states, err = p.loadStates(ctx, job); err != nil {
-			return err
-		}
+	states, err := p.loadStates(ctx, job)
+	if err != nil {
+		return err
 	}
 	var pending []int
 	for index := range states {
@@ -75,7 +82,6 @@ func (p *sealedPoolPass) selectAnswers(ctx context.Context, states []auctionItem
 		}
 		job, _ = p.lease.snapshot()
 	}
-	p.service.logGoneSealedAnswers(job.ID, "", states)
 	p.cancelOrder(ctx, *job.Ending)
 	if err := p.storeErrorAnswers(ctx, pending, states, job.Ending.Code); err != nil {
 		return err
@@ -279,12 +285,7 @@ func (p *sealedPoolPass) storeFinished(ctx context.Context, summary sealedfmt.Su
 	name := auctionTerminalJobName(p.op.job.batchID)
 	active, _ := p.lease.snapshot()
 	record := sealedPoolFinishedRecord(active, summary)
-	if active.Ending != nil && active.Ending.Selected && reflect.DeepEqual(active.KeptResults, record.KeptResults) {
-		if len(record.Grants) > 0 {
-			p.service.logf("batch.hard_end id=%q kind=%s what=pool_grant_unsettled grants=%q level=error",
-				p.op.job.batchID, p.op.job.manifest.Kind, sealedPoolUnsettled(record.Grants))
-		}
-	} else {
+	if active.Ending == nil || !active.Ending.Selected || !reflect.DeepEqual(active.KeptResults, record.KeptResults) {
 		record.Grants = nil
 		if stands, err := p.finishedStands(ctx, name, record); stands || err != nil {
 			return err

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -16,65 +18,89 @@ import (
 // for a sealed job is here: how its items' states are read, what an item's
 // sends are asked, and how its answers are stored.
 
-// errAuctionGrantLost refuses a send for an item of a sealed job once the
-// claim on the grant that the item runs under is not held any more.
-var errAuctionGrantLost = errors.New("batch: the claim on the item's grant has ended")
+var (
+	// errAuctionGrantLost refuses a send for an item of a sealed job once the
+	// claim on the grant that the item runs under is not held any more.
+	errAuctionGrantLost = errors.New("batch: the claim on the item's grant has ended")
+	// errSealedPoolOtherSettlement says that the book's answer to a settlement
+	// does not name the grant that was settled, so that nothing is known of it.
+	errSealedPoolOtherSettlement = errors.New("batch: the answer to a settlement does not name its grant")
+)
 
 // work goes on with a job whose order is registered: with the grants that its
 // record lists, and then with those that the book has for it. From the job's
-// deadline on it brings the order to its end. It returns the states of the
-// job's items, and whether the job has nothing more to wait for: every grant is
-// settled, and either every item has an answer or the order has ended.
-func (p *sealedPoolPass) work(ctx context.Context) (states []auctionItemState, ended bool, err error) {
+// deadline on it brings the order to its end. It reports whether the job has
+// nothing more to wait for: every grant is settled, and either every item has an
+// answer or the order has ended.
+//
+// A pass that begins at the deadline or later asks the book to cancel the order
+// before it asks for anything else (design, "The end", 15). No pass gets any
+// further than a settlement that stays undecided, and until the order is
+// cancelled the book can go on matching it.
+func (p *sealedPoolPass) work(ctx context.Context) (bool, error) {
 	s := p.service
 	job, _ := p.lease.snapshot()
-	if states, err = p.loadStates(ctx, job); err != nil {
-		return nil, false, err
+	atDeadline := func() bool { return s.storage.custody().Unix() >= job.ExpiresAt }
+	if atDeadline() {
+		p.askToCancel(ctx, job)
+	}
+	states, err := p.loadStates(ctx, job)
+	if err != nil {
+		return false, err
 	}
 	pending := pendingAuctionIndexes(states)
 	var input auctionEncryptedPayload
 	if len(pending) > 0 {
 		opened, err := p.openInput(ctx)
 		if err != nil {
-			return nil, false, err
+			return false, err
 		}
 		input = *opened
 	}
 	if _, err := s.resumeAuctionGrants(ctx, p.endWork, p.lease, job, input, states, &pending); err != nil {
-		return nil, false, err
+		return false, err
 	}
 	if _, err := s.claimAndRunAuctionGrants(ctx, p.endWork, p.lease, job, input, states, &pending, true); err != nil {
-		return nil, false, err
+		return false, err
 	}
-	if len(pending) == 0 || s.storage.custody().Unix() < job.ExpiresAt {
-		return states, len(pending) == 0, nil
+	if len(pending) == 0 || !atDeadline() {
+		return len(pending) == 0, nil
 	}
-	ended, err = p.endOrder(ctx, job, input, states, &pending)
-	return states, ended, err
+	return p.endOrder(ctx, job, input, states, &pending)
+}
+
+// askToCancel asks the book to cancel the job's order, so that it matches
+// nothing more for it, and keeps what came of it. Nothing waits for a
+// cancellation that the book refuses or does not answer: it asks for the
+// owner's key there, which can be gone, and a claim or a settlement needs none.
+func (p *sealedPoolPass) askToCancel(ctx context.Context, job auctionJob) {
+	answer, err := p.service.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
+		OrderID: job.OrderID, APIKeyLookupHash: job.OwnerLookupHash,
+	})
+	p.orderEnded = auctionOrderCancelEnded(job.OrderID, answer, err)
+	p.cancelAsked, p.cancelErr = true, err
 }
 
 // endOrder brings the order of a job to its end once the job's deadline has
-// come (design, "The end", 15). The book is asked to cancel it, so that it
-// matches nothing more for it, and what it has matched is worked off as at the
-// deadline of an ordinary Pool job (endAuctionGrants). That does not depend on
-// the cancellation: the book asks for the owner's key there, which can be gone,
-// and a claim needs none. It reports whether the job can be finished: no item is
-// open any more, or the book says that the order has ended and that none of its
-// work is under a grant.
+// come (design, "The end", 15). The book is asked to cancel it, unless this
+// pass has asked already, and what it has matched is worked off as at the
+// deadline of an ordinary Pool job (endAuctionGrants), whatever came of the
+// cancellation. It reports whether the job can be finished: no item is open any
+// more, or the book says that the order has ended and that none of its work is
+// under a grant.
 func (p *sealedPoolPass) endOrder(ctx context.Context, job auctionJob, input auctionEncryptedPayload, states []auctionItemState, pending *[]int) (bool, error) {
 	s := p.service
-	answer, canceled := s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
-		OrderID: job.OrderID, APIKeyLookupHash: job.OwnerLookupHash,
-	})
-	p.orderEnded = auctionOrderCancelEnded(job.OrderID, answer, canceled)
+	if !p.cancelAsked {
+		p.askToCancel(ctx, job)
+	}
 	if _, err := s.claimAndRunAuctionGrants(ctx, p.endWork, p.lease, job, input, states, pending, false); err != nil {
 		return false, err
 	}
 	switch {
-	case len(*pending) == 0 || isAuctionOrderNotFound(canceled):
+	case len(*pending) == 0 || isAuctionOrderNotFound(p.cancelErr):
 		return true, nil
-	case canceled != nil:
-		return false, auctionPoolError{canceled}
+	case p.cancelErr != nil:
+		return false, auctionPoolError{p.cancelErr}
 	}
 	status, err := s.auctionOrderStatus(ctx, job)
 	if err != nil {
@@ -87,9 +113,27 @@ func (p *sealedPoolPass) endOrder(ctx context.Context, job auctionJob, input auc
 	return true, nil
 }
 
+// sealedPoolClaimedAt is the time from which the claim on a grant of a sealed
+// job counts, when the claim that was sent at sentAt was answered with the
+// grant. The book answers a claim with the grants that it gave out before as
+// well, and does not extend them. When its first answer was lost, the claim is
+// older than sentAt. Its age is then what the end that the book gives says: every
+// claim asks for the same lease. An end that cannot be read says nothing.
+func sealedPoolClaimedAt(grant trustedrouter.AuctionClaimedGrant, sentAt time.Time, lease time.Duration) time.Time {
+	end, ok := parseAuctionExpiresAt(grant.LeaseExpiresAt)
+	if !ok {
+		return sentAt
+	}
+	// Taken off sentAt, so that the claim goes on being measured on the clock
+	// that sentAt was read on, whatever becomes of the time of day.
+	return sentAt.Add(min(0, end.Add(-lease).Sub(sentAt)))
+}
+
 // loadStates reads the answers that the job's record names
 // (loadSealedPoolStates) and returns the state of each item. An item whose
-// answer the store says it does not have any more is marked as gone.
+// answer the store says it does not have any more is marked as gone, and counts
+// for nothing from then on. The pass writes a line when it finds that, once for
+// each of them.
 func (p *sealedPoolPass) loadStates(ctx context.Context, job auctionJob) ([]auctionItemState, error) {
 	states, missing, err := p.service.loadSealedPoolStates(ctx, job)
 	if err != nil || len(missing) == 0 {
@@ -99,28 +143,18 @@ func (p *sealedPoolPass) loadStates(ctx context.Context, job auctionJob) ([]auct
 	if err != nil {
 		return nil, err
 	}
+	var found []int
 	for _, index := range missing {
 		states[index] = auctionItemState{gone: true, run: runs[index]}
-	}
-	return states, nil
-}
-
-// logGoneSealedAnswers writes a line when answers that a job's record names are
-// gone at the moment at which the numbers of a grant are fixed, or, without a
-// grant, the job's one answer for each item. They count for nothing in either.
-func (s *Service) logGoneSealedAnswers(id, grantID string, states []auctionItemState) {
-	count, first := 0, 0
-	for index, state := range states {
-		if state.gone {
-			if count == 0 {
-				first = index
-			}
-			count++
+		if _, known := slices.BinarySearch(p.gone, index); !known {
+			found = append(found, index)
 		}
 	}
-	if count > 0 {
-		s.logf("batch.sealed_answer_gone id=%q grant_id=%q count=%d first_index=%d level=error", id, grantID, count, first)
+	p.gone = missing
+	if len(found) > 0 {
+		p.service.logf("batch.sealed_answer_gone id=%q count=%d first_index=%d level=error", job.ID, len(found), found[0])
 	}
+	return states, nil
 }
 
 // sealedPoolItem is one run of an item of a sealed Pool job under a grant. It
@@ -138,11 +172,11 @@ func (i *sealedPoolItem) refusedBy(err error) bool {
 // runs under a grant: a sealed item's (sealedItemContext), with one question
 // more before each send, the first and every later one: whether the claim on
 // the grant is still held. It comes after what the job's operation is asked,
-// so that no wait follows it.
+// and reads the clock last, so that no wait follows it.
 func (s *Service) sealedPoolItemContext(ctx context.Context, op *storageOperation, index int, renewer *auctionGrantRenewer) (context.Context, *sealedPoolItem) {
 	item := &sealedPoolItem{}
 	held := alsoAllowed(sealedItemContext(ctx, op, op.job.batchID, int64(index)), func() error {
-		if !renewer.heldAt(s.now()) {
+		if !renewer.heldBy(s.now) {
 			return errAuctionGrantLost
 		}
 		return nil

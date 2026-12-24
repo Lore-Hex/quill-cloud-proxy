@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -268,7 +269,7 @@ func TestSealedPoolSelectionStands(t *testing.T) {
 	t.Run("an answer is lost after it", func(t *testing.T) {
 		w := build(t)
 		pass, ctx := w.begin(t, w.service)
-		if err := pass.selectAnswers(ctx, nil); err != nil {
+		if err := pass.selectAnswers(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if err := pass.lease.releaseAt(ctx, 0); err != nil {
@@ -311,6 +312,110 @@ func TestSealedPoolSelectionStands(t *testing.T) {
 		if summary.FinalizedAt != w.endBound()+45+180 || len(w.logged("batch.final")) != 1 {
 			t.Fatalf("finalized at %d; logged %q", summary.FinalizedAt, w.logged("batch.final"))
 		}
+	})
+}
+
+// A job from its create to its client's read, by the code of the two and of the
+// worker between them. An answer can be gone when the job ends, although its
+// grant was closed and settled with it in the same pass. The end goes by what is
+// stored right before the decision: the item gets an error answer without
+// tokens, what the grant was settled for and what it cost stay, and the client
+// reads a whole result.
+func TestSealedPoolFromCreateToRead(t *testing.T) {
+	for name, lost := range map[string]bool{"every answer is there": false, "one is gone after its settlement": true} {
+		t.Run(name, func(t *testing.T) {
+			w, front := createdSealedPool(t)
+			b := w.openBook(t)
+			b.eager = true
+			w.service.concurrency = 1
+			w.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				answer, err := b.answerSettle(ctx, req)
+				if lost {
+					w.remove(t, w.answerName(t, 1))
+				}
+				return answer, err
+			}
+			if n := w.drive(t, w.service); n != 1 {
+				t.Fatalf("%d passes", n)
+			}
+			want := sealedPoolEnd{status: StatusCompleted, codes: make([]string, 3), prompt: 3 * bookInputTokens, completion: 3 * bookOutputTokens, cost: bookCharge(trustedrouter.AuctionGrantSettleRequest{
+				DeliveredQuantity: 3, InputTokens: 3 * (bookInputTokens - bookCachedTokens), CachedTokens: 3 * bookCachedTokens, OutputTokens: 3 * bookOutputTokens,
+			})}
+			if lost {
+				want.status, want.codes[1] = StatusExpired, sealedNotRunCode
+				want.prompt, want.completion = 2*bookInputTokens, 2*bookOutputTokens
+			}
+			w.requireFinished(t, want)
+			if got := b.settled(); len(got) != 1 || got["grant-1"] != bookNumbers(3) || b.charged != want.cost {
+				t.Fatalf("settled for %+v, charged %d", got, b.charged)
+			}
+
+			whole := readSealedFinished(t, front, "owner", sealedReadHeadersOf(w.batch), w.id)
+			summary, answers, err := sealedfmt.ReadResponseParts(whole)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opened, err := sealedfmt.CheckFinished(summary, answers, w.batch, heldTestEpoch, w.resultKey, w.sealed.signingPublicKey())
+			if err != nil || len(opened) != 3 {
+				t.Fatalf("the client's check of %d answers: %v", len(opened), err)
+			}
+			for index, answer := range opened {
+				if said := bytes.Contains(answer.Plaintext, []byte(sealedNotRunCode)); said != (want.codes[index] != "") {
+					t.Errorf("the client reads for item %d: %s", index, answer.Plaintext)
+				}
+			}
+		})
+	}
+}
+
+// What a grant that was not settled is to be settled for is said before the
+// summary is written: when the job's key is lost right after that write, nobody
+// can read the numbers in the active record any more, and no worker comes back
+// to the job. Every pass that is about to write the summary says it. One that
+// finds the summary has nothing to add.
+func TestSealedPoolUnsettledIsSaidBeforeTheSummary(t *testing.T) {
+	w := newSealedPoolWork(t, sealedPoolRegistered)
+	w.keep(t, map[int]string{0: "grant-a"}, auctionJobGrant{ID: "grant-a", State: auctionGrantStateOpen})
+	w.waitTo(t, w.endBound()+45)
+	line := fmt.Sprintf("batch.hard_end id=%q kind=pool what=pool_grant_unsettled grants=%q level=error", w.id,
+		"grant-a delivered=1 input_tokens=6 cached_tokens=4 output_tokens=5")
+	for i, c := range []struct {
+		// before is why the summary's write fails, and after is why the
+		// gateway has no answer to it, nor to any later write.
+		before, after error
+		// said is how many lines there are when the summary is on its way.
+		said int
+	}{
+		{before: errors.New("503"), said: 1},
+		{after: errGatewayStopped, said: 2},
+		{},
+	} {
+		said, stopped := 0, false
+		w.hooks.setBeforePut(func(name string) error {
+			if name == w.summaryName() {
+				said = len(w.logged("batch.hard_end"))
+				return c.before
+			}
+			return nil
+		})
+		w.hooks.setAfterPut(func(name string) error {
+			if stopped = stopped || name == w.summaryName(); stopped {
+				return c.after
+			}
+			return nil
+		})
+		if err := w.pass(t, w.service); (err != nil) != (c.before != nil || c.after != nil) || said != c.said {
+			t.Fatalf("pass %d ended with %v; %d lines were there before the summary, want %d", i+1, err, said, c.said)
+		}
+		w.wait(t, 3*time.Minute)
+	}
+	w.hooks.clearHooks()
+	if lines := w.logged("batch.hard_end"); !slices.Equal(lines, []string{line, line}) {
+		t.Fatalf("logged %q, want %q twice", lines, line)
+	}
+	w.requireFinished(t, sealedPoolEnd{
+		status: StatusExpired, codes: []string{"", sealedNotRunCode, sealedNotRunCode}, prompt: 10, completion: 5,
+		unresolved: []auctionJobGrant{{ID: "grant-a", State: auctionGrantStateUnresolved, Settle: &auctionGrantSettleNumbers{DeliveredQuantity: 1, InputTokens: 6, CachedTokens: 4, OutputTokens: 5}}},
 	})
 }
 
