@@ -186,6 +186,9 @@ func TestSharedPoolJobs(t *testing.T) {
 				c.Count != int64(job.requests) || c.ResultKey.Suite != job.suite || c.sealing(t).Header.Suite != job.suite {
 				t.Fatalf("case %d is another job: %+v", i, c)
 			}
+			if key := sharedResultKeyOf(t, job.resultKeyOf); !reflect.DeepEqual(c.ResultKey, key) {
+				t.Errorf("the result key is %+v\n%s has %+v", c.ResultKey, job.resultKeyOf, key)
+			}
 			if found := epoch.clientFinds(t, c); !reflect.DeepEqual(found, c.Expect) {
 				t.Errorf("a client finds %+v\nthe file says %+v", found, c.Expect)
 			}
@@ -201,23 +204,11 @@ func TestSharedPoolJobs(t *testing.T) {
 // writeJobs makes the file anew.
 func (e sharedEpoch) writeJobs(t *testing.T) {
 	t.Helper()
-	var answers struct {
-		Cases []struct {
-			Name      string          `json:"name"`
-			ResultKey sharedResultKey `json:"result_key"`
-		} `json:"cases"`
-	}
-	readSharedSet(t, "answers.json", &answers)
 	file := newSharedPoolJobs()
 	for _, job := range sharedPoolWays {
 		c := &sharedPoolCase{
 			Name: job.name, Kind: string(format3.KindPool), Count: int64(job.requests),
-			Epoch: e.Record.EpochID, SigningKey: "epoch", APIKeyPreimage: "owner",
-		}
-		for _, other := range answers.Cases {
-			if other.Name == job.resultKeyOf {
-				c.ResultKey = other.ResultKey
-			}
+			Epoch: e.Record.EpochID, SigningKey: "epoch", APIKeyPreimage: "owner", ResultKey: sharedResultKeyOf(t, job.resultKeyOf),
 		}
 		requests := poolWayRequests(job.requests)
 		for _, request := range requests {
@@ -240,6 +231,25 @@ func (e sharedEpoch) writeJobs(t *testing.T) {
 	if err := os.WriteFile(sharedPoolJob, encodeShared(t, file), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// sharedResultKeyOf is the result key of the case of answers.json with that name.
+func sharedResultKeyOf(t *testing.T, name string) sharedResultKey {
+	t.Helper()
+	var answers struct {
+		Cases []struct {
+			Name      string          `json:"name"`
+			ResultKey sharedResultKey `json:"result_key"`
+		} `json:"cases"`
+	}
+	readSharedSet(t, "answers.json", &answers)
+	for _, c := range answers.Cases {
+		if c.Name == name {
+			return c.ResultKey
+		}
+	}
+	t.Fatalf("answers.json has no case %s", name)
+	return sharedResultKey{}
 }
 
 // newWay is a way on which the gateways hold the epoch, with its sealing key of
@@ -454,6 +464,10 @@ func (e sharedEpoch) clientFinds(t *testing.T, c *sharedPoolCase) sharedPoolExpe
 		Usage:     sharedPoolUsage{summary.Usage.PromptTokens, summary.Usage.CompletionTokens, summary.Usage.CostMicrodollars},
 		CreatedAt: summary.CreatedAt, FinalizedAt: summary.FinalizedAt, EndedAt: summary.EndedAt,
 	}
+	// Both jobs are finished before their hard end, so these are one time.
+	if found.EndedAt != found.FinalizedAt {
+		t.Fatalf("%s ended at %d and was finished at %d", c.Name, found.EndedAt, found.FinalizedAt)
+	}
 	for _, answer := range opened {
 		customID := customIDOf(t, answer.Plaintext)
 		if customID != c.CustomIDs[answer.Index] {
@@ -466,7 +480,7 @@ func (e sharedEpoch) clientFinds(t *testing.T, c *sharedPoolCase) sharedPoolExpe
 
 // newEachTime is what a gateway seals with new randomness, the signatures over
 // it, and the time at which it came to finish the job.
-var newEachTime = regexp.MustCompile(`"(enc|ciphertext|sig|finalized_at|ended_at)": ?(?:"[^"]*"|[0-9]+)`)
+var newEachTime = regexp.MustCompile(`"(enc|ciphertext|sig|finalized_at|ended_at)"(: ?)(?:"[^"]*"|[0-9]+)`)
 
 // form is all that came from the gateway, as text, without what is new each
 // time. The names of the runs come from the store: each run is called by its
@@ -475,11 +489,14 @@ func (c *sharedPoolCase) form(t *testing.T) string {
 	t.Helper()
 	var names []string
 	for _, run := range slices.Concat(c.RunsInStore...) {
+		if !sealedfmt.ValidRun(run) {
+			t.Fatalf("%s: %q is no name of a run", c.Name, run)
+		}
 		names = append(names, strconv.Quote(run), fmt.Sprintf(`"run %d"`, len(names)/2))
 	}
 	said, runs := encodeShared(t, c.Expect), encodeShared(t, c.RunsInStore)
 	text := strings.Join([]string{c.CreateResponse, c.RunningResponse, c.ReadResponse, string(said), string(runs)}, "\n")
-	return strings.NewReplacer(names...).Replace(newEachTime.ReplaceAllString(text, `"$1":0`))
+	return strings.NewReplacer(names...).Replace(newEachTime.ReplaceAllString(text, `"${1}"${2}0`))
 }
 
 func sharedKEM(suite string) hpke.KEM {
