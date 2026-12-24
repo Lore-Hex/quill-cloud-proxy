@@ -21,15 +21,18 @@ import (
 // (tools/sealed_batch_formats.py), and read here as they are: this package
 // has to reproduce them. Every file is decoded strictly, so a field the tests
 // do not know fails them; every list is checked case by case; and a file in
-// the directory that the tests do not read fails them too.
+// the directory that the tests do not read fails them too. The one file of
+// gateway/ is made and read by package batch's TestSharedPoolJobs.
 const vectorDir = "../../../../testdata/sealed-batches"
 
-// knownVectorFiles are the files of the directory, each read by a test here.
+// knownVectorFiles are the files of the directory, each read by a test here or
+// in package batch.
 var knownVectorFiles = []string{
 	"README.md",
 	"answers.json",
 	"deletion-marker.json",
 	"epochs.json",
+	"gateway/pool-job.json",
 	"header-and-id.json",
 	"job-file.json",
 	"primitives/hpke-pq.json",

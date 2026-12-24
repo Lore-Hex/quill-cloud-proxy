@@ -22,8 +22,10 @@ import (
 // fakeSealedKeyring is a SealedKeyring built on real X25519 and Ed25519 keys
 // for tests of permittedSealedKeys and of the sealed create.
 type fakeSealedKeyring struct {
-	mu             sync.Mutex
-	epoch          HeldEpoch
+	mu    sync.Mutex
+	epoch HeldEpoch
+	// suite is the sealing key's. A test can give the epoch an X-Wing key.
+	suite          string
 	sealingKey     hpke.PrivateKey
 	keyID          string
 	signingKey     ed25519.PrivateKey
@@ -64,6 +66,7 @@ func newFakeSealedKeyring(t *testing.T, now int64) *fakeSealedKeyring {
 			SealNotAfter: now + 7*24*3600,
 			OpenNotAfter: now + 42*24*3600,
 		},
+		suite:      sealedfmt.SuiteX25519,
 		sealingKey: sealingKey,
 		keyID:      keyID,
 		signingKey: signingKey,
@@ -119,7 +122,7 @@ func (k *fakeSealedKeyring) EpochOfKey(suite, keyID string) (HeldEpoch, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.lookups++
-	if k.notHeld || suite != sealedfmt.SuiteX25519 || keyID != k.keyID {
+	if k.notHeld || suite != k.suite || keyID != k.keyID {
 		return HeldEpoch{}, false
 	}
 	epoch := k.epoch
@@ -145,7 +148,7 @@ func (k *fakeSealedKeyring) OpenCreate(epoch format3.EpochID, until HeldUntil, k
 	if k.windowClosed {
 		return nil, ErrSealedWindowClosed
 	}
-	recipient, err := sealedfmt.NewCreateRecipient(sealedfmt.SuiteX25519, k.sealingKey, enc, header)
+	recipient, err := sealedfmt.NewCreateRecipient(k.suite, k.sealingKey, enc, header)
 	if err != nil {
 		return nil, ErrSealedEncapsulation
 	}
