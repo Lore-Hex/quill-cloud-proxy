@@ -159,20 +159,21 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
    serves all items, so it need not ask. What was sent before one of these ended can
    still arrive after it. Then the store's generation and the book decide whether it
    counts.
-10. **An item also needs its portion.** It is started, sent and sent again only while the
-    worker holds the claim on the portion, and is started only while the longest time that
-    an item takes, nine minutes today, is left before H. As today, its result counts if it
-    was ready while the claim was held, and is dropped if not. That deadline of nine minutes
-    and the rules for what an outcome means are the ordinary Pool's ("Worker execution" in
-    `batch-api.md`): an outcome that an ordinary Pool job would keep becomes the item's signed
-    answer, and where an ordinary job leaves the item to a later portion, so does a sealed one.
+10. **An item also needs its portion.** It is started, sent and sent again only while the worker holds
+    the claim on the portion, and is started only while the longest time that an item takes, nine
+    minutes today, is left before H on the custody clock. A claim's time counts from when the book gave
+    it: one that the book repeats, because its first answer was lost, has only what is left. As today,
+    an item's result counts if it was ready while the claim was held, and is dropped if not. That
+    deadline of nine minutes and the rules for what an outcome means are the ordinary Pool's ("Worker
+    execution" in `batch-api.md`): an outcome that an ordinary Pool job would keep becomes the item's
+    signed answer, and where an ordinary job leaves the item to a later portion, so does a sealed one.
     What an answer may say and how it is stored follow the rules of sealed items.
-11. **A settlement needs no claim.** Its numbers are in the record before it is sent and
-    never change after that. Until H, whoever holds the job sends them again until the book
-    has decided; an answer such as `503` decides nothing. Then one write of the record takes
-    the portion out and adds what the book confirmed, once: its amount, or zero when it
-    refused for good. The book decides whether it still pays for the portion, books it once,
-    and refuses other numbers.
+11. **A settlement needs no claim.** Its numbers are in the record before it is sent and never change
+    after that. Until H, whoever holds the job sends them again until the book has decided. An answer
+    such as `503` decides nothing, and neither does one that names another portion. Then one write of
+    the record takes the portion out and adds what the book confirmed, once: its amount, or zero when
+    it refused for good. The book decides whether it still pays for the portion, books it once, and
+    refuses other numbers.
 12. An item is marked as sealed for the whole of its way, so that the refusals and the
     content-free log lines of sealed items hold for it. Its local authorization is made
     only for the item's own key, a batch route and the one confidential provider of its
@@ -180,14 +181,15 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
     ask for the same mark and the same portion. Today all three refuse a marked item that
     has a portion, or an authorization without the mark; they change together. Nothing is
     billed by the item. Only the worker settles the portion.
-13. An answer is stored under a name with its run, and the run is signed, as step 3 says.
-    The state that is stored with it is bound to the item and the run, and holds the
-    portion's id and the item's tokens after they were held to its bounds. **What a portion is
-    settled for is fixed when the record first says that it is closing**, from the stored
-    answers that the record names for it then, and from nothing else. An answer that the store
-    says is gone is left out and noted, and its item is closed to further runs all the same. An
-    error answer that is made at the end has no portion, no tokens and no charge. What is lost
-    or replaced later changes no portion's numbers.
+13. An answer is stored under a name with its run, and the run is signed, as step 3 says. The state
+    that is stored with it is bound to the item and the run, and holds the portion's id and the item's
+    tokens after they were held to its bounds. **What a portion is settled for is fixed when the record
+    first says that it is closing**, from the stored answers that the record names for it then, and
+    from nothing else. Which of them are stored is what the worker's pass knows: it read them when it
+    began, and the store has confirmed its own since. It does not ask again before it closes a portion.
+    An answer that the store said is gone is left out and noted, and its item is closed to further runs
+    all the same. An error answer that is made at the end has no portion, no tokens and no charge. What
+    is lost or replaced after the pass read it or stored it changes no portion's numbers.
 
 **The buyer's key.** Disabling a key stops new authorizations for the items of a managed job.
 What was authorized before goes on. Once an order is registered, the order and its portions
@@ -206,27 +208,34 @@ names them.
 ## The end
 
 14. **Early:** when every item has a kept answer and every portion is settled.
-15. **At D** the worker asks the book to cancel the order if it still stands. What the book
-    matched before it closed the order, also between D and the cancellation, is brought to its
-    end and settled as for an ordinary order with `"cancel"` today, up to H. Then the job is
+15. **At D** the worker asks the book to cancel the order if it still stands. A pass that begins after
+    D does so before anything else that it asks the book, also when a settlement is still undecided.
+    What the book matched before it closed the order, also between D and the cancellation, is brought
+    to its end and settled as for an ordinary order with `"cancel"` today, up to H. Then the job is
     finished. If the book does not answer, the worker tries again later. The day after which an
     ordinary job is given up has no meaning here; H takes its place.
-16. **At H everything stops**, also a pass that is under way and one that is finishing: no
-    request to a provider, no settlement, no answer. From 45 seconds after H any worker can take
-    the job up anew and finish it from what is stored, as a managed one: missing answers,
-    signatures, the finished record and the clean-up. That pass needs no portion, and asks
-    neither the book nor the owner's API key.
-17. **The look for jobs that are due does not depend on the Pool being on.** Today a tick of
-    the Pool's worker ends when the book does not answer its first question, before it has
-    looked through the stored jobs. A sealed job would wait until the Pool is back. For
-    sealed jobs the look comes first, and it runs at its interval in any case.
+16. **At H everything stops**, also a pass that is under way and one that is finishing: no request to a
+    provider, no settlement, no answer is sent from then on (rule 9). What was sent before is cut off
+    when the custody clock says H. From 45 seconds after H any worker can take the job up anew and
+    finish it from what is stored, as a managed one: missing answers, signatures, the finished record
+    and the clean-up. That pass needs no portion, and asks neither the book nor the owner's API key.
+17. **The look for jobs that are due does not depend on the Pool being on.** Today a tick of the Pool's
+    worker ends when the book does not answer its first question, before it has looked through the
+    stored jobs. A sealed job would wait until the Pool is back. So when the book does not answer, the
+    tick looks through the stored jobs for sealed ones that are due, at the usual interval. A gateway
+    without the Pool's clients does nothing else. When the book answers, today's scan of the stored
+    jobs finds the sealed ones together with the ordinary ones. The scan has the first choice of the
+    free workers when it is due. When it has given one to a sealed job, the orders that the book lists
+    have the first choice the next time.
 18. **Finishing** is that of a managed job, with these additions, in this order:
-    - **The decision.** The record says that the job is ending, with the status that its
-      summary will have and the code for every item without an answer. The status is
-      `completed` when every item has a kept answer, `failed` after a refusal (rule 4), and
-      otherwise `expired`. The code is the refusal's, or `batch_item_not_run`. The first such
-      write that the store takes stands. Every later worker goes on from it, also after H. From
-      then on no portion is claimed and no item is run, and the caller sees `finalizing`.
+    - **The decision.** The record says that the job is ending, with the status that its summary will
+      have and the code for every item without an answer. The status is `completed` when every item has
+      a kept answer, `failed` after a refusal (rule 4), and otherwise `expired`. The code is the
+      refusal's, or `batch_item_not_run`. Which kept answers the store has is read right before the
+      decision, or, by a pass that finds it made, when that pass begins. The missing answers and the
+      selection go by that one look. The first decision that the store takes stands. Every later
+      worker goes on from it, also after H. From then on no portion is claimed and no item is run, and
+      the caller sees `finalizing`.
     - **The missing answers.** Every item without a kept answer gets a signed error answer,
       under a run of the worker that finishes. So does an item whose kept answer the store no
       longer has. That is certain only when the store says that there is no such object; a
@@ -238,7 +247,7 @@ names them.
       says that this is final. The counts and the tokens are those of the named answers, each
       once. The cost is the sum of what the book had confirmed in the record. That comes before
       the first signature on a summary. Nothing changes it afterwards: every later worker signs
-      that same selection, or finds the summary. An answer that is lost after this makes the
+      that same selection, or finds the summary. An answer that is lost after the look makes the
       read fail, and is a case for "Money".
     - **The summary** carries that list. Then the finished record, the input's deletion, and the
       active record last. If a finished record for this manifest and this summary is there
@@ -249,13 +258,14 @@ names them.
     A record that says that the job is ending is not a finished job: the ordinary paths that
     move, sweep, give up or claim a Pool job never take a sealed record, in any state. An order
     that may still stand is cancelled once the decision is written, before H only. The end does
-    not wait for it.
+    not wait for it, and it may go out when the worker has let the job go already: the decision
+    stands, whoever holds the job.
 19. A portion that the record names and that is not settled when the job ends stays in the active
     record, beside the final selection, as unresolved: with its closing numbers, or, if it was
     still open, with what is needed to count them. The finished record takes it over when it is
     written. If the key is lost between the summary and that write, the summary stands, and the
-    active record stays until the bucket removes it. The portion is named in the job's
-    error-level line. A charge that the book
+    active record stays until the bucket removes it. An error-level line names the portion with its
+    numbers before the summary is written, so they are not lost with the key. A charge that the book
     made and the record never heard of leaves the ledger higher than the summary. Work for a
     portion that was not settled can stay unpaid until a person settles it, as step 3 says under
     "Money at the hard end".
@@ -367,7 +377,7 @@ workspace for both, found by the same check of the key.
   settles the portion with nothing delivered, no tokens and no charge, and a later portion elsewhere fills the
   order.
 - The end with the Pool switched off, with a book that does not answer, with a status check that is refused
-  because the key was deleted, with a kept answer that is gone before and after its portion closed and
+  because the key was deleted, with a kept answer that a pass finds gone before and after its portion closed and
   before and after the selection, with a settlement that was confirmed and never noted, and after a stop
   between any two steps of finishing, across H too: the status and the codes are those of the first
   decision, and a summary that was on its way names what every later worker would sign. A refusal whose
