@@ -59,9 +59,9 @@ class LookTests(unittest.TestCase):
 
     def look(self, *replies, api=None, lists=None, txt=None, names=True) -> list[str]:
         """`replies`: what each gateway of the membership record answers; `api`: what
-        answers behind the API's name; `lists`: each trust host's list; `txt`: the
-        record's marker; `names`: whether the record names any address. An exception
-        in place of an answer is raised."""
+        answers behind the API's name; `lists`: each trust host's list, or a word for
+        why it has none; `txt`: the record's marker; `names`: whether the record names
+        any address. An exception in place of an answer is raised."""
         gateways = {f"203.0.113.{number}": reply for number, reply in enumerate(replies or [answer(GOOD)], 1)}
         served = {API: api or answer(GOOD), **gateways}
         lists = [listing(), listing()] if lists is None else lists
@@ -90,26 +90,32 @@ class LookTests(unittest.TestCase):
             return result(served[ip])
 
         keys = skc.StaticKeySource({fixtures._KEY_PRIMARY.kid: fixtures._KEY_PRIMARY.public})
-        with (mock.patch.object(window, "custody_list", lambda host: result(lists[HOSTS.index(host)])),
+        with (mock.patch.object(window, "custody_lists", lambda clock: dict(zip(HOSTS, lists, strict=True))),
               mock.patch.object(socket, "getaddrinfo", resolve),
               mock.patch.object(subprocess, "run", dig),
               mock.patch.object(skc, "fetch_sealing_key", fetch),
               mock.patch.object(skc, "GoogleKeys", lambda issuer: keys),
               contextlib.redirect_stdout(self.output)):
-            return window.look(fixtures.FIXED_CLOCK)
+            self.wrong = window.look(fixtures.FIXED_CLOCK)
+        # What answers behind the API's name can be the balancer, and the log is public.
+        self.assertNotIn(API, self.output.getvalue() + "".join(self.wrong.values()))
+        return list(self.wrong.values())
 
     def test_every_address_is_asked_once_and_nothing_is_wrong(self) -> None:
         self.assertEqual(self.look(answer(GOOD), answer(GOOD), answer(GOOD)), [])
         self.assertEqual(sorted(self.asked), [API, "203.0.113.1", "203.0.113.2", "203.0.113.3"])
-        self.assertEqual(self.output.getvalue().count("can be sealed to for 100.0 hours more"), 4)
+        self.assertEqual(
+            sorted(re.findall("^(.*): the preferred key can be sealed to for 100.0 hours more$",
+                              self.output.getvalue(), re.MULTILINE)),
+            ["203.0.113.1", "203.0.113.2", "203.0.113.3", "api.trustedrouter.com"])
 
     def test_the_preferred_key_needs_twelve_hours_at_every_address(self) -> None:
         self.assertEqual(self.look(answer(12 * HOUR), api=answer(12 * HOUR)), [])
         short = "the preferred key can be sealed to for {} hours more"
         self.assertEqual(self.look(answer(GOOD), answer(12 * HOUR - 1), answer(GOOD)),
                          ["1 of 4 addresses: " + short.format("12.0")])
-        self.assertEqual(self.look(answer(11 * HOUR), answer(11 * HOUR)),
-                         ["2 of 3 addresses: " + short.format("11.0")])
+        self.assertEqual(self.look(answer(11 * HOUR), answer(9 * HOUR)),
+                         ["2 of 3 addresses: " + short.format("9.0")])
         self.assertEqual(self.look(api=answer(HOUR)), ["1 of 2 addresses: " + short.format("1.0")])
 
     def test_another_key_does_not_help(self) -> None:
@@ -118,7 +124,7 @@ class LookTests(unittest.TestCase):
         self.assertEqual(self.look(answer(HOUR, GOOD, preferred=1)), [])
         self.assertEqual(self.look(answer(HOUR, pending=True)),
                          ["1 of 2 addresses: the preferred key can be sealed to for 1.0 hours more"])
-        self.assertEqual(self.look(answer(GOOD, preferred=None)), ["1 of 2 addresses: no preferred key"])
+        self.assertEqual(self.look(answer(GOOD, preferred=None)), ["203.0.113.1: no preferred key"])
 
     def test_a_gateway_that_gives_no_answer_that_verifies(self) -> None:
         for reply, said in (
@@ -131,7 +137,19 @@ class LookTests(unittest.TestCase):
                 (TimeoutError("x"), "TimeoutError"),
                 (skc.CheckError("envelope_too_large"), "envelope_too_large")):
             with self.subTest(said):
-                self.assertEqual(self.look(answer(GOOD), reply, reply), [f"2 of 4 addresses: {said}"])
+                self.assertEqual(self.look(answer(GOOD), reply), [f"203.0.113.2: {said}"])
+                self.assertEqual(self.look(api=reply), [f"api.trustedrouter.com: {said}"])
+
+    def test_what_two_looks_find_can_be_compared(self) -> None:
+        # A short key is one finding, wherever it is. An answer is missing at one address.
+        for replies in ((answer(HOUR), answer(GOOD)), (answer(GOOD), answer(2 * HOUR))):
+            self.look(*replies)
+            self.assertEqual(list(self.wrong), ["key"])
+        missing, old = skc.FetchResponse(503), listing(4 * 86400)
+        self.look(missing, answer(GOOD, listed=old), api=missing, lists=[old, old])
+        self.assertEqual(list(self.wrong), ["list", API, "203.0.113.1"])
+        self.look(answer(GOOD), missing, txt="")
+        self.assertEqual(list(self.wrong), ["_gateway-vms.api.trustedrouter.com"])
 
     def test_the_name_of_the_api_has_to_resolve(self) -> None:
         self.assertEqual(self.look(api=socket.gaierror("x")), ["api.trustedrouter.com: gaierror"])
@@ -141,9 +159,11 @@ class LookTests(unittest.TestCase):
         one = ["203.0.113.1"]
         name = "_gateway-vms.api.trustedrouter.com: "
         differ = name + "the membership record and its marker do not agree"
-        self.assertEqual(self.look(txt=marker(one, NOW - 15 * 60)), [])
+        for good in (NOW - 15 * 60, NOW + 5 * 60):
+            self.assertEqual(self.look(txt=marker(one, good)), [])
         for txt, said in (
                 (marker(one, NOW - 15 * 60 - 1), name + "the membership record is not kept up"),
+                (marker(one, NOW + 5 * 60 + 1), name + "the membership record is not kept up"),
                 (marker([*one, "203.0.113.9"]), differ), (marker([]), differ), ("", differ),
                 (marker(one) * 2, differ), ("other.example.\n" + marker(one), differ),
                 (marker(one).replace("v2", "v1"), differ),
@@ -162,17 +182,20 @@ class LookTests(unittest.TestCase):
                                            lists=[old, old]), found)
 
     def test_the_newest_list_that_verifies_counts(self) -> None:
-        for other in (listing(4 * 86400), skc.CheckError("custody_list_signature")):
+        for other in (listing(4 * 86400), "custody_list_signature"):
             self.assertEqual(self.look(lists=[listing(), other]), [])
             self.assertEqual(self.look(lists=[other, listing()]), [])
         self.assertIn(f"{HOSTS[0]}: no custody list (custody_list_signature)\n", self.output.getvalue())
-        self.assertEqual(self.look(lists=[TimeoutError(), TimeoutError()]),
-                         ["no trust host serves a custody list that verifies"])
-        self.assertEqual(self.asked, [])
+        self.assertEqual(self.look(lists=["TimeoutError", "TimeoutError"]),
+                         ["no trust host serves a custody list that verifies and is within its times"])
+        self.assertEqual((self.asked, list(self.wrong)), ([], ["list"]))
 
 
 class RuleTests(unittest.TestCase):
-    def test_it_refuses_what_a_client_refuses(self) -> None:
+    def test_the_preferred_key_is_judged_as_in_the_shared_vectors(self) -> None:
+        """Each case that is about more than the list's signature: with the minute's
+        margin of a client in place of the twelve hours, the check takes the answers
+        that a client takes, and no other."""
         vectors = json.loads((ROOT / "testdata/sealed-batches/sealing-document.json").read_text(encoding="utf-8"))
         keys = skc.StaticKeySource({key["kid"]: skc.parse_rsa_jwk(key)
                                     for key in json.loads(vectors["jwks_json"])["keys"]})
@@ -197,33 +220,63 @@ class RuleTests(unittest.TestCase):
         self.assertGreater(len(judged), 30)
         self.assertLessEqual({"accepted", "preferred_epoch", "seal_window_margin", "document_form"}, judged)
 
-    def test_the_list_is_fetched_as_a_client_fetches_it(self) -> None:
-        good, asked = listing(), []
-        files = {HOSTS[0] + "/gcp/custody-accepted.json": good.raw,
-                 HOSTS[0] + "/gcp/custody-accepted.json.bundle": b"bundle"}
+    def custody_lists(self, served: dict[str, object], logged: int = NOW - 500) -> dict:
+        """`served`: what each address answers: bytes, a status, or how to read it."""
+        self.asked = []
 
         def opened(url, timeout):
-            asked.append(url)
+            self.asked.append(url)
             self.assertLessEqual(timeout, 10)
-            return contextlib.nullcontext(mock.Mock(status=self.status, read=io.BytesIO(files[url]).read))
+            given = served[url]
+            read = given if callable(given) else io.BytesIO(given if isinstance(given, bytes) else b"x").read
+            return contextlib.nullcontext(mock.Mock(status=given if isinstance(given, int) else 200, read=read))
 
         def verify(listed, bundle):
             self.assertEqual(bundle.read_bytes(), b"bundle")
-            return listed.read_bytes(), good.integrated_time
+            return listed.read_bytes(), logged
 
         with (mock.patch.object(window.urllib.request, "build_opener",
                                 lambda *handlers: mock.Mock(open=opened)),
               mock.patch.object(skc, "verify_custody_list_files", verify)):
-            self.status = 200
-            self.assertEqual(window.custody_list(HOSTS[0]), good)
-            # Plain addresses, with no request object that could carry a cache header.
-            self.assertEqual(asked, list(files))
-            self.status = 206
-            with self.assertRaisesRegex(skc.CheckError, "unexpected_response"):
-                window.custody_list(HOSTS[0])
-            self.status, files[asked[0]] = 200, b" " * (skc.MAX_CUSTODY_LIST_BYTES + 1)
-            with self.assertRaisesRegex(skc.CheckError, "unexpected_response"):
-                window.custody_list(HOSTS[0])
+            return window.custody_lists(fixtures.FIXED_CLOCK)
+
+    def test_the_list_is_fetched_as_a_gateway_fetches_it(self) -> None:
+        path, good = "/gcp/custody-accepted.json", listing()
+        served = {HOSTS[0] + path: good.raw, HOSTS[0] + path + ".bundle": b"bundle",
+                  HOSTS[1] + path: good.raw, HOSTS[1] + path + ".bundle": b"bundle"}
+        taken = release_custody.VerifiedList(good.raw, NOW - 500, good.parsed)
+        self.assertEqual(self.custody_lists(served), {HOSTS[0]: taken, HOSTS[1]: taken})
+        # Plain addresses, with no request object that could carry a cache header.
+        self.assertEqual(sorted(self.asked), sorted(served))
+        never = threading.Event()
+        self.addCleanup(never.set)
+        for name, given, said in (
+                (path, 206, "unexpected_response"),
+                (path, b" " * (skc.MAX_CUSTODY_LIST_BYTES + 1), "unexpected_response"),
+                (path + ".bundle", b" " * (skc.MAX_CUSTODY_BUNDLE_BYTES + 1), "unexpected_response"),
+                # No single wait is long, but the last byte comes too late.
+                (path, lambda limit: never.wait(5), "no answer in time")):
+            with self.subTest(name=name, said=said), mock.patch.object(window, "FILE_SECONDS", 0.5):
+                self.assertEqual(self.custody_lists({**served, HOSTS[0] + name: given}),
+                                 {HOSTS[0]: said, HOSTS[1]: taken})
+        self.assertEqual(window.FILE_SECONDS, 10)
+
+    def test_a_list_that_is_not_within_its_times_is_not_taken(self) -> None:
+        def taken(issued: int, expires: int, logged: int) -> bool:
+            raw = fixtures._make_custody_list_bytes(issued_at=issued, expires_at=expires)
+            served = {host + path: data for host in HOSTS
+                      for path, data in zip(window.LIST_FILES, (raw, b"bundle"), strict=True)}
+            found = self.custody_lists(served, logged)[HOSTS[0]]
+            return found != "not within its times" and found.raw == raw
+
+        later = NOW + 86400
+        for issued, expires, logged, good in (
+                (NOW - 600, later, NOW - 600, True),
+                (NOW - 600, NOW + 1, NOW - 600, True), (NOW - 600, NOW, NOW - 600, False),
+                (NOW - 600, later, NOW - 900, True), (NOW - 600, later, NOW - 901, False),
+                (NOW + 300, later, NOW + 300, True), (NOW + 301, later, NOW + 301, False)):
+            with self.subTest(issued=issued - NOW, expires=expires - NOW, logged=logged - NOW):
+                self.assertEqual(taken(issued, expires, logged), good)
 
     def test_a_call_that_hangs_holds_nothing_up(self) -> None:
         never = threading.Event()
@@ -233,7 +286,7 @@ class RuleTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
-    def run_main(self, *looks: list[str]) -> tuple[int, str]:
+    def run_main(self, *looks: dict[str, str]) -> tuple[int, str]:
         self.pauses, output = [], io.StringIO()
         with (mock.patch.object(window, "look", mock.Mock(side_effect=looks)) as look,
               mock.patch.object(window.time, "sleep", self.pauses.append),
@@ -243,18 +296,25 @@ class CommandTests(unittest.TestCase):
         return code, output.getvalue()
 
     def test_a_good_look_ends_it(self) -> None:
-        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.run_main({})[0], 0)
         self.assertEqual(self.pauses, [])
-        code, output = self.run_main(["one"], ["two"], ["three"], [])
+        code, output = self.run_main({"key": "one"}, {"key": "two"}, {"key": "three", "list": "four"}, {})
         self.assertEqual((code, self.pauses), (0, [600, 600, 600]))
-        self.assertIn("\n  - three\n", output)
+        self.assertIn("\n  - three\n  - four\n", output)
         self.assertNotIn("::error::", output)
 
-    def test_four_bad_looks_fail_with_what_the_last_one_found(self) -> None:
-        code, output = self.run_main(["one"], ["two"], ["three"], ["four", "five"])
+    def test_it_fails_for_what_the_last_two_looks_found(self) -> None:
+        code, output = self.run_main({"x": "one"}, {"y": "two"}, {"key": "three", "list": "four", "z": "five"},
+                                     {"key": "six", "y": "seven", "list": "eight"})
         self.assertEqual((code, self.pauses), (1, [600, 600, 600]))
-        self.assertEqual(re.findall("^::error::(.*)$", output, re.MULTILINE), ["four", "five"])
+        self.assertEqual(re.findall("^::error::(.*)$", output, re.MULTILINE), ["six", "eight"])
+        self.assertIn("\n  - seven\n", output)
         self.assertIn(window.WHAT_TO_DO, output)
+
+    def test_unrelated_findings_do_not_fail_it(self) -> None:
+        code, output = self.run_main({"x": "one"}, {"y": "two"}, {"x": "three"}, {"y": "four"})
+        self.assertEqual((code, self.pauses), (0, [600, 600, 600]))
+        self.assertNotIn("::error::", output)
 
 
 class RepositoryTests(unittest.TestCase):

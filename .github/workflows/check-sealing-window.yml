@@ -2,8 +2,8 @@ name: Check sealing keys (gcp)
 
 # Clients seal batches to a key that the gateways hand out, for seven days
 # each. This looks every hour whether the key that clients would use now is good
-# for another twelve hours, and whether the signed custody list is renewed. What
-# it asks, and what to do when it fails: tools/sealing_window_check.py.
+# for another twelve hours, and how old the published custody list is. What it
+# asks, and what to do when it fails: tools/sealing_window_check.py.
 #
 # It only fails. infra/trust_check_alerts.tf in Lore-Hex/quill-router reads the
 # badge of such checks and notifies.
