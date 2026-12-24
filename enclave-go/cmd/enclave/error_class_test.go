@@ -123,6 +123,7 @@ func TestErrorClassNamesMapleStartFailures(t *testing.T) {
 		"maple_adapter_unavailable":       maple.ErrAdapterUnavailable,
 		"maple_no_adapter_status":         maple.ErrInvalidAdapterStatus,
 		"maple_upstream_error_unreadable": maple.ErrUpstreamErrorUnreadable,
+		"maple_tunnel_unused":             maple.ErrTunnelUnused,
 		"maple_start_failed":              errors.New("llm/maple: encrypted request verification failed"),
 		"maple_response_invalid":          errors.New("llm/maple: encrypted response incomplete or invalid"),
 	} {

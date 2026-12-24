@@ -964,8 +964,8 @@ func TestSealedPoolItemUnderAWrongPairing(t *testing.T) {
 }
 
 // helperPoolLLM stands in for a provider that is reached through a separate
-// process. Its client refuses a request that carries the batch worker's check
-// and reports that to the job, as those of maple and privatemode do.
+// process where the batch worker's check cannot be asked. Its client refuses a
+// request that carries one and reports that to the job, as privatemode's does.
 type helperPoolLLM struct{ calls atomic.Int64 }
 
 func (f *helperPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
@@ -976,14 +976,33 @@ func (f *helperPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAICh
 	return (&auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}).InvokeStreaming(ctx, req, anthropicReq, out, options...)
 }
 
+// TestSealedPoolItemUnderAPortionOfMaple: maple's client asks the batch
+// worker's check for its process, so an item of a sealed Pool batch runs there
+// as at any other confidential provider.
+func TestSealedPoolItemUnderAPortionOfMaple(t *testing.T) {
+	grant := sealedPoolGrant()
+	grant.Provider, grant.Model, grant.UpstreamModel = "maple", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1214"
+	grant.EndpointID = grant.Model + "@maple/prepaid"
+	for _, request := range poolItemRequests {
+		t.Run(request.name, func(t *testing.T) {
+			client := &auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}
+			run := runPoolItemUnder(t, sendcheck.With(context.Background(), func() error { return nil }), true, request, client, grant)
+			if calls, options, _, _ := client.snapshot(); run.err != nil || run.status != http.StatusOK || !run.outcome.Settled || calls != 1 ||
+				len(options) != 1 || options[0].Provider != "maple" || options[0].UpstreamModel != grant.UpstreamModel {
+				t.Fatalf("ExecuteGranted = %d, %+v, %v after %d calls with %+v; want an answer of maple's", run.status, run.outcome, run.err, calls, options)
+			}
+		})
+	}
+}
+
 // TestSealedPoolItemUnderAPortionOfAHelperProvider: the client of a provider
-// that is reached through a separate process is not even asked for an item of a
-// sealed Pool batch, since the refusal that it reports stops the whole job. The
-// run notes a refusal that is not the request's own, so the batch worker gives
-// the portion back and leaves the item open. An ordinary Pool item runs there.
+// that is reached through a separate process where the check cannot be asked is
+// not even called for an item of a sealed Pool batch, since the refusal that it
+// reports stops the whole job. The run notes a refusal that is not the
+// request's own, so the batch worker gives the portion back and leaves the item
+// open. An ordinary Pool item runs there.
 func TestSealedPoolItemUnderAPortionOfAHelperProvider(t *testing.T) {
 	for _, provider := range []struct{ name, model, upstream string }{
-		{"maple", "amazon/ergo", "ergo"},
 		{"privatemode", "z-ai/glm-5.3", "glm-5.3"},
 	} {
 		grant := sealedPoolGrant()

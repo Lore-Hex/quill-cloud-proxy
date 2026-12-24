@@ -171,20 +171,26 @@ Consequences, each of which S or R said otherwise:
   sealed item is copied to a broadcast destination.
 - **An item goes only where it can be asked for.** The worker's check is
   asked right before every request that carries anything of an item. Three
-  routes go through a separate process, where that cannot be done: Maple,
-  Privatemode and NEAR AI's GLM-5.3-Flash. Their clients refuse an item,
-  and such a refusal stops the job's work until a later pass, not the item
-  alone. The control plane does not know this, so the gateway takes those
-  routes out of what it is offered for an item and goes on with the rest,
-  in the order in which it was given. For a request that asks for
-  confidential or trusted providers alone it also takes out a route that
-  its own list does not admit, so that a route which the catalog has
-  gained since the release does not keep an item from the admitted ones.
-  An item for which nothing is left is answered with `400
-  sealed_route_unavailable` and is not charged. A request that allows no
-  fallbacks is given one route by the control plane; with several, an item
-  is refused. An ordinary request is offered, and refused, what it was
-  before.
+  providers are reached through a separate process, which cannot ask it.
+  For Maple the gateway asks: the process of an item's request gets its
+  connections through a tunnel of the gateway, and the check is asked
+  there, before each connection and each piece that the process sends,
+  until Maple's answer begins. Privatemode's process serves many requests
+  over connections of its own, so nobody can ask there for one item, and
+  for NEAR AI's GLM-5.3-Flash the gateway does not ask. The clients of
+  these two refuse an item, and such a refusal stops the job's work until
+  a later pass, not the item alone. The control plane does not know this,
+  so the gateway takes those routes out of what it is offered for an item
+  and goes on with the rest, in the order in which it was given. For a
+  request that asks for confidential or trusted providers alone it also
+  takes out a route that its own list does not admit, so that a route
+  which the catalog has gained since the release does not keep an item
+  from the admitted ones. If admitted routes were offered and none of them
+  is left, the item is answered with `400 sealed_route_unavailable` and is
+  not charged; if none was admitted, it gets the refusal that an ordinary
+  request gets. A request that allows no fallbacks is given one route by
+  the control plane; with several, an item is refused. An ordinary request
+  is offered, and refused, what it was before.
 - **A sealed create never selects another path.** It has an entry point
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in

@@ -369,7 +369,8 @@ func sealedItemOrder(batchID string) (string, bool) {
 // through on a confidential route that the Pool does not have.
 //
 // Nor is the grant one of a provider that is reached through a separate process
-// (HelperProvider). That provider's client would refuse the item too, but its
+// where the batch's check cannot be asked (HelperProvider). That provider's
+// client would refuse the item too, but its
 // refusal stops everything that the job does, giving the portion back included,
 // so the job's next pass would go on with the same portion. Refused here, the
 // portion ends unused and the job goes on to another one.
@@ -430,10 +431,11 @@ func validateSealedEmbeddingsAuthorization(ctx context.Context, req *qtypes.Embe
 // the first of them the authorization's own. The control plane's catalog does
 // not know which routes those are. An item does not take
 //
-//   - a route through a separate process (HelperRoute). The provider's client
-//     refuses a request that carries the batch's check, and that refusal stops
-//     all of the job's work, not only the item's: every later pass would begin
-//     with the same route and stop again, until the job's time is over.
+//   - a route through a separate process where the batch's check cannot be
+//     asked (HelperRoute). The provider's client refuses a request that carries
+//     the check, and that refusal stops all of the job's work, not only the
+//     item's: every later pass would begin with the same route and stop again,
+//     until the job's time is over.
 //   - for a request that asks for confidential or trusted providers alone, a
 //     route that this build does not admit as one (privateRouteAllowed). For an
 //     ordinary request one such route has the whole authorization refused

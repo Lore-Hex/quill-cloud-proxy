@@ -6,8 +6,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/http"
-	"time"
 
 	"github.com/mdlayher/vsock"
 	"golang.org/x/sys/unix"
@@ -17,15 +15,11 @@ func platformEnvironment(ctx context.Context) ([]string, func(), error) {
 	if err := enableLoopback(); err != nil {
 		return nil, nil, err
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	tunnel, stop, err := startTunnel(ctx, func(port uint32) (net.Conn, error) { return vsock.Dial(3, port, nil) })
 	if err != nil {
 		return nil, nil, err
 	}
-	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 4096,
-		Handler: tunnelHandler(ctx, func(port uint32) (net.Conn, error) { return vsock.Dial(3, port, nil) })}
-	go func() { _ = server.Serve(listener) }()
-	return []string{"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", "HTTPS_PROXY=http://" + listener.Addr().String()},
-		func() { _ = server.Close() }, nil
+	return []string{"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", tunnel}, stop, nil
 }
 
 func enableLoopback() error {

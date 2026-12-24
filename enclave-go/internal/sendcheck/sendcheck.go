@@ -42,7 +42,8 @@ func Check(ctx context.Context) error {
 // It removes only this check, retaining cancellation and all other context.
 func Accounting(ctx context.Context) context.Context { return With(ctx, nil) }
 
-// ErrHelperUnavailable is retryable: separate processes cannot ask this check.
+// ErrHelperUnavailable is retryable: a route through a separate process whose
+// requests this process cannot hold back.
 var ErrHelperUnavailable = errors.New("sendcheck: format 3 helper route unavailable")
 
 type refusalKey struct{}
@@ -53,8 +54,10 @@ func OnRefusal(ctx context.Context, fn func(error)) context.Context {
 	return context.WithValue(ctx, refusalKey{}, fn)
 }
 
-// RefuseHelper keeps checked operations off separate-process routes until a
-// reviewed cross-process permission and clearance protocol exists.
+// RefuseHelper keeps checked operations off a route through a separate process,
+// which cannot ask the check, when nothing on this side can ask it for the
+// process right before its requests leave. internal/maple can: its process sends
+// through a tunnel of the gateway, and is asked for there.
 func RefuseHelper(ctx context.Context) error {
 	if fn, _ := ctx.Value(key{}).(check); fn == nil {
 		return nil

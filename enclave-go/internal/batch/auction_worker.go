@@ -1386,9 +1386,10 @@ func (s *Service) runAuctionGrant(
 	upstream, ok := s.auction.Route(provider, model)
 	if sealedPoolJob(aj) && trustedrouter.HelperProvider(provider) {
 		// No item of a sealed job goes to a provider that is reached through a
-		// separate process (docs/design/sealed-pool-orders.md, "Providers that
-		// a sealed item does not go to"). For such a job this grant is one that
-		// the gateway cannot run: it is settled with nothing delivered.
+		// separate process where the job's check cannot be asked
+		// (docs/design/sealed-pool-orders.md, "A provider that a sealed item
+		// does not go to"). For such a job this grant is one that the gateway
+		// cannot run: it is settled with nothing delivered.
 		ok = false
 	}
 	open := false

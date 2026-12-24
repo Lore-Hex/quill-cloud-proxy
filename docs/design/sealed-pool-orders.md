@@ -219,13 +219,18 @@ allow new items and charges without another look at the buyer's key, as for ever
 today. So disabling the key does not cancel an order, and the public text says so. It can make
 the owner's reads, status checks and cancellation fail. Finishing needs no live key.
 
-**Providers that a sealed item does not go to.** Maple and Privatemode are reached through a separate process of
-the gateway, where the check of rule 9 cannot be made right before a request leaves. No sealed item goes there,
-that of a managed job neither. The book does not know which orders are sealed, and can match one with an offer of
-theirs. The worker runs nothing under such a portion, reports nothing about the provider, and settles the portion
-with nothing delivered, as it does today for one that its gateway cannot run. Nothing is charged, and the order
-goes on for the rest of its life. If only these two sell in that time, the job ends as `expired`. The public text
-names them.
+**A provider behind a separate process.** Maple and Privatemode are reached through a separate process of the
+gateway, which cannot ask the question of rule 9 itself. For an item at Maple the gateway asks for it: the process
+of that one request gets its connections from the gateway, which asks before each of them and right before each
+piece that the process sends goes out, until Maple's answer begins. A refusal ends the attempt, and nothing more
+is let out. An answer that comes although nothing went to Maple in this way is not taken.
+
+**A provider that a sealed item does not go to.** Privatemode's process serves many requests over connections of
+its own, so nobody can ask there for one item. No sealed item goes there, that of a managed job neither. The book
+does not know which orders are sealed, and can match one with an offer of Privatemode's. The worker runs nothing
+under such a portion, reports nothing about the provider, and settles the portion with nothing delivered, as it
+does today for one that its gateway cannot run. Nothing is charged, and the order goes on for the rest of its life.
+If only Privatemode sells in that time, the job ends as `expired`. The public text names it.
 
 ## The end
 
@@ -402,9 +407,11 @@ workspace for both, found by the same check of the key.
 - An item's deadline on either side of the provider's first response: which of the two gives an answer, and
   which leaves the item to a later portion.
 - A match between D and a cancellation that took long.
-- A portion at Maple or Privatemode: the worker sends the provider no item and the book no overload report. It
-  settles the portion with nothing delivered, no tokens and no charge, and a later portion elsewhere fills the
-  order.
+- An item at Maple: the question comes before the process starts, and until Maple's answer begins before each
+  connection and before each piece that is sent. After a refusal at any of them nothing more is let out, and it
+  is not held against Maple. An attempt that has ended asks nothing any more.
+- A portion at Privatemode: the worker sends the provider no item and the book no overload report. It settles
+  the portion with nothing delivered, no tokens and no charge, and a later portion elsewhere fills the order.
 - The end with the Pool switched off, with a book that does not answer, with a status check that is refused
   because the key was deleted, with a kept answer that a pass finds gone before and after its portion closed and
   before and after the selection, with a settlement that was confirmed and never noted, and after a stop
@@ -437,9 +444,8 @@ workspace for both, found by the same check of the key.
   charges against the signed summary: equal when the record had noted every charge before the selection.
   Whatever the ledger has more belongs to portions that are unresolved in the record.
 
-The orders that are filled need a confidential provider that sells in the book at that time, and not one of
-the two that sealed items do not go to. Without one
-they cannot be shown, and the switch stays where it is.
+The orders that are filled need a confidential provider that sells in the book at that time, and not the one that
+sealed items do not go to. Without one they cannot be shown, and the switch stays where it is.
 
 ## What changes in the other texts
 
