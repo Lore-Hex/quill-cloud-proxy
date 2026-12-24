@@ -808,20 +808,8 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 // is open and checked, the lease is decided (checkLease) right before it is
 // returned. The caller clears the requests.
 func (s *Service) openSealedInput(ctx context.Context, op *storageOperation) (encryptedPayload, error) {
-	inputName := inputObjectName(op.job.batchID)
-	input, err := s.store.Get(ctx, inputName)
+	plaintext, err := s.openSealedObject(ctx, op, inputObjectName(op.job.batchID))
 	if err != nil {
-		return encryptedPayload{}, err
-	}
-	if err := op.check(); err != nil {
-		return encryptedPayload{}, err
-	}
-	plaintext, err := s.storage.protector.open(ctx, op.job, inputName, input.Data)
-	if err != nil {
-		err = op.rememberError(err)
-		if errors.Is(err, errHeldArtifact) {
-			return encryptedPayload{}, fmt.Errorf("%w: %w", errSealedInput, err)
-		}
 		return encryptedPayload{}, err
 	}
 	var payload encryptedPayload
@@ -840,4 +828,25 @@ func (s *Service) openSealedInput(ctx context.Context, op *storageOperation) (en
 		return encryptedPayload{}, err
 	}
 	return payload, nil
+}
+
+// openSealedObject reads the stored input of a sealed job of either kind and
+// opens it under the job's verified context. The caller clears the plaintext.
+func (s *Service) openSealedObject(ctx context.Context, op *storageOperation, name string) ([]byte, error) {
+	input, err := s.store.Get(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := op.check(); err != nil {
+		return nil, err
+	}
+	plaintext, err := s.storage.protector.open(ctx, op.job, name, input.Data)
+	if err != nil {
+		err = op.rememberError(err)
+		if errors.Is(err, errHeldArtifact) {
+			return nil, fmt.Errorf("%w: %w", errSealedInput, err)
+		}
+		return nil, err
+	}
+	return plaintext, nil
 }

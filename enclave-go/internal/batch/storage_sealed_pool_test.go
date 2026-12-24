@@ -313,8 +313,8 @@ func TestSealedPoolManifest(t *testing.T) {
 
 // Every ordinary path of the Pool's worker leaves a sealed job alone,
 // whatever its record says and however old it is: nothing is written or
-// deleted, and the control plane is not called. (The hooks that take one
-// are scanSealedPoolJob and sealedPoolOrderReady.)
+// deleted, and the control plane is not called. (The hooks that take one are
+// scanSealedPoolJob and sealedPoolOrderReady: TestSealedPoolJobIsTaken.)
 func TestOrdinaryPoolPathsLeaveASealedJobAlone(t *testing.T) {
 	registered := func(change func(*auctionJob)) func(*auctionJob) {
 		return func(aj *auctionJob) {
@@ -348,11 +348,6 @@ func TestOrdinaryPoolPathsLeaveASealedJobAlone(t *testing.T) {
 				if err != nil || !sealedPoolJob(aj) {
 					t.Fatalf("load = %v, sealed = %v", err, sealedPoolJob(aj))
 				}
-				if !f.service.scanAuctionObject(t.Context(), ObjectMeta{Name: f.name, Generation: before.Generation}) {
-					t.Fatal("the scan could not deal with the job")
-				}
-				f.service.waitAuctionWorkerIdle()
-				f.service.processAuctionReadyOrder(t.Context(), trustedrouter.AuctionReadyOrder{OrderID: aj.OrderID, BatchID: aj.ID})
 				f.service.sweepRegisteringAuctionJob(t.Context(), before, aj)
 				f.service.processAuctionDeadline(t.Context(), before, aj)
 			}

@@ -289,6 +289,12 @@ type auctionJobLease struct {
 	leaseUntil      atomic.Int64 // the job's LeaseUntil as written last, read without mu
 	leaseLost       atomic.Bool
 
+	// held is the operation of a sealed job, which holds the lease as well
+	// (holdOperation), and elapsedUntil the lease's end on the elapsed
+	// clock. Every other job has neither, and its lease is as it was.
+	held         *storageOperation
+	elapsedUntil time.Time
+
 	expiredOnce sync.Once
 }
 
@@ -415,6 +421,9 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	if mutate != nil {
 		mutate(&next)
 	}
+	if l.held != nil {
+		return l.renewHeld(ctx, next, nil)
+	}
 	next.LeaseOwner = l.service.workerID
 	next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
 	next.Results = nil
@@ -517,6 +526,9 @@ func (l *auctionJobLease) releaseAt(ctx context.Context, nextAttemptAt int64) er
 	next.LeaseUntil = 0
 	next.NextAttemptAt = max(nextAttemptAt, 0)
 	next.Results = nil
+	if l.held != nil {
+		return l.releaseHeld(ctx, next)
+	}
 	return l.put(ctx, next, ShadowRewrite)
 }
 
@@ -753,6 +765,9 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 }
 
 func (s *Service) claimAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) (*auctionJobLease, bool, error) {
+	if sealedPoolJob(aj) {
+		return s.claimSealedPoolJob(ctx, stored, aj)
+	}
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, s.shadowWorkerOperation(aj.LeaseOwner, aj.LeaseUntil))
 	now := s.now()
