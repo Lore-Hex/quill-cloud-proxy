@@ -69,11 +69,11 @@ func TestSignedStream(t *testing.T) {
 func TestGatewayReleasePin(t *testing.T) {
 	verify := options("synthetic", nil).GatewayVerification.DeploymentVerifier
 	var deployment near.MeasuredDeployment
-	deployment.RuntimeMeasurements.ComposeHash = "38f2b5bb0a6d02b3639073dd833913122dc43fc30afcb874c23ad60db7c895c1"
+	deployment.RuntimeMeasurements.ComposeHash = "a01a501d51f8f4873c6498fe1bf895d545af7146d4dbff3c4d8ef10b4920b790"
 	if verify(t.Context(), deployment) != nil {
 		t.Fatal("reviewed Cloud API deployment refused")
 	}
-	deployment.RuntimeMeasurements.ComposeHash = "f8d01d5b5d8ba4b1f594a7bb92a9283f339435fd1da044860febaa9dc4a95e5d"
+	deployment.RuntimeMeasurements.ComposeHash = "38f2b5bb0a6d02b3639073dd833913122dc43fc30afcb874c23ad60db7c895c1"
 	if verify(t.Context(), deployment) == nil {
 		t.Fatal("superseded Cloud API deployment accepted")
 	}
