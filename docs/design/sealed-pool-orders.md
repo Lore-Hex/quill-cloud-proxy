@@ -407,8 +407,9 @@ workspace for both, found by the same check of the key.
 - An item's deadline on either side of the provider's first response: which of the two gives an answer, and
   which leaves the item to a later portion.
 - A match between D and a cancellation that took long.
-- An item at Maple: the question comes before the process starts, before each connection and before each piece
-  that is sent. After a refusal at any of them nothing more is let out, and it is not held against Maple.
+- An item at Maple: the question comes before the process starts, and until Maple's answer begins before each
+  connection and before each piece that is sent. After a refusal at any of them nothing more is let out, and it
+  is not held against Maple. An attempt that has ended asks nothing any more.
 - A portion at Privatemode: the worker sends the provider no item and the book no overload report. It settles
   the portion with nothing delivered, no tokens and no charge, and a later portion elsewhere fills the order.
 - The end with the Pool switched off, with a book that does not answer, with a status check that is refused

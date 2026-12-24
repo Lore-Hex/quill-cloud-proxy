@@ -51,7 +51,7 @@ var (
 	ErrInvalidAdapterStatus = errors.New("maple: invalid encrypted adapter status")
 	// The helper's front-enclave attestation was refused: an invalid Nitro
 	// document, or a PCR0 neither pinned nor found in Maple's signed history,
-	// which includes the history being unreachable (always so on AWS).
+	// which includes the history being unreachable.
 	ErrAttestationRejected     = errors.New("maple: front enclave attestation rejected")
 	ErrRequestFailed           = errors.New("maple: encrypted request failed before a response")
 	ErrResponseStartTimeout    = errors.New("maple: encrypted response did not start in time")
@@ -170,7 +170,8 @@ type processStarter func(context.Context, []byte, uint32) (process, error)
 // field. Empty scopes get fresh roots and cannot share a provider prompt cache.
 // The caller must close the body, including on cancellation or translation error.
 // If ctx carries a check (internal/sendcheck), it is asked before everything
-// that the helper sends (sendGuard), and its refusal is returned as it is.
+// that the helper sends until Maple's answer begins (sendGuard), and its
+// refusal is returned as it is.
 func Start(ctx context.Context, key, scope string, body []byte) (int, io.ReadCloser, error) {
 	return start(ctx, key, scope, body, startProcess)
 }

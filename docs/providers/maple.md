@@ -235,8 +235,9 @@ What changes and what does not:
   GCP and Azure connect directly, except for an item of a sealed batch: its
   helper is given a tunnel of the same kind on every cloud, where the gateway
   asks the batch worker's check before each connection and each piece that
-  the helper sends (`internal/maple/guard.go`). On GCP and Azure the tunnel
-  dials the two fixed destinations itself.
+  the helper sends, until the helper says that Maple's answer has begun
+  (`internal/maple/guard.go`). On GCP and Azure the tunnel dials the two fixed
+  destinations itself.
 - Availability while the static pin is stale: each request starts its own
   helper, so every request fetches the history (92 KB, about 35 ms extra in a
   local test). A GitHub rate limit or outage then fails those requests closed.
@@ -247,11 +248,11 @@ What changes and what does not:
   and orchestration clients see stays "llm/maple: encrypted request
   verification failed". `maple_attestation_rejected` means the document was
   invalid or its PCR0 was neither pinned nor found in the signed history,
-  which includes the history being unreachable (GitHub down or rate-limited;
-  always on AWS). Check the history fetch before suspecting an unsigned
-  rotation. `maple_tunnel_unused` means that the helper of a sealed item came
-  back with an answer although nothing went to Maple through its tunnel; the
-  answer is thrown away.
+  which includes the history being unreachable (GitHub down or rate-limited,
+  or an AWS host without 8146). Check the history fetch before suspecting an
+  unsigned rotation. `maple_tunnel_unused` means that the helper of a sealed
+  item came back with an answer although nothing went to Maple through its
+  tunnel; the answer is thrown away.
 - Logs: when Maple answers with an error status, `enclave.invoke_attempt`
   carries `upstream="http=<status>[;code=<code>][;funding]"`. The helper
   drains Maple's error body and relays only an allowlisted OpenSecret error

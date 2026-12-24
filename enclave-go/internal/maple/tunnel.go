@@ -12,8 +12,9 @@ const mapleFront = "enclave.trymaple.ai:443"
 
 // Each parent port has a fixed destination. TLS stays inside the helper;
 // the pinned Maple SDK chooses the production history URL and verifies PCRs.
+// tools/test_vsock_port_map.py reads the names and ports in this form.
 var tunnelPorts = map[string]uint32{
-	mapleFront:                      8136,
+	"enclave.trymaple.ai:443":       8136,
 	"raw.githubusercontent.com:443": 8146,
 }
 
@@ -31,7 +32,7 @@ func startTunnel(ctx context.Context, dial func(uint32) (net.Conn, error)) (sett
 }
 
 // tunnelHandler lets the helper connect to the fixed destinations. If ctx has a
-// guard, the guard is asked before each connection and each piece sent.
+// guard, it is asked for each connection and before each piece sent.
 func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) http.Handler {
 	guard := sendGuardOf(ctx)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +51,10 @@ func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) htt
 			return
 		}
 		defer upstream.Close()
+		if guard.mayConnect() != nil {
+			http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
 			http.Error(w, "tunnel unavailable", http.StatusBadGateway)
