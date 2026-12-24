@@ -8,12 +8,15 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -202,6 +205,52 @@ func TestPhalaManagedEmbeddingOnly(t *testing.T) {
 		if _, err := m.InvokeEmbedding(t.Context(), req, o); err == nil {
 			t.Fatal("unexpected dispatch")
 		}
+	}
+}
+
+// All requests are sent under one binding. The end of one of them, by the check
+// on its context or by the context, says nothing about the provider, so the
+// others go on with the binding. A failure of the provider ends it.
+func TestPhalaBindingOutlivesOneRequest(t *testing.T) {
+	m := &multiClient{phala: newOpenAICompatible("phala", "fixture")}
+	oldDial := providerTLSDial
+	t.Cleanup(func() { providerTLSDial = oldDial })
+	for _, tc := range []struct {
+		name  string
+		check func(cancel func()) error
+		dials int
+		keeps bool
+	}{
+		{name: "refused", check: func(func()) error { return errors.New("the claim has ended") }, keeps: true},
+		{name: "canceled", check: func(cancel func()) error { cancel(); return nil }, keeps: true},
+		{name: "the provider fails", check: func(func()) error { return nil }, dials: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dials := 0
+			providerTLSDial = func(context.Context, string, string) (net.Conn, error) {
+				dials++
+				return nil, errors.New("connection refused")
+			}
+			set := func(p phalaBinding) phalaBinding {
+				phalaSessions.mu.Lock()
+				defer phalaSessions.mu.Unlock()
+				return phalaSessions.replaceLocked(p)
+			}
+			end := time.Now().Add(time.Minute)
+			binding := set(phalaBinding{phalaProof: phalaProof{Session: "session", NotAfter: end.Unix()}, expires: end, clock: newPhalaClock()})
+			t.Cleanup(func() { set(phalaBinding{}) })
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, o := phalaSynthetic()
+			res, err := m.invokePhalaEmbedding(sendcheck.With(ctx, func() error { return tc.check(cancel) }), req, o)
+			if res != nil || !errors.Is(err, phalaTransport) || dials != tc.dials {
+				t.Fatalf("control: %v, %v after %d connections, want a request that did not get through after %d", res, err, dials, tc.dials)
+			}
+			if got := phalaSessions.valid(binding); got != tc.keeps {
+				t.Fatalf("the binding is still good for the others: %v, want %v", got, tc.keeps)
+			}
+		})
 	}
 }
 
