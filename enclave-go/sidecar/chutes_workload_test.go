@@ -17,7 +17,20 @@ import (
 )
 
 func TestChutesWorkloadVerification(t *testing.T) {
-	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, release := range []string{"1.6.0", "1.6.1", "1.6.2"} {
+		// The older releases retire at the turn of the year. These must not.
+		for _, now := range []time.Time{
+			time.Date(2026, 12, 31, 23, 59, 0, 0, time.UTC),
+			time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC),
+		} {
+			t.Run(release+" on "+now.Format(time.DateOnly), func(t *testing.T) {
+				testChutesWorkloadVerification(t, release, now)
+			})
+		}
+	}
+}
+
+func testChutesWorkloadVerification(t *testing.T, release string, now time.Time) {
 	nonce := strings.Repeat("ab", 32)
 	pub := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 1184))
 	deviceNonce := sha256.Sum256([]byte(nonce + pub))
@@ -65,7 +78,7 @@ func TestChutesWorkloadVerification(t *testing.T) {
 				}
 			}
 			req, m := makeChutesVerificationRequest(t, now, nonce, pub, mrtd, rtmrs, false)
-			m.Version = "1.6.0"
+			m.Version = release
 			switchCount := 1
 			m.SwitchCount = &switchCount
 			req.ConfigID, req.Version, req.GPUCount, req.ImageDigest = "config-1", "v1", 1, "sha256:"+strings.Repeat("11", 32)
@@ -130,9 +143,12 @@ func TestChutesWorkloadVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			v := &chutesVerifier{measurements: []chutesMeasurement{*m}, now: func() time.Time { return now }, nras: server.verifier(), verifyTDX: func([]byte) error { return nil }}
-			_, err = v.verify(context.Background(), req)
+			result, err := v.verify(context.Background(), req)
 			if (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want))) {
 				t.Fatalf("got %v; want %q", err, tc.want)
+			}
+			if tc.want == "" && !result.ExpiresAt.Equal(now.Add(2*time.Minute)) {
+				t.Fatalf("proof expires at %v, want the full two minutes from %v", result.ExpiresAt, now)
 			}
 		})
 	}
@@ -156,8 +172,9 @@ func TestChutesLegacyRetirement(t *testing.T) {
 	if _, err = v.verify(t.Context(), req); err == nil || !strings.Contains(err.Error(), "retired") {
 		t.Fatalf("legacy verification after retirement: %v", err)
 	}
-	v.measurements[0].Version = "1.6.0"
-	if _, err = v.verify(t.Context(), req); err == nil || !strings.Contains(err.Error(), "workload") {
-		t.Fatalf("modern VM with legacy evidence: %v", err)
+	for _, v.measurements[0].Version = range []string{"1.6.0", "1.6.1", "1.6.2"} {
+		if _, err = v.verify(t.Context(), req); err == nil || !strings.Contains(err.Error(), "workload") {
+			t.Fatalf("modern VM with legacy evidence: %v", err)
+		}
 	}
 }
