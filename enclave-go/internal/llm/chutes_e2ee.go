@@ -280,17 +280,22 @@ func (c *chutesE2EEClient) resolveChuteID(ctx context.Context, apiKey, model str
 	return "", fmt.Errorf("llm/chutes: model %q is not an active confidential chute", model)
 }
 
-// refusedFetch is the error of a shared fetch that ended because the check on
-// the context of the invocation that made it refused a send.
-type refusedFetch struct{ error }
+// endedFetch is the error of a shared fetch that ended with the invocation that
+// made it: the check on that one's context refused a send, or the context was
+// over.
+type endedFetch struct {
+	error
+	refused bool
+}
 
 // fetchOnce makes one fetch for all invocations that want key at the same time,
-// on the context of the one that came first. The check on that context
-// (internal/sendcheck) can refuse the send: an item of a sealed batch is held
-// back once its worker may not go on with it. That is no failure of the
-// provider and is about that item alone, so one of the others then fetches on
-// its own context. Whoever fetched does not wait again, so this ends. A fetch
-// whose invocation was canceled still ends for all of them.
+// on the context of the one that came first. The fetch can end with that one
+// alone: it was canceled or its time was over, or the check on its context
+// (internal/sendcheck) refused the send, as for an item of a sealed batch that
+// its worker may not go on with. That is no failure of the provider, so one of
+// the others then fetches on its own context. Whoever fetched does not wait
+// again, so this ends. An invocation that was canceled along with the one that
+// fetched makes no fetch of its own and gets the same error.
 func fetchOnce(ctx context.Context, group *singleflight.Group, key string, fetch func(context.Context) (any, error)) (any, error) {
 	for {
 		own := false
@@ -298,17 +303,17 @@ func fetchOnce(ctx context.Context, group *singleflight.Group, key string, fetch
 			own = true
 			watched, sends := sendcheck.WithWatch(ctx)
 			value, err := fetch(watched)
-			if err != nil && sends.Refused() {
-				return nil, refusedFetch{err}
+			if err != nil && (sends.Refused() || ctx.Err() != nil) {
+				return nil, endedFetch{err, sends.Refused()}
 			}
 			return value, err
 		})
-		refused, ok := err.(refusedFetch)
+		ended, ok := err.(endedFetch)
 		if !ok {
 			return value, err
 		}
-		if own {
-			return nil, refused.error
+		if own || (!ended.refused && ctx.Err() != nil) {
+			return nil, ended.error
 		}
 	}
 }
