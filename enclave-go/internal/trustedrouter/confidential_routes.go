@@ -46,23 +46,26 @@ var confidentialRoutes = map[[3]string]bool{
 }
 
 // helperProviders are the providers of confidentialRoutes that the gateway
-// reaches through a separate process of its own. A request handed to one leaves
-// at a moment that this process does not see, so the check that a sealed batch
-// asks right before each request cannot be asked there, and the provider's
-// client refuses a request that carries one (sendcheck.RefuseHelper).
-var helperProviders = map[string]bool{"maple": true, "privatemode": true}
+// reaches through a separate process of its own whose requests leave at a
+// moment that the gateway does not see. The check that a sealed batch asks
+// right before each request cannot be asked there, and the provider's client
+// refuses a request that carries one (sendcheck.RefuseHelper). Maple is not one
+// of them: its process sends an item's request through a tunnel of the gateway,
+// where the check is asked (internal/maple).
+var helperProviders = map[string]bool{"privatemode": true}
 
-// HelperProvider reports whether the gateway reaches provider through a
-// separate process. No item of a sealed batch goes to such a provider.
+// HelperProvider reports whether provider is one of helperProviders. No item of
+// a sealed batch goes to such a provider.
 func HelperProvider(provider string) bool { return helperProviders[provider] }
 
 // nearHelperModel is the one model of near-ai that the gateway reaches through
-// a separate process (internal/llm, nearGLM). The provider's other models are
-// asked over the gateway's own connections.
+// such a process (internal/llm, nearGLM). The provider's other models are asked
+// over the gateway's own connections.
 const nearHelperModel = "z-ai/glm-5.3-flash"
 
 // HelperRoute reports whether the gateway reaches a route through a separate
-// process, so that no item of a sealed batch can be sent there. The provider's
+// process where a sealed batch's check cannot be asked, so that no item of one
+// can be sent there. The provider's
 // name is read as the provider loop reads it (internal/llm,
 // normalizeDirectProvider). For near-ai either of the route's two model names
 // can lead to that process (directModelID), so either one is enough here.

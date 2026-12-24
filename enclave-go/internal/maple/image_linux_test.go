@@ -9,8 +9,11 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
 func TestMapleMeasuredHelperPaidSynthetic(t *testing.T) {
@@ -73,16 +76,26 @@ func TestMapleMeasuredHelperRejectsFakeCredential(t *testing.T) {
 	if os.Getenv("TR_MAPLE_IMAGE_TEST") != "1" {
 		t.Skip("requires isolated image harness and live attestation endpoint")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
-	defer cancel()
-	body := []byte(`{"model":"deepseek-v4-1-flash-1017-uncensored","messages":[{"role":"user","content":"PONG"}],"max_tokens":1,"stream":true}`)
-	status, response, err := Start(ctx, "deliberately-invalid-maple-key", "isolated-image-test", body)
-	if err != nil {
-		t.Fatalf("measured helper failed before authenticated status: %v", err)
-	}
-	defer response.Close()
-	content, err := io.ReadAll(response)
-	if err != nil || status != 401 || len(content) != 0 {
-		t.Fatalf("expected empty authenticated 401, got status=%d length=%d error=%v", status, len(content), err)
+	for _, checked := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+		defer cancel()
+		var asked atomic.Int32
+		if checked {
+			// This helper has to go through the tunnel, where the check is asked.
+			ctx = sendcheck.With(ctx, func() error { asked.Add(1); return nil })
+		}
+		body := []byte(`{"model":"deepseek-v4-1-flash-1017-uncensored","messages":[{"role":"user","content":"PONG"}],"max_tokens":1,"stream":true}`)
+		status, response, err := Start(ctx, "deliberately-invalid-maple-key", "isolated-image-test", body)
+		if err != nil {
+			t.Fatalf("checked %v: measured helper failed before authenticated status: %v", checked, err)
+		}
+		defer response.Close()
+		content, err := io.ReadAll(response)
+		if err != nil || status != 401 || len(content) != 0 {
+			t.Fatalf("checked %v: expected empty authenticated 401, got status=%d length=%d error=%v", checked, status, len(content), err)
+		}
+		if questions := asked.Load(); checked && questions < 4 {
+			t.Fatalf("the check was asked %d times; want it before the start, the connection, the keys and the request", questions)
+		}
 	}
 }

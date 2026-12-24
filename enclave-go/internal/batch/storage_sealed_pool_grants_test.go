@@ -275,7 +275,7 @@ func TestSealedPoolWorkAfterAStop(t *testing.T) {
 		stopAtEveryStep(t, 1, func(t *testing.T) *sealedPoolWork {
 			w := newSealedPoolWork(t, sealedPoolRegistered)
 			w.openBook(t).eager = true
-			w.book.offer("maple", "deepseek/deepseek-v4.1-flash-1214", 3)
+			w.book.offer("privatemode", "openai/gpt-oss-120b", 3)
 			return w
 		}, func(t *testing.T, w *sealedPoolWork) {
 			w.book.requireFilled(t)
@@ -362,12 +362,38 @@ func TestSealedPoolStopBetweenSettlementAndRecord(t *testing.T) {
 	}
 }
 
+// Maple's client asks the job's check for its process, so a grant there is run
+// like any other.
+func TestSealedPoolGrantAtMaple(t *testing.T) {
+	w, b := runningSealedPool(t)
+	b.eager = true
+	b.offer("maple", "deepseek/deepseek-v4.1-flash-1214", 3)
+	if n := w.drive(t, w.service); n != 1 {
+		t.Fatalf("%d passes", n)
+	}
+	if want := map[string]auctionGrantSettleNumbers{"grant-1": bookNumbers(3)}; !reflect.DeepEqual(b.settled(), want) {
+		t.Fatalf("settled for %+v, want %+v", b.settled(), want)
+	}
+	if len(w.executor.calls) != 3 {
+		t.Fatalf("%d items ran, want 3", len(w.executor.calls))
+	}
+	for _, call := range w.executor.calls {
+		if call.grant.Provider != "maple" || call.grant.UpstreamModel != "deepseek-v4-1-flash-1214" {
+			t.Fatalf("an item went to %q as %q", call.grant.Provider, call.grant.UpstreamModel)
+		}
+	}
+	if lines := w.logged("batch.auction_grant_unroutable"); len(lines) != 0 {
+		t.Fatalf("logged %q", lines)
+	}
+	b.requireFilled(t)
+}
+
 // No item goes to a provider that the gateway reaches through a separate
-// process. Such a grant is claimed and settled with nothing delivered, by the
-// steps of every grant, and the same pass goes on with the next grant. The
-// provider is not said to be overloaded.
+// process where the job's check cannot be asked. Such a grant is claimed and
+// settled with nothing delivered, by the steps of every grant, and the same
+// pass goes on with the next grant. The provider is not said to be overloaded.
 func TestSealedPoolGrantAtAHelperProvider(t *testing.T) {
-	for provider, model := range map[string]string{"maple": "deepseek/deepseek-v4.1-flash-1214", "privatemode": "openai/gpt-oss-120b"} {
+	for provider, model := range map[string]string{"privatemode": "openai/gpt-oss-120b"} {
 		t.Run(provider, func(t *testing.T) {
 			if _, ok := trustedrouter.ConfidentialAuctionRoute(provider, model); !ok {
 				t.Fatal("the gateway has no route there any more")
@@ -413,7 +439,8 @@ func TestSealedPoolGrantAtAHelperProvider(t *testing.T) {
 	}
 }
 
-// An ordinary Pool job at the same providers runs as before.
+// An ordinary Pool job at the providers that are reached through a separate
+// process runs as before.
 func TestOrdinaryPoolGrantAtAHelperProvider(t *testing.T) {
 	for provider, model := range map[string]string{"maple": "deepseek/deepseek-v4.1-flash-1214", "privatemode": "openai/gpt-oss-120b"} {
 		t.Run(provider, func(t *testing.T) {

@@ -8,23 +8,36 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
-func TestSealedHelperRoute(t *testing.T) {
-	for _, checked := range []bool{false, true} {
-		ctx := t.Context()
-		if checked {
-			ctx = sendcheck.With(ctx, func() error { return nil })
-		}
-		launches := 0
-		_, _, err := start(ctx, "synthetic", "", testBody(), func(context.Context, []byte, uint32) (process, error) {
-			launches++
-			return process{}, ErrAdapterUnavailable
-		})
-		if checked {
-			if launches != 0 || !errors.Is(err, sendcheck.ErrHelperUnavailable) {
-				t.Fatalf("launches=%d err=%v", launches, err)
+// TestAdapterThatIsNotStarted: a check that refuses keeps the helper from being
+// started at all. Otherwise a helper that cannot start is the same failure with
+// a check as without one.
+func TestAdapterThatIsNotStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		check    func() error
+		launches int
+		want     error
+	}{
+		{"no check", nil, 1, ErrAdapterUnavailable},
+		{"allowed", func() error { return nil }, 1, ErrAdapterUnavailable},
+		{"refused", func() error { return errWorkerLostJob }, 0, errWorkerLostJob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.check != nil {
+				ctx = sendcheck.With(ctx, tc.check)
 			}
-		} else if launches != 1 || !errors.Is(err, ErrAdapterUnavailable) {
-			t.Fatalf("legacy launches=%d err=%v", launches, err)
-		}
+			launches := 0
+			status, body, err := start(ctx, "synthetic", "", testBody(), func(ctx context.Context, _ []byte, _ uint32) (process, error) {
+				launches++
+				if guarded := sendGuardOf(ctx) != nil; guarded != (tc.check != nil) {
+					t.Errorf("the helper has a guard: %v", guarded)
+				}
+				return process{}, errors.New("no such process")
+			})
+			if status != 0 || body != nil || launches != tc.launches || !errors.Is(err, tc.want) || len(slots) != concurrency {
+				t.Fatalf("start = %d, %v after %d launches, want %v after %d", status, err, launches, tc.want, tc.launches)
+			}
+		})
 	}
 }

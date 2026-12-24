@@ -56,6 +56,14 @@ func offeredRoutes(providers ...string) []any {
 	return routes
 }
 
+// nearHelperRoute is a candidate for the one model of near-ai that is reached
+// through a separate process.
+func nearHelperRoute() []any {
+	routes := offeredRoutes("near-ai")
+	routes[0].(map[string]any)["upstream_model"] = "z-ai/glm-5.3-flash"
+	return routes
+}
+
 var itemRequests = []struct{ endpoint, body string }{
 	{"/v1/chat/completions", `{"model":"test/model","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hello"}]%s}`},
 	{"/v1/responses", `{"model":"test/model","stream":false,"max_output_tokens":32,"input":"hello"%s}`},
@@ -64,10 +72,10 @@ var itemRequests = []struct{ endpoint, body string }{
 }
 
 // TestSealedItemIsSentOnlyWhereItCanGo: on every endpoint an item goes to the
-// first provider of the control plane's list that is not reached through a
-// separate process, and is settled as that provider's. When providers fail, it
-// goes on with the others that are not, in their order. An ordinary request
-// has the whole list.
+// first provider of the control plane's list where the batch's check can be
+// asked, and is settled as that provider's. When providers fail, it goes on with
+// the others of that kind, in their order. An ordinary request has the whole
+// list.
 func TestSealedItemIsSentOnlyWhereItCanGo(t *testing.T) {
 	const itemKey = "tr-batch:batch_routes:3"
 	lookupHash := trustedrouter.LookupHash("sealed-routes-bearer")
@@ -79,8 +87,8 @@ func TestSealedItemIsSentOnlyWhereItCanGo(t *testing.T) {
 		run := func(t *testing.T, ctx context.Context, providerErr error) (given []string, settled string) {
 			t.Helper()
 			isolateProviderCircuits(t)
-			cp := newSealedRecordingControlPlane(t, "maple", "test/model", false)
-			cp.answerRouteCandidates(offeredRoutes("maple", "test", "privatemode", "tinfoil"))
+			cp := newSealedRecordingControlPlane(t, "privatemode", "test/model", false)
+			cp.answerRouteCandidates(slices.Concat(offeredRoutes("privatemode", "test"), nearHelperRoute(), offeredRoutes("maple", "tinfoil")))
 			backend := &routesFakeLLM{sealedFakeLLM: sealedFakeLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 11, outputTokens: 13, text: "fine", err: providerErr}}}
 			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
 			status, _, body, err := executor.Execute(ctx, lookupHash, item.endpoint, []byte(strings.Replace(item.body, "%s", "", 1)), itemKey)
@@ -103,12 +111,12 @@ func TestSealedItemIsSentOnlyWhereItCanGo(t *testing.T) {
 				}
 				return list[:1]
 			}
-			open, all := []string{"test", "tinfoil"}, []string{"maple", "test", "privatemode", "tinfoil"}
+			open, all := []string{"test", "maple", "tinfoil"}, []string{"privatemode", "test", "near-ai", "maple", "tinfoil"}
 			if given, settled := run(t, marked, nil); !slices.Equal(given, first(open)) || settled != "test/model@test/prepaid" {
 				t.Fatalf("the item was given to %v and settled as %q, want %v and test's", given, settled, first(open))
 			}
-			if given, settled := run(t, context.Background(), nil); !slices.Equal(given, first(all)) || settled != "test/model@maple/prepaid" {
-				t.Fatalf("an ordinary request was given to %v and settled as %q, want %v and maple's", given, settled, first(all))
+			if given, settled := run(t, context.Background(), nil); !slices.Equal(given, first(all)) || settled != "test/model@privatemode/prepaid" {
+				t.Fatalf("an ordinary request was given to %v and settled as %q, want %v and privatemode's", given, settled, first(all))
 			}
 			if item.endpoint == "/v1/embeddings" {
 				return
@@ -125,8 +133,8 @@ func TestSealedItemIsSentOnlyWhereItCanGo(t *testing.T) {
 }
 
 // TestSealedItemThatCanGoNowhereIsAnswered: an item whose model is offered only
-// by providers that are reached through a separate process gets an answer that
-// says so, on every endpoint, at no charge and without a call to a provider.
+// by providers where the batch's check cannot be asked gets an answer that says
+// so, on every endpoint, at no charge and without a call to a provider.
 // It does not come back as a failure of the job (sendcheck.RefuseHelper).
 func TestSealedItemThatCanGoNowhereIsAnswered(t *testing.T) {
 	const itemKey = "tr-batch:batch_routes:3"
@@ -136,7 +144,7 @@ func TestSealedItemThatCanGoNowhereIsAnswered(t *testing.T) {
 			isolateProviderCircuits(t)
 			cp := newSealedRecordingControlPlane(t, "privatemode", "test/model", false)
 			if listed {
-				cp.answerRouteCandidates(offeredRoutes("privatemode", "maple"))
+				cp.answerRouteCandidates(append(offeredRoutes("privatemode"), nearHelperRoute()...))
 			}
 			backend := &routesFakeLLM{}
 			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
@@ -180,8 +188,8 @@ func TestSealedItemWithoutFallbacksNeedsOneRoute(t *testing.T) {
 	lookupHash := trustedrouter.LookupHash("sealed-routes-bearer")
 	for _, item := range itemRequests {
 		isolateProviderCircuits(t)
-		cp := newSealedRecordingControlPlane(t, "maple", "test/model", false)
-		cp.answerRouteCandidates(offeredRoutes("maple", "test"))
+		cp := newSealedRecordingControlPlane(t, "privatemode", "test/model", false)
+		cp.answerRouteCandidates(offeredRoutes("privatemode", "test"))
 		backend := &routesFakeLLM{}
 		executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
 		status, _, body, err := executor.Execute(trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3), lookupHash, item.endpoint,

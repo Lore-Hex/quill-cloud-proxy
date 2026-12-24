@@ -73,6 +73,7 @@ var startFailures = []struct {
 	{ErrAdapterSetupFailed, "maple_adapter_setup_failed"},
 	{ErrAdapterInputRejected, "maple_adapter_input_rejected"},
 	{ErrUpstreamErrorUnreadable, "maple_upstream_error_unreadable"},
+	{ErrTunnelUnused, "maple_tunnel_unused"},
 }
 
 // adapterFailures maps the reason in the helper's `{"error":"<reason>"}` line
@@ -168,16 +169,13 @@ type processStarter func(context.Context, []byte, uint32) (process, error)
 // Start accepts a server-authorized opaque workspace scope, never a request
 // field. Empty scopes get fresh roots and cannot share a provider prompt cache.
 // The caller must close the body, including on cancellation or translation error.
+// If ctx carries a check (internal/sendcheck), it is asked before everything
+// that the helper sends (sendGuard), and its refusal is returned as it is.
 func Start(ctx context.Context, key, scope string, body []byte) (int, io.ReadCloser, error) {
 	return start(ctx, key, scope, body, startProcess)
 }
 
 func start(ctx context.Context, key, scope string, body []byte, launch processStarter) (int, io.ReadCloser, error) {
-	// Format 3 needs a reviewed cross-process permission and clearance protocol.
-	// Refuse before dispatch and retain the refusal in the batch operation.
-	if err := sendcheck.RefuseHelper(ctx); err != nil {
-		return 0, nil, err
-	}
 	input, err := encodeInput(key, scope, body)
 	if err != nil {
 		return 0, nil, err
@@ -192,6 +190,7 @@ func start(ctx context.Context, key, scope string, body []byte, launch processSt
 		return 0, nil, ErrCapacityExhausted
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	ctx, guard := withSendGuard(ctx, cancel)
 	if err := sendcheck.Check(ctx); err != nil {
 		cancel()
 		slots <- uid
@@ -201,6 +200,9 @@ func start(ctx context.Context, key, scope string, body []byte, launch processSt
 	if err != nil {
 		cancel()
 		slots <- uid
+		if refusal := guard.answer(false); refusal != nil {
+			return 0, nil, refusal
+		}
 		return 0, nil, ErrAdapterUnavailable
 	}
 	var once sync.Once
@@ -229,7 +231,13 @@ func start(ctx context.Context, key, scope string, body []byte, launch processSt
 		Code   string `json:"code"`
 	}
 	parsed := err == nil && len(statusLine) <= 64 && json.Unmarshal(statusLine, &header) == nil
-	if !parsed || (header.Status != 200 && (header.Status < 400 || header.Status > 599)) {
+	begun := parsed && (header.Status == 200 || header.Status >= 400 && header.Status <= 599)
+	if err := guard.answer(begun); err != nil {
+		cancel()
+		_ = wait()
+		return 0, nil, err
+	}
+	if !begun {
 		cancel()
 		_ = wait()
 		if failure, known := adapterFailures[header.Error]; parsed && header.Status == 0 && known {

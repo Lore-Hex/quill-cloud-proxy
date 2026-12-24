@@ -207,9 +207,7 @@ func TestSealedPoolItemRefusals(t *testing.T) {
 			status: 400, reason: refused, noted: true},
 		{name: "another upstream model than the route's", grant: func(g *AuctionGrant) { g.UpstreamModel += "-other" },
 			status: 400, reason: refused, noted: true},
-		{name: "maple, which is reached through a separate process", grant: helperGrant("maple"),
-			status: 400, reason: refused, noted: true},
-		{name: "privatemode, which is reached through a separate process", grant: helperGrant("privatemode"),
+		{name: "privatemode, which is reached through a separate process", grant: grantAt("privatemode"),
 			status: 400, reason: refused, noted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,9 +251,9 @@ func TestSealedPoolItemRefusals(t *testing.T) {
 	}
 }
 
-// helperGrant makes a grant one of provider, for the first of the models that
-// it has a confidential route for.
-func helperGrant(provider string) func(*AuctionGrant) {
+// grantAt makes a grant one of provider, for the first of the models that it has
+// a confidential route for.
+func grantAt(provider string) func(*AuctionGrant) {
 	return func(g *AuctionGrant) {
 		var rows [][3]string
 		for route := range confidentialRoutes {
@@ -296,14 +294,29 @@ func TestOrdinaryPoolItemOutsideThePoolsRoutes(t *testing.T) {
 	cp.assertZeroCalls(t)
 }
 
+// TestSealedPoolItemMayGoToMaple: maple is reached through a separate process
+// too, but its client asks the batch's check for that process.
+func TestSealedPoolItemMayGoToMaple(t *testing.T) {
+	cp := newZeroCallControlPlane(t)
+	grant := sealedPoolTestGrant()
+	grantAt("maple")(&grant)
+	ctx, run := sealedPoolContext(t, grant)
+	auth, err := cp.client(true).AuthorizeWithRoute(ctx, "b", sealedPoolRequest(grant), "chat.completions")
+	if err != nil || auth.Provider != "maple" || auth.UpstreamModel != grant.UpstreamModel || !auth.ForSealedItem() || !run.Outcome().Authorized {
+		t.Fatalf("authorize = (%+v, %v), want an authorization for maple", auth, err)
+	}
+	cp.assertZeroCalls(t)
+}
+
 // TestOrdinaryPoolItemOfAHelperProvider: a provider that is reached through a
-// separate process is closed to the items of a sealed batch alone.
+// separate process where the check cannot be asked is closed to the items of a
+// sealed batch alone.
 func TestOrdinaryPoolItemOfAHelperProvider(t *testing.T) {
 	for provider := range helperProviders {
 		t.Run(provider, func(t *testing.T) {
 			cp := newZeroCallControlPlane(t)
 			grant := sealedPoolTestGrant()
-			helperGrant(provider)(&grant)
+			grantAt(provider)(&grant)
 			ctx, run := grantOn(t, context.Background(), grant)
 			auth, err := cp.client(true).AuthorizeWithRoute(ctx, "b", sealedPoolRequest(grant), "chat.completions")
 			if err != nil || auth.Provider != provider || auth.ForSealedItem() || !run.Outcome().Authorized {
@@ -635,18 +648,19 @@ func TestAuctionGrantOutcomeTokens(t *testing.T) {
 // (HelperProvider). Each is reached over a transport of its own, which has to
 // ask the batch worker's check before every request
 // (docs/design/sealed-pool-orders.md, "Running"). A test in internal/llm
-// (sealed_pool_sendcheck_test.go) shows that for the providers listed here. A
-// provider that is added to the routes needs such a test first, or, if it is
-// reached through a separate process, a line in helperProviders and a test that
-// its client refuses the item, as maple (internal/llm) and privatemode
-// (internal/privatemode) have.
+// (sealed_pool_sendcheck_test.go), or for maple in internal/maple
+// (guard_test.go), shows that for the providers listed here. A provider that is
+// added to the routes needs such a test first, or, if it is reached through a
+// separate process where the check cannot be asked, a line in helperProviders
+// and a test that its client refuses the item, as privatemode
+// (internal/privatemode) has.
 func TestSealedPoolProvidersHaveASendTest(t *testing.T) {
-	shown := map[string]bool{"chutes": true, "tinfoil": true, "confidential-ai": true}
+	shown := map[string]bool{"chutes": true, "tinfoil": true, "confidential-ai": true, "maple": true}
 	routed := map[string]bool{}
 	for route := range confidentialRoutes {
 		routed[route[0]] = true
 		if shown[route[0]] == HelperProvider(route[0]) {
-			t.Errorf("%s: a test shows that its requests ask the check: %v, and it is reached through a separate process: %v; want one of the two",
+			t.Errorf("%s: a test shows that its requests ask the check: %v, and it is one of helperProviders: %v; want one of the two",
 				route[0], shown[route[0]], HelperProvider(route[0]))
 		}
 	}

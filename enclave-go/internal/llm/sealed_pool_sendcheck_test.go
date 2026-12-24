@@ -1421,23 +1421,39 @@ func TestConfAIOtherCertificateEndsTheProof(t *testing.T) {
 	}
 }
 
-// TestSealedPoolItemIsNotGivenToAHelperProcess: a provider that is reached
-// through a separate process gets no item of a sealed batch, whatever the
-// check answers, since that process cannot ask it. The process is not started.
-// The maple adapter has marked the provider as asked by then and rewords the
-// refusal, so only the Watch tells it from a failure of the provider.
-// (internal/privatemode has the same test for its transport.)
-func TestSealedPoolItemIsNotGivenToAHelperProcess(t *testing.T) {
+// TestSealedPoolItemHeldBackAtMaple: Maple is reached through a separate process,
+// and internal/maple asks the check for it, before everything that the process
+// sends (TestHelperOfAnItemAsksBeforeEverythingItSends there). The adapter has
+// marked the provider as asked by then and rewords the refusal, so only the
+// Watch tells it from a failure of the provider. An item that is allowed gets
+// Maple's answer.
+func TestSealedPoolItemHeldBackAtMaple(t *testing.T) {
 	option := sealedPoolRoute("maple", "amazon/ergo", maple.ErgoModel)
-	log := &sendLog{}
-	ctx, connections, sends := sealedPoolSendContext(t, option, log)
-	req, body := sealedPoolSendRequest(option.Model)
-	var out bytes.Buffer
-	err := invokeMapleWith(ctx, "fixture", req, body, &out, option, maple.Start)
-	if err == nil || out.Len() != 0 || !sends.Refused() {
-		t.Fatalf("InvokeStreaming = %v, refused %v, answer %q", err, sends.Refused(), out.String())
+	run := func(refuseAt int) (string, *upstreamtrace.Watch, *sendcheck.Watch, error) {
+		log := &sendLog{refuseAt: refuseAt}
+		ctx, connections, sends := sealedPoolSendContext(t, option, log)
+		req, body := sealedPoolSendRequest(option.Model)
+		var out bytes.Buffer
+		err := invokeMapleWith(ctx, "fixture", req, body, &out, option, func(ctx context.Context, _, _ string, _ []byte) (int, io.ReadCloser, error) {
+			for range 3 {
+				if err := sendcheck.Check(ctx); err != nil {
+					return 0, nil, err
+				}
+			}
+			return http.StatusOK, io.NopCloser(strings.NewReader(fmt.Sprintf(sealedPoolChatStream, option.UpstreamModel))), nil
+		})
+		return out.String(), connections, sends, err
 	}
-	if errors.Is(err, sendcheck.ErrHelperUnavailable) || !connections.Asked() {
-		t.Fatalf("control: the refusal shows without the Watch: %v, asked %v", err, connections.Asked())
+	if answer, _, sends, err := run(0); err != nil || !strings.Contains(answer, "PONG") || sends.Refused() {
+		t.Fatalf("an item that is allowed: %.300q, %v, refused %v", answer, err, sends.Refused())
+	}
+	for refuseAt := 1; refuseAt <= 3; refuseAt++ {
+		answer, connections, sends, err := run(refuseAt)
+		if err == nil || answer != "" || !sends.HeldBack() {
+			t.Fatalf("refused at question %d: %q, %v, held back %v", refuseAt, answer, err, sends.HeldBack())
+		}
+		if err.Error() != mapleStartFailedMessage || errors.Is(err, errClaimEnded) || !connections.Asked() {
+			t.Fatalf("control: the refusal shows without the Watch: %v, asked %v", err, connections.Asked())
+		}
 	}
 }

@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	routesModel = "deepseek/deepseek-v4.1-flash-1214"
+	routesModel = "openai/gpt-oss-120b"
 	glmModel    = "z-ai/glm-5.3-flash"
+	flashModel  = "deepseek/deepseek-v4.1-flash-1214"
 	noItemRoute = "no provider that takes sealed batch items offers this model under the request's routing preferences"
 )
 
@@ -31,11 +32,15 @@ func itemRoute(provider, model, upstream string) RouteCandidate {
 }
 
 var (
-	mapleRoute       = itemRoute("maple", routesModel, "deepseek-v4-1-flash-1214")
-	tinfoilRoute     = itemRoute("tinfoil", routesModel, "deepseek-v4-1-flash-1214")
+	helperRoute      = itemRoute("privatemode", routesModel, "gpt-oss-120b")
+	tinfoilRoute     = itemRoute("tinfoil", routesModel, "gpt-oss-120b")
 	unadmittedRoute  = itemRoute("chutes", routesModel, "a-route/this-build-does-not-admit")
-	openRoute        = itemRoute("parasail", routesModel, "parasail-deepseek")
+	openRoute        = itemRoute("parasail", routesModel, "parasail-gpt-oss")
 	privatemodeRoute = itemRoute("privatemode", glmModel, "glm-5.3-flash")
+	mapleRoute       = itemRoute("maple", flashModel, "deepseek-v4-1-flash-1214")
+	flashRoute       = itemRoute("tinfoil", flashModel, "deepseek-v4-1-flash-1214")
+	newFlashRoute    = itemRoute("chutes", flashModel, "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE")
+	chutesRoute      = itemRoute("chutes", "moonshotai/kimi-k3", "moonshotai/Kimi-K3-TEE")
 	nearRoute        = itemRoute("near-ai", glmModel, glmModel)
 	nearDirectRoute  = itemRoute("near-ai", "levanto/sage2", "levanto/sage2")
 	otherGLMRoute    = itemRoute("nebius", glmModel, "nebius-glm")
@@ -100,9 +105,9 @@ func endpoints(routes []RouteCandidate) []string {
 
 // TestSealedItemKeepsOnlyTheRoutesItCanTake: of the routes that the control
 // plane offers, an item keeps those that are not reached through a separate
-// process and, when the request asks for confidential or trusted providers
-// alone, that this build admits, in their order; the first of them is the
-// authorization's own. When there is none the hold is given back once and the
+// process where the batch's check cannot be asked and, when the request asks
+// for confidential or trusted providers alone, that this build admits, in their
+// order; the first of them is the authorization's own. When there is none the hold is given back once and the
 // item is refused. An ordinary request keeps every route, and is refused, as
 // before, when one of them is not admitted.
 func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
@@ -113,6 +118,7 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 	}
 	noRoute := &refusal{http.StatusBadRequest, "sealed_route_unavailable", noItemRoute}
 	notAdmitted := &refusal{http.StatusServiceUnavailable, "confidential_route_unavailable", "No verified Confidential route is available."}
+	notTrusted := &refusal{http.StatusServiceUnavailable, "trusted_route_unavailable", "No verified Trusted route is available."}
 	bare := func(route RouteCandidate) RouteCandidate {
 		return RouteCandidate{EndpointID: route.EndpointID, UsageType: "Credits"}
 	}
@@ -125,28 +131,35 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 		refused  *refusal
 		ordinary *refusal // what an ordinary request gets; nil when it is let in
 	}{
-		{name: "a separate process comes first", routes: []RouteCandidate{mapleRoute, tinfoilRoute, openRoute}, want: []RouteCandidate{tinfoilRoute, openRoute}},
+		{name: "a separate process comes first", routes: []RouteCandidate{helperRoute, tinfoilRoute, openRoute}, want: []RouteCandidate{tinfoilRoute, openRoute}},
 		{name: "a separate process comes between", routes: []RouteCandidate{otherGLMRoute, privatemodeRoute, itemRoute("wafer", glmModel, "wafer-glm")}, want: []RouteCandidate{otherGLMRoute, itemRoute("wafer", glmModel, "wafer-glm")}},
-		{name: "a separate process comes last", routes: []RouteCandidate{openRoute, mapleRoute}, want: []RouteCandidate{openRoute}},
+		{name: "a separate process comes last", routes: []RouteCandidate{openRoute, helperRoute}, want: []RouteCandidate{openRoute}},
 		{name: "near-ai's one model behind a separate process", routes: []RouteCandidate{nearRoute, otherGLMRoute}, want: []RouteCandidate{otherGLMRoute}},
 		{name: "near-ai's one model under its bare upstream name", routes: []RouteCandidate{itemRoute("near-ai", glmModel, "glm-5.3-flash"), otherGLMRoute}, want: []RouteCandidate{otherGLMRoute}},
 		{name: "near-ai's one model known by its upstream name alone", routes: []RouteCandidate{itemRoute("near", "another/name", glmModel), otherGLMRoute}, want: []RouteCandidate{otherGLMRoute}},
 		{name: "near-ai's other models", routes: []RouteCandidate{nearDirectRoute}, want: []RouteCandidate{nearDirectRoute}},
 		{name: "nothing to leave out", routes: []RouteCandidate{openRoute, tinfoilRoute}, want: []RouteCandidate{openRoute, tinfoilRoute}},
 		{name: "nothing to leave out and no list", routes: []RouteCandidate{openRoute}, unlisted: true, want: []RouteCandidate{}},
-		{name: "only a separate process", routes: []RouteCandidate{mapleRoute}, refused: noRoute},
+		{name: "only a separate process", routes: []RouteCandidate{helperRoute}, refused: noRoute},
 		{name: "only a separate process and no list", routes: []RouteCandidate{privatemodeRoute}, unlisted: true, refused: noRoute},
 		{name: "only separate processes", routes: []RouteCandidate{privatemodeRoute, nearRoute}, refused: noRoute},
-		{name: "a candidate that leaves out what the authorization says", routes: []RouteCandidate{mapleRoute, bare(mapleRoute)}, refused: noRoute},
+		{name: "a candidate that leaves out what the authorization says", routes: []RouteCandidate{helperRoute, bare(helperRoute)}, refused: noRoute},
 		{name: "a candidate that leaves out its upstream model", routes: []RouteCandidate{nearRoute, {EndpointID: "e", Model: glmModel, Provider: "near-ai", UsageType: "Credits"}}, refused: noRoute},
 		{name: "confidential, a route not admitted first", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}, ordinary: notAdmitted},
-		{name: "confidential, a route not admitted and a separate process after", floor: "confidential", routes: []RouteCandidate{tinfoilRoute, unadmittedRoute, mapleRoute}, want: []RouteCandidate{tinfoilRoute}, ordinary: notAdmitted},
+		{name: "confidential, a route not admitted and a separate process after", floor: "confidential", routes: []RouteCandidate{tinfoilRoute, unadmittedRoute, helperRoute}, want: []RouteCandidate{tinfoilRoute}, ordinary: notAdmitted},
 		{name: "confidential, an open provider among them", floor: "confidential", routes: []RouteCandidate{openRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}, ordinary: notAdmitted},
 		{name: "confidential, all admitted", floor: "confidential", routes: []RouteCandidate{tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
-		{name: "confidential, a separate process first", floor: "confidential", routes: []RouteCandidate{mapleRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
-		{name: "confidential, only a separate process admitted", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, mapleRoute}, refused: noRoute, ordinary: notAdmitted},
+		{name: "confidential, a separate process first", floor: "confidential", routes: []RouteCandidate{helperRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
+		{name: "confidential, only a separate process admitted", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, helperRoute}, refused: noRoute, ordinary: notAdmitted},
 		{name: "confidential, none admitted", floor: "confidential", routes: []RouteCandidate{unadmittedRoute, openRoute}, refused: notAdmitted, ordinary: notAdmitted},
-		{name: "trusted, a separate process first", floor: "trusted", routes: []RouteCandidate{mapleRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
+		{name: "trusted, a separate process first", floor: "trusted", routes: []RouteCandidate{helperRoute, tinfoilRoute}, want: []RouteCandidate{tinfoilRoute}},
+		{name: "maple, whose process is asked for", routes: []RouteCandidate{mapleRoute, flashRoute}, want: []RouteCandidate{mapleRoute, flashRoute}},
+		{name: "maple alone and no list", routes: []RouteCandidate{mapleRoute}, unlisted: true, want: []RouteCandidate{}},
+		{name: "confidential, a route not admitted before maple's", floor: "confidential", routes: []RouteCandidate{flashRoute, newFlashRoute, mapleRoute}, want: []RouteCandidate{flashRoute, mapleRoute}, ordinary: notAdmitted},
+		{name: "confidential, maple first", floor: "confidential", routes: []RouteCandidate{mapleRoute, flashRoute}, want: []RouteCandidate{mapleRoute, flashRoute}},
+		{name: "trusted, a route that is confidential alone", floor: "trusted", routes: []RouteCandidate{chutesRoute, mapleRoute, tinfoilRoute}, want: []RouteCandidate{mapleRoute, tinfoilRoute}, ordinary: notTrusted},
+		{name: "trusted, only a route that is confidential alone", floor: "trusted", routes: []RouteCandidate{chutesRoute}, refused: notTrusted, ordinary: notTrusted},
+		{name: "confidential, routes of several models", floor: "confidential", routes: []RouteCandidate{chutesRoute, helperRoute, flashRoute}, want: []RouteCandidate{chutesRoute, flashRoute}},
 	} {
 		for _, kind := range []string{"chat.completions", "responses", "messages", "embeddings"} {
 			t.Run(tc.name+", "+kind, func(t *testing.T) {
@@ -199,11 +212,11 @@ func TestSealedItemKeepsOnlyTheRoutesItCanTake(t *testing.T) {
 // authorization's own brings everything that belongs to it, a caller's own key
 // included, and nothing of the route before it stays.
 func TestSealedItemsKeptRouteBringsAllThatIsItsOwn(t *testing.T) {
-	first := mapleRoute
+	first := helperRoute
 	first.WaferZDRRequired = true
-	first.InferenceLocation = &InferenceLocationMetadata{AdvertisedRegionScope: "of maple"}
-	first.BYOKEncryptedSecret = &byokcache.EncryptedSecretEnvelope{Ciphertext: "of maple"}
-	first.BYOKSecretRef, first.BYOKCacheKey, first.BYOKProvider = "ref of maple", "cache of maple", "maple"
+	first.InferenceLocation = &InferenceLocationMetadata{AdvertisedRegionScope: "of the helper"}
+	first.BYOKEncryptedSecret = &byokcache.EncryptedSecretEnvelope{Ciphertext: "of the helper"}
+	first.BYOKSecretRef, first.BYOKCacheKey, first.BYOKProvider = "ref of the helper", "cache of the helper", "privatemode"
 	second := openRoute
 	second.InferenceLocation = &InferenceLocationMetadata{AdvertisedRegionScope: "of parasail"}
 	second.BYOKEncryptedSecret = &byokcache.EncryptedSecretEnvelope{Ciphertext: "of parasail"}
@@ -218,7 +231,7 @@ func TestSealedItemsKeptRouteBringsAllThatIsItsOwn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			auth, err, _ := authorizeOffered(t, WithSealedItem(t.Context(), admissionBatch, 4), "chat.completions", "", append([]RouteCandidate{first}, tc.kept...), true)
 			if err != nil || !reflect.DeepEqual(auth.RouteCandidates, tc.kept) || !reflect.DeepEqual(auth.ownRoute(), tc.kept[0]) {
-				t.Fatalf("authorize = (%+v, %v), want the two routes after maple's, and the first of them as it came", auth, err)
+				t.Fatalf("authorize = (%+v, %v), want the two routes after the helper's, and the first of them as it came", auth, err)
 			}
 		})
 	}
@@ -234,7 +247,7 @@ func TestSealedItemWithoutFallbacksIsGivenOneRoute(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			alone := &qtypes.ProviderRouting{AllowFallbacks: &no}
 			marked := WithSealedItem(t.Context(), admissionBatch, 4)
-			for _, routes := range [][]RouteCandidate{{mapleRoute, tinfoilRoute}, {tinfoilRoute, openRoute}, {mapleRoute, privatemodeRoute}} {
+			for _, routes := range [][]RouteCandidate{{helperRoute, tinfoilRoute}, {tinfoilRoute, openRoute}, {helperRoute, privatemodeRoute}} {
 				auth, err, refunds := authorizeOfferedFor(t, marked, kind, alone, routes, true)
 				if got := wantRefusal(t, auth, err, http.StatusBadGateway, "routing_integrity_error"); got.Message != "routing integrity check failed" {
 					t.Fatalf("message = %q", got.Message)
@@ -255,8 +268,12 @@ func TestSealedItemWithoutFallbacksIsGivenOneRoute(t *testing.T) {
 				if err != nil || auth.ownRoute() != tinfoilRoute {
 					t.Fatalf("one route: (%+v, %v), want it let in", auth, err)
 				}
+				auth, err, refunds := authorizeOfferedFor(t, marked, kind, alone, []RouteCandidate{helperRoute}, listed)
+				if wantRefusal(t, auth, err, http.StatusBadRequest, "sealed_route_unavailable"); len(refunds) != 1 {
+					t.Fatalf("one route through a separate process: %d refunds, want one", len(refunds))
+				}
 			}
-			auth, err, _ := authorizeOfferedFor(t, marked, kind, &qtypes.ProviderRouting{AllowFallbacks: &yes}, []RouteCandidate{mapleRoute, tinfoilRoute}, true)
+			auth, err, _ := authorizeOfferedFor(t, marked, kind, &qtypes.ProviderRouting{AllowFallbacks: &yes}, []RouteCandidate{helperRoute, tinfoilRoute}, true)
 			if err != nil || auth.ownRoute() != tinfoilRoute {
 				t.Fatalf("fallbacks allowed: (%+v, %v), want tinfoil", auth, err)
 			}
@@ -306,16 +323,16 @@ func TestHelperRoutesAreTheClientsThatRefuseTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"internal/llm/near_ai_gateway.go", "internal/maple/client.go", "internal/privatemode/client.go"}
+	want := []string{"internal/llm/near_ai_gateway.go", "internal/privatemode/client.go"}
 	if slices.Sort(found); !slices.Equal(found, want) {
 		t.Fatalf("clients that refuse the check: %v, want %v", found, want)
 	}
-	for _, route := range []RouteCandidate{mapleRoute, privatemodeRoute, nearRoute} {
+	for _, route := range []RouteCandidate{helperRoute, privatemodeRoute, nearRoute} {
 		if !HelperRoute(route.Provider, route.Model, route.UpstreamModel) {
 			t.Errorf("%s at %s is not known as a route through a separate process", route.UpstreamModel, route.Provider)
 		}
 	}
-	for _, route := range []RouteCandidate{tinfoilRoute, unadmittedRoute, openRoute, otherGLMRoute, nearDirectRoute} {
+	for _, route := range []RouteCandidate{tinfoilRoute, unadmittedRoute, openRoute, otherGLMRoute, nearDirectRoute, mapleRoute} {
 		if HelperRoute(route.Provider, route.Model, route.UpstreamModel) {
 			t.Errorf("%s at %s is said to go through a separate process", route.UpstreamModel, route.Provider)
 		}

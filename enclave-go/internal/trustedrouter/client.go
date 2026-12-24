@@ -851,8 +851,11 @@ func (a *Authorization) ownRoute() RouteCandidate {
 }
 
 // setOwnRoute makes route, one of the candidates, the one that the
-// authorization names itself. A member that the candidate leaves out stays as
-// it was, as it does when the candidate is used.
+// authorization names itself. An endpoint, model, provider or usage type that
+// the candidate leaves out stays as it was, as it does when the candidate is
+// used, and an upstream model that it leaves out is the model. The provider's
+// name, the location, the Wafer flag and what belongs to a caller's own key are
+// the candidate's, also when it has none.
 func (a *Authorization) setOwnRoute(route RouteCandidate) {
 	a.InferenceLocation = route.InferenceLocation
 	a.EndpointID = cmp.Or(route.EndpointID, a.EndpointID)
