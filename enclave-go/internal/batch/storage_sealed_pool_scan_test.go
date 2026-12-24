@@ -360,10 +360,10 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 			w.put(t, first, stored)
 		}
 	}
-	unreadable := func(err error) func(*testing.T, *sealedPoolWork) {
+	unreadable := func(object string, err error) func(*testing.T, *sealedPoolWork) {
 		return func(_ *testing.T, w *sealedPoolWork) {
 			w.hooks.setBeforeGet(func(_ context.Context, name string) error {
-				if name == first {
+				if name == object {
 					return err
 				}
 				return nil
@@ -375,8 +375,10 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 		spoil func(*testing.T, *sealedPoolWork)
 		mend  func(*sealedPoolWork)
 	}{
-		"the store does not give it": {spoil: unreadable(errors.New("no answer")), mend: readable},
-		"gone since the listing":     {spoil: unreadable(ErrNotFound), mend: readable},
+		"the store does not give it": {spoil: unreadable(first, errors.New("no answer")), mend: readable},
+		"gone since the listing":     {spoil: unreadable(first, ErrNotFound), mend: readable},
+		"nor its manifest":           {spoil: unreadable(auctionManifestObjectName(poolIDOf("0")), errors.New("no answer")), mend: readable},
+		"nor whether it is given up": {spoil: unreadable(lostMarkerName(poolIDOf("0")), errors.New("no answer")), mend: readable},
 		"of a newer format":          {spoil: envelope(func(e *format3.Envelope) { e.Schema = unknownSchema })},
 		"not as it was written":      {spoil: envelope(func(e *format3.Envelope) { e.MAC[0] ^= 1 })},
 		"in an epoch not held here":  {spoil: envelope(func(e *format3.Envelope) { e.Epoch[0] ^= 1 })},
