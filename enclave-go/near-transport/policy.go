@@ -27,9 +27,9 @@ const (
 )
 
 // The compose manager's report drops entries after seven days unless they
-// anchor what is deployed. A failed deployment or a container restart after our
-// last read of the report (2026-12-24 19:35Z) could therefore be hidden again
-// seven days later, so the review ends before that.
+// anchor what is deployed. An unanchored entry made after our last read of the
+// report (2026-12-24 19:35Z) could disappear once it is more than seven days
+// old, so the review ends before that.
 var reviewedUntil = time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC)
 
 // SHA-256 of Go json.Marshal of the dedicated worker's verified action

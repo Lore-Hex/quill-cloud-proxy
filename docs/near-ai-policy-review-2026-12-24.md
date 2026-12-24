@@ -71,8 +71,9 @@ entry can be dropped early, also that of a deployment which then succeeds. So
 this policy does not prove that a host and an operator who work together hid
 nothing. Neither did the single pin before it.
 
-The policy also pins the reviewed machine's instance ID, which its measured
-boot events carry, so this history is accepted from that machine only.
+The policy accepts this history only with the reviewed CVM's measured instance
+ID. The signed-catalog verifier also requires the manager's measured instance ID
+to match.
 
 ## Compose files
 
@@ -139,8 +140,9 @@ is chosen, in the pinned SDK:
 3. The SDK encrypts to one of them, and the receipt must be signed by the same
    key.
 
-So a request is never encrypted to a worker that failed a check, but it can
-still be served while the other pair is refused.
+The SDK encrypts only to a key from a report that passed all checks. If one
+pair's report fails individual verification, the other pair can still serve the
+request.
 
 Each pair has its own ephemeral key, bound into its quote. NEAR's default key
 mode returns one key for all five workers, dedicated and shared, and so cannot
