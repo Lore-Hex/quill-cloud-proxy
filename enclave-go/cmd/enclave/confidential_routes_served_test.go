@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -17,11 +18,6 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
-)
-
-const (
-	confidentialChatModel      = "deepseek/deepseek-v4.1-flash-1214"
-	confidentialEmbeddingModel = "nomic-ai/nomic-embed-text"
 )
 
 // downAtLLM is routesFakeLLM with providers that fail.
@@ -68,28 +64,29 @@ func offeredFor(model string, routes ...string) []any {
 // given several routes, it is refused as before.
 func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 	const (
-		tinfoil, maple    = "tinfoil deepseek-v4-1-flash-1214", "maple deepseek-v4-1-flash-1214"
-		newRoute          = "chutes deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
-		open              = "parasail parasail-deepseek"
-		embedding, openly = "tinfoil nomic-embed-text", "deepinfra nomic-ai/nomic-embed-text-v1.5"
+		tinfoil, maple = "tinfoil deepseek-v4-1-flash-1214", "maple deepseek-v4-1-flash-1214"
+		newRoute       = "chutes deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
+		open           = "parasail parasail-deepseek"
+		qwen, openQwen = "privatemode qwen3-embedding-4b", "deepinfra Qwen/Qwen3-Embedding-4B"
+		nomic          = "tinfoil nomic-embed-text"
 	)
 	pause := sleepBeforeTransientRetry
 	t.Cleanup(func() { sleepBeforeTransientRetry = pause })
 	sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return nil }
-	chat := `{"model":"` + confidentialChatModel + `","stream":%t,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"provider":{"min_privacy":"confidential"%s}}`
-	responses := `{"model":"` + confidentialChatModel + `","stream":%t,"max_output_tokens":32,"input":"hello","provider":{"min_privacy":"confidential"%s}}`
-	embeddings := `{"model":"` + confidentialEmbeddingModel + `","input":"hello","provider":{"min_privacy":"confidential"%s}}`
+	chat := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"provider":{"min_privacy":"confidential"%s}}`
+	responses := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_output_tokens":32,"input":"hello","provider":{"min_privacy":"confidential"%s}}`
+	embeddings := `{"model":"%s","input":"hello","provider":{"min_privacy":"confidential"%s}}`
 
 	send := func(t *testing.T, path, body string, offered, down []string) (status int, answer string, given []string, calls []recordedCPCall) {
 		t.Helper()
 		isolateProviderCircuits(t)
-		model := confidentialChatModel
-		if path == "/v1/embeddings" {
-			model = confidentialEmbeddingModel
+		var request struct{ Model string }
+		if err := json.Unmarshal([]byte(body), &request); err != nil {
+			t.Fatal(err)
 		}
 		first, _, _ := strings.Cut(offered[0], " ")
-		cp := newSealedRecordingControlPlane(t, first, model, false)
-		cp.answerRouteCandidates(offeredFor(model, offered...))
+		cp := newSealedRecordingControlPlane(t, first, request.Model, false)
+		cp.answerRouteCandidates(offeredFor(request.Model, offered...))
 		backend := &downAtLLM{down: down}
 		backend.inputTokens, backend.outputTokens, backend.text = 11, 13, "fine"
 		server, client := net.Pipe()
@@ -139,8 +136,8 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 		{"responses, a stream", "/v1/responses", fmt.Sprintf(responses, true, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
 		{"messages", "/v1/messages", fmt.Sprintf(chat, false, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
 		{"messages, a stream", "/v1/messages", fmt.Sprintf(chat, true, ""), []string{newRoute, tinfoil, maple}, nil, []string{"tinfoil"}, "tinfoil"},
-		{"embeddings", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly, embedding}, nil, []string{"tinfoil"}, "tinfoil"},
-		{"embeddings, the caller's own key cannot be read", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly, embedding + " byok", embedding}, nil, []string{"tinfoil"}, "tinfoil"},
+		{"embeddings", "/v1/embeddings", fmt.Sprintf(embeddings, "qwen/qwen3-embedding-4b", ""), []string{openQwen, qwen}, nil, []string{"privatemode"}, "privatemode"},
+		{"embeddings, the caller's own key cannot be read", "/v1/embeddings", fmt.Sprintf(embeddings, "nomic-ai/nomic-embed-text", ""), []string{open, nomic + " byok", nomic}, nil, []string{"tinfoil"}, "tinfoil"},
 	} {
 		t.Run(request.name, func(t *testing.T) {
 			status, answer, given, calls := send(t, request.path, request.body, request.offered, request.down)
@@ -167,11 +164,11 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 	}{
 		{"chat, none is admitted", "/v1/chat/completions", fmt.Sprintf(chat, false, ""), []string{newRoute, open}},
 		{"messages, none is admitted", "/v1/messages", fmt.Sprintf(chat, false, ""), []string{newRoute, open}},
-		{"embeddings, none is admitted", "/v1/embeddings", fmt.Sprintf(embeddings, ""), []string{openly}},
+		{"embeddings, none is admitted", "/v1/embeddings", fmt.Sprintf(embeddings, "qwen/qwen3-embedding-4b", ""), []string{openQwen}},
 		{"chat without fallbacks, given two routes", "/v1/chat/completions", fmt.Sprintf(chat, false, alone), []string{newRoute, tinfoil}},
 		{"responses without fallbacks, given two routes", "/v1/responses", fmt.Sprintf(responses, false, alone), []string{tinfoil, newRoute}},
 		{"messages without fallbacks, given two routes", "/v1/messages", fmt.Sprintf(chat, false, alone), []string{newRoute, tinfoil}},
-		{"embeddings without fallbacks, given two routes", "/v1/embeddings", fmt.Sprintf(embeddings, alone), []string{openly, embedding}},
+		{"embeddings without fallbacks, given two routes", "/v1/embeddings", fmt.Sprintf(embeddings, "qwen/qwen3-embedding-4b", alone), []string{openQwen, qwen}},
 	} {
 		t.Run(request.name, func(t *testing.T) {
 			status, answer, given, calls := send(t, request.path, request.body, request.offered, nil)
