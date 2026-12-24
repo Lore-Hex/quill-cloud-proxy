@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Before gateways are deleted by name: do two that stay hold every sealing key?
+"""Before gateways are deleted by name: is every sealing key held by two that stay?
 
 A sealed batch can be opened only with the key of its epoch, and only the
 gateways hold those keys. A release replaces gateways under checks of its own
@@ -11,9 +11,10 @@ in it for a fresh signed proof of the keys it holds, with the release's own code
 which waits thirty seconds for the answers. There are five looks at most. Two
 things have to hold in one of them:
 
-* Two gateways that stay hold every key that any gateway has proven in this look
-  or an earlier one, except a key whose open window has ended. A gateway counts as
-  one that stays only while nothing is replacing or draining it.
+* Every key that any gateway has proven in this look or an earlier one is held by
+  two gateways that stay, except a key whose open window has ended. The two can be
+  others for each key. A gateway counts as one that stays only while nothing is
+  replacing or draining it.
 * Every VM in the slots that are to go has given an answer that verifies, now or in
   an earlier look. Which keys one holds that gives none cannot be told. Only a
   person can let it go all the same (``silent``). It then goes after five looks
@@ -26,10 +27,10 @@ A look that could not read the slots or the inventory, or that found no custody
 list which verifies on both trust hosts, does not count. One that breaks off while
 the answers come in ends the check: it may have seen a proof.
 
-Two are asked for, and not one, because what happens after the look is not seen:
-one of them can be lost before the deletion. The tool asks for the deletion within
-five minutes of the look. The last look begins at most fifteen minutes after the
-first. A key that a gateway makes after its answer is offered to clients thirty
+Two holders are asked for, and not one, because what happens after the look is not
+seen: one of them can be lost before the deletion. The tool asks for the deletion
+within five minutes of the look. The last look begins at most fifteen minutes after
+the first. A key that a gateway makes after its answer is offered to clients thirty
 minutes later at the earliest (enclave-go/internal/custody/spread.go).
 """
 

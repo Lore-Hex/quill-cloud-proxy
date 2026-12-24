@@ -602,16 +602,29 @@ class RelieveMigStockoutTests(unittest.TestCase):
 
     def test_a_vm_that_has_gone_since_it_was_asked_holds_nothing(self) -> None:
         for mode, name in (("relieve", "mig-us-cccc"), ("remove-vm", "mig-us-new101")):
-            with self.subTest(mode=mode):
-                fake = self.three()
+            for goes in ("before the look", "at the last moment"):
+                with self.subTest(mode=mode, goes=goes):
+                    fake, passes = self.three(), []
 
-                def log(line: str, fake=fake, name=name) -> None:
-                    if line.startswith("about to delete"):
-                        fake.vms[name]["status"] = ""
+                    def proof(slots, silent, fake=fake, name=name, goes=goes, passes=passes):
+                        if goes == "before the look":
+                            fake.vms[name]["status"] = ""
+                        passes.clear()
+                        return time.monotonic() - 400, slots()
 
-                with mock.patch.object(relieve, "log", log):
-                    self.delete(mode, fake)
-                self.assertEqual(fake.mutations(), ["resize", "delete-instances", "wait-until"])
+                    def log(line: str, fake=fake, name=name) -> None:
+                        if line.startswith("about to delete"):
+                            fake.vms[name]["status"] = ""
+
+                    def probe(ip: str, fake=fake, passes=passes) -> bool:
+                        passes.append(ip)
+                        return fake.probe(ip)
+
+                    with mock.patch.object(relieve, "log", log), mock.patch.object(relieve, "keys_stay", proof):
+                        self.delete(mode, fake, probe=probe)
+                    # However old the proof is. And there is nothing to ask again for a slot without a VM.
+                    self.assertEqual(len(passes), 0 if goes == "before the look" else 2)
+                    self.assertEqual(fake.mutations(), ["resize", "delete-instances", "wait-until"])
 
     def test_a_vm_that_is_listed_without_an_id_is_no_empty_slot(self) -> None:
         for mode, name in (("relieve", "mig-us-cccc"), ("remove-vm", "mig-us-new101")):
@@ -662,13 +675,20 @@ class RelieveMigStockoutTests(unittest.TestCase):
     def test_every_slot_of_the_zone_is_named_to_the_proof(self) -> None:
         # Two slots go, and one of them has no VM. The proof has to know both: a VM that
         # the empty one gets is none that stays, and it has to be asked before it goes.
+        # For the other there is the pass after the proof.
         for gets_a_vm in (False, True):
             with self.subTest(gets_a_vm=gets_a_vm):
                 fake = FakeGroup(shape="BALANCED")
                 fake.vms["mig-us-aaaa"].update(zone=DEAD, status="", action="CREATING")
                 fake("compute instance-groups managed resize quill-enclave-mig-us --size=4".split())
+                passes = []
 
-                def proof(slots, silent, fake=fake, gets_a_vm=gets_a_vm):
+                def probe(ip: str, fake=fake, passes=passes) -> bool:
+                    passes.append(ip)
+                    return fake.probe(ip)
+
+                def proof(slots, silent, fake=fake, gets_a_vm=gets_a_vm, passes=passes):
+                    passes.clear()
                     asked = slots()
                     self.assertEqual(asked, {(DEAD, "mig-us-aaaa"): "", (DEAD, "mig-us-cccc"): "90"})
                     if gets_a_vm:
@@ -678,10 +698,11 @@ class RelieveMigStockoutTests(unittest.TestCase):
                 with mock.patch.object(relieve, "keys_stay", proof):
                     if gets_a_vm:
                         with self.assertRaisesRegex(relieve.Failed, "mig-us-aaaa.* got a VM"):
-                            self.relieve(fake)
+                            self.relieve(fake, probe=probe)
                         self.assertEqual(fake.mutations(), ["resize"])
                     else:
-                        self.assertEqual(self.relieve(fake), "relieved")
+                        self.assertEqual(self.relieve(fake, probe=probe), "relieved")
+                self.assertEqual(sorted(passes), ["ip-of-mig-us-new101", "ip-of-mig-us-new102"])
 
     def test_the_proof_is_the_checks_and_so_is_the_refusal(self) -> None:
         import removal_check

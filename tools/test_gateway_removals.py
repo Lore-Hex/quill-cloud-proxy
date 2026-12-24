@@ -120,6 +120,8 @@ class ProofTests(unittest.TestCase):
             with self.subTest(silent=name):
                 self.assertEqual(self.prove(self.without(name)), 1000)
         self.assertEqual(self.prove(self.without(e=answer(ONE, TWO), b=answer(ONE, TWO), a1=answer(ONE, TWO))), 1000)
+        # They can be others for each key: b and c hold the one, b and e the other.
+        self.assertEqual(self.prove(self.without(a1=answer(ONE, TWO), b=answer(ONE, TWO), e=answer(TWO))), 1000)
 
     def test_a_key_that_any_gateway_has_proven_needs_two_that_stay(self):
         for names, held in (("a1",), 0), (("a1", "a2"), 0), (("a1", "b"), 1), (("b",), 1):

@@ -48,10 +48,10 @@ safe -- it serves from more VMs than it needs -- and the run says what to do:
              failed run added. Never a bare resize: Compute would choose.
 
 Only the gateways hold the keys that open sealed batches. So before either
-deletion tools/removal_check.py has to find that two gateways that stay hold
-every key that any gateway has just proven and that has not expired. That can take
-minutes. So what is said above is asked once more after it, and the deletion is
-asked for within five minutes of that proof or not at all. A VM that gives no
+deletion tools/removal_check.py has to find that every key which any gateway has
+just proven, and which has not expired, is held by two gateways that stay. That can
+take minutes. So what is said above is asked once more after it, and the deletion
+is asked for within five minutes of that proof or not at all. A VM that gives no
 signed answer is not deleted, unless --silent true says that a person has decided
 it. A slot of the group that has no VM holds no key: it goes as above, without a
 proof.
@@ -201,7 +201,7 @@ Slots = dict[tuple[str, str], str]  # (zone, name) -> the id of the VM there, ""
 
 
 def keys_stay(slots: Callable[[], Slots], silent: bool) -> tuple[float, Slots]:
-    """When two gateways that stay were seen to hold every sealing key, and the slots that was about.
+    """When every sealing key was seen to be held by two gateways that stay, and the slots that was about.
 
     The import is here because it needs packages that --prepare-only does without.
     """
@@ -214,20 +214,22 @@ def keys_stay(slots: Callable[[], Slots], silent: bool) -> tuple[float, Slots]:
 
 
 def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[], Any]) -> None:
-    """The only deletion. First who holds the keys and then `once_more` who serves, if a VM is to go."""
+    """The only deletion. While a VM is to go: first who holds the keys, then `once_more` who serves."""
 
     def slots() -> Slots:
         # Compute leaves both the id and the status empty while the VM of a slot does not exist.
         return {(i["zone"], i["name"]): i["id"] or i["status"] for i in group.instances() if i["name"] in names}
 
-    proven, asked = None, slots()
+    proven, asked = 0.0, slots()
     if any(asked.values()):
         proven, asked = keys_stay(slots, silent)
+    if any(asked.values()):
         once_more()
     log(f"about to delete {names}")
-    if other := [slot for slot, vm in slots().items() if vm and vm != asked.get(slot)]:
-        raise Refused(f"{sorted(other)} got a VM that was not asked for its sealing keys")
-    if proven is not None and time.monotonic() - proven > PROOF_SECONDS:
+    there = {slot: vm for slot, vm in slots().items() if vm}
+    if other := sorted(slot for slot, vm in there.items() if vm != asked.get(slot)):
+        raise Refused(f"{other} got a VM that was not asked for its sealing keys")
+    if there and time.monotonic() - proven > PROOF_SECONDS:
         raise Refused(f"the proof of the sealing keys is more than {PROOF_SECONDS} seconds old")
     group.delete(names)
 

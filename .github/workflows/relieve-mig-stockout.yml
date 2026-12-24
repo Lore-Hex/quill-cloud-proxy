@@ -20,12 +20,12 @@
 # rollout (or a scheduled DNS reconcile) is touching the same groups.
 #
 # KEYS. Only the gateways hold the keys that open sealed batches. So the tool
-# deletes no VM unless two gateways that stay have just proven every key that any
-# gateway has proven in this run and that has not expired (tools/removal_check.py).
-# Which keys a gateway holds that gives no signed answer cannot be told, so such a
-# one is not deleted either, unless the input "silent" says that a person has
-# decided it. No release gets past its entry check while a gateway gives no
-# answer, so this is also the way to take one out
+# deletes no VM unless every key that any gateway has proven in this run, and that
+# has not expired, was just seen to be held by two gateways that stay
+# (tools/removal_check.py). Which keys a gateway holds that gives no signed answer
+# cannot be told, so such a one is not deleted either, unless the input "silent"
+# says that a person has decided it. No release gets past its entry check while a
+# gateway gives no answer, so this is also the way to take one out
 # (docs/runbooks/enclave-deploy-debugging.md, section 11, which says when not to
 # set "silent").
 #
@@ -198,8 +198,8 @@ jobs:
         env:
           MIG: ${{ steps.group.outputs.mig }}
         # The same command without --prepare-only: it resumes, proves afresh
-        # that every VM outside the zone attests and that the gateways that stay
-        # hold every sealing key, deletes, and verifies.
+        # that every VM outside the zone attests and that every sealing key is
+        # held by two gateways that stay, deletes, and verifies.
         run: |
           "${RUNNER_TEMP}"/proof-verifier/bin/python3 tools/relieve-mig-stockout.py relieve \
             "${MIG}" "${REGION}" "${ZONE}" --target-size "${TARGET_SIZE}" --silent "${SILENT}"

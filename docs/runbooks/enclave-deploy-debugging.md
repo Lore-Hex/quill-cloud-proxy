@@ -480,9 +480,9 @@ inventory (above), a MIG in neither inventory (4b), a wedged launcher
 other way is safe.
 
 The workflow waits until no release of this repository runs. Before it
-deletes, it asks every gateway for a fresh proof of the keys it holds. Two
-gateways that stay must have proven every key that any gateway proved and
-that has not expired.
+deletes, it asks every gateway for a fresh proof of the keys it holds. Every
+key that one of them proved, and that has not expired, must be held by two
+gateways that stay.
 
 - **`relieve`** empties one zone. It adds as many gateways as the group has
   in that zone, and deletes those of the zone once all others attest. It is
@@ -504,18 +504,18 @@ there is one, and the workflow does not delete it, because it cannot be told
 which keys it holds. If it cannot be repaired, a person can decide to let it
 go, with the input `silent`, which counts for every gateway that the run
 deletes. It then goes after five looks without an answer that verifies, if
-two gateways that stay hold every key that the others proved. A key that
-nobody else holds is lost with it, and so is every unfinished batch that was
-sealed to that key. A gateway offers a key to clients only once it knows of a
-holder in every region it hears from. So for a key in use to be lost this
-way, all those holders must have lost it since or go in the same run, or the
-silent gateway heard from no other region when it began to offer it. Nothing
-here proves that neither has happened.
+every key that the others proved is held by two gateways that stay. A key
+that nobody else holds is lost with it, and so is every unfinished batch
+that was sealed to that key. A gateway offers a key to clients only once it
+knows of a holder in every region it hears from. So for a key in use to be
+lost this way, all those holders must have lost it since or go in the same
+run, or the silent gateway heard from no other region when it began to offer
+it. Nothing here proves that neither has happened.
 
-A run knows nothing of the runs before it. If one of them was refused because
-fewer than two of the gateways that stay hold a key, the gateway that proved
-that key may be the one that is silent now. Then do not set `silent` before
-two that stay hold the key or it has expired.
+A run knows nothing of the runs before it. If one of them was refused
+because fewer than two of the gateways that stay hold a key, the gateway
+that proved that key may be the one that is silent now. Then do not set
+`silent` before two that stay hold the key or it has expired.
 `tools/sealing_key_check.py monitor` shows who holds what (read-only).
 
 **A gateway that carries an old drain.** A release writes the metadata value
