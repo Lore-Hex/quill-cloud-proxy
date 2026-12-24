@@ -413,6 +413,7 @@ func main() {
 					NativeProviders:       nativeProviders,
 					NativeSubmitProviders: nativeBatchSubmitProviders(nativeBatchSubmitAllowlist),
 					Auction:               auctionOptions,
+					SealedPoolCreate:      sealedPoolCreateMode,
 					Executor:              batchExecutor,
 					Logf: func(format string, args ...any) {
 						fmt.Fprintf(os.Stderr, format+"\n", args...)

@@ -18,16 +18,21 @@ import (
 
 // Rows are the projection of "Allowed together" in the first launch design
 // (and the rollout plan's storage rows with create off) onto the switches
-// that exist. Add a column to the rows, domains and current values as
-// media arrives (the first launch has no delete switch); do not add
-// separate pair rules.
+// that exist: custody, storage, the sealed create, and the sealed create with
+// a pool block, which is never wider than the one before it
+// (docs/design/sealed-pool-orders.md, "The switch"). Add a column to the
+// rows, domains and current values as media arrives (the first launch has no
+// delete switch); do not add separate pair rules.
 var sealedSwitchRows = [][]string{
-	{"off", "off", "off"},
-	{"dark", "off", "off"},
-	{"dark", "off", "test"},
-	{"dark", "off", "accept"},
-	{"dark", "shadow", "off"},
-	{"dark", "held", "off"},
+	{"off", "off", "off", "off"},
+	{"dark", "off", "off", "off"},
+	{"dark", "off", "test", "off"},
+	{"dark", "off", "test", "test"},
+	{"dark", "off", "accept", "off"},
+	{"dark", "off", "accept", "test"},
+	{"dark", "off", "accept", "accept"},
+	{"dark", "shadow", "off", "off"},
+	{"dark", "held", "off", "off"},
 }
 
 func allowedSealedSwitches(values []string) bool {
@@ -40,11 +45,16 @@ func allowedSealedSwitches(values []string) bool {
 }
 
 func TestSealedStorageSwitchCombinations(t *testing.T) {
-	current := []string{sealedCustodyMode, sealedStorageMode, sealedCreateMode}
+	current := []string{sealedCustodyMode, sealedStorageMode, sealedCreateMode, sealedPoolCreateMode}
 	if !allowedSealedSwitches(current) {
 		t.Fatalf("switches %v are not listed in Allowed together", current)
 	}
-	domains := [][]string{{"off", "dark"}, {"off", "shadow", "held"}, {"off", "test", "accept"}}
+	domains := [][]string{{"off", "dark"}, {"off", "shadow", "held"}, {"off", "test", "accept"}, {"off", "test", "accept"}}
+	for _, row := range sealedSwitchRows {
+		if slices.Index(domains[3], row[3]) > slices.Index(domains[2], row[2]) {
+			t.Errorf("row %v takes more sealed creates with a pool block than sealed creates", row)
+		}
+	}
 	total := 1
 	for _, domain := range domains {
 		total *= len(domain)
@@ -264,10 +274,30 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch.sealedInputPassesAt",
 	sealedCustodyModulePath + "/internal/batch.sealedRequestInvalidError",
 	sealedCustodyModulePath + "/internal/batch.sealedRejectedIndex",
+	// A create with a pool block: what its header and its plaintext say of
+	// the order, the bounds of its sums, the manifest and the job that are
+	// written, and the first pass over the job.
+	sealedCustodyModulePath + "/internal/batch.(*Service).takesSealedPool",
+	sealedCustodyModulePath + "/internal/batch.(*Service).sealedPoolOfCreate",
+	sealedCustodyModulePath + "/internal/batch.(*Service).fromSealedTestWorkspace",
+	sealedCustodyModulePath + "/internal/batch.(*Service).startSealedPoolJob",
+	sealedCustodyModulePath + "/internal/batch.parseSealedPoolBlock",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolHeaderTerms",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolInputBound",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolSumPassesAt",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolManifest",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolUnavailableError",
+	sealedCustodyModulePath + "/internal/batch.newSealedPoolJob",
+	sealedCustodyModulePath + "/internal/batch.newSealedRecord",
+	sealedCustodyModulePath + "/internal/batch.marshalSealedInput",
 	// The create's lookup of what is stored under its id, and its answers.
 	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedJob",
 	sealedCustodyModulePath + "/internal/batch.(*heldProtector).openSealedManifest",
+	sealedCustodyModulePath + "/internal/batch.sealedJobManifest",
 	sealedCustodyModulePath + "/internal/batch.sealedJobMatchesCreate",
+	sealedCustodyModulePath + "/internal/batch.(*Service).loadSealedPoolJob",
+	sealedCustodyModulePath + "/internal/batch.sealedKindMatchesCreate",
+	sealedCustodyModulePath + "/internal/batch.sealedPoolSummaryBatch",
 	// A repeated create verifies a finished job's summary before issuing
 	// a receipt. GET parses the summary and leaves verification to the client.
 	sealedCustodyModulePath + "/internal/batch.(*Service).checkedCreateSummary",
@@ -295,6 +325,7 @@ var sealedCreateOnlySymbols = []string{
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.HeaderHash",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.ParseHeader",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.Encode",
+	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.Kind",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.Header.valid",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.SealBlock.valid",
 	sealedCustodyModulePath + "/internal/batch/sealedfmt.PoolTerms.block",
@@ -897,20 +928,26 @@ func TestSealedCreateSourceSeam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.Decls) != 1 {
-		t.Fatalf("sealed_create_config.go has %d declarations, want 1", len(parsed.Decls))
+	constants := []struct{ name, value string }{
+		{"sealedCreateMode", `"accept"`},
+		{"sealedPoolCreateMode", `"off"`},
 	}
-	decl, ok := parsed.Decls[0].(*ast.GenDecl)
-	if !ok || decl.Tok != token.CONST || len(decl.Specs) != 1 {
-		t.Fatal("sealed_create_config.go must contain exactly one const declaration")
+	if len(parsed.Decls) != len(constants) {
+		t.Fatalf("sealed_create_config.go has %d declarations, want %d", len(parsed.Decls), len(constants))
 	}
-	spec, ok := decl.Specs[0].(*ast.ValueSpec)
-	if !ok || len(spec.Names) != 1 || spec.Names[0].Name != "sealedCreateMode" || spec.Type != nil || len(spec.Values) != 1 {
-		t.Fatal("sealed_create_config.go must declare untyped const sealedCreateMode with one value")
-	}
-	lit, ok := spec.Values[0].(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING || lit.Value != `"accept"` {
-		t.Fatalf("sealedCreateMode value = %v, want literal \"accept\"", spec.Values[0])
+	for i, want := range constants {
+		decl, ok := parsed.Decls[i].(*ast.GenDecl)
+		if !ok || decl.Tok != token.CONST || len(decl.Specs) != 1 {
+			t.Fatalf("declaration %d of sealed_create_config.go must be one const", i)
+		}
+		spec, ok := decl.Specs[0].(*ast.ValueSpec)
+		if !ok || len(spec.Names) != 1 || spec.Names[0].Name != want.name || spec.Type != nil || len(spec.Values) != 1 {
+			t.Fatalf("declaration %d of sealed_create_config.go must be untyped const %s with one value", i, want.name)
+		}
+		lit, ok := spec.Values[0].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING || lit.Value != want.value {
+			t.Fatalf("%s value = %v, want literal %s", want.name, spec.Values[0], want.value)
+		}
 	}
 	// The switch also decides whether the fan-out rule and the sealed keys
 	// are handed to the service at all: with the create off, neither is

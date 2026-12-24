@@ -251,26 +251,34 @@ func (m *multiClient) invokePhalaEmbedding(ctx context.Context, req *qtypes.Embe
 		return nil, errPhalaACI
 	}
 	start := time.Now()
+	ctx, sends := sendcheck.WithWatch(ctx)
 	deadline, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	guard := sendcheck.With(deadline, func() error {
 		return phalaSessions.checkSend(ctx, p)
 	})
-	res, rid, err := phalaCall(guard, "/embeddings", m.phala.apiKey, data, 32<<20)
-	if err != nil || !phalaReceiptID.MatchString(rid) {
-		phalaSessions.invalidate(p)
+	exchange := func() ([]byte, error) {
+		res, rid, err := phalaCall(guard, "/embeddings", m.phala.apiKey, data, 32<<20)
 		if err != nil {
 			return nil, err
 		}
-		return nil, phalaMissingReceipt
+		if !phalaReceiptID.MatchString(rid) {
+			return nil, phalaMissingReceipt
+		}
+		receipt, _, err := phalaCall(guard, "/aci/receipts/"+rid, m.phala.apiKey, nil, 64<<10)
+		if err != nil {
+			return nil, phalaReceiptLookup
+		}
+		return res, p.verifyExchange(guard, receipt, rid, data, res, start, time.Now())
 	}
-	receipt, _, err := phalaCall(guard, "/aci/receipts/"+rid, m.phala.apiKey, nil, 64<<10)
+	res, err := exchange()
 	if err != nil {
-		phalaSessions.invalidate(p)
-		return nil, phalaReceiptLookup
-	}
-	if err := p.verifyExchange(guard, receipt, rid, data, res, start, time.Now()); err != nil {
-		phalaSessions.invalidate(p)
+		// Other requests are sent under the same binding. That the check on this
+		// one's context refused a send, or that its own time was over, says
+		// nothing about the provider.
+		if !sends.Refused() && ctx.Err() == nil {
+			phalaSessions.invalidate(p)
+		}
 		return nil, err
 	}
 	result, err := decodePhalaVectors(res, len(inputs))

@@ -165,16 +165,17 @@ func (p *heldProtector) sealManifest(manifest format3.Manifest, name string) ([]
 	return stored, job, nil
 }
 
-// sealSealedManifest encrypts a sealed managed job's schema 2 manifest as
-// the object stored under name, under a data key of its own. It refuses any
-// manifest that is not a sealed managed manifest with errSealedManifest.
+// sealSealedManifest encrypts a sealed job's schema 2 manifest as the object
+// stored under name, under a data key of its own. It refuses any manifest
+// that is not the manifest of a sealed job of a kind that this image serves
+// (sealedJobManifest) with errSealedManifest.
 func (p *heldProtector) sealSealedManifest(manifest sealedfmt.Manifest, name string) ([]byte, *heldJob, error) {
-	if manifest.Kind != format3.KindManaged || !manifest.Sealed || manifest.Seal == nil || manifest.Pool != nil {
+	if !sealedJobManifest(manifest) {
 		return nil, nil, errSealedManifest
 	}
 	// Take an independent copy of the seal before anything else: what the
 	// caller does with its manifest afterwards changes nothing sealed or
-	// kept here.
+	// kept here. Common makes the copy of the Pool terms.
 	manifest.Seal = copyManifestSeal(manifest.Seal)
 	if err := p.usable(manifest.Epoch); err != nil {
 		return nil, nil, err
@@ -496,11 +497,11 @@ func (p *heldProtector) manifestForSchema(
 	return opened, nil
 }
 
-// openSealedManifest opens a stored schema 2 manifest of a sealed managed
-// job without a record to name its hash, for the caller of ctx. It checks
-// the epoch, the artifact, the manifest's batch id and epoch, and that it is
-// a sealed managed manifest, keeps it in memory and returns the job's
-// context.
+// openSealedManifest opens a stored schema 2 manifest of a sealed job
+// without a record to name its hash, for the caller of ctx. It checks the
+// epoch, the artifact, the manifest's batch id and epoch, and that it is the
+// manifest of a sealed job of a kind that this image serves
+// (sealedJobManifest), keeps it in memory and returns the job's context.
 func (p *heldProtector) openSealedManifest(ctx context.Context, batchID, name string, epoch format3.EpochID, stored []byte) (*heldJob, error) {
 	// Asked before the stored bytes are looked at: an instance that may not
 	// use the epoch says nothing about what is stored under it.
@@ -511,11 +512,11 @@ func (p *heldProtector) openSealedManifest(ctx context.Context, batchID, name st
 	if err != nil {
 		return nil, err
 	}
-	// A manifest that parses is sealed exactly when it has a seal, and is
-	// managed exactly when it has no Pool terms.
+	// A manifest that parses is sealed exactly when it has a seal, and has
+	// Pool terms exactly when it is a Pool job's.
 	manifest, err := sealedfmt.ParseManifest(plaintext)
 	if err != nil || manifest.BatchID != batchID || manifest.Epoch != epoch ||
-		manifest.Kind != format3.KindManaged || !manifest.Sealed {
+		!sealedJobManifest(manifest) {
 		return nil, &heldCheckError{check: 2}
 	}
 	common := manifest.Common()

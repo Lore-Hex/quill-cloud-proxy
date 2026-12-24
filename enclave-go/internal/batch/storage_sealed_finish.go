@@ -194,9 +194,17 @@ func (s *Service) writeSealedClaim(ctx context.Context, j job, generation int64,
 	if err != nil {
 		return StoredObject{}, err
 	}
-	op.holdLease(ctx, s.now, j.LeaseUntil, limit)
+	return s.putSealedClaim(ctx, op, activeJobName(j.ID), encoded, j.LeaseUntil, limit, generation)
+}
+
+// putSealedClaim is the write of writeSealedClaim, for the claim of a sealed
+// job of either kind: the record as encoded, with a proposed lease that ends
+// at until on the service clock and at limit on the elapsed clock, over the
+// record at generation.
+func (s *Service) putSealedClaim(ctx context.Context, op *storageOperation, name string, encoded []byte, until int64, limit time.Time, generation int64) (StoredObject, error) {
+	op.holdLease(ctx, s.now, until, limit)
 	writeCtx, stopWrite := context.WithDeadline(storageContext(ctx, op), limit)
-	updated, err := s.putObject(writeCtx, activeJobName(j.ID), encoded, PutCondition{Generation: generation})
+	updated, err := s.putObject(writeCtx, name, encoded, PutCondition{Generation: generation})
 	stopWrite()
 	if err != nil {
 		op.dropLease()
@@ -404,34 +412,39 @@ func (s *Service) finishSealed(ctx context.Context, lease *jobLease, stop func()
 // nothing is counted again. Otherwise it returns the generation of what is
 // at the summary's name when that is not the job's summary (0 when nothing
 // is there), which step 2 replaces. Such an object finishes nothing and
-// deletes nothing. What the look found, or that it found nothing, is
-// accepted only while the worker holds the job: once the read and the
-// summary's check are done, the lease is decided (checkLease).
+// deletes nothing.
 func (s *Service) finishIfSummarized(ctx context.Context, lease *jobLease, stop func()) (bool, int64, error) {
-	op := lease.storage
-	ctx = storageContext(ctx, op)
-	stored, found, err := lookForSummary(ctx, s.store, op.job.batchID)
-	if err != nil {
-		return false, 0, err
+	summary, found, replace, err := s.lookForSealedSummary(ctx, lease.storage)
+	if err != nil || !found {
+		return false, replace, err
 	}
-	var summary sealedfmt.Summary
-	var replace int64
+	return true, 0, s.finishSealedFrom(ctx, lease, stop, summary)
+}
+
+// lookForSealedSummary reads and checks a sealed job's final summary for a
+// worker that holds the job. Without one it returns the generation of what
+// is at the summary's name and is not the job's summary, 0 when nothing is
+// there. What the look found, or that it found nothing, is accepted only
+// while the worker holds the job: once the read and the summary's check are
+// done, the lease is decided (checkLease).
+func (s *Service) lookForSealedSummary(ctx context.Context, op *storageOperation) (summary sealedfmt.Summary, found bool, replace int64, err error) {
+	stored, found, err := lookForSummary(storageContext(ctx, op), s.store, op.job.batchID)
+	if err != nil {
+		return sealedfmt.Summary{}, false, 0, err
+	}
 	if found {
 		summary, err = s.checkSealedSummary(op, stored.Data)
 		if errors.Is(err, errSealedSummaryOther) {
 			found, replace, err = false, stored.Generation, nil
 		}
 		if err != nil {
-			return false, 0, err
+			return sealedfmt.Summary{}, false, 0, err
 		}
 	}
 	if err := op.checkLease(); err != nil {
-		return false, 0, err
+		return sealedfmt.Summary{}, false, 0, err
 	}
-	if !found {
-		return false, replace, nil
-	}
-	return true, 0, s.finishSealedFrom(ctx, lease, stop, summary)
+	return summary, found, replace, nil
 }
 
 // checkSealedSummary checks that stored is this job's final summary: it reads
@@ -572,23 +585,35 @@ func (s *Service) finishSealedFrom(ctx context.Context, lease *jobLease, stop fu
 		return err
 	}
 
+	return s.clearFinishedSealed(ctx, inputObjectName(id), activeJobName(id), stop, func() (int64, int64, time.Time) {
+		active, generation, limit := lease.snapshotWithLimit(true)
+		return generation, active.LeaseUntil, limit
+	})
+}
+
+// clearFinishedSealed is steps 4 and 5 for a sealed job of either kind, once
+// its finished record is stored: input and active are the names of its input
+// and its active record, stop stops the lease's heartbeat, and held gives the
+// generation of the lease's last write and its end on the service clock and on
+// the elapsed one.
+func (s *Service) clearFinishedSealed(ctx context.Context, input, active string, stop func(), held func() (generation, until int64, limit time.Time)) error {
 	// Step 4: the input, by name. It was written create-only, and a missing
 	// one is done. The manifest stays: a read through the record needs it.
-	if err := s.deleteObject(ctx, inputObjectName(id), 0); err != nil {
+	if err := s.deleteObject(ctx, input, 0); err != nil {
 		return err
 	}
 
 	// Step 5: the active record, last, at the generation of the lease's
 	// last write, as finishTerminal deletes it.
 	stop()
-	active, generation, limit := lease.snapshotWithLimit(true)
-	until := time.Unix(active.LeaseUntil, 0)
+	generation, leaseUntil, limit := held()
+	until := time.Unix(leaseUntil, 0)
 	if !s.now().Before(until) || time.Until(limit) <= 0 {
 		return errLeaseLost
 	}
 	deleteCtx, cancel := context.WithDeadline(ctx, limit)
 	defer cancel()
-	if err := s.deleteFinishedActive(deleteCtx, activeJobName(id), generation, until); err != nil && !errors.Is(err, ErrPrecondition) {
+	if err := s.deleteFinishedActive(deleteCtx, active, generation, until); err != nil && !errors.Is(err, ErrPrecondition) {
 		return err
 	}
 	return nil
@@ -607,14 +632,7 @@ func sealedFinishedRecord(active job, summary sealedfmt.Summary) job {
 	finished.EndedAt = summary.EndedAt
 	finished.RequestCounts.Completed = int(summary.Completed)
 	finished.RequestCounts.Failed = int(summary.Failed)
-	finished.Usage = &Usage{
-		PromptTokens:     int(summary.Usage.PromptTokens),
-		CompletionTokens: int(summary.Usage.CompletionTokens),
-		TotalTokens:      int(summary.Usage.PromptTokens + summary.Usage.CompletionTokens),
-		Cost:             float64(summary.Usage.CostMicrodollars) / 1_000_000,
-		IsBYOK:           summary.Usage.IsBYOK,
-		CostMicrodollars: int(summary.Usage.CostMicrodollars),
-	}
+	finished.Usage = sealedFinishedUsage(summary.Usage)
 	finished.LeaseOwner = ""
 	finished.LeaseUntil = 0
 	finished.NextAttemptAt = 0
@@ -622,4 +640,16 @@ func sealedFinishedRecord(active job, summary sealedfmt.Summary) job {
 	finished.Results = nil
 	finished.Error = nil
 	return finished
+}
+
+// sealedFinishedUsage is a summary's usage as a finished record has it.
+func sealedFinishedUsage(usage sealedfmt.Usage) *Usage {
+	return &Usage{
+		PromptTokens:     int(usage.PromptTokens),
+		CompletionTokens: int(usage.CompletionTokens),
+		TotalTokens:      int(usage.PromptTokens + usage.CompletionTokens),
+		Cost:             float64(usage.CostMicrodollars) / 1_000_000,
+		IsBYOK:           usage.IsBYOK,
+		CostMicrodollars: int(usage.CostMicrodollars),
+	}
 }

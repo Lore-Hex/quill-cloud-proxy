@@ -30,18 +30,28 @@ var (
 	// a row. It is a storage error.
 	errSealedAnswerListing = errors.New("batch: the sealed answer listing does not advance")
 
-	// errSealedTooLateToStart: at the handoff to the executor the custody
-	// clock is past the job's managed deadline (sealedLastStartBeforeHardEnd),
-	// so the item is not started.
+	// errSealedTooLateToStart: at the handoff to the executor less is left
+	// before the hard end on the custody clock than an item has to have
+	// (sealedStartMargin), so the item is not started.
 	errSealedTooLateToStart = errors.New("batch: too little time is left before the hard end to start an item")
 )
 
-// sealedLastStartBeforeHardEnd: no sealed item starts with less than this
-// left before the job's hard end on the custody clock. It is the job's
-// managed deadline, which the hard end follows by an hour (step 3, "The hard
-// end": no request starts that could not end in time). An item with exactly
-// this much left starts.
+// sealedLastStartBeforeHardEnd: no item of a sealed managed job starts with
+// less than this left before the job's hard end on the custody clock. It is
+// the job's managed deadline, which the hard end follows by an hour (step 3,
+// "The hard end": no request starts that could not end in time). An item with
+// exactly this much left starts.
 const sealedLastStartBeforeHardEnd = time.Hour
+
+// sealedStartMargin is what has to be left before the hard end of job for one
+// of its items to start. For a Pool job it is the deadline that an item has
+// under a grant (docs/design/sealed-pool-orders.md, "Running", 10).
+func sealedStartMargin(job *heldJob) time.Duration {
+	if job.manifest.Kind == format3.KindPool {
+		return defaultAuctionItemTimeout
+	}
+	return sealedLastStartBeforeHardEnd
+}
 
 // sealedItemLimit is the one deadline over a sealed item's whole execution,
 // every attempt and every fallback candidate included, from its start,
@@ -59,8 +69,10 @@ const sealedAnswerEmptyPages = 16
 
 // ResponseTooLargeError is an Executor's error for a response larger than it
 // returns, made after the request was settled. Usage is what the settlement
-// charged, which the sealed run keeps for the item. Every other caller reads
-// only its text, the executor's text for this failure.
+// charged, which the sealed run keeps for the item. For a Pool item, which is
+// not charged, it is the tokens of the outcome that comes with the error,
+// without a cost. Every other caller reads only its text, the executor's text
+// for this failure.
 type ResponseTooLargeError struct {
 	Usage Usage
 }
@@ -136,10 +148,15 @@ func (s *Service) sealedSigner(op *storageOperation) sealedfmt.SignFunc {
 	}
 }
 
-// sealSealedAnswer marshals, seals, and signs one answer, clearing the
-// plaintext bytes as soon as SealAnswer returns so no reference to result
-// outlives sealing.
+// sealSealedAnswer marshals, seals, and signs one answer of a managed job.
 func (s *Service) sealSealedAnswer(op *storageOperation, index int, result Result) (sealedfmt.Answer, itemState, error) {
+	return s.sealRunAnswer(op, index, "", result)
+}
+
+// sealRunAnswer marshals, seals, and signs one answer of a run, whose name
+// is empty for a managed job, clearing the plaintext bytes as soon as
+// SealAnswer returns so no reference to result outlives sealing.
+func (s *Service) sealRunAnswer(op *storageOperation, index int, run string, result Result) (sealedfmt.Answer, itemState, error) {
 	if op == nil || op.job == nil || !op.job.sealed || op.job.seal == nil {
 		return sealedfmt.Answer{}, itemState{}, errStorageInvalid
 	}
@@ -167,7 +184,7 @@ func (s *Service) sealSealedAnswer(op *storageOperation, index int, result Resul
 		op.job.seal.HeaderHash,
 		int64(index),
 		op.job.manifest.Count,
-		"",
+		run,
 		plaintext,
 		signer,
 	)
@@ -180,8 +197,8 @@ func (s *Service) sealSealedAnswer(op *storageOperation, index int, result Resul
 	return answer, state, nil
 }
 
-func (s *Service) logHardEndAnswerDropped(id string, index int) {
-	s.logf("batch.hard_end id=%q kind=managed index=%d what=answer_dropped level=error", id, index)
+func (s *Service) logHardEndAnswerDropped(job *heldJob, index int) {
+	s.logf("batch.hard_end id=%q kind=%s index=%d what=answer_dropped level=error", job.batchID, job.manifest.Kind, index)
 }
 
 // noteSealedAnswerDropped logs the drop of index's answer when the job's hard
@@ -189,7 +206,7 @@ func (s *Service) logHardEndAnswerDropped(id string, index int) {
 // whatever error ended the write.
 func (s *Service) noteSealedAnswerDropped(op *storageOperation, index int) {
 	if op.pastHardEnd() {
-		s.logHardEndAnswerDropped(op.job.batchID, index)
+		s.logHardEndAnswerDropped(op.job, index)
 	}
 }
 
@@ -226,7 +243,15 @@ func (s *Service) putSealedAnswer(ctx context.Context, op *storageOperation, ind
 	if err != nil {
 		return err
 	}
-	stateArtifact, err := s.storage.protector.sealItemState(op.job, index, statePlain)
+	return s.putRunAnswer(ctx, op, index, "", answer, statePlain)
+}
+
+// putRunAnswer writes one sealed answer of a run, whose name is empty for a
+// managed job, with the item's state sealed beside it, create-only under the
+// answer's name. It clears statePlain. Nothing is written before the state is
+// sealed.
+func (s *Service) putRunAnswer(ctx context.Context, op *storageOperation, index int, run string, answer sealedfmt.Answer, statePlain []byte) error {
+	stateArtifact, err := s.storage.protector.sealRunState(op.job, index, run, statePlain)
 	clear(statePlain)
 	if err != nil {
 		return op.rememberError(err)
@@ -235,7 +260,7 @@ func (s *Service) putSealedAnswer(ctx context.Context, op *storageOperation, ind
 	if err != nil {
 		return err
 	}
-	name, err := sealedfmt.AnswerName(op.job.batchID, int64(index), "")
+	name, err := sealedfmt.AnswerName(op.job.batchID, int64(index), run)
 	if err != nil {
 		return err
 	}
@@ -284,35 +309,45 @@ func (s *Service) readSealedAnswerState(ctx context.Context, op *storageOperatio
 func (s *Service) invalidSealedAnswer(op *storageOperation, check int) error {
 	err := &heldCheckError{check: check}
 	op.stop(err)
-	s.logInvalid(activeJobName(op.job.batchID), op.job.epoch.String(), check)
+	name := activeJobName(op.job.batchID)
+	if op.job.manifest.Kind == format3.KindPool {
+		name = auctionActiveJobName(op.job.batchID)
+	}
+	s.logInvalid(name, op.job.epoch.String(), check)
 	return err
 }
 
-// checkStoredSealedAnswer reads a stored answer found under index's name and
-// checks it as the client checks an answer (sealedfmt.CheckFinished): its
-// index is the name's, its run is empty, its enc has the result suite's
-// length, and its signature verifies under the job's epoch for the job's
-// batch id, header hash and count, the index and the empty run. It returns
-// the state artifact stored beside it. An answer that does not parse is
-// unreadable. One that parses and does not check is a failed check of the
-// job, numbered as a record's (design, "The five checks"): check 3, the
-// record's MAC, for its signature, and check 4, the record's contents, for
-// its index, run or enc. One batch.custody_invalid line is logged, and
-// nothing is counted or written.
+// checkStoredSealedAnswer is checkStoredRunAnswer for a managed job, whose
+// answers have the empty run.
 func (s *Service) checkStoredSealedAnswer(op *storageOperation, index int, data []byte) (format3.Artifact, error) {
+	return s.checkStoredRunAnswer(op, index, "", data)
+}
+
+// checkStoredRunAnswer reads a stored answer found under the name of index
+// and run and checks it as the client checks an answer
+// (sealedfmt.CheckFinished): its index and its run are the name's, its enc
+// has the result suite's length, and its signature verifies under the job's
+// epoch for the job's batch id, header hash and count, the index and the
+// run. It returns the state artifact stored beside it. An answer that does
+// not parse is unreadable. One that parses and does not check is a failed
+// check of the job, numbered as a record's (design, "The five checks"):
+// check 3, the record's MAC, for its signature, and check 4, the record's
+// contents, for its index, run or enc. One batch.custody_invalid line is
+// logged, and nothing is counted or written.
+func (s *Service) checkStoredRunAnswer(op *storageOperation, index int, run string, data []byte) (format3.Artifact, error) {
 	answer, stateArtifact, err := sealedfmt.ParseStoredAnswer(data)
 	if err != nil {
 		return format3.Artifact{}, fmt.Errorf("%w: %w", errSealedAnswerUnreadable, err)
 	}
 	encSize, ok := sealedfmt.EncSize(op.job.seal.ResultSuite)
-	if !ok || answer.Index != int64(index) || answer.Run != "" || len(answer.Enc) != encSize {
+	if !ok || answer.Index != int64(index) || answer.Run != run || len(answer.Enc) != encSize {
 		return format3.Artifact{}, s.invalidSealedAnswer(op, 4)
 	}
 	key, err := s.storage.signer.resultSigningPublicKey(op.job.epoch)
 	if err != nil {
 		return format3.Artifact{}, op.rememberError(err)
 	}
-	if sealedfmt.VerifyAnswer(key, answer, op.job.batchID, op.job.seal.HeaderHash, op.job.manifest.Count, "") != nil {
+	if sealedfmt.VerifyAnswer(key, answer, op.job.batchID, op.job.seal.HeaderHash, op.job.manifest.Count, run) != nil {
 		return format3.Artifact{}, s.invalidSealedAnswer(op, 3)
 	}
 	return stateArtifact, nil
@@ -530,6 +565,11 @@ func usageFromSealedSettlement(settled trustedrouter.SealedSettlement, reported 
 // SealedItemSettledUsage returns the usage the settlement of ctx's sealed
 // item charged, over reported, the usage its response reports
 // (usageFromSealedSettlement), when a settlement was made under ctx's mark.
+//
+// None is made for an item of a sealed Pool job, so this says nothing about
+// one: nothing is billed by the item, only by the settlement of its portion.
+// Its tokens are those of the outcome that ExecuteGranted returned, as for an
+// ordinary Pool item.
 func SealedItemSettledUsage(ctx context.Context, reported Usage) (Usage, bool) {
 	settled, ok := trustedrouter.SealedItemSettlement(ctx)
 	if !ok {
@@ -539,9 +579,9 @@ func SealedItemSettledUsage(ctx context.Context, reported Usage) (Usage, bool) {
 }
 
 // sealedTooLateToStart compares full instants at the send decision.
-// Exactly an hour before the hard end still permits a start.
-func sealedTooLateToStart(now, end time.Time) bool {
-	return now.After(end.Add(-sealedLastStartBeforeHardEnd))
+// Exactly the margin before the hard end still permits a start.
+func sealedTooLateToStart(now, end time.Time, margin time.Duration) bool {
+	return now.After(end.Add(-margin))
 }
 
 func sealedRunFailReason(err error) string {
@@ -778,20 +818,8 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 // is open and checked, the lease is decided (checkLease) right before it is
 // returned. The caller clears the requests.
 func (s *Service) openSealedInput(ctx context.Context, op *storageOperation) (encryptedPayload, error) {
-	inputName := inputObjectName(op.job.batchID)
-	input, err := s.store.Get(ctx, inputName)
+	plaintext, err := s.openSealedObject(ctx, op, inputObjectName(op.job.batchID))
 	if err != nil {
-		return encryptedPayload{}, err
-	}
-	if err := op.check(); err != nil {
-		return encryptedPayload{}, err
-	}
-	plaintext, err := s.storage.protector.open(ctx, op.job, inputName, input.Data)
-	if err != nil {
-		err = op.rememberError(err)
-		if errors.Is(err, errHeldArtifact) {
-			return encryptedPayload{}, fmt.Errorf("%w: %w", errSealedInput, err)
-		}
 		return encryptedPayload{}, err
 	}
 	var payload encryptedPayload
@@ -810,4 +838,25 @@ func (s *Service) openSealedInput(ctx context.Context, op *storageOperation) (en
 		return encryptedPayload{}, err
 	}
 	return payload, nil
+}
+
+// openSealedObject reads the stored input of a sealed job of either kind and
+// opens it under the job's verified context. The caller clears the plaintext.
+func (s *Service) openSealedObject(ctx context.Context, op *storageOperation, name string) ([]byte, error) {
+	input, err := s.store.Get(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := op.check(); err != nil {
+		return nil, err
+	}
+	plaintext, err := s.storage.protector.open(ctx, op.job, name, input.Data)
+	if err != nil {
+		err = op.rememberError(err)
+		if errors.Is(err, errHeldArtifact) {
+			return nil, fmt.Errorf("%w: %w", errSealedInput, err)
+		}
+		return nil, err
+	}
+	return plaintext, nil
 }

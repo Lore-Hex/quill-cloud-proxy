@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -18,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
@@ -31,6 +34,10 @@ const (
 	chutesModelMapTTL       = 5 * time.Minute
 	chutesDiscoveryMaxBytes = 4 << 20
 	chutesMaxInstanceTries  = 5
+	// chutesNonceMemory is how long a nonce is remembered that was handed out.
+	// A list of nonces that was asked for before that is over sooner
+	// (refreshNoncePool), however long it was under way.
+	chutesNonceMemory = 2 * time.Minute
 )
 
 var chutesUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
@@ -85,7 +92,11 @@ type chutesE2EEClient struct {
 
 	nonceMu    sync.Mutex
 	noncePools map[string]*chutesNoncePool
-	nonceGroup singleflight.Group
+	// takenNonces has the instance and the nonce of each invocation, and until
+	// when to remember them. A nonce is good for one invocation, and two lists
+	// that were asked for at the same time may both have it.
+	takenNonces map[[2]string]time.Time
+	nonceGroup  singleflight.Group
 
 	proofMu    sync.RWMutex
 	proofCache map[string]chutesVerificationResult
@@ -103,6 +114,7 @@ func newChutesE2EE(apiKey string) *chutesE2EEClient {
 		now:            time.Now,
 		modelMap:       make(map[string]string),
 		noncePools:     make(map[string]*chutesNoncePool),
+		takenNonces:    make(map[[2]string]time.Time),
 		proofCache:     make(map[string]chutesVerificationResult),
 		verifyEvidence: verifyChutesEvidenceWithSidecar,
 	}
@@ -144,6 +156,11 @@ func (c *chutesE2EEClient) InvokeStreaming(
 	// marked as having reached the provider: a failure from here on is the
 	// provider's, as it is when this invocation does the fetch itself.
 	upstreamtrace.MarkAsked(ctx)
+	ctx, sends := sendcheck.WithWatch(ctx)
+	// over reports that the invocation has nothing more to do: the check on its
+	// context refused a send, or the context ended. That says nothing about the
+	// pool or about another instance.
+	over := func() bool { return sends.Refused() || ctx.Err() != nil }
 	chuteID, err := c.resolveChuteID(ctx, apiKey, upstreamID)
 	if err != nil {
 		return err
@@ -155,12 +172,14 @@ func (c *chutesE2EEClient) InvokeStreaming(
 	var lastErr error
 	var lastInvokeErr error
 	var lastVerificationErr error
+	// Whether these two are how something ended that was sent, not a refusal.
+	var invokeSent, verificationSent bool
 	refreshed := false
 	for len(excluded) < chutesMaxInstanceTries {
 		invocation, takeErr := c.takeInvocation(ctx, apiKey, chuteID, poolKey, excluded, refreshed)
 		if takeErr != nil {
 			lastErr = takeErr
-			if !refreshed {
+			if !refreshed && !over() {
 				c.dropNoncePool(poolKey)
 				refreshed = true
 				continue
@@ -173,8 +192,11 @@ func (c *chutesE2EEClient) InvokeStreaming(
 		verification, err := c.verifyInvocation(ctx, apiKey, chuteID, invocation)
 		if err != nil {
 			lastErr = err
-			lastVerificationErr = err
+			lastVerificationErr, verificationSent = err, !sends.HeldBack()
 			failures = append(failures, "attestation")
+			if over() {
+				break
+			}
 			continue
 		}
 		RecordProviderProof(ctx, verification.Policy, verification.VerifiedAt, verification.ExpiresAt, verification.evidence)
@@ -187,20 +209,28 @@ func (c *chutesE2EEClient) InvokeStreaming(
 			return err
 		}
 		lastErr = err
-		lastInvokeErr = err
+		lastInvokeErr, invokeSent = err, !sends.HeldBack()
 		failures = append(failures, "invoke")
+		if over() {
+			break
+		}
 	}
 	if len(failures) == 0 {
 		failures = append(failures, "no_instances")
 	}
-	terminalErr := lastInvokeErr
+	terminalErr, sent := lastInvokeErr, invokeSent
 	if terminalErr == nil {
 		// Exhausting an excluded pool is a consequence, not the reason its
 		// instances failed. Preserve the attestation error for diagnostics.
-		terminalErr = lastVerificationErr
+		terminalErr, sent = lastVerificationErr, verificationSent
 	}
 	if terminalErr == nil {
 		terminalErr = lastErr
+	}
+	if sent {
+		// An instance failed, whatever the check on the invocation's context said
+		// to the requests after that.
+		sendcheck.NoteOutcome(ctx)
 	}
 	if terminalErr != nil {
 		return fmt.Errorf(
@@ -279,8 +309,58 @@ func (c *chutesE2EEClient) resolveChuteID(ctx context.Context, apiKey, model str
 	return "", fmt.Errorf("llm/chutes: model %q is not an active confidential chute", model)
 }
 
+// endedFetch is the error of a shared fetch that ended with the invocation that
+// began it: the check on that one's context refused a send, or the context was
+// over.
+type endedFetch struct{ error }
+
+// fetchOnce makes one fetch for all invocations that want key at the same time,
+// on the context of the one that came first. The fetch runs beside them, and
+// each waits for it until its own context is over; for the others it goes on.
+//
+// The fetch can end with the first one alone: that one was canceled or its time
+// was over, or the check on its context (internal/sendcheck) refused the send,
+// as for an item of a sealed batch that its worker may not go on with. That is
+// no failure of the provider, so each of the others then fetches for itself.
+// They do not share again: one of them could spend all its time on fetches that
+// end with somebody else.
+func fetchOnce(ctx context.Context, group *singleflight.Group, key string, fetch func(context.Context) (any, error)) (any, error) {
+	own := false
+	fetched := group.DoChan(key, func() (value any, err error) {
+		own = true
+		watched, sends := sendcheck.WithWatch(ctx)
+		defer func() {
+			// Nothing else on this goroutine would catch a panic, and it would
+			// end the process.
+			if recover() != nil {
+				log.Printf("chutes.shared_fetch outcome=panic")
+				err = errors.New("llm/chutes: a shared fetch panicked")
+			}
+			if err != nil && (sends.Refused() || ctx.Err() != nil) {
+				err = endedFetch{err}
+			}
+		}()
+		return fetch(watched)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-fetched:
+		ended, ok := result.Err.(endedFetch)
+		switch {
+		case !ok:
+			return result.Val, result.Err
+		case own:
+			return nil, ended.error
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		}
+		return fetch(ctx)
+	}
+}
+
 func (c *chutesE2EEClient) refreshModelMap(ctx context.Context, apiKey string) error {
-	_, err, _ := c.modelGroup.Do("models", func() (any, error) {
+	_, err := fetchOnce(ctx, &c.modelGroup, "models", func(ctx context.Context) (any, error) {
 		c.modelMu.RLock()
 		fresh := c.now().Before(c.modelExpires)
 		c.modelMu.RUnlock()
@@ -342,25 +422,32 @@ func (c *chutesE2EEClient) takeCachedInvocation(poolKey string, excluded map[str
 	}
 	for index := range pool.instances {
 		instance := &pool.instances[index]
-		if _, skip := excluded[instance.InstanceID]; skip || len(instance.Nonces) == 0 {
+		if _, skip := excluded[instance.InstanceID]; skip {
 			continue
 		}
-		nonce := instance.Nonces[0]
-		instance.Nonces = instance.Nonces[1:]
-		return &chutesInvocation{
-			instanceID: instance.InstanceID,
-			configID:   instance.ConfigID,
-			version:    instance.Version,
-			e2ePubkey:  instance.E2EPubkey,
-			nonce:      nonce,
+		for len(instance.Nonces) > 0 {
+			nonce := instance.Nonces[0]
+			instance.Nonces = instance.Nonces[1:]
+			if _, taken := c.takenNonces[[2]string{instance.InstanceID, nonce}]; taken {
+				continue
+			}
+			c.takenNonces[[2]string{instance.InstanceID, nonce}] = c.now().Add(chutesNonceMemory)
+			return &chutesInvocation{
+				instanceID: instance.InstanceID,
+				configID:   instance.ConfigID,
+				version:    instance.Version,
+				e2ePubkey:  instance.E2EPubkey,
+				nonce:      nonce,
+			}
 		}
 	}
 	return nil
 }
 
 func (c *chutesE2EEClient) refreshNoncePool(ctx context.Context, apiKey, chuteID, poolKey string) error {
-	_, err, _ := c.nonceGroup.Do(poolKey, func() (any, error) {
+	_, err := fetchOnce(ctx, &c.nonceGroup, poolKey, func(ctx context.Context) (any, error) {
 		var discovered chutesDiscoveryResponse
+		asked := c.now()
 		endpoint := c.apiBase + "/e2e/instances/" + url.PathEscape(chuteID)
 		if err := c.getJSON(ctx, endpoint, apiKey, &discovered); err != nil {
 			return nil, fmt.Errorf("llm/chutes: discover E2E instances: %w", err)
@@ -398,9 +485,16 @@ func (c *chutesE2EEClient) refreshNoncePool(ctx context.Context, apiKey, chuteID
 		if ttl <= 0 {
 			return nil, errors.New("llm/chutes: discovery nonce lifetime is too short")
 		}
+		// The provider may have made the list as soon as it was asked, so the
+		// nonces' time runs from there and not from when the list came.
 		c.nonceMu.Lock()
-		c.noncePools[poolKey] = &chutesNoncePool{instances: valid, expiresAt: c.now().Add(ttl)}
-		c.nonceMu.Unlock()
+		defer c.nonceMu.Unlock()
+		now, expiresAt := c.now(), asked.Add(ttl)
+		if !now.Before(expiresAt) {
+			return nil, errors.New("llm/chutes: the nonces had expired when their list came")
+		}
+		c.noncePools[poolKey] = &chutesNoncePool{instances: valid, expiresAt: expiresAt}
+		maps.DeleteFunc(c.takenNonces, func(_ [2]string, until time.Time) bool { return !now.Before(until) })
 		return nil, nil
 	})
 	return err
@@ -429,7 +523,7 @@ func (c *chutesE2EEClient) verifyInvocation(
 	if c.now().Before(cached.ExpiresAt) {
 		return &cached, nil
 	}
-	verified, err, _ := c.proofGroup.Do(proofKey, func() (any, error) {
+	verified, err := fetchOnce(ctx, &c.proofGroup, proofKey, func(ctx context.Context) (any, error) {
 		c.proofMu.RLock()
 		cachedResult := c.proofCache[proofKey]
 		c.proofMu.RUnlock()

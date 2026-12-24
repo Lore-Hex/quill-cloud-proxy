@@ -164,7 +164,7 @@ documented as unsupported until regional stores are implemented.
 
 ## Limits
 
-- 32 MiB batch-create HTTP body
+- 10 MiB batch-create HTTP body
 - 64 MiB response body per item
 - 256-byte `custom_id`
 - 50,000 requests per batch
@@ -209,8 +209,8 @@ block and runs the Pool worker wherever the batch service runs. Whether Pool
 does anything is the control plane's decision (its own setting and its list
 of allowed workspaces). While the control plane does not serve Pool, a batch
 with a `pool` block is refused (`503 pool_unavailable`), the worker makes one
-quiet `orders/ready` call a minute and nothing else, and a request or batch
-without a `pool` block is handled as before.
+quiet `orders/ready` call a minute and does nothing else for ordinary jobs, and
+a request or batch without a `pool` block is handled as before.
 
 ### Request shape
 
@@ -344,6 +344,38 @@ Observable statuses are `validating` (while registration is not yet confirmed),
 `order_id`). Completed and expired batches serve inline results in request order:
 exactly the results that the finished job names (below); results name the model and omit provider identity
 unless the grant allows revealing it.
+
+### Sealed Pool batches
+
+A create with both a `seal` block and a `pool` block makes a sealed Pool batch:
+the requests and the results are encrypted, as those of a sealed managed batch
+are, and the work runs under grants. `sealed-pool-orders.md` has its rules. It
+differs from the batches described here in these points:
+
+- The constant `sealedPoolCreateMode` in `cmd/enclave/sealed_create_config.go`
+  decides who may make one: nobody (`off`), the test workspace (`test`) or
+  every caller (`accept`). `sealedCreateMode` is asked before it: a caller that
+  it does not take gets the answer to every `seal` block, that of an unknown
+  field. A caller whose sealed creates are taken and whose sealed Pool creates
+  are not is answered `400 sealed_pool_unavailable`, param `pool`.
+- `finish_within` is at most three days and not `"instant"`, `on_deadline` must
+  say `"cancel"`, and `min_privacy` is `"confidential"`. Another value is
+  answered `400 sealed_pool_unavailable`, param `pool.finish_within`,
+  `pool.on_deadline` or `pool.min_privacy`.
+- The create is answered once the job's record is stored: with `202` when the
+  store has confirmed the write, and with `200` when the gateway had to read the
+  record back to know. The order is registered after that, by the job's worker.
+  If the control plane refuses the order for certain, as for too little credit,
+  the batch ends as `failed` and every item's answer has the reason: the create
+  itself is never answered `402`. After a `429`, a `503` or no answer the worker
+  registers again, until one hour after the create, or until the order's life
+  is over if that is earlier. A batch whose order is not registered by then
+  ends as `expired`.
+- The same create sent again is answered `200` with the batch as it is then, as
+  long as both constants take its caller. Otherwise it is refused like a new
+  one, and the batch can still be read by its id.
+- It is read with the two headers of a sealed read, until 25 days after its
+  end.
 
 ### Storage prefix
 
@@ -524,8 +556,22 @@ When enabled, a dedicated worker goroutine polls the control plane's
 called on the first configured control-plane endpoint only (the billing
 authority, where orders and grants live), one try per call: a Pool call never
 fails over to a later endpoint and writes no transport log line.
-Any error enters a quiet state that polls once every 60 seconds with no store
-calls or per-poll log lines. On success, the tick dispatches work without waiting for
+Any error enters a quiet state that polls once every 60 seconds, writes no
+per-poll log lines and does nothing for ordinary jobs. When the first call of a
+tick has no answer, a gateway that can work on sealed jobs goes through the
+stored jobs, once in 60 seconds, and starts the sealed ones that are due
+(`sealed-pool-orders.md`, 17). After the first job it takes another one only
+within five seconds of the start, and goes on with the rest 15 seconds later.
+The five seconds are looked at between two jobs: a listing or a read can begin,
+or go on, after them. What ends such a look is the next call, which still comes
+60 seconds after the one that had no answer: a read that is under way then is
+given up. Only a read that waits for the store's sign-in to be renewed cannot
+be, and the next call comes as soon as that has ended. While the scan (below)
+cannot list the stored jobs, the gateway looks for sealed ones in this way at
+the end of the ticks that have an answer, and that does not move the next call
+either. A gateway that can work on sealed jobs and has no clients for the Pool
+does nothing but this look. On
+success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
@@ -540,9 +586,12 @@ length is reached, orders at the head cannot keep the later ones from being
 started, and a list of less than one page costs one call per tick, or two
 when the pass does not begin at its head. A scan
 that is due (below) goes before the tick's ready orders, so that they cannot
-keep the scan's jobs from the free workers; it has five seconds. These limits
-are looked at between calls. A call that is under way ends at its client's
-own time limit.
+keep the scan's jobs from the free workers; it has five seconds. When it has
+given a worker to a sealed job, and no pass over the ready orders has begun
+since, such a pass comes first once. A scan that is due follows it in the same
+tick, with the workers that are left. These limits are looked at between calls.
+A call that is under way ends at its client's own time limit, and the next tick
+waits for it.
 
 Each batch runs under a generation-guarded job lease of two minutes, renewed
 by a heartbeat every 40 seconds. Every write of the job is made under the

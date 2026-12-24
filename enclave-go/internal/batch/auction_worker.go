@@ -32,10 +32,17 @@ const (
 
 type auctionWorkerState struct {
 	// Guarded by the single auctionWorkerLoop goroutine (ticks never overlap).
-	quiet         bool
-	quietReason   string
+	quiet       bool
+	quietReason string
+	// quietUntil is when the book is asked again after a question that it did
+	// not answer. It is set only while a look for sealed jobs has to go on
+	// before that: a tick that comes earlier looks and does not ask the book.
+	quietUntil    time.Time
 	lastScan      time.Time
 	scanPageToken string
+	// scanUnlisted: the scan could not list the stored jobs when it tried
+	// last. Until it can, sealed jobs are looked for on their own.
+	scanUnlisted bool
 	// Where the last scan stopped inside its page, and the order id where
 	// the last pass over the ready orders stopped (empty = the head of the
 	// list). The next one goes on from there, so that entries which are due
@@ -43,6 +50,14 @@ type auctionWorkerState struct {
 	// reached.
 	scanAfterName   string
 	readyAfterOrder string
+	// readyFirst: a scan has given a worker to a sealed job, and no pass over
+	// the ready orders has begun since. In the next tick that has one it comes
+	// before the scan, so that sealed jobs that are due again every time cannot
+	// take each free worker before a ready order gets one.
+	readyFirst bool
+	// sealedLook is the look for sealed jobs that are due where no scan finds
+	// them. nil on a gateway that cannot work on them.
+	sealedLook *sealedPoolLook
 
 	// Bounded per-batch goroutine pool shared across ticks and scans.
 	maxWorkers int
@@ -219,6 +234,11 @@ type auctionItemState struct {
 	grantID  string
 	capped   auctionCappedTokens
 	run      string
+	// gone says that the job names an answer of run for the request, and that
+	// storage does not have it any more. Only a sealed job's states say so
+	// (docs/design/sealed-pool-orders.md, "Running", 8 and 13): the request is
+	// not run again, stays named, and counts for nothing.
+	gone bool
 }
 
 // auctionItemCheckpoint is a JSON superset of itemCheckpoint so PreparedBatch.Next
@@ -288,6 +308,12 @@ type auctionJobLease struct {
 	wroteAt         time.Time
 	leaseUntil      atomic.Int64 // the job's LeaseUntil as written last, read without mu
 	leaseLost       atomic.Bool
+
+	// held is the operation of a sealed job, which holds the lease as well
+	// (holdOperation), and elapsedUntil the lease's end on the elapsed
+	// clock. Every other job has neither, and its lease is as it was.
+	held         *storageOperation
+	elapsedUntil time.Time
 
 	expiredOnce sync.Once
 }
@@ -415,6 +441,9 @@ func (l *auctionJobLease) update(ctx context.Context, mutate func(*auctionJob)) 
 	if mutate != nil {
 		mutate(&next)
 	}
+	if l.held != nil {
+		return l.renewHeld(ctx, next, nil)
+	}
 	next.LeaseOwner = l.service.workerID
 	next.LeaseUntil = l.service.now().Add(l.service.lease).Unix()
 	next.Results = nil
@@ -517,6 +546,9 @@ func (l *auctionJobLease) releaseAt(ctx context.Context, nextAttemptAt int64) er
 	next.LeaseUntil = 0
 	next.NextAttemptAt = max(nextAttemptAt, 0)
 	next.Results = nil
+	if l.held != nil {
+		return l.releaseHeld(ctx, next)
+	}
 	return l.put(ctx, next, ShadowRewrite)
 }
 
@@ -570,7 +602,7 @@ func (s *Service) auctionWait(ctx context.Context, d time.Duration) error {
 }
 
 func (s *Service) auctionWorkerLoop(ctx context.Context) {
-	if s.auction == nil || s.auctionWorker == nil {
+	if s.auctionWorker == nil {
 		return
 	}
 	s.auctionWorker.setContext(ctx)
@@ -590,43 +622,106 @@ func (s *Service) auctionWorkerLoop(ctx context.Context) {
 }
 
 func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
-	if s.auction == nil || s.auctionWorker == nil {
+	if s.auctionWorker == nil {
 		return defaultAuctionQuietPollInterval
 	}
+	if s.auction == nil {
+		// Without the Pool's clients the worker only looks for sealed jobs
+		// that are due.
+		if s.lookForSealedPoolJobs(ctx, time.Time{}, false) {
+			return defaultAuctionLivePollInterval
+		}
+		return defaultAuctionScanInterval
+	}
+	if nextPoll := s.auctionWorker.quietUntil; !nextPoll.IsZero() {
+		s.auctionWorker.quietUntil = time.Time{}
+		if s.now().Before(nextPoll) {
+			return s.lookBeforeNextPoll(ctx, nextPoll, false)
+		}
+	}
 	tickStart := s.now()
+	orders, err := s.listAuctionReadyOrders(ctx, s.auctionWorker.readyAfterOrder)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.enterAuctionQuiet(err)
+			// No scan comes in this tick, so sealed jobs are looked for on
+			// their own.
+			if s.auctionWorker.sealedLook != nil {
+				return s.lookBeforeNextPoll(ctx, s.now().Add(s.auction.QuietPollInterval), true)
+			}
+		}
+		return s.auction.QuietPollInterval
+	}
+	s.enterAuctionLive()
+	// A scan that is due goes before the ready pass of its tick, and its
+	// interval counts as used only when the scan could look at storage and
+	// was not stopped by its time limit: such a scan goes on at the next
+	// tick. Otherwise ready orders, which are handed out on every tick,
+	// could take every free worker each time a scan is due, and the work
+	// only the scan finds (registrations left unfinished, deadlines, jobs
+	// to take up again) would never start. In the other ticks the ready
+	// pass has the free workers to itself.
+	//
+	// After a scan that gave a worker to a sealed job the ready pass goes
+	// first, and the scan, when it is due, right after it with the workers
+	// that are left. The pass has that turn once, whatever it finds, so a scan
+	// that is due waits for one tick at most.
+	readyFirst := s.auctionWorker.readyFirst
+	if !readyFirst {
+		s.scanAuctionJobsWhenDue(ctx)
+	}
+	if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
+		return s.auction.LivePollInterval
+	}
+	s.auctionWorker.readyFirst = false
+	wait := s.runAuctionReadyPass(ctx, tickStart, orders)
+	if s.auctionWorker.sealedLook == nil || !readyFirst && !s.auctionWorker.scanUnlisted {
+		return wait
+	}
+	// What this tick still does for sealed jobs is done during the wait for the
+	// next question to the book. It puts that off only when its calls take longer
+	// than the wait.
+	nextPoll := s.now().Add(wait)
+	if readyFirst {
+		s.scanAuctionJobsWhenDue(ctx)
+	}
+	if s.auctionWorker.scanUnlisted {
+		return s.lookBeforeNextPoll(ctx, nextPoll, true)
+	}
+	return max(nextPoll.Sub(s.now()), 0)
+}
+
+// scanAuctionJobsWhenDue scans the stored jobs if the interval since the last
+// scan is over.
+func (s *Service) scanAuctionJobsWhenDue(ctx context.Context) {
+	now := s.now()
+	if last := s.auctionWorker.lastScan; !last.IsZero() && now.Sub(last) < s.auction.ScanInterval {
+		return
+	}
+	if s.runAuctionScan(ctx) {
+		s.auctionWorker.lastScan = now
+	}
+}
+
+// runAuctionReadyPass goes through the ready orders from the kept place on and
+// starts them. orders is the first page, which the book has given already. It
+// returns how long after it the book is asked again.
+func (s *Service) runAuctionReadyPass(ctx context.Context, tickStart time.Time, orders []trustedrouter.AuctionReadyOrder) time.Duration {
 	startPlace := s.auctionWorker.readyAfterOrder
 	after := startPlace
 	wrapped := false
 
 	for page := 0; ; page++ {
-		if page > 0 && (ctx.Err() != nil || s.auctionWorker.isPoolFull() || s.now().Sub(tickStart) >= auctionReadyTimeLimit) {
-			return s.auction.LivePollInterval
-		}
-		orders, err := s.listAuctionReadyOrders(ctx, after)
-		if err != nil {
-			if ctx.Err() == nil {
-				s.enterAuctionQuiet(err)
-			}
-			return s.auction.QuietPollInterval
-		}
-		if page == 0 {
-			s.enterAuctionLive()
-			// A scan that is due goes before the ready pass of its tick, and its
-			// interval counts as used only when the scan could look at storage and
-			// was not stopped by its time limit: such a scan goes on at the next
-			// tick. Otherwise ready orders, which are handed out on every tick,
-			// could take every free worker each time a scan is due, and the work
-			// only the scan finds (registrations left unfinished, deadlines, jobs
-			// to take up again) would never start. In the other ticks the ready
-			// pass has the free workers to itself.
-			now := s.now()
-			if s.auctionWorker.lastScan.IsZero() || now.Sub(s.auctionWorker.lastScan) >= s.auction.ScanInterval {
-				if s.runAuctionScan(ctx) {
-					s.auctionWorker.lastScan = now
-				}
-			}
-			if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
+		if page > 0 {
+			if ctx.Err() != nil || s.auctionWorker.isPoolFull() || s.now().Sub(tickStart) >= auctionReadyTimeLimit {
 				return s.auction.LivePollInterval
+			}
+			var err error
+			if orders, err = s.listAuctionReadyOrders(ctx, after); err != nil {
+				if ctx.Err() == nil {
+					s.enterAuctionQuiet(err)
+				}
+				return s.auction.QuietPollInterval
 			}
 		}
 		if len(orders) > 0 {
@@ -753,6 +848,9 @@ func (s *Service) runAuctionReadyOrders(ctx context.Context, orders []trustedrou
 }
 
 func (s *Service) claimAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) (*auctionJobLease, bool, error) {
+	if sealedPoolJob(aj) {
+		return s.claimSealedPoolJob(ctx, stored, aj)
+	}
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, s.shadowWorkerOperation(aj.LeaseOwner, aj.LeaseUntil))
 	now := s.now()
@@ -815,6 +913,10 @@ func (s *Service) processAuctionReadyOrder(ctx context.Context, entry trustedrou
 	aj, err := s.loadAuctionJob(ctx, stored, "")
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowClaim)
+	if err == nil && sealedPoolJob(aj) {
+		s.sealedPoolOrderReady(ctx, stored, aj)
+		return
+	}
 	if err != nil || !auctionStateIsRegistered(aj.State) || aj.terminal() {
 		return
 	}
@@ -1053,7 +1155,7 @@ func (s *Service) resumeAuctionGrants(
 			continue
 		}
 		if _, definite := isAuctionControlPlaneDefiniteRefusal(err); !definite {
-			waiting = err
+			waiting = auctionPoolError{err}
 			continue
 		}
 		retry, err := s.closeAndSettleAuctionGrant(leaseCtx, cancelLease, lease, aj, states, entry.ID)
@@ -1098,6 +1200,12 @@ func (s *Service) claimAndRunAuctionGrants(
 	pending *[]int,
 	stopAtDeadline bool,
 ) (bool, error) {
+	now := s.now
+	if sealedPoolJob(aj) {
+		// The times of a sealed job are times of the custody clock.
+		now = s.storage.custody
+	}
+	claimedBefore := make(map[string]bool)
 	for range auctionClaimMaxRounds {
 		if leaseCtx.Err() != nil {
 			return false, leaseCtx.Err()
@@ -1109,8 +1217,17 @@ func (s *Service) claimAndRunAuctionGrants(
 		if len(*pending) == 0 {
 			return false, nil
 		}
-		if stopAtDeadline && auctionJobDeadlineDue(aj, s.now()) {
+		if stopAtDeadline && auctionJobDeadlineDue(aj, now()) {
 			return false, nil
+		}
+		if sealedPoolJob(aj) {
+			// A grant whose requests could not start any more before the
+			// job's hard end is not claimed.
+			if err := aj.storage.checkItemStart(); errors.Is(err, errSealedTooLateToStart) {
+				return false, nil
+			} else if err != nil {
+				return true, err
+			}
 		}
 		// No grant is claimed for a job whose lease is at its end as this
 		// instance knows it: another instance may hold the job by now.
@@ -1128,10 +1245,23 @@ func (s *Service) claimAndRunAuctionGrants(
 			if _, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
 				return false, nil
 			}
-			return true, err
+			return true, auctionPoolError{err}
 		}
 		if res == nil || len(res.Grants) == 0 {
 			return false, nil
+		}
+		if sealedPoolJob(aj) {
+			// The book answers a claim with every grant that is claimed for the
+			// order. One that a worker claimed and the job does not list does no
+			// work and lapses. When there is no other, this pass has all it gets.
+			fresh := false
+			for _, grant := range res.Grants {
+				fresh = fresh || !claimedBefore[grant.GrantID]
+				claimedBefore[grant.GrantID] = true
+			}
+			if !fresh {
+				return false, nil
+			}
 		}
 
 		if retry, err := s.recordAndRunClaimedAuctionGrants(
@@ -1203,12 +1333,19 @@ func (s *Service) recordAndRunClaimedAuctionGrants(
 
 	active := make([]activeAuctionGrant, 0, len(newGrants))
 	defer func() { stopAuctionGrantRenewers(active) }()
+	startRenewer := s.startAuctionGrantRenewer
+	if sealedPoolJob(aj) {
+		startRenewer = s.startSealedPoolGrantRenewer
+	}
 	for _, g := range newGrants {
-		renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, g.GrantID, claimSentAt)
+		renewer := startRenewer(leaseCtx, aj.ID, g.GrantID, claimSentAt)
 		active = append(active, activeAuctionGrant{grant: g, renewer: renewer})
 	}
 
 	for _, item := range active {
+		if len(*pending) > 0 {
+			item.renewer.awaitConfirmed(leaseCtx)
+		}
 		if leaseCtx.Err() != nil {
 			return false, leaseCtx.Err()
 		}
@@ -1247,6 +1384,13 @@ func (s *Service) runAuctionGrant(
 	model := strings.TrimSpace(grant.Model)
 	upstreamModel := strings.TrimSpace(grant.UpstreamModel)
 	upstream, ok := s.auction.Route(provider, model)
+	if sealedPoolJob(aj) && trustedrouter.HelperProvider(provider) {
+		// No item of a sealed job goes to a provider that is reached through a
+		// separate process (docs/design/sealed-pool-orders.md, "Providers that
+		// a sealed item does not go to"). For such a job this grant is one that
+		// the gateway cannot run: it is settled with nothing delivered.
+		ok = false
+	}
 	open := false
 	if !ok && aj.State == auctionStateRegisteredOpen && aj.MinPrivacy == auctionMinPrivacyOpen &&
 		provider != "" && model != "" && upstreamModel != "" &&
@@ -1378,7 +1522,11 @@ func (s *Service) runAuctionGrant(
 					triggerStop()
 					continue
 				}
-				state, storeErr := s.storeAuctionItemCheckpoint(
+				store := s.storeAuctionItemCheckpoint
+				if sealedPoolJob(aj) {
+					store = s.sealedPoolItemStore(aj.storage)
+				}
+				state, storeErr := store(
 					leaseCtx,
 					aj.ID,
 					index,
@@ -1483,11 +1631,29 @@ type auctionGrantRenewer struct {
 	done       chan struct{}
 	stopOnce   sync.Once
 	onLostHook func(string)
+	// confirmed is closed once work may start under the grant: from the
+	// beginning, or, for a claim of a sealed job, when the book has confirmed a
+	// renewal of it (startSealedPoolGrantRenewer).
+	confirmed chan struct{}
 
-	mu       sync.Mutex
-	isLost   bool
-	onLost   func()
-	giveUpAt time.Time
+	// Whether the claim is held is read without a lock (heldBy). giveUpAt is
+	// nil as long as the claim is not confirmed.
+	isLost   atomic.Bool
+	giveUpAt atomic.Pointer[time.Time]
+
+	// mu is for onLost: markLost and setOnLost agree under it on which of them
+	// calls the function.
+	mu     sync.Mutex
+	onLost func()
+}
+
+// awaitConfirmed waits until the claim is confirmed or lost, or ctx has ended.
+func (r *auctionGrantRenewer) awaitConfirmed(ctx context.Context) {
+	select {
+	case <-r.confirmed:
+	case <-r.done:
+	case <-ctx.Done():
+	}
 }
 
 // heldAt reports whether a request may start under the grant at now: the
@@ -1495,27 +1661,27 @@ type auctionGrantRenewer struct {
 // end as this gateway knows it less the margin. A run without a renewer has
 // no lease to watch.
 func (r *auctionGrantRenewer) heldAt(now time.Time) bool {
+	return r.heldBy(func() time.Time { return now })
+}
+
+// heldBy is heldAt for the moment at which it answers. It waits for nothing, and
+// reads the clock last. So what was asked right before it still holds.
+func (r *auctionGrantRenewer) heldBy(clock func() time.Time) bool {
 	if r == nil {
 		return true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return !r.isLost && now.Before(r.giveUpAt)
+	giveUpAt := r.giveUpAt.Load()
+	return !r.isLost.Load() && giveUpAt != nil && clock().Before(*giveUpAt)
 }
 
-func (r *auctionGrantRenewer) setGiveUpAt(at time.Time) {
-	r.mu.Lock()
-	r.giveUpAt = at
-	r.mu.Unlock()
-}
+func (r *auctionGrantRenewer) setGiveUpAt(at time.Time) { r.giveUpAt.Store(&at) }
 
 func (r *auctionGrantRenewer) markLost() {
 	r.mu.Lock()
-	if r.isLost {
+	if r.isLost.Swap(true) {
 		r.mu.Unlock()
 		return
 	}
-	r.isLost = true
 	cb := r.onLost
 	hook := r.onLostHook
 	grantID := r.grantID
@@ -1529,12 +1695,7 @@ func (r *auctionGrantRenewer) markLost() {
 }
 
 func (r *auctionGrantRenewer) lost() bool {
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.isLost
+	return r != nil && r.isLost.Load()
 }
 
 func (r *auctionGrantRenewer) setOnLost(fn func()) bool {
@@ -1543,7 +1704,7 @@ func (r *auctionGrantRenewer) setOnLost(fn func()) bool {
 	}
 	r.mu.Lock()
 	r.onLost = fn
-	lost := r.isLost
+	lost := r.isLost.Load()
 	r.mu.Unlock()
 	if lost && fn != nil {
 		fn()
@@ -1565,6 +1726,19 @@ func (s *Service) startAuctionGrantRenewer(
 	grantID string,
 	leaseObtainedAt time.Time,
 ) *auctionGrantRenewer {
+	return s.startGrantRenewer(ctx, batchID, grantID, leaseObtainedAt, true)
+}
+
+// startGrantRenewer renews a claim that was obtained at leaseObtainedAt. Unless
+// it is confirmed already, the first renewal is sent at once, and the claim is
+// held only from when one was confirmed.
+func (s *Service) startGrantRenewer(
+	ctx context.Context,
+	batchID string,
+	grantID string,
+	leaseObtainedAt time.Time,
+	confirmed bool,
+) *auctionGrantRenewer {
 	leaseDuration := time.Duration(s.auction.GrantLeaseSeconds) * time.Second
 	base := leaseObtainedAt
 	giveUpAt := base.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
@@ -1574,7 +1748,11 @@ func (s *Service) startAuctionGrantRenewer(
 		stopWait:   stopWait,
 		done:       make(chan struct{}),
 		onLostHook: s.auctionOnGrantLost,
-		giveUpAt:   giveUpAt,
+		confirmed:  make(chan struct{}),
+	}
+	if confirmed {
+		r.setGiveUpAt(giveUpAt)
+		close(r.confirmed)
 	}
 	// A lease already at its end when the renewer starts (the claim's answer
 	// or the writing of its records took that long) is lost before anything
@@ -1590,7 +1768,7 @@ func (s *Service) startAuctionGrantRenewer(
 		if wait == nil {
 			wait = auctionSleepDefault
 		}
-		retrying := false
+		atOnce, retrying := !confirmed, false
 		for {
 			now := s.now()
 			if !now.Before(giveUpAt) {
@@ -1600,7 +1778,8 @@ func (s *Service) startAuctionGrantRenewer(
 			// A renewal is due one interval after the lease was last
 			// obtained, and no later than one retry delay before the grant
 			// is given up; a retry is due one retry delay after the failed
-			// try. No wait runs past the moment the grant is given up.
+			// try. No wait runs past the moment the grant is given up. The
+			// first renewal of a claim that is not confirmed does not wait.
 			var due time.Time
 			if retrying {
 				due = now.Add(s.auction.RetryDelay)
@@ -1611,7 +1790,9 @@ func (s *Service) startAuctionGrantRenewer(
 				}
 			}
 			waitDur := min(max(due.Sub(now), 0), giveUpAt.Sub(now))
-			if err := wait(waitCtx, waitDur); err != nil {
+			if atOnce {
+				atOnce = false
+			} else if err := wait(waitCtx, waitDur); err != nil {
 				return
 			}
 			renewSentAt := s.now()
@@ -1631,6 +1812,10 @@ func (s *Service) startAuctionGrantRenewer(
 				base = renewSentAt
 				giveUpAt = base.Add(leaseDuration - auctionGrantLeaseGiveUpMargin)
 				r.setGiveUpAt(giveUpAt)
+				if !confirmed {
+					confirmed = true
+					close(r.confirmed)
+				}
 				retrying = false
 				continue
 			}
@@ -1638,6 +1823,12 @@ func (s *Service) startAuctionGrantRenewer(
 				return
 			}
 			if _, definite := isAuctionControlPlaneDefiniteRefusal(err); definite {
+				r.markLost()
+				return
+			}
+			if !confirmed && storageCheck(ctx) != nil {
+				// The job is not this worker's any more, or its end has come. No
+				// renewal is sent, and nothing has to wait for one.
 				r.markLost()
 				return
 			}
@@ -1675,6 +1866,13 @@ func (s *Service) invokeAuctionGrantedItem(
 	if err := storageCheck(ctx); err != nil {
 		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
 	}
+	// The handoff of a sealed item judges the start margin as well, after any
+	// wait of the check above (storageExecutor).
+	if op := storageFrom(ctx); op != nil && op.job.sealed {
+		if err := op.checkItemStart(); err != nil {
+			return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
+		}
+	}
 	return s.auction.Executor.ExecuteGranted(ctx, apiKeyLookupHash, endpoint, body, idempotencyKey, grant)
 }
 
@@ -1693,7 +1891,11 @@ func (s *Service) executeAuctionGrantedItem(
 	if makeItemCtx == nil {
 		makeItemCtx = context.WithTimeout
 	}
-	itemCtx, itemCancel := makeItemCtx(leaseCtx, s.auction.ItemTimeout)
+	runCtx, sealed := leaseCtx, (*sealedPoolItem)(nil)
+	if sealedPoolJob(aj) {
+		runCtx, sealed = s.sealedPoolItemContext(leaseCtx, aj.storage, index, renewer)
+	}
+	itemCtx, itemCancel := makeItemCtx(runCtx, s.auction.ItemTimeout)
 	defer itemCancel()
 
 	idempotencyKey := fmt.Sprintf("tr-batch:%s:%d", aj.ID, index)
@@ -1721,12 +1923,24 @@ func (s *Service) executeAuctionGrantedItem(
 	if leaseCtx.Err() != nil {
 		return auctionItemRunOutcome{ctxEnded: true}
 	}
+	// A sealed item that was not sent, or not sent again, because the check
+	// before each send refused it: that says nothing about the request or its
+	// provider. It stays open, and nothing further starts under the grant.
+	if sealed.refusedBy(execErr) && !outcome.Settled {
+		if outcome.ProviderAttempts > 0 {
+			s.logItemEnd(aj.ID, index, status, outcome.ProviderAttempts, "interrupted", s.now().Sub(started), Usage{})
+		}
+		return auctionItemRunOutcome{stopGrant: true}
+	}
 
 	result := Result{ID: resultID(aj.ID, item.CustomID), CustomID: item.CustomID}
 
 	// Step 1: settled -> delivered.
 	if outcome.Settled {
 		result = buildAuctionDeliveredResult(result, status, requestID, respBody, execErr)
+		if tooLarge := new(ResponseTooLargeError); sealed != nil && errors.As(execErr, &tooLarge) {
+			result = sealedResponseTooLarge(result, tooLarge.Usage)
+		}
 		capped := capAuctionTokens(outcome.Usage, bound)
 		logOutcome := "success"
 		if result.Response == nil {
@@ -2176,6 +2390,9 @@ func (s *Service) trySettleAuctionGrant(
 	if err != nil && !definite {
 		return true, err
 	}
+	if err == nil && sealedPoolJob(aj) && (res == nil || res.GrantID != entry.ID || res.Status != "settled") {
+		return true, errSealedPoolNotSettled
+	}
 	var charged int64
 	if err == nil && res != nil {
 		charged = max(res.ChargedMicrodollars, 0)
@@ -2351,19 +2568,7 @@ func (s *Service) storeAuctionItemStateCheckpoint(
 	run string,
 	state auctionItemState,
 ) error {
-	encoded, err := json.Marshal(auctionItemStateCheckpoint{
-		Finished:          state.finished,
-		Failed:            state.failed,
-		Usage:             state.usage,
-		CostMicrodollars:  state.usage.CostMicrodollars,
-		GenerationID:      state.usage.GenerationID,
-		Provider:          state.usage.Provider,
-		Region:            state.usage.Region,
-		GrantID:           state.grantID,
-		GrantInputTokens:  state.capped.Input,
-		GrantCachedTokens: state.capped.Cached,
-		GrantOutputTokens: state.capped.Output,
-	})
+	encoded, err := marshalAuctionItemState(state)
 	if err != nil {
 		return err
 	}
@@ -2417,26 +2622,7 @@ func (s *Service) openAuctionItemState(
 		return auctionItemState{}, err
 	}
 	defer clear(plaintext)
-	var cp auctionItemStateCheckpoint
-	if err := json.Unmarshal(plaintext, &cp); err != nil {
-		return auctionItemState{}, err
-	}
-	cp.Usage.CostMicrodollars = cp.CostMicrodollars
-	cp.Usage.GenerationID = cp.GenerationID
-	cp.Usage.Provider = cp.Provider
-	cp.Usage.Region = cp.Region
-	return auctionItemState{
-		finished: cp.Finished,
-		failed:   cp.Failed,
-		usage:    cp.Usage,
-		grantID:  cp.GrantID,
-		capped: auctionCappedTokens{
-			Input:  cp.GrantInputTokens,
-			Cached: cp.GrantCachedTokens,
-			Output: cp.GrantOutputTokens,
-		},
-		run: run,
-	}, nil
+	return unmarshalAuctionItemState(plaintext, run)
 }
 
 func auctionStateForCheckpoint(cp auctionItemCheckpoint, run string) auctionItemState {
@@ -2565,7 +2751,7 @@ func (s *Service) loadKeptAuctionItemStates(
 func pendingAuctionIndexes(states []auctionItemState) []int {
 	pending := make([]int, 0)
 	for index, st := range states {
-		if !st.finished {
+		if !st.finished && !st.gone {
 			pending = append(pending, index)
 		}
 	}
@@ -2614,6 +2800,7 @@ func (s *Service) runAuctionScan(ctx context.Context) bool {
 		pageToken := s.auctionWorker.scanPageToken
 		objects, nextPageToken, err := s.store.List(ctx, auctionActivePrefix, maxActiveScan, pageToken)
 		listed = true
+		s.auctionWorker.scanUnlisted = err != nil
 		if err != nil {
 			// The next scan starts at the first page again, so the place
 			// remembered inside the page that could not be listed goes
@@ -2686,6 +2873,9 @@ func (s *Service) scanAuctionObject(ctx context.Context, object ObjectMeta) bool
 	ctx = shadowContext(ctx, aj.side, ShadowClaim)
 	if err != nil {
 		return true
+	}
+	if sealedPoolJob(aj) {
+		return s.scanSealedPoolJob(ctx, stored, aj)
 	}
 	if aj.State == auctionStateRegisteredOld {
 		s.logf("batch.auction_old_format id=%q", aj.ID)
@@ -2818,7 +3008,8 @@ func (s *Service) logAuctionDeadlineWait(aj auctionJob, res *trustedrouter.Aucti
 func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredObject, aj auctionJob) {
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowClaim)
-	if aj.State != auctionStateRegistering {
+	// A sealed job was accepted by its record: no sweep takes one.
+	if aj.State != auctionStateRegistering || sealedPoolJob(aj) {
 		return
 	}
 	lease, ok, err := s.claimAuctionJob(ctx, stored, aj)
@@ -2903,7 +3094,7 @@ func (s *Service) sweepRegisteringAuctionJob(ctx context.Context, stored StoredO
 func (s *Service) processAuctionDeadline(ctx context.Context, stored StoredObject, aj auctionJob) {
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowClaim)
-	if !auctionStateIsRegistered(aj.State) || aj.terminal() {
+	if !auctionStateIsRegistered(aj.State) || aj.terminal() || sealedPoolJob(aj) {
 		return
 	}
 	lease, ok, err := s.claimAuctionJob(ctx, stored, aj)

@@ -190,7 +190,37 @@ func validateAuctionBatchHeader(endpoint, model string) (string, *APIError) {
 	return grade, nil
 }
 
+// parseAuctionPoolBlock reads and checks the pool object of an ordinary create.
 func parseAuctionPoolBlock(raw json.RawMessage) (*auctionPoolConfig, *APIError) {
+	return readAuctionPoolBlock(raw, auctionPoolPairRule)
+}
+
+// auctionPoolPairRule is the one check of two members of a pool object
+// together.
+//
+// Pool Instant needs the work now, so what its solo match leaves falls back
+// to spot, under the same order and grant checks as any Pool batch's
+// deadline. With "cancel", a missed solo match would end without running
+// and charge nothing, so a buyer could learn the book's prices for free. The
+// control plane refuses the pair too (422 pool_rule_refused); refusing it here
+// answers before anything is stored.
+func auctionPoolPairRule(cfg *auctionPoolConfig) *APIError {
+	if cfg.Instant && cfg.OnDeadline != auctionOnDeadlineSpot {
+		return badRequest(
+			`pool.on_deadline must be "spot" when pool.finish_within is "instant": what an Instant batch does not match falls back to spot`,
+			"pool.on_deadline",
+			"bad_request",
+		)
+	}
+	return nil
+}
+
+// readAuctionPoolBlock reads a pool object and checks the form of the object
+// and of each of its members. pairRule is asked where an ordinary create asks
+// it, between on_deadline and min_privacy. A sealed create gives none: it
+// checks every member's form first, and then refuses values that an ordinary
+// create takes (docs/design/sealed-pool-orders.md, "What is taken").
+func readAuctionPoolBlock(raw json.RawMessage, pairRule func(*auctionPoolConfig) *APIError) (*auctionPoolConfig, *APIError) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
@@ -276,17 +306,10 @@ func parseAuctionPoolBlock(raw json.RawMessage) (*auctionPoolConfig, *APIError) 
 		}
 		cfg.OnDeadline = onDeadline
 	}
-	// Pool Instant needs the work now, so what its solo match leaves falls back
-	// to spot, under the same order and grant checks as any Pool batch's
-	// deadline. With "cancel", a missed solo match would end without running
-	// and charge nothing, so a buyer could learn the book's prices for free. The control plane refuses the pair too (422
-	// pool_rule_refused); refusing it here answers before anything is stored.
-	if cfg.Instant && cfg.OnDeadline != auctionOnDeadlineSpot {
-		return nil, badRequest(
-			`pool.on_deadline must be "spot" when pool.finish_within is "instant": what an Instant batch does not match falls back to spot`,
-			"pool.on_deadline",
-			"bad_request",
-		)
+	if pairRule != nil {
+		if apiErr := pairRule(&cfg); apiErr != nil {
+			return nil, apiErr
+		}
 	}
 	if !seen["min_privacy"] {
 		cfg.MinPrivacy = auctionMinPrivacyConfidential

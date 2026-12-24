@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 )
 
 type key struct{}
@@ -62,6 +63,88 @@ func RefuseHelper(ctx context.Context) error {
 		remember(ErrHelperUnavailable)
 	}
 	return ErrHelperUnavailable
+}
+
+// Watch notes whether a send was refused while it was on a context: by the
+// check, or by a route through a separate process (RefuseHelper). It also notes
+// a permission that came too late, after the end of the context.
+type Watch struct {
+	refused atomic.Bool
+	held    atomic.Bool  // a question asked in time was refused, or allowed too late
+	open    atomic.Int64 // questions asked in time that have no answer yet
+	outcome atomic.Bool  // see NoteOutcome
+	outer   *Watch       // the Watch that the context had before
+}
+
+type watchKey struct{}
+
+// WithWatch returns ctx with the check and the refusal callback that it has,
+// and a Watch that notes every refusal of either. A provider client may
+// reword the error that a refused send gave it, and may have noted before the
+// send that it reached its provider. A caller that must not take a refused
+// send for a failure of the provider asks the Watch. Without a check nothing
+// is refused, and ctx is returned as it is.
+func WithWatch(ctx context.Context) (context.Context, *Watch) {
+	w := &Watch{}
+	ask, _ := ctx.Value(key{}).(check)
+	if ask == nil {
+		return ctx, w
+	}
+	w.outer, _ = ctx.Value(watchKey{}).(*Watch)
+	remember, _ := ctx.Value(refusalKey{}).(func(error))
+	watched := ctx
+	ctx = With(context.WithValue(ctx, watchKey{}, w), func() error {
+		inTime := watched.Err() == nil
+		if inTime {
+			w.open.Add(1)
+			defer w.open.Add(-1) // when the answer has been noted
+		}
+		err := ask()
+		if err != nil {
+			w.refused.Store(true)
+		}
+		if inTime && (err != nil || watched.Err() != nil) {
+			w.held.Store(true)
+		}
+		return err
+	})
+	return OnRefusal(ctx, func(err error) {
+		w.refused.Store(true)
+		if remember != nil {
+			remember(err)
+		}
+	}), w
+}
+
+// Refused reports whether a send was refused. A nil Watch saw none.
+func (w *Watch) Refused() bool { return w != nil && w.refused.Load() }
+
+// HeldBack reports whether a send was refused, or was allowed too late: the
+// context ended while the check was asked, which left the provider no time. The
+// answer may still be to come, for a caller that left at that end. A permission
+// asked for after it is not noted, since the time may have gone to a request
+// before it. HeldBack is false when the error is that of a request which was
+// sent all the same (NoteOutcome). A nil Watch saw nothing.
+func (w *Watch) HeldBack() bool {
+	return w != nil && !w.outcome.Load() && (w.refused.Load() || w.heldInTime())
+}
+
+// HeldBackLater reports whether the check also held a send back after the
+// request that the error is about (NoteOutcome), and was asked for it in time.
+// When the time for the call has ended, it ended with the check then, and not
+// with that request.
+func (w *Watch) HeldBackLater() bool { return w != nil && w.outcome.Load() && w.heldInTime() }
+
+func (w *Watch) heldInTime() bool { return w.open.Load() > 0 || w.held.Load() }
+
+// NoteOutcome is for a provider client that sends more than once in one call.
+// It says that the error which the client is about to return is how a request
+// ended that was sent, although a later one was held back. Every Watch of ctx
+// takes the call for that request then, as it would without a check.
+func NoteOutcome(ctx context.Context) {
+	for w, _ := ctx.Value(watchKey{}).(*Watch); w != nil; w = w.outer {
+		w.outcome.Store(true)
+	}
 }
 
 // Transport isolates checked requests on an HTTP/1 connection owned by that

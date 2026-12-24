@@ -43,6 +43,17 @@ var confidentialRoutes = map[[3]string]bool{
 	{"tinfoil", "z-ai/glm-5.3", "glm-5-3"}:                                                               true,
 }
 
+// helperProviders are the providers of confidentialRoutes that the gateway
+// reaches through a separate process of its own. A request handed to one leaves
+// at a moment that this process does not see, so the check that a sealed batch
+// asks right before each request cannot be asked there, and the provider's
+// client refuses a request that carries one (sendcheck.RefuseHelper).
+var helperProviders = map[string]bool{"maple": true, "privatemode": true}
+
+// HelperProvider reports whether the gateway reaches provider through a
+// separate process. No item of a sealed batch goes to such a provider.
+func HelperProvider(provider string) bool { return helperProviders[provider] }
+
 // ConfidentialAuctionRoute returns the unique compiled confidential upstream
 // model for the exact (provider, model) pair, or ok=false when no row or more
 // than one row matches.

@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -215,6 +216,12 @@ func invokeProviderStream(
 		var attemptDuration time.Duration
 		var ttfbMs int64
 		var ttfbExpired bool
+		// How the last request ended that was not held back, for the provider's
+		// circuit: err, unless the check refused a later one. sentWriter is nil as
+		// long as there was none.
+		var sentErr error
+		var sentWriter *routeSelectingWriter
+		var sentExpired bool
 		candidateDeadline := time.Now().Add(budget)
 		for tryN := 0; ; tryN++ {
 			attemptBudget := budget
@@ -272,13 +279,23 @@ func invokeProviderStream(
 			// A granted request notes whether this invocation asked the
 			// network for a connection, so that a refusal the adapter made
 			// before sending anything is not held against the provider.
+			// An item of a sealed batch is sent only while the batch worker's
+			// check on its context allows it, and notes when that check
+			// refused a send, or allowed it when the time was over: an
+			// adapter may have marked the provider as asked before it sent
+			// anything, and may reword the error.
 			// Other requests get exactly the context they had.
 			var connections *upstreamtrace.Watch
+			var sends *sendcheck.Watch
 			invokeCtx := redactedCtx
 			if authorization.AuctionGranted() {
 				invokeCtx, connections = upstreamtrace.WithConnectionWatch(redactedCtx)
 			}
+			if authorization.ForSealedItem() {
+				invokeCtx, sends = sendcheck.WithWatch(invokeCtx)
+			}
 			err = redactError(br.InvokeStreaming(invokeCtx, req, anthropicReq, candidateWriter, option))
+			withheld := sends.HeldBack() && candidateWriter.BytesWritten() == 0
 			if authorization.AuctionGranted() {
 				// ctx and not attemptCtx: the wait for the first output ends
 				// attemptCtx alone, and a provider that sent nothing in that
@@ -287,7 +304,10 @@ func invokeProviderStream(
 				// write is read from the writer, since an adapter may reword
 				// the error it got.
 				cancelled, refused := ctx.Err() != nil, candidateWriter.WriteRefused()
-				if counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused, connections.Asked()); counted {
+				counted, attempt := auctionProviderAttempt(err, candidateWriter.BytesWritten(), cancelled, refused, connections.Asked())
+				// A request that the gateway kept back is no attempt on the
+				// provider, as a refusal of the adapter's own is none.
+				if counted && !withheld {
 					authorization.RecordAuctionProviderAttempt(attempt)
 				}
 			}
@@ -306,8 +326,17 @@ func invokeProviderStream(
 			ttfbTimer.Stop()
 			cancelAttempt()
 			ttfbExpired = ttfbFired.Load() && err != nil
+			adapterErr := err
 			if ttfbExpired {
 				err = fmt.Errorf("llm/upstream: time-to-first-byte exceeded %s: %w", budget, err)
+			}
+			if !withheld {
+				sentErr, sentWriter, sentExpired = err, candidateWriter, ttfbExpired
+				if sends.HeldBackLater() {
+					// The error is that of an earlier request in this call. If the
+					// time has ended, it ended with the check for the next one.
+					sentErr, sentExpired = adapterErr, false
+				}
 			}
 
 			ttfbMs = int64(-1)
@@ -362,11 +391,22 @@ func invokeProviderStream(
 				// Use the same failure/logging/billing path as an invocation that
 				// returns context cancellation, without starting another attempt.
 				err = retryErr
+				if !withheld {
+					sentErr = err
+				}
 				break
 			}
 		}
-		recordProviderCircuitOutcome(ctx, circuitTicket, option, err, candidateWriter,
-			ttfbExpired && isLast && useLongLastCandidateBudget, requestLogID)
+		if sentWriter == nil {
+			// The gateway kept every request back. That says nothing about the
+			// provider, whatever the error looks like: a refusal may read like a
+			// timeout, and the time for a first output may have ended while the
+			// check was asked.
+			providerCircuits.Release(circuitTicket)
+		} else {
+			recordProviderCircuitOutcome(ctx, circuitTicket, option, sentErr, sentWriter,
+				sentExpired && isLast && useLongLastCandidateBudget, requestLogID)
+		}
 
 		if err == nil {
 			if candidateWriter.BytesWritten() == 0 {

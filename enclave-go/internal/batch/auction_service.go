@@ -196,11 +196,14 @@ type auctionJob struct {
 	// Schema 2 members, which check 4 compares with the manifest as it does
 	// for a managed record (docs/design/sealed-batches-first-launch.md, "The
 	// storage reader"). Under schema 1 neither is set, so every existing
-	// record keeps its exact bytes, and no image writes a Pool record of
-	// schema 2. EndBound is a pointer for the reason given at the managed
-	// record's.
+	// record keeps its exact bytes. Only a sealed Pool job's record is of
+	// schema 2 (docs/design/sealed-pool-orders.md). EndBound is a pointer for
+	// the reason given at the managed record's.
 	Sealed   bool   `json:"sealed,omitempty"`
 	EndBound *int64 `json:"end_bound,omitempty"`
+	// Ending is set in the active record of a sealed job alone, once it is
+	// decided that the job ends.
+	Ending *sealedPoolEnding `json:"ending,omitempty"`
 }
 
 func (j auctionJob) storedPoolInfo() *PoolInfo {
@@ -227,7 +230,8 @@ func (j auctionJob) publicBatch() Batch {
 		MinPrivacy:   j.MinPrivacy,
 		OrderID:      j.OrderID,
 	}
-	if j.State == auctionStateRegistering {
+	// A sealed job can end, and be finished, before its order was registered.
+	if j.State == auctionStateRegistering && j.Ending == nil && !(j.Sealed && j.terminal()) {
 		b.Status = StatusValidating
 	}
 	return b
@@ -332,6 +336,9 @@ func decodeAuctionJob(data []byte) (auctionJob, error) {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
 	if _, err := decodeAuctionKeptResults(aj.KeptResults, aj.RequestCounts.Total); err != nil {
+		return aj, fmt.Errorf("invalid auction batch metadata")
+	}
+	if !validSealedPoolEnding(aj) {
 		return aj, fmt.Errorf("invalid auction batch metadata")
 	}
 	seenGrants := make(map[string]struct{}, len(aj.Grants))
@@ -448,12 +455,13 @@ func decodeAuctionKeptResults(kept []auctionKeptResults, total int) ([]string, e
 }
 
 // encodeAuctionKeptResults groups finished requests by run name and formats
-// each run's request indexes as rising ranges.
+// each run's request indexes as rising ranges. A request whose kept result is
+// gone stays named.
 func encodeAuctionKeptResults(states []auctionItemState) []auctionKeptResults {
 	var order []string
 	byRun := make(map[string][]int)
 	for index, st := range states {
-		if !st.finished || st.run == "" {
+		if !st.finished && !st.gone || st.run == "" {
 			continue
 		}
 		if _, exists := byRun[st.run]; !exists {
@@ -805,7 +813,9 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 
 	outcome := *regRes
 	if outcome.Status == "pending_new" {
-		resolved, ok := s.pollAuctionPendingOrder(ctx, orderID, ownerLookupHash, outcome, req.pool.Instant)
+		resolved, ok := s.pollAuctionPendingOrder(ctx, orderID, ownerLookupHash, outcome, func(status string) bool {
+			return auctionRegisterStatusAccepted(status, req.pool.Instant)
+		})
 		if !ok {
 			return unknownOutcome("pending_unresolved")
 		}
@@ -922,22 +932,31 @@ func (s *Service) writePoolFormat2(ctx context.Context, aj *auctionJob, payload 
 // other error says that no try was answered, so the write may have landed and
 // may land later.
 func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
+	return repeatUnanswered(ctx, s, func(ctx context.Context) (StoredObject, error) {
+		return s.putObject(ctx, name, data, condition)
+	})
+}
+
+// repeatUnanswered makes a write again, as repeatAuctionWrite says, that try
+// makes in one go.
+func repeatUnanswered[T any](ctx context.Context, s *Service, try func(context.Context) (T, error)) (T, error) {
 	var (
-		stored StoredObject
-		err    error
+		none T
+		err  error
 	)
 	for range auctionWriteRepeats {
 		if waitErr := s.auctionWait(ctx, auctionWriteRepeatPause); waitErr != nil {
-			return StoredObject{}, waitErr
+			return none, waitErr
 		}
 		tryCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
-		stored, err = s.putObject(tryCtx, name, data, condition)
+		var written T
+		written, err = try(tryCtx)
 		cancel()
 		if err == nil || errors.Is(err, ErrPrecondition) {
-			return stored, err
+			return written, err
 		}
 	}
-	return StoredObject{}, err
+	return none, err
 }
 
 // confirmAuctionRegistered reports whether a batch is stored as registered
@@ -1045,12 +1064,15 @@ func auctionRegisterStatusAccepted(status string, instant bool) bool {
 	}
 }
 
+// pollAuctionPendingOrder asks for an order that is still being placed until
+// it has a status that says more: rejected, or one that accepted takes. It
+// reports false when none came, or the answer cannot be used.
 func (s *Service) pollAuctionPendingOrder(
 	ctx context.Context,
 	orderID string,
 	ownerLookupHash string,
 	initial trustedrouter.AuctionOrderRegisterResult,
-	instant bool,
+	accepted func(status string) bool,
 ) (trustedrouter.AuctionOrderRegisterResult, bool) {
 	sleep := s.auctionSleep
 	if sleep == nil {
@@ -1080,7 +1102,7 @@ func (s *Service) pollAuctionPendingOrder(
 			merged := initial
 			merged.Status = "rejected"
 			return merged, true
-		case auctionRegisterStatusAccepted(statusRes.Status, instant):
+		case accepted(statusRes.Status):
 			if statusRes.HoldMicrodollars < 0 {
 				return trustedrouter.AuctionOrderRegisterResult{}, false
 			}
@@ -1240,6 +1262,11 @@ func (s *Service) prepareGetAuction(ctx context.Context, bearer, id string) (*Pr
 	}
 	if aj.OwnerLookupHash != trustedrouter.LookupHash(bearer) {
 		return nil, &APIError{Status: 404, Message: "batch not found", Type: "invalid_request_error", Code: "not_found"}
+	}
+	// A sealed job is read with its two headers, a Pool job as a managed one
+	// (PrepareGet): without them the read ends here.
+	if sealedPoolJob(aj) {
+		return nil, sealedHeaderRequiredError()
 	}
 	ctx = storageContext(ctx, aj.storage)
 	ctx = shadowContext(ctx, aj.side, ShadowRead)
