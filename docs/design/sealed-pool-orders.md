@@ -192,6 +192,14 @@ allow new items and charges without another look at the buyer's key, as for ever
 today. So disabling the key does not cancel an order, and the public text says so. It can make
 the owner's reads, status checks and cancellation fail. Finishing needs no live key.
 
+**Providers that a sealed item does not go to.** Maple and Privatemode are reached through a separate process of
+the gateway, where the check of rule 9 cannot be made right before a request leaves. No sealed item goes there,
+that of a managed job neither. The book does not know which orders are sealed, and can match one with an offer of
+theirs. The worker runs nothing under such a portion, reports nothing about the provider, and settles the portion
+with nothing delivered, as it does today for one that its gateway cannot run. Nothing is charged, and the order
+goes on for the rest of its life. If only these two sell in that time, the job ends as `expired`. The public text
+names them.
+
 ## The end
 
 14. **Early:** when every item has a kept answer and every portion is settled.
@@ -282,15 +290,21 @@ first launch says under "Compensation". The owner says for which batch, and ther
 - **The whole order**, when the customer could verify nothing in the time for reading: its key was lost, an
   answer of the final selection is gone for good, or the results were there to be read only when that time
   was over, whatever time the summary gives. The batch's id is enough. All that the order was charged is
-  given back, what is booked later included. One read that broke off does not show that an answer is gone.
+  given back. One read that broke off does not show that an answer is gone.
 
-All that is given back for an order, in either way, is together at most what the order was charged: its
-hold less what was released. A claim is made within a year of the create, and the public text says so before
-`accept`. The ledger keeps an order's hold for 400 days, and its release and all that was given back
-without an end, so both sums are there for every claim that came in time, also when the job's objects are
-gone. A claim for the whole order that was settled before the order had ended in the book is looked at once
-more after that. The tool for all this does not take a Pool job's id today. It does before `accept`, and
-notes what was given back for which item or for the whole order, so that it is given back once.
+Nothing is given back before the order is final in the book: it has ended, each of its portions is settled or
+has lapsed, and the rest of the hold was released, which can be nothing. No charge can be added after that. What
+the order was charged is then its hold less what was released, and all that is given back for it, in either way,
+is together at most that. A claim that comes earlier waits.
+
+A claim is made within a year of the create, and the public text says so before `accept`. The ledger keeps an
+order's hold for 400 days, and what was released and given back without an end. Whoever takes a claim writes down
+at once the owner, the batch, the order and its hold, and keeps that until the claim is settled. So a claim that
+came in time can still be settled when the hold's row is gone.
+
+The tool for this does not take a Pool job's id today. It does before `accept`, gives nothing back for an order
+that is not final, and notes what was given back for which item or for the whole order, so that it is given back
+once.
 
 ## Who sees what
 
@@ -344,6 +358,8 @@ workspace for both, found by the same check of the key.
 - An item's deadline on either side of the provider's first response: which of the two gives an answer, and
   which leaves the item to a later portion.
 - A match between D and a cancellation that took long.
+- A portion at a provider that sealed items do not go to: nothing is sent, charged or reported, and a later
+  portion elsewhere fills the order.
 - The end with the Pool switched off, with a book that does not answer, with a status check that is refused
   because the key was deleted, with a kept answer that is gone before and after its portion closed and
   before and after the selection, with a settlement that was confirmed and never noted, and after a stop
@@ -358,8 +374,8 @@ workspace for both, found by the same check of the key.
 - The sums at 2^53, and one above it, which is refused at the create. A hold one above it is tried again.
 - The switches: sealed creates at `accept` with the Pool at `off` and at `test`; a finished job past its time
   and a job with a marker, read with the oldest release that a rollback could return to.
-- Money given back for one item, then for the whole order, then a charge that is booked late: together at
-  most what the order was charged.
+- Money given back for one item, then for the whole order: together what the order was charged. A claim for an
+  order that is not final in the book is refused by the tool, also when all that it knows of is a hold.
 - Nothing changes for other jobs: the bytes that an ordinary Pool job and a sealed managed job store are
   the same as before, by literal examples.
 - The clients read a job that the gateway's own code made, with several runs of one item, from the shared
@@ -374,7 +390,8 @@ workspace for both, found by the same check of the key.
   charges against the signed summary: equal when the record had noted every charge before the selection.
   Whatever the ledger has more belongs to portions that are unresolved in the record.
 
-The orders that are filled need a confidential provider that sells in the book at that time. Without one
+The orders that are filled need a confidential provider that sells in the book at that time, and not one of
+the two that sealed items do not go to. Without one
 they cannot be shown, and the switch stays where it is.
 
 ## What changes in the other texts
