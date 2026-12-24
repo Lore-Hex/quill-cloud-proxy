@@ -48,12 +48,13 @@ safe -- it serves from more VMs than it needs -- and the run says what to do:
              failed run added. Never a bare resize: Compute would choose.
 
 Only the gateways hold the keys that open sealed batches. So before either
-deletion tools/removal_check.py has to prove, for exactly the VMs that are about
-to be deleted, that two gateways that stay hold every such key. That can take
-minutes. So everything above is asked once more after it, and the VMs are deleted
-within five minutes of that proof or not at all. A slot of the group that has no
-VM holds no key and needs no proof. A VM that gives no signed answer is not
-deleted, unless --silent true says that a person has decided it.
+deletion tools/removal_check.py has to find that two gateways that stay hold
+every key that any gateway has just proven and that has not expired. That can take
+minutes. So what is said above is asked once more after it, and the deletion is
+asked for within five minutes of that proof or not at all. A VM that gives no
+signed answer is not deleted, unless --silent true says that a person has decided
+it. A slot of the group that has no VM holds no key: it goes as above, without a
+proof.
 
 It must run with no rollout in flight; the workflow that calls it shares the
 deploy's concurrency group. It also needs a group with no autoscaler: it
@@ -143,6 +144,7 @@ class Group:
             out.append(
                 {
                     "name": url.rsplit("/", 1)[-1],
+                    "id": str(row.get("id") or ""),
                     "zone": url.split("/zones/", 1)[1].split("/", 1)[0],
                     "status": row.get("instanceStatus", ""),
                     "action": row.get("currentAction", ""),
@@ -195,36 +197,38 @@ def _running(instance: dict[str, Any]) -> bool:
     return instance["status"] == "RUNNING" and instance["action"] in ("NONE", "VERIFYING")
 
 
-def keys_stay(going: set[tuple[str, str]], silent: bool) -> float:
-    """When it was last seen that two gateways that stay hold every sealing key.
+Slots = dict[tuple[str, str], str]  # (zone, name) -> the id of the VM there, "" while there is none
+
+
+def keys_stay(slots: Callable[[], Slots], silent: bool) -> tuple[float, Slots]:
+    """When two gateways that stay were seen to hold every sealing key, and the slots that was about.
 
     The import is here because it needs packages that --prepare-only does without.
     """
     import removal_check
 
     try:
-        return removal_check.prove(going, silent=silent, log=log)
+        return removal_check.prove(slots, silent=silent, log=log)
     except removal_check.NotProven as problem:
         raise Refused(f"the sealing keys are not proven to stay: {problem}") from problem
 
 
 def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[], Any]) -> None:
-    """The only deletion: first who holds the keys, then `once_more` who serves, then these names."""
+    """The only deletion. First who holds the keys and then `once_more` who serves, if a VM is to go."""
 
-    def with_a_vm() -> set[tuple[str, str]]:
-        # Compute leaves the status empty while the VM of a slot does not exist.
-        return {(i["zone"], i["name"]) for i in group.instances() if i["name"] in names and i["status"]}
+    def slots() -> Slots:
+        # Compute leaves both the id and the status empty while the VM of a slot does not exist.
+        return {(i["zone"], i["name"]): i["id"] or i["status"] for i in group.instances() if i["name"] in names}
 
-    going, proven = with_a_vm(), time.monotonic()
-    if going:
-        proven = keys_stay(going, silent)
-        # Asking can take minutes. A VM that comes only now is too new to be the one holder of a key in use.
-        if unasked := with_a_vm() - going:
-            raise Refused(f"{sorted(unasked)} got a VM while the sealing keys were being asked for")
-    once_more()
-    if time.monotonic() - proven > PROOF_SECONDS:
+    proven, asked = None, slots()
+    if any(asked.values()):
+        proven, asked = keys_stay(slots, silent)
+        once_more()
+    log(f"about to delete {names}")
+    if other := [slot for slot, vm in slots().items() if vm and vm != asked.get(slot)]:
+        raise Refused(f"{sorted(other)} got a VM that was not asked for its sealing keys")
+    if proven is not None and time.monotonic() - proven > PROOF_SECONDS:
         raise Refused(f"the proof of the sealing keys is more than {PROOF_SECONDS} seconds old")
-    log(f"deleting {names}")
     group.delete(names)
 
 

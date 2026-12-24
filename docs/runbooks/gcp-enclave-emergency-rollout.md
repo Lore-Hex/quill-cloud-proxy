@@ -2,7 +2,7 @@
 
 Use this when a trust-critical enclave fix must be tested or served faster than the normal staged global rollout.
 
-The normal GitHub workflow is intentionally conservative: CI gate, build, trust artifact commit, us-central1 rollout and canary, europe-west4 and us-east4 rollout, us-west1 rollout, then trust page publish. That is safe, but it takes about 2 hours 45 minutes. The emergency path takes the same workflow and does not wait for its end: us-central1 serves the fix after about 1 hour 20 minutes, is proven with a regional smoke and is used from then on, and the global rollout finishes afterward.
+The normal GitHub workflow is intentionally conservative: CI gate, build, trust artifact commit, us-central1 rollout and canary, europe-west4 and us-east4 rollout, us-west1 rollout, then trust page publish. That is safe, but it takes about 2 hours 45 minutes. The emergency path takes the same workflow and does not wait for its end: us-central1 has the fix after about 1 hour 20 minutes, is proven with a regional smoke and can be used, and the global rollout finishes afterward.
 
 No region is rolled by hand, in an emergency either. Only the gateways hold the keys that open sealed batches, and a roll by hand replaces them without checking that others hold those keys too ([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11).
 
@@ -19,7 +19,7 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
 
 ## Fastest Safe Path
 
-1. Commit and push the enclave fix.
+1. Commit and push the enclave fix. The push starts the release, and the release rolls nothing unless every gateway gives a signed answer. If you know of one that gives none, take it out first ([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11): the workflow that does it waits behind a release that has started.
 
    ```bash
    make enclave-go-test
@@ -35,8 +35,6 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
    gh run watch <deploy-gcp-run-id> --repo Lore-Hex/quill-cloud-proxy --interval 20
    ```
 
-   The release replaces nothing unless every gateway gives a signed answer. If you know of one that gives none, see section 11 of [enclave-deploy-debugging.md](./enclave-deploy-debugging.md) before you push: what takes it out waits behind a release that has started.
-
 3. Pull the trust artifact commit.
 
    ```bash
@@ -45,7 +43,7 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
    cat trust-page/image-digest-gcp.txt
    ```
 
-4. Once `us-central1` is rolled and canary-passed by the workflow, use the regional endpoint immediately:
+4. Once the workflow's step `Restore us-central1 canonical drain state` has passed, use the regional endpoint immediately:
 
    ```bash
    curl -sS https://api-us-central1.quillrouter.com/health
@@ -78,7 +76,7 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
      https://api-us-central1.quillrouter.com/v1/chat/completions
    ```
 
-7. If one of these checks fails, stop the rollout before it takes the fault to more regions: [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checklist.md), "Stop Conditions".
+7. If one of these checks fails, cancel the run (`gh run cancel <deploy-gcp-run-id>`) so that it does not take the fault to more regions. A region that it was rolling can be left half rolled. The shared reservation stays held pending verified recovery, and the next release needs it.
 
 8. Use the regional endpoint for urgent verification or traffic steering while the standard workflow completes the other regions and publishes trust.
 
@@ -86,4 +84,4 @@ Run [enclave-deploy-monitoring-checklist.md](./enclave-deploy-monitoring-checkli
 
 A rollback is a release of the code to go back to: revert the commit on `main` and follow the path above. An image that cannot handle what is already stored must not run again. The design says how far back that allows ([sealed-batches-first-launch.md](../design/sealed-batches-first-launch.md), "How far back").
 
-Until that release has rolled it, keep a region that serves badly out of the answers with an operator drain, if the others can serve without it ([gateway-balancer.md](./gateway-balancer.md), "Drains"). A release leaves an operator's drain in place: clear it once the region serves well.
+Until that release has rolled it, keep a region that serves badly out of the canonical answer with an operator drain, if the others can serve without it ([gateway-balancer.md](./gateway-balancer.md), "Drains"). A release reads whether a region is drained before it rolls it, and puts that state back afterward, so it can clear a drain that you set while it runs: look again when it has ended. Clear yours once the region serves well.

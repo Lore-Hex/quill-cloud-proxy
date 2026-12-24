@@ -1245,15 +1245,18 @@ it`).
   seen by a pass. Harmless for correctness, less capacity behind the balancer.
 - A set that cannot change the capacity fails before the drain is recorded.
 
-To take a region out of everything by hand, set an operator drain. To put it
-back, clear it. The next scheduled pass changes the records.
+To take a region out of the canonical answer and the balancer by hand, set an
+operator drain. The next scheduled pass changes the records, unless too few
+attested instances would be left ("Below the floor", above). The region's own
+name (`api-<region>.quillrouter.com`) stays.
 
 ```bash
-# Without both variables the command works on the drain record of another name.
-export QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com
-uv run --script tools/reconcile-enclave-dns.py --set-drain-region <region>
-uv run --script tools/reconcile-enclave-dns.py --clear-drain-region <region>
+QUILL_API_HOST=api.trustedrouter.com QUILL_DNS_ZONE=trustedrouter-com \
+  uv run --script tools/reconcile-enclave-dns.py --set-drain-region <region>
 ```
+
+To put it back, run the same with `--clear-drain-region <region>`. Without the
+two variables either command works on the drain record of another name.
 
 ## Rollouts
 

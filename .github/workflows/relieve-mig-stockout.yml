@@ -12,20 +12,22 @@
 #
 # The tool keeps no state and never CHOOSES a VM to delete. If a run fails, is
 # cancelled, or its runner dies before the deletion, the group is simply left
-# one VM larger, which is safe. Run this again with the same inputs and it
-# resumes; or use mode "remove-vm" to delete the extra VM you name, which it
-# does only after proving that the VMs left behind attest.
+# one VM larger, which is safe. Run this again with the same region, zone and
+# size and it resumes; or use mode "remove-vm" to delete the extra VM you name,
+# which it does only after proving that the VMs left behind attest.
 #
 # It shares the deploy workflow's concurrency group, so it can never run while a
 # rollout (or a scheduled DNS reconcile) is touching the same groups.
 #
 # KEYS. Only the gateways hold the keys that open sealed batches. So the tool
-# deletes nothing unless two gateways that stay have just proven every key that
-# any gateway has proven (tools/removal_check.py). Which keys a gateway holds that
-# gives no signed answer cannot be told, so such a one is not deleted either,
-# unless the input "silent" says that a person has decided it. No release starts
-# while a gateway gives no answer, so this is also the way to take one out
-# (docs/runbooks/enclave-deploy-debugging.md, section 11).
+# deletes no VM unless two gateways that stay have just proven every key that any
+# gateway has proven in this run and that has not expired (tools/removal_check.py).
+# Which keys a gateway holds that gives no signed answer cannot be told, so such a
+# one is not deleted either, unless the input "silent" says that a person has
+# decided it. No release gets past its entry check while a gateway gives no
+# answer, so this is also the way to take one out
+# (docs/runbooks/enclave-deploy-debugging.md, section 11, which says when not to
+# set "silent").
 #
 # DNS. A VM that is about to be deleted is first taken out of the canonical
 # answer, exactly the way a deploy does it: a ROLLOUT-origin drain of the region

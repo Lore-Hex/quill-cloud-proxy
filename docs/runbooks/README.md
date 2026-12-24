@@ -177,8 +177,8 @@ when the gate passes. The serving regions have already rolled; the deploy
 is red and the transitional trust set stays published. A MIG that was already
 created stays too, which puts the retry under the rule below: after fixing the
 cause, get the region into state 2 before retrying. Keep the half-made MIG and
-repair it, do not delete it: no release starts while a region of either
-inventory has no gateways, or one that gives no signed answer
+repair it, do not delete it: no release gets past entry while a region of
+either inventory has no gateways, or one that gives no signed answer
 ([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11).
 
 **Then the control plane learns the region (state 2).** Add the region to

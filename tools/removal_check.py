@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
-"""Before a gateway is deleted by name: do two that stay hold every sealing key?
+"""Before gateways are deleted by name: do two that stay hold every sealing key?
 
 A sealed batch can be opened only with the key of its epoch, and only the
 gateways hold those keys. A release replaces gateways under checks of its own
 (tools/release_continuity.py). Outside a release tools/relieve-mig-stockout.py
 deletes them, and it calls ``prove`` first. This module changes nothing.
 
-A look reads the inventory and asks every gateway in it for a fresh signed proof
-of the keys it holds, with the release's own code. A look that broke off, or that
-found no custody list which verifies on both trust hosts, does not count. There
-are five looks at most. Two things have to hold in one of them:
+A look reads the slots that are to go and the inventory, and asks every gateway
+in it for a fresh signed proof of the keys it holds, with the release's own code,
+which waits thirty seconds for the answers. There are five looks at most. Two
+things have to hold in one of them:
 
 * Two gateways that stay hold every key that any gateway has proven in this look
   or an earlier one, except a key whose open window has ended. A gateway counts as
   one that stays only while nothing is replacing or draining it.
-* Every gateway that is to go has given a signed answer, now or in an earlier
-  look. Which keys one holds that gives none cannot be told. Only a person can
-  let it go all the same (``silent``). It then goes after five looks in which it
-  gave no answer, and a key that only it still holds is lost with it.
+* Every VM in the slots that are to go has given an answer that verifies, now or in
+  an earlier look. Which keys one holds that gives none cannot be told. Only a
+  person can let it go all the same (``silent``). It then goes after five looks
+  without such an answer, and a key that only it still holds is lost with it.
 
-A key made after a gateway's answer is not looked for. A gateway offers a new key
-to clients only thirty minutes after it was made
-(enclave-go/internal/custody/spread.go). The last look begins at most fifteen
-minutes after the first, and the tool deletes within five minutes of it.
+A slot without a VM holds no key. When none of them has one, nothing is left to
+prove.
+
+A look that could not read the slots or the inventory, or that found no custody
+list which verifies on both trust hosts, does not count. One that breaks off while
+the answers come in ends the check: it may have seen a proof.
+
+Two are asked for, and not one, because what happens after the look is not seen:
+one of them can be lost before the deletion. The tool asks for the deletion within
+five minutes of the look. The last look begins at most fifteen minutes after the
+first. A key that a gateway makes after its answer is offered to clients thirty
+minutes later at the earliest (enclave-go/internal/custody/spread.go).
 """
 
 from __future__ import annotations
@@ -46,11 +54,11 @@ class NotProven(Exception):
     """Nothing may be deleted."""
 
 
-def lacking(fleet, answers, leaving, seen):
+def lacking(fleet, answers, slots, seen):
     """What the gateways that stay lack in this look; empty when they lack nothing."""
-    stay = [answer for key, answer in answers.items()
-            if key not in leaving and answer["draining"] == 0
-            and continuity._settled(fleet.members[key], fleet.targets)]
+    stay = [answers[key] for key, member in fleet.members.items()
+            if key in answers and answers[key]["draining"] == 0
+            and (member.vm.zone, member.vm.name) not in slots and continuity._settled(member, fleet.targets)]
     found = []
     if len(stay) < HOLDERS:
         found.append(f"{len(stay)} of the gateways that stay gave a signed answer, {HOLDERS} are needed")
@@ -62,10 +70,10 @@ def lacking(fleet, answers, leaving, seen):
     return found
 
 
-def prove(going, *, silent, log):
-    """Return when the look began that proves it (time.monotonic), or raise NotProven.
+def prove(slots, *, silent, log):
+    """Return when the look began that proves it (time.monotonic) and its slots, or raise NotProven.
 
-    ``going`` has the (zone, name) of every gateway that is to go.
+    ``slots()`` reads what is to go: (zone, name) -> the id of the VM there, empty while there is none.
     """
     reader, seen, heard, unheard = gate.ProofReader(), {}, set(), Counter()
     looks, found, began = 0, ["the inventory or the custody list could not be read"], time.monotonic()
@@ -76,13 +84,17 @@ def prove(going, *, silent, log):
         if looked - began > LAST_LOOK_SECONDS:
             break
         try:
+            now = slots()
+            if not any(now.values()):
+                return looked, now
             fleet = gate.inventory(strict=False)
-            rows, lists = reader.collect(fleet.members, secrets.token_hex(32), gate.ROUND_SECONDS, custody=True)
-        except gate.EpochConflict as conflict:  # about the fleet, not a read that failed
-            raise NotProven(str(conflict)) from conflict
         except Exception as error:
-            log(f"this look broke off and does not count: {type(error).__name__}: {error}")
+            log(f"this look could not read the inventory and does not count: {type(error).__name__}: {error}")
             continue
+        try:
+            rows, lists = reader.collect(fleet.members, secrets.token_hex(32), gate.ROUND_SECONDS, custody=True)
+        except Exception as error:
+            raise NotProven(f"the answers could not be collected: {type(error).__name__}: {error}") from error
         if lists is None:
             log("this look found no custody list that verifies on both trust hosts and does not count")
             continue
@@ -91,21 +103,23 @@ def prove(going, *, silent, log):
         for answer in answers.values():
             for epoch, open_until in answer["open_not_after"].items():
                 seen[epoch] = max(open_until, seen.get(epoch, 0))
-        leaving = {key: member.vm for key, member in fleet.members.items()
-                   if (member.vm.zone, member.vm.name) in going}
-        heard |= leaving.keys() & answers.keys()
-        unheard.update(leaving.keys() - answers.keys())
-        found = lacking(fleet, answers, leaving, seen)
-        for zone, name in sorted(going - {(vm.zone, vm.name) for vm in leaving.values()}):
-            found.append(f"{name} in {zone} is to go and is not in the inventory")
-        for key in sorted(leaving.keys() - heard):
+        heard |= answers.keys()
+        found = lacking(fleet, answers, now, seen)
+        for (zone, name), vm in sorted(now.items()):
+            key = f"{zone}/{vm}"
+            if not vm or key in heard:
+                continue
+            if key not in fleet.members:
+                found.append(f"{name} in {zone} is to go and is not in the inventory")
+                continue
+            unheard[key] += 1
             if not silent:
-                found.append(f"{leaving[key].name} is to go and gives no signed answer, so which keys it holds "
-                             "cannot be told; only the input `silent` lets it go")
+                found.append(f"{name} is to go and gives no signed answer, so which keys it holds cannot be told; "
+                             "only the input `silent` lets it go")
             elif unheard[key] < LOOKS:
-                found.append(f"{leaving[key].name} gave no signed answer in {unheard[key]} looks, {LOOKS} are needed")
+                found.append(f"{name} gave no signed answer in {unheard[key]} looks, {LOOKS} are needed")
         if not found:
-            return looked
+            return looked, now
         for problem in found:
             log(problem)
         if looks == LOOKS:

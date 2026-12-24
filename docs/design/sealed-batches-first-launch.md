@@ -727,24 +727,26 @@ instances may make epochs again.
 **Removals outside a release** are by name, and one thing makes them: the
 tool that moves a group out of a zone without capacity, or takes one named
 instance out of an enlarged group. Its workflow waits in the release
-workflow's queue, so no release of this repository runs beside it. Straight
-before the tool deletes, it asks every instance of the inventory for its
-signed answer. Two instances that stay have to prove every epoch that any
-instance has proven to it and whose open window has not ended. As before
-the last wave, an instance counts only while nothing is replacing or
-draining it. The deletion follows within five minutes or not at all. An
-epoch that is made in the meantime is advertised thirty minutes later at the
-earliest, so the instances that go are not put into the drain state first.
+workflow's queue, so no release of this repository runs beside it. Before
+the tool deletes, it asks every instance of the inventory for its signed
+answer. Two instances that stay have to prove every epoch that any instance
+has proven to it and whose open window has not ended. As before the last
+wave, an instance counts only while nothing is replacing or draining it. What
+happens after that look is not seen. So the deletion is asked for within five
+minutes of it or not at all, and two are wanted because one can be lost in
+between. An epoch that an instance makes after its answer is advertised
+thirty minutes later at the earliest, so the instances that go are not put
+into the drain state first.
 
 An instance that is to go and gives no answer is not removed: which epochs
-it holds cannot be told. No release starts while it is there. So a person
-can decide to let it go all the same, when it cannot be repaired. It then
-goes after five looks without an answer from it. An epoch that only it
+it holds cannot be told. No release gets past entry while it is there. So a
+person can decide to let it go all the same, when it cannot be repaired. It
+then goes after five looks without an answer from it. An epoch that only it
 still holds is lost with it (D, "When an epoch counts as lost"). An instance
 first advertises an epoch when it knows of a holder in every region it hears
 from. So for a client to have sealed to such an epoch, all those holders
-must have lost it since, or the instance heard from no other region when it
-began to advertise it. Neither is proven not to have happened.
+must have lost it since or go with it, or the instance heard from no other
+region when it began to advertise it. Neither is proven not to have happened.
 
 A machine outside the inventory (3, at entry) is not covered: its removal
 waits for a procedure of its own. A removal that lets the platform choose is

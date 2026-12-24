@@ -479,56 +479,68 @@ inventory (above), a MIG in neither inventory (4b), a wedged launcher
 (6, 7), a zone without capacity (7) and a rollback (Recovery, below). No
 other way is safe.
 
-The workflow deletes a gateway only after every gateway was asked for a
-fresh proof of the keys it holds, and only if two that stay hold every key
-that was proven and has not expired. No release of this repository runs
-beside it.
+The workflow waits until no release of this repository runs. Before it
+deletes, it asks every gateway for a fresh proof of the keys it holds. Two
+gateways that stay must have proven every key that any gateway proved and
+that has not expired.
 
-- **`relieve`** empties one zone. It adds as many gateways to the group as
-  the zone has, and deletes those of the zone once all others attest. It
-  starts only when the group is stable and all its VMs are `RUNNING` with
-  no action pending. So it cannot repair a group whose rollout is stuck, or
-  one with failures in two zones: there is no guarded way for these yet.
+- **`relieve`** empties one zone. It adds as many gateways as the group has
+  in that zone, and deletes those of the zone once all others attest. It is
+  made for a stable group whose VMs all run. For a group whose rollout is
+  stuck, or that has failures in two zones, there is no guarded way yet.
 - **`remove-vm`** deletes one named VM of a group that is larger than
-  `target_size`, if as many others attest. It also takes back a VM that
-  was added and landed in the full zone. While that VM was never created,
-  its place in the group holds no key and needs no proof.
+  `target_size`, if `target_size` others attest. It also takes back a VM
+  that was added in the full zone and never created: a slot without a VM
+  holds no key.
 
-A run that fails before it deletes leaves the group enlarged, which is
-safe. Run it again with the same inputs, the size the group is meant to
-have included. The workflow takes the region out of the canonical answer
-before it deletes, and puts it back only when the group is stable and all
-its VMs attest, also after a run that was refused. Until then the other
-regions serve.
+A run that fails before it deletes can leave the group enlarged, which is
+safe. Run it again with the same mode, zone and size. The workflow takes the
+region out of the canonical answer before it deletes. The region does not
+come back before its group is stable and all its VMs attest, also when the
+run was refused.
 
-**A gateway that gives no signed answer.** No release starts while there
-is one. Which keys it holds cannot be told, so the workflow refuses to
-delete it. If it cannot be repaired, a person can decide to let it go,
-with the input `silent`. The workflow then asks it in five looks. If it
-stays silent and two gateways that stay hold every key that the others
-prove, it is deleted. A key that only it still holds is lost with it, and so is
-every unfinished batch that was sealed to that key. A gateway offers a key
-to clients only once it knows of a holder in every region it hears from.
-So for clients to have used such a key, all those holders must have lost
-it since, or the silent gateway heard from no other region when it began
-to offer it. Nothing here proves that neither has happened.
+**A gateway that gives no signed answer.** No release gets past entry while
+there is one, and the workflow does not delete it, because it cannot be told
+which keys it holds. If it cannot be repaired, a person can decide to let it
+go, with the input `silent`, which counts for every gateway that the run
+deletes. It then goes after five looks without an answer that verifies, if
+two gateways that stay hold every key that the others proved. A key that
+nobody else holds is lost with it, and so is every unfinished batch that was
+sealed to that key. A gateway offers a key to clients only once it knows of a
+holder in every region it hears from. So for a key in use to be lost this
+way, all those holders must have lost it since or go in the same run, or the
+silent gateway heard from no other region when it began to offer it. Nothing
+here proves that neither has happened.
 
-**A gateway that carries an old drain.** A release writes the metadata
-value `tr-sealing-drain` to the gateways it replaces, and clears at its
-end what is left. A value that is left all the same makes entry refuse
+A run knows nothing of the runs before it. If one of them was refused because
+fewer than two of the gateways that stay hold a key, the gateway that proved
+that key may be the one that is silent now. Then do not set `silent` before
+two that stay hold the key or it has expired.
+`tools/sealing_key_check.py monitor` shows who holds what (read-only).
+
+**A gateway that carries an old drain.** A release writes the metadata value
+`tr-sealing-drain` to the gateways that it replaces, and clears what is left
+when it ends. A value that is left all the same makes entry refuse
 (`invalid_fleet`), and the job that would clear it runs only after entry.
-That needs no removal. See that no release is running
-(`gh run list --workflow deploy-enclave-gcp.yml --limit 3`), then run in a
-checkout of `main`, with an account that may set the metadata:
+That needs no removal. When this prints nothing, so that no release runs or
+waits,
+
+```
+gh run list --workflow deploy-enclave-gcp.yml --limit 100 \
+  --json url,status --jq '.[] | select(.status != "completed")'
+```
+
+run in a checkout of `main`, with an account that may set the metadata:
 
 ```
 python3 tools/release_custody.py drain-cleanup --run-id <the release that wrote it>
 ```
 
-It clears the values that releases wrote, on VMs of a stable group that run
-the group's template with no action pending. It prints which it cleared and
-which not, and ends with status 0 either way. A value that no release wrote
-is named and never cleared.
+It clears what any release wrote, not only the one that is named, on VMs of a
+stable group that run the group's template with no action pending. It ends
+with status 0 in any case: read what it prints, and repeat it when what kept
+it from a VM is over. It names, and never clears, a value in a pending region
+and one that no release wrote.
 
 **Exit, `continuity-after`.** Every region is rolled. The job reads the
 baseline that the entry wrote and waits at most four minutes. It can end

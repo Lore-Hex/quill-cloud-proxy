@@ -216,14 +216,8 @@ curl -sS --max-time 45 \
 
 ## Stop Conditions
 
-Stop the rollout if any of these happen. Take the region out of the answers
-with an operator drain ([gateway-balancer.md](./gateway-balancer.md), "Drains"),
-and cancel the run (`gh run cancel <run-id>`) before it rolls more regions. A
-cancelled run does not put back the region that it was rolling, and the shared
-reservation stays held pending verified recovery. Then release the fix, or the
-code of before
-([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md)). Do not
-replace gateways by hand.
+Stop the rollout and either roll back or use the emergency path if any
+of these happen:
 
 - Public `/attestation` is not `200`.
 - The verifier reports a digest mismatch.

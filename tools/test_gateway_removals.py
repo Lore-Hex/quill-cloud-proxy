@@ -44,6 +44,8 @@ def answer(*epochs, draining=0, until=NOW + 1):
 class ProofTests(unittest.TestCase):
     """Two gateways that are to go, a1 and a2; two elsewhere in the region, one abroad."""
 
+    A1, A2 = ("us-central1-a", "a1"), ("us-central1-a", "a2")
+
     def setUp(self):
         self.members = {
             "a1": member("a1", "us-central1-a", 1), "a2": member("a2", "us-central1-a", 2),
@@ -51,28 +53,36 @@ class ProofTests(unittest.TestCase):
             "e": member("e", "us-east4-a", 5),
         }
         self.answers = {name: answer(ONE) for name in self.members}
-        self.going = {("us-central1-a", "a1"), ("us-central1-a", "a2")}
+        self.slots = {self.A1: "1", self.A2: "2"}
 
     def prove(self, *looks, silent=False, inventory_takes=0):
         """What comes of these looks: when the last one began, or why nothing may be deleted.
 
-        A look is what each gateway answers, None for one without a custody list, or
-        an exception for one that breaks off. The clock starts at 1000.
+        A look is what each gateway answers, None for one without a custody list, "unread"
+        for one without an inventory, or an exception that breaks off the answers. A
+        function changes the fleet before the look that follows. The clock starts at 1000.
         """
         self.asked, self.log, clock = [], [], [1000.0]
-        rest = list(looks) + [AssertionError("one look too many")]
+        rest = list(looks)
+
+        def slots():
+            while callable(rest[0] if rest else None):
+                rest.pop(0)()
+            return dict(self.slots)
 
         def inventory(*, strict):
+            if not rest:
+                raise SystemExit("one look too many")
             self.assertIs(strict, False)  # a group that cannot be read costs its holders and no more
             clock[0] += inventory_takes
+            if rest[0] == "unread":
+                raise RuntimeError(rest.pop(0))
             return fleet_of(self.members.values())
 
         class Reader:
             def collect(reader, members, nonce, seconds, *, custody):
                 self.asked.append((sorted(m.vm.name for m in members.values()), nonce, custody))
                 look = rest.pop(0)
-                if isinstance(look, AssertionError):
-                    raise SystemExit(look)
                 if isinstance(look, Exception):
                     raise look
                 if look is None:
@@ -86,9 +96,11 @@ class ProofTests(unittest.TestCase):
               mock.patch.object(tool.time, "sleep", sleep), mock.patch.object(tool.time, "time", lambda: NOW),
               mock.patch.object(tool.time, "monotonic", lambda: clock[0])):
             try:
-                return tool.prove(self.going, silent=silent, log=self.log.append)
+                looked, about = tool.prove(slots, silent=silent, log=self.log.append)
             except tool.NotProven as problem:
                 return str(problem)
+        self.assertEqual(about, self.slots)
+        return looked
 
     def without(self, *names, **changes):
         return {name: changes.get(name, value) for name, value in self.answers.items() if name not in names}
@@ -96,6 +108,11 @@ class ProofTests(unittest.TestCase):
     @staticmethod
     def few(epoch, held):
         return f"epoch {epoch}: {held} of the gateways that stay hold its key, 2 are needed"
+
+    @staticmethod
+    def silence(name):
+        return (f"{name} is to go and gives no signed answer, so which keys it holds cannot be told; "
+                "only the input `silent` lets it go")
 
     def test_two_that_stay_are_enough(self):
         self.assertEqual(self.prove(self.answers), 1000)
@@ -148,8 +165,7 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.prove(*[keyless] * 5), "1 of the gateways that stay gave a signed answer, 2 are needed")
 
     def test_a_silent_gateway_does_not_go(self):
-        refusal = self.prove(*[self.without("a2")] * 5)
-        self.assertTrue(refusal.startswith("a2 is to go and gives no signed answer, so which keys it holds cannot be told"))
+        self.assertEqual(self.prove(*[self.without("a2")] * 5), self.silence("a2"))
         # It is asked in five looks, and one answer is enough.
         self.assertEqual(self.prove(*[self.without("a2")] * 4, self.answers), 1120)
         self.assertEqual(self.prove(self.without("b", "c"), self.without("a1", "a2")), 1030)
@@ -164,46 +180,70 @@ class ProofTests(unittest.TestCase):
         # One that answers needs no decision and no five looks.
         self.assertEqual(self.prove(self.answers, silent=True), 1000)
 
-    def test_only_whole_looks_count(self):
-        silent, broken = self.without("a2"), RuntimeError("no inventory")
-        self.assertEqual(self.prove(None, silent, broken, silent, silent, None, silent, silent, silent=True), 1210)
-        self.assertEqual(self.prove(None, broken, None, silent, silent, None, silent, silent, None, broken, silent=True),
+    def test_a_look_without_an_inventory_or_a_list_does_not_count(self):
+        silent = self.without("a2")
+        self.assertEqual(self.prove(None, silent, "unread", silent, silent, None, silent, silent, silent=True), 1210)
+        self.assertEqual(self.prove(None, "unread", None, *[silent, "unread"] * 3, silent, silent=True),
                          "a2 gave no signed answer in 4 looks, 5 are needed")
-        self.assertEqual(self.prove(*[None, broken] * 5), "the inventory or the custody list could not be read")
-        self.assertEqual(len(self.asked), 10)
+        self.assertEqual(self.prove(*[None, "unread"] * 5), "the inventory or the custody list could not be read")
+        self.assertEqual(len(self.asked), 5)
+
+    def test_answers_that_break_off_end_it_at_once(self):
+        # A proof may have come in before the break, and a round has nothing to show for it.
+        for broken in (gate.EpochConflict("two ends"), RuntimeError("no thread")):
+            with self.subTest(broken=broken):
+                self.assertEqual(self.prove(self.without("a2"), broken),
+                                 f"the answers could not be collected: {type(broken).__name__}: {broken}")
 
     def test_no_look_begins_after_fifteen_minutes(self):
         self.assertEqual(self.prove(*[None] * 4, self.answers, inventory_takes=195), 1900)
         self.assertEqual(self.prove(*[None] * 4, inventory_takes=196), "the inventory or the custody list could not be read")
 
-    def test_gateways_that_describe_one_epoch_differently_end_it_at_once(self):
-        self.assertEqual(self.prove(gate.EpochConflict("they disagree")), "they disagree")
-
-    def test_what_is_to_go_has_to_be_in_the_inventory(self):
-        self.going = {("us-central1-a", "a1"), ("us-central1-b", "a2")}
-        self.assertEqual(self.prove(*[self.answers] * 5, silent=True),
-                         "a2 in us-central1-b is to go and is not in the inventory")
-
     def test_only_what_is_named_goes(self):
         # Another gateway of the zone stays, and so does one of the same name in another zone.
-        self.going = {("us-central1-a", "a1")}
+        self.slots = {self.A1: "1"}
         self.members["b"] = member("a1", "us-central1-b", 3)
         both = self.without(a1=answer(ONE, TWO), a2=answer(ONE, TWO))
         self.assertEqual(self.prove(both), 1000)
         self.assertEqual(self.prove(*[{**both, "a2": answer(ONE)}] * 5), self.few(TWO, 1))
 
-    def test_a_gateway_that_is_made_anew_starts_anew(self):
-        looks = []
+    def test_a_vm_that_is_to_go_has_to_be_in_the_inventory(self):
+        self.slots[self.A2] = "7"
+        self.assertEqual(self.prove(*[self.answers] * 5, silent=True),
+                         "a2 in us-central1-a is to go and is not in the inventory")
 
-        class Look(dict):  # the platform replaces a2 while the third look is under way
-            def get(look, name):
-                looks.append(name)
-                if len(looks) == 3 * len(self.members):
-                    self.members["a2"] = member("a2", "us-central1-a", 9)
-                return dict.get(look, name)
+    def test_a_vm_that_is_made_anew_starts_anew(self):
+        def anew():
+            self.members["a2"], self.slots[self.A2] = member("a2", "us-central1-a", 9), "9"
 
-        self.assertEqual(self.prove(*[Look(self.without("a2"))] * 5, silent=True),
+        # The answer of the one before is not its answer, and the silence of the one before not its silence.
+        first = self.without("b", "c")
+        self.assertEqual(self.prove(first, anew, *[self.without("a2")] * 4), self.silence("a2"))
+        self.setUp()
+        self.assertEqual(self.prove(*[self.without("a2")] * 3, anew, *[self.without("a2")] * 2, silent=True),
                          "a2 gave no signed answer in 2 looks, 5 are needed")
+
+    def test_a_slot_without_a_vm_needs_no_answer_and_gives_none(self):
+        self.slots[self.A2] = ""
+        self.assertEqual(self.prove(self.without("a2")), 1000)
+        # Its VM came after the slots were read: it is no holder that stays.
+        two = answer(ONE, TWO)
+        self.assertEqual(self.prove(*[self.without(a1=two, a2=two, b=two)] * 5), self.few(TWO, 1))
+
+    def test_a_slot_that_loses_its_vm_needs_no_answer_any_more(self):
+        def gone():
+            del self.members["a2"]
+            self.slots[self.A2] = ""
+
+        self.assertEqual(self.prove(self.without("a2"), gone, self.answers), 1030)
+        # What it proved before still counts while another VM is to go.
+        self.setUp()
+        proved = self.without(a2=answer(ONE, TWO))
+        self.assertEqual(self.prove(proved, gone, *[self.answers] * 4), self.few(TWO, 0))
+        # When none is left, no key goes with them.
+        self.setUp()
+        self.assertEqual(self.prove(proved, gone, lambda: self.slots.update({self.A1: ""})), 1030)
+        self.assertEqual(len(self.asked), 1)
 
     def test_every_look_asks_every_gateway_a_new_question(self):
         self.prove(self.without("a2"), self.answers)

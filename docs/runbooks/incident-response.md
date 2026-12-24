@@ -52,9 +52,8 @@ If the timing of the outage matches a recent deploy, the auto-rollback
 should have already tripped. If it didn't (e.g., the regression is
 slow-burning, takes >10 min to surface):
 
-- **Enclave:** take a region that serves badly out of the answers with an
-  operator drain ([gateway-balancer.md](./gateway-balancer.md), "Drains"), and
-  release the code of before
+- **Enclave:** release the code of before, and drain a region that serves
+  badly meanwhile
   ([gcp-enclave-emergency-rollout.md](./gcp-enclave-emergency-rollout.md),
   "Rollback"). Do not roll a MIG by hand: only the gateways hold the keys that
   open sealed batches.
@@ -117,10 +116,11 @@ done
 ```
 
 Compare each instance's image to `trust-page/image-reference-gcp.txt`.
-During a release, and after one that failed, another image can be right.
-Compare it then with the image of the template that the instance's own MIG
-targets. Do not delete an instance that differs from that too: see
-[enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11.
+During a release, and after one that failed, another image can be right:
+then compare with the `tee-image-reference` of the template that the
+instance's own MIG targets. Do not delete an instance that differs from that
+too: see [enclave-deploy-debugging.md](./enclave-deploy-debugging.md),
+section 11.
 
 ## After resolution
 
