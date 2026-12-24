@@ -133,9 +133,9 @@ func sealedTooLargeError() *APIError {
 	}
 }
 
-// SealedAnswer is the answer to a managed sealed batch create, for the
-// caller to send: either a non-nil Err or an HTTP status with the exact JSON
-// response body.
+// SealedAnswer is the answer to a sealed batch create, for the caller to
+// send: either a non-nil Err or an HTTP status with the exact JSON response
+// body.
 //
 // An unsigned answer about the job needs permission for the create's
 // epoch and every record epoch it used. This includes a 200, whose signed
@@ -171,9 +171,9 @@ func (a SealedAnswer) Held() bool {
 	return a.keys != nil && a.keys.MayUse(a.epochs.create, a.epochs.records...)
 }
 
-// CreateSealed handles a managed sealed batch create. It returns either a
-// non-nil *APIError or an HTTP status with the exact JSON response body: the
-// answer of CreateSealedAnswer, with its permission asked as it returns.
+// CreateSealed handles a sealed batch create. It returns either a non-nil
+// *APIError or an HTTP status with the exact JSON response body: the answer
+// of CreateSealedAnswer, with its permission asked as it returns.
 func (s *Service) CreateSealed(ctx context.Context, bearer string, raw []byte) (int, []byte, *APIError) {
 	answer := s.CreateSealedAnswer(ctx, bearer, raw)
 	if !answer.Held() {
@@ -182,25 +182,27 @@ func (s *Service) CreateSealed(ctx context.Context, bearer string, raw []byte) (
 	return answer.Status, answer.Body, answer.Err
 }
 
-// CreateSealedAnswer handles a managed sealed batch create and returns its
-// answer, whose permission the caller asks for right before it sends it
-// (SealedAnswer).
+// CreateSealedAnswer handles a sealed batch create, of a managed job or, with
+// a pool block, of a Pool job. It returns the create's answer, whose
+// permission the caller asks for right before it sends it (SealedAnswer).
 func (s *Service) CreateSealedAnswer(ctx context.Context, bearer string, raw []byte) SealedAnswer {
 	if !s.work.enter() {
 		return SealedAnswer{Err: stoppedAPIError()}
 	}
 	defer s.work.leave()
-	if err := s.keys.ValidateKey(ctx, bearer, "batch"); err != nil {
+	identity, err := s.keys.ValidateKeyInfo(ctx, bearer, "batch")
+	if err != nil {
 		s.sealedRefusedLine("auth")
 		return SealedAnswer{Err: controlPlaneAPIError(err)}
 	}
-	return s.createSealedValidated(ctx, bearer, raw)
+	return s.createSealedValidated(ctx, bearer, raw, s.takesSealedPool(identity))
 }
 
 // createSealedValidated is the sealed create after its key validation, with
-// its line. Its callers have just validated bearer.
-func (s *Service) createSealedValidated(ctx context.Context, bearer string, raw []byte) SealedAnswer {
-	answer, stage := s.createSealed(ctx, bearer, raw)
+// its line. Its callers have just validated bearer, and say whether a create
+// with a pool block is taken from that key.
+func (s *Service) createSealedValidated(ctx context.Context, bearer string, raw []byte, takesPool bool) SealedAnswer {
+	answer, stage := s.createSealed(ctx, bearer, raw, takesPool)
 	// A stage before the epoch's permission has its line here. The part
 	// under the permission wrote its own line before its way out, and
 	// returns no stage.
@@ -234,11 +236,11 @@ func (s *Service) CreateUnderTest(ctx context.Context, bearer string, raw []byte
 	if err != nil {
 		return UnderTestAnswer{Err: controlPlaneAPIError(err)}
 	}
-	if identity == nil || s.sealedTestWorkspace == nil || !s.sealedTestWorkspace(identity.WorkspaceID) {
+	if !s.fromSealedTestWorkspace(identity) {
 		created, apiErr := s.createValidated(ctx, bearer, raw)
 		return UnderTestAnswer{Batch: created, Err: apiErr}
 	}
-	answer := s.createSealedValidated(ctx, bearer, raw)
+	answer := s.createSealedValidated(ctx, bearer, raw, s.takesSealedPool(identity))
 	return UnderTestAnswer{Sealed: &answer}
 }
 
@@ -250,7 +252,7 @@ func (s *Service) sealedRefusedLine(stage string) {
 	}
 }
 
-func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (SealedAnswer, string) {
+func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte, takesPool bool) (SealedAnswer, string) {
 	create, err := sealedfmt.ParseCreate(raw)
 	if err != nil {
 		switch {
@@ -267,8 +269,15 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 		}
 	}
 
+	// pool is nil for a managed job. The endpoints and models of a Pool job
+	// are among those that the checks after this one take.
+	var pool *auctionPoolConfig
 	if create.Pool != nil {
-		return SealedAnswer{Err: badRequest("a sealed create cannot carry a pool block", "pool", "sealed_pool_unavailable")}, "clear"
+		checked, apiErr := s.sealedPoolOfCreate(create, takesPool)
+		if apiErr != nil {
+			return SealedAnswer{Err: apiErr}, "clear"
+		}
+		pool = checked
 	}
 	if _, ok := supportedEndpoints[create.Endpoint]; !ok {
 		return SealedAnswer{Err: badRequest("unsupported batch endpoint", "endpoint", "unsupported_endpoint")}, "clear"
@@ -283,7 +292,11 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	// The input's limit is answered here, from the clear part alone, and
 	// never after a request is opened: an answer that depended on what the
 	// requests hold would say something about them in the clear.
-	if sealedInputBound(owner, create.Model, create.Requests) > maxBatchPlaintextBytes {
+	inputBound := sealedInputBound(owner, create.Model, create.Requests)
+	if pool != nil {
+		inputBound = sealedPoolInputBound(owner, create.Endpoint, create.Model, create.Requests)
+	}
+	if inputBound > maxBatchPlaintextBytes {
 		return SealedAnswer{Err: sealedTooLargeError()}, "clear"
 	}
 
@@ -344,7 +357,7 @@ func (s *Service) createSealed(ctx context.Context, bearer string, raw []byte) (
 	p := s.storage.protector
 	permitted := heldFor(sendcheck.With(ctx, func() error { return p.usable(epoch.ID) }), epoch.ID)
 	epochs := sealedAnswerEpochs{create: epoch.ID}
-	status, body, apiErr, stage := s.createSealedPermitted(permitted, create, sealedBatch, epoch, &epochs, summary, found)
+	status, body, apiErr, stage := s.createSealedPermitted(permitted, create, pool, sealedBatch, epoch, &epochs, summary, found)
 	// The line of the part under the permission is written before the way
 	// out asks for the permission: whatever the logger waits for comes
 	// before that question, never between it and the answer. The line
@@ -376,28 +389,76 @@ func sealedActiveBatch(b Batch) Batch {
 	return b
 }
 
-// loadSealedJobForAnswer keeps the epoch used to open a record even if
+// sealedManagedBatch is the batch object that a sealed managed job's record
+// shows, under its active or its finished name.
+func sealedManagedBatch(name string, j job) Batch {
+	if name == activeJobName(j.ID) {
+		return sealedActiveBatch(j.Batch)
+	}
+	return j.Batch
+}
+
+// sealedPoolBatch is the batch object that a sealed Pool job's record shows,
+// under its active or its finished name: an ordinary Pool job's, with its
+// pool block and the order's life as its window. A job is not finished until
+// its summary exists, so an active record that says otherwise shows
+// finalizing. A finished one shows the status it has, also when the job ended
+// before its order was registered.
+func sealedPoolBatch(name string, aj auctionJob) Batch {
+	b := aj.publicBatch()
+	switch {
+	case !aj.terminal():
+	case name == auctionActiveJobName(aj.ID):
+		b.Status, b.FinalizedAt = StatusFinalizing, nil
+	default:
+		b.Status = aj.Status
+	}
+	return b
+}
+
+// sealedJob is a sealed job of either kind as the create and the reader answer
+// with it: the batch object that its record shows, and the operation that the
+// record was opened or written under.
+type sealedJob struct {
+	Batch
+	storage *storageOperation
+	// The two are set for a job whose record this create has just written:
+	// the record as it is stored and, for a Pool job, the job. The work on a
+	// Pool job starts from them.
+	stored StoredObject
+	pool   *auctionJob
+}
+
+// loadSealedJobForAnswer opens the record that a create found under its id, a
+// managed job's or a Pool job's as its name says. The job has the batch object
+// that its record shows. It keeps the epoch used to open a record even if
 // the opening ends in a conflict or a failed check. In those cases there
 // is no job to take it from. As in openRecord, only a known schema asks
-// for the envelope's epoch. The job of an active record has the batch object
-// that such a record shows.
-func (s *Service) loadSealedJobForAnswer(ctx context.Context, stored StoredObject, epochs *sealedAnswerEpochs) (job, error) {
-	j, err := s.loadSealedJob(ctx, stored)
-	if stored.Name == activeJobName(j.ID) {
-		j.Batch = sealedActiveBatch(j.Batch)
+// for the envelope's epoch.
+func (s *Service) loadSealedJobForAnswer(ctx context.Context, stored StoredObject, epochs *sealedAnswerEpochs) (sealedJob, error) {
+	var found sealedJob
+	var err error
+	if id, ok := recordBatchID(stored.Name); ok && validAuctionBatchID(id) {
+		var aj auctionJob
+		aj, err = s.loadSealedPoolJob(ctx, stored)
+		found = sealedJob{Batch: sealedPoolBatch(stored.Name, aj), storage: aj.storage}
+	} else {
+		var j job
+		j, err = s.loadSealedJob(ctx, stored)
+		found = sealedJob{Batch: sealedManagedBatch(stored.Name, j), storage: j.storage}
 	}
 	var epoch format3.EpochID
 	if err == nil {
-		epoch = j.storage.job.epoch
+		epoch = found.storage.job.epoch
 	} else if envelope, ok := format3.ParseEnvelope(stored.Data); ok && knownSchema(envelope.Schema) {
 		epoch = envelope.Epoch
 	} else {
-		return j, err
+		return found, err
 	}
 	if epoch != epochs.create {
 		epochs.records = append(epochs.records, epoch)
 	}
-	return j, err
+	return found, err
 }
 
 // createSealedPermitted is the part of the sealed create that runs once the
@@ -407,6 +468,7 @@ func (s *Service) loadSealedJobForAnswer(ctx context.Context, stored StoredObjec
 func (s *Service) createSealedPermitted(
 	ctx context.Context,
 	create sealedfmt.Create,
+	pool *auctionPoolConfig,
 	sealedBatch sealedfmt.Batch,
 	epoch HeldEpoch,
 	epochs *sealedAnswerEpochs,
@@ -424,10 +486,11 @@ func (s *Service) createSealedPermitted(
 
 	// A read can outlast permission. Only a definite absence permits
 	// looking under another name or starting a new job.
-	var existing job
+	var existing sealedJob
 	var loadErr error
 	var hasRecord bool
-	for _, name := range []string{activeJobName(id), terminalJobName(id)} {
+	names := jobNamesOf(id)
+	for _, name := range []string{names.active, names.finished} {
 		stored, err := s.store.Get(ctx, name)
 		if !s.storage.sealed.mayUse(epoch.ID) {
 			return 0, nil, sealedKeyUnavailableError(), "key"
@@ -475,7 +538,11 @@ func (s *Service) createSealedPermitted(
 		return s.sealedRefusalAnswer(id, sealedBatch.HeaderHash, epoch.ID, sealedfmt.ReasonSealWindowClosed)
 	}
 	createdAt := s.now().Unix()
-	if createdAt+sealedManagedEndSeconds > epoch.OpenNotAfter-openMarginSeconds {
+	endBound := createdAt + sealedManagedEndSeconds
+	if pool != nil {
+		endBound = createdAt + int64(pool.LifetimeSeconds) + sealedPoolEndMarginSeconds
+	}
+	if endBound > epoch.OpenNotAfter-openMarginSeconds {
 		return s.sealedRefusalAnswer(id, sealedBatch.HeaderHash, epoch.ID, sealedfmt.ReasonHardEndBeyondEpoch)
 	}
 
@@ -538,6 +605,7 @@ func (s *Service) createSealedPermitted(
 		Endpoint: create.Endpoint,
 		Model:    create.Model,
 		Requests: items,
+		pool:     pool,
 	}
 	defer func() {
 		for i := range req.Requests {
@@ -547,6 +615,12 @@ func (s *Service) createSealedPermitted(
 	var valErr *APIError
 	if len(req.Requests) > 0 {
 		valErr = validateCreate(&req)
+	}
+	// A Pool job's requests have their bounds up to the first one that is not
+	// valid. So this is about a request before that one, and comes first, as
+	// everything here is answered in the order of the requests.
+	if at, passed := sealedPoolSumPassesAt(req.auctionBounds); passed {
+		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, int64(at), "batch_too_large", sealedPoolSumMessage)
 	}
 	if valErr != nil {
 		if !strings.HasPrefix(valErr.Param, "requests") {
@@ -566,7 +640,7 @@ func (s *Service) createSealedPermitted(
 		return s.sealedRejectedAnswer(header, id, sealedBatch.HeaderHash, epoch.ID, int64(bad), notItem.Code, notItem.Message)
 	}
 
-	payload, err := json.Marshal(encryptedPayload{APIKeyLookupHash: header.Owner, Requests: req.Requests})
+	payload, err := marshalSealedInput(header.Owner, req)
 	if err != nil {
 		return 0, nil, internalAPIError("could not encode batch"), "clear"
 	}
@@ -586,8 +660,12 @@ func (s *Service) createSealedPermitted(
 	}
 	status := http.StatusOK
 	if wrote {
-		s.logf("batch.sealed_created id=%q epoch=%s count=%d kind=%s", id, epoch.ID.String(), header.Count, format3.KindManaged)
-		s.signalWorker()
+		s.logf("batch.sealed_created id=%q epoch=%s count=%d kind=%s", id, epoch.ID.String(), header.Count, header.Kind())
+		if created.pool != nil {
+			s.startSealedPoolJob(created.stored, *created.pool)
+		} else {
+			s.signalWorker()
+		}
 		status = http.StatusAccepted
 	}
 	return s.sealedAcceptedAnswer(status, created.Batch, epoch.ID, sealedBatch.HeaderHash)
@@ -616,8 +694,9 @@ func (s *Service) recheckCreateSummary(ctx context.Context, b sealedfmt.Batch, e
 
 // checkedCreateSummary verifies the stored bytes with the epoch selected
 // by the create's sealing key. Nothing from storage selects a key. The
-// caller can sign a receipt only for a checked match. The 28-day limit
-// governs result reads, while a repeat asks for acceptance.
+// caller can sign a receipt only for a checked match. The time for which a
+// finished job is served governs result reads, while a repeat asks for
+// acceptance.
 func (s *Service) checkedCreateSummary(data []byte, b sealedfmt.Batch, epoch format3.EpochID) (*Batch, *APIError, string) {
 	key, err := s.storage.signer.resultSigningPublicKey(epoch)
 	if err != nil {
@@ -628,7 +707,7 @@ func (s *Service) checkedCreateSummary(data []byte, b sealedfmt.Batch, epoch for
 	}
 	final, err := sealedfmt.ParseSummary(data)
 	if err != nil || final.BatchID != b.ID || final.HeaderHash != b.HeaderHash ||
-		final.Count != b.Header.Count || final.Epoch != epoch || final.Kept != nil ||
+		final.Count != b.Header.Count || final.Epoch != epoch || (final.Kept != nil) != (b.Header.Pool != nil) ||
 		final.Completed+final.Failed != final.Count {
 		return nil, storageAPIError(errStorageInvalid), "stored"
 	}
@@ -637,7 +716,7 @@ func (s *Service) checkedCreateSummary(data []byte, b sealedfmt.Batch, epoch for
 	if total > math.MaxInt || usage.CostMicrodollars > math.MaxInt {
 		return nil, storageAPIError(errStorageInvalid), "stored"
 	}
-	return &Batch{
+	shown := &Batch{
 		ID: b.ID, Endpoint: b.Header.Endpoint, Model: b.Header.Model,
 		Status: final.Status, CreatedAt: final.CreatedAt, FinalizedAt: &final.FinalizedAt,
 		RequestCounts: RequestCounts{
@@ -649,15 +728,21 @@ func (s *Service) checkedCreateSummary(data []byte, b sealedfmt.Batch, epoch for
 			CostMicrodollars: int(usage.CostMicrodollars),
 			Cost:             float64(usage.CostMicrodollars) / 1_000_000,
 		},
-	}, nil, ""
+	}
+	if b.Header.Pool != nil && !sealedPoolSummaryBatch(shown, final, b.Header) {
+		return nil, storageAPIError(errStorageInvalid), "stored"
+	}
+	return shown, nil, ""
 }
 
 // sealedJobMatchesCreate reports whether a stored job, whose manifest
 // carries the create's header hash, is the create's in all the manifest
-// says: its epoch, owner, endpoint, model and count, and the result suite
+// says: its kind and a Pool job's terms, its epoch, owner, endpoint, model
+// and count, and the result suite
 // and key every answer of the job is sealed to.
 func sealedJobMatchesCreate(h *heldJob, epoch format3.EpochID, header sealedfmt.Header) bool {
 	return h.epoch == epoch &&
+		sealedKindMatchesCreate(h, header) &&
 		h.manifest.Owner == header.Owner &&
 		h.manifest.Endpoint == header.Endpoint &&
 		h.manifest.Model == header.Model &&
@@ -815,19 +900,26 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 	// (step 3 design, the create's step 11 and "What stays visible for a
 	// sealed job"): the id, the
 	// header's endpoint and model, and the record's status, counts, times
-	// and totals. Nothing else of a stored record is copied into it: its
+	// and totals; and for a Pool job its terms, which the header binds in
+	// the clear, with the order's life as the window. Nothing else of a
+	// stored record is copied into it: its
 	// results and its error are always null.
+	window := CompletionWindow
+	if batch.Pool != nil {
+		window = batch.CompletionWindow
+	}
 	visible := Batch{
 		ID:               batch.ID,
 		Object:           ObjectType,
 		Endpoint:         batch.Endpoint,
 		Model:            batch.Model,
-		CompletionWindow: CompletionWindow,
+		CompletionWindow: window,
 		Status:           batch.Status,
 		CreatedAt:        batch.CreatedAt,
 		FinalizedAt:      batch.FinalizedAt,
 		RequestCounts:    batch.RequestCounts,
 		Usage:            batch.Usage,
+		Pool:             batch.Pool,
 	}
 	body, err := json.Marshal(visible)
 	if err != nil || len(body) < 2 || body[len(body)-1] != '}' {
@@ -844,6 +936,12 @@ func (s *Service) sealedAcceptedAnswer(status int, batch Batch, epoch format3.Ep
 	return status, out, nil, ""
 }
 
+// writeSealedCreate writes what makes a sealed job out of checked requests: its
+// manifest, its input and last its record, whose create-only write accepts the
+// job. It is the same for both kinds; a request with Pool terms makes a Pool
+// job, under the Pool's names. It takes over what an attempt that did not get
+// to its record left, and reports whether this call's write of the record was
+// acknowledged.
 func (s *Service) writeSealedCreate(
 	ctx context.Context,
 	sealedBatch sealedfmt.Batch,
@@ -851,16 +949,22 @@ func (s *Service) writeSealedCreate(
 	createdAt int64,
 	req CreateRequest,
 	payload []byte,
-) (job, bool, *APIError, string) {
+) (sealedJob, bool, *APIError, string) {
 	const unavailable = "batch storage unavailable"
 	epoch := epochs.create
 	id, header, headerHash := sealedBatch.ID, sealedBatch.Header, sealedBatch.HeaderHash
 	p := s.storage.protector
-	manifestName := manifestObjectName(id)
+	names := jobNamesOf(id)
+	manifestName := names.manifest
 
 	var h *heldJob
 	storedManifest, err := s.store.Get(ctx, manifestName)
 	if errors.Is(err, ErrNotFound) {
+		seal := sealedfmt.ManifestSeal{
+			HeaderHash:  headerHash,
+			ResultSuite: header.ResultSuite,
+			ResultKey:   header.ResultKey,
+		}
 		m := sealedfmt.Manifest{
 			BatchID:       id,
 			Kind:          format3.KindManaged,
@@ -873,40 +977,39 @@ func (s *Service) writeSealedCreate(
 			DeadlineBound: createdAt + sealedManagedDeadlineSeconds,
 			Epoch:         epoch,
 			EndBound:      createdAt + sealedManagedEndSeconds,
-			Seal: &sealedfmt.ManifestSeal{
-				HeaderHash:  headerHash,
-				ResultSuite: header.ResultSuite,
-				ResultKey:   header.ResultKey,
-			},
+			Seal:          &seal,
 		}
-		manifestBytes, sealedJob, sealErr := p.sealSealedManifest(m, manifestName)
+		if req.pool != nil {
+			m = sealedPoolManifest(newSealedPoolJob(id, header.Owner, req, time.Unix(createdAt, 0)), epoch, seal)
+		}
+		manifestBytes, made, sealErr := p.sealSealedManifest(m, manifestName)
 		if sealErr != nil {
 			switch {
 			case errors.Is(sealErr, errHeldKeyUnavailable):
-				return job{}, false, sealedKeyUnavailableError(), "key"
+				return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 			case errors.Is(sealErr, sealedfmt.ErrValue), errors.Is(sealErr, sealedfmt.ErrTooLarge):
-				return job{}, false, badRequest("batch fields cannot be stored in the manifest", "", "bad_request"), "clear"
+				return sealedJob{}, false, badRequest("batch fields cannot be stored in the manifest", "", "bad_request"), "clear"
 			default:
-				return job{}, false, internalAPIError("batch storage encryption unavailable"), "storage"
+				return sealedJob{}, false, internalAPIError("batch storage encryption unavailable"), "storage"
 			}
 		}
-		manifestOp := &storageOperation{job: sealedJob, protector: p}
+		manifestOp := &storageOperation{job: made, protector: p}
 		_, putErr := s.putObject(storageContext(ctx, manifestOp), manifestName, manifestBytes, PutCondition{Generation: 0})
 		switch {
 		case putErr == nil:
-			h = sealedJob
+			h = made
 		case errors.Is(putErr, ErrPrecondition):
 			storedManifest, err = s.store.Get(ctx, manifestName)
 			if err != nil {
-				return job{}, false, internalAPIError(unavailable), "storage"
+				return sealedJob{}, false, internalAPIError(unavailable), "storage"
 			}
 		case errors.Is(putErr, errHeldKeyUnavailable):
-			return job{}, false, sealedKeyUnavailableError(), "key"
+			return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 		default:
-			return job{}, false, internalAPIError(unavailable), "storage"
+			return sealedJob{}, false, internalAPIError(unavailable), "storage"
 		}
 	} else if err != nil {
-		return job{}, false, internalAPIError(unavailable), "storage"
+		return sealedJob{}, false, internalAPIError(unavailable), "storage"
 	}
 
 	if h == nil {
@@ -924,22 +1027,22 @@ func (s *Service) writeSealedCreate(
 		if openErr != nil {
 			var failed *heldCheckError
 			if errors.As(openErr, &failed) {
-				s.logInvalid(activeJobName(id), epoch.String(), failed.check)
+				s.logInvalid(names.active, epoch.String(), failed.check)
 			}
 			apiErr := sealedStorageAPIError(openErr)
 			stage := "stored"
 			if apiErr.Code == "sealing_key_unavailable" {
 				stage = "key"
 			}
-			return job{}, false, apiErr, stage
+			return sealedJob{}, false, apiErr, stage
 		}
 		if h.seal.HeaderHash != headerHash {
-			s.logInvalid(activeJobName(id), epoch.String(), 2)
-			return job{}, false, storageAPIError(&heldCheckError{check: 2}), "stored"
+			s.logInvalid(names.active, epoch.String(), 2)
+			return sealedJob{}, false, storageAPIError(&heldCheckError{check: 2}), "stored"
 		}
 		if !sealedJobMatchesCreate(h, epoch, header) {
-			s.logInvalid(activeJobName(id), epoch.String(), 2)
-			return job{}, false, storageAPIError(errStorageInvalid), "stored"
+			s.logInvalid(names.active, epoch.String(), 2)
+			return sealedJob{}, false, storageAPIError(errStorageInvalid), "stored"
 		}
 	}
 
@@ -949,30 +1052,26 @@ func (s *Service) writeSealedCreate(
 	// The record is made and checked against the manifest before anything
 	// is written beside the manifest: a record this writer refuses leaves
 	// no input for a later attempt to take up as its own.
-	activeName := activeJobName(id)
-	j := newJob(id, header.Owner, req, time.Unix(h.manifest.CreatedAt, 0))
-	j.Sealed = true
-	end := h.endBound
-	j.EndBound = &end
-	plain, err := json.Marshal(j)
+	activeName := names.active
+	created, plain, err := newSealedRecord(op, req)
 	if err != nil || !validRecordFor(op, plain) {
-		return job{}, false, internalAPIError("could not encode batch"), "storage"
+		return sealedJob{}, false, internalAPIError("could not encode batch"), "storage"
 	}
 
-	inputName := inputObjectName(id)
+	inputName := names.input
 	storedInput, err := s.store.Get(writeCtx, inputName)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		if errors.Is(err, errHeldKeyUnavailable) {
-			return job{}, false, sealedKeyUnavailableError(), "key"
+			return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 		}
-		return job{}, false, internalAPIError(unavailable), "storage"
+		return sealedJob{}, false, internalAPIError(unavailable), "storage"
 	}
 	needInputWrite := true
 	inputCond := PutCondition{Generation: 0}
 	if err == nil {
 		stands, openErr := sealedInputStands(writeCtx, p, h, inputName, storedInput.Data, header.Owner, header.Count)
 		if openErr != nil {
-			return job{}, false, sealedKeyUnavailableError(), "key"
+			return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 		}
 		if stands {
 			needInputWrite = false
@@ -984,31 +1083,31 @@ func (s *Service) writeSealedCreate(
 		encrypted, sealErr := p.seal(h, inputName, payload)
 		if sealErr != nil {
 			if errors.Is(sealErr, errHeldKeyUnavailable) {
-				return job{}, false, sealedKeyUnavailableError(), "key"
+				return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 			}
-			return job{}, false, internalAPIError("batch storage encryption unavailable"), "storage"
+			return sealedJob{}, false, internalAPIError("batch storage encryption unavailable"), "storage"
 		}
 		if _, putErr := s.putObject(writeCtx, inputName, encrypted, inputCond); putErr != nil {
 			switch {
 			case errors.Is(putErr, errHeldKeyUnavailable):
-				return job{}, false, sealedKeyUnavailableError(), "key"
+				return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 			case errors.Is(putErr, ErrPrecondition):
 				again, getErr := s.store.Get(writeCtx, inputName)
 				if getErr != nil {
 					if errors.Is(getErr, errHeldKeyUnavailable) {
-						return job{}, false, sealedKeyUnavailableError(), "key"
+						return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 					}
-					return job{}, false, internalAPIError(unavailable), "storage"
+					return sealedJob{}, false, internalAPIError(unavailable), "storage"
 				}
 				stands, openErr := sealedInputStands(writeCtx, p, h, inputName, again.Data, header.Owner, header.Count)
 				if openErr != nil {
-					return job{}, false, sealedKeyUnavailableError(), "key"
+					return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 				}
 				if !stands {
-					return job{}, false, internalAPIError(unavailable), "storage"
+					return sealedJob{}, false, internalAPIError(unavailable), "storage"
 				}
 			default:
-				return job{}, false, internalAPIError(unavailable), "storage"
+				return sealedJob{}, false, internalAPIError(unavailable), "storage"
 			}
 		}
 	}
@@ -1017,33 +1116,34 @@ func (s *Service) writeSealedCreate(
 	// while we prepared the input. Never recreate a job found finished.
 	final, apiErr, stage := s.recheckCreateSummary(ctx, sealedBatch, epochs)
 	if apiErr != nil {
-		return job{}, false, apiErr, stage
+		return sealedJob{}, false, apiErr, stage
 	}
 	if final != nil {
-		return job{Batch: *final}, false, nil, ""
+		return sealedJob{Batch: *final}, false, nil, ""
 	}
 	data, err := p.sealRecord(h, activeName, plain)
 	if err != nil {
 		if errors.Is(err, errHeldKeyUnavailable) {
-			return job{}, false, sealedKeyUnavailableError(), "key"
+			return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 		}
-		return job{}, false, internalAPIError(unavailable), "storage"
+		return sealedJob{}, false, internalAPIError(unavailable), "storage"
 	}
 	if err := op.check(); err != nil {
 		if errors.Is(err, errHeldKeyUnavailable) {
-			return job{}, false, sealedKeyUnavailableError(), "key"
+			return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 		}
-		return job{}, false, internalAPIError(unavailable), "storage"
+		return sealedJob{}, false, internalAPIError(unavailable), "storage"
 	}
-	_, err = s.store.Put(writeCtx, activeName, data, PutCondition{Generation: 0})
+	written, err := s.store.Put(writeCtx, activeName, data, PutCondition{Generation: 0})
 	wrote := err == nil
-	confirmed, ok := j, wrote
+	created.stored = StoredObject{Name: activeName, Data: data, Generation: written.Generation}
+	confirmed, ok := created, wrote
 	if !wrote {
 		if errors.Is(err, errHeldKeyUnavailable) {
-			return job{}, false, sealedKeyUnavailableError(), "key"
+			return sealedJob{}, false, sealedKeyUnavailableError(), "key"
 		}
 		if _, refused := err.(refusedGCSPut); refused || err == ErrThrottled {
-			return job{}, false, internalAPIError(unavailable), "storage"
+			return sealedJob{}, false, internalAPIError(unavailable), "storage"
 		}
 		confirmed, ok = s.confirmSealedCreate(ctx, id, epochs, header, headerHash)
 	}
@@ -1055,9 +1155,9 @@ func (s *Service) writeSealedCreate(
 	// written atomically. Leave cleanup to the finisher.
 	if sendcheck.Check(ctx) != nil {
 		if wrote {
-			return job{}, false, sealedKeyUnavailableError(), "receipt"
+			return sealedJob{}, false, sealedKeyUnavailableError(), "receipt"
 		}
-		return job{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
+		return sealedJob{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
 	}
 	// Like the confirmation reads, this last look retains the send
 	// check through caller cancellation, even if both records vanished.
@@ -1065,17 +1165,39 @@ func (s *Service) writeSealedCreate(
 	final, apiErr, stage = s.recheckCreateSummary(readCtx, sealedBatch, epochs)
 	cancel()
 	if apiErr != nil {
-		return job{}, false, apiErr, stage
+		return sealedJob{}, false, apiErr, stage
 	}
 	if final != nil {
-		return job{Batch: *final}, false, nil, ""
+		return sealedJob{Batch: *final}, false, nil, ""
 	}
 	if ok {
 		return confirmed, wrote, nil, ""
 	}
-	return job{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
+	return sealedJob{}, false, internalAPIError("could not confirm creation of batch " + id), "storage"
 }
 
+// newSealedRecord makes the first record of the job that op was made for: from
+// the create's checked requests and terms, with the times of the job's
+// manifest. A manifest that an earlier attempt left keeps its times, and the
+// record repeats them.
+func newSealedRecord(op *storageOperation, req CreateRequest) (sealedJob, []byte, error) {
+	h := op.job
+	createdAt, end := time.Unix(h.manifest.CreatedAt, 0), h.endBound
+	if req.pool != nil {
+		aj := newSealedPoolJob(h.batchID, h.manifest.Owner, req, createdAt)
+		aj.EndBound, aj.storage = &end, op
+		plain, err := json.Marshal(aj)
+		return sealedJob{Batch: sealedPoolBatch(auctionActiveJobName(aj.ID), aj), storage: op, pool: &aj}, plain, err
+	}
+	j := newJob(h.batchID, h.manifest.Owner, req, createdAt)
+	j.Sealed, j.EndBound = true, &end
+	plain, err := json.Marshal(j)
+	return sealedJob{Batch: j.Batch, storage: op}, plain, err
+}
+
+// sealedInputStands reports whether the stored input that an earlier attempt
+// left is the job's: it opens for the job, is the owner's and has as many
+// requests as the header says, and for a Pool job one bound for each request.
 func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputName string, stored []byte, owner string, count int64) (bool, error) {
 	plain, err := p.open(ctx, h, inputName, stored)
 	if err != nil {
@@ -1085,7 +1207,8 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 		return false, nil
 	}
 	defer clear(plain)
-	var payload encryptedPayload
+	// A Pool job's input is a managed one's with the bounds beside it.
+	var payload auctionEncryptedPayload
 	if err := json.Unmarshal(plain, &payload); err != nil {
 		return false, nil
 	}
@@ -1094,6 +1217,9 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 			clear(payload.Requests[i].Body)
 		}
 	}()
+	if h.manifest.Kind == format3.KindPool && int64(len(payload.Bounds)) != count {
+		return false, nil
+	}
 	return payload.APIKeyLookupHash == owner && int64(len(payload.Requests)) == count, nil
 }
 
@@ -1103,12 +1229,13 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 // values: the epoch's permission check goes with each, asked as it is sent.
 // A read or an opening that the permission refused, or a permission that
 // has ended since, ends the confirmation: nothing more is read.
-func (s *Service) confirmSealedCreate(ctx context.Context, id string, epochs *sealedAnswerEpochs, header sealedfmt.Header, headerHash [sealedfmt.HashSize]byte) (job, bool) {
-	for _, name := range []string{activeJobName(id), terminalJobName(id)} {
+func (s *Service) confirmSealedCreate(ctx context.Context, id string, epochs *sealedAnswerEpochs, header sealedfmt.Header, headerHash [sealedfmt.HashSize]byte) (sealedJob, bool) {
+	names := jobNamesOf(id)
+	for _, name := range []string{names.active, names.finished} {
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		stored, err := s.store.Get(readCtx, name)
 		if err == nil && stored.Name == name {
-			var loaded job
+			var loaded sealedJob
 			loaded, err = s.loadSealedJobForAnswer(readCtx, stored, epochs)
 			if err == nil && loaded.storage.job.seal.HeaderHash == headerHash && sealedJobMatchesCreate(loaded.storage.job, epochs.create, header) {
 				cancel()
@@ -1117,8 +1244,8 @@ func (s *Service) confirmSealedCreate(ctx context.Context, id string, epochs *se
 		}
 		cancel()
 		if errors.Is(err, errHeldKeyUnavailable) || sendcheck.Check(ctx) != nil {
-			return job{}, false
+			return sealedJob{}, false
 		}
 	}
-	return job{}, false
+	return sealedJob{}, false
 }

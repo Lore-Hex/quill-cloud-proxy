@@ -43,7 +43,8 @@ type AuctionGrantOutcome struct {
 	// comparison, which a granted item takes no part in. Trace and Metadata
 	// are free-form objects that nothing reads from a run. Without them the
 	// record holds no memory that the caller of Settle, or the holder of an
-	// earlier snapshot, can still reach.
+	// earlier snapshot, can still reach. For an item of a sealed batch it is
+	// the token counts alone.
 	Usage       Usage
 	ErrorStatus int
 	ErrorType   string
@@ -57,7 +58,9 @@ type AuctionGrantOutcome struct {
 	// failed send with an upstreamtrace.Watch on the invocation's context.
 	// For compatibility, an error raised before sending with 400, 413, 415 or
 	// 422 is counted with that status, so the worker reads it as it reads a
-	// provider's refusal with that status.
+	// provider's refusal with that status. For an item of a sealed batch, an
+	// invocation without output is not counted either when the batch worker's
+	// own check (sendcheck) refused one of its sends.
 	ProviderAttempts int
 	// The four fields below describe the last counted invocation only, and
 	// are kept apart from ErrorStatus, which is what the buyer was answered.
@@ -90,6 +93,16 @@ type AuctionGrantOutcome struct {
 	ProviderFailed      bool
 	ProviderInterrupted bool
 	DuplicateTerminals  int
+}
+
+// Tokens returns the whole prompt, cached tokens included, and the output that
+// the settled usage counts, and zeros for counts that cannot be right.
+func (o AuctionGrantOutcome) Tokens() (prompt, output int) {
+	counts, ok := sealedCounts(o.Usage)
+	if !ok {
+		return 0, 0
+	}
+	return counts.InputTokens, counts.OutputTokens
 }
 
 // AuctionProviderAttempt is what is noted about one counted invocation of
@@ -436,6 +449,9 @@ func (c *Client) authorizeAuctionGrant(
 		run.recordFailed(err.StatusCode, err.Type)
 		return nil, err
 	}
+	// An item of a sealed batch was let in by validateSealedChatAuthorization.
+	// Its authorization carries its mark, as one of the control plane's does.
+	item, marked := ctx.Value(sealedItemKey{}).(sealedItem)
 	auth := &Authorization{
 		WorkspaceID:        grant.WorkspaceID,
 		Model:              grant.Model,
@@ -449,6 +465,8 @@ func (c *Client) authorizeAuctionGrant(
 		RouteType:          routeType,
 		GatewayRegion:      c.region,
 		auctionRun:         run,
+		sealed:             marked,
+		sealedMark:         item.settled,
 	}
 	if err := validateConfidentialAuthorization(ctx, auth); err != nil {
 		run.recordFailed(err.StatusCode, err.Type)
@@ -457,6 +475,23 @@ func (c *Client) authorizeAuctionGrant(
 	auth.trackHold()
 	run.markAuthorized()
 	return auth, nil
+}
+
+// sealedAuctionUsage is what the run of a sealed item keeps of a settlement:
+// its token counts, which is all that a portion is settled for. The labels that
+// came with the request (a user, a session, an app and its categories) were
+// sealed with it, and nothing reads them from a run.
+func sealedAuctionUsage(usage Usage) Usage {
+	return Usage{
+		InputTokens:                usage.InputTokens,
+		OutputTokens:               usage.OutputTokens,
+		UsageEstimated:             usage.UsageEstimated,
+		ReasoningTokens:            usage.ReasoningTokens,
+		CacheReadInputTokens:       usage.CacheReadInputTokens,
+		CacheCreationInputTokens:   usage.CacheCreationInputTokens,
+		CacheCreation1hInputTokens: usage.CacheCreation1hInputTokens,
+		InputExcludesCache:         usage.InputExcludesCache,
+	}
 }
 
 // cloneAuctionUsage is the usage a run keeps and the usage a snapshot hands

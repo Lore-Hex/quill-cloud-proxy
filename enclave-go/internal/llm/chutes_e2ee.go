@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
@@ -279,8 +280,46 @@ func (c *chutesE2EEClient) resolveChuteID(ctx context.Context, apiKey, model str
 	return "", fmt.Errorf("llm/chutes: model %q is not an active confidential chute", model)
 }
 
+// endedFetch is the error of a shared fetch that ended with the invocation that
+// made it: the check on that one's context refused a send, or the context was
+// over.
+type endedFetch struct {
+	error
+	refused bool
+}
+
+// fetchOnce makes one fetch for all invocations that want key at the same time,
+// on the context of the one that came first. The fetch can end with that one
+// alone: it was canceled or its time was over, or the check on its context
+// (internal/sendcheck) refused the send, as for an item of a sealed batch that
+// its worker may not go on with. That is no failure of the provider, so one of
+// the others then fetches on its own context. Whoever fetched does not wait
+// again, so this ends. An invocation that was canceled along with the one that
+// fetched makes no fetch of its own and gets the same error.
+func fetchOnce(ctx context.Context, group *singleflight.Group, key string, fetch func(context.Context) (any, error)) (any, error) {
+	for {
+		own := false
+		value, err, _ := group.Do(key, func() (any, error) {
+			own = true
+			watched, sends := sendcheck.WithWatch(ctx)
+			value, err := fetch(watched)
+			if err != nil && (sends.Refused() || ctx.Err() != nil) {
+				return nil, endedFetch{err, sends.Refused()}
+			}
+			return value, err
+		})
+		ended, ok := err.(endedFetch)
+		if !ok {
+			return value, err
+		}
+		if own || (!ended.refused && ctx.Err() != nil) {
+			return nil, ended.error
+		}
+	}
+}
+
 func (c *chutesE2EEClient) refreshModelMap(ctx context.Context, apiKey string) error {
-	_, err, _ := c.modelGroup.Do("models", func() (any, error) {
+	_, err := fetchOnce(ctx, &c.modelGroup, "models", func(ctx context.Context) (any, error) {
 		c.modelMu.RLock()
 		fresh := c.now().Before(c.modelExpires)
 		c.modelMu.RUnlock()
@@ -359,7 +398,7 @@ func (c *chutesE2EEClient) takeCachedInvocation(poolKey string, excluded map[str
 }
 
 func (c *chutesE2EEClient) refreshNoncePool(ctx context.Context, apiKey, chuteID, poolKey string) error {
-	_, err, _ := c.nonceGroup.Do(poolKey, func() (any, error) {
+	_, err := fetchOnce(ctx, &c.nonceGroup, poolKey, func(ctx context.Context) (any, error) {
 		var discovered chutesDiscoveryResponse
 		endpoint := c.apiBase + "/e2e/instances/" + url.PathEscape(chuteID)
 		if err := c.getJSON(ctx, endpoint, apiKey, &discovered); err != nil {
@@ -429,7 +468,7 @@ func (c *chutesE2EEClient) verifyInvocation(
 	if c.now().Before(cached.ExpiresAt) {
 		return &cached, nil
 	}
-	verified, err, _ := c.proofGroup.Do(proofKey, func() (any, error) {
+	verified, err := fetchOnce(ctx, &c.proofGroup, proofKey, func(ctx context.Context) (any, error) {
 		c.proofMu.RLock()
 		cachedResult := c.proofCache[proofKey]
 		c.proofMu.RUnlock()

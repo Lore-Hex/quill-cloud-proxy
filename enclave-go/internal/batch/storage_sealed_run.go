@@ -69,8 +69,10 @@ const sealedAnswerEmptyPages = 16
 
 // ResponseTooLargeError is an Executor's error for a response larger than it
 // returns, made after the request was settled. Usage is what the settlement
-// charged, which the sealed run keeps for the item. Every other caller reads
-// only its text, the executor's text for this failure.
+// charged, which the sealed run keeps for the item. For a Pool item, which is
+// not charged, it is the tokens of the outcome that comes with the error,
+// without a cost. Every other caller reads only its text, the executor's text
+// for this failure.
 type ResponseTooLargeError struct {
 	Usage Usage
 }
@@ -563,6 +565,11 @@ func usageFromSealedSettlement(settled trustedrouter.SealedSettlement, reported 
 // SealedItemSettledUsage returns the usage the settlement of ctx's sealed
 // item charged, over reported, the usage its response reports
 // (usageFromSealedSettlement), when a settlement was made under ctx's mark.
+//
+// None is made for an item of a sealed Pool job, so this says nothing about
+// one: nothing is billed by the item, only by the settlement of its portion.
+// Its tokens are those of the outcome that ExecuteGranted returned, as for an
+// ordinary Pool item.
 func SealedItemSettledUsage(ctx context.Context, reported Usage) (Usage, bool) {
 	settled, ok := trustedrouter.SealedItemSettlement(ctx)
 	if !ok {

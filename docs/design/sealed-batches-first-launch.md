@@ -934,7 +934,7 @@ every such charge was found, and the public text does not say so.
 | Program | What it needs first |
 | --- | --- |
 | Unsealed batches under the held key (2b, 2c, 2d) | Everything R and L say of those stages, unchanged, with a retention rule that does not lengthen ordinary data's 30 days without saying so |
-| Sealed Pool jobs | `sealed-pool-orders.md`, for orders of at most three days that end at their deadline: such a job is accepted by its record, and registering its order is work that can be repeated, so that a signed receipt is never for a job that registration recovery can sweep away. Longer orders need their own times for reading, storage and the rotation of the keys |
+| Sealed Pool jobs | `sealed-pool-orders.md`, for orders of at most three days with `on_deadline` `"cancel"`: such a job is accepted by its record, and registering its order is work that can be repeated, so that a signed receipt is never for a job that registration recovery can sweep away. Longer orders need their own times for reading, storage and the rotation of the keys |
 | Partial read after a lost key | A bound on how late a loss can be established, or a rule that keeps the sealed answers when it is |
 | Owner deletion and the seven-day task (3b) | Before any image starts a deletion, every running and rollback image must honour deletion markers and finish removals. Verify owner deletion and removal by age in production as part of that program |
 | Sealed items on orchestration routes | Every charge of such a route carrying the item's identity |

@@ -345,6 +345,30 @@ Observable statuses are `validating` (while registration is not yet confirmed),
 exactly the results that the finished job names (below); results name the model and omit provider identity
 unless the grant allows revealing it.
 
+### Sealed Pool batches
+
+A create with both a `seal` block and a `pool` block makes a sealed Pool batch:
+the requests and the results are encrypted, as those of a sealed managed batch
+are, and the work runs under grants. `sealed-pool-orders.md` has its rules. It
+differs from the batches described here in these points:
+
+- The constant `sealedPoolCreateMode` in `cmd/enclave/sealed_create_config.go`
+  decides who may make one: nobody (`off`), the test workspace (`test`) or
+  every caller (`accept`). `sealedCreateMode` is asked before it, so it never
+  lets in more than that one does. Anyone else is answered
+  `400 sealed_pool_unavailable`, param `pool`.
+- `finish_within` is at most three days and not `"instant"`, `on_deadline` must
+  say `"cancel"`, and `min_privacy` is `"confidential"`. Another value is
+  answered `400 sealed_pool_unavailable`, param `pool.finish_within`,
+  `pool.on_deadline` or `pool.min_privacy`.
+- The create is answered `202` once the job's record is stored. The order is
+  registered after that, by the job's worker. If the control plane refuses the
+  order, the batch ends as `failed` and every item's answer has the reason: the
+  create itself is never answered `402`.
+- The same create sent again is answered `200` with the batch as it is then.
+- It is read with the two headers of a sealed read, until 25 days after its
+  end.
+
 ### Storage prefix
 
 Pool batches are isolated under their own object-storage prefixes so ordinary
@@ -525,7 +549,9 @@ called on the first configured control-plane endpoint only (the billing
 authority, where orders and grants live), one try per call: a Pool call never
 fails over to a later endpoint and writes no transport log line.
 Any error enters a quiet state that polls once every 60 seconds with no store
-calls or per-poll log lines. On success, the tick dispatches work without waiting for
+calls for ordinary jobs or per-poll log lines. Sealed Pool jobs are looked for in
+the store before that call, once in 60 seconds, whatever it answers
+(`sealed-pool-orders.md`, 17). On success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
