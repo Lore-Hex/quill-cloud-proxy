@@ -55,11 +55,15 @@ func newSealedPoolLook(store heldLister) *sealedPoolLook {
 //     with it.
 //   - When it gives away the last free worker, its interval is used up.
 //
-// until, unless it is zero, is when the worker has something else to do: a read
-// that is on its way then is given up, and the time of the look is over.
+// until, unless it is zero, is when the book is asked again: a read that is on
+// its way then is given up. That job is not finished, and the next look begins
+// with it, so that none is left out because its turn comes late every time. When
+// it was the first one after a question (afterPoll), it had all the time that
+// there is between two questions. Then it is passed over, so that one that cannot
+// be read does not hold up the others.
 //
 // It reports whether the next tick has to look, whatever the interval says.
-func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time) (goesOn bool) {
+func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time, afterPoll bool) (goesOn bool) {
 	look := s.auctionWorker.sealedLook
 	if look == nil {
 		return false
@@ -77,26 +81,25 @@ func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time) (g
 	}
 	stopAt, reads := began.Add(auctionScanTimeLimit), ctx
 	if !until.IsZero() {
-		if until.Before(stopAt) {
-			stopAt = until
-		}
 		var cancel context.CancelFunc
 		reads, cancel = context.WithTimeout(ctx, until.Sub(began))
 		defer cancel()
 	}
+	over := func() bool { return !until.IsZero() && !s.now().Before(until) }
 	dealtWithOne := false
 	look.walk.run(reads, func(reads context.Context, _ string, object ObjectMeta) bool {
-		if dealtWithOne && !s.now().Before(stopAt) {
+		if dealtWithOne && (over() || !s.now().Before(stopAt)) {
 			goesOn = true
 			return false
 		}
 		if s.auctionWorker.isPoolFull() {
 			return false
 		}
+		hadAllTheTime := afterPoll && !dealtWithOne
 		dealtWithOne = true
-		return s.lookAtPoolJob(ctx, reads, look, object)
+		return s.lookAtPoolJob(ctx, reads, look, object) && (hadAllTheTime || !over())
 	})
-	if reads.Err() != nil && ctx.Err() == nil {
+	if over() {
 		goesOn = true
 	}
 	if !goesOn {
@@ -108,9 +111,10 @@ func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time) (g
 // lookBeforeNextPoll looks for sealed jobs in a tick where no scan finds them,
 // and returns how long after it the next tick comes. The book is asked again at
 // nextPoll, however long the look takes. A look that has to go on does so
-// before that, in ticks that do not ask the book.
-func (s *Service) lookBeforeNextPoll(ctx context.Context, nextPoll time.Time) time.Duration {
-	goesOn := !s.auctionWorker.isPoolFull() && s.lookForSealedPoolJobs(ctx, nextPoll)
+// before that, in ticks that do not ask the book. afterPoll says that this tick
+// has asked it.
+func (s *Service) lookBeforeNextPoll(ctx context.Context, nextPoll time.Time, afterPoll bool) time.Duration {
+	goesOn := !s.auctionWorker.isPoolFull() && s.lookForSealedPoolJobs(ctx, nextPoll, afterPoll)
 	wait := max(nextPoll.Sub(s.now()), 0)
 	if goesOn && wait > s.auction.LivePollInterval {
 		s.auctionWorker.quietUntil = nextPoll
@@ -120,10 +124,10 @@ func (s *Service) lookBeforeNextPoll(ctx context.Context, nextPoll time.Time) ti
 }
 
 // lookAtPoolJob deals with one listed job. It reports false when no worker was
-// free for it, and the look has to stop there. A record that cannot be read,
-// or not by this image, is passed over until the next look: it does not hold
-// up the others, and nothing is remembered of it. reads is the context of the
-// look's own reads; a pass that is started goes on after the look and has ctx.
+// free for it, and the look has to stop there. It reports true for a record that
+// cannot be read, or not by this image, and nothing is remembered of that one.
+// reads is the context of the look's own reads; a pass that is started goes on
+// after the look and has ctx.
 func (s *Service) lookAtPoolJob(ctx, reads context.Context, look *sealedPoolLook, object ObjectMeta) bool {
 	batchID, ok := auctionBatchIDFromActiveObject(object.Name)
 	if !ok || s.auctionWorker.isInFlight(batchID) {

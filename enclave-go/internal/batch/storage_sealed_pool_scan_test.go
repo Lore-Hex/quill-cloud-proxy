@@ -132,16 +132,16 @@ func (w *sealedPoolWork) tick(t *testing.T, svc *Service) poolTick {
 }
 
 // timeline runs the ticks of svc as the worker's loop does, each as long after
-// the last one as that one says, up to a time. The store takes the time read
-// for the record of each job in slow. It returns what each tick did, behind the
-// second at which it began: whether it asked the book and had an answer (a) or
-// none (-), the digits of the jobs whose records it read, and behind a + those
-// of the jobs that a worker began to take.
-func (w *sealedPoolWork) timeline(t *testing.T, svc *Service, until time.Duration, slow string, read time.Duration) string {
+// the last one as that one says, up to a time. takes is how long the store takes
+// to read an object. It returns what each tick did, behind the second at which it
+// began: whether it asked the book and had an answer (a) or none (-), the digits
+// of the jobs whose records it read, and behind a + those of the jobs that a
+// worker began to take.
+func (w *sealedPoolWork) timeline(t *testing.T, svc *Service, until time.Duration, takes func(name string) time.Duration) string {
 	t.Helper()
 	var askedAgain time.Time
 	w.hooks.setBeforeGet(func(ctx context.Context, name string) error {
-		if digit, ok := poolDigitOf(name); ok && strings.Contains(slow, digit) {
+		if read := takes(name); read > 0 {
 			return readFor(ctx, w.serviceClock, read, askedAgain)
 		}
 		return nil
@@ -174,6 +174,17 @@ func (w *sealedPoolWork) timeline(t *testing.T, svc *Service, until time.Duratio
 		}
 		ticks = append(ticks, fmt.Sprintf("%v:%s", at.Seconds(), did))
 		w.wait(t, seen.wait)
+	}
+}
+
+// recordsTake has the store take this long for the record of each of these jobs,
+// and no time for anything else.
+func recordsTake(digits string, read time.Duration) func(name string) time.Duration {
+	return func(name string) time.Duration {
+		if digit, ok := poolDigitOf(name); ok && strings.Contains(digits, digit) {
+			return read
+		}
+		return 0
 	}
 }
 
@@ -521,8 +532,8 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 // from there 15 seconds later. While the book is silent it does so between two
 // questions, in ticks that do not ask the book: that is asked a minute after the
 // question that it did not answer, however long the look takes. A read that is
-// on its way then is given up, and the look goes on behind that job. A look that
-// has reached the last job comes again when its interval is over.
+// on its way then is given up. A look that has reached the last job comes again
+// when its interval is over.
 func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 	for name, c := range map[string]struct {
 		// Each listing takes the time list, and the record of each of the jobs
@@ -544,9 +555,11 @@ func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 		"the listing takes it all": {list: 6 * time.Second,
 			silent: "0:-1 21:2 42:3 60:-4 81:5+5 120:-", alone: "0:1 21:2 42:3 63:4 84:5+5"},
 		"longer than the last tick before the book is asked": {slow: "12345", read: 13 * time.Second,
-			silent: "0:-1 28:2 56:3 60:-4 88:5+5 120:-", alone: "0:1 28:2 56:3 84:4 112:5+5"},
-		"one read longer than a minute": {slow: "2", read: 100 * time.Second,
-			silent: "0:-12 60:-345+5 120:-12", alone: "0:12 115:345+5"},
+			silent: "0:-1 28:2 56:3 60:-3 88:4 116:5 120:-5+5", alone: "0:1 28:2 56:3 84:4 112:5+5"},
+		"the first read is longer than a minute": {slow: "1", read: 100 * time.Second,
+			silent: "0:-1 60:-2345+5 120:-1", alone: "0:1 115:2345+5"},
+		"the second one is": {slow: "2", read: 100 * time.Second,
+			silent: "0:-12 60:-2 120:-345+5", alone: "0:12 115:345+5"},
 	} {
 		for gateway, clients := range map[string]bool{"the book is silent": true, "without the Pool's clients": false} {
 			t.Run(name+", "+gateway, func(t *testing.T) {
@@ -565,7 +578,7 @@ func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 				if clients {
 					want = c.silent
 				}
-				if did := w.timeline(t, svc, 2*time.Minute, c.slow, c.read); did != want {
+				if did := w.timeline(t, svc, 2*time.Minute, recordsTake(c.slow, c.read)); did != want {
 					t.Fatalf("the ticks did %q, want %q", did, want)
 				}
 			})
@@ -573,8 +586,63 @@ func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 	}
 }
 
+// Three jobs, of which the third still has to be registered. The book does not say
+// what is ready, but it would take the order. The turn of the third job comes four
+// seconds before the book is asked again, and one of its reads takes five. The next
+// look begins with it and has the time, so the order is registered. When the second
+// job cannot be read at all, the next look tries it once more in the same way, and
+// the one after that goes on behind it.
+func TestSealedPoolLookBeginsAgainWithTheJobThatWasCutOff(t *testing.T) {
+	for object, nameOf := range map[string]func(id string) string{
+		"the record": auctionActiveJobName, "the manifest": auctionManifestObjectName, "the look for the marker": lostMarkerName,
+	} {
+		for name, c := range map[string]struct {
+			// The first job's record takes 13 seconds, and this object of the
+			// other two as long as second and third say.
+			second, third time.Duration
+			// last is when the last tick begins.
+			last time.Duration
+			want string
+		}{
+			"there is time in the next look": {second: 13 * time.Second, third: 5 * time.Second,
+				last: time.Minute, want: "0:-1 28:2 56:3 60:-3+3"},
+			"it never comes back": {second: time.Hour,
+				last: 2 * time.Minute, want: "0:-1 28:2 60:-2 120:-3+3"},
+		} {
+			t.Run(object+", "+name, func(t *testing.T) {
+				w := newSealedPoolWork(t, sealedPoolRegistered)
+				plantSealed(t, w, "2", sealedPoolRegistered)
+				plantSealed(t, w, "3", nil)
+				w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+					return nil, errors.New("no answer")
+				}
+				// Three questions to the book are left until the order can no longer
+				// be registered.
+				w.waitTo(t, w.registerBefore()-180)
+				reads := map[string]time.Duration{
+					auctionActiveJobName(poolIDOf("1")): 13 * time.Second, nameOf(poolIDOf("2")): c.second, nameOf(poolIDOf("3")): c.third,
+				}
+				takes := func(name string) time.Duration {
+					if w.service.auctionWorker.isInFlight(poolIDOf("3")) {
+						// What the pass reads itself is not the look's.
+						return 0
+					}
+					return reads[name]
+				}
+				if did := w.timeline(t, w.service, c.last, takes); did != c.want {
+					t.Fatalf("the ticks did %q, want %q", did, c.want)
+				}
+				if len(w.orders.registerReqs) != 1 || w.orders.registerReqs[0].BatchID != poolIDOf("3") {
+					t.Fatalf("registered: %+v", w.orders.registerReqs)
+				}
+			})
+		}
+	}
+}
+
 // A look is over when the book is asked again. A read without an end is given
-// up then, and the look goes on behind that job in the next tick.
+// up then, and the look goes on behind that job in the next tick, because it
+// had begun with it right after a question.
 func TestSealedPoolLookEndsWhenTheBookIsAsked(t *testing.T) {
 	w := newSealedPoolWork(t, nil)
 	endless := plantOrdinary(t, w, "0", false, sealedPoolRegistered)
@@ -585,6 +653,7 @@ func TestSealedPoolLookEndsWhenTheBookIsAsked(t *testing.T) {
 		}
 		select {
 		case <-ctx.Done():
+			w.serviceClock.advance(w.service.auction.QuietPollInterval)
 			return ctx.Err()
 		case <-time.After(30 * time.Second):
 			t.Error("the read was not given up")
@@ -672,7 +741,7 @@ func TestSealedPoolLookStandsInForAScanWithoutAListing(t *testing.T) {
 				return nil
 			}
 			svc := w.workerOn(t, "worker-b", &listingStore{finishHookStore: w.hooks, refuse: refuse}, true)
-			if did := w.timeline(t, svc, c.until, c.ordinary, 6*time.Second); did != c.want {
+			if did := w.timeline(t, svc, c.until, recordsTake(c.ordinary, 6*time.Second)); did != c.want {
 				t.Errorf("the ticks did %q, want %q", did, c.want)
 			}
 			if listings := strings.Join(listed, " "); listings != c.listed {
