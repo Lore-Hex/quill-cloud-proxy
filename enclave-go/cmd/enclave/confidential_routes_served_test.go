@@ -223,6 +223,12 @@ func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 				if !request.asks && (status != http.StatusOK || !slices.Equal(given, []string{"parasail"})) {
 					t.Fatalf("status = %d, given to %v, want 200 and parasail: %s", status, given, answer)
 				}
+				// De-identification is refused at this level, before the request is
+				// authorized. There is no detector here, so it ends the others too.
+				_, answer, given, calls := send(t, path, "{"+request.models+`,"deidentify":true,`+content+"}", []string{own}, nil)
+				if refused := strings.Contains(answer, "No verified private path"); refused != request.asks || len(given) != 0 || len(calls) != 0 {
+					t.Fatalf("with deidentify: %d calls, given to %v, refused for the level: %t, want %t: %s", len(calls), given, refused, request.asks, answer)
+				}
 			})
 		}
 	}
