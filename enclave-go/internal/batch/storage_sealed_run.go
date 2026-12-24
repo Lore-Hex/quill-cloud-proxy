@@ -30,18 +30,28 @@ var (
 	// a row. It is a storage error.
 	errSealedAnswerListing = errors.New("batch: the sealed answer listing does not advance")
 
-	// errSealedTooLateToStart: at the handoff to the executor the custody
-	// clock is past the job's managed deadline (sealedLastStartBeforeHardEnd),
-	// so the item is not started.
+	// errSealedTooLateToStart: at the handoff to the executor less is left
+	// before the hard end on the custody clock than an item has to have
+	// (sealedStartMargin), so the item is not started.
 	errSealedTooLateToStart = errors.New("batch: too little time is left before the hard end to start an item")
 )
 
-// sealedLastStartBeforeHardEnd: no sealed item starts with less than this
-// left before the job's hard end on the custody clock. It is the job's
-// managed deadline, which the hard end follows by an hour (step 3, "The hard
-// end": no request starts that could not end in time). An item with exactly
-// this much left starts.
+// sealedLastStartBeforeHardEnd: no item of a sealed managed job starts with
+// less than this left before the job's hard end on the custody clock. It is
+// the job's managed deadline, which the hard end follows by an hour (step 3,
+// "The hard end": no request starts that could not end in time). An item with
+// exactly this much left starts.
 const sealedLastStartBeforeHardEnd = time.Hour
+
+// sealedStartMargin is what has to be left before the hard end of job for one
+// of its items to start. For a Pool job it is the deadline that an item has
+// under a grant (docs/design/sealed-pool-orders.md, "Running", 10).
+func sealedStartMargin(job *heldJob) time.Duration {
+	if job.manifest.Kind == format3.KindPool {
+		return defaultAuctionItemTimeout
+	}
+	return sealedLastStartBeforeHardEnd
+}
 
 // sealedItemLimit is the one deadline over a sealed item's whole execution,
 // every attempt and every fallback candidate included, from its start,
@@ -562,9 +572,9 @@ func SealedItemSettledUsage(ctx context.Context, reported Usage) (Usage, bool) {
 }
 
 // sealedTooLateToStart compares full instants at the send decision.
-// Exactly an hour before the hard end still permits a start.
-func sealedTooLateToStart(now, end time.Time) bool {
-	return now.After(end.Add(-sealedLastStartBeforeHardEnd))
+// Exactly the margin before the hard end still permits a start.
+func sealedTooLateToStart(now, end time.Time, margin time.Duration) bool {
+	return now.After(end.Add(-margin))
 }
 
 func sealedRunFailReason(err error) string {

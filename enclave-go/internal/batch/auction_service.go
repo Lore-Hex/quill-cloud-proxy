@@ -455,12 +455,13 @@ func decodeAuctionKeptResults(kept []auctionKeptResults, total int) ([]string, e
 }
 
 // encodeAuctionKeptResults groups finished requests by run name and formats
-// each run's request indexes as rising ranges.
+// each run's request indexes as rising ranges. A request whose kept result is
+// gone stays named.
 func encodeAuctionKeptResults(states []auctionItemState) []auctionKeptResults {
 	var order []string
 	byRun := make(map[string][]int)
 	for index, st := range states {
-		if !st.finished || st.run == "" {
+		if !st.finished && !st.gone || st.run == "" {
 			continue
 		}
 		if _, exists := byRun[st.run]; !exists {

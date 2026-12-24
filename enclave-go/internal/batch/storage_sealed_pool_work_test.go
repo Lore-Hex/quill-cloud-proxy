@@ -28,6 +28,9 @@ type sealedPoolWork struct {
 	signs        *signHookKeyring
 	serviceClock *fakeServiceClock
 	workers      []*Service
+	// book is the control plane's book when the test has one that keeps
+	// account (openBook), and nil when the fakes answer for themselves.
+	book *sealedPoolBook
 
 	logMu sync.Mutex
 	lines []string
@@ -70,7 +73,7 @@ func (w *sealedPoolWork) workerOn(t *testing.T, id string, store ObjectStore, cl
 func (w *sealedPoolWork) workerWith(t *testing.T, id string, store ObjectStore, auction *AuctionOptions) *Service {
 	t.Helper()
 	opts := Options{
-		Store: store, Protector: noCloudProtector{t}, Keys: allowKeys{"owner": true, "other": true},
+		Store: store, Protector: noCloudProtector{t}, Keys: keysNotAsked{t},
 		Executor: &fakeOrdinaryExecutor{}, WorkerID: id, LeaseDuration: 2 * time.Minute, Now: w.serviceClock.now, Logf: w.logf,
 		Auction: auction,
 	}
@@ -87,6 +90,19 @@ func (w *sealedPoolWork) workerWith(t *testing.T, id string, store ObjectStore, 
 	svc.storage.marks.writeAll(t.Context())
 	w.workers = append(w.workers, svc)
 	return svc
+}
+
+// keysNotAsked is the check of a caller's key on a gateway where no work asks
+// for one: a sealed Pool job goes on when its owner's key is disabled.
+type keysNotAsked struct{ t *testing.T }
+
+func (k keysNotAsked) ValidateKey(context.Context, string, string) error {
+	k.t.Error("a worker asked for a key")
+	return errors.New("no key")
+}
+
+func (k keysNotAsked) ValidateKeyInfo(ctx context.Context, bearer, route string) (*trustedrouter.KeyIdentity, error) {
+	return nil, k.ValidateKey(ctx, bearer, route)
 }
 
 // frontWorker is a gateway that reaches the store through the Cloud Storage
@@ -180,7 +196,7 @@ func (w *sealedPoolWork) begin(t *testing.T, svc *Service) (*sealedPoolPass, con
 	t.Helper()
 	lease, ctx, cancel := w.lease(t, svc)
 	_, late := svc.sealedFinishWindow(lease.held)
-	return &sealedPoolPass{service: svc, op: lease.held, lease: lease, cancelLease: cancel, stopHeartbeat: func() {}, late: late},
+	return &sealedPoolPass{service: svc, op: lease.held, lease: lease, endWork: cancel, stopHeartbeat: func() {}, late: late},
 		storageContext(ctx, lease.held)
 }
 
@@ -393,191 +409,43 @@ func (w *sealedPoolWork) requireFinished(t *testing.T, want sealedPoolEnd) seale
 	return summary
 }
 
-// drive has svc look at the job as the scan does, with the scan's wait between
+// look has svc look at the job once, as its scan does or, when the book has a
+// grant for it, the list of ready orders: with one pass if there is something
+// to do. It reports whether the job has an active record.
+func (w *sealedPoolWork) look(ctx context.Context, svc *Service) (there, passed bool) {
+	if w.book != nil {
+		w.book.match()
+	}
+	if _, ok := w.store.object(w.name); !ok {
+		return false, false
+	}
+	stored, err := svc.store.Get(ctx, w.name)
+	if err != nil {
+		return true, false
+	}
+	aj, err := svc.loadAuctionJob(ctx, stored, "")
+	if err != nil || !svc.sealedPoolJobDue(aj) && (w.book == nil || !w.book.offers()) {
+		return true, false
+	}
+	svc.runSealedPoolJob(ctx, stored, aj)
+	return true, true
+}
+
+// drive has svc look at the job again and again, with the scan's wait between
 // two looks, until the job is finished, and returns how many passes it took.
 func (w *sealedPoolWork) drive(t *testing.T, svc *Service) int {
 	t.Helper()
 	passes := 0
-	for range 40 {
-		if _, ok := w.store.object(w.name); !ok {
+	for range 60 {
+		there, passed := w.look(t.Context(), svc)
+		if !there {
 			return passes
 		}
-		if stored, aj := w.loaded(t, svc); svc.sealedPoolJobDue(aj) {
+		if passed {
 			passes++
-			_ = svc.passSealedPoolJob(t.Context(), stored, aj)
 		}
 		w.wait(t, defaultAuctionScanInterval)
 	}
 	t.Fatalf("the job is not finished; logged %q", w.logged(""))
 	return 0
-}
-
-// stopper stops a gateway at one of its steps: from then on nothing it asks for
-// gets an answer, and its work's context has ended. The step itself is not
-// done, or, with landed, done without an answer.
-type stopper struct {
-	mu     sync.Mutex
-	left   int
-	landed bool
-	steps  int
-	stop   context.CancelFunc
-}
-
-var errGatewayStopped = errors.New("the gateway has stopped")
-
-// step counts one step. It reports whether the step is done, and whether its
-// answer gets back.
-func (s *stopper) step() (done, answered bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.left < 0 {
-		return false, false
-	}
-	s.steps++
-	s.left--
-	if s.left >= 0 {
-		return true, true
-	}
-	s.stop()
-	return s.landed, false
-}
-
-func stepped[T any](s *stopper, do func() (T, error)) (T, error) {
-	var none T
-	done, answered := s.step()
-	if !done {
-		return none, errGatewayStopped
-	}
-	value, err := do()
-	if !answered {
-		return none, errGatewayStopped
-	}
-	return value, err
-}
-
-type stoppingStore struct {
-	*finishHookStore
-	*stopper
-}
-
-func (s stoppingStore) Get(ctx context.Context, name string) (StoredObject, error) {
-	return stepped(s.stopper, func() (StoredObject, error) { return s.finishHookStore.Get(ctx, name) })
-}
-func (s stoppingStore) Put(_ context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
-	return stepped(s.stopper, func() (StoredObject, error) {
-		return s.finishHookStore.Put(context.Background(), name, data, condition)
-	})
-}
-func (s stoppingStore) Delete(ctx context.Context, name string, generation int64) error {
-	_, err := stepped(s.stopper, func() (struct{}, error) { return struct{}{}, s.finishHookStore.Delete(ctx, name, generation) })
-	return err
-}
-
-type stoppingOrders struct {
-	AuctionOrderClient
-	*stopper
-}
-
-func (o stoppingOrders) AuctionOrderRegister(ctx context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
-	return stepped(o.stopper, func() (*trustedrouter.AuctionOrderRegisterResult, error) {
-		return o.AuctionOrderClient.AuctionOrderRegister(ctx, req)
-	})
-}
-func (o stoppingOrders) AuctionOrderStatus(ctx context.Context, req trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
-	return stepped(o.stopper, func() (*trustedrouter.AuctionOrderStatusResult, error) {
-		return o.AuctionOrderClient.AuctionOrderStatus(ctx, req)
-	})
-}
-func (o stoppingOrders) AuctionOrderCancel(ctx context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
-	return stepped(o.stopper, func() (*trustedrouter.AuctionOrderCancelResult, error) {
-		return o.AuctionOrderClient.AuctionOrderCancel(ctx, req)
-	})
-}
-
-type stoppingGrants struct {
-	AuctionGrantClient
-	*stopper
-}
-
-func (g stoppingGrants) AuctionGrantsClaim(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-	return stepped(g.stopper, func() (*trustedrouter.AuctionGrantsClaimResult, error) {
-		return g.AuctionGrantClient.AuctionGrantsClaim(ctx, req)
-	})
-}
-func (g stoppingGrants) AuctionGrantRenew(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
-	return stepped(g.stopper, func() (*trustedrouter.AuctionGrantRenewResult, error) {
-		return g.AuctionGrantClient.AuctionGrantRenew(ctx, req)
-	})
-}
-func (g stoppingGrants) AuctionGrantSettle(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-	return stepped(g.stopper, func() (*trustedrouter.AuctionGrantSettleResult, error) {
-		return g.AuctionGrantClient.AuctionGrantSettle(ctx, req)
-	})
-}
-
-type stoppingExecutor struct {
-	AuctionGrantExecutor
-	*stopper
-}
-
-func (e stoppingExecutor) ExecuteGranted(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-	done, answered := e.step()
-	if !done {
-		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, errGatewayStopped
-	}
-	status, id, answer, outcome, err := e.AuctionGrantExecutor.ExecuteGranted(ctx, owner, endpoint, body, key, grant)
-	if !answered {
-		return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, errGatewayStopped
-	}
-	return status, id, answer, outcome, err
-}
-
-// stopAtEveryStep makes the job that build builds as often as a gateway takes
-// steps with it: each time the gateway stops at another step, before or right
-// after the step was done, and another gateway goes on with the job once the
-// lease has run out. until is how often the first gateway makes a pass.
-func stopAtEveryStep(t *testing.T, passes int, build func(t *testing.T) *sealedPoolWork, check func(t *testing.T, w *sealedPoolWork)) {
-	t.Helper()
-	for _, landed := range []bool{false, true} {
-		for at := 0; ; at++ {
-			name := fmt.Sprintf("before step %d", at)
-			if landed {
-				name = fmt.Sprintf("after step %d", at)
-			}
-			stopped := false
-			t.Run(name, func(t *testing.T) {
-				w := build(t)
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				stop := &stopper{left: at, landed: landed, stop: cancel}
-				first := w.workerWith(t, "worker-that-stops", stoppingStore{w.hooks, stop}, &AuctionOptions{
-					Orders: stoppingOrders{w.orders, stop}, Grants: stoppingGrants{w.grants, stop},
-					Executor: stoppingExecutor{w.executor, stop}, Route: trustedrouter.ConfidentialAuctionRoute,
-				})
-				for range passes {
-					if _, ok := w.store.object(w.name); !ok || ctx.Err() != nil {
-						break
-					}
-					if stored, err := first.store.Get(ctx, w.name); err == nil {
-						if aj, err := first.loadAuctionJob(ctx, stored, ""); err == nil {
-							_ = first.passSealedPoolJob(ctx, stored, aj)
-						}
-					}
-					w.wait(t, defaultAuctionScanInterval)
-				}
-				stopped = ctx.Err() != nil
-				if stopped {
-					w.wait(t, 3*time.Minute)
-				}
-				w.drive(t, w.worker(t, "worker-after"))
-				check(t, w)
-			})
-			if t.Failed() || !stopped {
-				if at < 5 {
-					t.Fatalf("the gateway took %d steps", at)
-				}
-				break
-			}
-		}
-	}
 }

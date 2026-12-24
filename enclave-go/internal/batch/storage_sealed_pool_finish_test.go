@@ -92,7 +92,8 @@ func TestSealedPoolCancelsAnOrderThatMayStand(t *testing.T) {
 // grants that were not settled stay in the finished record: the one that was
 // closing with the numbers of its close, although one of its answers is gone
 // since, and the one that was open with those of the answers that are there.
-// They are named in one line, and nobody asks the book or the owner's key.
+// They are named in one line with these numbers, and nobody asks the book or the
+// owner's key.
 func TestSealedPoolFinishesLate(t *testing.T) {
 	closing := auctionGrantSettleNumbers{DeliveredQuantity: 2, InputTokens: 12, CachedTokens: 8, OutputTokens: 10}
 	for name, clients := range map[string]bool{"with the clients": true, "without them": false} {
@@ -123,7 +124,8 @@ func TestSealedPoolFinishesLate(t *testing.T) {
 			if n := len(w.orders.registerReqs) + len(w.orders.statusReqs) + len(w.orders.cancelReqs) + len(w.grants.claimReqs) + len(w.grants.renewReqs) + len(w.grants.settleReqs); n != 0 {
 				t.Fatalf("%d calls to the book", n)
 			}
-			want := `batch.hard_end id="` + w.id + `" kind=pool what=pool_grant_unsettled grants="grant-a,grant-b" level=error`
+			want := `batch.hard_end id="` + w.id + `" kind=pool what=pool_grant_unsettled grants="grant-a delivered=2 input_tokens=12 cached_tokens=8 output_tokens=10, ` +
+				`grant-b delivered=1 input_tokens=6 cached_tokens=4 output_tokens=5" level=error`
 			if lines := w.logged("batch.hard_end"); len(lines) != 1 || lines[0] != want {
 				t.Fatalf("logged %q, want %q", lines, want)
 			}
