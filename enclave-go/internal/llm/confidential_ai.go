@@ -248,6 +248,9 @@ func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
 		if hex.EncodeToString(sum[:]) != p.Leaf {
+			// The proof is about another certificate, so it ends. That is decided
+			// here, since this request may have been canceled when the send is over.
+			t.cache.invalidate(p)
 			return errConfAI
 		}
 		return nil
@@ -261,7 +264,7 @@ func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		// Other requests are sent under the same proof. That the check on this
 		// one's context refused it, or that its own time was over, says nothing
-		// about the provider.
+		// about the provider. Another certificate does (VerifyConnection above).
 		if !sends.Refused() && ctx.Err() == nil {
 			t.cache.invalidate(p)
 		}

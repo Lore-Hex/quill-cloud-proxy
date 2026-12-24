@@ -1246,6 +1246,69 @@ func TestConfAIProofOutlivesOneItem(t *testing.T) {
 	}
 }
 
+// endedContext is over for everyone who asks as soon as it was ended. It
+// interrupts nobody, so a test can end it at an exact point of a call.
+type endedContext struct {
+	context.Context
+	ended atomic.Bool
+}
+
+func (c *endedContext) Err() error {
+	if c.ended.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+// TestConfAIOtherCertificateEndsTheProof: a connection shows a certificate that
+// is not the one of the proof. That ends the proof, also when the item was
+// canceled meanwhile: the next item is sent under a new proof and does not fail
+// on the old one first.
+func TestConfAIOtherCertificateEndsTheProof(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled %v", canceled), func(t *testing.T) {
+			option, log := confAITestRoute(), &sendLog{}
+			client := confidentialAIForSealedPool(t, option, log)
+			transport := client.(*multiClient).direct["confidential-ai"].httpc.Transport.(*confAITransport)
+			verify, verified := transport.cache.verify, 0
+			transport.cache.verify = func(ctx context.Context, head string) ([]byte, error) {
+				raw, err := verify(ctx, head)
+				if err != nil {
+					return nil, err
+				}
+				var proof confAIProof
+				if err := json.Unmarshal(raw, &proof); err != nil {
+					return nil, err
+				}
+				proof.Previous = head
+				if verified++; verified == 1 {
+					proof.Leaf = strings.Repeat("a", 64) // the certificate before this one
+				}
+				return json.Marshal(proof)
+			}
+			first := &endedContext{Context: t.Context()}
+			connect := transport.dial
+			transport.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				first.ended.Store(canceled)
+				return connect(ctx, network, address)
+			}
+			invoke := func(ctx context.Context) invocationEnd {
+				ctx, sends := sendcheck.WithWatch(sendcheck.With(ctx, func() error { return nil }))
+				req, body := sealedPoolSendRequest(option.Model)
+				var out bytes.Buffer
+				err := client.InvokeStreaming(ctx, req, body, &out, option)
+				return invocationEnd{answer: out.String(), refused: sends.Refused(), err: err}
+			}
+			if got := invoke(first); got.err == nil || got.answer != "" || verified != 1 || !slices.Equal(log.sent(), []string{eventConnected}) {
+				t.Fatalf("control: the first item = %q, %v after %d proofs and %q", got.answer, got.err, verified, log.sent())
+			}
+			if got := invoke(t.Context()); !got.answered() || verified != 2 {
+				t.Errorf("the second item = %q, %v after %d proofs; want its answer under a new one", got.answer, got.err, verified)
+			}
+		})
+	}
+}
+
 // TestSealedPoolItemIsNotGivenToAHelperProcess: a provider that is reached
 // through a separate process gets no item of a sealed batch, whatever the
 // check answers, since that process cannot ask it. The process is not started.
