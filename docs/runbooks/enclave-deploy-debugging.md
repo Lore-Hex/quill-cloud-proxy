@@ -129,7 +129,7 @@ Check both directly:
 
 ```bash
 # A) Does the reconciler see + accept it? (its log lists each instance ok/FAIL)
-gcloud run jobs execute enclave-dns-reconciler --region=us-central1 --project=quill-cloud-proxy --wait
+gcloud run jobs execute enclave-dns-reconciler --region=us-east4 --project=quill-cloud-proxy --wait
 gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="enclave-dns-reconciler"' \
   --project=quill-cloud-proxy --limit=20 --freshness=10m --format='value(textPayload)'
 
@@ -223,13 +223,11 @@ zone) — check
 fix that first (see #6).
 
 Neither a stockout nor a wedged launcher is a reason to remove or replace
-gateways by hand. The "Relieve enclave MIG zone stockout" workflow
-deletes the VMs of the zone that has no capacity, and `recreate-instances`
-replaces the VMs it is given: both remove gateways that may hold an epoch's
-key, without the checks that a release or the guarded removal makes. Do
-not use either. Follow section 11, "Removing or replacing a gateway
-machine": wait until the cause is gone and the zone has capacity again,
-then replace the VMs with a release that passes the interlock.
+gateways by hand: `recreate-instances` replaces the VMs it is given and
+asks nobody which epochs' keys they hold. Wait until the cause is gone and
+the zone has capacity again, and release again. Or let the workflow
+"Relieve enclave MIG zone stockout" take the gateways out of the zone: first
+see section 11, "Removing or replacing a gateway machine".
 
 ### 8. Smoke test: `provider error` HTTP 502
 
@@ -466,20 +464,92 @@ step timeout or job cancellation. The observer settings disable
 gcloud's separate usage report.
 
 **Removing or replacing a gateway machine.** A gateway machine may hold
-the key of an epoch. Outside a release, none is removed or replaced
-except by the guarded removal by name of the design
+the key of an epoch. So none is removed or replaced by hand, and this
+runbook has no command for it. A gateway of an inventoried group is
+replaced by a release that passes the interlock: its rollout replaces the
+group under the checks at entry, before the last wave and at the exit.
+Outside a release, one thing removes such a gateway: the workflow "Relieve
+enclave MIG zone stockout", the guarded removal by name of the design
 (`docs/design/sealed-batches-first-launch.md`, "Removals outside a
-release"): it takes the shared reservation, puts the named machines into
-the drain state, requires their signed `draining` answers and two
-holders outside them of every epoch they hold, and only then removes
-them, by name. Until that procedure is available, the removal waits. A
-gateway of an inventoried group may instead be replaced by a release
-that passes the interlock: its rollout replaces the group under the
-checks at entry, before the last wave and at the exit. This is the one
-rule for every route of this runbook that removes or replaces a gateway:
-a machine outside the inventory (above), a MIG in neither inventory
-(4b), a wedged launcher (6, 7), a zone without capacity (7) and a
-rollback (Recovery, below). No other way is safe.
+release"). For a machine outside the inventory there is no such procedure
+yet, and its removal waits. This is the one rule for every route of this
+runbook that removes or replaces a gateway: a machine outside the
+inventory (above), a MIG in neither inventory (4b), a wedged launcher
+(6, 7), a zone without capacity (7) and a rollback (Recovery, below). No
+other way is safe.
+
+**Before you start that workflow**, see that the other regions can serve
+without this one, because it drains the region before it asks about the
+keys. At least two instances of other regions have to attest, not counting
+a region that is drained or an instance that its group is deleting or
+abandoning. While a client can still have the balancer's address, at least
+two of these have to be `HEALTHY` behind backends with capacity above 0
+([gateway-balancer.md](./gateway-balancer.md)). Otherwise repair that first.
+
+The workflow waits until no release of this repository runs. Before it
+deletes a gateway, it asks every gateway of the inventory that it can reach
+for a fresh proof of the keys it holds. Every key that one of them proved,
+and that has not expired, must be held by two gateways that stay.
+
+- **`relieve`** empties one zone. It adds as many gateways as the group has
+  in that zone, and deletes those of the zone once all others attest. It is
+  made for a stable group whose VMs all run. For a group whose rollout is
+  stuck, or that has failures in two zones, there is no guarded way yet.
+- **`remove-vm`** deletes one named VM of a group that is larger than
+  `target_size`, if `target_size` others attest. It also takes back a slot
+  that never got a VM, which holds no key.
+
+A run that fails before it deletes can leave the group enlarged, which is
+safe. The same run again goes on from there. It refuses because of the size
+when an added VM is in the full zone as well. Then take back each VM that
+was added, by its name with `remove-vm`, until the group has `target_size`
+again, and start anew. At its end the workflow tries to put the region back,
+also after a refusal: read in the log of that step whether the region and
+its backend in the balancer are back.
+
+**A gateway that gives no signed answer**, or that cannot be asked for one.
+No release gets past entry while there is one, and the workflow does not
+delete it, because it cannot be told which keys it holds. If it cannot be
+repaired, a person can decide to let it go, with the input `silent`, which
+counts for every gateway that the run deletes. It then goes after five looks
+in which it gave no answer that verifies and two gateways that stay did, if
+the rule above holds for every key that the others proved.
+
+A key that nobody else holds is lost with it, and so is every unfinished
+batch that was sealed to that key. A gateway first offers a key to clients
+when it knows of a holder in every region it hears from. But such a holder
+can have lost its copy since it signed, even before that first offer, or it
+goes in the same run, or the gateway was cut off from the other regions.
+Nothing here proves that this has not happened. A run knows nothing of the
+runs before it either: if one was refused because too few of the gateways
+that stay hold a key, `silent` could lose that key. So wait until it has
+expired (the refusal says when), or decide that it may be lost.
+
+**A gateway that carries an old drain.** A release writes the metadata value
+`tr-sealing-drain` to the gateways that it replaces, and clears what is left
+when it ends. A value that is left all the same makes entry refuse
+(`invalid_fleet`), and the job that would clear it runs only after entry.
+That needs no removal. Let nobody start or re-run a release until this is
+done (a merge to `main` can start one), and see that none is under way: this
+has to list no run, and no error.
+
+```
+for status in requested queued waiting pending in_progress; do
+  gh run list --workflow deploy-enclave-gcp.yml --status "$status"
+done
+```
+
+Then, in a checkout of `main`, with an account that may set the metadata:
+
+```
+python3 tools/release_custody.py drain-cleanup --run-id <the release that wrote it>
+```
+
+It clears every value of the form `release:<number>`, not only that of the
+run that is named, on VMs of a stable group that run the group's template
+with no action pending. A value of another form is named and stays. The
+command ends with status 0 in any case: read what it prints, and repeat it
+when what kept it from a VM is over.
 
 **Exit, `continuity-after`.** Every region is rolled. The job reads the
 baseline that the entry wrote and waits at most four minutes. It can end

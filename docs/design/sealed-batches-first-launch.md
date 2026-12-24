@@ -572,7 +572,7 @@ four things more.
 3. **No machine that could hold a key is outside the inventory.** A
    gateway that runs outside the inventoried groups (a standby group, a
    machine made by hand) with an image the list names refuses the entry,
-   until it is removed, by the guarded removal by name (below), or taken
+   until it is removed, for which there is no procedure yet (below), or taken
    into the inventory. That its traffic is kept apart does not keep it
    apart from custody. A reference that cannot be resolved to a digest
    counts as one the list names.
@@ -727,15 +727,38 @@ the incoming image and proves every epoch, those of E0 that have not
 expired among them. Only then is the list narrowed, and with that
 instances may make epochs again.
 
-**Removals outside a release** are by name, one operation at a time: the
-tool that moves a group out of a zone without capacity, and what a
-runbook tells a person to do. Each takes the shared reservation, puts
-the named instances into the drain state, requires their signed
-`draining` answers and two holders of every epoch they hold outside
-them, and only then removes them, by name. A removal that lets the
-platform choose is not used. The runbooks' direct commands are replaced
-by this procedure, and a source test fails when a script holds a call
-that removes or replaces gateways outside the guarded places.
+**Removals outside a release** are by name, and one thing makes them:
+the tool that moves a group out of a zone without capacity, or takes one
+named instance out of an enlarged group. Its workflow waits in the
+release workflow's queue, so no release of this repository runs beside
+it. Before the tool deletes an instance, it asks every instance of the
+inventory that it can reach for its signed answer. Every epoch that one
+of them has proven in this run, and whose open window has not ended, has
+to be held by two instances that stay. As before the last wave, an
+instance counts only while nothing is replacing or draining it. What
+happens after that look is not seen. So the deletion is asked for within
+five minutes of it or not at all, and two holders are wanted because one
+can be lost in between. An epoch that an instance makes after its answer
+is advertised thirty minutes later at the earliest, so the instances that
+go are not put into the drain state first.
+
+An instance that is to go and gives no answer is not removed: which
+epochs it holds cannot be told. No release gets past entry while it is
+there. So a person can decide to let it go all the same, when it cannot
+be repaired. It then goes after five looks in which it gave no answer
+and two instances that stay did. An epoch that only it still holds is
+lost with it (D, "When an epoch counts as lost"). An instance first
+advertises an epoch when it knows of a holder in every region it hears
+from. But such a holder can have lost its copy since it signed, even
+before that first time, or it goes in the same removal, or the instance
+was cut off from the other regions. That none of this has happened is
+not proven.
+
+A machine outside the inventory (3, at entry) is not covered: its removal
+waits for a procedure of its own. A removal that lets the platform choose is
+not used. The runbooks have no command that removes or replaces a gateway,
+and a source test fails when a script, a workflow or a runbook holds a call
+it knows for that outside the guarded places.
 
 **What has to be true first.** Every image that runs or can be rolled
 back to applies the rule. So the rule ships, then one more release, and

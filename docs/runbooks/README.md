@@ -176,8 +176,10 @@ publishing VMs that failed that gate. The region's own rollout step clears it
 when the gate passes. The serving regions have already rolled; the deploy
 is red and the transitional trust set stays published. A MIG that was already
 created stays too, which puts the retry under the rule below: after fixing the
-cause, either delete the half-made MIG (it serves nothing, and the next deploy
-is a first deployment again) or get the region into state 2 before retrying.
+cause, get the region into state 2 before retrying. Keep the half-made MIG and
+repair it, do not delete it: no release gets past entry while a region of
+either inventory has no gateways, or one that gives no signed answer
+([enclave-deploy-debugging.md](./enclave-deploy-debugging.md), section 11).
 
 **Then the control plane learns the region (state 2).** Add the region to
 quill-router's `ENCLAVE_REGIONS` and deploy the control plane, so the synthetic
@@ -214,7 +216,7 @@ it by hand, or Terraform will try to put the cold CNAME back.
 
 | Runbook | When to use |
 |---|---|
-| [enclave-state-2026-06-19.md](./enclave-state-2026-06-19.md) | Current-state snapshot + copy-paste verification checklist + manual-deploy procedure. Start here to confirm the fleet is healthy. |
+| [enclave-state-2026-06-19.md](./enclave-state-2026-06-19.md) | Current-state snapshot + copy-paste verification checklist. Start here to confirm the fleet is healthy. |
 | [azure-enclave.md](./azure-enclave.md) | Azure SEV-SNP/MAA enclaves: stand up a region from scratch, deploy, audit, verify. The only Azure source of truth. |
 | [incident-response.md](./incident-response.md) | Status page is red right now. First response. |
 | [historical-outage-investigation.md](./historical-outage-investigation.md) | Status-page bucket > 1h ago is red and you need to figure out why. |
