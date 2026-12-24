@@ -174,7 +174,8 @@ func (p *sealedPoolPass) askForOrder(ctx context.Context, bounds []trustedrouter
 	})
 	if err != nil {
 		refusal, certain := classifyAuctionRegisterError(err)
-		if !certain || refusal.Status == http.StatusTooManyRequests || refusal.Status == http.StatusServiceUnavailable {
+		if !certain || refusal.Status == http.StatusServiceUnavailable ||
+			(refusal.Status == http.StatusTooManyRequests && refusal.Code != sealedPoolWindowLimitCode) {
 			return sealedPoolOrder{}, err
 		}
 		return sealedPoolOrder{}, sealedPoolRefusal{status: refusal.Status, code: sealedPoolRefusalCode(refusal.Code)}
@@ -237,6 +238,12 @@ func (o sealedPoolOrder) registers(deadlineBound, now int64) func(*auctionJob) {
 // sealedPoolBalanceCode is the code of an order that was rejected because the
 // account does not have the credit for its hold.
 const sealedPoolBalanceCode = "pool_insufficient_balance"
+
+// sealedPoolWindowLimitCode is the code of an order whose hold is above what is
+// left of its key's daily, weekly or monthly limit. The control plane answers it
+// with a 429, but does not mean "come back later": it says why the book has
+// rejected this order, and a rejected order stays rejected.
+const sealedPoolWindowLimitCode = "key_window_limit_exceeded"
 
 // sealedPoolRefusalCode is the code of a refusal as the job's record, its
 // signed answers and its log line take it: up to 64 small letters, digits and
