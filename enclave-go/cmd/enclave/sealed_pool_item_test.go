@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -719,12 +720,16 @@ func TestSealedPoolItemAsksItsCheckBeforeEverySend(t *testing.T) {
 }
 
 // brokenPoolLLM asks the item's check and ends each request that it allows with
-// err, if head is set after the provider's 2xx head. Without err the provider
-// answers.
+// err, after the time that it takes or at the end of its context, if head is set
+// after the provider's 2xx head. If next is set, the client then asks for another
+// request in the same call, and returns how the first one ended all the same.
+// Without err the provider answers.
 type brokenPoolLLM struct {
 	auctionFakeLLM
-	head bool
-	err  error
+	head  bool
+	err   error
+	takes time.Duration
+	next  func(context.Context)
 }
 
 func (f *brokenPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, anthropicReq *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
@@ -735,10 +740,20 @@ func (f *brokenPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAICh
 	if f.err == nil {
 		return f.auctionFakeLLM.InvokeStreaming(ctx, req, anthropicReq, out, options...)
 	}
+	err := f.err
+	select {
+	case <-time.After(f.takes):
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	if f.head {
 		upstreamerror.Answered(out)
 	}
-	return f.err
+	if f.next != nil {
+		f.next(ctx)
+		sendcheck.NoteOutcome(ctx)
+	}
+	return err
 }
 
 // TestCircuitTakesTheLastRequestThatWasSent: the provider's circuit gets how the
@@ -746,34 +761,74 @@ func (f *brokenPoolLLM) InvokeStreaming(ctx context.Context, req *types.OpenAICh
 // it, and whether it used up the time for a first output. A repeat that the
 // check refused changes nothing about these. When the pause after that request
 // was canceled, the circuit gets the cancellation, which is what the item gets.
-// After more items like that than open a circuit, one that is allowed shows
-// whether they counted.
+// A client can ask for its next request in the same call. When the time for a
+// first output ends while the check is asked for that, it was not the provider
+// that used it up. After more items like that than open a circuit, one that is
+// allowed shows whether they counted.
 func TestCircuitTakesTheLastRequestThatWasSent(t *testing.T) {
-	const firstOutput = 10 * time.Second
+	const firstOutput, almost = 10 * time.Second, 9900 * time.Millisecond
+	status := func(code int) error { return &upstreamerror.Error{Status: code} }
 	refused := func() error { return errors.New("the claim has ended") }
 	tooLong := func() error {
 		time.Sleep(firstOutput + time.Second)
 		return refused()
 	}
-	for _, tc := range []struct {
+	slowly := func() error {
+		time.Sleep(firstOutput - almost + 20*time.Millisecond)
+		return refused()
+	}
+	// The tinfoil client waits for the answer about its next request, also when
+	// its time is over. The chutes client leaves at the end of its time.
+	waits := func(ctx context.Context) { _ = sendcheck.Check(ctx) }
+	leaves := func(ctx context.Context) {
+		answered := make(chan struct{})
+		go func() {
+			defer close(answered)
+			_ = sendcheck.Check(ctx)
+		}()
+		select {
+		case <-answered:
+		case <-ctx.Done():
+		}
+	}
+	type sequence struct {
 		name   string
-		head   bool         // whether the provider's 2xx head came first
-		err    error        // how the request ended
-		repeat func() error // what the check says about the repeat
-		pauses []error      // how the pauses before each repeat ended, if not in peace
+		head   bool                  // whether the provider's 2xx head came first
+		err    error                 // how the request ended
+		takes  time.Duration         // and when
+		next   func(context.Context) // how the client asks for the next one in the same call
+		repeat func() error          // what the check says about the next one
+		pauses []error               // how the pauses before each repeat ended, if not in peace
 		closed bool
-	}{
+	}
+	theseWords := errors.New("connection reset, time-to-first-byte exceeded")
+	sequences := []sequence{
 		{name: "it broke off", err: io.ErrUnexpectedEOF, repeat: refused, closed: true},
 		{name: "it broke off after the provider had answered", head: true, err: io.ErrUnexpectedEOF, repeat: refused},
 		{name: "it failed, and the repeat used up the time", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, repeat: tooLong, closed: true},
 		// The circuit asks whether the time was used up when an error has these
 		// words. It was, but by the question about the repeat.
-		{name: "it failed with these words, and the repeat used up the time", err: errors.New("connection reset, time-to-first-byte exceeded"), repeat: tooLong},
+		{name: "it failed with these words, and the repeat used up the time", err: theseWords, repeat: tooLong},
 		{name: "it failed, and the pause was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable}, pauses: []error{context.Canceled}},
 		// The words of the refusal are why there is a second pause.
 		{name: "it failed, and the pause after a refused repeat was canceled", err: &upstreamerror.Error{Status: http.StatusServiceUnavailable},
 			repeat: func() error { return errors.New("connection reset") }, pauses: []error{nil, context.Canceled}, closed: true},
-	} {
+		{name: "it hung until the time was over", err: status(429), takes: time.Minute, closed: true},
+		{name: "it hung until the time was over, and the next was refused then", err: status(429), takes: time.Minute, next: waits, repeat: refused, closed: true},
+		{name: "it failed with these words just in time, and the client left while the check was asked for the next", err: theseWords, takes: almost, next: leaves, repeat: slowly},
+	}
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		for _, then := range []sequence{
+			{name: "the next was refused", next: leaves, repeat: refused},
+			{name: "the client left while the check was asked for the next", next: leaves, repeat: slowly},
+			{name: "the client waited for a refusal that came too late", next: waits, repeat: slowly},
+		} {
+			then.name = fmt.Sprintf("%d just in time, and %s", code, then.name)
+			then.err, then.takes, then.closed = status(code), almost, code == http.StatusServiceUnavailable
+			sequences = append(sequences, then)
+		}
+	}
+	for _, tc := range sequences {
 		t.Run(tc.name, func(t *testing.T) {
 			circuits := isolateProviderCircuits(t)
 			original := sleepBeforeTransientRetry
@@ -788,7 +843,7 @@ func TestCircuitTakesTheLastRequestThatWasSent(t *testing.T) {
 			oldFinal := finalCandidateFirstByteBudget
 			t.Cleanup(func() { finalCandidateFirstByteBudget = oldFinal })
 			finalCandidateFirstByteBudget = firstOutput
-			provider := &brokenPoolLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}, head: tc.head, err: tc.err}
+			provider := &brokenPoolLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "mark7c1d answer"}, head: tc.head, err: tc.err, takes: tc.takes, next: tc.next}
 			run := startSealedPoolItems(t, provider)
 			synctest.Test(t, func(t *testing.T) {
 				for i := range circuits.threshold + 1 {
@@ -808,6 +863,7 @@ func TestCircuitTakesTheLastRequestThatWasSent(t *testing.T) {
 				if status, _ := run(sendcheck.With(t.Context(), func() error { return nil })); (status == http.StatusOK) == tc.closed {
 					t.Errorf("the next item ended with status %d, want the provider closed off %v", status, tc.closed)
 				}
+				time.Sleep(firstOutput) // the questions that a client left open end first
 			})
 		})
 	}

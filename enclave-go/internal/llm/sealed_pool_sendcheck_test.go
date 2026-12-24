@@ -470,11 +470,12 @@ func (p *chutesInMemory) client(t *testing.T) *chutesE2EEClient {
 
 // invocationEnd is how one invocation of a client ended.
 type invocationEnd struct {
-	answer   string
-	refused  bool
-	heldBack bool
-	err      error
-	at       time.Time
+	answer        string
+	refused       bool
+	heldBack      bool
+	heldBackLater bool
+	err           error
+	at            time.Time
 }
 
 func (e invocationEnd) answered() bool {
@@ -489,7 +490,7 @@ func startChutes(ctx context.Context, client *chutesE2EEClient) <-chan invocatio
 		req, body := sealedPoolSendRequest(chutesTestRoute.Model)
 		var out bytes.Buffer
 		err := client.InvokeStreaming(ctx, req, body, &out, chutesTestRoute)
-		done <- invocationEnd{out.String(), sends.Refused(), sends.HeldBack(), err, time.Now()}
+		done <- invocationEnd{out.String(), sends.Refused(), sends.HeldBack(), sends.HeldBackLater(), err, time.Now()}
 	}()
 	return done
 }
@@ -498,30 +499,45 @@ func startChutes(ctx context.Context, client *chutesE2EEClient) <-chan invocatio
 // it was asked for its evidence, and the check refuses the next request, which
 // is for another list. The client returns the failure. It is the provider's, and
 // the Watch of the provider loop takes the invocation for that, as it does
-// without a check.
+// without a check. It also says that something was held back after it, whether
+// the check refuses at once or is still asked at the end of the item's time.
 func TestChutesSaysHowTheItemEnded(t *testing.T) {
+	const limit, almost = 10 * time.Second, 9900 * time.Millisecond
 	all := []string{chutesListing, chutesInstances, chutesEvidence, chutesItem}
 	for last := 2; last < len(all); last++ {
-		t.Run(all[last], func(t *testing.T) {
-			provider := &chutesInMemory{before: func(_ context.Context, request string) (int, error) {
-				if request == all[last] {
-					return http.StatusServiceUnavailable, nil
-				}
-				return http.StatusOK, nil
-			}}
-			end := <-startChutes(sendcheck.With(t.Context(), func() error {
-				if slices.Contains(provider.received.sent(), all[last]) {
-					return errClaimEnded
-				}
-				return nil
-			}), provider.client(t))
-			if status, _ := HTTPStatusFromError(end.err); status != http.StatusServiceUnavailable || !end.refused || end.heldBack {
-				t.Errorf("ended with %v, refused %v, held back %v; want the failure of the provider", end.err, end.refused, end.heldBack)
-			}
-			if got, want := provider.received.sent(), all[:last+1]; !slices.Equal(got, want) {
-				t.Errorf("sent %q, want %q", got, want)
-			}
-		})
+		for _, takes := range []time.Duration{0, 120 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%s/the check takes %v", all[last], takes), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					provider := &chutesInMemory{before: func(_ context.Context, request string) (int, error) {
+						if request == all[last] {
+							time.Sleep(almost)
+							return http.StatusTooManyRequests, nil
+						}
+						return http.StatusOK, nil
+					}}
+					ctx, cancel := context.WithTimeout(t.Context(), limit)
+					defer cancel()
+					start := time.Now()
+					end := <-startChutes(sendcheck.With(ctx, func() error {
+						if slices.Contains(provider.received.sent(), all[last]) {
+							time.Sleep(takes)
+							return errClaimEnded
+						}
+						return nil
+					}), provider.client(t))
+					if status, _ := HTTPStatusFromError(end.err); status != http.StatusTooManyRequests || end.refused != (takes == 0) || end.heldBack || !end.heldBackLater {
+						t.Errorf("ended with %v, refused %v, held back %v, later %v; want the failure of the provider", end.err, end.refused, end.heldBack, end.heldBackLater)
+					}
+					if got, want := end.at.Sub(start), min(almost+takes, limit); got != want {
+						t.Errorf("ended after %v, want %v", got, want)
+					}
+					if got, want := provider.received.sent(), all[:last+1]; !slices.Equal(got, want) {
+						t.Errorf("sent %q, want %q", got, want)
+					}
+					time.Sleep(takes) // a question that the client left open ends first
+				})
+			})
+		}
 	}
 }
 
