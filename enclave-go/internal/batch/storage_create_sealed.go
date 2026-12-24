@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1225,11 +1224,13 @@ func sealedInputStands(ctx context.Context, p *heldProtector, h *heldJob, inputN
 		var bounds struct {
 			Bounds [][]*int64 `json:"bounds"`
 		}
-		if err := json.Unmarshal(plain, &bounds); err != nil || int64(len(bounds.Bounds)) != count ||
-			slices.ContainsFunc(bounds.Bounds, func(bound []*int64) bool {
-				return len(bound) != len(trustedrouter.AuctionRequestBound{}) || slices.Contains(bound, nil)
-			}) {
+		if err := json.Unmarshal(plain, &bounds); err != nil || int64(len(bounds.Bounds)) != count {
 			return false, nil
+		}
+		for _, bound := range bounds.Bounds {
+			if len(bound) != len(trustedrouter.AuctionRequestBound{}) || bound[0] == nil || bound[1] == nil {
+				return false, nil
+			}
 		}
 	}
 	return payload.APIKeyLookupHash == owner && int64(len(payload.Requests)) == count, nil

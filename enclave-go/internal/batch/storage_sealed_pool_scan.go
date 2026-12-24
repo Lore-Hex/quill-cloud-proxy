@@ -144,7 +144,7 @@ func (s *Service) lookAtPoolJob(ctx, reads context.Context, look *sealedPoolLook
 		if err != nil || !sealedPoolJob(aj) {
 			return true
 		}
-		_, dealtWith := s.startSealedPoolJobWhenDue(storageContext(ctx, aj.storage), stored, aj)
+		_, dealtWith := s.startDueSealedPoolJob(storageContext(ctx, aj.storage), stored, aj)
 		return dealtWith
 	}
 	if held && envelope.Schema == format3.RecordSchema || !held && ordinaryPoolRecord(stored.Data) {
