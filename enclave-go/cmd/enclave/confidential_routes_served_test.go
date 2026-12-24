@@ -77,9 +77,10 @@ func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 		qwen, openQwen = "privatemode qwen3-embedding-4b", "deepinfra Qwen/Qwen3-Embedding-4B"
 		nomic          = "tinfoil nomic-embed-text"
 	)
-	pause := sleepBeforeTransientRetry
-	t.Cleanup(func() { sleepBeforeTransientRetry = pause })
+	pause, detector := sleepBeforeTransientRetry, rampartRunner
+	t.Cleanup(func() { sleepBeforeTransientRetry, rampartRunner = pause, detector })
 	sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return nil }
+	rampartRunner = &privacyTestRunner{fail: true}
 	provider := `"provider":{"min_privacy":"` + level + `"%s}}`
 	chat := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],` + provider
 	responses := `{"model":"deepseek/deepseek-v4.1-flash-1214","stream":%t,"max_output_tokens":32,"input":"hello",` + provider
@@ -224,7 +225,7 @@ func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 					t.Fatalf("status = %d, given to %v, want 200 and parasail: %s", status, given, answer)
 				}
 				// De-identification is refused at this level, before the request is
-				// authorized. There is no detector here, so it ends the others too.
+				// authorized. The detector here fails, so that ends the others too.
 				_, answer, given, calls := send(t, path, "{"+request.models+`,"deidentify":true,`+content+"}", []string{own}, nil)
 				if refused := strings.Contains(answer, "No verified private path"); refused != request.asks || len(given) != 0 || len(calls) != 0 {
 					t.Fatalf("with deidentify: %d calls, given to %v, refused for the level: %t, want %t: %s", len(calls), given, refused, request.asks, answer)
