@@ -131,27 +131,34 @@ func (w *sealedPoolWork) tick(t *testing.T, svc *Service) poolTick {
 	return seen
 }
 
-// A sealed job that is due is started before the tick asks the book anything,
-// and so whatever the book answers.
-func TestSealedPoolLookComesBeforeTheBook(t *testing.T) {
-	for name, silent := range map[string]error{
-		"the book answers":             nil,
-		"the book does not answer":     errors.New("no answer"),
-		"the book is not there":        &trustedrouter.ControlPlaneError{StatusCode: 404},
-		"the book says the Pool's off": &trustedrouter.ControlPlaneError{StatusCode: 503, Type: "pool_unavailable"},
-		"the book has an error":        &trustedrouter.ControlPlaneError{StatusCode: 500},
+// A tick asks the book before it lists or reads anything in the store. A
+// sealed job that is due is then started whatever the book answers: by the
+// scan when it does, and by the look when it does not.
+func TestSealedPoolJobIsFoundWhateverTheBookAnswers(t *testing.T) {
+	for name, c := range map[string]struct {
+		silent error
+		wait   time.Duration
+	}{
+		"the book answers":             {wait: 15 * time.Second},
+		"the book does not answer":     {silent: errors.New("no answer"), wait: time.Minute},
+		"the book is not there":        {silent: &trustedrouter.ControlPlaneError{StatusCode: 404}, wait: time.Minute},
+		"the book says the Pool's off": {silent: &trustedrouter.ControlPlaneError{StatusCode: 503, Type: "pool_unavailable"}, wait: time.Minute},
+		"the book has an error":        {silent: &trustedrouter.ControlPlaneError{StatusCode: 500}, wait: time.Minute},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newSealedPoolWork(t, nil)
+			plantOrdinary(t, w, "2", false, sealedPoolRegistered)
 			asked := 0
 			w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-				if asked++; !w.service.auctionWorker.isInFlight(w.id) {
-					t.Error("the book was asked before the job was started")
+				asked++
+				if reads, lists := w.storeCalls(); len(reads)+len(lists) != 0 {
+					t.Errorf("before the book was asked: read %q, listed %q", reads, lists)
 				}
-				return &trustedrouter.AuctionOrdersReadyResult{}, silent
+				return &trustedrouter.AuctionOrdersReadyResult{}, c.silent
 			}
-			if seen := w.tick(t, w.service); seen.started != "1" || asked != 1 {
-				t.Fatalf("started %q, the book was asked %d times", seen.started, asked)
+			want := poolTick{started: "1", read: "12", lists: 1, wait: c.wait}
+			if seen := w.tick(t, w.service); seen != want || asked != 1 {
+				t.Fatalf("the tick = %+v, want %+v, the book was asked %d times", seen, want, asked)
 			}
 		})
 	}
@@ -233,8 +240,7 @@ func TestPoolWorkerRunsWithoutThePoolsClients(t *testing.T) {
 
 // With every worker busy a look stops, and the next one goes on from there. So
 // jobs that are due again every time do not keep the others from being
-// reached. The interval counts as used: the ticks in between are for other
-// work.
+// reached. The interval counts as used.
 func TestSealedPoolLookGoesOnFromItsPlace(t *testing.T) {
 	w := newSealedPoolWork(t, nil)
 	for _, digit := range []string{"2", "3", "4", "5"} {
@@ -253,57 +259,93 @@ func TestSealedPoolLookGoesOnFromItsPlace(t *testing.T) {
 	}
 }
 
-// A tick that finds no free worker does not use up the look's interval: the
-// look comes with the first worker that is free.
+// A look that finds no free worker does not use up its interval: the next tick
+// looks. While the book is silent that tick comes after a minute as before, and
+// on a gateway that does nothing but look it comes soon.
 func TestSealedPoolLookWaitsForAFreeWorker(t *testing.T) {
-	w := newSealedPoolWork(t, nil)
-	w.silentBook()
-	busy := make(chan struct{})
-	for _, id := range []string{"one", "two"} {
-		if status := w.service.tryStartAuctionBatch(t.Context(), id, func(context.Context) { <-busy }); status != auctionStartStarted {
-			t.Fatalf("control: start = %v", status)
-		}
-	}
-	w.storeCalls()
-	w.service.runAuctionTick(t.Context())
-	if reads, lists := w.storeCalls(); len(reads)+len(lists) != 0 {
-		t.Fatalf("without a free worker: read %q, listed %q", reads, lists)
-	}
-	close(busy)
-	w.service.waitAuctionWorkerIdle()
-	w.wait(t, 15*time.Second)
-	if seen := w.tick(t, w.service); seen.started != "1" {
-		t.Fatalf("with free workers: %+v", seen)
+	for name, c := range map[string]struct {
+		clients bool
+		wait    time.Duration
+	}{
+		"the book is silent":         {clients: true, wait: time.Minute},
+		"without the Pool's clients": {wait: 15 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSealedPoolWork(t, sealedPoolEndingNow)
+			w.silentBook()
+			svc := w.workerOn(t, "worker-b", w.hooks, c.clients)
+			busy := make(chan struct{})
+			for _, id := range []string{"one", "two"} {
+				if status := svc.tryStartAuctionBatch(t.Context(), id, func(context.Context) { <-busy }); status != auctionStartStarted {
+					t.Fatalf("control: start = %v", status)
+				}
+			}
+			w.storeCalls()
+			if wait := svc.runAuctionTick(t.Context()); wait != c.wait {
+				t.Errorf("without a free worker the next tick comes after %v, want %v", wait, c.wait)
+			}
+			if reads, lists := w.storeCalls(); len(reads)+len(lists) != 0 {
+				t.Fatalf("without a free worker: read %q, listed %q", reads, lists)
+			}
+			close(busy)
+			svc.waitAuctionWorkerIdle()
+			w.wait(t, 15*time.Second)
+			if seen := w.tick(t, svc); seen.started != "1" {
+				t.Fatalf("with free workers: %+v", seen)
+			}
+		})
 	}
 }
 
-// A look comes once in the interval of the scan, with the book's answer and
-// without it, also when its listing failed. The scan keeps its own.
+// Once in the interval of the scan the jobs are listed, whether the book
+// answers or not, also when a listing failed. The look keeps its own time, and
+// comes only when the first question of a tick had no answer.
 func TestSealedPoolLookKeepsItsInterval(t *testing.T) {
 	for name, c := range map[string]struct {
-		silent, broken bool
-		// want is how often each tick lists the jobs, one every 15 seconds.
-		want []int
+		// book says for each tick, one every 15 seconds, whether the book
+		// answers all its questions (a), only the first (f), or none (-).
+		book   string
+		broken bool
+		// want is how often each tick lists the jobs.
+		want string
 	}{
-		"the book is silent":  {silent: true, want: []int{1, 0, 0, 0, 1, 0, 0, 0, 1}},
-		"the book answers":    {want: []int{2, 0, 0, 0, 2, 0, 0, 0, 2}},
-		"no listing succeeds": {silent: true, broken: true, want: []int{1, 0, 0, 0, 1, 0, 0, 0, 1}},
+		"the book is silent":              {book: "---------", want: "100010001"},
+		"the book answers":                {book: "aaaaaaaaa", want: "100010001"},
+		"it answers only the first":       {book: "fffffffff", want: "100010001"},
+		"it falls silent":                 {book: "a--------", want: "110001000"},
+		"it answers again":                {book: "--aaaaaaa", want: "101000100"},
+		"it is silent, no listing either": {book: "---------", broken: true, want: "100010001"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newSealedPoolWork(t, sealedPoolRegistered)
-			if c.silent {
-				w.silentBook()
-			}
 			if c.broken {
 				w.store.beforeList = func(context.Context, string) error { return errors.New("no listing") }
 			}
-			var got []int
-			for range c.want {
-				got = append(got, w.tick(t, w.service).lists)
+			got := ""
+			for tick, answers := range c.book {
+				asked := 0
+				w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+					asked++
+					if answers == '-' || asked > 1 {
+						return nil, errors.New("no answer")
+					}
+					result := &trustedrouter.AuctionOrdersReadyResult{}
+					if answers == 'f' {
+						// A whole page has another behind it.
+						for i := range auctionReadyLimit {
+							result.Orders = append(result.Orders, trustedrouter.AuctionReadyOrder{OrderID: fmt.Sprintf("order-%d-%03d", tick, i)})
+						}
+					}
+					return result, nil
+				}
+				got += fmt.Sprint(w.tick(t, w.service).lists)
+				if want := map[rune]int{'a': 1, 'f': 2, '-': 1}[answers]; asked != want {
+					t.Fatalf("control: tick %d asked the book %d times, want %d", tick, asked, want)
+				}
 				w.wait(t, 15*time.Second)
 			}
-			if !slices.Equal(got, c.want) {
-				t.Fatalf("listings of each tick = %v, want %v", got, c.want)
+			if got != c.want {
+				t.Fatalf("listings of the ticks = %s, want %s", got, c.want)
 			}
 		})
 	}
@@ -340,10 +382,11 @@ func TestSealedPoolLookAndScanKeepTheirPlaces(t *testing.T) {
 }
 
 // A job whose record cannot be read, or not by this gateway, does not hold up
-// the jobs behind it, at the first look and at every later one. Once it can be
-// read it is started like the others.
+// the jobs behind it, at the first look and at every later one. Nothing is
+// remembered of it: the first look after its record is as it was starts it like
+// the others.
 func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
-	first := auctionActiveJobName(poolIDOf("0"))
+	first, itsManifest := auctionActiveJobName(poolIDOf("0")), auctionManifestObjectName(poolIDOf("0"))
 	envelope := func(change func(*format3.Envelope)) func(*testing.T, *sealedPoolWork) {
 		return func(t *testing.T, w *sealedPoolWork) {
 			t.Helper()
@@ -370,25 +413,26 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 			})
 		}
 	}
-	readable := func(w *sealedPoolWork) { w.hooks.setBeforeGet(nil) }
 	for name, c := range map[string]struct {
 		spoil func(*testing.T, *sealedPoolWork)
-		mend  func(*sealedPoolWork)
+		// lost: nothing makes this job one that can be read again.
+		lost bool
 	}{
-		"the store does not give it": {spoil: unreadable(first, errors.New("no answer")), mend: readable},
-		"gone since the listing":     {spoil: unreadable(first, ErrNotFound), mend: readable},
-		"nor its manifest":           {spoil: unreadable(auctionManifestObjectName(poolIDOf("0")), errors.New("no answer")), mend: readable},
-		"nor whether it is given up": {spoil: unreadable(lostMarkerName(poolIDOf("0")), errors.New("no answer")), mend: readable},
+		"the store does not give it": {spoil: unreadable(first, errors.New("no answer"))},
+		"gone since the listing":     {spoil: unreadable(first, ErrNotFound)},
+		"nor its manifest":           {spoil: unreadable(itsManifest, errors.New("no answer"))},
+		"nor whether it is given up": {spoil: unreadable(lostMarkerName(poolIDOf("0")), errors.New("no answer"))},
 		"of a newer format":          {spoil: envelope(func(e *format3.Envelope) { e.Schema = unknownSchema })},
 		"not as it was written":      {spoil: envelope(func(e *format3.Envelope) { e.MAC[0] ^= 1 })},
 		"in an epoch not held here":  {spoil: envelope(func(e *format3.Envelope) { e.Epoch[0] ^= 1 })},
 		"no record":                  {spoil: func(t *testing.T, w *sealedPoolWork) { w.put(t, first, []byte("{")) }},
+		"no job":                     {spoil: func(t *testing.T, w *sealedPoolWork) { w.put(t, first, []byte("{}")) }},
 		"without its manifest": {spoil: func(_ *testing.T, w *sealedPoolWork) {
 			w.store.mu.Lock()
 			defer w.store.mu.Unlock()
-			delete(w.store.objects, auctionManifestObjectName(poolIDOf("0")))
+			delete(w.store.objects, itsManifest)
 		}},
-		"given up": {spoil: func(t *testing.T, w *sealedPoolWork) {
+		"given up": {lost: true, spoil: func(t *testing.T, w *sealedPoolWork) {
 			marker := format3.Marker{BatchID: poolIDOf("0"), Epoch: heldTestEpoch, Owner: w.pool.OwnerLookupHash, Phase: format3.PhaseMarked, At: w.custody()}
 			data, err := marker.Encode()
 			if err != nil {
@@ -401,6 +445,8 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 			w := newSealedPoolWork(t, nil)
 			plantSealed(t, w, "0", nil)
 			w.silentBook()
+			record, _ := w.store.object(first)
+			manifest, _ := w.store.object(itsManifest)
 			c.spoil(t, w)
 			for look := range 3 {
 				if seen := w.tick(t, w.service); seen.started != "1" {
@@ -408,20 +454,23 @@ func TestSealedPoolLookPassesOverWhatItCannotRead(t *testing.T) {
 				}
 				w.wait(t, time.Minute)
 			}
-			if c.mend == nil {
-				return
+			w.hooks.setBeforeGet(nil)
+			w.put(t, first, record.data)
+			w.put(t, itsManifest, manifest.data)
+			want := "01"
+			if c.lost {
+				want = "1"
 			}
-			c.mend(w)
-			if seen := w.tick(t, w.service); seen.started != "01" {
-				t.Fatalf("once it can be read: %+v", seen)
+			if seen := w.tick(t, w.service); seen.started != want {
+				t.Fatalf("once it is as it was: %+v, want %q started", seen, want)
 			}
 		})
 	}
 }
 
 // A look ends at its time limit, with one job dealt with at least, and goes on
-// from there at the next tick. A gateway without the Pool's clients, which has
-// nothing else to do, makes that tick soon.
+// from there at the next tick. That tick comes soon, also while the book is
+// silent.
 func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 	for name, c := range map[string]struct {
 		list, read time.Duration
@@ -433,66 +482,40 @@ func TestSealedPoolLookStopsAtItsTimeLimit(t *testing.T) {
 		"the listing takes it all":  {list: 6 * time.Second, want: []string{"1", "2", "3", "4", "5"}},
 		"over it with the last one": {read: 1001 * time.Millisecond, want: []string{"12345"}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			w := newSealedPoolWork(t, sealedPoolRegistered)
-			for _, digit := range []string{"2", "3", "4"} {
-				plantSealed(t, w, digit, sealedPoolRegistered)
-			}
-			plantSealed(t, w, "5", sealedPoolEndingNow)
-			alone := w.workerOn(t, "worker-alone", w.hooks, false)
-			w.hooks.setBeforeGet(func(_ context.Context, name string) error {
-				if _, ok := poolDigitOf(name); ok {
-					w.serviceClock.advance(c.read)
+		for gateway, clients := range map[string]bool{"the book is silent": true, "without the Pool's clients": false} {
+			t.Run(name+", "+gateway, func(t *testing.T) {
+				w := newSealedPoolWork(t, sealedPoolRegistered)
+				for _, digit := range []string{"2", "3", "4"} {
+					plantSealed(t, w, digit, sealedPoolRegistered)
 				}
-				return nil
+				plantSealed(t, w, "5", sealedPoolEndingNow)
+				w.silentBook()
+				svc := w.workerOn(t, "worker-b", w.hooks, clients)
+				w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+					if _, ok := poolDigitOf(name); ok {
+						w.serviceClock.advance(c.read)
+					}
+					return nil
+				})
+				w.store.beforeList = func(context.Context, string) error {
+					w.serviceClock.advance(c.list)
+					return nil
+				}
+				for tick, read := range c.want {
+					want := poolTick{read: read, lists: 1, wait: 15 * time.Second}
+					if tick == len(c.want)-1 {
+						want.started, want.wait = "5", time.Minute
+					}
+					if seen := w.tick(t, svc); seen != want {
+						t.Fatalf("tick %d = %+v, want %+v", tick, seen, want)
+					}
+				}
+				// Now its interval is used up.
+				if seen := w.tick(t, svc); seen.read != "" || seen.lists != 0 {
+					t.Fatalf("after the last job: %+v", seen)
+				}
 			})
-			w.store.beforeList = func(context.Context, string) error {
-				w.serviceClock.advance(c.list)
-				return nil
-			}
-			for tick, read := range c.want {
-				want := poolTick{read: read, lists: 1, wait: 15 * time.Second}
-				if tick == len(c.want)-1 {
-					want.started, want.wait = "5", time.Minute
-				}
-				if seen := w.tick(t, alone); seen != want {
-					t.Fatalf("tick %d = %+v, want %+v", tick, seen, want)
-				}
-			}
-			// Now its interval is used up.
-			if seen := w.tick(t, alone); seen.read != "" || seen.lists != 0 {
-				t.Fatalf("after the last job: %+v", seen)
-			}
-		})
-	}
-}
-
-// What a look reads of ordinary jobs does not count against the time that the
-// tick has for the ready orders.
-func TestSealedPoolLookTakesNoTimeFromTheReadyOrders(t *testing.T) {
-	w := newSealedPoolWork(t, sealedPoolRegistered)
-	w.hooks.setBeforeGet(func(_ context.Context, name string) error {
-		if _, ok := poolDigitOf(name); ok {
-			w.serviceClock.advance(6 * time.Second)
 		}
-		return nil
-	})
-	page := make([]trustedrouter.AuctionReadyOrder, auctionReadyLimit)
-	for i := range page {
-		page[i].OrderID = fmt.Sprintf("order-%03d", i)
-	}
-	w.grants.readyFn = func(_ context.Context, req trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-		if req.AfterOrderID != "" {
-			return &trustedrouter.AuctionOrdersReadyResult{}, nil
-		}
-		w.serviceClock.advance(5 * time.Second)
-		return &trustedrouter.AuctionOrdersReadyResult{Orders: page}, nil
-	}
-	if seen := w.tick(t, w.service); seen.read != "1" {
-		t.Fatalf("control: %+v", seen)
-	}
-	if n := len(w.grants.readyReqs); n != 2 {
-		t.Fatalf("%d pages of ready orders were asked for, want 2", n)
 	}
 }
 
@@ -500,83 +523,163 @@ func TestSealedPoolLookTakesNoTimeFromTheReadyOrders(t *testing.T) {
 // hand.
 func TestSealedPoolLookLeavesAJobInHand(t *testing.T) {
 	w := newSealedPoolWork(t, nil)
-	plantSealed(t, w, "2", nil)
+	other := plantSealed(t, w, "2", nil)
 	w.silentBook()
 	inHand := make(chan struct{})
 	if status := w.service.tryStartAuctionBatch(t.Context(), w.id, func(context.Context) { <-inHand }); status != auctionStartStarted {
 		t.Fatalf("control: start = %v", status)
 	}
-	w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-		close(inHand)
-		return nil, errors.New("no answer")
-	}
-	if seen := w.tick(t, w.service); seen.read != "2" || seen.started != "2" {
-		t.Fatalf("the tick = %+v", seen)
+	w.storeCalls()
+	w.service.runAuctionTick(t.Context())
+	reads, _ := w.storeCalls()
+	close(inHand)
+	w.service.waitAuctionWorkerIdle()
+	if slices.Contains(reads, w.name) || !slices.Contains(reads, other) {
+		t.Fatalf("the look read %q", reads)
 	}
 }
 
-// A look does not read an ordinary job either that the scan has read before.
-func TestSealedPoolLookLearnsFromTheScan(t *testing.T) {
+// A look reads the record of an ordinary job once, however often it is written
+// after that, and the record of a sealed one every time. The scan reads all of
+// them, whatever a look has read.
+func TestSealedPoolLookReadsAnOrdinaryJobOnce(t *testing.T) {
 	w := newSealedPoolWork(t, sealedPoolRegistered)
 	plantOrdinary(t, w, "2", false, sealedPoolRegistered)
 	plantOrdinary(t, w, "3", true, sealedPoolRegistered)
-	if !w.service.runAuctionScan(t.Context()) {
-		t.Fatal("control: the scan did not run")
-	}
 	w.silentBook()
-	if seen := w.tick(t, w.service); seen.read != "1" {
-		t.Fatalf("the tick = %+v", seen)
-	}
-}
-
-// A record that changed after the look has read it is read again by the scan.
-func TestPoolScanReadsAChangedRecordAgain(t *testing.T) {
-	w := newSealedPoolWork(t, sealedPoolRegistered)
-	name := plantOrdinary(t, w, "2", false, func(aj *auctionJob) {
-		sealedPoolRegistered(aj)
-		aj.NextAttemptAt = 1
-	})
-	letGo, _ := w.store.object(name)
-	plantOrdinary(t, w, "2", false, sealedPoolRegistered)
-	w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-		// Another gateway lets the job go meanwhile, with a try to be made now.
-		putUnseen(w.store, name, letGo.data)
-		return &trustedrouter.AuctionOrdersReadyResult{}, nil
-	}
-	if seen := w.tick(t, w.service); seen.started != "2" {
-		t.Fatalf("the tick = %+v", seen)
-	}
-}
-
-// The look keeps only so much of what it read, and only until the next look.
-func TestSealedPoolLookHandsOverOnlySoMuch(t *testing.T) {
-	look := newSealedPoolLook(nil)
-	look.begin()
-	object := func(name string, size int) (ObjectMeta, StoredObject) {
-		return ObjectMeta{Name: name, Generation: 7}, StoredObject{Name: name, Generation: 7, Data: make([]byte, size)}
-	}
-	first, firstStored := object("first", sealedPoolLookHandsOver-1)
-	second, secondStored := object("second", 2)
-	third, thirdStored := object("third", 1)
-	look.leaveToScan(first.Name, firstStored)
-	look.leaveToScan(second.Name, secondStored)
-	look.leaveToScan(third.Name, thirdStored)
-	if _, ok := look.take(first); !ok {
-		t.Error("the first record was not handed over")
-	}
-	if _, ok := look.take(first); ok {
-		t.Error("it was handed over twice")
-	}
-	if _, ok := look.take(second); ok {
-		t.Error("more was kept than there is room for")
-	}
-	look.begin()
-	if _, ok := look.take(third); ok {
-		t.Error("the next look kept what the last one read")
-	}
-	for _, name := range []string{"first", "second", "third"} {
-		if sealed, known := look.sealed.get(name, 0); !known || sealed || look.has(name) {
-			t.Errorf("%s: known %v, sealed %v", name, known, sealed)
+	for look, want := range []string{"123", "1", "1"} {
+		if seen := w.tick(t, w.service); seen.read != want {
+			t.Fatalf("look %d = %+v, want %q read", look, seen, want)
 		}
+		plantOrdinary(t, w, "2", false, sealedPoolRegistered)
+		w.wait(t, time.Minute)
+	}
+	w.grants.readyFn = nil
+	if seen := w.tick(t, w.service); seen.read != "123" || seen.lists != 1 {
+		t.Fatalf("the scan = %+v", seen)
+	}
+}
+
+// passesOf makes the ticks of w.service for a time, one every 15 seconds, while
+// each pass over a job holds its worker for 50 seconds. It returns at which
+// second the workers took which jobs.
+func (w *sealedPoolWork) passesOf(t *testing.T, until time.Duration) string {
+	t.Helper()
+	var mu sync.Mutex
+	over, writes := map[string]chan struct{}{}, map[string]bool{}
+	isOver := func(digit string) chan struct{} {
+		mu.Lock()
+		defer mu.Unlock()
+		if over[digit] == nil {
+			over[digit] = make(chan struct{})
+		}
+		return over[digit]
+	}
+	// A pass waits at its first write, the claim of its job.
+	w.hooks.setBeforePut(func(name string) error {
+		if digit, ok := poolDigitOf(name); ok {
+			mu.Lock()
+			writes[digit] = true
+			mu.Unlock()
+			<-isOver(digit)
+		}
+		return nil
+	})
+	working := func(digit string) bool { return w.service.auctionWorker.isInFlight(poolIDOf(digit)) }
+	until30s := func(what string, came func() bool) {
+		t.Helper()
+		for end := time.Now().Add(30 * time.Second); !came(); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal(what)
+			}
+		}
+	}
+	began := map[string]time.Duration{}
+	end := func(digit string) {
+		close(isOver(digit))
+		until30s("a pass does not end", func() bool { return !working(digit) })
+		mu.Lock()
+		delete(over, digit)
+		delete(writes, digit)
+		mu.Unlock()
+		delete(began, digit)
+	}
+	digits := strings.Split("0123456789", "")
+	var passes []string
+	for at := time.Duration(0); at <= until; at += 15 * time.Second {
+		if at > 0 {
+			w.wait(t, 15*time.Second)
+		}
+		for digit, since := range began {
+			if at-since >= 50*time.Second {
+				end(digit)
+			}
+		}
+		w.service.runAuctionTick(t.Context())
+		// A pass that has nothing to do ends without a write.
+		until30s("a pass does not begin", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return !slices.ContainsFunc(digits, func(digit string) bool { return working(digit) && !writes[digit] })
+		})
+		took := ""
+		for _, digit := range digits {
+			if _, already := began[digit]; !already && working(digit) {
+				began[digit] = at
+				took += digit
+			}
+		}
+		if took != "" {
+			passes = append(passes, fmt.Sprintf("%d:%s", int(at.Seconds()), took))
+		}
+	}
+	for digit := range began {
+		end(digit)
+	}
+	w.hooks.setBeforePut(nil)
+	return strings.Join(passes, " ")
+}
+
+// Six jobs that the scan finds due, each of which holds one of the two workers
+// for so long that both are free again only when the next scan is due, and one
+// ready order. After a scan that has given workers to sealed jobs, the order has
+// the next free one, and the scan goes on at the tick after that. After a scan
+// that has given none to a sealed job, the next scan comes first as before.
+func TestPoolScanAndReadyOrdersTakeTurns(t *testing.T) {
+	for name, c := range map[string]struct {
+		sealed bool
+		until  time.Duration
+		want   string
+	}{
+		"sealed jobs":   {sealed: true, until: 195 * time.Second, want: "0:12 60:8 75:3 120:8 135:4 180:8 195:5"},
+		"ordinary jobs": {until: 75 * time.Second, want: "0:23 60:45"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSealedPoolWork(t, func(aj *auctionJob) {
+				if !c.sealed {
+					// The scan meets a sealed job then too, which is not due.
+					sealedPoolRegistered(aj)
+				}
+			})
+			for _, digit := range []string{"2", "3", "4", "5", "6"} {
+				if c.sealed {
+					plantSealed(t, w, digit, nil)
+				} else {
+					plantOrdinary(t, w, digit, false, nil)
+				}
+			}
+			plantOrdinary(t, w, "8", true, sealedPoolRegistered)
+			w.silentBook()
+			w.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+				return &trustedrouter.AuctionOrdersReadyResult{Orders: []trustedrouter.AuctionReadyOrder{
+					{OrderID: auctionOrderIDForBatch(poolIDOf("8")), BatchID: poolIDOf("8")},
+				}}, nil
+			}
+			// The time that an ordinary create has is over by then.
+			w.wait(t, 10*time.Minute)
+			if passes := w.passesOf(t, c.until); passes != c.want {
+				t.Fatalf("the workers took %q, want %q", passes, c.want)
+			}
+		})
 	}
 }

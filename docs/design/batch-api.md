@@ -556,10 +556,13 @@ When enabled, a dedicated worker goroutine polls the control plane's
 called on the first configured control-plane endpoint only (the billing
 authority, where orders and grants live), one try per call: a Pool call never
 fails over to a later endpoint and writes no transport log line.
-Any error enters a quiet state that polls once every 60 seconds with no store
-calls for ordinary jobs or per-poll log lines. Sealed Pool jobs are looked for in
-the store before that call, once in 60 seconds, whatever it answers
-(`sealed-pool-orders.md`, 17). On success, the tick dispatches work without waiting for
+Any error enters a quiet state that polls once every 60 seconds, writes no
+per-poll log lines and does nothing for ordinary jobs. When the first call of a
+tick has no answer, a gateway that can work on sealed jobs goes through the
+stored jobs, once in 60 seconds and for five seconds at most, and starts the
+sealed ones that are due (`sealed-pool-orders.md`, 17). When that time is not
+enough, it goes on 15 seconds later. Such a gateway without the Pool's clients
+does nothing else. On success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
 worker per batch at a time; excess work is skipped when the pool is full and
@@ -574,9 +577,11 @@ length is reached, orders at the head cannot keep the later ones from being
 started, and a list of less than one page costs one call per tick, or two
 when the pass does not begin at its head. A scan
 that is due (below) goes before the tick's ready orders, so that they cannot
-keep the scan's jobs from the free workers; it has five seconds. These limits
-are looked at between calls. A call that is under way ends at its client's
-own time limit.
+keep the scan's jobs from the free workers; it has five seconds. When it has
+given a worker to a sealed job, and no pass over the ready orders has begun
+since, such a pass comes first once, and the scan at the tick after it. These
+limits are looked at between calls. A call that is under way ends at its
+client's own time limit.
 
 Each batch runs under a generation-guarded job lease of two minutes, renewed
 by a heartbeat every 40 seconds. Every write of the job is made under the
