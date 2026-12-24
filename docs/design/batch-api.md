@@ -562,10 +562,13 @@ tick has no answer, a gateway that can work on sealed jobs goes through the
 stored jobs, once in 60 seconds and for five seconds at most, and starts the
 sealed ones that are due (`sealed-pool-orders.md`, 17). When that time is not
 enough, it goes on 15 seconds later. The next call still comes 60 seconds after
-the one that had no answer. While the scan (below) cannot list the stored jobs,
-the gateway looks for sealed ones in this way at the end of the ticks that have
-an answer, and that does not move the next call either. A gateway that can work
-on sealed jobs and has no clients for the Pool does nothing but this look. On
+the one that had no answer: a read that is under way then is given up. Only a
+read that waits for the store's sign-in to be renewed cannot be, and the next
+call comes as soon as that has ended. While the scan (below) cannot list the
+stored jobs, the gateway looks for sealed ones in this way at the end of the
+ticks that have an answer, and that does not move the next call either. A
+gateway that can work on sealed jobs and has no clients for the Pool does
+nothing but this look. On
 success, the tick dispatches work without waiting for
 running batches: ready orders, deadline jobs, and registering sweeps run in a
 bounded goroutine pool of size `JobWorkers` with per-batch deduplication (one
@@ -585,7 +588,8 @@ keep the scan's jobs from the free workers; it has five seconds. When it has
 given a worker to a sealed job, and no pass over the ready orders has begun
 since, such a pass comes first once. A scan that is due follows it in the same
 tick, with the workers that are left. These limits are looked at between calls.
-A call that is under way ends at its client's own time limit.
+A call that is under way ends at its client's own time limit, and the next tick
+waits for it.
 
 Each batch runs under a generation-guarded job lease of two minutes, renewed
 by a heartbeat every 40 seconds. Every write of the job is made under the

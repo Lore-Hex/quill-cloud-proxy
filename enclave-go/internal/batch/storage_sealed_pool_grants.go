@@ -37,16 +37,15 @@ var (
 // before it asks for anything else (design, "The end", 15). No pass gets any
 // further than a settlement that stays undecided, and until the order is
 // cancelled the book can go on matching it. A pass that the deadline comes in
-// asks once it has worked off what it has. When it breaks off before that, it
-// asks before it lets the job go (cancelDue).
-func (p *sealedPoolPass) work(ctx context.Context) (ended bool, err error) {
+// asks once it has worked off what it has, or, when it breaks off before that,
+// before it lets the job go (leavesOrder).
+func (p *sealedPoolPass) work(ctx context.Context) (bool, error) {
 	s := p.service
 	job, _ := p.lease.snapshot()
 	atDeadline := func() bool { return s.storage.custody().Unix() >= job.ExpiresAt }
 	if atDeadline() {
 		p.askToCancel(ctx, job)
 	}
-	defer func() { p.cancelDue = err != nil && !p.cancelAsked && atDeadline() }()
 	states, err := p.loadStates(ctx, job)
 	if err != nil {
 		return false, err
@@ -82,6 +81,18 @@ func (p *sealedPoolPass) askToCancel(ctx context.Context, job auctionJob) {
 	})
 	p.orderEnded = auctionOrderCancelEnded(job.OrderID, answer, err)
 	p.cancelAsked, p.cancelErr = true, err
+}
+
+// leavesOrder reports whether a pass that ended with err would let the job go
+// with an order that it has not asked the book to cancel, although the job's
+// deadline has come: it broke off somewhere, or waits for a settlement. job is the
+// record as it is then. A job that is ending has a request of its own
+// (cancelOrder), and a late pass asks the book for nothing.
+func (p *sealedPoolPass) leavesOrder(job auctionJob, err error) bool {
+	s := p.service
+	return (err != nil || p.again) && !p.cancelAsked && !p.late && s.auction != nil &&
+		job.State == auctionStateRegistered && job.Ending == nil &&
+		s.storage.custody().Unix() >= job.ExpiresAt
 }
 
 // endOrder brings the order of a job to its end once the job's deadline has

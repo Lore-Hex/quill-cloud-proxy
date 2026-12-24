@@ -175,11 +175,11 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
     and where an ordinary job leaves the item to a later portion, so does a sealed one. What an answer
     may say and how it is stored follow the rules of sealed items.
 11. **A settlement needs no claim.** Its numbers are in the record before it is sent and never change
-    after that. Until H, whoever holds the job sends them again until the book has decided. An answer
-    such as `503` decides nothing, and neither does one that names another portion or does not say that
-    the portion is settled. Then one write of the record takes the portion out and adds what the book
-    confirmed, once: its amount, or zero when it refused for good. The book decides whether it still
-    pays for the portion, books it once, and refuses other numbers.
+    after that. Until H, whoever holds the job sends them again until the book has decided. A refusal
+    such as `503` decides nothing, and neither does a success that names another portion or does not
+    say that the portion is settled. Then one write of the record takes the portion out and adds what
+    the book confirmed, once: its amount, or zero when it refused for good. The book decides whether it
+    still pays for the portion, books it once, and refuses other numbers.
 12. An item is marked as sealed for the whole of its way, so that the refusals and the
     content-free log lines of sealed items hold for it. Its local authorization is made
     only for the item's own key, a batch route and the one confidential provider of its
@@ -230,7 +230,8 @@ names them.
     worker ends when the book does not answer its first question, before it has looked through the
     stored jobs. A sealed job would wait until the Pool is back. So when the book does not answer, the
     tick looks through the stored jobs for sealed ones that are due, at the usual interval. That does
-    not move the next question to the book, and a look that needs longer goes on until then. A gateway
+    not move the next question to the book (but for a read that cannot be given up, see `batch-api.md`),
+    and a look that needs longer goes on until then. A gateway
     without the Pool's clients does nothing else. When the book answers, today's scan of the stored
     jobs finds the sealed ones together with the ordinary ones. While the scan cannot list them, the
     look for sealed ones comes beside it. The scan has the first choice of the free workers when it is

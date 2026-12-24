@@ -135,17 +135,17 @@ func (s *Service) startSealedPoolJob(stored StoredObject, aj auctionJob) {
 // does. When it gives the job a worker, the ready orders come before the next
 // scan (readyFirst).
 func (s *Service) scanSealedPoolJob(ctx context.Context, stored StoredObject, aj auctionJob) bool {
-	started, dealtWith := s.startSealedPoolJobWhenDue(ctx, stored, aj)
+	started, dealtWith := s.startDueSealedPoolJob(ctx, stored, aj)
 	if started {
 		s.auctionWorker.readyFirst = true
 	}
 	return dealtWith
 }
 
-// startSealedPoolJobWhenDue starts a pass over a stored sealed Pool job, if one
+// startDueSealedPoolJob starts a pass over a stored sealed Pool job, if one
 // is due. started tells whether the job was given a worker. dealtWith is false
 // when no worker was free for it, or none is given any more.
-func (s *Service) startSealedPoolJobWhenDue(ctx context.Context, stored StoredObject, aj auctionJob) (started, dealtWith bool) {
+func (s *Service) startDueSealedPoolJob(ctx context.Context, stored StoredObject, aj auctionJob) (started, dealtWith bool) {
 	if !s.sealedPoolJobDue(aj) {
 		return false, true
 	}
