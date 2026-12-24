@@ -146,7 +146,11 @@ func TestSealedPoolOrderAtTheDeadline(t *testing.T) {
 		}
 	})
 	t.Run("a pass is under way", func(t *testing.T) {
+		// That pass cancels the order, once its grant is settled. Left alone,
+		// the book would go on with it.
 		w, b := runningSealedPool(t, 1)
+		b.expires = b.expires.Add(time.Hour)
+		calls := w.calls()
 		w.waitTo(t, w.deadline()-5)
 		w.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 			w.wait(t, 5*time.Second)
@@ -155,9 +159,12 @@ func TestSealedPoolOrderAtTheDeadline(t *testing.T) {
 		if _, passed := w.look(t.Context(), w.service); !passed {
 			t.Fatal("no pass was made")
 		}
+		if got, want := calls(), []string{"claim", "renew", "settle", "cancel", "claim", "status"}; !slices.Equal(got, want) {
+			t.Fatalf("the book was asked %q, want %q", got, want)
+		}
 		b.requireEnd(t)
-		if b.filled != 1 {
-			t.Fatalf("%d items filled", b.filled)
+		if b.filled != 1 || b.ended != "canceled" {
+			t.Fatalf("%d items filled, the order is %q", b.filled, b.ended)
 		}
 	})
 	t.Run("work of it is under a claim that no record knows", func(t *testing.T) {
@@ -260,7 +267,7 @@ func TestSealedPoolCancelsBeforeItGoesOn(t *testing.T) {
 			calls := w.calls()
 			b.match()
 			w.waitTo(t, w.deadline()-60)
-			for _, want := range [][]string{{"claim", "settle", "renew"}, {"cancel", "settle", "renew"}, {"cancel", "settle", "renew"}, c.last} {
+			for _, want := range [][]string{{"claim", "renew", "settle", "renew"}, {"cancel", "settle", "renew"}, {"cancel", "settle", "renew"}, c.last} {
 				if want[len(want)-1] != "renew" {
 					undecided = nil
 				}
@@ -285,6 +292,105 @@ func TestSealedPoolCancelsBeforeItGoesOn(t *testing.T) {
 				w.waitTo(t, w.endBound()+45)
 				w.look(t.Context(), w.service)
 			}
+			b.requireEnd(t)
+		})
+	}
+}
+
+// The deadline comes while a pass is at work, and then the pass breaks off. It
+// asks for the cancellation before it lets the job go, as long as it holds the
+// job. Why it broke off, and when the next pass comes, stays the same whatever
+// the book says to that.
+func TestSealedPoolCancelsWhenAPassBreaksOff(t *testing.T) {
+	undecided := bookRefusal(http.StatusServiceUnavailable, "pool_unavailable")
+	settlement := func(takes time.Duration) func(*testing.T, *sealedPoolWork) {
+		return func(t *testing.T, w *sealedPoolWork) {
+			w.grants.settleFn = func(context.Context, trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				w.wait(t, takes)
+				return nil, undecided
+			}
+		}
+	}
+	claim := func(t *testing.T, w *sealedPoolWork) {
+		w.grants.claimFn = func(context.Context, trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+			w.wait(t, 2*time.Second)
+			return nil, errors.New("no answer")
+		}
+	}
+	for name, c := range map[string]struct {
+		breakOff func(*testing.T, *sealedPoolWork)
+		refused  bool
+		calls    []string
+		// at is when the pass is over, in seconds after the deadline, and reason
+		// is what the line about a failed pass says.
+		at     int64
+		reason string
+		// taken says that the worker does not hold the job any more by then.
+		taken bool
+	}{
+		"a settlement is not decided": {breakOff: settlement(2 * time.Second), calls: []string{"claim", "renew", "settle", "renew", "cancel"}, at: 1},
+		"a claim has no answer":       {breakOff: claim, calls: []string{"claim", "cancel"}, at: 1, reason: "pool"},
+		"nor has the cancellation":    {breakOff: claim, refused: true, calls: []string{"claim", "cancel"}, at: 1, reason: "pool"},
+		"the record is not written": {breakOff: func(t *testing.T, w *sealedPoolWork) {
+			answered, failed := false, 0
+			w.hooks.setBeforePut(func(name string) error {
+				switch {
+				case strings.HasPrefix(name, w.answers()) && !answered:
+					answered = true
+					w.wait(t, 2*time.Second)
+				case name == w.name && answered && failed <= auctionWriteRepeats:
+					failed++
+					return errors.New("503")
+				}
+				return nil
+			})
+		}, calls: []string{"claim", "renew", "cancel"}, at: 1, reason: "storage"},
+		"the deadline comes at its end":    {breakOff: settlement(time.Second), calls: []string{"claim", "renew", "settle", "renew", "cancel"}},
+		"the deadline comes only after it": {breakOff: settlement(0), calls: []string{"claim", "renew", "settle", "renew"}, at: -1},
+		"the job is another worker's": {breakOff: func(t *testing.T, w *sealedPoolWork) {
+			w.grants.settleFn = func(ctx context.Context, _ trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+				w.wait(t, 2*time.Second)
+				storageFrom(ctx).publishLoss()
+				return nil, undecided
+			}
+		}, calls: []string{"claim", "renew", "settle"}, at: 1, reason: "lease_lost", taken: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, b := runningSealedPool(t)
+			// Left alone, the book would go on with the order.
+			b.expires = b.expires.Add(time.Hour)
+			b.match()
+			w.waitTo(t, w.deadline()-1)
+			c.breakOff(t, w)
+			w.orders.cancelFn = func(ctx context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+				if err := ctx.Err(); err != nil {
+					t.Errorf("the request goes out in a context that has ended: %v", err)
+				}
+				if c.refused {
+					return nil, errors.New("no answer")
+				}
+				return b.answerCancel(ctx, req)
+			}
+			calls := w.calls()
+			w.look(t.Context(), w.service)
+			if got := calls(); !slices.Equal(got, c.calls) || w.custody() != w.deadline()+c.at {
+				t.Fatalf("the book was asked %q, want %q; %d s after the deadline", got, c.calls, w.custody()-w.deadline())
+			}
+			var failed []string
+			if c.reason != "" {
+				failed = []string{fmt.Sprintf("batch.sealed_run_failed id=%q reason=%s", w.id, c.reason)}
+			}
+			if lines := w.logged("batch.sealed_run_failed"); !slices.Equal(lines, failed) {
+				t.Fatalf("logged %q, want %q", lines, failed)
+			}
+			if _, aj := w.loaded(t, w.service); (aj.LeaseOwner == "") == c.taken || !c.taken && aj.NextAttemptAt != w.deadline()+c.at+30 {
+				t.Fatalf("owner %q, next attempt %d s after the deadline", aj.LeaseOwner, aj.NextAttemptAt-w.deadline())
+			}
+			if asked := slices.Contains(c.calls, "cancel"); (b.ended == "canceled") != (asked && !c.refused) {
+				t.Fatalf("the order is %q", b.ended)
+			}
+			w.wait(t, time.Minute)
+			w.finishElsewhere(t)
 			b.requireEnd(t)
 		})
 	}

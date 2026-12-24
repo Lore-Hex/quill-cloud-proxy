@@ -22,9 +22,9 @@ var (
 	// errAuctionGrantLost refuses a send for an item of a sealed job once the
 	// claim on the grant that the item runs under is not held any more.
 	errAuctionGrantLost = errors.New("batch: the claim on the item's grant has ended")
-	// errSealedPoolOtherSettlement says that the book's answer to a settlement
-	// does not name the grant that was settled, so that nothing is known of it.
-	errSealedPoolOtherSettlement = errors.New("batch: the answer to a settlement does not name its grant")
+	// errSealedPoolNotSettled says that the book's answer to a settlement does
+	// not say that this grant is settled, so that nothing is known of it.
+	errSealedPoolNotSettled = errors.New("batch: the answer to a settlement does not say that its grant is settled")
 )
 
 // work goes on with a job whose order is registered: with the grants that its
@@ -36,14 +36,17 @@ var (
 // A pass that begins at the deadline or later asks the book to cancel the order
 // before it asks for anything else (design, "The end", 15). No pass gets any
 // further than a settlement that stays undecided, and until the order is
-// cancelled the book can go on matching it.
-func (p *sealedPoolPass) work(ctx context.Context) (bool, error) {
+// cancelled the book can go on matching it. A pass that the deadline comes in
+// asks once it has worked off what it has. When it breaks off before that, it
+// asks before it lets the job go (cancelDue).
+func (p *sealedPoolPass) work(ctx context.Context) (ended bool, err error) {
 	s := p.service
 	job, _ := p.lease.snapshot()
 	atDeadline := func() bool { return s.storage.custody().Unix() >= job.ExpiresAt }
 	if atDeadline() {
 		p.askToCancel(ctx, job)
 	}
+	defer func() { p.cancelDue = err != nil && !p.cancelAsked && atDeadline() }()
 	states, err := p.loadStates(ctx, job)
 	if err != nil {
 		return false, err
@@ -113,20 +116,23 @@ func (p *sealedPoolPass) endOrder(ctx context.Context, job auctionJob, input auc
 	return true, nil
 }
 
-// sealedPoolClaimedAt is the time from which the claim on a grant of a sealed
-// job counts, when the claim that was sent at sentAt was answered with the
-// grant. The book answers a claim with the grants that it gave out before as
-// well, and does not extend them. When its first answer was lost, the claim is
-// older than sentAt. Its age is then what the end that the book gives says: every
-// claim asks for the same lease. An end that cannot be read says nothing.
-func sealedPoolClaimedAt(grant trustedrouter.AuctionClaimedGrant, sentAt time.Time, lease time.Duration) time.Time {
-	end, ok := parseAuctionExpiresAt(grant.LeaseExpiresAt)
-	if !ok {
-		return sentAt
-	}
-	// Taken off sentAt, so that the claim goes on being measured on the clock
-	// that sentAt was read on, whatever becomes of the time of day.
-	return sentAt.Add(min(0, end.Add(-lease).Sub(sentAt)))
+// startSealedPoolGrantRenewer renews the claim on a grant of a sealed job, when
+// a claim that was sent at claimSentAt was answered with the grant.
+//
+// The book answers a claim with the grants that it gave out before as well, and
+// does not extend them: when its first answer was lost, a claim is older than
+// the call that brought it. So nothing starts under the grant before the book
+// has confirmed one renewal, which is sent at once. The book's own clock says
+// whether the claim still stood then, and a renewal gives it a whole lease from
+// a moment that is not before the renewal was sent. The claim counts from that
+// sending, as it does with every later renewal, and no clock is compared with
+// another one.
+//
+// A renewal that the book does not answer is sent again after the usual delay.
+// When it refuses one, or the time of a claim as young as claimSentAt is over,
+// the claim is lost.
+func (s *Service) startSealedPoolGrantRenewer(ctx context.Context, batchID, grantID string, claimSentAt time.Time) *auctionGrantRenewer {
+	return s.startGrantRenewer(ctx, batchID, grantID, claimSentAt, false)
 }
 
 // loadStates reads the answers that the job's record names

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -42,8 +44,10 @@ func TestSealedPoolFinishesARefusedJob(t *testing.T) {
 }
 
 // Whether a registration that was not confirmed got to the book is not known,
-// so the order is cancelled once the job is ending, and so it is after a
-// refusal that says nothing of an earlier try. The end does not wait for it.
+// so the order is cancelled once the decision about the job's end is stored, and
+// so it is after a refusal that says nothing of an earlier try. The end does not
+// wait for it: here the book answers only when the job's record is on its way
+// out, and the request can go out as late as that.
 func TestSealedPoolCancelsAnOrderThatMayStand(t *testing.T) {
 	for name, c := range map[string]struct {
 		answer orderAnswer
@@ -59,28 +63,41 @@ func TestSealedPoolCancelsAnOrderThatMayStand(t *testing.T) {
 				if c.answer == nil {
 					w.waitTo(t, w.registerBefore())
 				}
-				w.orders.cancelFn = func(_ context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
-					if _, aj := w.loaded(t, w.service); aj.Ending == nil {
+				var decided atomic.Bool
+				w.hooks.setAfterPut(func(name string) error {
+					if name == w.name && !decided.Load() {
+						_, aj := w.loaded(t, w.service)
+						decided.Store(aj.Ending != nil)
+					}
+					return nil
+				})
+				ending := make(chan struct{})
+				w.hooks.setBeforeDelete(func(name string) error {
+					if name == w.name {
+						close(ending)
+					}
+					return nil
+				})
+				w.orders.cancelFn = func(ctx context.Context, req trustedrouter.AuctionOrderCancelRequest) (*trustedrouter.AuctionOrderCancelResult, error) {
+					if !decided.Load() {
 						t.Error("cancelled before the decision was written")
+					}
+					select {
+					case <-ending:
+					case <-time.After(10 * time.Second):
+						t.Error("the end waits for the cancellation")
+					}
+					if err := sendcheck.Check(ctx); err != nil {
+						t.Errorf("the request may not go out: %v", err)
 					}
 					if !answers {
 						return nil, errors.New("no answer")
 					}
 					return &trustedrouter.AuctionOrderCancelResult{OrderID: req.OrderID, Status: "canceled"}, nil
 				}
-				// The end does not wait: the record is still there when the
-				// cancellation is asked for, and gone when the pass is over.
-				held := make(chan struct{})
-				w.hooks.setBeforeDelete(func(name string) error {
-					if name == w.name {
-						close(held)
-					}
-					return nil
-				})
 				if err := w.pass(t, w.service); err != nil {
 					t.Fatal(err)
 				}
-				<-held
 				w.requireFinished(t, c.end)
 				want := []trustedrouter.AuctionOrderCancelRequest{{OrderID: w.pool.OrderID, APIKeyLookupHash: trustedrouter.LookupHash("owner")}}
 				if !reflect.DeepEqual(w.orders.cancelReqs, want) {
@@ -256,6 +273,43 @@ func TestSealedPoolFinishingStopsAtTheHardEnd(t *testing.T) {
 	}
 }
 
+// A worker stops when the decision is stored and no run is chosen yet, and an
+// answer that the record names is gone before the next worker goes on. That one
+// goes by what is stored then: the item gets an error answer, and the totals
+// count what is left. The decision stays, and nothing is run or settled again.
+func TestSealedPoolAnswerIsGoneAfterTheDecision(t *testing.T) {
+	w, b := runningSealedPool(t)
+	w.lookUntil(t, w.service, func(name string) bool {
+		if name != w.name {
+			return false
+		}
+		_, aj := w.loaded(t, w.service)
+		return aj.Ending != nil
+	})
+	_, stopped := w.loaded(t, w.service)
+	if want := (sealedPoolEnding{Status: StatusCompleted, Code: sealedNotRunCode}); *stopped.Ending != want {
+		t.Fatalf("the decision is %+v, want %+v", *stopped.Ending, want)
+	}
+	w.remove(t, w.answerName(t, 1))
+	w.wait(t, 3*time.Minute)
+	if n := w.drive(t, w.worker(t, "worker-b")); n != 1 {
+		t.Fatalf("%d more passes", n)
+	}
+	summary := w.requireFinished(t, sealedPoolEnd{
+		status: StatusCompleted, codes: []string{"", sealedNotRunCode, ""},
+		prompt: 2 * bookInputTokens, completion: 2 * bookOutputTokens, cost: b.charged,
+	})
+	if summary.Completed != 2 || summary.Failed != 1 {
+		t.Fatalf("the summary counts %d and %d", summary.Completed, summary.Failed)
+	}
+	if want := map[int]int{0: 1, 1: 1, 2: 1}; !maps.Equal(b.runs, want) {
+		t.Fatalf("the items ran %v times, want %v", b.runs, want)
+	}
+	if want := map[string]auctionGrantSettleNumbers{"grant-1": bookNumbers(3)}; !reflect.DeepEqual(b.settled(), want) || len(w.grants.settleReqs) != 1 {
+		t.Fatalf("settled for %+v with %d requests, want %+v", b.settled(), len(w.grants.settleReqs), want)
+	}
+}
+
 // Once the record names the selection nothing changes it: an answer that is
 // lost later is still the one that is named, and what a second worker signs is
 // what the first one signed. The summary that lands first stands.
@@ -369,10 +423,10 @@ func TestSealedPoolFromCreateToRead(t *testing.T) {
 }
 
 // What a grant that was not settled is to be settled for is said before the
-// summary is written: when the job's key is lost right after that write, nobody
-// can read the numbers in the active record any more, and no worker comes back
-// to the job. Every pass that is about to write the summary says it. One that
-// finds the summary has nothing to add.
+// summary is written: when the job's key is lost right after that write, no
+// worker can check the active record any more, and none comes back to the job.
+// Every pass that is about to write the summary says it. One that finds the
+// summary has nothing to add.
 func TestSealedPoolUnsettledIsSaidBeforeTheSummary(t *testing.T) {
 	w := newSealedPoolWork(t, sealedPoolRegistered)
 	w.keep(t, map[int]string{0: "grant-a"}, auctionJobGrant{ID: "grant-a", State: auctionGrantStateOpen})
@@ -390,7 +444,9 @@ func TestSealedPoolUnsettledIsSaidBeforeTheSummary(t *testing.T) {
 		{after: errGatewayStopped, said: 2},
 		{},
 	} {
-		said, stopped := 0, false
+		said := 0
+		// Two error answers can be written at the same time.
+		var stopped atomic.Bool
 		w.hooks.setBeforePut(func(name string) error {
 			if name == w.summaryName() {
 				said = len(w.logged("batch.hard_end"))
@@ -399,7 +455,10 @@ func TestSealedPoolUnsettledIsSaidBeforeTheSummary(t *testing.T) {
 			return nil
 		})
 		w.hooks.setAfterPut(func(name string) error {
-			if stopped = stopped || name == w.summaryName(); stopped {
+			if name == w.summaryName() {
+				stopped.Store(true)
+			}
+			if stopped.Load() {
 				return c.after
 			}
 			return nil

@@ -145,7 +145,7 @@ func (w *sealedPoolWork) steps(t *testing.T) func() []string {
 		note("delete %s", short(name))
 		return nil
 	})
-	register, claim, settle, run := w.orders.registerFn, w.grants.claimFn, w.grants.settleFn, w.executor.fn
+	register, claim, renew, settle, run := w.orders.registerFn, w.grants.claimFn, w.grants.renewFn, w.grants.settleFn, w.executor.fn
 	w.orders.registerFn = func(ctx context.Context, req trustedrouter.AuctionOrderRegisterRequest) (*trustedrouter.AuctionOrderRegisterResult, error) {
 		note("register")
 		return register(ctx, req)
@@ -153,6 +153,10 @@ func (w *sealedPoolWork) steps(t *testing.T) func() []string {
 	w.grants.claimFn = func(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
 		note("claim")
 		return claim(ctx, req)
+	}
+	w.grants.renewFn = func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		note("renew %s", req.GrantID)
+		return renew(ctx, req)
 	}
 	w.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 		note("settle %s", req.GrantID)
@@ -170,9 +174,10 @@ func (w *sealedPoolWork) steps(t *testing.T) func() []string {
 }
 
 // A job from its record to its end, with two grants: each step is stored before
-// the next one is taken. An item is named before its grant is closed, what a
-// grant is settled for is in the record before it is sent, and the cost comes
-// with the write that takes the grant off the list.
+// the next one is taken. No item runs before its grant is listed and the book
+// has confirmed a renewal of it. An item is named before its grant is closed,
+// what a grant is settled for is in the record before it is sent, and the cost
+// comes with the write that takes the grant off the list.
 func TestSealedPoolStepsOfAJob(t *testing.T) {
 	w := newSealedPoolWork(t, nil)
 	b := w.openBook(t, 1, 2)
@@ -202,6 +207,7 @@ func TestSealedPoolStepsOfAJob(t *testing.T) {
 		"claim",
 		"write grant",
 		"record: registered_2, grant-1 open",
+		"renew grant-1",
 		"run item 0",
 		"write answer 0",
 		"record: registered_2, item 0, grant-1 open",
@@ -211,6 +217,7 @@ func TestSealedPoolStepsOfAJob(t *testing.T) {
 		"claim",
 		"write grant",
 		"record: registered_2, item 0, grant-2 open, cost 1020",
+		"renew grant-2",
 		"run item 1",
 		"write answer 1",
 		"record: registered_2, item 0, item 1, grant-2 open, cost 1020",
@@ -377,6 +384,7 @@ func TestSealedPoolGrantAtAHelperProvider(t *testing.T) {
 				"claim",
 				"write grant",
 				"record: registered_2, grant-1 open",
+				"renew grant-1",
 				"record: registered_2, grant-1 closing with 0",
 				"settle grant-1",
 				"record: registered_2",
@@ -603,9 +611,9 @@ func TestSealedPoolAnswerAtTheEndOfTheClaim(t *testing.T) {
 		w.service.lease = time.Hour
 		renew, sent, answered := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		known := make(chan struct{}, 1)
-		var renewals atomic.Int32
+		var waits, renewals atomic.Int32
 		w.service.auctionRenewWait = func(ctx context.Context, _ time.Duration) error {
-			if renewals.Add(1) > 1 {
+			if waits.Add(1) > 1 {
 				known <- struct{}{}
 				<-ctx.Done()
 				return ctx.Err()
@@ -618,8 +626,10 @@ func TestSealedPoolAnswerAtTheEndOfTheClaim(t *testing.T) {
 			}
 		}
 		w.grants.renewFn = func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
-			close(sent)
-			<-answered
+			if renewals.Add(1) > 1 {
+				close(sent)
+				<-answered
+			}
 			return b.answerRenew(ctx, req)
 		}
 		var once sync.Once
@@ -649,126 +659,368 @@ func TestSealedPoolAnswerAtTheEndOfTheClaim(t *testing.T) {
 	})
 }
 
-// The book answers a claim with the grants that it gave out before as well, and
-// they last no longer for it. When the answer to the first claim was lost, the
-// grant is as old as that claim. Nothing is sent under it in the last half
-// minute that the book keeps it for, or later, when the book can have given the
-// same items to another grant. What ran in time is settled.
-func TestSealedPoolClaimIsAsOldAsItIs(t *testing.T) {
+// renewalTimes has the renewals of w's grants answered by answer, and returns the
+// seconds after now at which they were sent. After each one that is not confirmed
+// w.service waits for as long as it means to, with every clock, and after one
+// that is confirmed until the end of its work. A test that goes on after that has
+// another gateway finish the job (finishElsewhere).
+func (w *sealedPoolWork) renewalTimes(t *testing.T, answer func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error)) func() []int {
+	t.Helper()
+	began := w.serviceClock.now()
+	var mu sync.Mutex
+	var times []int
+	confirmed := false
+	w.grants.renewFn = func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		mu.Lock()
+		times = append(times, int(w.serviceClock.now().Sub(began)/time.Second))
+		mu.Unlock()
+		result, err := answer(ctx, req)
+		mu.Lock()
+		confirmed = err == nil
+		mu.Unlock()
+		return result, err
+	}
+	w.service.auctionRenewWait = func(ctx context.Context, d time.Duration) error {
+		mu.Lock()
+		over := confirmed
+		mu.Unlock()
+		if over {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		w.waitWorking(ctx, t, d)
+		return ctx.Err()
+	}
+	return func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(times)
+	}
+}
+
+// finishElsewhere has another gateway finish the job with w's book and provider as
+// they are without a test's own answers.
+func (w *sealedPoolWork) finishElsewhere(t *testing.T) {
+	t.Helper()
+	b := w.book
+	w.hooks.clearHooks()
+	w.grants.claimFn, w.grants.renewFn, w.grants.settleFn, w.orders.cancelFn = b.answerClaim, b.answerRenew, b.answerSettle, b.answerCancel
+	w.executor.fn = b.run
+	w.drive(t, w.worker(t, "worker-after"))
+}
+
+// No item runs under a grant before the book has confirmed a renewal of its
+// claim. The first renewal is sent at once, and the next one half a minute after
+// each that had no answer, for 570 seconds from when the claim was sent. When
+// the book refuses one, or that time is over, the grant is settled with nothing
+// delivered, and its items are left to a later one.
+func TestSealedPoolClaimIsConfirmedFirst(t *testing.T) {
+	everyHalfMinute := func(first, last int) (times []int) {
+		for at := first; at <= last; at += 30 {
+			times = append(times, at)
+		}
+		return times
+	}
 	for name, c := range map[string]struct {
-		// age is how old the claim is when its grant is named again, 0 for one
-		// that the book has not heard of before, and each request waits before it
-		// is sent.
-		age, wait time.Duration
-		// sent are the items that are sent, and renewal is when the claim is
-		// renewed, below zero for never.
-		sent    int
-		renewal time.Duration
+		// decided is the renewal that the book answers, and refused says how.
+		// The ones before it have no answer.
+		decided int
+		refused bool
+		// listed is when the job's record lists the grant.
+		listed  int
+		renewed []int
+		// runs is how many items run, and at which second each of them starts.
+		runs, at int
+		// over is when the pass is over, and settled whether the book still
+		// takes a settlement then.
+		over    int
+		settled bool
 	}{
-		"a new one":                 {0, 140 * time.Second, 3, 200 * time.Second},
-		"half of its time is left":  {300 * time.Second, 140 * time.Second, 1, 0},
-		"a second of it is left":    {569 * time.Second, 0, 3, 0},
-		"no time is left":           {570 * time.Second, 0, 0, -1},
-		"it is over in ten seconds": {590 * time.Second, 0, 0, -1},
+		"the first renewal is confirmed":  {decided: 1, renewed: []int{0}, runs: 3, at: 0, over: 0, settled: true},
+		"the third one is":                {decided: 3, renewed: []int{0, 30, 60}, runs: 3, at: 60, over: 60, settled: true},
+		"the last one in time is":         {decided: 19, renewed: everyHalfMinute(0, 540), runs: 3, at: 540, over: 540, settled: true},
+		"none is":                         {decided: 20, renewed: everyHalfMinute(0, 540), over: 570, settled: true},
+		"none is, and it was listed late": {decided: 20, listed: 20, renewed: everyHalfMinute(20, 560), over: 570, settled: true},
+		"the first one is refused":        {decided: 1, refused: true, renewed: []int{0}, over: 0},
+		"the second one is refused":       {decided: 2, refused: true, renewed: []int{0, 30}, over: 30},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w, b := runningSealedPool(t)
 			w.service.lease = time.Hour
 			b.match()
-			w.grants.claimFn = func(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-				if c.age > 0 {
-					_, _ = b.answerClaim(ctx, req)
+			asked, began := 0, w.serviceClock.now()
+			second := func() int { return int(w.serviceClock.now().Sub(began) / time.Second) }
+			renewed := w.renewalTimes(t, func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+				if asked++; asked < c.decided {
+					return nil, errors.New("no answer")
 				}
-				return nil, errors.New("no answer")
-			}
-			if err := w.pass(t, w.service); err == nil {
-				t.Fatal("the first pass did not fail")
-			}
-			w.grants.claimFn = b.answerClaim
-			w.wait(t, max(c.age, defaultAuctionRetryDelay))
+				if c.refused {
+					b.endClaims()
+				}
+				return b.answerRenew(ctx, req)
+			})
+			w.hooks.setAfterPut(func(name string) error {
+				if strings.Contains(name, "/grants/") {
+					w.wait(t, time.Duration(c.listed)*time.Second)
+				}
+				return nil
+			})
+			var started []int
 			w.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-				w.waitWorking(ctx, t, c.wait)
+				started = append(started, second())
 				return b.run(ctx, owner, endpoint, body, key, grant)
-			}
-			renewal := time.Duration(-1)
-			w.service.auctionRenewWait = func(ctx context.Context, d time.Duration) error {
-				renewal = d
-				<-ctx.Done()
-				return ctx.Err()
 			}
 			if err := w.pass(t, w.service); err != nil {
 				t.Fatal(err)
 			}
-			if len(b.runs) != c.sent || renewal != c.renewal {
-				t.Fatalf("the items ran %v times, and the claim was to be renewed in %s", b.runs, renewal)
+			if !slices.Equal(renewed(), c.renewed) || second() != c.over {
+				t.Fatalf("renewed after %v seconds, over after %d, want %v and %d", renewed(), second(), c.renewed, c.over)
 			}
-			if want := map[string]auctionGrantSettleNumbers{"grant-1": bookNumbers(c.sent)}; !reflect.DeepEqual(b.settled(), want) {
-				t.Fatalf("settled for %+v, want %+v", b.settled(), want)
+			if !slices.Equal(started, slices.Repeat([]int{c.at}, c.runs)) {
+				t.Fatalf("the items started after %v seconds, want %d after %d", started, c.runs, c.at)
 			}
-			w.executor.fn = b.run
-			w.drive(t, w.service)
+			want := map[string]auctionGrantSettleNumbers{}
+			if c.settled {
+				want["grant-1"] = bookNumbers(c.runs)
+			}
+			if got := b.settled(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("settled for %+v, want %+v", got, want)
+			}
+			w.finishElsewhere(t)
 			b.requireFilled(t)
 		})
 	}
 }
 
-// The end that the book gives makes a claim older than the request for it, and
-// never younger, whatever the two clocks say. The claim goes on being measured
-// on the clock that the request's time was read on, which nobody can set.
-func TestSealedPoolClaimedAt(t *testing.T) {
-	const lease = 10 * time.Minute
-	sentAt := time.Now()
-	ends := func(at time.Time) string { return at.UTC().Format(time.RFC3339Nano) }
+// A pass that has lost the job while it waits for the first renewal does not wait
+// for the next one: no request goes out for the job any more.
+func TestSealedPoolClaimOfALostJobIsNotWaitedFor(t *testing.T) {
+	w, b := runningSealedPool(t)
+	b.match()
+	w.grants.renewFn = func(ctx context.Context, _ trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		storageFrom(ctx).publishLoss()
+		return nil, errors.New("no answer")
+	}
+	w.service.auctionRenewWait = func(context.Context, time.Duration) error {
+		t.Error("the pass waits for another renewal")
+		return context.Canceled
+	}
+	if err := w.pass(t, w.service); !errors.Is(err, errLeaseLost) || len(b.runs) != 0 || len(w.grants.renewReqs) != 1 {
+		t.Fatalf("the pass ended with %v; the items ran %v times; %d renewals", err, b.runs, len(w.grants.renewReqs))
+	}
+	w.wait(t, 11*time.Minute)
+	w.finishElsewhere(t)
+	b.requireFilled(t)
+}
+
+// Until a renewal is confirmed the check before a send refuses, and from then on
+// the claim counts from when that renewal was sent: not from the claim, and not
+// from the answer. Here the claim's records take five seconds and the answer to
+// the renewal twenty.
+func TestSealedPoolClaimCountsFromItsRenewal(t *testing.T) {
+	w, b := runningSealedPool(t, 3)
+	w.service.lease = time.Hour
+	began := w.serviceClock.now()
+	waitTo := func(ctx context.Context, second int) {
+		w.waitWorking(ctx, t, began.Add(time.Duration(second)*time.Second).Sub(w.serviceClock.now()))
+	}
+	w.hooks.setAfterPut(func(name string) error {
+		if strings.Contains(name, "/grants/") {
+			w.wait(t, 5*time.Second)
+		}
+		return nil
+	})
+	renewed := w.renewalTimes(t, func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		waitTo(ctx, 25)
+		return b.answerRenew(ctx, req)
+	})
+	checked := false
+	w.executor.fn = func(ctx context.Context, _, _ string, _ []byte, _ string, _ trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+		checked = true
+		for _, check := range []struct {
+			second int
+			want   error
+		}{{25, nil}, {574, nil}, {575, errAuctionGrantLost}} {
+			waitTo(ctx, check.second)
+			if err := sendcheck.Check(ctx); !errors.Is(err, check.want) {
+				t.Errorf("after %d seconds the check says %v, want %v", check.second, err, check.want)
+			}
+		}
+		return 0, "", nil, trustedrouter.AuctionGrantOutcome{Authorized: true}, errAuctionGrantLost
+	}
+	w.look(t.Context(), w.service)
+	if !checked || !slices.Equal(renewed(), []int{5}) {
+		t.Fatalf("an item ran %t, renewed after %v seconds", checked, renewed())
+	}
+	w.finishElsewhere(t)
+	b.requireFilled(t)
+}
+
+// The check of an item that somehow got as far as a send before the claim was
+// confirmed refuses it.
+func TestSealedPoolCheckBeforeTheClaimIsConfirmed(t *testing.T) {
+	w, _ := runningSealedPool(t)
+	pass, ctx := w.begin(t, w.service)
+	sent, answered := make(chan struct{}), make(chan struct{})
+	w.grants.renewFn = func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+		close(sent)
+		<-answered
+		return &trustedrouter.AuctionGrantRenewResult{}, nil
+	}
+	renewer := w.service.startSealedPoolGrantRenewer(ctx, w.id, "grant-1", w.serviceClock.now())
+	defer renewer.stop()
+	item, _ := w.service.sealedPoolItemContext(ctx, pass.op, 0, renewer)
+	<-sent
+	if err := sendcheck.Check(item); !errors.Is(err, errAuctionGrantLost) {
+		t.Errorf("before the renewal is confirmed the check says %v", err)
+	}
+	close(answered)
+	renewer.awaitConfirmed(ctx)
+	if err := sendcheck.Check(item); err != nil {
+		t.Errorf("after the renewal is confirmed the check says %v", err)
+	}
+}
+
+// The book answers a claim with the grants that it gave out before as well, and
+// they last no longer for it. When the answer to the first claim was lost, the
+// grant is as old as that claim, and the book can give its items to another
+// grant 600 seconds after it. Whether it still stands is what the book says to
+// the first renewal. Neither the gateway's clock nor the end that comes with the
+// grant makes a difference.
+func TestSealedPoolClaimThatWasGivenOutBefore(t *testing.T) {
 	for name, c := range map[string]struct {
-		end string
-		age time.Duration
+		ahead time.Duration
+		end   func(string) string
 	}{
-		"it is new":                      {ends(sentAt.Add(lease)), 0},
-		"it was answered a moment later": {ends(sentAt.Add(lease + time.Second)), 0},
-		"the book's clock is far ahead":  {ends(sentAt.Add(time.Hour)), 0},
-		"it is a second old":             {ends(sentAt.Add(lease - time.Second)), time.Second},
-		"it is nearly over":              {ends(sentAt.Add(10 * time.Second)), 590 * time.Second},
-		"it is long over":                {ends(sentAt.Add(-time.Hour)), 70 * time.Minute},
-		"it has no end":                  {"", 0},
-		"its end has no form":            {"in ten minutes", 0},
-		"its end is in the year one":     {"0001-01-01T00:00:00Z", 0},
+		"the clocks agree":                       {},
+		"the gateway's clock is a minute behind": {ahead: -time.Minute},
+		"the gateway's clock is a minute ahead":  {ahead: time.Minute},
+		"the grant has no end":                   {end: func(string) string { return "" }},
+		"its end cannot be read":                 {end: func(string) string { return "in ten minutes" }},
+	} {
+		// The claim is named again after 590 seconds, and listing it takes so
+		// long that the renewal is sent a second before its end or after it.
+		for renewedAt, runs := range map[int]int{599: 3, 601: 0} {
+			t.Run(fmt.Sprintf("%s, renewed after %d seconds", name, renewedAt), func(t *testing.T) {
+				w, b := runningSealedPool(t)
+				w.service.now = func() time.Time { return w.serviceClock.now().Add(c.ahead) }
+				b.match()
+				w.grants.claimFn = func(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+					_, _ = b.answerClaim(ctx, req)
+					return nil, errors.New("no answer")
+				}
+				renewed := w.renewalTimes(t, b.answerRenew)
+				if err := w.pass(t, w.service); err == nil {
+					t.Fatal("the first pass did not fail")
+				}
+				w.wait(t, 590*time.Second)
+				w.grants.claimFn = func(ctx context.Context, req trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
+					answer, err := b.answerClaim(ctx, req)
+					if c.end != nil {
+						for i := range answer.Grants {
+							answer.Grants[i].LeaseExpiresAt = c.end(answer.Grants[i].LeaseExpiresAt)
+						}
+					}
+					return answer, err
+				}
+				w.hooks.setAfterPut(func(name string) error {
+					if strings.Contains(name, "/grants/") {
+						w.wait(t, time.Duration(renewedAt-590)*time.Second)
+					}
+					return nil
+				})
+				if err := w.pass(t, w.service); err != nil {
+					t.Fatal(err)
+				}
+				if len(b.runs) != runs || !slices.Equal(renewed(), []int{renewedAt}) {
+					t.Fatalf("the items ran %v times, renewed after %v seconds", b.runs, renewed())
+				}
+				want := map[string]auctionGrantSettleNumbers{}
+				if runs > 0 {
+					want["grant-1"] = bookNumbers(runs)
+				}
+				if got := b.settled(); !reflect.DeepEqual(got, want) {
+					t.Fatalf("settled for %+v, want %+v", got, want)
+				}
+				w.finishElsewhere(t)
+				b.requireFilled(t)
+			})
+		}
+	}
+}
+
+// The first renewals of all grants that one claim brings are sent together. A
+// grant that is worked on after another one does not wait for it: its claim is
+// confirmed by then, and counts from the start.
+func TestSealedPoolClaimsAreConfirmedTogether(t *testing.T) {
+	for name, c := range map[string]struct{ first, runs int }{
+		"the first one takes 569 seconds": {569, 3},
+		"the first one takes 570 seconds": {570, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := sealedPoolClaimedAt(trustedrouter.AuctionClaimedGrant{GrantID: "grant-1", LeaseExpiresAt: c.end}, sentAt, lease)
-			if age := sentAt.Sub(got); age != c.age || !strings.Contains(got.String(), " m=") {
-				t.Fatalf("the claim counts from %s, %s before the request, want %s", got, age, c.age)
+			w, b := runningSealedPool(t, 1, 2)
+			w.service.lease = time.Hour
+			b.match()
+			b.match()
+			renewed := w.renewalTimes(t, b.answerRenew)
+			w.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				status, id, answer, outcome, err := b.run(ctx, owner, endpoint, body, key, grant)
+				if bookIndex(t, key) == 0 {
+					waitUntil(t, func() bool { return len(renewed()) == 2 })
+					w.waitWorking(ctx, t, time.Duration(c.first)*time.Second)
+				}
+				return status, id, answer, outcome, err
 			}
+			if err := w.pass(t, w.service); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(renewed(), []int{0, 0}) || len(b.runs) != c.runs {
+				t.Fatalf("renewed after %v seconds; the items ran %v times", renewed(), b.runs)
+			}
+			w.finishElsewhere(t)
+			b.requireFilled(t)
 		})
 	}
 }
 
-// The check before a send reads the clock when it has the lock of the claim. A
-// claim that ends while the check waits for that lock lets nothing be sent.
-func TestSealedPoolClaimEndsInTheWaitForItsLock(t *testing.T) {
-	for name, left := range map[string]time.Duration{"it ends": 0, "a second is left": time.Second} {
+// After what is asked about the job, the check before a send asks for the claim
+// and waits for nothing there: it answers while the claim's lock is held. So the
+// job cannot end between the two unseen, and neither can the claim.
+func TestSealedPoolCheckWaitsForNoClaim(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(w *sealedPoolWork, op *storageOperation)
+		want   error
+	}{
+		"a second before the end":     {func(w *sealedPoolWork, _ *storageOperation) { w.serviceClock.advance(4 * time.Second) }, nil},
+		"the claim's time is over":    {func(w *sealedPoolWork, _ *storageOperation) { w.serviceClock.advance(5 * time.Second) }, errAuctionGrantLost},
+		"the job's lease is over":     {func(w *sealedPoolWork, _ *storageOperation) { w.serviceClock.advance(2 * time.Minute) }, errLeaseLost},
+		"the job is another worker's": {func(_ *sealedPoolWork, op *storageOperation) { op.publishLoss() }, errLeaseLost},
+		"the job's hard end has come": {func(w *sealedPoolWork, _ *storageOperation) { w.clocks.advance(5 * time.Second) }, errHardEnd},
+		"it has on the running clock": {func(w *sealedPoolWork, _ *storageOperation) { w.clocks.advanceRunning(5 * time.Second) }, errHardEnd},
+	} {
 		t.Run(name, func(t *testing.T) {
 			w, _ := runningSealedPool(t)
+			w.waitTo(t, w.endBound()-5)
 			pass, ctx := w.begin(t, w.service)
-			claimedAt := w.serviceClock.now().Add(5*time.Second + left - 570*time.Second)
-			renewer := w.service.startAuctionGrantRenewer(ctx, w.id, "grant-1", claimedAt)
+			// Five seconds are left of the claim, as of the job.
+			renewer := w.service.startAuctionGrantRenewer(ctx, w.id, "grant-1", w.serviceClock.now().Add(-565*time.Second))
 			defer renewer.stop()
 			item, _ := w.service.sealedPoolItemContext(ctx, pass.op, 0, renewer)
 			if err := sendcheck.Check(item); err != nil {
 				t.Fatalf("five seconds before the end: %v", err)
 			}
-			id, answer := make(chan string, 1), make(chan error, 1)
 			renewer.mu.Lock()
-			go func() {
-				id <- goroutineID()
-				answer <- sendcheck.Check(item)
-			}()
-			if !waitInFunction(<-id, ".(*auctionGrantRenewer).held", 10*time.Second) {
-				t.Error("the check did not ask for the claim")
-			}
-			w.serviceClock.advance(5 * time.Second)
-			renewer.mu.Unlock()
-			if err := <-answer; left == 0 && !errors.Is(err, errAuctionGrantLost) || left > 0 && err != nil {
-				t.Fatalf("with %s left: %v", left, err)
+			defer renewer.mu.Unlock()
+			c.change(w, pass.op)
+			answer := make(chan error, 1)
+			go func() { answer <- sendcheck.Check(item) }()
+			select {
+			case err := <-answer:
+				if !errors.Is(err, c.want) {
+					t.Fatalf("the check says %v, want %v", err, c.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the check waits for the claim's lock")
 			}
 		})
 	}
@@ -885,8 +1137,9 @@ func TestSealedPoolOutcomes(t *testing.T) {
 
 // The book's answers to a settlement. One that decides nothing leaves the
 // numbers in the record, to be sent again, and no item runs before that. An
-// answer that does not name the grant is one of them, whatever else it says: the
-// book may have made that very settlement, and says so when it is asked again. A
+// answer that does not name the grant, or does not say that it is settled, is
+// one of them, whatever else it says: the book may have made that very
+// settlement, and says so when it is asked again. A
 // refusal for certain ends the matter: the grant is charged with nothing, and
 // its items keep their answers.
 func TestSealedPoolSettlements(t *testing.T) {
@@ -897,6 +1150,8 @@ func TestSealedPoolSettlements(t *testing.T) {
 			return &right, nil
 		},
 		"it names no grant": func(right settled) (*settled, error) { right.GrantID = ""; return &right, nil },
+		"it is pending":     func(right settled) (*settled, error) { right.Status = "pending"; return &right, nil },
+		"it has no status":  func(right settled) (*settled, error) { right.Status = ""; return &right, nil },
 		"it says nothing":   func(settled) (*settled, error) { return nil, nil },
 		"the Pool is off":   nil,
 	} {

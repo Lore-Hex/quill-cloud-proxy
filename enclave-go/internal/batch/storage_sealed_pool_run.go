@@ -244,8 +244,11 @@ type sealedPoolPass struct {
 	// cancelAsked says that this pass has asked the book at the job's deadline
 	// to cancel its order (askToCancel), cancelErr is the error that came back,
 	// and orderEnded says that the book has told the pass that the order has
-	// ended. canceling waits for the cancellation that the end asks for.
+	// ended. cancelDue says that the pass broke off its work after the deadline
+	// and has not asked yet. canceling waits for the cancellation that the end
+	// asks for.
 	cancelAsked bool
+	cancelDue   bool
 	cancelErr   error
 	orderEnded  bool
 	canceling   sync.WaitGroup
@@ -325,6 +328,12 @@ func (s *Service) passSealedPoolJob(ctx context.Context, stored StoredObject, aj
 		if stopped := op.check(); stopped != nil {
 			err = stopped
 		}
+	}
+	if pass.cancelDue {
+		// Not in the work's context, which can have ended. As long as the
+		// worker holds the job the request goes out, and whatever comes of it
+		// the pass ends as it would have.
+		pass.askToCancel(storageContext(leaseCtx, op), aj)
 	}
 	stopHeartbeat()
 	// Once the lease was lost or its context has ended, nothing more is

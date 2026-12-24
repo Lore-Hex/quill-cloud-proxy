@@ -154,20 +154,26 @@ is ending, so nothing is charged, and the hold comes back as "Money" says.
    is before H, by both clocks that a managed job goes by. That is the check of the
    managed worker; the lease of the Pool's worker is not joined to it today and has to
    be. The pass that finishes a job after H (rule 16) is asked the same, but for the
-   time. Only letting go of the lease is not asked for it. What a gateway fetches to
-   check a provider, its public evidence, carries nothing of an item, is not paid and
-   serves all items, so it need not ask. What was sent before one of these ended can
-   still arrive after it. Then the store's generation and the book decide whether it
-   counts.
+   time. There are two exceptions. Letting go of the lease is not asked for the time
+   either. And the request to cancel the order that rule 18 sends once the job's decision
+   is stored does not need the lease: it is an effort of its own, may go out after the
+   job's record is gone, and is still asked for the epoch, the marker and H. What a
+   gateway fetches to check a provider, its public evidence, carries nothing of an item,
+   is not paid and serves all items, so it need not ask. What was sent before one of
+   these ended can still arrive after it. Then the store's generation and the book decide
+   whether it counts.
 10. **An item also needs its portion.** It is started, sent and sent again only while the worker holds
     the claim on the portion, and is started only while the longest time that an item takes, nine
-    minutes today, is left before H on the custody clock. A claim's time counts from when the book gave
-    it: one that the book repeats, because its first answer was lost, has only what is left. As today,
-    an item's result counts if it was ready while the claim was held, and is dropped if not. That
-    deadline of nine minutes and the rules for what an outcome means are the ordinary Pool's ("Worker
-    execution" in `batch-api.md`): an outcome that an ordinary Pool job would keep becomes the item's
-    signed answer, and where an ordinary job leaves the item to a later portion, so does a sealed one.
-    What an answer may say and how it is stored follow the rules of sealed items.
+    minutes today, is left before H on the custody clock. The worker renews a claim as soon as it has
+    it, and starts nothing under it before the book has confirmed one renewal. A claim's time counts
+    from the sending of the last renewal that the book confirmed. So it does not matter how old a claim
+    is when the worker learns of it, after an answer that was lost for example: the book's own clock
+    says whether it still stands, and no clock is compared with another one. As today, an item's result
+    counts if it was ready while the claim was held, and is dropped if not. That deadline of nine
+    minutes and the rules for what an outcome means are the ordinary Pool's ("Worker execution" in
+    `batch-api.md`): an outcome that an ordinary Pool job would keep becomes the item's signed answer,
+    and where an ordinary job leaves the item to a later portion, so does a sealed one. What an answer
+    may say and how it is stored follow the rules of sealed items.
 11. **A settlement needs no claim.** Its numbers are in the record before it is sent and never change
     after that. Until H, whoever holds the job sends them again until the book has decided. An answer
     such as `503` decides nothing, and neither does one that names another portion. Then one write of
@@ -318,8 +324,10 @@ row is gone, and nobody pays for an item twice.
 
 The tool for this does not take a Pool job's id today. It does before `accept`, and gives nothing back for an order
 that is not final. It makes one payment for a claim, under the next number of the order's payments, and only when
-it was told how many there were before. So two people never make the same one, and all together stay within the
-charge. Which items a payment was for stands in the claim's record.
+it was told how many there were before. The number belongs to the claim: it is written down with the claim before
+the payment is made, and every repeat for that claim uses the same number. So two people never make the same one,
+one claim is never paid twice, and all together stay within the charge. Which items a payment was for stands in the
+claim's record.
 
 ## Who sees what
 
