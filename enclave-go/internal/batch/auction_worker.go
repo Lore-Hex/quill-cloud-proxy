@@ -628,7 +628,7 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 	if s.auction == nil {
 		// Without the Pool's clients the worker only looks for sealed jobs
 		// that are due.
-		if s.lookForSealedPoolJobs(ctx, time.Time{}) {
+		if s.lookForSealedPoolJobs(ctx, time.Time{}, false) {
 			return defaultAuctionLivePollInterval
 		}
 		return defaultAuctionScanInterval
@@ -636,7 +636,7 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 	if nextPoll := s.auctionWorker.quietUntil; !nextPoll.IsZero() {
 		s.auctionWorker.quietUntil = time.Time{}
 		if s.now().Before(nextPoll) {
-			return s.lookBeforeNextPoll(ctx, nextPoll)
+			return s.lookBeforeNextPoll(ctx, nextPoll, false)
 		}
 	}
 	tickStart := s.now()
@@ -647,7 +647,7 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 			// No scan comes in this tick, so sealed jobs are looked for on
 			// their own.
 			if s.auctionWorker.sealedLook != nil {
-				return s.lookBeforeNextPoll(ctx, s.now().Add(s.auction.QuietPollInterval))
+				return s.lookBeforeNextPoll(ctx, s.now().Add(s.auction.QuietPollInterval), true)
 			}
 		}
 		return s.auction.QuietPollInterval
@@ -685,7 +685,7 @@ func (s *Service) runAuctionTick(ctx context.Context) time.Duration {
 		s.scanAuctionJobsWhenDue(ctx)
 	}
 	if s.auctionWorker.scanUnlisted {
-		return s.lookBeforeNextPoll(ctx, nextPoll)
+		return s.lookBeforeNextPoll(ctx, nextPoll, true)
 	}
 	return max(nextPoll.Sub(s.now()), 0)
 }
