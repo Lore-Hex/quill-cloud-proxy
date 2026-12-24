@@ -68,12 +68,12 @@ func (f *sealedFinishFixture) openWritten(name string, data []byte) (string, err
 	ctx, protector := context.Background(), f.service.storage.protector
 	switch {
 	case name == f.summaryAt:
-		summary, err := sealedfmt.ParseSummary(data)
-		if err != nil {
+		// The parser takes a signature of 64 bytes and no other.
+		if _, err := sealedfmt.ParseSummary(data); err != nil {
 			return "", err
 		}
 		signed, _, _ := strings.Cut(string(data), `,"sig":"`)
-		return strings.Replace(signed, hex.EncodeToString(f.batch.HeaderHash[:]), "HEADER", 1) + fmt.Sprintf(`,"sig":%d bytes}`, len(summary.Sig)), nil
+		return strings.Replace(signed, hex.EncodeToString(f.batch.HeaderHash[:]), "HEADER", 1) + `,"sig":64 bytes}`, nil
 	case strings.Contains(name, "/answers/"):
 		answer, state, err := sealedfmt.ParseStoredAnswer(data)
 		if err != nil {
