@@ -226,7 +226,7 @@ func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return reject(err)
 	}
-	ctx := req.Context()
+	ctx, sends := sendcheck.WithWatch(req.Context())
 	out := req.Clone(sendcheck.With(ctx, func() error {
 		return t.cache.checkSend(ctx, p)
 	}))
@@ -259,7 +259,12 @@ func (t *confAITransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}}
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
-		t.cache.invalidate(p)
+		// Other requests are sent under the same proof. That the check on this
+		// one's context refused it, or that its own time was over, says nothing
+		// about the provider.
+		if !sends.Refused() && ctx.Err() == nil {
+			t.cache.invalidate(p)
+		}
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {

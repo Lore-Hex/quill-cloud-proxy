@@ -828,6 +828,80 @@ func TestFetchOnceForACanceledInvocation(t *testing.T) {
 	})
 }
 
+// TestConfAIProofOutlivesOneItem: the items for confidential-ai are sent under
+// one proof. The end of one of them, by its check or by its context, says
+// nothing about the provider: another one that has its connection already is
+// still sent. When the provider fails, the proof ends for both, as before.
+func TestConfAIProofOutlivesOneItem(t *testing.T) {
+	failed := errors.New("connection refused")
+	for _, tc := range []struct {
+		name string
+		// The first item's check refuses from this question on: 2 is asked
+		// before its connection, under the proof, and 3 when it is there.
+		refuseAt int
+		dial     func(cancel func()) error // what else happens to its connection
+		ended    error
+		keeps    bool
+	}{
+		{name: "refused before its connection", refuseAt: 2, ended: errClaimEnded, keeps: true},
+		{name: "refused when its connection is there", refuseAt: 3, ended: errClaimEnded, keeps: true},
+		{name: "canceled", dial: func(cancel func()) error { cancel(); return context.Canceled }, ended: context.Canceled, keeps: true},
+		{name: "the provider fails", dial: func(func()) error { return failed }, ended: failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option, log := confAITestRoute(), &sendLog{}
+			client := confidentialAIForSealedPool(t, option, log)
+			transport := client.(*multiClient).direct["confidential-ai"].httpc.Transport.(*confAITransport)
+			connect, dials := transport.dial, 0
+			firstCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			transport.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				// The second item connects first, and then waits for the first one.
+				if dials++; dials == 2 && tc.dial != nil {
+					return nil, tc.dial(cancel)
+				}
+				return connect(ctx, network, address)
+			}
+			invoke := func(ctx context.Context) invocationEnd {
+				ctx, sends := sendcheck.WithWatch(ctx)
+				req, body := sealedPoolSendRequest(option.Model)
+				var out bytes.Buffer
+				err := client.InvokeStreaming(ctx, req, body, &out, option)
+				return invocationEnd{answer: out.String(), refused: sends.Refused(), err: err}
+			}
+
+			asked, connected, goOn := 0, make(chan struct{}), make(chan struct{})
+			second := make(chan invocationEnd, 1)
+			go func() {
+				second <- invoke(sendcheck.With(t.Context(), func() error {
+					if asked++; asked == 3 {
+						close(connected)
+						<-goOn
+					}
+					return nil
+				}))
+			}()
+			select {
+			case <-connected:
+			case got := <-second:
+				t.Fatalf("control: the second item ended before it had its connection: %q, %v", got.answer, got.err)
+			}
+			first := invoke(sendcheck.With(firstCtx, (&sendLog{refuseAt: tc.refuseAt}).check))
+			if !errors.Is(first.err, tc.ended) || first.refused != (tc.refuseAt > 0) || first.answer != "" {
+				t.Errorf("the first item = %q, refused %v, %v; want %v", first.answer, first.refused, first.err, tc.ended)
+			}
+			close(goOn)
+			got, received := <-second, slices.Contains(log.sent(), "the item")
+			if tc.keeps && (!got.answered() || !received) {
+				t.Errorf("the second item = %q, %v, sent %v; want its answer", got.answer, got.err, received)
+			}
+			if !tc.keeps && (!errors.Is(got.err, errConfAI) || received) {
+				t.Errorf("the second item = %q, %v, sent %v; want none under a proof that has ended", got.answer, got.err, received)
+			}
+		})
+	}
+}
+
 // TestSealedPoolItemIsNotGivenToAHelperProcess: a provider that is reached
 // through a separate process gets no item of a sealed batch, whatever the
 // check answers, since that process cannot ask it. The process is not started.
