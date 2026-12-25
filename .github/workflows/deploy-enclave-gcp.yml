@@ -193,7 +193,14 @@ jobs:
             sleep 20
           done
 
+  # Beside the image builds, which take three times as long. Like them it
+  # waits for the train: a run that yields would hold the queue for its six
+  # minutes, and on Dec 25 four in a row did. ci.yml has run all of this for
+  # the same commit (tools/test_superseded_rollout.py), so a run that yields
+  # leaves nothing untested.
   test:
+    needs: train
+    if: ${{ needs.train.outputs.proceed == 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -246,8 +253,8 @@ jobs:
   # push run is already queued behind it for a descendant commit that is
   # still on main with green CI (or has already rolled one out). If so, it
   # skips green before building or touching the trust page, and the newer run
-  # ships both. If that newer run then fails or is cancelled before its
-  # rollout succeeds, its rescue-skipped job re-runs the newest skipped run.
+  # ships both. If that newer run then fails before its rollout promotes a
+  # region, its rescue-skipped job re-runs the newest skipped run.
   # Manual dispatches never skip. Unclear evidence proceeds.
   # Bot trust-artifact commits never start a run: trust-page/** is not in the
   # push paths above (tools/test_superseded_rollout.py checks both).

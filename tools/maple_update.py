@@ -18,7 +18,7 @@ import maple_policy as policy
 REPOSITORY = "Lore-Hex/quill-cloud-proxy"
 FILES = ("image.eif", "pcr.json", "SHA256SUMS", "handoff.json")
 MAX_ARCHIVE = 350 * 1024 * 1024
-CI_JOBS = 49  # of ci.yml, each part of a divided job one of its own
+CI_JOBS = 50  # of ci.yml, each part of a divided job one of its own
 
 
 def gh(*args):

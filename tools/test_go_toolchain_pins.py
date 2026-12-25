@@ -62,7 +62,7 @@ STAGE_PINS = {
     ("enclave-go/tools/kms-denial-probe/Dockerfile", "build"): BUILDERS["builder"],
 }
 SETUP_GO = {
-    ".github/workflows/ci.yml": 3,
+    ".github/workflows/ci.yml": 4,
     ".github/workflows/deploy-enclave-gcp.yml": 1,
     ".github/workflows/publish-aws-eif.yml": 1,
 }
