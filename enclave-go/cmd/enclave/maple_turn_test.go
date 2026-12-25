@@ -13,20 +13,40 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
 
-const mapleTurnWindow = 65 * time.Second
+const (
+	mapleTurnWindow    = 65 * time.Second // for tries that share a session
+	ownMapleTurnWindow = 85 * time.Second
+)
 
 func itemOfABatch(ctx context.Context) context.Context {
 	return context.WithValue(ctx, batchExecutionContextKey{}, true)
 }
 
-// leaveNoMapleTurn takes the turns that items have at Maple now and returns how
-// many that were.
+// checked gives ctx a check, as the items of a sealed batch have. Such a try
+// opens a session with Maple of its own.
+func checked(ctx context.Context) context.Context {
+	return sendcheck.With(ctx, func() error { return nil })
+}
+
+// leaveNoMapleTurn takes the turns that items have at Maple now, of either kind,
+// and returns how many there were for those that share a session.
 func leaveNoMapleTurn() (taken int) {
+	for mapleSessions.Try(context.Background()) == nil {
+	}
+	for mapleRequests.Try(context.Background()) == nil {
+		taken++
+	}
+	return taken
+}
+
+func leaveNoOwnMapleTurn() (taken int) {
 	for mapleSessions.Try(context.Background()) == nil {
 		taken++
 	}
@@ -140,8 +160,8 @@ func TestItemsTakeTurnsAtMaple(t *testing.T) {
 					t.Fatalf("routed around %d candidates, want %d", route.RoutedAround(), tc.around)
 				}
 				if tc.open == "maple" {
-					if left := leaveNoMapleTurn(); left != 12 {
-						t.Fatalf("%d turns are left, want all 12", left)
+					if left := leaveNoMapleTurn(); left != 30 {
+						t.Fatalf("%d turns are left, want all 30", left)
 					}
 				}
 			})
@@ -176,20 +196,25 @@ func TestItemThatWaitsForMapleHoldsNoCircuit(t *testing.T) {
 	})
 }
 
-// TestEveryTryAtMapleCountsAsASession: a retry opens a session of its own, for an
-// item as for any other request.
-func TestEveryTryAtMapleCountsAsASession(t *testing.T) {
+// TestEveryTryAtMapleCounts: a retry counts like the first try, for an item as
+// for any other request. A try counts either among those that open a session of
+// their own or among those that share one.
+func TestEveryTryAtMapleCounts(t *testing.T) {
 	stubTransientRetrySleep(t)
 	for _, tc := range []struct {
 		name     string
 		ordinary bool
+		own      bool // opens a session of its own
 		provider string
 		requests int
-		left     int // turns that items have afterwards
+		sharing  int // turns that items have afterwards
+		owning   int // the same, for items with a session of their own
 	}{
-		{"items", false, "maple", 4, 18 - 12},
-		{"requests that are no items", true, "maple", 3, 18 - 9},
-		{"requests elsewhere", true, "other", 3, 12},
+		{"items", false, false, "maple", 17, 60 - 51, 12},
+		{"requests that are no items", true, false, "maple", 13, 60 - 39, 12},
+		{"items with their own session", false, true, "maple", 4, 30, 15 - 12},
+		{"requests with their own session", true, true, "maple", 3, 30, 15 - 9},
+		{"requests elsewhere", true, false, "other", 3, 30, 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -197,6 +222,9 @@ func TestEveryTryAtMapleCountsAsASession(t *testing.T) {
 				ctx := t.Context()
 				if !tc.ordinary {
 					ctx = itemOfABatch(ctx)
+				}
+				if tc.own {
+					ctx = checked(ctx)
 				}
 				for range tc.requests {
 					client := &providerCalls{start: time.Now(), fail: func(call int) error {
@@ -209,8 +237,8 @@ func TestEveryTryAtMapleCountsAsASession(t *testing.T) {
 						t.Fatalf("control: called %v, err %v, want three tries", client.called, err)
 					}
 				}
-				if left := leaveNoMapleTurn(); left != tc.left {
-					t.Fatalf("%d turns are left, want %d", left, tc.left)
+				if owning, sharing := leaveNoOwnMapleTurn(), leaveNoMapleTurn(); owning != tc.owning || sharing != tc.sharing {
+					t.Fatalf("%d turns with an own session and %d that share are left, want %d and %d", owning, sharing, tc.owning, tc.sharing)
 				}
 			})
 		})
@@ -316,4 +344,65 @@ func TestItemWhoseTimeEndsBeforeItsTurnAsksNobody(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestATryWithoutASharedSessionTakesATurnForItsOwn: when there is no shared
+// helper, neither items of a batch nor other requests open more sessions than
+// they may.
+func TestATryWithoutASharedSessionTakesATurnForItsOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		isolateProviderCircuits(t)
+		alone := mapleAlone{}
+		ask := func(ctx context.Context) error {
+			_, err := throughTheProviders(ctx, &alone, routesAt("maple"))
+			return err
+		}
+		if err := ask(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := ask(itemOfABatch(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+		// Of 15 sessions two are taken, and items may have 12.
+		if left := leaveNoOwnMapleTurn(); left != 11 {
+			t.Fatalf("%d turns left for items, want 11", left)
+		}
+		for range 5 { // the last ones only if this opens no circuit
+			if err := ask(itemOfABatch(t.Context())); !errors.Is(err, maple.ErrCapacityExhausted) || alone.opened != 2 {
+				t.Fatalf("err = %v with %d sessions opened, want a refusal and 2", err, alone.opened)
+			}
+		}
+		for range 2 { // of the 15, these are left to other requests
+			if err := ask(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 5 {
+			if err := ask(t.Context()); !errors.Is(err, maple.ErrCapacityExhausted) || alone.opened != 4 {
+				t.Fatalf("err = %v with %d sessions opened, want a refusal and 4", err, alone.opened)
+			}
+		}
+		// A session may take 20 seconds to open, so these turns last longer than
+		// the front's minute.
+		time.Sleep(ownMapleTurnWindow - 1)
+		if err := ask(t.Context()); !errors.Is(err, maple.ErrCapacityExhausted) {
+			t.Fatalf("err = %v before the window ended, want a refusal", err)
+		}
+		time.Sleep(time.Second)
+		if err := ask(t.Context()); err != nil || alone.opened != 5 {
+			t.Fatalf("err = %v with %d sessions opened a window later, want 5", err, alone.opened)
+		}
+	})
+}
+
+// mapleAlone is Maple without a shared helper.
+type mapleAlone struct{ opened int }
+
+func (m *mapleAlone) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+	if err := maple.OwnSessionTurn(ctx); err != nil {
+		return err
+	}
+	m.opened++
+	_, err := io.WriteString(out, providerStreamTestResponse)
+	return err
 }

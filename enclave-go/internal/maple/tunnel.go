@@ -65,9 +65,6 @@ func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) htt
 			return
 		}
 		defer conn.Close()
-		deadline := time.Now().Add(10 * time.Minute)
-		_ = conn.SetDeadline(deadline)
-		_ = upstream.SetDeadline(deadline)
 		stop := context.AfterFunc(ctx, func() { _ = conn.Close(); _ = upstream.Close() })
 		defer stop()
 		if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
@@ -76,11 +73,56 @@ func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) htt
 		if buffered.Flush() != nil {
 			return
 		}
-		done := make(chan struct{})
-		out := guard.guarded(upstream, r.Host == mapleFront)
-		go func() { _, _ = io.Copy(out, buffered); _ = upstream.Close(); close(done) }()
-		_, _ = io.Copy(conn, upstream)
-		_ = conn.Close()
-		<-done
+		splice(conn, buffered, upstream, guard.guarded(upstream, r.Host == mapleFront))
 	})
 }
+
+// tunnelIdle is how long a connection may carry nothing. The shared helper's
+// connection serves many requests, so it has no limit as a whole.
+const tunnelIdle = 10 * time.Minute
+
+// tunnelStuck is how long one piece may take to get out. A side that closed while
+// a piece for the other was stuck shows only then.
+const tunnelStuck = time.Minute
+
+// splice copies what the helper sends (in) to out, which writes to upstream, and
+// upstream's answers to conn, until one side ends or neither says anything.
+func splice(conn net.Conn, in io.Reader, upstream net.Conn, out io.Writer) {
+	alive := func() {
+		deadline := time.Now().Add(tunnelIdle)
+		_ = conn.SetReadDeadline(deadline)
+		_ = upstream.SetReadDeadline(deadline)
+	}
+	alive()
+	copyAll := func(side net.Conn, to io.Writer, from io.Reader) {
+		_, _ = io.Copy(pieceWriter{to, func() {
+			alive()
+			_ = side.SetWriteDeadline(time.Now().Add(tunnelStuck))
+		}}, onlyReader{from})
+		// Both: the other copy may be waiting for either.
+		_ = conn.Close()
+		_ = upstream.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		copyAll(upstream, out, in)
+	}()
+	copyAll(conn, conn, upstream)
+	<-done
+}
+
+// pieceWriter notes each piece before it goes on.
+type pieceWriter struct {
+	io.Writer
+	note func()
+}
+
+func (w pieceWriter) Write(piece []byte) (int, error) {
+	w.note()
+	return w.Writer.Write(piece)
+}
+
+// onlyReader keeps io.Copy from handing the copy to the reader or the kernel,
+// which would write many pieces as one.
+type onlyReader struct{ io.Reader }
