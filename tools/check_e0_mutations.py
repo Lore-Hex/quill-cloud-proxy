@@ -58,7 +58,7 @@ add("M27 permit changed attempt key", C, "|| key != p.key", "|| (false && key !=
 add("M28 permit changed client", C, "|| client != p.client", "|| (false && client != p.client)", P+"/different_client", [P+"/different_client"])
 add("M29 reject different stored nonce even when marked", S, "if !marked && decoded.Data.IdempotentReplay", "if decoded.Data.IdempotentReplay", M+"/marked_different_nonce", [M+"/marked_different_nonce"])
 
-add("M30 drift transport retry proof", A, "for attempt := 1; attempt <= policy.attempts; attempt++ {", 'for attempt := 1; attempt <= policy.attempts; attempt++ { if attempt > 1 { bootAuthHeader += "drift" }', R, [R])
+add("M30 retry proof for another path", A, "attemptCtx, attemptBootAuth = c.aroundNodes(", "attemptCtx, _ = c.aroundNodes(", R, [R])
 add("M31 redispatch marked chat", "cmd/enclave/main.go", "if !marked {", "if !marked || marked {", H, [H], cmd)
 
 print(f"COPY: {copy}", flush=True)

@@ -387,13 +387,13 @@ func TestServeOneStageCLostAckReplayExecutesAndFinalizesOnce(t *testing.T) {
 			prime["spend_lease"] = map[string]any{"token": token, "lease_status": "active"}
 			var attempts, allocations, finalizations atomic.Int32
 			var originalBody []byte
-			var originalProof string
+			var originalPath string
 			var stored map[string]any
 			gateway := trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
 				case spendlease.RegisterPath:
 					return replayHTTPResponse(r, 200, `{"data":{"verified":true}}`), nil
-				case spendlease.AuthorizePath:
+				case spendlease.AuthorizePath, "/v1" + spendlease.AuthorizePath:
 					raw, err := io.ReadAll(r.Body)
 					if err != nil {
 						return nil, err
@@ -404,15 +404,26 @@ func TestServeOneStageCLostAckReplayExecutesAndFinalizesOnce(t *testing.T) {
 					}
 					receipt, ok := body["spend_lease_admission"].(string)
 					if !ok {
+						if r.URL.Path != spendlease.AuthorizePath {
+							t.Errorf("the first authorize went to %s", r.URL.Path)
+						}
 						return stageCMarkerlessHTTPResponse(r, map[string]any{"data": prime})
 					}
 					if body["invocation_nonce"] != nil {
 						t.Error("Stage C sent an ordinary nonce")
 					}
+					// Each attempt is signed by this boot for the path it is sent to.
+					proof, err := spendlease.SignAuthorize(signer, http.MethodPost, r.URL.Path, raw)
+					if err != nil {
+						return nil, err
+					}
+					if r.Header.Get(spendlease.BootAuthHeader) != proof.HeaderValue() {
+						t.Errorf("reserve at %s is not signed for that path", r.URL.Path)
+					}
 					if attempts.Add(1) == 1 {
 						allocations.Add(1)
 						originalBody = append([]byte(nil), raw...)
-						originalProof = r.Header.Get(spendlease.BootAuthHeader)
+						originalPath = r.URL.Path
 						stored = stageCMarkerlessAuthorization("original-committed", stageCLocalEndpoint, "local-snapshot")
 						stored["requested_model"] = stageCMarkerlessModel
 						stored["route_candidates"] = []any{map[string]any{"endpoint_id": stageCLocalEndpoint, "model": stageCMarkerlessModel, "upstream_model": "gpt-4o-mini", "provider": "local-snapshot", "usage_type": "Credits"}}
@@ -426,8 +437,8 @@ func TestServeOneStageCLostAckReplayExecutesAndFinalizesOnce(t *testing.T) {
 						}
 						return nil, io.ErrUnexpectedEOF
 					}
-					if !bytes.Equal(raw, originalBody) || originalProof == "" || r.Header.Get(spendlease.BootAuthHeader) != originalProof {
-						t.Error("reserve retry changed body/proof")
+					if !bytes.Equal(raw, originalBody) || originalPath != spendlease.AuthorizePath || r.URL.Path != "/v1"+spendlease.AuthorizePath {
+						t.Errorf("reserve retry changed its body, or its path is %s after %s", r.URL.Path, originalPath)
 					}
 					stored["idempotent_replay"] = true
 					stored["stage_d"] = map[string]any{"eligible": false, "reason": "replayed"}

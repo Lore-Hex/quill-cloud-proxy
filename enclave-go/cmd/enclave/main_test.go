@@ -193,7 +193,7 @@ func TestSettlementRetryQueueRetriesSettleAndBroadcast(t *testing.T) {
 		UsageType:       "Credits",
 	}
 	job := settlementRetryJob{
-		trGateway:     trustedrouter.New(server.URL, "internal", server.Client()),
+		trGateway:     trustedrouter.New(server.URL, "internal", routerPaths(t, server.Client())),
 		authorization: authz,
 		requestLogID:  retryRequestLogID,
 		clientContext: &types.ClientContext{
@@ -7295,7 +7295,7 @@ func TestServeOneResponsesNonStreamingFailsClosedWhenSettleFails(t *testing.T) {
 	}))
 	defer server.Close()
 
-	trGateway := trustedrouter.New(server.URL, "internal-token", server.Client())
+	trGateway := trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client()))
 	serverConn, client := net.Pipe()
 	defer client.Close()
 	go serveOne(context.Background(), serverConn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, trGateway, nil)
@@ -8829,7 +8829,7 @@ func newFusionGatewayRecorder(t *testing.T) (*trustedrouter.Client, *fusionGatew
 			t.Fatalf("unexpected control-plane path %s", r.URL.Path)
 		}
 	}))
-	return trustedrouter.New(server.URL, "internal-token", server.Client()), recorder, server.Close
+	return trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client())), recorder, server.Close
 }
 
 // callRendezvous holds each scripted provider call until the expected number

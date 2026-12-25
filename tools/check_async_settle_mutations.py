@@ -63,8 +63,8 @@ mutations = [
      'return &SettleResult{CostMicrodollars: 2, CostMicrodollarsKnown: true}, false, ""',
      "TestAsyncAllSyncRequiredReasons"),
     ("E_changed_retry_payload", source,
-     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {",
-     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {\n"
+     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tattemptCtx := retryCtx\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {",
+     "if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {\n\t\tattemptCtx := retryCtx\n\t\tfor attempt := 1; attempt <= policy.attempts; attempt++ {\n"
      "if attempt > 1 { raw = []byte(strings.Replace(string(raw), `\"input_tokens\":1`, `\"input_tokens\":2`, 1)) }",
      "TestAsyncResponseDecisionsAndRetryIdentity/server_error"),
     ("F_catalog_reprice", source,
@@ -79,7 +79,7 @@ mutations = [
      '(!ed25519.Verify(key, parts.SigningInput, parts.Signature) && false)',
      "TestAsyncTicketSignatureVerification/zero_signature"),
     ("legacy-fallback-when-snapshot-sync-available", source,
-     'result, hard, err := c.snapshotSyncSettlement(retryCtx, endpoint, raw, hash, a.charge, auth)',
+     'result, hard, err := c.snapshotSyncSettlement(aroundNodesContext(retryCtx), endpoint, raw, hash, a.charge, auth)',
      'result, hard, err := (*SettleResult)(nil), true, errors.New("network")',
      "TestAsyncSnapshotSyncRecovery/finalized_fixture"),
     ("refund-on-cleanup-timeout", "cmd/enclave/main.go",

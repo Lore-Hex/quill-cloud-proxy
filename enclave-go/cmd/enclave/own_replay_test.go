@@ -45,7 +45,7 @@ type replayControlPlane struct {
 
 func (p *replayControlPlane) gateway(t *testing.T) *trustedrouter.Client {
 	t.Helper()
-	return trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{
+	return trustedrouter.New("https://trustedrouter.com", "internal-token", routerPaths(t, &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			raw, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -90,7 +90,7 @@ func (p *replayControlPlane) gateway(t *testing.T) *trustedrouter.Client {
 			t.Errorf("unexpected control-plane path %s", r.URL.Path)
 			return respond(500, `{}`)
 		}),
-	})
+	}))
 }
 
 func (p *replayControlPlane) counts() (authorizes, settles, refunds int) {

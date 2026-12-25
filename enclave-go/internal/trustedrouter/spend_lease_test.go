@@ -74,13 +74,13 @@ func TestAuthorizeBootAuthSignsExactWireBody(t *testing.T) {
 	}
 }
 
-func TestAuthorizeRetriesReuseIdenticalBodyAndBootAuthHeader(t *testing.T) {
+func TestAuthorizeRetriesReuseIdenticalBodySignedForEachPath(t *testing.T) {
 	signer, err := receipt.NewSigner()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var bodies [][]byte
-	var bootAuthHeaders []string
+	var sent []*http.Request
 	attempts := 0
 	client := New("http://127.0.0.1:18080", "internal", &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		body, readErr := io.ReadAll(request.Body)
@@ -88,26 +88,26 @@ func TestAuthorizeRetriesReuseIdenticalBodyAndBootAuthHeader(t *testing.T) {
 			t.Fatal(readErr)
 		}
 		bodies = append(bodies, body)
-		bootAuthHeaders = append(bootAuthHeaders, request.Header.Get(spendlease.BootAuthHeader))
+		sent = append(sent, request)
 		attempts++
 		status := http.StatusServiceUnavailable
 		responseBody := `{"error":{"type":"service_unavailable"}}`
-		if attempts == 2 {
+		if attempts == 3 {
 			status = http.StatusOK
 			responseBody = `{"data":{"authorization_id":"auth-1","workspace_id":"ws-1"}}`
 		}
 		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewBufferString(responseBody)), Request: request}, nil
 	})})
-	client.authorizeRetry = retryPolicy{attempts: 2, sleep: func(_ context.Context, _ time.Duration) error { return nil }}
+	client.authorizeRetry = retryPolicy{attempts: 3, sleep: func(_ context.Context, _ time.Duration) error { return nil }}
 	client.ConfigureSpendLeaseShadow(signer, nil)
 	if _, err := client.Authorize(t.Context(), "sk-test", &qtypes.OpenAIChatRequest{Model: "model-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) {
-		t.Fatalf("retry bodies differ:\n%s\n%s", bodyAt(bodies, 0), bodyAt(bodies, 1))
+	if len(bodies) != 3 || !bytes.Equal(bodies[0], bodies[1]) || !bytes.Equal(bodies[0], bodies[2]) {
+		t.Fatalf("retry bodies differ:\n%s\n%s\n%s", bodyAt(bodies, 0), bodyAt(bodies, 1), bodyAt(bodies, 2))
 	}
-	if len(bootAuthHeaders) != 2 || bootAuthHeaders[0] == "" || bootAuthHeaders[0] != bootAuthHeaders[1] {
-		t.Fatalf("retry boot auth headers differ: %q", bootAuthHeaders)
+	for i, r := range sent {
+		requireAttempt(t, signer, r, i+1, spendlease.AuthorizePath, bodies[i])
 	}
 }
 

@@ -62,13 +62,12 @@ func TestStageCColdGrantTierCapabilityReplayMatrix(t *testing.T) {
 						}
 						calls, holds := 0, 0
 						var original []byte
-						var proof string
 						c.authorizeRetry = retryPolicy{attempts: 2}
 						c.httpc.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 							raw, _ := io.ReadAll(r.Body)
 							calls++
-							if stageCCapacity(t, c) != after || observed.messages.Load() != 1 || observed.digests.Load() != 1 {
-								t.Fatal("retry spent capacity or re-signed")
+							if stageCCapacity(t, c) != after || observed.messages.Load() != 1 || int(observed.digests.Load()) != 2*calls-1 {
+								t.Fatal("retry spent capacity or signed another receipt")
 							}
 							if calls == 1 {
 								var body map[string]any
@@ -82,12 +81,14 @@ func TestStageCColdGrantTierCapabilityReplayMatrix(t *testing.T) {
 									t.Fatal("wire changed supplied tier")
 								}
 								holds++
-								original, proof = raw, r.Header.Get(spendlease.BootAuthHeader)
+								original = raw
+								requireAttempt(t, signer, r, 1, spendlease.AuthorizePath, raw)
 								return nil, io.ErrUnexpectedEOF
 							}
-							if !bytes.Equal(raw, original) || proof == "" || proof != r.Header.Get(spendlease.BootAuthHeader) {
-								t.Fatal("lost-ack retry changed bytes/proof")
+							if !bytes.Equal(raw, original) {
+								t.Fatal("lost-ack retry changed bytes")
 							}
+							requireAttempt(t, signer, r, calls, spendlease.AuthorizePath, raw)
 							var replay map[string]any
 							if err := json.Unmarshal(stageCReplayFixture(t), &replay); err != nil {
 								t.Fatal(err)

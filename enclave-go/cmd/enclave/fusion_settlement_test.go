@@ -54,7 +54,7 @@ func TestFusionSettlementFinalization(t *testing.T) {
 				var settleBodies []map[string]any
 				authorizations, charges := 0, 0
 				settled := map[string]bool{}
-				gateway := trustedrouter.New("https://trustedrouter.com", "internal", &http.Client{
+				gateway := trustedrouter.New("https://trustedrouter.com", "internal", routerPaths(t, &http.Client{
 					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 						var body map[string]any
 						if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -102,7 +102,7 @@ func TestFusionSettlementFinalization(t *testing.T) {
 							return nil, errors.New("unexpected path")
 						}
 					}),
-				})
+				}))
 				req := &types.OpenAIChatRequest{Model: model, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hello"}}}
 				provider := &fusionSettlementLLM{}
 				if scenario.cancel {
