@@ -38,21 +38,23 @@ func goroutineID() string {
 	return fields[1]
 }
 
+// allStacks is the state and the stack of every goroutine at one moment, the
+// calling one first.
+func allStacks() []byte {
+	for buf := make([]byte, 1<<16); ; buf = make([]byte, 2*len(buf)) {
+		if n := runtime.Stack(buf, true); n < len(buf) {
+			return buf[:n]
+		}
+	}
+}
+
 // waitInFunction waits until goroutine id is in a function whose name
 // contains part, and reports whether it was within the time.
 func waitInFunction(id, part string, within time.Duration) bool {
 	header := "goroutine " + id + " ["
 	deadline := time.Now().Add(within)
 	for time.Now().Before(deadline) {
-		buf := make([]byte, 1<<16)
-		for {
-			n := runtime.Stack(buf, true)
-			if n < len(buf) {
-				buf = buf[:n]
-				break
-			}
-			buf = make([]byte, 2*len(buf))
-		}
+		buf := allStacks()
 		if at := bytes.Index(buf, []byte(header)); id != "" && at >= 0 {
 			stack := buf[at:]
 			if end := bytes.Index(stack, []byte("\n\n")); end >= 0 {
