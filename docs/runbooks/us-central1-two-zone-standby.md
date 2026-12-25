@@ -24,6 +24,36 @@ automatically deleted. The receipt must cover both zones, the exact same
 instances before and after the gate, direct TLS-bound attestation, a terminal
 stream and its settlement. Qualification is not promotion.
 
+**The standby can work on customers' batches.** Off the balancer and off DNS
+does not mean idle. A gateway takes jobs from the shared batch store when its
+batch service runs and its image has access to that store. A release gives
+this access to the image that it rolls out and takes it from no older one:
+that is a separate cleanup (`docs/design/batch-api.md`, "Deployment
+invariants", step 6), which has to count the standby among the instances that
+still need their image's access. So treat the standby as a live worker from
+its start. Even before it is qualified it can take customers' batches and
+eligible Pool orders. To claim a sealed job, it must hold that job's epoch key
+and have current permission to use it. While it is outside the inventory, no
+release replaces it or marks it before a stop, and it goes on with the image
+that it was staged with.
+
+**What a release sees of it.** At entry a release looks up the image of each
+machine outside the inventory and compares its digest with the signed custody
+list. A digest that is listed, or an image that cannot be resolved, fails that
+round with `outside_inventory`, and without a round that passes the rollout
+does not start. Expect this while the original group runs the same digest. A
+resolved digest that is not listed gets no refusal and no warning of its own,
+and that says nothing about its access to the batch store.
+
+**There is no procedure yet to remove it.** The standby may hold an epoch's
+key, so the rule of "Removing or replacing a gateway machine" in
+[enclave-deploy-debugging.md](./enclave-deploy-debugging.md) counts for it:
+it is not scaled down or deleted by hand, and its removal waits for a
+procedure of its own. So agree with the release maintainers on the handover
+below before you apply. If there is no plan for it, stop after the run without
+`apply`. After the qualification, also after one that failed, list the
+standby's machines and tell the release maintainers before the next rollout.
+
 **Traffic handover.** Keep the old group until the replacement passes the
 normal release gates. Before promotion explicitly reconcile both repositories:
 the deploy inventory, primary MIG references, DNS discovery tag, backend
