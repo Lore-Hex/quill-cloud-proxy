@@ -132,6 +132,26 @@ are replaced together too. Every gate, the readiness hold included, is as long
 as it was. Every limit still allows for two holds: a zone with room for only
 one more VM replaces them one at a time, as before.
 
+**2026-12-25.** US East has had three VMs since it grew, all in `us-east4-a`, and
+two per zone was one short: in all five rollouts read (12-24 and 12-25) two were
+replaced together and the third after them, 26 minutes against 13 to 14 in every
+other region. The floor is now three per zone. A roll still makes no more new
+VMs than the group has; the region had 12 of its 300 C3 vCPUs in use.
+
+The release's two image builds no longer wait for the workflow's own `test` job
+(6 minutes), which runs beside them. `build-and-release` needs both, so nothing
+is pushed, tagged, signed or deployed before the tests have passed. The builds
+leave the image archive and its records as artifacts of the run, also when the
+tests fail; the archive is kept for three days, and after that a retry has to
+run all of the run's jobs.
+
+What the rest of a region's time is, for the next reader: 7 to 8 minutes to
+drain, 13 to 14 for the roll (10 of them the readiness hold), 1 to 2 for the
+per-instance gate, 3 to 5 until the monitors have seen it, 5 for the watch and
+2 to 3 to come back. One pass of the DNS reconciler takes about 58 seconds, most
+of it the pace of attestations (90 a minute per region, below Google's quota,
+which clients share), and that is what a faster rollout would need raised.
+
 ## Not verified
 
 No production run has rolled with the wider surge yet. The tests run the real wave runner and

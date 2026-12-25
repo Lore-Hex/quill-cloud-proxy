@@ -277,8 +277,15 @@ jobs:
           --sha "${GITHUB_SHA}"
           --event "${{ github.event_name }}"
 
+  # Two builds of the image and a comparison, without credentials. What they
+  # leave is this run's artifacts (the image archive and its records): nothing
+  # is pushed, tagged, signed or deployed. It runs beside `test`, and
+  # build-and-release, which does those things, waits for both. It does wait
+  # for the train, since a run that yields would hold the queue until its
+  # builds had ended. The archive is kept for three days: to retry a run whose
+  # `test` failed longer ago, re-run all of its jobs, not the failed ones.
   qualify-image:
-    needs: [test, gate-on-ci, train]
+    needs: [gate-on-ci, train]
     if: ${{ needs.train.outputs.proceed == 'true' }}
     permissions:
       contents: read

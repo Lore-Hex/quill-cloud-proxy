@@ -564,21 +564,25 @@ func TestStartupRealRequestRecorder(t *testing.T) {
 					panic(err)
 				}
 			}
-			enclaveOptedAdmission.Store(nil)
-			before := testing.AllocsPerRun(100, run)
-			enclaveOptedAdmission.Store(&startupAdmission{harness: h})
-			got := testing.AllocsPerRun(100, run)
-			enclaveOptedAdmission.Store(nil)
-			after := testing.AllocsPerRun(100, run)
-			t.Logf("real request allocations: baseline %g..%g, installed %g", min(before, after), max(before, after), got)
-			// The complete request includes maps whose bucket allocation varies
-			// with the runtime seed. Use the existing live oracle's 16-allocation
-			// classes here; hook and ordinary recorder checks above require zero.
-			class := func(v float64) int { return (int(v) + 15) / 16 }
-			if class(got) != class(max(before, after)) {
-				t.Fatalf("real request allocation class differs: %g vs baseline %g", got, max(before, after))
+			// The race detector makes pools drop items at random, so requests
+			// differ by some forty allocations, and the means of a thousand by
+			// up to two. The least that a request takes, when no pool dropped
+			// anything, is exact: one in twenty gets there.
+			least := func() float64 {
+				low := testing.AllocsPerRun(1, run)
+				for range 500 {
+					low = min(low, testing.AllocsPerRun(1, run))
+				}
+				return low
 			}
-
+			enclaveOptedAdmission.Store(nil)
+			without := least()
+			enclaveOptedAdmission.Store(&startupAdmission{harness: h})
+			with := least()
+			enclaveOptedAdmission.Store(nil)
+			if with != without {
+				t.Fatalf("real request allocations: %g with the recorder, %g without", with, without)
+			}
 		})
 	}
 }

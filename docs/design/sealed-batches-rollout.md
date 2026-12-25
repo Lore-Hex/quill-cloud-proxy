@@ -236,7 +236,7 @@ The successful release gives more overlap than one fleet-wide ten-minute
 wait, but no guaranteed spare margin for custody. `tools/deploy-gcp-mig.sh`
 uses a 600-second MIG readiness hold, zero unavailable and substitute
 replacement. Fixed surge defaults to three; for an autoscaled group it is
-`max(3, zones × max(2, ceil(regionalSize/2)))`. RUNNING precedes secrets,
+`max(3, zones × max(3, ceil(regionalSize/2)))`. RUNNING precedes secrets,
 certificates and serving; the workflow allows 5–8 minutes for GCA tokens.
 The hold is not ten minutes after custody starts or accepts its list.
 

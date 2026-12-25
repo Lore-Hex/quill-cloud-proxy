@@ -23,7 +23,9 @@ class IAMScopeTests(unittest.TestCase):
     def test_parser_fuzz_gate_has_fixed_work_and_a_hard_watchdog(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
         step = next(item for item in jobs["enclave-go"]["steps"] if item.get("name") == "Fuzz AWS sealed-bootstrap parsers")
-        self.assertEqual(step["if"], "matrix.tags == 'cloud_aws,llm_multi'")
+        self.assertEqual(step["if"], "matrix.tags == 'cloud_aws,llm_multi' && matrix.part == 'checks'")
+        self.assertIn("cloud_aws,llm_multi", jobs["enclave-go"]["strategy"]["matrix"]["tags"])
+        self.assertIn("checks", jobs["enclave-go"]["strategy"]["matrix"]["part"])
         self.assertFalse(step.get("continue-on-error", False))
         self.assertEqual(step["env"]["GOMAXPROCS"], "2")
         commands = [line.strip() for line in step["run"].splitlines() if line.strip() and not line.lstrip().startswith("#")]
@@ -34,19 +36,19 @@ class IAMScopeTests(unittest.TestCase):
 
     def test_mock_policy_checks_are_enforced_by_required_ci(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-        required = jobs["trust-page-validation"]
-        self.assertEqual(required["permissions"], {"contents": "read"})
-        self.assertNotIn("if", required)
-        self.assertFalse(required.get("continue-on-error", False))
-        # Immediately after the full checkout and the question of what changed:
-        # only a pull request of a gateway's published record goes without it.
-        scope, policy = required["steps"][1:3]
-        self.assertEqual(scope["id"], "scope")
-        self.assertNotIn("if", scope)
-        self.assertEqual(required["steps"][0]["with"]["fetch-depth"], 0)
+        # The required check passes only if this job did (test_gateway_rollout.py).
+        self.assertIn("trust-tools", jobs["trust-page-validation"]["needs"])
+        for name in ("trust-page-validation", "published-record"):
+            self.assertEqual(jobs[name]["permissions"], {"contents": "read"})
+            self.assertFalse(jobs[name].get("continue-on-error", False))
+        tools = jobs["trust-tools"]
+        self.assertEqual(tools["permissions"], {"contents": "read"})
+        self.assertFalse(tools.get("continue-on-error", False))
+        self.assertEqual(tools["steps"][0]["with"]["fetch-depth"], 0)
+        policy = next(s for s in tools["steps"] if s.get("name") == "Validate import and signer policies with mocked AWS")
         self.assertEqual(policy["working-directory"], "tools/aws-secrets")
         self.assertEqual(policy["timeout-minutes"], 10)
-        self.assertEqual(policy["if"], "steps.scope.outputs.record_only != 'true'")
+        self.assertEqual(policy["if"], "matrix.part == 'rollout'")
         self.assertFalse(policy.get("continue-on-error", False))
         self.assertEqual(policy["env"]["AWS_CONFIG_FILE"], "/dev/null")
         self.assertEqual(policy["env"]["AWS_SHARED_CREDENTIALS_FILE"], "/dev/null")
