@@ -190,7 +190,7 @@ class GcpLaunchPolicyTests(unittest.TestCase):
         command = 'bash tools/reconcile-gcp-batch-image-access.sh grant "${IMAGE_DIGEST}" '
         self.assertEqual([line.strip() for line in workflow.splitlines()
                           if "reconcile-gcp-batch-image-access.sh" in line], ["run: " + command + uri])
-        for script, modes in (("reconcile-gcp-batch-image-access.sh", ["grant", "prune"]),
+        for script, modes in (("reconcile-gcp-batch-image-access.sh", ["grant"]),
                               ("provision-gcp-batch-resources.sh", [""])):
             source = (REPO_ROOT / "tools" / script).read_text()
             # Evaluate only the pure argument guard. No cloud commands.
@@ -220,31 +220,16 @@ class GcpLaunchPolicyTests(unittest.TestCase):
                       provision)
         self.assertEqual(re.findall(r"gcloud storage buckets [^ ]+ ([^ ]+)", provision),
                          ['"gs://${BATCH_BUCKET}"'] * 4)
-        self.assertEqual(re.findall(r"gcloud storage buckets (\S+) (\S+)", reconcile), [
-            ("add-iam-policy-binding", '"gs://${BATCH_BUCKET}"'),
-            ("get-iam-policy", '"${resource}"'),
-            ("remove-iam-policy-binding", '"${resource}"'),
+        # The grant script only gives. What takes the access away is held to these same
+        # two resources by its own tests (tools/test_prune_batch_image_access.py).
+        self.assertEqual(re.findall(r"gcloud (?:storage|kms) (\S+) (\S+) (\S+)", reconcile), [
+            ("buckets", "add-iam-policy-binding", '"gs://${BATCH_BUCKET}"'),
+            ("keys", "add-iam-policy-binding", '"${KMS_RESOURCE}"'),
         ])
-        rule = re.search(r"^batch_resource\(\) \{\n.*?^\}", reconcile, re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(rule)
-        for name, expected in (("gs://batch", 0), ("projects/p/keys/box", 0), ("gs://other", 1),
-                               ("gs://batch/", 1), ("projects/p/keys/other", 1)):
-            with self.subTest(name=name):
-                result = subprocess.run(
-                    ["/bin/bash", "-c", rule[0] + '\nbatch_resource "$1"', "guard", name],
-                    env={"PATH": "/nonexistent", "BATCH_BUCKET": "batch", "KMS_RESOURCE": "projects/p/keys/box"},
-                    capture_output=True, check=False,
-                )
-                self.assertEqual(result.returncode, expected)
-                self.assertEqual(result.stdout, b"")
-        for function in ("policy_members", "remove_member"):
-            body = reconcile.split(function + "() {", 1)[1].split("\n}", 1)[0]
-            self.assertIn('local resource="$1"', body)
-            self.assertIn('batch_resource "${resource}" || return 2\n'
-                          '  if [[ "${resource}" == "gs://${BATCH_BUCKET}" ]]; then\n'
-                          '    gcloud storage buckets ', body)
-            self.assertIn(function + ' "gs://${BATCH_BUCKET}" roles/storage.objectAdmin', reconcile)
-            self.assertIn(function + ' "${KMS_RESOURCE}" roles/cloudkms.cryptoKeyEncrypterDecrypter', reconcile)
+        self.assertEqual(reconcile.count("gcloud "), 2)
+        prune = (root / "prune_batch_image_access.py").read_text()
+        self.assertEqual(re.findall(r"gs://[a-z0-9-]+|cryptoKeys/[a-z0-9-]+", prune.split('"""', 2)[2]),
+                         ["gs://quill-cloud-proxy-batch-artifacts", "cryptoKeys/batch-envelope"])
 
     def test_gcp_rollout_grants_before_rollout_and_never_prunes_in_same_release(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "deploy-enclave-gcp.yml").read_text()
@@ -254,6 +239,7 @@ class GcpLaunchPolicyTests(unittest.TestCase):
 
         assert workflow.index(grant) < workflow.index(first_rollout)
         assert prune not in workflow
+        assert "prune_batch_image_access" not in workflow
         assert workflow.count("tr-batch-release@quill-cloud-proxy.iam.gserviceaccount.com") == 1
         assert "native_batch_enabled" not in workflow
         assert "environment: batch-release" in workflow

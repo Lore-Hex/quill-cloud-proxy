@@ -2604,12 +2604,13 @@ owner-managed holds through the `held` decision if later. Nobody may delete
 or overwrite a retained object before that period ends.
 
 The batch bucket still needs workload listing and its existing batch
-access. `tools/reconcile-gcp-batch-image-access.sh` grants and prunes
-`roles/storage.objectAdmin` there; that bucket grant cannot reach the
-reporting bucket. Release maintainers must make its grant and prune paths
-and tests preserve this separation. Check the reporting bucket's pool
-grant and effective permissions before collection and after each release
-reconciliation, including grant and prune. Demonstrate allowed workload
+access. `tools/reconcile-gcp-batch-image-access.sh` grants
+`roles/storage.objectAdmin` there, and `tools/prune_batch_image_access.py`
+prunes it; that bucket grant cannot reach the reporting bucket. Release
+maintainers must make both tools and their tests preserve this separation.
+Check the reporting bucket's pool grant and effective permissions before
+collection and after each release reconciliation, including grant and
+prune. Demonstrate allowed workload
 creation and refused workload list, body get, metadata get, overwrite and
 delete. An unrelated identity outside those grants must be refused all
 six operations, including creation. Demonstrate allowed list, body and metadata reads for
