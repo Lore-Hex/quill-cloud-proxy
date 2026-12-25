@@ -132,7 +132,7 @@ func runPrivatemodeTestChild(t *testing.T) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = fmt.Fprintf(w, "port=%s sha256=%s workspace=%s", flags["--port"], manifestSHA, flags["--workspace"])
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Minute}
 	_ = srv.Serve(ln)
 }
 

@@ -69,9 +69,12 @@ func startFakeCustodySidecar(t *testing.T, handler http.HandlerFunc) *fakeCustod
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := &http.Server{ReadHeaderTimeout: 2 * time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fake.requests.Add(1)
-		body, _ := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return // the check gave up before its request was all here
+		}
 		fake.mu.Lock()
 		fake.method, fake.path, fake.contentType, fake.body = r.Method, r.URL.Path, r.Header.Get("Content-Type"), string(body)
 		fake.mu.Unlock()

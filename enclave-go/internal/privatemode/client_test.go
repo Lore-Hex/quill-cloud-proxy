@@ -129,7 +129,7 @@ func TestLocalClientTracksInFlightThroughRestrictedTransportAndStreamHTTP(t *tes
 	hold := make(chan struct{})
 	ln := &inMemoryListener{conns: make(chan net.Conn, 4), closed: make(chan struct{})}
 	srv := &http.Server{
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: 2 * time.Minute,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("chunk1"))

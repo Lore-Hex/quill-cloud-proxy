@@ -477,7 +477,7 @@ func TestNearAIRoutingMissComesOnlyFromTheSidecarUnpinnedRefusal(t *testing.T) {
 		body   string
 	}
 	var reply atomic.Pointer[sidecarReply]
-	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := &http.Server{ReadHeaderTimeout: 2 * time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/verify-near-ai" {
 			http.NotFound(w, r)
 			return

@@ -102,10 +102,12 @@ func TestDrainForceCancelsStuckRequestButWaitsForCleanup(t *testing.T) {
 			t.Error("server did not wait for cancellation cleanup")
 		default:
 		}
+		released := time.Now()
 		close(cleanup)
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
+		atOnce(t, released, "shutdown finished after the cleanup")
 	})(t)
 }
 

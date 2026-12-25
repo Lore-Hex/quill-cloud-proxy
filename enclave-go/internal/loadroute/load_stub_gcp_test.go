@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -554,47 +555,48 @@ func TestLoadStubResponses(t *testing.T) {
 		{"lost", "", -1, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newStubPipe(t, loadHost, true, tc.reply)
-			parent := upstreamcert.WithCarrier(t.Context())
-			ctx := parent
-			if tc.name == "unattributed" {
-				ctx = httptrace.WithClientTrace(parent, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { upstreamcert.Reset(parent) }})
-			}
-			if tc.name == "scheduled-limit" {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(parent, 2*time.Minute)
-				defer cancel()
-			}
-			r, err := exampleStubWork(t, "managed").send(ctx, p.adapter)
-			var body []byte
-			var readErr error
-			if r != nil {
-				body, readErr = io.ReadAll(r)
-				_ = r.Close()
-			}
-			p.close()
-			if p.starts.Load() != 1 || p.connections.Load() != 1 {
-				t.Fatal("followed, retried or skipped")
-			}
-			if tc.want > 0 {
-				if err != nil || r == nil || r.status != tc.want {
-					t.Fatal("provider status lost")
+			synctest.Test(t, func(t *testing.T) {
+				p := newStubPipe(t, loadHost, true, tc.reply)
+				parent := upstreamcert.WithCarrier(t.Context())
+				ctx := parent
+				if tc.name == "unattributed" {
+					ctx = httptrace.WithClientTrace(parent, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { upstreamcert.Reset(parent) }})
 				}
-				if readErr != nil || r.contentType != tc.wantType || string(body) != tc.wantBody {
-					t.Fatalf("reply metadata or body changed: read=%v type=%q body=%q", readErr, r.contentType, body)
+				sent := time.Now()
+				r, err := exampleStubWork(t, "managed").send(ctx, p.adapter)
+				var body []byte
+				var readErr error
+				if r != nil {
+					body, readErr = io.ReadAll(r)
+					_ = r.Close()
 				}
-				if tc.name == "scheduled-limit" {
-					var fields []string
-					for i := range reflect.TypeOf(*r).NumField() {
-						fields = append(fields, reflect.TypeOf(*r).Field(i).Name)
+				if took := time.Since(sent); took != 0 { // not even for a Retry-After
+					t.Errorf("the reply took %s, want it at once", took)
+				}
+				p.close()
+				if p.starts.Load() != 1 || p.connections.Load() != 1 {
+					t.Fatal("followed, retried or skipped")
+				}
+				if tc.want > 0 {
+					if err != nil || r == nil || r.status != tc.want {
+						t.Fatal("provider status lost")
 					}
-					if !reflect.DeepEqual(fields, []string{"status", "contentType", "body", "cancel"}) {
-						t.Fatalf("unexpected reply fields %v", fields)
+					if readErr != nil || r.contentType != tc.wantType || string(body) != tc.wantBody {
+						t.Fatalf("reply metadata or body changed: read=%v type=%q body=%q", readErr, r.contentType, body)
 					}
+					if tc.name == "scheduled-limit" {
+						var fields []string
+						for i := range reflect.TypeOf(*r).NumField() {
+							fields = append(fields, reflect.TypeOf(*r).Field(i).Name)
+						}
+						if !reflect.DeepEqual(fields, []string{"status", "contentType", "body", "cancel"}) {
+							t.Fatalf("unexpected reply fields %v", fields)
+						}
+					}
+				} else if r != nil || err == nil || tc.want == 0 && !errors.Is(err, loadrun.ErrDenied) {
+					t.Fatal("invalid response accepted")
 				}
-			} else if r != nil || err == nil || tc.want == 0 && !errors.Is(err, loadrun.ErrDenied) {
-				t.Fatal("invalid response accepted")
-			}
+			})
 		})
 	}
 }

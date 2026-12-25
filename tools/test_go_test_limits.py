@@ -24,9 +24,10 @@ AMOUNT = r"(?:([\d_]+)\s*\*\s*)?time\.(Microsecond|Millisecond|Second)\b(?:\s*\*
 # that only waits, to see that nothing happens meanwhile, cannot fail so.
 IN_CASE = r"(?!\s*(?:\}|case|default))[^\n]*"
 CASE = re.compile(r"case <-time\.After\(" + AMOUNT + r"\):\n(?:" + IN_CASE + r"\n){0,2}?" + IN_CASE + r"\bt\.(?:Fatal|Error)")
-# A polling loop's end, and a connection's.
+# A polling loop's end, a connection's, and a test server's patience.
 UNTIL = re.compile(r"(?:deadline|limit|until|end)\s*:?=\s*time\.(?:Now\(\)\.Add|After)\(" + AMOUNT + r"\)"
-                   r"|\.Set(?:Read|Write)?Deadline\(time\.Now\(\)\.Add\(" + AMOUNT + r"\)\)")
+                   r"|\.Set(?:Read|Write)?Deadline\(time\.Now\(\)\.Add\(" + AMOUNT + r"\)\)"
+                   r"|\bRead(?:Header)?Timeout:\s*" + AMOUNT)
 # A test that fails if more time than this went by. Time the process itself
 # computed (cpuTime) is no such time: a stopped runner does not add to it.
 SPENT = re.compile(r"\bif (?![^\n]*cpuTime\()[^\n]*(?:elapsed|took|waited|time\.Since\(\w+\)) >=? " + AMOUNT)
@@ -89,6 +90,8 @@ class GoTestLimits(unittest.TestCase):
         self.assertEqual(short_limits("end := time.Now().Add(time.Second * 2)"), [1])
         self.assertEqual(short_limits("end := time.Now().Add(500_000 * time.Microsecond)"), [1])
         self.assertEqual(short_limits("end := time.Now().Add(time.Second * 120)"), [])
+        self.assertEqual(short_limits("server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: h}"), [1])
+        self.assertEqual(short_limits("server := &http.Server{ReadHeaderTimeout: 2 * time.Minute, Handler: h}"), [])
         self.assertEqual(short_limits('case <-time.After(1_000 * time.Millisecond):\n\tt.Fatal("late")'), [1])
         after = "func TestA(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n\t\twait()\n\t})\n\tdeadline := time.Now().Add(time.Second)\n"
         self.assertEqual(short_limits(after), [5])
