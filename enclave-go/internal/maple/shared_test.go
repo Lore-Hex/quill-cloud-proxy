@@ -234,11 +234,11 @@ func TestEndedSharedHelperIsReplaced(t *testing.T) {
 				t.Fatalf("%d helpers started, want %d", started, want)
 			}
 			h.end()
-			time.Sleep(sharedRetryAfter - 1)
+			time.Sleep(sharedRetryAfter - time.Second)
 			if helper, err := a.take(t.Context()); helper != nil || err != nil {
 				t.Fatalf("take = %v, %v within a minute of the last start, want none", helper, err)
 			}
-			time.Sleep(1)
+			time.Sleep(time.Second)
 		}
 	})
 }
