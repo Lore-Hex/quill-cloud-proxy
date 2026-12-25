@@ -24,6 +24,11 @@
 # It shares the deploy workflow's concurrency group, so it can never run while a
 # rollout (or a scheduled DNS reconcile) is touching the same groups.
 #
+# STANDBY. The mode "remove-standby" is a job of its own. It shuts down the US
+# Central standby (docs/runbooks/us-central1-two-zone-standby.md), which is in
+# no inventory: tools/remove_standby.py says how. It is here because it needs
+# what this workflow has, the sign-in and the place in the releases' queue.
+#
 # KEYS. Only the gateways hold the keys that open sealed batches. So before the
 # tool deletes a VM, tools/removal_check.py has to pass, which says what it asks.
 # What the input "silent" can lose, and when not to set it, is said in section 11
@@ -58,7 +63,7 @@ on:
         options: [us-central1, europe-west4, us-east4, us-west1]
       zone:
         description: The zone with no capacity, or the zone of the VM that has to go, e.g. us-central1-c
-        required: true
+        required: false
         type: string
       target_size:
         description: The size the group is meant to have (TARGET_SIZE in tools/deploy-gcp-mig.sh)
@@ -66,11 +71,11 @@ on:
         default: "2"
         type: string
       mode:
-        description: relieve (start or resume), or remove-vm (delete the one VM named below)
+        description: relieve (start or resume), remove-vm (delete the one VM named below), or remove-standby (shut the US Central standby down; of the other inputs it heeds only silent)
         required: true
         default: relieve
         type: choice
-        options: [relieve, remove-vm]
+        options: [relieve, remove-vm, remove-standby]
       vm:
         description: "remove-vm only: the VM to delete, e.g. quill-enclave-mig-us-ab12"
         required: false
@@ -97,6 +102,7 @@ env:
 
 jobs:
   relieve:
+    if: ${{ inputs.mode != 'remove-standby' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -105,6 +111,22 @@ jobs:
       TARGET_SIZE: ${{ inputs.target_size }}
       SILENT: ${{ inputs.silent }}
     steps:
+      # First of all, so that a run without them does not reach the steps below
+      # that run whatever happens.
+      - name: Check the inputs
+        env:
+          MODE: ${{ inputs.mode }}
+          VM: ${{ inputs.vm }}
+        run: |
+          set -euo pipefail
+          if [ "${MODE}" = "remove-vm" ] && [ -z "${VM}" ]; then
+            echo "mode remove-vm needs the vm input" >&2
+            exit 2
+          fi
+          if [ -z "${ZONE}" ]; then
+            echo "mode ${MODE} needs the zone input" >&2
+            exit 2
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Authenticate to GCP via WIF
         uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
@@ -142,17 +164,6 @@ jobs:
           fi
           echo "mig=${mig}" >> "$GITHUB_OUTPUT"
           echo "group: ${mig}"
-
-      - name: Check the inputs
-        env:
-          MODE: ${{ inputs.mode }}
-          VM: ${{ inputs.vm }}
-        run: |
-          set -euo pipefail
-          if [ "${MODE}" = "remove-vm" ] && [ -z "${VM}" ]; then
-            echo "mode remove-vm needs the vm input" >&2
-            exit 2
-          fi
 
       - name: Detach the autoscaler
         env:
@@ -258,3 +269,46 @@ jobs:
           gcloud compute instance-groups managed describe "${{ steps.group.outputs.mig }}" \
             --region="${REGION}" --project=quill-cloud-proxy \
             --format='value(targetSize,status.isStable,distributionPolicy.targetShape)'
+
+  remove-standby:
+    if: ${{ inputs.mode == 'remove-standby' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Authenticate to GCP via WIF
+        uses: Lore-Hex/quill-cloud-proxy/.github/actions/gcp-auth@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-gcloud@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/cosign-install@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          cosign-release: v2.6.5
+      - name: Prepare the proof of the sealing keys
+        run: python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"
+      # As for its qualification (stage-central-bc.yml): nobody else can reach it.
+      # The rule's name has the run and the attempt in it, so it is nobody else's,
+      # and it is removed also when it is not known whether it was made.
+      - name: Let this runner in to the standby over TLS
+        id: firewall
+        run: |
+          set -euo pipefail
+          ip="$(curl --fail --silent --show-error --max-time 10 https://checkip.amazonaws.com)"
+          addr="$(python3 -c 'import ipaddress,sys; a=ipaddress.IPv4Address(sys.argv[1].strip()); assert a.is_global; print(a)' "$ip")"
+          gcloud compute firewall-rules create "tr-central-bc-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --project=quill-cloud-proxy --network=default --direction=INGRESS --allow=tcp:443 \
+            --target-tags=tr-central-bc-qualification --source-ranges="${addr}/32"
+      # Exit 2 = refused, nothing changed. Exit 1 = failed: VMs can be marked, or
+      # gone, and the same run again goes on with those that are left.
+      - name: Hand over the work of the standby and delete its VMs
+        env:
+          SILENT: ${{ inputs.silent }}
+        run: |
+          "${RUNNER_TEMP}"/proof-verifier/bin/python3 tools/remove_standby.py \
+            --run-id "${GITHUB_RUN_ID}" --silent "${SILENT}"
+      - name: Remove this run's firewall rule
+        if: ${{ always() && steps.firewall.outcome != 'skipped' }}
+        run: |
+          gcloud compute firewall-rules delete "tr-central-bc-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --project=quill-cloud-proxy --quiet
