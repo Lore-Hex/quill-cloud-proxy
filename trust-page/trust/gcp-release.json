@@ -1,10 +1,8 @@
 {
   "accepted_image_digests": [
-    "sha256:a32b035563a1cd0ceec84038480d88d8917758c373e1054d3e31e8c68da1d1ff",
     "sha256:51d93c51c761d7f22bd21db3160cb8933d80fb59c3cfecf2af75fad15ad55f1a"
   ],
   "accepted_image_references": [
-    "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-a1030d13",
     "us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-5c183423"
   ],
   "api_base_url": "https://api.trustedrouter.com/v1",
@@ -45,7 +43,7 @@
     "key_log": "https://trustedrouter.com/.well-known/inference-receipt-keys",
     "spec": "inference-receipt/1"
   },
-  "release_state": "rolling",
+  "release_state": "current",
   "released_by": "github-actions:deploy-enclave-gcp",
   "source_commit": "5c183423",
   "source_repo": "https://github.com/Lore-Hex/quill-cloud-proxy",
