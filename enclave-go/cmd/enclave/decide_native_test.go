@@ -649,6 +649,7 @@ func TestManagedDecisionPins(t *testing.T) {
 		{"upstage/solar-decide-flash", "upstage", "solar-decide-flash"},
 		{"jaredpalmer/kev-4b", "siliconflow", "Kev-4B"},
 		{"levanto/sage2", "near-ai", "levanto/sage2"},
+		{"subquadratic/subq-snap-1.3", "subquadratic", "subq-snap-1.3"},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			testHostedPin(t, tc.model, tc.host, tc.native)

@@ -370,6 +370,11 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if strings.TrimSpace(baseURL) == "" {
 		return fmt.Errorf("llm/%s: missing base URL", provider)
 	}
+	if normalizeDirectProvider(provider) == "subquadratic" {
+		if err := validateSubquadraticMessages(req, body, nil); err != nil {
+			return err
+		}
+	}
 	msgs, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
 	if err != nil {
 		return err
@@ -568,6 +573,8 @@ func buildOpenAICompatibleRequest(
 	applyFireworksReasoningContract(provider, upstreamID, req, body, &reqBody)
 	applyGeminiParameterContract(provider, upstreamID, &reqBody)
 	applyMistral5ParameterContract(provider, upstreamID, req, body, &reqBody)
+	applyRiverReasoningContract(provider, upstreamID, req, body, &reqBody)
+	applySubquadraticParameterContract(provider, req, body, &reqBody)
 	if effort := googleAIStudioDefaultReasoningEffort(provider, upstreamID, req, body); effort != "" {
 		reqBody.ReasoningEffort = effort
 	}
@@ -1455,6 +1462,18 @@ func directModelID(provider, model, upstreamModel string) string {
 	}
 	if provider == "perceptron-inc" {
 		if upstreamModel == "perceptron-mk1.5" {
+			return upstreamModel
+		}
+		return ""
+	}
+	if normalizeDirectProvider(provider) == "river" {
+		if riverChatID(upstreamModel) {
+			return upstreamModel
+		}
+		return ""
+	}
+	if normalizeDirectProvider(provider) == "subquadratic" {
+		if subquadraticChatID(upstreamModel) {
 			return upstreamModel
 		}
 		return ""

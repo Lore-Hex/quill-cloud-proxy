@@ -95,6 +95,8 @@ func ManagedDecision(model string) (host, native string) {
 		return "upstage", strings.TrimPrefix(model, "upstage/")
 	case "jaredpalmer/kev-4b":
 		return "siliconflow", "Kev-4B"
+	case "subquadratic/subq-snap-1.3":
+		return "subquadratic", "subq-snap-1.3"
 	}
 	return "", ""
 }

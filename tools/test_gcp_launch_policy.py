@@ -88,6 +88,8 @@ class GcpLaunchPolicyTests(unittest.TestCase):
             ("QUILL_DOUBLEWORD_SECRET", "trustedrouter-doubleword-api-key"),
             ("QUILL_HETZNER_SECRET", "trustedrouter-hetzner-api-key"),
             ("QUILL_LITHOS_SECRET", "trustedrouter-lithosai-api-key"),
+            ("QUILL_RIVER_SECRET", "trustedrouter-river-api-key"),
+            ("QUILL_SUBQUADRATIC_SECRET", "trustedrouter-subquadratic-api-key"),
             ("QUILL_NIMBLEWAY_SECRET", "trustedrouter-nimbleway-api-key"),
         ):
             with self.subTest(resource=resource):

@@ -97,6 +97,18 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 		reqBody.ServiceTier = "priority"
 	}
+	if normalizeDirectProvider(provider) == "river" {
+		if err := validateRiverChatRequest(upstreamID, req, reqBody); err != nil {
+			return PreparedChatRequest{}, err
+		}
+		reqBody.ServiceTier = ""
+	}
+	if normalizeDirectProvider(provider) == "subquadratic" {
+		if err := validateSubquadraticChatRequest(req, body, msgs, reqBody); err != nil {
+			return PreparedChatRequest{}, err
+		}
+		reqBody.ServiceTier = ""
+	}
 	if normalizeDirectProvider(provider) == "openai" {
 		reqBody.SafetyIdentifier = options.OpenAISafetyIdentifier
 	}
@@ -180,6 +192,12 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 		if managedTextProvider(provider) && !defaultTextWire(wire, upstreamID) {
 			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Unsupported content or options on text route"}
+		}
+	}
+	if normalizeDirectProvider(provider) == "subquadratic" {
+		var wire any
+		if json.Unmarshal(bodyBytes, &wire) != nil || !subquadraticTextToolWire(wire, upstreamID) {
+			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Subquadratic Savant supports text and function tools only"}
 		}
 	}
 	return PreparedChatRequest{bodyBytes, path, decisionCompletion, nativeResponses}, nil

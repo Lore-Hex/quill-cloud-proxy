@@ -59,6 +59,12 @@ func (c *openAICompatibleClient) InvokeEmbedding(
 	if c.provider == "lithosai" || provider == "lithosai" {
 		return nil, fmt.Errorf("llm/lithosai: embeddings are unsupported")
 	}
+	if c.provider == "river" || provider == "river" {
+		return nil, fmt.Errorf("llm/river: embeddings are unsupported")
+	}
+	if c.provider == "subquadratic" || provider == "subquadratic" {
+		return nil, fmt.Errorf("llm/subquadratic: embeddings are unsupported")
+	}
 	if c.provider == "hetzner" || provider == "hetzner" {
 		if c.provider != provider || req == nil || option.UsageType != "Credits" || option.ProviderAPIKey != "" ||
 			option.Model != "baai/bge-m3" || req.Model != option.Model || option.EndpointID != option.Model+"@hetzner/prepaid" ||

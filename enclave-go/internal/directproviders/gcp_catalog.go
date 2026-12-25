@@ -6,6 +6,8 @@ const JuiceBaseURL = "https://api.tryjuice.ai/v1"
 // These credentials must not reach the Nitro parent or the Azure sealed bundle.
 func GCP() []Spec {
 	return append(All(),
+		Spec{Provider: "river", BaseURL: "https://api.river.ai/v1", SecretEnv: "QUILL_RIVER_SECRET", SecretName: "trustedrouter-river-api-key", SecretLabel: "River AI key"},
+		Spec{Provider: "subquadratic", BaseURL: "https://api.subq.ai/v1", SecretEnv: "QUILL_SUBQUADRATIC_SECRET", SecretName: "trustedrouter-subquadratic-api-key", SecretLabel: "Subquadratic key"},
 		Spec{Provider: "general-reasoning", BaseURL: "https://api.gr.inc/v1", SecretEnv: "QUILL_GENERAL_REASONING_SECRET", SecretName: "trustedrouter-general-reasoning-api-key", SecretLabel: "General Reasoning key"},
 		Spec{Provider: "onton", BaseURL: "https://2csff3s6ypgymlqa.ontology.onton.com/v1", SecretEnv: "QUILL_ONTON_SECRET", SecretName: "trustedrouter-onton-api-key", SecretLabel: "Onton key"},
 		Spec{Provider: "hetzner", BaseURL: "https://inference.hetzner.com/v1", SecretEnv: "QUILL_HETZNER_SECRET", SecretName: "trustedrouter-hetzner-api-key", SecretLabel: "Hetzner inference key"},

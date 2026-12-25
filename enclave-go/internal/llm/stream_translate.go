@@ -108,6 +108,7 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 	}
 	strict := policy != standardChatStream || expectedModel != ""
 	attestedConfAI := provider == "confidential-ai"
+	subq := normalizeDirectProvider(provider) == "subquadratic"
 	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -319,14 +320,20 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 			return err
 		}
 
-		// Parasail and Cerebras use reasoning; other providers use
-		// reasoning_content. Prefer the latter if both aliases are populated.
-		reasoning := choice.Delta.ReasoningContent
-		if reasoning == "" {
-			reasoning = choice.Delta.Reasoning
-		}
-		if reasoning == "" {
-			reasoning = contentReasoning
+		// SubQ Savant returns an encrypted opaque string in delta.reasoning
+		// (e.g. "rt1...."). Never surface it as readable reasoning text or
+		// content; reasoning_tokens are still metered from usage.
+		var reasoning string
+		if !subq {
+			// Parasail and Cerebras use reasoning; other providers use
+			// reasoning_content. Prefer the latter if both aliases are populated.
+			reasoning = choice.Delta.ReasoningContent
+			if reasoning == "" {
+				reasoning = choice.Delta.Reasoning
+			}
+			if reasoning == "" {
+				reasoning = contentReasoning
+			}
 		}
 		if reasoning != "" {
 			if !thinkingStarted {
@@ -412,6 +419,9 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 				}
 			}
 		}
+	}
+	if subq && !sawDone {
+		return invalid()
 	}
 	if expectedModel != "" && (usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens <= 0 ||
 		usage.TotalTokens <= 0 || usage.TotalTokens != usage.PromptTokens+usage.CompletionTokens ||
