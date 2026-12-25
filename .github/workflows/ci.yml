@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+# A git transfer that crawls gives up, and actions/checkout tries it again (up
+# to three times). One in 600 runs at 200 to 300 KB a second and takes up to ten
+# minutes; the others run at more than 10 MB a second.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: "500000" # bytes per second
+  GIT_HTTP_LOW_SPEED_TIME: "30" # seconds
+
 # A gateway rollout publishes its measurement through a pull request and stops
 # if that does not merge: an Azure rollout with its region out of service, an
 # AWS one part-way, still holding the reservation. Such a pull request changes
@@ -70,13 +77,19 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [module, image]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: matrix.part == 'module'
         with:
           go-version: "1.27.5"
           cache-dependency-path: enclave-go/near-transport/go.sum
       - name: Check the isolated NEAR transport offline
+        if: matrix.part == 'module'
         working-directory: enclave-go/near-transport
         run: |
           go mod verify
@@ -86,6 +99,7 @@ jobs:
       # A release builds the image only after the merge. This stage tests the
       # module with what the image build copies, not with the checkout.
       - name: Build the image's stage of it
+        if: matrix.part == 'image'
         working-directory: enclave-go
         env: *public-docker
         run: docker build --platform linux/amd64 --target near -f Dockerfile.enclave.gcp.multi .
@@ -98,18 +112,27 @@ jobs:
     permissions:
       contents: read
       actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [client, image]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Rust toolchain
+        if: matrix.part == 'client'
         run: rustup toolchain install 1.94.1 --profile minimal --component clippy --component rustfmt
       - name: Check pilot client (no credentials or live requests)
+        if: matrix.part == 'client'
         working-directory: enclave-go/maple-transport
         run: |
           sh prepare-sdk.sh
           cargo +1.94.1 fmt --check -p trustedrouter-maple-pilot
           cargo +1.94.1 clippy --locked --all-targets -- -D warnings
           cargo +1.94.1 test --locked --workspace --lib --bins
+      # The image is built from committed files alone (tools/ci_static_maple.py),
+      # so it needs nothing the client's part makes.
       - name: Check for an identical successful protected-main build
+        if: matrix.part == 'image'
         id: maple-image
         env:
           GH_TOKEN: ${{ github.token }}
@@ -117,11 +140,11 @@ jobs:
           python3 -m unittest tools.test_ci_static_maple
           python3 tools/ci_static_maple.py prepare
       - name: Build static encrypted helper for the measured image
-        if: steps.maple-image.outputs.verified_run == ''
+        if: matrix.part == 'image' && steps.maple-image.outputs.verified_run == ''
         env: *public-docker
         run: python3 tools/ci_static_maple.py build
       - name: Record fresh static build for later runs
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.maple-image.outputs.verified_run == ''
+        if: matrix.part == 'image' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.maple-image.outputs.verified_run == ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.maple-image.outputs.receipt }}
@@ -136,20 +159,19 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        dockerfile:
+          - Dockerfile.enclave.gcp.multi
+          - Dockerfile.enclave.azure.multi
+          - Dockerfile.enclave # Nitro, with its tunnel policy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test pinned TEErminator verifier and deployment policy
         working-directory: enclave-go
         env: *public-docker
-        run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave.gcp.multi .
-      - name: Check Azure verifier build
-        working-directory: enclave-go
-        env: *public-docker
-        run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave.azure.multi .
-      - name: Check Nitro verifier build and tunnel policy
-        working-directory: enclave-go
-        env: *public-docker
-        run: docker build --platform linux/amd64 --target confai -f Dockerfile.enclave .
+        run: docker build --platform linux/amd64 --target confai -f '${{ matrix.dockerfile }}' .
 
   privatemode-client:
     needs: scope
@@ -175,6 +197,9 @@ jobs:
       run:
         working-directory: enclave-go
     strategy:
+      # A failure in one part must not stop the others: `go test ./...` went on
+      # to the other packages too.
+      fail-fast: false
       matrix:
         # The same source tree builds distinct provider-targeted binaries via
         # two independent build-tag axes:
@@ -203,6 +228,10 @@ jobs:
           - "cloud_azure,llm_multi"
           - "cloud_gcp,llm_vertex"
           - "cloud_gcp,llm_multi"
+        # The tests take most of the time, and the gateway's own package most
+        # of theirs: its tests are dealt out to three jobs. The other packages
+        # share two.
+        part: [checks, packages-1, packages-2, gateway-1, gateway-2, gateway-3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -222,19 +251,42 @@ jobs:
           echo "QUILL_AWS_SEALER_PYTHON=$RUNNER_TEMP/sealing-contract/bin/python" >> "$GITHUB_ENV"
           echo "QUILL_AZURE_SEALER_PYTHON=$RUNNER_TEMP/sealing-contract/bin/python" >> "$GITHUB_ENV"
       - name: Build (${{ matrix.tags }})
+        if: matrix.part == 'checks'
         run: go build -tags '${{ matrix.tags }}' ./...
       - name: Vet (${{ matrix.tags }})
+        if: matrix.part == 'checks'
         run: go vet -tags '${{ matrix.tags }}' ./...
       - name: Lint (${{ matrix.tags }})
+        if: matrix.part == 'checks'
         run: go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8 run --build-tags '${{ matrix.tags }}'
-      - name: Test (${{ matrix.tags }})
-        # Tests under build tags run only when their tag is set, so each
-        # matrix slot exercises just the code its tag combination
-        # actually compiles in.
-        run: go test -race -tags '${{ matrix.tags }}' ./...
+      # Tests under build tags run only when their tag is set, so each
+      # matrix slot exercises just the code its tag combination
+      # actually compiles in.
+      - name: Test every package but the gateway's (${{ matrix.tags }})
+        if: startsWith(matrix.part, 'packages-')
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          # The first part has these, about half of the time. The second has
+          # every package that is neither here nor the gateway's.
+          own="$(go list -tags '${{ matrix.tags }}' ./internal/batch/... ./internal/custody/... ./internal/shadowcoord/...)"
+          if [[ "$PART" != packages-1 ]]; then
+            elsewhere="$own"$'\n'"$(go list -tags '${{ matrix.tags }}' ./cmd/enclave)"
+            own="$(go list -tags '${{ matrix.tags }}' ./... | grep -vxF "$elsewhere")"
+          fi
+          xargs go test -race -tags '${{ matrix.tags }}' <<<"$own"
+      - name: Test the gateway's package (${{ matrix.tags }})
+        if: startsWith(matrix.part, 'gateway-')
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          tests="$(tools/go_test_part.sh "${PART#gateway-}/3" ./cmd/enclave -race -tags '${{ matrix.tags }}')"
+          go test -race -tags '${{ matrix.tags }}' -run "$tests" ./cmd/enclave
 
       - name: Check the offline shadow verifier
-        if: matrix.tags == 'cloud_gcp,llm_multi'
+        if: matrix.tags == 'cloud_gcp,llm_multi' && matrix.part == 'checks'
         working-directory: enclave-go/collector
         run: |
           go vet -mod=readonly ./...
@@ -248,17 +300,18 @@ jobs:
       # the fake store and an in-process stand-in for Cloud Storage: no
       # bucket, no credentials, no network.
       - name: Vet the store's acceptance test (${{ matrix.tags }})
+        if: matrix.part == 'checks'
         run: go vet -tags '${{ matrix.tags }},storeacceptance' ./internal/batch ./cmd/enclave
       - name: Prove the store's acceptance test offline
-        if: matrix.tags == 'cloud_gcp,llm_multi'
+        if: matrix.tags == 'cloud_gcp,llm_multi' && matrix.part == 'packages-1'
         run: go test -race -tags '${{ matrix.tags }},storeacceptance' -run '^TestStoreAcceptance' ./internal/batch
 
       - name: Test strict-only gateway and provider transport
-        if: contains(matrix.tags, 'llm_multi')
+        if: contains(matrix.tags, 'llm_multi') && matrix.part == 'packages-2'
         run: go test -race -tags '${{ matrix.tags }},pq_required' ./cmd/enclave ./internal/enclavetls ./internal/llm -run 'TestPQ|TestTinfoil'
 
       - name: Fuzz AWS sealed-bootstrap parsers
-        if: matrix.tags == 'cloud_aws,llm_multi'
+        if: matrix.tags == 'cloud_aws,llm_multi' && matrix.part == 'checks'
         env:
           GOMAXPROCS: '2'
         run: |
@@ -268,14 +321,14 @@ jobs:
           go test ./internal/bootstrap/awssealed -fuzz=FuzzCMSParser -fuzztime=1000000x -parallel=2 -timeout=2m
 
       - name: Check reachable Go vulnerabilities (${{ matrix.tags }})
+        if: matrix.part == 'checks'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags '${{ matrix.tags }}' ./...
 
   parent:
     # These short host-side suites share one runner, leaving two slots free
     # for the slower enclave builds. Keep the protected check name unchanged.
-    # A required check that is skipped counts as passed, so this one and
-    # trust-page-validation never wait for another job: they see the scope
-    # themselves.
+    # A required check that is skipped counts as passed, so this one waits
+    # for no other job: it sees the scope itself.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -332,11 +385,13 @@ jobs:
         working-directory: enclave-go/third_party/tinfoil-verifier
         run: go test -count=1 -race -run '^TestValidateLegacySev' ./attestation
 
-  trust-page-validation:
-    # This is a required branch-protection check; policy regressions must block it.
+  published-record:
+    # The page, and the record it publishes of what runs: every check of a pull
+    # request that changes nothing but that record.
     # Catches accidental script tags / external font fetches / etc. on
     # the static trust page before publish.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -348,35 +403,11 @@ jobs:
           # published enclave. A shallow checkout makes older release commits
           # appear invalid even when they are ancestors of main.
           fetch-depth: 0
-      - *scope
-      - name: Validate import and signer policies with mocked AWS
-        if: *whole
-        working-directory: tools/aws-secrets
-        timeout-minutes: 10
-        env:
-          AWS_CONFIG_FILE: /dev/null
-          AWS_SHARED_CREDENTIALS_FILE: /dev/null
-          AWS_EC2_METADATA_DISABLED: "true"
-          TF_IN_AUTOMATION: "true"
-        run: |
-          (
-            cd "$RUNNER_TEMP"
-            curl --fail --silent --show-error --retry 3 --max-time 120 \
-              -o terraform.zip https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_amd64.zip
-            echo '2e5cffc20a0b48a67a76268723bd5a10b8666f69b2aa4f04906e206726bedd63  terraform.zip' | sha256sum --check --strict
-            mkdir terraform-bin
-            unzip -q terraform.zip -d terraform-bin
-          )
-          export PATH="$RUNNER_TEMP/terraform-bin:$PATH"
-          export TF_DATA_DIR="$RUNNER_TEMP/aws-secret-policy-data"
-          terraform fmt -check -recursive
-          terraform init -backend=false -input=false -lockfile=readonly
-          terraform validate -no-color
-          terraform test -no-color
       - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
         with:
           version: "0.13.4"
-      - name: Install locked attestation dependencies in isolation
+      - &attestation-dependencies
+        name: Install locked attestation dependencies in isolation
         run: |
           uv venv "$RUNNER_TEMP/trust-validation"
           uv export --locked --script tools/verify-attestation.py \
@@ -400,153 +431,10 @@ jobs:
           python3 tools/test_go_toolchain_pins.py
           python3 tools/test_mirror_independence.py
           python3 tools/test_custody_list_step.py StageTests.test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file
-      - name: Test rollout hold, secondary wave and Azure ACI contracts
-        if: *whole
-        id: rollout-contracts
-        shell: bash
-        run: |
-          # These isolated harnesses use temporary state and stub cloud CLIs.
-          # Overlap real wall-clock waits, not production gates or deadlines.
-          failed=0
-          python3 tools/test_gate_hold.py > "$RUNNER_TEMP/gate-hold.log" 2>&1 &
-          hold_pid=$!
-          echo "::group::Secondary wave"
-          python3 tools/test_secondary_wave.py || failed=1
-          echo "::endgroup::"
-          echo "::group::Azure ACI"
-          python3 tools/test_deploy_azure_aci.py || failed=1
-          echo "::endgroup::"
-          wait "$hold_pid" || failed=1
-          echo "::group::Gate hold"
-          cat "$RUNNER_TEMP/gate-hold.log"
-          echo "::endgroup::"
-          exit "$failed"
-      - name: Test deploy gate helpers
-        if: *whole
-        run: |
-          python3 tools/test_synthetic_gate_status.py
-          python3 tools/test_provider_probe_status.py
-          python3 tools/test_watchdog.py
-          python3 tools/test_verify_attestation.py
-          python3 tools/test_check_public_tls.py
-          python3 tools/test_vsock_port_map.py
-          python3 tools/test_aws_fargate_pins.py
-          python3 tools/test_workflow_action_policy.py
-          python3 tools/test_wait_stage_d_policy.py
-          python3 tools/test_reconcile_enclave_dns.py
-          python3 tools/test_nyte_acme_iam.py
-          python3 tools/test_sync_route53_api_aliases.py
-          python3 tools/test_dns_reconciler_scheduler.py
-          python3 tools/test_rollout_safety.py
-          python3 tools/test_prune_gcp_instance_templates.py
-          python3 tools/test_cloud_rollout.py
-          python3 tools/test_superseded_rollout.py
-          python3 tools/test_gcp_enclave_inventory.py
-          python3 -m unittest discover -s tools -p test_stage_central_bc.py
-          python3 tools/test_verify_gcp_runtime_secret_access.py
-          python3 -m unittest tools.test_gcp_tls_admission
-          python3 -m unittest tools.test_check_gcp_balancer_proxy_header
-          python3 tools/test_gcp_gateway_balancer.py
-          python3 tools/test_check_balancer_mutations.py
-          python3 tools/test_reconcile_balancer.py
-          python3 tools/test_reconcile_verifier_contract.py
-          python3 tools/test_balancer_off_is_today.py
-          python3 tools/test_sync_route53_balancer.py
-          python3 tools/test_recover_gcp_region.py
-          bash tools/tests/test-gcp-mig-autoscaler.sh
-          bash tools/tests/test-enclave-rollout-drains.sh
-          python3 -m unittest tools.test_gcp_launch_policy tools.test_gcp_deploy_admission
-          python3 tools/test_aws_iam_cmk_scope.py
-          python3 tools/test_settle_outbox_alert_filter.py
-          python3 -m unittest discover -s tools -p test_check_gcp_outbox_monitor.py
-          python3 -m unittest tools.test_aws_eif_manifest
-          python3 -m unittest tools.test_publish_aws_eif
-          python3 -m unittest tools.test_aws_eif_compute
-          python3 -m unittest tools.test_aws_sealed_bundle tools.test_seal_aws_bootstrap
-          python3 -m unittest tools.test_aws_bootstrap_payload
-          python3 -m unittest tools.test_aws_bundle_replication
-          python3 -m unittest tools.test_aws_eif_admission
-          python3 -m unittest tools.test_aws_bootstrap_probe
-          python3 -m unittest tools.test_verify_aws_denial_probe
-          python3 -m unittest tools.test_aws_kms_admission
-          python3 -m unittest tools.test_aws_tls_cache_policy
-          python3 -m unittest tools.test_aws_rollout_tls_wait
-          python3 -m unittest tools.test_aws_ssm_forward
-          python3 -m unittest tools.test_aws_tls_parent
-          python3 -m unittest tools.test_gateway_rollout
-          python3 -m unittest tools.test_azure_build_witness
-          python3 -m unittest tools.test_verify_release_oci tools.test_stage_qualified_oci
-          python3 -m unittest tools.test_sealing_key_check
-          python3 -m unittest tools.test_sealing_window_check
-          python3 -m unittest tools.test_sealed_batch_formats
-          python3 -m unittest tools.test_shadow_facts
-          python3 -m unittest tools.test_shadow_decision
-          python3 -m unittest tools.test_shadow_collect tools.test_shadow_receipt
-          python3 tools/test_secret_scan_workflow.py
-          python3 tools/test_nitro_root_pin.py
-          python3 tools/test_signing_identity_matches_docs.py
-          python3 tools/test_encode_ec2_user_data.py
-          python3 tools/test_validate_control_plane_endpoints.py
-          python3 tools/test_azure_bundle_manifest.py
-          python3 tools/test_azure_seal_bundle_expiry.py
-          python3 tools/test_quill_secret_sources.py
-          python3 tools/test_relieve_mig_stockout.py
-          python3 tools/test_gateway_removals.py
-          python3 tools/test_prune_batch_image_access.py
-          python3 tools/test_ensure_trustedrouter_control_host_cert.py
-          python3 -m unittest discover -s tools -p 'test_maple*.py'
       - name: Test Stage D publication and streaming gates (offline)
         working-directory: .
         timeout-minutes: 5
         run: tools/tests/test-stage-d-gates.sh
-      - name: Test custody list publisher
-        if: *whole
-        timeout-minutes: 10
-        run: |
-          python3 tools/test_custody_list.py
-          python3 tools/test_custody_list_step.py
-          python3 tools/test_custody_list_workflows.py
-          python3 -m unittest tools.test_release_custody tools.test_release_possession
-      - name: Rehearse replacement decisions offline
-        if: *whole
-        timeout-minutes: 10
-        run: |
-          python3 -m unittest tools.test_replacement_proof
-          python3 -m unittest tools.test_replacement_metadata tools.test_replacement_final
-          python3 -m unittest tools.test_replacement_journal
-          python3 -m unittest tools.test_replacement_admission
-          python3 -m unittest tools.test_replacement_action
-          python3 -m unittest tools.test_replacement_hold tools.test_replacement_authority
-          python3 -m unittest tools.test_replacement_issuer
-          python3 -m unittest tools.test_replacement_reconciliation tools.test_replacement_dispatch
-          python3 -m unittest tools.test_replacement_host tools.test_replacement_host_boundary
-          python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow
-      - name: Test the sealed batches load harness
-        if: *whole
-        # Loopback only: the stub, a fake gateway, control plane and store.
-        timeout-minutes: 10
-        run: |
-          python3 tools/batch-load/test_batch_load_manifest.py
-          python3 tools/batch-load/test_batch_load_verifier.py
-          python3 tools/batch-load/test_batch_load_stub.py
-          python3 tools/batch-load/test_batch_load_driver.py
-          python3 tools/batch-load/test_batch_load_controller.py
-          python3 -m unittest discover -s tools/batch-load -p 'test_batch_load_halt.py'
-          python3 tools/batch-load/test_batch_load_helper.py
-      - name: Verify the offline collector signature policy
-        if: *whole
-        timeout-minutes: 5
-        run: |
-          uv venv --python 3.12 "$RUNNER_TEMP/collector-review"
-          uv export --locked --script tools/shadow_signature.py \
-            --output-file "$RUNNER_TEMP/collector-requirements.txt" >/dev/null
-          uv pip install --python "$RUNNER_TEMP/collector-review/bin/python" \
-            --require-hashes -r "$RUNNER_TEMP/collector-requirements.txt"
-          "$RUNNER_TEMP/collector-review/bin/python" -m unittest \
-            tools.test_shadow_signature tools.test_shadow_index tools.test_shadow_stream tools.test_shadow_review tools.test_shadow_inventory
-      - name: Verify the attestation dependency lock
-        if: *whole
-        run: uv lock --check --script tools/verify-attestation.py
       - name: Assert trust page contains no <script> tags
         run: |
           if grep -qi '<script' trust-page/index.html; then
@@ -583,3 +471,258 @@ jobs:
             cat /tmp/violations.txt >&2
             exit 1
           fi
+
+  trust-tools:
+    # The suites of the tools that release the gateway and publish its record.
+    # Each part runs its own steps alone, on a machine of its own.
+    needs: scope
+    if: *unless-record-only
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      TR_REQUIRE_CRYPTO: "1"
+    # Each part says that it passed. GitHub has called a divided job a success
+    # although one of its parts was cancelled before it had a runner.
+    outputs:
+      rollout: ${{ steps.passed.outputs.rollout }}
+      reconciler: ${{ steps.passed.outputs.reconciler }}
+      helpers: ${{ steps.passed.outputs.helpers }}
+      custody: ${{ steps.passed.outputs.custody }}
+      replacement: ${{ steps.passed.outputs.replacement }}
+      continuity: ${{ steps.passed.outputs.continuity }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [rollout, reconciler, helpers, custody, replacement, continuity]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Provenance validation resolves the exact commit that built each
+          # published enclave. A shallow checkout makes older release commits
+          # appear invalid even when they are ancestors of main.
+          fetch-depth: 0
+      - uses: Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv@582cbdee7b7023cfeb915b62a7f635aa1e4662b1 # main 2026-11-13
+        with:
+          version: "0.13.4"
+      - *attestation-dependencies
+      - name: Validate import and signer policies with mocked AWS
+        if: matrix.part == 'rollout'
+        working-directory: tools/aws-secrets
+        timeout-minutes: 10
+        env:
+          AWS_CONFIG_FILE: /dev/null
+          AWS_SHARED_CREDENTIALS_FILE: /dev/null
+          AWS_EC2_METADATA_DISABLED: "true"
+          TF_IN_AUTOMATION: "true"
+        run: |
+          (
+            cd "$RUNNER_TEMP"
+            curl --fail --silent --show-error --retry 3 --max-time 120 \
+              -o terraform.zip https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_amd64.zip
+            echo '2e5cffc20a0b48a67a76268723bd5a10b8666f69b2aa4f04906e206726bedd63  terraform.zip' | sha256sum --check --strict
+            mkdir terraform-bin
+            unzip -q terraform.zip -d terraform-bin
+          )
+          export PATH="$RUNNER_TEMP/terraform-bin:$PATH"
+          export TF_DATA_DIR="$RUNNER_TEMP/aws-secret-policy-data"
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate -no-color
+          terraform test -no-color
+      - name: Test rollout hold, secondary wave and Azure ACI contracts
+        if: matrix.part == 'rollout'
+        id: rollout-contracts
+        shell: bash
+        run: |
+          # These isolated harnesses use temporary state and stub cloud CLIs.
+          # Overlap real wall-clock waits, not production gates or deadlines.
+          failed=0
+          python3 tools/unittest_part.py 1/2 tools.test_gate_hold > "$RUNNER_TEMP/gate-hold-1.log" 2>&1 &
+          first=$!
+          python3 tools/unittest_part.py 2/2 tools.test_gate_hold > "$RUNNER_TEMP/gate-hold-2.log" 2>&1 &
+          second=$!
+          python3 tools/test_deploy_azure_aci.py > "$RUNNER_TEMP/azure-aci.log" 2>&1 &
+          azure=$!
+          echo "::group::Secondary wave"
+          python3 tools/test_secondary_wave.py || failed=1
+          echo "::endgroup::"
+          wait "$azure" || failed=1
+          echo "::group::Azure ACI"
+          cat "$RUNNER_TEMP/azure-aci.log"
+          echo "::endgroup::"
+          wait "$first" || failed=1
+          wait "$second" || failed=1
+          echo "::group::Gate hold"
+          cat "$RUNNER_TEMP/gate-hold-1.log" "$RUNNER_TEMP/gate-hold-2.log"
+          echo "::endgroup::"
+          exit "$failed"
+      - name: Test the DNS reconciler and the balancer's tooling
+        if: matrix.part == 'reconciler'
+        run: |
+          python3 tools/test_reconcile_enclave_dns.py
+          python3 tools/test_sync_route53_api_aliases.py
+          python3 tools/test_dns_reconciler_scheduler.py
+          python3 -m unittest tools.test_check_gcp_balancer_proxy_header
+          python3 tools/test_gcp_gateway_balancer.py
+          python3 tools/test_reconcile_balancer.py
+          python3 tools/test_reconcile_verifier_contract.py
+          python3 tools/test_sync_route53_balancer.py
+      - name: Test deploy gate helpers
+        if: matrix.part == 'helpers'
+        run: |
+          python3 tools/test_synthetic_gate_status.py
+          python3 tools/test_provider_probe_status.py
+          python3 tools/test_watchdog.py
+          python3 tools/test_verify_attestation.py
+          python3 tools/test_check_public_tls.py
+          python3 tools/test_vsock_port_map.py
+          python3 tools/test_aws_fargate_pins.py
+          python3 tools/test_workflow_action_policy.py
+          python3 tools/test_wait_stage_d_policy.py
+          python3 tools/test_nyte_acme_iam.py
+          python3 tools/test_rollout_safety.py
+          python3 tools/test_prune_gcp_instance_templates.py
+          python3 tools/test_cloud_rollout.py
+          python3 tools/test_superseded_rollout.py
+          python3 tools/test_gcp_enclave_inventory.py
+          python3 -m unittest discover -s tools -p test_stage_central_bc.py
+          python3 tools/test_verify_gcp_runtime_secret_access.py
+          python3 -m unittest tools.test_gcp_tls_admission
+          python3 tools/test_check_balancer_mutations.py
+          python3 tools/test_balancer_off_is_today.py
+          python3 tools/test_recover_gcp_region.py
+          bash tools/tests/test-gcp-mig-autoscaler.sh
+          bash tools/tests/test-enclave-rollout-drains.sh
+          python3 -m unittest tools.test_gcp_launch_policy tools.test_gcp_deploy_admission
+          python3 tools/test_aws_iam_cmk_scope.py
+          python3 tools/test_settle_outbox_alert_filter.py
+          python3 -m unittest discover -s tools -p test_check_gcp_outbox_monitor.py
+          python3 -m unittest tools.test_aws_eif_manifest
+          python3 -m unittest tools.test_publish_aws_eif
+          python3 -m unittest tools.test_aws_eif_compute
+          python3 -m unittest tools.test_aws_sealed_bundle tools.test_seal_aws_bootstrap
+          python3 -m unittest tools.test_aws_bootstrap_payload
+          python3 -m unittest tools.test_aws_bundle_replication
+          python3 -m unittest tools.test_aws_eif_admission
+          python3 -m unittest tools.test_aws_bootstrap_probe
+          python3 -m unittest tools.test_verify_aws_denial_probe
+          python3 -m unittest tools.test_aws_kms_admission
+          python3 -m unittest tools.test_aws_tls_cache_policy
+          python3 -m unittest tools.test_aws_rollout_tls_wait
+          python3 -m unittest tools.test_aws_ssm_forward
+          python3 -m unittest tools.test_aws_tls_parent
+          python3 -m unittest tools.test_gateway_rollout
+          python3 -m unittest tools.test_azure_build_witness
+          python3 -m unittest tools.test_verify_release_oci tools.test_stage_qualified_oci
+          python3 -m unittest tools.test_sealing_key_check
+          python3 -m unittest tools.test_sealing_window_check
+          python3 -m unittest tools.test_sealed_batch_formats
+          python3 -m unittest tools.test_shadow_facts
+          python3 -m unittest tools.test_shadow_decision
+          python3 -m unittest tools.test_shadow_collect tools.test_shadow_receipt
+          python3 tools/test_unittest_part.py
+          python3 tools/test_secret_scan_workflow.py
+          python3 tools/test_nitro_root_pin.py
+          python3 tools/test_signing_identity_matches_docs.py
+          python3 tools/test_encode_ec2_user_data.py
+          python3 tools/test_validate_control_plane_endpoints.py
+          python3 tools/test_azure_bundle_manifest.py
+          python3 tools/test_azure_seal_bundle_expiry.py
+          python3 tools/test_quill_secret_sources.py
+          python3 tools/test_relieve_mig_stockout.py
+          python3 tools/test_gateway_removals.py
+          python3 tools/test_prune_batch_image_access.py
+          python3 tools/test_ensure_trustedrouter_control_host_cert.py
+          python3 -m unittest discover -s tools -p 'test_maple*.py'
+      - name: Test custody list publisher
+        if: matrix.part == 'custody'
+        timeout-minutes: 10
+        run: |
+          python3 tools/test_custody_list.py
+          python3 tools/test_custody_list_step.py
+          python3 tools/test_custody_list_workflows.py
+          python3 -m unittest tools.test_release_custody tools.test_release_possession
+      - name: Rehearse replacement decisions offline
+        if: matrix.part == 'replacement'
+        timeout-minutes: 10
+        run: |
+          python3 -m unittest tools.test_replacement_proof
+          python3 -m unittest tools.test_replacement_metadata tools.test_replacement_final
+          python3 -m unittest tools.test_replacement_journal
+          python3 -m unittest tools.test_replacement_admission
+          python3 -m unittest tools.test_replacement_action
+          python3 -m unittest tools.test_replacement_hold tools.test_replacement_authority
+          python3 -m unittest tools.test_replacement_issuer
+          python3 -m unittest tools.test_replacement_reconciliation tools.test_replacement_dispatch
+          python3 -m unittest tools.test_replacement_host tools.test_replacement_host_boundary
+      - name: Test the deployment interlock and release continuity
+        if: matrix.part == 'continuity'
+        timeout-minutes: 10
+        run: |
+          python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow
+      - name: Test the sealed batches load harness
+        if: matrix.part == 'continuity'
+        # Loopback only: the stub, a fake gateway, control plane and store.
+        timeout-minutes: 10
+        run: |
+          python3 tools/batch-load/test_batch_load_manifest.py
+          python3 tools/batch-load/test_batch_load_verifier.py
+          python3 tools/batch-load/test_batch_load_stub.py
+          python3 tools/batch-load/test_batch_load_driver.py
+          python3 tools/batch-load/test_batch_load_controller.py
+          python3 -m unittest discover -s tools/batch-load -p 'test_batch_load_halt.py'
+          python3 tools/batch-load/test_batch_load_helper.py
+      - name: Verify the offline collector signature policy
+        if: matrix.part == 'replacement'
+        timeout-minutes: 5
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/collector-review"
+          uv export --locked --script tools/shadow_signature.py \
+            --output-file "$RUNNER_TEMP/collector-requirements.txt" >/dev/null
+          uv pip install --python "$RUNNER_TEMP/collector-review/bin/python" \
+            --require-hashes -r "$RUNNER_TEMP/collector-requirements.txt"
+          "$RUNNER_TEMP/collector-review/bin/python" -m unittest \
+            tools.test_shadow_signature tools.test_shadow_index tools.test_shadow_stream tools.test_shadow_review tools.test_shadow_inventory
+      - name: Verify the attestation dependency lock
+        if: matrix.part == 'replacement'
+        run: uv lock --check --script tools/verify-attestation.py
+      - name: Say that this part passed
+        id: passed
+        run: echo '${{ matrix.part }}=passed' >> "$GITHUB_OUTPUT"
+
+  trust-page-validation:
+    # This is a required branch-protection check; policy regressions must block it.
+    # GitHub counts a required check that is skipped as passed, so this one
+    # runs whatever became of the others, and passes only if they did.
+    needs: [scope, published-record, trust-tools]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require the checks of the record and of the tools
+        shell: bash
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          RECORD_ONLY: ${{ needs.scope.outputs.record_only }}
+          RECORD: ${{ needs.published-record.result }}
+          TOOLS: ${{ needs.trust-tools.result }}
+          PARTS: >-
+            ${{ needs.trust-tools.outputs.rollout }}
+            ${{ needs.trust-tools.outputs.reconciler }}
+            ${{ needs.trust-tools.outputs.helpers }}
+            ${{ needs.trust-tools.outputs.custody }}
+            ${{ needs.trust-tools.outputs.replacement }}
+            ${{ needs.trust-tools.outputs.continuity }}
+        run: |
+          echo "scope: $SCOPE, only the record changes: $RECORD_ONLY, the record: $RECORD, the tools: $TOOLS ($PARTS)"
+          # Only a pull request of a gateway's published record goes without
+          # the tools' suites.
+          case "$SCOPE/$RECORD/$RECORD_ONLY/$TOOLS" in
+            success/success/false/success) [[ "$PARTS" == "passed passed passed passed passed passed" ]] ;;
+            success/success/true/skipped) ;;
+            *) exit 1 ;;
+          esac

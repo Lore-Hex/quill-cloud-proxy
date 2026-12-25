@@ -982,7 +982,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_pr_ci_runs_release_suite_beside_custody_tests(self):
         ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-        steps = ci["jobs"]["trust-page-validation"]["steps"]
+        steps = ci["jobs"]["trust-tools"]["steps"]
         step = next(s for s in steps if s.get("name") == "Test custody list publisher")
         self.assertIn("python3 -m unittest tools.test_release_custody", step["run"])
         self.assertIn("python3 tools/test_custody_list_workflows.py", step["run"])
