@@ -93,11 +93,15 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 }
 
 func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy, native string) error {
+	invalid := func() error {
+		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
+	}
 	// A mixed rollout must never accept a different dated model, even
 	// when both revisions have independently approved transports.
 	if provider == "confidential-ai" && (policy != strictChatStream || confAIModelFor(native) == "") {
 		return errConfAI
 	}
+	normalized := normalizeDirectProvider(provider)
 	var expectedModel string
 	switch provider {
 	case "onton":
@@ -106,8 +110,20 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 		// The serving checkpoint is returned on every chunk, including usage.
 		expectedModel = relicNative + "/lc7chat-s3r400-step425"
 	}
+	if normalized == "river" {
+		if !riverChatID(native) {
+			return invalid()
+		}
+		expectedModel = native
+	} else if normalized == "subquadratic" {
+		if !subquadraticChatID(native) {
+			return invalid()
+		}
+		expectedModel = native
+	}
 	strict := policy != standardChatStream || expectedModel != ""
 	attestedConfAI := provider == "confidential-ai"
+	subq := normalized == "subquadratic"
 	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -131,9 +147,6 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 	var sawText bool
 	var finishReason string
 	var earlier usageHistory
-	invalid := func() error {
-		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
-	}
 	for scanner.Scan() {
 		line := scanner.Text()
 		if trailerOpen && line != "" {
@@ -197,6 +210,9 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 		if err := upstreamerror.CheckLine(payload, &errorTail); err != nil {
 			if provider == "tencent" {
 				return &upstreamHTTPError{status: http.StatusBadGateway, body: "Tencent TokenHub stream failed"}
+			}
+			if subq {
+				return subquadraticSanitizedStreamError(err)
 			}
 			return err
 		}
@@ -311,7 +327,7 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 			continue
 		}
 		choice := chunk.Choices[0]
-		if expectedModel != "" && len(choice.Delta.ToolCalls) != 0 {
+		if managedTextProvider(provider) && expectedModel != "" && len(choice.Delta.ToolCalls) != 0 {
 			return invalid()
 		}
 		content, contentReasoning, err := openAIStreamContent(choice.Delta.Content)
@@ -319,14 +335,20 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 			return err
 		}
 
-		// Parasail and Cerebras use reasoning; other providers use
-		// reasoning_content. Prefer the latter if both aliases are populated.
-		reasoning := choice.Delta.ReasoningContent
-		if reasoning == "" {
-			reasoning = choice.Delta.Reasoning
-		}
-		if reasoning == "" {
-			reasoning = contentReasoning
+		// SubQ Savant returns an encrypted opaque string in delta.reasoning
+		// (e.g. "rt1...."). Never surface it as readable reasoning text or
+		// content; reasoning_tokens are still metered from usage.
+		var reasoning string
+		if !subq {
+			// Parasail and Cerebras use reasoning; other providers use
+			// reasoning_content. Prefer the latter if both aliases are populated.
+			reasoning = choice.Delta.ReasoningContent
+			if reasoning == "" {
+				reasoning = choice.Delta.Reasoning
+			}
+			if reasoning == "" {
+				reasoning = contentReasoning
+			}
 		}
 		if reasoning != "" {
 			if !thinkingStarted {

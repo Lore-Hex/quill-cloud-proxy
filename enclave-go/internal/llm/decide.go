@@ -131,6 +131,8 @@ func decodeDecideBody(provider string, raw []byte, into any) error {
 	return nil
 }
 
+const subquadraticBase = "https://api.subq.ai/v1"
+
 func managedDecisionBase(provider string) string {
 	switch provider {
 	case "near-ai":
@@ -143,6 +145,8 @@ func managedDecisionBase(provider string) string {
 		return "https://api.upstage.ai/v1"
 	case "siliconflow":
 		return "https://api.siliconflow.com/v1"
+	case "subquadratic":
+		return subquadraticBase
 	}
 	return ""
 }
@@ -163,6 +167,9 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 	}
 	if c.provider == "privatemode" || provider == "privatemode" {
 		return nil, &DecideError{Provider: "privatemode", Class: DecideErrConfig}
+	}
+	if c.provider == "river" || provider == "river" {
+		return nil, &DecideError{Provider: "river", Class: DecideErrConfig}
 	}
 	if req == nil || ((c.provider == googleDecisionHost || provider == googleDecisionHost || req.Model == googleDecisionModel) &&
 		(c.provider != googleDecisionHost || provider != googleDecisionHost || req.Model != googleDecisionModel ||
@@ -190,6 +197,9 @@ func (c *openAICompatibleClient) InvokeDecide(ctx context.Context, req *DecideRe
 			validBase = cfDecisionBase.MatchString(baseURL) && option.EndpointID == req.Model+"@"+host+"/prepaid"
 		}
 		if host == "near-ai" && option.EndpointID != decide.Sage2+"@near-ai/prepaid" {
+			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
+		}
+		if host == "subquadratic" && option.EndpointID != req.Model+"@subquadratic/prepaid" {
 			return nil, &DecideError{Provider: provider, Class: DecideErrConfig}
 		}
 		if host == "" || c.provider != host || provider != host || option.Provider != host ||
@@ -307,6 +317,11 @@ func postDecideJSON(ctx context.Context, httpc *http.Client, provider, url, apiK
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpc = &client
 	}
+	if provider == "subquadratic" {
+		client := *httpc
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpc = &client
+	}
 	if provider == "fireworks" {
 		httpc = fireworksFixedClient(httpc)
 	}
@@ -395,7 +410,22 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 		}
 		questions[name] = question
 	}
-	wire := DecideRequest{Model: model, State: req.State, Questions: questions, Images: req.Images}
+	wire := struct {
+		Model     string                     `json:"model"`
+		State     json.RawMessage            `json:"state"`
+		Questions map[string]decide.Question `json:"questions"`
+		Images    []string                   `json:"images,omitempty"`
+		Store     *bool                      `json:"store,omitempty"`
+	}{
+		Model:     model,
+		State:     req.State,
+		Questions: questions,
+		Images:    req.Images,
+	}
+	if provider == "subquadratic" {
+		noStore := false
+		wire.Store = &noStore
+	}
 	endpoint := baseURL + "/systemone"
 	if provider == cfDecisionHost {
 		wire.Model = strings.TrimPrefix(model, "@cf/cloudflare/")
@@ -467,6 +497,12 @@ func invokeSystemOne(ctx context.Context, httpc *http.Client, provider, baseURL,
 			return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
 		}
 		expectedModel = "levanto-sage-2.1"
+	}
+	if provider == "subquadratic" {
+		if model != "subq-snap-1.3" || parsed.Model != model || parsed.Usage.InputTokens < 1 ||
+			parsed.Usage.InputTokens > 393216 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens != 0 {
+			return nil, &DecideError{Provider: provider, Class: DecideErrDecode}
+		}
 	}
 	if managedDecisionBase(provider) != "" && (parsed.Model != expectedModel || parsed.Usage.InputTokens <= 0 || parsed.Usage.OutputTokens == nil || *parsed.Usage.OutputTokens < 0) {
 		return nil, &DecideError{Provider: provider, Class: DecideErrDecode}

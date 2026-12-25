@@ -57,6 +57,10 @@ func (e *imageInputError) ClientInputMessage() string {
 	return "invalid image input"
 }
 
+// imageFetchTransportForTest lets tests intercept outbound image fetches
+// without changing production transport behavior.
+var imageFetchTransportForTest http.RoundTripper
+
 var (
 	errImageDimensionsTooLarge = errors.New("llm/image: image dimensions too large")
 	errImageTooLarge           = errors.New("llm/image: image too large")

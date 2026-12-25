@@ -130,3 +130,25 @@ func TestFromEventFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestOmitRawClearedAndPreservedAcrossCredentialRedaction(t *testing.T) {
+	err := &Error{
+		Status:  400,
+		Body:    `{"error":{"message":"invalid parameter","type":"invalid_request_error","code":"unsupported_value","param":"temperature"}}`,
+		OmitRaw: true,
+	}
+	d := Parse(err)
+	if d.Status != 400 || d.Type != "invalid_request_error" || d.Message != "invalid parameter" || d.Code != "unsupported_value" || d.Param != "temperature" || d.Raw != "" {
+		t.Fatalf("Parse(OmitRaw) = %+v", d)
+	}
+	_, redact := WithCredentialRedaction(t.Context(), "secret-key")
+	rd := Parse(redact(err))
+	if rd.Status != 400 || rd.Type != "invalid_request_error" || rd.Message != "invalid parameter" || rd.Raw != "" {
+		t.Fatalf("Parse(redacted OmitRaw) = %+v", rd)
+	}
+	// Control: ordinary errors retain Raw unchanged.
+	plain := &Error{Status: 400, Body: `{"error":{"message":"plain"}}`}
+	if Parse(plain).Raw == "" || Parse(redact(plain)).Raw == "" {
+		t.Fatal("ordinary error unexpectedly dropped Raw")
+	}
+}

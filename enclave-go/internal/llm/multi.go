@@ -223,6 +223,27 @@ func (m *multiClient) InvokeStreaming(
 		}
 		return client.InvokeStreaming(ctx, req, body, out, options...)
 	}
+	if provider == "river" || isRiverChatEndpoint(option) {
+		client := m.direct["river"]
+		if provider != "river" || client == nil || req == nil || !riverChatID(option.UpstreamModel) ||
+			option.Model == "" || (req.Model != "" && req.Model != option.Model) ||
+			option.EndpointID != option.Model+"@river/prepaid" ||
+			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" {
+			return fmt.Errorf("llm/river: managed chat route required")
+		}
+		return client.InvokeStreaming(ctx, req, body, out, options...)
+	}
+	if provider == "subquadratic" || isSubquadraticChatRoute(req, option) {
+		client := m.direct["subquadratic"]
+		if provider != "subquadratic" || client == nil || req == nil || !subquadraticChatID(option.UpstreamModel) ||
+			option.Model != "subquadratic/"+option.UpstreamModel ||
+			(req.Model != "" && req.Model != option.Model) ||
+			option.EndpointID != option.Model+"@subquadratic/prepaid" ||
+			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" {
+			return fmt.Errorf("llm/subquadratic: managed chat route required")
+		}
+		return client.InvokeStreaming(ctx, req, body, out, options...)
+	}
 	// A cloud provider's BYOK route carries the workspace's own credential;
 	// it must never reach a managed client built on TrustedRouter's.
 	if strings.TrimSpace(option.ProviderAPIKey) != "" && (provider == "amazon-bedrock" || provider == "google-vertex" || provider == "azure") {

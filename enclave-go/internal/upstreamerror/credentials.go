@@ -29,7 +29,7 @@ func WithCredentialRedaction(ctx context.Context, values ...string) (context.Con
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return preserveMarkers(err, &Error{Status: status, Body: sanitize(body, c.values...)}, c.values...)
+		return preserveMarkers(err, &Error{Status: status, Body: sanitize(body, c.values...), OmitRaw: omitsUpstreamRaw(err)}, c.values...)
 	}
 }
 
