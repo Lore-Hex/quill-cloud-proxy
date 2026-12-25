@@ -85,6 +85,7 @@ jobs:
           after="$("${stage[@]}" --verify-members)"
           test "$before" = "$after" || { echo "Standby membership changed during qualification"; exit 1; }
           echo "Qualified ${MIN_REGION_INSTANCES} isolated b/c VMs on ${DIGEST}. No DNS or backend changes." >> "$GITHUB_STEP_SUMMARY"
+          echo "They can work on customers' batches while they run. Do not scale them down by hand: see docs/runbooks/us-central1-two-zone-standby.md." >> "$GITHUB_STEP_SUMMARY"
       - name: Remove this run's qualification firewall
         if: always() && steps.firewall.outcome == 'success'
         run: |
