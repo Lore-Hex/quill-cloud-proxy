@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -1988,6 +1989,10 @@ func TestNativeBatchExpirationClaimsLeaseBeforeRefunding(t *testing.T) {
 }
 
 func TestNativeBatchExpirationRenewsLeaseWhileRefunding(t *testing.T) {
+	synctest.Test(t, testNativeBatchExpirationRenewsLeaseWhileRefunding)
+}
+
+func testNativeBatchExpirationRenewsLeaseWhileRefunding(t *testing.T) {
 	store := newMemoryObjectStore()
 	baseAuthorizer := &fakeNativeAuthorizer{provider: "openai"}
 	provider := &fakeNativeProvider{name: "openai", pendingPolls: 100}

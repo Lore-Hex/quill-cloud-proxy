@@ -43,7 +43,7 @@ func TestTLSSetupTimeoutRetriesBeforeAnyHTTPRequest(t *testing.T) {
 		return client, nil
 	}
 	registry := &Registry{}
-	conn, err := registry.DialTLSContext(dial, &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, time.Second)(t.Context(), "tcp", "example.com:443")
+	conn, err := registry.DialTLSContext(dial, &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, 2*time.Minute)(t.Context(), "tcp", "example.com:443")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestTLSSetupDoesNotRetryCertificateFailure(t *testing.T) {
 		}()
 		return client, nil
 	}
-	_, err := (&Registry{}).DialTLSContext(dial, &tls.Config{RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}, time.Second)(t.Context(), "tcp", "example.com:443")
+	_, err := (&Registry{}).DialTLSContext(dial, &tls.Config{RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}, 2*time.Minute)(t.Context(), "tcp", "example.com:443")
 	var certificateError x509.UnknownAuthorityError
 	if calls != 1 || !errors.As(err, &certificateError) {
 		t.Fatalf("calls=%d error=%v", calls, err)

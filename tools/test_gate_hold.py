@@ -495,8 +495,10 @@ class Library(unittest.TestCase):
         self.assertEqual(done.stderr.count("::warning::us-central1: pong gate inconclusive"), 2)
 
     def test_a_failure_while_the_control_plane_keeps_moving_fails_closed_after_the_bound(self) -> None:
+        # The job's own bound is further away: it ends a hold that ignores the gate's.
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="9",
-                                 lane_lines=[MOVING], status=self.fresh_page(), hold_max=6)
+                                 lane_lines=[MOVING], status=self.fresh_page(), hold_max=6,
+                                 env={"TR_CP_HOLD_BUDGET_SECONDS": "12"})
         self.assertIn("rc=9\n", done.stdout)
         self.assertIn("failing closed", done.stderr)
         self.assertEqual((len(log), self.took), (6, 6))  # one a second until the bound

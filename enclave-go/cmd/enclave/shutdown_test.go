@@ -508,31 +508,29 @@ func TestServeOneDrainsChatAndDoesNotAuthorizePipelinedRequests(t *testing.T) {
 }
 
 func TestSettlementDrainWaitsForInFlightRetry(t *testing.T) {
+	onTestClock(testSettlementDrainWaitsForInFlightRetry)(t)
+}
+
+func testSettlementDrainWaitsForInFlightRetry(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
 	finish := func() { once.Do(func() { close(release) }) }
 	defer finish()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	router := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		close(started)
 		<-release
-		_, _ = io.WriteString(w, `{"data":{"generation_id":"gen_drain"}}`)
-	}))
-	defer server.Close()
-	defer finish()
+		return replayHTTPResponse(request, http.StatusOK, `{"data":{"generation_id":"gen_drain"}}`), nil
+	})}
 	workerContext, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 1}
 	q.Start(workerContext)
 	q.Enqueue(settlementRetryJob{
-		trGateway:     trustedrouter.New(server.URL, "internal-test", server.Client()),
+		trGateway:     trustedrouter.New("https://trustedrouter.com", "internal-test", router),
 		authorization: &trustedrouter.Authorization{AuthorizationID: "auth_drain"},
 	})
-	select {
-	case <-started:
-	case <-time.After(hang):
-		t.Fatal("retry did not start")
-	}
+	<-started
 	if len(q.jobs) != 0 {
 		t.Fatal("test requires a dequeued but in-flight job")
 	}
@@ -541,12 +539,14 @@ func TestSettlementDrainWaitsForInFlightRetry(t *testing.T) {
 	if err := q.WaitForIdle(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("in-flight retry reported idle: %v", err)
 	}
+	released := time.Now()
 	finish()
 	flush, stopFlush := context.WithTimeout(context.Background(), hang)
 	defer stopFlush()
 	if err := q.WaitForIdle(flush); err != nil {
 		t.Fatalf("finished retry did not report idle: %v", err)
 	}
+	atOnce(t, released, "the drain was over")
 }
 
 func TestSettlementDrainDisabledQueueDoesNotWait(t *testing.T) {

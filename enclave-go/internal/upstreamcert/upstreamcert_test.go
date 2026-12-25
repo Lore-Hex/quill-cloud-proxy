@@ -63,7 +63,7 @@ func TestDialTLSContextRecordsAndRemovesPeerLeaf(t *testing.T) {
 		return clientConn, nil
 	}
 	registry := &Registry{}
-	dial := registry.DialTLSContext(dialContext, config, time.Second)
+	dial := registry.DialTLSContext(dialContext, config, 2*time.Minute)
 	conn, err := dial(context.Background(), "tcp", "example.com:443")
 	if err != nil {
 		t.Fatalf("DialTLSContext: %v", err)
@@ -174,7 +174,7 @@ func TestHTTPTransportAttributesReusedAndRetriedTLSConnections(t *testing.T) {
 	}
 	registry := &Registry{}
 	base := &http.Transport{
-		DialTLSContext:  registry.DialTLSContext(dialContext, clientTLSConfig, time.Second),
+		DialTLSContext:  registry.DialTLSContext(dialContext, clientTLSConfig, 2*time.Minute),
 		TLSClientConfig: clientTLSConfig,
 	}
 	client := &http.Client{Transport: &Transport{Base: base, Registry: registry}}

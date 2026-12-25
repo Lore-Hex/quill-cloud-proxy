@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -187,8 +186,9 @@ func stageCPrimeLeaseForRoute(t *testing.T, gateway *trustedrouter.Client, route
 
 func stageCPrimeLeaseForRouteAndTier(t *testing.T, gateway *trustedrouter.Client, route, tier string, tierPresent bool) {
 	t.Helper()
-	deadline := time.Now().Add(hang)
-	for attempt := 0; time.Now().Before(deadline); attempt++ {
+	// The boot registration runs beside the test. On the test clock it is over,
+	// or waits for something, before a millisecond passes.
+	for attempt := range 5 {
 		prime := stageCMarkerlessRequest(t, fmt.Sprintf("markerless-prime-%d", attempt))
 		prime.ServiceTier = tier
 		if tierPresent && route == "chat.completions" {
@@ -211,7 +211,7 @@ func stageCPrimeLeaseForRouteAndTier(t *testing.T, gateway *trustedrouter.Client
 			plan.Cancel()
 			return
 		}
-		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("spend lease did not become eligible for local admission")
 }
@@ -367,7 +367,7 @@ func (stageCLostAckReadBody) Close() error             { return nil }
 
 func TestServeOneStageCLostAckReplayExecutesAndFinalizesOnce(t *testing.T) {
 	for _, boundary := range []string{"before_headers", "body_read_reset"} {
-		t.Run(boundary, func(t *testing.T) {
+		t.Run(boundary, onTestClock(func(t *testing.T) {
 			provider := &replayCountingProvider{}
 			token, signer, verifier := stageCMarkerlessLease(t)
 			prime := stageCMarkerlessAuthorization("prime", stageCLocalEndpoint, "local-snapshot")
@@ -469,7 +469,7 @@ func TestServeOneStageCLostAckReplayExecutesAndFinalizesOnce(t *testing.T) {
 			if attempts.Load() != 2 || allocations.Load() != 1 || provider.dispatches.Load() != 1 || finalizations.Load() != 1 {
 				t.Fatalf("attempt/allocation/provider/finalize=%d/%d/%d/%d", attempts.Load(), allocations.Load(), provider.dispatches.Load(), finalizations.Load())
 			}
-		})
+		}))
 	}
 }
 
@@ -499,7 +499,7 @@ func TestServeOneStageCLocalMissMatrixAuthorizesBeforeProvider(t *testing.T) {
 		{"tags", "tags", map[string]any{}},
 	} {
 		for _, route := range []string{"chat.completions", "responses"} {
-			t.Run(route+"/"+tc.name, func(t *testing.T) {
+			t.Run(route+"/"+tc.name, onTestClock(func(t *testing.T) {
 				provider := &replayCountingProvider{}
 				// Acquire a matching canonical grant before submitting the raw tier.
 				grantTier := ""
@@ -596,7 +596,7 @@ func TestServeOneStageCLocalMissMatrixAuthorizesBeforeProvider(t *testing.T) {
 				if authorizes.Load() != 1 || provider.dispatches.Load() != 1 || settles.Load() != 1 {
 					t.Fatalf("ordinary/provider/finalize=%d/%d/%d", authorizes.Load(), provider.dispatches.Load(), settles.Load())
 				}
-			})
+			}))
 		}
 	}
 

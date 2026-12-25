@@ -1068,9 +1068,13 @@ func testTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 	}
 
 	// Release the first call; it must still complete normally.
+	released := time.Now()
 	close(ts.release)
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first call failed after release: %v", err)
+	}
+	if took := time.Since(released); took != 0 {
+		t.Fatalf("first call returned %s after its release, want at once", took)
 	}
 	if string(firstBody) != "ok" {
 		t.Fatalf("first call body = %q, want ok", firstBody)
