@@ -632,6 +632,7 @@ jobs:
           python3 tools/test_azure_seal_bundle_expiry.py
           python3 tools/test_quill_secret_sources.py
           python3 tools/test_relieve_mig_stockout.py
+          python3 tools/test_remove_standby.py
           python3 tools/test_gateway_removals.py
           python3 tools/test_prune_batch_image_access.py
           python3 tools/test_ensure_trustedrouter_control_host_cert.py
