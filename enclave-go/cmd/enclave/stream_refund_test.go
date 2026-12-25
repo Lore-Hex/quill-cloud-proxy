@@ -128,8 +128,7 @@ func (w *hangUpAfterHeadWriter) Write(p []byte) (int, error) {
 }
 
 // 2026-12-25: a client that hung up mid-stream was recorded as a 502
-// provider_error, so apps that cancel often made a healthy provider look as if
-// it failed 6-12% of its requests.
+// provider_error, which counts against a provider that did nothing wrong.
 func TestStreamHangUpAfterHeadIsNotAProviderFailure(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	failing := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
