@@ -20,7 +20,10 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
 
-const mapleTurnWindow = 65 * time.Second
+const (
+	mapleTurnWindow    = 65 * time.Second // for tries that share a session
+	ownMapleTurnWindow = 85 * time.Second
+)
 
 func itemOfABatch(ctx context.Context) context.Context {
 	return context.WithValue(ctx, batchExecutionContextKey{}, true)
@@ -379,7 +382,13 @@ func TestATryWithoutASharedSessionTakesATurnForItsOwn(t *testing.T) {
 				t.Fatalf("err = %v with %d sessions opened, want a refusal and 4", err, alone.opened)
 			}
 		}
-		time.Sleep(mapleTurnWindow)
+		// A session may take 20 seconds to open, so these turns last longer than
+		// the front's minute.
+		time.Sleep(ownMapleTurnWindow - 1)
+		if err := ask(t.Context()); !errors.Is(err, maple.ErrCapacityExhausted) {
+			t.Fatalf("err = %v before the window ended, want a refusal", err)
+		}
+		time.Sleep(time.Second)
 		if err := ask(t.Context()); err != nil || alone.opened != 5 {
 			t.Fatalf("err = %v with %d sessions opened a window later, want 5", err, alone.opened)
 		}

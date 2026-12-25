@@ -15,13 +15,17 @@ import (
 // the paceWindow before. All other tries are counted and never wait. A session
 // opens a little after its try is counted, so this is an estimate of what the
 // front counts: about 20 in a minute. The shared helper may open 3 more
-// (SESSIONS_IN_WINDOW in maple-transport/sdk-dependencies.patch).
+// (SESSIONS_IN_WINDOW in maple-transport/sdk-dependencies.patch). An opening has
+// 20 seconds (SESSION_OPEN_TIME there), so a late one does not meet too many that
+// had their turn after it.
 //
 // The other tries share a session. Maple counts them too, by account: 200 in a
 // minute, over all gateways, and then it refuses everything for a minute. Items
-// among them take turns as well, with requestsInWindow and sharedItemsInWindow.
+// among them take turns as well, with requestsInWindow and sharedItemsInWindow in
+// any sharedPaceWindow.
 const (
-	paceWindow          = 65 * time.Second
+	paceWindow          = 85 * time.Second // the front's minute, and the time that an opening may take
+	sharedPaceWindow    = 65 * time.Second
 	sessionsInWindow    = 15
 	itemsInWindow       = 12
 	requestsInWindow    = 60
@@ -30,6 +34,7 @@ const (
 
 // Pace knows when a gateway's last tries at Maple were counted.
 type Pace struct {
+	window time.Duration
 	line   chan struct{} // held by the item that is next, so the first to come is the first to go
 	mu     sync.Mutex
 	all    turns     // tries of every kind
@@ -38,16 +43,17 @@ type Pace struct {
 }
 
 // NewPace is the pace of the tries that open a session of their own.
-func NewPace() *Pace { return newPace(sessionsInWindow, itemsInWindow) }
+func NewPace() *Pace { return newPace(paceWindow, sessionsInWindow, itemsInWindow) }
 
 // NewSharedPace is the pace of the tries that share a session.
-func NewSharedPace() *Pace { return newPace(requestsInWindow, sharedItemsInWindow) }
+func NewSharedPace() *Pace { return newPace(sharedPaceWindow, requestsInWindow, sharedItemsInWindow) }
 
-func newPace(all, items int) *Pace {
+func newPace(window time.Duration, all, items int) *Pace {
 	return &Pace{
-		line:  make(chan struct{}, 1),
-		all:   make(turns, 0, all),
-		items: make(turns, 0, items),
+		window: window,
+		line:   make(chan struct{}, 1),
+		all:    make(turns, 0, all),
+		items:  make(turns, 0, items),
 	}
 }
 
@@ -58,8 +64,8 @@ func (p *Pace) Count() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if p.all.wait(now) > 0 {
-		p.closed = now.Add(paceWindow)
+	if p.all.wait(now, p.window) > 0 {
+		p.closed = now.Add(p.window)
 	}
 	p.all.add(now)
 }
@@ -109,7 +115,7 @@ func (p *Pace) TryAny() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if p.all.wait(now) > 0 {
+	if p.all.wait(now, p.window) > 0 {
 		return ErrCapacityExhausted
 	}
 	p.all.add(now)
@@ -125,7 +131,7 @@ func (p *Pace) take(ctx context.Context) (time.Duration, error) {
 		return 0, err
 	}
 	now := time.Now()
-	wait := max(p.closed.Sub(now), p.all.wait(now), p.items.wait(now))
+	wait := max(p.closed.Sub(now), p.all.wait(now, p.window), p.items.wait(now, p.window))
 	if wait <= 0 {
 		p.all.add(now)
 		p.items.add(now)
@@ -134,16 +140,16 @@ func (p *Pace) take(ctx context.Context) (time.Duration, error) {
 }
 
 // turns is when the last turns were taken, the oldest first. Its capacity is
-// how many there may be in one paceWindow.
+// how many there may be in one window.
 type turns []time.Time
 
 // wait returns how long it takes until there is room for one more: 0 or less if
 // there is room now.
-func (t turns) wait(now time.Time) time.Duration {
+func (t turns) wait(now time.Time, window time.Duration) time.Duration {
 	if len(t) < cap(t) {
 		return 0
 	}
-	return t[0].Add(paceWindow).Sub(now)
+	return t[0].Add(window).Sub(now)
 }
 
 func (t *turns) add(now time.Time) {

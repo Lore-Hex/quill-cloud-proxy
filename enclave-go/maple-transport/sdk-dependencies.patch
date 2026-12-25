@@ -29,7 +29,7 @@
      inference_send_budget: Option<&'a InferenceSendBudget>,
  }
  
-@@ -259,13 +261,42 @@
+@@ -259,13 +261,40 @@
          formatter.write_str("TransportV2CacheNamespaceRoot([REDACTED])")
      }
  }
@@ -42,7 +42,7 @@
 +/// (internal/maple/pace.go).
 +const SESSIONS_IN_WINDOW: usize = 3;
 +const SESSION_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
- 
++
 +/// TrustedRouter patch: so many unmarked answers in a row end a session.
 +const OUTER_FAILURES: usize = 3;
 +
@@ -56,7 +56,7 @@
 +
 +/// TrustedRouter patch: for the attestation and its check. Others wait for it.
 +const SESSION_OPEN_TIME: std::time::Duration = std::time::Duration::from_secs(20);
-+
+ 
  pub struct OpenSecretClient {
      session_manager: SessionManager,
      refresh_lock: Mutex<()>,
@@ -66,15 +66,30 @@
 +    session_tries: Arc<std::sync::Mutex<SessionTries>>,
 +    session_retry_after: std::time::Duration,
 +    session_window: std::time::Duration,
-+    // TrustedRouter patch: see keeps_session.
-+    outer_failures: AtomicUsize,
      transport_session: TransportSessionSlot,
 -    transport_v2: TransportV2Client,
 +    transport_v2: Arc<TransportV2Client>,
      cache_namespace_root: TransportV2CacheNamespaceRoot,
  }
  
-@@ -808,9 +839,13 @@
+@@ -633,6 +662,16 @@
+     )
+ }
+ 
++/// TrustedRouter patch: whether the session outlives this failure.
++///
++/// An unmarked answer from outside the enclave, such as an error page of the
++/// front, says nothing about the session, which other requests use. Only several
++/// in a row, with no other answer between them, end it.
++fn keeps_session(session: &TransportV2Session, error: &TransportV2Error) -> bool {
++    matches!(error, TransportV2Error::UntrustedOuterResponse)
++        && session.outer_failures.fetch_add(1, Ordering::Relaxed) + 1 < OUTER_FAILURES
++}
++
+ fn retire_transport_session_after_stream_failure(retirement: &Option<SessionRetirement>) {
+     let Some((slot, expected)) = retirement else {
+         return;
+@@ -808,9 +847,12 @@
          Ok(Self {
              session_manager: SessionManager::new(),
              refresh_lock: Mutex::new(()),
@@ -83,14 +98,13 @@
 +            session_tries: Arc::default(),
 +            session_retry_after: SESSION_RETRY_AFTER,
 +            session_window: SESSION_WINDOW,
-+            outer_failures: AtomicUsize::new(0),
              transport_session: Arc::new(RwLock::new(None)),
 -            transport_v2,
 +            transport_v2: Arc::new(transport_v2),
              cache_namespace_root: TransportV2CacheNamespaceRoot::generate()?,
          })
      }
-@@ -844,9 +879,13 @@
+@@ -844,9 +886,12 @@
          Ok(Self {
              session_manager: SessionManager::new_with_api_key(api_key),
              refresh_lock: Mutex::new(()),
@@ -99,14 +113,13 @@
 +            session_tries: Arc::default(),
 +            session_retry_after: SESSION_RETRY_AFTER,
 +            session_window: SESSION_WINDOW,
-+            outer_failures: AtomicUsize::new(0),
              transport_session: Arc::new(RwLock::new(None)),
 -            transport_v2,
 +            transport_v2: Arc::new(transport_v2),
              cache_namespace_root: TransportV2CacheNamespaceRoot::generate()?,
          })
      }
-@@ -1053,28 +1092,101 @@
+@@ -1053,28 +1098,84 @@
              self.clear_transport_session_if(&session)?;
          }
  
@@ -196,23 +209,6 @@
 +        Ok(())
 +    }
 +
-+    /// TrustedRouter patch: whether the session outlives this failure.
-+    ///
-+    /// An unmarked answer from outside the enclave, such as an error page of the
-+    /// front, says nothing about the session, which other requests use. Only
-+    /// several in a row, with no other answer between them, end it.
-+    fn keeps_session(&self, error: &TransportV2Error) -> bool {
-+        if !matches!(error, TransportV2Error::UntrustedOuterResponse) {
-+            return false;
-+        }
-+        let failures = self.outer_failures.fetch_add(1, Ordering::Relaxed) + 1;
-+        if failures < OUTER_FAILURES {
-+            return true;
-+        }
-+        self.outer_failures.store(0, Ordering::Relaxed);
-+        false
-+    }
-+
 +    /// TrustedRouter patch: how many sessions this client has opened.
 +    pub fn sessions_opened(&self) -> u64 {
 +        self.session_tries.lock().map_or(0, |tries| tries.opened)
@@ -221,7 +217,7 @@
      fn current_transport_session(&self) -> Result<Option<Arc<TransportV2Session>>> {
          self.transport_session
              .read()
-@@ -1207,6 +1319,7 @@
+@@ -1207,6 +1308,7 @@
              auth,
              LogicalRequestOptions {
                  include_cache_namespace,
@@ -229,7 +225,7 @@
                  inference_send_budget: None,
              },
          )
-@@ -1233,7 +1346,12 @@
+@@ -1233,7 +1335,12 @@
              .transpose()
              .map_err(transport_error)?;
          let cache_namespace_root = (options.include_cache_namespace && credential.is_some())
@@ -243,27 +239,29 @@
          let request = LogicalRequest::new(
              credential,
              cache_namespace_root,
-@@ -1277,6 +1395,7 @@
+@@ -1277,6 +1384,7 @@
              }
              match self.transport_v2.send_sealed(sealed).await {
                  Ok(events) => {
-+                    self.outer_failures.store(0, Ordering::Relaxed);
++                    session.outer_failures.store(0, Ordering::Relaxed);
                      drop(auth);
                      drop(plaintext);
                      // Once encrypted response processing begins, neither
-@@ -1288,7 +1407,7 @@
+@@ -1288,7 +1396,7 @@
                      .await;
                  }
                  Err(error) => {
 -                    if should_retire_transport_session(&error) {
-+                    if should_retire_transport_session(&error) && !self.keeps_session(&error) {
++                    if should_retire_transport_session(&error) && !keeps_session(&session, &error) {
                          self.clear_transport_session_if(&session)?;
                      }
                      if permits_recovery
-@@ -1415,11 +1534,48 @@
+@@ -1413,13 +1521,50 @@
+         };
+         self.send_inference_request_with_auth(request, credential, InferenceSendBudget::new(2)?)
              .await
-     }
- 
++    }
++
 +    /// TrustedRouter patch: sends one inference request with its own API key,
 +    /// provider-cache namespace root and send budget.
 +    ///
@@ -288,8 +286,8 @@
 +            Some(cache_namespace_root),
 +        )
 +        .await
-+    }
-+
+     }
+ 
      async fn send_inference_request_with_auth(
 +        &self,
 +        request: InferenceRequest,
@@ -309,7 +307,7 @@
      ) -> Result<InferenceResponse> {
          let (parts, body) = request.into_parts();
          if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
-@@ -1464,6 +1620,7 @@
+@@ -1464,6 +1609,7 @@
                  auth,
                  LogicalRequestOptions {
                      include_cache_namespace: true,
@@ -319,7 +317,7 @@
              )
 --- a/src/client/recovery_tests.rs
 +++ b/src/client/recovery_tests.rs
-@@ -800,4 +800,234 @@
+@@ -800,4 +800,298 @@
          client.get_models().await,
          Err(Error::InvalidResponse(_))
      ));
@@ -342,7 +340,8 @@
 +        .mount(&server)
 +        .await;
 +    let client = OpenSecretClient::new(server.uri()).unwrap();
-+    let roots = [[1_u8; 32], [2; 32], [1; 32]].map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
++    let roots = [[1_u8; 32], [2; 32], [1; 32]]
++        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
 +    for (index, root) in roots.iter().enumerate() {
 +        let request = http::Request::builder()
 +            .method("POST")
@@ -363,10 +362,19 @@
 +    assert_eq!(sent.len(), 3);
 +    for (index, (request, root)) in sent.iter().zip(&roots).enumerate() {
 +        let text = request.to_string();
-+        assert!(text.contains(root.as_str()), "request {index}: another root");
-+        assert!(text.contains(&format!("key-{index}")), "request {index}: another key");
++        assert!(
++            text.contains(root.as_str()),
++            "request {index}: another root"
++        );
++        assert!(
++            text.contains(&format!("key-{index}")),
++            "request {index}: another key"
++        );
 +        let other = &roots[usize::from(root == &roots[0])];
-+        assert!(!text.contains(other.as_str()), "request {index}: a second root");
++        assert!(
++            !text.contains(other.as_str()),
++            "request {index}: a second root"
++        );
 +    }
 +}
 +
@@ -554,9 +562,72 @@
 +    }
 +    assert_eq!(sessions, [1, 1, 1, 2]);
 +}
++
++/// TrustedRouter patch: a new session does not inherit the error pages that its
++/// predecessors met.
++#[tokio::test]
++async fn error_pages_count_for_their_own_session() {
++    let server = MockServer::start().await;
++    let opened = std::sync::Arc::new(AtomicUsize::new(0));
++    let calls = std::sync::Arc::clone(&opened);
++    let responder = SessionResponder {
++        server_secret: [0x93; 32],
++        state: Some(TestV2ServerState::new()),
++        delay: None,
++    };
++    Mock::given(method("POST"))
++        .and(path("/v2/session"))
++        .respond_with(move |request: &Request| {
++            calls.fetch_add(1, Ordering::SeqCst);
++            responder.respond(request)
++        })
++        .mount(&server)
++        .await;
++    let asked = AtomicUsize::new(0);
++    Mock::given(method("POST"))
++        .and(path("/v2/request"))
++        .respond_with(
++            move |_: &Request| match asked.fetch_add(1, Ordering::SeqCst) {
++                1 | 3 => recovery_response("session_not_found"),
++                _ => ResponseTemplate::new(502).set_body_string("busy"),
++            },
++        )
++        .mount(&server)
++        .await;
++    let client = OpenSecretClient::new(server.uri()).unwrap();
++    let mut sessions = Vec::new();
++    for _ in 0..6 {
++        let request = http::Request::builder()
++            .method("POST")
++            .uri("/v1/chat/completions")
++            .body(Bytes::from_static(b"{}"))
++            .unwrap();
++        let once = InferenceSendBudget::new(1).unwrap();
++        let root = TransportV2CacheNamespaceRoot::generate().unwrap();
++        let sent = client.send_inference_request_with_api_key_and_cache_root(
++            request,
++            "key".to_string(),
++            &root,
++            once,
++        );
++        assert!(sent.await.is_err());
++        sessions.push(opened.load(Ordering::SeqCst));
++    }
++    // The third session has met one error page after the fifth request.
++    assert_eq!(sessions, [1, 1, 2, 2, 3, 3]);
++}
 --- a/src/transport_v2/client.rs
 +++ b/src/transport_v2/client.rs
-@@ -136,6 +136,13 @@
+@@ -54,6 +54,8 @@
+     secrets: Arc<SessionSecrets>,
+     routing_key: [u8; HANDSHAKE_CHALLENGE_BYTES],
+     expires_at: Instant,
++    // TrustedRouter patch: unmarked answers in a row to its requests.
++    pub(crate) outer_failures: std::sync::atomic::AtomicUsize,
+ }
+ 
+ /// One request identifier reserved by its owning session for a future exact
+@@ -136,6 +138,13 @@
          let client = Client::builder()
              .redirect(Policy::none())
              .retry(reqwest::retry::never())
@@ -570,3 +641,19 @@
              .build()
              .map_err(|_| TransportV2Error::InvalidConfiguration)?;
          Ok(Self {
+@@ -209,6 +218,7 @@
+             expires_at: started_at
+                 + Duration::from_secs(EXPECTED_SESSION_LIFETIME_SECONDS)
+                     .saturating_sub(SESSION_EXPIRY_SKEW),
++            outer_failures: Default::default(),
+         })
+     }
+ 
+@@ -526,6 +536,7 @@
+             secrets: Arc::new(secrets),
+             routing_key: [0x11; HANDSHAKE_CHALLENGE_BYTES],
+             expires_at,
++            outer_failures: Default::default(),
+         }
+     }
+ }

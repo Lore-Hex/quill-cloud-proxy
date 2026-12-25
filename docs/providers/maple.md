@@ -261,7 +261,7 @@ What changes and what does not:
     answer comes from outside the enclave and proves nothing, so a request could
     be paid twice.
   - An unmarked error page of Maple's front fails its own request and leaves the
-    session to the others. Three in a row end the session.
+    session to the others. Three in a row end the session that met them.
   - The helper serves 64 requests at once. It is replaced when it ends, when it
     does not take a request, and when requests end without an answer and nobody
     had one for 15 seconds. If none can be started, requests get a helper and a
@@ -275,10 +275,11 @@ What changes and what does not:
   batch worker's check is asked about that request's connection alone.
 - Turns: the items of a batch come many at a time, so they take turns at Maple
   (`internal/maple/pace.go`). Those with a session of their own open it from the
-  gateway's one address, which may open about 20 in a minute: in any 65 seconds
+  gateway's one address, which may open about 20 in a minute: in any 85 seconds
   at most 12 items have a turn, and only while fewer than 15 such tries of any
-  kind were counted in the 65 seconds before. Those that share the session have
-  30 turns, and only while fewer than 60 such tries were counted: Maple allows
+  kind were counted in the 85 seconds before. Those that share the session have
+  30 turns in 65 seconds, and only while fewer than 60 such tries were counted
+  in them: Maple allows
   an account 200 requests in a minute over all gateways, and then refuses
   everything for a minute. All other tries, an item's retries among them, are
   counted and never wait. An item that Maple's circuit refuses is skipped, as

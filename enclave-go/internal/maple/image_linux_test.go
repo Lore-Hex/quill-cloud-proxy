@@ -117,10 +117,12 @@ func TestMapleMeasuredHelperRejectsFakeCredential(t *testing.T) {
 	}
 }
 
-// stopShared ends the helper of a, if any. Nothing of it is logged after that.
+// stopShared ends the helper of a, if any. Nothing of it is logged after that,
+// and the next one may start at once.
 func stopShared(a *sharedAdapter) {
 	a.mu.Lock()
 	helper := a.current
+	a.retryAt = time.Time{}
 	a.mu.Unlock()
 	if helper != nil {
 		helper.stop()
@@ -180,9 +182,6 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 		t.Fatalf("events %q, want one start and one session", got)
 	}
 	stopShared(a)
-	a.mu.Lock()
-	a.retryAt = time.Time{} // no wait for the time between two starts
-	a.mu.Unlock()
 	ask()
 	if t.Failed() {
 		return
