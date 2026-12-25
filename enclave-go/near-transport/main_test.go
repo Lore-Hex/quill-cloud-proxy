@@ -90,7 +90,7 @@ func TestReceiptNamesOneDedicatedWorker(t *testing.T) {
 func TestGatewayReleasePin(t *testing.T) {
 	verify := options("synthetic", nil, reviewDay).GatewayVerification.DeploymentVerifier
 	var deployment near.MeasuredDeployment
-	deployment.RuntimeMeasurements.ComposeHash = "a01a501d51f8f4873c6498fe1bf895d545af7146d4dbff3c4d8ef10b4920b790"
+	deployment.RuntimeMeasurements.ComposeHash = "38d1e260b4dde4952181d87634cda510ea5fffe0e682a1aa5f005373f9f59692"
 	if verify(t.Context(), deployment) != nil {
 		t.Fatal("reviewed Cloud API deployment refused")
 	}
