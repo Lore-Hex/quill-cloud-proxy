@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -390,15 +391,17 @@ func TestVerifyCustodyListWithSidecarStopsAtItsTimeLimit(t *testing.T) {
 }
 
 // The limit also ends a check whose sidecar took the request, or began its
-// answer, and then went quiet.
+// answer, and then went quiet. On a slow machine the limit may run out before
+// the check gets that far, which says nothing about it; then it has twice as long.
 func TestVerifyCustodyListWithSidecarDoesNotWaitForAQuietSidecar(t *testing.T) {
 	previous := custodyListSidecarLimit
-	custodyListSidecarLimit = 100 * time.Millisecond
 	t.Cleanup(func() { custodyListSidecarLimit = previous })
 	for name, begins := range map[string]bool{"before its answer": false, "inside its answer": true} {
 		t.Run(name, func(t *testing.T) {
 			release := make(chan struct{})
+			requests := make(chan struct{}, 16)
 			startFakeCustodySidecar(t, func(w http.ResponseWriter, r *http.Request) {
+				requests <- struct{}{}
 				if begins {
 					_, _ = io.WriteString(w, custodyListTestAnswer[:20])
 					w.(http.Flusher).Flush()
@@ -409,18 +412,30 @@ func TestVerifyCustodyListWithSidecarDoesNotWaitForAQuietSidecar(t *testing.T) {
 				}
 			})
 			t.Cleanup(func() { close(release) })
-			done := make(chan error, 1)
-			go func() {
-				_, err := VerifyCustodyListWithSidecar(context.Background(), []byte("a"), []byte("b"))
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("err = %v, want the time limit", err)
+			for custodyListSidecarLimit = 100 * time.Millisecond; ; custodyListSidecarLimit *= 2 {
+				if custodyListSidecarLimit > 2*time.Minute {
+					t.Fatal("the check never got as far as the sidecar")
 				}
-			case <-time.After(2 * time.Minute):
-				t.Fatal("the check goes on without an end")
+				answers := make(chan struct{}, 1)
+				ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+					GotFirstResponseByte: func() { answers <- struct{}{} },
+				})
+				done := make(chan error, 1)
+				go func() {
+					_, err := VerifyCustodyListWithSidecar(ctx, []byte("a"), []byte("b"))
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("err = %v, want the time limit", err)
+					}
+				case <-time.After(custodyListSidecarLimit + 2*time.Minute):
+					t.Fatal("the check goes on without an end")
+				}
+				if (begins && len(answers) == 1) || (!begins && len(requests) > 0) {
+					return
+				}
 			}
 		})
 	}

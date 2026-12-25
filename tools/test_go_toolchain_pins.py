@@ -302,6 +302,7 @@ class GoToolchainPinsTest(unittest.TestCase):
         download = steps.pop(0)
         self.assertEqual(download["run"].splitlines(), [
             '"$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download',
+            'git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it',
             '"$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version',
         ])
         self.assertCountEqual([s["env"]["CLOUD_TAG"] for s in steps], ["cloud_aws", "cloud_gcp"])

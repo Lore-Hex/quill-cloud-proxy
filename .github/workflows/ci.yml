@@ -93,6 +93,7 @@ jobs:
         working-directory: enclave-go/near-transport
         run: |
           "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download
+          git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it
           "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version
       - name: Check the isolated NEAR transport offline
         if: matrix.part == 'module'
@@ -257,7 +258,9 @@ jobs:
           echo "QUILL_AWS_SEALER_PYTHON=$RUNNER_TEMP/sealing-contract/bin/python" >> "$GITHUB_ENV"
           echo "QUILL_AZURE_SEALER_PYTHON=$RUNNER_TEMP/sealing-contract/bin/python" >> "$GITHUB_ENV"
       - name: Download the modules
-        run: '"$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download'
+        run: |
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download
+          git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it
       - name: Download the linter and the scanner
         if: matrix.part == 'checks'
         run: |
@@ -400,6 +403,7 @@ jobs:
         working-directory: enclave-go/sidecar
         run: |
           "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download
+          git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it
           "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version
       - name: Build, vet, race-test and scan AWS attestation sidecar
         if: *sidecar-ready

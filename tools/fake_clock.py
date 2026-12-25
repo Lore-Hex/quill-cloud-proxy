@@ -62,6 +62,10 @@ esac
 '''
 
 
+class ScriptHungError(AssertionError):
+    """The script did not end. It says nothing about what the test looks for."""
+
+
 @dataclass(eq=False)
 class _Sleeper:
     connection: socket.socket
@@ -118,7 +122,7 @@ class FakeClock:
             try:
                 while script.poll() is None or _processes(script.pid):
                     if time.monotonic() > give_up:
-                        raise AssertionError(f"{argv[:3]} still runs after {HANG:g} real seconds, "
+                        raise ScriptHungError(f"{argv[:3]} still runs after {HANG:g} real seconds, "
                                              f"at {self.now:g} s of its own: {_processes(script.pid)}")
                     pause = 0.001 if self._serve(pause) or self._tick(script.pid) else min(2 * pause, 0.02)
             finally:

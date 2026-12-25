@@ -589,44 +589,15 @@ func (l peerListener) Accept() (net.Conn, error) {
 	return accepted, nil
 }
 
-// peerConn is the server's end of a test connection. It counts what the server
-// has read, and records every read
+// peerConn is the server's end of a test connection. It records every read
 // deadline armed on the socket, which is how a test can tell one read budget
-// from two without watching a clock.
+// from two.
 type peerConn struct {
 	net.Conn
 	peer net.Addr
 
 	mu            sync.Mutex
 	readDeadlines []time.Time
-	readDeadline  time.Time // the one in force
-	reading       bool      // a read has begun and not ended
-	bytesRead     int
-}
-
-func (c *peerConn) Read(p []byte) (int, error) {
-	c.mu.Lock()
-	c.reading = true
-	c.mu.Unlock()
-	n, err := c.Conn.Read(p)
-	c.mu.Lock()
-	c.reading = false
-	c.bytesRead += n
-	c.mu.Unlock()
-	return n, err
-}
-
-// waitForMoreThan returns once the server has read n bytes and asked for more.
-func (c *peerConn) waitForMoreThan(n int) bool {
-	for deadline := time.Now().Add(hang); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		c.mu.Lock()
-		waiting := c.reading && c.bytesRead == n
-		c.mu.Unlock()
-		if waiting {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *peerConn) RemoteAddr() net.Addr { return c.peer }
@@ -635,16 +606,9 @@ func (c *peerConn) NetConn() net.Conn    { return c.Conn }
 func (c *peerConn) recordReadDeadline(deadline time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.readDeadline = deadline
 	if !deadline.IsZero() {
 		c.readDeadlines = append(c.readDeadlines, deadline)
 	}
-}
-
-func (c *peerConn) readDeadlineInForce() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.readDeadline
 }
 
 func (c *peerConn) SetReadDeadline(deadline time.Time) error {
@@ -1011,18 +975,10 @@ func TestProxyLineCallerHoldsForLaterRequestsOnTheConnection(t *testing.T) {
 // line that arrives late, with or without a first byte of TLS behind it, does
 // not buy a second budget.
 //
-// The server's end of each connection records every read deadline armed on its
-// socket, and exactly one may be armed: the first request's, still in force
-// while the server waits. The budget is too
-// long to run out here. Once the server has read what a connection sends and
-// waits for more, the test ends the wait as the deadline would.
+// The budget is the ten seconds of production, on the clock of a synctest
+// bubble, so the connection must be closed at that very moment. The server's
+// end of it also records every read deadline armed on its socket: one.
 func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
-	const budget = time.Hour
-	previous := requestReadTimeout
-	requestReadTimeout = budget
-	t.Cleanup(func() { requestReadTimeout = previous })
-	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
-
 	for _, s := range []struct{ name, send string }{
 		{"nothing sent", ""},
 		{"half a line", "PROXY TCP4 " + namedCallerIP},
@@ -1031,48 +987,35 @@ func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
 		{"a whole line and half a TLS record header, then nothing", lineNamingCaller + "\x16\x03\x01"},
 	} {
 		t.Run(s.name, func(t *testing.T) {
-			opened := time.Now()
-			raw := gateway.dial(t)
-			var server *peerConn
-			select {
-			case server = <-gateway.accepted:
-			case <-time.After(hang):
-				t.Fatal("the gateway did not accept the connection")
-			}
-			// The line comes late: the server waits for it already.
-			if !server.waitForMoreThan(0) {
-				t.Fatal("the server did not wait for the line")
-			}
-			if _, err := io.WriteString(raw, s.send); err != nil {
-				t.Fatalf("write: %v", err)
-			}
-			if !server.waitForMoreThan(len(s.send)) {
-				t.Fatalf("the server did not read the %d bytes sent and wait for more", len(s.send))
-			}
-			waiting := time.Now()
-			inForce := server.readDeadlineInForce()
-			if err := server.Conn.SetReadDeadline(waiting); err != nil {
-				t.Fatal(err)
-			}
-			received, err := io.ReadAll(raw)
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				t.Fatal("server kept the connection open")
-			}
-			if len(received) != 0 {
-				t.Errorf("server sent %q, want no bytes", received)
-			}
-			armed := server.armedReadDeadlines()
-			if len(armed) != 1 {
-				t.Fatalf("%d read deadlines were armed on the socket, want only the first request's", len(armed))
-			}
-			if armed[0].Before(opened.Add(budget)) || armed[0].After(waiting.Add(budget)) {
-				t.Errorf("the read deadline was armed for %v after the connection opened, want one budget of %v", armed[0].Sub(opened), budget)
-			}
-			if !inForce.Equal(armed[0]) {
-				t.Errorf("while the server waited, the read deadline in force was %v, want the first request's, %v", inForce, armed[0])
-			}
+			synctest.Test(t, func(t *testing.T) { testProxyLineReadBudget(t, s.send) })
 		})
+	}
+}
+
+func testProxyLineReadBudget(t *testing.T, send string) {
+	budget, previous := productionReadTimeout, requestReadTimeout
+	requestReadTimeout = budget
+	t.Cleanup(func() { requestReadTimeout = previous })
+	gateway := proxyLineGatewayOnPipes(t, peerAddr(proxyPeerIP))
+	opened := time.Now()
+	raw := gateway.dial(t)
+	// The line comes late: the server waits for it already.
+	time.Sleep(budget * 8 / 10)
+	if _, err := io.WriteString(raw, send); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	received, err := io.ReadAll(raw)
+	if err != nil {
+		t.Fatalf("read: %v, want a connection the server closed", err)
+	}
+	if took := time.Since(opened); took != budget {
+		t.Errorf("closed %v after the connection opened, want one budget of %v", took, budget)
+	}
+	if len(received) != 0 {
+		t.Errorf("server sent %q, want no bytes", received)
+	}
+	if armed := (<-gateway.accepted).armedReadDeadlines(); len(armed) != 1 || !armed[0].Equal(opened.Add(budget)) {
+		t.Errorf("read deadlines armed on the socket: %v, want only the first request's, %v", armed, opened.Add(budget))
 	}
 	assertCharged(t, gateway.limiter)
 }

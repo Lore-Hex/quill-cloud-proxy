@@ -1,11 +1,13 @@
 """tools/fake_clock.py: the clock the shell tests of a rollout run on."""
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -68,13 +70,21 @@ class FakeClockTest(unittest.TestCase):
         # As when the test is killed: nothing answers the sleepers any more.
         script = subprocess.Popen(["/bin/bash", "-c", "while :; do sleep 1; done"], start_new_session=True,
                                   env={"PATH": f"{self.root}:{os.environ['PATH']}"})
-        while not self.clock._sleepers:
-            self.clock._serve(0.01)
-        self.clock.close()
-        self.assertEqual(script.wait(fake_clock.HANG), -signal.SIGKILL)
+        try:
+            give_up = time.monotonic() + fake_clock.HANG
+            while not self.clock._sleepers:
+                self.assertLess(time.monotonic(), give_up, "no sleep ever asked the clock")
+                self.clock._serve(0.01)
+            self.clock.close()
+            self.assertEqual(script.wait(fake_clock.HANG), -signal.SIGKILL)
+        finally:
+            for pid in fake_clock._processes(script.pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            script.wait()
 
     def test_a_sleeper_that_never_answers_ends_the_run(self) -> None:
-        with mock.patch.object(fake_clock, "HANG", 1), self.assertRaisesRegex(AssertionError, "still runs after 1 real"):
+        with mock.patch.object(fake_clock, "HANG", 1), self.assertRaisesRegex(fake_clock.ScriptHungError, "still runs after 1 real"):
             # It stops itself: a stop sent to a process that just starts can get lost.
             self.run_script("bash -c 'kill -STOP $$; exec sleep 30' & wait")
 
@@ -86,7 +96,7 @@ class FakeClockTest(unittest.TestCase):
             return ask(sleeper)
 
         with (mock.patch.object(fake_clock, "HANG", 1), mock.patch.object(self.clock, "_still_there", stop_and_ask),
-              self.assertRaisesRegex(AssertionError, "still runs after 1 real")):
+              self.assertRaisesRegex(fake_clock.ScriptHungError, "still runs after 1 real")):
             self.run_script("sleep 30")
 
     def test_an_action_runs_at_its_moment(self) -> None:

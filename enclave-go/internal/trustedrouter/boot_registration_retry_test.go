@@ -163,9 +163,14 @@ func testStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 		}
 		return BootRegistrationEvidence{Attestation: "recovered", AttestationKind: "gcp-cs-jwt"}
 	})
-	<-registered
 	// The first retry comes at a random moment of the base delay.
-	if waited, most := time.Since(begun), bootRegistrationRetryPolicy().baseDelay; waited > most || loads.Load() != 2 {
+	most := bootRegistrationRetryPolicy().baseDelay
+	select {
+	case <-registered:
+	case <-time.After(most + time.Nanosecond):
+		t.Fatalf("no registration within %s, after %d mints", most, loads.Load())
+	}
+	if waited := time.Since(begun); waited > most || loads.Load() != 2 {
 		t.Fatalf("the registration came after %s and %d mints, want the second within %s", waited, loads.Load(), most)
 	}
 }

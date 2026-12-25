@@ -111,7 +111,7 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			var release sync.Once
 			defer release.Do(func() { close(provider.release) })
 			var out asyncOutput
-			settled := make(chan struct{}, 1)
+			settled := make(chan time.Time, 1) // when it was asked for
 			router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/internal/gateway/authorize" {
 					_ = json.NewEncoder(w).Encode(f.Response)
@@ -126,6 +126,7 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 					w.WriteHeader(500)
 					return
 				}
+				asked := time.Now()
 				select {
 				case <-provider.stopped:
 				default:
@@ -156,7 +157,7 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 				}
 				w.WriteHeader(202)
 				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"acceptance": map[string]any{"status": "accepted", "payload_hash": hash, "settlement_status": "pending"}, "trusted_router_settlement": map[string]any{"v": 1, "settlement_id": "auth-v1.settle", "settlement_status": "pending", "cost_microdollars": body.Terminal.ChargeMicro, "status_url": "/v1/settlements/auth-v1.settle", "poll_after_ms": 1000}}})
-				settled <- struct{}{}
+				settled <- asked
 			}))
 			const address = "http://127.0.0.1:18080"
 			t.Setenv("TR_CONTROL_PLANE_BASE_URL", address)
@@ -201,16 +202,16 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if cancelled {
 				cancelStream()
 			}
-			// The end of a stream waits five seconds for its provider, and the
-			// join another five; one that was canceled is only joined. Neither
-			// goes on once the provider has ended.
-			ends, want := time.Now(), time.Duration(0)
+			// The end of a stream waits five seconds for its provider, settles, and
+			// joins it for another five; one that was canceled settles at once.
+			// Neither goes on once the provider has ended.
+			ends, settles, want := time.Now(), time.Duration(0), time.Duration(0)
 			switch {
 			case late:
-				want = 6 * time.Second
+				settles, want = 5*time.Second, 6*time.Second
 				time.AfterFunc(want, func() { release.Do(func() { close(provider.release) }) })
 			case slow: // it ends only after the stream has
-				want = 10 * time.Second
+				settles, want = 5*time.Second, 10*time.Second
 			case cancelled:
 				want = 5 * time.Second
 			default:
@@ -221,7 +222,10 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 				t.Fatalf("the stream finished after %s, want %s", waited, want)
 			}
 			select {
-			case <-settled:
+			case asked := <-settled:
+				if waited := asked.Sub(ends); waited != settles {
+					t.Errorf("the stream settled after %s, want %s", waited, settles)
+				}
 			default:
 				t.Error("settlement was not attempted")
 			}

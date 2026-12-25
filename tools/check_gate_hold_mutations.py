@@ -371,7 +371,7 @@ def main(names: set[str]) -> int:
                 timeout=2 * HANG,  # the test ends a script that hangs, and all it began, itself
             )
             output = completed.stdout + completed.stderr
-            if "SyntaxError" in output or "ImportError" in output:
+            if any(error in output for error in ("SyntaxError", "ImportError", "ScriptHungError")):
                 return "build-broken"
             return "survived" if completed.returncode == 0 else "red"
 
