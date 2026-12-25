@@ -163,8 +163,16 @@ func (c *Client) Heartbeat(ctx context.Context, auth *Authorization, request Hea
 	} else if request.AuthorizationID != auth.AuthorizationID {
 		return nil, fmt.Errorf("trustedrouter: heartbeat authorization mismatch")
 	}
-	if auth.peanutOpen != nil && request.Seq == 1 {
-		return auth.peanutOpen.consume(ctx, auth, request)
+	if o := auth.peanutOpen; o != nil {
+		// Sequence two must confirm the exact timestamp signed in sequence
+		// one, even if a newer clock sample has since arrived.
+		if request.StartedAtMS != o.start.UnixMilli() {
+			return nil, errOpening
+		}
+		request.StartedAtMS = o.offer.StartedAtMS
+		if request.Seq == 1 {
+			return o.consume(ctx, auth, request)
+		}
 	}
 	body, err := json.Marshal(request)
 	if err != nil {

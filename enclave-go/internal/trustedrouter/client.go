@@ -111,6 +111,7 @@ func ClientContextFromContext(ctx context.Context) *qtypes.ClientContext {
 }
 
 type Client struct {
+	peanutTime           peanutClock
 	openAISafety         bool
 	auctionGrantsEnabled bool
 	asyncShadow          bool
@@ -2022,6 +2023,10 @@ func (c *Client) postJSONBytesWithBootAuthAtEndpoint(
 	pinnedEndpoint int,
 	bootAuthHeader string,
 ) (int, error) {
+	var sampleAt time.Time
+	if path == spendlease.AuthorizePath && bootAuthHeader != "" && !sealedRequest(ctx, nil) && c.peanutTime.due() {
+		sampleAt = time.Now()
+	}
 	resp, selectedEndpoint, err := c.postToControlPlaneWithBootAuth(ctx, path, body, pinnedEndpoint, bootAuthHeader)
 	if err != nil {
 		return selectedEndpoint, err
@@ -2104,6 +2109,9 @@ func (c *Client) postJSONBytesWithBootAuthAtEndpoint(
 		if _, err := dec.Token(); err != io.EOF || limited.N == 0 {
 			return selectedEndpoint, fmt.Errorf("trustedrouter: invalid length or trailing data in restricted reply")
 		}
+	}
+	if !sampleAt.IsZero() {
+		c.peanutTime.observe(resp, c.baseURLs[selectedEndpoint]+sentPath(ctx, path), sampleAt, time.Now())
 	}
 	return selectedEndpoint, nil
 }
