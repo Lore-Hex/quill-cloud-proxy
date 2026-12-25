@@ -398,6 +398,65 @@ class JobLogReadTests(unittest.TestCase):
         self.assertEqual(command.call_args.kwargs["timeout"], 60)
         sleep.assert_called_once_with(20)
 
+    LOG = ["gh", "api", "repos/example/repo/actions/jobs/1/logs"]
+    OPTION = "--allow-escape-sequences"
+    REFUSED = subprocess.CompletedProcess([], 1, "", "the response contains terminal escape sequences; "
+                                          "pass --allow-escape-sequences to output it anyway\n")
+    COLOURED = subprocess.CompletedProcess([], 0, "\x1b[36;1mrun\x1b[0m\ntrain-yielded-to-run=12\n", "")
+    BUSY = subprocess.CompletedProcess([], 1, "", "HTTP 503: log archive unavailable")
+
+    def read(self, github, responses, job=1):
+        """What job_log says, the commands that it ran and its pauses."""
+        with patch.object(train.subprocess, "run", side_effect=responses) as command, \
+                patch.object(train.time, "sleep") as sleep:
+            try:
+                said = github.job_log(job)
+            except train.Unknown as exc:
+                said = exc
+        return said, [c.args[0] for c in command.call_args_list], [c.args[0] for c in sleep.call_args_list]
+
+    def test_a_log_with_colours_is_read_at_once(self):
+        said, commands, pauses = self.read(train.GitHub("example/repo"), [self.REFUSED, self.COLOURED])
+        self.assertEqual((said, pauses), (self.COLOURED.stdout, []))
+        self.assertEqual(commands, [self.LOG, [*self.LOG, self.OPTION]])
+
+    def test_a_refusal_is_not_one_of_the_three_tries(self):
+        said, commands, pauses = self.read(train.GitHub("example/repo"),
+                                           [self.BUSY, self.BUSY, self.REFUSED, self.COLOURED])
+        self.assertEqual((said, pauses), (self.COLOURED.stdout, [20, 40]))
+        self.assertEqual(commands, [self.LOG] * 3 + [[*self.LOG, self.OPTION]])
+
+    def test_the_next_log_is_asked_for_with_the_option(self):
+        github = train.GitHub("example/repo")
+        self.read(github, [self.REFUSED, self.COLOURED])
+        said, commands, pauses = self.read(github, [self.COLOURED], job=2)
+        self.assertEqual((said, pauses), (self.COLOURED.stdout, []))
+        self.assertEqual(commands, [["gh", "api", "repos/example/repo/actions/jobs/2/logs", self.OPTION]])
+
+    def test_a_log_that_stays_unreadable_is_reported_by_its_last_failure(self):
+        for last, why in ((self.REFUSED, "gh exit 1: the response contains terminal escape sequences"),
+                          (subprocess.CompletedProcess([], 4, "", "HTTP 403: no"), "gh exit 4: HTTP 403: no")):
+            with self.subTest(why=why):
+                said, commands, pauses = self.read(train.GitHub("example/repo"), [self.REFUSED] * 3 + [last])
+                self.assertIsInstance(said, train.Unknown)
+                self.assertIn(why, str(said))
+                self.assertEqual((commands, pauses), ([self.LOG] + [[*self.LOG, self.OPTION]] * 3, [20, 40]))
+
+    def test_a_gh_that_does_not_name_the_option_is_called_as_before(self):
+        said, commands, pauses = self.read(train.GitHub("example/repo"), [self.BUSY] * 3)
+        self.assertIsInstance(said, train.Unknown)
+        self.assertEqual((commands, pauses), ([self.LOG] * 3, [20, 40]))
+
+    def test_the_marker_is_found_in_a_log_with_colours(self):
+        github = train.GitHub("example/repo")
+        jobs = [{"id": 1, "name": "train", "conclusion": "success"},
+                {"id": 2, "name": "build-and-release", "conclusion": "skipped"}]
+        with patch.object(github, "jobs", return_value=jobs), patch.object(train.time, "sleep") as sleep, \
+                patch.object(train.subprocess, "run", side_effect=[self.REFUSED, self.COLOURED]) as command:
+            self.assertEqual(train.yielded_to(github, 11), 12)
+        self.assertEqual([c.args[0] for c in command.call_args_list], [self.LOG, [*self.LOG, self.OPTION]])
+        sleep.assert_not_called()
+
     def test_log_read_retries_process_errors(self):
         responses = [subprocess.TimeoutExpired("gh", 60), OSError("unavailable"),
                      subprocess.CompletedProcess([], 0, "complete log", "")]
