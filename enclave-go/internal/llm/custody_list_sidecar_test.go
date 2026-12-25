@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -362,36 +363,66 @@ func TestVerifyCustodyListWithSidecarKeepsRefusalTextShortAndPrintable(t *testin
 	}
 }
 
+// The whole check, the connection included, ends exactly at its limit, on the
+// clock of a synctest bubble. That clock stands still while anyone waits for a
+// socket, so the check is held where it asks who answered, before that.
 func TestVerifyCustodyListWithSidecarStopsAtItsTimeLimit(t *testing.T) {
-	if custodyListSidecarLimit != 30*time.Second {
-		t.Fatalf("the time limit is %s, want 30s", custodyListSidecarLimit)
-	}
-	release := make(chan struct{})
-	startFakeCustodySidecar(t, func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
+	startFakeCustodySidecar(t, answerWith(http.StatusOK, custodyListTestAnswer))
+	previous := custodyListPeerPID
+	t.Cleanup(func() { custodyListPeerPID = previous })
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		custodyListPeerPID = func(net.Conn) (int, error) {
+			<-release
+			return 0, errors.New("the check is over")
 		}
-		_, _ = io.WriteString(w, custodyListTestAnswer)
-	})
-	t.Cleanup(func() { close(release) })
-	custodyListSidecarLimit = 100 * time.Millisecond
-	t.Cleanup(func() { custodyListSidecarLimit = 30 * time.Second })
-
-	// The sidecar is asked over a real socket, so the time is a real one. A
-	// check with any other limit takes that long every time; a machine that
-	// stops for so long does not do it three times in a row.
-	for try := 1; ; try++ {
+		defer close(release)
 		started := time.Now()
-		_, err := VerifyCustodyListWithSidecar(context.Background(), []byte("a"), []byte("b"))
+		integrated, err := VerifyCustodyListWithSidecar(context.Background(), []byte("a"), []byte("b"))
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want the time limit", err)
 		}
-		if took := time.Since(started); took < 10*time.Second {
-			return
-		} else if try == 3 {
-			t.Fatalf("the check went on for %s, three times, with a limit of %s", took, custodyListSidecarLimit)
+		requireNoCustodyListTime(t, integrated)
+		if took := time.Since(started); took != 30*time.Second {
+			t.Fatalf("the check took %s, want 30s", took)
 		}
+	})
+}
+
+// The limit also ends a check whose sidecar took the request, or began its
+// answer, and then went quiet.
+func TestVerifyCustodyListWithSidecarDoesNotWaitForAQuietSidecar(t *testing.T) {
+	previous := custodyListSidecarLimit
+	custodyListSidecarLimit = 100 * time.Millisecond
+	t.Cleanup(func() { custodyListSidecarLimit = previous })
+	for name, begins := range map[string]bool{"before its answer": false, "inside its answer": true} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			startFakeCustodySidecar(t, func(w http.ResponseWriter, r *http.Request) {
+				if begins {
+					_, _ = io.WriteString(w, custodyListTestAnswer[:20])
+					w.(http.Flusher).Flush()
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			})
+			t.Cleanup(func() { close(release) })
+			done := make(chan error, 1)
+			go func() {
+				_, err := VerifyCustodyListWithSidecar(context.Background(), []byte("a"), []byte("b"))
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("err = %v, want the time limit", err)
+				}
+			case <-time.After(2 * time.Minute):
+				t.Fatal("the check goes on without an end")
+			}
+		})
 	}
 }
 

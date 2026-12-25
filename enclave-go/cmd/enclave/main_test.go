@@ -753,27 +753,22 @@ func stubAttestationBody(t *testing.T) {
 }
 
 func TestServeUntilCanceledTreatsRolloutShutdownAsSuccess(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- serveWithDrainClock(ctx, listener, func(_ context.Context, conn net.Conn) {
-			_ = conn.Close()
-		}, requestDrainTimeout, requestCancelTimeout, never, nil)
-	}()
-
-	cancel()
-	select {
-	case serveErr := <-done:
-		if serveErr != nil {
-			t.Fatalf("serveUntilCanceled after cancellation: %v", serveErr)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- serveUntilCanceled(ctx, newPipeTestListener(), func(_ context.Context, conn net.Conn) {
+				_ = conn.Close()
+			})
+		}()
+		staysQuiet(t, done, time.Hour, "the listener stopped before anyone canceled it")
+		canceled := time.Now()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("serveUntilCanceled after cancellation: %v", err)
 		}
-	case <-time.After(hang):
-		t.Fatal("timed out waiting for canceled listener to stop")
-	}
+		atOnce(t, canceled, "an idle server stopped")
+	})
 }
 
 func TestServeUntilCanceledReportsUnexpectedListenerFailure(t *testing.T) {

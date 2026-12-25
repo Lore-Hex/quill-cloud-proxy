@@ -15,7 +15,9 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
 
-func runRetryBudgetTest(t *testing.T, budget time.Duration, provider streamingProviderFunc) ([]byte, error) {
+// runRetryBudgetTest requires the answer, or the failure, to be there after
+// exactly want.
+func runRetryBudgetTest(t *testing.T, budget, want time.Duration, provider streamingProviderFunc) ([]byte, error) {
 	t.Helper()
 	oldBudget := finalCandidateFirstByteBudget
 	finalCandidateFirstByteBudget = budget
@@ -25,6 +27,7 @@ func runRetryBudgetTest(t *testing.T, budget time.Duration, provider streamingPr
 	onTestClock(func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 		defer cancel()
+		begun := time.Now()
 		invocation := startProviderInvocation(ctx, provider,
 			&types.OpenAIChatRequest{Model: "pinned-model"}, nil,
 			[]llm.InvokeOptions{{Model: "pinned-model", Provider: "pinned-provider", EndpointID: "pinned"}},
@@ -32,6 +35,9 @@ func runRetryBudgetTest(t *testing.T, budget time.Duration, provider streamingPr
 		defer invocation.reader.Close()
 		body, err = io.ReadAll(invocation.reader)
 		answered := time.Now()
+		if took := answered.Sub(begun); took != want {
+			t.Errorf("answered after %s, want %s", took, want)
+		}
 		invocation.join()
 		atOnce(t, answered, "the provider was done after its answer")
 	})(t)
@@ -48,7 +54,7 @@ func TestProviderRetryBudgetCannotFitBackoff(t *testing.T) {
 	t.Cleanup(func() { sleepBeforeTransientRetry = oldSleep })
 	attempts := 0
 	upstreamErr := errors.New("llm/upstream: HTTP 503")
-	body, err := runRetryBudgetTest(t, 500*time.Millisecond, func(_ context.Context, _ io.Writer, option llm.InvokeOptions) error {
+	body, err := runRetryBudgetTest(t, 500*time.Millisecond, 0, func(_ context.Context, _ io.Writer, option llm.InvokeOptions) error {
 		attempts++
 		if option.EndpointID != "pinned" {
 			t.Errorf("unexpected fallback: %q", option.EndpointID)
@@ -70,7 +76,7 @@ func TestProviderRetryBudgetIncludesAttemptAndBackoff(t *testing.T) {
 	t.Cleanup(func() { sleepBeforeTransientRetry = oldSleep })
 	attempts := 0
 	upstreamErr := errors.New("llm/upstream: HTTP 504")
-	_, err := runRetryBudgetTest(t, 1100*time.Millisecond, func(_ context.Context, _ io.Writer, _ llm.InvokeOptions) error {
+	_, err := runRetryBudgetTest(t, 1100*time.Millisecond, 200*time.Millisecond, func(_ context.Context, _ io.Writer, _ llm.InvokeOptions) error {
 		attempts++
 		time.Sleep(200 * time.Millisecond)
 		return upstreamErr
@@ -87,28 +93,21 @@ func TestProviderRetryBudgetDoesNotRefreshTimer(t *testing.T) {
 	}
 	t.Cleanup(func() { sleepBeforeTransientRetry = oldSleep })
 	attempts := 0
-	var start time.Time
-	var elapsed time.Duration
-	body, err := runRetryBudgetTest(t, 2*time.Second, func(ctx context.Context, _ io.Writer, _ llm.InvokeOptions) error {
+	body, err := runRetryBudgetTest(t, 2*time.Second, 2*time.Second, func(ctx context.Context, _ io.Writer, _ llm.InvokeOptions) error {
 		attempts++
 		if attempts == 1 {
-			start = time.Now()
 			return errors.New("llm/upstream: HTTP 503")
 		}
 		<-ctx.Done()
-		elapsed = time.Since(start)
 		return ctx.Err()
 	})
-	if elapsed != 2*time.Second {
-		t.Errorf("the candidate had %s in all, want its budget of 2s", elapsed)
-	}
 	if attempts != 2 || len(body) != 0 || errorClass(err) != "ttfb_exceeded" {
 		t.Fatalf("attempts=%d body=%q err=%v", attempts, body, err)
 	}
 }
 
 func TestProviderRetryBudgetDoesNotTruncateAcceptedStream(t *testing.T) {
-	body, err := runRetryBudgetTest(t, 200*time.Millisecond, func(_ context.Context, out io.Writer, _ llm.InvokeOptions) error {
+	body, err := runRetryBudgetTest(t, 200*time.Millisecond, 300*time.Millisecond, func(_ context.Context, out io.Writer, _ llm.InvokeOptions) error {
 		if _, err := io.WriteString(out, "first"); err != nil {
 			return err
 		}
@@ -131,7 +130,7 @@ func TestProviderRetryBudgetRecheckedAfterDelayedBackoff(t *testing.T) {
 	t.Cleanup(func() { sleepBeforeTransientRetry = oldSleep })
 	attempts := 0
 	upstreamErr := errors.New("llm/upstream: HTTP 503")
-	_, err := runRetryBudgetTest(t, 1100*time.Millisecond, func(context.Context, io.Writer, llm.InvokeOptions) error {
+	_, err := runRetryBudgetTest(t, 1100*time.Millisecond, 1200*time.Millisecond, func(context.Context, io.Writer, llm.InvokeOptions) error {
 		attempts++
 		return upstreamErr
 	})
@@ -145,7 +144,7 @@ func TestProviderRetryBudgetAllowsFastRecoveryOnSameRoute(t *testing.T) {
 	sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return nil }
 	t.Cleanup(func() { sleepBeforeTransientRetry = oldSleep })
 	attempts := 0
-	body, err := runRetryBudgetTest(t, 2*time.Second, func(_ context.Context, out io.Writer, option llm.InvokeOptions) error {
+	body, err := runRetryBudgetTest(t, 2*time.Second, 0, func(_ context.Context, out io.Writer, option llm.InvokeOptions) error {
 		attempts++
 		if option.EndpointID != "pinned" || option.Model != "pinned-model" || option.Provider != "pinned-provider" {
 			t.Errorf("retry changed the authorized route: %+v", option)

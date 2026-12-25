@@ -16,7 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
@@ -137,16 +136,14 @@ func testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 		serveOne(context.Background(), conn, auth.New(nil), client, nil, nil, gateway, nil)
 	}()
 	<-replacementStarted
-	synctest.Wait()
-	select {
-	case <-returned:
-		t.Fatal("handler returned before rejected provider cleanup")
-	default:
-	}
-	release()
-	<-returned
 	<-provider.done
-	atOnce(t, begun, "the rejected provider was cancelled, the replacement begun and the handler done")
+	atOnce(t, begun, "the rejected provider was cancelled and the replacement begun")
+	// The join waits five seconds.
+	staysQuiet(t, returned, 4900*time.Millisecond, "handler returned before rejected provider cleanup")
+	release()
+	released := time.Now()
+	<-returned
+	atOnce(t, released, "the handler was done with the rejected provider")
 
 	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(conn.writes.Bytes())), nil)
 	if err != nil {

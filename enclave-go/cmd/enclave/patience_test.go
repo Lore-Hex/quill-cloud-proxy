@@ -37,3 +37,15 @@ func atOnce(t *testing.T, since time.Time, what string) {
 		t.Errorf("%s only after %s, want at once", what, took)
 	}
 }
+
+// staysQuiet fails the test if ch has something, or is closed, before limit has
+// gone by on the test's clock. That everything stands still at one moment does
+// not say so: what waits for a limit of its own stands still too.
+func staysQuiet[T any](t *testing.T, ch <-chan T, limit time.Duration, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+		t.Error(what)
+	case <-time.After(limit):
+	}
+}

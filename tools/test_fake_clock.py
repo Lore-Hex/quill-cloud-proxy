@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -56,9 +57,26 @@ class FakeClockTest(unittest.TestCase):
             self.assertEqual(self.run_script(script), "early\nlate\nend\n")
         self.assertEqual((looks[:5], self.clock.now), ([0] * 5, 30))
 
+    def test_a_job_that_outlives_the_script_shows(self) -> None:
+        for job in ("sleep 40", "sleep 40 >/dev/null 2>&1", "(sleep 15; sleep 25)"):
+            with self.subTest(job=job):
+                began = self.clock.now
+                self.run_script(f"set -m; {job} & set +m; sleep 6")
+                self.assertEqual(self.clock.now - began, 40)
+
+    def test_without_its_clock_a_script_does_not_go_on(self) -> None:
+        # As when the test is killed: nothing answers the sleepers any more.
+        script = subprocess.Popen(["/bin/bash", "-c", "while :; do sleep 1; done"], start_new_session=True,
+                                  env={"PATH": f"{self.root}:{os.environ['PATH']}"})
+        while not self.clock._sleepers:
+            self.clock._serve(0.01)
+        self.clock.close()
+        self.assertEqual(script.wait(fake_clock.HANG), -signal.SIGKILL)
+
     def test_a_sleeper_that_never_answers_ends_the_run(self) -> None:
         with mock.patch.object(fake_clock, "HANG", 1), self.assertRaisesRegex(AssertionError, "still runs after 1 real"):
-            self.run_script("sleep 30 & kill -STOP $!; wait")
+            # It stops itself: a stop sent to a process that just starts can get lost.
+            self.run_script("bash -c 'kill -STOP $$; exec sleep 30' & wait")
 
     def test_a_sleeper_that_stops_while_it_is_asked_ends_the_run(self) -> None:
         ask = self.clock._still_there

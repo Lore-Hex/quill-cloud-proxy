@@ -15,6 +15,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from fake_clock import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 PY = "tools/gate_hold.py"
 LIB = "tools/gate-hold-lib.sh"
@@ -365,7 +367,8 @@ def main(names: set[str]) -> int:
             completed = subprocess.run(  # noqa: S603 - fixed test command on the copy
                 [sys.executable, "tools/test_gate_hold.py", test], cwd=copy,
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-                capture_output=True, text=True, timeout=240, check=False,
+                capture_output=True, text=True, check=False,
+                timeout=2 * HANG,  # the test ends a script that hangs, and all it began, itself
             )
             output = completed.stdout + completed.stderr
             if "SyntaxError" in output or "ImportError" in output:

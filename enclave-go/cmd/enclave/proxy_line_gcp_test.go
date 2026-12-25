@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/abuse"
@@ -665,8 +666,7 @@ func (c *peerConn) armedReadDeadlines() []time.Time {
 }
 
 type proxyLineGateway struct {
-	network string
-	addr    string
+	connect func() (net.Conn, error)
 	tls     *tls.Config
 	limiter *abuse.Limiter
 	// accepted yields the server's end of each connection, in accept order.
@@ -679,12 +679,32 @@ type proxyLineGateway struct {
 // listener is left out, which is the gateway as it was before.
 func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyLineGateway {
 	t.Helper()
+	network, inner := listenServeOneTestSocket(t)
+	return serveProxyLines(t, inner, func() (net.Conn, error) {
+		return net.DialTimeout(network, inner.Addr().String(), hang)
+	}, peer, proxyLines)
+}
+
+// proxyLineGatewayOnPipes is that gateway, for a peer whose lines are read, on
+// connections in memory: the clock of a synctest bubble moves on while it
+// waits, so how long it took to refuse a connection can be told exactly.
+func proxyLineGatewayOnPipes(t *testing.T, peer net.Addr) *proxyLineGateway {
+	t.Helper()
+	inner := newPipeTestListener()
+	return serveProxyLines(t, inner, func() (net.Conn, error) {
+		client, server := net.Pipe()
+		inner.conns <- server
+		return client, nil
+	}, peer, true)
+}
+
+func serveProxyLines(t *testing.T, inner net.Listener, connect func() (net.Conn, error), peer net.Addr, proxyLines bool) *proxyLineGateway {
+	t.Helper()
 	gateway, limiter := newSignInLimiter(t)
 	tlsServer, err := enclavetls.NewSelfSigned("test.quill.local")
 	if err != nil {
 		t.Fatalf("NewSelfSigned: %v", err)
 	}
-	network, inner := listenServeOneTestSocket(t)
 	accepted := make(chan *peerConn, 64)
 	var raw net.Listener = peerListener{Listener: inner, peer: peer, accepted: accepted}
 	if proxyLines {
@@ -729,8 +749,7 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 	}
 	pool.AddCert(leaf)
 	return &proxyLineGateway{
-		network:  network,
-		addr:     inner.Addr().String(),
+		connect:  connect,
 		limiter:  limiter,
 		accepted: accepted,
 		tls:      &tls.Config{RootCAs: pool, ServerName: "test.quill.local", MinVersion: tls.VersionTLS13},
@@ -739,7 +758,7 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 
 func (g *proxyLineGateway) dial(t *testing.T) net.Conn {
 	t.Helper()
-	conn, err := net.DialTimeout(g.network, g.addr, hang)
+	conn, err := g.connect()
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -797,7 +816,8 @@ func (c *serverBytesConn) Read(p []byte) (int, error) {
 func (g *proxyLineGateway) refusedHandshake(t *testing.T, preface string) []byte {
 	t.Helper()
 	raw := &serverBytesConn{Conn: g.dial(t)}
-	if _, err := io.WriteString(raw, preface); err != nil {
+	// On a pipe the server's end can close with the preface half read.
+	if _, err := io.WriteString(raw, preface); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("write preface: %v", err)
 	}
 	err := tls.Client(raw, g.tls).Handshake()
@@ -845,7 +865,12 @@ func TestProxyPeerWithALineIsServedAndChargedAsTheNamedCaller(t *testing.T) {
 // and nothing is charged. The balancer writes the line on every connection,
 // so such a connection can only mean its header setting is off.
 func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
-	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
+	synctest.Test(t, testProxyPeerWithoutALineIsRefused)
+}
+
+func testProxyPeerWithoutALineIsRefused(t *testing.T) {
+	gateway := proxyLineGatewayOnPipes(t, peerAddr(proxyPeerIP))
+	opened := time.Now()
 
 	// A TLS ClientHello with no line in front of it.
 	if got := gateway.refusedHandshake(t, ""); len(got) != 0 {
@@ -853,8 +878,8 @@ func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
 	}
 	// A request in the clear with no line in front of it.
 	raw := gateway.dial(t)
-	if _, err := io.WriteString(raw, wrongKeyRequest("Connection: close\r\n")); err != nil {
-		t.Fatalf("write: %v", err)
+	if _, err := io.WriteString(raw, wrongKeyRequest("Connection: close\r\n")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("write = %v, want a connection closed before the request was read", err)
 	}
 	received, err := io.ReadAll(raw)
 	var netErr net.Error
@@ -864,6 +889,7 @@ func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
 	if len(received) != 0 {
 		t.Fatalf("server sent %q to a proxied request without a line, want no bytes", received)
 	}
+	atOnce(t, opened, "both connections were refused")
 	assertCharged(t, gateway.limiter)
 
 	// The gateway still serves a connection that begins with the line.
@@ -910,7 +936,12 @@ func TestDirectPeerSendingAProxyLineFailsAsABadTLSRecord(t *testing.T) {
 }
 
 func TestProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
-	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
+	synctest.Test(t, testProxyPeerSendingABadLineBeforeTLSGetsNoBytes)
+}
+
+func testProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
+	gateway := proxyLineGatewayOnPipes(t, peerAddr(proxyPeerIP))
+	opened := time.Now()
 	for _, preface := range []string{
 		"PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 443\n",
 		"PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 65536\r\n",
@@ -922,6 +953,7 @@ func TestProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
 			t.Fatalf("server sent %q after preface %q, want no bytes", got, preface)
 		}
 	}
+	atOnce(t, opened, "the connections were refused")
 	assertCharged(t, gateway.limiter)
 	// The gateway still serves.
 	if status := gateway.signIn(t, lineNamingCaller); status != http.StatusUnauthorized {

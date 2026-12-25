@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
@@ -25,53 +26,46 @@ import (
 func never(time.Duration) <-chan time.Time { return nil }
 
 func TestServeUntilCanceledWaitsForActiveHandler(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	releaseHandler := func() { once.Do(func() { close(release) }) }
-	defer releaseHandler()
-	done := make(chan error, 1)
-	go func() {
-		done <- serveWithDrainClock(ctx, listener, func(requestContext context.Context, conn net.Conn) {
-			defer conn.Close()
-			close(started)
-			<-release
-			if requestContext.Err() != nil {
-				t.Error("shutdown canceled an active request before its grace period")
-			}
-		}, requestDrainTimeout, requestCancelTimeout, never, nil)
-	}()
-	client, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	select {
-	case <-started:
-	case <-time.After(hang):
-		t.Fatal("handler did not start")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		t.Fatalf("shutdown returned before the active request completed: %v", err)
-	case <-time.After(25 * time.Millisecond):
-	}
-	releaseHandler()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(hang):
-		t.Fatal("shutdown did not finish after the request completed")
+	for name, tc := range map[string]struct {
+		takes    time.Duration // how long the request goes on after the shutdown began
+		canceled bool
+	}{
+		"inside the grace period": {takes: requestDrainTimeout - time.Millisecond},
+		"beyond the grace period": {takes: requestDrainTimeout + time.Millisecond, canceled: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				listener := newPipeTestListener()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				started, release := make(chan struct{}), make(chan struct{})
+				var canceled bool
+				done := make(chan error, 1)
+				go func() {
+					done <- serveUntilCanceled(ctx, listener, func(requestContext context.Context, conn net.Conn) {
+						defer conn.Close()
+						close(started)
+						<-release
+						canceled = requestContext.Err() != nil
+					})
+				}()
+				client, server := net.Pipe()
+				defer client.Close()
+				listener.conns <- server
+				<-started
+				cancel()
+				staysQuiet(t, done, tc.takes, "shutdown returned before the active request completed")
+				released := time.Now()
+				close(release)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				atOnce(t, released, "shutdown finished after the request completed")
+				if canceled != tc.canceled {
+					t.Fatalf("a request that took %s of the %s was canceled=%t, want %t", tc.takes, requestDrainTimeout, canceled, tc.canceled)
+				}
+			})
+		})
 	}
 }
 
@@ -379,7 +373,7 @@ func TestDrainAllowsRealSettlementAndHTTPResponseToFinish(t *testing.T) {
 	defer finish()
 	done := make(chan error, 1)
 	go func() {
-		done <- serveWithDrain(ctx, listener, func(requestContext context.Context, conn net.Conn) {
+		done <- serveWithDrainClock(ctx, listener, func(requestContext context.Context, conn net.Conn) {
 			if !beginConnectionRequest(requestContext) {
 				return
 			}
@@ -397,7 +391,7 @@ func TestDrainAllowsRealSettlementAndHTTPResponseToFinish(t *testing.T) {
 			}
 			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 			markConnectionIdle(requestContext)
-		}, time.Second, time.Second)
+		}, requestDrainTimeout, requestCancelTimeout, never, nil)
 	}()
 	client, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
@@ -462,9 +456,9 @@ func TestServeOneDrainsChatAndDoesNotAuthorizePipelinedRequests(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				done <- serveWithDrain(ctx, listener, func(requestContext context.Context, conn net.Conn) {
+				done <- serveWithDrainClock(ctx, listener, func(requestContext context.Context, conn net.Conn) {
 					serveOne(requestContext, conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
-				}, time.Second, time.Second)
+				}, requestDrainTimeout, requestCancelTimeout, never, nil)
 			}()
 			client, err := net.Dial("tcp", listener.Addr().String())
 			if err != nil {

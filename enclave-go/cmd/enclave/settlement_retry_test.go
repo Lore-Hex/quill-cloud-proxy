@@ -70,7 +70,7 @@ func testSettlementRetryFlushSendsHeldRetry(t *testing.T) {
 	}) {
 		t.Fatal("held retry was not accepted")
 	}
-	synctest.Wait()
+	time.Sleep(time.Minute) // of the hour that it is held
 	if q.deferred.Load() != 1 || len(arrivals) != 0 {
 		t.Fatalf("deferred=%d sent=%d before shutdown, want one held and none sent", q.deferred.Load(), len(arrivals))
 	}

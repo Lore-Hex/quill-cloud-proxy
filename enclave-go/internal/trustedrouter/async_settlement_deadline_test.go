@@ -6,19 +6,20 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 // syncAttemptCase drives one snapshot-sync attempt to an end. The server cases
-// reach a real control plane that holds the sync request open, so the error is
-// whatever net/http returns when this settle's own context ends. The transport
-// cases fail the sync request while the settle's context is still live.
+// reach a control plane that holds the sync request open, over net/http on a
+// connection in memory, so the error is whatever net/http returns when this
+// settle's own context ends. The transport cases fail the sync request while
+// the settle's context is still live.
 type syncAttemptCase struct {
 	// timeout bounds the whole settle; cancel cancels it once the sync request
 	// has reached the control plane.
@@ -65,19 +66,76 @@ type syncAttemptPlane struct {
 	auth        *Authorization
 	syncArrived chan struct{}
 	mu          sync.Mutex
-	syncUntil   time.Time // the deadline of the last sync request
 	syncCalls   int
 	legacyCalls int
 }
 
+// pipeListener accepts the server's ends of connections in memory.
+type pipeListener struct {
+	connections chan net.Conn
+	closed      chan struct{}
+	once        sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.connections:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80} }
+
+// pipeTransport reaches handler with net/http on both ends and no socket in
+// between, on which the clock of a synctest bubble would stand still.
+func pipeTransport(t *testing.T, handler http.Handler) http.RoundTripper {
+	t.Helper()
+	listener := &pipeListener{connections: make(chan net.Conn), closed: make(chan struct{})}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(listener) }()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		near, far := net.Pipe()
+		select {
+		case listener.connections <- far:
+			return near, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		_ = server.Close()
+	})
+	return transport
+}
+
+// runSyncAttempt gives body a plane of its own in a synctest bubble. The
+// transport error comes from outside: it may take a real dialer to make one.
+func runSyncAttempt(t *testing.T, tc syncAttemptCase, body func(*testing.T, *syncAttemptPlane)) {
+	t.Helper()
+	var failure error
+	if tc.transport != nil {
+		failure = tc.transport(t)
+	}
+	synctest.Test(t, func(t *testing.T) { body(t, newSyncAttemptPlane(t, failure)) })
+}
+
 // newSyncAttemptPlane answers the async-v1 attempt with sync_required, holds
-// every sync request open until its caller gives up, and books a legacy settle
-// at cost 19 (the async charge is 2), so a legacy fallback is visible.
-func newSyncAttemptPlane(t *testing.T, tc syncAttemptCase) *syncAttemptPlane {
+// every sync request open until its caller gives up (or fails it with failure,
+// if there is one), and books a legacy settle at cost 19 (the async charge is
+// 2), so a legacy fallback is visible.
+func newSyncAttemptPlane(t *testing.T, failure error) *syncAttemptPlane {
 	t.Helper()
 	p := &syncAttemptPlane{syncArrived: make(chan struct{}, 8)}
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	plane := pipeTransport(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get(asyncSettlementHeader) {
 		case "async-v1":
 			_, _ = io.WriteString(w, `{"data":{"acceptance":{"status":"sync_required"},"reason":"admission_stale"}}`)
@@ -96,23 +154,21 @@ func newSyncAttemptPlane(t *testing.T, tc syncAttemptCase) *syncAttemptPlane {
 			_, _ = io.WriteString(w, `{"data":{"settled":true,"cost_microdollars":19}}`)
 		}
 	}))
-	t.Cleanup(server.Close)
 	t.Cleanup(func() { close(release) })
 	p.auth = fixtureAuthorization(t, true)
 	p.client = bindFixture(t, p.auth)
-	p.client.baseURLs = []string{server.URL}
+	p.client.baseURLs = []string{"http://127.0.0.1"}
 	p.auth.pinControlPlaneEndpoint(0)
 	p.client.httpc = &http.Client{Transport: asyncRoundTripper(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get(asyncSettlementHeader) == "sync" {
 			p.mu.Lock()
 			p.syncCalls++
-			p.syncUntil, _ = r.Context().Deadline()
 			p.mu.Unlock()
-			if tc.transport != nil {
-				return nil, tc.transport(t)
+			if failure != nil {
+				return nil, failure
 			}
 		}
-		return http.DefaultTransport.RoundTrip(r)
+		return plane.RoundTrip(r)
 	})}
 	return p
 }
@@ -150,29 +206,30 @@ func (p *syncAttemptPlane) settleContext(t *testing.T, tc syncAttemptCase) conte
 func TestSnapshotSyncAttemptClassifiesByItsOwnContext(t *testing.T) {
 	for name, tc := range syncAttemptCases {
 		t.Run(name, func(t *testing.T) {
-			p := newSyncAttemptPlane(t, tc)
-			ctx := context.WithValue(p.settleContext(t, tc), asyncModeKey{}, "sync")
-			result, hard, err := p.client.snapshotSyncAttempt(ctx, 0, []byte(`{}`), "", 2, p.auth)
-			if result != nil || err == nil {
-				t.Fatalf("result=%+v err=%v, want a failed attempt", result, err)
-			}
-			switch {
-			case tc.transport != nil:
-				if !hard || err.Error() != "network" || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-					t.Fatalf("hard=%t err=%q deadline=%t canceled=%t, want hard=true err=%q with no context cause",
-						hard, err, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), "network")
+			runSyncAttempt(t, tc, func(t *testing.T, p *syncAttemptPlane) {
+				ctx := context.WithValue(p.settleContext(t, tc), asyncModeKey{}, "sync")
+				result, hard, err := p.client.snapshotSyncAttempt(ctx, 0, []byte(`{}`), "", 2, p.auth)
+				if result != nil || err == nil {
+					t.Fatalf("result=%+v err=%v, want a failed attempt", result, err)
 				}
-			case tc.cancel:
-				if hard || !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("hard=%t err=%q canceled=%t deadline=%t, want a soft failure that is context.Canceled only",
-						hard, err, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded))
+				switch {
+				case tc.transport != nil:
+					if !hard || err.Error() != "network" || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+						t.Fatalf("hard=%t err=%q deadline=%t canceled=%t, want hard=true err=%q with no context cause",
+							hard, err, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), "network")
+					}
+				case tc.cancel:
+					if hard || !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("hard=%t err=%q canceled=%t deadline=%t, want a soft failure that is context.Canceled only",
+							hard, err, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded))
+					}
+				default:
+					if hard || !errors.Is(err, context.DeadlineExceeded) || !strings.HasPrefix(err.Error(), "network") {
+						t.Fatalf("hard=%t err=%q deadline=%t, want a soft failure that is context.DeadlineExceeded and still reads network",
+							hard, err, errors.Is(err, context.DeadlineExceeded))
+					}
 				}
-			default:
-				if hard || !errors.Is(err, context.DeadlineExceeded) || !strings.HasPrefix(err.Error(), "network") {
-					t.Fatalf("hard=%t err=%q deadline=%t, want a soft failure that is context.DeadlineExceeded and still reads network",
-						hard, err, errors.Is(err, context.DeadlineExceeded))
-				}
-			}
+			})
 		})
 	}
 }
@@ -185,37 +242,44 @@ func TestSnapshotSyncAttemptClassifiesByItsOwnContext(t *testing.T) {
 func TestAsyncSettleReportsAbandonedSnapshotSyncAsItsContextError(t *testing.T) {
 	for name, tc := range syncAttemptCases {
 		t.Run(name, func(t *testing.T) {
-			p := newSyncAttemptPlane(t, tc)
-			ctx := p.settleContext(t, tc)
-			var result *SettleResult
-			var err error
-			logs := captureAsyncLogs(t, func() { result, err = p.client.Settle(ctx, p.auth, fixtureUsage()) })
-			syncCalls, legacyCalls := p.counts()
-			if tc.transport != nil {
-				if err != nil || result == nil || !result.Settled || result.CostMicrodollars != 19 {
-					t.Fatalf("result=%+v err=%v, want the in-line legacy settle", result, err)
+			runSyncAttempt(t, tc, func(t *testing.T, p *syncAttemptPlane) {
+				ctx := p.settleContext(t, tc)
+				var result *SettleResult
+				var err error
+				started := time.Now()
+				logs := captureAsyncLogs(t, func() { result, err = p.client.Settle(ctx, p.auth, fixtureUsage()) })
+				took := time.Since(started)
+				syncCalls, legacyCalls := p.counts()
+				if tc.transport != nil {
+					if err != nil || result == nil || !result.Settled || result.CostMicrodollars != 19 {
+						t.Fatalf("result=%+v err=%v, want the in-line legacy settle", result, err)
+					}
+					if syncCalls != 3 || legacyCalls != 1 || !strings.Contains(logs, `event="legacy_fallback" reason="snapshot_sync_network"`) {
+						t.Fatalf("sync=%d legacy=%d logs=%s, want three sync attempts then one legacy settle", syncCalls, legacyCalls, logs)
+					}
+					return
 				}
-				if syncCalls != 3 || legacyCalls != 1 || !strings.Contains(logs, `event="legacy_fallback" reason="snapshot_sync_network"`) {
-					t.Fatalf("sync=%d legacy=%d logs=%s, want three sync attempts then one legacy settle", syncCalls, legacyCalls, logs)
+				want := context.DeadlineExceeded
+				if tc.cancel {
+					want = context.Canceled
 				}
-				return
-			}
-			want := context.DeadlineExceeded
-			if tc.cancel {
-				want = context.Canceled
-			}
-			if result != nil || !errors.Is(err, want) {
-				t.Fatalf("result=%+v err=%v, want %v", result, err, want)
-			}
-			if tc.cancel && errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("err=%v: a cancellation reported as a deadline", err)
-			}
-			if syncCalls != 1 || legacyCalls != 0 || strings.Contains(logs, "legacy_fallback") {
-				t.Fatalf("sync=%d legacy=%d logs=%s, want the one abandoned sync request and no legacy settle", syncCalls, legacyCalls, logs)
-			}
-			if until, _ := ctx.Deadline(); !p.syncUntil.Equal(until) {
-				t.Fatalf("the sync request had until %s; it should end when its context does, at %s", p.syncUntil, until)
-			}
+				if result != nil || !errors.Is(err, want) {
+					t.Fatalf("result=%+v err=%v, want %v", result, err, want)
+				}
+				if tc.cancel && errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("err=%v: a cancellation reported as a deadline", err)
+				}
+				if syncCalls != 1 || legacyCalls != 0 || strings.Contains(logs, "legacy_fallback") {
+					t.Fatalf("sync=%d legacy=%d logs=%s, want the one abandoned sync request and no legacy settle", syncCalls, legacyCalls, logs)
+				}
+				ends := tc.timeout
+				if tc.cancel {
+					ends = 0
+				}
+				if took != ends {
+					t.Fatalf("Settle returned after %s; its context ended after %s", took, ends)
+				}
+			})
 		})
 	}
 }

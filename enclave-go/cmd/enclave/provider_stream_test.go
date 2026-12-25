@@ -551,12 +551,7 @@ func testStageCProviderPipeBlocksFirstByteUntilReserveGate(t *testing.T) {
 	)
 	defer invocation.cancel()
 	<-started
-	synctest.Wait()
-	select {
-	case <-writeReturned:
-		t.Fatal("provider first byte passed the unbuffered gate before reserve resolution")
-	default:
-	}
+	staysQuiet(t, writeReturned, time.Hour, "provider first byte passed the unbuffered gate before reserve resolution")
 	if _, err := io.ReadAll(invocation.reader); err != nil {
 		t.Fatal(err)
 	}
@@ -794,15 +789,13 @@ func TestHandlersWaitForProviderCleanup(t *testing.T) {
 					}
 				}()
 				<-client.cancelled
-				synctest.Wait()
-				select {
-				case <-returned:
-					t.Fatal("handler returned before provider cleanup finished")
-				default:
-				}
+				atOnce(t, begun, "the handler cancelled the provider")
+				// The join waits five seconds.
+				staysQuiet(t, returned, 4900*time.Millisecond, "handler returned before provider cleanup finished")
 				release()
+				released := time.Now()
 				<-returned
-				atOnce(t, begun, "the handler cancelled the provider and returned with it")
+				atOnce(t, released, "the handler returned with the provider")
 				if strings.HasSuffix(scenario, "failure") && len(out.failed) == 0 {
 					t.Fatal("client write did not fail")
 				}

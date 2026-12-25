@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
@@ -69,11 +70,11 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 	t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
 	public := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)).Public().(ed25519.PublicKey)
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(public)+`"}`)
-	for _, scenario := range []string{"chat.completions", "responses", "chat.completions-stage-d", "responses-stage-d", "chat.completions-cleanup-timeout", "responses-cleanup-timeout", "chat.completions-stage-d-cleanup-timeout", "responses-stage-d-cleanup-timeout", "chat.completions-cancelled", "responses-cancelled", "responses-stage-d-cancelled"} {
+	for _, scenario := range []string{"chat.completions", "responses", "chat.completions-stage-d", "responses-stage-d", "chat.completions-cleanup-timeout", "responses-cleanup-timeout", "chat.completions-stage-d-cleanup-timeout", "responses-stage-d-cleanup-timeout", "chat.completions-cleanup-late", "responses-cleanup-late", "chat.completions-stage-d-cleanup-late", "responses-stage-d-cleanup-late", "chat.completions-cancelled", "responses-cancelled", "responses-stage-d-cancelled"} {
 		t.Run(scenario, onTestClock(func(t *testing.T) {
-			slow := strings.HasSuffix(scenario, "-cleanup-timeout")
-			cancelled := strings.HasSuffix(scenario, "-cancelled")
-			route := strings.TrimSuffix(strings.TrimSuffix(scenario, "-cleanup-timeout"), "-cancelled")
+			route, _, slow := strings.Cut(scenario, "-cleanup-")
+			late := strings.HasSuffix(scenario, "-late")
+			route, cancelled := strings.CutSuffix(route, "-cancelled")
 			stageD := strings.HasSuffix(route, "-stage-d")
 			route = strings.TrimSuffix(route, "-stage-d")
 			t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
@@ -188,13 +189,9 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if route == "responses" {
 				needle = "response.output_item.done"
 			}
-			deadline := time.After(3 * time.Second)
-			for !strings.Contains(out.String(), needle) {
-				select {
-				case <-deadline:
-					t.Fatalf("final frame delayed: %s", out.String())
-				case <-time.After(time.Millisecond):
-				}
+			synctest.Wait()
+			if !strings.Contains(out.String(), needle) {
+				t.Fatalf("final frame delayed: %s", out.String())
 			}
 			select {
 			case <-settled:
@@ -204,22 +201,24 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if cancelled {
 				cancelStream()
 			}
-			// A slow provider ends only after the stream has: the stream waits
-			// for it no longer than the limit of the join.
-			if !slow && !cancelled {
+			// The end of a stream waits five seconds for its provider, and the
+			// join another five; one that was canceled is only joined. Neither
+			// goes on once the provider has ended.
+			ends, want := time.Now(), time.Duration(0)
+			switch {
+			case late:
+				want = 6 * time.Second
+				time.AfterFunc(want, func() { release.Do(func() { close(provider.release) }) })
+			case slow: // it ends only after the stream has
+				want = 10 * time.Second
+			case cancelled:
+				want = 5 * time.Second
+			default:
 				release.Do(func() { close(provider.release) })
 			}
-			// The end of a stream waits five seconds for a slow provider, and
-			// the join another five; one that was canceled is only joined.
-			ends, limit := time.Now(), time.Duration(0)
-			if slow {
-				limit = 10 * time.Second
-			} else if cancelled {
-				limit = 5 * time.Second
-			}
 			<-done
-			if waited := time.Since(ends); waited > limit {
-				t.Fatalf("the stream finished after %s, want %s at most", waited, limit)
+			if waited := time.Since(ends); waited != want {
+				t.Fatalf("the stream finished after %s, want %s", waited, want)
 			}
 			select {
 			case <-settled:

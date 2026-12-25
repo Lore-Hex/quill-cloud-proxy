@@ -13,6 +13,10 @@ that is running, or stopped halfway, still has something to do. A shell that
 watches a job in the background therefore counts as working only if the job has
 its own group (`set -m`), as the gates' and the rollout's jobs do.
 
+A run ends with the last process of the script. One that outlives the script
+goes on to the end of its sleep, and the clock with it, so a job that a script
+should have stopped shows in how long it took.
+
 A sleep of less than a second is a poll of another process. Once the script's
 own group is all that is left, there is nothing to wait for and it returns at
 once, so what a script's polls cost does not depend on when they look.
@@ -39,11 +43,15 @@ HANG = 240.0
 SLEEP = '''#!{python} -IS
 import _socket, os, sys
 clock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-clock.connect({address!r})
-clock.send(b"%d %d\\n" % (os.getpid(), round(float(sys.argv[1]) * 1000)))
-while (word := clock.recv(1)) == b"?":  # still there?
-    clock.send(b"!")
-sys.exit(0 if word == b"." else 1)
+try:
+    clock.connect({address!r})
+    clock.send(b"%d %d\\n" % (os.getpid(), round(float(sys.argv[1]) * 1000)))
+    while (word := clock.recv(1)) == b"?":  # still there?
+        clock.send(b"!")
+except OSError:
+    word = b""
+if word != b".":  # the test is gone, and with it the clock: no loop goes on without them
+    os.killpg(0, 9)
 '''
 
 DATE = '''#!/bin/bash
@@ -108,7 +116,7 @@ class FakeClock:
             self._give_up = give_up = time.monotonic() + HANG
             pause = 0.001
             try:
-                while script.poll() is None:
+                while script.poll() is None or _processes(script.pid):
                     if time.monotonic() > give_up:
                         raise AssertionError(f"{argv[:3]} still runs after {HANG:g} real seconds, "
                                              f"at {self.now:g} s of its own: {_processes(script.pid)}")

@@ -6,7 +6,6 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
@@ -55,19 +54,20 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 				done <- err
 			}()
 			<-cleanupStarted
-			synctest.Wait()
+			atOnce(t, begun, "the call cancelled the provider after message_stop")
 			var err error
 			returnedEarly := false
 			select {
 			case err = <-done:
 				returnedEarly = true
-			default:
+			case <-time.After(900 * time.Millisecond): // the call has a second in all
 			}
 			close(releaseCleanup)
+			released := time.Now()
 			if !returnedEarly {
 				err = <-done
 			}
-			atOnce(t, begun, "the call cancelled the provider after message_stop and returned with it")
+			atOnce(t, released, "the call returned with the provider")
 			if returnedEarly || validatedBeforeCleanup.Load() {
 				t.Error("fusion call validated/returned before provider cleanup finished")
 			}
