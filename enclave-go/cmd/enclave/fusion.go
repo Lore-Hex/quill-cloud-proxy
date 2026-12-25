@@ -3264,7 +3264,10 @@ func fusionCallDetails(item fusionCallResult) map[string]any {
 		"input_tokens":   item.InputTokens,
 		"output_tokens":  item.OutputTokens,
 	}
-	if item.Authorization != nil && item.Authorization.Provider != "" {
+	// The host that answered: after a fallback it is not the one authorized first.
+	if item.Provider != "" {
+		detail["provider"] = item.Provider
+	} else if item.Authorization != nil && item.Authorization.Provider != "" {
 		detail["provider"] = item.Authorization.Provider
 	}
 	if item.ElapsedMS > 0 {
@@ -3434,10 +3437,13 @@ func forceFusionThroughputRouting(req *types.OpenAIChatRequest) {
 		allowFallbacks := true
 		req.Provider.AllowFallbacks = &allowFallbacks
 		req.Provider.Usage = "credits"
-	} else {
+	} else if req.Provider.AllowFallbacks == nil || *req.Provider.AllowFallbacks {
 		// Synth and Synth Code execute several internal model calls. Each
 		// internal model should use the fastest healthy provider endpoint by
 		// default. provider.order would override sort=throughput, so clear it.
+		// With fallbacks off it stays: the control plane then gives each model
+		// the first host on the caller's list, as it does outside a panel, and
+		// not a faster one the caller left out.
 		req.Provider.Order = nil
 	}
 	req.Provider.Sort = "throughput"

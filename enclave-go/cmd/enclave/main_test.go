@@ -6242,6 +6242,43 @@ func TestFusionSubcallsForceThroughputRouting(t *testing.T) {
 	}
 }
 
+// With fallbacks off, the caller's order says where each model may go; without
+// it the fastest host would get the prompt, listed by the caller or not.
+func TestFusionSubcallsKeepTheCallersOrderWhenFallbacksAreOff(t *testing.T) {
+	for _, fallbacks := range []bool{false, true} {
+		req := &types.OpenAIChatRequest{
+			Model: trustedRouterPrometheus40Model, InternalLongContextCombo: true,
+			Messages: []types.OpenAIChatMessage{{Role: "user", Content: "Analyze tradeoffs."}},
+			Provider: &types.ProviderRouting{Order: types.StringList{"kimi", "novita"}, AllowFallbacks: &fallbacks},
+		}
+		panel := fusionPanelRequest(req, "qwen/qwen3.8-2.4t-a95b", 0, 0, "")
+		if err := constrainLongContextComboRoute(panel); err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		if !fallbacks {
+			want = []string{"kimi", "novita"}
+		}
+		if got := []string(panel.Provider.Order); !slices.Equal(got, want) || *panel.Provider.AllowFallbacks != fallbacks {
+			t.Fatalf("fallbacks=%t: order = %v (fallbacks %t), want %v", fallbacks, got, *panel.Provider.AllowFallbacks, want)
+		}
+	}
+}
+
+func TestFusionCallDetailsNameTheHostThatAnswered(t *testing.T) {
+	item := fusionCallResult{
+		Provider: "siliconflow", Endpoint: "qwen/qwen3.8-2.4t-a95b@siliconflow/prepaid",
+		Authorization: &trustedrouter.Authorization{Provider: "novita", EndpointID: "qwen/qwen3.8-2.4t-a95b@novita/prepaid"},
+	}
+	if got := fusionCallDetails(item); got["provider"] != "siliconflow" || got["endpoint"] != item.Endpoint {
+		t.Fatalf("detail names %v at %v", got["provider"], got["endpoint"])
+	}
+	item.Provider = ""
+	if got := fusionCallDetails(item)["provider"]; got != "novita" {
+		t.Fatalf("detail names %v, want the authorized host", got)
+	}
+}
+
 func TestFusionBuiltInPromptBundleSelectsSynthAndSynthCode(t *testing.T) {
 	fusionPromptMu.Lock()
 	old := fusionPromptCache

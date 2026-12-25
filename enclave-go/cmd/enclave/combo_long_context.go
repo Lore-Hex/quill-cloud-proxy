@@ -13,6 +13,11 @@ import (
 // Explicit serving routes, not a model-wide context claim. Reviewed against
 // provider documentation/catalogs on 2026-09-22. Qwen and MiniMax each need
 // two independent 1M providers; their shorter-context hosts are ineligible.
+// Together stopped listing Qwen3.8 2.4T on 2026-11-04 and stays here for when
+// it lists it again, so SiliconFlow (1,049K in its model library, reviewed
+// 2026-12-25) is the second host beside Novita. Not used: StreamLake, whose
+// default limit of 300,000 tokens a minute is less than one full prompt, and
+// Featherless, which serves 256K.
 var longContextComboProviders = map[string][]string{
 	mimo26ProModel:                    {"xiaomi"},
 	"xiaomi/mimo-v2.6-pro-ultraspeed": {"xiaomi"},
@@ -21,7 +26,7 @@ var longContextComboProviders = map[string][]string{
 	fusionKimiK31Pro:                  {"novita", "fireworks", "baseten"},
 	deepSeekV41FlashModel:             {"novita", "together"},
 	"minimax/minimax-m3":              {"minimax", "novita"},
-	"qwen/qwen3.8-2.4t-a95b":          {"novita", "together"},
+	"qwen/qwen3.8-2.4t-a95b":          {"novita", "siliconflow", "together"},
 	"openai/gpt-6-astra":              {"openai"},
 	"anthropic/claude-fable-5.1":      {"anthropic"},
 	"google/gemini-3.8-flash":         {"google-ai-studio", "google-vertex"},
