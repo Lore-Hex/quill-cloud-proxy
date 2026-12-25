@@ -268,6 +268,9 @@ What changes and what does not:
     session of their own, as before. Two helpers start at least a minute apart.
     Requests then need a turn to open a session; one that has none goes on to
     another provider or fails.
+  - A helper that is replaced, or whose gateway is gone, ends by itself within a
+    second: it reports to the gateway once a second, and nobody reads that any
+    more. The gateway also kills it, where it may (`CAP_KILL`).
   - `enclave.maple_shared event="..."` logs `started`, `session` (one was
     opened), `ended`, `retired` and `unavailable`. About one `session` an hour
     for each busy gateway is normal. Many mean that sessions are not reused.

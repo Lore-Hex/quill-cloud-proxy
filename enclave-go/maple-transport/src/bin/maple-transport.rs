@@ -20,7 +20,7 @@ use maple_sdk::{
 };
 use serde_json::Value;
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -356,16 +356,20 @@ fn listening() -> Option<(std::os::unix::net::UnixListener, u32)> {
     Some((listener, gateway))
 }
 
-/// Tells the gateway about each new session, for its log.
-async fn report_sessions(maple: Arc<Maple>) {
+/// Tells the gateway about each new session, for its log. Returns when the
+/// gateway reads no more, which an empty line shows as well.
+fn report_sessions(mut out: impl std::io::Write, opened: impl Fn() -> u64, pause: impl Fn()) {
     let mut told = 0;
     loop {
-        while told < maple.client.sessions_opened() {
+        let mut lines = vec![b'\n'];
+        while told < opened() {
             told += 1;
-            let mut out = std::io::stdout().lock();
-            let _ = out.write_all(b"session\n").and_then(|_| out.flush());
+            lines.extend(b"session\n");
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if out.write_all(&lines).and_then(|_| out.flush()).is_err() {
+            return;
+        }
+        pause();
     }
 }
 
@@ -383,7 +387,17 @@ fn serve_until_stopped() -> ExitCode {
         let Ok(listener) = UnixListener::from_std(listener) else {
             return ExitCode::FAILURE;
         };
-        tokio::spawn(report_sessions(Arc::clone(&maple)));
+        let reported = Arc::clone(&maple);
+        std::thread::spawn(move || {
+            report_sessions(
+                std::io::stdout(),
+                || reported.client.sessions_opened(),
+                || std::thread::sleep(Duration::from_secs(1)),
+            );
+            // The gateway is done with this helper, or gone. It may lack the
+            // right to end a process of another user.
+            std::process::exit(0);
+        });
         serve(listener, gateway, maple).await;
         ExitCode::SUCCESS
     })
@@ -747,6 +761,27 @@ mod tests {
             serve_one(theirs, &asked).await;
         }
         assert_eq!(asked.0.into_inner(), 0, "Maple was asked");
+    }
+
+    #[test]
+    fn sessions_are_reported_until_nobody_reads() {
+        /// Takes two reports.
+        struct Reader<'a>(&'a std::cell::RefCell<Vec<Vec<u8>>>);
+        impl std::io::Write for Reader<'_> {
+            fn write(&mut self, report: &[u8]) -> std::io::Result<usize> {
+                if self.0.borrow().len() == 2 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.0.borrow_mut().push(report.to_vec());
+                Ok(report.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let reports = std::cell::RefCell::new(Vec::new());
+        report_sessions(Reader(&reports), || 2, || ());
+        assert_eq!(*reports.borrow(), [&b"\nsession\nsession\n"[..], b"\n"]);
     }
 
     #[tokio::test]

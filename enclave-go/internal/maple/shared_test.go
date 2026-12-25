@@ -439,7 +439,8 @@ func TestOnlyCheckedRequestsHaveTheirOwnSession(t *testing.T) {
 		shared = &sharedAdapter{launch: h.launch}
 		ctx := t.Context()
 		if checked {
-			ctx = sendcheck.With(ctx, func() error { return nil })
+			// A refusal, so that no helper starts if this machine has one.
+			ctx = sendcheck.With(ctx, func() error { return errors.New("refused") })
 		}
 		_, body, err := Start(ctx, "synthetic-key", "scope", testBody())
 		if body != nil {

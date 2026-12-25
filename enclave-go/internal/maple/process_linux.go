@@ -135,7 +135,10 @@ func startShared() (*sharedHelper, error) {
 		dial: func(ctx context.Context) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", address.Name)
 		},
-		stop:  stop,
+		// The helper has a user id of its own, so to kill it takes a capability
+		// that this process may lack. It ends by itself, too, within a second
+		// after nobody reads its reports any more.
+		stop:  func() { stop(); _ = stdout.Close() },
 		ended: ended,
 	}, nil
 }
