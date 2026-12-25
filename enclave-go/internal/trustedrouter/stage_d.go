@@ -163,6 +163,9 @@ func (c *Client) Heartbeat(ctx context.Context, auth *Authorization, request Hea
 	} else if request.AuthorizationID != auth.AuthorizationID {
 		return nil, fmt.Errorf("trustedrouter: heartbeat authorization mismatch")
 	}
+	if auth.peanutOpen != nil && request.Seq == 1 {
+		return auth.peanutOpen.consume(ctx, auth, request)
+	}
 	body, err := json.Marshal(request)
 	if err != nil {
 		return nil, err

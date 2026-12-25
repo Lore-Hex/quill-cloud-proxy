@@ -48,7 +48,8 @@ RUN tar xzf llama.tar.gz --strip-components=1 && cmake -B build -DCMAKE_BUILD_TY
     -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_COMMON=OFF \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
     && cmake --build build -j4 --target llama
-COPY peanut/worker.cpp ./
+COPY peanut/worker.cpp peanut/utf8.h peanut/utf8_test.cpp ./
+RUN g++ -std=c++17 -O2 -o /tmp/peanut-utf8-test utf8_test.cpp && /tmp/peanut-utf8-test
 RUN g++ -std=c++17 -O2 -Iinclude -Iggml/include -static -s -Wl,--build-id=none -o /peanut worker.cpp \
     -Wl,--start-group $(find build -name '*.a' | sort) -Wl,--end-group -lpthread -ldl \
     && ! readelf -l /peanut | grep -q INTERP

@@ -76,37 +76,48 @@ func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Wri
 		!trustedrouter.PeanutIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
 		return errPeanut
 	}
-	select {
-	case peanutSlot <- struct{}{}:
-		defer func() { <-peanutSlot }()
-	default:
-		return &upstreamerror.Error{Status: 429, Body: "Peanut is busy"}
-	}
 	input, limit, err := peanutInput(req)
 	if err != nil {
 		return err
 	}
+	job, err := peanutCPU.claim(ctx, input)
+	if err != nil {
+		return err
+	}
+	defer func() { <-peanutSlot }()
+	defer job.cancel()
+	// An early worker belongs to the request, not the later attempt context.
+	stop := context.AfterFunc(ctx, job.cancel)
+	defer stop()
+	usage, reason, err := readPeanut(job.stdout, out, limit)
+	if err != nil {
+		job.cancel()
+	}
+	waitErr := job.wait()
+	if err != nil {
+		return err
+	}
+	if waitErr != nil || ctx.Err() != nil || job.ctx.Err() != nil {
+		return errPeanut
+	}
+	if err := writeAnthropicStop(out, reason, usage, nil, nil, nil); err != nil {
+		return err
+	}
+	peanutCPU.remember(ctx)
+	return nil
+}
+
+func startPeanut(ctx context.Context, input []byte) (*peanutProcess, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, "/peanut")
 	cmd.Env = []string{}
 	cmd.Stdin = bytes.NewReader(input)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
-		return errPeanut
-	}
-	usage, reason, err := readPeanut(stdout, out, limit)
-	if err != nil {
 		cancel()
+		return nil, errPeanut
 	}
-	waitErr := cmd.Wait()
-	if err != nil {
-		return err
-	}
-	if waitErr != nil || ctx.Err() != nil {
-		return errPeanut
-	}
-	return writeAnthropicStop(out, reason, usage, nil, nil, nil)
+	return &peanutProcess{ctx: ctx, cancel: cancel, stdout: stdout, wait: cmd.Wait}, nil
 }
 
 // Each piece corresponds to exactly one sampled token. An EOS consumes one
@@ -128,6 +139,20 @@ func readPeanut(src io.Reader, out io.Writer, limit int) (*openAIStreamUsage, st
 	usage := &openAIStreamUsage{PromptTokens: int(n)}
 	pending := make([]byte, 0, 1024+utf8.UTFMax)
 	visible := false
+	var delta bytes.Buffer
+	var last time.Time
+	pieces := 0
+	flush := func() error {
+		if delta.Len() == 0 {
+			return nil
+		}
+		if err := writeAnthropicTextDelta(out, delta.String()); err != nil {
+			return err
+		}
+		visible, pieces, last = true, 0, time.Now()
+		delta.Reset()
+		return nil
+	}
 	for {
 		size, err := word()
 		if err != nil {
@@ -140,6 +165,9 @@ func readPeanut(src io.Reader, out io.Writer, limit int) (*openAIStreamUsage, st
 			}
 			if _, err = r.ReadByte(); err != io.EOF {
 				return nil, "", errPeanut
+			}
+			if err = flush(); err != nil {
+				return nil, "", err
 			}
 			if length {
 				return usage, "max_tokens", nil
@@ -165,10 +193,15 @@ func readPeanut(src io.Reader, out io.Writer, limit int) (*openAIStreamUsage, st
 			i += width
 		}
 		if i > 0 {
-			if err := writeAnthropicTextDelta(out, string(pending[:i])); err != nil {
-				return nil, "", err
+			delta.Write(pending[:i])
+			pieces++
+			// Always flush first text. Group only subsequent complete UTF-8
+			// pieces, without changing the sampled-token accounting.
+			if !visible || pieces >= 4 || delta.Len() >= 1024 || time.Since(last) >= 8*time.Millisecond {
+				if err := flush(); err != nil {
+					return nil, "", err
+				}
 			}
-			visible = true
 			pending = pending[:copy(pending, pending[i:])]
 		}
 	}
