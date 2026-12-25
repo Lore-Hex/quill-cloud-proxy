@@ -54,8 +54,8 @@ var histories = []string{
 var refused = errors.New("unverified NEAR deployment")
 
 // The pair file's three reviewed versions. None has a build section and each pins
-// every image by digest, so a compose_stage of one only downloads those images:
-// compose-manager pulls and stops before the up. NEAR repeats such stages (four
+// every image by digest, so a compose_stage of one pulls only those images and
+// starts nothing: compose-manager stops before the up. NEAR repeats such stages (four
 // of the ten reviewed on 12-24, and again on 12-25), which changes nothing we
 // check, so they are left out of the history before it is compared.
 const pairFile = "prod/glm-5.3-flash-vllm-pd2x2.yaml"

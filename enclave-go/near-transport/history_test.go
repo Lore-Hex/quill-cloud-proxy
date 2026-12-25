@@ -136,9 +136,31 @@ func repeatedStage() near.ComposeManagerAction {
 // be repeated. Any other new entry, however similar, needs review.
 func TestOnlyAReviewedStageMayBeRepeated(t *testing.T) {
 	actions := reviewedActions(t)
-	last := actions[114]
-	if repeat := repeatedStage(); last["action"] != "compose_stage" || last["file"] != repeat["file"] || last["file_sha256"] != repeat["file_sha256"] {
-		t.Fatalf("not a repeat of the last reviewed entry: %v", last)
+	repeat := repeatedStage()
+	repeat["timestamp"] = actions[114]["timestamp"]
+	if historyDigest(t, []near.ComposeManagerAction{repeat}) != historyDigest(t, actions[114:]) {
+		t.Fatalf("not a repeat of the last reviewed entry: %v", actions[114])
+	}
+	if want := []string{
+		"41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869",
+		"46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145",
+		"0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c",
+	}; !slices.Equal(stageable, want) {
+		t.Fatalf("stages of other files are let through: %q", stageable)
+	}
+	// Whatever the filter leaves is every other entry, in the order attested,
+	// wherever the repeated stages stand.
+	mixed, others := []near.ComposeManagerAction{}, []near.ComposeManagerAction{}
+	for i, a := range actions {
+		if a["action"] != "compose_stage" {
+			others = append(others, a)
+		}
+		if mixed = append(mixed, a); i%7 == 0 {
+			mixed = append(mixed, repeatedStage())
+		}
+	}
+	if len(others) != 105 || historyDigest(t, withoutReviewedStages(mixed)) != historyDigest(t, others) {
+		t.Fatalf("%d other entries, not what the filter leaves", len(others))
 	}
 	accepts := func(change func(near.ComposeManagerAction)) bool {
 		stage := repeatedStage()

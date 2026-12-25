@@ -56,8 +56,10 @@ A stage of an unreviewed file could still run that file's build steps. The three
 versions of `prod/glm-5.3-flash-vllm-pd2x2.yaml` that NEAR has staged here have
 been reviewed (`41e6a743...` on 12-19, `46d1111c...` and `0baa3380...` on 12-24).
 None has a `build`, `include` or `extends` section, and each names all of its
-images by digest, without a variable. So a stage of one of them can only download
-those images, whatever its services or its environment.
+images by digest, without a variable. So a stage of one of them starts nothing,
+changes no deployed state, and pulls only those images, whatever its services or
+its environment. It does replace the working copy of the file, which a later
+`compose_down` or `compose_logs` reads; a down is an entry of its own and refused.
 
 The policy now leaves such stages out of the history before comparing it. It
 matches the action, the path and the full SHA-256 of the file. Four of the ten
@@ -65,7 +67,8 @@ stages reviewed on 12-24 were repeats, so pinning each one would close the route
 again and again. Every other new entry is refused as before: an up, a down, a
 restart, a stage of any other file. The end date is unchanged, and so is its
 reason: any such entry made after our last full read of the history shows in the
-report for seven days.
+report for seven days. What the December 24 review says about the manager's clock
+and about operations it does not record still applies.
 
 A credential-free SDK verification of the live service at 08:56Z with this policy
 accepted both dedicated workers, each with the 116 actions, and the signed
