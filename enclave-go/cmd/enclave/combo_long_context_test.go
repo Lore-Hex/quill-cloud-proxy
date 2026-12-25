@@ -98,6 +98,32 @@ func TestLongContextPolicyIntersectionAndIsolation(t *testing.T) {
 	}
 }
 
+// Together no longer lists Qwen3.8 2.4T, so Novita alone served this panel
+// member: the caller who excludes Novita, or meets it while it is down, needs
+// another host that takes the whole window.
+func TestQwenPanelMemberHasASecondHostBesideNovita(t *testing.T) {
+	child := &types.OpenAIChatRequest{
+		Model: "qwen/qwen3.8-2.4t-a95b", InternalLongContextCombo: true,
+		Provider: &types.ProviderRouting{Ignore: types.StringList{"novita", "together"}},
+	}
+	if err := constrainLongContextComboRoute(child); err != nil {
+		t.Fatal(err)
+	}
+	if want := (types.StringList{"novita", "siliconflow", "together"}); !reflect.DeepEqual(child.Provider.Only, want) {
+		t.Fatalf("hosts = %v, want %v", child.Provider.Only, want)
+	}
+	siliconFlow := llm.InvokeOptions{Model: child.Model, Provider: "siliconflow"}
+	if err := validateLongContextComboOptions(child, []llm.InvokeOptions{siliconFlow}); err != nil {
+		t.Fatalf("SiliconFlow is refused as a host: %v", err)
+	}
+	for _, short := range []string{"featherless", "streamlake"} {
+		option := llm.InvokeOptions{Model: child.Model, Provider: short}
+		if validateLongContextComboOptions(child, []llm.InvokeOptions{option}) == nil {
+			t.Fatalf("%s cannot take the whole window, and was accepted", short)
+		}
+	}
+}
+
 func TestLongContextPolicyCannotBeEnabledFromPublicJSON(t *testing.T) {
 	var req types.OpenAIChatRequest
 	if err := json.Unmarshal([]byte(`{"InternalLongContextCombo":true,"internal_long_context_combo":true}`), &req); err != nil {
