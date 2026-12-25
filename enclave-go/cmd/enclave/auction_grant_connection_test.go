@@ -112,49 +112,50 @@ func TestAuctionGrantProviderLoopCountsOnlyInvocationsThatAskedForAConnection(t 
 		_, _ = io.WriteString(w, `{"error":{"message":"busy"}}`)
 	}))
 	defer unavailable.Close()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	closedAddr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("close listener: %v", err)
-	}
 
 	type invoker interface {
 		llm.Client
 	}
 	for _, tc := range []struct {
 		name        string
-		provider    func() (invoker, func() int64)
+		provider    func(*testing.T) (invoker, func() int64)
 		wantCounted bool
 		wantStatus  int
 	}{
-		{"an adapter that refused before sending", func() (invoker, func() int64) {
+		{"an adapter that refused before sending", func(*testing.T) (invoker, func() int64) {
 			p := &auctionScriptedLLM{steps: []auctionStep{{beforeSending: true, err: errors.New("llm/test: no client for this model")}}}
 			return p, func() int64 { return int64(p.callCount()) }
 		}, false, 0},
-		{"a translation failure of the request", func() (invoker, func() int64) {
+		{"a translation failure of the request", func(*testing.T) (invoker, func() int64) {
 			p := &auctionScriptedLLM{steps: []auctionStep{{err: &adapter.AdapterError{Status: http.StatusBadRequest, Message: "unsupported parameter"}}}}
 			return p, func() int64 { return int64(p.callCount()) }
 		}, false, 0},
-		{"the adapter's own 400 before sending, for a parameter its route lacks", func() (invoker, func() int64) {
+		{"the adapter's own 400 before sending, for a parameter its route lacks", func(*testing.T) (invoker, func() int64) {
 			p := &auctionScriptedLLM{steps: []auctionStep{{beforeSending: true, err: auctionProviderStatus(http.StatusBadRequest)}}}
 			return p, func() int64 { return int64(p.callCount()) }
 		}, true, http.StatusBadRequest},
-		{"a provider that answered 503", func() (invoker, func() int64) {
+		{"a provider that answered 503", func(*testing.T) (invoker, func() int64) {
 			p := &auctionHTTPLLM{url: unavailable.URL}
 			return p, p.calls.Load
 		}, true, http.StatusServiceUnavailable},
-		{"a provider whose port refused the connection", func() (invoker, func() int64) {
-			p := &auctionHTTPLLM{url: "http://" + closedAddr}
+		{"a provider whose port refused the connection", func(t *testing.T) (invoker, func() int64) {
+			// The port is let go here, where the control plane of the case
+			// has its own already. Earlier, that could be given this one.
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			p := &auctionHTTPLLM{url: "http://" + listener.Addr().String()}
+			if err := listener.Close(); err != nil {
+				t.Fatalf("close listener: %v", err)
+			}
 			return p, p.calls.Load
 		}, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateProviderCircuits(t)
 			cp := newAuctionControlPlaneSpy(t)
-			provider, calls := tc.provider()
+			provider, calls := tc.provider(t)
 			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
 
 			status, _, respBody, outcome, err := executor.ExecuteGranted(

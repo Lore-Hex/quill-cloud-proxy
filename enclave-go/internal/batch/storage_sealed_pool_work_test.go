@@ -178,9 +178,12 @@ func (w *sealedPoolWork) waitTo(t *testing.T, at int64) {
 }
 
 // waitWorking is wait while a gateway works on the job in ctx and looks for a
-// marker of it, as its heartbeat does.
+// marker of it, as its heartbeat does. The clocks go on by minutes in no time.
+// Whatever else the gateway has begun would then take that long, so it is let
+// end first, or come to where it waits.
 func (w *sealedPoolWork) waitWorking(ctx context.Context, t *testing.T, d time.Duration) {
 	t.Helper()
+	waitForRest(t)
 	for ; d > 0; d -= time.Minute {
 		w.wait(t, min(d, time.Minute))
 		if op := storageFrom(ctx); op != nil {
@@ -200,6 +203,24 @@ func waitUntil(t *testing.T, came func() bool) {
 			return
 		}
 	}
+}
+
+// waitForRest waits until every other goroutine waits: for another one, for a
+// lock or for a time of the real clock.
+func waitForRest(t *testing.T) {
+	t.Helper()
+	states := []string{"chan ", "select", "semacquire", "sync.", "sleep", "IO wait"}
+	waitUntil(t, func() bool {
+		for _, stack := range strings.Split(string(allStacks()), "\n\n")[1:] {
+			_, state, _ := strings.Cut(stack, "[")
+			waits := slices.ContainsFunc(states, func(s string) bool { return strings.HasPrefix(state, s) })
+			// The one that hands on the process's signals waits in a system call.
+			if !waits && !strings.Contains(stack, "os/signal.loop(") {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 // The times of the job, on the custody clock.

@@ -869,7 +869,9 @@ func TestSealedPoolNothingGoesOutAfterAnEnd(t *testing.T) {
 // permission, the clearance, the job's lease and the grant's claim are good. A
 // second earlier the same send goes out.
 func TestSealedPoolHardEndOnTheRunningClock(t *testing.T) {
-	for what, left := range map[string]time.Duration{"a request": 9*time.Minute + 20*time.Second, "a settlement": 10 * time.Minute} {
+	for what, left := range map[string]time.Duration{
+		"a first renewal": 10 * time.Minute, "a request": 9*time.Minute + 20*time.Second, "a settlement": 10 * time.Minute,
+	} {
 		for early, sent := range map[time.Duration]bool{0: false, time.Second: true} {
 			t.Run(fmt.Sprintf("%s, %s before it", what, early), func(t *testing.T) {
 				w, b := runningSealedPool(t)
@@ -900,14 +902,22 @@ func TestSealedPoolHardEndOnTheRunningClock(t *testing.T) {
 					}
 					return err
 				}
-				if what == "a request" {
+				switch what {
+				case "a first renewal":
+					w.grants.renewFn = func(ctx context.Context, req trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
+						if err := wait(ctx); err != nil {
+							return nil, err
+						}
+						return b.answerRenew(ctx, req)
+					}
+				case "a request":
 					w.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
 						if err := wait(ctx); err != nil {
 							return 0, "", nil, trustedrouter.AuctionGrantOutcome{Authorized: true}, err
 						}
 						return b.run(ctx, owner, endpoint, body, key, grant)
 					}
-				} else {
+				case "a settlement":
 					w.grants.settleFn = func(ctx context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
 						if err := wait(ctx); err != nil {
 							return nil, err
@@ -923,7 +933,7 @@ func TestSealedPoolHardEndOnTheRunningClock(t *testing.T) {
 					t.Fatalf("the items ran %v times; settled for %+v", b.runs, b.settled())
 				}
 				if !sent {
-					w.executor.fn, w.grants.settleFn = b.run, b.answerSettle
+					w.grants.renewFn, w.executor.fn, w.grants.settleFn = b.answerRenew, b.run, b.answerSettle
 					w.waitTo(t, w.endBound()+45)
 					w.serviceClock.advance(time.Hour)
 					w.drive(t, w.worker(t, "worker-b"))
