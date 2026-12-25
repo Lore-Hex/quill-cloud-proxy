@@ -209,8 +209,8 @@ func TestEveryTryAtMapleCounts(t *testing.T) {
 	}{
 		{"items", false, false, "maple", 17, 60 - 51, 12},
 		{"requests that are no items", true, false, "maple", 13, 60 - 39, 12},
-		{"items with their own session", false, true, "maple", 4, 30, 18 - 12},
-		{"requests with their own session", true, true, "maple", 3, 30, 18 - 9},
+		{"items with their own session", false, true, "maple", 4, 30, 15 - 12},
+		{"requests with their own session", true, true, "maple", 3, 30, 15 - 9},
 		{"requests elsewhere", true, false, "other", 3, 30, 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -344,8 +344,8 @@ func TestItemWhoseTimeEndsBeforeItsTurnAsksNobody(t *testing.T) {
 }
 
 // TestATryWithoutASharedSessionTakesATurnForItsOwn: when there is no shared
-// helper, items of a batch do not open more sessions than they may, and all
-// other requests are counted.
+// helper, neither items of a batch nor other requests open more sessions than
+// they may.
 func TestATryWithoutASharedSessionTakesATurnForItsOwn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		isolateProviderCircuits(t)
@@ -360,7 +360,7 @@ func TestATryWithoutASharedSessionTakesATurnForItsOwn(t *testing.T) {
 		if err := ask(itemOfABatch(t.Context())); err != nil {
 			t.Fatal(err)
 		}
-		// Of 18 sessions two are taken, and items may have 12.
+		// Of 15 sessions two are taken, and items may have 12.
 		if left := leaveNoOwnMapleTurn(); left != 11 {
 			t.Fatalf("%d turns left for items, want 11", left)
 		}
@@ -369,8 +369,19 @@ func TestATryWithoutASharedSessionTakesATurnForItsOwn(t *testing.T) {
 				t.Fatalf("err = %v with %d sessions opened, want a refusal and 2", err, alone.opened)
 			}
 		}
-		if err := ask(t.Context()); err != nil || alone.opened != 3 {
-			t.Fatalf("err = %v with %d sessions opened, want 3", err, alone.opened)
+		for range 2 { // of the 15, these are left to other requests
+			if err := ask(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 5 {
+			if err := ask(t.Context()); !errors.Is(err, maple.ErrCapacityExhausted) || alone.opened != 4 {
+				t.Fatalf("err = %v with %d sessions opened, want a refusal and 4", err, alone.opened)
+			}
+		}
+		time.Sleep(mapleTurnWindow)
+		if err := ask(t.Context()); err != nil || alone.opened != 5 {
+			t.Fatalf("err = %v with %d sessions opened a window later, want 5", err, alone.opened)
 		}
 	})
 }

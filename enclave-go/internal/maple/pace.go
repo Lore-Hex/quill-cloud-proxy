@@ -14,14 +14,15 @@ import (
 // and only while fewer than sessionsInWindow tries of any kind were counted in
 // the paceWindow before. All other tries are counted and never wait. A session
 // opens a little after its try is counted, so this is an estimate of what the
-// front counts.
+// front counts: about 20 in a minute. The shared helper may open 3 more
+// (SESSIONS_IN_WINDOW in maple-transport/sdk-dependencies.patch).
 //
 // The other tries share a session. Maple counts them too, by account: 200 in a
 // minute, over all gateways, and then it refuses everything for a minute. Items
 // among them take turns as well, with requestsInWindow and sharedItemsInWindow.
 const (
 	paceWindow          = 65 * time.Second
-	sessionsInWindow    = 18
+	sessionsInWindow    = 15
 	itemsInWindow       = 12
 	requestsInWindow    = 60
 	sharedItemsInWindow = 30
@@ -100,6 +101,19 @@ func (p *Pace) Try(ctx context.Context) error {
 		err = ErrCapacityExhausted
 	}
 	return err
+}
+
+// TryAny takes a turn for a try that is no item's, if there is one right now. If
+// there is none, the error is ErrCapacityExhausted.
+func (p *Pace) TryAny() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if p.all.wait(now) > 0 {
+		return ErrCapacityExhausted
+	}
+	p.all.add(now)
+	return nil
 }
 
 // take takes an item's turn and returns 0 or less, or returns how long there is

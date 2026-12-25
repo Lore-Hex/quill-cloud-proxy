@@ -219,18 +219,28 @@ func TestClosingEndsTheSharedRequest(t *testing.T) {
 	slotsFree(t)
 }
 
+// TestEndedSharedHelperIsReplaced: a minute after it started at the earliest, as
+// a new helper does not know which sessions the last one opened. Until then a
+// request has its own.
 func TestEndedSharedHelperIsReplaced(t *testing.T) {
-	h := &helpers{answer: says(sharedStream + "\x04")}
-	a := &sharedAdapter{launch: h.launch}
-	for want := 1; want <= 3; want++ {
-		if _, _, err := ask(t, a, "scope"); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		h := &helpers{answer: says(sharedStream + "\x04")}
+		a := &sharedAdapter{launch: h.launch}
+		for want := 1; want <= 3; want++ {
+			if _, _, err := ask(t, a, "scope"); err != nil {
+				t.Fatal(err)
+			}
+			if started, _ := h.counts(); started != want {
+				t.Fatalf("%d helpers started, want %d", started, want)
+			}
+			h.end()
+			time.Sleep(sharedRetryAfter - 1)
+			if helper, err := a.take(t.Context()); helper != nil || err != nil {
+				t.Fatalf("take = %v, %v within a minute of the last start, want none", helper, err)
+			}
+			time.Sleep(1)
 		}
-		if started, _ := h.counts(); started != want {
-			t.Fatalf("%d helpers started, want %d", started, want)
-		}
-		h.end()
-	}
+	})
 }
 
 // TestWithoutASharedHelperEachRequestHasItsOwn: and it is not tried again with
@@ -331,6 +341,7 @@ func TestSharedHelperThatTakesNoRequestIsReplaced(t *testing.T) {
 			t.Fatalf("err = %v after %s", err, time.Since(began))
 		}
 		wedged.Store(false)
+		time.Sleep(sharedRetryAfter)
 		if _, _, err := ask(t, a, "scope"); err != nil {
 			t.Fatal(err)
 		}
@@ -348,6 +359,7 @@ func TestSharedHelperThatTakesNoRequestIsReplaced(t *testing.T) {
 			}
 		}
 		wedged.Store(false)
+		time.Sleep(sharedRetryAfter)
 		if _, _, err := ask(t, a, "scope"); err != nil {
 			t.Fatal(err)
 		}
@@ -401,6 +413,7 @@ func TestStuckSharedHelperIsRetired(t *testing.T) {
 				if _, stopped := h.counts(); stopped != 0 {
 					t.Fatal("stopped while a request uses it")
 				}
+				time.Sleep(sharedRetryAfter)
 				third := take()
 				if (third != first) != tc.retired {
 					t.Fatalf("a new helper: %v, want %v", third != first, tc.retired)

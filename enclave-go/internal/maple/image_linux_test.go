@@ -180,6 +180,9 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 		t.Fatalf("events %q, want one start and one session", got)
 	}
 	stopShared(a)
+	a.mu.Lock()
+	a.retryAt = time.Time{} // no wait for the time between two starts
+	a.mu.Unlock()
 	ask()
 	if t.Failed() {
 		return

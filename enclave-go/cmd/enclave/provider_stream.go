@@ -117,13 +117,13 @@ func maplePace(ctx context.Context) *maple.Pace {
 }
 
 // ownMapleSession is the turn of a try that was to share a session and has to
-// open one. It is in its time by then, so an item of a batch does not wait.
+// open one. It is in its time by then, so it does not wait. Maple's front turns
+// away what is too much, and then this gateway's shared session with it.
 func ownMapleSession(ctx context.Context) error {
 	if isBatchExecutionContext(ctx) {
 		return mapleSessions.Try(ctx)
 	}
-	mapleSessions.Count()
-	return nil
+	return mapleSessions.TryAny()
 }
 
 // admitCandidate asks a candidate's circuit for an attempt. An item of a batch

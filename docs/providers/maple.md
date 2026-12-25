@@ -245,7 +245,8 @@ What changes and what does not:
   per session, before anything is sent on it, and no longer once per request.
   Requests that wait for a new session share one try to open it, which has 20
   seconds and goes on if the request that began it ends. If it fails, so do they
-  and those of the next 4 seconds. A helper tries at most 15 times a minute. Every request still brings its own credential
+  and those of the next 20 seconds. A helper tries at most 3 times a minute.
+  Every request still brings its own credential
   and its workspace's provider-cache root, inside the encrypted envelope:
   workspaces share the session and never a provider cache
   (`sdk-dependencies.patch` lets the SDK take a root per request; its tests check
@@ -254,15 +255,18 @@ What changes and what does not:
     that has only a random name and answers only the gateway's user. A complete
     answer ends with a mark. If the helper crashes the mark is missing, and the
     stream does not count as finished. Closing the connection ends the request.
-  - If Maple's marked answer says that it does not know the session (it
-    restarted, say) or cannot read the request with it, the SDK opens another
-    and sends the request once more. Maple marks an answer so only before it
-    hands a request on. Nothing else is sent twice.
+  - A request is sent once. If Maple says that it does not know the session (it
+    restarted, say) or cannot read the request with it, that request fails and
+    the next one opens another session. The SDK could send it again, but that
+    answer comes from outside the enclave and proves nothing, so a request could
+    be paid twice.
+  - An unmarked error page of Maple's front fails its own request and leaves the
+    session to the others. Three in a row end the session.
   - The helper serves 64 requests at once. It is replaced when it ends, when it
     does not take a request, and when requests end without an answer and nobody
     had one for 15 seconds. If none can be started, requests get a helper and a
-    session of their own, as before, and it is tried again a minute later. Items
-    of a batch then need a turn to open a session; one that has none goes on to
+    session of their own, as before. Two helpers start at least a minute apart.
+    Requests then need a turn to open a session; one that has none goes on to
     another provider or fails.
   - `enclave.maple_shared event="..."` logs `started`, `session` (one was
     opened), `ended`, `retired` and `unavailable`. About one `session` an hour
@@ -272,7 +276,7 @@ What changes and what does not:
 - Turns: the items of a batch come many at a time, so they take turns at Maple
   (`internal/maple/pace.go`). Those with a session of their own open it from the
   gateway's one address, which may open about 20 in a minute: in any 65 seconds
-  at most 12 items have a turn, and only while fewer than 18 such tries of any
+  at most 12 items have a turn, and only while fewer than 15 such tries of any
   kind were counted in the 65 seconds before. Those that share the session have
   30 turns, and only while fewer than 60 such tries were counted: Maple allows
   an account 200 requests in a minute over all gateways, and then refuses
@@ -1168,7 +1172,7 @@ TR can aggregate that stream for non-streaming public requests. Backend and
 PCR0 are compiled constants, not environment or request overrides. Caller cache
 fields are removed and usage is mandatory. An SDK send budget of one forbids
 automatic inference replay. The shared helper reads the same envelope from each
-connection, with a send budget of two (see Sessions).
+connection and also sends each once.
 
 Output is one JSON status line followed by canonical SSE, or, when the helper
 fails before any status line, one `{"error":"<reason>"}` line from its fixed

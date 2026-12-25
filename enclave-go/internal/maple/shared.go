@@ -28,7 +28,7 @@ const sharedRequests = 64
 const (
 	sharedCheckTime  = 10 * time.Second // for a new helper to answer
 	sharedInputTime  = 30 * time.Second // for a helper to take a request
-	sharedRetryAfter = time.Minute      // after one that could not be started
+	sharedRetryAfter = time.Minute      // from one start to the next, whether or not it worked
 	sharedSilentTime = 15 * time.Second // for a helper in use to give no answer
 )
 
@@ -158,6 +158,9 @@ func (a *sharedAdapter) startHelper() {
 		logShared("unavailable")
 		return
 	}
+	// A helper counts the sessions that it opens, and the next one does not know
+	// of them. So no two start within this time.
+	a.retryAt = time.Now().Add(sharedRetryAfter)
 	a.current = helper
 	logShared("started")
 }

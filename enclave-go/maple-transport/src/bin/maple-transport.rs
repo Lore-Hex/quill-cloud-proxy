@@ -200,18 +200,14 @@ fn decode(bytes: &[u8]) -> Result<Input> {
 /// root: every request brings its own.
 struct Maple {
     client: OpenSecretClient,
-    /// How often a request may be sent. A second time only when Maple's marked
-    /// answer says that it did not take the first: it does not know the session,
-    /// or cannot read the request with it.
-    sends: usize,
 }
 
 impl Maple {
-    fn new(sends: usize) -> Result<Self> {
+    fn new() -> Result<Self> {
         let policy = serving_policy().map_err(|_| "invalid_policy")?;
         let client = OpenSecretClient::new_with_pcr0_trust_policy(BACKEND, policy)
             .map_err(|_| "client_initialization_failed")?;
-        Ok(Self { client, sends })
+        Ok(Self { client })
     }
 
     async fn send(&self, input: Input) -> Result<maple_sdk::client::InferenceResponse> {
@@ -222,7 +218,9 @@ impl Maple {
             .header("accept", "text/event-stream")
             .body(input.body)
             .map_err(|_| "request_construction_failed")?;
-        let budget = InferenceSendBudget::new(self.sends).map_err(|_| "invalid_send_budget")?;
+        // Once. Maple's answer that it did not take a request comes from outside
+        // the enclave, so it is no proof, and another send could be paid twice.
+        let budget = InferenceSendBudget::new(1).map_err(|_| "invalid_send_budget")?;
         self.client
             .send_inference_request_with_api_key_and_cache_root(
                 request,
@@ -376,7 +374,7 @@ fn serve_until_stopped() -> ExitCode {
         .worker_threads(2)
         .enable_all()
         .build();
-    let (Ok(runtime), Some((listener, gateway)), Ok(maple)) = (runtime, listening(), Maple::new(2))
+    let (Ok(runtime), Some((listener, gateway)), Ok(maple)) = (runtime, listening(), Maple::new())
     else {
         return ExitCode::FAILURE;
     };
@@ -412,7 +410,7 @@ fn serve_stdin() -> ExitCode {
     };
     let code = runtime.block_on(async {
         let mut to = Answer::new(tokio::io::stdout());
-        let result = match read.and_then(|_| Maple::new(1)) {
+        let result = match read.and_then(|_| Maple::new()) {
             Ok(maple) => maple.answer(request, &mut to).await,
             Err(reason) => Err(reason),
         };
@@ -728,16 +726,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_that_is_closed_already_sends_nothing() {
-        let (sender, mut answered) = tokio::sync::mpsc::unbounded_channel();
-        let echo = Echo { cut_off: sender };
+        /// Notes that it was asked, before anything else.
+        struct Asked(std::sync::atomic::AtomicUsize);
+        impl Upstream for Asked {
+            async fn answer<W: AsyncWrite + Unpin + Send>(
+                &self,
+                _: Zeroizing<Vec<u8>>,
+                _: &mut Answer<W>,
+            ) -> Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let asked = Asked(Default::default());
         for _ in 0..50 {
             let (mut ours, theirs) = UnixStream::pair().unwrap();
             ours.write_u32(4).await.unwrap();
             ours.write_all(b"hang").await.unwrap();
             drop(ours);
-            serve_one(theirs, &echo).await;
+            serve_one(theirs, &asked).await;
         }
-        assert!(answered.try_recv().is_err(), "Maple was asked");
+        assert_eq!(asked.0.into_inner(), 0, "Maple was asked");
     }
 
     #[tokio::test]
