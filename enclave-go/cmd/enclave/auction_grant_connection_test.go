@@ -112,14 +112,6 @@ func TestAuctionGrantProviderLoopCountsOnlyInvocationsThatAskedForAConnection(t 
 		_, _ = io.WriteString(w, `{"error":{"message":"busy"}}`)
 	}))
 	defer unavailable.Close()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	closedAddr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("close listener: %v", err)
-	}
 
 	type invoker interface {
 		llm.Client
@@ -147,7 +139,16 @@ func TestAuctionGrantProviderLoopCountsOnlyInvocationsThatAskedForAConnection(t 
 			return p, p.calls.Load
 		}, true, http.StatusServiceUnavailable},
 		{"a provider whose port refused the connection", func() (invoker, func() int64) {
-			p := &auctionHTTPLLM{url: "http://" + closedAddr}
+			// The port is let go here, where the control plane of the case
+			// has its own already. Earlier, that could be given this one.
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			p := &auctionHTTPLLM{url: "http://" + listener.Addr().String()}
+			if err := listener.Close(); err != nil {
+				t.Fatalf("close listener: %v", err)
+			}
 			return p, p.calls.Load
 		}, true, 0},
 	} {
