@@ -42,6 +42,7 @@ func ConfigurePeanut() {
 	}
 	if mask == serving && runtime.NumCPU() == 2 {
 		runtime.GOMAXPROCS(2)
+		preloadPeanut()
 		peanutEnabled = true
 		return
 	}

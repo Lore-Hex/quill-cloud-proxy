@@ -1740,6 +1740,21 @@ func serveOneRequest(
 					statsConn.mu.Unlock()
 				}
 			}
+			if req.Model == trustedrouter.PeanutModel && len(req.Models) == 0 && req.Stream &&
+				routeType == "chat.completions" && !sealedItem && !strictRequest &&
+				!attribution.IdempotencyPresent && req.IdempotencyKey == "" && !req.RampartApplied &&
+				!req.InferenceReceipt.Requested && !trustedrouter.HasAuctionGrant(ctx) && stageDConfigFromEnv().usageHeartbeat {
+				ctx = trustedrouter.WithPeanutOpening(ctx, requestStarted, trustedrouter.EstimateInputTokens(&req))
+				// One recent successful call permits a bounded head start for
+				// this credential and policy. Output remains in the worker pipe.
+				if local, ok := br.(interface {
+					PreparePeanut(context.Context, *types.OpenAIChatRequest, string) (context.Context, func())
+				}); ok && routeMemoryKey != "" {
+					var discard func()
+					ctx, discard = local.PreparePeanut(ctx, &req, routeMemoryKey)
+					defer discard()
+				}
+			}
 			authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, &req, routeType)
 			if err != nil {
 				writeGatewayAuthorizationError(conn, err)
