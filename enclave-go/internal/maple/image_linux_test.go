@@ -26,6 +26,7 @@ func TestMapleMeasuredHelperPaidSynthetic(t *testing.T) {
 		t.Fatal("missing or invalid bounded credential input")
 	}
 	defer clear(key)
+	t.Cleanup(func() { stopShared(shared) })
 	// More than Maple's front lets one address open sessions in a minute.
 	for range 3 {
 		var all sync.WaitGroup

@@ -11,24 +11,27 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
-// TestDirectHelperEnvironment: the helper of an ordinary request connects by
-// itself, as before. That of a request with a check is told to use the tunnel.
+// TestDirectHelperEnvironment: the shared helper connects by itself. That of a
+// single request, with a check or without, is told to use the tunnel, which ends
+// with the request.
 func TestDirectHelperEnvironment(t *testing.T) {
 	const certificates = "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
-	env, stop, err := platformEnvironment(t.Context())
+	env, stop, err := platformEnvironment(t.Context(), true)
 	if err != nil || !slices.Equal(env, []string{certificates}) {
-		t.Fatalf("an ordinary request: %q, %v", env, err)
+		t.Fatalf("the shared helper: %q, %v", env, err)
 	}
 	stop()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	ctx, _ = withSendGuard(sendcheck.With(ctx, func() error { return nil }), cancel)
-	env, stop, err = platformEnvironment(ctx)
-	if err != nil || len(env) != 2 || env[0] != certificates || !strings.HasPrefix(env[1], "HTTPS_PROXY=http://127.0.0.1:") {
-		t.Fatalf("a request with a check: %q, %v", env, err)
+	checked, _ := withSendGuard(sendcheck.With(ctx, func() error { return nil }), cancel)
+	for name, ctx := range map[string]context.Context{"a request": ctx, "a request with a check": checked} {
+		env, stop, err = platformEnvironment(ctx, false)
+		if err != nil || len(env) != 2 || env[0] != certificates || !strings.HasPrefix(env[1], "HTTPS_PROXY=http://127.0.0.1:") {
+			t.Fatalf("%s: %q, %v", name, env, err)
+		}
+		stop()
 	}
-	stop()
 }
 
 // TestDialDirectKnowsTheTunnelsDestinations: each destination of the tunnel is

@@ -7,6 +7,6 @@ import (
 	"errors"
 )
 
-func platformEnvironment(context.Context) ([]string, func(), error) {
+func platformEnvironment(context.Context, bool) ([]string, func(), error) {
 	return nil, nil, errors.New("maple: encrypted AWS egress requires Linux")
 }

@@ -232,12 +232,13 @@ What changes and what does not:
   bytes; TLS, URL selection and signature checks stay inside the enclave.
   Older hosts without 8146 can serve only the static set. Verify a non-static
   signed measurement before counting standby as rotation-ready.
-  GCP and Azure connect directly, except for an item of a sealed batch: its
-  helper is given a tunnel of the same kind on every cloud, where the gateway
-  asks the batch worker's check before each connection and each piece that
-  the helper sends, until the helper says that Maple's answer has begun
-  (`internal/maple/guard.go`). On GCP and Azure the tunnel dials the two fixed
-  destinations itself.
+  On GCP and Azure the shared helper connects directly. A helper of a single
+  request is given a tunnel of the same kind on every cloud, which ends with the
+  request, so nothing is sent for one that has ended. For an item of a sealed
+  batch the gateway also asks the batch worker's check there, before each
+  connection and each piece that the helper sends, until the helper says that
+  Maple's answer has begun (`internal/maple/guard.go`). On GCP and Azure the
+  tunnel dials the two fixed destinations itself.
 - Sessions: a gateway's requests share one attested session, as Maple asks and
   as its own SDK clients do. One helper keeps running (`maple-transport --serve`,
   `internal/maple/shared.go`) and holds the session. A session is good for an

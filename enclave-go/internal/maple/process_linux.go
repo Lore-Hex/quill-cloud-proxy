@@ -48,7 +48,7 @@ func HelperEntrypoint() bool {
 }
 
 func startProcess(ctx context.Context, input []byte, uid uint32) (process, error) {
-	env, stopNetwork, err := platformEnvironment(ctx)
+	env, stopNetwork, err := platformEnvironment(ctx, false)
 	if err != nil {
 		return process{}, err
 	}
@@ -107,7 +107,7 @@ func startShared() (*sharedHelper, error) {
 	}
 	defer socket.Close()
 	ctx, stop := context.WithCancel(context.Background())
-	env, stopNetwork, err := platformEnvironment(ctx)
+	env, stopNetwork, err := platformEnvironment(ctx, true)
 	if err != nil {
 		stop()
 		return nil, err
