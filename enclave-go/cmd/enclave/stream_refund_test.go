@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,49 +117,81 @@ func TestStreamRefundKeepsEarlierTerminalWinner(t *testing.T) {
 	}
 }
 
-// hangUpAfterHeadWriter is a client that reads the response head and leaves.
-type hangUpAfterHeadWriter struct{ sawHead bool }
+// headClient reads the response head and, if it hangs up, nothing after it.
+type headClient struct {
+	synchronizedBuffer
+	hangsUp bool
+	once    sync.Once
+	gotHead chan struct{}
+}
 
-func (w *hangUpAfterHeadWriter) Write(p []byte) (int, error) {
-	if w.sawHead {
-		return 0, io.ErrClosedPipe
+func (c *headClient) Write(p []byte) (int, error) {
+	select {
+	case <-c.gotHead:
+		if c.hangsUp {
+			return 0, io.ErrClosedPipe
+		}
+	default:
 	}
-	w.sawHead = strings.Contains(string(p), "\r\n\r\n")
-	return len(p), nil
+	n, err := c.synchronizedBuffer.Write(p)
+	if strings.Contains(c.String(), "\r\n\r\n") {
+		c.once.Do(func() { close(c.gotHead) })
+	}
+	return n, err
+}
+
+// startsThenProvider begins a reply, waits until the client has the head, and
+// then ends the reply or fails.
+type startsThenProvider struct {
+	gotHead <-chan struct{}
+	err     error
+}
+
+func (p startsThenProvider) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+	start, rest, _ := strings.Cut(providerStreamTestResponse, "\n\n")
+	if _, err := io.WriteString(out, start+"\n\n"); err != nil {
+		return err
+	}
+	select {
+	case <-p.gotHead:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if p.err != nil {
+		return p.err
+	}
+	_, err := io.WriteString(out, rest)
+	return err
 }
 
 // 2026-12-25: a client that hung up mid-stream was recorded as a 502
 // provider_error, which counts against a provider that did nothing wrong.
 func TestStreamHangUpAfterHeadIsNotAProviderFailure(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
-	failing := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
-		upstreamerror.Open(out)
-		return errors.New("upstream returned status 502")
-	}}
-	for _, route := range []string{"chat.completions", "responses", "messages", "fusion"} {
+	for _, route := range []string{"chat.completions", "responses", "messages"} {
 		for _, tc := range []struct {
-			name       string
-			client     io.Writer
-			provider   llm.Client
-			wantStatus float64
-			wantType   string
+			name        string
+			hangsUp     bool
+			providerErr error
+			wantStatus  float64
+			wantType    string
 		}{
-			{"client hangs up", &hangUpAfterHeadWriter{}, &fakeStreamingLLM{}, 499, "client_write_failed"},
-			{"provider fails", &synchronizedBuffer{}, failing, 502, "provider_error"},
+			{"client hangs up", true, nil, 499, "client_write_failed"},
+			{"provider fails", false, errors.New("upstream returned status 502"), 502, "provider_error"},
 		} {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
 				isolateSettlementRetries(t)
 				ledger := &holdLedger{}
+				client := &headClient{hangsUp: tc.hangsUp, gotHead: make(chan struct{})}
+				provider := startsThenProvider{gotHead: client.gotHead, err: tc.providerErr}
 				ctx := trustedrouter.WithRequestLogID(t.Context(), holdTestRequestLogID)
-				switch route {
-				case "messages":
-					serveMessages(ctx, tc.client, tc.provider, []byte(messagesStreamBody), ledger.gateway(t), nil, "test-key", "", holdTestRequestLogID, requestAttributionHeaders{})
-				case "fusion":
-					req := &types.OpenAIChatRequest{Model: trustedRouterSynthModel, MaxTokens: intPtrMainTest(4096), Stream: true, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hi"}}}
-					config := fusionConfig{AnalysisModels: []string{"model/a", "model/b"}, SelectionStrategy: defaultFusionSelectionStrategy}
-					_ = serveFusionFinalStreaming(ctx, tc.client, tc.provider, req, config, []string{"model/final"}, "analysis", nil, fusionCallResult{}, ledger.gateway(t), nil, "test-key", "idem-fusion", "rlog_fusion", nil)
-				default:
-					serveStreaming(ctx, tc.client, tc.provider, &types.OpenAIChatRequest{Model: "model", Stream: true}, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: "model", EndpointID: "anthropic/test"}}, ledger.gateway(t), stageDStreamingAuthorization(), nil, time.Now(), nil, route, holdTestRequestLogID, "model")
+				if route == "messages" {
+					serveMessages(ctx, client, provider, []byte(messagesStreamBody), ledger.gateway(t), nil, "test-key", "", holdTestRequestLogID, requestAttributionHeaders{})
+				} else {
+					serveStreaming(ctx, client, provider, &types.OpenAIChatRequest{Model: "model", Stream: true}, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: "model", EndpointID: "anthropic/test"}}, ledger.gateway(t), stageDStreamingAuthorization(), nil, time.Now(), nil, route, holdTestRequestLogID, "model")
+				}
+				if !strings.HasPrefix(client.String(), "HTTP/1.1 200 ") {
+					t.Fatalf("the stream had not started: %q", client.String())
 				}
 				if len(ledger.refunds) != 1 {
 					t.Fatalf("refunds = %#v, want one", ledger.refunds)

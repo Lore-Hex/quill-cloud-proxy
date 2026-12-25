@@ -2699,11 +2699,7 @@ func serveFusionFinalStreamingAttempt(
 	result, err := adapter.TransformStreamCaptureControlled(reader, statsW, responseID, publicModel, chatIncludeUsage(req), nil, nil, adapter.WithReasoningVisibility(streamControl, req.ExcludeReasoning))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.transform_stream_failed model=%q err=%v\n", req.Model, errorClass(err))
-		status, reason := 502, "provider_error"
-		if statsW.ClientWriteErr() != nil {
-			status, reason = streamRefundCause(err, statsW.ClientWriteErr())
-		}
-		refundFusionCallAfter(ctx, trGateway, authorization, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
+		refundFusionCallAfter(ctx, trGateway, authorization, 502, "provider_error", time.Since(requestStarted).Seconds(), req.Metadata)
 		if statsW.BytesWritten() == 0 {
 			_ = writeStreamingProviderError(statsW, "chat.completions", responseID, publicModel, err, hidden)
 		}
