@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,17 +26,30 @@ func TestMapleMeasuredHelperPaidSynthetic(t *testing.T) {
 		t.Fatal("missing or invalid bounded credential input")
 	}
 	defer clear(key)
+	// More than Maple's front lets one address open sessions in a minute.
+	for range 3 {
+		var all sync.WaitGroup
+		for range 10 {
+			all.Go(func() { paidPong(t, string(key)) })
+		}
+		all.Wait()
+	}
+}
+
+func paidPong(t *testing.T, key string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer cancel()
-	body := []byte(`{"model":"deepseek-v4-1-flash-1017-uncensored","messages":[{"role":"user","content":"Reply with exactly PONG."}],"max_tokens":1024,"temperature":0,"stream":true}`)
-	status, response, err := Start(ctx, strings.TrimSpace(string(key)), "", body)
+	body := []byte(`{"model":"deepseek-v4-1-flash-1214-uncensored","messages":[{"role":"user","content":"Reply with exactly PONG."}],"max_tokens":1024,"temperature":0,"stream":true}`)
+	status, response, err := Start(ctx, strings.TrimSpace(key), "", body)
 	if err != nil {
-		t.Fatalf("measured helper failed: %v", err)
+		t.Errorf("measured helper failed: %v", err)
+		return
 	}
 	defer response.Close()
 	data, err := io.ReadAll(io.LimitReader(response, 1024*1024))
 	if err != nil || status != 200 || !bytes.HasSuffix(data, []byte("data: [DONE]\n\n")) {
-		t.Fatalf("encrypted response did not complete: status=%d error=%v", status, err)
+		t.Errorf("encrypted response did not complete: status=%d error=%v", status, err)
+		return
 	}
 	var answer strings.Builder
 	var input, output int64
@@ -55,7 +69,8 @@ func TestMapleMeasuredHelperPaidSynthetic(t *testing.T) {
 			} `json:"usage"`
 		}
 		if json.Unmarshal(line[len("data: "):], &chunk) != nil {
-			t.Fatal("invalid helper JSON")
+			t.Error("invalid helper JSON")
+			return
 		}
 		for _, choice := range chunk.Choices {
 			answer.WriteString(choice.Delta.Content)
@@ -65,7 +80,8 @@ func TestMapleMeasuredHelperPaidSynthetic(t *testing.T) {
 		}
 	}
 	if strings.Trim(answer.String(), " \n\t\".!'") != "PONG" || input <= 0 || output <= 0 {
-		t.Fatal("synthetic response or integer usage did not match")
+		t.Error("synthetic response or integer usage did not match")
+		return
 	}
 	t.Logf("authenticated synthetic completed with %d input and %d output tokens", input, output)
 }
@@ -97,5 +113,56 @@ func TestMapleMeasuredHelperRejectsFakeCredential(t *testing.T) {
 		if questions := asked.Load(); checked && questions < 4 {
 			t.Fatalf("the check was asked %d times; want it before the start, the connection, the keys and the request", questions)
 		}
+	}
+}
+
+// TestMapleMeasuredHelperSharesOneSession: like the test above, but many requests
+// at once and one after the other, with one helper that opens one session.
+func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
+	if os.Getenv("TR_MAPLE_IMAGE_TEST") != "1" {
+		t.Skip("requires isolated image harness and live attestation endpoint")
+	}
+	previous, events := logShared, make(chan string, 64)
+	logShared = func(event string) { events <- event }
+	a := &sharedAdapter{launch: startShared}
+	ask := func() {
+		body := []byte(`{"model":"deepseek-v4-1-flash-1017-uncensored","messages":[{"role":"user","content":"PONG"}],"max_tokens":1,"stream":true}`)
+		status, response, err := a.start(t.Context(), "deliberately-invalid-maple-key", "isolated-image-test", body, noOther(t))
+		if err != nil {
+			t.Errorf("shared helper failed before authenticated status: %v", err)
+			return
+		}
+		defer response.Close()
+		if content, err := io.ReadAll(response); err != nil || status != 401 || len(content) != 0 {
+			t.Errorf("expected empty authenticated 401, got status=%d length=%d error=%v", status, len(content), err)
+		}
+	}
+	for range 3 {
+		var all sync.WaitGroup
+		for range 10 {
+			all.Go(ask)
+		}
+		all.Wait()
+	}
+	a.mu.Lock()
+	helper := a.current
+	a.mu.Unlock()
+	if helper == nil {
+		t.Fatal("the shared helper is gone")
+	}
+	if got := []string{<-events, <-events}; got[0] != "started" || got[1] != "session" {
+		t.Fatalf("events %q, want one start and one session", got)
+	}
+	helper.stop()
+	<-helper.ended
+	ask()
+	if got := []string{<-events, <-events, <-events}; got[0] != "ended" || got[1] != "started" || got[2] != "session" {
+		t.Fatalf("events %q after the helper ended, want another start and session", got)
+	}
+	a.current.stop()
+	<-a.current.ended
+	logShared = previous
+	if len(events) != 0 {
+		t.Fatalf("%d more events, the first is %q", len(events), <-events)
 	}
 }

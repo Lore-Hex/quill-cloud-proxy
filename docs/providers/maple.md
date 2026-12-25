@@ -238,24 +238,52 @@ What changes and what does not:
   the helper sends, until the helper says that Maple's answer has begun
   (`internal/maple/guard.go`). On GCP and Azure the tunnel dials the two fixed
   destinations itself.
-- Availability while the static pin is stale: each request starts its own
-  helper, so every request fetches the history (92 KB, about 35 ms extra in a
-  local test). A GitHub rate limit or outage then fails those requests closed.
-  Prompt re-pins keep this window short; serving a cached copy from the parent
-  over a loopback URL is a possible follow-up.
-- Sessions: a try at Maple starts a helper that opens a session of its own,
-  always from the gateway's one address. The items of a batch come many at a
-  time, so they take turns there (`internal/maple/pace.go`): in any 65 seconds at
-  most 12 items have one, and only while fewer than 18 tries of any kind were
-  counted in the 65 seconds before. All other tries, an item's retries among
-  them, are counted and never wait. An item that Maple's circuit refuses is
-  skipped, as any request is. An item that finds no turn goes on if the next
-  candidates have its model at other providers and one of them can take it at
-  that moment. Otherwise it waits, in the order in which the items came, before
-  it takes up Maple's circuit and before the time for its first output begins
+- Sessions: a gateway's requests share one attested session, as Maple asks and
+  as its own SDK clients do. One helper keeps running (`maple-transport --serve`,
+  `internal/maple/shared.go`) and holds the session. A session is good for an
+  hour and about a million requests. So the front's attestation is verified once
+  per session, before anything is sent on it, and no longer once per request.
+  Requests that wait for a new session share one try to open it, and its
+  failure. Every request still brings its own credential and its workspace's
+  provider-cache root, inside the encrypted envelope: workspaces share the
+  session and never a provider cache (`sdk-dependencies.patch` lets the SDK take
+  a root per request; its tests check that).
+  - Each request has a connection of its own to the helper, over a Unix socket
+    that has only a random name and answers only the gateway's user. A complete
+    answer ends with a mark. If the helper crashes the mark is missing, and the
+    stream does not count as finished. Closing the connection ends the request.
+  - If Maple's marked answer says that it does not know the session (it
+    restarted, say), the SDK opens another and sends the request once more.
+    Nothing else is sent twice.
+  - The helper serves 64 requests at once. It is replaced when it ends, when
+    Maple's front is refused, and when a request got no answer in time and no
+    other one did since it began. If none can be started, requests get a helper
+    and a session of their own, as before, and it is tried again a minute later.
+  - `enclave.maple_shared event="..."` logs `started`, `session` (one was
+    opened), `ended`, `retired` and `unavailable`. About one `session` an hour
+    for each busy gateway is normal. Many mean that sessions are not reused.
+- An item of a sealed batch has a helper and a session of its own, because the
+  batch worker's check is asked about that request's connection alone.
+- Turns: the items of a batch come many at a time, so they take turns at Maple
+  (`internal/maple/pace.go`). Those with a session of their own open it from the
+  gateway's one address, which may open about 20 in a minute: in any 65 seconds
+  at most 12 items have a turn, and only while fewer than 18 such tries of any
+  kind were counted in the 65 seconds before. Those that share the session have
+  30 turns, and only while fewer than 60 such tries were counted: Maple allows
+  an account 200 requests in a minute over all gateways, and then refuses
+  everything for a minute. All other tries, an item's retries among them, are
+  counted and never wait. An item that Maple's circuit refuses is skipped, as
+  any request is. An item that finds no turn goes on if the next candidates have
+  its model at other providers and one of them can take it at that moment.
+  Otherwise it waits, in the order in which the items came, before it takes up
+  Maple's circuit and before the time for its first output begins
   (`admitCandidate` in `cmd/enclave/provider_stream.go`). A session opens a
   little after its try is counted, so this is an estimate of what Maple's front
   counts.
+- Availability while the static pin is stale: every new session fetches the
+  history (92 KB, about 35 ms extra in a local test). A GitHub rate limit or
+  outage then fails the requests that need a new session. Prompt re-pins keep
+  this window short.
 - Logs: a Maple start failure is labelled on `enclave.invoke_attempt` (for
   example `err="maple_attestation_rejected"`), while the error text callers
   and orchestration clients see stays "llm/maple: encrypted request
@@ -942,8 +970,10 @@ dedicated i02 worker; stock DeepSeek can also route to shared Tinfoil.
 `enclave-go/maple-transport` source-pins Maple's Rust SDK at
 `c668d817dceec5c2e7390de7c68a581c88ea2eea` and locks its dependencies. The
 `prepare-sdk.sh` step verifies the full source archive SHA-256 before extracting
-the SDK and applying `sdk-dependencies.patch`: only HKDF 0.12 to 0.13 and SHA-2
-0.10 to 0.11 change. Transport, attestation and cryptographic protocol source is
+the SDK and applying `sdk-dependencies.patch`. It moves HKDF 0.12 to 0.13 and
+SHA-2 0.10 to 0.11, lets a request bring its own provider-cache root, and sets the
+HTTP/2 connection up for many requests at once (keepalive while requests wait,
+and room for 64 unread answers). Attestation and cryptographic protocol source is
 unchanged. It uses
 the vendor's Transport V2 implementation, including Nitro certificate/COSE
 verification, fresh challenge and client/server key binding, directional

@@ -105,8 +105,16 @@ func providerInvocationFromContext(ctx context.Context) *providerInvocation {
 	return invocation
 }
 
-// mapleSessions paces the sessions that this gateway's requests open with Maple.
-var mapleSessions = maple.NewPace()
+// mapleSessions paces the tries at Maple that open a session of their own, and
+// mapleRequests those that share this gateway's session.
+var mapleSessions, mapleRequests = maple.NewPace(), maple.NewSharedPace()
+
+func maplePace(ctx context.Context) *maple.Pace {
+	if maple.OpensOwnSession(ctx) {
+		return mapleSessions
+	}
+	return mapleRequests
+}
 
 // admitCandidate asks a candidate's circuit for an attempt. An item of a batch
 // needs its turn at Maple first. If it has none right now it goes on
@@ -121,9 +129,9 @@ func admitCandidate(ctx context.Context, option llm.InvokeOptions, later []llm.I
 		if wait, blocked := providerCircuits.Blocked(option, tenant); blocked {
 			return nil, wait, false, nil
 		}
-		turn := mapleSessions.Wait
+		turn := maplePace(ctx).Wait
 		if sameModelElsewhere(option, later, tenant) {
-			turn = mapleSessions.Try
+			turn = maplePace(ctx).Try
 		}
 		if err := turn(ctx); err != nil {
 			return nil, 0, false, err
@@ -286,10 +294,10 @@ func invokeProviderStream(
 					break
 				}
 			}
-			// Every try at Maple opens a session. An item of a batch had its turn
-			// for the first one. All others are counted and do not wait.
+			// Every try at Maple counts. An item of a batch had its turn for the
+			// first one. All others do not wait.
 			if option.Provider == "maple" && (tryN > 0 || !isBatchExecutionContext(ctx)) {
-				mapleSessions.Count()
+				maplePace(ctx).Count()
 			}
 			// A failed attested candidate must not lend its verification tier to a
 			// later plain-TLS fallback that actually serves the response.

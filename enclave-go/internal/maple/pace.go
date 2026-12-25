@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// Every try at Maple starts a helper, and every helper opens a session with
-// Maple from this gateway's one address. The items of a batch come many at a
+// A try that opens a session of its own (OpensOwnSession) does so from this
+// gateway's one address. The items of a batch come many at a
 // time. A front that counts the sessions of an address would turn most of them
 // away, and this gateway's other requests with them. Items can wait, so their
 // first tries take turns: in any paceWindow at most itemsInWindow items have one,
@@ -15,10 +15,16 @@ import (
 // the paceWindow before. All other tries are counted and never wait. A session
 // opens a little after its try is counted, so this is an estimate of what the
 // front counts.
+//
+// The other tries share a session. Maple counts them too, by account: 200 in a
+// minute, over all gateways, and then it refuses everything for a minute. Items
+// among them take turns as well, with requestsInWindow and sharedItemsInWindow.
 const (
-	paceWindow       = 65 * time.Second
-	sessionsInWindow = 18
-	itemsInWindow    = 12
+	paceWindow          = 65 * time.Second
+	sessionsInWindow    = 18
+	itemsInWindow       = 12
+	requestsInWindow    = 60
+	sharedItemsInWindow = 30
 )
 
 // Pace knows when a gateway's last tries at Maple were counted.
@@ -30,16 +36,22 @@ type Pace struct {
 	closed time.Time // no item goes before this
 }
 
-func NewPace() *Pace {
+// NewPace is the pace of the tries that open a session of their own.
+func NewPace() *Pace { return newPace(sessionsInWindow, itemsInWindow) }
+
+// NewSharedPace is the pace of the tries that share a session.
+func NewSharedPace() *Pace { return newPace(requestsInWindow, sharedItemsInWindow) }
+
+func newPace(all, items int) *Pace {
 	return &Pace{
 		line:  make(chan struct{}, 1),
-		all:   make(turns, 0, sessionsInWindow),
-		items: make(turns, 0, itemsInWindow),
+		all:   make(turns, 0, all),
+		items: make(turns, 0, items),
 	}
 }
 
-// Count notes a try that waits for no turn. One more than sessionsInWindow may
-// be one that Maple turns away, and what follows it too, so the items then stay
+// Count notes a try that waits for no turn. One more than there may be in a
+// window may be one that Maple turns away, and what follows it too, so the items then stay
 // back for a whole window.
 func (p *Pace) Count() {
 	p.mu.Lock()

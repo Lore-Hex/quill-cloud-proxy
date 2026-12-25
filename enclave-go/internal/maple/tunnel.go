@@ -65,9 +65,6 @@ func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) htt
 			return
 		}
 		defer conn.Close()
-		deadline := time.Now().Add(10 * time.Minute)
-		_ = conn.SetDeadline(deadline)
-		_ = upstream.SetDeadline(deadline)
 		stop := context.AfterFunc(ctx, func() { _ = conn.Close(); _ = upstream.Close() })
 		defer stop()
 		if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
@@ -76,11 +73,45 @@ func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) htt
 		if buffered.Flush() != nil {
 			return
 		}
-		done := make(chan struct{})
-		out := guard.guarded(upstream, r.Host == mapleFront)
-		go func() { _, _ = io.Copy(out, buffered); _ = upstream.Close(); close(done) }()
-		_, _ = io.Copy(conn, upstream)
-		_ = conn.Close()
-		<-done
+		splice(conn, buffered, upstream, guard.guarded(upstream, r.Host == mapleFront))
 	})
 }
+
+// tunnelIdle is how long a connection may carry nothing. The shared helper's
+// connection serves many requests, so it has no limit as a whole.
+const tunnelIdle = 10 * time.Minute
+
+// splice copies what the helper sends (in) to out, which writes to upstream, and
+// upstream's answers to conn, until one side ends or neither says anything.
+func splice(conn net.Conn, in io.Reader, upstream net.Conn, out io.Writer) {
+	alive := func() {
+		deadline := time.Now().Add(tunnelIdle)
+		_ = conn.SetDeadline(deadline)
+		_ = upstream.SetDeadline(deadline)
+	}
+	alive()
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(aliveWriter{out, alive}, onlyReader{in})
+		_ = upstream.Close()
+		close(done)
+	}()
+	_, _ = io.Copy(aliveWriter{conn, alive}, onlyReader{upstream})
+	_ = conn.Close()
+	<-done
+}
+
+// aliveWriter notes each piece before it goes on.
+type aliveWriter struct {
+	io.Writer
+	alive func()
+}
+
+func (w aliveWriter) Write(piece []byte) (int, error) {
+	w.alive()
+	return w.Writer.Write(piece)
+}
+
+// onlyReader keeps io.Copy from handing the copy to the reader or the kernel,
+// which would write many pieces as one.
+type onlyReader struct{ io.Reader }

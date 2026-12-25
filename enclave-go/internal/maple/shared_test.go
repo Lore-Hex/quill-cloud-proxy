@@ -1,0 +1,411 @@
+package maple
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+)
+
+const sharedStream = "{\"status\":200}\ndata: {}\n\ndata: [DONE]\n\n"
+
+// helpers starts shared helpers that are goroutines, and notes what they get.
+type helpers struct {
+	// answer writes the answer to one request. The connection closes after it.
+	answer func(request []byte, conn net.Conn)
+	broken bool // cannot be started
+
+	mu       sync.Mutex
+	started  int
+	stopped  int
+	requests [][]byte
+	end      func() // ends the last one, as a crash does
+}
+
+func (h *helpers) launch() (*sharedHelper, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.started++
+	if h.broken {
+		return nil, errors.New("no such process")
+	}
+	ended, connections := make(chan struct{}), []net.Conn(nil)
+	end := sync.OnceFunc(func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		close(ended)
+		for _, conn := range connections {
+			_ = conn.Close()
+		}
+	})
+	h.end = end
+	return &sharedHelper{
+		dial: func(context.Context) (net.Conn, error) {
+			ours, theirs := net.Pipe()
+			h.mu.Lock()
+			connections = append(connections, theirs)
+			h.mu.Unlock()
+			go h.serve(theirs)
+			return ours, nil
+		},
+		stop: func() {
+			end()
+			h.mu.Lock()
+			h.stopped++
+			h.mu.Unlock()
+		},
+		ended: ended,
+	}, nil
+}
+
+func (h *helpers) serve(conn net.Conn) {
+	defer conn.Close()
+	var size uint32
+	if binary.Read(conn, binary.BigEndian, &size) != nil {
+		return
+	}
+	request := make([]byte, size)
+	if _, err := io.ReadFull(conn, request); err != nil {
+		return
+	}
+	if size == 0 {
+		_, _ = io.WriteString(conn, "{\"error\":\"invalid_request\"}\n")
+		return
+	}
+	h.mu.Lock()
+	h.requests = append(h.requests, request)
+	h.mu.Unlock()
+	h.answer(request, conn)
+}
+
+func (h *helpers) counts() (started, stopped int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.started, h.stopped
+}
+
+func says(text string) func([]byte, net.Conn) {
+	return func(_ []byte, conn net.Conn) { _, _ = io.WriteString(conn, text) }
+}
+
+func noOther(t *testing.T) processStarter {
+	return func(context.Context, []byte, uint32) (process, error) {
+		t.Error("the request got a helper of its own")
+		return process{}, errors.New("no such process")
+	}
+}
+
+func ask(t *testing.T, a *sharedAdapter, scope string) (int, string, error) {
+	t.Helper()
+	status, body, err := a.start(t.Context(), "synthetic-key", scope, testBody(), noOther(t))
+	if err != nil {
+		return status, "", err
+	}
+	answer, err := io.ReadAll(body)
+	_ = body.Close()
+	return status, string(answer), err
+}
+
+func slotsFree(t *testing.T) {
+	t.Helper()
+	if len(sharedSlots) != sharedRequests || len(slots) != concurrency {
+		t.Errorf("%d shared slots and %d others are free, want all", len(sharedSlots), len(slots))
+	}
+}
+
+// TestRequestsShareOneHelper: many requests at once start one helper, and each
+// brings the cache root of its own workspace.
+func TestRequestsShareOneHelper(t *testing.T) {
+	h := &helpers{answer: says(sharedStream + "\x04")}
+	a := &sharedAdapter{launch: h.launch}
+	var all sync.WaitGroup
+	for i := range 40 {
+		all.Go(func() {
+			status, answer, err := ask(t, a, []string{"workspace-a", "workspace-b"}[i%2])
+			if status != 200 || err != nil || answer != "data: {}\n\ndata: [DONE]\n\n" {
+				t.Errorf("answer = %d, %q, %v", status, answer, err)
+			}
+		})
+	}
+	all.Wait()
+	if started, stopped := h.counts(); started != 1 || stopped != 0 || a.current.requests != 0 {
+		t.Fatalf("%d helpers started, %d stopped, %d requests open", started, stopped, a.current.requests)
+	}
+	slotsFree(t)
+	roots := map[string]int{}
+	for _, request := range h.requests {
+		var input struct {
+			Key  string `json:"api_key"`
+			Root string `json:"cache_root"`
+		}
+		if json.Unmarshal(request, &input) != nil || input.Key != "synthetic-key" {
+			t.Fatal("a request did not bring its credential")
+		}
+		roots[input.Root]++
+	}
+	if len(roots) != 2 || roots[rootOf(t, "workspace-a")] != 20 || roots[rootOf(t, "workspace-b")] != 20 {
+		t.Fatalf("%d cache roots, want each workspace's own for its 20 requests", len(roots))
+	}
+}
+
+// TestSharedAnswerMustBeComplete: an answer that was cut off anywhere, as by a
+// helper that crashed, never becomes a finished stream.
+func TestSharedAnswerMustBeComplete(t *testing.T) {
+	for _, tc := range []struct {
+		name, says string
+		status     int
+		want       error // of the start
+		complete   bool
+	}{
+		{"complete", sharedStream + "\x04", 200, nil, true},
+		{"no end", sharedStream, 200, nil, false},
+		{"cut off in the stream", "{\"status\":200}\ndata: {}\n\n", 200, nil, false},
+		{"end before the stream's", "{\"status\":200}\ndata: {}\n\n\x04", 200, nil, false},
+		{"more after the end", sharedStream + "\x04data", 0, ErrInvalidAdapterStatus, false},
+		{"an error status", "{\"status\":403,\"code\":\"usage_limit_reached\"}\n\x04", 403, nil, true},
+		{"an error status without an end", "{\"status\":403}\n", 0, errors.New("any"), false},
+		{"a reason", "{\"error\":\"encrypted_request_failed\"}\n", 0, ErrRequestFailed, false},
+		{"nothing", "", 0, ErrInvalidAdapterStatus, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &helpers{answer: says(tc.says)}
+			status, answer, err := ask(t, &sharedAdapter{launch: h.launch}, "scope")
+			if status != tc.status || (err == nil) != tc.complete || strings.Contains(answer, "[DONE]") != (tc.complete && status == 200) {
+				t.Fatalf("answer = %d, %q, %v", status, answer, err)
+			}
+			if tc.status == 0 && StartFailure(tc.want) != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			slotsFree(t)
+		})
+	}
+	source, err := os.ReadFile("../../maple-transport/src/bin/maple-transport.rs")
+	if err != nil || !strings.Contains(string(source), "const END: u8 = 0x04;") {
+		t.Fatalf("maple-transport ends its answers with something else: %v", err)
+	}
+}
+
+// TestClosingEndsTheSharedRequest: the helper sees that nobody reads the answer
+// any more, and other requests go on.
+func TestClosingEndsTheSharedRequest(t *testing.T) {
+	gone := make(chan struct{})
+	h := &helpers{answer: func(_ []byte, conn net.Conn) {
+		_, _ = io.WriteString(conn, "{\"status\":200}\n")
+		_, _ = conn.Read(make([]byte, 1))
+		close(gone)
+	}}
+	a := &sharedAdapter{launch: h.launch}
+	_, body, err := a.start(t.Context(), "synthetic-key", "scope", testBody(), noOther(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = body.Close()
+	_ = body.Close()
+	<-gone
+	if started, stopped := h.counts(); started != 1 || stopped != 0 || a.current.requests != 0 {
+		t.Fatalf("%d helpers started, %d stopped, %d requests open", started, stopped, a.current.requests)
+	}
+	slotsFree(t)
+}
+
+func TestEndedSharedHelperIsReplaced(t *testing.T) {
+	h := &helpers{answer: says(sharedStream + "\x04")}
+	a := &sharedAdapter{launch: h.launch}
+	for want := 1; want <= 3; want++ {
+		if _, _, err := ask(t, a, "scope"); err != nil {
+			t.Fatal(err)
+		}
+		if started, _ := h.counts(); started != want {
+			t.Fatalf("%d helpers started, want %d", started, want)
+		}
+		h.end()
+	}
+}
+
+// TestWithoutASharedHelperEachRequestHasItsOwn: and it is not tried again with
+// every request.
+func TestWithoutASharedHelperEachRequestHasItsOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &helpers{broken: true, answer: says(sharedStream + "\x04")}
+		a, own := &sharedAdapter{launch: h.launch}, 0
+		ask := func() {
+			t.Helper()
+			status, body, err := a.start(t.Context(), "synthetic-key", "scope", testBody(), func(context.Context, []byte, uint32) (process, error) {
+				own++
+				return process{stdout: io.NopCloser(strings.NewReader(sharedStream)), wait: func() error { return nil }}, nil
+			})
+			if status != 200 || err != nil {
+				t.Fatalf("start = %d, %v", status, err)
+			}
+			_, _ = io.Copy(io.Discard, body)
+			_ = body.Close()
+		}
+		ask()
+		time.Sleep(sharedRetryAfter - time.Second)
+		ask()
+		if started, _ := h.counts(); started != 1 || own != 2 {
+			t.Fatalf("tried %d times, %d requests had their own", started, own)
+		}
+		h.broken = false
+		time.Sleep(time.Second)
+		ask()
+		if started, _ := h.counts(); started != 2 || own != 2 {
+			t.Fatalf("tried %d times, %d requests had their own", started, own)
+		}
+		h.end()
+	})
+}
+
+// TestSharedHelperThatDoesNotKnowUsIsNotUsed: it runs, and answers nobody.
+func TestSharedHelperThatDoesNotKnowUsIsNotUsed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stopped := false
+		a := &sharedAdapter{launch: func() (*sharedHelper, error) {
+			return &sharedHelper{
+				dial: func(context.Context) (net.Conn, error) {
+					ours, theirs := net.Pipe()
+					go func() { _, _ = io.Copy(io.Discard, theirs) }()
+					return ours, nil
+				},
+				stop: func() { stopped = true },
+			}, nil
+		}}
+		began := time.Now()
+		if a.take() != nil || !stopped || time.Since(began) != sharedCheckTime {
+			t.Fatalf("a mute helper was taken, or not stopped (%v), after %s", stopped, time.Since(began))
+		}
+	})
+}
+
+// TestStuckSharedHelperIsRetired: when Maple answers nobody, or its front is
+// refused, the next request gets a new helper. The old one ends with its last
+// request.
+func TestStuckSharedHelperIsRetired(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answered time.Duration // after the request began; negative is before
+		err      error
+		retired  bool
+	}{
+		{"no answer to anyone", -time.Second, ErrResponseStartTimeout, true},
+		{"an answer to another one", time.Second, ErrResponseStartTimeout, false},
+		{"front refused", time.Second, ErrAttestationRejected, true},
+		{"another failure", -time.Second, ErrRequestFailed, false},
+		{"an answer", -time.Second, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &helpers{answer: says(sharedStream + "\x04")}
+			a := &sharedAdapter{launch: h.launch}
+			first, second := a.take(), a.take()
+			if first == nil || first != second {
+				t.Fatal("control: two requests do not share a helper")
+			}
+			began := time.Now()
+			first.answered = began.Add(tc.answered)
+			a.note(first, began, tc.err)
+			a.release(first)
+			if _, stopped := h.counts(); stopped != 0 {
+				t.Fatal("stopped while a request uses it")
+			}
+			third := a.take()
+			if (third != first) != tc.retired {
+				t.Fatalf("a new helper: %v, want %v", third != first, tc.retired)
+			}
+			a.release(third)
+			a.release(second)
+			want := map[bool]int{true: 1}[tc.retired]
+			if _, stopped := h.counts(); stopped != want {
+				t.Fatalf("%d helpers stopped, want %d", stopped, want)
+			}
+		})
+	}
+}
+
+// TestOnlyCheckedRequestsHaveTheirOwnSession: a check is asked about one
+// request's own connection, so that request cannot share.
+func TestOnlyCheckedRequestsHaveTheirOwnSession(t *testing.T) {
+	previous := shared
+	t.Cleanup(func() { shared = previous })
+	for _, checked := range []bool{true, false} {
+		h := &helpers{answer: says(sharedStream + "\x04")}
+		shared = &sharedAdapter{launch: h.launch}
+		ctx := t.Context()
+		if checked {
+			ctx = sendcheck.With(ctx, func() error { return nil })
+		}
+		_, body, err := Start(ctx, "synthetic-key", "scope", testBody())
+		if body != nil {
+			_ = body.Close()
+		}
+		if started, _ := h.counts(); (started == 0) != checked || OpensOwnSession(ctx) != checked || (err != nil) != checked {
+			t.Fatalf("checked %v: %d shared helpers started, err %v", checked, started, err)
+		}
+	}
+}
+
+func TestSharedCapacityIsBounded(t *testing.T) {
+	h := &helpers{answer: says(sharedStream + "\x04")}
+	a := &sharedAdapter{launch: h.launch}
+	for range sharedRequests {
+		<-sharedSlots
+	}
+	_, _, err := ask(t, a, "scope")
+	for range sharedRequests {
+		sharedSlots <- sharedUID
+	}
+	if !errors.Is(err, ErrCapacityExhausted) || a.current.requests != 0 {
+		t.Fatalf("err = %v with %d requests open", err, a.current.requests)
+	}
+}
+
+// TestTunnelEndsWhenItIsQuiet: a connection that is used goes on for as long as
+// it is, in either direction.
+func TestTunnelEndsWhenItIsQuiet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		helper, conn := net.Pipe()
+		upstream, front := net.Pipe()
+		ended := make(chan struct{})
+		go func() { splice(conn, conn, upstream, upstream); close(ended) }()
+		piece := make([]byte, 4)
+		for i := range 12 {
+			time.Sleep(tunnelIdle - time.Second)
+			from, to := helper, front
+			if i%2 == 1 {
+				from, to = front, helper
+			}
+			go func() { _, _ = from.Write([]byte("ping")) }()
+			if _, err := io.ReadFull(to, piece); err != nil {
+				t.Fatalf("after %d pieces: %v", i, err)
+			}
+		}
+		quiet := time.Now()
+		<-ended
+		if time.Since(quiet) != tunnelIdle {
+			t.Fatalf("ended after %s, want %s", time.Since(quiet), tunnelIdle)
+		}
+	})
+}
+
+// TestSharedPace: items that share the session have more turns than those that
+// open one.
+func TestSharedPace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, turns := NewSharedPace(), 0
+		for p.Try(t.Context()) == nil {
+			turns++
+		}
+		if turns != sharedItemsInWindow {
+			t.Fatalf("%d turns at once, want %d", turns, sharedItemsInWindow)
+		}
+	})
+}

@@ -174,9 +174,9 @@ func isolateProviderCircuits(t *testing.T) *providerCircuitRegistry {
 		routes:    map[string]providerRouteMemory{},
 		routeTTL:  30 * time.Second,
 	}
-	original, sessions := providerCircuits, mapleSessions
-	providerCircuits, mapleSessions = reg, maple.NewPace()
-	t.Cleanup(func() { providerCircuits, mapleSessions = original, sessions })
+	original, sessions, requests := providerCircuits, mapleSessions, mapleRequests
+	providerCircuits, mapleSessions, mapleRequests = reg, maple.NewPace(), maple.NewSharedPace()
+	t.Cleanup(func() { providerCircuits, mapleSessions, mapleRequests = original, sessions, requests })
 	return reg
 }
 

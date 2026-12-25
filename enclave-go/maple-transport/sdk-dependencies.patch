@@ -18,3 +18,162 @@
  ring = "0.17"  # For certificate validation
  hex = "0.4"  # For debug output
  subtle = "2.6"
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -87,6 +87,8 @@
+ 
+ struct LogicalRequestOptions<'a> {
+     include_cache_namespace: bool,
++    // TrustedRouter patch: this request's own root instead of the client's.
++    cache_namespace_root: Option<&'a TransportV2CacheNamespaceRoot>,
+     inference_send_budget: Option<&'a InferenceSendBudget>,
+ }
+ 
+@@ -1207,6 +1209,7 @@
+             auth,
+             LogicalRequestOptions {
+                 include_cache_namespace,
++                cache_namespace_root: None,
+                 inference_send_budget: None,
+             },
+         )
+@@ -1233,7 +1236,12 @@
+             .transpose()
+             .map_err(transport_error)?;
+         let cache_namespace_root = (options.include_cache_namespace && credential.is_some())
+-            .then(|| CacheNamespaceRoot::from_bytes(self.cache_namespace_root.expose_bytes()));
++            .then(|| {
++                let root = options
++                    .cache_namespace_root
++                    .unwrap_or(&self.cache_namespace_root);
++                CacheNamespaceRoot::from_bytes(root.expose_bytes())
++            });
+         let request = LogicalRequest::new(
+             credential,
+             cache_namespace_root,
+@@ -1413,6 +1421,32 @@
+         };
+         self.send_inference_request_with_auth(request, credential, InferenceSendBudget::new(2)?)
+             .await
++    }
++
++    /// TrustedRouter patch: sends one inference request with its own API key,
++    /// provider-cache namespace root and send budget.
++    ///
++    /// One client, and so one attested session, can then serve requests of
++    /// workspaces that must not share a provider cache. Neither the key nor
++    /// the root is retained by the client.
++    pub async fn send_inference_request_with_api_key_and_cache_root(
++        &self,
++        request: InferenceRequest,
++        api_key: String,
++        cache_namespace_root: &TransportV2CacheNamespaceRoot,
++        send_budget: InferenceSendBudget,
++    ) -> Result<InferenceResponse> {
++        let credential = ResolvedAuth {
++            token: Some(api_key),
++            source: CredentialSource::ExplicitApiKey,
++        };
++        self.send_inference_request_with_auth_and_root(
++            request,
++            credential,
++            send_budget,
++            Some(cache_namespace_root),
++        )
++        .await
+     }
+ 
+     async fn send_inference_request_with_auth(
+@@ -1421,6 +1455,17 @@
+         auth: ResolvedAuth,
+         send_budget: InferenceSendBudget,
+     ) -> Result<InferenceResponse> {
++        self.send_inference_request_with_auth_and_root(request, auth, send_budget, None)
++            .await
++    }
++
++    async fn send_inference_request_with_auth_and_root(
++        &self,
++        request: InferenceRequest,
++        auth: ResolvedAuth,
++        send_budget: InferenceSendBudget,
++        cache_namespace_root: Option<&TransportV2CacheNamespaceRoot>,
++    ) -> Result<InferenceResponse> {
+         let (parts, body) = request.into_parts();
+         if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
+             return Err(Error::Configuration(
+@@ -1464,6 +1509,7 @@
+                 auth,
+                 LogicalRequestOptions {
+                     include_cache_namespace: true,
++                    cache_namespace_root,
+                     inference_send_budget: Some(&send_budget),
+                 },
+             )
+--- a/src/client/recovery_tests.rs
++++ b/src/client/recovery_tests.rs
+@@ -801,3 +801,48 @@
+         Err(Error::InvalidResponse(_))
+     ));
+ }
++
++/// TrustedRouter patch: requests with different provider-cache roots share one
++/// session, and each request carries its own root and its own key.
++#[tokio::test]
++async fn requests_on_one_session_keep_their_own_cache_root_and_key() {
++    let server = MockServer::start().await;
++    let state = TestV2ServerState::new();
++    mount_sessions(&server, &state, 1, false).await;
++    for _ in 0..3 {
++        state.queue_json_response(200, serde_json::json!({}));
++    }
++    Mock::given(method("POST"))
++        .and(path("/v2/request"))
++        .respond_with(state.request_responder())
++        .expect(3)
++        .mount(&server)
++        .await;
++    let client = OpenSecretClient::new(server.uri()).unwrap();
++    let roots = [[1_u8; 32], [2; 32], [1; 32]].map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
++    for (index, root) in roots.iter().enumerate() {
++        let request = http::Request::builder()
++            .method("POST")
++            .uri("/v1/chat/completions")
++            .body(Bytes::from_static(b"{}"))
++            .unwrap();
++        client
++            .send_inference_request_with_api_key_and_cache_root(
++                request,
++                format!("key-{index}"),
++                &TransportV2CacheNamespaceRoot::from_base64(root).unwrap(),
++                InferenceSendBudget::new(1).unwrap(),
++            )
++            .await
++            .unwrap();
++    }
++    let sent = state.captured_requests();
++    assert_eq!(sent.len(), 3);
++    for (index, (request, root)) in sent.iter().zip(&roots).enumerate() {
++        let text = request.to_string();
++        assert!(text.contains(root.as_str()), "request {index}: another root");
++        assert!(text.contains(&format!("key-{index}")), "request {index}: another key");
++        let other = &roots[usize::from(root == &roots[0])];
++        assert!(!text.contains(other.as_str()), "request {index}: a second root");
++    }
++}
+--- a/src/transport_v2/client.rs
++++ b/src/transport_v2/client.rs
+@@ -136,6 +136,13 @@
+         let client = Client::builder()
+             .redirect(Policy::none())
+             .retry(reqwest::retry::never())
++            // TrustedRouter patch: requests share a connection. A dead one must
++            // be noticed while they wait on it, and answers that nobody reads
++            // must not use up the room of the others: 64 full streams fit.
++            .http2_keep_alive_interval(Duration::from_secs(20))
++            .http2_keep_alive_timeout(Duration::from_secs(20))
++            .http2_initial_stream_window_size(1024 * 1024)
++            .http2_initial_connection_window_size(80 * 1024 * 1024)
+             .build()
+             .map_err(|_| TransportV2Error::InvalidConfiguration)?;
+         Ok(Self {
