@@ -13,7 +13,7 @@ func TestHelperHasNoAmbientSecretsOrDescriptors(t *testing.T) {
 	t.Setenv("UNRELATED_PROVIDER_KEY", "must-not-inherit")
 	t.Setenv("HTTPS_PROXY", "http://untrusted.example")
 	env := []string{"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"}
-	cmd := helperCommand(t.Context(), env, childUID)
+	cmd := helperCommand(t.Context(), childArgument, env, childUID)
 	if !slices.Equal(cmd.Args, []string{"/quill-enclave", "--maple-transport-child"}) ||
 		!slices.Equal(cmd.Env, env) || len(cmd.ExtraFiles) != 0 || cmd.Stderr != io.Discard || cmd.Dir != "/" {
 		t.Fatal("helper launch isolation changed")
@@ -32,7 +32,7 @@ func TestHelperIgnoresNormalStartupWithoutTouchingFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	for _, args := range [][]string{{"/quill-enclave"}, {"/quill-enclave", "--unrelated"}, {"/quill-enclave", "--maple-transport-child", "injected"}} {
+	for _, args := range [][]string{{"/quill-enclave"}, {"/quill-enclave", "--unrelated"}, {"/quill-enclave", "--maple-transport-child", "injected"}, {"/quill-enclave", "--maple-transport-shared", "injected"}} {
 		os.Args = args
 		if HelperEntrypoint() {
 			t.Fatal("ordinary startup entered helper")
