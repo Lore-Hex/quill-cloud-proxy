@@ -1124,16 +1124,24 @@ class AutoscaledGroups(unittest.TestCase):
         self.assertEqual(harness.state()["size"], 6)
         self.assertIn("is autoscaled: it keeps its size of 6", result.stderr)
 
-    def test_an_autoscaled_group_rolls_with_a_surge_of_two_or_half_of_it_per_zone(self) -> None:
-        # A pair gets two per zone, so that two VMs in one zone roll together;
-        # never less than MAX_SURGE (one zone of a pair).
-        for size, zones, surge in ((2, 3, 6), (2, 2, 4), (2, 1, 3), (4, 2, 4), (8, 3, 12), (5, 3, 9), (3, 3, 6)):
+    def test_an_autoscaled_group_rolls_with_a_surge_of_three_or_half_of_it_per_zone(self) -> None:
+        # Three per zone, so that three VMs in one zone roll together (Google
+        # divides the surge evenly among the zones, also those with no VM), or
+        # half of a grown group; never less than MAX_SURGE.
+        for size, zones, surge in ((2, 3, 9), (2, 2, 6), (2, 1, 3), (4, 2, 6), (8, 3, 12), (5, 3, 9), (3, 3, 9), (5, 2, 6)):
+            if size <= 3:
+                self.assertGreaterEqual(surge // zones, size)
             harness = Harness(self, autoscaler="OFF", size=size,
                               zones=[f"{REGION}-{letter}" for letter in "abc"[:zones]])
             result = deploy_mig_block(harness)
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             update = next(line for line in harness.commands() if " managed update " in line)
             self.assertIn(f"--update-policy-max-surge={surge} ", update, (size, zones))
+        # A larger MAX_SURGE, set for one rollout, is not lowered.
+        harness = Harness(self, autoscaler="OFF", size=2, zones=[f"{REGION}-{letter}" for letter in "abc"])
+        deploy_mig_block(harness, MAX_SURGE="12")
+        update = next(line for line in harness.commands() if " managed update " in line)
+        self.assertIn("--update-policy-max-surge=12 ", update)
         # A group with no autoscaler keeps MAX_SURGE whatever its size.
         harness = Harness(self, size=8)
         deploy_mig_block(harness, TARGET_SIZE="8")

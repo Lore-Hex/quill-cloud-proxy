@@ -39,9 +39,9 @@
 #
 # AUTOSCALING. A group may carry an autoscaler (all four do; the policy is
 # quill-router's). This script never resizes an autoscaled group, and rolls
-# one with a surge that replaces a pair in one readiness hold and keeps a
-# grown group to two per zone. Suspending and resuming the autoscaler around a
-# roll belongs to the callers (tools/gcp-mig-autoscaler.sh).
+# one with a surge that replaces up to three VMs in one readiness hold and a
+# grown group in two. Suspending and resuming the autoscaler around a roll
+# belongs to the callers (tools/gcp-mig-autoscaler.sh).
 #
 # Per-region ACME account: each region's template sets
 # QUILL_ACME_EMAIL=acme-${REGION}@trustedrouter.com. Let's Encrypt's
@@ -891,16 +891,19 @@ if gc compute instance-groups managed describe "$MIG_NAME" --region="$REGION" >/
   fi
   # A regional group divides a fixed surge evenly among its zones, so MAX_SURGE
   # alone replaces two VMs that share a zone one after the other, a readiness
-  # hold each. An autoscaled group gets enough for every zone to replace two
-  # at once, or half the group if that is more: a pair rolls in one hold, and
-  # a grown group in two per zone. The stable waits and
+  # hold each. An autoscaled group gets enough for every zone to replace three
+  # at once, or half the group if that is more: a group of up to three rolls in
+  # one hold wherever its VMs are (all three of us-east4's are in one zone, and
+  # with two at once every rollout there held twice), and a grown group in two
+  # holds. A roll never makes more new VMs than the group has. The stable
+  # waits and
   # tools/recover-gcp-region.sh budget for two: a zone short of capacity still
   # replaces one VM at a time. A group with no autoscaler keeps MAX_SURGE,
   # whatever its size.
   ROLLOUT_SURGE="$MAX_SURGE"
   surge_per_zone=$(((mig_size + 1) / 2))
-  if [ "$surge_per_zone" -lt 2 ]; then
-    surge_per_zone=2
+  if [ "$surge_per_zone" -lt 3 ]; then
+    surge_per_zone=3
   fi
   if [ "$mig_autoscaled" = 1 ] && [[ "$MAX_SURGE" =~ ^[1-9][0-9]*$ ]] && \
       [ $((mig_zone_count * surge_per_zone)) -gt "$MAX_SURGE" ]; then
