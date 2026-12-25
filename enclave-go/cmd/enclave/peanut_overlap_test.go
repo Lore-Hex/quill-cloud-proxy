@@ -32,7 +32,8 @@ func TestPeanutAuthorizationBarrier(t *testing.T) {
 	const body = `{"model":"hixtube/peanut","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"synthetic"}],"provider":{"only":["hixtube"],"allow_fallbacks":false,"usage":"credits"}}`
 	for _, tc := range []struct {
 		name, header, reply string
-		status, prepared    int
+		status              int
+		prepared            int32
 		success             bool
 	}{
 		{"approved", "", valid, 200, 1, true},
@@ -56,7 +57,7 @@ func TestPeanutAuthorizationBarrier(t *testing.T) {
 				switch r.URL.Path {
 				case "/internal/gateway/authorize":
 					authorizes.Add(1)
-					if provider.prepared.Load() != int32(tc.prepared) || conn.writes.Len() != 0 || len(provider.endpoints()) != 0 {
+					if provider.prepared.Load() != tc.prepared || conn.writes.Len() != 0 || len(provider.endpoints()) != 0 {
 						t.Error("invalid ordering before authorization")
 					}
 					authorized.Store(tc.success)
@@ -76,7 +77,7 @@ func TestPeanutAuthorizationBarrier(t *testing.T) {
 			})})
 			serveOne(t.Context(), conn, auth.New(nil), provider, nil, nil, tr, nil)
 			response, data := readHTTPResponseBody(t, bufio.NewReader(&conn.writes))
-			if authorizes.Load() != 1 || provider.discarded.Load() != int32(tc.prepared) {
+			if authorizes.Load() != 1 || provider.discarded.Load() != tc.prepared {
 				t.Fatalf("authorize=%d discard=%d", authorizes.Load(), provider.discarded.Load())
 			}
 			if tc.success {
