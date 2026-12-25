@@ -253,6 +253,13 @@ Before rolling an image:
 6. Keep old-digest grants for at least the provider retention/recovery window.
    Prune them only in a separate operator action after more than 26 hours and
    after proving no old instance or provider-native job still needs the digest.
+   That action is `tools/prune_batch_image_access.py`. It leaves an image its
+   grants while a machine of the project is told to run it, and for three days
+   after the release that came after its own. (A provider-native job is not
+   bound to the image that submitted it: its handle is in the store, and a later
+   image that has the adapter follows it up.) Without `--apply` it prints its
+   plan and changes nothing. Run it while no gateway release is in progress
+   and nobody starts a gateway outside of one.
    Record that delayed prune as a required deployment closeout; the rollout
    workflow intentionally never removes a recovery digest automatically.
 7. Keep every native provider recovery adapter and credential configured until

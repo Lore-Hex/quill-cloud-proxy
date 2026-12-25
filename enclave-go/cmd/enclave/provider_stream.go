@@ -105,8 +105,26 @@ func providerInvocationFromContext(ctx context.Context) *providerInvocation {
 	return invocation
 }
 
-// mapleSessions paces the sessions that this gateway's requests open with Maple.
-var mapleSessions = maple.NewPace()
+// mapleSessions paces the tries at Maple that open a session of their own, and
+// mapleRequests those that share this gateway's session.
+var mapleSessions, mapleRequests = maple.NewPace(), maple.NewSharedPace()
+
+func maplePace(ctx context.Context) *maple.Pace {
+	if maple.OpensOwnSession(ctx) {
+		return mapleSessions
+	}
+	return mapleRequests
+}
+
+// ownMapleSession is the turn of a try that was to share a session and has to
+// open one. It is in its time by then, so it does not wait. Maple's front turns
+// away what is too much, and then this gateway's shared session with it.
+func ownMapleSession(ctx context.Context) error {
+	if isBatchExecutionContext(ctx) {
+		return mapleSessions.Try(ctx)
+	}
+	return mapleSessions.TryAny()
+}
 
 // admitCandidate asks a candidate's circuit for an attempt. An item of a batch
 // needs its turn at Maple first. If it has none right now it goes on
@@ -121,9 +139,9 @@ func admitCandidate(ctx context.Context, option llm.InvokeOptions, later []llm.I
 		if wait, blocked := providerCircuits.Blocked(option, tenant); blocked {
 			return nil, wait, false, nil
 		}
-		turn := mapleSessions.Wait
+		turn := maplePace(ctx).Wait
 		if sameModelElsewhere(option, later, tenant) {
-			turn = mapleSessions.Try
+			turn = maplePace(ctx).Try
 		}
 		if err := turn(ctx); err != nil {
 			return nil, 0, false, err
@@ -286,15 +304,23 @@ func invokeProviderStream(
 					break
 				}
 			}
-			// Every try at Maple opens a session. An item of a batch had its turn
-			// for the first one. All others are counted and do not wait.
+			// Every try at Maple counts. An item of a batch had its turn for the
+			// first one. All others do not wait.
 			if option.Provider == "maple" && (tryN > 0 || !isBatchExecutionContext(ctx)) {
-				mapleSessions.Count()
+				maplePace(ctx).Count()
 			}
 			// A failed attested candidate must not lend its verification tier to a
 			// later plain-TLS fallback that actually serves the response.
 			ctx = llm.WithUpstreamVerification(ctx, "", time.Time{}, time.Time{})
 			attemptCtx, cancelAttempt := context.WithCancel(ctx)
+			var noTurn atomic.Bool
+			if option.Provider == "maple" {
+				attemptCtx = maple.WithOwnSessionTurn(attemptCtx, func() error {
+					err := ownMapleSession(ctx)
+					noTurn.Store(err != nil)
+					return err
+				})
+			}
 			var ttfbFired atomic.Bool
 			ttfbTimer := time.AfterFunc(attemptBudget, func() {
 				ttfbFired.Store(true)
@@ -353,7 +379,8 @@ func invokeProviderStream(
 				invokeCtx, sends = sendcheck.WithWatch(invokeCtx)
 			}
 			err = redactError(br.InvokeStreaming(invokeCtx, req, anthropicReq, candidateWriter, option))
-			withheld := sends.HeldBack() && candidateWriter.BytesWritten() == 0
+			// Kept back here: Maple was not asked, whatever the adapter noted.
+			withheld := (sends.HeldBack() || noTurn.Load()) && candidateWriter.BytesWritten() == 0
 			if authorization.AuctionGranted() {
 				// ctx and not attemptCtx: the wait for the first output ends
 				// attemptCtx alone, and a provider that sent nothing in that

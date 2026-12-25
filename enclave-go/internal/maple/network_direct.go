@@ -8,11 +8,14 @@ import (
 	"net"
 )
 
-// platformEnvironment lets the helper connect by itself. The helper of a
-// request with a check (sendGuard) is given the tunnel, where the check is asked.
-func platformEnvironment(ctx context.Context) ([]string, func(), error) {
+// platformEnvironment is how a helper reaches Maple. One that serves a single
+// request goes through a tunnel that ends with ctx. So nothing is sent for a
+// request that has ended, even where this process may not kill the helper, which
+// has a user id of its own. If the request has a check (sendGuard), it is asked
+// in the tunnel. The shared helper connects by itself.
+func platformEnvironment(ctx context.Context, shared bool) ([]string, func(), error) {
 	env := []string{"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"}
-	if sendGuardOf(ctx) == nil {
+	if shared {
 		return env, func() {}, nil
 	}
 	tunnel, stop, err := startTunnel(ctx, func(port uint32) (net.Conn, error) { return dialDirect(ctx, port) })

@@ -1,0 +1,144 @@
+//go:build llm_multi
+
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+)
+
+func TestPeanutOverlap(t *testing.T) { synctest.Test(t, testPeanutOverlap) }
+
+func testPeanutOverlap(t *testing.T) {
+	// Use the actual input, dispatch and framing code, substituting only exec.
+	var starts, waits atomic.Int32
+	var child *peanutProcess
+	var unread *bytes.Reader
+	old := peanutEnabled
+	peanutEnabled = true
+	peanutCPU.start = func(ctx context.Context, input []byte) (*peanutProcess, error) {
+		starts.Add(1)
+		ctx, cancel := context.WithCancel(ctx)
+		data := binary.BigEndian.AppendUint32(nil, 12)
+		data = binary.BigEndian.AppendUint32(data, 1)
+		data = append(data, 'a')
+		unread = bytes.NewReader(binary.BigEndian.AppendUint32(data, 0))
+		child = &peanutProcess{ctx: ctx, cancel: cancel, stdout: unread, wait: func() error {
+			waits.Add(1)
+			return ctx.Err()
+		}}
+		return child, nil
+	}
+	defer func() {
+		peanutCPU.mu.Lock()
+		defer peanutCPU.mu.Unlock()
+		if peanutCPU.pending != nil {
+			peanutCPU.discardLocked()
+		}
+		peanutEnabled = old
+		peanutCPU.policy = ""
+		peanutCPU.start = startPeanut
+		if starts.Load() != waits.Load() || len(peanutSlot) != 0 {
+			t.Error("worker or slot leaked")
+		}
+	}()
+
+	m := &multiClient{}
+	req, option := peanutExample()
+	req.Stream = true
+	run := func(ctx context.Context) {
+		t.Helper()
+		if err := m.InvokeStreaming(ctx, req, nil, io.Discard, option); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prepare := func(key string, wantStart bool) (context.Context, func()) {
+		t.Helper()
+		before := starts.Load()
+		ctx, discard := m.PreparePeanut(t.Context(), req, key)
+		if (starts.Load() > before) != wantStart {
+			t.Fatalf("wrong start decision: expected early=%t", wantStart)
+		}
+		return ctx, discard
+	}
+	cold, discard := prepare("a", false)
+	run(cold)
+	discard()
+	_, discard = prepare("b", false)
+	discard()
+	pin := &qtypes.ProviderRouting{Only: []string{"other"}}
+	denied := trustedrouter.WithRequestPrivacy(t.Context(), req.Model, nil, pin)
+	_, discard = m.PreparePeanut(denied, req, "a")
+	discard()
+	if starts.Load() != 1 {
+		t.Fatal("wrong pin started local work")
+	}
+
+	warm, discard := prepare("a", true)
+	if unread.Len() != 13 {
+		t.Fatal("read a worker frame before authorization")
+	}
+	run(warm)
+	discard()
+	if starts.Load() != 2 || unread.Len() != 0 {
+		t.Fatal("dispatch did not reuse exactly the prepared child")
+	}
+
+	// Authorization denied: cancel, reap, never read and never grant another start.
+	_, discard = prepare("a", true)
+	discard()
+	discard()
+	if child.ctx.Err() == nil || unread.Len() != 13 || len(peanutSlot) != 0 {
+		t.Fatal("denied work escaped cleanup")
+	}
+	cold, discard = prepare("a", false)
+	run(cold)
+	discard()
+
+	warm, discard = prepare("a", true)
+	req.Messages[0].Content = "different"
+	if err := m.InvokeStreaming(warm, req, nil, io.Discard, option); !errors.Is(err, errPeanut) || unread.Len() != 13 {
+		t.Fatal("adopted a mismatched prompt")
+	}
+	discard()
+
+	cold, discard = prepare("a", false)
+	run(cold)
+	discard()
+	_, discard = prepare("a", true)
+	previous, pipe := child, unread
+	run(t.Context())
+	discard()
+	if child == previous || previous.ctx.Err() == nil || pipe.Len() != 13 {
+		t.Fatal("an authorized request must preempt, not consume, another request's worker")
+	}
+
+	cold, discard = prepare("a", false)
+	run(cold)
+	discard()
+	_, discard = prepare("a", true)
+	time.Sleep(250*time.Millisecond - 1)
+	synctest.Wait()
+	if child.ctx.Err() != nil {
+		t.Fatal("worker canceled before its time")
+	}
+	time.Sleep(1)
+	synctest.Wait()
+	if child.ctx.Err() == nil {
+		t.Fatal("unclaimed worker not canceled")
+	}
+	discard()
+	if unread.Len() != 13 {
+		t.Fatal("timed-out worker drained")
+	}
+}

@@ -457,8 +457,11 @@ class WorkflowTests(unittest.TestCase):
     def test_ci_runs_it_where_cryptography_is_installed(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         jobs = re.split(r"(?m)^  (?=[a-z][a-z0-9_-]*:\s*$)", text.split("\njobs:\n", 1)[1])
-        job = next(j for j in jobs if j.startswith("trust-page-validation:"))
-        install = job.index("uv export --locked --script tools/verify-attestation.py")
+        job = next(j for j in jobs if j.startswith("trust-tools:"))
+        # The step of that name in the job before: this one repeats it.
+        self.assertIn("uv export --locked --script tools/verify-attestation.py",
+                      text.split("- &attestation-dependencies\n", 1)[1].split("\n      - ", 1)[0])
+        install = job.index("- *attestation-dependencies\n")
         line = "python3 -m unittest tools.test_shadow_facts\n"
         self.assertLess(install, job.index(line))
         steps = re.split(r"(?m)^      - ", job)

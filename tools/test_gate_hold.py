@@ -1243,27 +1243,28 @@ class Wiring(unittest.TestCase):
         for path in ("tools/gate-hold-lib.sh", "tools/gate_hold.py"):
             self.assertIn(f'      - "{path}"\n', WORKFLOW)
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("python3 tools/test_gate_hold.py", ci)
+        for half in ("1/2", "2/2"):
+            self.assertEqual(ci.count(f"python3 tools/unittest_part.py {half} tools.test_gate_hold > "), 1)
 
     def test_required_ci_waits_for_every_rollout_contract_and_rejects_each_failure(self) -> None:
         ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-        steps = ci["jobs"]["trust-page-validation"]["steps"]
+        steps = ci["jobs"]["trust-tools"]["steps"]
         step = next(s for s in steps if s.get("id") == "rollout-contracts")
         self.assertFalse(step.get("continue-on-error", False))
-        # Only a pull request of a gateway's published record goes without it.
-        self.assertEqual(step["if"], "steps.scope.outputs.record_only != 'true'")
-        suites = ["tools/test_gate_hold.py", "tools/test_secondary_wave.py", "tools/test_deploy_azure_aci.py"]
+        self.assertEqual(step["if"], "matrix.part == 'rollout'")
+        suites = ["tools/unittest_part.py 1/2 tools.test_gate_hold", "tools/unittest_part.py 2/2 tools.test_gate_hold",
+                  "tools/test_secondary_wave.py", "tools/test_deploy_azure_aci.py"]
         # Execute the real workflow block, replacing only the suite bodies.
-        # The background suite must finish and its failure must reach CI.
+        # The background suites must finish and their failures must reach CI.
         stub = '''
 python3() {
-  if [[ "$1" == tools/test_gate_hold.py ]]; then
+  if [[ "$1" != tools/test_secondary_wave.py ]]; then
     until [[ -e "$RUNNER_TEMP/wave-started" ]]; do sleep 0.02; done
-  elif [[ "$1" == tools/test_secondary_wave.py ]]; then
+  else
     touch "$RUNNER_TEMP/wave-started"
   fi
-  echo "$1" >> "$RUNNER_TEMP/ran"
-  [[ "$1" != "$FAIL" ]]
+  echo "$*" >> "$RUNNER_TEMP/ran"
+  [[ "$*" != "$FAIL" ]]
 }
 '''
         for fail in ["", *suites]:

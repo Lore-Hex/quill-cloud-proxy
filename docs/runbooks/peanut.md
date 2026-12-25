@@ -59,3 +59,27 @@ be part of the signed, independently rebuilt GCP image. No runtime download.
    min_privacy=trusted, data_collection=deny and no fallback. Require one
    managed attempt, the exact receipt, token usage and normal settlement.
    If unhealthy withdraw the route before rolling back the gateway.
+
+## One-use workers and stream opening
+
+Ship the control plane first. The gateway offers a first heartbeat in the
+boot-signed authorization for direct Peanut streams. Only a matching committed
+typed reservation can acknowledge it. A missing acknowledgement keeps the
+ordinary heartbeat; a mismatched one fails before headers. Leased holds keep
+their owner checks. The control-plane log `peanut.opening path=combined`
+distinguishes accepted openings from `separate` and `leased`.
+
+The spare process loads public weights with an empty context. It can receive
+only one prompt. A recent successful stream can allow one brief head start
+on the same credential and routing policy, never a second slot. There is no
+output before authorization. On cancellation or a changed route discard and
+reap the process; never reassign it. On a lost authorize reply the provisional
+opening is not evidence of delivery. Verify the ordinary cap, continuation,
+settlement and refund checks as well as TTFT.
+
+The December 25 isolated GCP run saw a 2.33 ms increase in unrelated streaming
+p99 at 50 requests/s versus idle. The operator accepted that measured tradeoff.
+Do not change watchdogs, extrapolate to other loads, or report a production
+latency from a regional simulation. Verify externally and from the serving
+region, measuring time to actual visible text. Roll the gateway back first
+if necessary; older gateways never offer the opening.

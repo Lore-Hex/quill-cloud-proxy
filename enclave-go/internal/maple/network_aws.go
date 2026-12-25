@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func platformEnvironment(ctx context.Context) ([]string, func(), error) {
+func platformEnvironment(ctx context.Context, _ bool) ([]string, func(), error) {
 	if err := enableLoopback(); err != nil {
 		return nil, nil, err
 	}

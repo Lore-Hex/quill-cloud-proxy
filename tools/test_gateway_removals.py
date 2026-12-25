@@ -10,6 +10,7 @@ replace gateways to the places that may have one (SourceTests says what it finds
 from __future__ import annotations
 
 import re
+import subprocess
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -73,8 +74,8 @@ class ProofTests(unittest.TestCase):
             return fleet_of(self.members.values(), self.empty)
 
         class Reader:
-            def collect(reader, members, nonce, seconds, *, custody):
-                self.asked.append((sorted(m.vm.name for m in members.values()), nonce, custody))
+            def collect(reader, members, nonce, seconds, *, custody, include_boot_id):
+                self.asked.append((sorted(m.vm.name for m in members.values()), nonce, custody, include_boot_id))
                 if not rest:
                     raise SystemExit("one look too many")
                 look = rest.pop(0)
@@ -261,7 +262,7 @@ class ProofTests(unittest.TestCase):
 
     def test_every_look_asks_every_gateway_a_new_question(self):
         self.prove(self.without("a2"), self.answers)
-        self.assertEqual([(names, custody) for names, _, custody in self.asked], [(["a1", "a2", "b", "c", "e"], True)] * 2)
+        self.assertEqual([(names, *kinds) for names, _, *kinds in self.asked], [(["a1", "a2", "b", "c", "e"], True, False)] * 2)
         self.assertNotEqual(self.asked[0][1], self.asked[1][1])
         self.assertRegex(self.asked[0][1], r"\A[0-9a-f]{64}\Z")
 
@@ -295,6 +296,45 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([step for step in steps if "continue-on-error" in step], [])
         self.assertFalse(["if" for step in steps[prepared - 1:prepared + 1] if "if" in step])
 
+    def test_both_modes_of_the_first_job_want_a_zone(self):
+        """The form cannot require one, because the third mode has none. Nor can it require the VM of remove-vm."""
+        workflow = yaml.safe_load((ROOT / ".github/workflows/relieve-mig-stockout.yml").read_text())
+        first = workflow["jobs"]["relieve"]["steps"][0]  # some later steps run whatever happens
+        self.assertEqual(first["env"], {"MODE": "${{ inputs.mode }}", "VM": "${{ inputs.vm }}"})
+        for mode, vm, zone, status in (
+            ("relieve", "", "us-east4-a", 0), ("remove-vm", "a", "us-east4-a", 0),
+            ("relieve", "", "", 2), ("remove-vm", "a", "", 2), ("remove-vm", "", "us-east4-a", 2),
+        ):
+            with self.subTest(mode=mode, vm=vm, zone=zone):
+                done = subprocess.run(["bash", "-c", first["run"]], capture_output=True,
+                                      env={"MODE": mode, "VM": vm, "ZONE": zone})
+                self.assertEqual(done.returncode, status, done.stderr)
+
+    def test_the_standby_has_a_job_of_its_own(self):
+        """tools/test_remove_standby.py holds the tool to what it does. This is what the job adds to it."""
+        def words(step):
+            return " ".join(step["run"].replace("\\\n", " ").removeprefix("set -euo pipefail").split())
+
+        workflow, staging = (yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
+                             for name in ("relieve-mig-stockout", "stage-central-bc"))
+        for queue in workflow, staging:  # the releases' own
+            self.assertEqual(queue["concurrency"], {"group": "deploy-enclave-gcp", "cancel-in-progress": False, "queue": "max"})
+        self.assertEqual({name: job["if"] for name, job in workflow["jobs"].items()}, {
+            "relieve": "${{ inputs.mode != 'remove-standby' }}", "remove-standby": "${{ inputs.mode == 'remove-standby' }}"})
+        steps = workflow["jobs"]["remove-standby"]["steps"]
+        self.assertEqual([step for step in steps if "continue-on-error" in step], [])
+        self.assertIn("/cosign-install@", steps[-5]["uses"])
+        prepare, let_in, remove, let_out = steps[-4:]
+        self.assertEqual(prepare["run"], 'python3 tools/release_possession.py prepare-runtime "${RUNNER_TEMP}/proof-verifier"')
+        # The rule for the runner is that of the qualification, and it goes whatever has happened.
+        gate_rule = [words(step) for step in staging["jobs"]["qualify"]["steps"] if "firewall-rules" in step.get("run", "")]
+        self.assertEqual([words(let_in), words(let_out)], gate_rule)
+        self.assertEqual((let_in["id"], let_out["if"]), ("firewall", "${{ always() && steps.firewall.outcome != 'skipped' }}"))
+        self.assertEqual((remove["env"], words(remove)), (
+            {"SILENT": "${{ inputs.silent }}"}, '"${RUNNER_TEMP}"/proof-verifier/bin/python3 tools/remove_standby.py '
+            '--run-id "${GITHUB_RUN_ID}" --silent "${SILENT}"'))
+        self.assertFalse([step for step in (steps[-5], prepare, let_in, remove) if "if" in step])
+
 
 VERB = "rolling-action|(?:recreate|delete|abandon|update)-instances|set-instance-template|resize|delete"
 SCRIPT = r"(?:deploy-gcp-mig|roll-secondary-region|roll-secondary-wave|recover-gcp-region)\.sh"
@@ -307,7 +347,7 @@ CALL = re.compile(
     # the scripts that roll a region or take it back, and the tool that deletes by name
     rf"|(?:\b(?:bash|sh|source)|BASH\}}\"?|\.)[ /]+(?:tools/)?{SCRIPT}(?![\w-])"
     rf"|^\s*(?:-?\s*run:\s*)?tools/{SCRIPT}(?=\s)"
-    r"|relieve-mig-stockout\.py\W+(?:relieve|remove-vm)(?![\w-])", re.MULTILINE)
+    r"|relieve-mig-stockout\.py\W+(?:relieve|remove-vm)(?![\w-])|remove_standby\.py(?=\W+--)", re.MULTILINE)
 COMMENT = re.compile(r"(?:^|[ \t])#.*", re.MULTILINE)
 
 
@@ -324,12 +364,13 @@ class SourceTests(unittest.TestCase):
     maxDiff = None
 
     # A release replaces gateways between its own checks, and the relief tool deletes
-    # them by name after the proof of the keys. Nothing else does either.
+    # them by name after the proof of the keys, for the tool of the standby too. Nothing
+    # else does either.
     GUARDED = {
         ".github/workflows/deploy-enclave-gcp.yml": {
             "deploy-gcp-mig.sh": 1, "recover-gcp-region.sh": 1,
             "roll-secondary-wave.sh": 1, "roll-secondary-region.sh": 1},
-        ".github/workflows/relieve-mig-stockout.yml": {"relieve": 2, "remove-vm": 1},
+        ".github/workflows/relieve-mig-stockout.yml": {"relieve": 2, "remove-vm": 1, "remove_standby.py": 1},
         "tools/deploy-gcp-mig.sh": {"set-instance-template": 1, "resize": 1},
         "tools/recover-gcp-region.sh": {"set-instance-template": 1},
         "tools/roll-secondary-region.sh": {"deploy-gcp-mig.sh": 1, "recover-gcp-region.sh": 1},
@@ -371,6 +412,7 @@ class SourceTests(unittest.TestCase):
             "echo\ntools/deploy-gcp-mig.sh us-east4": "deploy-gcp-mig.sh",
             "      - run: tools/deploy-gcp-mig.sh us-east4": "deploy-gcp-mig.sh",
             "python3 tools/relieve-mig-stockout.py remove-vm g r a --target-size 2": "remove-vm",
+            "python3 tools/remove_standby.py \\\n  --run-id 1": "remove_standby.py",
         }.items():
             with self.subTest(text):
                 self.assertEqual(calls(text), {call: 1})
@@ -386,6 +428,7 @@ class SourceTests(unittest.TestCase):
             "tools/deploy-gcp-mig.sh: line 64: API_HOST",
             "`tools/deploy-gcp-mig.sh` clears autohealing",
             "tools/relieve-mig-stockout.py deletes by name",
+            "tools/remove_standby.py says how",
         ):
             with self.subTest(text):
                 self.assertEqual(calls(text), {})

@@ -471,19 +471,21 @@ group under the checks at entry, before the last wave and at the exit.
 Outside a release, one thing removes such a gateway: the workflow "Relieve
 enclave MIG zone stockout", the guarded removal by name of the design
 (`docs/design/sealed-batches-first-launch.md`, "Removals outside a
-release"). For a machine outside the inventory there is no such procedure
-yet, and its removal waits. This is the one rule for every route of this
-runbook that removes or replaces a gateway: a machine outside the
-inventory (above), a MIG in neither inventory (4b), a wedged launcher
-(6, 7), a zone without capacity (7) and a rollback (Recovery, below). No
-other way is safe.
+release"). The same workflow shuts down the US Central standby, which is
+in no inventory. For any other machine outside the inventory there is no
+such procedure yet, and its removal waits. This is the one rule for every
+route of this runbook that removes or replaces a gateway: a machine
+outside the inventory (above), a MIG in neither inventory (4b), a wedged
+launcher (6, 7), a zone without capacity (7) and a rollback (Recovery,
+below). No other way is safe.
 
-**Before you start that workflow**, see that the other regions can serve
-without this one, because it drains the region before it asks about the
-keys. At least two instances of other regions have to attest, not counting
-a region that is drained or an instance that its group is deleting or
-abandoning. While a client can still have the balancer's address, at least
-two of these have to be `HEALTHY` behind backends with capacity above 0
+**Before you start that workflow** for a gateway of the inventory, see that
+the other regions can serve without this one, because it drains the region
+before it asks about the keys. At least two instances of other regions have
+to attest, not counting a region that is drained or an instance that its
+group is deleting or abandoning. While a client can still have the
+balancer's address, at least two of these have to be `HEALTHY` behind
+backends with capacity above 0
 ([gateway-balancer.md](./gateway-balancer.md)). Otherwise repair that first.
 
 The workflow waits until no release of this repository runs. Before it
@@ -498,18 +500,22 @@ and that has not expired, must be held by two gateways that stay.
 - **`remove-vm`** deletes one named VM of a group that is larger than
   `target_size`, if `target_size` others attest. It also takes back a slot
   that never got a VM, which holds no key.
+- **`remove-standby`** shuts down the US Central standby
+  ([us-central1-two-zone-standby.md](./us-central1-two-zone-standby.md),
+  "Removing it"). It drains no region, and of the inputs it heeds only
+  `silent`.
 
-A run that fails before it deletes can leave the group enlarged, which is
-safe. The same run again goes on from there. It refuses because of the size
-when an added VM is in the full zone as well. Then take back each VM that
-was added, by its name with `remove-vm`, until the group has `target_size`
-again, and start anew. At its end the workflow tries to put the region back,
-also after a refusal: read in the log of that step whether the region and
-its backend in the balancer are back.
+A run of the first two modes that fails before it deletes can leave the
+group enlarged, which is safe. The same run again goes on from there. It
+refuses because of the size when an added VM is in the full zone as well.
+Then take back each VM that was added, by its name with `remove-vm`, until
+the group has `target_size` again, and start anew. At its end the workflow
+tries to put the region back, also after a refusal: read in the log of that
+step whether the region and its backend in the balancer are back.
 
 **A gateway that gives no signed answer**, or that cannot be asked for one.
-No release gets past entry while there is one, and the workflow does not
-delete it, because it cannot be told which keys it holds. If it cannot be
+No release gets past entry while the inventory has one, and the workflow does
+not delete it, because it cannot be told which keys it holds. If it cannot be
 repaired, a person can decide to let it go, with the input `silent`, which
 counts for every gateway that the run deletes. It then goes after five looks
 in which it gave no answer that verifies and two gateways that stay did, if
@@ -521,9 +527,9 @@ when it knows of a holder in every region it hears from. But such a holder
 can have lost its copy since it signed, even before that first offer, or it
 goes in the same run, or the gateway was cut off from the other regions.
 Nothing here proves that this has not happened. A run knows nothing of the
-runs before it either: if one was refused because too few of the gateways
-that stay hold a key, `silent` could lose that key. So wait until it has
-expired (the refusal says when), or decide that it may be lost.
+runs before it either: if one was refused, or failed, because too few of the
+gateways that stay hold a key, `silent` could lose that key. So wait until it
+has expired (the log says when), or decide that it may be lost.
 
 **A gateway that carries an old drain.** A release writes the metadata value
 `tr-sealing-drain` to the gateways that it replaces, and clears what is left

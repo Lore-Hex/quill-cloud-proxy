@@ -31,6 +31,7 @@ const (
 	lineLimit                = 1024 * 1024
 	concurrency              = 32
 	childUID                 = 65200
+	sharedUID                = childUID + concurrency
 )
 
 var slots = make(chan uint32, concurrency)
@@ -157,6 +158,9 @@ func init() {
 	for i := range uint32(concurrency) {
 		slots <- childUID + i
 	}
+	for range sharedRequests {
+		sharedSlots <- sharedUID
+	}
 }
 
 type process struct {
@@ -169,14 +173,44 @@ type processStarter func(context.Context, []byte, uint32) (process, error)
 // Start accepts a server-authorized opaque workspace scope, never a request
 // field. Empty scopes get fresh roots and cannot share a provider prompt cache.
 // The caller must close the body, including on cancellation or translation error.
-// If ctx carries a check (internal/sendcheck), it is asked before everything
-// that the helper sends until Maple's answer begins (sendGuard), and its
-// refusal is returned as it is.
+//
+// Requests share one helper and its session with Maple (sharedAdapter). One
+// whose ctx carries a check (internal/sendcheck) has a helper and a session of
+// its own: the check is asked before everything that the helper sends until
+// Maple's answer begins (sendGuard), and its refusal is returned as it is.
 func Start(ctx context.Context, key, scope string, body []byte) (int, io.ReadCloser, error) {
-	return start(ctx, key, scope, body, startProcess)
+	if sendcheck.Present(ctx) {
+		return start(ctx, key, scope, body, startProcess)
+	}
+	return shared.start(ctx, key, scope, body, startProcess)
+}
+
+// OpensOwnSession reports whether Start always opens a session with Maple for a
+// request with ctx alone: if it carries a check.
+func OpensOwnSession(ctx context.Context) bool { return sendcheck.Present(ctx) }
+
+type ownSessionTurnKey struct{}
+
+// WithOwnSessionTurn has Start call turn before it opens a session for a request
+// alone that was to share one: when there is no shared helper and none can be
+// started. If turn returns an error, so does Start, and no session is opened.
+func WithOwnSessionTurn(ctx context.Context, turn func() error) context.Context {
+	return context.WithValue(ctx, ownSessionTurnKey{}, turn)
+}
+
+// OwnSessionTurn calls the turn that ctx carries, if any.
+func OwnSessionTurn(ctx context.Context) error {
+	if turn, _ := ctx.Value(ownSessionTurnKey{}).(func() error); turn != nil {
+		return turn()
+	}
+	return nil
 }
 
 func start(ctx context.Context, key, scope string, body []byte, launch processStarter) (int, io.ReadCloser, error) {
+	return startIn(slots, ctx, key, scope, body, launch)
+}
+
+func startIn(slots chan uint32, ctx context.Context, key, scope string, body []byte, launch processStarter) (int, io.ReadCloser, error) {
 	input, err := encodeInput(key, scope, body)
 	if err != nil {
 		return 0, nil, err
