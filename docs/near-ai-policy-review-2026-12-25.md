@@ -67,7 +67,7 @@ restart, a stage of any other file. The end date is unchanged, and so is its
 reason: any such entry made after our last full read of the history shows in the
 report for seven days.
 
-A credential-free SDK verification of the live service at 08:58Z with this policy
+A credential-free SDK verification of the live service at 08:56Z with this policy
 accepted both dedicated workers, each with the 116 actions, and the signed
 catalog, and refused the three shared workers. The policy before it refused all
 five. After release, make one managed request and check its receipt.
