@@ -104,13 +104,16 @@ func TestLongContextPolicyIntersectionAndIsolation(t *testing.T) {
 func TestQwenPanelMemberHasASecondHostBesideNovita(t *testing.T) {
 	child := &types.OpenAIChatRequest{
 		Model: "qwen/qwen3.8-2.4t-a95b", InternalLongContextCombo: true,
-		Provider: &types.ProviderRouting{Ignore: types.StringList{"novita", "together"}},
+		Provider: &types.ProviderRouting{Ignore: types.StringList{"novita"}},
 	}
 	if err := constrainLongContextComboRoute(child); err != nil {
 		t.Fatal(err)
 	}
 	if want := (types.StringList{"novita", "siliconflow", "together"}); !reflect.DeepEqual(child.Provider.Only, want) {
 		t.Fatalf("hosts = %v, want %v", child.Provider.Only, want)
+	}
+	if !reflect.DeepEqual(child.Provider.Ignore, types.StringList{"novita"}) {
+		t.Fatalf("the caller's exclusion was lost: %+v", child.Provider)
 	}
 	siliconFlow := llm.InvokeOptions{Model: child.Model, Provider: "siliconflow"}
 	if err := validateLongContextComboOptions(child, []llm.InvokeOptions{siliconFlow}); err != nil {
