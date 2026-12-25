@@ -232,17 +232,26 @@ func TestKeepAliveRejectsContentLengthWithTransferEncoding(t *testing.T) {
 func TestKeepAliveIdleTimeoutClosesConnection(t *testing.T) {
 	t.Setenv("QUILL_KEEPALIVE", "on")
 	t.Setenv("QUILL_KEEPALIVE_IDLE_TIMEOUT", "100ms")
-	bearer := "keepalive-idle"
-	network, addr, tlsConfig := startTLSServeOneLoopback(t, registryForBearer(bearer), &fakeStreamingLLM{})
-	conn, reader := dialServeOneTLS(t, network, addr, tlsConfig)
-	defer conn.Close()
+	onTestClock(func(t *testing.T) {
+		bearer := "keepalive-idle"
+		server, client := net.Pipe()
+		defer client.Close()
+		go serveOne(context.Background(), server, registryForBearer(bearer), &fakeStreamingLLM{}, nil, nil, nil, nil)
+		reader := bufio.NewReader(client)
 
-	writeAuthorizedGET(t, conn, bearer, "/not-found")
-	response, body := readHTTPResponseBody(t, reader)
-	if response.StatusCode != http.StatusNotFound || response.Close {
-		t.Fatalf("status=%d close=%t body=%s", response.StatusCode, response.Close, body)
-	}
-	expectConnectionClosed(t, conn, reader)
+		writeAuthorizedGET(t, client, bearer, "/not-found")
+		response, body := readHTTPResponseBody(t, reader)
+		if response.StatusCode != http.StatusNotFound || response.Close {
+			t.Fatalf("status=%d close=%t body=%s", response.StatusCode, response.Close, body)
+		}
+		idle := time.Now()
+		if _, err := reader.ReadByte(); err != io.EOF {
+			t.Fatalf("read after the response: %v, want the end of the connection", err)
+		}
+		if waited := time.Since(idle); waited != 100*time.Millisecond {
+			t.Fatalf("the idle connection closed after %s, want the 100ms that were set", waited)
+		}
+	})(t)
 }
 
 func TestKeepAliveKillSwitchClosesEveryResponse(t *testing.T) {

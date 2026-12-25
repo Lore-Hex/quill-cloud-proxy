@@ -127,12 +127,12 @@ func testPeanutOverlap(t *testing.T) {
 	run(cold)
 	discard()
 	_, discard = prepare("a", true)
-	time.Sleep(250*time.Millisecond - 1)
+	time.Sleep(250*time.Millisecond - time.Nanosecond)
 	synctest.Wait()
 	if child.ctx.Err() != nil {
 		t.Fatal("worker canceled before its time")
 	}
-	time.Sleep(1)
+	time.Sleep(time.Nanosecond)
 	synctest.Wait()
 	if child.ctx.Err() == nil {
 		t.Fatal("unclaimed worker not canceled")

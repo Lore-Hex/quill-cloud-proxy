@@ -614,7 +614,7 @@ func thePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
 	for left := 2; left > 0; left-- {
 		select {
 		case <-gate.started:
-		case <-time.After(2 * time.Minute):
+		case <-time.After(10 * time.Second):
 			t.Fatal("a pass once more made no pass of its own")
 		}
 		synctest.Wait()

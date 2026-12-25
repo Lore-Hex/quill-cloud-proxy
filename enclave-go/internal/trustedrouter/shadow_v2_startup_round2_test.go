@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -114,47 +115,29 @@ func TestStartupPanickingPorts(t *testing.T) {
 	}
 }
 
+// On the test's clock no time may pass until a request is served: one second
+// of waiting for a hung input would show.
 func TestStartupProductionHandoff(t *testing.T) {
 	for _, port := range []string{"descriptor", "manifest", "probe", "image", "ack"} {
 		t.Run(port, func(t *testing.T) {
-			release := make(chan struct{})
-			start := startupInstallInputs(t, port, false, release)
-			ctx, cancel := context.WithCancel(context.Background())
-			returned := make(chan *ShadowV2StartupHarness, 1)
-			served := make(chan struct{})
-			go func() {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				start := startupInstallInputs(t, port, false, release)
+				ctx, cancel := context.WithCancel(context.Background())
+				began := time.Now()
 				h := StartShadowV2Startup(ctx, start, nil, true, nil, &Client{asyncShadow: true}, nil)
-				returned <- h
-				defer close(served)
 				startupOrdinaryRequest(t)
-			}()
-			var h *ShadowV2StartupHarness
-			select {
-			case h = <-returned:
-			case <-time.After(2 * time.Minute):
-				t.Error("StartShadowV2Startup delayed serving")
-			}
-			if h != nil {
-				select {
-				case <-served:
-				case <-time.After(2 * time.Minute):
-					t.Error("ordinary request delayed")
+				if waited := time.Since(began); waited != 0 {
+					t.Errorf("startup delayed serving by %s", waited)
 				}
+				synctest.Wait()
 				if EnclaveOptedAdmission() {
 					t.Error("hung input made admission available")
 				}
-			}
-			cancel()
-			close(release)
-			if h == nil {
-				select {
-				case h = <-returned:
-				case <-time.After(2 * time.Minute):
-					t.Fatal("startup did not return after release")
-				}
-			}
-			<-h.done
-			<-served
+				cancel()
+				close(release)
+				<-h.done
+			})
 		})
 	}
 }

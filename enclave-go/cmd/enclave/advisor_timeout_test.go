@@ -264,7 +264,7 @@ func TestFusionCollectorClosesReader(t *testing.T) {
 				if writeErr == nil {
 					t.Fatal("trailing write unexpectedly succeeded")
 				}
-			case <-time.After(hang):
+			case <-time.After(time.Second):
 				t.Fatal("provider writer remained blocked after collector returned")
 			}
 			recorder.mu.Lock()
@@ -320,7 +320,7 @@ func testAdvisorDeadlineStopsProviderFallback(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(hang):
+	case <-time.After(time.Second):
 		t.Fatal("provider invocation did not stop")
 	}
 	if calls.Load() != 1 {

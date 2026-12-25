@@ -233,11 +233,11 @@ func testSSEBatchIntervalFlushFiresWithoutFurtherWrites(t *testing.T) {
 	if _, err := w.Write([]byte(contentEvent("a") + contentEvent("b"))); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	time.Sleep(10*time.Millisecond - 1)
+	time.Sleep(10*time.Millisecond - time.Nanosecond)
 	if strings.Contains(out.String(), second) {
 		t.Fatalf("flushed before the interval: %q", out.String())
 	}
-	time.Sleep(1)
+	time.Sleep(time.Nanosecond)
 	synctest.Wait()
 	if !strings.Contains(out.String(), second) {
 		t.Fatalf("timer did not flush output: %q", out.String())

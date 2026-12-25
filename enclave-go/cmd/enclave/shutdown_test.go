@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,88 +72,72 @@ func TestServeUntilCanceledWaitsForActiveHandler(t *testing.T) {
 }
 
 func TestDrainForceCancelsStuckRequestButWaitsForCleanup(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	started := make(chan struct{})
-	canceled := make(chan struct{})
-	cleanup := make(chan struct{})
-	var once sync.Once
-	release := func() { once.Do(func() { close(cleanup) }) }
-	defer release()
-	done := make(chan error, 1)
-	go func() {
-		done <- serveWithDrain(ctx, listener, func(requestContext context.Context, conn net.Conn) {
-			close(started)
-			<-requestContext.Done()
-			close(canceled)
-			<-cleanup
-		}, 30*time.Millisecond, time.Second)
-	}()
-	client, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	<-started
-	cancel()
-	select {
-	case <-canceled:
-	case <-time.After(hang):
-		t.Fatal("stuck provider was not canceled at the drain deadline")
-	}
-	select {
-	case <-done:
-		t.Fatal("server did not wait for cancellation cleanup")
-	default:
-	}
-	release()
-	select {
-	case err := <-done:
-		if err != nil {
+	onTestClock(func(t *testing.T) {
+		listener := newPipeTestListener()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		cleanup := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- serveWithDrain(ctx, listener, func(requestContext context.Context, conn net.Conn) {
+				close(started)
+				<-requestContext.Done()
+				close(canceled)
+				<-cleanup
+			}, 30*time.Millisecond, time.Second)
+		}()
+		client, server := net.Pipe()
+		defer client.Close()
+		listener.conns <- server
+		<-started
+		cancel()
+		shutdown := time.Now()
+		<-canceled
+		if waited := time.Since(shutdown); waited != 30*time.Millisecond {
+			t.Errorf("the stuck provider was canceled after %s, want the drain's 30ms", waited)
+		}
+		time.Sleep(time.Second - time.Millisecond)
+		select {
+		case <-done:
+			t.Error("server did not wait for cancellation cleanup")
+		default:
+		}
+		close(cleanup)
+		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(hang):
-		t.Fatal("server did not finish after cleanup")
-	}
+	})(t)
 }
 
 func TestDrainClosesIdleConnectionsWithoutWaitingForGrace(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	idle := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- serveWithDrain(ctx, listener, func(requestContext context.Context, conn net.Conn) {
-			markConnectionIdle(requestContext)
-			close(idle)
-			_, _ = conn.Read(make([]byte, 1))
-		}, time.Minute, time.Second)
-	}()
-	client, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	<-idle
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
+	onTestClock(func(t *testing.T) {
+		listener := newPipeTestListener()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		idle := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- serveWithDrain(ctx, listener, func(requestContext context.Context, conn net.Conn) {
+				markConnectionIdle(requestContext)
+				close(idle)
+				_, _ = conn.Read(make([]byte, 1))
+			}, time.Minute, time.Second)
+		}()
+		client, server := net.Pipe()
+		defer client.Close()
+		listener.conns <- server
+		<-idle
+		cancel()
+		shutdown := time.Now()
+		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(hang):
-		t.Fatal("idle connection consumed the request drain grace period")
-	}
+		if waited := time.Since(shutdown); waited != 0 {
+			t.Fatalf("an idle connection held the drain for %s of the requests' grace period", waited)
+		}
+	})(t)
 }
 
 func TestDrainClosesPartialUploadAndCachedAddressWithoutAuthorizing(t *testing.T) {
@@ -175,11 +160,13 @@ func TestDrainClosesPartialUploadAndCachedAddressWithoutAuthorizing(t *testing.T
 	done := make(chan error, 1)
 	ready := make(chan struct{})
 	go func() {
-		done <- serveWithDrain(ctx, listener, func(requestContext context.Context, conn net.Conn) {
+		// The requests' grace period never ends here, so the drain cannot wait for it.
+		never := func(time.Duration) <-chan time.Time { return nil }
+		done <- serveWithDrainClock(ctx, listener, func(requestContext context.Context, conn net.Conn) {
 			markConnectionIdle(requestContext)
 			close(ready)
 			serveOne(requestContext, conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
-		}, time.Minute, time.Second)
+		}, time.Minute, time.Second, never, nil)
 	}()
 	client, err := net.DialTimeout("tcp", cachedAddress, hang)
 	if err != nil {
@@ -201,8 +188,8 @@ func TestDrainClosesPartialUploadAndCachedAddressWithoutAuthorizing(t *testing.T
 		t.Fatal("partial upload held drain open")
 	}
 	_ = client.SetReadDeadline(time.Now().Add(hang))
-	if _, err := client.Read(make([]byte, 1)); err == nil {
-		t.Fatal("partial upload remained open")
+	if _, err := client.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("partial upload remained open: %v", err)
 	}
 	stale, err := net.DialTimeout("tcp", cachedAddress, hang)
 	if err == nil {
@@ -215,38 +202,33 @@ func TestDrainClosesPartialUploadAndCachedAddressWithoutAuthorizing(t *testing.T
 }
 
 func TestDrainIsBoundedWhenHandlerIgnoresCancellation(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	started := make(chan struct{})
-	release := make(chan struct{})
-	defer close(release)
-	done := make(chan error, 1)
-	go func() {
-		done <- serveWithDrain(ctx, listener, func(_ context.Context, _ net.Conn) {
-			close(started)
-			<-release
-		}, 20*time.Millisecond, 20*time.Millisecond)
-	}()
-	client, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	<-started
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
+	onTestClock(func(t *testing.T) {
+		listener := newPipeTestListener()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		done := make(chan error, 1)
+		go func() {
+			done <- serveWithDrain(ctx, listener, func(_ context.Context, _ net.Conn) {
+				close(started)
+				<-release
+			}, 20*time.Millisecond, 10*time.Millisecond)
+		}()
+		client, server := net.Pipe()
+		defer client.Close()
+		listener.conns <- server
+		<-started
+		cancel()
+		shutdown := time.Now()
+		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(hang):
-		t.Fatal("uncooperative handler blocked shutdown indefinitely")
-	}
+		if waited := time.Since(shutdown); waited != 30*time.Millisecond {
+			t.Fatalf("an uncooperative handler held the shutdown for %s, want the 20ms of the drain and the 10ms of the cleanup", waited)
+		}
+	})(t)
 }
 
 func TestDrainRejectsNewRequestBeforeListenerWatcherRuns(t *testing.T) {

@@ -379,10 +379,10 @@ jobs:
           cache-dependency-path: enclave-go/sidecar/go.sum
       - name: Download the sidecar's modules and the scanner
         if: &sidecar-ready ${{ !cancelled() && steps.sidecar-go.outcome == 'success' }}
+        working-directory: enclave-go/sidecar
         run: |
-          sidecar="$GITHUB_WORKSPACE/enclave-go/sidecar"
-          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go -C "$sidecar" mod download
-          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go -C "$sidecar" run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version
       - name: Build, vet, race-test and scan AWS attestation sidecar
         if: *sidecar-ready
         working-directory: enclave-go/sidecar

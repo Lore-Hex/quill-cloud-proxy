@@ -44,6 +44,13 @@ func TestStartupRealServingHandoff(t *testing.T) {
 		return
 	}
 
+	// The descriptor comes through a real pipe. While something reads it, the
+	// test's clock stands still, so no limit of the startup's can end the wait
+	// of a request that waits for the descriptor.
+	onTestClock(testStartupRealServingHandoff)(t)
+}
+
+func testStartupRealServingHandoff(t *testing.T) {
 	t.Setenv("TR_ASYNC_SETTLE_SHADOW", "on")
 	t.Setenv("TR_SHADOW_V2_STARTUP_MANIFEST", "configured-test-input")
 	r, w, err := os.Pipe()
@@ -98,6 +105,7 @@ func TestStartupRealServingHandoff(t *testing.T) {
 	case <-time.After(hang):
 		t.Fatal("serving did not stop")
 	}
-	// Restore the dormant startup state before the package's other tests.
-	t.Setenv("TR_ASYNC_SETTLE_SHADOW", "off")
+	if !t.Failed() {
+		os.Exit(0) // What the startup leaves running lives as long as the process.
+	}
 }

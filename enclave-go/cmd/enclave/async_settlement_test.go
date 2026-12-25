@@ -188,7 +188,7 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if route == "responses" {
 				needle = "response.output_item.done"
 			}
-			deadline := time.After(hang)
+			deadline := time.After(3 * time.Second)
 			for !strings.Contains(out.String(), needle) {
 				select {
 				case <-deadline:
@@ -209,10 +209,17 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if !slow && !cancelled {
 				release.Do(func() { close(provider.release) })
 			}
-			select {
-			case <-done:
-			case <-time.After(hang):
-				t.Fatal("stream did not finish")
+			// The end of a stream waits five seconds for a slow provider, and
+			// the join another five; one that was canceled is only joined.
+			ends, limit := time.Now(), time.Duration(0)
+			if slow {
+				limit = 10 * time.Second
+			} else if cancelled {
+				limit = 5 * time.Second
+			}
+			<-done
+			if waited := time.Since(ends); waited > limit {
+				t.Fatalf("the stream finished after %s, want %s at most", waited, limit)
 			}
 			select {
 			case <-settled:

@@ -860,9 +860,14 @@ func TestProviderInvocationAbortDuringBackoff(t *testing.T) {
 }
 
 // onTestClock runs a test on a clock that moves only when the whole test waits,
-// so its times are exact.
+// so its times are exact. One that never waits keeps the clock from moving and
+// with it any limit of its own, so a limit on the real clock ends that.
 func onTestClock(test func(*testing.T)) func(*testing.T) {
-	return func(t *testing.T) { synctest.Test(t, test) }
+	return func(t *testing.T) {
+		name := t.Name()
+		defer time.AfterFunc(hang, func() { panic(name + " still runs") }).Stop()
+		synctest.Test(t, test)
+	}
 }
 
 func TestProviderInvocationJoinWaitsAtMostOnce(t *testing.T) {

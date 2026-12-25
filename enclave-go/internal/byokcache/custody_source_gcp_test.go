@@ -186,7 +186,7 @@ func TestCanceledCustodyCredentialFetchArmsNoBackoff(t *testing.T) {
 				if caller != "canceled" {
 					// The hourly write's own context: its 15-second limit under
 					// the signal.
-					write, cancel := context.WithTimeout(signal, 2*time.Minute)
+					write, cancel := context.WithTimeout(signal, 15*time.Second)
 					defer cancel()
 					ctx = write
 				}
@@ -201,7 +201,7 @@ func TestCanceledCustodyCredentialFetchArmsNoBackoff(t *testing.T) {
 					t.Fatalf("the canceled fetch: %v", err)
 				}
 				time.Sleep(time.Second)
-				next, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				next, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				if token, err := s.Token(next); err != nil || token != "ok" || *mints != 2 {
 					t.Fatalf("the fetch after it: %q, %v, mints %d", token, err, *mints)
@@ -230,7 +230,7 @@ func TestCustodyCredentialFetchPastItsDeadlineArmsBackoff(t *testing.T) {
 			t.Fatalf("back-off not armed: %v, %s", s.failure, s.backoff)
 		}
 		for range 3 {
-			next, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			next, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_, err := s.Token(next)
 			cancel()
 			if err == nil || *mints != 1 {
@@ -238,7 +238,7 @@ func TestCustodyCredentialFetchPastItsDeadlineArmsBackoff(t *testing.T) {
 			}
 		}
 		time.Sleep(5 * time.Second)
-		next, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		next, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if token, err := s.Token(next); err != nil || token != "ok" || *mints != 2 {
 			t.Fatalf("the fetch after the back-off: %q, %v, mints %d", token, err, *mints)
@@ -257,7 +257,7 @@ func TestSlowIssuerIsNotMintedAtEveryCall(t *testing.T) {
 		end := time.Now().Add(5 * time.Minute)
 		calls := 0
 		for time.Now().Before(end) {
-			request, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			request, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_, _ = s.Token(request)
 			cancel()
 			calls++

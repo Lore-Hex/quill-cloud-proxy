@@ -522,7 +522,7 @@ func TestResponseWatchUsesOperationTime(t *testing.T) {
 		m.now = func() time.Time { return base.Add(118*time.Second + time.Duration(reads.Add(1))*time.Second) }
 		watched := &watchDeadlineStore{Store: store}
 		m.store = timeoutStore{inner: watched}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		m.pollResponses(ctx, &outRequest{expiresAt: base.Add(ownRequestWatchDuration)})
 		if watched.remaining <= 0 || watched.remaining > 1500*time.Millisecond {

@@ -470,7 +470,7 @@ class Library(unittest.TestCase):
 
     def test_a_passing_gate_runs_once_with_its_arguments_unchanged(self) -> None:
         done, log = self.run_lib('gate_hold pong us-central1 gate "a b" c; echo "rc=$?"')
-        self.assertIn("rc=0", done.stdout)
+        self.assertIn("rc=0\n", done.stdout)
         self.assertEqual(len(log), 1)
         self.assertTrue(log[0].startswith("gate a b c started_at="), log)
 
@@ -483,21 +483,21 @@ class Library(unittest.TestCase):
     def test_a_gateway_failure_fails_at_once_with_the_gates_status(self) -> None:
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="7",
                                  status=self.fresh_page())
-        self.assertIn("rc=7", done.stdout)
+        self.assertIn("rc=7\n", done.stdout)
         self.assertEqual(len(log), 1)
         self.assertIn("attributed to the gateway", done.stderr)
 
     def test_a_failure_while_the_control_plane_moves_holds_then_passes_only_when_the_gate_does(self) -> None:
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="1 1 0",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=30)
-        self.assertIn("rc=0", done.stdout)
+        self.assertIn("rc=0\n", done.stdout)
         self.assertEqual(len(log), 3)
         self.assertEqual(done.stderr.count("::warning::us-central1: pong gate inconclusive"), 2)
 
     def test_a_failure_while_the_control_plane_keeps_moving_fails_closed_after_the_bound(self) -> None:
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="9",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=6)
-        self.assertIn("rc=9", done.stdout)
+        self.assertIn("rc=9\n", done.stdout)
         self.assertIn("failing closed", done.stderr)
         self.assertEqual((len(log), self.took), (6, 6))  # one a second until the bound
 
@@ -505,7 +505,7 @@ class Library(unittest.TestCase):
         """Review of #772: the bound is a hard deadline, not a check between attempts."""
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="1 s40",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=6)
-        self.assertIn("rc=124", done.stdout)
+        self.assertIn("rc=124\n", done.stdout)
         self.assertIn("the attempt in flight was stopped", done.stderr)
         self.assertEqual(len(log), 2)
         self.assert_took(6)  # the hold, never the 40 s attempt
@@ -513,7 +513,7 @@ class Library(unittest.TestCase):
     def test_an_attempt_over_its_cap_is_stopped_and_judged(self) -> None:
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="s40",
                                  status=self.fresh_page(), env={"TR_CP_HOLD_ATTEMPT_SECONDS": "2"})
-        self.assertIn("rc=124", done.stdout)
+        self.assertIn("rc=124\n", done.stdout)
         self.assertIn("attributed to the gateway", done.stderr)  # still control plane
         self.assertEqual(len(log), 1)
         self.assert_took(2)
@@ -522,7 +522,7 @@ class Library(unittest.TestCase):
         stale = healthy_page(at=SINCE - 3600)
         done, log = self.run_lib('gate_hold canary us-central1 gate; echo "rc=$?"', codes="0",
                                  lane_lines=[MOVING], status=stale, hold_max=6)
-        self.assertIn("rc=1", done.stdout)
+        self.assertIn("rc=1\n", done.stdout)
         self.assertIn("failing closed", done.stderr)
         self.assertGreaterEqual(len(log), 2)
 
@@ -533,7 +533,7 @@ class Library(unittest.TestCase):
         done, log = self.run_lib('gate_hold canary us-central1 gate; echo "rc=$?"', codes="0",
                                  lane_lines=[MOVING], status=stale, hold_max=60,
                                  env={"TR_CP_HOLD_BUDGET_SECONDS": "10"})
-        self.assertIn("rc=1", done.stdout)
+        self.assertIn("rc=1\n", done.stdout)
         self.assertIn("job's (10s", done.stderr)
         self.assertEqual(len(log), 1)
 
@@ -546,7 +546,7 @@ class Library(unittest.TestCase):
         # then they took turns, one per attempt, us-central1 first.
         plan = [{"rows": []}] + [{"rows": [US_UP]}, {"rows": [EU_UP]}] * 10
         done, log = self.run_canary(plan, before=old)
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         self.assertEqual(len(log), 3, done.stderr)  # passed on the third attempt
         first, second, third = self.starts(log)
         # us-central1's rows are older than the third attempt, not than the second.
@@ -565,7 +565,7 @@ class Library(unittest.TestCase):
         # the third only. The fourth attempt fails, which ends the run.
         done, log = self.run_canary([{"rows": [EU_UP]}, {"rows": []}, {"rows": [US_UP]},
                                      {"rows": [], "exit": 7}])
-        self.assertIn("rc=7", done.stdout, done.stderr)
+        self.assertIn("rc=7\n", done.stdout, done.stderr)
         self.assertEqual(len(log), 4, done.stderr)
         held = self.inconclusive(done.stderr)
         self.assertEqual(len(held), 3, done.stderr)
@@ -593,7 +593,7 @@ class Library(unittest.TestCase):
         # us-central1 read up during the first attempt and down during the second.
         done, log = self.run_canary([{"rows": [US_UP]},
                                      {"rows": [("us-central1", "down", 0), EU_UP]}])
-        self.assertIn("rc=1", done.stdout, done.stderr)
+        self.assertIn("rc=1\n", done.stdout, done.stderr)
         self.assertEqual(len(log), 2, done.stderr)
         self.assertIn("attributed to the gateway", done.stderr)
         self.assertIn("from us-central1 read down", done.stderr)
@@ -605,7 +605,7 @@ class Library(unittest.TestCase):
         done, log = self.run_canary([{"rows": [US_UP]},
                                      {"rows": [("us-central1", "down", -1), EU_UP]}],
                                     env={"TR_CP_HOLD_SLEEP_SECONDS": "2"})
-        self.assertIn("rc=1", done.stdout, done.stderr)
+        self.assertIn("rc=1\n", done.stdout, done.stderr)
         self.assertEqual(len(log), 2, done.stderr)
         self.assertIn("attributed to the gateway", done.stderr)
         self.assertIn("from us-central1 read down", done.stderr)
@@ -615,7 +615,7 @@ class Library(unittest.TestCase):
         # europe-west4 last reported one second before the first attempt began.
         done, log = self.run_canary([{"rows": [US_UP, ("europe-west4", "up", -1)]}, {"rows": [US_UP]}],
                                     before=old, hold_max=10)
-        self.assertIn("rc=1", done.stdout)
+        self.assertIn("rc=1\n", done.stdout)
         self.assertIn("failing closed", done.stderr)
         self.assertEqual(len(log), 10)
         held = self.inconclusive(done.stderr)
@@ -626,7 +626,7 @@ class Library(unittest.TestCase):
     def test_a_monitor_that_never_reports_still_fails_the_canary_closed(self) -> None:
         """Accumulated rows from one monitor never stand in for the other's."""
         done, log = self.run_canary([{"rows": [US_UP]}], hold_max=6)
-        self.assertIn("rc=1", done.stdout)
+        self.assertIn("rc=1\n", done.stdout)
         self.assertIn("failing closed", done.stderr)
         self.assertEqual((len(log), self.took), (6, 6))
         for line in self.inconclusive(done.stderr):
@@ -635,14 +635,14 @@ class Library(unittest.TestCase):
         shutil.rmtree(self.hold)  # what the first gate spent of it
         done, log = self.run_canary([{"rows": [US_UP]}], hold_max=600,
                                     env={"TR_CP_HOLD_BUDGET_SECONDS": "4"})
-        self.assertIn("rc=1", done.stdout)
+        self.assertIn("rc=1\n", done.stdout)
         self.assertIn("failing closed", done.stderr)
         self.assertEqual(self.took, 4)
 
     def test_a_later_canary_attempt_with_a_still_control_plane_passes_without_evidence(self) -> None:
         # No monitor ever reports. The lease is gone by the second attempt.
         done, log = self.run_canary([{"rows": []}], lane_lines=[MOVING, MOVING, STILL])
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         self.assertEqual(len(log), 2, done.stderr)
         self.assertEqual(len(self.inconclusive(done.stderr)), 1, done.stderr)
 
@@ -662,14 +662,14 @@ class Library(unittest.TestCase):
         for kind, codes in (("pong", "1 1 0"), ("pre-dns", "65 65 0"), ("discovery", "1 1 0")):
             done, log = self.run_lib(f'gate_hold {kind} us-central1 gate; echo "rc=$?"', codes=codes,
                                      lane_lines=[MOVING], status=self.fresh_page(), hold_max=30, env=env)
-            self.assertIn("rc=0", done.stdout, (kind, done.stderr))
+            self.assertIn("rc=0\n", done.stdout, (kind, done.stderr))
             starts = self.starts(log)
             self.assertEqual(len(starts), 3, kind)
             self.assertEqual(starts, sorted(set(starts)), kind)  # a new window for every attempt
             self.assertEqual(judged(), starts[:2], kind)  # the pass itself is not judged
         # A canary: three passes, the last with the control plane still.
         done, log = self.run_canary([{"rows": []}], lane_lines=[MOVING] * 4 + [STILL], env=env)
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         starts = self.starts(log)
         self.assertEqual(len(starts), 3)
         self.assertEqual(starts, sorted(set(starts)))  # each watch is still given its own start
@@ -677,7 +677,7 @@ class Library(unittest.TestCase):
         self.assertEqual(judged(), [starts[0], starts[0], starts[1]])
         # A canary that fails on a re-run is judged at once, on its own window.
         done, log = self.run_canary([{"rows": []}, {"rows": [], "exit": 7}], env=env)
-        self.assertIn("rc=7", done.stdout, done.stderr)
+        self.assertIn("rc=7\n", done.stdout, done.stderr)
         self.assertIn("attributed to the gateway", done.stderr)
         starts = self.starts(log)
         self.assertEqual(len(starts), 2)
@@ -691,7 +691,7 @@ class Library(unittest.TestCase):
                   'GATE_HOLD_BEFORE_ATTEMPT=note gate_hold pong r gate; echo "rc=$?"')
         done, log = self.run_lib(script, codes="1 1 0", lane_lines=[MOVING], status=self.fresh_page(),
                                  hold_max=1000, env={"TR_CP_HOLD_ATTEMPT_SECONDS": "100"})
-        self.assertIn("rc=0", done.stdout, done.stderr)  # the hook's own failure changes nothing
+        self.assertIn("rc=0\n", done.stdout, done.stderr)  # the hook's own failure changes nothing
         self.assertEqual(len(log), 6, log)
         for hook, gate in zip(log[::2], log[1::2]):
             started = int(re.search(r"^gate .*started_at=(\d+)$", gate).group(1))
@@ -706,22 +706,22 @@ class Library(unittest.TestCase):
         for kind, codes in (("pong", "1 1 0"), ("pre-dns", "65 65 0"), ("discovery", "1 1 0")):
             done, log = self.run_lib(f'gate_hold {kind} us-central1 gate; echo "rc=$?"', codes=codes,
                                      lane_lines=[MOVING], status=self.fresh_page(), hold_max=30)
-            self.assertIn("rc=0", done.stdout, (kind, done.stderr))
+            self.assertIn("rc=0\n", done.stdout, (kind, done.stderr))
             self.assertEqual(shape(log), ["gate"] * 3, kind)
             self.assertEqual(len(log), 3, kind)
         done, log = self.run_canary([{"rows": []}], lane_lines=[MOVING, MOVING, STILL])
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         self.assertEqual((shape(log), len(log)), (["watch"] * 2, 2))
 
     def test_a_canary_asked_to_runs_both_monitors_before_every_attempt(self) -> None:
         done, log = self.run_canary([{"rows": []}], lane_lines=[MOVING] * 4 + [STILL], monitors=True)
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         self.assertEqual(shape(log), ["us", "eu", "watch"] * 3)
         self.assertEqual(len(log), 9, log)  # nothing else, and the exact gcloud calls
 
     def test_a_failing_trigger_does_not_fail_the_canary(self) -> None:
         done, log = self.run_canary([{"rows": [US_UP, EU_UP]}], monitors=True, env={"TRIGGER_STATUS": "1"})
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         self.assertEqual(shape(log), ["us", "eu", "watch"])  # the second is still tried
         # Called on its own under errexit, as before a PONG gate: still not fatal,
         # and a bad setting falls back to the default bound.
@@ -733,7 +733,7 @@ class Library(unittest.TestCase):
     def test_a_hanging_trigger_is_cut_off_and_the_canary_still_runs(self) -> None:
         done, log = self.run_canary([{"rows": [US_UP, EU_UP]}], monitors=True,
                                     env={"TRIGGER_SLEEP": "10", "GATE_HOLD_TRIGGER_SECONDS": "2"})
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         self.assertEqual(shape(log), ["us", "eu", "watch"])
         self.assertEqual(done.stderr.count("the trigger was cut off"), 2, done.stderr)
         # Two seconds each, and up to one for the end of each: never the 2 x 10 s they would hang.
@@ -748,7 +748,7 @@ class Library(unittest.TestCase):
                                       "TR_CP_HOLD_ATTEMPT_SECONDS": "3"})
         # The 3 s cap ran out during the first trigger, so the canary was
         # stopped as over its cap, exactly as an attempt without a trigger is.
-        self.assertIn("rc=124", done.stdout, done.stderr)
+        self.assertIn("rc=124\n", done.stdout, done.stderr)
         self.assertIn("attributed to the gateway", done.stderr)
         self.assertEqual(shape(log)[0], "us")
         # The cap, and up to a second for each call or gate it stopped: never the 2 x 12 s of hanging.
@@ -760,7 +760,7 @@ class Library(unittest.TestCase):
         done, log = self.run_canary([{"rows": [US_UP, EU_UP]}], monitors=True,
                                     env={"TRIGGER_SLEEP": "100", "TRIGGER_DEAF": "1",
                                          "GATE_HOLD_TRIGGER_SECONDS": "2"})
-        self.assertIn("rc=0", done.stdout, done.stderr)
+        self.assertIn("rc=0\n", done.stdout, done.stderr)
         self.assertEqual(shape(log), ["us", "eu", "watch"])
         self.assertEqual(done.stderr.count("the trigger was cut off"), 2, done.stderr)
         self.assertEqual(self.took, 2 * (2 + 5))
@@ -788,8 +788,8 @@ class Library(unittest.TestCase):
                   'wait "$a"; echo "r1=$?"; wait "$b"; echo "r2=$?"')
         done, log = self.run_lib(script, lane_lines=[MOVING], status=self.fresh_page(), hold_max=60,
                                  env={"TR_CP_HOLD_BUDGET_SECONDS": "10", "GATE_HOLD_KILL_GRACE": "2"})
-        self.assertIn("r1=124", done.stdout)
-        self.assertIn("r2=124", done.stdout)
+        self.assertIn("r1=124\n", done.stdout)
+        self.assertIn("r2=124\n", done.stdout)
         held = sum(int(v) for f in self.hold.glob("held-*") for v in f.read_text().split())
         self.assertLessEqual(held, 10 + 4, held)  # each would have spent 5 more alone
         self.assertLessEqual(self.took, 5 + 4)
@@ -797,7 +797,7 @@ class Library(unittest.TestCase):
     def test_a_gate_that_changed_dns_is_never_re_run(self) -> None:
         done, log = self.run_lib('gate_hold pre-dns us-central1 gate; echo "rc=$?"', codes="m65 0",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=30)
-        self.assertIn("rc=65", done.stdout)
+        self.assertIn("rc=65\n", done.stdout)
         self.assertIn("it is never re-run", done.stderr)
         self.assertEqual(len(log), 1)
 
@@ -805,7 +805,7 @@ class Library(unittest.TestCase):
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="t",
                                  status=self.fresh_page(),
                                  env={"TR_CP_HOLD_ATTEMPT_SECONDS": "2", "GATE_HOLD_KILL_GRACE": "10"})
-        self.assertIn("rc=124", done.stdout)
+        self.assertIn("rc=124\n", done.stdout)
         self.assertTrue((self.temp / "gate.log.cleaned").exists())
 
     def test_region_spend_counts_finished_and_open_holds(self) -> None:
@@ -836,7 +836,7 @@ class Library(unittest.TestCase):
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="1",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=60,
                                  env={"TR_CP_HOLD_BUDGET_SECONDS": "40"})
-        self.assertIn("rc=1", done.stdout)
+        self.assertIn("rc=1\n", done.stdout)
         self.assertIn("job's (40s", done.stderr)
         self.assertEqual(len(log), 1)
 
@@ -852,7 +852,7 @@ class Library(unittest.TestCase):
         self.hold.write_text("not a directory")
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="1 0",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=30)
-        self.assertIn("rc=1", done.stdout)
+        self.assertIn("rc=1\n", done.stdout)
         self.assertIn("cannot record the control-plane hold", done.stderr)
         self.assertEqual(len(log), 1)
 
@@ -918,7 +918,7 @@ class Library(unittest.TestCase):
     def test_a_slow_lane_read_is_cut_off(self) -> None:
         done, log = self.run_lib('gate_hold pong r gate; echo "rc=$?"', codes="0",
                                  env={"LANES_SLEEP": "40", "GATE_HOLD_READ_SECONDS": "2"})
-        self.assertIn("rc=0", done.stdout)
+        self.assertIn("rc=0\n", done.stdout)
         self.assert_took(2)
 
     def test_status_reads_defeat_caching(self) -> None:
@@ -935,18 +935,18 @@ class Library(unittest.TestCase):
                             ("TR_CP_HOLD_SLEEP_SECONDS", "1.5"), ("TR_CP_HOLD_BUDGET_SECONDS", "-1"),
                             ("TR_CP_HOLD_ATTEMPT_SECONDS", "x")):
             done, log = self.run_lib('gate_hold pong r gate; echo "rc=$?"', env={name: value})
-            self.assertIn("rc=2", done.stdout, name)
+            self.assertIn("rc=2\n", done.stdout, name)
             self.assertIn(name, done.stderr)
             self.assertEqual(log, [], name)
         done, log = self.run_lib('gate_hold pong r gate; echo "rc=$?"',
                                  env={"TR_CP_HOLD_ATTEMPT_SECONDS": "0"})
-        self.assertIn("rc=0", done.stdout)
+        self.assertIn("rc=0\n", done.stdout)
 
     def test_an_empty_monitor_set_is_refused_before_the_gate_runs(self) -> None:
         for monitors in ("", " , "):
             done, log = self.run_lib('gate_hold pong r gate; echo "rc=$?"',
                                      env={"WAIT_UP_MONITOR_REGIONS": monitors})
-            self.assertIn("rc=2", done.stdout)
+            self.assertIn("rc=2\n", done.stdout)
             self.assertEqual(log, [])
 
     def test_presence_reads_the_page(self) -> None:

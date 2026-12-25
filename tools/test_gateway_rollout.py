@@ -421,6 +421,7 @@ class RecordOnlyTests(unittest.TestCase):
         self.assertEqual(names(parent), [
             "actions/checkout", ask["name"], "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv", "Sync", "Lint",
             "Format", "Typecheck (mypy --strict, py3.11)", "Test", "actions/setup-go",
+            "Download the sidecar's modules and the scanner",
             "Build, vet, race-test and scan AWS attestation sidecar",
             "Build, vet, race-test and scan GCP attestation sidecar",
             legacy_sev_step])
@@ -561,7 +562,7 @@ class RecordOnlyTests(unittest.TestCase):
         self.assertFalse(any("continue-on-error" in step for step in job["steps"]))
         tags = re.compile(r"matrix\.tags == '([a-z_,]+)' && |contains\(matrix\.tags, 'llm_multi'\) && ")
         runs = {}
-        for step in job["steps"][4:]:
+        for step in job["steps"][5:]:
             condition = step["if"]
             if (only := tags.match(condition)):
                 self.assertIn(only[1] or "cloud_gcp,llm_multi", matrix["tags"])
@@ -570,7 +571,7 @@ class RecordOnlyTests(unittest.TestCase):
         self.assertEqual(set(runs), {
             "matrix.part == 'checks'", "matrix.part == 'packages-1'", "matrix.part == 'packages-2'",
             "startsWith(matrix.part, 'packages-')", "startsWith(matrix.part, 'gateway-')"})
-        self.assertFalse(any("if" in step for step in job["steps"][:4]))
+        self.assertFalse(any("if" in step for step in job["steps"][:5]))
         # Between them: every package, and every test of the gateway's.
         others, = runs["startsWith(matrix.part, 'packages-')"]
         gateway, = runs["startsWith(matrix.part, 'gateway-')"]

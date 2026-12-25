@@ -25,21 +25,31 @@ UNTIL = re.compile(r"(?:deadline|limit)\s*:?=\s*time\.(?:Now\(\)\.Add|After)\(" 
                    r"|\.Set(?:Read|Write)?Deadline\(time\.Now\(\)\.Add\(" + AMOUNT + r"\)\)")
 
 
+FUNC = re.compile(r"^func (?:\([^)\n]*\) )?(\w+)", re.M)
+ON_FAKE_CLOCK = re.compile(r"(?:onTestClock\(|synctest\.Test\(t, )(\w+)\)")
+
+
+def on_fake_clock(source: str, at: int) -> bool:
+    """Whether this place runs under synctest: its function is handed to it, or
+    calls it with a function literal further up."""
+    begun = [match for match in FUNC.finditer(source, 0, at)]
+    return bool(begun) and (begun[-1][1] in ON_FAKE_CLOCK.findall(source) or re.search(
+        r"(?:onTestClock\(|synctest\.Test\(t, )func\(", source[begun[-1].start():at]) is not None)
+
+
 def short_limits(source: str) -> list[int]:
     """The lines of the limits under a minute, outside tests on the fake clock."""
     found = []
     for match in [*CASE.finditer(source), *UNTIL.finditer(source)]:
         amount = [group for group in match.groups() if group]
         seconds = UNIT[amount[-1]] * (int(amount[0]) if len(amount) > 1 else 1)
-        if seconds < 60:
+        if seconds < 60 and not on_fake_clock(source, match.start()):
             found.append(source.count("\n", 0, match.start()) + 1)
     return sorted(found)
 
 
 # What is left, by file. The numbers may only fall.
 ALLOWED = {
-    # Runs on the fake clock: the header deadline is the subject.
-    "enclave-go/cmd/enclave/main_test.go": 1,
     # Reads on for a moment to see that nothing more comes.
     "enclave-go/cmd/enclave/messages_system_role_test.go": 1,
 }
@@ -61,6 +71,10 @@ class GoTestLimits(unittest.TestCase):
         self.assertEqual(short_limits('select {\ncase <-time.After(time.Second):\n\tstop()\n\tt.Errorf("late")\n}'), [2])
         self.assertEqual(short_limits("deadline := time.Now().Add(30 * time.Second)"), [1])
         self.assertEqual(short_limits("_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))"), [1])
+        late = "\tdeadline := time.Now().Add(time.Second)\n}\n"
+        self.assertEqual(short_limits("func TestA(t *testing.T) {\n\tonTestClock(testA)(t)\n}\nfunc testA() {\n" + late), [])
+        self.assertEqual(short_limits("func TestA(t *testing.T) {\n\tsynctest.Test(t, func(t *testing.T) {\n" + late), [])
+        self.assertEqual(short_limits("func TestA(t *testing.T) {\n\tonTestClock(testA)(t)\n}\nfunc testB() {\n" + late), [5])
         self.assertEqual(short_limits('case <-time.After(hang):\n\tt.Fatal("late")'), [])
         self.assertEqual(short_limits('case <-time.After(2 * time.Minute):\n\tt.Fatal("late")'), [])
         self.assertEqual(short_limits("case <-time.After(time.Millisecond):\n}\nif late() {\n\tt.Fatal()"), [])

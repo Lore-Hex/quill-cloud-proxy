@@ -118,19 +118,16 @@ type catalogWaitConn struct{ net.Conn }
 func (catalogWaitConn) CloseWrite() error { return nil }
 
 func TestCatalogCloseWaitIsBounded(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		drainCatalogClose(catalogWaitConn{server}, 20*time.Millisecond)
-	}()
-	select {
-	case <-done:
-	case <-time.After(hang):
-		t.Fatal("silent peer kept closing catalog connection open")
-	}
+	onTestClock(func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		start := time.Now()
+		drainCatalogClose(catalogWaitConn{server}, 20*time.Millisecond) // The peer stays silent.
+		if waited := time.Since(start); waited != 20*time.Millisecond {
+			t.Fatalf("a silent peer kept the closing connection open for %s, want 20ms", waited)
+		}
+	})(t)
 }
 
 func TestKeepAliveCatalogDoesNotDrain(t *testing.T) {

@@ -203,7 +203,7 @@ func testAsyncSnapshotSyncAbandonedAtTerminalDeadlineHoldsFirstRetry(t *testing.
 
 	// Release the hold the way shutdown does. The retry then takes the queue's
 	// ordinary first-attempt timing (no delay), on the legacy route, once.
-	flush, stop := context.WithTimeout(context.Background(), hang)
+	flush, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stop()
 	q.Flush(flush)
 	if flush.Err() != nil {
@@ -283,7 +283,7 @@ func TestAsyncSnapshotSyncOutcomesKeepRetryTiming(t *testing.T) {
 					if waited := arrived.Sub(streamEnded); waited != 0 {
 						t.Fatalf("network-error retry waited %s after the stream", waited)
 					}
-				case <-time.After(hang):
+				case <-time.After(3 * time.Second):
 					t.Fatal("network-error retry was never sent")
 				}
 			}

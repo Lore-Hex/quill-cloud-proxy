@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_clock  # noqa: E402
 from fake_clock import FakeClock  # noqa: E402
 
 
@@ -33,6 +36,40 @@ class FakeClockTest(unittest.TestCase):
         script = "(sleep 30; echo late) & (sleep 10; echo early) & wait; echo end"
         self.assertEqual(self.run_script(script), "early\nlate\nend\n")
         self.assertEqual(self.clock.now, 30)
+
+    def test_time_stands_still_while_a_shell_is_stopped_between_two_jobs(self) -> None:
+        # The first job sleeps already when the shell stops. It goes on once
+        # the clock has looked many times.
+        script = ("(sleep 30; echo late) & kill -STOP $$; (sleep 10; echo early) & wait; echo end")
+        looks = []
+        look = fake_clock._processes
+
+        def processes(session: int) -> dict[int, tuple[int, int, str]]:
+            found = look(session)
+            if found.get(session, (0, 0, ""))[2] == "T" and len(found) == 3:
+                looks.append(self.clock.now)
+                if len(looks) == 5:
+                    os.kill(session, signal.SIGCONT)
+            return found
+
+        with mock.patch.object(fake_clock, "_processes", processes):
+            self.assertEqual(self.run_script(script), "early\nlate\nend\n")
+        self.assertEqual((looks[:5], self.clock.now), ([0] * 5, 30))
+
+    def test_a_sleeper_that_never_answers_ends_the_run(self) -> None:
+        with mock.patch.object(fake_clock, "HANG", 1), self.assertRaisesRegex(AssertionError, "still runs after 1 real"):
+            self.run_script("sleep 30 & kill -STOP $!; wait")
+
+    def test_a_sleeper_that_stops_while_it_is_asked_ends_the_run(self) -> None:
+        ask = self.clock._still_there
+
+        def stop_and_ask(sleeper: fake_clock._Sleeper) -> bool:
+            os.kill(sleeper.pid, signal.SIGSTOP)
+            return ask(sleeper)
+
+        with (mock.patch.object(fake_clock, "HANG", 1), mock.patch.object(self.clock, "_still_there", stop_and_ask),
+              self.assertRaisesRegex(AssertionError, "still runs after 1 real")):
+            self.run_script("sleep 30")
 
     def test_an_action_runs_at_its_moment(self) -> None:
         seen = []

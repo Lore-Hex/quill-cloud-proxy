@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -435,32 +436,32 @@ func TestStartupCachedImage(t *testing.T) {
 func TestStartupBoundedPorts(t *testing.T) {
 	for _, port := range []string{"manifest", "probe", "image", "ack"} {
 		t.Run(port, func(t *testing.T) {
-			h, d, m, _ := startupFixture(t)
-			release := make(chan struct{})
-			defer close(release)
-			load := func() (startupManifest, []byte, error) { raw, _ := canonicalShadow(m); return m, raw, nil }
-			switch port {
-			case "manifest":
-				load = func() (startupManifest, []byte, error) { <-release; return m, nil, nil }
-			case "probe":
-				h.probe = func(context.Context, startupTarget) startupProbeResult { <-release; return startupProbeResult{} }
-			case "image":
-				h.image = func(context.Context) ([]byte, error) { <-release; return nil, nil }
-			case "ack":
-				h.retainReady = func(context.Context, []byte) (string, error) { <-release; return "late", nil }
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-			defer cancel()
-			done := make(chan struct{})
-			go func() { h.run(ctx, d, load); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(2 * time.Minute):
-				t.Fatal("port exceeded coordinator deadline")
-			}
-			if state := enclaveOptedAdmission.Load(); state != nil && state.ready {
-				t.Fatal("late port admitted")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				h, d, m, _ := startupFixture(t)
+				release := make(chan struct{})
+				defer close(release)
+				load := func() (startupManifest, []byte, error) { raw, _ := canonicalShadow(m); return m, raw, nil }
+				switch port {
+				case "manifest":
+					load = func() (startupManifest, []byte, error) { <-release; return m, nil, nil }
+				case "probe":
+					h.probe = func(context.Context, startupTarget) startupProbeResult { <-release; return startupProbeResult{} }
+				case "image":
+					h.image = func(context.Context) ([]byte, error) { <-release; return nil, nil }
+				case "ack":
+					h.retainReady = func(context.Context, []byte) (string, error) { <-release; return "late", nil }
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				h.run(ctx, d, load)
+				if waited := time.Since(start); waited != 30*time.Millisecond {
+					t.Fatalf("the coordinator ended after %s, want its deadline of 30ms", waited)
+				}
+				if state := enclaveOptedAdmission.Load(); state != nil && state.ready {
+					t.Fatal("late port admitted")
+				}
+			})
 		})
 	}
 }

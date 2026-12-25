@@ -7,10 +7,11 @@ while any of the script's processes works. When all of them sleep, it moves to
 the moment the first one wakes. A test can so check exact times, and a machine
 that is slow, or stops for seconds, changes none of them.
 
-A process works unless it is asleep on this clock or has a child in its own
-process group, which it then waits for. A shell that watches a job in the
-background therefore counts as working only if the job has its own group
-(`set -m`), as the gates' and the rollout's jobs do.
+A process works unless it is asleep on this clock, or has a child in its own
+process group and the system says it sleeps: then it waits for the child. One
+that is running, or stopped halfway, still has something to do. A shell that
+watches a job in the background therefore counts as working only if the job has
+its own group (`set -m`), as the gates' and the rollout's jobs do.
 
 A sleep of less than a second is a poll of another process. Once the script's
 own group is all that is left, there is nothing to wait for and it returns at
@@ -70,6 +71,7 @@ class FakeClock:
 
     def __post_init__(self) -> None:
         self._now = 0  # in milliseconds
+        self._give_up = 0.0
         # Not under TMPDIR: the address of a socket holds about 100 characters.
         self._directory = tempfile.TemporaryDirectory(prefix="fake-clock-", dir="/tmp")  # noqa: S108
         self._sleepers: list[_Sleeper] = []
@@ -103,7 +105,7 @@ class FakeClock:
         with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
             script = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
                                       stdout=out, stderr=err, **options)
-            give_up = time.monotonic() + HANG
+            self._give_up = give_up = time.monotonic() + HANG
             pause = 0.001
             try:
                 while script.poll() is None:
@@ -163,8 +165,11 @@ class FakeClock:
         """A sleeper answers only after any signal it was sent, so one that was
         killed and has not noticed yet does not count as asleep."""
         try:
+            sleeper.connection.settimeout(max(0.001, self._give_up - time.monotonic()))
             sleeper.connection.send(b"?")
-            return sleeper.connection.recv(1) == b"!"
+            answer = sleeper.connection.recv(1)
+            sleeper.connection.settimeout(None)
+            return answer == b"!"
         except OSError:
             return False
 
@@ -174,15 +179,17 @@ class FakeClock:
             return False
         processes = _processes(session)
         asleep = {sleeper.pid for sleeper in self._sleepers}
-        waits = {parent for parent, group in processes.values()
+        waits = {parent for parent, group, _ in processes.values()
                  if parent in processes and processes[parent][1] == group}
-        if not all(pid in asleep or pid in waits for pid in processes):
+        if not all(state == "S" and (pid in asleep or pid in waits) for pid, (_, _, state) in processes.items()):
             return False
         for sleeper in list(self._sleepers):
             if not self._still_there(sleeper):
                 self._forget(sleeper)
                 return True
-        groups = {group for _, group in processes.values()}
+        if _processes(session) != processes:  # not one moment's picture
+            return False
+        groups = {group for _, group, _ in processes.values()}
         polls = [s for s in self._sleepers if s.milliseconds < 1000 and groups == {processes[s.pid][1]}]
         if polls:
             for sleeper in polls:
@@ -200,8 +207,9 @@ class FakeClock:
         return True
 
 
-def _processes(session: int) -> dict[int, tuple[int, int]]:
-    """The session's living processes: {pid: (parent, process group)}."""
+def _processes(session: int) -> dict[int, tuple[int, int, str]]:
+    """The session's living processes: {pid: (parent, process group, state)},
+    where the state is "S" for one that sleeps until something happens."""
     found = {}
     if os.path.isdir("/proc/self"):
         for name in os.listdir("/proc"):
@@ -214,7 +222,7 @@ def _processes(session: int) -> dict[int, tuple[int, int]]:
                 continue
             state, parent, group, own = stat.decode(errors="replace").rpartition(")")[2].split()[:4]
             if int(own) == session and state not in "ZX":
-                found[int(name)] = (int(parent), int(group))
+                found[int(name)] = (int(parent), int(group), state)
         return found
     listed = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid=,stat="],
                             capture_output=True, text=True, errors="replace", check=True).stdout
@@ -222,5 +230,6 @@ def _processes(session: int) -> dict[int, tuple[int, int]]:
         pid, parent, group, state = line.split(None, 3)
         with contextlib.suppress(OSError):
             if not state.startswith("Z") and os.getsid(int(pid)) == session:
-                found[int(pid)] = (int(parent), int(group))
+                # macOS says "I" of a process that has slept for long.
+                found[int(pid)] = (int(parent), int(group), state[0].replace("I", "S"))
     return found

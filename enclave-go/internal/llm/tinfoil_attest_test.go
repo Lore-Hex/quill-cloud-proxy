@@ -1520,7 +1520,7 @@ func TestAttestedRoundTripperEnforcesFreshnessAtSendBoundary(t *testing.T) {
 	t.Run("write_deadline_enforced_through_outbound_write_boundary", onTestClock(func(t *testing.T) {
 		verifiedAt := time.Now().Add(-time.Minute)
 		expiresAt := time.Now().Add(150 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		peerDeadline, _ := ctx.Deadline()
 
@@ -1627,7 +1627,7 @@ func TestAttestedRoundTripperEnforcesFreshnessAtSendBoundary(t *testing.T) {
 	t.Run("write_deadline_not_extended_by_clock_pause_on_production_path", onTestClock(func(t *testing.T) {
 		verifiedAt := time.Now().Add(-time.Minute)
 		expiresAt := time.Now().Add(150 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		peerDeadline, _ := ctx.Deadline()
 
@@ -1747,7 +1747,7 @@ func TestAttestedRoundTripperEnforcesFreshnessAtSendBoundary(t *testing.T) {
 	t.Run("write_deadline_blocks_body_write_past_expiry", onTestClock(func(t *testing.T) {
 		verifiedAt := time.Now().Add(-time.Minute)
 		expiresAt := time.Now().Add(150 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		peerDeadline, _ := ctx.Deadline()
 

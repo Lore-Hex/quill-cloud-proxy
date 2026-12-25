@@ -598,7 +598,8 @@ type peerConn struct {
 
 	mu            sync.Mutex
 	readDeadlines []time.Time
-	reading       bool // a read has begun and not ended
+	readDeadline  time.Time // the one in force
+	reading       bool      // a read has begun and not ended
 	bytesRead     int
 }
 
@@ -631,12 +632,18 @@ func (c *peerConn) RemoteAddr() net.Addr { return c.peer }
 func (c *peerConn) NetConn() net.Conn    { return c.Conn }
 
 func (c *peerConn) recordReadDeadline(deadline time.Time) {
-	if deadline.IsZero() {
-		return
-	}
 	c.mu.Lock()
-	c.readDeadlines = append(c.readDeadlines, deadline)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	c.readDeadline = deadline
+	if !deadline.IsZero() {
+		c.readDeadlines = append(c.readDeadlines, deadline)
+	}
+}
+
+func (c *peerConn) readDeadlineInForce() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readDeadline
 }
 
 func (c *peerConn) SetReadDeadline(deadline time.Time) error {
@@ -978,7 +985,8 @@ func TestProxyLineCallerHoldsForLaterRequestsOnTheConnection(t *testing.T) {
 // not buy a second budget.
 //
 // The server's end of each connection records every read deadline armed on its
-// socket, and exactly one may be armed: the first request's. The budget is too
+// socket, and exactly one may be armed: the first request's, still in force
+// while the server waits. The budget is too
 // long to run out here. Once the server has read what a connection sends and
 // waits for more, the test ends the wait as the deadline would.
 func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
@@ -1015,6 +1023,7 @@ func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
 				t.Fatalf("the server did not read the %d bytes sent and wait for more", len(s.send))
 			}
 			waiting := time.Now()
+			inForce := server.readDeadlineInForce()
 			if err := server.Conn.SetReadDeadline(waiting); err != nil {
 				t.Fatal(err)
 			}
@@ -1032,6 +1041,9 @@ func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
 			}
 			if armed[0].Before(opened.Add(budget)) || armed[0].After(waiting.Add(budget)) {
 				t.Errorf("the read deadline was armed for %v after the connection opened, want one budget of %v", armed[0].Sub(opened), budget)
+			}
+			if !inForce.Equal(armed[0]) {
+				t.Errorf("while the server waited, the read deadline in force was %v, want the first request's, %v", inForce, armed[0])
 			}
 		})
 	}
