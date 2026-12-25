@@ -13,8 +13,10 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/vsockhttp"
 )
 
-// Most adapters in byok.go predate directproviders. Every fixed URL they return must
-// also be reachable from Nitro; table-only checks missed Atlas Cloud entirely.
+// Most adapters in byok.go predate directproviders. The address of every provider
+// in directBaseURL's switch must also be reachable from Nitro; table-only checks
+// missed Atlas Cloud entirely. The names come from the source and the addresses
+// from the function, so it does not matter how a case writes its address.
 func TestAWSLegacyProviderHostsHaveTunnels(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "byok.go", nil, 0)
 	if err != nil {
@@ -31,36 +33,33 @@ func TestAWSLegacyProviderHostsHaveTunnels(t *testing.T) {
 			continue
 		}
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
-			ret, ok := node.(*ast.ReturnStmt)
+			clause, ok := node.(*ast.CaseClause)
 			if !ok {
 				return true
 			}
-			for _, result := range ret.Results {
-				literal, ok := result.(*ast.BasicLit)
+			for _, expr := range clause.List {
+				literal, ok := expr.(*ast.BasicLit)
 				if !ok || literal.Kind != token.STRING {
-					continue
+					t.Fatalf("directBaseURL case is not a provider name: %#v", expr)
 				}
-				raw, err := strconv.Unquote(literal.Value)
+				provider, err := strconv.Unquote(literal.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if raw == "" {
-					continue
-				}
-				u, err := url.Parse(raw)
+				u, err := url.Parse(directBaseURL(provider))
 				if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-					t.Fatalf("invalid provider URL: %q", raw)
+					t.Fatalf("%s has no fixed address: %q", provider, directBaseURL(provider))
 				}
 				checked++
 				if !hosts[u.Hostname()] {
-					t.Errorf("provider host %s has no AWS enclave tunnel", u.Hostname())
+					t.Errorf("%s: host %s has no AWS enclave tunnel", provider, u.Hostname())
 				}
 			}
 			return true
 		})
 	}
-	if checked == 0 {
-		t.Fatal("no legacy provider URLs checked")
+	if checked < 30 {
+		t.Fatalf("checked only %d providers", checked)
 	}
 }
 
