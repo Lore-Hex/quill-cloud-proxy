@@ -642,6 +642,8 @@ func (c *Client) primaryBaseURL() string {
 }
 
 type Authorization struct {
+	peanutOpen    *opening
+	openingFailed bool
 	// Only set by the internal authorize response, never by public request metadata.
 	ManagedKeyCutovers  map[string]string `json:"managed_key_cutovers,omitempty"`
 	CreditReservationID string            `json:"credit_reservation_id,omitempty"`
@@ -1211,6 +1213,10 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	if err := validateConfidentialAuthorization(ctx, decoded); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
 		return nil, err
+	}
+	if decoded.openingFailed {
+		_ = c.Refund(ctx, decoded, 503, "heartbeat_unavailable", 0.001, nil)
+		return nil, &ControlPlaneError{Path: "/internal/gateway/authorize", StatusCode: 503, Type: "heartbeat_unavailable", Message: "usage heartbeat unavailable"}
 	}
 	if (req.RampartApplied && decoded.RampartFeeBasisPoints != rampartFeeBasisPoints) ||
 		(!req.RampartApplied && decoded.RampartFeeBasisPoints != 0) {

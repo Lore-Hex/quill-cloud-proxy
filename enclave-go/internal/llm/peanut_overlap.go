@@ -1,0 +1,145 @@
+//go:build llm_multi
+
+package llm
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
+)
+
+type peanutProcess struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	stdout io.Reader
+	wait   func() error
+}
+
+type peanutRequestKey struct{}
+
+type peanutRequest struct{ policy string }
+
+type peanutPending struct {
+	request *peanutRequest
+	input   []byte
+	job     *peanutProcess
+	timer   *time.Timer
+}
+
+// The digest is the gateway's credential + routing-policy digest, not a
+// credential or a reusable authorization. One completed local generation
+// earns at most one short head start on the same gateway. Never queue work.
+type peanutScheduler struct {
+	mu      sync.Mutex
+	policy  string
+	expires time.Time
+	pending *peanutPending
+	start   func(context.Context, []byte) (*peanutProcess, error)
+}
+
+var peanutCPU = peanutScheduler{start: startPeanut}
+
+func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, policy string) (context.Context, func()) {
+	if !peanutEnabled || policy == "" || req == nil || !req.Stream || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
+		trustedrouter.ValidateHostRouting(ctx, req.Provider) != nil ||
+		!trustedrouter.PrivateEndpointDispatchAllowed(ctx, "trustedrouter", trustedrouter.PeanutModel,
+			trustedrouter.PeanutNative, trustedrouter.PeanutEndpoint, "Credits", false) {
+		return ctx, func() {}
+	}
+	input, _, err := peanutInput(req)
+	if err != nil || len(input) > 2048 {
+		return ctx, func() {}
+	}
+	return peanutCPU.prepare(ctx, policy, input)
+}
+
+func (s *peanutScheduler) remember(ctx context.Context) {
+	if r, _ := ctx.Value(peanutRequestKey{}).(*peanutRequest); r != nil {
+		s.mu.Lock()
+		s.policy, s.expires = r.policy, time.Now().Add(30*time.Second)
+		s.mu.Unlock()
+	}
+}
+
+func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []byte) (context.Context, func()) {
+	r := &peanutRequest{policy: policy}
+	next := context.WithValue(ctx, peanutRequestKey{}, r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if policy != s.policy || !time.Now().Before(s.expires) || ctx.Err() != nil {
+		return next, func() {}
+	}
+	select {
+	case peanutSlot <- struct{}{}:
+	default:
+		return next, func() {}
+	}
+	s.policy = ""
+	job, err := s.start(ctx, input)
+	if err != nil {
+		<-peanutSlot
+		return next, func() {}
+	}
+	// No goroutine drains stdout until a fresh authorization, route, circuit
+	// and credential check all pass. Until then output stays in the OS pipe.
+	pending := &peanutPending{request: r, input: input, job: job}
+	s.pending = pending
+	discard := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.pending == pending {
+			s.discardLocked()
+		}
+	}
+	pending.timer = time.AfterFunc(250*time.Millisecond, discard)
+	return next, discard
+}
+
+func (s *peanutScheduler) discardLocked() {
+	r := s.pending
+	s.pending = nil
+	r.timer.Stop()
+	r.job.cancel()
+	_ = r.job.wait()
+	<-peanutSlot
+}
+
+// Only invokePeanut, after exact authorized dispatch, can take the reader.
+// Reap any different or expired preview before admitting paid work. Never
+// interrupt an already admitted invocation or hand its output to a waiter.
+func (s *peanutScheduler) claim(ctx context.Context, input []byte) (*peanutProcess, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r, _ := ctx.Value(peanutRequestKey{}).(*peanutRequest)
+	if p := s.pending; p != nil {
+		if p.request == r {
+			if !bytes.Equal(p.input, input) {
+				s.discardLocked()
+				return nil, errPeanut
+			}
+			s.pending = nil
+			p.timer.Stop()
+			return p.job, nil
+		}
+		s.discardLocked()
+	}
+	select {
+	case peanutSlot <- struct{}{}:
+	default:
+		return nil, &upstreamerror.Error{Status: 429, Body: "Peanut is busy"}
+	}
+	job, err := s.start(ctx, input)
+	if err != nil {
+		<-peanutSlot
+	}
+	return job, err
+}

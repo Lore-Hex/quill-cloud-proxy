@@ -273,6 +273,18 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 			body["spend_lease_echo"] = echo
 		}
 	}
+	// Only a gateway that serves the local model can offer an opening. The
+	// caller cannot supply an endpoint, authorization, price or sequence.
+	var open *opening
+	if body["model"] == PeanutModel && plan == nil && !sealed && body["route_type"] == "chat.completions" &&
+		body["stream"] == true && trustedManagedRoutes[[3]string{"trustedrouter", PeanutModel, PeanutNative}] &&
+		c.stageDBootDigestSigner() != nil {
+		if o, ok := ctx.Value(openKey{}).(*opening); ok && o.offer.Usage.InputTokens > 0 &&
+			body["estimated_input_tokens"] == o.offer.Usage.InputTokens {
+			open = o
+			body["peanut_open_ms"] = o.offer.StartedAtMS
+		}
+	}
 	// Marshal once: SignAuthorize and the retry transport share this exact
 	// slice, so the digest cannot drift from the bytes put on the wire.
 	var bodyBytes []byte
@@ -301,7 +313,8 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		Data json.RawMessage `json:"data"`
 	}
 	var decoded struct {
-		Data Authorization `json:"data"`
+		Data    Authorization   `json:"data"`
+		Opening json.RawMessage `json:"peanut_open_v1"`
 	}
 	var out any = &decoded
 	var capture *shadowCapture
@@ -404,6 +417,11 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		decoded.Data.SpendLease = nil // never retain or accidentally log token material
 	}
 	decoded.Data.GatewayRegion = c.region
+	// A server without this extension uses the normal signed heartbeat.
+	// A present but invalid proof is never treated as a missing extension.
+	if open != nil && decoded.Opening != nil {
+		decoded.Data.openingFailed = open.bind(&decoded.Data, bodyBytes, invocationNonce, decoded.Opening) != nil
+	}
 	return &decoded.Data, controlPlaneEndpoint, nil
 }
 
