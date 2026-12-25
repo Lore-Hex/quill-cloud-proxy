@@ -588,7 +588,8 @@ func (l peerListener) Accept() (net.Conn, error) {
 	return accepted, nil
 }
 
-// peerConn is the server's end of a test connection. It records every read
+// peerConn is the server's end of a test connection. It counts what the server
+// has read, and records every read
 // deadline armed on the socket, which is how a test can tell one read budget
 // from two without watching a clock.
 type peerConn struct {
@@ -597,6 +598,33 @@ type peerConn struct {
 
 	mu            sync.Mutex
 	readDeadlines []time.Time
+	reading       bool // a read has begun and not ended
+	bytesRead     int
+}
+
+func (c *peerConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	c.reading = true
+	c.mu.Unlock()
+	n, err := c.Conn.Read(p)
+	c.mu.Lock()
+	c.reading = false
+	c.bytesRead += n
+	c.mu.Unlock()
+	return n, err
+}
+
+// waitForMoreThan returns once the server has read n bytes and asked for more.
+func (c *peerConn) waitForMoreThan(n int) bool {
+	for deadline := time.Now().Add(hang); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		c.mu.Lock()
+		waiting := c.reading && c.bytesRead == n
+		c.mu.Unlock()
+		if waiting {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *peerConn) RemoteAddr() net.Addr { return c.peer }
@@ -682,7 +710,7 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 		}()
 		select {
 		case <-finished:
-		case <-time.After(5 * time.Second):
+		case <-time.After(hang):
 			t.Error("timed out stopping the test gateway")
 		}
 	})
@@ -704,12 +732,12 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 
 func (g *proxyLineGateway) dial(t *testing.T) net.Conn {
 	t.Helper()
-	conn, err := net.DialTimeout(g.network, g.addr, 2*time.Second)
+	conn, err := net.DialTimeout(g.network, g.addr, hang)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(hang))
 	return conn
 }
 
@@ -949,81 +977,64 @@ func TestProxyLineCallerHoldsForLaterRequestsOnTheConnection(t *testing.T) {
 // line that arrives late, with or without a first byte of TLS behind it, does
 // not buy a second budget.
 //
-// The proof does not lean on the clock. The server's end of each connection
-// records every read deadline armed on its socket, and exactly one may be
-// armed: the first request's. The timing checks beside it are one-sided: a
-// loaded runner can only make a close look later, so the test waits out
-// anything short of a budget that was plainly started again.
+// The server's end of each connection records every read deadline armed on its
+// socket, and exactly one may be armed: the first request's. The budget is too
+// long to run out here. Once the server has read what a connection sends and
+// waits for more, the test ends the wait as the deadline would.
 func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
-	const budget = 2 * time.Second
-	const late = budget * 8 / 10
+	const budget = time.Hour
 	previous := requestReadTimeout
 	requestReadTimeout = budget
 	t.Cleanup(func() { requestReadTimeout = previous })
 	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
 
-	type stall struct {
-		name  string
-		after time.Duration
-		send  string
-	}
-	stalls := []stall{
-		{"nothing sent", 0, ""},
-		{"half a line", 0, "PROXY TCP4 " + namedCallerIP},
-		{"a whole line late, then nothing", late, lineNamingCaller},
-		{"a whole line late and one byte of TLS, then nothing", late, lineNamingCaller + "\x16"},
-		{"a whole line late and half a TLS record header, then nothing", late, lineNamingCaller + "\x16\x03\x01"},
-	}
-	var wait sync.WaitGroup
-	for _, s := range stalls {
-		raw := gateway.dial(t)
-		started := time.Now()
-		var server *peerConn
-		select {
-		case server = <-gateway.accepted:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s: the gateway did not accept the connection", s.name)
-		}
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			time.Sleep(s.after)
+	for _, s := range []struct{ name, send string }{
+		{"nothing sent", ""},
+		{"half a line", "PROXY TCP4 " + namedCallerIP},
+		{"a whole line, then nothing", lineNamingCaller},
+		{"a whole line and one byte of TLS, then nothing", lineNamingCaller + "\x16"},
+		{"a whole line and half a TLS record header, then nothing", lineNamingCaller + "\x16\x03\x01"},
+	} {
+		t.Run(s.name, func(t *testing.T) {
+			opened := time.Now()
+			raw := gateway.dial(t)
+			var server *peerConn
+			select {
+			case server = <-gateway.accepted:
+			case <-time.After(hang):
+				t.Fatal("the gateway did not accept the connection")
+			}
+			// The line comes late: the server waits for it already.
+			if !server.waitForMoreThan(0) {
+				t.Fatal("the server did not wait for the line")
+			}
 			if _, err := io.WriteString(raw, s.send); err != nil {
-				t.Errorf("%s: write: %v", s.name, err)
-				return
+				t.Fatalf("write: %v", err)
+			}
+			if !server.waitForMoreThan(len(s.send)) {
+				t.Fatalf("the server did not read the %d bytes sent and wait for more", len(s.send))
+			}
+			waiting := time.Now()
+			if err := server.Conn.SetReadDeadline(waiting); err != nil {
+				t.Fatal(err)
 			}
 			received, err := io.ReadAll(raw)
-			elapsed := time.Since(started)
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
-				t.Errorf("%s: server kept the connection open", s.name)
-				return
+				t.Fatal("server kept the connection open")
 			}
 			if len(received) != 0 {
-				t.Errorf("%s: server sent %q, want no bytes", s.name, received)
+				t.Errorf("server sent %q, want no bytes", received)
 			}
-			// Exactly one read deadline was ever armed on this socket.
 			armed := server.armedReadDeadlines()
 			if len(armed) != 1 {
-				t.Errorf("%s: %d read deadlines were armed on the socket, want only the first request's", s.name, len(armed))
-				return
+				t.Fatalf("%d read deadlines were armed on the socket, want only the first request's", len(armed))
 			}
-			// It is the first request's: one budget from when the connection
-			// was accepted, give or take how long the runner took to get there.
-			if armed[0].After(started.Add(budget + 5*time.Second)) {
-				t.Errorf("%s: the read deadline was armed %v after the connection opened, want one budget of %v", s.name, armed[0].Sub(started), budget)
+			if armed[0].Before(opened.Add(budget)) || armed[0].After(waiting.Add(budget)) {
+				t.Errorf("the read deadline was armed for %v after the connection opened, want one budget of %v", armed[0].Sub(opened), budget)
 			}
-			// The server waited for its budget, and did not start another one
-			// when the late line arrived (that would end at late + budget).
-			if elapsed < budget*9/10 {
-				t.Errorf("%s: closed after %v, before the budget of %v ran out", s.name, elapsed, budget)
-			}
-			if elapsed >= late+budget {
-				t.Errorf("%s: closed after %v, as if the budget of %v had started again", s.name, elapsed, budget)
-			}
-		}()
+		})
 	}
-	wait.Wait()
 	assertCharged(t, gateway.limiter)
 }
 
@@ -1055,12 +1066,12 @@ func TestProductionChainKeepsPeerAndCallerApart(t *testing.T) {
 		t.Fatalf("parse leaf: %v", err)
 	}
 	pool.AddCert(leaf)
-	raw, err := net.DialTimeout(network, inner.Addr().String(), 2*time.Second)
+	raw, err := net.DialTimeout(network, inner.Addr().String(), hang)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer raw.Close()
-	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = raw.SetDeadline(time.Now().Add(hang))
 	if _, err := io.WriteString(raw, lineNamingCaller); err != nil {
 		t.Fatal(err)
 	}
@@ -1073,7 +1084,7 @@ func TestProductionChainKeepsPeerAndCallerApart(t *testing.T) {
 		t.Fatal("Accept failed")
 	}
 	defer server.Close()
-	_ = server.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = server.SetDeadline(time.Now().Add(hang))
 	stats := &responseStatsConn{Conn: server}
 	if caller := proxyLineCaller(stats); caller != nil {
 		t.Fatalf("caller %v was known before the handshake read the line", caller)

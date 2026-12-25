@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -108,7 +107,7 @@ func TestFailedRefundNeverCostsAQueuedSettleItsPlace(t *testing.T) {
 	}
 
 	// Deliver whatever the queue still holds.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hang)
 	defer cancel()
 	queue.Start(ctx)
 	if err := queue.WaitForIdle(ctx); err != nil {

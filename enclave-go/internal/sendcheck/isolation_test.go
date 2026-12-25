@@ -23,7 +23,7 @@ func TestMixedFormatsIsolateRefusal(t *testing.T) {
 	for _, name := range []string{"response_pending", "headers_pending", "refusal_on_acquire"} {
 		queuedHeaders := name == "headers_pending"
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			var ended atomic.Bool
 			var dials, sends, checks atomic.Int32

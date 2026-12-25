@@ -31,7 +31,7 @@ func TestLenientRequestDeidentifiesTheFilteredBody(t *testing.T) {
 			reg := auth.New([]types.DeviceConfig{{KeyHash: hex.EncodeToString(digest[:]), Owner: "test", DeviceID: "privacy"}})
 			server, client := net.Pipe()
 			defer client.Close()
-			_ = client.SetDeadline(time.Now().Add(40 * time.Second))
+			_ = client.SetDeadline(time.Now().Add(hang))
 			provider := &privacyEchoProvider{}
 			done := make(chan struct{})
 			go func() { defer close(done); serveOne(context.Background(), server, reg, provider, nil, nil, nil, nil) }()

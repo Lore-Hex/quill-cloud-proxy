@@ -194,7 +194,7 @@ func (w *sealedPoolWork) waitWorking(ctx context.Context, t *testing.T, d time.D
 // waitUntil waits for what another goroutine of the test brings about.
 func waitUntil(t *testing.T, came func() bool) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); !came(); time.Sleep(time.Millisecond) {
+	for end := time.Now().Add(2 * time.Minute); !came(); time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
 			t.Error("waited for ten seconds")
 			return

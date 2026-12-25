@@ -1033,7 +1033,7 @@ func TestTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("third call err = %v, want context.Canceled", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("third call did not return promptly after cancel")
 	}
 	if fake.count() != 0 {
@@ -1047,7 +1047,7 @@ func TestTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 		if err != nil {
 			t.Fatalf("first call failed after release: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("first call did not finish after release")
 	}
 	if string(firstBody) != "ok" {

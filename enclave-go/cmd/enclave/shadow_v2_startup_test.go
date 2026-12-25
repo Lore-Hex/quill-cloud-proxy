@@ -34,7 +34,7 @@ func (*startupPipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "startu
 
 func TestStartupRealServingHandoff(t *testing.T) {
 	if os.Getenv("STARTUP_SERVING_CHILD") != "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), hang)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupRealServingHandoff$") //nolint:gosec // Relaunch this test binary with fixed arguments.
 		cmd.Env = append(os.Environ(), "STARTUP_SERVING_CHILD=1")
@@ -70,7 +70,7 @@ func TestStartupRealServingHandoff(t *testing.T) {
 		})
 		done <- err
 	}()
-	_ = peer.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	_ = peer.SetDeadline(time.Now().Add(hang))
 	if _, err = io.WriteString(peer, "GET /ready HTTP/1.1\r\nHost: local\r\n\r\n"); err != nil {
 		t.Error("startup held serving", err)
 	} else {
@@ -95,7 +95,7 @@ func TestStartupRealServingHandoff(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("serving did not stop")
 	}
 	// Restore the dormant startup state before the package's other tests.

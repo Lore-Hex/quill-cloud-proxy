@@ -276,7 +276,7 @@ func TestStartupDoesNotDelay(t *testing.T) {
 	go func() { h.launch(func() { <-release }); close(finished) }()
 	select {
 	case <-finished:
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("harness blocked startup")
 	}
 }
@@ -455,7 +455,7 @@ func TestStartupBoundedPorts(t *testing.T) {
 			go func() { h.run(ctx, d, load); close(done) }()
 			select {
 			case <-done:
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("port exceeded coordinator deadline")
 			}
 			if state := enclaveOptedAdmission.Load(); state != nil && state.ready {

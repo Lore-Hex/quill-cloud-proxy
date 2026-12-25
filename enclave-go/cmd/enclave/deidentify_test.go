@@ -95,7 +95,7 @@ func privacyRoundTrip(t *testing.T, path, body string, p *privacyEchoProvider) (
 	reg := auth.New([]types.DeviceConfig{{KeyHash: hex.EncodeToString(digest[:]), Owner: "test", DeviceID: "privacy"}})
 	server, client := net.Pipe()
 	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(40 * time.Second))
+	_ = client.SetDeadline(time.Now().Add(hang))
 	done := make(chan struct{})
 	go func() { defer close(done); serveOne(context.Background(), server, reg, p, nil, nil, nil, nil) }()
 	if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nAuthorization: Bearer local-test\r\nContent-Length: %d\r\n\r\n%s", path, len(body), body); err != nil {

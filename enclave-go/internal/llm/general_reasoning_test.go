@@ -106,7 +106,7 @@ func TestLiveGeneralReasoning(t *testing.T) {
 	}
 	req, body, opt := relicCall()
 	m := &multiClient{direct: newBootstrapDirectClients(map[string]string{opt.Provider: os.Getenv("GENERAL_REASONING_API_KEY")})}
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	var out bytes.Buffer
 	if err := m.InvokeStreaming(ctx, req, body, &out, opt); err != nil {

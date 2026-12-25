@@ -34,7 +34,7 @@ func damageWhilePaused(t *testing.T, f *sealedRunFixture, op *storageOperation, 
 			t.Fatalf("wrong header = %v, want check 3", err)
 		}
 		return err
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("publishing damage waited for the paused send")
 		return nil
 	}

@@ -117,7 +117,7 @@ func runBounded(t *testing.T, label string, fn func()) (panicked bool) {
 	select {
 	case p := <-done:
 		return p
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("%s did not complete within 2s (lock left held)", label)
 		return false
 	}

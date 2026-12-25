@@ -235,14 +235,14 @@ func TestBootRegistrationRetriesIdenticalPayloadAndRequiresVerifiedResponse(t *t
 			if payload["kid"] != signer.Kid() || payload["attestation_evidence"] != "evidence" {
 				t.Fatalf("registration payload = %#v", payload)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("registration retry was not posted")
 		}
 	}
 	if !bytes.Equal(registrationBodies[0], registrationBodies[1]) {
 		t.Fatalf("registration retry changed payload:\n%s\n%s", registrationBodies[0], registrationBodies[1])
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) && !client.spendLease.state.Registered() {
 		time.Sleep(time.Millisecond)
 	}

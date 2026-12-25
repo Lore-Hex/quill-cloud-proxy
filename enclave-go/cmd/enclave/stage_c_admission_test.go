@@ -105,7 +105,7 @@ func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	})
 	select {
 	case <-registerSeen:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("spend-lease boot registration was not attempted")
 	}
 	stageCPrimeMarkerlessLease(t, gateway)
@@ -136,7 +136,7 @@ func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	}()
 	select {
 	case <-replacementStarted:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		release()
 		<-returned
 		t.Fatal("rejected provider cleanup blocked replacement invocation")
@@ -149,7 +149,7 @@ func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	release()
 	select {
 	case <-returned:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("handler did not return after rejected provider cleanup")
 	}
 
@@ -170,7 +170,7 @@ func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	}
 	select {
 	case <-provider.done:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("unmarked reserve did not cancel the speculative provider context")
 	}
 	endpoints, speculativeWriteBytes := provider.snapshot()
@@ -200,7 +200,7 @@ func stageCPrimeLeaseForRoute(t *testing.T, gateway *trustedrouter.Client, route
 
 func stageCPrimeLeaseForRouteAndTier(t *testing.T, gateway *trustedrouter.Client, route, tier string, tierPresent bool) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for attempt := 0; time.Now().Before(deadline); attempt++ {
 		prime := stageCMarkerlessRequest(t, fmt.Sprintf("markerless-prime-%d", attempt))
 		prime.ServiceTier = tier

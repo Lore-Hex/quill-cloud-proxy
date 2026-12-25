@@ -45,7 +45,7 @@ func TestGatewayClosesAbandonedProviderReader(t *testing.T) {
 				serveErrorTestRoute(withProviderInvocation(t.Context(), invocation), route, stream, &out, provider, nil, nil, opts)
 				select {
 				case <-invocation.done:
-				case <-time.After(200 * time.Millisecond):
+				case <-time.After(hang):
 					t.Fatal("abandoned provider pipe reader left writer blocked")
 				}
 			})

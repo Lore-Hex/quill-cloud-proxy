@@ -193,7 +193,7 @@ func TestNearAIAttestationRetriesStopAtRequestDeadline(t *testing.T) {
 		// before attempt 4 is cut short by the deadline.
 		{name: "deadline during routing-miss wait", routingMisses: true, timeout: 1500 * time.Millisecond, wantConnections: 3},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		t.Run(test.name, onTestClock(func(t *testing.T) {
 			timeout := test.timeout
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
@@ -240,8 +240,8 @@ func TestNearAIAttestationRetriesStopAtRequestDeadline(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) || len(connections) != test.wantConnections || posts != 0 {
 				t.Fatalf("err=%v connections=%d posts=%d", err, len(connections), posts)
 			}
-			if elapsed := time.Since(start); elapsed > max(timeout, 0)+time.Second {
-				t.Fatalf("attestation ran %v past a %v deadline", elapsed, timeout)
+			if elapsed := time.Since(start); elapsed != max(timeout, 0) {
+				t.Fatalf("attestation ran %v with a %v deadline", elapsed, timeout)
 			}
 			if test.routingMisses && !strings.Contains(err.Error(), "(last refusal: "+nearAIUnpinnedInstanceRefusal+")") {
 				t.Fatalf("deadline error lost the last refusal: %v", err)
@@ -251,7 +251,7 @@ func TestNearAIAttestationRetriesStopAtRequestDeadline(t *testing.T) {
 					t.Fatal("connection not closed after the deadline")
 				}
 			}
-		})
+		}))
 	}
 }
 
@@ -522,7 +522,7 @@ func waitForNearAITestDeadline(ctx context.Context, t *testing.T) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("attestation attempt outlived the request deadline")
 		return context.DeadlineExceeded
 	}

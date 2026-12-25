@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -222,19 +223,25 @@ func TestSSEBatchMalformedJSONPassesThroughRaw(t *testing.T) {
 }
 
 func TestSSEBatchIntervalFlushFiresWithoutFurtherWrites(t *testing.T) {
+	onTestClock(testSSEBatchIntervalFlushFiresWithoutFurtherWrites)(t)
+}
+
+func testSSEBatchIntervalFlushFiresWithoutFurtherWrites(t *testing.T) {
+	const second = `"content":"b"`
 	out := &lockedBuffer{}
 	w := newTestBatchWriter(out, 10*time.Millisecond, 4096)
 	if _, err := w.Write([]byte(contentEvent("a") + contentEvent("b"))); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if strings.Contains(out.String(), "b") {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	time.Sleep(10*time.Millisecond - 1)
+	if strings.Contains(out.String(), second) {
+		t.Fatalf("flushed before the interval: %q", out.String())
 	}
-	t.Fatalf("timer did not flush output: %q", out.String())
+	time.Sleep(1)
+	synctest.Wait()
+	if !strings.Contains(out.String(), second) {
+		t.Fatalf("timer did not flush output: %q", out.String())
+	}
 }
 
 func TestSSEBatchMaxBytesFlush(t *testing.T) {
@@ -274,7 +281,7 @@ func TestSSEBatchMultiChoiceAndIndexMismatchDoNotMerge(t *testing.T) {
 			if !strings.Contains(got, contentEvent("a")) {
 				t.Fatalf("first event not preserved: %q", got)
 			}
-			if !strings.Contains(got, "x") || !strings.Contains(got, tc.event) {
+			if !strings.Contains(got, `"content":"x"`) || !strings.Contains(got, tc.event) {
 				t.Fatalf("order not preserved: %q", got)
 			}
 		})

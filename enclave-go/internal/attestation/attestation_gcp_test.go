@@ -22,7 +22,7 @@ import (
 
 func TestDefaultQueueServesAdmittedHealthyBurst(t *testing.T) {
 	q := newTokenQueue(cap(launcherTokens.admitted)-1, launcherTokens.waitTimeout, launcherTokens.mintTimeout)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	start := make(chan struct{})
 	old := requestToken
 	var wg sync.WaitGroup

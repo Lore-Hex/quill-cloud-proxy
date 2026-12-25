@@ -960,7 +960,7 @@ func TestStopWaitsForASealedReadWithTheCreateOff(t *testing.T) {
 	if _, _, err := read.Finished.Next(t.Context()); !errors.Is(err, errReadReleased) {
 		t.Fatalf("an answer after the read was released: %v", err)
 	}
-	done, cancelDone := context.WithTimeout(t.Context(), 30*time.Second)
+	done, cancelDone := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancelDone()
 	if !w.Stop(done) {
 		t.Fatal("Stop did not join after the read was released")

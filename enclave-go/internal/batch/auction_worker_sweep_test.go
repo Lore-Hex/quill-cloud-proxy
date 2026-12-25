@@ -304,7 +304,7 @@ func TestAuctionJobLeaseStopsWritingAfterGenerationLoss(t *testing.T) {
 
 		select {
 		case <-leaseCtx.Done():
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("heartbeat did not cancel lease context after precondition failure")
 		}
 		stopHeartbeat()
@@ -390,7 +390,7 @@ func TestAuctionClaimLoopStopsOnEndedLeaseOrDeadline(t *testing.T) {
 			wakeOnce.Do(func() { close(wake) })
 			select {
 			case <-ctx.Done():
-			case <-time.After(10 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Error("lease context did not end after heartbeat write failure")
 			}
 			return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled"}, nil
@@ -469,7 +469,7 @@ func TestAuctionClaimRecordingStopsWhenLeaseContextEnds(t *testing.T) {
 		wakeOnce.Do(func() { close(wake) })
 		select {
 		case <-ctx.Done():
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Error("lease context did not end during grants/claim")
 		}
 		return &trustedrouter.AuctionGrantsClaimResult{
@@ -770,7 +770,7 @@ func TestAuctionClaimedWaitingGrantsNotRunWhenNoPendingOrAlreadyLost(t *testing.
 			wakeOnce.Do(func() { close(wakeRenew) })
 			select {
 			case <-lostWaiting:
-			case <-time.After(10 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Error("waiting grant renewer did not lose its lease")
 			}
 			return deliveredOutcome(g.Model)
@@ -1343,7 +1343,7 @@ func TestAuctionGrantRenewerBoundaryAndStopBehavior(t *testing.T) {
 		r := h.service.startAuctionGrantRenewer(ctx, batchID, "grant_slow_renew_err", h.clock.Now())
 		select {
 		case <-r.done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			cancel()
 			t.Fatal("renewer did not exit after giveUpAt passed")
 		}
@@ -1408,7 +1408,7 @@ func TestAuctionGrantRenewerBoundaryAndStopBehavior(t *testing.T) {
 			r := h.service.startAuctionGrantRenewer(ctx, batchID, "grant_stop_inflight", h.clock.Now())
 			select {
 			case <-r.done:
-			case <-time.After(10 * time.Second):
+			case <-time.After(2 * time.Minute):
 				cancel()
 				t.Fatal("renewer did not exit after cancellation")
 			}

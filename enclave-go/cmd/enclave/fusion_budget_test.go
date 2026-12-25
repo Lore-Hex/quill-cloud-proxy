@@ -80,7 +80,7 @@ func TestFusionReasoningBudgetEndToEnd(t *testing.T) {
 			streamer := &reasoningBudgetLLM{fusionEchoLLM: fusionEchoLLM{thinking: true}}
 			server, client := net.Pipe()
 			defer client.Close()
-			_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+			_ = client.SetDeadline(time.Now().Add(hang))
 			go serveOne(context.Background(), server, auth.New(nil), streamer, nil, nil, gateway, nil)
 			payload := fmt.Sprintf(`{"model":"trustedrouter/synth","messages":[{"role":"user","content":"Solve a hard problem"}],"plugins":[{"id":"synth","analysis_models":["model/reasoner-a","model/reasoner-b"],"model":"model/reasoner-judge"%s}]%s}`, tt.override, tt.limits)
 			if _, err := fmt.Fprintf(client, "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload); err != nil {

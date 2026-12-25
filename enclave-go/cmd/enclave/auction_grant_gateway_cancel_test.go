@@ -40,7 +40,7 @@ func (f *auctionLingeringLLM) InvokeStreaming(
 	case <-ctx.Done():
 		f.cancelled.Store(true)
 		return ctx.Err()
-	case <-time.After(3 * time.Second):
+	case <-time.After(hang):
 		return nil
 	}
 }
@@ -105,7 +105,7 @@ func (f *auctionSilentLLM) InvokeStreaming(
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(3 * time.Second):
+	case <-time.After(hang):
 		return errors.New("the gateway never ended the try")
 	}
 }

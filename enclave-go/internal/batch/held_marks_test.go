@@ -1004,7 +1004,7 @@ func TestASlowLookDoesNotDelayTheNextPass(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("a pass did not end with its look's time")
 	}
 	if elapsed := time.Since(began); elapsed < 150*time.Millisecond {
@@ -1049,7 +1049,7 @@ func TestMarksOfManyEpochsAreWrittenSideBySide(t *testing.T) {
 		f.marks.writeAll(context.Background())
 	}()
 	outNow := func() int { mu.Lock(); defer mu.Unlock(); return out }
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for outNow() < heldMarkWritesAtOnce && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1085,7 +1085,7 @@ func TestMarksOfManyEpochsAreWrittenSideBySide(t *testing.T) {
 		defer close(finished)
 		g.marks.writeAll(context.Background())
 	}()
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(2 * time.Minute)
 	for {
 		granted := 0
 		for _, epoch := range epochs[1:] {

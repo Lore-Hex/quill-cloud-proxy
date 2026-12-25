@@ -999,7 +999,7 @@ func TestInterleaveAcceptAndBuildDocument(t *testing.T) {
 //     accepted list's issue time;
 //   - no call is stuck (every goroutine finishes within the time limit).
 func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
 	clock := newFakeClock()
@@ -1357,7 +1357,7 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 			t.Fatalf("%s has not accepted L3 before the second boot's phase", n.name)
 		}
 	}
-	bootsCtx, bootsCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	bootsCtx, bootsCancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer bootsCancel()
 	const (
 		perBoot = 8
@@ -1594,7 +1594,7 @@ func TestConcurrentSixOperationsPreserveInvariants(t *testing.T) {
 	case <-bootsCtx.Done():
 		select {
 		case <-bootsDone:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatalf("the second boot's phase did not finish within the time limit")
 		}
 	}
@@ -1693,7 +1693,7 @@ func TestCreateAndWrapDEKFinishWhenRandReadsAcceptedList(t *testing.T) {
 	}
 	close(consult)
 
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(2 * time.Minute)
 	for range 2 {
 		select {
 		case err := <-createDone:

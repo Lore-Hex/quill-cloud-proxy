@@ -20,15 +20,19 @@ func runRetryBudgetTest(t *testing.T, budget time.Duration, provider streamingPr
 	oldBudget := finalCandidateFirstByteBudget
 	finalCandidateFirstByteBudget = budget
 	t.Cleanup(func() { finalCandidateFirstByteBudget = oldBudget })
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
-	defer cancel()
-	invocation := startProviderInvocation(ctx, provider,
-		&types.OpenAIChatRequest{Model: "pinned-model"}, nil,
-		[]llm.InvokeOptions{{Model: "pinned-model", Provider: "pinned-provider", EndpointID: "pinned"}},
-		true, nil, "retry-budget-test")
-	defer invocation.reader.Close()
-	body, err := io.ReadAll(invocation.reader)
-	invocation.join()
+	var body []byte
+	var err error
+	onTestClock(func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		defer cancel()
+		invocation := startProviderInvocation(ctx, provider,
+			&types.OpenAIChatRequest{Model: "pinned-model"}, nil,
+			[]llm.InvokeOptions{{Model: "pinned-model", Provider: "pinned-provider", EndpointID: "pinned"}},
+			true, nil, "retry-budget-test")
+		defer invocation.reader.Close()
+		body, err = io.ReadAll(invocation.reader)
+		invocation.join()
+	})(t)
 	return body, err
 }
 
@@ -81,17 +85,20 @@ func TestProviderRetryBudgetDoesNotRefreshTimer(t *testing.T) {
 	}
 	t.Cleanup(func() { sleepBeforeTransientRetry = oldSleep })
 	attempts := 0
-	start := time.Now()
+	var start time.Time
+	var elapsed time.Duration
 	body, err := runRetryBudgetTest(t, 2*time.Second, func(ctx context.Context, _ io.Writer, _ llm.InvokeOptions) error {
 		attempts++
 		if attempts == 1 {
+			start = time.Now()
 			return errors.New("llm/upstream: HTTP 503")
 		}
 		<-ctx.Done()
+		elapsed = time.Since(start)
 		return ctx.Err()
 	})
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Errorf("retry reset the candidate budget: %s", elapsed)
+	if elapsed != 2*time.Second {
+		t.Errorf("the candidate had %s in all, want its budget of 2s", elapsed)
 	}
 	if attempts != 2 || len(body) != 0 || errorClass(err) != "ttfb_exceeded" {
 		t.Fatalf("attempts=%d body=%q err=%v", attempts, body, err)
@@ -159,7 +166,7 @@ func TestProviderRetryBudgetRefundsOnceAcrossAPIs(t *testing.T) {
 	t.Cleanup(func() { finalCandidateFirstByteBudget = oldBudget })
 	for _, route := range []string{"chat.completions", "responses", "messages"} {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", route, stream), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/stream=%t", route, stream), onTestClock(func(t *testing.T) {
 				gateway, auth, options, refunds := errorTestGateway(t, false, false)
 				attempts := 0
 				provider := streamingProviderFunc(func(_ context.Context, _ io.Writer, option llm.InvokeOptions) error {
@@ -174,7 +181,7 @@ func TestProviderRetryBudgetRefundsOnceAcrossAPIs(t *testing.T) {
 				if attempts != 1 || *refunds != 1 || !strings.Contains(out.String(), "HTTP/1.1 504") {
 					t.Fatalf("attempts=%d refunds=%d response=%s", attempts, *refunds, out.String())
 				}
-			})
+			}))
 		}
 	}
 }

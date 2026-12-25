@@ -476,7 +476,7 @@ func TestReceiptAttestationReminterSwapsAtomicPointer(t *testing.T) {
 		runReceiptAttestationReminter(ctx, nil, []byte("devices"), [32]byte{1}, &bytes.Buffer{})
 	}()
 
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for receiptAttestationCache.Load() == initial && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -785,7 +785,7 @@ func TestScheduledReceiptAttestationRenewalPassesItsInputsWhole(t *testing.T) {
 			select {
 			case got = <-seen:
 				minted = true
-			case <-time.After(10 * time.Second):
+			case <-time.After(hang):
 			}
 			cancel()
 			<-done

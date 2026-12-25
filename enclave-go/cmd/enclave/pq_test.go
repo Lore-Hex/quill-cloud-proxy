@@ -48,11 +48,11 @@ func TestPQWrappedListenerChat(t *testing.T) {
 			}
 			done <- e
 		}()
-		client, e := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, network, raw.Addr().String(), pqtransport.Restrict(&tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: "pq.test", NextProtos: []string{pqtransport.Protocol}}))
+		client, e := tls.DialWithDialer(&net.Dialer{Timeout: hang}, network, raw.Addr().String(), pqtransport.Restrict(&tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: "pq.test", NextProtos: []string{pqtransport.Protocol}}))
 		if e != nil {
 			t.Fatal(e)
 		}
-		_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = client.SetDeadline(time.Now().Add(hang))
 		if mode, valid := pqSocket(client); !mode || !valid {
 			t.Fatal("strict transport not negotiated")
 		}

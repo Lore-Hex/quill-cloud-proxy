@@ -416,7 +416,7 @@ func writeStreamingChatRequest(t *testing.T, conn io.Writer, bearer string) {
 
 func newKeepAliveHTTPClient(t *testing.T, network, addr string, tlsConfig *tls.Config) *http.Client {
 	t.Helper()
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	dialer := &net.Dialer{Timeout: hang}
 	transport := &http.Transport{
 		TLSClientConfig: tlsConfig.Clone(),
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

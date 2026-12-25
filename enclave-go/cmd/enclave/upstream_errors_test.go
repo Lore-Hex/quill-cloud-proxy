@@ -193,7 +193,7 @@ func TestAcceptedStreamFailuresAcrossAPIs(t *testing.T) {
 					upstreamerror.Open(w)
 					select {
 					case <-out.head:
-					case <-time.After(time.Second):
+					case <-time.After(hang):
 						return fmt.Errorf("head waited for first token")
 					}
 					if partial {

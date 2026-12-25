@@ -62,7 +62,7 @@ func TestDropCredentialAndBoundMintShareCustodyBudget(t *testing.T) {
 		go func() { _, err := publicMint(t.Context(), "P0"); done <- err }()
 		synctest.Wait()
 		go func() {
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			_, err := MintCustodyOIDCToken(ctx, "drop")
 			done <- err

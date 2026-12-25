@@ -407,7 +407,7 @@ func TestAJudgementAskedForByManyIsMadeOnce(t *testing.T) {
 		verdict, _ := f.judge.verdict(gone, heldTestEpoch)
 		early <- verdict
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for listings.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -417,7 +417,7 @@ func TestAJudgementAskedForByManyIsMadeOnce(t *testing.T) {
 		if verdict != heldNothing {
 			t.Errorf("a caller who went away got %v", verdict)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("a caller whose context ended kept waiting")
 	}
 	close(release)
@@ -463,7 +463,7 @@ func TestAJudgementOutlivesTheCallerWhoStartedIt(t *testing.T) {
 		t.Errorf("the caller who went away got %v", verdict)
 	}
 	close(release)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		if kept, ok := f.judge.keptVerdict(heldTestEpoch); ok {
 			if kept != heldLost {
@@ -614,7 +614,7 @@ func thePassOnceMoreWaitsForOneThatIsOnItsWay(t *testing.T) {
 	for left := 2; left > 0; left-- {
 		select {
 		case <-gate.started:
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("a pass once more made no pass of its own")
 		}
 		synctest.Wait()

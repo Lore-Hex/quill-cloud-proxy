@@ -77,7 +77,7 @@ func TestServeOneMessagesCapturedClaudeCodeSystemRole(t *testing.T) {
 	streamer := &fakeStreamingLLM{}
 	server, client := net.Pipe()
 	defer client.Close()
-	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err := client.SetDeadline(time.Now().Add(hang)); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -103,7 +103,7 @@ func TestServeOneMessagesCapturedClaudeCodeSystemRole(t *testing.T) {
 	_ = client.Close()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("handler did not finish")
 	}
 	if streamer.body == nil || !reflect.DeepEqual(streamer.body.Messages, wantMessages) {
@@ -147,7 +147,7 @@ func TestServeOneMessagesRefusesNonTextSystemEntry(t *testing.T) {
 			streamer := &fakeStreamingLLM{}
 			server, client := net.Pipe()
 			defer client.Close()
-			if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			if err := client.SetDeadline(time.Now().Add(hang)); err != nil {
 				t.Fatal(err)
 			}
 			done := make(chan struct{})
@@ -178,7 +178,7 @@ func TestServeOneMessagesRefusesNonTextSystemEntry(t *testing.T) {
 			_ = client.Close()
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("handler did not finish")
 			}
 			var envelope struct {

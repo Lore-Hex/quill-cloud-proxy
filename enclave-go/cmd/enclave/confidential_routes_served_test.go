@@ -103,7 +103,7 @@ func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 		backend.inputTokens, backend.outputTokens, backend.text = 11, 13, "fine"
 		server, client := net.Pipe()
 		defer client.Close()
-		_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+		_ = client.SetDeadline(time.Now().Add(hang))
 		served := make(chan struct{})
 		go func() {
 			defer close(served)
@@ -125,7 +125,7 @@ func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 		_ = client.Close()
 		select {
 		case <-served:
-		case <-time.After(15 * time.Second):
+		case <-time.After(hang):
 			t.Fatal("the request was answered but did not end")
 		}
 		// Once a refusal is answered, its key's account is looked up for the log.

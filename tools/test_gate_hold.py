@@ -2,8 +2,8 @@
 """Gateway gates stay attributable while the control plane may move.
 
 Covers every rule of tools/gate_hold.py, the hold loop in
-tools/gate-hold-lib.sh (run for real against stubbed lanes, status.json and
-gates), the wiring in the workflow and tools/roll-secondary-region.sh, and the
+tools/gate-hold-lib.sh (run for real, on a fake clock, against stubbed lanes,
+status.json and gates), the wiring in the workflow and tools/roll-secondary-region.sh, and the
 gateway side of quill-router's interleavings table
 (docs/design/component-leases-v3.md). tools/check_gate_hold_mutations.py
 removes each rule in turn and requires a named test here to fail.
@@ -19,7 +19,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -30,10 +29,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import gate_hold  # noqa: E402
+from fake_clock import HANG, FakeClock  # noqa: E402
 
 TEST_BASH = os.environ.get("TR_TEST_BASH", "/bin/bash")
 MONITORS = ["us-central1", "europe-west4"]
-SINCE = 1_800_000_000.0
+SINCE = 1_800_000_000.0  # the scripts under test start at this moment too
 
 
 def iso(epoch: float) -> str:
@@ -272,13 +272,13 @@ class InconclusiveFailures(unittest.TestCase):
 # The library, run for real ------------------------------------------------------
 
 LANES_STUB = r'''#!/usr/bin/env python3
-import os, sys, time
+import os, subprocess, sys
 seq = os.environ["LANES_SEQ"]
 lines = open(seq).read().splitlines()
 with open(os.environ["LANES_LOG"], "a") as log:
     log.write(" ".join(sys.argv[1:]) + "\n")
 if os.environ.get("LANES_SLEEP"):
-    time.sleep(int(os.environ["LANES_SLEEP"]))
+    subprocess.run(["sleep", os.environ["LANES_SLEEP"]])
 if not lines:
     sys.exit(1)
 print(lines[0])
@@ -404,12 +404,14 @@ class Library(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         jq = shutil.which("jq")
         self.path = f"{self.bin}:{Path(jq).parent if jq else '/usr/bin'}:/usr/bin:/bin"
+        self.clock = FakeClock(self.bin, start=int(SINCE))
+        self.addCleanup(self.clock.close)
         self.hold = self.temp / "hold"
         self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
 
     def run_lib(self, script: str, *, codes: str = "0", lane_lines: list[object] | None = None,
                 status: object | None = None, hold_max: int = 3, env: dict[str, str] | None = None,
-                errexit: bool = False, timeout: int = 60) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+                errexit: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         (self.temp / "codes").write_text(codes)
         (self.temp / "lanes").write_text("".join(json.dumps(x) + "\n" for x in (lane_lines or [STILL])))
         status_file = self.temp / "status.json"
@@ -417,7 +419,8 @@ class Library(unittest.TestCase):
             status_file.write_text(json.dumps(status))
         log = self.temp / "gate.log"
         log.unlink(missing_ok=True)
-        completed = subprocess.run(
+        self.began = self.clock.now
+        completed = self.clock.run(
             [TEST_BASH, "-c", f'set -{"e" if errexit else ""}uo pipefail\n'
                               f'source "{self.tools}/gate-hold-lib.sh"\n{script}'],
             env={"PATH": self.path, "TMPDIR": str(self.temp),
@@ -427,17 +430,17 @@ class Library(unittest.TestCase):
                  "STATUS_FILE": str(status_file), "TR_CP_HOLD_STATE_DIR": str(self.hold),
                  "TR_CP_HOLD_MAX_SECONDS": str(hold_max), "TR_CP_HOLD_SLEEP_SECONDS": "1",
                  **(env or {})},
-            capture_output=True, text=True, timeout=timeout,
         )
+        self.took = self.clock.now - self.began  # of the script's own time
         return completed, (log.read_text().splitlines() if log.exists() else [])
 
     @staticmethod
     def fresh_page(**kw: object) -> dict[str, object]:
-        return healthy_page(at=time.time() + 3600, **kw)  # created after any window start
+        return healthy_page(at=SINCE + 3600, **kw)  # created after any window start
 
     def run_canary(self, plan: list[dict[str, object]], *, before: list[dict[str, object]] | None = None,
                    lane_lines: list[object] | None = None, hold_max: int = 30,
-                   env: dict[str, str] | None = None, monitors: bool = False, timeout: int = 60,
+                   env: dict[str, str] | None = None, monitors: bool = False,
                    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         """`gate_hold canary us-central1` for real. Each attempt publishes its
         rows of `plan` on the status page, which starts with the rows `before`.
@@ -447,13 +450,19 @@ class Library(unittest.TestCase):
         hook = "GATE_HOLD_BEFORE_ATTEMPT=trigger_synthetic_workers " if monitors else ""
         return self.run_lib(f'{hook}gate_hold canary us-central1 watch; echo "rc=$?"',
                             lane_lines=lane_lines or [MOVING], status=page(*(before or [])),
-                            hold_max=hold_max, timeout=timeout,
+                            hold_max=hold_max,
                             env={"WATCH_PLAN": str(self.temp / "plan.json"), **(env or {})})
 
     @staticmethod
     def starts(log: list[str]) -> list[int]:
         """The WAIT_UP_STARTED_AT each attempt was given, in order."""
         return [int(re.search(r"started_at=(\d+)", line).group(1)) for line in log]
+
+    def assert_took(self, seconds: float) -> None:
+        """The last run took this long, or up to a second more: a command that
+        was stopped is waited for in steps of one second."""
+        self.assertGreaterEqual(self.took, seconds)
+        self.assertLessEqual(self.took, seconds + 1)
 
     @staticmethod
     def inconclusive(stderr: str) -> list[str]:
@@ -486,38 +495,31 @@ class Library(unittest.TestCase):
         self.assertEqual(done.stderr.count("::warning::us-central1: pong gate inconclusive"), 2)
 
     def test_a_failure_while_the_control_plane_keeps_moving_fails_closed_after_the_bound(self) -> None:
-        started = time.monotonic()
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="9",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=6)
-        # The gate's own status, or 124 if the deadline cut the last attempt.
-        self.assertRegex(done.stdout, r"rc=(9|124)\b")
+        self.assertIn("rc=9", done.stdout)
         self.assertIn("failing closed", done.stderr)
-        self.assertGreaterEqual(len(log), 2)
-        self.assertLessEqual(len(log), 8)
-        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual((len(log), self.took), (6, 6))  # one a second until the bound
 
     def test_the_hold_deadline_stops_the_attempt_in_flight(self) -> None:
         """Review of #772: the bound is a hard deadline, not a check between attempts."""
-        started = time.monotonic()
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="1 s40",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=6)
-        elapsed = time.monotonic() - started
         self.assertIn("rc=124", done.stdout)
         self.assertIn("the attempt in flight was stopped", done.stderr)
         self.assertEqual(len(log), 2)
-        self.assertLess(elapsed, 25)  # 6 s hold + kill grace, never the 40 s attempt
+        self.assert_took(6)  # the hold, never the 40 s attempt
 
     def test_an_attempt_over_its_cap_is_stopped_and_judged(self) -> None:
-        started = time.monotonic()
         done, log = self.run_lib('gate_hold pong us-central1 gate; echo "rc=$?"', codes="s40",
                                  status=self.fresh_page(), env={"TR_CP_HOLD_ATTEMPT_SECONDS": "2"})
         self.assertIn("rc=124", done.stdout)
         self.assertIn("attributed to the gateway", done.stderr)  # still control plane
         self.assertEqual(len(log), 1)
-        self.assertLess(time.monotonic() - started, 20)
+        self.assert_took(2)
 
     def test_a_canary_that_passed_blind_while_moving_reruns_then_fails_closed(self) -> None:
-        stale = healthy_page(at=time.time() - 3600)
+        stale = healthy_page(at=SINCE - 3600)
         done, log = self.run_lib('gate_hold canary us-central1 gate; echo "rc=$?"', codes="0",
                                  lane_lines=[MOVING], status=stale, hold_max=6)
         self.assertIn("rc=1", done.stdout)
@@ -527,7 +529,7 @@ class Library(unittest.TestCase):
     def test_a_blind_canary_pass_with_no_budget_left_fails_closed(self) -> None:
         self.hold.mkdir()
         (self.hold / "held-europe-west4").write_text("100\n")
-        stale = healthy_page(at=time.time() - 3600)
+        stale = healthy_page(at=SINCE - 3600)
         done, log = self.run_lib('gate_hold canary us-central1 gate; echo "rc=$?"', codes="0",
                                  lane_lines=[MOVING], status=stale, hold_max=60,
                                  env={"TR_CP_HOLD_BUDGET_SECONDS": "10"})
@@ -539,7 +541,7 @@ class Library(unittest.TestCase):
         """Production, 2026-11-16: the lease was held throughout, every attempt
         passed and every monitor reported the region up, but never both
         monitors inside one attempt's window. The gate held to its deadline."""
-        old = healthy_page(at=time.time() - 3600)["data"]["current"]["checks"]
+        old = healthy_page(at=SINCE - 3600)["data"]["current"]["checks"]
         # As it happened: neither monitor reported during the first attempt,
         # then they took turns, one per attempt, us-central1 first.
         plan = [{"rows": []}] + [{"rows": [US_UP]}, {"rows": [EU_UP]}] * 10
@@ -609,35 +611,33 @@ class Library(unittest.TestCase):
         self.assertIn("from us-central1 read down", done.stderr)
 
     def test_rows_from_before_the_first_canary_attempt_never_count(self) -> None:
-        old = healthy_page(at=time.time() - 3600)["data"]["current"]["checks"]
+        old = healthy_page(at=SINCE - 3600)["data"]["current"]["checks"]
         # europe-west4 last reported one second before the first attempt began.
         done, log = self.run_canary([{"rows": [US_UP, ("europe-west4", "up", -1)]}, {"rows": [US_UP]}],
                                     before=old, hold_max=10)
-        self.assertRegex(done.stdout, r"rc=(1|124)\b")
+        self.assertIn("rc=1", done.stdout)
         self.assertIn("failing closed", done.stderr)
-        self.assertGreaterEqual(len(log), 2)
+        self.assertEqual(len(log), 10)
         held = self.inconclusive(done.stderr)
-        self.assertGreaterEqual(len(held), 2, done.stderr)
+        self.assertEqual(len(held), 10, done.stderr)
         for line in held:  # on every attempt, not only the first
             self.assertIn(NO_EU, line)
 
     def test_a_monitor_that_never_reports_still_fails_the_canary_closed(self) -> None:
         """Accumulated rows from one monitor never stand in for the other's."""
-        started = time.monotonic()
         done, log = self.run_canary([{"rows": [US_UP]}], hold_max=6)
-        self.assertRegex(done.stdout, r"rc=(1|124)\b")
+        self.assertIn("rc=1", done.stdout)
         self.assertIn("failing closed", done.stderr)
-        self.assertGreaterEqual(len(log), 2)
+        self.assertEqual((len(log), self.took), (6, 6))
         for line in self.inconclusive(done.stderr):
             self.assertIn(NO_EU, line)
-        self.assertLess(time.monotonic() - started, 30)
         # The job budget ends it as well, long before the gate's own bound.
-        started = time.monotonic()
+        shutil.rmtree(self.hold)  # what the first gate spent of it
         done, log = self.run_canary([{"rows": [US_UP]}], hold_max=600,
                                     env={"TR_CP_HOLD_BUDGET_SECONDS": "4"})
-        self.assertRegex(done.stdout, r"rc=(1|124)\b")
+        self.assertIn("rc=1", done.stdout)
         self.assertIn("failing closed", done.stderr)
-        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(self.took, 4)
 
     def test_a_later_canary_attempt_with_a_still_control_plane_passes_without_evidence(self) -> None:
         # No monitor ever reports. The lease is gone by the second attempt.
@@ -731,61 +731,53 @@ class Library(unittest.TestCase):
             self.assertEqual(shape(log), ["us", "eu"])
 
     def test_a_hanging_trigger_is_cut_off_and_the_canary_still_runs(self) -> None:
-        started = time.monotonic()
         done, log = self.run_canary([{"rows": [US_UP, EU_UP]}], monitors=True,
                                     env={"TRIGGER_SLEEP": "10", "GATE_HOLD_TRIGGER_SECONDS": "2"})
-        elapsed = time.monotonic() - started
         self.assertIn("rc=0", done.stdout, done.stderr)
         self.assertEqual(shape(log), ["us", "eu", "watch"])
         self.assertEqual(done.stderr.count("the trigger was cut off"), 2, done.stderr)
-        # Two seconds, not one: the bound is a whole-second deadline, and with
-        # one a second boundary can pass before the stub has started, so the
-        # call is cut before it logs (seen under load).
-        self.assertLess(elapsed, 15)  # about two seconds each, never the 2 x 10 s they would hang
+        # Two seconds each, and up to one for the end of each: never the 2 x 10 s they would hang.
+        self.assertIn(self.took, (4, 5, 6))
 
     def test_a_hanging_trigger_never_outlasts_its_attempt(self) -> None:
         """The attempt's deadline still ends the attempt on time; nothing moves it."""
-        started = time.monotonic()
         done, log = self.run_lib('GATE_HOLD_BEFORE_ATTEMPT=trigger_synthetic_workers '
                                  'gate_hold canary us-central1 gate; echo "rc=$?"', codes="s40",
                                  lane_lines=[MOVING], status=self.fresh_page(),
                                  env={"TRIGGER_SLEEP": "12", "GATE_HOLD_TRIGGER_SECONDS": "60",
                                       "TR_CP_HOLD_ATTEMPT_SECONDS": "3"})
-        elapsed = time.monotonic() - started
         # The 3 s cap ran out during the first trigger, so the canary was
         # stopped as over its cap, exactly as an attempt without a trigger is.
         self.assertIn("rc=124", done.stdout, done.stderr)
         self.assertIn("attributed to the gateway", done.stderr)
         self.assertEqual(shape(log)[0], "us")
-        self.assertLess(elapsed, 20)  # the cap and the kill graces, never the 2 x 12 s of hanging
+        # The cap, and up to a second for each call or gate it stopped: never the 2 x 12 s of hanging.
+        self.assertGreaterEqual(self.took, 3)
+        self.assertLessEqual(self.took, 6)
 
     def test_a_trigger_deaf_to_term_is_killed_after_a_short_grace(self) -> None:
         """gcloud has nothing to clean up: 5 s after TERM, not an attempt's 30."""
-        started = time.monotonic()
-        done, log = self.run_canary([{"rows": [US_UP, EU_UP]}], monitors=True, timeout=150,
+        done, log = self.run_canary([{"rows": [US_UP, EU_UP]}], monitors=True,
                                     env={"TRIGGER_SLEEP": "100", "TRIGGER_DEAF": "1",
                                          "GATE_HOLD_TRIGGER_SECONDS": "2"})
-        elapsed = time.monotonic() - started
         self.assertIn("rc=0", done.stdout, done.stderr)
         self.assertEqual(shape(log), ["us", "eu", "watch"])
         self.assertEqual(done.stderr.count("the trigger was cut off"), 2, done.stderr)
-        self.assertGreater(elapsed, 8)  # each call did get its 5 s after TERM
-        self.assertLess(elapsed, 30)  # 2 x (2 s + 5 s), never 2 x (2 s + 30 s)
+        self.assertEqual(self.took, 2 * (2 + 5))
 
     def test_a_stop_during_the_trigger_takes_effect_as_the_gate_command_starts(self) -> None:
         stop = self.temp / "stop"
         script = (f'should_stop() {{ [ -e "{stop}" ]; }}\n'
                   'on_stop() { echo hook >&2; exit 75; }\n'
                   "GATE_HOLD_STOP=should_stop GATE_HOLD_ON_STOP=on_stop\n"
-                  f'( sleep 2; touch "{stop}" ) &\n'
                   "GATE_HOLD_BEFORE_ATTEMPT=trigger_synthetic_workers gate_hold canary us-central1 gate")
-        started = time.monotonic()
+        self.clock.after(2, lambda _: stop.touch())
         done, log = self.run_lib(script, codes="s40", lane_lines=[MOVING], status=self.fresh_page(),
                                  env={"TRIGGER_SLEEP": "30", "GATE_HOLD_TRIGGER_SECONDS": "10"})
         self.assertEqual(done.returncode, 75, done.stderr)
         self.assertIn("hook", done.stderr)
         self.assertNotIn("the trigger was cut off", done.stderr)  # stopped, not timed out
-        self.assertLess(time.monotonic() - started, 15)  # never the 2 x 10 s the calls may take
+        self.assertLessEqual(self.took, 5)  # never the 2 x 10 s the calls may take
 
     def test_overlapping_holds_share_the_budget_as_they_spend_it(self) -> None:
         """Review of #772: a wave's two holds must not each spend the budget."""
@@ -794,15 +786,13 @@ class Library(unittest.TestCase):
         script = ("gate_hold pong r1 gate r1 & a=$!\n"
                   "gate_hold pong r2 gate r2 & b=$!\n"
                   'wait "$a"; echo "r1=$?"; wait "$b"; echo "r2=$?"')
-        started = time.monotonic()
         done, log = self.run_lib(script, lane_lines=[MOVING], status=self.fresh_page(), hold_max=60,
                                  env={"TR_CP_HOLD_BUDGET_SECONDS": "10", "GATE_HOLD_KILL_GRACE": "2"})
-        elapsed = time.monotonic() - started
         self.assertIn("r1=124", done.stdout)
         self.assertIn("r2=124", done.stdout)
         held = sum(int(v) for f in self.hold.glob("held-*") for v in f.read_text().split())
-        self.assertLessEqual(held, 10 + 4, held)  # each would have spent ~7 more alone
-        self.assertLess(elapsed, 20)
+        self.assertLessEqual(held, 10 + 4, held)  # each would have spent 5 more alone
+        self.assertLessEqual(self.took, 5 + 4)
 
     def test_a_gate_that_changed_dns_is_never_re_run(self) -> None:
         done, log = self.run_lib('gate_hold pre-dns us-central1 gate; echo "rc=$?"', codes="m65 0",
@@ -821,10 +811,10 @@ class Library(unittest.TestCase):
     def test_region_spend_counts_finished_and_open_holds(self) -> None:
         self.hold.mkdir()
         (self.hold / "held-r").write_text("5\n7\n")
-        (self.hold / "holding-r").write_text(f"{int(time.time()) - 3}\n")
+        (self.hold / "holding-r").write_text(f"{int(SINCE) - 3}\n")
         (self.hold / "held-other").write_text("100\n")
         done, _ = self.run_lib(f'gate_hold_region_spent "{self.hold}" r')
-        self.assertIn(int(done.stdout.strip()), (15, 16))
+        self.assertEqual(int(done.stdout.strip()), 15)
 
     def test_the_hold_clock_is_per_gate(self) -> None:
         """An earlier gate's hold does not eat into a later gate's bound."""
@@ -838,7 +828,7 @@ class Library(unittest.TestCase):
                                  env={"TR_CP_HOLD_BUDGET_SECONDS": "100"})
         self.assertIn("first=0", done.stdout)
         self.assertIn("second=1", done.stdout)
-        self.assertGreaterEqual(len(log) - 2, 2)  # the second gate held on its own clock
+        self.assertEqual(len(log) - 2, 6)  # the second gate held on its own clock
 
     def test_the_job_budget_ends_every_hold(self) -> None:
         self.hold.mkdir()
@@ -856,7 +846,7 @@ class Library(unittest.TestCase):
         self.assertFalse((self.hold / "holding-us-central1").exists())
         held = (self.hold / "held-us-central1").read_text().split()
         self.assertEqual(len(held), 1)
-        self.assertGreaterEqual(int(held[0]), 1)
+        self.assertEqual(int(held[0]), 1)
 
     def test_an_unwritable_hold_record_fails_closed(self) -> None:
         self.hold.write_text("not a directory")
@@ -871,27 +861,25 @@ class Library(unittest.TestCase):
         script = (f'should_stop() {{ [ -e "{stop}" ]; }}\n'
                   'on_stop() { echo hook >&2; exit 75; }\n'
                   "GATE_HOLD_STOP=should_stop GATE_HOLD_ON_STOP=on_stop\n"
-                  f'( sleep 2; touch "{stop}" ) &\n'
                   'gate_hold pong us-central1 gate; echo "rc=$?"')
-        started = time.monotonic()
+        self.clock.after(2, lambda _: stop.touch())
         done, log = self.run_lib(script, codes="s40", status=self.fresh_page())
         self.assertEqual(done.returncode, 75)
         self.assertIn("hook", done.stderr)
         self.assertEqual(len(log), 1)
-        self.assertLess(time.monotonic() - started, 20)
+        self.assert_took(2)
 
     def test_a_stop_while_holding_records_the_hold_and_runs_the_hook(self) -> None:
         stop = self.temp / "stop"
         script = (f'should_stop() {{ [ -e "{stop}" ]; }}\n'
                   'on_stop() { echo hook >&2; exit 75; }\n'
                   "GATE_HOLD_STOP=should_stop GATE_HOLD_ON_STOP=on_stop\n"
-                  f'( sleep 2; touch "{stop}" ) &\n'
                   "gate_hold pong us-central1 gate")
-        started = time.monotonic()
+        self.clock.after(2, lambda _: stop.touch())
         done, log = self.run_lib(script, codes="1 1 1 1 1 1", lane_lines=[MOVING],
                                  status=self.fresh_page(), hold_max=60,
                                  env={"TR_CP_HOLD_SLEEP_SECONDS": "30"})
-        self.assertLess(time.monotonic() - started, 15)  # stopped mid-pause, not after it
+        self.assertEqual(self.took, 2)  # stopped mid-pause, not after it
         self.assertEqual(done.returncode, 75)
         self.assertEqual(len(log), 1)
         self.assertFalse((self.hold / "holding-us-central1").exists())
@@ -911,10 +899,10 @@ class Library(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout.strip(), len(log)), (0, "after", 3))
         done, log = self.run_lib("gate_hold pong r2 gate\necho after", codes="9",
                                  lane_lines=[MOVING], status=self.fresh_page(), hold_max=6, errexit=True)
-        self.assertIn(done.returncode, (9, 124))
+        self.assertEqual(done.returncode, 9)
         self.assertEqual(done.stdout.strip(), "")
         self.assertIn("failing closed", done.stderr)
-        self.assertGreaterEqual(len(log), 2)
+        self.assertEqual(len(log), 6)
         done, log = self.run_lib("gate_hold pong r3 gate\necho after", codes="7",
                                  status=self.fresh_page(), errexit=True)
         self.assertEqual((done.returncode, len(log)), (7, 1))
@@ -928,11 +916,10 @@ class Library(unittest.TestCase):
                          ["lanes --cloud gcp", "lanes --cloud gcp"])
 
     def test_a_slow_lane_read_is_cut_off(self) -> None:
-        started = time.monotonic()
         done, log = self.run_lib('gate_hold pong r gate; echo "rc=$?"', codes="0",
                                  env={"LANES_SLEEP": "40", "GATE_HOLD_READ_SECONDS": "2"})
         self.assertIn("rc=0", done.stdout)
-        self.assertLess(time.monotonic() - started, 20)
+        self.assert_took(2)
 
     def test_status_reads_defeat_caching(self) -> None:
         self.run_lib("gate_hold pong r gate", codes="3", status=self.fresh_page())
@@ -987,16 +974,14 @@ class Library(unittest.TestCase):
 
     def test_presence_recovers_when_the_page_comes_back(self) -> None:
         status_file = self.temp / "status.json"
-        script = (f'( sleep 2; echo \'{{"checks": [{{"target_region": "us-east4"}}]}}\' > "{status_file}" ) &\n'
-                  "gate_status_presence us-east4")
-        done, _ = self.run_lib(script, hold_max=30)
+        self.clock.after(2, lambda _: status_file.write_text('{"checks": [{"target_region": "us-east4"}]}'))
+        done, _ = self.run_lib("gate_status_presence us-east4", hold_max=30)
         self.assertEqual(done.stdout.strip(), "present")
 
     def test_presence_once_never_holds(self) -> None:
-        started = time.monotonic()
         done, _ = self.run_lib("gate_status_presence us-west1 once", hold_max=30)
         self.assertEqual(done.stdout.strip(), "unreadable")
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.took, 0)
         self.assertNotIn("::warning::", done.stderr)
 
 
@@ -1273,8 +1258,7 @@ class Wiring(unittest.TestCase):
         stub = '''
 python3() {
   if [[ "$1" == tools/test_gate_hold.py ]]; then
-    for _ in {1..100}; do [[ -e "$RUNNER_TEMP/wave-started" ]] && break; sleep 0.02; done
-    [[ -e "$RUNNER_TEMP/wave-started" ]] || return 2
+    until [[ -e "$RUNNER_TEMP/wave-started" ]]; do sleep 0.02; done
   elif [[ "$1" == tools/test_secondary_wave.py ]]; then
     touch "$RUNNER_TEMP/wave-started"
   fi
@@ -1287,7 +1271,7 @@ python3() {
                 result = subprocess.run(
                     [TEST_BASH, "-eo", "pipefail", "-c", stub + step["run"]],
                     env={**os.environ, "RUNNER_TEMP": tmp, "FAIL": fail},
-                    capture_output=True, text=True, timeout=10,
+                    capture_output=True, text=True, timeout=HANG,
                 )
                 self.assertEqual(result.returncode == 0, not fail, result.stderr)
                 self.assertCountEqual((Path(tmp) / "ran").read_text().splitlines(), suites)
@@ -1353,9 +1337,9 @@ class OneRegion(unittest.TestCase):
         (temp / "lanes.json").write_text(json.dumps(lanes_now))
         if stuck_hold:  # a hold record that was never closed (its write failed)
             (temp / "hold").mkdir()
-            (temp / "hold" / "holding-us-west1").write_text(f"{int(time.time()) - 100_000}\n")
+            (temp / "hold" / "holding-us-west1").write_text(f"{int(SINCE) - 100_000}\n")
         (temp / "status.json").write_text(json.dumps(
-            status if status is not None else healthy_page("us-west1", at=time.time() + 3600)))
+            status if status is not None else healthy_page("us-west1", at=SINCE + 3600)))
         stubs = {
             "bash": REGION_BASH_STUB,
             "python3": REGION_PYTHON_STUB,
@@ -1370,12 +1354,14 @@ class OneRegion(unittest.TestCase):
         jq = shutil.which("jq")
         self.assertIsNotNone(jq, "jq is required, as in CI")
         log = temp / "commands.log"
-        done = subprocess.run(
+        clock = FakeClock(bin_dir, start=int(SINCE))
+        self.addCleanup(clock.close)
+        done = clock.run(
             [TEST_BASH, str(ROOT / "tools/roll-secondary-region.sh"), "us-west1",
              "quill-enclave-mig-uswest1", "quill-enclave-mig-uswest1-", "uswest1",
              "api.quillrouter.com,api-us-west1.quillrouter.com", previous, "c3-standard-4", "TDX",
              "active", "none"],
-            cwd=ROOT, capture_output=True, text=True, timeout=120,
+            cwd=ROOT,
             env={"PATH": f"{bin_dir}:{Path(jq).parent}:/usr/bin:/bin", "TMPDIR": str(temp),
                  "COMMAND_LOG": str(log), "STEP_CODES": str(codes), "REAL_PYTHON": sys.executable,
                  "LANES_FILE": str(temp / "lanes.json"), "STATUS_FILE": str(temp / "status.json"),
@@ -1385,9 +1371,10 @@ class OneRegion(unittest.TestCase):
                  "TR_CP_HOLD_STATE_DIR": str(temp / "hold"), "TR_CP_HOLD_MAX_SECONDS": str(hold_max),
                  "TR_CP_HOLD_SLEEP_SECONDS": "1", "TR_CP_HOLD_BUDGET_SECONDS": str(budget),
                  "SLOW_ATTEST": str(slow_attest),
-                 **({"TR_SECONDARY_DEADLINE": str(int(time.time()) + deadline_in)} if deadline_in else {}),
+                 **({"TR_SECONDARY_DEADLINE": str(int(SINCE) + deadline_in)} if deadline_in else {}),
                  **(env or {})},
         )
+        self.took = clock.now
         commands = log.read_text() if log.exists() else ""
         final = (state / "us-west1").read_text().strip() if (state / "us-west1").exists() else ""
         return done, commands, final
@@ -1395,7 +1382,7 @@ class OneRegion(unittest.TestCase):
     def test_every_canary_attempt_runs_both_monitors_and_no_other_gate_re_runs_them(self) -> None:
         # Every gate holds: two pre-DNS attempts, three PONG attempts, and three
         # canary attempts (two blind passes, then the watchdog fails).
-        stale = healthy_page("us-west1", at=time.time() - 3600)
+        stale = healthy_page("us-west1", at=SINCE - 3600)
         done, commands, final = self.roll(lanes_now=MOVING, verify="65 0", pong="1 1 0", canary="0 0 7",
                                           status=stale, hold_max=30)
         self.assertNotEqual(done.returncode, 0)
@@ -1440,7 +1427,7 @@ class OneRegion(unittest.TestCase):
 
     def test_a_blind_canary_pass_over_a_down_enclave_is_never_promoted(self) -> None:
         down = page(*[{**r, "status": "down"} if r["probe_type"] in gate_hold.GATEWAY_ONLY_PROBES else r
-                      for r in healthy_page("us-west1", at=time.time() + 3600)["data"]["current"]["checks"]])
+                      for r in healthy_page("us-west1", at=SINCE + 3600)["data"]["current"]["checks"]])
         done, commands, final = self.roll(lanes_now=MOVING, pong="0", status=down)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("attributed to the gateway", done.stderr)
@@ -1462,18 +1449,18 @@ class OneRegion(unittest.TestCase):
     def test_holding_extends_the_forward_deadline_by_exactly_the_hold(self) -> None:
         """Review of #772: hold time is the budget's, not the deadline's."""
         done, commands, final = self.roll(lanes_now=MOVING, pong="1 1 1 1 1 1 1 1 0", hold_max=60,
-                                          deadline_in=12)
+                                          deadline_in=5)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(final, "promoted")
         self.assertEqual(commands.count("bash tools/wait-region-synthetic-up.sh us-west1"), 9)
+        self.assertGreater(self.took, 5, "the holds never reached the deadline")
 
     def test_work_outside_a_hold_keeps_the_base_deadline(self) -> None:
-        started = time.monotonic()
-        done, commands, final = self.roll(lanes_now=STILL, deadline_in=3, slow_attest=30)
+        done, commands, final = self.roll(lanes_now=STILL, deadline_in=60, slow_attest=1000)
         self.assertEqual(done.returncode, 76, done.stderr)
         self.assertIn("rollout deadline passed before promotion", done.stderr)
         self.assertEqual(final, "recovered")
-        self.assertLess(time.monotonic() - started, 25)
+        self.assertEqual(self.took, 60)
 
     def test_a_gate_in_flight_stops_when_the_forward_deadline_passes(self) -> None:
         """The stop hook reads the rollout's deadline, not the gate attempt's.
@@ -1483,24 +1470,21 @@ class OneRegion(unittest.TestCase):
         forward deadline never stopped a gate in flight: the PONG gate ran on
         under the script's own attempt cap until the step ended.
         """
-        started = time.monotonic()
-        done, commands, final = self.roll(lanes_now=STILL, deadline_in=20,  # passes during the 60 s PONG gate
-                                          env={"SLOW_PONG": "60"})
-        self.assertIn("bash tools/wait-region-synthetic-up.sh us-west1", commands,
-                      "the deadline passed before the PONG gate began; the runner is too slow for this test")
+        done, commands, final = self.roll(lanes_now=STILL, deadline_in=60,  # passes during the PONG gate
+                                          env={"SLOW_PONG": "120"})
+        self.assertIn("bash tools/wait-region-synthetic-up.sh us-west1", commands)
         self.assertEqual(done.returncode, 76, done.stderr)
         self.assertIn("rollout deadline passed before promotion", done.stderr)
         self.assertEqual(final, "recovered")
-        self.assertLess(time.monotonic() - started, 45)
+        self.assertIn(self.took, (60, 61))  # and up to a second for the gate to end
 
     def test_a_stuck_hold_record_cannot_extend_the_deadline_forever(self) -> None:
         """Review of #772: the extension is capped at the job's hold budget."""
-        started = time.monotonic()
-        done, commands, final = self.roll(lanes_now=STILL, deadline_in=3, slow_attest=30, budget=2,
+        done, commands, final = self.roll(lanes_now=STILL, deadline_in=60, slow_attest=1000, budget=20,
                                           stuck_hold=True)
         self.assertEqual(done.returncode, 76, done.stderr)
         self.assertEqual(final, "recovered")
-        self.assertLess(time.monotonic() - started, 25)
+        self.assertEqual(self.took, 60 + 20)
 
     def test_recovery_that_meets_a_bad_control_plane_says_so(self) -> None:
         done, commands, final = self.roll(lanes_now=STILL, pong="1", recover="65")
@@ -1529,7 +1513,7 @@ class PrimarySteps(unittest.TestCase):
         (codes / "pong").write_text(pong)
         (codes / "watchdog").write_text(watchdog)
         (temp / "lanes.json").write_text(json.dumps(MOVING))
-        (temp / "status.json").write_text(json.dumps(healthy_page(at=time.time() - 3600)))
+        (temp / "status.json").write_text(json.dumps(healthy_page(at=SINCE - 3600)))
         (temp / "step.sh").write_text(step["run"])
         for name, body in (("bash", REGION_BASH_STUB), ("python3", REGION_PYTHON_STUB),
                            ("gcloud", GCLOUD_STUB), ("curl", '#!/bin/bash\ncat "${STATUS_FILE}"\n')):
@@ -1540,8 +1524,10 @@ class PrimarySteps(unittest.TestCase):
         log = temp / "commands.log"
         # The step's own env, except what only Actions can expand.
         own = {key: str(value) for key, value in step["env"].items() if "${{" not in str(value)}
-        done = subprocess.run(
-            [TEST_BASH, "-e", str(temp / "step.sh")], cwd=ROOT, capture_output=True, text=True, timeout=120,
+        clock = FakeClock(bin_dir, start=int(SINCE))
+        self.addCleanup(clock.close)
+        done = clock.run(
+            [TEST_BASH, "-e", str(temp / "step.sh")], cwd=ROOT,
             env={"PATH": f"{bin_dir}:{Path(jq).parent}:/usr/bin:/bin", "TMPDIR": str(temp),
                  "COMMAND_LOG": str(log), "STEP_CODES": str(codes), "REAL_PYTHON": sys.executable,
                  "LANES_FILE": str(temp / "lanes.json"), "STATUS_FILE": str(temp / "status.json"),
@@ -1610,87 +1596,66 @@ printf '200'
 class VerifyColdSwap(unittest.TestCase):
     """Review of #772: a kill after the cold-CNAME swap must restore it."""
 
-    def start(self, temp: Path, **env: str) -> subprocess.Popen[str]:
-        bin_dir = temp / "bin"
+    def gate(self, signals: dict[int, signal.Signals], **env: str,
+             ) -> tuple[subprocess.CompletedProcess[str], Path, list[tuple[int, str, str]]]:
+        """Run the gate and send its process group each signal of `signals` that
+        many seconds after its start. Also returns, for each signal, when it was
+        sent, what DNS held then, and the last command that had run."""
+        temp = Path(tempfile.mkdtemp(prefix="verify-cold-"))
+        self.addCleanup(shutil.rmtree, temp, ignore_errors=True)
+        bin_dir, dns, log = temp / "bin", temp / "dns", temp / "commands.log"
         bin_dir.mkdir()
         for name, body in (("gcloud", VERIFY_GCLOUD), ("curl", VERIFY_CURL),
                            ("uv", "#!/bin/bash\nexit 0\n")):
             (bin_dir / name).write_text(body)
             (bin_dir / name).chmod(0o755)
-        (temp / "dns").write_text("cname\n")
+        dns.write_text("cname\n")
         jq = shutil.which("jq")
         self.assertIsNotNone(jq)
-        return subprocess.Popen(
+        clock = FakeClock(bin_dir, start=int(SINCE))
+        self.addCleanup(clock.close)
+        sent: list[tuple[int, str, str]] = []
+
+        def send(at: int, number: signal.Signals) -> Any:
+            def action(group: int) -> None:
+                sent.append((at, dns.read_text().strip(), log.read_text().splitlines()[-1]))
+                os.killpg(group, number)
+            return action
+
+        for at, number in signals.items():
+            clock.after(at, send(at, number))
+        done = clock.run(
             [TEST_BASH, str(ROOT / "tools/verify-region-before-dns.sh"), "us-west1",
              "quill-enclave-mig-uswest1-", "sha256:" + "a" * 64],
-            cwd=ROOT, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=ROOT,
             env={"PATH": f"{bin_dir}:{Path(jq).parent}:{Path(sys.executable).parent}:/usr/bin:/bin",
-                 "TMPDIR": str(temp), "COMMAND_LOG": str(temp / "commands.log"),
-                 "DNS_STATE": str(temp / "dns"), "STAGE_D_PROBE_API_KEY": "probe-key",
+                 "TMPDIR": str(temp), "COMMAND_LOG": str(log),
+                 "DNS_STATE": str(dns), "STAGE_D_PROBE_API_KEY": "probe-key",
                  "TRUSTEDROUTER_INTERNAL_TOKEN": "token", "GATE_HOLD_NO_RERUN_MARK": str(temp / "no-rerun"),
                  **env})
-
-    @staticmethod
-    def wait_for(predicate: Any, seconds: float = 30) -> bool:
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.1)
-        return False
+        return done, temp, sent
 
     def test_int_and_term_during_the_restore_cannot_cut_it_short(self) -> None:
         """Review of #772: a step timeout or cancel sends INT, then TERM."""
-        temp = Path(tempfile.mkdtemp(prefix="verify-restore-"))
-        self.addCleanup(shutil.rmtree, temp, ignore_errors=True)
-        proc = self.start(temp, RESTORE_SLEEP="3")
-        self.assertTrue(self.wait_for(lambda: (temp / "dns").read_text().strip() == "a"))
-        time.sleep(1)
-        os.killpg(proc.pid, signal.SIGTERM)
-        log = temp / "commands.log"
-        self.assertTrue(self.wait_for(lambda: "restoring" in log.read_text()))
-        os.killpg(proc.pid, signal.SIGINT)
-        time.sleep(0.3)
-        os.killpg(proc.pid, signal.SIGTERM)
-        out, err = proc.communicate(timeout=30)
-        self.assertEqual(proc.returncode, 143, err)
-        self.assertEqual((temp / "dns").read_text().strip(), "cname", err)
-        self.assertIn("restored cold CNAME", err)
+        # The swap is followed by a wait of 15 s. The first signal lands in it,
+        # the others in the restore's first DNS call, which takes 3 s here.
+        done, temp, sent = self.gate({5: signal.SIGTERM, 6: signal.SIGINT, 7: signal.SIGTERM}, RESTORE_SLEEP="3")
+        self.assertEqual([(at, dns) for at, dns, _ in sent], [(5, "a"), (6, "a"), (7, "a")], done.stderr)
+        self.assertEqual([last for _, _, last in sent[1:]], ["restoring"] * 2)
+        self.assertEqual(done.returncode, 143, done.stderr)
+        self.assertEqual((temp / "dns").read_text().strip(), "cname", done.stderr)
+        self.assertIn("restored cold CNAME", done.stderr)
 
     def test_term_mid_cold_swap_restores_the_cname_and_marks_no_rerun(self) -> None:
-        temp = Path(tempfile.mkdtemp(prefix="verify-cold-"))
-        self.addCleanup(shutil.rmtree, temp, ignore_errors=True)
-        bin_dir = temp / "bin"
-        bin_dir.mkdir()
-        for name, body in (("gcloud", VERIFY_GCLOUD), ("curl", VERIFY_CURL),
-                           ("uv", "#!/bin/bash\nexit 0\n")):
-            (bin_dir / name).write_text(body)
-            (bin_dir / name).chmod(0o755)
-        (temp / "dns").write_text("cname\n")
-        log, mark = temp / "commands.log", temp / "no-rerun"
-        jq = shutil.which("jq")
-        self.assertIsNotNone(jq)
-        proc = subprocess.Popen(
-            [TEST_BASH, str(ROOT / "tools/verify-region-before-dns.sh"), "us-west1",
-             "quill-enclave-mig-uswest1-", "sha256:" + "a" * 64],
-            cwd=ROOT, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env={"PATH": f"{bin_dir}:{Path(jq).parent}:{Path(sys.executable).parent}:/usr/bin:/bin",
-                 "TMPDIR": str(temp), "COMMAND_LOG": str(log), "DNS_STATE": str(temp / "dns"),
-                 "STAGE_D_PROBE_API_KEY": "probe-key", "TRUSTEDROUTER_INTERNAL_TOKEN": "token",
-                 "GATE_HOLD_NO_RERUN_MARK": str(mark)},
-        )
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and (temp / "dns").read_text().strip() != "a":
-            time.sleep(0.2)
-        self.assertEqual((temp / "dns").read_text().strip(), "a", "the cold swap never happened")
-        time.sleep(1)  # inside the propagation wait
-        os.killpg(proc.pid, signal.SIGTERM)  # what gate_hold does at a deadline
-        out, err = proc.communicate(timeout=30)
-        self.assertEqual(proc.returncode, 143, err)
-        self.assertTrue(mark.exists(), "a cold swap must mark the attempt as never re-run")
-        self.assertEqual((temp / "dns").read_text().strip(), "cname", err)
-        self.assertIn("restored cold CNAME", err)
-        executes = [line for line in log.read_text().splitlines() if "transaction execute" in line]
+        # What gate_hold does at a deadline, inside the propagation wait.
+        done, temp, sent = self.gate({5: signal.SIGTERM})
+        self.assertEqual([(at, dns) for at, dns, _ in sent], [(5, "a")], "the cold swap never happened")
+        self.assertEqual(done.returncode, 143, done.stderr)
+        self.assertTrue((temp / "no-rerun").exists(), "a cold swap must mark the attempt as never re-run")
+        self.assertEqual((temp / "dns").read_text().strip(), "cname", done.stderr)
+        self.assertIn("restored cold CNAME", done.stderr)
+        executes = [line for line in (temp / "commands.log").read_text().splitlines()
+                    if "transaction execute" in line]
         self.assertEqual(len(executes), 2)
 
 

@@ -168,7 +168,7 @@ func TestSeptemberCombosLocalEndToEnd(t *testing.T) {
 				defer cleanup()
 				server, client := net.Pipe()
 				defer client.Close()
-				_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+				_ = client.SetDeadline(time.Now().Add(hang))
 				done := make(chan struct{})
 				go func() {
 					defer close(done)

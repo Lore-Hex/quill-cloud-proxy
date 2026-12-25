@@ -50,7 +50,7 @@ func TestServeUntilCanceledWaitsForActiveHandler(t *testing.T) {
 	defer client.Close()
 	select {
 	case <-started:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("handler did not start")
 	}
 	cancel()
@@ -65,7 +65,7 @@ func TestServeUntilCanceledWaitsForActiveHandler(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("shutdown did not finish after the request completed")
 	}
 }
@@ -102,7 +102,7 @@ func TestDrainForceCancelsStuckRequestButWaitsForCleanup(t *testing.T) {
 	cancel()
 	select {
 	case <-canceled:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("stuck provider was not canceled at the drain deadline")
 	}
 	select {
@@ -116,7 +116,7 @@ func TestDrainForceCancelsStuckRequestButWaitsForCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("server did not finish after cleanup")
 	}
 }
@@ -150,7 +150,7 @@ func TestDrainClosesIdleConnectionsWithoutWaitingForGrace(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("idle connection consumed the request drain grace period")
 	}
 }
@@ -181,7 +181,7 @@ func TestDrainClosesPartialUploadAndCachedAddressWithoutAuthorizing(t *testing.T
 			serveOne(requestContext, conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
 		}, time.Minute, time.Second)
 	}()
-	client, err := net.DialTimeout("tcp", cachedAddress, time.Second)
+	client, err := net.DialTimeout("tcp", cachedAddress, hang)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,14 +197,14 @@ func TestDrainClosesPartialUploadAndCachedAddressWithoutAuthorizing(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("partial upload held drain open")
 	}
-	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	_ = client.SetReadDeadline(time.Now().Add(hang))
 	if _, err := client.Read(make([]byte, 1)); err == nil {
 		t.Fatal("partial upload remained open")
 	}
-	stale, err := net.DialTimeout("tcp", cachedAddress, time.Second)
+	stale, err := net.DialTimeout("tcp", cachedAddress, hang)
 	if err == nil {
 		stale.Close()
 		t.Fatal("cached address admitted a new connection after drain")
@@ -244,7 +244,7 @@ func TestDrainIsBoundedWhenHandlerIgnoresCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("uncooperative handler blocked shutdown indefinitely")
 	}
 }
@@ -420,7 +420,7 @@ func TestDrainAllowsRealSettlementAndHTTPResponseToFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = client.SetDeadline(time.Now().Add(hang))
 	<-started
 	cancel()
 	finish()
@@ -487,7 +487,7 @@ func TestServeOneDrainsChatAndDoesNotAuthorizePipelinedRequests(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
-			_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+			_ = client.SetDeadline(time.Now().Add(hang))
 			body := fmt.Sprintf(`{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"test"}],"stream":%t}`, streamed)
 			request := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-user-bearer\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
 			if _, err := io.WriteString(client, request+request); err != nil {
@@ -495,7 +495,7 @@ func TestServeOneDrainsChatAndDoesNotAuthorizePipelinedRequests(t *testing.T) {
 			}
 			select {
 			case <-settleStarted:
-			case <-time.After(time.Second):
+			case <-time.After(hang):
 				t.Fatal("request did not reach settlement")
 			}
 			cancel()
@@ -552,7 +552,7 @@ func TestSettlementDrainWaitsForInFlightRetry(t *testing.T) {
 	})
 	select {
 	case <-started:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("retry did not start")
 	}
 	if len(q.jobs) != 0 {
@@ -564,7 +564,7 @@ func TestSettlementDrainWaitsForInFlightRetry(t *testing.T) {
 		t.Fatalf("in-flight retry reported idle: %v", err)
 	}
 	finish()
-	flush, stopFlush := context.WithTimeout(context.Background(), time.Second)
+	flush, stopFlush := context.WithTimeout(context.Background(), hang)
 	defer stopFlush()
 	if err := q.WaitForIdle(flush); err != nil {
 		t.Fatalf("finished retry did not report idle: %v", err)

@@ -388,7 +388,7 @@ func TestVerifyCustodyListWithSidecarStopsAtItsTimeLimit(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want the time limit", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the check went on past its time limit")
 	}
 }

@@ -502,7 +502,7 @@ func TestWaitTXTWithoutAChangeIDMakesNoCall(t *testing.T) {
 func TestWaitTXTSurfacesAnAPIRejection(t *testing.T) {
 	// Bounded, so a version that retries a 403 fails fast instead of hanging
 	// for the five-minute wait and then passing on the wrapped text.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	var gets int
 	p, srv := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
@@ -730,7 +730,7 @@ func TestWaitTXTReturnsAPermanentRefusalAtOnce(t *testing.T) {
 	cloudDNSChangePollInterval = time.Millisecond
 	t.Cleanup(func() { cloudDNSChangePollInterval = old })
 	// Bounded so a version that retries fails in seconds, not five minutes.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	var gets int
 	p, srv := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
@@ -852,7 +852,7 @@ func TestAnUndecodableDeleteIsACleanup(t *testing.T) {
 }
 
 func TestWaitTXTWithoutConfigurationFailsAtOnce(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	p := &CloudDNSProvider{Project: "quill-cloud-proxy"}
 	err := p.WaitTXT(ctx, `{"name":"x.","changeId":"42"}`)

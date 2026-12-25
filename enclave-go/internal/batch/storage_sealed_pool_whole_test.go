@@ -168,7 +168,7 @@ func (w *poolWay) start(t *testing.T, id string, clients bool) *poolGateway {
 func (g *poolGateway) stop(t *testing.T) {
 	t.Helper()
 	g.end()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if !g.Stop(ctx) {
 		t.Errorf("%s does not stop", g.workerID)
@@ -179,7 +179,7 @@ func (g *poolGateway) roundIsOver(t *testing.T) {
 	t.Helper()
 	select {
 	case g.pause = <-g.round:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the loop's round does not end")
 	}
 	g.waitAuctionWorkerIdle()
@@ -199,7 +199,7 @@ func (g *poolGateway) beginRound(t *testing.T) {
 	g.way.wait(t, g.pause)
 	select {
 	case g.goOn <- struct{}{}:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the loop does not go on")
 	}
 }
@@ -209,7 +209,7 @@ func reached(t *testing.T, point <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-point:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the gateway does not get there")
 	}
 }
@@ -677,7 +677,7 @@ func TestSealedPoolWayOfACreateSentTwice(t *testing.T) {
 		select {
 		case <-both:
 			return nil
-		case <-time.After(30 * time.Second):
+		case <-time.After(2 * time.Minute):
 			return errors.New("the other create does not write the record")
 		}
 	})
@@ -786,7 +786,7 @@ func TestSealedPoolWorkIsStartedByOneCreate(t *testing.T) {
 			select {
 			case <-answered:
 				return place(ctx, req)
-			case <-time.After(30 * time.Second):
+			case <-time.After(2 * time.Minute):
 				return nil, errors.New("the create waits for the registration")
 			}
 		}

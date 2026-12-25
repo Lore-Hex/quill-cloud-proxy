@@ -66,7 +66,7 @@ func TestGrowthFramesMatchLegacyKeysAndNeverExportUserText(t *testing.T) {
 
 func TestGrowthWorkerRetriesLostAcknowledgementWithSameIdentity(t *testing.T) {
 	s := &attemptStream{source: attemptDigest("source"), queue: make(chan tr.GrowthFrame, 2)}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), hang)
 	defer cancel()
 	closing := make(chan struct{})
 	s.queue <- tr.GrowthFrame{Attempt: "id", At: time.Now().UnixMilli()}

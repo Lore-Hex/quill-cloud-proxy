@@ -636,7 +636,7 @@ func TestStreamingPhaseEndBeforeProviderComplete(t *testing.T) {
 		if disconnect {
 			name = "client_disconnect"
 		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(name, onTestClock(func(t *testing.T) {
 			clock := &phaseAuditClock{now: time.Unix(1000, 0)}
 			phases := requesttiming.New(clock.Now(), clock.Now)
 			phases.Start()
@@ -670,7 +670,7 @@ func TestStreamingPhaseEndBeforeProviderComplete(t *testing.T) {
 			if !strings.Contains(out.String(), "upstream_partial=1") {
 				t.Fatal("partial marker missing from request_end")
 			}
-		})
+		}))
 	}
 }
 

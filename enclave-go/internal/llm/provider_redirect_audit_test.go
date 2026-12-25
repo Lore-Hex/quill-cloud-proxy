@@ -248,7 +248,7 @@ func TestProviderRedirectAuditLive(t *testing.T) {
 			t.Parallel() // Bound by go test -parallel; use four for the live audit.
 			client := NewProviderHTTPClient()
 			defer client.CloseIdleConnections()
-			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, probe.Endpoint, strings.NewReader("{}"))
 			if err != nil {

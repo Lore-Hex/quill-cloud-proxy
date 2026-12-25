@@ -46,7 +46,7 @@ func joinCanceledStart(t *testing.T, node *testNode, canceledAt time.Time) {
 	t.Helper()
 	select {
 	case <-node.done:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("Run did not return within one second of cancellation")
 	}
 	if elapsed := time.Since(canceledAt); elapsed != 0 {

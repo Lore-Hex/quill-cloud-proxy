@@ -670,10 +670,10 @@ func TestUsageCacheCountsFromIngress(t *testing.T) {
 		"messages":         `"max_tokens":8,"system":` + marked + `,"messages":[{"role":"user","content":"hi"}]`,
 	} {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", path, stream), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/stream=%t", path, stream), onTestClock(func(t *testing.T) {
 				var mu sync.Mutex
 				var called time.Time
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					mu.Lock()
 					if called.IsZero() {
 						called = time.Now()
@@ -689,7 +689,6 @@ func TestUsageCacheCountsFromIngress(t *testing.T) {
 						"usage_type": "Credits", "limit_usage_type": "Credits", "request_metadata_version": 1, "tags": billed.Tags, "settled": true, "cost_microdollars": 12,
 					}})
 				}))
-				defer server.Close()
 				// A safety identifier is bound to its key before the handler starts.
 				body := fmt.Sprintf(`{"model":%q,"stream":%t,%s%s}`, model, stream, map[bool]string{true: `"safety_identifier":"account",`}[path != "messages"], fields)
 				if !stream {
@@ -697,7 +696,7 @@ func TestUsageCacheCountsFromIngress(t *testing.T) {
 				}
 				conn := newScriptedConn(fmt.Sprintf("POST /v1/%s HTTP/1.1\r\nAuthorization: Bearer sk-%s-%t\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", path, strings.ReplaceAll(path, "/", "-"), stream, len(body), body), nil)
 				sent := time.Now()
-				serveOne(context.Background(), conn, auth.New(nil), rawMessagesStream(anthropicCacheWire), nil, nil, trustedrouter.New(server.URL, "test", server.Client()), nil)
+				serveOne(context.Background(), conn, auth.New(nil), rawMessagesStream(anthropicCacheWire), nil, nil, trustedrouter.New("http://127.0.0.1:18080", "test", router), nil)
 				response, raw := readRawHTTPResponse(t, conn.writes.Bytes())
 				_, found, _ := withoutCache(t, string(raw), path == "chat/completions")
 				cache, _ := found.(map[string]any)
@@ -712,7 +711,7 @@ func TestUsageCacheCountsFromIngress(t *testing.T) {
 				} else if got, err := time.Parse(time.RFC3339, expires); err != nil || got.Before(low) || got.After(high) {
 					t.Fatalf("status %d, estimated_expires_at = %q, want within [%s, %s]: %s", response.StatusCode, expires, low, high, raw)
 				}
-			})
+			}))
 		}
 	}
 }

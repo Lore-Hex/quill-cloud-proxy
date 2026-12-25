@@ -255,7 +255,7 @@ func TestAuctionWorkerADueScanGoesBeforeTheReadyPass(t *testing.T) {
 		close(finishSweep)
 		h.service.waitAuctionWorkerIdle()
 		t.Fatalf("a grant was claimed for %q before the scan that was due had its turn", orderID)
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("neither the scan's work nor the ready order started")
 	}
 	select {
@@ -421,7 +421,7 @@ func TestAuctionReadyOrdersTakeTurnsWhenTheListIsLongerThanAPoll(t *testing.T) {
 		select {
 		case name := <-st.started:
 			started = append(started, name)
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatalf("tick %d started no job", i)
 		}
 		st.release <- struct{}{}
@@ -898,7 +898,7 @@ func TestAuctionWorkerTakingTheJobFencesItsEarlierHolder(t *testing.T) {
 		// The first request's result is counted in the job before anything
 		// else happens, so that the first instance's write of the job is
 		// not what stops it below.
-		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 			if readActiveAuctionJob(t, one, created.ID).RequestCounts.Completed == 1 {
 				break
 			}
@@ -938,7 +938,7 @@ func TestAuctionWorkerTakingTheJobFencesItsEarlierHolder(t *testing.T) {
 	close(releaseSecond)
 	select {
 	case <-secondDone:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the second instance did not finish")
 	}
 	if got := two.grants.settleReqs; len(got) != 1 || got[0].GrantID != "grant_shared" || got[0].DeliveredQuantity != 2 || len(two.grants.renewReqs) != 1 {
@@ -1049,7 +1049,7 @@ func newHeartbeatFailureHarness(t *testing.T) (*workerHarness, func()) {
 			close(wake)
 			select {
 			case <-failed:
-			case <-time.After(30 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Error("control: the heartbeat's write did not fail")
 			}
 		})

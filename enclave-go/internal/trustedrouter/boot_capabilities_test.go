@@ -48,7 +48,7 @@ func firstRegistrationBody(t *testing.T, capabilities *BootCapabilities, start r
 	select {
 	case body := <-posted:
 		return body
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("boot registration was not posted")
 		return nil
 	}

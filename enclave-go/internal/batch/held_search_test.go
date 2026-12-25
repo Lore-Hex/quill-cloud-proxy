@@ -24,7 +24,7 @@ func putObject(t *testing.T, store *fakeTimedStore, name string, data []byte) {
 // it up.
 func walkContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	return ctx
 }

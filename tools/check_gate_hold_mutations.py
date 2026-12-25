@@ -348,7 +348,7 @@ MUTATIONS = [
           ("primary restore", "        # slow, and less than 2 more at 32.\n", 6),
           ("final cleanup", "      - name: Clear healthy rollout-created canonical drains\n", 5))),
     ("job limit past the worst case", WORKFLOW,
-     "    timeout-minutes: 360", "    timeout-minutes: 355",
+     "recomputes it.\n    timeout-minutes: 360", "recomputes it.\n    timeout-minutes: 355",
      "Wiring.test_the_rollout_job_ends_before_githubs_limit_in_the_worst_case"),
 ]
 

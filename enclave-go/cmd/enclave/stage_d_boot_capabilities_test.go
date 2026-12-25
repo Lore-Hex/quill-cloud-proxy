@@ -48,7 +48,7 @@ func TestStageDBootDeclaresUsageHeartbeatExactlyWhenItHeartbeats(t *testing.T) {
 			var body []byte
 			select {
 			case body = <-posted:
-			case <-time.After(5 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("boot registration was not posted")
 			}
 			var decoded struct {
@@ -167,7 +167,7 @@ func TestStageDBootDeclaresSettleOutboxExactlyWhenItCanPark(t *testing.T) {
 			var body []byte
 			select {
 			case body = <-posted:
-			case <-time.After(5 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("boot registration was not posted")
 			}
 			var decoded struct {
@@ -214,7 +214,7 @@ func TestStageDBootAlwaysDeclaresIdempotencyKeySource(t *testing.T) {
 				var body []byte
 				select {
 				case body = <-posted:
-				case <-time.After(5 * time.Second):
+				case <-time.After(hang):
 					t.Fatal("boot registration was not posted")
 				}
 				var decoded struct {

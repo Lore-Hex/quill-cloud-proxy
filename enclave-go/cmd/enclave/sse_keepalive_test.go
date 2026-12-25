@@ -37,7 +37,7 @@ func TestSSEKeepaliveIsNotUsageAndStopsBeforeCompletion(t *testing.T) {
 	w, stop := startSSEKeepalive(t.Context(), chunked, time.Millisecond, func(err error) { t.Error(err) })
 	defer stop()
 	stats := newStreamStatsWriter(w)
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for !strings.Contains(out.String(), ": keepalive") && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -74,7 +74,7 @@ func TestSSEKeepaliveFailureCancelsProvider(t *testing.T) {
 		if !errors.Is(err, io.ErrClosedPipe) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("write failure did not reach provider cancellation")
 	}
 	if !errors.Is(w.ClientWriteErr(), io.ErrClosedPipe) {

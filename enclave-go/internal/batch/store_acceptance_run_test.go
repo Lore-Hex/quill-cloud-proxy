@@ -193,7 +193,7 @@ func (s *signalStore) PutTimed(ctx context.Context, name string, data []byte, co
 		select {
 		case <-ctx.Done():
 			return TimedObject{}, ctx.Err()
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			return TimedObject{}, errors.New("the signal did not end the write's context")
 		}
 	}

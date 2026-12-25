@@ -91,7 +91,7 @@ func testFetcher(t *testing.T, limit time.Duration, servers []*httptest.Server, 
 // which ignores its limit fails the test instead of holding it up.
 func testContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	return ctx
 }

@@ -190,7 +190,7 @@ func TestStartupDescriptorOwnership(t *testing.T) {
 			} else if mode == "empty" {
 				declared = ""
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupDescriptorOwnership$") // #nosec G204 -- Re-exec this test binary with a fixed selector.
 			command.ExtraFiles = []*os.File{input}

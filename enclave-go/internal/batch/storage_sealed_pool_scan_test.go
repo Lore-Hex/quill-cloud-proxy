@@ -280,7 +280,7 @@ func TestPoolWorkerRunsWithoutThePoolsClients(t *testing.T) {
 		if wait != time.Minute {
 			t.Errorf("the next tick comes after %v", wait)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("no tick")
 	}
 	alone.waitAuctionWorkerIdle()
@@ -288,7 +288,7 @@ func TestPoolWorkerRunsWithoutThePoolsClients(t *testing.T) {
 		t.Error("no worker took the job")
 	}
 	end()
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if !alone.Stop(stopCtx) {
 		t.Fatal("Stop did not join the worker")
@@ -655,7 +655,7 @@ func TestSealedPoolLookEndsWhenTheBookIsAsked(t *testing.T) {
 		case <-ctx.Done():
 			w.serviceClock.advance(w.service.auction.QuietPollInterval)
 			return ctx.Err()
-		case <-time.After(30 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Error("the read was not given up")
 			return errors.New("no answer")
 		}
@@ -1099,7 +1099,7 @@ func TestPoolScanThatStartsNoSealedJobKeepsItsTurn(t *testing.T) {
 		if digit != "1" {
 			t.Errorf("the free worker took job %s", digit)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("no worker took a job")
 	}
 }

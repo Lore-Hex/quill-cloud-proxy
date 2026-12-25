@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"regexp"
 	"strconv"
@@ -73,7 +72,7 @@ func serveAsyncSyncStream(t *testing.T, plane *asyncSyncPlane) string {
 		f.Response.Data[k] = v
 	}
 	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/internal/gateway/authorize":
 			_ = json.NewEncoder(w).Encode(f.Response)
@@ -97,11 +96,11 @@ func serveAsyncSyncStream(t *testing.T, plane *asyncSyncPlane) string {
 			plane.legacy(w, r, call)
 		}
 	}))
-	t.Cleanup(server.Close)
 	t.Cleanup(func() { close(release) })
-	t.Setenv("TR_CONTROL_PLANE_BASE_URL", server.URL)
+	const address = "http://127.0.0.1:18080"
+	t.Setenv("TR_CONTROL_PLANE_BASE_URL", address)
 	t.Setenv("TR_INTERNAL_GATEWAY_TOKEN", "test")
-	gateway := trustedrouter.New(server.URL, "test", routerPaths(t, server.Client()))
+	gateway := trustedrouter.New(address, "test", routerPaths(t, router))
 	req := &types.OpenAIChatRequest{Model: "openai/billing-v1", Stream: true, IdempotencyKey: "sync-deadline", StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}
 	auth, err := gateway.AuthorizeWithRoute(t.Context(), "key", req, "chat.completions")
 	if err != nil {
@@ -154,15 +153,6 @@ func writeSettled(w http.ResponseWriter, cost int64) {
 	_, _ = fmt.Fprintf(w, `{"data":{"settled":true,"cost_microdollars":%d,"generation_id":"gen-v1"}}`, cost)
 }
 
-func hangUp(t *testing.T, w http.ResponseWriter) {
-	conn, _, err := w.(http.Hijacker).Hijack()
-	if err != nil {
-		t.Error(err)
-		return
-	}
-	_ = conn.Close()
-}
-
 var retryDeferredDelay = regexp.MustCompile(`enclave\.settlement_retry_deferred [^\n]* delay_ms=(\d+)`)
 
 // The terminal paths bound the whole settle by QUILL_SETTLE_BEFORE_TERMINAL_MS.
@@ -172,6 +162,10 @@ var retryDeferredDelay = regexp.MustCompile(`enclave\.settlement_retry_deferred 
 // abandonedSettleRetryDelay instead of racing the abandoned apply. Before the
 // fix the deadline reached the queue as "network" and the retry went at once.
 func TestAsyncSnapshotSyncAbandonedAtTerminalDeadlineHoldsFirstRetry(t *testing.T) {
+	onTestClock(testAsyncSnapshotSyncAbandonedAtTerminalDeadlineHoldsFirstRetry)(t)
+}
+
+func testAsyncSnapshotSyncAbandonedAtTerminalDeadlineHoldsFirstRetry(t *testing.T) {
 	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "300")
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1, abandonedDelay: abandonedSettleRetryDelay}
 	installRetryQueue(t, q)
@@ -199,17 +193,17 @@ func TestAsyncSnapshotSyncAbandonedAtTerminalDeadlineHoldsFirstRetry(t *testing.
 		t.Fatalf("no settlement_retry_deferred line; logs=%s", logs)
 	}
 	held, _ := strconv.Atoi(match[1])
-	if want := abandonedSettleRetryDelay.Milliseconds(); int64(held) > want || int64(held) < want-1000 {
+	if want := abandonedSettleRetryDelay.Milliseconds(); int64(held) != want {
 		t.Fatalf("retry held %d ms, want the %d ms abandoned-settle hold", held, want)
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(abandonedSettleRetryDelay - time.Millisecond)
 	if _, legacyCalls := plane.counts(); legacyCalls != 0 {
 		t.Fatalf("legacy=%d during the hold, want none", legacyCalls)
 	}
 
 	// Release the hold the way shutdown does. The retry then takes the queue's
 	// ordinary first-attempt timing (no delay), on the legacy route, once.
-	flush, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	flush, stop := context.WithTimeout(context.Background(), hang)
 	defer stop()
 	q.Flush(flush)
 	if flush.Err() != nil {
@@ -233,7 +227,7 @@ func TestAsyncSnapshotSyncAbandonedAtTerminalDeadlineHoldsFirstRetry(t *testing.
 // legacy settle is retried at once, without the hold.
 func TestAsyncSnapshotSyncOutcomesKeepRetryTiming(t *testing.T) {
 	for _, scenario := range []string{"snapshot_sync_settled", "snapshot_sync_server_error", "network_then_legacy_reset"} {
-		t.Run(scenario, func(t *testing.T) {
+		t.Run(scenario, onTestClock(func(t *testing.T) {
 			t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "5000")
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1, abandonedDelay: abandonedSettleRetryDelay}
 			installRetryQueue(t, q)
@@ -257,13 +251,12 @@ func TestAsyncSnapshotSyncOutcomesKeepRetryTiming(t *testing.T) {
 				plane.sync = func(w http.ResponseWriter, _ *http.Request, _ int) { w.WriteHeader(http.StatusServiceUnavailable) }
 				plane.legacy = func(w http.ResponseWriter, _ *http.Request, _ int) { writeSettled(w, 2) }
 			case "network_then_legacy_reset":
-				plane.sync = func(w http.ResponseWriter, _ *http.Request, _ int) { hangUp(t, w) }
+				plane.sync = func(http.ResponseWriter, *http.Request, int) { hangUp() }
 				plane.legacy = func(w http.ResponseWriter, _ *http.Request, call int) {
 					// The in-line legacy settle makes three attempts; the queued
 					// retry is the fourth.
 					if call <= 3 {
-						hangUp(t, w)
-						return
+						hangUp()
 					}
 					retried <- time.Now()
 					writeSettled(w, 2)
@@ -287,16 +280,16 @@ func TestAsyncSnapshotSyncOutcomesKeepRetryTiming(t *testing.T) {
 				}
 				select {
 				case arrived := <-retried:
-					if waited := arrived.Sub(streamEnded); waited > time.Second {
+					if waited := arrived.Sub(streamEnded); waited != 0 {
 						t.Fatalf("network-error retry waited %s after the stream", waited)
 					}
-				case <-time.After(3 * time.Second):
+				case <-time.After(hang):
 					t.Fatal("network-error retry was never sent")
 				}
 			}
 			if q.deferred.Load() != 0 {
 				t.Fatalf("deferred=%d, want no held retry", q.deferred.Load())
 			}
-		})
+		}))
 	}
 }

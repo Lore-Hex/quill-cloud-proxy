@@ -167,6 +167,11 @@ func (cp *sealedRecordingControlPlane) gateway() *trustedrouter.Client {
 	return trustedrouter.New(cp.server.URL, "internal-token", cp.server.Client())
 }
 
+// gatewayWithoutNetwork is for a test on the fake clock.
+func (cp *sealedRecordingControlPlane) gatewayWithoutNetwork() *trustedrouter.Client {
+	return trustedrouter.New(cp.server.URL, "internal-token", withoutNetwork(cp.server.Config.Handler))
+}
+
 func (cp *sealedRecordingControlPlane) snapshot() []recordedCPCall {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()

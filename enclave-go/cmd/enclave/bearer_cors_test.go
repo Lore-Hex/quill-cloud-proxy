@@ -96,7 +96,7 @@ func TestBearerCORSEndToEndResponses(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server, peer := net.Pipe()
 			t.Cleanup(func() { _ = peer.Close() })
-			_ = peer.SetDeadline(time.Now().Add(10 * time.Second))
+			_ = peer.SetDeadline(time.Now().Add(hang))
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)

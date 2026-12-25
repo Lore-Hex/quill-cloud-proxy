@@ -303,7 +303,7 @@ func TestQueuedWritesRetryTransientErrorsThenLand(t *testing.T) {
 	if !writer.Offer(Entry{Terminal: settleTerminal(awkwardBody), Reason: "shutdown", Attempts: 2}) {
 		t.Fatal("Offer refused")
 	}
-	flushCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	flushCtx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if err := writer.Flush(flushCtx); err != nil {
 		t.Fatal(err)
@@ -334,7 +334,7 @@ func TestQueuedWriteGivesUpAfterThreeAttempts(t *testing.T) {
 	writer.retryDelay = time.Millisecond
 	writer.Start(t.Context())
 	writer.Offer(Entry{Terminal: settleTerminal(awkwardBody)})
-	flushCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	flushCtx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if err := writer.Flush(flushCtx); err != nil {
 		t.Fatal(err)

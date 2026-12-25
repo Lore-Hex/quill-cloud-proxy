@@ -282,7 +282,7 @@ func TestFusionPanelConcurrentAdmission(t *testing.T) {
 			for i := 0; i < 6; i++ {
 				select {
 				case <-entered:
-				case <-time.After(5 * time.Second):
+				case <-time.After(hang):
 					t.Fatal("authorizations serialized: not all six entered")
 				}
 			}
@@ -290,7 +290,7 @@ func TestFusionPanelConcurrentAdmission(t *testing.T) {
 			if fail {
 				select {
 				case <-failed: // The failure response was consumed; the last success is still blocked.
-				case <-time.After(5 * time.Second):
+				case <-time.After(hang):
 					t.Fatal("failure did not arrive")
 				}
 				cancel()
@@ -311,7 +311,7 @@ func TestFusionPanelConcurrentAdmission(t *testing.T) {
 				if (err != nil) != fail {
 					t.Fatalf("err=%v failure=%t", err, fail)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("panel did not finish")
 			}
 			mu.Lock()

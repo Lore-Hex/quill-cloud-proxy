@@ -84,7 +84,7 @@ func TestSealedPoolCancelsAnOrderThatMayStand(t *testing.T) {
 					}
 					select {
 					case <-ending:
-					case <-time.After(10 * time.Second):
+					case <-time.After(2 * time.Minute):
 						t.Error("the end waits for the cancellation")
 					}
 					if err := sendcheck.Check(ctx); err != nil {

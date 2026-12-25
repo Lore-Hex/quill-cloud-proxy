@@ -862,7 +862,7 @@ func TestSealedPoolClaimWithNothingToRun(t *testing.T) {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(10 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Error("the settlement waits until the claim is confirmed")
 			}
 		}
@@ -1088,7 +1088,7 @@ func TestSealedPoolCheckWaitsForNoClaim(t *testing.T) {
 				if !errors.Is(err, c.want) {
 					t.Fatalf("the check says %v, want %v", err, c.want)
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("the check waits for the claim's lock")
 			}
 		})

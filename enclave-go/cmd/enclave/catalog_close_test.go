@@ -42,7 +42,6 @@ func (c *catalogCloseObserver) Read(p []byte) (int, error) {
 }
 
 func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
-	const hang = 2 * time.Minute // only ends a run that hangs
 	body := []byte(`{"data":[{"id":"test/model","description":"` + strings.Repeat("a", 5<<20) + `"}]}`)
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
@@ -129,7 +128,7 @@ func TestCatalogCloseWaitIsBounded(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("silent peer kept closing catalog connection open")
 	}
 }

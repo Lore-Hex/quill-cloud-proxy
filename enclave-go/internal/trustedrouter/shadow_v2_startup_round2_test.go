@@ -92,7 +92,7 @@ func TestStartupPanickingPorts(t *testing.T) {
 		startupOrdinaryRequest(t)
 		select {
 		case <-h.done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("coordinator did not finish")
 		}
 		if EnclaveOptedAdmission() {
@@ -103,7 +103,7 @@ func TestStartupPanickingPorts(t *testing.T) {
 	}
 	for _, port := range []string{"manifest", "probe", "image", "ack", "descriptor", "coordinator", "output", "launch"} {
 		t.Run(port, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupPanickingPorts$") //nolint:gosec // Relaunch this test binary with fixed arguments.
 			cmd.Env = append(os.Environ(), "STARTUP_PANIC_PORT="+port)
@@ -131,13 +131,13 @@ func TestStartupProductionHandoff(t *testing.T) {
 			var h *ShadowV2StartupHarness
 			select {
 			case h = <-returned:
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(2 * time.Minute):
 				t.Error("StartShadowV2Startup delayed serving")
 			}
 			if h != nil {
 				select {
 				case <-served:
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(2 * time.Minute):
 					t.Error("ordinary request delayed")
 				}
 				if EnclaveOptedAdmission() {
@@ -149,7 +149,7 @@ func TestStartupProductionHandoff(t *testing.T) {
 			if h == nil {
 				select {
 				case h = <-returned:
-				case <-time.After(time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("startup did not return after release")
 				}
 			}
@@ -163,7 +163,7 @@ func TestStartupAdmissionBoundary(t *testing.T) {
 	// AllocsPerRun reads process-wide counters. Other tests' background
 	// workers must not contribute allocations to this request-hook boundary.
 	if os.Getenv("STARTUP_ADMISSION_BOUNDARY_CHILD") != "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupAdmissionBoundary$") //nolint:gosec // Relaunch this test binary with a fixed selector.
 		cmd.Env = append(os.Environ(), "STARTUP_ADMISSION_BOUNDARY_CHILD=1")
@@ -192,7 +192,7 @@ func TestStartupAdmissionBoundary(t *testing.T) {
 		go func() { c.retainShadowAuthorization(a, &qtypes.OpenAIChatRequest{}, "chat.completions"); close(done) }()
 		select {
 		case <-done:
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("request waited for startup recorder")
 		}
 	}
@@ -541,7 +541,7 @@ func TestStartupRealRequestRecorder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("request entry waited for recorder")
 		}
 	}

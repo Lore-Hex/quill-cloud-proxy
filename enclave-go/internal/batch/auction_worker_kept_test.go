@@ -136,7 +136,7 @@ func TestAuctionLostInstanceResultIsNotKeptOrServed(t *testing.T) {
 			}()
 			select {
 			case <-twoRunning:
-			case <-time.After(30 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Error("control: instance two did not claim the job and start spot")
 			}
 			return &trustedrouter.AuctionGrantsClaimResult{}, nil
@@ -150,7 +150,7 @@ func TestAuctionLostInstanceResultIsNotKeptOrServed(t *testing.T) {
 		close(releaseTwo)
 		select {
 		case <-twoDone:
-		case <-time.After(30 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("instance two did not finish")
 		}
 		got, apiErr := getBatchForTest(t.Context(), two.service, "sk-tr-owner", created.ID)
@@ -297,7 +297,7 @@ func TestAuctionLostInstanceCannotCloseSettleOrFinishBatch(t *testing.T) {
 			}()
 			select {
 			case <-twoClaimed:
-			case <-time.After(30 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Error("control: instance two did not claim the job")
 			}
 			// End grant run without delivering, so instance one tries to close the grant.
@@ -846,18 +846,18 @@ func TestAuctionReadyResultsKeptByOneJobWrite(t *testing.T) {
 
 	select {
 	case <-firstKeepEntered:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("first keep job write did not start")
 	}
 	select {
 	case <-threeMoreQueued:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("workers did not queue 3 more completed items while first keep write was blocked")
 	}
 	close(releaseFirstKeep)
 	select {
 	case <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("processAuctionReadyOrder did not finish")
 	}
 
@@ -2201,7 +2201,7 @@ func TestAuctionSpotResultsThatAreReadyTogetherAreKeptByOneJobWrite(t *testing.T
 	h.service.auctionSleep = func(context.Context, time.Duration) error {
 		select {
 		case <-second:
-		case <-time.After(30 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Error("the requests did not all start")
 		}
 		return nil

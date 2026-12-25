@@ -562,7 +562,7 @@ func TestBFLDoesNotRetryDeniedEgress(t *testing.T) {
 		}
 		return nil, denied
 	})}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	_, err = NewRegistry(ProviderKeys{BFL: "bfl-key"}, client).Generate(ctx, resolved, "", "bfl-denied")
 	if !llm.IsProviderEgressDenied(err) || requests != 2 {

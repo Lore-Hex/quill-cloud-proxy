@@ -118,7 +118,7 @@ func TestFusionOrchestrationHTTPTimeouts(t *testing.T) {
 			case "direct":
 				server, client := net.Pipe()
 				defer client.Close()
-				_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+				_ = client.SetDeadline(time.Now().Add(hang))
 				go serveOne(ctx, server, auth.New(nil), provider, nil, nil, gateway, nil)
 				payload := `{"model":"model/direct","messages":[{"role":"user","content":"hard problem"}]}`
 				if _, writeErr := fmt.Fprintf(client, "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload); writeErr != nil {

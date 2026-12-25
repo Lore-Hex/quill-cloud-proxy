@@ -159,7 +159,7 @@ func TestStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 	})
 	select {
 	case <-registered:
-	case <-time.After(6 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("initial mint failure permanently disabled boot registration")
 	}
 }

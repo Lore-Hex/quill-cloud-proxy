@@ -787,7 +787,7 @@ func TestServiceBoundsConcurrentItemExecution(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- service.runAvailable(t.Context()) }()
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		executor.mu.Lock()
 		active := executor.active

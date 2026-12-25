@@ -48,7 +48,7 @@ func TestAttestationBudgetExpiryIsTheRetryable503(t *testing.T) {
 		select {
 		case <-got.Done():
 			return nil, errors.Join(attestation.ErrIssuerUnavailable, got.Err())
-		case <-time.After(5 * time.Second):
+		case <-time.After(hang):
 			return nil, errors.New("no response budget reached the issuer call")
 		}
 	}

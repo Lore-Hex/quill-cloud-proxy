@@ -45,7 +45,7 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 				return nil
 			}
 			req := &types.OpenAIChatRequest{Model: "model/test", Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hello"}}}
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), hang)
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
@@ -54,7 +54,7 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 			}()
 			select {
 			case <-cleanupStarted:
-			case <-time.After(2 * time.Second):
+			case <-time.After(hang):
 				close(releaseCleanup)
 				t.Fatal("collector did not cancel the provider after message_stop")
 			}
@@ -69,7 +69,7 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 			if !returnedEarly {
 				select {
 				case err = <-done:
-				case <-time.After(2 * time.Second):
+				case <-time.After(hang):
 					t.Fatal("fusion call did not join the released provider")
 				}
 			}

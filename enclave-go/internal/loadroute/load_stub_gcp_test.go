@@ -371,7 +371,7 @@ func newPipeReading(t *testing.T, host string, trusted bool, reply string, read 
 		go func() {
 			defer p.wg.Done()
 			defer peer.Close()
-			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+			_ = peer.SetDeadline(time.Now().Add(2 * time.Minute))
 			server := tls.Server(peer, config)
 			if err := server.Handshake(); err != nil {
 				return
@@ -562,7 +562,7 @@ func TestLoadStubResponses(t *testing.T) {
 			}
 			if tc.name == "scheduled-limit" {
 				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(parent, 2*time.Second)
+				ctx, cancel = context.WithTimeout(parent, 2*time.Minute)
 				defer cancel()
 			}
 			r, err := exampleStubWork(t, "managed").send(ctx, p.adapter)

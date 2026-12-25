@@ -771,7 +771,7 @@ func TestServeUntilCanceledTreatsRolloutShutdownAsSuccess(t *testing.T) {
 		if serveErr != nil {
 			t.Fatalf("serveUntilCanceled after cancellation: %v", serveErr)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("timed out waiting for canceled listener to stop")
 	}
 }
@@ -818,7 +818,7 @@ func startTLSServeOneLoopback(t *testing.T, reg *auth.Registry, br llm.Client, h
 		_ = listener.Close()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(hang):
 			t.Fatal("timed out closing test TLS listener")
 		}
 	})
@@ -875,7 +875,7 @@ func listenServeOneTestSocket(t *testing.T) (string, net.Listener) {
 
 func dialServeOneTLS(t *testing.T, network, addr string, config *tls.Config) (*tls.Conn, *bufio.Reader) {
 	t.Helper()
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	dialer := &net.Dialer{Timeout: hang}
 	conn, err := tls.DialWithDialer(dialer, network, addr, config)
 	if err != nil {
 		t.Fatalf("dial TLS: %v", err)
@@ -917,7 +917,7 @@ func readHTTPResponseBody(t *testing.T, reader *bufio.Reader) (*http.Response, s
 
 func expectConnectionClosed(t *testing.T, conn net.Conn, reader *bufio.Reader) {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(hang))
 	_, err := reader.Peek(1)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err == nil {
@@ -1081,7 +1081,7 @@ func TestServeOneResponsesNonStreamingReturnsResponseAndSettles(t *testing.T) {
 		providerUsage["contains_prompt_or_completion"] != false {
 		t.Fatalf("bad direct provider_usage: %#v", providerUsage)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1169,7 +1169,7 @@ func TestServeOneResponsesRejectsUnsupportedNBeforeTrustedRouterAuthorization(t 
 	}
 	select {
 	case <-validated:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("metadata-only identity validation was not called")
 	}
 
@@ -1318,7 +1318,7 @@ func TestServeOneChatNonStreamingReturnsJSONAndSettles(t *testing.T) {
 	if !strings.Contains(string(bodyBytes), "Hello world") {
 		t.Fatalf("missing output text: %s", bodyBytes)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1472,7 +1472,7 @@ func TestServeOneRejectsUnsupportedNBeforeTrustedRouterAuthorization(t *testing.
 	}
 	select {
 	case <-validated:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("metadata-only identity validation was not called")
 	}
 
@@ -2408,7 +2408,7 @@ func TestServeOnePrometheusTwoStreamsPinnedStagesAndSettlesEachSubcall(t *testin
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -3720,7 +3720,7 @@ func TestServeOneTrustedRouterFusionRejectsUnsupportedExtensionToolNamespaces(t 
 			}
 			select {
 			case <-validated:
-			case <-time.After(time.Second):
+			case <-time.After(hang):
 				t.Fatal("metadata-only identity validation was not called")
 			}
 			mu.Lock()
@@ -4482,7 +4482,7 @@ func TestServeOneOpenPatcherG2RunsAdvisorsWhenWorkerRequestsAdvice(t *testing.T)
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -4805,7 +4805,7 @@ func TestServeOneParasailLibertyStreamingUsesPartnerBillingBoundary(t *testing.T
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -6895,7 +6895,7 @@ func TestNamedOrchestrationPresetsReturnNonEmptyThroughLocalGateway(t *testing.T
 			client.Close()
 			select {
 			case <-done:
-			case <-time.After(2 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("serveOne did not return")
 			}
 		})
@@ -6963,7 +6963,7 @@ func TestServeOnePromotesTopLevelFallbackControlBeforeAuthorize(t *testing.T) {
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -7601,7 +7601,7 @@ func TestServeOnePreAuthorization501ResolvesWorkspaceWithoutBillingHold(t *testi
 		if payload["route_type"] != "/v1/responses" {
 			t.Fatalf("route type = %#v", payload["route_type"])
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("error request did not perform metadata-only workspace attribution")
 	}
 }
@@ -7845,6 +7845,10 @@ func TestReadRequestRejectsOversizedBodyBeforeAllocation(t *testing.T) {
 }
 
 func TestReadRequestClearsHeaderSlowlorisDeadlineBeforeReadingLargePromptBody(t *testing.T) {
+	onTestClock(testReadRequestClearsHeaderSlowlorisDeadlineBeforeReadingLargePromptBody)(t)
+}
+
+func testReadRequestClearsHeaderSlowlorisDeadlineBeforeReadingLargePromptBody(t *testing.T) {
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -8242,7 +8246,7 @@ func TestServeOneMessagesRejectsUnsupportedNBeforeTrustedRouterAuthorization(t *
 	}
 	select {
 	case <-validated:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("metadata-only identity validation was not called")
 	}
 
@@ -8344,7 +8348,7 @@ func TestServeOneMessagesRejectsOrchestrationBeforeTrustedRouterAuthorization(t 
 			}
 			select {
 			case <-validated:
-			case <-time.After(time.Second):
+			case <-time.After(hang):
 				t.Fatal("metadata-only identity validation was not called")
 			}
 			mu.Lock()
@@ -8455,7 +8459,7 @@ func TestServeOneMessagesNonStreamingReturnsEnvelopeAndSettles(t *testing.T) {
 		t.Fatalf("cache_control stripped: %#v", blocks[0])
 	}
 
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -8525,7 +8529,7 @@ func TestServeOneMessagesStreamingRelaysNativeSSE(t *testing.T) {
 		t.Fatalf("OpenAI [DONE] sentinel leaked into a Messages stream: %s", stream)
 	}
 
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -8612,7 +8616,7 @@ func TestServeOneMessagesAcceptsLargeNativeVisionPayload(t *testing.T) {
 		if err != nil {
 			t.Fatalf("write request: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("timed out writing large vision request")
 	}
 	if streamer.body == nil || len(streamer.body.Messages) != 1 {
@@ -8888,7 +8892,7 @@ func (r *callRendezvous) wait(ctx context.Context) error {
 	case <-r.all:
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(5 * time.Second):
+	case <-time.After(hang):
 		r.mu.Lock()
 		r.misses++
 		r.mu.Unlock()
@@ -9178,7 +9182,7 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(hang):
 			return errors.New("test overthinking stream was not canceled")
 		}
 	}
@@ -9498,7 +9502,7 @@ func TestServeOneTrustedRouterProviderErrorDoesNotReturnEmptyStream(t *testing.T
 	if strings.Contains(body, "private prompt") {
 		t.Fatalf("stream leaked prompt: %s", body)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for refundBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -9571,7 +9575,7 @@ func TestServeOneResponsesProviderErrorReturnsHTTPFailure(t *testing.T) {
 	if strings.Contains(body, "private response input") {
 		t.Fatalf("stream leaked input: %s", body)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for refundBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
