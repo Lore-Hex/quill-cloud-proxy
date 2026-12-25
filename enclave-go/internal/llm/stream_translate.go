@@ -372,7 +372,12 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 				call.Name = delta.Function.Name
 			}
 			if delta.Function.Arguments != "" {
-				call.Arguments += delta.Function.Arguments
+				// Only strict mode reads the arguments back, to check that they
+				// are complete JSON. A Builder, because += copies everything
+				// received so far for every fragment.
+				if strict {
+					call.Arguments.WriteString(delta.Function.Arguments)
+				}
 				if err := writeAnthropicToolDelta(w, delta.Index, delta.Function.Arguments); err != nil {
 					return err
 				}
@@ -401,7 +406,7 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 		}
 		if stopReason == "end_turn" || stopReason == "tool_use" {
 			for _, call := range toolCalls {
-				args := strings.TrimSpace(call.Arguments)
+				args := strings.TrimSpace(call.Arguments.String())
 				if !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
 					return invalid()
 				}
@@ -644,7 +649,7 @@ func openAIStreamContent(raw json.RawMessage) (string, string, error) {
 type openAIToolCallAccumulator struct {
 	ID        string
 	Name      string
-	Arguments string
+	Arguments strings.Builder
 }
 
 // openAIStreamUsage is the OpenAI chat-completions stream usage object.

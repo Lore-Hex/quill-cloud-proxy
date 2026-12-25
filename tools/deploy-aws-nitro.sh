@@ -931,6 +931,18 @@ allowlist:
   - {address: api.elevenlabs.io,                port: 443}
   - {address: api.fish.audio,                port: 443}
   - {address: models.relace.ai,              port: 443}
+  - {address: api.xiaomimimo.com,            port: 443}
+  - {address: api.telnyx.com,                port: 443}
+  - {address: inference.do-ai.run,           port: 443}
+  - {address: api.inceptron.io,              port: 443}
+  - {address: api.morphllm.com,              port: 443}
+  - {address: api.atlascloud.ai,             port: 443}
+  - {address: vanchin.streamlake.ai,         port: 443}
+  - {address: inference.pearlresearch.ai,    port: 443}
+  - {address: api.engy.ai,                   port: 443}
+  - {address: api.stepfun.ai,                port: 443}
+  - {address: api.voyageai.com,              port: 443}
+  - {address: router-api.0g.ai,              port: 443}
   - {address: eastus2.tts.speech.microsoft.com,  port: 443}
   - {address: llm.eu.greenference.com,          port: 443}
   - {address: api.hixtube.com,                  port: 443}
@@ -1124,6 +1136,18 @@ write_vsock_unit 8113 ctf.armet.ai
 write_vsock_unit 8109 api.elevenlabs.io
 write_vsock_unit 8145 api.fish.audio
 write_vsock_unit 8147 models.relace.ai
+write_vsock_unit 8118 api.xiaomimimo.com
+write_vsock_unit 8119 api.telnyx.com
+write_vsock_unit 8120 inference.do-ai.run
+write_vsock_unit 8121 api.inceptron.io
+write_vsock_unit 8122 api.morphllm.com
+write_vsock_unit 8123 api.atlascloud.ai
+write_vsock_unit 8124 vanchin.streamlake.ai
+write_vsock_unit 8125 inference.pearlresearch.ai
+write_vsock_unit 8126 api.engy.ai
+write_vsock_unit 8127 api.stepfun.ai
+write_vsock_unit 8128 api.voyageai.com
+write_vsock_unit 8129 router-api.0g.ai
 write_vsock_unit 8111 api.inference.boundless.network
 write_vsock_unit 8112 zro.moonmath.ai
 write_vsock_unit 8110 eastus2.tts.speech.microsoft.com
