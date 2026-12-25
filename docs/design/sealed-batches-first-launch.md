@@ -572,8 +572,9 @@ four things more.
 3. **No machine that could hold a key is outside the inventory.** A
    gateway that runs outside the inventoried groups (a standby group, a
    machine made by hand) with an image the list names refuses the entry,
-   until it is removed, for which there is no procedure yet (below), or taken
-   into the inventory. That its traffic is kept apart does not keep it
+   until it is removed, for which there is a procedure for the US Central
+   standby only (below), or taken into the inventory. That its traffic is
+   kept apart does not keep it
    apart from custody. A reference that cannot be resolved to a digest
    counts as one the list names.
    Entry finds such a machine by what every confidential machine is
@@ -754,11 +755,28 @@ before that first time, or it goes in the same removal, or the instance
 was cut off from the other regions. That none of this has happened is
 not proven.
 
-A machine outside the inventory (3, at entry) is not covered: its removal
-waits for a procedure of its own. A removal that lets the platform choose is
-not used. The runbooks have no command that removes or replaces a gateway,
-and a source test fails when a script, a workflow or a runbook holds a call
-it knows for that outside the guarded places.
+The US Central standby, a group outside the inventory (3, at entry),
+goes by the same workflow and the same deletion, with a proof that asks
+its instances too and counts none of them as one that stays. They serve
+no traffic but can work on batches. So here they are put into the drain
+state first, and the proof that counts is asked for fifteen minutes
+after each that answers has said that it is draining. One that then says
+that it is not stops the removal. An instance's batch workers count the
+time in that state from its beginning. So before it begins, each
+instance that answers has to say that it is not draining, which one that
+has not noticed the end of an earlier drain does not say. The proof
+about the epochs is asked for once before all this, so that nothing is
+changed when an epoch has too few holders, and an epoch that was proven
+then still counts at the end. An instance gives a signed answer to all
+of these questions, and from the same boot, or to none of them: another
+one stops the removal, and one that answers none is a person's decision
+as above. Any other machine outside the inventory is not covered: its
+removal waits for a procedure of its own.
+
+A removal that lets the platform choose is not used. The runbooks have
+no command that removes or replaces a gateway, other than the start of
+this workflow, and a source test fails when a script, a workflow or a
+runbook holds a call it knows for that outside the guarded places.
 
 **What has to be true first.** Every image that runs or can be rolled
 back to applies the rule. So the rule ships, then one more release, and

@@ -208,8 +208,9 @@ def keys_stay(names: list[str], silent: bool) -> tuple[float, VMs]:
         raise Refused(f"the sealing keys are not proven to stay: {problem}") from problem
 
 
-def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[], Any]) -> None:
-    """The only deletion. While a VM is to go: first who holds the keys, then `once_more` who serves."""
+def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[], Any], prove: Any = None) -> None:
+    """The only deletion, also for tools/remove_standby.py, whose proof is another one (`prove`).
+    While a VM is to go: first who holds the keys, then `once_more` who serves."""
 
     def vms() -> VMs:
         named = [i for i in group.instances() if i["name"] in names]
@@ -220,7 +221,7 @@ def _delete(group: Group, names: list[str], silent: bool, once_more: Callable[[]
 
     proven, going = 0.0, vms()
     if going:
-        proven, going = keys_stay(names, silent)  # now those that the look which proved it found
+        proven, going = (prove or keys_stay)(names, silent)  # now those that the look which proved it found
     if going:
         once_more()
     log(f"about to delete {names}")
