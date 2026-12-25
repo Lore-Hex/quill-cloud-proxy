@@ -14,7 +14,12 @@
 # cancelled, or its runner dies before the deletion, the group is simply left
 # one VM larger, which is safe. Run this again with the same inputs and it
 # resumes; or use mode "remove-vm" to delete the extra VM you name, which it
-# does only after proving that the VMs left behind attest.
+# does only after proving that the VMs left behind attest. If the group put an
+# added VM into the full zone too, a second run does not resume: the size no
+# longer fits the number of VMs in that zone, and the tool refuses it. Then
+# identify the VMs that the first run added, use mode "remove-vm" for one
+# confirmed addition at a time until the group is back at its target size, and
+# start again. If you cannot identify them, stop.
 #
 # It shares the deploy workflow's concurrency group, so it can never run while a
 # rollout (or a scheduled DNS reconcile) is touching the same groups.

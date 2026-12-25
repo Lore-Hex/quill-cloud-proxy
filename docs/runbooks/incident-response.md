@@ -32,8 +32,9 @@ You're looking for: which **target_region** is degraded, which
 Most outages correlate with the most recent deploy. Check that first.
 
 ```bash
-# Most recent enclave release (this is the running attested digest)
-cat trust-page/image-reference-gcp.txt
+# Most recent enclave release: the image that should be running, by its tag,
+# and the digest that attestation names for it
+cat trust-page/image-reference-gcp.txt trust-page/image-digest-gcp.txt
 git log -1 --format="%H %s" trust-page/gcp-release.json
 
 # Most recent control-plane revisions (per region)
@@ -99,18 +100,18 @@ returned token. Failures usually mean:
 2. **GCS log bucket inaccessible** (Confidential Space refuses to
    start without it) — check `quill-acme-cache` bucket exists and SA
    has read.
-3. **Image digest mismatch** — verify
-   `trust-page/image-digest-gcp.txt` matches the actually-running VM
-   metadata `tee-image-reference`.
+3. **Another image than the released one** — list what each VM was started
+   with (its metadata `tee-image-reference`, which names the image by its
+   tag, not by its digest):
 
 ```bash
 gcloud compute instances list --project=quill-cloud-proxy \
   --filter="name~quill-enclave-mig" --format="value(name,zone)" | \
 while read name zone; do
-  digest=$(gcloud compute instances describe "$name" --zone="$zone" \
+  image=$(gcloud compute instances describe "$name" --zone="$zone" \
     --project=quill-cloud-proxy --format=json 2>/dev/null | \
     python3 -c "import json,sys; d=json.load(sys.stdin); print(next((i['value'] for i in d.get('metadata',{}).get('items',[]) if i.get('key')=='tee-image-reference'),''))")
-  echo "$name -> $digest"
+  echo "$name -> $image"
 done
 ```
 

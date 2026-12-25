@@ -133,6 +133,15 @@ not become a backend by itself; that is a separate, later step
 ([gateway-balancer.md](./gateway-balancer.md), "Named port, new regions,
 autoscalers").
 
+**First, the entry check has to change.** Before a release replaces anything,
+`tools/release_continuity.py` asks that every region of either inventory has
+gateways (`_validate_fleet`). A pending region has none before its first
+rollout. So as it stands no release gets past its entry while a region is listed
+that has no gateways, neither that of commit 1, which would create them, nor a
+later one: each look finds `invalid_fleet`, until the check's time is over.
+Teach the check to let a pending region pass whose group does not exist yet, and
+release that, before commit 1.
+
 **Commit 1: bootstrap (state 1).** One commit that
 
 - adds `<region>:quill-enclave-mig-<short>` to `tools/gcp-enclave-migs-pending.txt`;
