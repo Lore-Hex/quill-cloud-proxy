@@ -1744,7 +1744,7 @@ func serveOneRequest(
 				routeType == "chat.completions" && !sealedItem && !strictRequest &&
 				!attribution.IdempotencyPresent && req.IdempotencyKey == "" && !req.RampartApplied &&
 				!req.InferenceReceipt.Requested && !trustedrouter.HasAuctionGrant(ctx) && stageDConfigFromEnv().usageHeartbeat {
-				ctx = trustedrouter.WithPeanutOpening(ctx, requestStarted, trustedrouter.EstimateInputTokens(&req))
+				ctx = trGateway.WithPeanutOpening(ctx, requestStarted, trustedrouter.EstimateInputTokens(&req))
 				// One recent successful call permits a bounded head start for
 				// this credential and policy. Output remains in the worker pipe.
 				if local, ok := br.(interface {
